@@ -64,6 +64,11 @@ pub struct Machine {
     /// The remembered set's buffer: the next entry, and its end (`rem_buf`).
     pub rem_ptr: Word,
     pub rem_end: Word,
+    /// The clean-stack barrier (`hsc_clean_ret`): the return-address slot it replaced, or 0, and
+    /// the return address it replaced. The frames deeper than that slot refer to old objects
+    /// only, so a minor collection does not walk them (read by `hsc_clean_ret` at fixed offsets).
+    pub clean_slot: Word,
+    pub clean_ret: Word,
     // Runtime-only state from here on.
     /// The remembered set: old objects that may point into the nursery (roots of a minor
     /// collection), filled from `rem_buf`'s start up to `rem_ptr`.
@@ -218,6 +223,8 @@ impl Machine {
             nursery_hi,
             rem_ptr,
             rem_end,
+            clean_slot: 0,
+            clean_ret: 0,
             rem_buf,
             heap,
             stack: Vec::new(),
@@ -448,12 +455,11 @@ impl Machine {
                 self.selectors = gc::SelectorTable::new(&entries);
             }
         }
-        // Roots: the stack (walked from sp), the globals, the record's arguments and registers,
-        // the exception, and the stable pointers.
+        // Roots: the globals, the record's arguments and registers, the exception, the stable
+        // pointers, and the stack (walked from sp, last).
         // The buffer is kept between collections: a deep stack gives millions of roots.
         let mut locs = std::mem::take(&mut self.root_buf);
         locs.clear();
-        stack_roots(self.sp, self.top, &mut locs);
         for i in 0..self.prog.nglobals {
             // SAFETY: the globals table has one slot per global, allocated with the machine.
             locs.push(unsafe { self.globals.add(i) });
@@ -480,6 +486,16 @@ impl Machine {
         for v in self.named.values_mut() {
             locs.push(v as *mut Word);
         }
+        // In a generational heap, the frames below the barrier (`clean_slot`) are not walked;
+        // those between a new place for it, `CLEAN_DEPTH` words or more down, and the old one
+        // (the roots from `split.at` on) have their objects promoted, so that they too refer to
+        // old objects only.
+        let generational = !self.heap.nursery.is_empty();
+        let (old_slot, old_ret) = (self.clean_slot, self.clean_ret);
+        let mut split = Split { depth: CLEAN_DEPTH, slot: 0, at: 0 };
+        stack_walk(self.sp, self.top, &mut locs, old_slot, (0, 0), generational.then_some(&mut split));
+        let mut new_slot = split.slot;
+        let at = if new_slot != 0 { split.at } else { locs.len() };
         // The collector updates the root locations in place.
         let roots = &locs[..];
         if self.heap.nursery.is_empty() {
@@ -501,7 +517,7 @@ impl Machine {
             let minor = if self.heap.pinned_since_gc > budget || need > self.heap.nursery_max / 2 {
                 None
             } else {
-                gc::collect_minor(&mut self.heap, used, from_surv, to_surv, young, roots, &remembered, &mut still_young, &self.selectors)
+                gc::collect_minor(&mut self.heap, used, from_surv, to_surv, young, &roots[..at], &roots[at..], &remembered, &mut still_young, &self.selectors)
             };
             match minor {
                 Some(surv) => {
@@ -513,11 +529,23 @@ impl Machine {
                     } else if 32 * surv < words && words / 2 >= usual {
                         self.heap.nursery_words = words / 2;
                     }
+                    // A frame the barrier would cover that still refers to a young object (it
+                    // should not happen): the barrier is not moved.
+                    let (lo, bytes) = (to_surv.0 as Word, (to_surv.1 as Word) * 8);
+                    // SAFETY: each location is a live slot the collector was given.
+                    if locs[at..].iter().any(|&p| unsafe { *p }.wrapping_sub(lo) < bytes) {
+                        new_slot = 0;
+                    }
                 }
                 None => {
+                    // Nothing was copied. A full collection walks the whole stack, the frames
+                    // below the barrier too.
+                    if old_slot != 0 {
+                        stack_walk(old_slot, 0, &mut locs, 0, (old_slot, old_ret), None);
+                    }
                     // Room after it for a whole nursery of promotions (and the request).
                     let reserve = self.heap.nursery_words.max(need) + need;
-                    gc::collect_with_selectors(&mut self.heap, roots, reserve, &self.selectors, used, from_surv);
+                    gc::collect_with_selectors(&mut self.heap, &locs, reserve, &self.selectors, used, from_surv);
                     self.heap.surv_used = 0;
                     still_young.clear();
                 }
@@ -545,6 +573,17 @@ impl Machine {
             locs.shrink_to(2 * locs.len());
         }
         self.root_buf = locs;
+        if new_slot != 0 {
+            // The barrier moves up: everything below the new slot refers to old objects only.
+            self.disarm_clean();
+            // SAFETY: a return-address slot of this stack, found by the walk.
+            unsafe {
+                let s = new_slot as *mut Word;
+                self.clean_ret = *s;
+                *s = hsc_clean_ret as usize as Word;
+            }
+            self.clean_slot = new_slot;
+        }
         if self.heap.nursery.is_empty() {
             self.hp = self.heap.addr(self.heap.hp);
             self.hplim = self.heap.addr(self.heap.from.len());
@@ -652,7 +691,7 @@ impl Machine {
         let mut frames: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut p = self.sp + 8 * crate::native::codegen::frame::words(self.top);
         loop {
-            let ret = unsafe { *(p as *const Word) };
+            let ret = self.ret_at(p);
             if ret == 0 {
                 break;
             }
@@ -702,7 +741,7 @@ impl Machine {
         let mut out = Vec::new();
         let mut p = self.sp + 8 * crate::native::codegen::frame::words(self.top);
         for _ in 0..64 {
-            let ret = unsafe { *(p as *const Word) };
+            let ret = self.ret_at(p);
             if ret == 0 {
                 break;
             }
@@ -728,9 +767,142 @@ impl Machine {
 /// The pointer slots of the Haskell stack: the innermost `top` words, then every frame above
 /// the return addresses (see `native::codegen::frame`). A stop frame links to the outer stack.
 pub fn stack_roots(sp: Word, top: Word, out: &mut Vec<*mut Word>) {
+    stack_walk(sp, top, out, 0, (0, 0), None);
+}
+
+/// Words of the stack, at least, above the clean-stack barrier, and that it moves down by when
+/// a return reaches it. The frames above it are walked by every collection (their objects are
+/// often young and short-lived, so they are not promoted); moving it down far, not by a frame,
+/// keeps returns through it rare (with one frame at a time, a stack that is popped and pushed
+/// again between collections made the program slower).
+const CLEAN_DEPTH: Word = 4096;
+
+/// A new place for the clean-stack barrier, found by `stack_walk`: the first return-address slot
+/// `depth` words or more down whose frame above is a body's frame with pointer words (0 when
+/// none), and the index in the walk's output of the first pointer slot below it.
+struct Split {
+    depth: Word,
+    slot: Word,
+    at: usize,
+}
+
+// The clean-stack barrier: `Machine::collect` puts `hsc_clean_ret` in place of the return address
+// at `clean_slot` (saved in `clean_ret`). The frames below that slot refer to old objects only
+// and stay so until control returns to them, as a frame's words are written only by its own
+// body. The return comes here (with rbp at the slot): the return address goes back, and the
+// barrier moves down `CLEAN_DEPTH` words or more, to below a body's own frame (not a nested
+// case's, of no pointer words: a body writes its frame while those are pushed); at a stop
+// frame or the end of the stack it goes. Every register is kept (the flags
+// are not). Kind 0 above it: a walker that does not know the barrier stops at it.
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".quad 0, 0",
+    ".globl hsc_clean_ret",
+    "hsc_clean_ret:",
+    "push rax",
+    "push rcx",
+    "push rdx",
+    "mov rax, [rbx + {ret}]",
+    "mov [rbp], rax",
+    "mov rcx, rbp",
+    // rcx: a return-address slot, rax: its return address.
+    ".Lclean_frame:",
+    "mov rdx, [rax - 16]",
+    "cmp rdx, 1",
+    "je .Lclean_body",
+    "cmp rdx, 7",
+    "je .Lclean_body",
+    "cmp rdx, 4",
+    "je .Lclean_apply",
+    "cmp rdx, 2",
+    "je .Lclean_word",
+    "cmp rdx, 3",
+    "je .Lclean_word",
+    "cmp rdx, 6",
+    "je .Lclean_word",
+    "jmp .Lclean_off",
+    ".Lclean_word:",
+    "add rcx, 16",
+    "jmp .Lclean_next",
+    ".Lclean_apply:",
+    "mov rdx, [rcx + 8]",
+    "lea rcx, [rcx + 8*rdx + 16]",
+    ".Lclean_next:",
+    "mov rax, [rcx]",
+    "test rax, rax",
+    "jz .Lclean_off",
+    "jmp .Lclean_frame",
+    ".Lclean_body:",
+    "mov rdx, [rax - 8]",
+    "mov eax, edx",
+    "shr rdx, 32",
+    // A frame with pointer words (words > raw): the body's own; one of raw words only is a
+    // nested case's, above its body's frame.
+    "cmp rax, rdx",
+    "lea rcx, [rcx + 8*rax + 8]",
+    "jbe .Lclean_next",
+    // At least `CLEAN_DEPTH` words down (so that returns rarely come here).
+    "mov rdx, rcx",
+    "sub rdx, rbp",
+    "cmp rdx, {chunk}",
+    "jb .Lclean_next",
+    "mov rax, [rcx]",
+    "test rax, rax",
+    "jz .Lclean_off",
+    "mov [rbx + {ret}], rax",
+    "lea rax, [rip + hsc_clean_ret]",
+    "mov [rcx], rax",
+    "mov [rbx + {slot}], rcx",
+    "jmp .Lclean_done",
+    ".Lclean_off:",
+    "mov qword ptr [rbx + {slot}], 0",
+    ".Lclean_done:",
+    "pop rdx",
+    "pop rcx",
+    "pop rax",
+    "jmp [rbp]",
+    slot = const std::mem::offset_of!(Machine, clean_slot),
+    ret = const std::mem::offset_of!(Machine, clean_ret),
+    chunk = const 8 * CLEAN_DEPTH,
+);
+
+extern "C" {
+    fn hsc_clean_ret();
+}
+
+impl Machine {
+    /// Takes the clean-stack barrier away (its slot gets its return address back): the next
+    /// collection walks the whole stack. For what walks or unwinds the stack, and before the
+    /// running thread's stack is put aside.
+    pub fn disarm_clean(&mut self) {
+        if self.clean_slot != 0 {
+            // SAFETY: the slot is a return-address slot of the running thread's stack.
+            unsafe { *(self.clean_slot as *mut Word) = self.clean_ret };
+            self.clean_slot = 0;
+        }
+    }
+
+    /// The return address at stack slot `p`, the barrier's replaced one at its slot.
+    fn ret_at(&self, p: Word) -> Word {
+        if p == self.clean_slot && p != 0 {
+            return self.clean_ret;
+        }
+        // SAFETY: the caller walks this machine's stack.
+        unsafe { *(p as *const Word) }
+    }
+}
+
+/// As `stack_roots`, stopping at the return-address slot `stop` (when not 0), and with the return
+/// address `real.1` in place of the one at slot `real.0`. With `split`, a new barrier place is
+/// looked for.
+fn stack_walk(sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (Word, Word), mut split: Option<&mut Split>) {
     use crate::native::codegen::frame;
     let mut p = sp;
     let mut top = top;
+    // The words walked, and whether the last frame was a body's frame with pointer words.
+    let mut depth: Word = 0;
+    let mut sized = false;
     // The last frames walked (return address, kind, size, position), for a report of where a
     // frame went wrong: a ring of a few, since stacks can be millions of frames deep.
     const TRAIL: usize = 32;
@@ -745,9 +917,19 @@ pub fn stack_roots(sp: Word, top: Word, out: &mut Vec<*mut Word>) {
             }
             p += 8;
         }
-        let ret = unsafe { *(p as *const Word) };
+        depth += frame::words(top);
+        if p == stop {
+            break;
+        }
+        let ret = if p == real.0 { real.1 } else { unsafe { *(p as *const Word) } };
         if ret == 0 {
             break;
+        }
+        if let Some(s) = split.as_deref_mut() {
+            if s.slot == 0 && sized && depth >= s.depth {
+                s.slot = p;
+                s.at = out.len();
+            }
         }
         let fkind = unsafe { *((ret - 16) as *const Word) };
         let size = unsafe { *((ret - 8) as *const Word) };
@@ -760,8 +942,10 @@ pub fn stack_roots(sp: Word, top: Word, out: &mut Vec<*mut Word>) {
         }
         trail[walked % TRAIL] = (ret, fkind, size, p);
         walked += 1;
+        let at = p;
         p += 8;
         top = 0;
+        sized = matches!(fkind, frame::BODY | frame::BODY_MAP) && frame::words(size) > frame::raw(size);
         match fkind {
             frame::STOP => {
                 let outer_sp = unsafe { *(p as *const Word) };
@@ -809,6 +993,9 @@ pub fn stack_roots(sp: Word, top: Word, out: &mut Vec<*mut Word>) {
                 p += 8 * (1 + n);
             }
             other => panic!("internal: unknown frame kind {other} on the stack"),
+        }
+        if fkind != frame::STOP {
+            depth += (p - at) / 8;
         }
     }
 }

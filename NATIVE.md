@@ -73,7 +73,9 @@ Copying (Cheney) collector over the heap; roots: the Haskell stacks, the machine
 stable pointers), and thread queues. Frames give their pointer slots through the info word. Objects
 give their pointer fields through the header. Generational collection (a nursery and an old
 generation with a write barrier on REF, ARRAY, MVAR, TVAR and thunk updates) comes after the first
-working collector.
+working collector. A minor collection does not walk the deep part of the running thread's stack
+that the last one made clean (its objects promoted): a return-address barrier, `hsc_clean_ret`,
+marks where it starts and moves down when a return reaches it (`machine::mod`).
 
 ## Runtime services called from generated code (C ABI)
 
