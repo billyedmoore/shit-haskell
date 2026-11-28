@@ -793,7 +793,8 @@ struct Split {
 // barrier moves down `CLEAN_DEPTH` words or more, to below a body's own frame (not a nested
 // case's, of no pointer words: a body writes its frame while those are pushed); at a stop
 // frame or the end of the stack it goes. Every register is kept (the flags
-// are not). Kind 0 above it: a walker that does not know the barrier stops at it.
+// are not). Its kind word is 0, which no frame has: every stack walker must take the barrier
+// away first (or stop at it), as they all do.
 std::arch::global_asm!(
     ".text",
     ".p2align 4",
