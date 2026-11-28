@@ -134,6 +134,26 @@ pub fn space(words: usize) -> Vec<Word> {
     v
 }
 
+/// Lets the kernel take back the pages of `space`, a spare semispace whose contents no longer
+/// matter, when it needs memory (rather than swapping them out). Kept until then, they are reused
+/// as they are, without a fault.
+pub fn release(space: &mut [Word]) {
+    #[cfg(target_os = "linux")]
+    {
+        const MADV_FREE: i32 = 8;
+        const PAGE: usize = 4096;
+        let start = (space.as_mut_ptr() as usize + PAGE - 1) & !(PAGE - 1);
+        let end = (space.as_mut_ptr() as usize + space.len() * 8) & !(PAGE - 1);
+        if end > start {
+            // SAFETY: whole pages inside the slice; MADV_FREE keeps the mapping valid (the pages
+            // read back as zeros or their old contents), and nothing relies on the contents.
+            unsafe { madvise(start as *mut u8, end - start, MADV_FREE) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = space;
+}
+
 /// A heap with two semispaces. Allocation is by bumping `hp` towards `limit`.
 pub struct Heap {
     /// The space objects are allocated in.

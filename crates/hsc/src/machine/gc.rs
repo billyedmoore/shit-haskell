@@ -139,6 +139,7 @@ pub fn collect_with_selectors(
     heap.pinned = kept;
     heap.pinned_since_gc = 0;
     heap.last_live = live;
+    heap::release(&mut space);
     heap.to = space;
     heap.from = to;
     heap.hp = live;
