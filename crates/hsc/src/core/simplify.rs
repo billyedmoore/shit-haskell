@@ -937,6 +937,7 @@ fn eta_expand(binds: &mut [TopBind], only: Option<&HashSet<String>>, rules: &Rul
         }
     }
     drop(bodies);
+    let calls = param_call_arities(binds);
     let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
     for b in binds.iter_mut() {
         if is_rule_binding(&b.name) || b.name == ONE_SHOT || only.is_some_and(|o| !o.contains(&b.name)) {
@@ -953,7 +954,7 @@ fn eta_expand(binds: &mut [TopBind], only: Option<&HashSet<String>>, rules: &Rul
         }
         // The local arities are by name: only where every binder is bound once.
         if unique_binders(&b.body, &globals, &mut HashSet::new()) {
-            eta_locals(&mut b.body, &arity, &mut local, &mut fresh);
+            eta_locals(&mut b.body, &arity, &calls, &mut local, &mut fresh);
         }
         // Every new parameter takes a fresh name.
         if fresh != before {
@@ -1000,15 +1001,51 @@ fn add_param(rhs: &mut Core, fresh: &mut u64) {
     *cur = Core::Lam(e.clone(), Box::new(Core::App(Box::new(body), Box::new(Core::Var(e)))));
 }
 
-/// Eta-expansion of the let-bound functions of an expression.
-fn eta_locals(c: &mut Core, globals: &HashMap<String, usize>, local: &mut HashMap<String, usize>, fresh: &mut u64) {
+/// Eta-expansion of the let-bound functions of an expression, and of the lambdas it passes.
+fn eta_locals(c: &mut Core, globals: &HashMap<String, usize>, calls: &HashMap<String, Vec<usize>>, local: &mut HashMap<String, usize>, fresh: &mut u64) {
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
-        Core::App(f, a) => {
-            eta_locals(f, globals, local, fresh);
-            eta_locals(a, globals, local, fresh);
+        Core::App(..) => {
+            // The spine `g a0 .. an`: a lambda argument takes the arguments `g` always applies
+            // that parameter to (see `param_call_arities`), or, when its body is a partial
+            // application after cheap work, the missing ones. A continuation `\x -> return (f x)`
+            // given to a CPS bind is then called with all its arguments, not over-applied to
+            // build and apply a partial application.
+            let mut spine: Vec<&mut Core> = Vec::new();
+            let mut h = c;
+            while let Core::App(f, a) = h {
+                spine.push(&mut **a);
+                h = &mut **f;
+            }
+            spine.reverse();
+            let wants = match &*h {
+                Core::Var(g) => calls.get(g.as_str()),
+                _ => None,
+            };
+            for (j, a) in spine.iter_mut().enumerate() {
+                let (n, k) = {
+                    let (ps, body) = params(a);
+                    if ps.is_empty() {
+                        (0, 0)
+                    } else {
+                        let want = wants.and_then(|w| w.get(j)).copied().unwrap_or(0).min(8);
+                        let k = match cheap_arity(body, globals, local) {
+                            BOTTOM => 0,
+                            k => k.min(8),
+                        };
+                        (ps.len(), k.max(want.saturating_sub(ps.len())))
+                    }
+                };
+                if n > 0 {
+                    for _ in 0..k {
+                        add_param(a, fresh);
+                    }
+                }
+                eta_locals(a, globals, calls, local, fresh);
+            }
+            eta_locals(h, globals, calls, local, fresh);
         }
-        Core::Lam(_, b) => eta_locals(b, globals, local, fresh),
+        Core::Lam(_, b) => eta_locals(b, globals, calls, local, fresh),
         Core::Let(binds, body) => {
             for (x, r) in binds.iter() {
                 // A function, or a partial application (`return ()`).
@@ -1025,19 +1062,125 @@ fn eta_locals(c: &mut Core, globals: &HashMap<String, usize>, local: &mut HashMa
                     local.insert(x.clone(), n + 1);
                     add_param(r, fresh);
                 }
-                eta_locals(r, globals, local, fresh);
+                eta_locals(r, globals, calls, local, fresh);
             }
-            eta_locals(body, globals, local, fresh);
+            eta_locals(body, globals, calls, local, fresh);
         }
         Core::Case(s, _, alts) => {
-            eta_locals(s, globals, local, fresh);
+            eta_locals(s, globals, calls, local, fresh);
             for a in alts {
                 let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
-                eta_locals(b, globals, local, fresh);
+                eta_locals(b, globals, calls, local, fresh);
             }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| eta_locals(a, globals, local, fresh)),
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| eta_locals(a, globals, calls, local, fresh)),
     }
+}
+
+/// For each global function, the number of arguments each parameter is always applied to: a
+/// parameter used only as the head of calls of at least `n` arguments (or passed on to such a
+/// parameter of a global) is `n`, and 0 otherwise. A lambda passed for it may take `n`
+/// parameters: no partial application of it is ever made, so none is shared, and the work its
+/// body does before answering a function is done once per call either way (`parserBind m k`
+/// applies `k` to six arguments, `bindIO m k` to two).
+fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
+    fn walk<'a>(e: &'a Core, ps: &HashSet<&'a str>, mins: &mut HashMap<&'a str, usize>, calls: &HashMap<String, Vec<usize>>) {
+        let use_at = |v: &'a str, n: usize, mins: &mut HashMap<&'a str, usize>| {
+            if ps.contains(v) {
+                let m = mins.entry(v).or_insert(usize::MAX);
+                *m = (*m).min(n);
+            }
+        };
+        match e {
+            Core::Var(v) => use_at(v, 0, mins),
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(..) => {
+                let mut args = Vec::new();
+                let mut h = e;
+                while let Core::App(f, a) = h {
+                    args.push(&**a);
+                    h = &**f;
+                }
+                args.reverse();
+                let wants = match h {
+                    Core::Var(v) if ps.contains(v.as_str()) => {
+                        use_at(v, args.len(), mins);
+                        None
+                    }
+                    Core::Var(g) => calls.get(g.as_str()),
+                    _ => {
+                        walk(h, ps, mins, calls);
+                        None
+                    }
+                };
+                for (j, a) in args.into_iter().enumerate() {
+                    match a {
+                        Core::Var(v) if ps.contains(v.as_str()) => {
+                            use_at(v, wants.and_then(|w| w.get(j)).copied().unwrap_or(0), mins)
+                        }
+                        _ => walk(a, ps, mins, calls),
+                    }
+                }
+            }
+            Core::Lam(x, b) => {
+                use_at(x, 0, mins);
+                walk(b, ps, mins, calls);
+            }
+            Core::Let(bs, body) => {
+                for (x, r) in bs {
+                    use_at(x, 0, mins);
+                    walk(r, ps, mins, calls);
+                }
+                walk(body, ps, mins, calls);
+            }
+            Core::Case(s, x, alts) => {
+                use_at(x, 0, mins);
+                walk(s, ps, mins, calls);
+                for a in alts {
+                    match a {
+                        Alt::Con(_, xs, b) => {
+                            xs.iter().for_each(|x| use_at(x, 0, mins));
+                            walk(b, ps, mins, calls);
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => walk(b, ps, mins, calls),
+                    }
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().for_each(|a| walk(a, ps, mins, calls)),
+        }
+    }
+    // From none known: each round's answers hold, using the last round's (more of them each round).
+    let mut calls: HashMap<String, Vec<usize>> = HashMap::new();
+    for _ in 0..4 {
+        let mut next = HashMap::new();
+        for b in binds {
+            if is_rule_binding(&b.name) {
+                continue;
+            }
+            let (ps, body) = params(&b.body);
+            if ps.is_empty() {
+                continue;
+            }
+            let set: HashSet<&str> = ps.iter().copied().collect();
+            if set.len() != ps.len() {
+                continue;
+            }
+            let mut mins = HashMap::new();
+            walk(body, &set, &mut mins, &calls);
+            let v: Vec<usize> = ps.iter().map(|p| match mins.get(p) {
+                Some(&n) if n != usize::MAX => n,
+                _ => 0,
+            }).collect();
+            if v.iter().any(|n| *n > 0) {
+                next.insert(b.name.clone(), v);
+            }
+        }
+        if next == calls {
+            break;
+        }
+        calls = next;
+    }
+    calls
 }
 
 /// How many arguments an expression takes after only cheap work (`BOTTOM` when it fails):
@@ -8808,6 +8951,43 @@ mod rule_tests {
             "expected T.f to eta-expand to arity 2 through patError and let-bound g: {:?}",
             binds[0].body
         );
+    }
+
+    #[test]
+    fn lambda_arguments_take_the_arguments_their_parameter_is_always_given() {
+        let v = |s: &str| Core::Var(s.into());
+        let app = |f: Core, args: Vec<Core>| args.into_iter().fold(f, |f, a| Core::App(Box::new(f), Box::new(a)));
+        let lam = |xs: &[&str], b: Core| xs.iter().rev().fold(b, |b, x| Core::Lam((*x).into(), Box::new(b)));
+        // T.bind = \m k s ok -> m s (\x s2 -> k x s2 ok): `k` always gets three arguments.
+        let bind = TopBind {
+            name: "T.bind".into(),
+            body: lam(&["m", "k", "s", "ok"], app(v("m"), vec![v("s"), lam(&["x", "s2"], app(v("k"), vec![v("x"), v("s2"), v("ok")]))])),
+        };
+        // T.wrap = \p f -> T.bind p f passes `f` on; T.keep = \k -> Just k lets `k` escape.
+        let wrap = TopBind { name: "T.wrap".into(), body: lam(&["p", "f"], app(v("T.bind"), vec![v("p"), v("f")])) };
+        let keep = TopBind { name: "T.keep".into(), body: lam(&["k"], Core::Con("T.Just".into(), vec![v("k")])) };
+        // T.use = \p -> T.wrap p (\x -> T.ret (T.g x)): the argument of T.ret is a call.
+        let use_ = TopBind {
+            name: "T.use".into(),
+            body: lam(&["p"], app(v("T.wrap"), vec![v("p"), lam(&["x"], app(v("T.ret"), vec![app(v("T.g"), vec![v("x")])]))])),
+        };
+        let mut binds = vec![bind, wrap, keep, use_];
+        let calls = param_call_arities(&binds);
+        assert_eq!(calls.get("T.bind"), Some(&vec![2, 3, 0, 0]));
+        assert_eq!(calls.get("T.wrap"), Some(&vec![2, 3]));
+        assert_eq!(calls.get("T.keep"), None);
+        let rules = Rules { by_head: HashMap::new(), protected: HashSet::new(), inlines: HashMap::new() };
+        eta_expand(&mut binds, None, &rules);
+        fn find<'a>(e: &'a Core, x: &str) -> Option<&'a Core> {
+            match e {
+                Core::Lam(y, _) if y == x => Some(e),
+                Core::Lam(_, b) => find(b, x),
+                Core::App(f, a) => find(f, x).or_else(|| find(a, x)),
+                _ => None,
+            }
+        }
+        let k = find(&binds[3].body, "x").expect("the continuation");
+        assert_eq!(value_arity(k), 3, "{k:?}");
     }
 
     #[test]
