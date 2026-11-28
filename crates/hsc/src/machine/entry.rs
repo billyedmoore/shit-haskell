@@ -344,6 +344,8 @@ pub extern "C" fn hsc_apply_slow(m: *mut Machine) -> i32 {
 pub extern "C" fn hsc_unwind(m: *mut Machine) -> i32 {
     // SAFETY: generated code passes the machine record.
     let m = unsafe { &mut *m };
+    // Unwinding pops frames without returning to them, and writes the stack.
+    m.disarm_clean();
     let mut p = m.sp + 8 * crate::native::codegen::frame::words(m.top);
     loop {
         let ret = m.stack_load(p);

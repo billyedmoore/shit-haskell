@@ -342,6 +342,8 @@ impl Ctx {
 
     #[inline]
     fn save_into(&mut self, m: &mut Machine) {
+        // The barrier is the running thread's: other threads' stacks are walked whole.
+        m.disarm_clean();
         self.sp = m.sp;
         self.top = m.top;
         self.r1 = m.r1;

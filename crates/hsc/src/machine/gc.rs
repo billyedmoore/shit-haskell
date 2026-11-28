@@ -172,12 +172,13 @@ fn copy(
     let target = Target { dst: dst.as_mut_ptr(), cap: dst.len(), free: 0 };
     // SAFETY: as for `copy_into`: `dst` is a distinct live buffer of `cap` words.
     let frees = unsafe {
-        copy_into(sources, [target, target], roots, &[], (0, 0), &mut Vec::new(), pinned, bounds, reached, selectors)
+        copy_into(sources, [target, target], roots, &[], &[], (0, 0), &mut Vec::new(), pinned, bounds, reached, selectors)
     };
     (dst, frees[0])
 }
 
-/// Copies everything reachable from `roots` and from the pointer fields of the objects
+/// Copies everything reachable from `roots`, `promoted` (roots whose objects go to the old space,
+/// target 1, when it differs) and from the pointer fields of the objects
 /// `remembered` (old objects that may point into the sources) out of the `sources` ranges
 /// (`(base, bytes, target)`) into their targets, after each target's `free` words. Objects that
 /// end up outside the sources but point into `young` (the remembered objects, and those copied
@@ -193,6 +194,7 @@ unsafe fn copy_into(
     sources: [(Word, Word, usize); 3],
     targets: [Target; 2],
     roots: &[*mut Word],
+    promoted: &[*mut Word],
     remembered: &[Word],
     young: (Word, Word),
     still_young: &mut Vec<Word>,
@@ -212,6 +214,12 @@ unsafe fn copy_into(
         selectors,
     };
     let is_young = |v: Word| v.wrapping_sub(young.0) < young.1;
+    // First, so that what they reach is not already in the survivor space.
+    c.force_old = !shared;
+    for &r in promoted {
+        *r = c.evacuate(*r);
+    }
+    c.force_old = false;
     for &r in roots {
         *r = c.evacuate(*r);
     }
@@ -269,7 +277,8 @@ unsafe fn copy_into(
 /// A minor collection. Live objects in the nursery (`nursery`: base and bytes used) move to the
 /// survivor space `to_surv` (`to_cap` words); live objects in the survivor space `from_surv`
 /// (base and bytes used), having survived a collection there, are promoted into the old space
-/// after its live data. The roots are the stack's and so on, and the `remembered` old objects;
+/// after its live data. The roots are the stack's and so on (`promoted` ones are promoted at
+/// once), and the `remembered` old objects;
 /// the old objects left pointing into the young space (`young`) are pushed to `still_young`.
 /// Pinned objects are not freed (only a full collection knows which are unreachable). Answers
 /// the survivor space's words used, or None, copying nothing, when the old space lacks room.
@@ -281,6 +290,7 @@ pub fn collect_minor(
     to_surv: (*mut Word, usize),
     young: (Word, Word),
     roots: &[*mut Word],
+    promoted: &[*mut Word],
     remembered: &[Word],
     still_young: &mut Vec<Word>,
     selectors: &SelectorTable,
@@ -306,6 +316,7 @@ pub fn collect_minor(
             [(nursery.0, nursery.1, direct as usize), (from_surv.0, from_surv.1, 1), (0, 0, 0)],
             targets,
             roots,
+            promoted,
             remembered,
             young,
             still_young,
@@ -638,7 +649,7 @@ mod tests {
         let mut still = Vec::new();
         let to = (heap.surv_base(1) as *mut Word, 256);
         let s0 = heap.surv_base(0);
-        let surv = collect_minor(&mut heap, (lo, (at as Word) * 8), (s0, 0), to, young, &slots_of(&mut roots), &[old_ref], &mut still, &SelectorTable::default()).unwrap();
+        let surv = collect_minor(&mut heap, (lo, (at as Word) * 8), (s0, 0), to, young, &slots_of(&mut roots), &[], &[old_ref], &mut still, &SelectorTable::default()).unwrap();
         // The remembered object's referents are promoted eagerly (into the old space); the
         // rooted cell ages in the survivor space; the garbage is gone.
         let kept2 = heap.word(old_ref, 1);
@@ -650,7 +661,7 @@ mod tests {
         let mut still = Vec::new();
         let to = (heap.surv_base(0) as *mut Word, 256);
         let s1 = heap.surv_base(1);
-        let surv = collect_minor(&mut heap, (lo, 0), (s1, (surv as Word) * 8), to, young, &slots_of(&mut roots), &[], &mut still, &SelectorTable::default()).unwrap();
+        let surv = collect_minor(&mut heap, (lo, 0), (s1, (surv as Word) * 8), to, young, &slots_of(&mut roots), &[], &[], &mut still, &SelectorTable::default()).unwrap();
         assert_eq!(surv, 0);
         assert!(heap.contains(roots[0]), "aged cell promoted");
     }
