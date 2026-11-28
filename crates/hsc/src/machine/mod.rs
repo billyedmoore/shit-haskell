@@ -486,16 +486,16 @@ impl Machine {
         for v in self.named.values_mut() {
             locs.push(v as *mut Word);
         }
-        // In a generational heap, the frames below the barrier (`clean_slot`) are not walked;
-        // those between a new place for it, `CLEAN_DEPTH` words or more down, and the old one
-        // (the roots from `split.at` on) have their objects promoted, so that they too refer to
-        // old objects only.
+        // In a generational heap, the frames below the barrier (`clean_slot`) are not walked.
+        // After the collection, the barrier moves up to the first of the places the walk found
+        // below which every slot it walked refers to an old object.
         let generational = !self.heap.nursery.is_empty();
         let (old_slot, old_ret) = (self.clean_slot, self.clean_ret);
-        let mut split = Split { depth: CLEAN_DEPTH, slot: 0, at: 0 };
+        let mut split = Split { depth: CLEAN_DEPTH, last: 0, places: Vec::new() };
+        let stack_start = locs.len();
         stack_walk(self.sp, self.top, &mut locs, old_slot, (0, 0), generational.then_some(&mut split));
-        let mut new_slot = split.slot;
-        let at = if new_slot != 0 { split.at } else { locs.len() };
+        let stack_end = locs.len();
+        let mut new_slot = 0;
         // The collector updates the root locations in place.
         let roots = &locs[..];
         if self.heap.nursery.is_empty() {
@@ -517,7 +517,7 @@ impl Machine {
             let minor = if self.heap.pinned_since_gc > budget || need > self.heap.nursery_max / 2 {
                 None
             } else {
-                gc::collect_minor(&mut self.heap, used, from_surv, to_surv, young, &roots[..at], &roots[at..], &remembered, &mut still_young, &self.selectors)
+                gc::collect_minor(&mut self.heap, used, from_surv, to_surv, young, roots, &remembered, &mut still_young, &self.selectors)
             };
             match minor {
                 Some(surv) => {
@@ -529,13 +529,15 @@ impl Machine {
                     } else if 32 * surv < words && words / 2 >= usual {
                         self.heap.nursery_words = words / 2;
                     }
-                    // A frame the barrier would cover that still refers to a young object (it
-                    // should not happen): the barrier is not moved.
+                    // The young objects are the survivors now (the nursery is empty): the slots
+                    // from `first` to the stack's end (deepest last) refer to none of them.
                     let (lo, bytes) = (to_surv.0 as Word, (to_surv.1 as Word) * 8);
+                    let mut first = stack_end;
                     // SAFETY: each location is a live slot the collector was given.
-                    if locs[at..].iter().any(|&p| unsafe { *p }.wrapping_sub(lo) < bytes) {
-                        new_slot = 0;
+                    while first > stack_start && unsafe { *locs[first - 1] }.wrapping_sub(lo) >= bytes {
+                        first -= 1;
                     }
+                    new_slot = split.places.iter().find(|&&(_, at)| at >= first).map_or(0, |&(slot, _)| slot);
                 }
                 None => {
                     // Nothing was copied. A full collection walks the whole stack, the frames
@@ -548,6 +550,8 @@ impl Machine {
                     gc::collect_with_selectors(&mut self.heap, &locs, reserve, &self.selectors, used, from_surv);
                     self.heap.surv_used = 0;
                     still_young.clear();
+                    // Every object is old now.
+                    new_slot = split.places.first().map_or(0, |&(slot, _)| slot);
                 }
             }
             self.rem_ptr = self.rem_buf.as_mut_ptr() as Word + 8;
@@ -574,7 +578,7 @@ impl Machine {
         }
         self.root_buf = locs;
         if new_slot != 0 {
-            // The barrier moves up: everything below the new slot refers to old objects only.
+            // The barrier moves up: every slot below the new place refers to an old object.
             self.disarm_clean();
             // SAFETY: a return-address slot of this stack, found by the walk.
             unsafe {
@@ -770,20 +774,20 @@ pub fn stack_roots(sp: Word, top: Word, out: &mut Vec<*mut Word>) {
     stack_walk(sp, top, out, 0, (0, 0), None);
 }
 
-/// Words of the stack, at least, above the clean-stack barrier, and that it moves down by when
-/// a return reaches it. The frames above it are walked by every collection (their objects are
-/// often young and short-lived, so they are not promoted); moving it down far, not by a frame,
-/// keeps returns through it rare (with one frame at a time, a stack that is popped and pushed
-/// again between collections made the program slower).
+/// Words of the stack, at least, above the clean-stack barrier and between its places, and that
+/// it moves down by when a return reaches it: moving it far, not by a frame, keeps returns
+/// through it rare (one frame at a time, a stack popped and pushed again between collections
+/// made the program slower).
 const CLEAN_DEPTH: Word = 4096;
 
-/// A new place for the clean-stack barrier, found by `stack_walk`: the first return-address slot
-/// `depth` words or more down whose frame above is a body's frame with pointer words (0 when
-/// none), and the index in the walk's output of the first pointer slot below it.
+/// Places for the clean-stack barrier, found by `stack_walk`, shallowest first: return-address
+/// slots whose frame above is a body's frame with pointer words, `depth` words or more apart
+/// (the first `depth` words or more down; `last`: the depth of the last), each with the index in
+/// the walk's output of the first pointer slot below it.
 struct Split {
     depth: Word,
-    slot: Word,
-    at: usize,
+    last: Word,
+    places: Vec<(Word, usize)>,
 }
 
 // The clean-stack barrier: `Machine::collect` puts `hsc_clean_ret` in place of the return address
@@ -895,7 +899,7 @@ impl Machine {
 }
 
 /// As `stack_roots`, stopping at the return-address slot `stop` (when not 0), and with the return
-/// address `real.1` in place of the one at slot `real.0`. With `split`, a new barrier place is
+/// address `real.1` in place of the one at slot `real.0`. With `split`, places for the barrier are
 /// looked for.
 fn stack_walk(sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (Word, Word), mut split: Option<&mut Split>) {
     use crate::native::codegen::frame;
@@ -927,9 +931,9 @@ fn stack_walk(sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (
             break;
         }
         if let Some(s) = split.as_deref_mut() {
-            if s.slot == 0 && sized && depth >= s.depth {
-                s.slot = p;
-                s.at = out.len();
+            if sized && depth >= s.last + s.depth {
+                s.places.push((p, out.len()));
+                s.last = depth;
             }
         }
         let fkind = unsafe { *((ret - 16) as *const Word) };
