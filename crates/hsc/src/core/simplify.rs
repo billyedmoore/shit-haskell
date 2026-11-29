@@ -912,6 +912,30 @@ fn specialise_static_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<St
     ctx.changed
 }
 
+/// Whether `e` is a function, after lets that only bind dictionaries, their fields or functions
+/// (`let d = $fMonadStateT $fMonadIO in \n -> ..`): a global copy of it keeps no data alive.
+fn returns_function(mut e: &Core) -> bool {
+    // A dictionary (perhaps built under lets of others, `let this = [D:Monad ..] in this`), a
+    // field of one, or a function.
+    fn dict_like(e: &Core) -> bool {
+        match e {
+            Core::Var(_) => true,
+            Core::Case(s, _, alts) => matches!(&**s, Core::Var(_)) && matches!(&alts[..], [Alt::Con(_, _, b)] if dict_like(b)),
+            Core::Let(bs, body) => bs.iter().all(|(_, r)| dict_like(r)) && dict_like(body),
+            _ => is_dict_rhs(e) || value_arity(e) > 0,
+        }
+    }
+    loop {
+        if value_arity(e) > 0 {
+            return true;
+        }
+        match e {
+            Core::Let(bs, body) if bs.iter().all(|(_, r)| dict_like(r)) => e = body,
+            _ => return false,
+        }
+    }
+}
+
 /// Up to three rounds of `specialise_dict_args`, each followed by the passes that float the
 /// dictionaries the copies build to top level and expose their fields (named apart by `run`).
 fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, run: u32) {
@@ -988,15 +1012,17 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     }
 
     // Candidates: functions whose leading parameters are dictionaries, not dictionary builders
-    // (`expand_closed_dict_apps` handles those), nor functions rules or INLINE pragmas name, nor
-    // the error functions the simplifier knows by name (`indexError` diverges; a copy would not
-    // be known to).
+    // (`expand_closed_dict_apps` handles those), nor functions rules or INLINE or NOINLINE
+    // pragmas name (a NOINLINE `unsafePerformIO (newIORef ..)` is one value), nor the error
+    // functions the simplifier knows by name (`indexError` diverges; a copy would not be known
+    // to).
+    let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
     let mut cands: HashMap<String, (usize, Core)> = HashMap::new();
     for b in binds.iter() {
         if is_rule_binding(&b.name)
             || rules.by_head.contains_key(&b.name)
             || rules.protected.contains(&b.name)
-            || matches!(rules.inlines.get(&b.name), Some((true, _)))
+            || rules.inlines.contains_key(&b.name)
             || diverging_error_arity(&b.name).is_some()
             || is_cold_error_fn(&b.name)
         {
@@ -1013,7 +1039,15 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
             k += 1;
             cur = inner;
         }
-        if k == 0 || is_dict_rhs(cur) || size(&b.body, MAX_SIZE + 1) > MAX_SIZE {
+        // The copy is a global, and globals live as long as the program: only a function (after
+        // lets of dictionaries and their fields) is copied, not a value such as an overloaded
+        // `primes :: Integral a => [a]`, whose copy would keep the whole list alive.
+        if k == 0
+            || is_dict_rhs(cur)
+            || !returns_function(cur)
+            || size(&b.body, MAX_SIZE + 1) > MAX_SIZE
+            || !unique_binders(&b.body, &globals, &mut HashSet::new())
+        {
             continue;
         }
         if let Core::Let(bs, body) = cur {
@@ -1128,27 +1162,40 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                     self.visit(f);
                     self.visit(a);
                 }
-                Core::Lam(_, b) => self.visit(b),
+                Core::Lam(x, b) => {
+                    self.local.remove(x.as_str());
+                    self.visit(b)
+                }
                 Core::Let(bs, body) => {
-                    // Evidence bound to a known dictionary (`let d = $fMonadIO in ..`); local
-                    // names are unique, so the alias holds wherever the name occurs.
+                    // Evidence bound to a known dictionary (`let d = $fMonadIO in ..`), until a
+                    // binder of the same name (the map is cleared for each binding).
                     for (n, r) in bs.iter() {
-                        if let Core::Var(g) = r {
-                            if let Some(d) = self.known.get(g.as_str()).or_else(|| self.local.get(g.as_str())).cloned() {
-                                self.local.insert(n.clone(), d);
-                            }
-                        }
+                        let d = match r {
+                            Core::Var(g) => self.known.get(g.as_str()).or_else(|| self.local.get(g.as_str())).cloned(),
+                            _ => None,
+                        };
+                        match d {
+                            Some(d) => self.local.insert(n.clone(), d),
+                            None => self.local.remove(n.as_str()),
+                        };
                     }
                     for (_, r) in bs {
                         self.visit(r);
                     }
                     self.visit(body);
                 }
-                Core::Case(s, _, alts) => {
+                Core::Case(s, cb, alts) => {
                     self.visit(s);
+                    self.local.remove(cb.as_str());
                     for a in alts {
                         match a {
-                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => self.visit(b),
+                            Alt::Con(_, xs, b) => {
+                                for x in xs.iter() {
+                                    self.local.remove(x.as_str());
+                                }
+                                self.visit(b)
+                            }
+                            Alt::Lit(_, b) | Alt::Default(b) => self.visit(b),
                         }
                     }
                 }
@@ -1188,11 +1235,13 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
             continue;
         }
         ctx.changed = false;
+        ctx.local.clear();
         ctx.visit(&mut b.body);
         if ctx.changed {
             changed.insert(b.name.clone());
         }
         while let Some(mut b) = ctx.queue.pop() {
+            ctx.local.clear();
             ctx.visit(&mut b.body);
             changed.insert(b.name.clone());
             made.push(b);
@@ -10891,6 +10940,34 @@ mod rule_tests {
         let rendered = format!("{:?}", spec.body);
         assert!(!rendered.contains("dg%1") && !rendered.contains("D:Mon"), "the dictionary should be gone: {rendered}");
         assert!(rendered.contains("T.loop%dspec"), "the copy should call itself: {rendered}");
+    }
+
+    #[test]
+    fn does_not_specialise_overloaded_value_at_known_dictionary() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.nums = \dg -> case dg of D:Mon from -> from 1 : T.nums dg (an overloaded list): a
+        // global copy at T.dMon would keep the list alive for good.
+        let nums = Core::Lam(
+            "dg%1".into(),
+            Box::new(Core::Case(
+                Box::new(v("dg%1")),
+                "db".into(),
+                vec![Alt::Con(
+                    "T.D:Mon".into(),
+                    vec!["from".into()],
+                    Core::Con("Builtin.:".into(), vec![app(v("from"), Core::Lit(Lit::Int(1))), app(v("T.nums"), v("dg%1"))]),
+                )],
+            )),
+        );
+        let id = Core::Lam("m".into(), Box::new(v("m")));
+        let mut binds = vec![
+            TopBind { name: "T.from".into(), body: id },
+            TopBind { name: "T.dMon".into(), body: Core::Con("T.D:Mon".into(), vec![v("T.from")]) },
+            TopBind { name: "T.nums".into(), body: nums },
+            TopBind { name: "T.main".into(), body: app(v("T.nums"), v("T.dMon")) },
+        ];
+        simplify_whole_program(&mut binds);
+        assert!(!binds.iter().any(|b| b.name.starts_with("T.nums%dspec")), "an overloaded value should not be copied");
     }
 
     #[test]
