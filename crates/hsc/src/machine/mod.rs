@@ -1066,7 +1066,7 @@ pub fn current() -> *mut Machine {
 /// (for finding avoidable allocation). Each collection first walks the nursery, which holds
 /// every small object allocated since the last one, dead or alive (an updated thunk is an `IND` of
 /// the thunk's size, its code gone), and the large objects allocated since (in blocks of their
-/// own). Pinned byte arrays are allocated outside the heap and counted apart;
+/// own). Pinned byte arrays are allocated in blocks of their own and counted apart;
 /// the objects of the last nursery (after the last collection) are not counted.
 mod alloc_census {
     use super::heap::{self, kind, Word};
