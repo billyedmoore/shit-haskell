@@ -1255,6 +1255,14 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     changed
 }
 
+/// What the arguments of a call of a larger INLINE function must be for it to inline there.
+enum Trigger {
+    /// This one a known constructor (the body is a case of it).
+    KnownCon(usize),
+    /// One of these a function (the body applies them).
+    FunArg(Vec<usize>),
+}
+
 /// Replaces `oneShot e` by `e`.
 /// Bottom (a failing expression) as an arity: any number of arguments.
 const BOTTOM: usize = usize::MAX;
@@ -1619,13 +1627,13 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &HashMap<Strin
     }
 }
 
-/// An expression whose evaluation does no work worth sharing: an atom, a constructor of atoms,
-/// or a function value (after cheap work).
+/// An expression whose evaluation does no work worth sharing: an atom, a constructor of cheap
+/// values (`Just (c, cs)`: only allocation), or a function value (after cheap work).
 fn is_cheap_value(e: &Core, globals: &HashMap<String, usize>, local: &HashMap<String, usize>) -> bool {
     match e {
         _ if is_atom(e) => true,
         Core::Lit(_) => true,
-        Core::Con(_, args) => args.iter().all(is_atom),
+        Core::Con(_, args) => args.iter().all(|a| is_cheap_value(a, globals, local)),
         _ => {
             let k = cheap_arity(e, globals, local);
             k >= 1 && k != BOTTOM
@@ -2242,7 +2250,7 @@ fn pass_with_whnf(
         })
         .collect();
     let tune = tuning();
-    let mut templates: HashMap<String, (usize, Core)> = HashMap::new();
+    let mut templates: HashMap<String, (usize, Core, Option<Trigger>)> = HashMap::new();
     let mut bottom_fns: HashMap<String, usize> = HashMap::new();
     let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
     for b in binds.iter() {
@@ -2272,11 +2280,38 @@ fn pass_with_whnf(
             }
             let partial = matches!(f, Core::Var(g) if g != &b.name && cheap_arities.get(g.as_str()).is_some_and(|n| *n > args.len()));
             if partial && !args.is_empty() && args.iter().all(|a| is_atom(a)) {
-                templates.insert(b.name.clone(), (1, b.body.clone()));
+                templates.insert(b.name.clone(), (1, b.body.clone(), None));
                 continue;
             }
         }
-        if arity == 0 || size(inner, limit + 1) > limit || mentions(&b.body, &b.name) {
+        // An INLINE body larger than the limit inlines where an argument makes it shrink, as
+        // GHC discounts such arguments: a case of a parameter where that argument is a known
+        // constructor, when the alternatives fit the limit (only one is left: Parsec's
+        // `tokenPrimEx` branches on a `Maybe` its callers give as `Nothing`); and a body up to
+        // twice the limit where a parameter it applies is given a function (`parserBind m k`
+        // applies `k` to each result: with a lambda for `k`, the call reduces).
+        let mut scrut = None;
+        if limit == tune.inline_pragma_size && arity > 0 && size(inner, limit + 1) > limit {
+            let ps = params(&b.body).0;
+            if let Core::Case(sc, _, alts) = inner {
+                let alt_size = |a: &Alt| {
+                    let (Alt::Con(_, _, x) | Alt::Lit(_, x) | Alt::Default(x)) = a;
+                    size(x, limit + 1)
+                };
+                if let Core::Var(v) = &**sc {
+                    if alts.len() > 1 && alts.iter().all(|a| alt_size(a) <= limit) && size(inner, 4 * limit + 1) <= 4 * limit {
+                        scrut = ps.iter().position(|p| p == v).filter(|&i| i < arity).map(Trigger::KnownCon);
+                    }
+                }
+            }
+            if scrut.is_none() && size(inner, 2 * limit + 1) <= 2 * limit {
+                let applied: Vec<usize> = ps.iter().take(arity).enumerate().filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i)).collect();
+                if !applied.is_empty() {
+                    scrut = Some(Trigger::FunArg(applied));
+                }
+            }
+        }
+        if arity == 0 || (scrut.is_none() && size(inner, limit + 1) > limit) || mentions(&b.body, &b.name) {
             continue;
         }
         if is_rule_binding(&b.name) || b.name == ONE_SHOT || (phase > 0 && rules.protected.contains(&b.name)) {
@@ -2284,13 +2319,13 @@ fn pass_with_whnf(
         }
         let mut names = HashSet::new();
         if unique_binders(&b.body, &globals, &mut names) {
-            templates.insert(b.name.clone(), (arity, b.body.clone()));
+            templates.insert(b.name.clone(), (arity, b.body.clone(), scrut));
         } else {
             // A body not simplified yet may bind a name twice: a renamed copy is the template.
             let mut copy = b.body.clone();
             uniquify(&mut copy, &globals, &mut HashSet::new(), &mut HashMap::new(), &mut fresh);
             if unique_binders(&copy, &globals, &mut HashSet::new()) {
-                templates.insert(b.name.clone(), (arity, copy));
+                templates.insert(b.name.clone(), (arity, copy, scrut));
             }
         }
     }
@@ -2437,7 +2472,9 @@ struct Simp<'a> {
     /// Globals that are literals.
     literals: &'a HashMap<String, Lit>,
     aliases: &'a HashMap<String, String>,
-    templates: &'a HashMap<String, (usize, Core)>,
+    /// Global functions inlined at their saturated calls: arity, body, and the arguments a call
+    /// needs to inline (see `pass`).
+    templates: &'a HashMap<String, (usize, Core, Option<Trigger>)>,
     /// Top-level functions whose saturated calls unconditionally diverge `(name -> min_arity)`.
     bottom_fns: &'a HashMap<String, usize>,
     /// The binding being simplified (never inlined into itself).
@@ -3942,11 +3979,23 @@ impl Simp<'_> {
         if target == self.this {
             return;
         }
-        let Some((arity, body)) = self.templates.get(target) else { return };
+        let Some((arity, body, scrut)) = self.templates.get(target) else { return };
         // A call short of one argument inlines too: eta-expansion gave the function a parameter
         // its callers supply later (`m *> k` in a monad of functions, `ST`'s `\s ->`), and the
         // lambda left after beta reduction meets that argument when this binding is applied.
         if n == 0 || *arity > n + 1 {
+            return;
+        }
+        let fire = match scrut {
+            None => true,
+            Some(Trigger::KnownCon(i)) => match args.get(*i) {
+                Some(Core::Con(..)) => true,
+                Some(Core::Var(v)) => self.local_known.contains_key(v.as_str()) || self.known.contains_key(v.as_str()),
+                _ => false,
+            },
+            Some(Trigger::FunArg(ps)) => ps.iter().any(|&i| args.get(i).is_some_and(|a| self.is_interesting_fn_arg(a))),
+        };
+        if !fire {
             return;
         }
         let mut copy = body.clone();
@@ -10027,6 +10076,102 @@ mod rule_tests {
         let mut binds = vec![TopBind { name: "T.loop".into(), body }];
         simplify(&mut binds);
         assert_eq!(binds.len(), 1);
+    }
+
+    #[test]
+    fn inline_pragma_case_of_parameter_inlines_at_known_constructor_only() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.big {-# INLINE #-} = \m x -> case m of Nothing -> T.G (T.g x) x x ..; Just y -> T.H
+        // (T.h y) y y ..: larger than the INLINE limit, but each alternative fits it (wide, not
+        // deep: debug builds recurse on a small stack).
+        let chain = |g: &str, a: &str| {
+            let mut fields = vec![app(v(g), v(a))];
+            fields.extend((0..80).map(|_| v(a)));
+            Core::Con(format!("{}C", g.to_uppercase()), fields)
+        };
+        let big = Core::Lam(
+            "m".into(),
+            Box::new(Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(v("m")),
+                    "b".into(),
+                    vec![
+                        Alt::Con("GHC.Internal.Maybe.Nothing".into(), vec![], chain("T.g", "x")),
+                        Alt::Con("GHC.Internal.Maybe.Just".into(), vec!["y".into()], chain("T.h", "y")),
+                    ],
+                )),
+            )),
+        );
+        assert!(size(&big, usize::MAX) > tuning().inline_pragma_size);
+        let nothing = Core::Con("GHC.Internal.Maybe.Nothing".into(), vec![]);
+        let mut binds = vec![
+            TopBind { name: "T.$rule%inli0%T.big%I%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.big".into(), body: big },
+            TopBind { name: "T.known".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.big"), nothing), v("z")))) },
+            TopBind {
+                name: "T.unknown".into(),
+                body: Core::Lam("n".into(), Box::new(Core::Lam("z".into(), Box::new(app(app(v("T.big"), v("n")), v("z")))))),
+            },
+        ];
+        simplify(&mut binds);
+        let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
+        let known = body("T.known");
+        assert!(!mentions(&known, "T.big") && mentions(&known, "T.g") && !mentions(&known, "T.h"), "{}", super::super::pretty::show(&known));
+        assert!(mentions(&body("T.unknown"), "T.big"));
+    }
+
+    #[test]
+    fn inline_pragma_applying_a_parameter_inlines_where_given_a_lambda() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.bind {-# INLINE #-} = \m k -> T.C (k m) m m .. (over the limit, under twice it).
+        let n = tuning().inline_pragma_size * 3 / 2;
+        let mut fields = vec![app(v("k"), v("m"))];
+        fields.extend((0..n).map(|_| v("m")));
+        let body = Core::Con("T.C".into(), fields);
+        let bind = Core::Lam("m".into(), Box::new(Core::Lam("k".into(), Box::new(body))));
+        assert!(size(&bind, usize::MAX) > tuning().inline_pragma_size);
+        let lam = Core::Lam("x".into(), Box::new(app(v("T.h"), v("x"))));
+        let mut binds = vec![
+            TopBind { name: "T.$rule%inli0%T.bind%I%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.bind".into(), body: bind },
+            TopBind { name: "T.lam".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.bind"), v("z")), lam))) },
+            TopBind { name: "T.opaque".into(), body: Core::Lam("z".into(), Box::new(Core::Lam("f".into(), Box::new(app(app(v("T.bind"), v("z")), v("f")))))) },
+        ];
+        simplify(&mut binds);
+        let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
+        assert!(!mentions(&body("T.lam"), "T.bind"), "{}", super::super::pretty::show(&body("T.lam")));
+        assert!(mentions(&body("T.opaque"), "T.bind"));
+    }
+
+    #[test]
+    fn eta_expands_through_a_let_of_nested_constructors() {
+        // T.f = \xs -> case xs of [] -> \s -> s; c : cs -> let j = Just (c, cs) in \s -> (s, j):
+        // building `j` is only allocation, so `f` takes `s` too (parsec's inlined `uncons`).
+        let pair = Core::Con("Builtin.(,)".into(), vec![v("c"), v("cs")]);
+        let body = Core::Lam(
+            "xs".into(),
+            Box::new(Core::Case(
+                Box::new(v("xs")),
+                "b".into(),
+                vec![
+                    Alt::Con("Builtin.[]".into(), vec![], Core::Lam("s".into(), Box::new(v("s")))),
+                    Alt::Con(
+                        "Builtin.:".into(),
+                        vec!["c".into(), "cs".into()],
+                        Core::Let(
+                            vec![("j".into(), Core::Con("GHC.Internal.Maybe.Just".into(), vec![pair]))],
+                            Box::new(Core::Lam("s2".into(), Box::new(Core::Con("Builtin.(,)".into(), vec![v("s2"), v("j")])))),
+                        ),
+                    ),
+                ],
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.f".into(), body }];
+        let rules = Rules { by_head: HashMap::new(), protected: HashSet::new(), inlines: HashMap::new() };
+        let changed = eta_expand(&mut binds, None, &rules);
+        assert!(changed.contains("T.f"));
+        assert_eq!(params(&binds[0].body).0.len(), 2, "{}", super::super::pretty::show(&binds[0].body));
     }
 
     #[test]
