@@ -434,6 +434,9 @@ impl Machine {
             self.collect(0);
         }
         let words = n.div_ceil(8);
+        if alloc_census::on() {
+            alloc_census::pinned(n);
+        }
         self.heap.alloc_pinned(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32))
     }
 
@@ -510,6 +513,9 @@ impl Machine {
         } else {
             let lo = self.heap.nursery.as_ptr() as Word;
             let used = (lo, self.hp - lo);
+            if alloc_census::on() {
+                alloc_census::tally(self, lo, self.hp);
+            }
             let young = (lo, (self.heap.nursery.len() as Word) * 8);
             let cur = self.heap.surv_cur;
             let from_surv = (self.heap.surv_base(cur), (self.heap.surv_used as Word) * 8);
@@ -1024,6 +1030,125 @@ pub fn set_current(m: *mut Machine) {
 /// The machine of the running thread.
 pub fn current() -> *mut Machine {
     CURRENT.with(|c| c.get()) as *mut Machine
+}
+
+/// HSC_ALLOC_CENSUS: every object allocated, by kind and by code or constructor, printed at exit
+/// (for finding avoidable allocation). Each minor collection first walks the nursery, which holds
+/// every object allocated since the last one, dead or alive (an updated thunk is an `IND` of the
+/// thunk's size, its code gone). Pinned byte arrays are allocated outside it and counted apart;
+/// the objects of the last nursery (after the last collection) are not counted.
+mod alloc_census {
+    use super::heap::{self, kind, Word};
+    use super::Machine;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    struct Census {
+        /// (kind, code / constructor id / size) -> (name, objects, words)
+        rows: HashMap<(u8, u64), (String, u64, u64)>,
+        /// pinned byte arrays: objects, bytes
+        pinned: (u64, u64),
+    }
+
+    static CENSUS: Mutex<Option<Census>> = Mutex::new(None);
+
+    pub fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("HSC_ALLOC_CENSUS").is_some())
+    }
+
+    extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+
+    /// The census, started (and its report registered to run at exit) on first use.
+    fn census(guard: &mut Option<Census>) -> &mut Census {
+        guard.get_or_insert_with(|| {
+            // SAFETY: registers a plain function to run at process exit.
+            unsafe { atexit(report) };
+            Census { rows: HashMap::new(), pinned: (0, 0) }
+        })
+    }
+
+    /// Counts the objects in `[lo, hi)`.
+    pub fn tally(m: &Machine, lo: Word, hi: Word) {
+        let mut guard = CENSUS.lock().unwrap();
+        let c = census(&mut guard);
+        let mut p = lo;
+        while p < hi {
+            // SAFETY: the nursery below hp is a run of whole objects.
+            let h = unsafe { *(p as *const Word) };
+            let k = heap::kind_of(h);
+            let total = heap::total_words(h);
+            let key = match k {
+                kind::FUN | kind::THUNK => unsafe { *((p + 8) as *const Word) },
+                kind::CON => heap::aux_of(h) as u64,
+                // A partial application, by its function's code.
+                kind::PAP => {
+                    let f = unsafe { *((p + 8) as *const Word) };
+                    let fh = unsafe { *(f as *const Word) };
+                    if heap::kind_of(fh) == kind::FUN {
+                        unsafe { *((f + 8) as *const Word) }
+                    } else {
+                        0
+                    }
+                }
+                0 | 17..=254 => {
+                    let e = c.rows.entry((0, 0)).or_insert_with(|| ("bad header: walk stopped".into(), 0, 0));
+                    e.1 += 1;
+                    e.2 += (hi - p) / 8;
+                    break;
+                }
+                _ => heap::size_of(h) as u64,
+            };
+            let e = c.rows.entry((k, key)).or_insert_with(|| {
+                let name = match k {
+                    kind::FUN => format!("fun {}", m.body_name(key)),
+                    kind::THUNK => format!("thunk {}", m.body_name(key)),
+                    kind::CON => format!("con {}", m.prog.con_name(key as usize)),
+                    kind::PAP => format!("pap of {} ({} words)", m.body_name(key), heap::size_of(h) + 1),
+                    kind::IND => format!("updated thunk of {} words", key + 1),
+                    _ => format!("kind {k} of {} words", key + 1),
+                };
+                (name, 0, 0)
+            });
+            e.1 += 1;
+            e.2 += total as u64;
+            p += 8 * total as Word;
+        }
+    }
+
+    /// Counts a pinned byte array of `bytes` bytes.
+    pub fn pinned(bytes: usize) {
+        let mut guard = CENSUS.lock().unwrap();
+        let c = census(&mut guard);
+        c.pinned.0 += 1;
+        c.pinned.1 += bytes as u64;
+    }
+
+    extern "C" fn report() {
+        let guard = CENSUS.lock().unwrap();
+        let Some(c) = guard.as_ref() else { return };
+        let mut by_kind: HashMap<u8, (u64, u64)> = HashMap::new();
+        for (&(k, _), &(_, n, w)) in &c.rows {
+            let e = by_kind.entry(k).or_default();
+            e.0 += n;
+            e.1 += w;
+        }
+        let all: u64 = by_kind.values().map(|e| e.1).sum();
+        eprintln!("allocation census: {all} words ({} MB) in the nursery, {} pinned byte arrays of {} MB", all * 8 >> 20, c.pinned.0, c.pinned.1 >> 20);
+        let mut ks: Vec<_> = by_kind.into_iter().collect();
+        ks.sort_by_key(|(_, (_, w))| std::cmp::Reverse(*w));
+        for (k, (n, w)) in ks {
+            eprintln!("  kind {k}: {n} objects, {w} words");
+        }
+        let mut rows: Vec<_> = c.rows.values().collect();
+        rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+        let top = std::env::var("HSC_ALLOC_CENSUS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        for (name, n, w) in rows.into_iter().take(top.max(1)) {
+            eprintln!("  {w} words, {n} objects: {name}");
+        }
+    }
 }
 
 fn kind_is_whnf(k: u8) -> bool {
