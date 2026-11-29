@@ -97,7 +97,7 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
         with_compiler = shutil.which("ghc") or "ghc"
     cmd = [
         "cabal", f"--store-dir={store}", "build", spec["target"], "-j2", "-w", with_compiler,
-        f"--ghc-options=-O{opt}", f"--optimization={min(opt, 2)}",
+        f"--ghc-options=-O{opt}", f"--enable-optimization={min(opt, 2)}",
     ]
     log(f"build {name} with {compiler}: {' '.join(cmd)}")
     logf = os.path.join(work, f"{name}-{compiler}-build.log")
