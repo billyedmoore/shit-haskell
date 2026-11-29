@@ -3500,8 +3500,33 @@ impl Simp<'_> {
         }
         let Core::Case(s, b, alts) = c else { return false };
         let Core::Case(_, _, inner_alts) = s.as_ref() else { return false };
-        let deep_ok = results(s, PUSH_RESULTS) <= PUSH_RESULTS;
-        let one_level = !deep_ok && {
+        // When each (non-diverging) result of the inner case is a constructor or literal, and no
+        // two select the same alternative of the outer one, pushing copies each outer
+        // alternative at most once: no code grows, whatever their size, and the constructors
+        // are never built (`case (case f c of True -> Just c; _ -> Nothing) of Just x -> ..`).
+        // A result selecting an alternative that is itself a case of one of its fields routes
+        // on through that field (`case (case xs of [] -> (s, Nothing); c : cs -> (s, Just ..))
+        // of (s', r) -> case r of ..`, Parsec's inlined `uncons`): distinct routes, none a
+        // prefix of another, still copy nothing twice.
+        let no_dup = {
+            let mut routes: Vec<Vec<usize>> = Vec::new();
+            let all = inner_alts.iter().all(|a| {
+                let (Alt::Con(_, _, body) | Alt::Lit(_, body) | Alt::Default(body)) = a;
+                if is_bottom_expr(body) {
+                    return true;
+                }
+                let mut route = Vec::new();
+                if !self.route(alts, body, &mut route, 3) {
+                    return false;
+                }
+                routes.push(route);
+                true
+            });
+            all && !routes.is_empty()
+                && routes.iter().enumerate().all(|(i, r)| routes.iter().enumerate().all(|(j, q)| i == j || !q.starts_with(r)))
+        };
+        let deep_ok = !no_dup && results(s, PUSH_RESULTS) <= PUSH_RESULTS;
+        let one_level = no_dup || !deep_ok && {
             let mut non_bottom = 0usize;
             let mut has_direct_known = false;
             for a in inner_alts {
@@ -3518,7 +3543,9 @@ impl Simp<'_> {
         if !deep_ok && !one_level {
             return false;
         }
-        if let [Alt::Default(body)] = &alts[..] {
+        if no_dup {
+            // Nothing is copied twice: no size bound.
+        } else if let [Alt::Default(body)] = &alts[..] {
             let limit = if deep_ok && results(s, 3) <= 2 && app_head_mentions(body, b) {
                 self.tune.push_call_size
             } else {
@@ -3576,6 +3603,47 @@ impl Simp<'_> {
             at_results(&mut inner, &mut wrap);
         }
         *c = inner;
+        true
+    }
+
+    /// The alternatives of `alts` (and of cases of their fields, `depth` deep) that a
+    /// constructor or literal `e` selects, appended to `route`; false when `e` is not one.
+    fn route(&self, alts: &[Alt], e: &Core, route: &mut Vec<usize>, depth: usize) -> bool {
+        let known;
+        let (con, fields): (Option<&str>, &[Core]) = match e {
+            Core::Con(k, args) => (Some(k.as_str()), &args[..]),
+            Core::Var(v) => match self.local_known.get(v.as_str()).or_else(|| self.known.get(v.as_str())) {
+                Some(k) => {
+                    known = k;
+                    (Some(known.0.as_str()), &known.1[..])
+                }
+                None => return false,
+            },
+            Core::Lit(Lit::Int(_) | Lit::Char(_)) => (None, &[]),
+            _ => return false,
+        };
+        let default = || alts.iter().position(|a| matches!(a, Alt::Default(_)));
+        let i = match (con, e) {
+            (Some(k), _) => alts
+                .iter()
+                .position(|a| matches!(a, Alt::Con(k2, vars, _) if k2 == k && vars.len() == fields.len()))
+                .or_else(default),
+            (None, Core::Lit(l)) => alts.iter().position(|a| matches!(a, Alt::Lit(l2, _) if l2 == l)).or_else(default),
+            _ => None,
+        };
+        let Some(i) = i else { return false };
+        route.push(i);
+        // On through a case of one of the selected alternative's fields.
+        if let Alt::Con(_, vars, Core::Case(sc, _, alts2)) = &alts[i] {
+            if let Core::Var(x) = &**sc {
+                if let Some(j) = vars.iter().position(|v| v == x) {
+                    if depth > 0 && self.route(alts2, &fields[j], route, depth - 1) {
+                        return true;
+                    }
+                    // Not known: the route stops at this alternative (and covers its cases).
+                }
+            }
+        }
         true
     }
 
@@ -10469,6 +10537,88 @@ mod rule_tests {
         let eq_alt = alts.iter().find(|a| matches!(a, Alt::Lit(Lit::Int(1), _))).expect("1# alt");
         let Alt::Lit(_, eq_body) = eq_alt else { unreachable!() };
         assert_eq!(*eq_body, app(app(v("T.rec"), v("xs")), v("ys")));
+    }
+
+    #[test]
+    fn case_of_case_with_distinct_known_results_pushes_any_size() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // case (case T.p c of True -> Just c; _ -> Nothing) of Just x -> <big>; Nothing -> <big>:
+        // each outer alternative is selected once, so it is pushed whatever its size and no
+        // `Just` is built.
+        let big = |g: &str, a: &str| {
+            let mut fields = vec![app(v(g), v(a))];
+            fields.extend((0..60).map(|_| v(a)));
+            Core::Con(format!("{}C", g.to_uppercase()), fields)
+        };
+        let inner = Core::Case(
+            Box::new(app(v("T.p"), v("c"))),
+            "bi".into(),
+            vec![
+                Alt::Con("GHC.Types.True".into(), vec![], Core::Con("GHC.Internal.Maybe.Just".into(), vec![v("c")])),
+                Alt::Default(Core::Con("GHC.Internal.Maybe.Nothing".into(), vec![])),
+            ],
+        );
+        let outer = Core::Case(
+            Box::new(inner),
+            "bo".into(),
+            vec![
+                Alt::Con("GHC.Internal.Maybe.Just".into(), vec!["x".into()], big("T.g", "x")),
+                Alt::Con("GHC.Internal.Maybe.Nothing".into(), vec![], big("T.h", "c")),
+                Alt::Default(Core::Fail("exhaust".into())),
+            ],
+        );
+        let mut binds = vec![TopBind { name: "T.f".into(), body: Core::Lam("c".into(), Box::new(outer)) }];
+        simplify(&mut binds);
+        let shown = super::super::pretty::show(&binds[0].body);
+        assert!(!shown.contains("Maybe.Just") && !shown.contains("Maybe.Nothing"), "{shown}");
+    }
+
+    #[test]
+    fn case_of_case_routes_through_a_case_of_a_field() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // Parsec's inlined `uncons`: case (case xs of [] -> (s, Nothing); c : cs -> (s, Just (c,
+        // cs))) of (s', r) -> case r of Nothing -> <big>; Just p -> <big>. Both results select
+        // the pair alternative, but different alternatives of `case r`: nothing is built.
+        let big = |g: &str, a: &str| {
+            let mut fields = vec![app(v(g), v(a))];
+            fields.extend((0..60).map(|_| v(a)));
+            Core::Con(format!("{}C", g.to_uppercase()), fields)
+        };
+        let pair = |a: Core, b: Core| Core::Con("Builtin.(,)".into(), vec![a, b]);
+        let inner = Core::Case(
+            Box::new(v("xs")),
+            "bx".into(),
+            vec![
+                Alt::Con("Builtin.[]".into(), vec![], pair(v("s"), Core::Con("GHC.Internal.Maybe.Nothing".into(), vec![]))),
+                Alt::Con(
+                    "Builtin.:".into(),
+                    vec!["c".into(), "cs".into()],
+                    pair(v("s"), Core::Con("GHC.Internal.Maybe.Just".into(), vec![pair(v("c"), v("cs"))])),
+                ),
+            ],
+        );
+        let outer = Core::Case(
+            Box::new(inner),
+            "bo".into(),
+            vec![Alt::Con(
+                "Builtin.(,)".into(),
+                vec!["s2".into(), "r".into()],
+                Core::Case(
+                    Box::new(v("r")),
+                    "br".into(),
+                    vec![
+                        Alt::Con("GHC.Internal.Maybe.Nothing".into(), vec![], big("T.g", "s2")),
+                        Alt::Con("GHC.Internal.Maybe.Just".into(), vec!["p".into()], big("T.h", "p")),
+                    ],
+                ),
+            )],
+        );
+        let body = Core::Lam("xs".into(), Box::new(Core::Lam("s".into(), Box::new(outer))));
+        let mut binds = vec![TopBind { name: "T.f".into(), body }];
+        simplify(&mut binds);
+        let shown = super::super::pretty::show(&binds[0].body);
+        assert!(!shown.contains("Maybe.Just") && !shown.contains("Maybe.Nothing"), "{shown}");
+        assert_eq!(shown.matches("T.g").count(), 1, "{shown}");
     }
 
     #[test]
