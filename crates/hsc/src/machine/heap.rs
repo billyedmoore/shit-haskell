@@ -174,6 +174,10 @@ pub mod space {
     pub const LARGE: u8 = 6;
     /// A large object the running major collection has not reached yet.
     pub const LARGE_FROM: u8 = 7;
+    /// A block of pinned objects (small byte arrays that never move), and one in which the
+    /// running major collection has reached none yet.
+    pub const PINNED: u8 = 8;
+    pub const PINNED_FROM: u8 = 9;
 }
 
 #[cfg(unix)]
@@ -477,10 +481,14 @@ pub struct Heap {
     pub min_old: usize,
     /// Collections so far.
     pub collections: u64,
-    /// Pinned objects (byte arrays the collector never moves, so that C code and raw addresses
-    /// may refer to their bytes): each object's address and the block it was allocated in. They
-    /// live outside the region; a major collection frees the ones it did not reach.
-    pub pinned: std::collections::HashMap<Word, (usize, std::alloc::Layout)>,
+    /// The blocks of pinned objects (byte arrays the collector never moves, so that C code and
+    /// raw addresses may refer to their bytes), in the order they were filled; the last is being
+    /// filled (up to `pinned_free`; its end is `pinned_lim`, 0 when there is none). A major
+    /// collection keeps a block while any object in it is reached, as GHC does. Large pinned
+    /// arrays are large objects.
+    pub pinned_blocks: Vec<u32>,
+    pub pinned_free: Word,
+    pub pinned_lim: Word,
     /// Bytes of pinned objects allocated since the last collection (which triggers one when large).
     pub pinned_since_gc: usize,
     /// The live words after the last major collection.
@@ -520,7 +528,9 @@ impl Heap {
             old_target: words,
             min_old: words,
             collections: 0,
-            pinned: std::collections::HashMap::new(),
+            pinned_blocks: Vec::new(),
+            pinned_free: 0,
+            pinned_lim: 0,
             pinned_since_gc: 0,
             last_live: 0,
             generational: true,
@@ -538,20 +548,47 @@ impl Heap {
     /// Allocates a pinned object of `total` words (header included) whose second word (the data)
     /// is aligned to `align` bytes; it is zeroed and given header `h`.
     pub fn alloc_pinned(&mut self, total: usize, align: usize, h: Word) -> Word {
-        let align = align.max(16).next_power_of_two();
-        let size = (total.max(2) * 8 + align).max(16);
-        let layout = std::alloc::Layout::from_size_align(size, align).expect("pinned layout");
-        // SAFETY: the layout has a non-zero size.
-        let block = unsafe { std::alloc::alloc_zeroed(layout) };
-        if block.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
+        let align = align.max(16).next_power_of_two() as Word;
+        let bytes = (total.max(2) * 8) as Word;
         // The header sits just before an aligned data address.
-        let p = block as usize + align - 8;
-        self.pinned.insert(p as Word, (block as usize, layout));
-        self.pinned_since_gc += size;
-        self.set_word(p as Word, 0, h);
-        p as Word
+        let place = |at: Word| ((at + 8 + align - 1) & !(align - 1)) - 8;
+        self.pinned_since_gc += bytes as usize;
+        if bytes + align > (BLOCK_BYTES / 4) as Word {
+            // A large pinned array is a large object.
+            let words = ((bytes + align) / 8) as usize;
+            let (g, n) = self.large_group(words, space::LARGE);
+            let p = place(g);
+            // An alignment beyond a block leaves whole blocks before the object: they go back.
+            let (b0, bp) = (self.region.block_of(g).unwrap(), self.region.block_of(p).unwrap());
+            if bp > b0 {
+                self.region.release(b0, bp - b0);
+                self.region.used[bp as usize] = n as u32 - (bp - b0);
+            }
+            self.large.push(p);
+            self.large_blocks += self.region.used[bp as usize] as usize;
+            Self::zero(p, p + bytes);
+            self.set_word(p, 0, h);
+            return p;
+        }
+        let mut p = place(self.pinned_free);
+        if self.pinned_free == 0 || p + bytes > self.pinned_lim {
+            let b = self.region.alloc(1, space::PINNED);
+            self.pinned_blocks.push(b);
+            self.pinned_free = self.region.addr(b);
+            self.pinned_lim = self.pinned_free + BLOCK_BYTES as Word;
+            p = place(self.pinned_free);
+        }
+        // The padding before the object reads as one-word fillers (zero words).
+        Self::zero(self.pinned_free, p + bytes);
+        self.pinned_free = p + bytes;
+        self.set_word(p, 0, h);
+        p
+    }
+
+    /// Zeroes the words `[lo, hi)`.
+    fn zero(lo: Word, hi: Word) {
+        // SAFETY: callers pass a range of a block group just handed out to them.
+        unsafe { std::ptr::write_bytes(lo as *mut u8, 0, (hi - lo) as usize) };
     }
 
     /// Makes the young generation room for a nursery of up to `max` words (`words` of it in use)
@@ -584,9 +621,10 @@ impl Heap {
         self.nursery + ((self.nursery_max * (1 + k)) as Word) * 8
     }
 
-    /// Whether `p` is a pinned object.
+    /// Whether `p` is an object that never moves: a pinned or a large one (as GHC reports large
+    /// byte arrays pinned).
     pub fn is_pinned(&self, p: Word) -> bool {
-        self.pinned.contains_key(&p)
+        matches!(self.region.flag(p), space::PINNED | space::PINNED_FROM | space::LARGE | space::LARGE_FROM)
     }
 
     /// Whether `p` is an object address in the old generation (a large object included).
@@ -596,7 +634,7 @@ impl Heap {
 
     /// Words of the old generation (whole blocks, large objects included).
     pub fn old_words(&self) -> usize {
-        (self.old.len() + self.large_blocks) * BLOCK_WORDS
+        (self.old.len() + self.large_blocks + self.pinned_blocks.len()) * BLOCK_WORDS
     }
 
     /// The end of the objects in old block `i` of `old`.
@@ -609,10 +647,10 @@ impl Heap {
         }
     }
 
-    /// Words of objects in the old generation (large objects by their blocks).
+    /// Words of objects in the old generation (large objects and pinned ones by their blocks).
     pub fn old_live_words(&self) -> usize {
         let small: usize = (0..self.old.len()).map(|i| ((self.old_end(i) - self.region.addr(self.old[i])) / 8) as usize).sum();
-        small + self.large_blocks * BLOCK_WORDS
+        small + (self.large_blocks + self.pinned_blocks.len()) * BLOCK_WORDS
     }
 
     /// Starts a new old block (after the one being filled, whose words in use are recorded).

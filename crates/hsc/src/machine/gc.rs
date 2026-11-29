@@ -72,13 +72,14 @@ impl SelectorTable {
 }
 
 /// Where the objects of a block go in a collection: what `Copier::route` answers for a block's
-/// flag. To the survivor space, to the old generation, a large object to mark, or nowhere (the
-/// block is not collected); `OUT` is an address outside the region.
+/// flag. To the survivor space, to the old generation, a large object or a pinned block to mark,
+/// or nowhere (the block is not collected); `OUT` is an address outside the region.
 const R_SURV: u8 = 0;
 const R_OLD: u8 = 1;
 const R_LARGE: u8 = 2;
-const R_NONE: u8 = 3;
-const R_OUT: u8 = 4;
+const R_PIN: u8 = 3;
+const R_NONE: u8 = 4;
+const R_OUT: u8 = 5;
 
 /// The old generation's size after a major collection, as a multiple of the live data
 /// (HSC_GC_FACTOR, default 3): the next major collection comes when it has grown past that.
@@ -106,15 +107,12 @@ pub fn slots_of(roots: &mut [Word]) -> Vec<*mut Word> {
 
 /// A major collection: everything reachable from `roots` (given by location, each a valid word
 /// the caller holds, and updated in place) in the young and the old generation is copied into
-/// fresh old blocks, and the blocks it was in are freed; large objects are marked and kept where
-/// they are, or freed. Selector thunks listed in `selectors` whose captured scrutinee is already
+/// fresh old blocks, and the blocks it was in are freed; large objects and pinned blocks are
+/// marked and kept where they are, or freed. Selector thunks listed in `selectors` whose captured scrutinee is already
 /// evaluated to the matching constructor are short-circuited (avoiding Wadler space leaks).
 /// `need` is the request that triggered it (for the statistics).
 pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize, selectors: &SelectorTable) {
-    let pinned = std::mem::take(&mut heap.pinned);
-    let bounds = (pinned.keys().min().copied().unwrap_or(1), pinned.keys().max().copied().unwrap_or(0));
-    let mut reached: std::collections::HashSet<Word> = std::collections::HashSet::new();
-    // The old blocks and large objects become the from-space.
+    // The old blocks, large objects and pinned blocks become the from-space.
     let from = std::mem::take(&mut heap.old);
     for &b in &from {
         heap.region.flags[b as usize] = space::FROM;
@@ -128,12 +126,16 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
         heap.region.set_flags(b, n, space::LARGE_FROM);
     }
     heap.large_blocks = 0;
+    for &b in &heap.pinned_blocks {
+        heap.region.flags[b as usize] = space::PINNED_FROM;
+    }
     let mut route = [R_NONE; 16];
     for f in [space::NURSERY, space::SURV0, space::SURV1, space::FROM] {
         route[f as usize] = R_OLD;
     }
     route[space::LARGE_FROM as usize] = R_LARGE;
-    let mut c = Copier::new(heap, route, (0, 0), Pinned { map: &pinned, bounds }, &mut reached, selectors);
+    route[space::PINNED_FROM as usize] = R_PIN;
+    let mut c = Copier::new(heap, route, (0, 0), selectors);
     // SAFETY: the roots are valid words; the sources hold whole objects as their headers say.
     unsafe {
         for &r in roots {
@@ -150,17 +152,22 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
             heap.region.release(b, n);
         }
     }
-    // The pinned objects nothing reached are freed.
-    let mut kept = std::collections::HashMap::with_capacity(reached.len());
-    for (p, (block, layout)) in pinned {
-        if reached.contains(&p) {
-            kept.insert(p, (block, layout));
-        } else {
-            // SAFETY: the block was allocated with this layout and nothing refers to it.
-            unsafe { std::alloc::dealloc(block as *mut u8, layout) };
+    // The pinned blocks in which nothing was reached are freed.
+    let mut dead = Vec::new();
+    let region = &heap.region;
+    heap.pinned_blocks.retain(|&b| {
+        let live = region.flags[b as usize] == space::PINNED;
+        if !live {
+            dead.push(b);
         }
+        live
+    });
+    if heap.pinned_free != 0 && heap.region.flag(heap.pinned_free - 8) != space::PINNED {
+        // The block being filled went too.
+        heap.pinned_free = 0;
+        heap.pinned_lim = 0;
     }
-    heap.pinned = kept;
+    heap.region.release_all(dead);
     heap.pinned_since_gc = 0;
     let live = heap.old_live_words();
     heap.last_live = live;
@@ -172,10 +179,11 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
     // HSC_GC_STATS: one line per collection.
     if stats() {
         eprintln!(
-            "gc {}: live {} words ({} large objects), old target {} words, blocks touched {}, free {}, need {}",
+            "gc {}: live {} words ({} large objects, {} pinned blocks), old target {} words, blocks touched {}, free {}, need {}",
             heap.collections,
             live,
             heap.large.len(),
+            heap.pinned_blocks.len(),
             heap.old_target,
             heap.region.touched_blocks(),
             heap.region.free_blocks,
@@ -201,9 +209,6 @@ pub fn collect_minor(
     selectors: &SelectorTable,
 ) -> usize {
     let direct = heap.direct_left > 0;
-    let pinned = std::mem::take(&mut heap.pinned);
-    let bounds = (pinned.keys().min().copied().unwrap_or(1), pinned.keys().max().copied().unwrap_or(0));
-    let mut reached = std::collections::HashSet::new();
     let cur = heap.surv_cur;
     let (cur_flag, to_flag) = if cur == 0 { (space::SURV0, space::SURV1) } else { (space::SURV1, space::SURV0) };
     let mut route = [R_NONE; 16];
@@ -214,7 +219,7 @@ pub fn collect_minor(
     let young = (heap.nursery, (heap.young_words as Word) * 8);
     let start = if stats() { heap.old_live_words() } else { 0 };
     let surv = (to, to + (heap.nursery_max as Word) * 8);
-    let mut c = Copier::new(heap, route, surv, Pinned { map: &pinned, bounds }, &mut reached, selectors);
+    let mut c = Copier::new(heap, route, surv, selectors);
     // SAFETY: the survivor spaces and the old blocks are distinct; the to-survivor space holds a
     // whole nursery; the remembered objects are live objects outside the young generation.
     unsafe {
@@ -242,7 +247,6 @@ pub fn collect_minor(
     }
     let surv = ((c.surv_free - to) / 8) as usize;
     c.finish();
-    heap.pinned = pinned;
     heap.minor_collections += 1;
     // When most of the nursery survives (a program building a large structure), ageing it in
     // the survivor space only copies it twice: the next collection promotes it directly.
@@ -265,12 +269,6 @@ pub fn collect_minor(
         );
     }
     surv
-}
-
-/// The pinned objects, with the range of their addresses (a quick test for most pointers).
-struct Pinned<'a> {
-    map: &'a std::collections::HashMap<Word, (usize, std::alloc::Layout)>,
-    bounds: (Word, Word),
 }
 
 /// The state of one collection. Objects go to the survivor space (from `surv_free`, up to
@@ -296,8 +294,6 @@ struct Copier<'a> {
     /// Where the Cheney scan of the old blocks is: the index in `heap.old`, and the address
     /// (0: the start of that block).
     scan_at: (usize, Word),
-    pinned: Pinned<'a>,
-    reached: &'a mut std::collections::HashSet<Word>,
     selectors: &'a SelectorTable,
 }
 
@@ -306,8 +302,6 @@ impl<'a> Copier<'a> {
         heap: &'a mut Heap,
         route: [u8; 16],
         surv: (Word, Word),
-        pinned: Pinned<'a>,
-        reached: &'a mut std::collections::HashSet<Word>,
         selectors: &'a SelectorTable,
     ) -> Copier<'a> {
         let scan_at = if heap.old.is_empty() { (0, 0) } else { (heap.old.len() - 1, heap.old_free) };
@@ -325,8 +319,6 @@ impl<'a> Copier<'a> {
             heap,
             large_todo: Vec::new(),
             scan_at,
-            pinned,
-            reached,
             selectors,
         }
     }
@@ -349,12 +341,13 @@ impl<'a> Copier<'a> {
         }
     }
 
-    /// An object that stays where it is: a large one is marked, a pinned one is noted as reached.
+    /// An object that stays where it is and has not been reached before: a large one is marked,
+    /// and a pinned one marks its block.
     #[inline(always)]
     unsafe fn keep_in_place(&mut self, v: Word, r: u8) {
         if r == R_LARGE {
             self.mark_large(v);
-        } else if r == R_OUT && v >= self.pinned.bounds.0 && v <= self.pinned.bounds.1 {
+        } else if r == R_PIN {
             self.pin(v);
         }
     }
@@ -369,7 +362,7 @@ impl<'a> Copier<'a> {
     unsafe fn evacuate(&mut self, v: Word) -> Word {
         let r = self.route(v);
         if r > R_OLD {
-            if r != R_NONE {
+            if r < R_NONE {
                 self.keep_in_place(v, r);
             }
             return v;
@@ -474,7 +467,8 @@ impl<'a> Copier<'a> {
     #[inline(never)]
     fn mark_large(&mut self, v: Word) {
         let b = self.heap.region.block_of(v).expect("large object");
-        debug_assert_eq!(self.heap.region.addr(b), v, "a large object starts its group");
+        // (A large object starts in the first block of its group, at its start but for the
+        // alignment of a pinned one.)
         let n = self.heap.region.used[b as usize];
         self.heap.region.set_flags(b, n, space::LARGE);
         self.heap.large.push(v);
@@ -653,12 +647,12 @@ impl<'a> Copier<'a> {
         None
     }
 
-    /// A pinned object stays where it is (it holds no pointers); it is only marked as reached.
+    /// A pinned object stays where it is (it holds no pointers): its block is marked live.
     #[cold]
+    #[inline(never)]
     fn pin(&mut self, v: Word) {
-        if self.pinned.map.contains_key(&v) {
-            self.reached.insert(v);
-        }
+        let b = self.heap.region.block_of(v).expect("pinned object");
+        self.heap.region.flags[b as usize] = space::PINNED;
     }
 
     /// An indirection at `from`: what it points to is evacuated, and it forwards there.
@@ -903,6 +897,71 @@ mod tests {
         collect(&mut heap, &mut roots, 0);
         let r2 = roots[0];
         assert_eq!(heap.word(r2, 1), r2);
+    }
+
+    #[test]
+    fn pinned_objects_stay_put_and_their_blocks_are_freed_when_nothing_in_them_is_reached() {
+        let mut heap = Heap::new(4096);
+        heap.set_nursery(1024, 1024);
+        let bytes = |words: u32| heap::header(kind::BYTES, words, 8 * words);
+        // Two blocks' worth of small pinned arrays, aligned variously.
+        let mut ps = Vec::new();
+        for i in 0..400 {
+            let align = [16, 64, 256, 4096][i % 4];
+            let p = heap.alloc_pinned(1 + 20, align, bytes(20));
+            assert_eq!((p + 8) % align as Word, 0, "data aligned to {align}");
+            assert!(heap.is_pinned(p) && !heap.contains(p));
+            for w in 1..=20 {
+                assert_eq!(heap.word(p, w), 0, "zeroed");
+            }
+            heap.set_word(p, 1, i as Word);
+            ps.push(p);
+        }
+        let blocks = heap.pinned_blocks.clone();
+        assert!(blocks.len() >= 3, "{} blocks", blocks.len());
+        // Large pinned arrays: a large object, aligned (even beyond a block).
+        let big = heap.alloc_pinned(1 + 5000, 16, bytes(5000));
+        let huge = heap.alloc_pinned(1 + 100, 1 << 16, bytes(100));
+        assert_eq!((big + 8) % 16, 0);
+        assert_eq!((huge + 8) % (1 << 16), 0);
+        assert_eq!(heap.region.flag(big), heap::space::LARGE);
+        assert!(heap.is_pinned(huge));
+        // Old objects refer to one array in the first block and one in the last; minor
+        // collections leave everything alone.
+        let first = ps[0];
+        let last = *ps.last().unwrap();
+        let holder = heap.try_alloc(4, heap::header(kind::CON, 3, 0)).unwrap();
+        heap.set_word(holder, 1, first);
+        heap.set_word(holder, 2, last);
+        heap.set_word(holder, 3, huge);
+        for _ in 0..2 {
+            collect_minor(&mut heap, 0, &[], &[], &mut Vec::new(), &SelectorTable::default());
+        }
+        assert_eq!(heap.pinned_blocks, blocks);
+        let mut roots = [holder];
+        collect(&mut heap, &mut roots, 0);
+        let holder = roots[0];
+        assert_eq!((heap.word(holder, 1), heap.word(holder, 2), heap.word(holder, 3)), (first, last, huge), "not moved");
+        assert_eq!(heap.word(first, 1), 0);
+        assert_eq!(heap.word(last, 1), 399);
+        let kept: Vec<u32> = [first, last].iter().map(|&p| heap.region.block_of(p).unwrap()).collect();
+        assert_eq!(heap.pinned_blocks, kept, "only the blocks with a live object are kept");
+        for b in &blocks {
+            if !kept.contains(b) {
+                assert_eq!(heap.region.flags[*b as usize], heap::space::FREE);
+            }
+        }
+        assert_eq!(heap.region.flag(big), heap::space::FREE, "the unreached large one is freed");
+        assert_eq!(heap.region.flag(huge), heap::space::LARGE);
+        // Allocation goes on in the block being filled (kept: it holds `last`).
+        let next = heap.alloc_pinned(3, 16, bytes(2));
+        assert_eq!(heap.region.block_of(next), heap.region.block_of(last));
+        // Nothing reached: every pinned block goes, and a new one is started.
+        let mut none: [Word; 0] = [];
+        collect(&mut heap, &mut none, 0);
+        assert!(heap.pinned_blocks.is_empty() && heap.large.is_empty());
+        let again = heap.alloc_pinned(3, 16, bytes(2));
+        assert!(heap.is_pinned(again) && heap.pinned_blocks.len() == 1);
     }
 
     #[test]
