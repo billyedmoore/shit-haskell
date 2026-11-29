@@ -1925,6 +1925,7 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
     {
         let _t = timing::scope("optimise");
         crate::core::opt::inline_prim_wrappers(&mut binds);
+        crate::core::opt::base_sized_prims(&mut binds);
         crate::core::opt::specialise_literals(&mut binds);
         crate::core::opt::resolve_known_methods(&mut binds);
         if crate::core::opt_level() > 0 {
