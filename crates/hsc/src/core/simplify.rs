@@ -122,6 +122,15 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     tie_dict_builder_knots(binds);
     expand_closed_dict_apps(binds);
     float_con_fields(binds, 1);
+    // Overloaded functions called at known dictionaries get a copy for those dictionaries
+    // (GHC's specialiser): the copy's dictionaries are then built once, and its methods known.
+    // After phases 2 and 1, which reduce the dictionaries passed on to globals (an instance's
+    // `$fApplicativeStateT_2 (case $fMonadIO of ..) $fMonadIO`) and have inlined the small
+    // overloaded functions (copying before them slows `wordfreq` and `interp`).
+    // HSC_NO_DICT_SPEC: without it (to compare); HSC_DEBUG_DICT_SPEC: the copies made.
+    if whole_program && std::env::var_os("HSC_NO_DICT_SPEC").is_none() {
+        specialise_dict_rounds(binds, &rules, 2);
+    }
     specialise_static_args(binds, &rules);
     call_by_value(binds);
     pass(binds, 0, &rules, &strict_cons, None);
@@ -901,6 +910,300 @@ fn specialise_static_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<St
     }
     binds.extend(ctx.new_binds);
     ctx.changed
+}
+
+/// Up to three rounds of `specialise_dict_args`, each followed by the passes that float the
+/// dictionaries the copies build to top level and expose their fields (named apart by `run`).
+fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, run: u32) {
+    for r in run..run + 3 {
+        if specialise_dict_args(binds, rules).is_empty() {
+            break;
+        }
+        float_closed_dicts(binds, r);
+        tie_dict_builder_knots(binds);
+        expand_closed_dict_apps(binds);
+        float_con_fields(binds, r);
+    }
+}
+
+/// Specialises overloaded top-level functions at the known dictionaries they are called with,
+/// as GHC's specialiser does: `loop $fMonadIO n` becomes `loop%dspec1 n`, a copy of `loop` with
+/// its dictionary parameters (`dg%..` and an instance's `di%..`, the type checker's) replaced
+/// by the globals. The copy's
+/// own calls at known dictionaries (its recursive call, the overloaded functions it calls) are
+/// specialised in turn, so a `StateT s IO` loop runs with dictionaries built once (floated by
+/// `float_closed_dicts`) and methods the simplifier can select and inline, instead of building
+/// `$fMonadStateT dMonad` and applying unknown methods at every step. Returns the bindings
+/// changed or made.
+fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<String> {
+    // The largest function copied, the copies of one function, and the nodes copied in one
+    // run (a fraction of the program's size, at least one largest function).
+    const MAX_SIZE: usize = 3000;
+    const PER_FN: usize = 8;
+    let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
+    let budget = (total / 16).max(MAX_SIZE);
+
+    // Dictionaries known at compile time: constructor dictionaries, aliases of them, and
+    // instance functions applied to them only.
+    let bodies: HashMap<&str, &Core> = binds.iter().filter(|b| !is_rule_binding(&b.name)).map(|b| (b.name.as_str(), &b.body)).collect();
+    let canon = |name: &str| -> String {
+        let mut cur = name;
+        for _ in 0..16 {
+            match bodies.get(cur) {
+                Some(Core::Var(next)) if bodies.contains_key(next.as_str()) => cur = next,
+                _ => break,
+            }
+        }
+        cur.to_string()
+    };
+    let mut known: HashSet<String> = HashSet::new();
+    loop {
+        let mut added = false;
+        for (name, body) in &bodies {
+            if known.contains(*name) {
+                continue;
+            }
+            let is_known = match body {
+                Core::Con(k, _) => is_dict_con(k),
+                Core::Var(v) => known.contains(v.as_str()),
+                Core::App(..) if is_dict_rhs(body) => {
+                    let mut h = *body;
+                    let mut ok = true;
+                    while let Core::App(f, a) = h {
+                        ok &= matches!(&**a, Core::Var(v) if known.contains(v.as_str()));
+                        h = f;
+                    }
+                    ok
+                }
+                _ => false,
+            };
+            if is_known {
+                known.insert(name.to_string());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // Candidates: functions whose leading parameters are dictionaries, not dictionary builders
+    // (`expand_closed_dict_apps` handles those), nor functions rules or INLINE pragmas name, nor
+    // the error functions the simplifier knows by name (`indexError` diverges; a copy would not
+    // be known to).
+    let mut cands: HashMap<String, (usize, Core)> = HashMap::new();
+    for b in binds.iter() {
+        if is_rule_binding(&b.name)
+            || rules.by_head.contains_key(&b.name)
+            || rules.protected.contains(&b.name)
+            || matches!(rules.inlines.get(&b.name), Some((true, _)))
+            || diverging_error_arity(&b.name).is_some()
+            || is_cold_error_fn(&b.name)
+        {
+            continue;
+        }
+        let mut k = 0;
+        let mut cur = &b.body;
+        while let Core::Lam(p, inner) = cur {
+            // The type checker's dictionary parameters: of a signature's context, an inferred
+            // one, an instance's context, and a method's own context.
+            if !["dg%", "dq%", "di%", "dm%"].iter().any(|d| p.starts_with(d)) {
+                break;
+            }
+            k += 1;
+            cur = inner;
+        }
+        if k == 0 || is_dict_rhs(cur) || size(&b.body, MAX_SIZE + 1) > MAX_SIZE {
+            continue;
+        }
+        if let Core::Let(bs, body) = cur {
+            if let ([(this, Core::Con(con, _))], Core::Var(v)) = (&bs[..], &**body) {
+                if v == this && is_dict_con(con) {
+                    continue;
+                }
+            }
+        }
+        cands.insert(b.name.clone(), (k, b.body.clone()));
+    }
+    let canon_map: HashMap<String, String> = known.iter().map(|k| (k.clone(), canon(k))).collect();
+    drop(bodies);
+    if cands.is_empty() {
+        return HashSet::new();
+    }
+
+    struct Ctx<'a> {
+        cands: &'a HashMap<String, (usize, Core)>,
+        known: &'a HashMap<String, String>,
+        created: HashMap<(String, Vec<String>), String>,
+        per_fn: HashMap<String, usize>,
+        budget: usize,
+        queue: Vec<TopBind>,
+        local: HashMap<String, String>,
+        fresh: u64,
+        changed: bool,
+    }
+
+    impl Ctx<'_> {
+        fn visit(&mut self, c: &mut Core) {
+            if let Core::App(..) = c {
+                let mut nargs = 0;
+                let mut head = &*c;
+                while let Core::App(g, _) = head {
+                    nargs += 1;
+                    head = g;
+                }
+                if let Core::Var(f) = head {
+                    if let Some((k, body)) = self.cands.get(f.as_str()) {
+                        let k = *k;
+                        if nargs >= k {
+                            let mut args: Vec<&Core> = Vec::with_capacity(nargs);
+                            let mut cur = &*c;
+                            while let Core::App(g, a) = cur {
+                                args.push(a);
+                                cur = g;
+                            }
+                            args.reverse();
+                            let dicts: Option<Vec<String>> = args[..k]
+                                .iter()
+                                .map(|a| match a {
+                                    Core::Var(v) => self.known.get(v.as_str()).or_else(|| self.local.get(v.as_str())).cloned(),
+                                    _ => None,
+                                })
+                                .collect();
+                            if let Some(dicts) = dicts {
+                                let key = (f.clone(), dicts);
+                                let name = if let Some(n) = self.created.get(&key) {
+                                    Some(n.clone())
+                                } else {
+                                    let n = size(body, usize::MAX);
+                                    let count = self.per_fn.get(f.as_str()).copied().unwrap_or(0);
+                                    if n <= self.budget && count < PER_FN {
+                                        self.budget -= n;
+                                        *self.per_fn.entry(f.clone()).or_default() += 1;
+                                        self.fresh += 1;
+                                        let name = format!("{f}%dspec{}", self.fresh);
+                                        let mut inner = body.clone();
+                                        let mut ps = Vec::with_capacity(k);
+                                        for _ in 0..k {
+                                            let Core::Lam(p, b) = inner else { unreachable!() };
+                                            ps.push(p);
+                                            inner = *b;
+                                        }
+                                        freshen(&mut inner, &format!("~sd{}", self.fresh), &mut HashMap::new());
+                                        for (p, g) in ps.iter().zip(&key.1) {
+                                            subst(&mut inner, p, &Core::Var(g.clone()));
+                                        }
+                                        self.created.insert(key.clone(), name.clone());
+                                        self.queue.push(TopBind { name: name.clone(), body: inner });
+                                        Some(name)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(name) = name {
+                                    let mut rest = Vec::with_capacity(nargs - k);
+                                    let mut cur = take(c);
+                                    while let Core::App(g, a) = cur {
+                                        rest.push(*a);
+                                        cur = *g;
+                                    }
+                                    rest.truncate(nargs - k);
+                                    let mut e = Core::Var(name);
+                                    for mut a in rest.into_iter().rev() {
+                                        self.visit(&mut a);
+                                        e = Core::App(Box::new(e), Box::new(a));
+                                    }
+                                    *c = e;
+                                    self.changed = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            match c {
+                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+                Core::App(f, a) => {
+                    self.visit(f);
+                    self.visit(a);
+                }
+                Core::Lam(_, b) => self.visit(b),
+                Core::Let(bs, body) => {
+                    // Evidence bound to a known dictionary (`let d = $fMonadIO in ..`); local
+                    // names are unique, so the alias holds wherever the name occurs.
+                    for (n, r) in bs.iter() {
+                        if let Core::Var(g) = r {
+                            if let Some(d) = self.known.get(g.as_str()).or_else(|| self.local.get(g.as_str())).cloned() {
+                                self.local.insert(n.clone(), d);
+                            }
+                        }
+                    }
+                    for (_, r) in bs {
+                        self.visit(r);
+                    }
+                    self.visit(body);
+                }
+                Core::Case(s, _, alts) => {
+                    self.visit(s);
+                    for a in alts {
+                        match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => self.visit(b),
+                        }
+                    }
+                }
+                Core::Con(_, args) | Core::Prim(_, args) => {
+                    for a in args {
+                        self.visit(a);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ctx = Ctx {
+        cands: &cands,
+        known: &canon_map,
+        created: HashMap::new(),
+        per_fn: HashMap::new(),
+        budget,
+        queue: Vec::new(),
+        local: HashMap::new(),
+        fresh: FRESH.load(std::sync::atomic::Ordering::Relaxed),
+        changed: false,
+    };
+    let mut changed = HashSet::new();
+    let mut made = Vec::new();
+    // Only the code the program runs (the budget is not spent on code it never reaches), the
+    // program's own modules (last) first, as `specialise_static_args` does, each binding with the
+    // copies it needs (whose calls at known dictionaries are specialised in turn).
+    let entry = [super::MAIN_ENTRY, "Main.main"].into_iter().find(|e| binds.iter().any(|b| b.name == *e));
+    let live = entry.map(|e| {
+        let mut roots = vec![e];
+        roots.extend_from_slice(crate::native::RTS_GLOBALS);
+        crate::native::reachable_set(binds, &roots)
+    });
+    for (i, b) in binds.iter_mut().enumerate().rev() {
+        if is_rule_binding(&b.name) || live.as_ref().is_some_and(|l| !l.contains(&i)) {
+            continue;
+        }
+        ctx.changed = false;
+        ctx.visit(&mut b.body);
+        if ctx.changed {
+            changed.insert(b.name.clone());
+        }
+        while let Some(mut b) = ctx.queue.pop() {
+            ctx.visit(&mut b.body);
+            changed.insert(b.name.clone());
+            made.push(b);
+        }
+    }
+    FRESH.store(ctx.fresh, std::sync::atomic::Ordering::Relaxed);
+    if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
+        eprintln!("dict spec: {} known, {} candidates, {} copies, {} of {budget} nodes left", known.len(), cands.len(), made.len(), ctx.budget);
+    }
+    binds.extend(made);
+    changed
 }
 
 /// Replaces `oneShot e` by `e`.
@@ -10555,6 +10858,39 @@ mod rule_tests {
             rendered.contains("+#"),
             "closed lambda body should inline into specialized binding: {rendered}"
         );
+    }
+
+    #[test]
+    fn specialises_overloaded_function_at_known_dictionary() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.loop = \dg -> \n -> case dg of D:Mon bind -> bind n (T.loop dg)
+        let loop_body = Core::Lam(
+            "dg%1".into(),
+            Box::new(Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(v("dg%1")),
+                    "db".into(),
+                    vec![Alt::Con(
+                        "T.D:Mon".into(),
+                        vec!["bind".into()],
+                        app(app(v("bind"), v("n")), app(v("T.loop"), v("dg%1"))),
+                    )],
+                )),
+            )),
+        );
+        let bind_impl = Core::Lam("m".into(), Box::new(Core::Lam("k".into(), Box::new(app(v("k"), v("m"))))));
+        let mut binds = vec![
+            TopBind { name: "T.bindImpl".into(), body: bind_impl },
+            TopBind { name: "T.dMon".into(), body: Core::Con("T.D:Mon".into(), vec![v("T.bindImpl")]) },
+            TopBind { name: "T.loop".into(), body: loop_body },
+            TopBind { name: "T.main".into(), body: app(app(v("T.loop"), v("T.dMon")), Core::Lit(Lit::Int(3))) },
+        ];
+        simplify_whole_program(&mut binds);
+        let spec = binds.iter().find(|b| b.name.starts_with("T.loop%dspec")).expect("expected a copy of T.loop at T.dMon");
+        let rendered = format!("{:?}", spec.body);
+        assert!(!rendered.contains("dg%1") && !rendered.contains("D:Mon"), "the dictionary should be gone: {rendered}");
+        assert!(rendered.contains("T.loop%dspec"), "the copy should call itself: {rendered}");
     }
 
     #[test]
