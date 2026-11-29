@@ -1,0 +1,87 @@
+name: ShellCheck
+
+# ShellCheck built with hsc against ShellCheck built with GHC, on real shell scripts (neofetch,
+# nvm.sh): runtime and identical output. Too slow for every PR, so it runs on PRs labelled
+# `shellcheck` and on request. The dependencies built by each compiler are cached; hsc optimises
+# the whole program when it links, so every run relinks the hsc executable with the PR's hsc.
+
+on:
+  pull_request:
+    types: [labeled, synchronize, opened, reopened]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to measure'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shellcheck-${{ github.event.pull_request.number || github.event.inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: '1.92.0'
+
+jobs:
+  shellcheck:
+    name: ShellCheck against GHC
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'shellcheck')
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.event.inputs.ref }}
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: GHC
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12.2'
+          cabal-version: 'latest'
+      - uses: Swatinem/rust-cache@v2
+      - name: Build hsc
+        run: cargo build --release -p hsc
+      - name: Restore ShellCheck builds
+        id: restore
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/store-hsc
+            rw/shellcheck
+            ~/.cabal/packages
+          key: shellcheck-builds-v1-${{ github.run_id }}
+          restore-keys: shellcheck-builds-v1-
+      - name: Build and time ShellCheck (hsc against GHC)
+        env:
+          HSC_LIBDIR: ${{ github.workspace }}/libs
+        run: >-
+          python3 tools/realworld.py --hsc target/release/hsc --work rw --runs 5 --build-timeout 15000
+          --summary "$GITHUB_STEP_SUMMARY"
+      - name: Save ShellCheck builds
+        if: always() && steps.restore.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/store-hsc
+            rw/shellcheck
+            ~/.cabal/packages
+          key: shellcheck-builds-v1-${{ github.run_id }}
+      - name: Save measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shellcheck
+          retention-days: 30
+          path: |
+            rw/times.json
+            rw/report.md
+            rw/*.log
+            rw/*.out
+          if-no-files-found: ignore
