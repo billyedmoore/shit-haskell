@@ -32,6 +32,7 @@ pub const THUNK: u8 = 8;
 pub const IND: u8 = 9;
 pub const REF: u8 = 11;
 pub const BYTES: u8 = 13;
+pub const ADDR: u8 = 14;
 
 /// Whether `l` is lowered to a static label (`leaq ...(%rip)`) with zero allocation and no GC.
 fn is_static_slit(l: &SLit) -> bool {
@@ -39,7 +40,8 @@ fn is_static_slit(l: &SLit) -> bool {
         SLit::Int(_) | SLit::Char(_) | SLit::Double(_) => true,
         SLit::Integer(s) => s.parse::<i64>().is_ok(),
         SLit::Str(s) => s.len() <= MAX_STATIC_STR_LEN,
-        SLit::Frac(_) | SLit::Addr(_) => false,
+        SLit::Addr(_) => true,
+        SLit::Frac(_) => false,
     }
 }
 
@@ -212,6 +214,8 @@ pub struct Gen {
     static_cons: HashMap<(u32, Vec<String>), String>,
     /// Deduplicated static numeric/char/IS literal cells, keyed by `(header, payload_bits)`.
     static_cells: HashMap<(u64, u64), String>,
+    /// Static `Addr#` literal objects, keyed by the label of their bytes.
+    static_addrs: HashMap<String, String>,
     /// Shared static cells for constructors without fields, indexed by constructor ID.
     nullary_cons: HashMap<u32, String>,
     /// Global indices whose body is a nullary constructor or static literal (loaded directly via `leaq`).
@@ -562,6 +566,7 @@ impl Gen {
             rel_cons: Vec::new(),
             static_cons: HashMap::new(),
             static_cells: HashMap::new(),
+            static_addrs: HashMap::new(),
             nullary_cons: HashMap::new(),
             nullary_globals: HashMap::new(),
             static_lit_globals: HashMap::new(),
@@ -6470,6 +6475,20 @@ impl Gen {
                 }
                 cur
             }
+            // An `Addr#` literal is a static raw address (no array) of its bytes, NUL-terminated,
+            // in read-only data, as in GHC: building it at run time cost a copy per evaluation.
+            SLit::Addr(s) => {
+                let mut bytes = addr_literal_bytes(s);
+                bytes.push(0);
+                let t = self.string_label(&bytes);
+                if let Some(lbl) = self.static_addrs.get(&t) {
+                    return Some(lbl.clone());
+                }
+                let lbl = self.label("addr");
+                self.rel_cons.push((lbl.clone(), header(ADDR, 2, 0), vec!["0".into(), t.clone()]));
+                self.static_addrs.insert(t, lbl.clone());
+                lbl
+            }
             _ => return None,
         })
     }
@@ -6487,12 +6506,9 @@ impl Gen {
             SLit::Str(s) => (0u64, s.clone()),
             SLit::Integer(s) => (1, s.clone()),
             SLit::Frac(s) => (2, s.clone()),
-            SLit::Addr(s) => (3, s.clone()),
-            _ => unreachable!("numbers and characters are static"),
+            _ => unreachable!("numbers, characters and addresses are static"),
         };
-        // An `Addr#` literal's characters are its bytes (as the interpreter takes them).
-        let latin1 = kind == 3 && text.chars().all(|c| (c as u32) < 256);
-        let bytes: Vec<u8> = if latin1 { text.chars().map(|c| c as u32 as u8).collect() } else { text.into_bytes() };
+        let bytes = text.into_bytes();
         let t = self.string_label(&bytes);
         let _ = writeln!(self.out, "    leaq {t}(%rip), %rsi");
         let _ = writeln!(self.out, "    movl ${}, %edx", bytes.len());
@@ -9003,6 +9019,16 @@ fn collect_called_workers(prog: &SProgram) -> std::collections::HashSet<u32> {
     out
 }
 
+/// The bytes of an `Addr#` literal: its characters, when all are below 256 (as the interpreter
+/// takes them), else its UTF-8.
+fn addr_literal_bytes(text: &str) -> Vec<u8> {
+    if text.chars().all(|c| (c as u32) < 256) {
+        text.chars().map(|c| c as u32 as u8).collect()
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
 fn lit_text(l: &Lit) -> (u64, String) {
     match l {
         Lit::Int(i) => (0, i.to_string()),
@@ -10710,6 +10736,23 @@ mod sprint6_codegen_tests {
             1,
             "only long string should call hsc_mk_literal_rt"
         );
+    }
+
+    #[test]
+    fn addr_literals_are_static_raw_addresses() {
+        // A function returning an `Addr#` literal (a table in a `where`) builds nothing at run
+        // time: the literal is one static ADDR object of its NUL-terminated bytes, shared.
+        let table = || SExpr::Atom(Atom::Lit(SLit::Addr("\u{1}\u{2}\u{c8}".into())));
+        let prog = make_prog(vec![
+            SGlobal { name: "Test.f".into(), closure: simple_closure(1, 2, 0, table()), worker: None },
+            SGlobal { name: "Test.g".into(), closure: simple_closure(1, 2, 0, table()), worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        assert!(!asm.contains("call hsc_mk_literal_rt"), "expected no runtime literal:\n{asm}");
+        let rel = asm.split_once(".section .data.rel.ro").expect("rel.ro section").1;
+        let hdr = header(ADDR, 2, 0);
+        assert_eq!(rel.matches(&format!(".quad {hdr}, 0, .L")).count(), 1, "one shared static ADDR:\n{rel}");
+        assert!(asm.contains(".ascii \"\\001\\002\\310\\000\""), "expected NUL-terminated bytes:\n{asm}");
     }
 
     #[test]
