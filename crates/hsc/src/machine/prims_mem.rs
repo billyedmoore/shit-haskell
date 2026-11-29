@@ -146,14 +146,22 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let v = int_value(m, n);
             state_pair(m, v)
         }
-        // The array's header is given the smaller size: the words after it are never read again
-        // (the collector copies an object by its header).
+        // The array's header is given the smaller size, and the words it gives up become a filler
+        // (a byte array, or a zero word for a single one), so that walks of the heap from object
+        // to object (the censuses) stay in step.
         "shrinkSmallMutableArray#" => {
             let (Some(_), Some(n)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
             let a = m.args[0];
             let h = m.heap_get(a, 0);
             let n = (n.max(0) as u32).min(heap::size_of(h));
-            m.heap_set(a, heap::header(heap::kind_of(h), n, heap::aux_of(h)));
+            let shrunk = heap::header(heap::kind_of(h), n, heap::aux_of(h));
+            m.heap_set(a, shrunk);
+            let (old, new) = (heap::total_words(h), heap::total_words(shrunk));
+            if old > new {
+                let tail = old - new;
+                let filler = if tail >= 2 { heap::header(kind::BYTES, (tail - 1) as u32, ((tail - 1) * 8) as u32) } else { 0 };
+                m.heap_set(a + (new as Word) * 8, filler);
+            }
             unit(m)
         }
         "unsafeFreezeArray#" | "unsafeThawArray#" | "unsafeFreezeByteArray#" | "unsafeThawByteArray#" => {

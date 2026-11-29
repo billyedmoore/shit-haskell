@@ -627,6 +627,10 @@ impl Machine {
         let mut i = 0;
         while i < self.heap.hp {
             let h = self.heap.from[i];
+            if h == 0 {
+                i += 1;
+                continue;
+            }
             let total = heap::total_words(h);
             let e = kinds.entry(heap::kind_of(h)).or_default();
             e.0 += 1;
@@ -659,6 +663,10 @@ impl Machine {
             let mut i = 0;
             while i < self.heap.hp {
                 let h = self.heap.from[i];
+                if h == 0 {
+                    i += 1;
+                    continue;
+                }
                 let total = heap::total_words(h);
                 let (first, count) = heap::pointer_fields(h);
                 for f in first..first + count {
@@ -1078,6 +1086,11 @@ mod alloc_census {
         while p < hi {
             // SAFETY: the nursery below hp is a run of whole objects.
             let h = unsafe { *(p as *const Word) };
+            // A zero word is the one-word filler a shrunk array leaves behind.
+            if h == 0 {
+                p += 8;
+                continue;
+            }
             let k = heap::kind_of(h);
             let total = heap::total_words(h);
             let key = match k {
