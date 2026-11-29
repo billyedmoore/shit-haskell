@@ -21,7 +21,7 @@ use heap::{kind, Heap, Word};
 
 /// Words of the Haskell stack per thread: a large reserve, committed by the kernel on use.
 const STACK_WORDS: usize = 1 << 26;
-/// Words of the heap semispace at start.
+/// Words of the old generation at start (the first major collection comes when it is full).
 const HEAP_WORDS: usize = 1 << 22;
 /// Words of the nursery (8 MB, near GHC's 4 MB allocation area: it mostly stays in the cache).
 const NURSERY_WORDS: usize = 1 << 20;
@@ -124,6 +124,11 @@ pub struct Machine {
     pub(super) selectors_loaded: bool,
     /// The root locations of the last collection (the buffer is reused).
     root_buf: Vec<*mut Word>,
+    /// The end of the room the last `reserve` made in the nursery (allocating a large object
+    /// lowers `hplim`, but never below it).
+    resv: Word,
+    /// HSC_ALLOC_CENSUS: the large objects allocated since the last collection.
+    new_large: Vec<Word>,
 }
 
 /// Cached dispatch target for one program-local primitive ID (classified on first call).
@@ -179,26 +184,29 @@ impl Machine {
         let words = std::env::var("HSC_HEAP_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(HEAP_WORDS);
         // At least room for the program's global closures and some slack, whatever was asked.
         let words = words.max(4 * prog.nglobals + (1 << 14));
+        // The Haskell stack comes first: the heap's reservation takes what address space is left
+        // where it is limited.
+        let stack = vec![0 as Word; STACK_WORDS];
         let mut heap = Heap::new(words);
-        // HSC_NURSERY_WORDS: the nursery (0: no nursery, one semispace heap). New objects are
-        // allocated there; a minor collection promotes the survivors into the semispace.
+        // HSC_NURSERY_WORDS: the nursery (0: not generational, every collection is major and
+        // the nursery, of the heap's size, is only where objects are allocated). New objects
+        // are allocated there; a minor collection promotes the survivors into the old generation.
         let nursery = std::env::var("HSC_NURSERY_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(NURSERY_WORDS);
-        let (base, limit) = if nursery > 0 {
+        heap.generational = nursery > 0;
+        if heap.generational {
             // Room for the global closures (allocated before the first collection).
             let n = nursery.max(4 * prog.nglobals + (1 << 14));
             heap.set_nursery(n, n.max(NURSERY_MAX_WORDS));
-            let lo = heap.nursery.as_ptr() as Word;
-            (lo, lo + (n as Word) * 8)
         } else {
-            let base = heap.addr(0);
-            (base, base + (words as Word) * 8)
-        };
+            heap.set_nursery(words, words);
+        }
+        let base = heap.nursery;
+        let limit = base + (heap.nursery_words as Word) * 8;
         let (nursery_lo, nursery_hi) =
-            if nursery > 0 { (base, base + (heap.nursery.len() as Word) * 8) } else { (0, Word::MAX) };
+            if heap.generational { (base, base + (heap.young_words as Word) * 8) } else { (0, Word::MAX) };
         let mut rem_buf: Vec<Word> = vec![0; REM_WORDS];
         let rem_ptr = rem_buf.as_mut_ptr() as Word + 8;
         let rem_end = rem_buf.as_ptr() as Word + (REM_WORDS as Word) * 8;
-        let stack = vec![0 as Word; STACK_WORDS];
         let nprims = prog.nprims;
         let ccall_plans = vec![prims::CPlan::Unknown; nprims];
         // `prims::con_value` takes the runtime's constructors' ids from their position.
@@ -254,6 +262,8 @@ impl Machine {
             selectors_loaded: false,
             root_buf: Vec::new(),
             bodies: entry::DiagnosticBodies::default(),
+            resv: 0,
+            new_large: Vec::new(),
         });
         m.stack = stack;
         m.sp = m.stack.as_mut_ptr() as Word + (STACK_WORDS as Word) * 8;
@@ -414,6 +424,32 @@ impl Machine {
         if self.hp + bytes > self.hplim {
             self.collect(words);
         }
+        self.resv = self.hp + bytes;
+    }
+
+    /// `reserve` for one object of `words` words (header included) allocated with
+    /// `alloc_object`, and `extra` more words of other objects allocated after it.
+    pub fn reserve_object(&mut self, words: usize, extra: usize) {
+        self.reserve(if words > heap::LARGE_WORDS { extra } else { words + extra });
+    }
+
+    /// Allocates one object of `words` words (header included). A large one gets blocks of its
+    /// own in the old generation (it is never copied, and only a major collection frees it). It
+    /// is remembered, as an old object that may be filled with young ones. It does not use up
+    /// the room `reserve` made, but counts against the nursery's, so that a program allocating
+    /// many soon collects (and the old generation's growth soon makes that a major one).
+    pub fn alloc_object(&mut self, words: usize) -> Word {
+        if words <= heap::LARGE_WORDS {
+            return self.alloc(words);
+        }
+        let p = self.heap.alloc_large(words, 0);
+        self.remember(p);
+        if alloc_census::on() {
+            self.new_large.push(p);
+        }
+        let floor = self.resv.max(self.hp).min(self.hplim);
+        self.hplim = self.hplim.saturating_sub((words as Word) * 8).max(floor);
+        p
     }
 
     pub fn alloc(&mut self, words: usize) -> Word {
@@ -429,7 +465,7 @@ impl Machine {
     /// Allocates a pinned byte array of `n` bytes, its data aligned to `align` (zeroed). Pinned
     /// arrays are never moved; a collection is due when many bytes were pinned since the last.
     pub fn alloc_pinned_bytes(&mut self, n: usize, align: usize) -> Word {
-        let budget = (self.heap.from.len() * 8).max(64 << 20);
+        let budget = (self.heap.old_target * 8).max(64 << 20);
         if self.heap.pinned_since_gc > budget {
             self.collect(0);
         }
@@ -492,13 +528,13 @@ impl Machine {
         // In a generational heap, the frames below the barrier (`clean_slot`) are not walked.
         // After the collection, the barrier moves up to the first of the places the walk found
         // below which every slot it walked refers to an old object.
-        let generational = !self.heap.nursery.is_empty();
+        let generational = self.heap.generational;
         let (old_slot, old_ret) = (self.clean_slot, self.clean_ret);
         let mut split = Split { depth: CLEAN_DEPTH, last: 0, places: Vec::new() };
         let stack_start = locs.len();
         stack_walk(self.sp, self.top, &mut locs, old_slot, (0, 0), generational.then_some(&mut split));
         let stack_end = locs.len();
-        let mut new_slot = 0;
+        let new_slot;
         // A shallow stack gets no barrier: walking it costs little.
         if old_slot == 0 && stack_end - stack_start < CLEAN_MIN_SLOTS {
             split.places.clear();
@@ -507,70 +543,66 @@ impl Machine {
         let below = split.places.first().map_or(stack_end, |&(_, at)| at);
         // The collector updates the root locations in place.
         let roots = &locs[..];
-        if self.heap.nursery.is_empty() {
-            self.heap.hp = ((self.hp - self.heap.addr(0)) / 8) as usize;
-            gc::collect_with_selectors(&mut self.heap, roots, need, &self.selectors, (0, 0), (0, 0));
+        let used = ((self.hp - self.heap.nursery) / 8) as usize;
+        if alloc_census::on() {
+            // The nursery holds every small object allocated since the last collection.
+            alloc_census::tally(self, self.heap.nursery, self.hp);
+            for p in std::mem::take(&mut self.new_large) {
+                let total = heap::total_words(self.heap_get(p, 0)) as Word;
+                alloc_census::tally(self, p, p + 8 * total);
+            }
+        }
+        let cur = self.heap.surv_cur;
+        let to_surv = (self.heap.surv_base(1 - cur), self.heap.nursery_max);
+        let n = self.rem_count();
+        let remembered: Vec<Word> = self.rem_buf[1..n].to_vec();
+        let mut still_young = Vec::new();
+        let budget = (self.heap.old_target * 8).max(64 << 20);
+        // A major collection when the old generation may outgrow its target with this one's
+        // promotions, when much was pinned (only a major collection frees pinned objects), and
+        // for a request larger than the nursery (which empties the survivors too, so that the
+        // young generation can be resized below).
+        let major = !generational
+            || self.heap.pinned_since_gc > budget
+            || need > self.heap.nursery_max / 2
+            || self.heap.old_words() + used + self.heap.surv_used > self.heap.old_target;
+        let words = self.heap.nursery_words;
+        if !major {
+            let surv = gc::collect_minor(&mut self.heap, used, roots, &remembered, &mut still_young, &self.selectors);
+            self.heap.surv_cur = 1 - cur;
+            self.heap.surv_used = surv;
+            let usual = NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14));
+            if 4 * surv > words && 2 * words <= self.heap.nursery_max {
+                self.heap.nursery_words = 2 * words;
+            } else if 32 * surv < words && words / 2 >= usual {
+                self.heap.nursery_words = words / 2;
+            }
+            // The young objects are the survivors now (the nursery is empty): the slots
+            // from `first` to the stack's end (deepest last) refer to none of them. Only
+            // the slots below the shallowest place are looked at.
+            let (lo, bytes) = (to_surv.0, (to_surv.1 as Word) * 8);
+            let mut first = stack_end;
+            // SAFETY: each location is a live slot the collector was given.
+            while first > below && unsafe { *locs[first - 1] }.wrapping_sub(lo) >= bytes {
+                first -= 1;
+            }
+            new_slot = split.places.iter().find(|&&(_, at)| at >= first).map_or(0, |&(slot, _)| slot);
         } else {
-            let lo = self.heap.nursery.as_ptr() as Word;
-            let used = (lo, self.hp - lo);
-            if alloc_census::on() {
-                alloc_census::tally(self, lo, self.hp);
+            // A major collection walks the whole stack, the frames below the barrier too.
+            if old_slot != 0 {
+                stack_walk(old_slot, 0, &mut locs, 0, (old_slot, old_ret), None);
             }
-            let young = (lo, (self.heap.nursery.len() as Word) * 8);
-            let cur = self.heap.surv_cur;
-            let from_surv = (self.heap.surv_base(cur), (self.heap.surv_used as Word) * 8);
-            let to_surv = (self.heap.surv_base(1 - cur) as *mut Word, self.heap.nursery_max);
-            let n = self.rem_count();
-            let remembered: Vec<Word> = self.rem_buf[1..n].to_vec();
-            let mut still_young = Vec::new();
-            let budget = (self.heap.from.len() * 8).max(64 << 20);
-            // A request larger than the nursery empties the survivors too (a major collection),
-            // so that the young space can be resized below.
-            let minor = if self.heap.pinned_since_gc > budget || need > self.heap.nursery_max / 2 {
-                None
-            } else {
-                gc::collect_minor(&mut self.heap, used, from_surv, to_surv, young, roots, &remembered, &mut still_young, &self.selectors)
-            };
-            match minor {
-                Some(surv) => {
-                    self.heap.surv_cur = 1 - cur;
-                    self.heap.surv_used = surv;
-                    let (words, usual) = (self.heap.nursery_words, NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14)));
-                    if 4 * surv > words && 2 * words <= self.heap.nursery_max {
-                        self.heap.nursery_words = 2 * words;
-                    } else if 32 * surv < words && words / 2 >= usual {
-                        self.heap.nursery_words = words / 2;
-                    }
-                    // The young objects are the survivors now (the nursery is empty): the slots
-                    // from `first` to the stack's end (deepest last) refer to none of them. Only
-                    // the slots below the shallowest place are looked at.
-                    let (lo, bytes) = (to_surv.0 as Word, (to_surv.1 as Word) * 8);
-                    let mut first = stack_end;
-                    // SAFETY: each location is a live slot the collector was given.
-                    while first > below && unsafe { *locs[first - 1] }.wrapping_sub(lo) >= bytes {
-                        first -= 1;
-                    }
-                    new_slot = split.places.iter().find(|&&(_, at)| at >= first).map_or(0, |&(slot, _)| slot);
-                }
-                None => {
-                    // Nothing was copied. A full collection walks the whole stack, the frames
-                    // below the barrier too.
-                    if old_slot != 0 {
-                        stack_walk(old_slot, 0, &mut locs, 0, (old_slot, old_ret), None);
-                    }
-                    // Room after it for a whole nursery of promotions (and the request).
-                    let reserve = self.heap.nursery_words.max(need) + need;
-                    gc::collect_with_selectors(&mut self.heap, &locs, reserve, &self.selectors, used, from_surv);
-                    self.heap.surv_used = 0;
-                    still_young.clear();
-                    // Every object is old now.
-                    new_slot = split.places.first().map_or(0, |&(slot, _)| slot);
-                }
-            }
-            self.rem_ptr = self.rem_buf.as_mut_ptr() as Word + 8;
-            for obj in still_young {
-                self.remember(obj);
-            }
+            gc::collect_with_selectors(&mut self.heap, &locs, need, &self.selectors);
+            self.heap.surv_used = 0;
+            still_young.clear();
+            // Every object is old now.
+            new_slot = split.places.first().map_or(0, |&(slot, _)| slot);
+        }
+        self.rem_ptr = self.rem_buf.as_mut_ptr() as Word + 8;
+        for obj in still_young {
+            self.remember(obj);
+        }
+        if generational {
             // The nursery is empty now: resized (survivors are promoted first) for a request
             // larger than it, and back to its usual size once such an object has been promoted.
             let len = self.heap.nursery_max;
@@ -584,6 +616,13 @@ impl Machine {
                     self.heap.set_nursery(usual, usual_max);
                 }
             }
+        } else {
+            // The allocation area is twice the live data, as the semispaces were.
+            let want = (2 * self.heap.last_live).max(self.heap.min_old).max(2 * need);
+            if want > self.heap.nursery_max {
+                self.heap.set_nursery(want, want);
+            }
+            self.heap.nursery_words = self.heap.nursery_max;
         }
         // Given back once the stack is much shallower than at its deepest.
         if locs.capacity() > 4 * locs.len().max(1 << 16) {
@@ -601,17 +640,15 @@ impl Machine {
             }
             self.clean_slot = new_slot;
         }
-        if self.heap.nursery.is_empty() {
-            self.hp = self.heap.addr(self.heap.hp);
-            self.hplim = self.heap.addr(self.heap.from.len());
-        } else {
-            if 2 * need > self.heap.nursery_words {
-                self.heap.nursery_words = (2 * need).next_power_of_two().min(self.heap.nursery_max);
-            }
-            self.hp = self.heap.nursery.as_ptr() as Word;
-            self.hplim = self.hp + (self.heap.nursery_words as Word) * 8;
+        if 2 * need > self.heap.nursery_words {
+            self.heap.nursery_words = (2 * need).next_power_of_two().min(self.heap.nursery_max);
+        }
+        self.hp = self.heap.nursery;
+        self.hplim = self.hp + (self.heap.nursery_words as Word) * 8;
+        self.resv = 0;
+        if generational {
             self.nursery_lo = self.hp;
-            self.nursery_hi = self.hp + (self.heap.nursery.len() as Word) * 8;
+            self.nursery_hi = self.hp + (self.heap.young_words as Word) * 8;
         }
         if std::env::var_os("HSC_GC_CENSUS").is_some() {
             self.census();
@@ -624,20 +661,14 @@ impl Machine {
     fn census(&self) {
         let mut kinds: std::collections::HashMap<u8, (usize, usize)> = std::collections::HashMap::new();
         let mut codes: std::collections::HashMap<String, (usize, usize)> = std::collections::HashMap::new();
-        let mut i = 0;
-        while i < self.heap.hp {
-            let h = self.heap.from[i];
-            if h == 0 {
-                i += 1;
-                continue;
-            }
+        self.heap.for_each_old(|p, h| {
             let total = heap::total_words(h);
             let e = kinds.entry(heap::kind_of(h)).or_default();
             e.0 += 1;
             e.1 += total;
             let key = match heap::kind_of(h) {
-                kind::FUN | kind::THUNK => format!("{} {}", if heap::kind_of(h) == kind::FUN { "fun" } else { "thunk" }, self.body_name(self.heap.from[i + 1])),
-                kind::CON => format!("con {}", self.con_name(self.heap.addr(i))),
+                kind::FUN | kind::THUNK => format!("{} {}", if heap::kind_of(h) == kind::FUN { "fun" } else { "thunk" }, self.body_name(self.heap_get(p, 1))),
+                kind::CON => format!("con {}", self.con_name(p)),
                 kind::PAP => format!("pap of {} args", heap::size_of(h).saturating_sub(1)),
                 _ => String::new(),
             };
@@ -646,40 +677,31 @@ impl Machine {
                 c.0 += 1;
                 c.1 += total;
             }
-            i += total;
-        }
+        });
         // HSC_GC_RETAINER=<name>: the chain of objects that retain one object of that name.
         if let Some(want) = std::env::var_os("HSC_GC_RETAINER").map(|v| v.to_string_lossy().into_owned()) {
-            let name_of = |i: usize| -> String {
-                let h = self.heap.from[i];
+            let name_of = |p: Word| -> String {
+                let h = self.heap_get(p, 0);
                 match heap::kind_of(h) {
-                    kind::FUN | kind::THUNK => format!("{} {}", if heap::kind_of(h) == kind::FUN { "fun" } else { "thunk" }, self.body_name(self.heap.from[i + 1])),
-                    kind::CON => format!("con {}", self.con_name(self.heap.addr(i))),
+                    kind::FUN | kind::THUNK => format!("{} {}", if heap::kind_of(h) == kind::FUN { "fun" } else { "thunk" }, self.body_name(self.heap_get(p, 1))),
+                    kind::CON => format!("con {}", self.con_name(p)),
                     k => format!("kind {k}"),
                 }
             };
-            let mut parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            let mut parent: std::collections::HashMap<Word, Word> = std::collections::HashMap::new();
             let mut target = None;
-            let mut i = 0;
-            while i < self.heap.hp {
-                let h = self.heap.from[i];
-                if h == 0 {
-                    i += 1;
-                    continue;
-                }
-                let total = heap::total_words(h);
+            self.heap.for_each_old(|p, h| {
                 let (first, count) = heap::pointer_fields(h);
                 for f in first..first + count {
-                    let v = self.heap.from[i + f];
+                    let v = self.heap_get(p, f);
                     if self.heap.contains(v) {
-                        parent.entry(self.heap.index(v)).or_insert(i);
+                        parent.entry(v).or_insert(p);
                     }
                 }
-                if target.is_none() && name_of(i).contains(&want) {
-                    target = Some(i);
+                if target.is_none() && name_of(p).contains(&want) {
+                    target = Some(p);
                 }
-                i += total;
-            }
+            });
             let mut cur = target;
             let mut seen = std::collections::HashSet::new();
             let mut chain = Vec::new();
@@ -1041,9 +1063,10 @@ pub fn current() -> *mut Machine {
 }
 
 /// HSC_ALLOC_CENSUS: every object allocated, by kind and by code or constructor, printed at exit
-/// (for finding avoidable allocation). Each minor collection first walks the nursery, which holds
-/// every object allocated since the last one, dead or alive (an updated thunk is an `IND` of the
-/// thunk's size, its code gone). Pinned byte arrays are allocated outside it and counted apart;
+/// (for finding avoidable allocation). Each collection first walks the nursery, which holds
+/// every small object allocated since the last one, dead or alive (an updated thunk is an `IND` of
+/// the thunk's size, its code gone), and the large objects allocated since (in blocks of their
+/// own). Pinned byte arrays are allocated outside the heap and counted apart;
 /// the objects of the last nursery (after the last collection) are not counted.
 mod alloc_census {
     use super::heap::{self, kind, Word};

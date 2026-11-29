@@ -120,19 +120,27 @@ pub extern "C" fn hsc_native_main(table: *const NativeTable) -> i32 {
     // Nested evaluations from the runtime (a primitive forcing an argument) use the native stack, and
     // a chain of lazy values can be deep, so the program runs on a thread with a large stack, as the
     // interpreter does.
+    // Where the address space is limited (`ulimit -v`), a smaller stack is taken.
     let t = table as usize;
-    std::thread::Builder::new()
-        .stack_size(4 << 30)
-        .spawn(move || {
+    let mut size: usize = (4 << 30).min(super::heap::address_space_limit() / 4);
+    loop {
+        let spawned = std::thread::Builder::new().stack_size(size).spawn(move || {
             // SAFETY: the object's `main` passes the table generated for this program.
             unsafe { run(t as *const NativeTable) }
-        })
-        .map(|h| {
-            // This thread only waits: signals go to the program's threads.
-            crate::signals::block_all();
-            h.join().unwrap_or(1)
-        })
-        .unwrap_or(1)
+        });
+        match spawned {
+            Ok(h) => {
+                // This thread only waits: signals go to the program's threads.
+                crate::signals::block_all();
+                return h.join().unwrap_or(1);
+            }
+            Err(e) if size <= 64 << 20 => {
+                eprintln!("hsc runtime: cannot start the main thread: {e}");
+                return 1;
+            }
+            Err(_) => size /= 2,
+        }
+    }
 }
 
 impl Machine {

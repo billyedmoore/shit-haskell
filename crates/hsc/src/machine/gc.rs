@@ -1,8 +1,11 @@
-//! The copying collector (Cheney's algorithm). Live objects are copied from the current semispace
-//! into a fresh one; the roots are updated to the new addresses. Object layouts come from the
-//! headers (`heap::pointer_fields`).
+//! The copying collector (Cheney's algorithm over blocks). A minor collection copies the live young
+//! objects into a survivor space or the old generation's blocks; a major one copies everything
+//! live into fresh old blocks and frees the old ones. Large objects are never copied: they are
+//! marked and their fields scanned. The roots are updated to the new addresses. Object layouts
+//! come from the headers (`heap::pointer_fields`); which space an address is in comes from its
+//! block's flag (`heap::space`).
 
-use super::heap::{self, kind, Heap, Word};
+use super::heap::{self, kind, space, Heap, Word, BLOCK_WORDS};
 
 /// Header of an unevaluated single-capture thunk (the only thunks that can be selectors).
 const THUNK1_HDR: Word = heap::header(kind::THUNK, 2, 0);
@@ -68,13 +71,32 @@ impl SelectorTable {
     }
 }
 
-/// Collects `heap`, updating `roots` (the pointer words the caller holds). `need` is the number of
-/// words the allocation that triggered the collection requires: the new space keeps that much room
-/// (and a quarter of its size more), growing if the live data leaves too little.
+/// Where the objects of a block go in a collection: what `Copier::route` answers for a block's
+/// flag. To the survivor space, to the old generation, a large object to mark, or nowhere (the
+/// block is not collected); `OUT` is an address outside the region.
+const R_SURV: u8 = 0;
+const R_OLD: u8 = 1;
+const R_LARGE: u8 = 2;
+const R_NONE: u8 = 3;
+const R_OUT: u8 = 4;
+
+/// The old generation's size after a major collection, as a multiple of the live data
+/// (HSC_GC_FACTOR, default 3): the next major collection comes when it has grown past that.
+fn factor() -> usize {
+    static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("HSC_GC_FACTOR").ok().and_then(|v| v.parse().ok()).filter(|&f| f >= 1).unwrap_or(3))
+}
+
+fn stats() -> bool {
+    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STATS.get_or_init(|| std::env::var_os("HSC_GC_STATS").is_some())
+}
+
+/// Collects `heap` (a major collection), updating `roots` (the pointer words the caller holds).
 pub fn collect(heap: &mut Heap, roots: &mut [Word], need: usize) {
     let empty = SelectorTable::default();
     let slots = slots_of(roots);
-    collect_with_selectors(heap, &slots, need, &empty, (0, 0), (0, 0));
+    collect_with_selectors(heap, &slots, need, &empty);
 }
 
 /// The location of each word of `roots`, as the collector takes them.
@@ -82,49 +104,51 @@ pub fn slots_of(roots: &mut [Word]) -> Vec<*mut Word> {
     roots.iter_mut().map(|r| r as *mut Word).collect()
 }
 
-/// Like `collect`, additionally short-circuiting selector thunks listed in `selectors` when their
-/// captured scrutinee is already evaluated to the matching constructor (avoiding Wadler space leaks).
-/// The roots are given by location (each a valid word the caller holds), and updated in place.
-pub fn collect_with_selectors(
-    heap: &mut Heap,
-    roots: &[*mut Word],
-    need: usize,
-    selectors: &SelectorTable,
-    nursery: (Word, Word),
-    survivors: (Word, Word),
-) {
-    let mut space = std::mem::take(&mut heap.from);
-    // The new space holds three times the data live at the last collection (as GHC sizes its old
-    // generation at twice the live data), growing geometrically so a growing heap does not
-    // discard `spare` and page-fault a fresh semispace on every collection.
-    let target = heap.last_live.saturating_mul(3).saturating_add(need);
-    let mut capacity = if target > space.len() {
-        space.len().saturating_mul(2).max(target.checked_next_power_of_two().unwrap_or(target))
-    } else {
-        space.len()
-    };
-    // Everything in the sources may be live: the old space's data and the young objects.
-    let most = heap.hp + ((nursery.1 + survivors.1) / 8) as usize + need;
-    if capacity < most {
-        capacity = space.len().saturating_mul(2).max(most.checked_next_power_of_two().unwrap_or(most));
-    }
+/// A major collection: everything reachable from `roots` (given by location, each a valid word
+/// the caller holds, and updated in place) in the young and the old generation is copied into
+/// fresh old blocks, and the blocks it was in are freed; large objects are marked and kept where
+/// they are, or freed. Selector thunks listed in `selectors` whose captured scrutinee is already
+/// evaluated to the matching constructor are short-circuited (avoiding Wadler space leaks).
+/// `need` is the request that triggered it (for the statistics).
+pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize, selectors: &SelectorTable) {
     let pinned = std::mem::take(&mut heap.pinned);
     let bounds = (pinned.keys().min().copied().unwrap_or(1), pinned.keys().max().copied().unwrap_or(0));
     let mut reached: std::collections::HashSet<Word> = std::collections::HashSet::new();
-    // The space left by the previous collection is reused when it is large enough: a fresh one
-    // would be zeroed page by page.
-    let spare = std::mem::take(&mut heap.to);
-    let (mut to, mut live) =
-        copy(&mut space, nursery, (survivors.0, survivors.1, 0), roots, capacity, &pinned, bounds, &mut reached, spare, selectors);
-    capacity = to.len();
-    while capacity - live < need + capacity / 4 {
-        // Too little room: copy again into a larger space (the live data is all in `to`).
-        let min_cap = (live + need).saturating_mul(4) / 3 + 1;
-        capacity = capacity.saturating_mul(2).max(min_cap.checked_next_power_of_two().unwrap_or(min_cap));
-        let (bigger, l) =
-            copy(&mut to, (0, 0), (0, 0, 0), roots, capacity, &pinned, bounds, &mut reached, Vec::new(), selectors);
-        to = bigger;
-        live = l;
+    // The old blocks and large objects become the from-space.
+    let from = std::mem::take(&mut heap.old);
+    for &b in &from {
+        heap.region.flags[b as usize] = space::FROM;
+    }
+    heap.old_free = 0;
+    heap.old_lim = 0;
+    let from_large = std::mem::take(&mut heap.large);
+    for &p in &from_large {
+        let b = heap.region.block_of(p).expect("large object");
+        let n = heap.region.used[b as usize];
+        heap.region.set_flags(b, n, space::LARGE_FROM);
+    }
+    heap.large_blocks = 0;
+    let mut route = [R_NONE; 16];
+    for f in [space::NURSERY, space::SURV0, space::SURV1, space::FROM] {
+        route[f as usize] = R_OLD;
+    }
+    route[space::LARGE_FROM as usize] = R_LARGE;
+    let mut c = Copier::new(heap, route, (0, 0), Pinned { map: &pinned, bounds }, &mut reached, selectors);
+    // SAFETY: the roots are valid words; the sources hold whole objects as their headers say.
+    unsafe {
+        for &r in roots {
+            *r = c.evacuate(*r);
+        }
+        c.scan(&mut Vec::new(), (0, 0));
+    }
+    c.finish();
+    heap.region.release_all(from);
+    for p in from_large {
+        let b = heap.region.block_of(p).expect("large object");
+        if heap.region.flags[b as usize] == space::LARGE_FROM {
+            let n = heap.region.used[b as usize];
+            heap.region.release(b, n);
+        }
     }
     // The pinned objects nothing reached are freed.
     let mut kept = std::collections::HashMap::with_capacity(reached.len());
@@ -138,202 +162,109 @@ pub fn collect_with_selectors(
     }
     heap.pinned = kept;
     heap.pinned_since_gc = 0;
+    let live = heap.old_live_words();
     heap.last_live = live;
-    heap::release(&mut space);
-    heap.to = space;
-    heap.from = to;
-    heap.hp = live;
+    heap.old_target = live.saturating_mul(factor()).max(heap.min_old);
+    // The next cycle needs at most its growth and a copy of the live data: free blocks beyond
+    // that are given back.
+    heap.region.trim(heap.old_target / BLOCK_WORDS);
     heap.collections += 1;
     // HSC_GC_STATS: one line per collection.
-    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *STATS.get_or_init(|| std::env::var_os("HSC_GC_STATS").is_some()) {
-        eprintln!("gc {}: live {} words, space {} words, need {}", heap.collections, live, heap.from.len(), need);
+    if stats() {
+        eprintln!(
+            "gc {}: live {} words ({} large objects), old target {} words, blocks touched {}, free {}, need {}",
+            heap.collections,
+            live,
+            heap.large.len(),
+            heap.old_target,
+            heap.region.touched_blocks(),
+            heap.region.free_blocks,
+            need
+        );
     }
 }
 
-/// Copies everything reachable from `roots` out of `src` (and `extra`, a second source range
-/// `(base, bytes)`, e.g. the nursery) into a new space of `capacity` words (`spare` when it is at
-/// least that large). Returns the new space and the number of live words. The roots are updated
-/// in place; the sources are left with forwarding pointers.
-#[allow(clippy::too_many_arguments)]
-fn copy(
-    src: &mut [Word],
-    extra: (Word, Word),
-    extra2: (Word, Word, usize),
-    roots: &[*mut Word],
-    capacity: usize,
-    pinned: &std::collections::HashMap<Word, (usize, std::alloc::Layout)>,
-    bounds: (Word, Word),
-    reached: &mut std::collections::HashSet<Word>,
-    spare: Vec<Word>,
-    selectors: &SelectorTable,
-) -> (Vec<Word>, usize) {
-    let mut dst: Vec<Word> = if spare.len() >= capacity { spare } else { heap::space(capacity) };
-    let sources = [(src.as_ptr() as Word, (src.len() as Word) * 8, 0), (extra.0, extra.1, 0), extra2];
-    let target = Target { dst: dst.as_mut_ptr(), cap: dst.len(), free: 0 };
-    // SAFETY: as for `copy_into`: `dst` is a distinct live buffer of `cap` words.
-    let frees = unsafe {
-        copy_into(sources, [target, target], roots, &[], (0, 0), &mut Vec::new(), pinned, bounds, reached, selectors)
-    };
-    (dst, frees[0])
-}
-
-/// Copies everything reachable from `roots` and from the pointer fields of the objects
-/// `remembered` (old objects that may point into the sources) out of the `sources` ranges
-/// (`(base, bytes, target)`) into their targets, after each target's `free` words. Objects that
-/// end up outside the sources but point into `young` (the remembered objects, and those copied
-/// into target 1 when it is the old space) are pushed to `still_young`. Returns the targets'
-/// first free words.
-///
-/// # Safety
-/// Each target is valid for `cap` words, distinct from the sources, and has room for its live
-/// data (`Copier::copy_object` checks); every object reached in a source lies wholly in it, as
-/// its header says; the remembered objects are live objects outside the sources.
-#[allow(clippy::too_many_arguments)]
-unsafe fn copy_into(
-    sources: [(Word, Word, usize); 3],
-    targets: [Target; 2],
-    roots: &[*mut Word],
-    remembered: &[Word],
-    young: (Word, Word),
-    still_young: &mut Vec<Word>,
-    pinned: &std::collections::HashMap<Word, (usize, std::alloc::Layout)>,
-    bounds: (Word, Word),
-    reached: &mut std::collections::HashSet<Word>,
-    selectors: &SelectorTable,
-) -> [usize; 2] {
-    let shared = targets[0].dst == targets[1].dst;
-    let mut c = Copier {
-        src: [(sources[0].0, sources[0].1), (sources[1].0, sources[1].1), (sources[2].0, sources[2].1)],
-        to: [sources[0].2, sources[1].2, sources[2].2],
-        targets,
-        force_old: false,
-        pinned: Pinned { map: pinned, bounds },
-        reached,
-        selectors,
-    };
-    let is_young = |v: Word| v.wrapping_sub(young.0) < young.1;
-    for &r in roots {
-        *r = c.evacuate(*r);
-    }
-    // The remembered objects are old: what they reach is promoted directly (when the two
-    // targets differ), as GHC promotes eagerly.
-    c.force_old = !shared;
-    for &obj in remembered {
-        let o = obj as *mut Word;
-        let h = *o;
-        let (first, count) = heap::pointer_fields(h);
-        let mut keep = false;
-        for i in first..first + count {
-            let f = o.add(i);
-            *f = c.evacuate(*f);
-            keep |= is_young(*f);
-        }
-        if keep {
-            still_young.push(obj);
-        }
-    }
-    // Cheney scan of each target: the copied objects, in the order they were copied, give up
-    // their pointers (which may copy more objects into either target).
-    let mut scan = [targets[0].free, targets[1].free];
-    let ntargets = if shared { 1 } else { 2 };
-    loop {
-        let mut progressed = false;
-        for t in 0..ntargets {
-            c.force_old = t == 1 && !shared;
-            while scan[t] < c.targets[t].free {
-                progressed = true;
-                let obj = c.targets[t].dst.add(scan[t]);
-                let h = *obj;
-                let total = heap::total_words(h);
-                let (first, count) = heap::pointer_fields(h);
-                let mut keep = false;
-                for i in first..first + count {
-                    let f = obj.add(i);
-                    // The fields not scanned yet point into the sources (or outside them).
-                    *f = c.evacuate(*f);
-                    keep |= is_young(*f);
-                }
-                if t == 1 && keep {
-                    still_young.push(obj as Word);
-                }
-                scan[t] += total;
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-    [c.targets[0].free, c.targets[1].free]
-}
-
-/// A minor collection. Live objects in the nursery (`nursery`: base and bytes used) move to the
-/// survivor space `to_surv` (`to_cap` words); live objects in the survivor space `from_surv`
-/// (base and bytes used), having survived a collection there, are promoted into the old space
-/// after its live data. The roots are the stack's and so on, and the `remembered` old objects;
-/// the old objects left pointing into the young space (`young`) are pushed to `still_young`.
-/// Pinned objects are not freed (only a full collection knows which are unreachable). Answers
-/// the survivor space's words used, or None, copying nothing, when the old space lacks room.
-#[allow(clippy::too_many_arguments)]
+/// A minor collection. Live objects in the nursery (`used` words of it in use) move to the other
+/// survivor space; live objects in the current survivor space, having survived a collection
+/// there, are promoted into the old generation (after its last object), as are the nursery's
+/// when `heap.direct_left` says so, and what old objects refer to. The roots are the stack's and
+/// so on, and the `remembered` old objects; the old objects left pointing into the young
+/// generation are pushed to `still_young`. Large and pinned objects are not freed (only a major
+/// collection knows which are unreachable).
+/// Answers the survivor space's words used.
 pub fn collect_minor(
     heap: &mut Heap,
-    nursery: (Word, Word),
-    from_surv: (Word, Word),
-    to_surv: (*mut Word, usize),
-    young: (Word, Word),
+    used: usize,
     roots: &[*mut Word],
     remembered: &[Word],
     still_young: &mut Vec<Word>,
     selectors: &SelectorTable,
-) -> Option<usize> {
+) -> usize {
     let direct = heap.direct_left > 0;
-    // Eager promotion may move nursery objects into the old space too.
-    let room = ((from_surv.1 + nursery.1) / 8) as usize;
-    if heap.from.len() - heap.hp < room {
-        return None;
-    }
     let pinned = std::mem::take(&mut heap.pinned);
     let bounds = (pinned.keys().min().copied().unwrap_or(1), pinned.keys().max().copied().unwrap_or(0));
     let mut reached = std::collections::HashSet::new();
-    let start = heap.hp;
-    let targets = [
-        Target { dst: to_surv.0, cap: to_surv.1, free: 0 },
-        Target { dst: heap.from.as_mut_ptr(), cap: heap.from.len(), free: start },
-    ];
-    // SAFETY: the survivor spaces and the old space are distinct; the to-survivor space holds a
-    // whole nursery and the old space has room for the whole from-survivor space.
-    let frees = unsafe {
-        copy_into(
-            [(nursery.0, nursery.1, direct as usize), (from_surv.0, from_surv.1, 1), (0, 0, 0)],
-            targets,
-            roots,
-            remembered,
-            young,
-            still_young,
-            &pinned,
-            bounds,
-            &mut reached,
-            selectors,
-        )
-    };
+    let cur = heap.surv_cur;
+    let (cur_flag, to_flag) = if cur == 0 { (space::SURV0, space::SURV1) } else { (space::SURV1, space::SURV0) };
+    let mut route = [R_NONE; 16];
+    route[space::NURSERY as usize] = if direct { R_OLD } else { R_SURV };
+    route[cur_flag as usize] = R_OLD;
+    route[to_flag as usize] = R_NONE;
+    let to = heap.surv_base(1 - cur);
+    let young = (heap.nursery, (heap.young_words as Word) * 8);
+    let start = if stats() { heap.old_live_words() } else { 0 };
+    let surv = (to, to + (heap.nursery_max as Word) * 8);
+    let mut c = Copier::new(heap, route, surv, Pinned { map: &pinned, bounds }, &mut reached, selectors);
+    // SAFETY: the survivor spaces and the old blocks are distinct; the to-survivor space holds a
+    // whole nursery; the remembered objects are live objects outside the young generation.
+    unsafe {
+        for &r in roots {
+            *r = c.evacuate(*r);
+        }
+        // The remembered objects are old: what they reach is promoted directly, as GHC promotes
+        // eagerly.
+        c.force_old = true;
+        let is_young = |v: Word| v.wrapping_sub(young.0) < young.1;
+        for &obj in remembered {
+            let o = obj as *mut Word;
+            let (first, count) = heap::pointer_fields(*o);
+            let mut keep = false;
+            for i in first..first + count {
+                let f = o.add(i);
+                *f = c.evacuate(*f);
+                keep |= is_young(*f);
+            }
+            if keep {
+                still_young.push(obj);
+            }
+        }
+        c.scan(still_young, young);
+    }
+    let surv = ((c.surv_free - to) / 8) as usize;
+    c.finish();
     heap.pinned = pinned;
-    heap.hp = frees[1];
     heap.minor_collections += 1;
     // When most of the nursery survives (a program building a large structure), ageing it in
     // the survivor space only copies it twice: the next collection promotes it directly.
     if direct {
         heap.direct_left -= 1;
-    } else if 2 * frees[0] as Word > nursery.1 / 8 {
+    } else if 2 * surv > used {
         heap.direct_left = 1;
     }
-    static STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *STATS.get_or_init(|| std::env::var_os("HSC_GC_STATS").is_some()) {
+    if stats() {
+        let old = heap.old_live_words();
         eprintln!(
             "minor gc {}: survivors {} words, promoted {} words, old {} of {} words, remembered {} -> {}",
-            heap.minor_collections, frees[0], frees[1] - start, frees[1], heap.from.len(), remembered.len(), still_young.len()
+            heap.minor_collections,
+            surv,
+            old - start,
+            heap.old_words(),
+            heap.old_target,
+            remembered.len(),
+            still_young.len()
         );
     }
-    Some(frees[0])
+    surv
 }
 
 /// The pinned objects, with the range of their addresses (a quick test for most pointers).
@@ -342,46 +273,90 @@ struct Pinned<'a> {
     bounds: (Word, Word),
 }
 
-/// A destination of a copy: `cap` words at `dst`, filled up to `free`.
-#[derive(Clone, Copy)]
-struct Target {
-    dst: *mut Word,
-    cap: usize,
-    free: usize,
-}
-
-/// The state of one copy: the source ranges (`(base, bytes)`; empty ones have 0 bytes), the
-/// destination each source's objects go to, and the destinations.
+/// The state of one collection. Objects go to the survivor space (from `surv_free`, up to
+/// `surv_lim`) or to the old generation's last block (from `old_free`, up to `old_lim`; a new
+/// block is started when it is full), as `route` says for the flag of the block they are in.
 struct Copier<'a> {
-    src: [(Word, Word); 3],
-    to: [usize; 3],
-    targets: [Target; 2],
+    base: Word,
+    bytes: Word,
+    flags: *const u8,
+    route: [u8; 16],
+    surv_free: Word,
+    surv_lim: Word,
+    /// Where the Cheney scan of the survivor space is (it starts at the space's start).
+    surv_scan: Word,
+    old_free: Word,
+    old_lim: Word,
     /// Eager promotion: while the fields of an old object are scanned, what they reach goes to
-    /// target 1 (the old space), not the survivor space.
+    /// the old generation, not the survivor space.
     force_old: bool,
+    heap: &'a mut Heap,
+    /// Large objects reached whose fields are not scanned yet.
+    large_todo: Vec<Word>,
+    /// Where the Cheney scan of the old blocks is: the index in `heap.old`, and the address
+    /// (0: the start of that block).
+    scan_at: (usize, Word),
     pinned: Pinned<'a>,
     reached: &'a mut std::collections::HashSet<Word>,
     selectors: &'a SelectorTable,
 }
 
-impl Copier<'_> {
-    /// The target of the source range holding `v`, if any.
-    #[inline(always)]
-    fn target_of(&self, v: Word) -> Option<usize> {
-        if v.wrapping_sub(self.src[0].0) < self.src[0].1 {
-            Some(self.to[0])
-        } else if v.wrapping_sub(self.src[1].0) < self.src[1].1 {
-            Some(self.to[1])
-        } else if v.wrapping_sub(self.src[2].0) < self.src[2].1 {
-            Some(self.to[2])
-        } else {
-            None
+impl<'a> Copier<'a> {
+    fn new(
+        heap: &'a mut Heap,
+        route: [u8; 16],
+        surv: (Word, Word),
+        pinned: Pinned<'a>,
+        reached: &'a mut std::collections::HashSet<Word>,
+        selectors: &'a SelectorTable,
+    ) -> Copier<'a> {
+        let scan_at = if heap.old.is_empty() { (0, 0) } else { (heap.old.len() - 1, heap.old_free) };
+        Copier {
+            base: heap.region.base,
+            bytes: heap.region.bytes,
+            flags: heap.region.flags.as_ptr(),
+            route,
+            surv_free: surv.0,
+            surv_lim: surv.1,
+            surv_scan: surv.0,
+            old_free: heap.old_free,
+            old_lim: heap.old_lim,
+            force_old: false,
+            heap,
+            large_todo: Vec::new(),
+            scan_at,
+            pinned,
+            reached,
+            selectors,
         }
     }
 
+    /// Hands the old generation's allocation state back to the heap.
+    fn finish(self) {
+        self.heap.old_free = self.old_free;
+        self.heap.old_lim = self.old_lim;
+    }
+
+    /// Where the object at `v` goes (`R_*`).
     #[inline(always)]
-    fn in_src(&self, v: Word) -> bool {
-        self.target_of(v).is_some()
+    fn route(&self, v: Word) -> u8 {
+        let off = v.wrapping_sub(self.base);
+        if off < self.bytes {
+            // SAFETY: the flags have one byte per block of the region, and `off` is inside it.
+            self.route[(unsafe { *self.flags.add((off >> heap::BLOCK_SHIFT) as usize) } & 15) as usize]
+        } else {
+            R_OUT
+        }
+    }
+
+    /// An object that stays where it is: a large one is marked, a pinned one is noted as reached.
+    #[inline(always)]
+    unsafe fn keep_in_place(&mut self, v: Word, r: u8) {
+        if r == R_LARGE {
+            self.mark_large(v);
+        } else if r == R_OUT && v >= self.pinned.bounds.0 && v <= self.pinned.bounds.1 {
+            self.pin(v);
+        }
     }
 
     /// Copies the object `v` (if it is a pointer into the source space) into the destination,
@@ -389,15 +364,17 @@ impl Copier<'_> {
     /// unchanged. An indirection (an updated thunk) is replaced by what it points to.
     ///
     /// # Safety
-    /// As for `copy`.
+    /// `v` is a valid pointer word; source objects lie wholly in their blocks.
     #[inline(always)]
     unsafe fn evacuate(&mut self, v: Word) -> Word {
-        let Some(t) = self.target_of(v).map(|t| t | self.force_old as usize) else {
-            if v >= self.pinned.bounds.0 && v <= self.pinned.bounds.1 {
-                self.pin(v);
+        let r = self.route(v);
+        if r > R_OLD {
+            if r != R_NONE {
+                self.keep_in_place(v, r);
             }
             return v;
-        };
+        }
+        let t = r | self.force_old as u8;
         let from = v as *mut Word;
         let h = *from;
         let k = heap::kind_of(h);
@@ -417,17 +394,32 @@ impl Copier<'_> {
 
     #[inline(always)]
     unsafe fn copy_object(&mut self, from: *mut Word, h: Word) -> Word {
-        let t = self.target_of(from as Word).expect("internal: copying a non-source object") | self.force_old as usize;
-        self.copy_to(t, from, h)
+        let r = self.route(from as Word);
+        assert!(r <= R_OLD, "internal: copying a non-source object");
+        self.copy_to(r | self.force_old as u8, from, h)
     }
 
     #[inline(always)]
-    unsafe fn copy_to(&mut self, t: usize, from: *mut Word, h: Word) -> Word {
+    unsafe fn copy_to(&mut self, t: u8, from: *mut Word, h: Word) -> Word {
         let total = heap::total_words(h);
-        let t = &mut self.targets[t];
-        let at = t.free;
-        assert!(at + total <= t.cap, "internal: collector out of room");
-        let to = t.dst.add(at);
+        let bytes = (total as Word) * 8;
+        let at = if t == R_SURV {
+            let at = self.surv_free;
+            assert!(at + bytes <= self.surv_lim, "internal: collector out of room");
+            self.surv_free = at + bytes;
+            at
+        } else {
+            if self.old_free + bytes > self.old_lim || total > heap::LARGE_WORDS {
+                if total > heap::LARGE_WORDS {
+                    return self.copy_large(from, total);
+                }
+                self.next_block();
+            }
+            let at = self.old_free;
+            self.old_free = at + bytes;
+            at
+        };
+        let to = at as *mut Word;
         match total {
             2 => {
                 *to = h;
@@ -446,11 +438,126 @@ impl Copier<'_> {
             8 => *(to as *mut [Word; 8]) = *(from as *const [Word; 8]),
             _ => std::ptr::copy_nonoverlapping(from, to, total),
         }
-        t.free = at + total;
-        let new_addr = t.dst as Word + (at as Word) * 8;
         *from = kind::FORWARD as Word;
-        *from.add(1) = new_addr;
-        new_addr
+        *from.add(1) = at;
+        at
+    }
+
+    /// Starts a new old block for the copies.
+    #[cold]
+    #[inline(never)]
+    fn next_block(&mut self) {
+        self.heap.old_free = self.old_free;
+        self.heap.new_old_block();
+        self.old_free = self.heap.old_free;
+        self.old_lim = self.heap.old_lim;
+    }
+
+    /// A large object (found in a young space) is copied into a block group of its own, where it
+    /// stays from now on.
+    #[cold]
+    #[inline(never)]
+    unsafe fn copy_large(&mut self, from: *mut Word, total: usize) -> Word {
+        let (p, n) = self.heap.large_group(total, space::LARGE);
+        std::ptr::copy_nonoverlapping(from, p as *mut Word, total);
+        self.heap.large.push(p);
+        self.heap.large_blocks += n;
+        self.large_todo.push(p);
+        *from = kind::FORWARD as Word;
+        *from.add(1) = p;
+        p
+    }
+
+    /// Marks the large object at `v` (not reached before in this collection): it joins the old
+    /// generation's large objects, and its fields are to be scanned.
+    #[cold]
+    #[inline(never)]
+    fn mark_large(&mut self, v: Word) {
+        let b = self.heap.region.block_of(v).expect("large object");
+        debug_assert_eq!(self.heap.region.addr(b), v, "a large object starts its group");
+        let n = self.heap.region.used[b as usize];
+        self.heap.region.set_flags(b, n, space::LARGE);
+        self.heap.large.push(v);
+        self.heap.large_blocks += n as usize;
+        self.large_todo.push(v);
+    }
+
+    /// Evacuates the pointer fields of the object at `obj`; answers whether one of them points
+    /// into `young` afterwards.
+    #[inline(always)]
+    unsafe fn scan_object(&mut self, obj: *mut Word, h: Word, young: (Word, Word)) -> bool {
+        let (first, count) = heap::pointer_fields(h);
+        let mut keep = false;
+        for i in first..first + count {
+            let f = obj.add(i);
+            // The fields not scanned yet point into the sources (or outside them).
+            *f = self.evacuate(*f);
+            keep |= (*f).wrapping_sub(young.0) < young.1;
+        }
+        keep
+    }
+
+    /// Cheney scan: the objects copied (in the order they were copied: the survivor space and
+    /// the old blocks) and the large objects marked give up their pointers, which may copy more
+    /// objects. Objects in the old generation left pointing into `young` are pushed to
+    /// `still_young`.
+    unsafe fn scan(&mut self, still_young: &mut Vec<Word>, young: (Word, Word)) {
+        loop {
+            let mut progressed = false;
+            self.force_old = false;
+            while self.surv_scan < self.surv_free {
+                progressed = true;
+                let obj = self.surv_scan as *mut Word;
+                let h = *obj;
+                self.scan_object(obj, h, (0, 0));
+                self.surv_scan += (heap::total_words(h) as Word) * 8;
+            }
+            // What old objects reach is promoted.
+            self.force_old = true;
+            loop {
+                let (i, mut p) = self.scan_at;
+                if i >= self.heap.old.len() {
+                    break;
+                }
+                if p == 0 {
+                    p = self.heap.region.addr(self.heap.old[i]);
+                }
+                loop {
+                    let last = i + 1 == self.heap.old.len();
+                    let end = if last {
+                        self.old_free
+                    } else {
+                        let b = self.heap.old[i];
+                        self.heap.region.addr(b) + (self.heap.region.used[b as usize] as Word) * 8
+                    };
+                    if p >= end {
+                        break;
+                    }
+                    progressed = true;
+                    let obj = p as *mut Word;
+                    let h = *obj;
+                    if self.scan_object(obj, h, young) {
+                        still_young.push(p);
+                    }
+                    p += (heap::total_words(h) as Word) * 8;
+                }
+                if i + 1 == self.heap.old.len() {
+                    self.scan_at = (i, p);
+                    break;
+                }
+                self.scan_at = (i + 1, 0);
+            }
+            while let Some(p) = self.large_todo.pop() {
+                progressed = true;
+                let obj = p as *mut Word;
+                if self.scan_object(obj, *obj, young) {
+                    still_young.push(p);
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
     }
 
     /// Short-circuits a chain of selector thunks (bounded depth, cycle-safe) when each thunk's
@@ -458,7 +565,7 @@ impl Copier<'_> {
     /// resolved and forwarded, or `None` to fall back to copying `from` normally.
     ///
     /// # Safety
-    /// As for `copy`.
+    /// As for `evacuate`.
     #[inline(never)]
     unsafe fn evacuate_selector(&mut self, from: *mut Word) -> Option<Word> {
         let mut cur_ptr = from;
@@ -498,10 +605,9 @@ impl Copier<'_> {
             // Follow IND / FORWARD on the selected field (bounded to prevent IND cycles).
             let mut ind_ok = false;
             for _ in 0..8 {
-                if !self.in_src(target) {
-                    if target >= self.pinned.bounds.0 && target <= self.pinned.bounds.1 {
-                        self.pin(target);
-                    }
+                let r = self.route(target);
+                if r > R_OLD {
+                    self.keep_in_place(target, r);
                     *from = kind::FORWARD as Word;
                     *from.add(1) = target;
                     return Some(target);
@@ -558,7 +664,7 @@ impl Copier<'_> {
     /// An indirection at `from`: what it points to is evacuated, and it forwards there.
     ///
     /// # Safety
-    /// As for `copy`.
+    /// As for `evacuate`.
     #[inline(never)]
     unsafe fn indirection(&mut self, from: *mut Word) -> Word {
         let new_addr = self.evacuate(*from.add(1));
@@ -602,21 +708,22 @@ mod tests {
         let mut root = build_list(&mut heap, 50);
         // Garbage: a list nobody references.
         let _garbage = build_list(&mut heap, 500);
-        let before = heap.hp;
+        let before = heap.old_live_words();
         let mut roots = [root];
         collect(&mut heap, &mut roots, 0);
         root = roots[0];
-        assert!(heap.hp < before, "garbage was not reclaimed");
+        assert_eq!(heap.old_live_words(), 50 * 5, "garbage was not reclaimed");
+        assert!(before > 500 * 5);
         assert_eq!(sum_list(&heap, root), (0..50u64).sum());
         assert_eq!(heap.collections, 1);
     }
 
-    /// Allocates a 2-field CON in a raw buffer (a nursery) at word `*at`.
-    fn con_in(buf: &mut [Word], at: &mut usize, a: Word, b: Word) -> Word {
-        let p = buf.as_ptr() as Word + (*at as Word) * 8;
-        buf[*at] = heap::header(kind::CON, 2, 1);
-        buf[*at + 1] = a;
-        buf[*at + 2] = b;
+    /// Allocates a 2-field CON in the nursery at word `*at`.
+    fn con_in(heap: &Heap, at: &mut usize, a: Word, b: Word) -> Word {
+        let p = heap.nursery + (*at as Word) * 8;
+        heap.set_word(p, 0, heap::header(kind::CON, 2, 1));
+        heap.set_word(p, 1, a);
+        heap.set_word(p, 2, b);
         *at += 3;
         p
     }
@@ -625,21 +732,17 @@ mod tests {
     fn minor_collection_ages_then_promotes_and_keeps_remembered_targets() {
         let mut heap = Heap::new(4096);
         heap.set_nursery(256, 256);
-        let lo = heap.nursery.as_ptr() as Word;
-        let young = (lo, (heap.nursery.len() as Word) * 8);
         // An old REF that points to a young cell (it was remembered by the write barrier).
         let old_ref = heap.try_alloc(2, heap::header(kind::REF, 1, 0)).unwrap();
         let mut at = 0;
-        let leaf = con_in(&mut heap.nursery, &mut at, 0, 0);
-        let kept = con_in(&mut heap.nursery, &mut at, leaf, 0);
-        let rooted = con_in(&mut heap.nursery, &mut at, 0, 0);
-        let _garbage = con_in(&mut heap.nursery, &mut at, 0, 0);
+        let leaf = con_in(&heap, &mut at, 0, 0);
+        let kept = con_in(&heap, &mut at, leaf, 0);
+        let rooted = con_in(&heap, &mut at, 0, 0);
+        let _garbage = con_in(&heap, &mut at, 0, 0);
         heap.set_word(old_ref, 1, kept);
         let mut roots = [rooted];
         let mut still = Vec::new();
-        let to = (heap.surv_base(1) as *mut Word, 256);
-        let s0 = heap.surv_base(0);
-        let surv = collect_minor(&mut heap, (lo, (at as Word) * 8), (s0, 0), to, young, &slots_of(&mut roots), &[old_ref], &mut still, &SelectorTable::default()).unwrap();
+        let surv = collect_minor(&mut heap, 0, &slots_of(&mut roots), &[old_ref], &mut still, &SelectorTable::default());
         // The remembered object's referents are promoted eagerly (into the old space); the
         // rooted cell ages in the survivor space; the garbage is gone.
         let kept2 = heap.word(old_ref, 1);
@@ -648,12 +751,146 @@ mod tests {
         assert!(roots[0].wrapping_sub(heap.surv_base(1)) < 256 * 8, "rooted cell aged");
         assert!(still.is_empty(), "nothing old points into the young space");
         // The next minor collection promotes the aged cell.
+        heap.surv_cur = 1;
+        heap.surv_used = surv;
         let mut still = Vec::new();
-        let to = (heap.surv_base(0) as *mut Word, 256);
-        let s1 = heap.surv_base(1);
-        let surv = collect_minor(&mut heap, (lo, 0), (s1, (surv as Word) * 8), to, young, &slots_of(&mut roots), &[], &mut still, &SelectorTable::default()).unwrap();
+        let surv = collect_minor(&mut heap, 0, &slots_of(&mut roots), &[], &mut still, &SelectorTable::default());
         assert_eq!(surv, 0);
         assert!(heap.contains(roots[0]), "aged cell promoted");
+    }
+
+    #[test]
+    fn promotion_fills_block_after_block_and_old_objects_left_young_are_remembered() {
+        let mut heap = Heap::new(1 << 20);
+        let cells = 3 * heap::BLOCK_WORDS / 3 + 100;
+        heap.set_nursery(4 * cells, 4 * cells);
+        heap.direct_left = 1;
+        // A list of `cells` cells in the nursery, rooted at its head: promoted directly, over
+        // more than three blocks.
+        let mut at = 0;
+        let mut tail = 0;
+        for i in 0..cells {
+            tail = con_in(&heap, &mut at, i as Word, tail);
+        }
+        // An old object (remembered, though it points to nothing young yet).
+        let old_ref = heap.try_alloc(2, heap::header(kind::REF, 1, 0)).unwrap();
+        let mut roots = [tail];
+        let mut still = Vec::new();
+        collect_minor(&mut heap, 0, &slots_of(&mut roots), &[old_ref], &mut still, &SelectorTable::default());
+        assert!(heap.old.len() >= 4, "{} blocks", heap.old.len());
+        let (mut p, mut n) = (roots[0], cells);
+        while p != 0 {
+            assert!(heap.contains(p));
+            n -= 1;
+            assert_eq!(heap.word(p, 1), n as Word);
+            p = heap.word(p, 2);
+        }
+        assert_eq!(n, 0);
+        // Now an old object points to a young cell, and a root to another that refers to the
+        // first: the first is promoted (an old object reached it), the second ages, and the old
+        // object left pointing at nothing young is forgotten.
+        let mut at = 0;
+        let young = con_in(&heap, &mut at, 7, 0);
+        let aging = con_in(&heap, &mut at, young, 0);
+        heap.set_word(old_ref, 1, young);
+        let mut roots = [aging];
+        let mut still = Vec::new();
+        collect_minor(&mut heap, 6, &slots_of(&mut roots), &[old_ref], &mut still, &SelectorTable::default());
+        assert!(still.is_empty());
+        assert!(heap.contains(heap.word(old_ref, 1)));
+        assert!(!heap.contains(roots[0]), "aged in the survivor space");
+        assert_eq!(heap.word(roots[0], 1), heap.word(old_ref, 1));
+        let mut seen = 0;
+        heap.for_each_old(|_, _| seen += 1);
+        assert_eq!(seen, cells + 2);
+    }
+
+    #[test]
+    fn large_objects_stay_in_place_and_are_freed_when_unreachable() {
+        let mut heap = Heap::new(4096);
+        heap.set_nursery(1024, 1024);
+        let n = 3 * heap::BLOCK_WORDS;
+        let int = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
+        heap.set_word(int, 1, 5);
+        // An old large array holding the INT in every slot, and a garbage one.
+        let arr = heap.try_alloc(1 + n, heap::header(kind::ARRAY, n as u32, 0)).unwrap();
+        for i in 0..n {
+            heap.set_word(arr, 1 + i, int);
+        }
+        let dead = heap.try_alloc(1 + n, heap::header(kind::ARRAY, n as u32, 0)).unwrap();
+        for i in 0..n {
+            heap.set_word(dead, 1 + i, 0);
+        }
+        let free = heap.region.free_blocks;
+        let mut roots = [arr];
+        collect(&mut heap, &mut roots, 0);
+        assert_eq!(roots[0], arr, "not moved");
+        let int2 = heap.word(arr, 1);
+        assert_ne!(int2, int);
+        assert!((1..=n).all(|i| heap.word(arr, i) == int2) && heap.word(int2, 1) == 5);
+        assert_eq!(heap.large, vec![arr]);
+        assert_eq!(heap.region.flag(dead), heap::space::FREE);
+        assert!(heap.region.free_blocks >= free + 4, "the garbage array's blocks are free");
+        // A new large object is old at once, and remembered (as `Machine::alloc_object` does): a
+        // minor collection scans it, promoting what it holds, and never frees it, even when it is
+        // unreachable or reachable only from old objects the write barrier did not record (it
+        // is not in the nursery).
+        let mut at = 0;
+        let cell = con_in(&heap, &mut at, 0, 0);
+        let aged = con_in(&heap, &mut at, 0, 0);
+        let young = heap.alloc_large(1 + n, heap::header(kind::ARRAY, n as u32, 0));
+        for i in 0..n {
+            heap.set_word(young, 1 + i, cell);
+        }
+        heap.set_word(young, n, aged);
+        let lost = heap.alloc_large(1 + n, heap::header(kind::ARRAY, n as u32, 0));
+        for i in 0..n {
+            heap.set_word(lost, 1 + i, 0);
+        }
+        // An old REF pointing at it: storing a non-nursery value records nothing.
+        let old_ref = heap.try_alloc(2, heap::header(kind::REF, 1, 0)).unwrap();
+        heap.set_word(old_ref, 1, young);
+        let mut roots = [aged];
+        let mut still = Vec::new();
+        collect_minor(&mut heap, 6, &slots_of(&mut roots), &[young, lost], &mut still, &SelectorTable::default());
+        assert_eq!(heap.word(old_ref, 1), young);
+        assert_eq!(heap.region.flag(young), heap::space::LARGE);
+        assert_eq!(heap.region.flag(lost), heap::space::LARGE, "only a major collection frees it");
+        let cell2 = heap.word(young, 1);
+        assert!(heap.contains(cell2), "the referent was promoted");
+        assert!((1..n).all(|i| heap.word(young, i) == cell2));
+        assert_eq!(heap.word(young, n), roots[0]);
+        assert!(roots[0].wrapping_sub(heap.surv_base(1)) < 4096 * 8, "the rooted cell aged");
+        assert_eq!(still, vec![young], "the large object refers to a young one");
+        // More minor collections leave it alone.
+        for _ in 0..3 {
+            collect_minor(&mut heap, 0, &[], &[], &mut Vec::new(), &SelectorTable::default());
+            assert_eq!(heap.region.flag(young), heap::space::LARGE);
+        }
+        assert_eq!(heap.large.len(), 3);
+        // A major collection frees the unreachable one, and keeps the one the REF holds.
+        heap.surv_cur = 1;
+        heap.surv_used = 0;
+        let mut r = [old_ref, arr];
+        collect(&mut heap, &mut r, 0);
+        assert_eq!(heap.region.flag(lost), heap::space::FREE);
+        assert_eq!(heap.word(r[0], 1), young);
+        assert_eq!(heap.large.len(), 2);
+        let young_root = heap.word(young, n);
+        // A large object in the nursery is copied into a group of its own once.
+        let small = heap::LARGE_WORDS + 10;
+        let nb = heap.nursery;
+        heap.set_word(nb, 0, heap::header(kind::ARRAY, (small - 1) as u32, 0));
+        for i in 1..small {
+            heap.set_word(nb, i, 0);
+        }
+        let mut roots = [nb, young, young_root, arr];
+        collect(&mut heap, &mut roots, 0);
+        assert!(heap.contains(roots[2]) && heap.word(roots[1], n) == roots[2]);
+        assert_eq!(heap.region.flag(roots[0]), heap::space::LARGE);
+        assert_eq!((roots[1], roots[3]), (young, arr), "large objects stay put");
+        assert_eq!(heap.large.len(), 3);
+        assert_eq!(heap.word(heap.word(roots[1], 1), 0), heap::header(kind::CON, 2, 1));
     }
 
     #[test]
@@ -669,13 +906,23 @@ mod tests {
     }
 
     #[test]
-    fn growth_when_the_new_space_is_too_small() {
+    fn many_blocks_are_copied_and_the_old_ones_freed() {
         let mut heap = Heap::new(64);
-        let root = build_list(&mut heap, 10);
+        let root = build_list(&mut heap, 20 * heap::BLOCK_WORDS / 5);
+        let _garbage = build_list(&mut heap, 20 * heap::BLOCK_WORDS / 5);
+        let blocks = heap.old.len();
+        assert!(blocks >= 40);
         let mut roots = [root];
         collect(&mut heap, &mut roots, 1000);
-        assert!(heap.from.len() >= 1000);
-        assert_eq!(sum_list(&heap, roots[0]), (0..10u64).sum());
+        assert!(heap.old.len() <= blocks / 2 + 1, "{} blocks", heap.old.len());
+        assert_eq!(heap.old_target, 3 * heap.old_live_words());
+        assert_eq!(sum_list(&heap, roots[0]), (0..(20 * heap::BLOCK_WORDS / 5) as u64).sum());
+        assert!(heap.region.free_blocks >= blocks / 2);
+        // Again: the freed blocks are reused.
+        let touched = heap.region.touched_blocks();
+        collect(&mut heap, &mut roots, 0);
+        assert_eq!(heap.region.touched_blocks(), touched);
+        assert_eq!(sum_list(&heap, roots[0]), (0..(20 * heap::BLOCK_WORDS / 5) as u64).sum());
     }
 
     #[test]
@@ -705,7 +952,7 @@ mod tests {
         assert_eq!(heap.word(int, 1), 42);
         assert_eq!(heap.word(selfish, 1), selfish);
         // The pair, the INT and the self-indirection: 7 words, nothing copied twice.
-        assert_eq!(heap.hp, 7);
+        assert_eq!(heap.old_live_words(), 7);
     }
 
     #[test]
@@ -745,12 +992,12 @@ mod tests {
 
         let _ = outer_sel;
         let mut roots = [sel2];
-        collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, &table, (0, 0), (0, 0));
+        collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, &table);
         let r = roots[0];
         assert_eq!(heap::kind_of(heap.word(r, 0)), kind::INT);
         assert_eq!(heap.word(r, 1), 99);
         // Only the 2-word INT remains live: both pairs, both selector thunks, and the 200-element list were reclaimed!
-        assert_eq!(heap.hp, 2);
+        assert_eq!(heap.old_live_words(), 2);
     }
 
     #[test]
@@ -776,7 +1023,7 @@ mod tests {
 
         let table = SelectorTable::new(&[(sel_code, 1, 1)]);
         let mut roots = [cyc_sel, wrong_sel];
-        collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, &table, (0, 0), (0, 0));
+        collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, &table);
         assert_eq!(heap::kind_of(heap.word(roots[0], 0)), kind::THUNK);
         assert_eq!(heap::kind_of(heap.word(roots[1], 0)), kind::THUNK);
     }
