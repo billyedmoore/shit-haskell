@@ -77,6 +77,7 @@ const VALUE_FLAGS: &[&str] = &[
     "-framework", "-framework-path", "-unit", "-hidden-module", "-reexported-module", "-this-component-id",
     "-instantiated-with", "-component-id", "-package-name", "-ghcversion-file", "-pgmc", "-pgma", "-pgml", "-pgmP",
     "-pgmF", "-pgmlo", "-pgmlc", "-pgmi", "-pgmar", "-pgmranlib", "-pgmdll", "-pgmwindres", "-pgmlibtool", "-pgmc-supports-no-pie",
+    "-pgmcxx", "-pgmL", "-pgms", "-pgmlm", "-pgmotool", "-pgminstall_name_tool", "-pgmJSP", "-pgmCmmP",
     "-dep-suffix", "-dep-makefile", "-include-pkg-deps", "-exclude-module", "-fplugin", "-fplugin-opt", "-plugin-package",
     "-plugin-package-id", "-ddump-file-prefix", "-hpcdir", "-dumpdir", "-jsem",
 ];
