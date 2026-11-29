@@ -36,13 +36,20 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.event.inputs.ref }}
           persist-credentials: false
+      # The measuring tool comes from the workflow's own commit, so older commits can be measured.
+      - uses: actions/checkout@v4
+        with:
+          path: tooling
+          sparse-checkout: tools
+          persist-credentials: false
       - name: Rust toolchain
         run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
       - name: GHC
         uses: haskell-actions/setup@v2
         with:
           ghc-version: '9.12.2'
-          cabal-version: 'latest'
+          # Pinned: older hsc commits do not take the -pgmcxx flag newer cabal passes.
+          cabal-version: '3.16.0.0'
       - uses: Swatinem/rust-cache@v2
       - name: Build hsc
         run: cargo build --release -p hsc
@@ -55,13 +62,13 @@ jobs:
             rw/store-hsc
             rw/shellcheck
             ~/.cabal/packages
-          key: shellcheck-builds-v1-${{ github.run_id }}
-          restore-keys: shellcheck-builds-v1-
+          key: shellcheck-builds-v2-${{ github.run_id }}
+          restore-keys: shellcheck-builds-v2-
       - name: Build and time ShellCheck (hsc against GHC)
         env:
           HSC_LIBDIR: ${{ github.workspace }}/libs
         run: >-
-          python3 tools/realworld.py --hsc target/release/hsc --work rw --runs 5 --build-timeout 15000
+          python3 tooling/tools/realworld.py --hsc target/release/hsc --work rw --runs 5 --build-timeout 15000
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save ShellCheck builds
         # Saved after every successful run (a new key each time; old entries age out), so the
@@ -74,7 +81,7 @@ jobs:
             rw/store-hsc
             rw/shellcheck
             ~/.cabal/packages
-          key: shellcheck-builds-v1-${{ github.run_id }}
+          key: shellcheck-builds-v2-${{ github.run_id }}
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@v4
