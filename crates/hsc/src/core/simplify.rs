@@ -8720,10 +8720,13 @@ fn by_value(c: &mut Core, strict: &HashMap<String, Vec<bool>>, fresh: &mut u64) 
             by_value(body, strict, fresh);
             // A thunk the body certainly evaluates (through the strict functions it calls) is
             // evaluated first instead of allocated: `let y = acc * 3 + x in g (f y x)` with `f`
-            // strict in its first argument and `g` in its.
+            // strict in its first argument and `g` in its. A binding the body calls is a
+            // function (an IO or ST action): it is left for the simplifier to inline at its call
+            // (evaluating it first only builds the closure).
             if let [(x, e)] = &binds[..] {
                 if !matches!(e, Core::Lam(..) | Core::Con(..) | Core::Lit(_) | Core::Var(_))
                     && !mentions(e, x)
+                    && !app_head_mentions(body, x)
                     && forced(body, strict).contains(x.as_str())
                 {
                     let Core::Let(mut bs, body) = take(c) else { unreachable!() };
@@ -8953,6 +8956,10 @@ mod rule_tests {
         let lazy: HashMap<String, Vec<bool>> = [("T.f".to_string(), vec![false])].into();
         let mut e = mk();
         by_value(&mut e, &lazy, &mut fresh);
+        assert!(matches!(e, Core::Let(..)), "{e:?}");
+        // A binding the body calls (an action `k s`) is left to be inlined at its call.
+        let mut e = Core::Let(vec![("k".into(), app(v("T.g"), vec![v("a")]))], Box::new(app(v("k"), vec![v("s")])));
+        by_value(&mut e, &strict, &mut fresh);
         assert!(matches!(e, Core::Let(..)), "{e:?}");
         // Used before a user error only on one branch: stays a let.
         let mut e = Core::Let(
