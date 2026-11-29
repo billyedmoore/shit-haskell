@@ -8627,6 +8627,26 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
         }
         Core::Let(binds, body) => {
             (out, fails) = forced_d(body, strict, bottom);
+            // A binding the body certainly evaluates is evaluated with it, and so is what its
+            // right-hand side certainly evaluates (`let y = acc + x in g y`: `acc` too). A
+            // binding of the group, or one its right-hand side mentions, is left out: a cycle.
+            let mut done: Vec<bool> = vec![false; binds.len()];
+            loop {
+                let mut more = false;
+                for (i, (x, r)) in binds.iter().enumerate() {
+                    if done[i] || !out.contains(x) || binds.iter().any(|(y, _)| mentions(r, y)) {
+                        continue;
+                    }
+                    done[i] = true;
+                    more = true;
+                    let (f, rf) = forced_d(r, strict, bottom);
+                    out.extend(f);
+                    fails |= rf;
+                }
+                if !more {
+                    break;
+                }
+            }
             for (x, _) in binds {
                 out.remove(x);
             }
@@ -8698,6 +8718,21 @@ fn by_value(c: &mut Core, strict: &HashMap<String, Vec<bool>>, fresh: &mut u64) 
         Core::Let(binds, body) => {
             binds.iter_mut().for_each(|(_, r)| by_value(r, strict, fresh));
             by_value(body, strict, fresh);
+            // A thunk the body certainly evaluates (through the strict functions it calls) is
+            // evaluated first instead of allocated: `let y = acc * 3 + x in g (f y x)` with `f`
+            // strict in its first argument and `g` in its.
+            if let [(x, e)] = &binds[..] {
+                if !matches!(e, Core::Lam(..) | Core::Con(..) | Core::Lit(_) | Core::Var(_))
+                    && !mentions(e, x)
+                    && forced(body, strict).contains(x.as_str())
+                {
+                    let Core::Let(mut bs, body) = take(c) else { unreachable!() };
+                    let (x, e) = bs.pop().expect("one binding");
+                    *fresh += 1;
+                    *c = Core::Case(Box::new(e), x, vec![Alt::Default(*body)]);
+                }
+            }
+            return;
         }
         Core::Case(s, _, alts) => {
             by_value(s, strict, fresh);
@@ -8883,6 +8918,56 @@ mod rule_tests {
             matches!(body.as_ref(), Core::Case(..)),
             "expected let to float inside case alt: {body:?}",
         );
+    }
+
+    #[test]
+    fn demand_flows_through_let_bindings() {
+        // let y = <+# acc x> in T.f y: with `T.f` strict, `acc` and `x` are certainly evaluated.
+        let e = Core::Let(
+            vec![("y".into(), Core::Prim("+#".into(), vec![v("acc"), v("x")]))],
+            Box::new(app(v("T.f"), vec![v("y")])),
+        );
+        let strict: HashMap<String, Vec<bool>> = [("T.f".to_string(), vec![true])].into();
+        let f = forced(&e, &strict);
+        assert!(f.contains("acc") && f.contains("x") && !f.contains("y"), "{f:?}");
+        // A lazy callee demands nothing of the binding.
+        assert!(!forced(&e, &HashMap::new()).contains("acc"));
+        // A recursive binding is not looked through.
+        let r = Core::Let(
+            vec![("y".into(), Core::Con("T.C".into(), vec![v("y"), v("acc")]))],
+            Box::new(Core::Case(Box::new(v("y")), "b".into(), vec![Alt::Default(v("y"))])),
+        );
+        assert!(!forced(&r, &HashMap::new()).contains("acc"));
+    }
+
+    #[test]
+    fn strict_lets_become_cases_and_lazy_ones_stay() {
+        // let y = T.g a in T.f y  (f strict): y is evaluated first.
+        let mk = || Core::Let(vec![("y".into(), app(v("T.g"), vec![v("a")]))], Box::new(app(v("T.f"), vec![v("y")])));
+        let strict: HashMap<String, Vec<bool>> = [("T.f".to_string(), vec![true])].into();
+        let mut e = mk();
+        let mut fresh = 0;
+        by_value(&mut e, &strict, &mut fresh);
+        assert!(matches!(&e, Core::Case(s, b, _) if b == "y" && matches!(&**s, Core::App(..))), "{e:?}");
+        // f lazy in its argument: the binding stays a let.
+        let lazy: HashMap<String, Vec<bool>> = [("T.f".to_string(), vec![false])].into();
+        let mut e = mk();
+        by_value(&mut e, &lazy, &mut fresh);
+        assert!(matches!(e, Core::Let(..)), "{e:?}");
+        // Used before a user error only on one branch: stays a let.
+        let mut e = Core::Let(
+            vec![("y".into(), app(v("T.g"), vec![v("a")]))],
+            Box::new(Core::Case(
+                Box::new(v("c")),
+                "b".into(),
+                vec![
+                    Alt::Con(TRUE.into(), vec![], app(v("T.f"), vec![v("y")])),
+                    Alt::Default(app(v("GHC.Internal.Err.error"), vec![v("d"), Core::Lit(Lit::Str("no".into()))])),
+                ],
+            )),
+        );
+        by_value(&mut e, &strict, &mut fresh);
+        assert!(matches!(e, Core::Let(..)), "{e:?}");
     }
 
     #[test]
