@@ -8653,10 +8653,12 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
         }
         // After an effect (a primitive with one, or an application answering a pair, as IO
         // actions do), what the continuation evaluates is not certain to be evaluated: it may
-        // raise or loop first. Only the scrutinee counts (GHC's "IO hack").
+        // raise or loop first. Only the scrutinee counts (GHC's "IO hack"). The effect may sit
+        // under the bindings and evaluated arguments a call by value puts before it
+        // (`case (case g z as v of _ -> act v s) of (s', r) -> k`).
         Core::Case(s, _, alts)
-            if matches!(&**s, Core::Prim(p, _) if !STRICT_PRIMS.contains(&p.as_str()))
-                || (matches!(&**s, Core::App(..))
+            if matches!(effect_form(s), Core::Prim(p, _) if !STRICT_PRIMS.contains(&p.as_str()))
+                || (matches!(effect_form(s), Core::App(..))
                     && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if k == "Builtin.(,)"))) =>
         {
             (out, fails) = forced_d(s, strict, bottom);
@@ -8707,6 +8709,21 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
     (out, fails)
 }
 
+/// The expression a scrutinee answers with, under the bindings and evaluated arguments put
+/// before it (`let`s, and `case e as v of _ -> ..` with a single default alternative).
+fn effect_form(mut e: &Core) -> &Core {
+    loop {
+        match e {
+            Core::Let(_, b) => e = b,
+            Core::Case(_, _, alts) if matches!(&alts[..], [Alt::Default(_)]) => {
+                let [Alt::Default(b)] = &alts[..] else { unreachable!() };
+                e = b;
+            }
+            _ => return e,
+        }
+    }
+}
+
 fn by_value(c: &mut Core, strict: &HashMap<String, Vec<bool>>, fresh: &mut u64) {
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => return,
@@ -8716,6 +8733,16 @@ fn by_value(c: &mut Core, strict: &HashMap<String, Vec<bool>>, fresh: &mut u64) 
         }
         Core::Lam(_, b) => by_value(b, strict, fresh),
         Core::Let(binds, body) => {
+            // What the body certainly evaluates, taken before its calls are rewritten.
+            let strict_binder = match &binds[..] {
+                [(x, e)] => {
+                    !matches!(e, Core::Lam(..) | Core::Con(..) | Core::Lit(_) | Core::Var(_))
+                        && !mentions(e, x)
+                        && !app_head_mentions(body, x)
+                        && forced(body, strict).contains(x.as_str())
+                }
+                _ => false,
+            };
             binds.iter_mut().for_each(|(_, r)| by_value(r, strict, fresh));
             by_value(body, strict, fresh);
             // A thunk the body certainly evaluates (through the strict functions it calls) is
@@ -8723,17 +8750,11 @@ fn by_value(c: &mut Core, strict: &HashMap<String, Vec<bool>>, fresh: &mut u64) 
             // strict in its first argument and `g` in its. A binding the body calls is a
             // function (an IO or ST action): it is left for the simplifier to inline at its call
             // (evaluating it first only builds the closure).
-            if let [(x, e)] = &binds[..] {
-                if !matches!(e, Core::Lam(..) | Core::Con(..) | Core::Lit(_) | Core::Var(_))
-                    && !mentions(e, x)
-                    && !app_head_mentions(body, x)
-                    && forced(body, strict).contains(x.as_str())
-                {
-                    let Core::Let(mut bs, body) = take(c) else { unreachable!() };
-                    let (x, e) = bs.pop().expect("one binding");
-                    *fresh += 1;
-                    *c = Core::Case(Box::new(e), x, vec![Alt::Default(*body)]);
-                }
+            if strict_binder {
+                let Core::Let(mut bs, body) = take(c) else { unreachable!() };
+                let (x, e) = bs.pop().expect("one binding");
+                *fresh += 1;
+                *c = Core::Case(Box::new(e), x, vec![Alt::Default(*body)]);
             }
             return;
         }
@@ -8941,6 +8962,31 @@ mod rule_tests {
             Box::new(Core::Case(Box::new(v("y")), "b".into(), vec![Alt::Default(v("y"))])),
         );
         assert!(!forced(&r, &HashMap::new()).contains("acc"));
+    }
+
+    #[test]
+    fn nothing_after_an_effect_is_certain_even_under_evaluated_arguments() {
+        // case (case T.g z as v of _ -> T.act v s) of (s', r) -> k: only `z` (and the action)
+        // count, not `k`, which runs after the effect.
+        let e = Core::Case(
+            Box::new(Core::Case(
+                Box::new(app(v("T.g"), vec![v("z")])),
+                "v".into(),
+                vec![Alt::Default(app(v("T.act"), vec![v("v"), v("s")]))],
+            )),
+            "b".into(),
+            vec![Alt::Con("Builtin.(,)".into(), vec!["s1".into(), "r".into()], v("k"))],
+        );
+        let strict: HashMap<String, Vec<bool>> = [("T.g".to_string(), vec![true])].into();
+        let f = forced(&e, &strict);
+        assert!(f.contains("z") && !f.contains("k"), "{f:?}");
+        // The same before the call is rewritten.
+        let e = Core::Case(
+            Box::new(app(v("T.act"), vec![app(v("T.g"), vec![v("z")]), v("s")])),
+            "b".into(),
+            vec![Alt::Con("Builtin.(,)".into(), vec!["s1".into(), "r".into()], v("k"))],
+        );
+        assert!(!forced(&e, &strict).contains("k"));
     }
 
     #[test]
