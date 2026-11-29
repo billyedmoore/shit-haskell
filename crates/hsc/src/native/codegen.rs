@@ -48,6 +48,11 @@ pub mod frame {
     /// A body's frame. Its size word is `words | raw << 32`: the lowest `raw` of its `words` hold
     /// raw (unboxed) numbers, the rest pointers. The same encoding gives the words at the top of
     /// the stack that the runtime is told about (`mach::TOP`).
+    ///
+    /// A return pushed while the body already has words pushed (a nested case) gives size 0, or
+    /// raw words only (`preserve_rcx`): only the body's own frame names its pointer words. The
+    /// runtime's clean-stack barrier (`machine::CLEAN_DEPTH`) relies on this to tell a body's
+    /// frame, which nothing writes while it is suspended, from a nested case's.
     pub const BODY: u64 = 1;
 
     /// The words of a body frame (or of the top of the stack), from its size word.
