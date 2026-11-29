@@ -194,6 +194,9 @@ pub struct Gen {
     body_names: Vec<(String, String)>,
     /// The name of the body being generated.
     current_name: String,
+    /// HSC_ALLOC_SITES (at compile time): the constructor allocation sites counted, as
+    /// "body constructor" (see `count_site`).
+    sites: Vec<String>,
     /// Self-tail-loop metadata for the body being generated: `(entry_label, loop_label, stack_arity)`.
     current_self: Option<(String, String, u32)>,
     /// Bitmask of stack parameter slots (`1 << k`, `1 <= k <= arity`) in a self-looping function
@@ -558,6 +561,7 @@ impl Gen {
             pending: Vec::new(),
             body_names: Vec::new(),
             current_name: String::new(),
+            sites: Vec::new(),
             current_self: None,
             self_dead_state_params: 0,
             loop_known_kinds: Vec::new(),
@@ -1054,6 +1058,20 @@ impl Gen {
             }
         }
         let _ = writeln!(g.out, "    .p2align 3\n    .globl hsc_nbodies\nhsc_nbodies:\n    .quad {bodies_count}");
+        // HSC_ALLOC_SITES: the counted allocation sites, [count, then (name pointer, length) each],
+        // and their counters (found by name at exit, `machine::alloc_census`).
+        let sites = std::mem::take(&mut g.sites);
+        if !sites.is_empty() {
+            let _ = writeln!(g.out, "    .pushsection .data.rel.ro,\"aw\",@progbits\n    .p2align 3\n    .globl hsc_site_table\nhsc_site_table:\n    .quad {}", sites.len());
+            for (i, n) in sites.iter().enumerate() {
+                let _ = writeln!(g.out, "    .quad hsc_site_name{i}, {}", n.len());
+            }
+            for (i, n) in sites.iter().enumerate() {
+                let _ = writeln!(g.out, "hsc_site_name{i}:\n    .ascii \"{}\"", escape(n));
+            }
+            g.out.push_str("    .popsection\n");
+            let _ = writeln!(g.out, "    .pushsection .bss\n    .p2align 3\n    .globl hsc_site_counts\nhsc_site_counts:\n    .zero {n}\n    .globl hsc_site_upd\nhsc_site_upd:\n    .zero {n}\n    .popsection", n = 8 * sites.len());
+        }
         // The bindings the runtime uses: [name_off: u32, name_len: u32, global_idx: u32].
         let rts: Vec<(&str, u32)> =
             super::RTS_GLOBALS.iter().filter_map(|n| prog.index.get(*n).map(|i| (*n, *i))).collect();
@@ -4368,6 +4386,8 @@ impl Gen {
                     self.emit(&format!("leaq {label}(%rip), %r14"));
                 } else {
                     self.alloc(1 + args.len(), p);
+                    self.count_site("ret", name);
+                    self.count_ret_to_update(p);
                     self.emit(&format!("movabsq ${}, %rcx", header(CON, args.len() as u64, id as u64)));
                     self.emit("movq %rcx, (%rax)");
                     for (i, a) in args.iter().enumerate() {
@@ -4514,6 +4534,7 @@ impl Gen {
                         SBind::Closure(c) => self.fill_closure(c, base, p),
                         SBind::Con(_, args) if args.is_empty() => {}
                         SBind::Con(name, args) => {
+                            self.count_site("let", name);
                             let id = self.con_id(name);
                             let hdr = header(CON, args.len() as u64, id as u64);
                             let _ = writeln!(self.out, "    movabsq ${hdr}, %rcx");
@@ -4548,6 +4569,8 @@ impl Gen {
                     let _ = writeln!(self.out, "    leaq {lbl}(%rip), %r14");
                     self.ret(p);
                 } else if let Some((name, args)) = fuse_con {
+                    self.count_site("ret", name);
+                    self.count_ret_to_update(p);
                     let id = self.con_id(name);
                     let hdr = header(CON, args.len() as u64, id as u64);
                     let _ = writeln!(self.out, "    movabsq ${hdr}, %rcx");
@@ -6575,6 +6598,34 @@ impl Gen {
 
     /// Allocates `words` words into %rax. A full heap calls the collector out-of-line in `cold_out`
     /// with the frame as it is, preserving any live `CACHE_REGS` across the cold GC path.
+    /// HSC_ALLOC_SITES=1 when compiling: counts each run of this constructor allocation in a
+    /// counter of its own (`hsc_site_counts`), reported at exit with HSC_ALLOC_CENSUS. The
+    /// counter's `incq` changes the flags: it is emitted where they are not live (after `alloc`).
+    /// `how` is "ret" for a constructor the body returns, "let" for one it binds.
+    fn count_site(&mut self, how: &str, con: &str) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("HSC_ALLOC_SITES").is_some()) {
+            return;
+        }
+        let i = self.sites.len();
+        self.sites.push(format!("{} {how} {con}", self.current_name));
+        let _ = writeln!(self.out, "    incq hsc_site_counts+{}(%rip)", 8 * i);
+    }
+
+    /// HSC_ALLOC_SITES: for the site just counted, also counts the runs that return to an update
+    /// frame (a thunk's), in `hsc_site_upd` (uses `%rcx` and the flags).
+    fn count_ret_to_update(&mut self, p: Pos) {
+        if self.sites.is_empty() || !std::env::var_os("HSC_ALLOC_SITES").is_some() {
+            return;
+        }
+        if p.mode != Mode::Tail || p.pushed != 0 {
+            return;
+        }
+        let i = self.sites.len() - 1;
+        let skip = self.label("site");
+        let _ = writeln!(self.out, "    leaq hsc_upd_ret(%rip), %rcx\n    cmpq %rcx, {}(%rbp)\n    jne {skip}\n    incq hsc_site_upd+{}(%rip)\n{skip}:", 8 * p.f.s as i64, 8 * i);
+    }
+
     fn alloc(&mut self, words: usize, p: Pos) {
         // Every object has at least two words (the collector relies on it).
         let words = words.max(2);
@@ -6603,6 +6654,7 @@ impl Gen {
         let code = self.label("c");
         self.pending.push((code.clone(), c.clone(), format!("{}/closure", self.current_name)));
         let size = (c.captures.len() as u64 + 1).max(1);
+        self.count_site(if c.arity > 0 { "fun" } else { "thunk" }, &format!("{}w", size + 1));
         let hdr = if c.arity > 0 {
             closure_header(FUN, size, c.raw_captures as u64, c.arity as u64)
         } else {
@@ -7938,6 +7990,7 @@ impl Gen {
         if read {
             let pair = self.con_id("Builtin.(,)");
             self.alloc(3, p);
+            self.count_site("ret", "Builtin.(,) of readMutVar#");
             self.emit(&format!("movabsq ${}, %rcx", header(CON, 2, pair as u64)));
             self.emit("movq %rcx, (%rax)");
             self.emit("movq $0, 8(%rax)");

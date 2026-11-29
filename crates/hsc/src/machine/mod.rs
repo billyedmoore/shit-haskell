@@ -1184,6 +1184,40 @@ mod alloc_census {
         for (name, n, w) in rows.into_iter().take(top.max(1)) {
             eprintln!("  {w} words, {n} objects: {name}");
         }
+        sites(top.max(1));
+    }
+
+    extern "C" {
+        fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    }
+
+    /// The allocation sites (constructors and closures) a program compiled with HSC_ALLOC_SITES=1 counted
+    /// (`hsc_site_table`, `hsc_site_counts`, from the code generator's `count_site`), most first.
+    fn sites(top: usize) {
+        // SAFETY: looks up the program's own exported symbols (null handle: the default scope).
+        let (table, counts, upd) = unsafe {
+            let find = |n: &std::ffi::CStr| dlsym(std::ptr::null_mut(), n.as_ptr()) as *const u64;
+            (find(c"hsc_site_table"), find(c"hsc_site_counts"), find(c"hsc_site_upd"))
+        };
+        if table.is_null() || counts.is_null() || upd.is_null() {
+            return;
+        }
+        // SAFETY: the table is `[n, (name pointer, length) * n]` and the counters `[u64; n]`.
+        let mut rows: Vec<(u64, u64, String)> = unsafe {
+            let n = *table as usize;
+            (0..n)
+                .map(|i| {
+                    let name = std::slice::from_raw_parts(*table.add(1 + 2 * i) as *const u8, *table.add(2 + 2 * i) as usize);
+                    (*counts.add(i), *upd.add(i), String::from_utf8_lossy(name).into_owned())
+                })
+                .collect()
+        };
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        let all: u64 = rows.iter().map(|r| r.0).sum();
+        eprintln!("allocation sites: {all} objects");
+        for (n, u, name) in rows.into_iter().take(top) {
+            eprintln!("  {n} objects ({u} to an update frame): {name}");
+        }
     }
 }
 
