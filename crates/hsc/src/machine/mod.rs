@@ -496,6 +496,12 @@ impl Machine {
         stack_walk(self.sp, self.top, &mut locs, old_slot, (0, 0), generational.then_some(&mut split));
         let stack_end = locs.len();
         let mut new_slot = 0;
+        // A shallow stack gets no barrier: walking it costs little.
+        if old_slot == 0 && stack_end - stack_start < CLEAN_MIN_SLOTS {
+            split.places.clear();
+        }
+        // The slots from here to the stack's end are the ones below the shallowest place.
+        let below = split.places.first().map_or(stack_end, |&(_, at)| at);
         // The collector updates the root locations in place.
         let roots = &locs[..];
         if self.heap.nursery.is_empty() {
@@ -530,11 +536,12 @@ impl Machine {
                         self.heap.nursery_words = words / 2;
                     }
                     // The young objects are the survivors now (the nursery is empty): the slots
-                    // from `first` to the stack's end (deepest last) refer to none of them.
+                    // from `first` to the stack's end (deepest last) refer to none of them. Only
+                    // the slots below the shallowest place are looked at.
                     let (lo, bytes) = (to_surv.0 as Word, (to_surv.1 as Word) * 8);
                     let mut first = stack_end;
                     // SAFETY: each location is a live slot the collector was given.
-                    while first > stack_start && unsafe { *locs[first - 1] }.wrapping_sub(lo) >= bytes {
+                    while first > below && unsafe { *locs[first - 1] }.wrapping_sub(lo) >= bytes {
                         first -= 1;
                     }
                     new_slot = split.places.iter().find(|&&(_, at)| at >= first).map_or(0, |&(slot, _)| slot);
@@ -779,6 +786,10 @@ pub fn stack_roots(sp: Word, top: Word, out: &mut Vec<*mut Word>) {
 /// through it rare (one frame at a time, a stack popped and pushed again between collections
 /// made the program slower).
 const CLEAN_DEPTH: Word = 4096;
+
+/// Pointer slots, at least, that the walk of a stack with no barrier finds for one to be put on
+/// it: on a shallower stack the walk costs little, and the barrier's work would not pay.
+const CLEAN_MIN_SLOTS: usize = 1 << 16;
 
 /// Places for the clean-stack barrier, found by `stack_walk`, shallowest first: return-address
 /// slots whose frame above is a body's frame with pointer words, `depth` words or more apart
