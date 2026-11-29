@@ -3988,8 +3988,10 @@ impl Simp<'_> {
         }
         let fire = match scrut {
             None => true,
+            // A constructor of atoms only: one with other fields is let-bound, and a case of it
+            // no longer reduces where the parameter is used twice (`local_known` holds atoms).
             Some(Trigger::KnownCon(i)) => match args.get(*i) {
-                Some(Core::Con(..)) => true,
+                Some(Core::Con(_, fields)) => fields.iter().all(is_atom),
                 Some(Core::Var(v)) => self.local_known.contains_key(v.as_str()) || self.known.contains_key(v.as_str()),
                 _ => false,
             },

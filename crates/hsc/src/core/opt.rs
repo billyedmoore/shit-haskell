@@ -369,6 +369,55 @@ fn drop_aliases(c: &mut Core, resolved: &HashMap<String, String>) {
     }
 }
 
+/// The sized `Int8#`..`Word64#` operations that are their full-width base operation (a sized
+/// value is held extended to the full width): comparisons, `quotRem`, the 64-bit aliases, and
+/// the widening conversions (`word8ToWord#` keeps the value). Renamed to the base operation,
+/// they are folded, known strict and compiled inline like it, instead of each call going to the
+/// runtime by name (aeson's escaping compares every output byte as a `Word8`).
+pub fn base_sized_prims(binds: &mut [TopBind]) {
+    fn base(name: &str) -> Option<&'static str> {
+        match name {
+            "word8ToWord#" | "word16ToWord#" | "word32ToWord#" | "word64ToWord#" | "wordToWord64#" | "int64ToWord64#" | "word64ToWord64#" => Some("int2Word#"),
+            "int8ToInt#" | "int16ToInt#" | "int32ToInt#" | "int64ToInt#" | "intToInt64#" | "word64ToInt64#" | "int64ToInt64#" | "word8ToInt#" | "word16ToInt#" | "word32ToInt#" | "word64ToInt#" => Some("word2Int#"),
+            _ => match crate::interp::prims_ghc::sized_alias(name) {
+                Some((b, None)) => Some(b),
+                _ => None,
+            },
+        }
+    }
+    fn go(c: &mut Core) {
+        match c {
+            Core::App(f, a) => {
+                go(f);
+                go(a);
+            }
+            Core::Lam(_, b) => go(b),
+            Core::Let(bs, body) => {
+                bs.iter_mut().for_each(|(_, b)| go(b));
+                go(body);
+            }
+            Core::Case(sc, _, alts) => {
+                go(sc);
+                for a in alts.iter_mut() {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    go(b);
+                }
+            }
+            Core::Con(_, args) => args.iter_mut().for_each(go),
+            Core::Prim(p, args) => {
+                if let Some(b) = base(p) {
+                    *p = b.to_string();
+                }
+                args.iter_mut().for_each(go);
+            }
+            _ => {}
+        }
+    }
+    for b in binds.iter_mut() {
+        go(&mut b.body);
+    }
+}
+
 /// A foreign primitive is a global `\p1 .. pn -> Prim(name, [p1 .. pn])`. A saturated call
 /// becomes the primitive applied directly to its argument expressions, so that `seq a b`
 /// keeps `b` in tail position instead of returning it through a parameter variable.
@@ -662,5 +711,40 @@ mod alias_thunk_tests {
         let mut binds = program(Core::Let(aliases, Box::new(var("alias%0"))));
         eliminate_alias_thunks(&mut binds);
         crate::core::lint::lint_program(&binds).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod sized_prim_tests {
+    use super::*;
+    use crate::interp::prims_ghc::sized_alias;
+
+    #[test]
+    fn sized_aliases_parse_names() {
+        assert_eq!(sized_alias("eqWord8#"), Some(("eqWord#", None)));
+        assert_eq!(sized_alias("geInt16#"), Some((">=#", None)));
+        assert_eq!(sized_alias("plusWord8#"), Some(("plusWord#", Some("narrow8Word#"))));
+        assert_eq!(sized_alias("subInt32#"), Some(("-#", Some("narrow32Int#"))));
+        assert_eq!(sized_alias("quotRemWord64#"), Some(("quotRemWord#", None)));
+        assert_eq!(sized_alias("uncheckedShiftRAInt8#"), Some(("uncheckedIShiftRA#", Some("narrow8Int#"))));
+        assert_eq!(sized_alias("negateInt16#"), Some(("negateInt#", Some("narrow16Int#"))));
+        assert_eq!(sized_alias("plusInt64#"), Some(("+#", None)));
+        assert_eq!(sized_alias("intToInt8#"), None);
+        assert_eq!(sized_alias("word8ToWord#"), None);
+        assert_eq!(sized_alias("eqWord#"), None);
+    }
+
+    #[test]
+    fn sized_prims_become_base_prims_where_equal() {
+        let prim = |p: &str, n: usize| Core::Prim(p.into(), (0..n).map(|i| Core::Var(format!("x{i}"))).collect());
+        let mut binds = vec![TopBind {
+            name: "T.f".into(),
+            body: Core::Con("T.C".into(), vec![prim("eqWord8#", 2), prim("word8ToWord#", 1), prim("int16ToInt#", 1), prim("plusWord8#", 2), prim("wordToWord8#", 1)]),
+        }];
+        base_sized_prims(&mut binds);
+        let Core::Con(_, args) = &binds[0].body else { unreachable!() };
+        let names: Vec<&str> = args.iter().map(|a| match a { Core::Prim(p, _) => p.as_str(), _ => "" }).collect();
+        // The narrowing ones (an add that may overflow the width, a truncation) stay.
+        assert_eq!(names, ["eqWord#", "int2Word#", "word2Int#", "plusWord8#", "wordToWord8#"]);
     }
 }

@@ -224,50 +224,65 @@ pub(crate) fn sized_alias(name: &str) -> Option<(&'static str, Option<&'static s
         _ => None,
     };
     let stem = name.strip_suffix('#')?;
+    // `<op><Int|Word><width>`, parsed once (this runs for each such call the runtime gets).
+    let (op, ty, w) = ["Int", "Word"].iter().find_map(|ty| {
+        let i = stem.rfind(ty)?;
+        let w = &stem[i + ty.len()..];
+        matches!(w, "8" | "16" | "32" | "64").then_some((&stem[..i], *ty, w))
+    })?;
+    let int = ty == "Int";
+    let small = w != "64";
     // `quotRem` on a sized type: its operands are already extended to the full width, so the
     // full-width operation's results are in range.
-    for w in ["8", "16", "32", "64"] {
-        if stem == format!("quotRemInt{w}") {
-            return Some(("quotRemInt#", None));
-        }
-        if stem == format!("quotRemWord{w}") {
-            return Some(("quotRemWord#", None));
-        }
+    if op == "quotRem" {
+        return Some((if int { "quotRemInt#" } else { "quotRemWord#" }, None));
     }
-    for (op, base) in [("plus", "+#"), ("sub", "-#"), ("times", "*#"), ("quot", "quotInt#"), ("rem", "remInt#")] {
-        for (ty, w_base) in [("Int", base), ("Word", match base { "+#" => "plusWord#", "-#" => "minusWord#", "*#" => "timesWord#", "quotInt#" => "quotWord#", _ => "remWord#" })] {
-            for w in ["8", "16", "32"] {
-                if stem == format!("{op}{ty}{w}") {
-                    let narrow = if ty == "Int" { width(w) } else { wwidth(w) };
-                    return Some((if ty == "Int" { base } else { w_base }, narrow));
-                }
-            }
-        }
+    if !small {
+        return None;
     }
-    for (op, base) in [("eq", "==#"), ("ne", "/=#"), ("lt", "<#"), ("le", "<=#"), ("gt", ">#"), ("ge", ">=#")] {
-        for ty in ["Int", "Word"] {
-            for w in ["8", "16", "32"] {
-                if stem == format!("{op}{ty}{w}") {
-                    let b = if ty == "Int" { base } else { match base { "==#" => "eqWord#", "/=#" => "neWord#", "<#" => "ltWord#", "<=#" => "leWord#", ">#" => "gtWord#", _ => "geWord#" } };
-                    return Some((b, None));
-                }
-            }
-        }
+    let arith = match op {
+        "plus" => Some(if int { "+#" } else { "plusWord#" }),
+        "sub" => Some(if int { "-#" } else { "minusWord#" }),
+        "times" => Some(if int { "*#" } else { "timesWord#" }),
+        "quot" => Some(if int { "quotInt#" } else { "quotWord#" }),
+        "rem" => Some(if int { "remInt#" } else { "remWord#" }),
+        _ => None,
+    };
+    if let Some(b) = arith {
+        return Some((b, if int { width(w) } else { wwidth(w) }));
+    }
+    let cmp = match (op, int) {
+        ("eq", true) => Some("==#"),
+        ("ne", true) => Some("/=#"),
+        ("lt", true) => Some("<#"),
+        ("le", true) => Some("<=#"),
+        ("gt", true) => Some(">#"),
+        ("ge", true) => Some(">=#"),
+        ("eq", false) => Some("eqWord#"),
+        ("ne", false) => Some("neWord#"),
+        ("lt", false) => Some("ltWord#"),
+        ("le", false) => Some("leWord#"),
+        ("gt", false) => Some("gtWord#"),
+        ("ge", false) => Some("geWord#"),
+        _ => None,
+    };
+    if let Some(b) = cmp {
+        return Some((b, None));
     }
     // Bitwise operations and shifts on the sized words and ints.
-    for (op, base) in [("and", "and#"), ("or", "or#"), ("xor", "xor#"), ("not", "not#"), ("uncheckedShiftL", "uncheckedShiftL#"), ("uncheckedShiftRL", "uncheckedShiftRL#")] {
-        for w in ["8", "16", "32"] {
-            if stem == format!("{op}Word{w}") {
-                return Some((base, wwidth(w)));
-            }
-        }
-    }
-    for (op, base) in [("uncheckedShiftL", "uncheckedIShiftL#"), ("uncheckedShiftRA", "uncheckedIShiftRA#")] {
-        for w in ["8", "16", "32"] {
-            if stem == format!("{op}Int{w}") {
-                return Some((base, width(w)));
-            }
-        }
+    let bits = match (op, int) {
+        ("and", false) => Some(("and#", wwidth(w))),
+        ("or", false) => Some(("or#", wwidth(w))),
+        ("xor", false) => Some(("xor#", wwidth(w))),
+        ("not", false) => Some(("not#", wwidth(w))),
+        ("uncheckedShiftL", false) => Some(("uncheckedShiftL#", wwidth(w))),
+        ("uncheckedShiftRL", false) => Some(("uncheckedShiftRL#", wwidth(w))),
+        ("uncheckedShiftL", true) => Some(("uncheckedIShiftL#", width(w))),
+        ("uncheckedShiftRA", true) => Some(("uncheckedIShiftRA#", width(w))),
+        _ => None,
+    };
+    if bits.is_some() {
+        return bits;
     }
     if stem == "negateInt8" || stem == "negateInt16" || stem == "negateInt32" {
         return Some(("negateInt#", width(&stem["negateInt".len()..])));
