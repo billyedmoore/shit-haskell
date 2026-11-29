@@ -104,6 +104,7 @@ pub fn pointer_fields(h: Word) -> (usize, usize) {
 #[cfg(target_os = "linux")]
 extern "C" {
     fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    fn sysconf(name: i32) -> i64;
 }
 
 /// A zeroed semispace of `words` words. On Linux a large one is backed by huge pages where the
@@ -136,12 +137,19 @@ pub fn space(words: usize) -> Vec<Word> {
 
 /// Lets the kernel take back the pages of `space`, a spare semispace whose contents no longer
 /// matter, when it needs memory (rather than swapping them out). Kept until then, they are reused
-/// as they are, without a fault.
+/// as they are, without a fault. Only a spare of a quarter of the machine's memory or more is
+/// given up: the advice splits its huge pages, which costs a smaller heap more than it saves.
 pub fn release(space: &mut [Word]) {
     #[cfg(target_os = "linux")]
     {
         const MADV_FREE: i32 = 8;
         const PAGE: usize = 4096;
+        const SC_PHYS_PAGES: i32 = 85;
+        // SAFETY: sysconf only reads a system setting.
+        let ram = unsafe { sysconf(SC_PHYS_PAGES) }.max(0) as usize * PAGE;
+        if ram == 0 || space.len() * 8 < ram / 4 {
+            return;
+        }
         let start = (space.as_mut_ptr() as usize + PAGE - 1) & !(PAGE - 1);
         let end = (space.as_mut_ptr() as usize + space.len() * 8) & !(PAGE - 1);
         if end > start {
