@@ -109,7 +109,8 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "newArray#" => {
             let Some(n) = int_arg(m, 0) else { return Some(0) };
             let n = n.max(0) as usize;
-            let a = m.alloc(1 + n);
+            m.reserve_object(1 + n, 4);
+            let a = m.alloc_object(1 + n);
             let init = m.args[1];
             m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
             for i in 0..n {
@@ -347,8 +348,8 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let (Some(_), Some(n)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
             let n = n.max(0) as usize;
             let words = n.div_ceil(8);
-            m.reserve(2 + words);
-            let nb = m.alloc(1 + words);
+            m.reserve_object(1 + words, 4);
+            let nb = m.alloc_object(1 + words);
             m.heap_set(nb, heap::header(kind::BYTES, words as u32, n as u32));
             for i in 0..words {
                 m.heap_set(nb + 8 + 8 * i as Word, 0);
@@ -380,8 +381,8 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "freezeArray#" | "thawArray#" | "cloneArray#" | "cloneMutableArray#" => {
             let (Some(_), Some(off), Some(n)) = (force_arg(m, 0), int_arg(m, 1), int_arg(m, 2)) else { return Some(0) };
             let n = n.max(0) as usize;
-            m.reserve(2 + n);
-            let a = m.alloc(1 + n);
+            m.reserve_object(1 + n, 4);
+            let a = m.alloc_object(1 + n);
             m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
             let src = m.args[0];
             for i in 0..n {

@@ -69,11 +69,17 @@ the header; aux is a kind-specific id).
 
 ## Garbage collection
 
-Copying (Cheney) collector over the heap; roots: the Haskell stacks, the machine record (globals,
-stable pointers), and thread queues. Frames give their pointer slots through the info word. Objects
-give their pointer fields through the header. Generational collection (a nursery and an old
-generation with a write barrier on REF, ARRAY, MVAR, TVAR and thunk updates) comes after the first
-working collector. On a deep stack, a minor collection does not walk the part of the running
+Generational copying (Cheney) collector over a heap of 32 KB blocks carved from one reserved
+address range (`machine::heap`): a block's flag byte, found from any address in it by a subtraction
+and a shift, says whether it is nursery, survivor space, old generation or a large object. The
+nursery and its two survivor spaces are one contiguous group (the inline write barrier on REF,
+ARRAY, MVAR, TVAR and thunk updates is two compares against its bounds); the old generation is a
+list of blocks that minor collections promote into, and a major collection, due when it has grown
+to 3 times the data live after the last one (`HSC_GC_FACTOR`), copies the live data into fresh
+blocks and frees the old ones. Objects over 1024 words have block groups of their own and are
+never copied, only marked. Roots: the Haskell stacks, the machine record (globals, stable
+pointers), and thread queues. Frames give their pointer slots through the info word. Objects give
+their pointer fields through the header. On a deep stack, a minor collection does not walk the part of the running
 thread's stack that an earlier one found clean (its frames point to old objects only): a
 return-address barrier, `hsc_clean_ret`, marks where it starts and moves down when a return
 reaches it (`machine::mod`).

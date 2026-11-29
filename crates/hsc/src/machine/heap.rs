@@ -2,8 +2,9 @@
 //! header, `kind:8 | size:24 | aux:32`, where size counts the words after the header. Every value a
 //! program can hold is a pointer to such an object; raw numbers are objects with a raw payload.
 //!
-//! The collector (`gc`) is a copying collector over two semispaces. Objects move, so generated code
-//! keeps its live values only on the Haskell stack, where the collector finds them.
+//! The collector (`gc`) is a generational copying collector over a heap of blocks (below). Objects
+//! move (all but large and pinned ones), so generated code keeps its live values only on the
+//! Haskell stack, where the collector finds them.
 
 /// Object kinds (the low byte of the header).
 pub mod kind {
@@ -101,92 +102,400 @@ pub fn pointer_fields(h: Word) -> (usize, usize) {
     }
 }
 
+// The heap is made of blocks: aligned runs of `BLOCK_BYTES` in one large reservation of address
+// space (the region). Each block has a descriptor, found from any address in it by a subtraction
+// and a shift (so it does not depend on the low bits of the address, where pointer tags would go):
+// a flag byte saying what the block holds (`space`), and a count (`Region::used`). The young
+// generation (the nursery and its two survivor spaces) is one contiguous group of blocks; the old
+// generation is a list of blocks the collector fills one after another, and large objects have a
+// group of blocks each.
+
+/// The size of a block, as a power of two.
+pub const BLOCK_SHIFT: u32 = 15;
+pub const BLOCK_BYTES: usize = 1 << BLOCK_SHIFT;
+pub const BLOCK_WORDS: usize = BLOCK_BYTES / 8;
+/// Objects of more words than this are large: each has a block group of its own, which a
+/// collection keeps where it is (it is marked and its fields scanned, never copied).
+pub const LARGE_WORDS: usize = 1024;
+/// Blocks of a chunk (2 MB, a huge page): fresh memory is handed out a chunk at a time.
+const CHUNK_BLOCKS: u32 = 64;
+const CHUNK_BYTES: usize = CHUNK_BLOCKS as usize * BLOCK_BYTES;
+/// The address space reserved for the heap: inaccessible until a chunk of it is handed out, so
+/// it costs no memory or commit charge. Where the system refuses that much (`ulimit -v`, no
+/// overcommit), the reservation is halved until it succeeds, down to `MIN_RESERVE_BYTES`.
+const RESERVE_BYTES: usize = 64 << 30;
+const MIN_RESERVE_BYTES: usize = 64 << 20;
+
+/// The process's address space limit (`ulimit -v`), or `usize::MAX`.
+pub fn address_space_limit() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn getrlimit(resource: i32, rlim: *mut [u64; 2]) -> i32;
+        }
+        const RLIMIT_AS: i32 = 9;
+        let mut r = [0u64; 2];
+        // SAFETY: `r` is a `struct rlimit` (two 64-bit words) the call fills.
+        if unsafe { getrlimit(RLIMIT_AS, &mut r) } == 0 && r[0] != u64::MAX {
+            return r[0] as usize;
+        }
+    }
+    usize::MAX
+}
+
+/// Address space in use by the process now (`/proc/self/statm`), or 0 if unknown.
+fn address_space_used() -> usize {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<usize>().ok())
+        .map_or(0, |pages| pages * 4096)
+}
+
+/// Ends the program when the heap cannot grow, as GHC does on a heap overflow.
+#[cold]
+pub fn exhausted(why: &str) -> ! {
+    eprintln!("hsc runtime: heap exhausted ({why})");
+    std::process::exit(251)
+}
+
+/// What a block holds: the flag byte of its descriptor.
+pub mod space {
+    /// Not in use.
+    pub const FREE: u8 = 0;
+    /// A block of the old generation.
+    pub const OLD: u8 = 1;
+    /// A block of the old generation that the running major collection evacuates.
+    pub const FROM: u8 = 2;
+    /// The nursery and the two survivor spaces.
+    pub const NURSERY: u8 = 3;
+    pub const SURV0: u8 = 4;
+    pub const SURV1: u8 = 5;
+    /// A large object of the old generation.
+    pub const LARGE: u8 = 6;
+    /// A large object the running major collection has not reached yet.
+    pub const LARGE_FROM: u8 = 7;
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+}
 #[cfg(target_os = "linux")]
 extern "C" {
     fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
-    fn sysconf(name: i32) -> i64;
 }
 
-/// A zeroed semispace of `words` words. On Linux a large one is backed by huge pages where the
-/// kernel allows them on request: allocation streams through the whole space, and with 4 KB
-/// pages its first pass is mostly page faults.
-pub fn space(words: usize) -> Vec<Word> {
-    #[allow(unused_mut)]
-    let mut v: Vec<Word> = vec![0; words];
+/// Gives the kernel advice about whole pages `[lo, hi)` of the region.
+fn advise(lo: Word, hi: Word, advice: i32) {
     #[cfg(target_os = "linux")]
-    {
-        const MADV_HUGEPAGE: i32 = 14;
-        const HUGE: usize = 2 << 20;
-        let bytes = words * 8;
-        if bytes >= 3 * HUGE {
-            let start = v.as_mut_ptr() as usize;
-            // Leave the first 2 MB on 4 KB pages so small programs touching only a few KB at
-            // startup do not pay a 2 MB huge-page zero-fault.
-            let aligned = (start + 2 * HUGE - 1) & !(HUGE - 1);
-            let end = (start + bytes) & !(HUGE - 1);
-            if end > aligned {
-                // SAFETY: a range inside the vector's allocation, which stays the allocator's to
-                // free or reuse: the advice changes no contents and only affects how the kernel
-                // backs those pages.
-                unsafe { madvise(aligned as *mut u8, end - aligned, MADV_HUGEPAGE) };
+    if hi > lo {
+        // SAFETY: pages of the region's mapping, which stays mapped: the advice changes no
+        // contents the heap relies on (huge pages, or pages of free blocks whose contents are dead).
+        unsafe { madvise(lo as *mut u8, (hi - lo) as usize, advice) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (lo, hi, advice);
+}
+const MADV_FREE: i32 = 8;
+const MADV_HUGEPAGE: i32 = 14;
+
+/// The region: the blocks, their descriptors and the free ones.
+pub struct Region {
+    /// The first block's address (aligned to a chunk) and the bytes reserved.
+    pub base: Word,
+    pub bytes: Word,
+    /// Each block's flag (`space`).
+    pub flags: Vec<u8>,
+    /// Each block's count: the words in use of an old block, or the blocks of a group at the
+    /// group's first block (a large object, the young generation).
+    pub used: Vec<u32>,
+    /// The free blocks as runs (first block, blocks), coalesced, below `top`.
+    free: std::collections::BTreeMap<u32, u32>,
+    /// Blocks in `free`.
+    pub free_blocks: usize,
+    /// The blocks never handed out start here.
+    top: u32,
+    /// The fresh single chunks handed out so far (the first stays on small pages).
+    chunks: u32,
+    /// The mapping, to unmap on drop.
+    map: (usize, usize),
+}
+
+impl Region {
+    pub fn new() -> Region {
+        // Under an address space limit, a quarter of what is left stays for everything else
+        // (malloc, thread stacks, the C library).
+        let limit = address_space_limit();
+        let want = if limit == usize::MAX {
+            RESERVE_BYTES
+        } else {
+            let left = limit.saturating_sub(address_space_used()) / 4 * 3;
+            RESERVE_BYTES.min(left / CHUNK_BYTES * CHUNK_BYTES).max(MIN_RESERVE_BYTES)
+        };
+        Self::with_reserve(want)
+    }
+
+    /// A region of at most `want` bytes (less if the system refuses that much).
+    pub fn with_reserve(mut want: usize) -> Region {
+        loop {
+            want = (want / CHUNK_BYTES * CHUNK_BYTES).max(MIN_RESERVE_BYTES);
+            let len = want + CHUNK_BYTES;
+            let p = Self::map(len);
+            if let Some(p) = p {
+                let base = (p + CHUNK_BYTES - 1) & !(CHUNK_BYTES - 1);
+                let blocks = want / BLOCK_BYTES;
+                return Region {
+                    base: base as Word,
+                    bytes: want as Word,
+                    flags: vec![space::FREE; blocks],
+                    used: vec![0; blocks],
+                    free: std::collections::BTreeMap::new(),
+                    free_blocks: 0,
+                    top: 0,
+                    chunks: 0,
+                    map: (p, len),
+                };
+            }
+            if want <= MIN_RESERVE_BYTES {
+                exhausted("cannot reserve address space for the heap");
+            }
+            want /= 2;
+        }
+    }
+
+    /// Reserves `len` bytes of address space, inaccessible (`PROT_NONE`) and not committed.
+    #[cfg(unix)]
+    fn map(len: usize) -> Option<usize> {
+        const PROT_NONE: i32 = 0;
+        const MAP_PRIVATE: i32 = 2;
+        #[cfg(target_os = "linux")]
+        const MAP_ANON_NORESERVE: i32 = 0x20 | 0x4000;
+        #[cfg(not(target_os = "linux"))]
+        const MAP_ANON_NORESERVE: i32 = 0x1000;
+        // SAFETY: a fresh anonymous mapping, at an address the kernel picks.
+        let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_NONE, MAP_PRIVATE | MAP_ANON_NORESERVE, -1, 0) };
+        (p as isize != -1 && !p.is_null()).then_some(p as usize)
+    }
+
+    /// Makes `[lo, hi)` of the reservation usable (this is where memory is committed).
+    #[cfg(unix)]
+    fn commit(lo: Word, hi: Word) {
+        const PROT_RW: i32 = 3;
+        // SAFETY: whole pages of the reservation, which nothing has used yet.
+        if unsafe { mprotect(lo as *mut u8, (hi - lo) as usize, PROT_RW) } != 0 {
+            exhausted(&format!("the system refused {} MB more", (hi - lo) >> 20));
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn commit(_lo: Word, _hi: Word) {}
+
+    #[cfg(not(unix))]
+    fn map(len: usize) -> Option<usize> {
+        let layout = std::alloc::Layout::from_size_align(len, 4096).ok()?;
+        // SAFETY: a non-zero size.
+        let p = unsafe { std::alloc::alloc_zeroed(layout) };
+        (!p.is_null()).then_some(p as usize)
+    }
+
+    /// The address of block `b`.
+    #[inline(always)]
+    pub fn addr(&self, b: u32) -> Word {
+        self.base + ((b as Word) << BLOCK_SHIFT)
+    }
+
+    /// The block holding address `p`, if it is in the region (whatever its low bits).
+    #[inline(always)]
+    pub fn block_of(&self, p: Word) -> Option<u32> {
+        let off = p.wrapping_sub(self.base);
+        (off < self.bytes).then_some((off >> BLOCK_SHIFT) as u32)
+    }
+
+    /// The flag of the block holding `p` (`FREE` outside the region).
+    #[inline(always)]
+    pub fn flag(&self, p: Word) -> u8 {
+        self.block_of(p).map_or(space::FREE, |b| self.flags[b as usize])
+    }
+
+    pub fn set_flags(&mut self, b: u32, n: u32, flag: u8) {
+        self.flags[b as usize..(b + n) as usize].fill(flag);
+    }
+
+    /// A group of `n` contiguous blocks (the lowest free run that fits, or fresh ones), given
+    /// `flag`; its first block's count is `n`.
+    pub fn alloc(&mut self, n: u32, flag: u8) -> u32 {
+        let found = if n == 1 {
+            self.free.first_key_value().map(|(&s, _)| s)
+        } else {
+            self.free.iter().find(|&(_, &l)| l >= n).map(|(&s, _)| s)
+        };
+        let b = match found {
+            Some(s) => {
+                let l = self.free.remove(&s).expect("free run");
+                if l > n {
+                    self.free.insert(s + n, l - n);
+                }
+                self.free_blocks -= n as usize;
+                s
+            }
+            None => self.fresh(n),
+        };
+        self.set_flags(b, n, flag);
+        self.used[b as usize] = n;
+        b
+    }
+
+    /// `n` blocks never handed out before, from whole chunks (the rest of the last chunk is free).
+    fn fresh(&mut self, n: u32) -> u32 {
+        let take = n.div_ceil(CHUNK_BLOCKS) * CHUNK_BLOCKS;
+        if (self.top as usize + take as usize) * BLOCK_BYTES > self.bytes as usize {
+            exhausted(&format!("{} MB reserved, all in use", self.bytes >> 20));
+        }
+        let b = self.top;
+        self.top += take;
+        let (lo, hi) = (self.addr(b), self.addr(b + take));
+        Self::commit(lo, hi);
+        // Huge pages: allocation and copying stream through blocks, and with 4 KB pages the first
+        // pass is mostly page faults. The first 2 MB of a large group and the first single chunk
+        // stay on small pages, so a small program touching only a few KB does not pay a 2 MB
+        // zero-fault.
+        if take > CHUNK_BLOCKS {
+            if take >= 3 * CHUNK_BLOCKS {
+                advise(lo + CHUNK_BYTES as Word, hi, MADV_HUGEPAGE);
+            }
+        } else {
+            if self.chunks > 0 {
+                advise(lo, hi, MADV_HUGEPAGE);
+            }
+            self.chunks += 1;
+        }
+        if take > n {
+            self.release(b + n, take - n);
+        }
+        b
+    }
+
+    /// Frees the `n` blocks from `b`.
+    pub fn release(&mut self, b: u32, n: u32) {
+        self.set_flags(b, n, space::FREE);
+        self.free_blocks += n as usize;
+        let (mut s, mut l) = (b, n);
+        if let Some((&ps, &pl)) = self.free.range(..s).next_back() {
+            if ps + pl == s {
+                self.free.remove(&ps);
+                s = ps;
+                l += pl;
+            }
+        }
+        if let Some(&nl) = self.free.get(&(s + l)) {
+            self.free.remove(&(s + l));
+            l += nl;
+        }
+        self.free.insert(s, l);
+    }
+
+    /// Frees blocks given in any order (sorted here into runs).
+    pub fn release_all(&mut self, mut blocks: Vec<u32>) {
+        blocks.sort_unstable();
+        let mut i = 0;
+        while i < blocks.len() {
+            let mut j = i + 1;
+            while j < blocks.len() && blocks[j] == blocks[j - 1] + 1 {
+                j += 1;
+            }
+            self.release(blocks[i], (j - i) as u32);
+            i = j;
+        }
+    }
+
+    /// Lets the kernel take back the pages of free blocks beyond `keep` blocks (the highest
+    /// first), in whole chunks so that no huge page is split; kept until then, they are reused
+    /// as they are, without a fault.
+    pub fn trim(&mut self, keep: usize) {
+        let mut excess = self.free_blocks.saturating_sub(keep);
+        if excess < CHUNK_BLOCKS as usize {
+            return;
+        }
+        let runs: Vec<(u32, u32)> = self.free.iter().rev().map(|(&s, &l)| (s, l)).collect();
+        for (s, l) in runs {
+            let lo = s.div_ceil(CHUNK_BLOCKS) * CHUNK_BLOCKS;
+            let hi = (s + l) / CHUNK_BLOCKS * CHUNK_BLOCKS;
+            if hi > lo {
+                advise(self.addr(lo), self.addr(hi), MADV_FREE);
+                excess = excess.saturating_sub((hi - lo) as usize);
+                if excess == 0 {
+                    break;
+                }
             }
         }
     }
-    v
-}
 
-/// Lets the kernel take back the pages of `space`, a spare semispace whose contents no longer
-/// matter, when it needs memory (rather than swapping them out). Kept until then, they are reused
-/// as they are, without a fault. Only a spare of a quarter of the machine's memory or more is
-/// given up: the advice splits its huge pages, which costs a smaller heap more than it saves.
-pub fn release(space: &mut [Word]) {
-    #[cfg(target_os = "linux")]
-    {
-        const MADV_FREE: i32 = 8;
-        const PAGE: usize = 4096;
-        const SC_PHYS_PAGES: i32 = 85;
-        // SAFETY: sysconf only reads a system setting.
-        let ram = unsafe { sysconf(SC_PHYS_PAGES) }.max(0) as usize * PAGE;
-        if ram == 0 || space.len() * 8 < ram / 4 {
-            return;
-        }
-        let start = (space.as_mut_ptr() as usize + PAGE - 1) & !(PAGE - 1);
-        let end = (space.as_mut_ptr() as usize + space.len() * 8) & !(PAGE - 1);
-        if end > start {
-            // SAFETY: whole pages inside the slice; MADV_FREE keeps the mapping valid (the pages
-            // read back as zeros or their old contents), and nothing relies on the contents.
-            unsafe { madvise(start as *mut u8, end - start, MADV_FREE) };
-        }
+    /// Blocks handed out (in use or free) so far.
+    pub fn touched_blocks(&self) -> usize {
+        self.top as usize
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = space;
 }
 
-/// A heap with two semispaces. Allocation is by bumping `hp` towards `limit`.
+impl Drop for Region {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        // SAFETY: the mapping made in `new`, which nothing refers to any more.
+        unsafe {
+            munmap(self.map.0 as *mut u8, self.map.1)
+        };
+        #[cfg(not(unix))]
+        // SAFETY: the allocation made in `map`, with its layout.
+        unsafe {
+            std::alloc::dealloc(self.map.0 as *mut u8, std::alloc::Layout::from_size_align(self.map.1, 4096).unwrap())
+        };
+    }
+}
+
+impl Default for Region {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The heap: the young generation (a nursery new objects are allocated in by bumping a pointer,
+/// and two survivor spaces), the old generation as blocks, and large and pinned objects.
 pub struct Heap {
-    /// The space objects are allocated in.
-    pub from: Vec<Word>,
-    /// The space the collector copies into (empty between collections).
-    pub to: Vec<Word>,
-    /// Next free word of `from`, as an index.
-    pub hp: usize,
+    pub region: Region,
+    /// The blocks of the old generation, in the order they were filled; the last is the one
+    /// being filled (up to `old_free`, its end is `old_lim`).
+    pub old: Vec<u32>,
+    pub old_free: Word,
+    pub old_lim: Word,
+    /// The large objects (all in the old generation), and their blocks.
+    pub large: Vec<Word>,
+    pub large_blocks: usize,
+    /// A major collection is due when the old generation grows past this many words.
+    pub old_target: usize,
+    /// The smallest target (the heap size asked for).
+    pub min_old: usize,
     /// Collections so far.
     pub collections: u64,
     /// Pinned objects (byte arrays the collector never moves, so that C code and raw addresses
     /// may refer to their bytes): each object's address and the block it was allocated in. They
-    /// live outside the semispaces; a collection frees the ones it did not reach.
+    /// live outside the region; a major collection frees the ones it did not reach.
     pub pinned: std::collections::HashMap<Word, (usize, std::alloc::Layout)>,
     /// Bytes of pinned objects allocated since the last collection (which triggers one when large).
     pub pinned_since_gc: usize,
-    /// The live words after the last collection (the next space is sized from it).
+    /// The live words after the last major collection.
     pub last_live: usize,
-    /// The nursery new objects are allocated in (empty when the heap is not generational, see
-    /// `Machine::collect`); survivors of a minor collection are promoted into `from`.
-    pub nursery: Vec<Word>,
+    /// Whether minor collections are made (otherwise every collection is major, and the
+    /// nursery is only an allocation area).
+    pub generational: bool,
+    /// The young generation: `nursery_max` words of nursery at `nursery`, then the two survivor
+    /// spaces of as many words (`young_words` in all).
+    pub nursery: Word,
+    pub young_words: usize,
     /// Minor collections so far.
     pub minor_collections: u64,
-    /// The words of the nursery proper at the start of `nursery`; two survivor spaces of the
-    /// same size follow it. `surv_cur` is the one holding survivors (`surv_used` words).
+    /// The words of the nursery in use for allocation. `surv_cur` is the survivor space
+    /// holding survivors (`surv_used` words).
     pub nursery_words: usize,
     pub surv_cur: usize,
     pub surv_used: usize,
@@ -198,16 +507,25 @@ pub struct Heap {
 }
 
 impl Heap {
+    /// A heap whose old generation is collected once it holds more than `words` words (at the
+    /// least). It has no young generation until `set_nursery`.
     pub fn new(words: usize) -> Heap {
         Heap {
-            from: space(words),
-            to: Vec::new(),
-            hp: 0,
+            region: Region::new(),
+            old: Vec::new(),
+            old_free: 0,
+            old_lim: 0,
+            large: Vec::new(),
+            large_blocks: 0,
+            old_target: words,
+            min_old: words,
             collections: 0,
             pinned: std::collections::HashMap::new(),
             pinned_since_gc: 0,
             last_live: 0,
-            nursery: Vec::new(),
+            generational: true,
+            nursery: 0,
+            young_words: 0,
             minor_collections: 0,
             nursery_words: 0,
             surv_cur: 0,
@@ -236,19 +554,34 @@ impl Heap {
         p as Word
     }
 
-    /// Makes the young space room for a nursery of up to `max` words (`words` of it in use)
-    /// and two empty survivor spaces of `max` words. Pages never touched cost nothing.
+    /// Makes the young generation room for a nursery of up to `max` words (`words` of it in use)
+    /// and two empty survivor spaces of `max` words, in place of the one there was (whose
+    /// objects must have been promoted). Pages never touched cost nothing.
     pub fn set_nursery(&mut self, words: usize, max: usize) {
-        self.nursery = space(3 * max);
+        if self.young_words > 0 {
+            let b = self.region.block_of(self.nursery).expect("young generation");
+            self.region.release(b, (self.young_words / BLOCK_WORDS) as u32);
+        }
+        // The young generation takes at most a quarter of the reservation (which is small only
+        // where address space is limited), leaving the rest to the old generation.
+        let cap = (self.region.bytes as usize / 8 / 12 / BLOCK_WORDS).max(1) * BLOCK_WORDS;
+        let max = max.div_ceil(BLOCK_WORDS) * BLOCK_WORDS;
+        let max = max.min(cap);
+        let per = (max / BLOCK_WORDS) as u32;
+        let b = self.region.alloc(3 * per, space::NURSERY);
+        self.region.set_flags(b + per, per, space::SURV0);
+        self.region.set_flags(b + 2 * per, per, space::SURV1);
+        self.nursery = self.region.addr(b);
+        self.young_words = 3 * max;
         self.nursery_max = max;
-        self.nursery_words = words;
+        self.nursery_words = words.min(max);
         self.surv_cur = 0;
         self.surv_used = 0;
     }
 
     /// The base address of survivor space `k`.
     pub fn surv_base(&self, k: usize) -> Word {
-        self.nursery.as_ptr() as Word + ((self.nursery_max * (1 + k)) as Word) * 8
+        self.nursery + ((self.nursery_max * (1 + k)) as Word) * 8
     }
 
     /// Whether `p` is a pinned object.
@@ -256,20 +589,81 @@ impl Heap {
         self.pinned.contains_key(&p)
     }
 
-    /// The address of word `i` of the current space, as a pointer value.
-    pub fn addr(&self, i: usize) -> Word {
-        self.from.as_ptr() as Word + (i as Word) * 8
-    }
-
-    /// Whether `p` is an object address in the current space.
+    /// Whether `p` is an object address in the old generation (a large object included).
     pub fn contains(&self, p: Word) -> bool {
-        let base = self.from.as_ptr() as Word;
-        p >= base && p < base + (self.from.len() as Word) * 8
+        matches!(self.region.flag(p), space::OLD | space::LARGE)
     }
 
-    /// The word index of an address in the current space.
-    pub fn index(&self, p: Word) -> usize {
-        ((p - self.from.as_ptr() as Word) / 8) as usize
+    /// Words of the old generation (whole blocks, large objects included).
+    pub fn old_words(&self) -> usize {
+        (self.old.len() + self.large_blocks) * BLOCK_WORDS
+    }
+
+    /// The end of the objects in old block `i` of `old`.
+    pub fn old_end(&self, i: usize) -> Word {
+        let b = self.old[i];
+        if i + 1 == self.old.len() {
+            self.old_free
+        } else {
+            self.region.addr(b) + (self.region.used[b as usize] as Word) * 8
+        }
+    }
+
+    /// Words of objects in the old generation (large objects by their blocks).
+    pub fn old_live_words(&self) -> usize {
+        let small: usize = (0..self.old.len()).map(|i| ((self.old_end(i) - self.region.addr(self.old[i])) / 8) as usize).sum();
+        small + self.large_blocks * BLOCK_WORDS
+    }
+
+    /// Starts a new old block (after the one being filled, whose words in use are recorded).
+    pub fn new_old_block(&mut self) {
+        if let Some(&cur) = self.old.last() {
+            self.region.used[cur as usize] = ((self.old_free - self.region.addr(cur)) / 8) as u32;
+        }
+        let b = self.region.alloc(1, space::OLD);
+        self.old.push(b);
+        self.old_free = self.region.addr(b);
+        self.old_lim = self.old_free + BLOCK_BYTES as Word;
+    }
+
+    /// A block group for a large object of `total` words (header included), flagged `flag`, and
+    /// the number of its blocks.
+    pub fn large_group(&mut self, total: usize, flag: u8) -> (Word, usize) {
+        let n = total.div_ceil(BLOCK_WORDS);
+        let b = self.region.alloc(n as u32, flag);
+        (self.region.addr(b), n)
+    }
+
+    /// Allocates a large object of `total` words (header included), with header `h`. It is old
+    /// from the start (as GHC allocates large objects): only a major collection frees it, so
+    /// whatever refers to it needs no write barrier; the caller remembers it, since what it is
+    /// filled with may be young.
+    pub fn alloc_large(&mut self, total: usize, h: Word) -> Word {
+        let (p, n) = self.large_group(total, space::LARGE);
+        self.large.push(p);
+        self.large_blocks += n;
+        self.set_word(p, 0, h);
+        p
+    }
+
+    /// Calls `f` with the address and header of each object of the old generation.
+    pub fn for_each_old(&self, mut f: impl FnMut(Word, Word)) {
+        for i in 0..self.old.len() {
+            let (mut p, end) = (self.region.addr(self.old[i]), self.old_end(i));
+            while p < end {
+                let h = self.word(p, 0);
+                // A zero word is the one-word filler a shrunk array leaves behind.
+                if h == 0 {
+                    p += 8;
+                    continue;
+                }
+                f(p, h);
+                p += (total_words(h) as Word) * 8;
+            }
+        }
+        for &p in &self.large {
+            f(p, self.word(p, 0));
+        }
     }
 
     /// Reads word `i` of an object at pointer `p`.
@@ -284,14 +678,18 @@ impl Heap {
         unsafe { *((p as *mut Word).add(i)) = v }
     }
 
-    /// Allocates an object of `total` words (header included) with the given header, returning its
-    /// address, or None when the space is full (the caller collects and retries).
+    /// Allocates an object of `total` words (header included) in the old generation, with the
+    /// given header, returning its address (for building old objects directly, as tests do).
     pub fn try_alloc(&mut self, total: usize, h: Word) -> Option<Word> {
-        if self.hp + total > self.from.len() {
-            return None;
+        let total = total.max(2);
+        if total > LARGE_WORDS {
+            return Some(self.alloc_large(total, h));
         }
-        let p = self.addr(self.hp);
-        self.hp += total;
+        if self.old_free + (total as Word) * 8 > self.old_lim {
+            self.new_old_block();
+        }
+        let p = self.old_free;
+        self.old_free += (total as Word) * 8;
         self.set_word(p, 0, h);
         Some(p)
     }
@@ -335,7 +733,64 @@ mod tests {
         let b = heap.try_alloc(3, header(kind::CON, 2, 8)).unwrap();
         assert_eq!(heap.word(a, 0), header(kind::CON, 2, 7));
         assert_eq!(heap.word(b, 0), header(kind::CON, 2, 8));
-        assert!(heap.try_alloc(3, header(kind::CON, 2, 9)).is_none());
+        assert_eq!(b, a + 24);
         assert!(heap.contains(a) && heap.contains(b));
+        assert!(!heap.contains(0) && !heap.contains(&heap as *const Heap as Word));
+    }
+
+    #[test]
+    fn blocks_are_found_from_any_address_in_them_and_runs_coalesce() {
+        let mut r = Region::new();
+        let a = r.alloc(1, space::OLD);
+        let g = r.alloc(5, space::LARGE);
+        let p = r.addr(g) + 3 * BLOCK_BYTES as Word + 0x123;
+        assert_eq!(r.block_of(p), Some(g + 3));
+        assert_eq!(r.flag(p | 7), space::LARGE, "low (tag) bits do not matter");
+        assert_eq!(r.flag(r.addr(a)), space::OLD);
+        assert_eq!(r.flag(r.base.wrapping_sub(8)), space::FREE);
+        assert_eq!(r.used[g as usize], 5);
+        // Freed blocks are reused lowest first, and adjacent runs merge.
+        let before = r.free_blocks;
+        r.release(a, 1);
+        r.release(g, 5);
+        assert_eq!(r.free_blocks, before + 6);
+        assert_eq!(r.alloc(6, space::OLD), a, "the freed runs merged into one");
+        assert_eq!(r.touched_blocks(), CHUNK_BLOCKS as usize);
+        // A group larger than a chunk comes from fresh chunks.
+        let big = r.alloc(CHUNK_BLOCKS + 1, space::LARGE);
+        assert!(big >= CHUNK_BLOCKS);
+        assert_eq!(r.touched_blocks(), 3 * CHUNK_BLOCKS as usize);
+    }
+
+    #[test]
+    fn a_small_reservation_works() {
+        let mut r = Region::with_reserve(MIN_RESERVE_BYTES);
+        assert_eq!(r.bytes as usize, MIN_RESERVE_BYTES);
+        // All of it can be handed out (and written), a chunk at a time.
+        let chunks = MIN_RESERVE_BYTES / CHUNK_BYTES;
+        for _ in 0..chunks {
+            let b = r.alloc(CHUNK_BLOCKS, space::OLD);
+            // SAFETY: the group's last word, committed by `alloc`.
+            unsafe { *((r.addr(b + CHUNK_BLOCKS) - 8) as *mut Word) = 1 };
+        }
+        assert_eq!(r.touched_blocks(), chunks * CHUNK_BLOCKS as usize);
+    }
+
+    #[test]
+    fn old_objects_fill_block_after_block() {
+        let mut heap = Heap::new(8);
+        let mut ps = Vec::new();
+        for i in 0..3 * BLOCK_WORDS / 5 {
+            let p = heap.try_alloc(5, header(kind::CON, 4, i as u32)).unwrap();
+            ps.push(p);
+        }
+        assert_eq!(heap.old.len(), 3, "objects do not straddle blocks");
+        let mut seen = Vec::new();
+        heap.for_each_old(|p, h| seen.push((p, aux_of(h))));
+        assert_eq!(seen.len(), ps.len());
+        assert!(seen.iter().enumerate().all(|(i, &(p, a))| p == ps[i] && a == i as u32));
+        let big = heap.try_alloc(LARGE_WORDS + 1, header(kind::ARRAY, LARGE_WORDS as u32, 0)).unwrap();
+        assert_eq!(heap.region.flag(big), space::LARGE);
+        assert_eq!(heap.old_words(), 4 * BLOCK_WORDS);
     }
 }
