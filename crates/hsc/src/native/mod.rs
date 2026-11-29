@@ -83,7 +83,7 @@ pub fn reachable_cloned(binds: &[TopBind], roots: &[&str]) -> Vec<TopBind> {
     binds.iter().enumerate().filter(|(i, _)| keep.contains(i)).map(|(_, b)| b.clone()).collect()
 }
 
-fn reachable_set(binds: &[TopBind], roots: &[&str]) -> HashSet<usize> {
+pub(crate) fn reachable_set(binds: &[TopBind], roots: &[&str]) -> HashSet<usize> {
     let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
     let mut keep: HashSet<usize> = HashSet::new();
     let mut work: Vec<usize> = roots.iter().filter_map(|r| index.get(r).copied()).collect();
