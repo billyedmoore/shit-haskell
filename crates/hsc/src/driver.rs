@@ -2751,6 +2751,9 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     let mut binds = crate::native::reachable(binds, &roots);
     let mut numeric = numeric.clone();
     crate::native::lift::lambda_lift(&mut binds, &mut numeric);
+    if crate::core::opt_level() > 0 {
+        crate::core::simplify::evaluate_strict_callback_args(&mut binds);
+    }
     crate::native::stg::collapse_case_chains(&mut binds);
     crate::native::strict_ops::evaluate_double_operands(&mut binds, &strict_cons);
     let prog = crate::native::stg::Lowering::program(&binds, &numeric);
