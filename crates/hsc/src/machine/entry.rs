@@ -357,7 +357,7 @@ pub extern "C" fn hsc_unwind(m: *mut Machine) -> i32 {
     let mut p = m.sp + 8 * crate::native::codegen::frame::words(m.top);
     loop {
         let ret = m.stack_load(p);
-        let fkind = m.stack_load(ret - 16);
+        let fkind = super::frame_word(ret, 16);
         p += 8;
         match fkind {
             frame::STOP => {
@@ -365,7 +365,7 @@ pub extern "C" fn hsc_unwind(m: *mut Machine) -> i32 {
                 return 0;
             }
             frame::BODY | frame::BODY_MAP => {
-                let size = crate::native::codegen::frame::words(m.stack_load(ret - 8));
+                let size = crate::native::codegen::frame::words(super::frame_word(ret, 8));
                 p += 8 * size;
             }
             frame::UPDATE => {
