@@ -1618,7 +1618,7 @@ impl Checker {
         // Methods.
         let mut fields: Vec<Core> = super_vars;
         let mut method_binds: Vec<(String, Core)> = Vec::new();
-        let mut method_inlines: Vec<(String, bool, crate::syntax::ast::Activation)> = Vec::new();
+        let mut method_inlines = Vec::new();
         // What the defaults need is solved here, while the instance context is given.
         let outer_wanted = std::mem::take(&mut self.wanted);
         for (mkey, mscheme) in &info.methods {
@@ -1644,7 +1644,7 @@ impl Checker {
                     };
                     let name = self.fresh_name("mi");
                     if let Some(p) = id.inlines.iter().find(|p| p.name.qual.is_none() && p.name.name == occ) {
-                        method_inlines.push((name.clone(), p.inline, p.activation));
+                        method_inlines.push((fields.len(), name.clone(), p, clauses[0].pats.len()));
                     }
                     method_binds.push((name.clone(), core));
                     Core::Var(name)
@@ -1758,17 +1758,9 @@ impl Checker {
         self.scoped.truncate(scope_len);
         self.givens.truncate(givens_len);
 
-        let emit_inline_marker = |out: &mut Vec<TopBind>, module: &str, target: &str, inline: bool, act: crate::syntax::ast::Activation| {
-            use crate::syntax::ast::Activation;
-            let code = match act {
-                Activation::Always => "A".to_string(),
-                Activation::Never => "N".to_string(),
-                Activation::From(n) => format!("F{n}"),
-                Activation::Before(n) => format!("B{n}"),
-            };
-            let kind = if inline { "I" } else { "N" };
-            let name = format!("{module}.$rule%inli{}%{target}%{kind}%{code}", out.len());
-            out.push(TopBind { name, body: Core::Lit(crate::core::Lit::Char('i')) });
+        let emit_inline_marker = |out: &mut Vec<TopBind>, module: &str, target: &str, inline, act, arity| {
+            let marker = crate::rename::inline_marker_name(out.len(), target, inline, act, arity);
+            out.push(TopBind { name: format!("{module}.{marker}"), body: Core::Lit(crate::core::Lit::Char('i')) });
         };
 
         if dparams.is_empty() {
@@ -1793,9 +1785,9 @@ impl Checker {
             for ((_, body), (_, new)) in binds.into_iter().zip(renames) {
                 self.out.push(TopBind { name: new, body });
             }
-            for (mi_name, inline, act) in method_inlines {
+            for (_, mi_name, p, arity) in method_inlines {
                 let target = format!("{}%{mi_name}", inst.dict);
-                emit_inline_marker(&mut self.out, &self.module, &target, inline, act);
+                emit_inline_marker(&mut self.out, &self.module, &target, p.inline, p.activation, Some(arity));
             }
             self.out.push(TopBind {
                 name: inst.dict.clone(),
@@ -1823,13 +1815,16 @@ impl Checker {
             name: inst.dict.clone(),
             body: core,
         });
-        if method_inlines.iter().any(|(_, inl, _)| *inl) && method_inlines.iter().all(|(_, inl, _)| *inl) {
-            let act = method_inlines
-                .iter()
-                .find_map(|(_, inl, a)| (*inl).then_some(*a))
-                .unwrap_or(crate::syntax::ast::Activation::Always);
-            emit_inline_marker(&mut self.out, &self.module, &inst.dict, true, act);
+        if let Some((_, _, first, _)) = method_inlines.first() {
+            if method_inlines.iter().all(|(_, _, p, _)| p.inline) {
+                emit_inline_marker(&mut self.out, &self.module, &inst.dict, true, first.activation, None);
+            }
         }
+        for (index, _, p, arity) in method_inlines {
+            let target = crate::rename::inline_field_target(&inst.dict, index);
+            emit_inline_marker(&mut self.out, &self.module, &target, p.inline, p.activation, Some(arity));
+        }
+
         Ok(())
     }
 
