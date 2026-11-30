@@ -45,11 +45,11 @@ pub(super) fn run<T>(workers: usize, collect: impl FnOnce(Team<'_>) -> T) -> T {
         let mut s = pool.state.lock().unwrap();
         while s.started + 1 < workers && !s.spawn_failed {
             let id = s.started + 1;
-            match std::thread::Builder::new()
+            // The helper inherits the mask at creation, before it can run a signal handler.
+            let builder = std::thread::Builder::new()
                 .name(format!("hsc-gc-{id}"))
-                .stack_size(512 << 10)
-                .spawn(move || pool.worker(id))
-            {
+                .stack_size(512 << 10);
+            match crate::signals::with_all_blocked(|| builder.spawn(move || pool.worker(id))) {
                 Ok(_) => s.started += 1,
                 // E.g. an address-space or thread limit. Keep using the helpers that started.
                 Err(_) => s.spawn_failed = true,
@@ -92,7 +92,6 @@ impl Team<'_> {
 impl Pool {
     fn worker(&self, id: usize) {
         let _abort = AbortOnUnwind;
-        crate::signals::block_all();
         let mut seen = 0;
         let mut s = self.state.lock().unwrap();
         loop {

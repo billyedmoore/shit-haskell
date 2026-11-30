@@ -311,9 +311,8 @@ impl Worker<'_, '_> {
         h >> 8
     }
 
-    /// Try to skip a bounded chain of indirections and selectors. Never read a to-space
-    /// payload, or one in an in-place object, as its scanner may be rewriting fields.
-    /// No source is claimed while following pointers, so cycles cannot deadlock workers.
+    /// Try to skip a bounded chain of indirections and selectors. No source is claimed
+    /// while following pointers, so cycles cannot deadlock workers.
     #[cold]
     unsafe fn shortcut(&mut self, origin: Word, mut h: Word, force_old: bool) -> Option<Word> {
         let mut addr = origin;
@@ -356,16 +355,36 @@ impl Worker<'_, '_> {
         let (con, field) = self.shared.selectors.get(*((addr + 8) as *const Word))?;
         let mut scrutinee = *((addr + 16) as *const Word);
         for _ in 0..8 {
-            if self.shared.route(scrutinee) > R_OLD {
-                return None;
+            if scrutinee == 0 {
+                break;
             }
-            let h = AtomicU64::from_ptr(scrutinee as *mut Word).load(Relaxed);
-            if heap::kind_of(h) == kind::IND {
-                scrutinee = *((scrutinee + 8) as *const Word);
+            let mut object = scrutinee as *mut Word;
+            let h = if self.shared.route(scrutinee) <= R_OLD {
+                let header = AtomicU64::from_ptr(object);
+                let h = header.load(Acquire);
+                if heap::kind_of(h) == kind::FORWARD {
+                    scrutinee = Self::forwarded(header, h);
+                    if scrutinee == 0 {
+                        break;
+                    }
+                    // The forwarding header publishes the destination's initialized header.
+                    object = scrutinee as *mut Word;
+                    *object
+                } else {
+                    h
+                }
             } else {
-                return (heap::kind_of(h) == kind::CON
-                    && heap::aux_of(h) == con && (1..=heap::size_of(h)).contains(&field))
-                    .then(|| *((scrutinee as *const Word).add(field as usize)));
+                // Static and in-place objects have stable headers during collection.
+                *object
+            };
+            // A scanner can concurrently update pointer fields in a copy or in-place object.
+            // An acquire load also observes initialization of any destination the scanner stored.
+            match heap::kind_of(h) {
+                kind::IND => scrutinee = AtomicU64::from_ptr(object.add(1)).load(Acquire),
+                kind::CON if heap::aux_of(h) == con && (1..=heap::size_of(h)).contains(&field) => {
+                    return Some(AtomicU64::from_ptr(object.add(field as usize)).load(Acquire));
+                }
+                _ => break,
             }
         }
         None
@@ -497,9 +516,9 @@ impl Worker<'_, '_> {
         let at = start as *mut Word;
         let mut keep = false;
         for i in 0..count {
-            let slot = at.add(i);
-            let to = self.evacuate(*slot, old);
-            *slot = to;
+            let slot = AtomicU64::from_ptr(at.add(i));
+            let to = self.evacuate(slot.load(Relaxed), old);
+            slot.store(to, Release);
             keep |= to.wrapping_sub(self.shared.young.0) < young;
         }
         if keep {

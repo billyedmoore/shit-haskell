@@ -86,6 +86,9 @@ extern "C" {
     fn sigfillset(set: *mut [u64; 16]) -> i32;
 }
 
+const SIG_BLOCK: i32 = 0;
+const SIG_SETMASK: i32 = 2;
+
 /// Blocks every signal in the calling OS thread: the runtime's own threads (the one waiting for
 /// the program, the ticker) take none, so a signal goes to a thread running Haskell code, as in
 /// GHC's single-threaded runtime, and `blockSignals` there keeps it pending.
@@ -94,8 +97,36 @@ pub fn block_all() {
     // SAFETY: a full set, applied to this thread only.
     unsafe {
         sigfillset(&mut set);
-        pthread_sigmask(0, &set, std::ptr::null_mut());
+        pthread_sigmask(SIG_BLOCK, &set, std::ptr::null_mut());
     }
+}
+
+/// Runs `f` with signals blocked, restoring this thread's mask even if `f` unwinds.
+pub(crate) fn with_all_blocked<T>(f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    struct RestoreMask([u64; 16]);
+
+    impl Drop for RestoreMask {
+        fn drop(&mut self) {
+            // SAFETY: this is the calling thread's saved mask.
+            let result = unsafe { pthread_sigmask(SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+            assert_eq!(result, 0, "could not restore signal mask");
+        }
+    }
+
+    let mut all = [0u64; 16];
+    let mut old = [0u64; 16];
+    // SAFETY: both storage locations hold a sigset_t.
+    unsafe {
+        if sigfillset(&mut all) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let result = pthread_sigmask(SIG_BLOCK, &all, &mut old);
+        if result != 0 {
+            return Err(std::io::Error::from_raw_os_error(result));
+        }
+    }
+    let _restore = RestoreMask(old);
+    f()
 }
 
 extern "C" fn empty_handler(_sig: i32) {}
@@ -190,4 +221,28 @@ pub extern "C" fn hsc_next_signal() -> i32 {
 /// `hsc_signal_info()`: the siginfo copy of the signal `hsc_next_signal` answered.
 pub extern "C" fn hsc_signal_info() -> *mut u8 {
     LAST_INFO.swap(0, Ordering::Relaxed) as *mut u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawned_thread_inherits_blocked_mask_and_parent_restores_its_mask() {
+        fn mask() -> [u64; 16] {
+            let mut current = [0; 16];
+            // SAFETY: a null set queries the mask into a sigset_t without changing it.
+            assert_eq!(unsafe { pthread_sigmask(SIG_BLOCK, std::ptr::null(), &mut current) }, 0);
+            current
+        }
+
+        let original = mask();
+        let (blocked, child) = with_all_blocked(|| {
+            Ok((mask(), std::thread::Builder::new().spawn(mask)?))
+        }).unwrap();
+        assert_eq!(mask(), original);
+        assert_eq!(child.join().unwrap(), blocked);
+        // SIGUSR1 is blockable and harmless to inspect in the mask.
+        assert_ne!(blocked[0] & (1 << (10 - 1)), 0);
+    }
 }

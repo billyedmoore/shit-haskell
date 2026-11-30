@@ -1162,6 +1162,37 @@ mod tests {
     }
 
     #[test]
+    fn selector_keeps_field_identity_after_scrutinee_is_forwarded() {
+        let code = 0x1234_5678;
+        let table = SelectorTable::new(&[(code, 1, 1)]);
+        for workers in [1, 2, 8] {
+            let mut heap = Heap::new(256);
+            let mut roots = Vec::new();
+            for i in 0..2048 {
+                let value = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
+                heap.set_word(value, 1, i);
+                let pair = heap.try_alloc(3, heap::header(kind::CON, 2, 1)).unwrap();
+                heap.set_word(pair, 1, value);
+                heap.set_word(pair, 2, 0);
+                let selector = heap.try_alloc(3, THUNK1_HDR).unwrap();
+                heap.set_word(selector, 1, code);
+                heap.set_word(selector, 2, pair);
+                // All worker batches start at a triple boundary. Each scrutinee is
+                // already forwarded when the worker reaches its selector.
+                roots.extend([pair, selector, value]);
+            }
+            let mut roots = roots.repeat(8);
+            unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, workers) };
+            for (i, slots) in roots.chunks_exact(3).enumerate() {
+                let [pair, selector, value] = [slots[0], slots[1], slots[2]];
+                assert_eq!(selector, value, "{workers} workers, selector {i}");
+                assert_eq!(heap.word(pair, 1), value);
+                assert_eq!(heap.word(value, 1), (i % 2048) as Word);
+            }
+        }
+    }
+
+    #[test]
     fn parallel_major_resolves_selectors_and_preserves_cycles() {
         let mut heap = Heap::new(256);
         let value = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
