@@ -6703,6 +6703,146 @@ fn call_by_value(binds: &mut [TopBind]) -> HashSet<String> {
     changed
 }
 
+#[derive(Clone)]
+enum CallbackDemand {
+    Unseen,
+    Strict(Vec<bool>),
+    Unknown,
+}
+
+impl CallbackDemand {
+    fn merge(&mut self, incoming: &Self) -> bool {
+        match (&mut *self, incoming) {
+            (_, Self::Unseen) | (Self::Unknown, _) => false,
+            (Self::Strict(old), Self::Strict(new)) if old.len() == new.len() => {
+                let mut changed = false;
+                for (old, &new) in old.iter_mut().zip(new) {
+                    changed |= *old && !new;
+                    *old &= new;
+                }
+                changed
+            }
+            (Self::Unseen, _) => {
+                *self = incoming.clone();
+                true
+            }
+            _ => {
+                *self = Self::Unknown;
+                true
+            }
+        }
+    }
+}
+
+/// After native lambda lifting, captured callbacks are explicit parameters. If every caller
+/// supplies a function strict in an argument, evaluate that argument at the indirect call site.
+/// A partial application tells us about its captured prefix. Its remaining arguments, and all
+/// arguments of an escaping or runtime entry function, must be treated as unknown.
+pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind]) {
+    let globals: HashSet<_> = binds.iter().map(|b| b.name.clone()).collect();
+    let indexes: HashMap<_, _> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let unique: Vec<_> = binds
+        .iter()
+        .map(|b| unique_binders(&b.body, &globals, &mut HashSet::new()))
+        .collect();
+    let demand: Vec<_> = binds.iter().zip(&unique).map(|(b, &unique)| {
+        let (ps, body) = params(&b.body);
+        if unique && !ps.is_empty() {
+            let forced = forced(body, &HashMap::new());
+            CallbackDemand::Strict(ps.iter().map(|p| forced.contains(*p)).collect())
+        } else {
+            CallbackDemand::Unknown
+        }
+    }).collect();
+    let mut incoming: Vec<Vec<_>> = binds.iter().map(|b| {
+        let initial = if is_external_entry(&b.name) { CallbackDemand::Unknown } else { CallbackDemand::Unseen };
+        vec![initial; lambdas(&b.body).0]
+    }).collect();
+    let mut forwards = Vec::new();
+
+    for (caller, b) in binds.iter().enumerate() {
+        let (ps, body) = params(&b.body);
+        let parameters: HashMap<_, _> = ps.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+        // Visit each complete application once; a bare variable occurrence is a call with an
+        // empty known prefix for the purpose of collecting unknown inputs.
+        let mut pending = vec![body];
+        while let Some(e) = pending.pop() {
+            match e {
+                Core::Var(_) | Core::App(..) => {
+                    let mut head = e;
+                    let mut args = Vec::new();
+                    while let Core::App(f, a) = head {
+                        args.push(a.as_ref());
+                        head = f;
+                    }
+                    if let Core::Var(f) = head {
+                        if let Some(&callee) = indexes.get(f.as_str()) {
+                            let mut args = args.iter().rev();
+                            for (i, slot) in incoming[callee].iter_mut().enumerate() {
+                                if let Some(Core::Var(v)) = args.next() {
+                                    if unique[caller] {
+                                        if let Some(&j) = parameters.get(v.as_str()) {
+                                            forwards.push(((caller, j), (callee, i)));
+                                            continue;
+                                        }
+                                        if let Some(&target) = indexes.get(v.as_str()) {
+                                            slot.merge(&demand[target]);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                slot.merge(&CallbackDemand::Unknown);
+                            }
+                        }
+                    } else {
+                        pending.push(head);
+                    }
+                    pending.extend(args);
+                }
+                Core::Lam(_, body) => pending.push(body),
+                Core::Let(bs, body) => {
+                    pending.extend(bs.iter().map(|(_, r)| r));
+                    pending.push(body);
+                }
+                Core::Case(s, _, alts) => {
+                    pending.push(s);
+                    pending.extend(alts.iter().map(|a| match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
+                    }));
+                }
+                Core::Con(_, args) | Core::Prim(_, args) => pending.extend(args),
+                Core::Lit(_) | Core::Fail(_) => {}
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for &((caller, from), (callee, to)) in &forwards {
+            if (caller, from) != (callee, to) {
+                let demand = incoming[caller][from].clone();
+                changed |= incoming[callee][to].merge(&demand);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
+    for ((b, unique), incoming) in binds.iter_mut().zip(unique).zip(incoming) {
+        if unique {
+            let (ps, _) = params(&b.body);
+            let strict: HashMap<_, _> = ps.into_iter().zip(incoming).filter_map(|(p, demand)| match demand {
+                CallbackDemand::Strict(flags) if flags.iter().any(|&s| s) => Some((p.to_string(), flags)),
+                _ => None,
+            }).collect();
+            if !strict.is_empty() {
+                by_value(&mut b.body, &strict, &mut fresh);
+            }
+        }
+    }
+    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Bindings referenced directly by the runtime or program entry (must not assume closed-world callers).
 fn is_external_entry(name: &str) -> bool {
     name == "Main.main"
