@@ -125,7 +125,7 @@ pub fn slots_of(roots: &mut [Word]) -> Vec<*mut Word> {
 pub(super) unsafe fn collect_with_selectors(
     heap: &mut Heap, roots: &[*mut Word], need: usize, nursery_used: usize, selectors: &SelectorTable,
 ) {
-    let words = (heap.old.len() * BLOCK_WORDS + heap.surv_used + nursery_used).max(roots.len());
+    let words = ((heap.old.len() + heap.large_blocks) * BLOCK_WORDS + heap.surv_used + nursery_used).max(roots.len());
     collect_major(heap, roots, need, selectors, parallel::workers_for(words));
 }
 
