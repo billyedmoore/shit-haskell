@@ -101,7 +101,7 @@ pub fn simplify_whole_program(binds: &mut Vec<TopBind>) {
 fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     float_closed_dicts(binds, 0);
     tie_dict_builder_knots(binds);
-    expand_closed_dict_apps(binds);
+    expand_closed_dict_apps(binds, 0);
     float_con_fields(binds, 0);
     // The rewrite rules, taken before any pass changes their sides, and the functions they
     // mention, which are not inlined while rules may still need to see them (phases 2 and 1).
@@ -114,13 +114,15 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // Strict constructor fields (`data T = C !Int`): inferred once from the untouched constructor
     // wrapper bindings so `Core::Case` knows unpacked strict fields are already in WHNF.
     let strict_cons = extract_strict_cons(binds);
+    let dict_spec = whole_program && std::env::var_os("HSC_NO_DICT_SPEC").is_none();
+    let groups = if dict_spec { function_groups(binds) } else { DictGroups::default() };
     // The passes are GHC's phases 2, 1 and 0: the second inlines the bodies the first
     // simplified; the last cleans up after the calls by value.
     pass(binds, 2, &rules, &strict_cons, None);
     pass(binds, 1, &rules, &strict_cons, None);
     float_closed_dicts(binds, 1);
     tie_dict_builder_knots(binds);
-    expand_closed_dict_apps(binds);
+    expand_closed_dict_apps(binds, 0);
     float_con_fields(binds, 1);
     // The INLINE pragmas the dictionaries expanded since have taken from their instances.
     let pragmas = std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none();
@@ -133,8 +135,8 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // `$fApplicativeStateT_2 (case $fMonadIO of ..) $fMonadIO`) and have inlined the small
     // overloaded functions (copying before them slows `wordfreq` and `interp`).
     // HSC_NO_DICT_SPEC: without it (to compare); HSC_DEBUG_DICT_SPEC: the copies made.
-    if whole_program && std::env::var_os("HSC_NO_DICT_SPEC").is_none() {
-        specialise_dict_rounds(binds, &rules, 2);
+    if dict_spec {
+        specialise_dict_rounds(binds, &rules, &groups, 2);
         if pragmas {
             rules.inlines = extract_inlines(binds);
         }
@@ -936,39 +938,53 @@ pub fn set_function_valued(names: HashSet<String>) {
     FUNCTION_VALUED.with(|f| *f.borrow_mut() = names);
 }
 
-/// Whether `body` (after its dictionaries) is a recursive group of overloaded bindings built as a
-/// tuple of its members (`f$grp = \ds -> let <members> in (f, g, ..)`, see `tc::bind`) whose
-/// members are all functions by their types: a copy is a tuple of closures.
-fn function_group(name: &str, body: &Core) -> bool {
-    fn members(c: &Core, out: &mut Vec<String>) -> bool {
-        match c {
-            Core::Var(v) => {
-                out.push(v.clone());
+fn function_valued(name: &str) -> bool {
+    FUNCTION_VALUED.with(|f| f.borrow().contains(name))
+}
+
+#[derive(Default)]
+struct DictGroups {
+    carriers: HashSet<String>,
+    members: HashSet<String>,
+}
+
+/// The type checker's shared recursive groups (`tc::bind`) return a tuple, or a tuple of
+/// tuples, of their local members. Record the groups with only function-typed members before
+/// simplification renames the local binders and changes the tuple's fields. Specialising such
+/// a group shares its closures; a group exporting even one data value could retain that value
+/// indefinitely and is left alone.
+fn function_groups(binds: &[TopBind]) -> DictGroups {
+    fn functions<'a>(e: &'a Core, locals: &HashSet<&str>, members: &mut Vec<&'a str>) -> bool {
+        match e {
+            Core::Var(v) if locals.contains(v.as_str()) && function_valued(v) => {
+                members.push(v);
                 true
             }
-            Core::Con(k, fields) if k.starts_with("Builtin.(") => fields.iter().all(|f| members(f, out)),
+            Core::Con(k, fields) if fields.len() >= 2 && *k == crate::tc::types::Ty::tuple_con(fields.len()) => {
+                fields.iter().all(|f| functions(f, locals, members))
+            }
             _ => false,
         }
     }
-    if !name.ends_with("$grp") {
-        return false;
-    }
-    // Under the members' let, and perhaps lets of the dictionaries they share.
-    let Core::Let(_, t) = body else { return false };
-    let mut tuple: &Core = t;
-    while let Core::Let(_, inner) = tuple {
-        tuple = inner;
-    }
-    // The members are the group's local bindings, named after their globals (`f~u12` once the
-    // simplifier has named them apart).
-    let mut names = Vec::new();
-    let ok = members(tuple, &mut names);
-    let global = |n: &str| n.split('~').next().unwrap_or(n).to_string();
-    ok && !names.is_empty() && names.iter().all(|n| function_valued(&global(n)))
-}
 
-fn function_valued(name: &str) -> bool {
-    FUNCTION_VALUED.with(|f| f.borrow().contains(name))
+    let mut groups = DictGroups::default();
+    for b in binds {
+        if !b.name.ends_with("$grp") {
+            continue;
+        }
+        let (_, body) = params(&b.body);
+        let Core::Let(locals, tuple) = body else { continue };
+        if !matches!(&**tuple, Core::Con(..)) {
+            continue;
+        }
+        let locals = locals.iter().map(|(n, _)| n.as_str()).collect();
+        let mut members = Vec::new();
+        if functions(tuple, &locals, &mut members) {
+            groups.carriers.insert(b.name.clone());
+            groups.members.extend(members.into_iter().map(str::to_owned));
+        }
+    }
+    groups
 }
 
 /// Whether `e` is a function, after lets that only bind dictionaries, their fields or functions
@@ -997,14 +1013,18 @@ fn returns_function(mut e: &Core) -> bool {
 
 /// Up to three rounds of `specialise_dict_args`, each followed by the passes that float the
 /// dictionaries the copies build to top level and expose their fields (named apart by `run`).
-fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, run: u32) {
+fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, groups: &DictGroups, run: u32) {
+    // The per-round limit controls growth relative to the program. Keep an absolute limit
+    // across all rounds as well, since each round also sees the previous rounds' copies.
+    let mut remaining = 500_000;
     for r in run..run + 3 {
-        if specialise_dict_args(binds, rules).is_empty() {
+        let first_new = binds.len();
+        if specialise_dict_args(binds, rules, groups, &mut remaining).is_empty() {
             break;
         }
         float_closed_dicts(binds, r);
         tie_dict_builder_knots(binds);
-        expand_closed_dict_apps(binds);
+        expand_closed_dict_apps(binds, first_new);
         float_con_fields(binds, r);
     }
 }
@@ -1018,9 +1038,12 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, run: u32) {
 /// `float_closed_dicts`) and methods the simplifier can select and inline, instead of building
 /// `$fMonadStateT dMonad` and applying unknown methods at every step. Returns the bindings
 /// changed or made.
-fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<String> {
-    // The largest function copied, the copies of one function, and the nodes copied in one
-    // run (a fraction of the program's size, at least one largest function).
+fn specialise_dict_args(
+    binds: &mut Vec<TopBind>,
+    rules: &Rules,
+    groups: &DictGroups,
+    remaining: &mut usize,
+) -> HashSet<String> {
     // The nodes copied in one run are a fraction of the program; one function may take a
     // sixteenth of that (at least MIN_SIZE), and one recursive group (`$grp`, copied as a unit:
     // ShellCheck's parser is one) a quarter.
@@ -1029,7 +1052,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     const SMALL_FN: usize = 500;
     const PER_SMALL_FN: usize = 128;
     let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
-    let budget = (total / 8).max(MIN_SIZE);
+    let budget = (total / 8).max(MIN_SIZE).min(*remaining);
     let max_fn = (budget / 16).max(MIN_SIZE);
     let max_group = (budget / 4).max(MIN_SIZE);
 
@@ -1083,7 +1106,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     // functions the simplifier knows by name (`indexError` diverges; a copy would not be known
     // to).
     let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
-    let mut cands: HashMap<String, (usize, Core)> = HashMap::new();
+    let mut cands: HashMap<String, (usize, usize, Core)> = HashMap::new();
     // Overloaded values not copied (not functions by their body or type), for the debug line.
     let mut values_skipped = 0usize;
     for b in binds.iter() {
@@ -1107,21 +1130,21 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
             k += 1;
             cur = inner;
         }
+        let group = groups.carriers.contains(&b.name);
+        let limit = if group { max_group } else { max_fn };
         // The copy is a global, and globals live as long as the program: only a function (after
         // lets of dictionaries and their fields, or by its type: a parser) is copied, not a value
         // such as an overloaded `primes :: Integral a => [a]`, whose copy would keep the whole
         // list alive.
-        let group = function_group(&b.name, cur);
-        if k > 0 && !is_dict_rhs(cur) && !returns_function(cur) && !function_valued(&b.name) && !group {
+        let function = group || returns_function(cur) || function_valued(&b.name);
+        if k > 0 && !is_dict_rhs(cur) && !function {
             values_skipped += 1;
         }
-        let max_size = if group { max_group } else { max_fn };
-        if k == 0
-            || is_dict_rhs(cur)
-            || !(returns_function(cur) || function_valued(&b.name) || group)
-            || size(&b.body, max_size + 1) > max_size
-            || !unique_binders(&b.body, &globals, &mut HashSet::new())
-        {
+        if k == 0 || is_dict_rhs(cur) || !function {
+            continue;
+        }
+        let nodes = size(&b.body, limit);
+        if nodes > limit || !unique_binders(&b.body, &globals, &mut HashSet::new()) {
             continue;
         }
         if let Core::Let(bs, body) = cur {
@@ -1131,7 +1154,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                 }
             }
         }
-        cands.insert(b.name.clone(), (k, b.body.clone()));
+        cands.insert(b.name.clone(), (k, nodes, b.body.clone()));
     }
     let canon_map: HashMap<String, String> = known.iter().map(|k| (k.clone(), canon(k))).collect();
     // The fields of the known dictionaries that are constructors: the constructor, and each
@@ -1155,7 +1178,9 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     }
 
     struct Ctx<'a> {
-        cands: &'a HashMap<String, (usize, Core)>,
+        cands: &'a HashMap<String, (usize, usize, Core)>,
+        groups: &'a DictGroups,
+        globals: &'a HashSet<String>,
         known: &'a HashMap<String, String>,
         dict_fields: &'a HashMap<String, (String, Vec<Option<String>>)>,
         created: HashMap<(String, Vec<String>), String>,
@@ -1171,6 +1196,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         floated: HashMap<String, String>,
         floated_fields: HashMap<String, (String, Vec<Option<String>>)>,
         floated_by_body: HashMap<String, String>,
+        new_dicts: Vec<TopBind>,
     }
 
     impl Ctx<'_> {
@@ -1178,6 +1204,71 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         /// or a local bound to one.
         fn known_dict(&self, v: &str) -> Option<String> {
             self.known.get(v).or_else(|| self.floated.get(v)).or_else(|| self.local.get(v)).cloned()
+        }
+
+        fn known_evidence(&self, expr: &Core) -> Option<String> {
+            if let Core::Var(v) = expr {
+                return self.known_dict(v);
+            }
+            let (root, path) = dict_projection(expr)?;
+            let mut dict = self.known_dict(&root)?;
+            for (con, field) in path {
+                let (actual, fields) = self.dict_fields.get(&dict).or_else(|| self.floated_fields.get(&dict))?;
+                if *actual != con {
+                    return None;
+                }
+                dict = fields.get(field)?.clone()?;
+            }
+            Some(dict)
+        }
+
+        /// In addition to named evidence, accept an instance applied directly to known
+        /// evidence. Inlining the dictionary lets in a group entry can leave this form.
+        fn closed_evidence(&self, expr: &Core) -> Option<Core> {
+            if let Some(name) = self.known_evidence(expr) {
+                return Some(Core::Var(name));
+            }
+            fn builder(ctx: &Ctx<'_>, expr: &Core) -> Option<Core> {
+                match expr {
+                    Core::App(f, a) => Some(Core::App(Box::new(builder(ctx, f)?), Box::new(ctx.closed_evidence(a)?))),
+                    Core::Var(f) if ctx.globals.contains(f) => Some(expr.clone()),
+                    _ => None,
+                }
+            }
+            if matches!(expr, Core::App(..)) && is_dict_rhs(expr) {
+                builder(self, expr)
+            } else {
+                None
+            }
+        }
+
+        /// Name the application so the next dictionary expansion can expose its methods
+        /// and superclasses. Equal applications, including nested ones, share a global.
+        fn name_evidence(&mut self, mut expr: Core, owner: &str, can_copy: bool) -> Option<String> {
+            if let Core::Var(name) = expr {
+                return Some(name);
+            }
+            let mut head = &mut expr;
+            while let Core::App(f, a) = head {
+                if !matches!(&**a, Core::Var(_)) {
+                    **a = Core::Var(self.name_evidence(take(a), owner, can_copy)?);
+                }
+                head = f;
+            }
+            let key = dict_key(&expr);
+            if let Some(name) = self.floated_by_body.get(&key) {
+                return Some(name.clone());
+            }
+            const MAX_NEW_EVIDENCE: usize = 128;
+            if !can_copy || self.new_dicts.len() >= MAX_NEW_EVIDENCE {
+                return None;
+            }
+            self.fresh += 1;
+            let name = format!("{owner}%dict_{}", self.fresh);
+            self.floated.insert(name.clone(), name.clone());
+            self.floated_by_body.insert(key, name.clone());
+            self.new_dicts.push(TopBind { name: name.clone(), body: expr });
+            Some(name)
         }
 
         /// Floats the closed dictionaries of a new copy to globals of their own (named after
@@ -1233,7 +1324,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                     head = g;
                 }
                 if let Core::Var(f) = head {
-                    if let Some((k, body)) = self.cands.get(f.as_str()) {
+                    if let Some((k, nodes, body)) = self.cands.get(f.as_str()) {
                         let k = *k;
                         if nargs >= k {
                             let mut args: Vec<&Core> = Vec::with_capacity(nargs);
@@ -1243,46 +1334,48 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                                 cur = g;
                             }
                             args.reverse();
-                            let dicts: Option<Vec<String>> = args[..k]
-                                .iter()
-                                .map(|a| match a {
-                                    Core::Var(v) => self.known_dict(v),
-                                    _ => None,
-                                })
-                                .collect();
+                            let inline_evidence = self.groups.carriers.contains(f) || self.groups.members.contains(f);
+                            let dicts: Option<Vec<Core>> = args[..k].iter().map(|a| {
+                                if inline_evidence {
+                                    self.closed_evidence(a)
+                                } else {
+                                    self.known_evidence(a).map(Core::Var)
+                                }
+                            }).collect();
+                            // Copy limits apply even when every call-site dictionary is known.
+                            // Keep a smaller combinator available at more distinct dictionaries.
+                            let n = *nodes;
+                            let count = self.per_fn.get(f.as_str()).copied().unwrap_or(0);
+                            let per_fn = if n <= SMALL_FN { PER_SMALL_FN } else { PER_FN };
+                            let can_copy = n <= self.budget && count < per_fn;
+                            let dicts = dicts.and_then(|ds| {
+                                ds.into_iter().map(|d| self.name_evidence(d, f, can_copy)).collect()
+                            });
                             if let Some(dicts) = dicts {
                                 let key = (f.clone(), dicts);
                                 let name = if let Some(n) = self.created.get(&key) {
                                     Some(n.clone())
-                                } else {
-                                    let n = size(body, usize::MAX);
-                                    let count = self.per_fn.get(f.as_str()).copied().unwrap_or(0);
-                                    // A small function may be copied for many dictionaries: equal
-                                    // dictionaries built at different call sites are not always
-                                    // recognised as equal (inlined to different degrees).
-                                    let per_fn = if n <= SMALL_FN { PER_SMALL_FN } else { PER_FN };
-                                    if n <= self.budget && count < per_fn {
-                                        self.budget -= n;
-                                        *self.per_fn.entry(f.clone()).or_default() += 1;
-                                        self.fresh += 1;
-                                        let name = format!("{f}%dspec{}", self.fresh);
-                                        let mut inner = body.clone();
-                                        let mut ps = Vec::with_capacity(k);
-                                        for _ in 0..k {
-                                            let Core::Lam(p, b) = inner else { unreachable!() };
-                                            ps.push(p);
-                                            inner = *b;
-                                        }
-                                        freshen(&mut inner, &format!("~sd{}", self.fresh), &mut HashMap::new());
-                                        for (p, g) in ps.iter().zip(&key.1) {
-                                            subst(&mut inner, p, &Core::Var(g.clone()));
-                                        }
-                                        self.created.insert(key.clone(), name.clone());
-                                        self.queue.push(TopBind { name: name.clone(), body: inner });
-                                        Some(name)
-                                    } else {
-                                        None
+                                } else if can_copy {
+                                    self.budget -= n;
+                                    *self.per_fn.entry(f.clone()).or_default() += 1;
+                                    self.fresh += 1;
+                                    let name = format!("{f}%dspec{}", self.fresh);
+                                    let mut inner = body.clone();
+                                    let mut ps = Vec::with_capacity(k);
+                                    for _ in 0..k {
+                                        let Core::Lam(p, b) = inner else { unreachable!() };
+                                        ps.push(p);
+                                        inner = *b;
                                     }
+                                    freshen(&mut inner, &format!("~sd{}", self.fresh), &mut HashMap::new());
+                                    for (p, g) in ps.iter().zip(&key.1) {
+                                        subst(&mut inner, p, &Core::Var(g.clone()));
+                                    }
+                                    self.created.insert(key.clone(), name.clone());
+                                    self.queue.push(TopBind { name: name.clone(), body: inner });
+                                    Some(name)
+                                } else {
+                                    None
                                 };
                                 if let Some(name) = name {
                                     let mut rest = Vec::with_capacity(nargs - k);
@@ -1320,10 +1413,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                     // Evidence bound to a known dictionary (`let d = $fMonadIO in ..`), until a
                     // binder of the same name (the map is cleared for each binding).
                     for (n, r) in bs.iter() {
-                        let d = match r {
-                            Core::Var(g) => self.known_dict(g),
-                            _ => None,
-                        };
+                        let d = self.known_evidence(r);
                         match d {
                             Some(d) => self.local.insert(n.clone(), d),
                             None => self.local.remove(n.as_str()),
@@ -1373,6 +1463,8 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
 
     let mut ctx = Ctx {
         cands: &cands,
+        groups,
+        globals: &globals,
         known: &canon_map,
         dict_fields: &dict_fields,
         created: HashMap::new(),
@@ -1385,10 +1477,16 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         floated: HashMap::new(),
         floated_fields: HashMap::new(),
         floated_by_body: HashMap::new(),
+        new_dicts: Vec::new(),
     };
     // The dictionaries earlier runs floated out of copies (closed, so known): equal ones floated
     // now are the same globals.
     for b in binds.iter() {
+        if let Some(name) = canon_map.get(&b.name) {
+            if name == &b.name && matches!(&b.body, Core::App(..)) {
+                ctx.floated_by_body.entry(dict_key(&b.body)).or_insert_with(|| name.clone());
+            }
+        }
         if let Some((copy, _)) = b.name.rsplit_once("%dict_") {
             if copy.contains("%dspec") {
                 ctx.floated.insert(b.name.clone(), b.name.clone());
@@ -1430,7 +1528,17 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     FRESH.store(ctx.fresh, std::sync::atomic::Ordering::Relaxed);
     if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
         eprintln!("dict spec: {} known, {} candidates, {} copies, {} of {budget} nodes left, {values_skipped} values skipped", known.len(), cands.len(), made.len(), ctx.budget);
+        for b in &made {
+            if let Some((original, suffix)) = b.name.rsplit_once("%dspec") {
+                if groups.carriers.contains(original) && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    eprintln!("dict spec: shared group {}, {} nodes", b.name, size(&b.body, usize::MAX));
+                }
+            }
+        }
     }
+    *remaining -= budget - ctx.budget;
+    changed.extend(ctx.new_dicts.iter().map(|b| b.name.clone()));
+    binds.extend(ctx.new_dicts);
     binds.extend(made);
     changed
 }
@@ -2183,7 +2291,9 @@ fn tie_dict_builder_knots(binds: &mut [TopBind]) {
 /// `float_closed_dicts`) when `$f...` is a non-recursive dictionary builder and at least one
 /// argument is a known `D:` dictionary global. Deduplicates identical `(builder, args)` pairs into
 /// aliases so `float_con_fields` exposes one canonical known `D:` dictionary of direct methods.
-fn expand_closed_dict_apps(binds: &mut Vec<TopBind>) {
+/// Bindings from `first_new` have priority within the budget, so the methods needed by a
+/// specialised copy are available to the simplifier even when the older bindings fill the budget.
+fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
     const MAX_BUILDER_SIZE: usize = 800;
     const MAX_EXPANSIONS: usize = 64;
 
@@ -2295,7 +2405,8 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>) {
 
     for _ in 0..4 {
         let mut changed = false;
-        for b in binds.iter_mut() {
+        let (older, newer) = binds.split_at_mut(first_new);
+        for b in newer.iter_mut().chain(older) {
             if is_rule_binding(&b.name) || !matches!(&b.body, Core::App(..)) {
                 continue;
             }
@@ -9906,12 +10017,12 @@ mod rule_tests {
         };
         // Expanded at the Functor that is the Monad's own: the self-call is the dictionary itself.
         let mut binds = dicts(app(v("T.$fA"), vec![v("T.fun"), v("T.mon")]));
-        expand_closed_dict_apps(&mut binds);
+        expand_closed_dict_apps(&mut binds, 0);
         let used = &binds.iter().find(|b| b.name == "T.use").unwrap().body;
         assert!(matches!(used, Core::Con(..)) && !mentions(used, "T.$fA") && mentions(used, "T.use"), "{used:?}");
         // At another Functor (the self-call is another instance's dictionary): the call is kept.
         let mut binds = dicts(app(v("T.$fA"), vec![v("T.fun2"), v("T.mon")]));
-        expand_closed_dict_apps(&mut binds);
+        expand_closed_dict_apps(&mut binds, 0);
         let used = &binds.iter().find(|b| b.name == "T.use").unwrap().body;
         assert!(matches!(used, Core::Con(..)) && mentions(used, "T.$fA"), "{used:?}");
         // The builder itself is left as it is.
@@ -12301,10 +12412,10 @@ mod rule_tests {
             "dg%1".into(),
             Box::new(Core::Let(
                 vec![
-                    ("T.f~u1".into(), Core::Lam("x".into(), Box::new(app(v("T.g~u2"), v("x"))))),
-                    ("T.g~u2".into(), Core::Lam("y".into(), Box::new(app(app(bind_of("dg%1"), app(v("T.f~u1"), v("y"))), big())))),
+                    ("T.f".into(), Core::Lam("x".into(), Box::new(app(v("T.g"), v("x"))))),
+                    ("T.g".into(), Core::Lam("y".into(), Box::new(app(app(bind_of("dg%1"), app(v("T.f"), v("y"))), big())))),
                 ],
-                Box::new(Core::Con("Builtin.(,)".into(), vec![v("T.f~u1"), v("T.g~u2")])),
+                Box::new(Core::Con("Builtin.(,)".into(), vec![v("T.f"), v("T.g")])),
             )),
         );
         let member = |i: usize| {
@@ -12312,19 +12423,38 @@ mod rule_tests {
             Core::Lam("dg%1".into(), Box::new(Core::Case(Box::new(app(v("T.f$grp"), v("dg%1"))), "t".into(), vec![Alt::Con("Builtin.(,)".into(), fields.clone(), v(&fields[i]))])))
         };
         let bind = Core::Lam("m".into(), Box::new(Core::Lam("k".into(), Box::new(app(v("k"), v("m"))))));
-        let mut binds = vec![
+        let binds = vec![
             TopBind { name: "T.bind".into(), body: bind },
             TopBind { name: "T.k".into(), body: Core::Lam("x".into(), Box::new(v("x"))) },
             TopBind { name: "T.dMon".into(), body: Core::Con("T.D:Mon".into(), vec![v("T.bind")]) },
             TopBind { name: "T.f$grp".into(), body: grp },
             TopBind { name: "T.f".into(), body: member(0) },
             TopBind { name: "T.g".into(), body: member(1) },
-            TopBind { name: "T.main".into(), body: app(app(v("T.f"), v("T.dMon")), Core::Lit(Lit::Int(1))) },
+            TopBind { name: "Main.main".into(), body: Core::Con("Builtin.(,)".into(), vec![
+                app(app(v("T.f"), v("T.dMon")), Core::Lit(Lit::Int(1))),
+                app(app(v("T.g"), v("T.dMon")), Core::Lit(Lit::Int(2))),
+            ]) },
         ];
-        set_function_valued(["T.f".to_string(), "T.g".to_string()].into_iter().collect());
-        simplify_whole_program(&mut binds);
-        set_function_valued(HashSet::new());
-        assert!(binds.iter().any(|b| b.name.starts_with("T.f$grp%dspec")), "{}", binds.iter().map(|b| format!("{} = {}", b.name, super::super::pretty::show(&b.body))).collect::<Vec<_>>().join("\n"));
+        for all_functions in [false, true] {
+            let mut binds = binds.clone();
+            let mut functions = HashSet::from(["T.f".to_owned()]);
+            if all_functions {
+                functions.insert("T.g".to_owned());
+            }
+            set_function_valued(functions);
+            simplify_whole_program(&mut binds);
+            set_function_valued(HashSet::new());
+
+            let mut copies = binds.iter().filter(|b| b.name.starts_with("T.f$grp%dspec"));
+            assert_eq!(copies.clone().count(), usize::from(all_functions));
+            if let Some(copy) = copies.next() {
+                let body = crate::core::pretty::show(&copy.body);
+                assert!(!body.contains("D:Mon") && !body.contains("dg%1"), "{body}");
+                assert!(body.matches("T.f~").count() > 1 && body.matches("T.g~").count() > 1, "{body}");
+                assert!(binds.iter().filter(|b| b.name.starts_with("T.f%dspec") || b.name.starts_with("T.g%dspec"))
+                    .all(|entry| mentions(&entry.body, &copy.name)));
+            }
+        }
     }
 
     #[test]
