@@ -215,6 +215,9 @@ pub struct Region {
     /// Each block's count: the words in use of an old block, or the blocks of a group at the
     /// group's first block (a large object, the young generation).
     pub used: Vec<u32>,
+    /// Whether the objects of a block (pinned blocks; a large object's first block) were asked
+    /// for pinned (`isByteArrayPinned#`): never moving is not enough, as GHC tells them apart.
+    pub pin: Vec<u8>,
     /// The free blocks as runs (first block, blocks), coalesced, below `top`.
     free: std::collections::BTreeMap<u32, u32>,
     /// Blocks in `free`.
@@ -255,6 +258,7 @@ impl Region {
                     bytes: want as Word,
                     flags: vec![space::FREE; blocks],
                     used: vec![0; blocks],
+                    pin: vec![0; blocks],
                     free: std::collections::BTreeMap::new(),
                     free_blocks: 0,
                     top: 0,
@@ -384,6 +388,7 @@ impl Region {
     /// Frees the `n` blocks from `b`.
     pub fn release(&mut self, b: u32, n: u32) {
         self.set_flags(b, n, space::FREE);
+        self.pin[b as usize..(b + n) as usize].fill(0);
         self.free_blocks += n as usize;
         let (mut s, mut l) = (b, n);
         if let Some((&ps, &pl)) = self.free.range(..s).next_back() {
@@ -481,14 +486,14 @@ pub struct Heap {
     pub min_old: usize,
     /// Collections so far.
     pub collections: u64,
-    /// The blocks of pinned objects (byte arrays the collector never moves, so that C code and
-    /// raw addresses may refer to their bytes), in the order they were filled; the last is being
-    /// filled (up to `pinned_free`; its end is `pinned_lim`, 0 when there is none). A major
-    /// collection keeps a block while any object in it is reached, as GHC does. Large pinned
-    /// arrays are large objects.
+    /// The blocks of objects that never move (pinned byte arrays, so that C code and raw
+    /// addresses may refer to their bytes, and large unpinned ones, which GHC does not move
+    /// either), in the order they were filled. Two are being filled, for pinned objects and for
+    /// unpinned ones (`pinned_cur[pinned as usize]`: the next free address and the end, 0 when
+    /// there is none). A major collection keeps a block while any object in it is reached, as
+    /// GHC does. Large ones are large objects.
     pub pinned_blocks: Vec<u32>,
-    pub pinned_free: Word,
-    pub pinned_lim: Word,
+    pub pinned_cur: [(Word, Word); 2],
     /// Bytes of pinned objects allocated since the last collection (which triggers one when large).
     pub pinned_since_gc: usize,
     /// The live words after the last major collection.
@@ -529,8 +534,7 @@ impl Heap {
             min_old: words,
             collections: 0,
             pinned_blocks: Vec::new(),
-            pinned_free: 0,
-            pinned_lim: 0,
+            pinned_cur: [(0, 0); 2],
             pinned_since_gc: 0,
             last_live: 0,
             generational: true,
@@ -545,42 +549,60 @@ impl Heap {
         }
     }
 
-    /// Allocates a pinned object of `total` words (header included) whose second word (the data)
-    /// is aligned to `align` bytes; it is zeroed and given header `h`.
-    pub fn alloc_pinned(&mut self, total: usize, align: usize, h: Word) -> Word {
+    /// Allocates an object that never moves, of `total` words (header included), whose second
+    /// word (the data) is aligned to `align` bytes; it is zeroed and given header `h`. `pinned`
+    /// says whether it reports itself pinned (`isByteArrayPinned#`).
+    pub fn alloc_pinned(&mut self, total: usize, align: usize, h: Word, pinned: bool) -> Word {
         let align = align.max(16).next_power_of_two() as Word;
         let bytes = (total.max(2) * 8) as Word;
         // The header sits just before an aligned data address.
         let place = |at: Word| ((at + 8 + align - 1) & !(align - 1)) - 8;
-        self.pinned_since_gc += bytes as usize;
         if bytes + align > (BLOCK_BYTES / 4) as Word {
-            // A large pinned array is a large object.
+            // A large one is a large object. Its group has room for any alignment; the blocks
+            // before and after the ones the object covers go back at once.
             let words = ((bytes + align) / 8) as usize;
             let (g, n) = self.large_group(words, space::LARGE);
             let p = place(g);
-            // An alignment beyond a block leaves whole blocks before the object: they go back.
-            let (b0, bp) = (self.region.block_of(g).unwrap(), self.region.block_of(p).unwrap());
-            if bp > b0 {
-                self.region.release(b0, bp - b0);
-                self.region.used[bp as usize] = n as u32 - (bp - b0);
+            let b0 = self.region.block_of(g).unwrap();
+            let (first, last) = (self.region.block_of(p).unwrap(), self.region.block_of(p + bytes - 1).unwrap());
+            if first > b0 {
+                self.region.release(b0, first - b0);
             }
+            if last + 1 < b0 + n as u32 {
+                self.region.release(last + 1, b0 + n as u32 - last - 1);
+            }
+            let kept = last - first + 1;
+            self.region.used[first as usize] = kept;
+            self.region.pin[first as usize] = pinned as u8;
             self.large.push(p);
-            self.large_blocks += self.region.used[bp as usize] as usize;
+            self.large_blocks += kept as usize;
+            // The trigger counts what the request needed (an alignment far beyond the size
+            // takes that much address space until a collection frees the object).
+            self.pinned_since_gc += (bytes + align) as usize;
             Self::zero(p, p + bytes);
             self.set_word(p, 0, h);
             return p;
         }
-        let mut p = place(self.pinned_free);
-        if self.pinned_free == 0 || p + bytes > self.pinned_lim {
+        let k = pinned as usize;
+        let (mut free, mut lim) = self.pinned_cur[k];
+        let mut p = place(free);
+        if free == 0 || p + bytes > lim {
+            if free != 0 {
+                // The block being filled is full: its count is the words in use.
+                let b = self.region.block_of(free - 8).unwrap();
+                self.region.used[b as usize] = ((free - self.region.addr(b)) / 8) as u32;
+            }
             let b = self.region.alloc(1, space::PINNED);
+            self.region.pin[b as usize] = pinned as u8;
             self.pinned_blocks.push(b);
-            self.pinned_free = self.region.addr(b);
-            self.pinned_lim = self.pinned_free + BLOCK_BYTES as Word;
-            p = place(self.pinned_free);
+            free = self.region.addr(b);
+            lim = free + BLOCK_BYTES as Word;
+            p = place(free);
         }
         // The padding before the object reads as one-word fillers (zero words).
-        Self::zero(self.pinned_free, p + bytes);
-        self.pinned_free = p + bytes;
+        Self::zero(free, p + bytes);
+        self.pinned_since_gc += (p + bytes - free) as usize;
+        self.pinned_cur[k] = (p + bytes, lim);
         self.set_word(p, 0, h);
         p
     }
@@ -624,7 +646,9 @@ impl Heap {
     /// Whether `p` is an object that never moves: a pinned or a large one (as GHC reports large
     /// byte arrays pinned).
     pub fn is_pinned(&self, p: Word) -> bool {
-        matches!(self.region.flag(p), space::PINNED | space::PINNED_FROM | space::LARGE | space::LARGE_FROM)
+        let Some(b) = self.region.block_of(p) else { return false };
+        matches!(self.region.flags[b as usize], space::PINNED | space::PINNED_FROM | space::LARGE | space::LARGE_FROM)
+            && self.region.pin[b as usize] != 0
     }
 
     /// Whether `p` is an object address in the old generation (a large object included).
@@ -684,13 +708,28 @@ impl Heap {
         p
     }
 
-    /// Calls `f` with the address and header of each object of the old generation.
+    /// Calls `f` with the address and header of each object of the old generation (the
+    /// objects that never move included).
     pub fn for_each_old(&self, mut f: impl FnMut(Word, Word)) {
         for i in 0..self.old.len() {
             let (mut p, end) = (self.region.addr(self.old[i]), self.old_end(i));
             while p < end {
                 let h = self.word(p, 0);
                 // A zero word is the one-word filler a shrunk array leaves behind.
+                if h == 0 {
+                    p += 8;
+                    continue;
+                }
+                f(p, h);
+                p += (total_words(h) as Word) * 8;
+            }
+        }
+        for &b in &self.pinned_blocks {
+            let start = self.region.addr(b);
+            let end = self.pinned_cur.iter().find(|&&(free, _)| free != 0 && self.region.block_of(free - 8) == Some(b)).map_or_else(|| start + (self.region.used[b as usize] as Word) * 8, |&(free, _)| free);
+            let mut p = start;
+            while p < end {
+                let h = self.word(p, 0);
                 if h == 0 {
                     p += 8;
                     continue;

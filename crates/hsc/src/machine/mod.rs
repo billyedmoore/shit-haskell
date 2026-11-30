@@ -462,9 +462,10 @@ impl Machine {
         p
     }
 
-    /// Allocates a pinned byte array of `n` bytes, its data aligned to `align` (zeroed). Pinned
-    /// arrays are never moved; a collection is due when many bytes were pinned since the last.
-    pub fn alloc_pinned_bytes(&mut self, n: usize, align: usize) -> Word {
+    /// Allocates a byte array of `n` bytes that never moves, its data aligned to `align`
+    /// (zeroed), reporting itself pinned or not (`pinned`); a collection is due when many such
+    /// bytes were allocated since the last.
+    pub fn alloc_pinned_bytes(&mut self, n: usize, align: usize, pinned: bool) -> Word {
         let budget = (self.heap.old_target * 8).max(64 << 20);
         if self.heap.pinned_since_gc > budget {
             self.collect(0);
@@ -473,7 +474,7 @@ impl Machine {
         if alloc_census::on() {
             alloc_census::pinned(n);
         }
-        self.heap.alloc_pinned(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32))
+        self.heap.alloc_pinned(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32), pinned)
     }
 
     /// Collects the heap, with every root the machine holds.

@@ -162,10 +162,11 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
         }
         live
     });
-    if heap.pinned_free != 0 && heap.region.flag(heap.pinned_free - 8) != space::PINNED {
-        // The block being filled went too.
-        heap.pinned_free = 0;
-        heap.pinned_lim = 0;
+    for cur in heap.pinned_cur.iter_mut() {
+        if cur.0 != 0 && heap.region.flag(cur.0 - 8) != space::PINNED {
+            // The block being filled went too.
+            *cur = (0, 0);
+        }
     }
     heap.region.release_all(dead);
     heap.pinned_since_gc = 0;
@@ -908,7 +909,7 @@ mod tests {
         let mut ps = Vec::new();
         for i in 0..400 {
             let align = [16, 64, 256, 4096][i % 4];
-            let p = heap.alloc_pinned(1 + 20, align, bytes(20));
+            let p = heap.alloc_pinned(1 + 20, align, bytes(20), true);
             assert_eq!((p + 8) % align as Word, 0, "data aligned to {align}");
             assert!(heap.is_pinned(p) && !heap.contains(p));
             for w in 1..=20 {
@@ -920,8 +921,8 @@ mod tests {
         let blocks = heap.pinned_blocks.clone();
         assert!(blocks.len() >= 3, "{} blocks", blocks.len());
         // Large pinned arrays: a large object, aligned (even beyond a block).
-        let big = heap.alloc_pinned(1 + 5000, 16, bytes(5000));
-        let huge = heap.alloc_pinned(1 + 100, 1 << 16, bytes(100));
+        let big = heap.alloc_pinned(1 + 5000, 16, bytes(5000), true);
+        let huge = heap.alloc_pinned(1 + 100, 1 << 16, bytes(100), true);
         assert_eq!((big + 8) % 16, 0);
         assert_eq!((huge + 8) % (1 << 16), 0);
         assert_eq!(heap.region.flag(big), heap::space::LARGE);
@@ -954,14 +955,53 @@ mod tests {
         assert_eq!(heap.region.flag(big), heap::space::FREE, "the unreached large one is freed");
         assert_eq!(heap.region.flag(huge), heap::space::LARGE);
         // Allocation goes on in the block being filled (kept: it holds `last`).
-        let next = heap.alloc_pinned(3, 16, bytes(2));
+        let next = heap.alloc_pinned(3, 16, bytes(2), true);
         assert_eq!(heap.region.block_of(next), heap.region.block_of(last));
         // Nothing reached: every pinned block goes, and a new one is started.
         let mut none: [Word; 0] = [];
         collect(&mut heap, &mut none, 0);
         assert!(heap.pinned_blocks.is_empty() && heap.large.is_empty());
-        let again = heap.alloc_pinned(3, 16, bytes(2));
+        let again = heap.alloc_pinned(3, 16, bytes(2), true);
         assert!(heap.is_pinned(again) && heap.pinned_blocks.len() == 1);
+    }
+
+    #[test]
+    fn aligned_pinned_arrays_keep_only_their_blocks_and_say_whether_they_are_pinned() {
+        let mut heap = Heap::new(4096);
+        heap.set_nursery(1024, 1024);
+        let bytes = |words: u32| heap::header(kind::BYTES, words, 8 * words);
+        // A one-word array aligned to 1 MB: a group of 33 blocks is taken, 1 or 2 kept.
+        let before = heap.region.free_blocks;
+        let a = heap.alloc_pinned(2, 1 << 20, bytes(1), true);
+        assert_eq!((a + 8) % (1 << 20), 0);
+        let b = heap.region.block_of(a).unwrap();
+        let kept = heap.region.used[b as usize] as usize;
+        assert!(kept <= 2, "{kept} blocks kept");
+        assert_eq!(heap.large_blocks, kept);
+        assert!(heap.region.free_blocks + kept >= before, "the rest of the group went back");
+        assert!(heap.pinned_since_gc >= 1 << 20, "the trigger counts the alignment asked for");
+        // Pinned or not, as asked (the large ones and the ones in blocks).
+        let u = heap.alloc_pinned(1 + 500, 16, bytes(500), false);
+        let s = heap.alloc_pinned(1 + 4, 16, bytes(4), true);
+        let lu = heap.alloc_pinned(1 + 2000, 16, bytes(2000), false);
+        assert!(heap.is_pinned(a) && heap.is_pinned(s));
+        assert!(!heap.is_pinned(u) && !heap.is_pinned(lu));
+        assert_ne!(heap.region.block_of(u), heap.region.block_of(s), "pinned and unpinned ones fill different blocks");
+        let ordinary = heap.try_alloc(1 + 2000, heap::header(kind::ARRAY, 2000, 0)).unwrap();
+        assert!(!heap.is_pinned(ordinary), "a large object is not pinned");
+        // They keep saying so after a major collection, and the walk of the old generation
+        // finds the ones in blocks as well as the large ones.
+        let mut roots = [a, u, s, lu, ordinary];
+        collect(&mut heap, &mut roots, 0);
+        assert_eq!(roots, [a, u, s, lu, ordinary], "nothing moved");
+        assert!(heap.is_pinned(a) && heap.is_pinned(s) && !heap.is_pinned(u) && !heap.is_pinned(lu));
+        let mut seen = Vec::new();
+        heap.for_each_old(|p, _| seen.push(p));
+        assert!([a, u, s, lu, ordinary].iter().all(|p| seen.contains(p)));
+        // Freed blocks forget that they held pinned objects.
+        let mut none: [Word; 0] = [];
+        collect(&mut heap, &mut none, 0);
+        assert!(heap.region.pin.iter().take(heap.region.touched_blocks()).all(|&x| x == 0));
     }
 
     #[test]
