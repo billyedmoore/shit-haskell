@@ -36,7 +36,7 @@ pub fn integer_from_value(rt: &Runtime, v: &Value) -> Result<Option<BigInt>, RtE
             },
             ("GHC.Num.Integer.IP" | "GHC.Num.Integer.IN", Some(cell)) => match rt.force(cell)? {
                 Value::Integer(b) => Some(if c.name == "GHC.Num.Integer.IN" { b.neg() } else { (*b).clone() }),
-                Value::Bytes(b) => Some(bignat_value(&b.borrow(), c.name == "GHC.Num.Integer.IN")),
+                Value::Bytes(b) => Some(bignat_value(&b.data.borrow(), c.name == "GHC.Num.Integer.IN")),
                 _ => None,
             },
             _ => None,
@@ -63,7 +63,7 @@ pub fn bignat_bytes(b: &BigInt) -> Value {
     for i in 0..n {
         bytes.extend_from_slice(&super::bigint::limb64(b, i).to_le_bytes());
     }
-    Value::Bytes(Rc::new(RefCell::new(bytes)))
+    Value::byte_array(bytes, false)
 }
 
 /// The number a `BigNat#`'s limbs are, negated for an `IN`.
@@ -79,7 +79,7 @@ pub fn bignat_value(bytes: &[u8], neg: bool) -> BigInt {
 /// A `BigNat#` argument's number (a native bignum is accepted too).
 fn bignat(rt: &Runtime, c: &Cell) -> Result<BigInt, RtError> {
     match rt.force(c)? {
-        Value::Bytes(b) => Ok(bignat_value(&b.borrow(), false)),
+        Value::Bytes(b) => Ok(bignat_value(&b.data.borrow(), false)),
         Value::Integer(b) => Ok((*b).clone()),
         _ => Err(RtError::Fail("internal: expected a BigNat".into())),
     }
@@ -727,17 +727,13 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
                 }
             }
         }
-        "newByteArray#" | "newPinnedByteArray#" => {
-            let n = int(rt, &args[0])?.max(0) as usize;
-            Ok(io_result(super::prims_ghc::new_bytes(rt, n, name == "newPinnedByteArray#")))
-        }
         "unsafeFreezeByteArray#" | "unsafeThawByteArray#" => Ok(io_result(rt.force(&args[0])?)),
         "sizeofByteArray#" | "sizeofMutableByteArray#" => match rt.force(&args[0])? {
-            Value::Bytes(b) => int_v(b.borrow().len() as i64),
+            Value::Bytes(b) => int_v(b.data.borrow().len() as i64),
             _ => Err(RtError::Fail("internal: size of a non-array".into())),
         },
         "getSizeofMutableByteArray#" => match rt.force(&args[0])? {
-            Value::Bytes(b) => Ok(io_result(Value::Int(b.borrow().len() as i64))),
+            Value::Bytes(b) => Ok(io_result(Value::Int(b.data.borrow().len() as i64))),
             _ => Err(RtError::Fail("internal: size of a non-array".into())),
         },
         _ if atomic_width(name).is_some() => atomic(rt, name, args),
@@ -773,11 +769,11 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
             match (access, rt.force(&args[0])?) {
                 ("index", Value::Addr(bytes, o)) => Ok(read_element(&bytes.borrow(), o + off, size, kind)),
                 ("read", Value::Addr(bytes, o)) => Ok(io_result(read_element(&bytes.borrow(), o + off, size, kind))),
-                ("index", Value::Bytes(b)) => Ok(read_element(&b.borrow(), off, size, kind)),
-                ("read", Value::Bytes(b)) => Ok(io_result(read_element(&b.borrow(), off, size, kind))),
+                ("index", Value::Bytes(b)) => Ok(read_element(&b.data.borrow(), off, size, kind)),
+                ("read", Value::Bytes(b)) => Ok(io_result(read_element(&b.data.borrow(), off, size, kind))),
                 ("write", Value::Bytes(b)) => {
                     let v = unbox_element(rt, rt.force(&args[2])?)?;
-                    write_element(&mut b.borrow_mut(), off, size, kind, &v);
+                    write_element(&mut b.data.borrow_mut(), off, size, kind, &v);
                     Ok(unit_value())
                 }
                 ("write", Value::Addr(bytes, o)) => {
@@ -1239,7 +1235,7 @@ fn write_element(bytes: &mut [u8], at: usize, size: usize, kind: &str, v: &Value
         }
         (_, Value::Bytes(b)) => {
             // SAFETY: as above.
-            unsafe { (*b.as_ptr()).as_mut_ptr() as u64 }
+            unsafe { (*b.data.as_ptr()).as_mut_ptr() as u64 }
         }
         (_, Value::Char(c)) => *c as u64,
         (_, Value::Int(i)) => *i as u64,
@@ -1295,7 +1291,7 @@ fn atomic(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
     let target = rt.force(&args[0])?;
     let access = |f: &mut dyn FnMut(&mut [u8])| -> Result<(), RtError> {
         match &target {
-            Value::Bytes(b) => f(&mut b.borrow_mut()[off..]),
+            Value::Bytes(b) => f(&mut b.data.borrow_mut()[off..]),
             Value::Addr(b, o) => f(&mut b.borrow_mut()[o + off..]),
             // SAFETY: a raw machine address the program was given by C code.
             Value::Int(p) if *p != 0 => f(unsafe { std::slice::from_raw_parts_mut((*p as usize + off) as *mut u8, width) }),
