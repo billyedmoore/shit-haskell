@@ -229,6 +229,7 @@ struct Job {
     b: usize,
     tid: Tid,
     errno: *mut i32,
+    interruptible: bool,
     returned: std::sync::Arc<(std::sync::Mutex<Vec<Tid>>, std::sync::Condvar)>,
 }
 
@@ -249,22 +250,33 @@ fn worker() -> Option<Worker> {
     if let Some(w) = WORKERS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
         return Some(w);
     }
+    new_worker()
+}
+
+fn new_worker() -> Option<Worker> {
     let (tx, rx) = std::sync::mpsc::channel::<Job>();
     let (idt, idr) = std::sync::mpsc::channel::<u64>();
     let me = tx.clone();
-    std::thread::Builder::new()
+    let builder = std::thread::Builder::new()
         .name("hsc-foreign".into())
-        .stack_size(FORK_C_STACK)
-        .spawn(move || {
+        .stack_size(FORK_C_STACK);
+    crate::signals::with_all_blocked(|| {
+        builder.spawn(move || {
             // SAFETY: no arguments.
             let os_thread = unsafe { pthread_self() };
             let _ = idt.send(os_thread);
             let back = Worker { jobs: me, os_thread };
             while let Ok(job) = rx.recv() {
+                if job.interruptible {
+                    crate::signals::set_foreign_wakeup_blocked(false);
+                }
                 // SAFETY: the caller is blocked until the job is done (see `foreign_call`).
                 unsafe {
                     (job.run)(job.a, job.b);
                     *job.errno = *__errno_location();
+                }
+                if job.interruptible {
+                    crate::signals::set_foreign_wakeup_blocked(true);
                 }
                 // Back in the pool only once the caller is told (an exception thrown to the caller
                 // until then may still signal this OS thread, see `Sched::throw_to`).
@@ -274,7 +286,8 @@ fn worker() -> Option<Worker> {
                 WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(back.clone());
             }
         })
-        .ok()?;
+    })
+    .ok()?;
     let os_thread = idr.recv().ok()?;
     Some(Worker { jobs: tx, os_thread })
 }
@@ -431,6 +444,7 @@ pub fn foreign_call<R>(m: &mut Machine, interruptible: bool, call: impl FnOnce()
             b: &mut result as *mut _ as usize,
             tid: (*mp).sched.current(),
             errno: &mut errno,
+            interruptible,
             returned,
         };
         if w.jobs.send(job).is_err() {
@@ -1164,4 +1178,37 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         _ => return None,
     };
     Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signals::{current_mask, with_all_blocked};
+
+    #[test]
+    fn foreign_worker_starts_with_blocked_signals() {
+        let original = current_mask();
+        let blocked = with_all_blocked(|| Ok(current_mask())).unwrap();
+        let worker = new_worker().unwrap();
+        assert_eq!(current_mask(), original);
+
+        let mut call = Some(current_mask);
+        let mut result = None;
+        let mut errno = 0;
+        let returned = std::sync::Arc::new((std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new()));
+        // The job borrows the stack slots until it signals completion below.
+        let job = Job {
+            run: run_call_of(&call, &result),
+            a: &mut call as *mut _ as usize,
+            b: &mut result as *mut _ as usize,
+            tid: 0,
+            errno: &mut errno,
+            interruptible: false,
+            returned: returned.clone(),
+        };
+        assert!(worker.jobs.send(job).is_ok());
+        let (list, cv) = &*returned;
+        drop(cv.wait_while(list.lock().unwrap(), |list| list.is_empty()).unwrap());
+        assert_eq!(result, Some(blocked));
+    }
 }
