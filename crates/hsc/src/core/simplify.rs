@@ -1059,6 +1059,7 @@ fn specialise_dict_args(
     const MIN_SIZE: usize = 3000;
     const DIRECT_CONTEXTS: usize = 8;
     const COPY_CONTEXTS: usize = 4;
+    const SMALL_TEMPLATE: usize = 500;
     let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
     let round_budget = (total / 8).max(MIN_SIZE);
     let budget = round_budget.min(*remaining);
@@ -1087,6 +1088,8 @@ fn specialise_dict_args(
             }
             let is_known = match body {
                 Core::Con(k, _) => is_dict_con(k),
+                // A dictionary tied to itself (`let this = [D:Monad .. this ..] in this`).
+                Core::Let(bs, b) => matches!((&bs[..], &**b), ([(this, Core::Con(k, _))], Core::Var(v)) if v == this && is_dict_con(k)),
                 Core::Var(v) => known.contains(v.as_str()),
                 Core::App(..) if is_dict_rhs(body) => {
                     let mut h = *body;
@@ -1352,7 +1355,11 @@ fn specialise_dict_args(
                             }).collect();
                             let n = *nodes;
                             let count = self.copies.per_template.get(f.as_str()).copied().unwrap_or(0);
-                            let can_copy = n <= self.budget && count < self.context_limit;
+                            // A small template (`analyze`, used at a dozen monads) may be copied
+                            // for more contexts from direct callers: each copy costs little. Not
+                            // from copies, where polymorphic recursion grows new contexts.
+                            let limit = if n <= SMALL_TEMPLATE && self.context_limit == DIRECT_CONTEXTS { self.context_limit * 8 } else { self.context_limit };
+                            let can_copy = n <= self.budget && count < limit;
                             let dicts = dicts.and_then(|ds| {
                                 ds.into_iter().map(|d| self.name_evidence(d, f, can_copy)).collect()
                             });
@@ -2965,6 +2972,16 @@ fn pass_with_whnf(
                 if !applied.is_empty() {
                     scrut = Some(Trigger::FunArg(applied));
                 }
+            }
+        } else if limit == tune.inline_size && arity > 0 && size(inner, limit + 1) > limit && size(inner, tune.inline_pragma_size + 1) <= tune.inline_pragma_size {
+            // An ordinary function up to the INLINE limit inlines where a parameter it applies
+            // is given a function (GHC's discount for an interesting argument): ShellCheck's
+            // `analyze f g i`, a loop over the tree, at `doAnalysis f = analyze f blank return`,
+            // where the known `blank` and `return` then reduce away.
+            let ps = params(&b.body).0;
+            let applied: Vec<usize> = ps.iter().take(arity).enumerate().filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i)).collect();
+            if !applied.is_empty() {
+                scrut = Some(Trigger::FunArg(applied));
             }
         }
         if arity == 0 || (scrut.is_none() && size(inner, limit + 1) > limit) || mentions(&b.body, &b.name) {
@@ -11346,6 +11363,28 @@ mod rule_tests {
     }
 
     #[test]
+    fn ordinary_function_inlines_where_a_parameter_it_applies_is_given_a_function() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.walk = \f x -> T.C (f x) x .. (over the inline limit, under the INLINE one, no
+        // pragma): `analyze f g i` at `doAnalysis`. Given a lambda for f it inlines; given an
+        // unknown f it stays a call.
+        let mut fields = vec![app(v("f"), v("x"))];
+        fields.extend((0..60).map(|_| v("x")));
+        let walk = Core::Lam("f".into(), Box::new(Core::Lam("x".into(), Box::new(Core::Con("T.C".into(), fields)))));
+        let lam = Core::Lam("y".into(), Box::new(app(v("T.h"), v("y"))));
+        let mut binds = vec![
+            TopBind { name: "T.walk".into(), body: walk },
+            TopBind { name: "T.known".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.walk"), lam), v("z")))) },
+            TopBind { name: "T.unknown".into(), body: Core::Lam("g".into(), Box::new(Core::Lam("z".into(), Box::new(app(app(v("T.walk"), v("g")), v("z")))))) },
+            TopBind { name: "T.unknown2".into(), body: Core::Lam("g".into(), Box::new(Core::Lam("z".into(), Box::new(app(app(v("T.walk"), v("g")), v("z")))))) },
+        ];
+        simplify(&mut binds);
+        let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
+        assert!(!mentions(&body("T.known"), "T.walk"), "{}", super::super::pretty::show(&body("T.known")));
+        assert!(mentions(&body("T.unknown"), "T.walk"));
+    }
+
+    #[test]
     fn inline_pragma_inlines_at_the_arguments_its_definition_names() {
         let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
         // T.bind {-# INLINE #-} = \m k -> \s t -> T.C (k (m s)) t .. (Parsec's `parserBind m k =
@@ -11354,7 +11393,9 @@ mod rule_tests {
         // does not, at a call that short.
         let body = |k: &str| {
             let mut fields = vec![app(v(k), app(v("m"), v("s")))];
-            fields.extend((0..60).map(|_| v("t")));
+            // Over the INLINE limit (an ordinary function under it inlines at a function too),
+            // under twice it.
+            fields.extend((0..150).map(|_| v("t")));
             Core::Lam("m".into(), Box::new(Core::Lam(k.into(), Box::new(Core::Lam("s".into(), Box::new(Core::Lam("t".into(), Box::new(Core::Con("T.C".into(), fields)))))))))
         };
         let lam = || Core::Lam("x".into(), Box::new(app(v("T.h"), v("x"))));
