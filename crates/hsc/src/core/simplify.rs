@@ -1165,7 +1165,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                 for (from, to) in renamed.iter() {
                     rename_free(&mut d.body, from, to);
                 }
-                let shown = super::pretty::show(&d.body);
+                let shown = dict_key(&d.body);
                 if let Some(same) = self.floated_by_body.get(&shown).cloned() {
                     rename_free(&mut b.body, &d.name, &same);
                     renamed.push((d.name, same));
@@ -1342,6 +1342,16 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         floated_fields: HashMap::new(),
         floated_by_body: HashMap::new(),
     };
+    // The dictionaries earlier runs floated out of copies (closed, so known): equal ones floated
+    // now are the same globals.
+    for b in binds.iter() {
+        if let Some((copy, _)) = b.name.rsplit_once("%dict_") {
+            if copy.contains("%dspec") {
+                ctx.floated.insert(b.name.clone(), b.name.clone());
+                ctx.floated_by_body.entry(dict_key(&b.body)).or_insert_with(|| b.name.clone());
+            }
+        }
+    }
     let mut changed = HashSet::new();
     let mut made = Vec::new();
     // Only the code the program runs (the budget is not spent on code it never reaches), the
@@ -1387,6 +1397,104 @@ enum Trigger {
     KnownCon(usize),
     /// One of these a function (the body applies them).
     FunArg(Vec<usize>),
+}
+
+/// A key of a closed dictionary expression for finding equal ones: its structure, with local
+/// binders by position (so that copies named apart are equal) and literals by their bits (two
+/// NaNs print alike but may differ).
+fn dict_key(c: &Core) -> String {
+    fn go(c: &Core, scope: &mut Vec<String>, out: &mut String) {
+        use std::fmt::Write;
+        let bind = |scope: &mut Vec<String>, x: &str| scope.push(x.to_string());
+        match c {
+            Core::Var(v) => match scope.iter().rposition(|x| x == v) {
+                Some(i) => {
+                    let _ = write!(out, "#{} ", scope.len() - i);
+                }
+                None => {
+                    let _ = write!(out, "{v} ");
+                }
+            },
+            Core::Lit(l) => {
+                let _ = match l {
+                    Lit::Integer(n) => write!(out, "I{n} "),
+                    Lit::Int(n) => write!(out, "i{n} "),
+                    Lit::Double(d) => write!(out, "d{} ", d.to_bits()),
+                    Lit::Frac(t) => write!(out, "f{t} "),
+                    Lit::Char(ch) => write!(out, "c{} ", *ch as u32),
+                    Lit::Str(t) => write!(out, "s{}:{t} ", t.len()),
+                    Lit::Addr(t) => write!(out, "a{}:{t} ", t.len()),
+                };
+            }
+            Core::App(f, a) => {
+                out.push_str("(@ ");
+                go(f, scope, out);
+                go(a, scope, out);
+                out.push_str(") ");
+            }
+            Core::Lam(x, b) => {
+                out.push_str("(\\ ");
+                bind(scope, x);
+                go(b, scope, out);
+                scope.pop();
+                out.push_str(") ");
+            }
+            Core::Let(bs, body) => {
+                let _ = write!(out, "(let{} ", bs.len());
+                for (x, _) in bs {
+                    bind(scope, x);
+                }
+                for (_, r) in bs {
+                    go(r, scope, out);
+                }
+                go(body, scope, out);
+                scope.truncate(scope.len() - bs.len());
+                out.push_str(") ");
+            }
+            Core::Case(sc, b, alts) => {
+                out.push_str("(case ");
+                go(sc, scope, out);
+                bind(scope, b);
+                for a in alts {
+                    match a {
+                        Alt::Con(k, vs, e) => {
+                            let _ = write!(out, "[{k}/{} ", vs.len());
+                            for v in vs {
+                                bind(scope, v);
+                            }
+                            go(e, scope, out);
+                            scope.truncate(scope.len() - vs.len());
+                        }
+                        Alt::Lit(l, e) => {
+                            out.push('[');
+                            go(&Core::Lit(l.clone()), scope, out);
+                            go(e, scope, out);
+                        }
+                        Alt::Default(e) => {
+                            out.push_str("[_ ");
+                            go(e, scope, out);
+                        }
+                    }
+                    out.push_str("] ");
+                }
+                scope.pop();
+                out.push_str(") ");
+            }
+            Core::Con(k, args) | Core::Prim(k, args) => {
+                let _ = write!(out, "({}{k} ", if matches!(c, Core::Con(..)) { "C" } else { "P" });
+                for a in args {
+                    go(a, scope, out);
+                }
+                out.push_str(") ");
+            }
+            Core::Fail(m) => {
+                let _ = write!(out, "(fail {}:{m}) ", m.len());
+            }
+        }
+    }
+    let mut out = String::new();
+    go(c, &mut Vec::new(), &mut out);
+    out
 }
 
 /// Substitutes the lets that only rename a global (`let di = g in ..`) by the global, in `c`;
@@ -11938,6 +12046,15 @@ mod rule_tests {
         simplify_whole_program(&mut binds);
         set_function_valued(HashSet::new());
         assert!(binds.iter().any(|b| b.name.starts_with("T.parser%dspec")), "{:?}", binds.iter().map(|b| &b.name).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn dict_key_tells_literal_bits_apart_and_ignores_binder_names() {
+        let lam = |x: &str| Core::Lam(x.into(), Box::new(Core::Con("T.D:C".into(), vec![v(x), v("T.g")])));
+        assert_eq!(dict_key(&lam("a~1")), dict_key(&lam("b~2")));
+        let nan = |bits: u64| Core::Con("T.D:C".into(), vec![Core::Lit(Lit::Double(f64::from_bits(bits)))]);
+        assert_ne!(dict_key(&nan(0x7ff8_0000_0000_0001)), dict_key(&nan(0x7ff8_0000_0000_0002)));
+        assert_ne!(dict_key(&lam("a")), dict_key(&Core::Lam("a".into(), Box::new(Core::Con("T.D:C".into(), vec![v("T.g"), v("a")])))));
     }
 
     #[test]

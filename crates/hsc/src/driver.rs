@@ -2156,6 +2156,33 @@ mod cache_tests {
     }
 
     #[test]
+    fn function_valued_takes_only_functions_after_every_context() {
+        // Overloaded values the dictionary specialiser may copy (their copies are never
+        // collected): only those whose type, after all their contexts, is a function.
+        let s = Sources::new();
+        s.write(
+            "A.hs",
+            "{-# LANGUAGE GADTs, RankNTypes #-}\nmodule A where\nclass C a where { c :: a }\n\
+             data L a = Nil | Cons a (L a)\n\
+             newtype N a b where { N :: a -> N b a }\n\
+             newtype F a = F (a -> a)\n\
+             type R a = C a => L a\n\
+             listN :: C a => N (a -> a) (L a)\nlistN = N (Cons c Nil)\n\
+             funN :: C a => N (L a) (a -> a)\nfunN = N (\\x -> x)\n\
+             listR :: C a => R a\nlistR = Cons c Nil\n\
+             funF :: C a => F a\nfunF = F (\\x -> x)\n\
+             fun :: C a => a -> a\nfun x = x\n\
+             list :: C a => L a\nlist = Cons c Nil",
+        );
+        let mut d = s.driver();
+        d.load("A").unwrap();
+        let fv = function_valued(&d.checker.env);
+        for (name, expected) in [("A.listN", false), ("A.funN", true), ("A.listR", false), ("A.funF", true), ("A.fun", true), ("A.list", false)] {
+            assert_eq!(fv.contains(name), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn boot_key_tracks_transitive_imports_and_full_interface_mode() {
         let s = Sources::new();
         s.write("Dep.hs", "module Dep where\ndata D = D");
@@ -2554,29 +2581,52 @@ pub fn write_native(out: &str, binds: &[crate::core::TopBind]) -> Result<(), Str
 /// the data alive for the whole run, as constants are never collected.
 pub fn function_valued(env: &crate::tc::env::Env) -> std::collections::HashSet<String> {
     use crate::tc::types::{subst_gen, Ty, ARROW};
+    // A synonym application, expanded (with any arguments beyond its parameters reapplied).
+    fn expand(env: &crate::tc::env::Env, t: &Ty) -> Option<Ty> {
+        let (head, args) = t.split_apps();
+        let Ty::Con(c) = head else { return None };
+        let syn = env.synonyms.get(c)?;
+        let n = syn.nparams as usize;
+        if args.len() < n {
+            return None;
+        }
+        let args: Vec<Ty> = args.into_iter().cloned().collect();
+        let mut e = subst_gen(&syn.rhs, &args[..n]);
+        for a in &args[n..] {
+            e = Ty::App(std::rc::Rc::new(e), std::rc::Rc::new(a.clone()));
+        }
+        Some(e)
+    }
+    // The type after every leading context, including those a synonym brings
+    // (`type R a = Eq a => [a]`): the specialiser takes all of those dictionaries.
+    fn strip(env: &crate::tc::env::Env, t: &Ty, depth: usize) -> Option<Ty> {
+        if depth == 0 {
+            return None;
+        }
+        match t {
+            Ty::Forall(_, _, body) | Ty::Qual(_, body) => strip(env, body, depth - 1),
+            _ => match expand(env, t) {
+                Some(e) => strip(env, &e, depth - 1),
+                None => Some(t.clone()),
+            },
+        }
+    }
     fn is_fun(env: &crate::tc::env::Env, t: &Ty, depth: usize) -> bool {
         if depth == 0 {
             return false;
         }
         match t {
-            Ty::Forall(_, ps, body) | Ty::Qual(ps, body) => !ps.is_empty() || is_fun(env, body, depth - 1),
+            // A context inside: its dictionaries are not the specialiser's to take.
+            Ty::Forall(_, ps, _) | Ty::Qual(ps, _) if !ps.is_empty() => false,
+            Ty::Forall(_, _, body) | Ty::Qual(_, body) => is_fun(env, body, depth - 1),
             _ => {
+                if let Some(e) = expand(env, t) {
+                    return is_fun(env, &e, depth - 1);
+                }
                 let (head, args) = t.split_apps();
                 let Ty::Con(c) = head else { return false };
                 if c == ARROW {
                     return args.len() == 2;
-                }
-                let args: Vec<Ty> = args.into_iter().cloned().collect();
-                if let Some(syn) = env.synonyms.get(c) {
-                    let n = syn.nparams as usize;
-                    if args.len() < n {
-                        return false;
-                    }
-                    let mut e = subst_gen(&syn.rhs, &args[..n]);
-                    for a in &args[n..] {
-                        e = Ty::App(std::rc::Rc::new(e), std::rc::Rc::new(a.clone()));
-                    }
-                    return is_fun(env, &e, depth - 1);
                 }
                 let Some(info) = env.tycons.get(c) else { return false };
                 let [con] = &info.cons[..] else { return false };
@@ -2584,16 +2634,33 @@ pub fn function_valued(env: &crate::tc::env::Env) -> std::collections::HashSet<S
                 if !dc.newtype || args.len() != info.arity {
                     return false;
                 }
-                // The constructor's type is `field -> T params`: the field, at these arguments.
-                let ty = subst_gen(&dc.scheme.ty, &args);
-                let (h, fa) = ty.split_apps();
-                matches!(h, Ty::Con(a) if a == ARROW) && fa.len() == 2 && is_fun(env, fa[0], depth - 1)
+                // The constructor's type is `field -> T ..`: its result, matched against this
+                // application, gives each of its variables (a GADT-syntax newtype may order
+                // them otherwise, `N :: a -> N b a`); any other result is not taken apart.
+                let (h, fa) = dc.scheme.ty.split_apps();
+                if !matches!(h, Ty::Con(a) if a == ARROW) || fa.len() != 2 {
+                    return false;
+                }
+                let (rh, ra) = fa[1].split_apps();
+                if !matches!(rh, Ty::Con(r) if r == c) || ra.len() != args.len() {
+                    return false;
+                }
+                let mut sub: Vec<Option<Ty>> = vec![None; dc.scheme.nvars as usize];
+                for (r, a) in ra.iter().zip(&args) {
+                    let Ty::Gen(j) = r else { return false };
+                    match sub.get_mut(*j as usize) {
+                        Some(slot @ None) => *slot = Some((*a).clone()),
+                        _ => return false,
+                    }
+                }
+                let Some(sub) = sub.into_iter().collect::<Option<Vec<Ty>>>() else { return false };
+                is_fun(env, &subst_gen(fa[0], &sub), depth - 1)
             }
         }
     }
     (&env.values)
         .into_iter()
-        .filter(|(_, s)| !s.preds.is_empty() && is_fun(env, &s.ty, 16))
+        .filter(|(_, s)| !s.preds.is_empty() && strip(env, &s.ty, 16).is_some_and(|t| is_fun(env, &t, 16)))
         .map(|(n, _)| n.clone())
         .collect()
 }
