@@ -84,10 +84,10 @@ thread's stack that an earlier one found clean (its frames point to old objects 
 return-address barrier, `hsc_clean_ret`, marks where it starts and moves down when a return
 reaches it (`machine::mod`).
 
-Major collections with enough work share roots and unscanned to-space ranges among GC workers.
-Workers allocate into private old blocks and park when idle. `HSC_GC_THREADS` caps the team
+Large collections share roots and unscanned to-space ranges among GC workers. Workers allocate
+into private old blocks or survivor chunks and park when idle. `HSC_GC_THREADS` caps the team
 (default: available CPUs, up to eight). A setting of one uses the serial collector.
-`HSC_GC_STATS` reports collection times and the number of workers used for majors.
+`HSC_GC_STATS` reports collection times and the number of workers used.
 
 ## Runtime services called from generated code (C ABI)
 
