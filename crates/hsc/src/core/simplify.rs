@@ -4748,7 +4748,11 @@ impl Simp<'_> {
         // lambda left after beta reduction meets that argument when this binding is applied.
         // A tiny function inlines at any partial call: the lambda left is no bigger than the
         // call and does no work (a transformer method `state f = \r s -> f s` at `state g`).
-        if n == 0 || (*arity > n + 1 && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL) {
+        // So does an INLINE function, as GHC inlines one applied to the arguments its definition
+        // names: those may be fewer than its lambdas (`parserBind m k = ParsecT $ \s cok .. ->`,
+        // the newtype erased), and its triggers below still ask for the arguments that pay.
+        let pragma = matches!(self.rules.inlines.get(target), Some((true, act)) if act.active(self.phase));
+        if n == 0 || (*arity > n + 1 && !pragma && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL) {
             return;
         }
         let fire = match scrut {
@@ -11339,6 +11343,33 @@ mod rule_tests {
         let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
         assert!(!mentions(&body("T.lam"), "T.bind"), "{}", super::super::pretty::show(&body("T.lam")));
         assert!(mentions(&body("T.opaque"), "T.bind"));
+    }
+
+    #[test]
+    fn inline_pragma_inlines_at_the_arguments_its_definition_names() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.bind {-# INLINE #-} = \m k -> \s t -> T.C (k (m s)) t .. (Parsec's `parserBind m k =
+        // ParsecT $ \s .. ->`, its newtype erased): called with m and k only, it inlines (GHC
+        // inlines at the arguments the definition names); the same function without the pragma
+        // does not, at a call that short.
+        let body = |k: &str| {
+            let mut fields = vec![app(v(k), app(v("m"), v("s")))];
+            fields.extend((0..60).map(|_| v("t")));
+            Core::Lam("m".into(), Box::new(Core::Lam(k.into(), Box::new(Core::Lam("s".into(), Box::new(Core::Lam("t".into(), Box::new(Core::Con("T.C".into(), fields)))))))))
+        };
+        let lam = || Core::Lam("x".into(), Box::new(app(v("T.h"), v("x"))));
+        let mut binds = vec![
+            TopBind { name: "T.$rule%inli0%T.bind%I%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.bind".into(), body: body("k") },
+            TopBind { name: "T.plain".into(), body: body("k") },
+            TopBind { name: "T.use".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.bind"), v("z")), lam()))) },
+            TopBind { name: "T.usePlain".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.plain"), v("z")), lam()))) },
+            TopBind { name: "T.usePlain2".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.plain"), v("z")), v("T.h")))) },
+        ];
+        simplify(&mut binds);
+        let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
+        assert!(!mentions(&body("T.use"), "T.bind"), "{}", super::super::pretty::show(&body("T.use")));
+        assert!(mentions(&body("T.usePlain"), "T.plain"));
     }
 
     #[test]
