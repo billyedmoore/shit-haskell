@@ -86,7 +86,8 @@ reaches it (`machine::mod`).
 
 Large collections share roots and unscanned to-space ranges among GC workers. Workers allocate
 into private old blocks or survivor chunks and park when idle. `HSC_GC_THREADS` caps the team
-(default: available CPUs, up to eight). A setting of one uses the serial collector.
+(default: available CPUs, up to eight). A setting of one uses the serial collector, as does a child
+process that inherited a pool across a fork.
 `HSC_GC_STATS` reports collection times and the number of workers used.
 
 ## Runtime services called from generated code (C ABI)

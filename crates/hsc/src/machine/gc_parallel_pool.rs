@@ -32,8 +32,14 @@ pub(super) fn run<T>(workers: usize, collect: impl FnOnce(Team<'_>) -> T) -> T {
     if workers <= 1 {
         return collect(Team { pool: None, len: 1 });
     }
-    static POOL: OnceLock<Pool> = OnceLock::new();
-    let pool = POOL.get_or_init(Pool::default);
+    static POOL: OnceLock<(u32, Pool)> = OnceLock::new();
+    let pid = std::process::id();
+    let (owner, pool) = POOL.get_or_init(|| (pid, Pool::default()));
+    // forkProcess can continue running Haskell in the child. An inherited pool has no
+    // helper threads there and its locks may have been held at the moment of the fork.
+    if *owner != pid {
+        return collect(Team { pool: None, len: 1 });
+    }
     let _submit = pool.submit.lock().unwrap();
     let len = {
         let mut s = pool.state.lock().unwrap();
