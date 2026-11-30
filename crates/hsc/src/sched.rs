@@ -449,10 +449,12 @@ impl<V> Sched<V> {
     pub fn spawn(&mut self) -> (Tid, Arc<Baton>, Arc<Condvar>) {
         let slice = self.slice;
         TICKER.call_once(|| {
-            let _ = std::thread::Builder::new().name("hsc-ticker".into()).spawn(move || loop {
-                crate::signals::block_all();
-                std::thread::sleep(slice);
-                PREEMPT.store(true, Ordering::Relaxed);
+            let builder = std::thread::Builder::new().name("hsc-ticker".into());
+            let _ = crate::signals::with_all_blocked(|| {
+                builder.spawn(move || loop {
+                    std::thread::sleep(slice);
+                    PREEMPT.store(true, Ordering::Relaxed);
+                })
             });
         });
         let id = self.next_id;
@@ -643,7 +645,7 @@ impl<V> Sched<V> {
             // GHC's RTS does, with SIGPIPE (whose handler does nothing).
             if blocked == Some(Why::Foreign) && t.interruptible && t.os_thread != 0 {
                 // SAFETY: the OS thread exists while its Haskell thread is in the call.
-                unsafe { pthread_kill(t.os_thread, 13) };
+                unsafe { pthread_kill(t.os_thread, crate::signals::SIGPIPE) };
             }
             if let Some(why) = blocked {
                 t.interrupted = true;

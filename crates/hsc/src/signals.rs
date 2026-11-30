@@ -84,10 +84,13 @@ extern "C" fn handler(sig: i32, info: *const u8, _ctx: *const u8) {
 extern "C" {
     fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
     fn sigfillset(set: *mut [u64; 16]) -> i32;
+    fn sigaddset(set: *mut [u64; 16], sig: i32) -> i32;
 }
 
 const SIG_BLOCK: i32 = 0;
+const SIG_UNBLOCK: i32 = 1;
 const SIG_SETMASK: i32 = 2;
+pub(crate) const SIGPIPE: i32 = 13;
 
 /// Blocks every signal in the calling OS thread: the runtime's own threads (the one waiting for
 /// the program, the ticker) take none, so a signal goes to a thread running Haskell code, as in
@@ -98,6 +101,18 @@ pub fn block_all() {
     unsafe {
         sigfillset(&mut set);
         pthread_sigmask(SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+/// Allow the scheduler's SIGPIPE wakeup only while a worker runs an interruptible call.
+pub(crate) fn set_foreign_wakeup_blocked(blocked: bool) {
+    let mut set = [0u64; 16];
+    let how = if blocked { SIG_BLOCK } else { SIG_UNBLOCK };
+    // SAFETY: the set contains just SIGPIPE and is applied to the calling thread.
+    unsafe {
+        assert_eq!(sigemptyset(&mut set), 0);
+        assert_eq!(sigaddset(&mut set, SIGPIPE), 0);
+        assert_eq!(pthread_sigmask(how, &set, std::ptr::null_mut()), 0);
     }
 }
 
@@ -141,7 +156,7 @@ pub fn init() {
         // SAFETY: a complete action for SIGPIPE.
         unsafe {
             sigemptyset(&mut act.mask);
-            sigaction(13, &act, std::ptr::null_mut());
+            sigaction(SIGPIPE, &act, std::ptr::null_mut());
         }
     });
 }
@@ -224,23 +239,24 @@ pub extern "C" fn hsc_signal_info() -> *mut u8 {
 }
 
 #[cfg(test)]
+pub(crate) fn current_mask() -> [u64; 16] {
+    let mut current = [0; 16];
+    // SAFETY: a null set queries the mask into a sigset_t without changing it.
+    assert_eq!(unsafe { pthread_sigmask(SIG_BLOCK, std::ptr::null(), &mut current) }, 0);
+    current
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn spawned_thread_inherits_blocked_mask_and_parent_restores_its_mask() {
-        fn mask() -> [u64; 16] {
-            let mut current = [0; 16];
-            // SAFETY: a null set queries the mask into a sigset_t without changing it.
-            assert_eq!(unsafe { pthread_sigmask(SIG_BLOCK, std::ptr::null(), &mut current) }, 0);
-            current
-        }
-
-        let original = mask();
+        let original = current_mask();
         let (blocked, child) = with_all_blocked(|| {
-            Ok((mask(), std::thread::Builder::new().spawn(mask)?))
+            Ok((current_mask(), std::thread::Builder::new().spawn(current_mask)?))
         }).unwrap();
-        assert_eq!(mask(), original);
+        assert_eq!(current_mask(), original);
         assert_eq!(child.join().unwrap(), blocked);
         // SIGUSR1 is blockable and harmless to inspect in the mask.
         assert_ne!(blocked[0] & (1 << (10 - 1)), 0);
