@@ -749,8 +749,8 @@ impl Machine {
             if ret == 0 {
                 break;
             }
-            let fkind = unsafe { *((ret - 16) as *const Word) };
-            let size = crate::native::codegen::frame::words(unsafe { *((ret - 8) as *const Word) });
+            let fkind = frame_word(ret, 16);
+            let size = crate::native::codegen::frame::words(frame_word(ret, 8));
             p += 8;
             use crate::native::codegen::frame;
             let what = match fkind {
@@ -800,8 +800,8 @@ impl Machine {
                 break;
             }
             out.push(self.body_name(ret));
-            let fkind = unsafe { *((ret - 16) as *const Word) };
-            let size = crate::native::codegen::frame::words(unsafe { *((ret - 8) as *const Word) });
+            let fkind = frame_word(ret, 16);
+            let size = crate::native::codegen::frame::words(frame_word(ret, 8));
             p += 8;
             match fkind {
                 crate::native::codegen::frame::BODY | crate::native::codegen::frame::BODY_MAP => p += 8 * size,
@@ -819,6 +819,13 @@ impl Machine {
 }
 
 /// The pointer slots of the Haskell stack: the innermost `top` words, then every frame above
+/// A word of a return address's frame metadata, `back` bytes before it (the kind at 16, the size at
+/// 8, a liveness mask at 24). Code labels are not 8-byte aligned, so the read is unaligned.
+pub(crate) fn frame_word(ret: Word, back: Word) -> Word {
+    // SAFETY: every return address on the stack is preceded by its frame's metadata words.
+    unsafe { ((ret - back) as *const Word).read_unaligned() }
+}
+
 /// the return addresses (see `native::codegen::frame`). A stop frame links to the outer stack.
 pub fn stack_roots(sp: Word, top: Word, out: &mut Vec<*mut Word>) {
     stack_walk(sp, top, out, 0, (0, 0), None);
@@ -990,8 +997,8 @@ fn stack_walk(sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (
                 s.last = depth;
             }
         }
-        let fkind = unsafe { *((ret - 16) as *const Word) };
-        let size = unsafe { *((ret - 8) as *const Word) };
+        let fkind = frame_word(ret, 16);
+        let size = frame_word(ret, 8);
         if !(1..=7).contains(&fkind) {
             eprintln!("hsc: bad frame at {p:#x} (sp {sp:#x}, top {first_top}): word {ret:#x} (stack_roots is at {:#x}); the last frames before it, innermost first:", stack_roots as usize);
             for i in walked.saturating_sub(TRAIL)..walked {
@@ -1022,7 +1029,7 @@ fn stack_walk(sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (
                 p += 8 * frame::words(size);
             }
             frame::BODY_MAP => {
-                let mask = unsafe { *((ret - 24) as *const Word) };
+                let mask = frame_word(ret, 24);
                 for i in frame::raw(size)..frame::words(size) {
                     if mask & (1 << i) != 0 {
                         out.push((p + 8 * i) as *mut Word);
