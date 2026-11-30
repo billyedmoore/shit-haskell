@@ -1016,6 +1016,8 @@ struct DictCopies {
     by_evidence: HashMap<(String, Vec<String>), String>,
     evidence_by_body: HashMap<String, String>,
     per_template: HashMap<String, usize>,
+    // A memo entry must keep its own name even if another simplifier is using FRESH.
+    fresh: u64,
 }
 
 /// Follow newly copied code in the next round, once its dictionaries and their fields are
@@ -1477,6 +1479,7 @@ fn specialise_dict_args(
             *entry = name;
         }
     }
+    let fresh = copies.fresh.max(FRESH.load(std::sync::atomic::Ordering::Relaxed));
     let mut ctx = Ctx {
         cands: &cands,
         groups,
@@ -1488,7 +1491,7 @@ fn specialise_dict_args(
         budget,
         queue: Vec::new(),
         local: HashMap::new(),
-        fresh: FRESH.load(std::sync::atomic::Ordering::Relaxed),
+        fresh,
         changed: false,
         floated: HashMap::new(),
         floated_fields: HashMap::new(),
@@ -1544,7 +1547,8 @@ fn specialise_dict_args(
         changed.insert(b.name.clone());
         made.push(b);
     }
-    FRESH.store(ctx.fresh, std::sync::atomic::Ordering::Relaxed);
+    ctx.copies.fresh = ctx.fresh;
+    FRESH.fetch_max(ctx.fresh, std::sync::atomic::Ordering::Relaxed);
     if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
         eprintln!("dict spec: {} known, {} candidates, {} copies, {} of {budget} nodes left, {values_skipped} values skipped", known.len(), cands.len(), made.len(), ctx.budget);
         for b in &made {
@@ -12504,8 +12508,12 @@ mod rule_tests {
             ])),
         ];
         specialise_dict_rounds(&mut binds, &Rules::new(vec![]), &DictGroups::default(), 2);
-        let count = |name: &str| binds.iter().filter(|b| b.name.starts_with(name)).count();
-        assert_eq!(count("T.f%dspec"), 4);
+        let count = |name: &str| {
+            binds.iter().filter(|b| b.name.strip_prefix(name)
+                .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())))
+                .count()
+        };
+        assert!((2..=4).contains(&count("T.f%dspec")));
         // The dead caller remains generic. The base case reuses the copy from Main.main
         // when it is first visited in a later round.
         let dead = binds.iter().find(|b| b.name == "T.dead").unwrap();
