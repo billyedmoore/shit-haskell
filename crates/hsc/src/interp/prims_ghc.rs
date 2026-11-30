@@ -96,20 +96,6 @@ extern "C" {
 }
 
 /// The C library's inverse hyperbolic functions, which GHC calls (Rust's own differ in the last bit).
-/// A new zeroed byte array of `n` bytes, recorded as pinned when `pinned` (`isByteArrayPinned#`).
-pub(crate) fn new_bytes(rt: &Runtime, n: usize, pinned: bool) -> Value {
-    let b = Rc::new(RefCell::new(vec![0u8; n]));
-    if pinned {
-        let mut table = rt.pinned_bytes.borrow_mut();
-        // Arrays gone since are forgotten now and then (their addresses are reused).
-        if table.len() > 4096 && table.len().is_power_of_two() {
-            table.retain(|_, w| w.strong_count() > 0);
-        }
-        table.insert(Rc::as_ptr(&b) as usize, Rc::downgrade(&b));
-    }
-    Value::Bytes(b)
-}
-
 pub(crate) fn libm(name: &str, x: f64) -> f64 {
     // SAFETY: pure functions of a double.
     unsafe {
@@ -665,7 +651,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
 
         // ----- byte arrays (the element accessors are in prims.rs) -----
         "newAlignedPinnedByteArray#" | "newByteArray#" | "newPinnedByteArray#" => match rt.force(&args[0]) {
-            Ok(Value::Int(n)) => state_result(new_bytes(rt, n.max(0) as usize, name != "newByteArray#")),
+            Ok(Value::Int(n)) => state_result(Value::byte_array(vec![0u8; n.max(0) as usize], name != "newByteArray#")),
             Ok(_) => Err(RtError::Fail("internal: byte array size".into())),
             Err(e) => Err(e),
         },
@@ -732,7 +718,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         })(),
         "shrinkMutableByteArray#" => match (rt.force(&args[0]), rt.force(&args[1])) {
             (Ok(Value::Bytes(b)), Ok(Value::Int(n))) => {
-                b.borrow_mut().truncate(n.max(0) as usize);
+                b.data.borrow_mut().truncate(n.max(0) as usize);
                 Ok(unit_value())
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
@@ -741,25 +727,25 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         // As GHC does: a shrinking array shrinks in place (staying pinned or not); a growing one
         // is copied into a new, unpinned array.
         "resizeMutableByteArray#" => match (rt.force(&args[0]), rt.force(&args[1])) {
-            (Ok(Value::Bytes(b)), Ok(Value::Int(n))) if (n.max(0) as usize) <= b.borrow().len() => {
-                b.borrow_mut().truncate(n.max(0) as usize);
-                state_result(Value::Bytes(b))
-            }
             (Ok(Value::Bytes(b)), Ok(Value::Int(n))) => {
-                let mut data = b.borrow().clone();
-                data.resize(n.max(0) as usize, 0);
-                state_result(Value::Bytes(Rc::new(RefCell::new(data))))
+                let n = n.max(0) as usize;
+                if n <= b.data.borrow().len() {
+                    b.data.borrow_mut().truncate(n);
+                    state_result(Value::Bytes(b))
+                } else {
+                    let mut data = vec![0; n];
+                    let old = b.data.borrow();
+                    data[..old.len()].copy_from_slice(&old);
+                    state_result(Value::byte_array(data, false))
+                }
             }
             (Err(e), _) | (_, Err(e)) => Err(e),
             _ => Err(RtError::Fail("internal: resizeMutableByteArray#".into())),
         },
         "compareByteArrays#" => compare_bytes(rt, args).map(Value::Int),
         "isMutableByteArrayPinned#" | "isByteArrayPinned#" => match rt.force(&args[0]) {
-            Ok(Value::Bytes(b)) => {
-                let pinned = rt.pinned_bytes.borrow().get(&(Rc::as_ptr(&b) as usize)).is_some_and(|w| w.ptr_eq(&Rc::downgrade(&b)));
-                Ok(Value::Int(pinned as i64))
-            }
-            Ok(_) => Ok(Value::Int(1)),
+            Ok(Value::Bytes(b)) => Ok(Value::Int(i64::from(b.pinned))),
+            Ok(_) => Err(RtError::Fail(format!("internal: {name} of a non-array"))),
             Err(e) => Err(e),
         },
 
@@ -852,7 +838,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
 
         // ----- byte arrays and addresses: a pointer is a view of its array's buffer -----
         "mutableByteArrayContents#" | "byteArrayContents#" => match rt.force(&args[0]) {
-            Ok(Value::Bytes(b)) => Ok(Value::Addr(b, 0)),
+            Ok(Value::Bytes(b)) => Ok(Value::Addr(b.data, 0)),
             Ok(_) => Err(RtError::Fail("internal: contents of a non-array".into())),
             Err(e) => Err(e),
         },
@@ -871,7 +857,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
 /// The machine address of an address-like value: a buffer's bytes (and offset), or a raw address.
 fn raw_ptr(rt: &Runtime, c: &Cell) -> Result<*mut u8, RtError> {
     match rt.force(c)? {
-        Value::Bytes(b) => Ok(unsafe { (*b.as_ptr()).as_mut_ptr() }),
+        Value::Bytes(b) => Ok(unsafe { (*b.data.as_ptr()).as_mut_ptr() }),
         // SAFETY: the offset lies within the buffer, which is not reallocated during the copy.
         Value::Addr(b, o) => Ok(unsafe { (*b.as_ptr()).as_mut_ptr().add(o) }),
         Value::Int(p) => Ok(p as usize as *mut u8),
@@ -895,7 +881,7 @@ fn copy_buf(src: &Rc<RefCell<Vec<u8>>>, so: usize, dst: &Rc<RefCell<Vec<u8>>>, d
 
 fn bytes_of(rt: &Runtime, c: &Cell) -> Result<(Rc<RefCell<Vec<u8>>>, usize), RtError> {
     match rt.force(c)? {
-        Value::Bytes(b) => Ok((b, 0)),
+        Value::Bytes(b) => Ok((b.data, 0)),
         Value::Addr(b, o) => Ok((b, o)),
         _ => Err(RtError::Fail("internal: expected a byte array".into())),
     }

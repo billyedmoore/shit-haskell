@@ -60,7 +60,7 @@ fn addr_of(rt: &Runtime, c: &Cell) -> Result<(Buf, usize), RtError> {
     match inner {
         Value::Addr(b, o) => Ok((b, o)),
         // A byte array passed itself (`ByteArray#`, `MutableByteArray#`): its first byte.
-        Value::Bytes(b) => Ok((b, 0)),
+        Value::Bytes(b) => Ok((b.data, 0)),
         _ => Err(RtError::Fail("internal: expected a pointer argument".into())),
     }
 }
@@ -81,7 +81,7 @@ pub fn raw_word(rt: &Runtime, c: &Cell) -> Result<u64, RtError> {
             let vec = b.borrow();
             if vec.is_empty() && off == 0 { 0 } else { vec.as_ptr() as u64 + off as u64 }
         }
-        Value::Bytes(b) => b.borrow().as_ptr() as u64,
+        Value::Bytes(b) => b.data.borrow().as_ptr() as u64,
         _ => 0,
     })
 }
@@ -166,10 +166,10 @@ pub fn generic_call(rt: &Runtime, f: *mut std::ffi::c_void, sig: &str, ret: char
                 Value::Bytes(b) => {
                     let (start, len) = {
                         // SAFETY: as above.
-                        let vec = unsafe { &mut *b.as_ptr() };
+                        let vec = unsafe { &mut *b.data.as_ptr() };
                         (vec.as_mut_ptr() as usize, vec.len())
                     };
-                    bufs.push((b, start, len));
+                    bufs.push((b.data, start, len));
                     start as u64
                 }
                 Value::Con(con) => match con.name {

@@ -58,9 +58,22 @@ pub enum Value {
     /// it is taken from (`mutableByteArrayContents#`), so a pointer sees the array's writes.
     Addr(Rc<RefCell<Vec<u8>>>, usize),
     /// A mutable byte array (`MutableByteArray#`, and `ByteArray#` once frozen).
-    Bytes(Rc<RefCell<Vec<u8>>>),
+    Bytes(ByteArray),
     /// An `MVar`: empty, or holding a cell.
     MVar(Rc<RefCell<Option<Cell>>>),
+}
+
+#[derive(Clone)]
+pub struct ByteArray {
+    pub(crate) data: Rc<RefCell<Vec<u8>>>,
+    // GHC 9.12 distinguishes explicit pinning from weak pinning of large objects.
+    pinned: bool,
+}
+
+impl Value {
+    pub(crate) fn byte_array(data: Vec<u8>, pinned: bool) -> Self {
+        Self::Bytes(ByteArray { data: Rc::new(RefCell::new(data)), pinned })
+    }
 }
 
 pub struct ConVal {
@@ -102,9 +115,6 @@ pub struct Runtime {
     pub stable: RefCell<Vec<Option<Cell>>>,
     /// The weak pointers' states, by the index a weak value carries (see `prims_ghc`).
     pub weaks: RefCell<Vec<crate::ccall::WeakState>>,
-    /// The byte arrays allocated pinned (`isByteArrayPinned#`), by address (nothing moves here,
-    /// so this is only what the program asked for).
-    pub pinned_bytes: RefCell<std::collections::HashMap<usize, std::rc::Weak<RefCell<Vec<u8>>>>>,
     /// The constructor of `Ratio` in this program: the mini Prelude's or the real base's.
     pub ratio_con: &'static str,
     /// The RTS's named pointer slots (`getOrSet…Store`), by name.
@@ -217,7 +227,6 @@ impl Runtime {
             prog_name,
             stable: RefCell::new(vec![None]),
             weaks: RefCell::new(Vec::new()),
-            pinned_bytes: RefCell::new(std::collections::HashMap::new()),
             ffi_slots: RefCell::new(std::collections::HashMap::new()),
             ratio_con: if prog_has_real_base { "GHC.Internal.Real.:%" } else { "Base.:%" },
         }

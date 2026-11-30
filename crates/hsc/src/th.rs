@@ -845,7 +845,7 @@ impl Conv<'_> {
                         buf[start..(start + size).min(buf.len())].to_vec()
                     }
                     Value::Bytes(buf) => {
-                        let buf = buf.borrow();
+                        let buf = buf.data.borrow();
                         let start = off.min(buf.len());
                         buf[start..(start + size).min(buf.len())].to_vec()
                     }
@@ -2047,7 +2047,7 @@ impl Reader<'_> {
                 let text = String::from_utf8_lossy(&self.s[self.pos..end]).to_string();
                 self.pos = end + 1;
                 let bytes: Vec<u8> = if text.is_empty() { Vec::new() } else { text.split(',').map(|c| c.parse().map_err(|_| bad())).collect::<CR<_>>()? };
-                Ok(Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(bytes))))
+                Ok(Value::byte_array(bytes, false))
             }
             Some(b'"') => {
                 self.pos += 1;
