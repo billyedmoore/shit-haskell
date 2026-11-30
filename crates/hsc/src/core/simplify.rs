@@ -12703,10 +12703,10 @@ mod rule_tests {
             TopBind { name: "T.$rule%inli1%T.noinline%N%A".into(), body: Core::Lit(Lit::Char('i')) },
             TopBind { name: "T.inline".into(), body: body.clone() },
             TopBind { name: "T.noinline".into(), body },
-            TopBind { name: "Main.main".into(), body: Core::Con("Builtin.(,)".into(), vec![
-                app(v("T.inline"), v("T.dict")),
+            TopBind { name: "Main.main".into(), body: app(
+                app(v("T.use"), app(v("T.inline"), v("T.dict"))),
                 app(v("T.noinline"), v("T.dict")),
-            ]) },
+            ) },
         ];
         let mut rules = Rules::new(vec![]);
         rules.inlines = extract_inlines(&binds, &rules.inlines);
