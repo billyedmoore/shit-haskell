@@ -1112,11 +1112,10 @@ fn specialise_dict_args(
         }
     }
 
-    // Candidates: functions whose leading parameters are dictionaries, not dictionary builders
-    // (`expand_closed_dict_apps` handles those), nor functions rules or INLINE or NOINLINE
-    // pragmas name (a NOINLINE `unsafePerformIO (newIORef ..)` is one value), nor the error
-    // functions the simplifier knows by name (`indexError` diverges; a copy would not be known
-    // to).
+    // Candidates: functions whose leading parameters are dictionaries. Leave dictionary
+    // builders to expand_closed_dict_apps and preserve names needed by rules, NOINLINE, and
+    // the simplifier's error handling. INLINE calls still present after the first two phases
+    // can benefit from known evidence even when their bodies could not inline.
     let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
     let mut cands: HashMap<String, (usize, usize, Core)> = HashMap::new();
     // Overloaded values not copied (not functions by their body or type), for the debug line.
@@ -1125,7 +1124,7 @@ fn specialise_dict_args(
         if is_rule_binding(&b.name)
             || rules.by_head.contains_key(&b.name)
             || rules.protected.contains(&b.name)
-            || rules.inlines.contains_key(&b.name)
+            || rules.inlines.get(&b.name).is_some_and(|(inline, _)| !inline)
             || diverging_error_arity(&b.name).is_some()
             || is_cold_error_fn(&b.name)
         {
