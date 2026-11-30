@@ -519,7 +519,10 @@ pub struct Heap {
     /// holding survivors (`surv_used` words).
     pub nursery_words: usize,
     pub surv_cur: usize,
+    /// Live words in the active survivor space. Workers may leave gaps between their chunks.
     pub surv_used: usize,
+    /// Estimated evacuation work from the previous minor collection.
+    pub last_minor_work: usize,
     /// Minor collections left that promote the nursery's survivors directly into the old space
     /// (ageing them in the survivor space did not pay: most of them were promoted anyway).
     pub direct_left: u32,
@@ -552,6 +555,7 @@ impl Heap {
             nursery_words: 0,
             surv_cur: 0,
             surv_used: 0,
+            last_minor_work: 0,
             direct_left: 0,
             nursery_max: 0,
         }

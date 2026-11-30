@@ -569,7 +569,11 @@ impl Machine {
             || self.heap.old_words() + used + self.heap.surv_used > self.heap.old_target;
         let words = self.heap.nursery_words;
         if !major {
-            let surv = gc::collect_minor(&mut self.heap, used, roots, &remembered, &mut still_young, &self.selectors);
+            // SAFETY: roots are live, writable slots outside the heap. The write barrier
+            // recorded live old objects in the remembered set, and the mutator is stopped.
+            let surv = unsafe {
+                gc::collect_minor(&mut self.heap, used, roots, &remembered, &mut still_young, &self.selectors)
+            };
             self.heap.surv_cur = 1 - cur;
             self.heap.surv_used = surv;
             let usual = NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14));
