@@ -122,6 +122,11 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     tie_dict_builder_knots(binds);
     expand_closed_dict_apps(binds);
     float_con_fields(binds, 1);
+    // The INLINE pragmas the dictionaries expanded since have taken from their instances.
+    let pragmas = std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none();
+    if pragmas {
+        rules.inlines = extract_inlines(binds);
+    }
     // Overloaded functions called at known dictionaries get a copy for those dictionaries
     // (GHC's specialiser): the copy's dictionaries are then built once, and its methods known.
     // After phases 2 and 1, which reduce the dictionaries passed on to globals (an instance's
@@ -130,6 +135,9 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // HSC_NO_DICT_SPEC: without it (to compare); HSC_DEBUG_DICT_SPEC: the copies made.
     if whole_program && std::env::var_os("HSC_NO_DICT_SPEC").is_none() {
         specialise_dict_rounds(binds, &rules, 2);
+        if pragmas {
+            rules.inlines = extract_inlines(binds);
+        }
     }
     specialise_static_args(binds, &rules);
     call_by_value(binds);
@@ -1264,6 +1272,9 @@ enum Trigger {
 }
 
 /// Replaces `oneShot e` by `e`.
+/// The largest function (`size`) inlined at a call more than one argument short of its arity.
+const TINY_PARTIAL: usize = 8;
+
 /// Bottom (a failing expression) as an arity: any number of arguments.
 const BOTTOM: usize = usize::MAX;
 
@@ -1646,6 +1657,8 @@ fn is_cheap_value(e: &Core, globals: &HashMap<String, usize>, local: &HashMap<St
 /// global is known (see `pass`), and cases of it select their field, as they do for
 /// dictionaries of atoms. A top-level binding is as lazy and shared as the field was.
 fn float_con_fields(binds: &mut Vec<TopBind>, run: u32) {
+    // The fields of a dictionary built by an INLINE instance are INLINE too.
+    let markers = inline_markers(binds);
     let mut idx = 0;
     while idx < binds.len() {
         if is_rule_binding(&binds[idx].name) {
@@ -1674,6 +1687,9 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32) {
                         body = Core::Let(inner, inner_body);
                     }
                 }
+                if let Some(suffix) = markers.get(&owner) {
+                    extra.push(inline_marker(&name, suffix));
+                }
                 extra.push(TopBind { name, body });
             }
         }
@@ -1700,8 +1716,29 @@ fn float_closed_dicts(binds: &mut Vec<TopBind>, run: u32) {
     binds.extend(extra);
 }
 
+/// Whether `e` selects a superclass out of a dictionary parameter: `case p of D:C .. s .. -> s`,
+/// nested (`case (case di of D:Monad a .. -> a) of D:Applicative f .. -> f`, the `Functor`
+/// of a `Monad m`). In a well-typed self-call of a dictionary builder such an argument stands
+/// where the builder's own parameter of that class and type does: there is one instance of a
+/// class at a type, so it is that parameter's dictionary.
+fn is_param_superclass(e: &Core, params: &[String]) -> bool {
+    let Core::Case(s, b, alts) = e else { return false };
+    let [Alt::Con(con, vars, body)] = &alts[..] else { return false };
+    let from_param = match &**s {
+        Core::Var(v) => params.contains(v),
+        inner => is_param_superclass(inner, params),
+    };
+    is_dict_con(con)
+        && from_param
+        && match body {
+            Core::Var(field) => vars.contains(field) && field != b,
+            // `case di of D:Monad a .. -> case a of D:Applicative f .. -> f`
+            inner => is_param_superclass(inner, vars),
+        }
+}
+
 /// Replaces unshadowed self-calls `(fn_name p1 ... pk)` with `replacement` inside a dictionary
-/// builder's body.
+/// builder's body (an argument may also be a superclass of a parameter, `is_param_superclass`).
 fn replace_exact_self_call(c: &mut Core, fn_name: &str, params: &[String], replacement: &str) {
     let matches_call = {
         let mut args = Vec::new();
@@ -1716,7 +1753,7 @@ fn replace_exact_self_call(c: &mut Core, fn_name: &str, params: &[String], repla
             && args
                 .iter()
                 .zip(params)
-                .all(|(a, p)| matches!(a, Core::Var(v) if v == p))
+                .all(|(a, p)| matches!(a, Core::Var(v) if v == p) || is_param_superclass(a, params))
     };
     if matches_call {
         *c = Core::Var(replacement.to_string());
@@ -1816,9 +1853,33 @@ fn tie_dict_builder_knots(binds: &mut [TopBind]) {
 /// `float_closed_dicts`) when `$f...` is a non-recursive dictionary builder and at least one
 /// argument is a known `D:` dictionary global. Deduplicates identical `(builder, args)` pairs into
 /// aliases so `float_con_fields` exposes one canonical known `D:` dictionary of direct methods.
-fn expand_closed_dict_apps(binds: &mut [TopBind]) {
+fn expand_closed_dict_apps(binds: &mut Vec<TopBind>) {
     const MAX_BUILDER_SIZE: usize = 800;
     const MAX_EXPANSIONS: usize = 64;
+
+    // A dictionary written in place as an argument of a closed application (`$fMonadStateReaderT
+    // [D:MonadState ..]`, the `MonadState (StateT s m)` one inlined there) becomes a global of its
+    // own first, so the application has only globals as arguments (with nothing bound around
+    // it, the argument's free variables are globals).
+    let mut floated = Vec::new();
+    for b in binds.iter_mut() {
+        if is_rule_binding(&b.name) || !is_dict_rhs(&b.body) || !matches!(&b.body, Core::App(..)) {
+            continue;
+        }
+        let mut i = 0;
+        let mut cur = &mut b.body;
+        while let Core::App(f, a) = cur {
+            if matches!(&**a, Core::Con(k, _) if is_dict_con(k)) {
+                let name = format!("{}%arg{i}", b.name);
+                floated.push(TopBind { name: name.clone(), body: std::mem::replace(&mut **a, Core::Var(name)) });
+            }
+            i += 1;
+            cur = f;
+        }
+    }
+    binds.extend(floated);
+    let markers = inline_markers(binds);
+    let mut new_markers = Vec::new();
 
     let all_globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
     let mut known_dicts: HashSet<String> = HashSet::new();
@@ -1939,6 +2000,7 @@ fn expand_closed_dict_apps(binds: &mut [TopBind]) {
             if total >= MAX_EXPANSIONS {
                 continue;
             }
+            let marker = markers.get(f_name.as_str()).cloned();
             let mut body = builder.con_expr.clone();
             let mut protected = all_globals.clone();
             for p in &builder.params {
@@ -1955,6 +2017,10 @@ fn expand_closed_dict_apps(binds: &mut [TopBind]) {
                 rename_free(&mut body, this, &b.name);
             }
             b.body = body;
+            // The dictionary of an INLINE instance: its methods inline as the instance's do.
+            if let Some(suffix) = &marker {
+                new_markers.push(inline_marker(&b.name, suffix));
+            }
             expanded.insert(key, b.name.clone());
             known_dicts.insert(b.name.clone());
             total += 1;
@@ -1965,6 +2031,7 @@ fn expand_closed_dict_apps(binds: &mut [TopBind]) {
         }
     }
     FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
+    binds.extend(new_markers);
 }
 
 /// Renames the free occurrences of `from`: not under a binder of the same name (names are not
@@ -2605,6 +2672,11 @@ impl Simp<'_> {
                     self.expr(c);
                     return;
                 }
+                if self.bind_scrutinised_con_fields(c) {
+                    self.changed = true;
+                    self.expr(c);
+                    return;
+                }
                 let Core::Let(bindings, body) = c else { unreachable!() };
                 let mut kept = Vec::with_capacity(bindings.len());
                 let group: HashSet<String> = bindings.iter().map(|(n, _)| n.clone()).collect();
@@ -3220,6 +3292,40 @@ impl Simp<'_> {
         }
         *c = Core::Case(Box::new(e), x, alts);
         self.changed = true;
+    }
+
+    /// `let p = C e1 x in .. case p of C a b -> ..`: the constructor's fields that are not atoms
+    /// are bound first (`let f = e1; p = C f x`), so that the case of `p` reduces (the known
+    /// constructors are those of atoms). The fields were allocated with `p` anyway; `p` itself may
+    /// then go. A lazy RWS or Writer bind builds such a tuple and takes it apart at once.
+    fn bind_scrutinised_con_fields(&mut self, c: &mut Core) -> bool {
+        let Core::Let(bs, body) = c else { return false };
+        let targets: Vec<usize> = bs
+            .iter()
+            .enumerate()
+            .filter(|(_, (x, r))| {
+                matches!(r, Core::Con(k, args) if !is_dict_con(k) && args.iter().any(|a| !is_atom(a)))
+                    && scrutinises(body, x)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let mut extra = Vec::new();
+        for i in targets {
+            let Core::Con(_, args) = &mut bs[i].1 else { unreachable!() };
+            for a in args.iter_mut() {
+                if !is_atom(a) {
+                    *self.fresh += 1;
+                    let v = format!("cf~{}", self.fresh);
+                    extra.push((v.clone(), std::mem::replace(a, Core::Var(v))));
+                }
+            }
+        }
+        // In the same group: a field may mention the group's bindings (split later).
+        bs.extend(extra);
+        true
     }
 
     /// Converts a non-recursive `let x = e in body` into `case e as x of _ -> body` when `e` is a
@@ -4051,7 +4157,9 @@ impl Simp<'_> {
         // A call short of one argument inlines too: eta-expansion gave the function a parameter
         // its callers supply later (`m *> k` in a monad of functions, `ST`'s `\s ->`), and the
         // lambda left after beta reduction meets that argument when this binding is applied.
-        if n == 0 || *arity > n + 1 {
+        // A tiny function inlines at any partial call: the lambda left is no bigger than the
+        // call and does no work (a transformer method `state f = \r s -> f s` at `state g`).
+        if n == 0 || (*arity > n + 1 && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL) {
             return;
         }
         let fire = match scrut {
@@ -5193,6 +5301,27 @@ fn extract_inlines(binds: &[TopBind]) -> HashMap<String, (bool, Act)> {
     out
 }
 
+/// The INLINE pragmas (`.$rule%inl..%f%I%act` marker bindings): each target with its marker's
+/// `I%act` suffix.
+fn inline_markers(binds: &[TopBind]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for b in binds {
+        let Some((_, rest)) = b.name.split_once(".$rule%inl") else { continue };
+        let mut parts = rest.rsplitn(3, '%');
+        let (Some(act), Some("I"), Some(target)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let Some(target) = target.split_once('%').map(|(_, t)| t) else { continue };
+        out.insert(target.to_string(), format!("I%{act}"));
+    }
+    out
+}
+
+/// A marker binding giving `target` the INLINE pragma `suffix` (`I%act`, see `inline_markers`):
+/// a copy of an INLINE function (a dictionary's method taken from an INLINE instance) inlines
+/// as the original does.
+fn inline_marker(target: &str, suffix: &str) -> TopBind {
+    TopBind { name: format!("hsc.$rule%inlc%{target}%{suffix}"), body: Core::Lit(Lit::Char('i')) }
+}
+
 /// The rules by the function their left sides apply, and every global those sides mention.
 struct Rules {
     by_head: HashMap<String, Vec<RuleDef>>,
@@ -5728,6 +5857,25 @@ fn identity(p: &str, args: &[Core]) -> Option<Core> {
 }
 
 /// A variable or a number or character literal: passed and substituted as it is.
+/// Whether `e` has a `case x of ..` (of the variable `x` itself, unshadowed is assumed: binders
+/// are unique).
+fn scrutinises(e: &Core, x: &str) -> bool {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(f, a) => scrutinises(f, x) || scrutinises(a, x),
+        Core::Lam(_, b) => scrutinises(b, x),
+        Core::Let(bs, b) => bs.iter().any(|(_, r)| scrutinises(r, x)) || scrutinises(b, x),
+        Core::Case(s, _, alts) => {
+            matches!(&**s, Core::Var(v) if v == x)
+                || scrutinises(s, x)
+                || alts.iter().any(|a| match a {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => scrutinises(b, x),
+                })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| scrutinises(a, x)),
+    }
+}
+
 fn is_atom(c: &Core) -> bool {
     matches!(c, Core::Var(_) | Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_)))
 }
@@ -9061,6 +9209,54 @@ mod rule_tests {
             matches!(body.as_ref(), Core::Case(..)),
             "expected let to float inside case alt: {body:?}",
         );
+    }
+
+    #[test]
+    fn dictionary_builder_knot_ties_through_a_superclass_of_a_parameter() {
+        // T.$fA = \df dm -> let this = [D:A (T.$fA (case dm of D:M a .. -> case a of D:A f .. -> f) dm)] in this:
+        // the self-call's first argument is the Functor of the Monad parameter, so it is `this`.
+        let proj = Core::Case(
+            Box::new(v("dm")),
+            "b1".into(),
+            vec![Alt::Con(
+                "GHC.Internal.Base.D:Monad".into(),
+                vec!["a".into(), "m2".into()],
+                Core::Case(
+                    Box::new(v("a")),
+                    "b2".into(),
+                    vec![Alt::Con("GHC.Internal.Base.D:Applicative".into(), vec!["f".into(), "p".into()], v("f"))],
+                ),
+            )],
+        );
+        let self_call = app(v("T.$fA"), vec![proj, v("dm")]);
+        let body = Core::Lam(
+            "df".into(),
+            Box::new(Core::Lam(
+                "dm".into(),
+                Box::new(Core::Let(
+                    vec![("this".into(), Core::Con("GHC.Internal.Base.D:Applicative".into(), vec![self_call, v("df")]))],
+                    Box::new(v("this")),
+                )),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.$fA".into(), body }];
+        tie_dict_builder_knots(&mut binds);
+        assert!(!mentions(&binds[0].body, "T.$fA"), "{:?}", binds[0].body);
+        // A self-call at another argument (not a superclass of a parameter) is left alone.
+        let other = app(v("T.$fA"), vec![v("T.g"), v("dm")]);
+        let body = Core::Lam(
+            "df".into(),
+            Box::new(Core::Lam(
+                "dm".into(),
+                Box::new(Core::Let(
+                    vec![("this".into(), Core::Con("GHC.Internal.Base.D:Applicative".into(), vec![other, v("df")]))],
+                    Box::new(v("this")),
+                )),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.$fA".into(), body }];
+        tie_dict_builder_knots(&mut binds);
+        assert!(mentions(&binds[0].body, "T.$fA"));
     }
 
     #[test]
