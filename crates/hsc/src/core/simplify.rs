@@ -1011,15 +1011,21 @@ fn returns_function(mut e: &Core) -> bool {
     }
 }
 
-/// Up to three rounds of `specialise_dict_args`, each followed by the passes that float the
-/// dictionaries the copies build to top level and expose their fields (named apart by `run`).
+#[derive(Default)]
+struct DictCopies {
+    by_evidence: HashMap<(String, Vec<String>), String>,
+    evidence_by_body: HashMap<String, String>,
+    per_template: HashMap<String, usize>,
+}
+
+/// Follow newly copied code in the next round, once its dictionaries and their fields are
+/// available. Keep the total budget and copy identities for the entire traversal.
 fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, groups: &DictGroups, run: u32) {
-    // The per-round limit controls growth relative to the program. Keep an absolute limit
-    // across all rounds as well, since each round also sees the previous rounds' copies.
     let mut remaining = 500_000;
-    for r in run..run + 3 {
+    let mut copies = DictCopies::default();
+    for r in run..run + 6 {
         let first_new = binds.len();
-        if specialise_dict_args(binds, rules, groups, &mut remaining).is_empty() {
+        if specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies).is_empty() {
             break;
         }
         float_closed_dicts(binds, r);
@@ -1043,18 +1049,19 @@ fn specialise_dict_args(
     rules: &Rules,
     groups: &DictGroups,
     remaining: &mut usize,
+    copies: &mut DictCopies,
 ) -> HashSet<String> {
     // The nodes copied in one run are a fraction of the program; one function may take a
     // sixteenth of that (at least MIN_SIZE), and one recursive group (`$grp`, copied as a unit:
     // ShellCheck's parser is one) a quarter.
     const MIN_SIZE: usize = 3000;
-    const PER_FN: usize = 8;
-    const SMALL_FN: usize = 500;
-    const PER_SMALL_FN: usize = 128;
+    const DIRECT_CONTEXTS: usize = 8;
+    const COPY_CONTEXTS: usize = 4;
     let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
-    let budget = (total / 8).max(MIN_SIZE).min(*remaining);
-    let max_fn = (budget / 16).max(MIN_SIZE);
-    let max_group = (budget / 4).max(MIN_SIZE);
+    let round_budget = (total / 8).max(MIN_SIZE);
+    let budget = round_budget.min(*remaining);
+    let max_fn = (round_budget / 16).max(MIN_SIZE);
+    let max_group = (round_budget / 4).max(MIN_SIZE);
 
     // Dictionaries known at compile time: constructor dictionaries, aliases of them, and
     // instance functions applied to them only.
@@ -1183,8 +1190,8 @@ fn specialise_dict_args(
         globals: &'a HashSet<String>,
         known: &'a HashMap<String, String>,
         dict_fields: &'a HashMap<String, (String, Vec<Option<String>>)>,
-        created: HashMap<(String, Vec<String>), String>,
-        per_fn: HashMap<String, usize>,
+        copies: &'a mut DictCopies,
+        context_limit: usize,
         budget: usize,
         queue: Vec<TopBind>,
         local: HashMap<String, String>,
@@ -1195,7 +1202,6 @@ fn specialise_dict_args(
         /// equal dictionary of another copy is the same global (and the same copies follow).
         floated: HashMap<String, String>,
         floated_fields: HashMap<String, (String, Vec<Option<String>>)>,
-        floated_by_body: HashMap<String, String>,
         new_dicts: Vec<TopBind>,
     }
 
@@ -1256,8 +1262,8 @@ fn specialise_dict_args(
                 head = f;
             }
             let key = dict_key(&expr);
-            if let Some(name) = self.floated_by_body.get(&key) {
-                return Some(name.clone());
+            if let Some(name) = self.copies.evidence_by_body.get(&key) {
+                return self.known_dict(name);
             }
             const MAX_NEW_EVIDENCE: usize = 128;
             if !can_copy || self.new_dicts.len() >= MAX_NEW_EVIDENCE {
@@ -1266,7 +1272,7 @@ fn specialise_dict_args(
             self.fresh += 1;
             let name = format!("{owner}%dict_{}", self.fresh);
             self.floated.insert(name.clone(), name.clone());
-            self.floated_by_body.insert(key, name.clone());
+            self.copies.evidence_by_body.insert(key, name.clone());
             self.new_dicts.push(TopBind { name: name.clone(), body: expr });
             Some(name)
         }
@@ -1297,7 +1303,7 @@ fn specialise_dict_args(
                     rename_free(&mut d.body, from, to);
                 }
                 let shown = dict_key(&d.body);
-                if let Some(same) = self.floated_by_body.get(&shown).cloned() {
+                if let Some(same) = self.copies.evidence_by_body.get(&shown).cloned() {
                     rename_free(&mut b.body, &d.name, &same);
                     renamed.push((d.name, same));
                     continue;
@@ -1310,7 +1316,7 @@ fn specialise_dict_args(
                         self.floated_fields.insert(d.name.clone(), (k.clone(), fields));
                     }
                 }
-                self.floated_by_body.insert(shown, d.name.clone());
+                self.copies.evidence_by_body.insert(shown, d.name.clone());
                 out.push(d);
             }
         }
@@ -1342,22 +1348,19 @@ fn specialise_dict_args(
                                     self.known_evidence(a).map(Core::Var)
                                 }
                             }).collect();
-                            // Copy limits apply even when every call-site dictionary is known.
-                            // Keep a smaller combinator available at more distinct dictionaries.
                             let n = *nodes;
-                            let count = self.per_fn.get(f.as_str()).copied().unwrap_or(0);
-                            let per_fn = if n <= SMALL_FN { PER_SMALL_FN } else { PER_FN };
-                            let can_copy = n <= self.budget && count < per_fn;
+                            let count = self.copies.per_template.get(f.as_str()).copied().unwrap_or(0);
+                            let can_copy = n <= self.budget && count < self.context_limit;
                             let dicts = dicts.and_then(|ds| {
                                 ds.into_iter().map(|d| self.name_evidence(d, f, can_copy)).collect()
                             });
                             if let Some(dicts) = dicts {
                                 let key = (f.clone(), dicts);
-                                let name = if let Some(n) = self.created.get(&key) {
+                                let name = if let Some(n) = self.copies.by_evidence.get(&key) {
                                     Some(n.clone())
                                 } else if can_copy {
                                     self.budget -= n;
-                                    *self.per_fn.entry(f.clone()).or_default() += 1;
+                                    *self.copies.per_template.entry(f.clone()).or_default() += 1;
                                     self.fresh += 1;
                                     let name = format!("{f}%dspec{}", self.fresh);
                                     let mut inner = body.clone();
@@ -1371,7 +1374,7 @@ fn specialise_dict_args(
                                     for (p, g) in ps.iter().zip(&key.1) {
                                         subst(&mut inner, p, &Core::Var(g.clone()));
                                     }
-                                    self.created.insert(key.clone(), name.clone());
+                                    self.copies.by_evidence.insert(key.clone(), name.clone());
                                     self.queue.push(TopBind { name: name.clone(), body: inner });
                                     Some(name)
                                 } else {
@@ -1461,14 +1464,27 @@ fn specialise_dict_args(
         }
     }
 
+    // Expansion can turn two instance applications into aliases. Re-key old entries at the
+    // current canonical evidence names, choosing consistently if two entries now agree.
+    for ((template, mut evidence), name) in std::mem::take(&mut copies.by_evidence) {
+        for dict in &mut evidence {
+            if let Some(canon) = canon_map.get(dict) {
+                dict.clone_from(canon);
+            }
+        }
+        let entry = copies.by_evidence.entry((template, evidence)).or_insert_with(|| name.clone());
+        if name < *entry {
+            *entry = name;
+        }
+    }
     let mut ctx = Ctx {
         cands: &cands,
         groups,
         globals: &globals,
         known: &canon_map,
         dict_fields: &dict_fields,
-        created: HashMap::new(),
-        per_fn: HashMap::new(),
+        copies,
+        context_limit: DIRECT_CONTEXTS,
         budget,
         queue: Vec::new(),
         local: HashMap::new(),
@@ -1476,7 +1492,6 @@ fn specialise_dict_args(
         changed: false,
         floated: HashMap::new(),
         floated_fields: HashMap::new(),
-        floated_by_body: HashMap::new(),
         new_dicts: Vec::new(),
     };
     // The dictionaries earlier runs floated out of copies (closed, so known): equal ones floated
@@ -1484,46 +1499,50 @@ fn specialise_dict_args(
     for b in binds.iter() {
         if let Some(name) = canon_map.get(&b.name) {
             if name == &b.name && matches!(&b.body, Core::App(..)) {
-                ctx.floated_by_body.entry(dict_key(&b.body)).or_insert_with(|| name.clone());
+                ctx.copies.evidence_by_body.entry(dict_key(&b.body)).or_insert_with(|| name.clone());
             }
         }
         if let Some((copy, _)) = b.name.rsplit_once("%dict_") {
             if copy.contains("%dspec") {
                 ctx.floated.insert(b.name.clone(), b.name.clone());
-                ctx.floated_by_body.entry(dict_key(&b.body)).or_insert_with(|| b.name.clone());
+                ctx.copies.evidence_by_body.entry(dict_key(&b.body)).or_insert_with(|| b.name.clone());
             }
         }
     }
     let mut changed = HashSet::new();
-    let mut made = Vec::new();
-    // Only the code the program runs (the budget is not spent on code it never reaches), the
-    // program's own modules (last) first, as `specialise_static_args` does, each binding with the
-    // copies it needs (whose calls at known dictionaries are specialised in turn).
-    let entry = [super::MAIN_ENTRY, "Main.main"].into_iter().find(|e| binds.iter().any(|b| b.name == *e));
-    let live = entry.map(|e| {
-        let mut roots = vec![e];
-        roots.extend_from_slice(crate::native::RTS_GLOBALS);
-        crate::native::reachable_set(binds, &roots)
-    });
-    for (i, b) in binds.iter_mut().enumerate().rev() {
-        if is_rule_binding(&b.name) || live.as_ref().is_some_and(|l| !l.contains(&i)) {
+    // Follow references *after* rewriting each reachable binding. Replacing a call can cut
+    // the edge to its generic template. New copies are not indexed until the next round.
+    let index: HashMap<_, _> = binds.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect();
+    let entry = [super::MAIN_ENTRY, "Main.main"].into_iter().find_map(|name| index.get(name).copied());
+    let mut work: Vec<usize> = if let Some(entry) = entry {
+        crate::native::RTS_GLOBALS.iter().filter_map(|name| index.get(*name).copied())
+            .chain(std::iter::once(entry)).collect()
+    } else {
+        (0..binds.len()).collect()
+    };
+    let mut visited = HashSet::new();
+    while let Some(i) = work.pop() {
+        let b = &mut binds[i];
+        if is_rule_binding(&b.name) || !visited.insert(i) {
             continue;
         }
         ctx.changed = false;
         ctx.local.clear();
+        ctx.context_limit = if b.name.contains("%dspec") { COPY_CONTEXTS } else { DIRECT_CONTEXTS };
         ctx.visit(&mut b.body);
         if ctx.changed {
             changed.insert(b.name.clone());
         }
-        while let Some(mut b) = ctx.queue.pop() {
-            ctx.local.clear();
-            let mut dicts = Vec::new();
-            ctx.float_copy_dicts(&mut b, &mut dicts);
-            made.extend(dicts);
-            ctx.visit(&mut b.body);
-            changed.insert(b.name.clone());
-            made.push(b);
-        }
+        let mut names = Vec::new();
+        crate::native::mentions(&b.body, &mut names);
+        work.extend(names.into_iter().rev().filter_map(|name| index.get(name).copied()));
+    }
+    let mut made = Vec::new();
+    for mut b in std::mem::take(&mut ctx.queue) {
+        ctx.local.clear();
+        ctx.float_copy_dicts(&mut b, &mut made);
+        changed.insert(b.name.clone());
+        made.push(b);
     }
     FRESH.store(ctx.fresh, std::sync::atomic::Ordering::Relaxed);
     if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
@@ -12455,6 +12474,43 @@ mod rule_tests {
                     .all(|entry| mentions(&entry.body, &copy.name)));
             }
         }
+    }
+
+    #[test]
+    fn dictionary_copies_follow_live_calls_and_limit_polymorphic_recursion() {
+        let call = |name: &str, evidence: Core, n: Core| app(v(name), vec![evidence, n]);
+        let lam = |p: &str, body| Core::Lam(p.to_owned(), Box::new(body));
+        let bind = |name: &str, body| TopBind { name: name.into(), body };
+        let mut binds = vec![
+            bind("T.io", Core::Con("T.D:Monad".into(), vec![])),
+            bind("T.$fState", lam("di%1", Core::Con("T.D:Monad".into(), vec![v("di%1")]))),
+            bind("T.shared", lam("dg%2", lam("x", app(v("T.use"), vec![v("dg%2"), v("x")])))),
+            bind("T.f", lam("dg%3", lam("n", Core::Case(
+                Box::new(v("n")),
+                "count".into(),
+                vec![
+                    Alt::Lit(Lit::Int(0), call("T.shared", v("T.io"), Core::Lit(Lit::Int(7)))),
+                    Alt::Default(Core::Let(
+                        vec![("next".into(), app(v("T.$fState"), vec![v("dg%3")]))],
+                        Box::new(call("T.f", v("next"), Core::Prim("-#".into(), vec![v("n"), Core::Lit(Lit::Int(1))]))),
+                    )),
+                ],
+            )))),
+            bind("T.dead", call("T.f", v("T.unused"), Core::Lit(Lit::Int(100)))),
+            bind("T.unused", Core::Con("T.D:Monad".into(), vec![v("T.unused")])),
+            bind("Main.main", Core::Con("Builtin.(,)".into(), vec![
+                call("T.f", v("T.io"), Core::Lit(Lit::Int(1))),
+                call("T.shared", v("T.io"), Core::Lit(Lit::Int(1))),
+            ])),
+        ];
+        specialise_dict_rounds(&mut binds, &Rules::new(vec![]), &DictGroups::default(), 2);
+        let count = |name: &str| binds.iter().filter(|b| b.name.starts_with(name)).count();
+        assert_eq!(count("T.f%dspec"), 4);
+        // The dead caller remains generic. The base case reuses the copy from Main.main
+        // when it is first visited in a later round.
+        let dead = binds.iter().find(|b| b.name == "T.dead").unwrap();
+        assert!(mentions(&dead.body, "T.f"));
+        assert_eq!(count("T.shared%dspec"), 1);
     }
 
     #[test]
