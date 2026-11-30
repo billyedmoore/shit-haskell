@@ -6,6 +6,8 @@
 //! move (all but large and pinned ones), so generated code keeps its live values only on the
 //! Haskell stack, where the collector finds them.
 
+use std::sync::{atomic::{AtomicU8, Ordering::Relaxed}, Arc};
+
 /// Object kinds (the low byte of the header).
 pub mod kind {
     pub const CON: u8 = 1;
@@ -211,7 +213,7 @@ pub struct Region {
     pub base: Word,
     pub bytes: Word,
     /// Each block's flag (`space`).
-    pub flags: Vec<u8>,
+    pub(super) flags: Arc<Vec<AtomicU8>>,
     /// Each block's count: the words in use of an old block, or the blocks of a group at the
     /// group's first block (a large object, the young generation).
     pub used: Vec<u32>,
@@ -256,7 +258,7 @@ impl Region {
                 return Region {
                     base: base as Word,
                     bytes: want as Word,
-                    flags: vec![space::FREE; blocks],
+                    flags: Arc::new((0..blocks).map(|_| AtomicU8::new(space::FREE)).collect()),
                     used: vec![0; blocks],
                     pin: vec![0; blocks],
                     free: std::collections::BTreeMap::new(),
@@ -324,11 +326,17 @@ impl Region {
     /// The flag of the block holding `p` (`FREE` outside the region).
     #[inline(always)]
     pub fn flag(&self, p: Word) -> u8 {
-        self.block_of(p).map_or(space::FREE, |b| self.flags[b as usize])
+        self.block_of(p).map_or(space::FREE, |b| self.block_flag(b))
     }
 
-    pub fn set_flags(&mut self, b: u32, n: u32, flag: u8) {
-        self.flags[b as usize..(b + n) as usize].fill(flag);
+    pub fn block_flag(&self, b: u32) -> u8 {
+        self.flags[b as usize].load(Relaxed)
+    }
+
+    pub fn set_flags(&self, b: u32, n: u32, flag: u8) {
+        for dst in &self.flags[b as usize..(b + n) as usize] {
+            dst.store(flag, Relaxed);
+        }
     }
 
     /// A group of `n` contiguous blocks (the lowest free run that fits, or fresh ones), given
@@ -647,7 +655,7 @@ impl Heap {
     /// byte arrays pinned).
     pub fn is_pinned(&self, p: Word) -> bool {
         let Some(b) = self.region.block_of(p) else { return false };
-        matches!(self.region.flags[b as usize], space::PINNED | space::PINNED_FROM | space::LARGE | space::LARGE_FROM)
+        matches!(self.region.block_flag(b), space::PINNED | space::PINNED_FROM | space::LARGE | space::LARGE_FROM)
             && self.region.pin[b as usize] != 0
     }
 

@@ -593,7 +593,9 @@ impl Machine {
             if old_slot != 0 {
                 stack_walk(old_slot, 0, &mut locs, 0, (old_slot, old_ret), None);
             }
-            gc::collect_with_selectors(&mut self.heap, &locs, need, &self.selectors);
+            // SAFETY: the mutator is stopped and all root locations are live, writable slots
+            // outside the heap for the duration of the collection.
+            unsafe { gc::collect_with_selectors(&mut self.heap, &locs, need, used, &self.selectors) };
             self.heap.surv_used = 0;
             still_young.clear();
             // Every object is old now.
