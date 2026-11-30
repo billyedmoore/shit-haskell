@@ -109,7 +109,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     let enabled = std::env::var_os("HSC_NO_RULES").is_none();
     let mut rules = if enabled { Rules::new(extract_rules(binds)) } else { Rules { by_head: HashMap::new(), protected: HashSet::new(), inlines: HashMap::new() } };
     if std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none() {
-        rules.inlines = extract_inlines(binds);
+        rules.inlines = extract_inlines(binds, &rules.inlines);
     }
     // Strict constructor fields (`data T = C !Int`): inferred once from the untouched constructor
     // wrapper bindings so `Core::Case` knows unpacked strict fields are already in WHNF.
@@ -127,7 +127,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // The INLINE pragmas the dictionaries expanded since have taken from their instances.
     let pragmas = std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none();
     if pragmas {
-        rules.inlines = extract_inlines(binds);
+        rules.inlines = extract_inlines(binds, &rules.inlines);
     }
     // Overloaded functions called at known dictionaries get a copy for those dictionaries
     // (GHC's specialiser): the copy's dictionaries are then built once, and its methods known.
@@ -138,7 +138,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     if dict_spec {
         specialise_dict_rounds(binds, &rules, &groups, 2);
         if pragmas {
-            rules.inlines = extract_inlines(binds);
+            rules.inlines = extract_inlines(binds, &rules.inlines);
         }
     }
     specialise_static_args(binds, &rules);
@@ -1124,7 +1124,7 @@ fn specialise_dict_args(
         if is_rule_binding(&b.name)
             || rules.by_head.contains_key(&b.name)
             || rules.protected.contains(&b.name)
-            || rules.inlines.get(&b.name).is_some_and(|(inline, _)| !inline)
+            || rules.inlines.get(&b.name).is_some_and(|(inline, _, _)| !inline)
             || diverging_error_arity(&b.name).is_some()
             || is_cold_error_fn(&b.name)
         {
@@ -1840,7 +1840,7 @@ fn eta_expand(binds: &mut [TopBind], only: Option<&HashSet<String>>, rules: &Rul
         }
         // An INLINE function keeps the parameters it is written with: it is inlined when
         // applied to them (as GHC inlines at the left side's arity), `(.) f g` say.
-        let pragma = matches!(rules.inlines.get(&b.name), Some((true, _)));
+        let pragma = matches!(rules.inlines.get(&b.name), Some((true, _, _)));
         let before = fresh;
         let mut local = HashMap::new();
         if let Some(n) = expand_by_one(&b.body, &b.name, &arity, &mut local).filter(|_| !pragma) {
@@ -2989,8 +2989,8 @@ fn pass_with_whnf(
         // An INLINE pragma inlines a larger body, in its phases only; NOINLINE allows inlining
         // in its phases only.
         let limit = match rules.inlines.get(&b.name) {
-            Some((true, act)) if act.active(phase) => tune.inline_pragma_size,
-            Some((_, act)) if !act.active(phase) => 0,
+            Some((true, act, _)) if act.active(phase) => tune.inline_pragma_size,
+            Some((_, act, _)) if !act.active(phase) => 0,
             _ => tune.inline_size,
         };
         if is_bottom_expr(inner) {
@@ -4833,11 +4833,17 @@ impl Simp<'_> {
         // lambda left after beta reduction meets that argument when this binding is applied.
         // A tiny function inlines at any partial call: the lambda left is no bigger than the
         // call and does no work (a transformer method `state f = \r s -> f s` at `state g`).
-        // So does an INLINE function, as GHC inlines one applied to the arguments its definition
-        // names: those may be fewer than its lambdas (`parserBind m k = ParsecT $ \s cok .. ->`,
-        // the newtype erased), and its triggers below still ask for the arguments that pay.
-        let pragma = matches!(self.rules.inlines.get(target), Some((true, act)) if act.active(self.phase));
-        if n == 0 || (*arity > n + 1 && !pragma && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL) {
+        // Earlier phases can expose more lambdas under an INLINE binding, such as the
+        // continuations returned by Parsec's parserBind. A call can supply the original
+        // arguments even when those extra lambdas have yet to be applied.
+        if n == 0 {
+            return;
+        }
+        if *arity > n + 1 && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL
+            && !self.rules.inlines.get(target).is_some_and(|&(inline, act, original)| {
+                inline && act.active(self.phase) && original > 0 && n >= original
+            })
+        {
             return;
         }
         let fire = match scrut {
@@ -5958,10 +5964,9 @@ impl Act {
     }
 }
 
-/// The program's INLINE and NOINLINE pragmas, by function: INLINE (true) with the phases it
-/// inlines in, or NOINLINE with the phases the function may be inlined in as usual (from the
-/// marker bindings `$rule%inl<i>%<target>%<kind>%<activation>`, see `rename::inline_binding`).
-fn extract_inlines(binds: &[TopBind]) -> HashMap<String, (bool, Act)> {
+/// INLINE and NOINLINE markers carry activation phases. Keep the arity of an INLINE
+/// target from when we first saw it, before simplification can expose more lambdas.
+fn extract_inlines(binds: &[TopBind], previous: &HashMap<String, (bool, Act, usize)>) -> HashMap<String, (bool, Act, usize)> {
     let mut out = HashMap::new();
     for b in binds {
         let Some((_, rest)) = b.name.split_once(".$rule%inl") else { continue };
@@ -5970,11 +5975,18 @@ fn extract_inlines(binds: &[TopBind]) -> HashMap<String, (bool, Act)> {
         let Some(target) = target.split_once('%').map(|(_, t)| t) else { continue };
         let Some(act) = Act::parse(act) else { continue };
         match kind {
-            "I" => out.insert(target.to_string(), (true, act)),
+            "I" => out.insert(target.to_string(), (true, act, previous.get(target).map_or(0, |&(_, _, arity)| arity))),
             // A plain NOINLINE (written without phases) is never inlined.
-            "N" => out.insert(target.to_string(), (false, if act == Act::Always { Act::Never } else { act })),
+            "N" => out.insert(target.to_string(), (false, if act == Act::Always { Act::Never } else { act }, 0)),
             _ => None,
         };
+    }
+    for b in binds {
+        if !previous.contains_key(&b.name) {
+            if let Some((true, _, arity)) = out.get_mut(&b.name) {
+                *arity = lambdas(&b.body).0;
+            }
+        }
     }
     out
 }
@@ -6005,7 +6017,7 @@ struct Rules {
     by_head: HashMap<String, Vec<RuleDef>>,
     protected: HashSet<String>,
     /// INLINE and NOINLINE pragmas (see `extract_inlines`).
-    inlines: HashMap<String, (bool, Act)>,
+    inlines: HashMap<String, (bool, Act, usize)>,
 }
 
 impl Rules {
@@ -11491,16 +11503,16 @@ mod rule_tests {
     #[test]
     fn inline_pragma_inlines_at_the_arguments_its_definition_names() {
         let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
-        // T.bind {-# INLINE #-} = \m k -> \s t -> T.C (k (m s)) t .. (Parsec's `parserBind m k =
-        // ParsecT $ \s .. ->`, its newtype erased): called with m and k only, it inlines (GHC
-        // inlines at the arguments the definition names); the same function without the pragma
-        // does not, at a call that short.
+        // The original two lambdas name m and k. Simplification exposes the two
+        // returned lambdas, as in Parsec's `parserBind m k = ParsecT $ \s .. -> ...`.
+        // The INLINE binding inlines with m and k alone, while the plain binding stays a call.
         let body = |k: &str| {
             let mut fields = vec![app(v(k), app(v("m"), v("s")))];
-            // Over the INLINE limit (an ordinary function under it inlines at a function too),
-            // under twice it.
+            // Above the ordinary function limit, within the INLINE function-argument limit.
             fields.extend((0..150).map(|_| v("t")));
-            Core::Lam("m".into(), Box::new(Core::Lam(k.into(), Box::new(Core::Lam("s".into(), Box::new(Core::Lam("t".into(), Box::new(Core::Con("T.C".into(), fields)))))))))
+            let run = Core::Lam("s".into(), Box::new(Core::Lam("t".into(), Box::new(Core::Con("T.C".into(), fields)))));
+            let rhs = Core::Let(vec![("run".into(), run)], Box::new(v("run")));
+            Core::Lam("m".into(), Box::new(Core::Lam(k.into(), Box::new(rhs))))
         };
         let lam = || Core::Lam("x".into(), Box::new(app(v("T.h"), v("x"))));
         let mut binds = vec![
@@ -11515,6 +11527,29 @@ mod rule_tests {
         let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
         assert!(!mentions(&body("T.use"), "T.bind"), "{}", super::super::pretty::show(&body("T.use")));
         assert!(mentions(&body("T.usePlain"), "T.plain"));
+    }
+
+    #[test]
+    fn inline_pragma_keeps_arity_when_an_earlier_phase_exposes_lambdas() {
+        let lam = |p: &str, body| Core::Lam(p.into(), Box::new(body));
+        let app = |f, a| Core::App(Box::new(f), Box::new(a));
+        // Phase 2 reduces the beta redex and exposes three extra lambdas before INLINE
+        // activates in phase 1. Only the call supplying both original arguments can inline.
+        let result = Core::Con("T.Result".into(), ["x", "y", "a", "b", "c"].map(v).to_vec());
+        let returned = lam("a", lam("b", lam("c", result)));
+        let f = lam("first", lam("y", app(lam("x", returned), v("first"))));
+        let partial = app(v("T.f"), v("T.arg"));
+        let mut binds = vec![
+            TopBind { name: "T.$rule%inli0%T.f%I%F1".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.f".into(), body: f },
+            TopBind { name: "T.partial".into(), body: partial.clone() },
+            TopBind { name: "T.saturated".into(), body: app(partial, v("T.arg")) },
+        ];
+        simplify(&mut binds);
+
+        assert!(mentions(&binds[2].body, "T.f"));
+        assert!(!mentions(&binds[3].body, "T.f"));
+        assert_eq!(lambdas(&binds[3].body).0, 3);
     }
 
     #[test]
@@ -12654,6 +12689,35 @@ mod rule_tests {
                     .all(|entry| mentions(&entry.body, &copy.name)));
             }
         }
+    }
+
+    #[test]
+    fn dictionary_copies_allow_inline_and_skip_noinline() {
+        let app = |f, a| Core::App(Box::new(f), Box::new(a));
+        let body = Core::Lam("dg%1".into(), Box::new(Core::Lam(
+            "x".into(), Box::new(app(app(v("T.use"), v("dg%1")), v("x"))),
+        )));
+        let mut binds = vec![
+            TopBind { name: "T.dict".into(), body: Core::Con("T.D:Class".into(), vec![]) },
+            TopBind { name: "T.$rule%inli0%T.inline%I%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.$rule%inli1%T.noinline%N%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.inline".into(), body: body.clone() },
+            TopBind { name: "T.noinline".into(), body },
+            TopBind { name: "Main.main".into(), body: Core::Con("Builtin.(,)".into(), vec![
+                app(v("T.inline"), v("T.dict")),
+                app(v("T.noinline"), v("T.dict")),
+            ]) },
+        ];
+        let mut rules = Rules::new(vec![]);
+        rules.inlines = extract_inlines(&binds, &rules.inlines);
+        specialise_dict_rounds(&mut binds, &rules, &DictGroups::default(), 2);
+
+        let copy = binds.iter().find(|b| b.name.starts_with("T.inline%dspec")).unwrap();
+        assert_eq!(lambdas(&copy.body).0, 1);
+        assert!(mentions(&copy.body, "T.dict"));
+        assert!(mentions(&binds[5].body, &copy.name));
+        assert!(mentions(&binds[5].body, "T.noinline"));
+        assert!(!binds.iter().any(|b| b.name.starts_with("T.noinline%dspec")));
     }
 
     #[test]
