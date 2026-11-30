@@ -920,6 +920,26 @@ fn specialise_static_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<St
     ctx.changed
 }
 
+thread_local! {
+    /// The overloaded globals whose type says they are functions (see `set_function_valued`).
+    static FUNCTION_VALUED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
+}
+
+/// Names the overloaded globals whose type, after their predicates, is a function (an arrow, or
+/// a newtype of one such as `ParsecT` or `StateT`), from the type checker: a copy of one for
+/// known dictionaries is a constant whose value is a closure, harmless to keep, even when its
+/// body is not a lambda (`readScript = do ..`); `specialise_dict_args` copies those too.
+pub fn set_function_valued(names: HashSet<String>) {
+    if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
+        eprintln!("dict spec: {} function-valued overloaded globals by type", names.len());
+    }
+    FUNCTION_VALUED.with(|f| *f.borrow_mut() = names);
+}
+
+fn function_valued(name: &str) -> bool {
+    FUNCTION_VALUED.with(|f| f.borrow().contains(name))
+}
+
 /// Whether `e` is a function, after lets that only bind dictionaries, their fields or functions
 /// (`let d = $fMonadStateT $fMonadIO in \n -> ..`): a global copy of it keeps no data alive.
 fn returns_function(mut e: &Core) -> bool {
@@ -1026,6 +1046,8 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     // to).
     let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
     let mut cands: HashMap<String, (usize, Core)> = HashMap::new();
+    // Overloaded values not copied (not functions by their body or type), for the debug line.
+    let mut values_skipped = 0usize;
     for b in binds.iter() {
         if is_rule_binding(&b.name)
             || rules.by_head.contains_key(&b.name)
@@ -1048,11 +1070,15 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
             cur = inner;
         }
         // The copy is a global, and globals live as long as the program: only a function (after
-        // lets of dictionaries and their fields) is copied, not a value such as an overloaded
-        // `primes :: Integral a => [a]`, whose copy would keep the whole list alive.
+        // lets of dictionaries and their fields, or by its type: a parser) is copied, not a value
+        // such as an overloaded `primes :: Integral a => [a]`, whose copy would keep the whole
+        // list alive.
+        if k > 0 && !is_dict_rhs(cur) && !returns_function(cur) && !function_valued(&b.name) {
+            values_skipped += 1;
+        }
         if k == 0
             || is_dict_rhs(cur)
-            || !returns_function(cur)
+            || !(returns_function(cur) || function_valued(&b.name))
             || size(&b.body, MAX_SIZE + 1) > MAX_SIZE
             || !unique_binders(&b.body, &globals, &mut HashSet::new())
         {
@@ -1257,7 +1283,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     }
     FRESH.store(ctx.fresh, std::sync::atomic::Ordering::Relaxed);
     if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
-        eprintln!("dict spec: {} known, {} candidates, {} copies, {} of {budget} nodes left", known.len(), cands.len(), made.len(), ctx.budget);
+        eprintln!("dict spec: {} known, {} candidates, {} copies, {} of {budget} nodes left, {values_skipped} values skipped", known.len(), cands.len(), made.len(), ctx.budget);
     }
     binds.extend(made);
     changed
@@ -11741,6 +11767,34 @@ mod rule_tests {
         ];
         simplify_whole_program(&mut binds);
         assert!(!binds.iter().any(|b| b.name.starts_with("T.nums%dspec")), "an overloaded value should not be copied");
+    }
+
+    #[test]
+    fn specialises_overloaded_value_its_type_says_is_a_function() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.parser = \dg -> case dg of D:Mon bind -> bind (T.parser dg) T.k: not a lambda after
+        // its dictionary, but its type (a parser, a newtype of a function) says it is a function,
+        // so a copy at T.dMon is a constant holding a closure, and is made.
+        let parser = Core::Lam(
+            "dg%1".into(),
+            Box::new(Core::Case(
+                Box::new(v("dg%1")),
+                "db".into(),
+                vec![Alt::Con("T.D:Mon".into(), vec!["bind".into()], app(app(v("bind"), app(v("T.parser"), v("dg%1"))), v("T.k")))],
+            )),
+        );
+        let bind = Core::Lam("m".into(), Box::new(Core::Lam("k".into(), Box::new(Core::Lam("s".into(), Box::new(app(v("k"), app(v("m"), v("s")))))))));
+        let mut binds = vec![
+            TopBind { name: "T.bind".into(), body: bind },
+            TopBind { name: "T.k".into(), body: Core::Lam("x".into(), Box::new(v("x"))) },
+            TopBind { name: "T.dMon".into(), body: Core::Con("T.D:Mon".into(), vec![v("T.bind")]) },
+            TopBind { name: "T.parser".into(), body: parser },
+            TopBind { name: "T.main".into(), body: app(v("T.parser"), v("T.dMon")) },
+        ];
+        set_function_valued(["T.parser".to_string()].into_iter().collect());
+        simplify_whole_program(&mut binds);
+        set_function_valued(HashSet::new());
+        assert!(binds.iter().any(|b| b.name.starts_with("T.parser%dspec")), "{:?}", binds.iter().map(|b| &b.name).collect::<Vec<_>>());
     }
 
     #[test]
