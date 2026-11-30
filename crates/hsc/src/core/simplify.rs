@@ -1026,6 +1026,8 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     // ShellCheck's parser is one) a quarter.
     const MIN_SIZE: usize = 3000;
     const PER_FN: usize = 8;
+    const SMALL_FN: usize = 500;
+    const PER_SMALL_FN: usize = 128;
     let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
     let budget = (total / 8).max(MIN_SIZE);
     let max_fn = (budget / 16).max(MIN_SIZE);
@@ -1255,7 +1257,11 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                                 } else {
                                     let n = size(body, usize::MAX);
                                     let count = self.per_fn.get(f.as_str()).copied().unwrap_or(0);
-                                    if n <= self.budget && count < PER_FN {
+                                    // A small function may be copied for many dictionaries: equal
+                                    // dictionaries built at different call sites are not always
+                                    // recognised as equal (inlined to different degrees).
+                                    let per_fn = if n <= SMALL_FN { PER_SMALL_FN } else { PER_FN };
+                                    if n <= self.budget && count < per_fn {
                                         self.budget -= n;
                                         *self.per_fn.entry(f.clone()).or_default() += 1;
                                         self.fresh += 1;
