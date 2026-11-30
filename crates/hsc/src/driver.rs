@@ -1929,6 +1929,7 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
         crate::core::opt::specialise_literals(&mut binds);
         crate::core::opt::resolve_known_methods(&mut binds);
         if crate::core::opt_level() > 0 {
+            crate::core::simplify::set_function_valued(function_valued(&d.checker.env));
             crate::core::simplify::simplify_whole_program(&mut binds);
         } else {
             // -O0 is GHC's: the program's own modules are compiled as written, and the packages
@@ -2543,6 +2544,58 @@ pub fn load_cbits(binds: &[TopBind]) {
 /// linked with the hsc runtime library next to this binary.
 pub fn write_native(out: &str, binds: &[crate::core::TopBind]) -> Result<(), String> {
     write_native_with(out, binds, &[], &Default::default())
+}
+
+/// The overloaded globals whose type, after their predicates, is a function: an arrow, or a
+/// synonym or newtype (transitively) of one (`SCParser m Token` is `ParsecT ..`, a newtype of
+/// a function). A copy of one for known dictionaries is a constant whose value is a closure,
+/// which the dictionary specialiser may make even when its body is not written as a lambda
+/// (see `core::simplify::set_function_valued`); a copy of an overloaded data value would keep
+/// the data alive for the whole run, as constants are never collected.
+pub fn function_valued(env: &crate::tc::env::Env) -> std::collections::HashSet<String> {
+    use crate::tc::types::{subst_gen, Ty, ARROW};
+    fn is_fun(env: &crate::tc::env::Env, t: &Ty, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match t {
+            Ty::Forall(_, ps, body) | Ty::Qual(ps, body) => !ps.is_empty() || is_fun(env, body, depth - 1),
+            _ => {
+                let (head, args) = t.split_apps();
+                let Ty::Con(c) = head else { return false };
+                if c == ARROW {
+                    return args.len() == 2;
+                }
+                let args: Vec<Ty> = args.into_iter().cloned().collect();
+                if let Some(syn) = env.synonyms.get(c) {
+                    let n = syn.nparams as usize;
+                    if args.len() < n {
+                        return false;
+                    }
+                    let mut e = subst_gen(&syn.rhs, &args[..n]);
+                    for a in &args[n..] {
+                        e = Ty::App(std::rc::Rc::new(e), std::rc::Rc::new(a.clone()));
+                    }
+                    return is_fun(env, &e, depth - 1);
+                }
+                let Some(info) = env.tycons.get(c) else { return false };
+                let [con] = &info.cons[..] else { return false };
+                let Some(dc) = env.datacons.get(con) else { return false };
+                if !dc.newtype || args.len() != info.arity {
+                    return false;
+                }
+                // The constructor's type is `field -> T params`: the field, at these arguments.
+                let ty = subst_gen(&dc.scheme.ty, &args);
+                let (h, fa) = ty.split_apps();
+                matches!(h, Ty::Con(a) if a == ARROW) && fa.len() == 2 && is_fun(env, fa[0], depth - 1)
+            }
+        }
+    }
+    (&env.values)
+        .into_iter()
+        .filter(|(_, s)| !s.preds.is_empty() && is_fun(env, &s.ty, 16))
+        .map(|(n, _)| n.clone())
+        .collect()
 }
 
 /// The parameters of each global function its type says are numbers (for the native back end's
