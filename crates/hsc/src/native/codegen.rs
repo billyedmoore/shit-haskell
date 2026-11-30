@@ -734,16 +734,11 @@ impl Gen {
             let _ = writeln!(g.out, "    cmpb ${in_kind}, ({reg})");
             let _ = writeln!(g.out, "    jne {ind_lbl}");
             if let Some(i) = store_slot.filter(|s| s & STORE_FREE != 0).map(|s| s & !STORE_FREE) {
-                // `%r14` is free here: the THUNK path below clobbers it too. Only a closure in
-                // the nursery is written (an old one would need the write barrier).
-                let skip = g.label("nofree");
+                // `%r14` is free here: the THUNK path below clobbers it too. The closure may be
+                // old (promoted while it runs): the write barrier.
                 let _ = writeln!(g.out, "    movq {}(%rbp), %r14", p.slot_off(0));
-                let _ = writeln!(g.out, "    cmpq {}(%rbx), %r14", mach::NURSERY_LO);
-                let _ = writeln!(g.out, "    jb {skip}");
-                let _ = writeln!(g.out, "    cmpq {}(%rbx), %r14", mach::NURSERY_HI);
-                let _ = writeln!(g.out, "    jae {skip}");
                 let _ = writeln!(g.out, "    movq {reg}, {}(%r14)", 8 * (2 + i as i64));
-                g.put_label(&skip);
+                g.write_barrier("%r14", reg);
             } else if let Some(s) = store_slot {
                 let _ = writeln!(g.out, "    movq {reg}, {}(%rbp)", p.slot_off(s));
                 if let Some(c) = cached.iter().find(|c| c.slot == s && c.reg != reg) {
@@ -785,11 +780,8 @@ impl Gen {
                 let _ = writeln!(g.out, "    movq {}(%rbp), {reg}", p.slot_off(0));
                 let _ = writeln!(g.out, "    testq {reg}, {reg}");
                 let _ = writeln!(g.out, "    je {skip}");
-                let _ = writeln!(g.out, "    cmpq {}(%rbx), {reg}", mach::NURSERY_LO);
-                let _ = writeln!(g.out, "    jb {skip}");
-                let _ = writeln!(g.out, "    cmpq {}(%rbx), {reg}", mach::NURSERY_HI);
-                let _ = writeln!(g.out, "    jae {skip}");
                 let _ = writeln!(g.out, "    movq %r14, {}({reg})", 8 * (2 + i as i64));
+                g.write_barrier(reg, "%r14");
                 g.put_label(&skip);
             } else if let Some(s) = store_slot {
                 let _ = writeln!(g.out, "    movq %r14, {}(%rbp)", p.slot_off(s));
