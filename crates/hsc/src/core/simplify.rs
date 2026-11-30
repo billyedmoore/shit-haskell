@@ -7509,7 +7509,7 @@ fn caller_strict_result_fields(
                 let io_hack = matches!(&**s, Core::Prim(p, _) if !STRICT_PRIMS.contains(&p.as_str()))
                     || (matches!(&**s, Core::App(..))
                         && !is_pure_scrut_call
-                        && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if k == "Builtin.(,)")));
+                        && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k))));
                 if io_hack {
                     (out, fails) = demanded_vars(
                         s,
@@ -9495,7 +9495,7 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
         Core::Case(s, _, alts)
             if matches!(effect_form(s), Core::Prim(p, _) if !STRICT_PRIMS.contains(&p.as_str()))
                 || (matches!(effect_form(s), Core::App(..))
-                    && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if k == "Builtin.(,)"))) =>
+                    && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k)))) =>
         {
             (out, fails) = forced_d(s, strict, bottom);
         }
@@ -9543,6 +9543,12 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
         Core::Prim(..) => {}
     }
     (out, fails)
+}
+
+/// A tuple constructor of two or more fields (`Builtin.(,)`, `Builtin.(,,)`, ...): what an IO action
+/// answers, its state token with its results (unboxed tuples of every size become these).
+fn is_builtin_tuple(k: &str) -> bool {
+    k.strip_prefix("Builtin.(").and_then(|r| r.strip_suffix(')')).is_some_and(|c| !c.is_empty() && c.chars().all(|ch| ch == ','))
 }
 
 /// The expression a scrutinee answers with, under the bindings and evaluated arguments put
