@@ -729,7 +729,7 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         }
         "newByteArray#" | "newPinnedByteArray#" => {
             let n = int(rt, &args[0])?.max(0) as usize;
-            Ok(io_result(Value::Bytes(Rc::new(RefCell::new(vec![0u8; n])))))
+            Ok(io_result(super::prims_ghc::new_bytes(rt, n, name == "newPinnedByteArray#")))
         }
         "unsafeFreezeByteArray#" | "unsafeThawByteArray#" => Ok(io_result(rt.force(&args[0])?)),
         "sizeofByteArray#" | "sizeofMutableByteArray#" => match rt.force(&args[0])? {

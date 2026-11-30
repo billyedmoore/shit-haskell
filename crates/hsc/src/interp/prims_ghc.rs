@@ -96,6 +96,20 @@ extern "C" {
 }
 
 /// The C library's inverse hyperbolic functions, which GHC calls (Rust's own differ in the last bit).
+/// A new zeroed byte array of `n` bytes, recorded as pinned when `pinned` (`isByteArrayPinned#`).
+pub(crate) fn new_bytes(rt: &Runtime, n: usize, pinned: bool) -> Value {
+    let b = Rc::new(RefCell::new(vec![0u8; n]));
+    if pinned {
+        let mut table = rt.pinned_bytes.borrow_mut();
+        // Arrays gone since are forgotten now and then (their addresses are reused).
+        if table.len() > 4096 && table.len().is_power_of_two() {
+            table.retain(|_, w| w.strong_count() > 0);
+        }
+        table.insert(Rc::as_ptr(&b) as usize, Rc::downgrade(&b));
+    }
+    Value::Bytes(b)
+}
+
 pub(crate) fn libm(name: &str, x: f64) -> f64 {
     // SAFETY: pure functions of a double.
     unsafe {
@@ -651,7 +665,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
 
         // ----- byte arrays (the element accessors are in prims.rs) -----
         "newAlignedPinnedByteArray#" | "newByteArray#" | "newPinnedByteArray#" => match rt.force(&args[0]) {
-            Ok(Value::Int(n)) => state_result(Value::Bytes(Rc::new(RefCell::new(vec![0u8; n.max(0) as usize])))),
+            Ok(Value::Int(n)) => state_result(new_bytes(rt, n.max(0) as usize, name != "newByteArray#")),
             Ok(_) => Err(RtError::Fail("internal: byte array size".into())),
             Err(e) => Err(e),
         },
@@ -724,7 +738,13 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             (Err(e), _) | (_, Err(e)) => Err(e),
             _ => Err(RtError::Fail("internal: shrinkMutableByteArray#".into())),
         },
+        // As GHC does: a shrinking array shrinks in place (staying pinned or not); a growing one
+        // is copied into a new, unpinned array.
         "resizeMutableByteArray#" => match (rt.force(&args[0]), rt.force(&args[1])) {
+            (Ok(Value::Bytes(b)), Ok(Value::Int(n))) if (n.max(0) as usize) <= b.borrow().len() => {
+                b.borrow_mut().truncate(n.max(0) as usize);
+                state_result(Value::Bytes(b))
+            }
             (Ok(Value::Bytes(b)), Ok(Value::Int(n))) => {
                 let mut data = b.borrow().clone();
                 data.resize(n.max(0) as usize, 0);
@@ -734,7 +754,14 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             _ => Err(RtError::Fail("internal: resizeMutableByteArray#".into())),
         },
         "compareByteArrays#" => compare_bytes(rt, args).map(Value::Int),
-        "isMutableByteArrayPinned#" | "isByteArrayPinned#" => Ok(Value::Int(1)),
+        "isMutableByteArrayPinned#" | "isByteArrayPinned#" => match rt.force(&args[0]) {
+            Ok(Value::Bytes(b)) => {
+                let pinned = rt.pinned_bytes.borrow().get(&(Rc::as_ptr(&b) as usize)).is_some_and(|w| w.ptr_eq(&Rc::downgrade(&b)));
+                Ok(Value::Int(pinned as i64))
+            }
+            Ok(_) => Ok(Value::Int(1)),
+            Err(e) => Err(e),
+        },
 
         // ----- weak pointers: the runtime has no garbage collector, so a weak pointer keeps its value and
         // its finalizers run only when the program finalizes it (`finalizeWeak#`). A weak value holds
