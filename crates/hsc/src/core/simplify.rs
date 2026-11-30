@@ -1059,6 +1059,7 @@ fn specialise_dict_args(
     const MIN_SIZE: usize = 3000;
     const DIRECT_CONTEXTS: usize = 8;
     const COPY_CONTEXTS: usize = 4;
+    const SMALL_TEMPLATE: usize = 500;
     let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
     let round_budget = (total / 8).max(MIN_SIZE);
     let budget = round_budget.min(*remaining);
@@ -1087,6 +1088,8 @@ fn specialise_dict_args(
             }
             let is_known = match body {
                 Core::Con(k, _) => is_dict_con(k),
+                // A dictionary tied to itself (`let this = [D:Monad .. this ..] in this`).
+                Core::Let(bs, b) => matches!((&bs[..], &**b), ([(this, Core::Con(k, _))], Core::Var(v)) if v == this && is_dict_con(k)),
                 Core::Var(v) => known.contains(v.as_str()),
                 Core::App(..) if is_dict_rhs(body) => {
                     let mut h = *body;
@@ -1352,7 +1355,10 @@ fn specialise_dict_args(
                             }).collect();
                             let n = *nodes;
                             let count = self.copies.per_template.get(f.as_str()).copied().unwrap_or(0);
-                            let can_copy = n <= self.budget && count < self.context_limit;
+                            // A small template (`analyze`, used at a dozen monads) may be copied
+                            // for more contexts: each copy costs little.
+                            let limit = if n <= SMALL_TEMPLATE { self.context_limit * 8 } else { self.context_limit };
+                            let can_copy = n <= self.budget && count < limit;
                             let dicts = dicts.and_then(|ds| {
                                 ds.into_iter().map(|d| self.name_evidence(d, f, can_copy)).collect()
                             });
