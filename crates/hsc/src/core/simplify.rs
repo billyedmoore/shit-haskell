@@ -6745,19 +6745,30 @@ pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind]) {
         .iter()
         .map(|b| unique_binders(&b.body, &globals, &mut HashSet::new()))
         .collect();
-    let demand: Vec<_> = binds.iter().zip(&unique).map(|(b, &unique)| {
-        let (ps, body) = params(&b.body);
-        if unique && !ps.is_empty() {
-            let forced = forced(body, &HashMap::new());
-            CallbackDemand::Strict(ps.iter().map(|p| forced.contains(*p)).collect())
-        } else {
-            CallbackDemand::Unknown
-        }
-    }).collect();
-    let mut incoming: Vec<Vec<_>> = binds.iter().map(|b| {
-        let initial = if is_external_entry(&b.name) { CallbackDemand::Unknown } else { CallbackDemand::Unseen };
-        vec![initial; lambdas(&b.body).0]
-    }).collect();
+    let demand: Vec<_> = binds
+        .iter()
+        .zip(&unique)
+        .map(|(b, &unique)| {
+            let (ps, body) = params(&b.body);
+            if unique && !ps.is_empty() {
+                let forced = forced(body, &HashMap::new());
+                CallbackDemand::Strict(ps.iter().map(|p| forced.contains(*p)).collect())
+            } else {
+                CallbackDemand::Unknown
+            }
+        })
+        .collect();
+    let mut incoming: Vec<Vec<_>> = binds
+        .iter()
+        .map(|b| {
+            let initial = if is_external_entry(&b.name) {
+                CallbackDemand::Unknown
+            } else {
+                CallbackDemand::Unseen
+            };
+            vec![initial; lambdas(&b.body).0]
+        })
+        .collect();
     let mut forwards = Vec::new();
 
     for (caller, b) in binds.iter().enumerate() {
@@ -6777,6 +6788,8 @@ pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind]) {
                     }
                     if let Core::Var(f) = head {
                         if let Some(&callee) = indexes.get(f.as_str()) {
+                            // On a body with shadowed binders, conservative unknown inputs
+                            // are enough. Even spurious references to globals only lose facts.
                             let mut args = args.iter().rev();
                             for (i, slot) in incoming[callee].iter_mut().enumerate() {
                                 if let Some(Core::Var(v)) = args.next() {
@@ -6829,15 +6842,20 @@ pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind]) {
     }
     let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
     for ((b, unique), incoming) in binds.iter_mut().zip(unique).zip(incoming) {
-        if unique {
-            let (ps, _) = params(&b.body);
-            let strict: HashMap<_, _> = ps.into_iter().zip(incoming).filter_map(|(p, demand)| match demand {
+        if !unique {
+            continue;
+        }
+        let (ps, _) = params(&b.body);
+        let strict: HashMap<_, _> = ps
+            .into_iter()
+            .zip(incoming)
+            .filter_map(|(p, demand)| match demand {
                 CallbackDemand::Strict(flags) if flags.iter().any(|&s| s) => Some((p.to_string(), flags)),
                 _ => None,
-            }).collect();
-            if !strict.is_empty() {
-                by_value(&mut b.body, &strict, &mut fresh);
-            }
+            })
+            .collect();
+        if !strict.is_empty() {
+            by_value(&mut b.body, &strict, &mut fresh);
         }
     }
     FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
@@ -9631,6 +9649,38 @@ mod rule_tests {
 
     fn app(f: Core, args: Vec<Core>) -> Core {
         args.into_iter().fold(f, |f, a| Core::App(Box::new(f), Box::new(a)))
+    }
+
+    #[test]
+    fn lifted_callback_demand_meets_partial_application_callers() {
+        let fun = |name: &str, ps: &[&str], body| TopBind {
+            name: name.into(),
+            body: ps.iter().rev().fold(body, |body, p| Core::Lam((*p).into(), Box::new(body))),
+        };
+        let computation = Core::Prim("+#".into(), vec![v("n"), Core::Lit(Lit::Int(1))]);
+        let mut binds = vec![
+            fun("T.left", &["x", "y"], v("x")),
+            fun("T.right", &["x", "y"], v("y")),
+            fun("T.worker", &["callback", "n"], app(v("callback"), vec![computation.clone(), computation])),
+            fun("T.wrap", &["f"], app(v("T.worker"), vec![v("f")])),
+            fun("T.runLeft", &[], app(v("T.wrap"), vec![v("T.left")])),
+            fun("T.runRight", &[], app(v("T.wrap"), vec![v("T.right")])),
+        ];
+        let original = binds[2].body.clone();
+        evaluate_strict_callback_args(&mut binds);
+        assert_eq!(binds[2].body, original, "neither argument is strict at every call");
+
+        binds.pop();
+        binds.push(fun("T.escape", &[], v("T.wrap")));
+        evaluate_strict_callback_args(&mut binds);
+        assert_eq!(binds[2].body, original, "an escaping wrapper takes unknown callbacks");
+
+        binds.pop();
+        evaluate_strict_callback_args(&mut binds);
+        let (_, body) = params(&binds[2].body);
+        let Core::Case(scrut, binder, alts) = body else { panic!("expected strict callback argument: {body:?}") };
+        let [Alt::Default(call)] = &alts[..] else { panic!("expected a default case") };
+        assert_eq!(*call, app(v("callback"), vec![v(binder), (**scrut).clone()]));
     }
 
     fn rule(vars: &[&str], head: &str, args: Vec<Core>, rhs: Core, act: Act) -> RuleDef {
