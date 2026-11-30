@@ -137,15 +137,29 @@ fn activation_code(a: crate::syntax::ast::Activation) -> String {
     }
 }
 
-/// An INLINE (`I`) or NOINLINE (`N`) pragma on the global `target`, as a binding
-/// `$rule%inl<i>%<target>%<kind>%<activation> = 'i'` (checked, and kept private, as rules are;
-/// see `core::simplify`, which reads it).
-fn inline_binding(i: usize, target: &str, p: &crate::syntax::ast::InlinePragma) -> Decl {
+/// INLINE markers encode LHS arity as `I<n>`. Plain `I` is for generated bindings
+/// with no source equation, such as an instance dictionary builder.
+pub(crate) fn inline_marker_name(
+    id: usize, target: &str, inline: bool, act: crate::syntax::ast::Activation, arity: Option<usize>,
+) -> String {
+    let kind = match (inline, arity) {
+        (true, Some(n)) => format!("I{n}"),
+        (true, None) => "I".into(),
+        (false, _) => "N".into(),
+    };
+    format!("{RULE_PREFIX}inl{id}%{target}%{kind}%{}", activation_code(act))
+}
+
+/// The marker target of a method still inside a parameterised dictionary.
+pub(crate) fn inline_field_target(dict: &str, index: usize) -> String {
+    format!("{dict}%inlineField{index}")
+}
+
+fn inline_binding(i: usize, target: &str, p: &crate::syntax::ast::InlinePragma, arity: usize) -> Decl {
     use crate::syntax::ast::{Body, Clause, Expr, Lit, Rhs};
-    let kind = if p.inline { "I" } else { "N" };
     let body = Expr::Lit(Lit::Char('i'), p.loc);
     Decl::Fun {
-        name: format!("{RULE_PREFIX}inl{i}%{target}%{kind}%{}", activation_code(p.activation)),
+        name: inline_marker_name(i, target, p.inline, p.activation, Some(arity)),
         clauses: vec![Clause { pats: Vec::new(), rhs: Rhs { body: Body::Plain(body), wheres: Vec::new() }, loc: p.loc, end: p.loc }],
         loc: p.loc,
     }
@@ -479,7 +493,11 @@ impl<'a> Renamer<'a> {
                 }.into());
             }
             let target = format!("{module}.{}", q.name);
-            if let Ok(d) = self.rename_top_decl(inline_binding(i, &target, p)) {
+            let arity = decls.iter().find_map(|d| match d {
+                Decl::Fun { name, clauses, .. } if name == &q.name => clauses.first().map(|c| c.pats.len()),
+                _ => None,
+            }).unwrap_or(0);
+            if let Ok(d) = self.rename_top_decl(inline_binding(i, &target, p, arity)) {
                 decls.push(d);
             }
         }

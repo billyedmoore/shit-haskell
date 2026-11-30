@@ -108,8 +108,9 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // HSC_NO_RULES: without them (to compare, or to rule them out).
     let enabled = std::env::var_os("HSC_NO_RULES").is_none();
     let mut rules = if enabled { Rules::new(extract_rules(binds)) } else { Rules { by_head: HashMap::new(), protected: HashSet::new(), inlines: HashMap::new() } };
-    if std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none() {
-        rules.inlines = extract_inlines(binds, &rules.inlines);
+    let pragmas = std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none();
+    if pragmas {
+        rules.inlines = extract_inlines(binds);
     }
     // Strict constructor fields (`data T = C !Int`): inferred once from the untouched constructor
     // wrapper bindings so `Core::Case` knows unpacked strict fields are already in WHNF.
@@ -125,9 +126,8 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     expand_closed_dict_apps(binds, 0);
     float_con_fields(binds, 1);
     // The INLINE pragmas the dictionaries expanded since have taken from their instances.
-    let pragmas = std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none();
     if pragmas {
-        rules.inlines = extract_inlines(binds, &rules.inlines);
+        rules.inlines = extract_inlines(binds);
     }
     // Overloaded functions called at known dictionaries get a copy for those dictionaries
     // (GHC's specialiser): the copy's dictionaries are then built once, and its methods known.
@@ -136,10 +136,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // overloaded functions (copying before them slows `wordfreq` and `interp`).
     // HSC_NO_DICT_SPEC: without it (to compare); HSC_DEBUG_DICT_SPEC: the copies made.
     if dict_spec {
-        specialise_dict_rounds(binds, &rules, &groups, 2);
-        if pragmas {
-            rules.inlines = extract_inlines(binds, &rules.inlines);
-        }
+        specialise_dict_rounds(binds, &mut rules, &groups, 2);
     }
     specialise_static_args(binds, &rules);
     call_by_value(binds);
@@ -1020,9 +1017,14 @@ struct DictCopies {
     fresh: u64,
 }
 
+/// The type checker's dictionary parameters: signature, inferred, instance, or method evidence.
+fn dict_param(name: &str) -> bool {
+    ["dg%", "dq%", "di%", "dm%"].iter().any(|prefix| name.starts_with(prefix))
+}
+
 /// Follow newly copied code in the next round, once its dictionaries and their fields are
 /// available. Keep the total budget and copy identities for the entire traversal.
-fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, groups: &DictGroups, run: u32) {
+fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &DictGroups, run: u32) {
     let mut remaining = 500_000;
     let mut copies = DictCopies::default();
     for r in run..run + 6 {
@@ -1034,6 +1036,9 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, groups: &Dict
         tie_dict_builder_knots(binds);
         expand_closed_dict_apps(binds, first_new);
         float_con_fields(binds, r);
+        if std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none() {
+            rules.inlines = extract_inlines(binds);
+        }
     }
 }
 
@@ -1133,9 +1138,7 @@ fn specialise_dict_args(
         let mut k = 0;
         let mut cur = &b.body;
         while let Core::Lam(p, inner) = cur {
-            // The type checker's dictionary parameters: of a signature's context, an inferred
-            // one, an instance's context, and a method's own context.
-            if !["dg%", "dq%", "di%", "dm%"].iter().any(|d| p.starts_with(d)) {
+            if !dict_param(p) {
                 break;
             }
             k += 1;
@@ -1190,6 +1193,8 @@ fn specialise_dict_args(
 
     struct Ctx<'a> {
         cands: &'a HashMap<String, (usize, usize, Core)>,
+        inlines: &'a HashMap<String, (bool, Act, usize)>,
+        new_markers: Vec<TopBind>,
         groups: &'a DictGroups,
         globals: &'a HashSet<String>,
         known: &'a HashMap<String, String>,
@@ -1384,6 +1389,10 @@ fn specialise_dict_args(
                                     }
                                     self.copies.by_evidence.insert(key.clone(), name.clone());
                                     self.queue.push(TopBind { name: name.clone(), body: inner });
+                                    if let Some(&(true, act, arity)) = self.inlines.get(f) {
+                                        let suffix = format!("I{}%{}", arity.saturating_sub(k), act.code());
+                                        self.new_markers.push(inline_marker(&name, &suffix));
+                                    }
                                     Some(name)
                                 } else {
                                     None
@@ -1488,6 +1497,8 @@ fn specialise_dict_args(
     let fresh = copies.fresh.max(FRESH.load(std::sync::atomic::Ordering::Relaxed));
     let mut ctx = Ctx {
         cands: &cands,
+        inlines: &rules.inlines,
+        new_markers: Vec::new(),
         groups,
         globals: &globals,
         known: &canon_map,
@@ -1569,6 +1580,7 @@ fn specialise_dict_args(
     changed.extend(ctx.new_dicts.iter().map(|b| b.name.clone()));
     binds.extend(ctx.new_dicts);
     binds.extend(made);
+    binds.extend(ctx.new_markers);
     changed
 }
 
@@ -2191,7 +2203,7 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32) {
         }
         let owner = binds[idx].name.clone();
         let mut extra = Vec::new();
-        if let Core::Con(_, fields) = &mut binds[idx].body {
+        if let Core::Con(con, fields) = &mut binds[idx].body {
             for (i, f) in fields.iter_mut().enumerate() {
                 if is_atom(f) {
                     continue;
@@ -2211,7 +2223,11 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32) {
                         body = Core::Let(inner, inner_body);
                     }
                 }
-                if let Some(suffix) = markers.get(&owner) {
+                let method_marker = is_dict_con(con)
+                    .then(|| crate::rename::inline_field_target(&owner, i))
+                    .and_then(|target| markers.get(&target));
+                let owner_inline = || markers.get(&owner).filter(|suffix| suffix.starts_with('I'));
+                if let Some(suffix) = method_marker.or_else(owner_inline) {
                     extra.push(inline_marker(&name, suffix));
                 }
                 extra.push(TopBind { name, body });
@@ -2549,7 +2565,7 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
             if total >= MAX_EXPANSIONS {
                 continue;
             }
-            let marker = markers.get(f_name.as_str()).cloned();
+            let marker = markers.get(f_name.as_str()).filter(|suffix| suffix.starts_with('I'));
             let mut body = builder.con_expr.clone();
             let mut protected = all_globals.clone();
             for p in &builder.params {
@@ -2568,9 +2584,18 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
             let own: Vec<String> = arg_names.iter().map(|a| resolve_known(a, &known_values)).collect();
             tie_known_self_calls(&mut body, f_name, &own, &b.name, &known_values);
             known_values.insert(b.name.clone(), body.clone());
+            if let Core::Con(_, fields) = &body {
+                for i in 0..fields.len() {
+                    let method = crate::rename::inline_field_target(f_name, i);
+                    if let Some(suffix) = markers.get(&method) {
+                        let target = crate::rename::inline_field_target(&b.name, i);
+                        new_markers.push(inline_marker(&target, suffix));
+                    }
+                }
+            }
             b.body = body;
-            // The dictionary of an INLINE instance: its methods inline as the instance's do.
-            if let Some(suffix) = &marker {
+            // Keep the builder's hint for generated fields without a method pragma.
+            if let Some(suffix) = marker {
                 new_markers.push(inline_marker(&b.name, suffix));
             }
             expanded.insert(key, b.name.clone());
@@ -4841,7 +4866,7 @@ impl Simp<'_> {
         }
         if *arity > n + 1 && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL
             && !self.rules.inlines.get(target).is_some_and(|&(inline, act, original)| {
-                inline && act.active(self.phase) && original > 0 && n >= original
+                inline && act.active(self.phase) && n >= original
             })
         {
             return;
@@ -5952,6 +5977,15 @@ impl Act {
         }
     }
 
+    fn code(self) -> String {
+        match self {
+            Act::Always => "A".into(),
+            Act::Never => "N".into(),
+            Act::From(n) => format!("F{n}"),
+            Act::Before(n) => format!("B{n}"),
+        }
+    }
+
     /// The activation a marker name ends with (see `rename::activation_code`).
     fn parse(code: &str) -> Option<Act> {
         match code {
@@ -5964,50 +5998,52 @@ impl Act {
     }
 }
 
-/// INLINE and NOINLINE markers carry activation phases. Keep the arity of an INLINE
-/// target from when we first saw it, before simplification can expose more lambdas.
-fn extract_inlines(binds: &[TopBind], previous: &HashMap<String, (bool, Act, usize)>) -> HashMap<String, (bool, Act, usize)> {
-    let mut out = HashMap::new();
-    for b in binds {
-        let Some((_, rest)) = b.name.split_once(".$rule%inl") else { continue };
-        let mut parts = rest.rsplitn(3, '%');
-        let (Some(act), Some(kind), Some(target)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let Some(target) = target.split_once('%').map(|(_, t)| t) else { continue };
-        let Some(act) = Act::parse(act) else { continue };
-        match kind {
-            "I" => out.insert(target.to_string(), (true, act, previous.get(target).map_or(0, |&(_, _, arity)| arity))),
-            // A plain NOINLINE (written without phases) is never inlined.
-            "N" => out.insert(target.to_string(), (false, if act == Act::Always { Act::Never } else { act }, 0)),
-            _ => None,
-        };
-    }
-    for b in binds {
-        if !previous.contains_key(&b.name) {
-            if let Some((true, _, arity)) = out.get_mut(&b.name) {
-                *arity = lambdas(&b.body).0;
+/// The target, pragma kind and activation code encoded in an inline marker.
+fn inline_marker_parts(name: &str) -> Option<(&str, &str, &str)> {
+    let (_, rest) = name.split_once(".$rule%inl")?;
+    let mut parts = rest.rsplitn(3, '%');
+    let (act, kind, target) = (parts.next()?, parts.next()?, parts.next()?);
+    Some((target.split_once('%')?.1, kind, act))
+}
+
+/// A source INLINE arity counts value arguments. Add the leading evidence arguments
+/// present in Core so the saturation check counts the same arguments as the call.
+fn extract_inlines(binds: &[TopBind]) -> HashMap<String, (bool, Act, usize)> {
+    let markers: HashMap<_, _> = binds.iter()
+        .filter_map(|b| inline_marker_parts(&b.name).map(|(name, kind, act)| (name, (kind, act))))
+        .collect();
+    binds.iter().filter_map(|b| {
+        let &(kind, act) = markers.get(b.name.as_str())?;
+        let act = Act::parse(act)?;
+        let pragma = match kind {
+            "N" => (false, if act == Act::Always { Act::Never } else { act }, 0),
+            "I" => (true, act, lambdas(&b.body).0),
+            _ => {
+                let lhs = kind.strip_prefix('I')?.parse::<usize>().ok()?;
+                let mut inner = &b.body;
+                let mut evidence = 0;
+                while let Core::Lam(param, body) = inner {
+                    if !dict_param(param) {
+                        break;
+                    }
+                    evidence += 1;
+                    inner = body;
+                }
+                (true, act, lhs + evidence)
             }
-        }
-    }
-    out
+        };
+        Some((b.name.clone(), pragma))
+    }).collect()
 }
 
-/// The INLINE pragmas (`.$rule%inl..%f%I%act` marker bindings): each target with its marker's
-/// `I%act` suffix.
+/// The pragma suffixes we can carry from a dictionary builder to its expanded fields.
 fn inline_markers(binds: &[TopBind]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for b in binds {
-        let Some((_, rest)) = b.name.split_once(".$rule%inl") else { continue };
-        let mut parts = rest.rsplitn(3, '%');
-        let (Some(act), Some("I"), Some(target)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let Some(target) = target.split_once('%').map(|(_, t)| t) else { continue };
-        out.insert(target.to_string(), format!("I%{act}"));
-    }
-    out
+    binds.iter().filter_map(|b| {
+        let (target, kind, act) = inline_marker_parts(&b.name)?;
+        Some((target.to_string(), format!("{kind}%{act}")))
+    }).collect()
 }
 
-/// A marker binding giving `target` the INLINE pragma `suffix` (`I%act`, see `inline_markers`):
-/// a copy of an INLINE function (a dictionary's method taken from an INLINE instance) inlines
-/// as the original does.
 fn inline_marker(target: &str, suffix: &str) -> TopBind {
     TopBind { name: format!("hsc.$rule%inlc%{target}%{suffix}"), body: Core::Lit(Lit::Char('i')) }
 }
@@ -11404,7 +11440,7 @@ mod rule_tests {
         assert!(size(&big, usize::MAX) > tuning().inline_pragma_size);
         let nothing = Core::Con("GHC.Internal.Maybe.Nothing".into(), vec![]);
         let mut binds = vec![
-            TopBind { name: "T.$rule%inli0%T.big%I%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.$rule%inli0%T.big%I2%A".into(), body: Core::Lit(Lit::Char('i')) },
             TopBind { name: "T.big".into(), body: big },
             TopBind { name: "T.known".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.big"), nothing), v("z")))) },
             TopBind {
@@ -11431,7 +11467,7 @@ mod rule_tests {
         assert!(size(&bind, usize::MAX) > tuning().inline_pragma_size);
         let lam = Core::Lam("x".into(), Box::new(app(v("T.h"), v("x"))));
         let mut binds = vec![
-            TopBind { name: "T.$rule%inli0%T.bind%I%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.$rule%inli0%T.bind%I2%A".into(), body: Core::Lit(Lit::Char('i')) },
             TopBind { name: "T.bind".into(), body: bind },
             TopBind { name: "T.lam".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.bind"), v("z")), lam))) },
             TopBind { name: "T.opaque".into(), body: Core::Lam("z".into(), Box::new(Core::Lam("f".into(), Box::new(app(app(v("T.bind"), v("z")), v("f")))))) },
@@ -11516,7 +11552,7 @@ mod rule_tests {
         };
         let lam = || Core::Lam("x".into(), Box::new(app(v("T.h"), v("x"))));
         let mut binds = vec![
-            TopBind { name: "T.$rule%inli0%T.bind%I%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.$rule%inli0%T.bind%I2%A".into(), body: Core::Lit(Lit::Char('i')) },
             TopBind { name: "T.bind".into(), body: body("k") },
             TopBind { name: "T.plain".into(), body: body("k") },
             TopBind { name: "T.use".into(), body: Core::Lam("z".into(), Box::new(app(app(v("T.bind"), v("z")), lam()))) },
@@ -11540,7 +11576,7 @@ mod rule_tests {
         let f = lam("first", lam("y", app(lam("x", returned), v("first"))));
         let partial = app(v("T.f"), v("T.arg"));
         let mut binds = vec![
-            TopBind { name: "T.$rule%inli0%T.f%I%F1".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.$rule%inli0%T.f%I2%F1".into(), body: Core::Lit(Lit::Char('i')) },
             TopBind { name: "T.f".into(), body: f },
             TopBind { name: "T.partial".into(), body: partial.clone() },
             TopBind { name: "T.saturated".into(), body: app(partial, v("T.arg")) },
@@ -12699,7 +12735,7 @@ mod rule_tests {
         )));
         let mut binds = vec![
             TopBind { name: "T.dict".into(), body: Core::Con("T.D:Class".into(), vec![]) },
-            TopBind { name: "T.$rule%inli0%T.inline%I%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.$rule%inli0%T.inline%I1%F0".into(), body: Core::Lit(Lit::Char('i')) },
             TopBind { name: "T.$rule%inli1%T.noinline%N%A".into(), body: Core::Lit(Lit::Char('i')) },
             TopBind { name: "T.inline".into(), body: body.clone() },
             TopBind { name: "T.noinline".into(), body },
@@ -12709,11 +12745,12 @@ mod rule_tests {
             ) },
         ];
         let mut rules = Rules::new(vec![]);
-        rules.inlines = extract_inlines(&binds, &rules.inlines);
-        specialise_dict_rounds(&mut binds, &rules, &DictGroups::default(), 2);
+        rules.inlines = extract_inlines(&binds);
+        specialise_dict_rounds(&mut binds, &mut rules, &DictGroups::default(), 2);
 
         let copy = binds.iter().find(|b| b.name.starts_with("T.inline%dspec")).unwrap();
         assert_eq!(lambdas(&copy.body).0, 1);
+        assert_eq!(rules.inlines.get(&copy.name), Some(&(true, Act::From(0), 1)));
         assert!(mentions(&copy.body, "T.dict"));
         assert!(mentions(&binds[5].body, &copy.name));
         assert!(mentions(&binds[5].body, "T.noinline"));
@@ -12747,7 +12784,7 @@ mod rule_tests {
                 call("T.shared", v("T.io"), Core::Lit(Lit::Int(1))),
             ])),
         ];
-        specialise_dict_rounds(&mut binds, &Rules::new(vec![]), &DictGroups::default(), 2);
+        specialise_dict_rounds(&mut binds, &mut Rules::new(vec![]), &DictGroups::default(), 2);
         let count = |name: &str| {
             binds.iter().filter(|b| b.name.strip_prefix(name)
                 .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())))
