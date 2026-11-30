@@ -1094,6 +1094,21 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         cands.insert(b.name.clone(), (k, b.body.clone()));
     }
     let canon_map: HashMap<String, String> = known.iter().map(|k| (k.clone(), canon(k))).collect();
+    // The fields of the known dictionaries that are constructors: the constructor, and each
+    // field that is itself a known dictionary (a superclass), so that a case of one binds them.
+    let dict_fields: HashMap<String, (String, Vec<Option<String>>)> = canon_map
+        .values()
+        .filter_map(|d| match bodies.get(d.as_str()) {
+            Some(Core::Con(k, args)) if is_dict_con(k) => Some((
+                d.clone(),
+                (k.clone(), args.iter().map(|a| match a {
+                    Core::Var(v) => canon_map.get(v.as_str()).cloned(),
+                    _ => None,
+                }).collect()),
+            )),
+            _ => None,
+        })
+        .collect();
     drop(bodies);
     if cands.is_empty() {
         return HashSet::new();
@@ -1102,6 +1117,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     struct Ctx<'a> {
         cands: &'a HashMap<String, (usize, Core)>,
         known: &'a HashMap<String, String>,
+        dict_fields: &'a HashMap<String, (String, Vec<Option<String>>)>,
         created: HashMap<(String, Vec<String>), String>,
         per_fn: HashMap<String, usize>,
         budget: usize,
@@ -1109,9 +1125,65 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         local: HashMap<String, String>,
         fresh: u64,
         changed: bool,
+        /// Dictionaries floated out of the copies (`float_dicts_in`) that are known: by name,
+        /// with their fields when constructors; and the name of each floated body, so that an
+        /// equal dictionary of another copy is the same global (and the same copies follow).
+        floated: HashMap<String, String>,
+        floated_fields: HashMap<String, (String, Vec<Option<String>>)>,
+        floated_by_body: HashMap<String, String>,
     }
 
     impl Ctx<'_> {
+        /// The known dictionary a variable is (canonical name): a known global, a floated one,
+        /// or a local bound to one.
+        fn known_dict(&self, v: &str) -> Option<String> {
+            self.known.get(v).or_else(|| self.floated.get(v)).or_else(|| self.local.get(v)).cloned()
+        }
+
+        /// Floats the closed dictionaries of a new copy to globals of their own (named after
+        /// it), equal ones of other copies being the same global, so that the copy's calls at
+        /// them are specialised in this run rather than the next.
+        fn float_copy_dicts(&mut self, b: &mut TopBind, out: &mut Vec<TopBind>) {
+            let mut extra = Vec::new();
+            let mut n = 0;
+            // Floating one dictionary leaves another built over an alias of it (`let d = let
+            // di = <floated> in [D:Stream di ..]`): aliases of globals are substituted, and the
+            // dictionaries floated again.
+            for _ in 0..4 {
+                let before = extra.len();
+                float_dicts_in(&mut b.body, &mut HashSet::new(), true, &format!("{}%dict_", b.name), &mut n, &mut extra);
+                let globals: HashSet<&str> = extra.iter().map(|d| d.name.as_str()).chain(self.known.keys().map(|k| k.as_str())).chain(self.floated.keys().map(|k| k.as_str())).collect();
+                let aliased = inline_global_aliases(&mut b.body, &globals);
+                if extra.len() == before && !aliased {
+                    break;
+                }
+            }
+            // Floated dictionaries equal to earlier ones, and the names they take.
+            let mut renamed: Vec<(String, String)> = Vec::new();
+            for mut d in extra {
+                // Dictionaries floated before it are named in its body by their shared names.
+                for (from, to) in renamed.iter() {
+                    rename_free(&mut d.body, from, to);
+                }
+                let shown = super::pretty::show(&d.body);
+                if let Some(same) = self.floated_by_body.get(&shown).cloned() {
+                    rename_free(&mut b.body, &d.name, &same);
+                    renamed.push((d.name, same));
+                    continue;
+                }
+                // Floated dictionaries are closed (they mention only globals): constants, known.
+                {
+                    self.floated.insert(d.name.clone(), d.name.clone());
+                    if let Core::Con(k, args) = &d.body {
+                        let fields = args.iter().map(|a| match a { Core::Var(v) => self.known_dict(v), _ => None }).collect();
+                        self.floated_fields.insert(d.name.clone(), (k.clone(), fields));
+                    }
+                }
+                self.floated_by_body.insert(shown, d.name.clone());
+                out.push(d);
+            }
+        }
+
         fn visit(&mut self, c: &mut Core) {
             if let Core::App(..) = c {
                 let mut nargs = 0;
@@ -1134,7 +1206,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                             let dicts: Option<Vec<String>> = args[..k]
                                 .iter()
                                 .map(|a| match a {
-                                    Core::Var(v) => self.known.get(v.as_str()).or_else(|| self.local.get(v.as_str())).cloned(),
+                                    Core::Var(v) => self.known_dict(v),
                                     _ => None,
                                 })
                                 .collect();
@@ -1205,7 +1277,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                     // binder of the same name (the map is cleared for each binding).
                     for (n, r) in bs.iter() {
                         let d = match r {
-                            Core::Var(g) => self.known.get(g.as_str()).or_else(|| self.local.get(g.as_str())).cloned(),
+                            Core::Var(g) => self.known_dict(g),
                             _ => None,
                         };
                         match d {
@@ -1220,12 +1292,25 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
                 }
                 Core::Case(s, cb, alts) => {
                     self.visit(s);
-                    self.local.remove(cb.as_str());
+                    // A case of a known dictionary binds its superclasses, which are known too
+                    // (`case $fMonadParsecT_9 of D:Monad dApp .. -> ..`).
+                    let scrut = match &**s {
+                        Core::Var(v) => self.known_dict(v),
+                        _ => None,
+                    };
+                    let fields = scrut.as_ref().and_then(|d| self.dict_fields.get(d.as_str()).or_else(|| self.floated_fields.get(d.as_str()))).cloned();
+                    match &scrut {
+                        Some(d) => self.local.insert(cb.clone(), d.clone()),
+                        None => self.local.remove(cb.as_str()),
+                    };
                     for a in alts {
                         match a {
-                            Alt::Con(_, xs, b) => {
-                                for x in xs.iter() {
-                                    self.local.remove(x.as_str());
+                            Alt::Con(k, xs, b) => {
+                                for (i, x) in xs.iter().enumerate() {
+                                    match fields.as_ref().filter(|(con, fs)| con == k && fs.len() == xs.len()).and_then(|(_, fs)| fs[i].clone()) {
+                                        Some(d) => self.local.insert(x.clone(), d),
+                                        None => self.local.remove(x.as_str()),
+                                    };
                                 }
                                 self.visit(b)
                             }
@@ -1245,6 +1330,7 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
     let mut ctx = Ctx {
         cands: &cands,
         known: &canon_map,
+        dict_fields: &dict_fields,
         created: HashMap::new(),
         per_fn: HashMap::new(),
         budget,
@@ -1252,6 +1338,9 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         local: HashMap::new(),
         fresh: FRESH.load(std::sync::atomic::Ordering::Relaxed),
         changed: false,
+        floated: HashMap::new(),
+        floated_fields: HashMap::new(),
+        floated_by_body: HashMap::new(),
     };
     let mut changed = HashSet::new();
     let mut made = Vec::new();
@@ -1276,6 +1365,9 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         }
         while let Some(mut b) = ctx.queue.pop() {
             ctx.local.clear();
+            let mut dicts = Vec::new();
+            ctx.float_copy_dicts(&mut b, &mut dicts);
+            made.extend(dicts);
             ctx.visit(&mut b.body);
             changed.insert(b.name.clone());
             made.push(b);
@@ -1295,6 +1387,57 @@ enum Trigger {
     KnownCon(usize),
     /// One of these a function (the body applies them).
     FunArg(Vec<usize>),
+}
+
+/// Substitutes the lets that only rename a global (`let di = g in ..`) by the global, in `c`;
+/// answers whether there were any.
+fn inline_global_aliases(c: &mut Core, globals: &HashSet<&str>) -> bool {
+    let mut any = false;
+    match c {
+        Core::Let(bs, body) => {
+            let mut i = 0;
+            while i < bs.len() {
+                if let Core::Var(g) = &bs[i].1 {
+                    if globals.contains(g.as_str()) {
+                        let (x, r) = bs.remove(i);
+                        for (_, r2) in bs.iter_mut() {
+                            subst(r2, &x, &r);
+                        }
+                        subst(body, &x, &r);
+                        any = true;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            for (_, r) in bs.iter_mut() {
+                any |= inline_global_aliases(r, globals);
+            }
+            any |= inline_global_aliases(body, globals);
+            if bs.is_empty() {
+                *c = take(body);
+            }
+        }
+        Core::App(f, a) => {
+            any |= inline_global_aliases(f, globals);
+            any |= inline_global_aliases(a, globals);
+        }
+        Core::Lam(_, b) => any |= inline_global_aliases(b, globals),
+        Core::Case(sc, _, alts) => {
+            any |= inline_global_aliases(sc, globals);
+            for a in alts.iter_mut() {
+                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                any |= inline_global_aliases(b, globals);
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args.iter_mut() {
+                any |= inline_global_aliases(a, globals);
+            }
+        }
+        _ => {}
+    }
+    any
 }
 
 /// Replaces `oneShot e` by `e`.
