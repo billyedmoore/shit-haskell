@@ -6596,8 +6596,6 @@ impl Gen {
         l
     }
 
-    /// Allocates `words` words into %rax. A full heap calls the collector out-of-line in `cold_out`
-    /// with the frame as it is, preserving any live `CACHE_REGS` across the cold GC path.
     /// HSC_ALLOC_SITES=1 when compiling: counts each run of this constructor allocation in a
     /// counter of its own (`hsc_site_counts`), reported at exit with HSC_ALLOC_CENSUS. The
     /// counter's `incq` changes the flags: it is emitted where they are not live (after `alloc`).
@@ -6626,6 +6624,8 @@ impl Gen {
         let _ = writeln!(self.out, "    leaq hsc_upd_ret(%rip), %rcx\n    cmpq %rcx, {}(%rbp)\n    jne {skip}\n    incq hsc_site_upd+{}(%rip)\n{skip}:", 8 * p.f.s as i64, 8 * i);
     }
 
+    /// Allocates `words` words into %rax. A full heap calls the collector out-of-line in `cold_out`
+    /// with the frame as it is, preserving any live `CACHE_REGS` across the cold GC path.
     fn alloc(&mut self, words: usize, p: Pos) {
         // Every object has at least two words (the collector relies on it).
         let words = words.max(2);
