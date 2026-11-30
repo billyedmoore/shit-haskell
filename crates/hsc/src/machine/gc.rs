@@ -161,7 +161,7 @@ unsafe fn collect_major(
         if actual > 1 {
             parallel::copy(heap, roots, route, selectors, parallel::Young::default(), team);
         } else {
-            let mut c = Copier::new(heap, route, (0, 0), selectors);
+            let mut c = Copier::<false>::new(heap, route, (0, 0), selectors);
             for &r in roots {
                 *r = c.evacuate(*r);
             }
@@ -279,7 +279,7 @@ unsafe fn collect_minor_with_workers(
             still_young.extend(result.remembered);
             return (result.words, actual);
         }
-        let mut c = Copier::new(heap, route, surv, selectors);
+        let mut c = Copier::<true>::new(heap, route, surv, selectors);
         for &r in roots {
             *r = c.evacuate(*r);
         }
@@ -326,11 +326,14 @@ unsafe fn collect_minor_with_workers(
 /// The state of one collection. Objects go to the survivor space (from `surv_free`, up to
 /// `surv_lim`) or to the old generation's last block (from `old_free`, up to `old_lim`; a new
 /// block is started when it is full), as `route` says for the flag of the block they are in.
-struct Copier<'a> {
+struct Copier<'a, const MINOR: bool> {
     base: Word,
     bytes: Word,
     flags: *const AtomicU8,
     route: [u8; 16],
+    nursery: Word,
+    survivor_source: Word,
+    young_space_bytes: Word,
     surv_free: Word,
     surv_lim: Word,
     /// Where the Cheney scan of the survivor space is (it starts at the space's start).
@@ -349,19 +352,22 @@ struct Copier<'a> {
     selectors: &'a SelectorTable,
 }
 
-impl<'a> Copier<'a> {
+impl<'a, const MINOR: bool> Copier<'a, MINOR> {
     fn new(
         heap: &'a mut Heap,
         route: [u8; 16],
         surv: (Word, Word),
         selectors: &'a SelectorTable,
-    ) -> Copier<'a> {
+    ) -> Self {
         let scan_at = if heap.old.is_empty() { (0, 0) } else { (heap.old.len() - 1, heap.old_free) };
         Copier {
             base: heap.region.base,
             bytes: heap.region.bytes,
             flags: heap.region.flags.as_ptr(),
             route,
+            nursery: heap.nursery,
+            survivor_source: heap.surv_base(heap.surv_cur),
+            young_space_bytes: (heap.nursery_max as Word) * 8,
             surv_free: surv.0,
             surv_lim: surv.1,
             surv_scan: surv.0,
@@ -384,6 +390,17 @@ impl<'a> Copier<'a> {
     /// Where the object at `v` goes (`R_*`).
     #[inline(always)]
     fn route(&self, v: Word) -> u8 {
+        if MINOR {
+            // Only the nursery and the previous survivor space can move. Their bounds
+            // are fixed for this collection, even as promotion allocates old blocks.
+            if v.wrapping_sub(self.nursery) < self.young_space_bytes {
+                return self.route[space::NURSERY as usize];
+            }
+            if v.wrapping_sub(self.survivor_source) < self.young_space_bytes {
+                return R_OLD;
+            }
+            return R_NONE;
+        }
         let off = v.wrapping_sub(self.base);
         if off < self.bytes {
             // SAFETY: the flags have one byte per block of the region, and `off` is inside it.
