@@ -24,16 +24,22 @@ pub(super) fn workers_for(words: usize) -> usize {
 /// collector the source payload stays immutable, even while a selector examines it.
 const CLAIMED: Word = Word::MAX;
 
+// Packed forwarding addresses are word-aligned. Use two spare bits to record the
+// original header when this address aliases another object instead of copying itself.
+const ALIAS_IND: Word = 1 << 8;
+const ALIAS_SELECTOR: Word = 2 << 8;
+const ALIAS_MASK: Word = ALIAS_IND | ALIAS_SELECTOR;
+
 fn forwarding(to: Word) -> Word {
     // Native user addresses fit in 56 bits, including on x86-64 with five-level paging.
-    debug_assert!(to <= Word::MAX >> 8);
+    debug_assert!(to <= Word::MAX >> 8 && to & 7 == 0);
     (to << 8) | kind::FORWARD as Word
 }
 
 #[derive(Clone, Copy)]
 enum Scan {
     Objects { start: Word, end: Word, old: bool },
-    Fields { object: Word, start: Word, count: usize },
+    Fields { object: Word, start: Word, count: usize, defer: bool },
 }
 
 struct Work {
@@ -62,6 +68,7 @@ struct Shared<'a> {
 pub(super) struct Survivors {
     pub words: usize,
     pub remembered: Vec<Word>,
+    deferred: Vec<(Word, Word)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -207,10 +214,12 @@ pub(super) unsafe fn copy(
         let start = (id * chunk).min(remembered.len());
         for &obj in &remembered[start..(start + chunk).min(remembered.len())] {
             let h = *(obj as *const Word);
-            if heap::pointer_fields(h).1 > 512 {
-                worker.share_large(obj, h);
+            let (first, count) = heap::pointer_fields(h);
+            let defer = worker.defer_fields(h);
+            if count > 512 {
+                worker.share_large(obj, h, defer);
             } else {
-                worker.scan_object(obj, h, true);
+                worker.scan_fields(obj, obj + 8 * first as Word, count, true, defer);
             }
         }
         worker.work();
@@ -218,8 +227,12 @@ pub(super) unsafe fn copy(
         let mut survivors = shared.survivors.lock().unwrap();
         survivors.words += worker.result.words;
         survivors.remembered.append(&mut worker.result.remembered);
+        survivors.deferred.append(&mut worker.result.deferred);
     });
     let mut result = shared.survivors.into_inner().unwrap();
+    for (slot, value) in result.deferred.drain(..) {
+        *(slot as *mut Word) = value;
+    }
     // Different ranges of one large array can each have surviving young pointers.
     result.remembered.sort_unstable();
     result.remembered.dedup();
@@ -264,7 +277,9 @@ impl Worker<'_, '_> {
                         start += 8 * heap::total_words(h) as Word;
                     }
                 }
-                Scan::Fields { object, start, count } => self.scan_fields(object, start, count, true),
+                Scan::Fields { object, start, count, defer } => {
+                    self.scan_fields(object, start, count, true, defer);
+                }
             }
         }
     }
@@ -285,7 +300,8 @@ impl Worker<'_, '_> {
         }
         if heap::kind_of(h) == kind::IND || h == THUNK1_HDR {
             if let Some(to) = self.shortcut(addr, h, force_old) {
-                return match header.compare_exchange(h, forwarding(to), AcqRel, Acquire) {
+                let alias = if heap::kind_of(h) == kind::IND { ALIAS_IND } else { ALIAS_SELECTOR };
+                return match header.compare_exchange(h, forwarding(to) | alias, AcqRel, Acquire) {
                     Ok(_) => to,
                     Err(actual) => Self::forwarded(header, actual),
                 };
@@ -294,13 +310,17 @@ impl Worker<'_, '_> {
         self.copy_object(addr, header, h, route == R_OLD || force_old)
     }
 
-    fn forwarded(header: &AtomicU64, mut h: Word) -> Word {
+    fn forwarded(header: &AtomicU64, h: Word) -> Word {
+        (Self::published_header(header, h) & !ALIAS_MASK) >> 8
+    }
+
+    fn published_header(header: &AtomicU64, mut h: Word) -> Word {
         if h == CLAIMED {
             for _ in 0..64 {
                 std::hint::spin_loop();
                 h = header.load(Acquire);
                 if h != CLAIMED {
-                    return h >> 8;
+                    return h;
                 }
             }
             while h == CLAIMED {
@@ -308,26 +328,50 @@ impl Worker<'_, '_> {
                 h = header.load(Acquire);
             }
         }
-        h >> 8
+        h
     }
 
-    /// Try to skip a bounded chain of indirections and selectors. No source is claimed
-    /// while following pointers, so cycles cannot deadlock workers.
+    /// Recover the source layout without following GC shortcuts. The destination of
+    /// a real copy has the original header, and an alias records its own original kind.
+    unsafe fn original_header(&self, addr: Word) -> Word {
+        let object = addr as *mut Word;
+        if self.shared.route(addr) > R_OLD {
+            return *object;
+        }
+        let header = AtomicU64::from_ptr(object);
+        let h = Self::published_header(header, header.load(Acquire));
+        if heap::kind_of(h) != kind::FORWARD {
+            return h;
+        }
+        match h & ALIAS_MASK {
+            ALIAS_IND => heap::header(kind::IND, 1, 0),
+            ALIAS_SELECTOR => THUNK1_HDR,
+            _ => *((h >> 8) as *const Word),
+        }
+    }
+
+    /// Resolve against original fields and headers even when another worker has
+    /// evacuated them. Only evacuate the terminal object after checking the chain.
     #[cold]
     unsafe fn shortcut(&mut self, origin: Word, mut h: Word, force_old: bool) -> Option<Word> {
         let mut addr = origin;
         for _ in 0..16 {
             let next = match heap::kind_of(h) {
-                kind::IND => *((addr + 8) as *const Word),
-                kind::THUNK if h == THUNK1_HDR => {
-                    match self.selector_field(addr) {
-                        Some(target) => target,
-                        None => break,
-                    }
-                }
-                _ => break,
+                kind::IND => Some(*((addr + 8) as *const Word)),
+                kind::THUNK if h == THUNK1_HDR => self.selector_field(addr),
+                _ => None,
             };
-            if next == origin || next == addr || next > Word::MAX >> 8 {
+            let Some(next) = next else {
+                if addr == origin {
+                    return None;
+                }
+                // A failed selector lookup after a successful step ends the chain
+                // at that thunk, including ordinary single-capture thunks.
+                let header = AtomicU64::from_ptr(addr as *mut Word);
+                let route = self.shared.route(addr);
+                return Some(self.copy_object(addr, header, h, route == R_OLD || force_old));
+            };
+            if next == origin || next == addr || next > Word::MAX >> 8 || next & 7 != 0 {
                 return None;
             }
             let route = self.shared.route(next);
@@ -338,16 +382,8 @@ impl Worker<'_, '_> {
                 return Some(next);
             }
             addr = next;
-            let header = AtomicU64::from_ptr(addr as *mut Word);
-            h = header.load(Acquire);
-            if heap::kind_of(h) == kind::FORWARD {
-                return Some(Self::forwarded(header, h));
-            }
-            if heap::kind_of(h) != kind::IND && h != THUNK1_HDR {
-                return Some(self.copy_object(addr, header, h, route == R_OLD || force_old));
-            }
+            h = self.original_header(addr);
         }
-        // Preserve the original object when a chain cannot be resolved within the bound.
         None
     }
 
@@ -358,40 +394,15 @@ impl Worker<'_, '_> {
             if scrutinee == 0 {
                 break;
             }
-            let mut object = scrutinee as *mut Word;
-            let h = if self.shared.route(scrutinee) <= R_OLD {
-                let header = AtomicU64::from_ptr(object);
-                let h = header.load(Acquire);
-                if heap::kind_of(h) == kind::FORWARD {
-                    scrutinee = Self::forwarded(header, h);
-                    if scrutinee == 0 {
-                        break;
-                    }
-                    // The forwarding header publishes the destination's initialized header.
-                    object = scrutinee as *mut Word;
-                    *object
-                } else {
-                    h
-                }
-            } else {
-                // Static and in-place objects have stable headers during collection.
-                *object
-            };
-            let read_field = |index| {
-                let slot = object.add(index);
-                if scrutinee.wrapping_sub(self.shared.base) < self.shared.bytes {
-                    // A scanner can update a copied or in-place object's fields. Acquire
-                    // also observes initialization of any destination the scanner stored.
-                    AtomicU64::from_ptr(slot).load(Acquire)
-                } else {
-                    // Static objects can be in read-only memory and are never scanned.
-                    *slot
-                }
-            };
+            let object = scrutinee as *const Word;
+            let h = self.original_header(scrutinee);
             match heap::kind_of(h) {
-                kind::IND => scrutinee = read_field(1),
-                kind::CON if heap::aux_of(h) == con && (1..=heap::size_of(h)).contains(&field) => {
-                    return Some(read_field(field as usize));
+                kind::IND => scrutinee = *object.add(1),
+                kind::CON => {
+                    if heap::aux_of(h) == con && (1..=heap::size_of(h)).contains(&field) {
+                        return Some(*object.add(field as usize));
+                    }
+                    break;
                 }
                 _ => break,
             }
@@ -439,7 +450,7 @@ impl Worker<'_, '_> {
         }
         header.store(forwarding(to), Release);
         if large {
-            self.share_large(to, h);
+            self.share_large(to, h, false);
         }
         to
     }
@@ -497,11 +508,18 @@ impl Worker<'_, '_> {
                 heap.large.push(addr);
                 heap.large_blocks += n as usize;
             }
-            self.share_large(addr, *(addr as *const Word));
+            let h = *(addr as *const Word);
+            self.share_large(addr, h, self.defer_fields(h));
         }
     }
 
-    fn share_large(&self, addr: Word, h: Word) {
+    // The payloads of in-place constructors and indirections must stay readable
+    // as they were before evacuation until every selector has been resolved.
+    fn defer_fields(&self, h: Word) -> bool {
+        !self.shared.selectors.is_empty() && matches!(heap::kind_of(h), kind::CON | kind::IND)
+    }
+
+    fn share_large(&self, addr: Word, h: Word, defer: bool) {
         let (first, count) = heap::pointer_fields(h);
         let chunk = count.div_ceil(4 * self.shared.workers).max(512);
         for offset in (0..count).step_by(chunk) {
@@ -509,6 +527,7 @@ impl Worker<'_, '_> {
                 object: addr,
                 start: addr + 8 * (first + offset) as Word,
                 count: chunk.min(count - offset),
+                defer,
             });
         }
     }
@@ -516,18 +535,23 @@ impl Worker<'_, '_> {
     #[inline]
     unsafe fn scan_object(&mut self, addr: Word, h: Word, old: bool) {
         let (first, count) = heap::pointer_fields(h);
-        self.scan_fields(addr, addr + 8 * first as Word, count, old);
+        self.scan_fields(addr, addr + 8 * first as Word, count, old, false);
     }
 
     #[inline]
-    unsafe fn scan_fields(&mut self, object: Word, start: Word, count: usize, old: bool) {
+    unsafe fn scan_fields(&mut self, object: Word, start: Word, count: usize, old: bool, defer: bool) {
         let young = if old { self.shared.young.1 } else { 0 };
         let at = start as *mut Word;
         let mut keep = false;
         for i in 0..count {
-            let slot = AtomicU64::from_ptr(at.add(i));
-            let to = self.evacuate(slot.load(Relaxed), old);
-            slot.store(to, Release);
+            let slot = at.add(i);
+            let from = *slot;
+            let to = self.evacuate(from, old);
+            if !defer {
+                *slot = to;
+            } else if from != to {
+                self.result.deferred.push((slot as Word, to));
+            }
             keep |= to.wrapping_sub(self.shared.young.0) < young;
         }
         if keep {

@@ -1193,6 +1193,55 @@ mod tests {
     }
 
     #[test]
+    fn competing_selectors_keep_the_identity_of_an_ordinary_thunk_field() {
+        let code = 0x1234_5678;
+        let ordinary_code = 0x8765_4321;
+        let table = SelectorTable::new(&[(code, 1, 1)]);
+        for workers in [1, 2, 8] {
+            for _ in 0..24 {
+                let mut heap = Heap::new(256);
+                let mut batch = Vec::new();
+                for (fields, field_first) in [(2, false), (2048, true)] {
+                    let value = heap.try_alloc(3, THUNK1_HDR).unwrap();
+                    heap.set_word(value, 1, ordinary_code);
+                    heap.set_word(value, 2, 0);
+                    let pair = heap.try_alloc(fields + 1, heap::header(kind::CON, fields as u32, 1)).unwrap();
+                    heap.set_word(pair, 1, value);
+                    for i in 2..=fields {
+                        heap.set_word(pair, i, 0);
+                    }
+                    let group = batch.len();
+                    for _ in 0..128 {
+                        let selector = heap.try_alloc(3, THUNK1_HDR).unwrap();
+                        heap.set_word(selector, 1, code);
+                        heap.set_word(selector, 2, pair);
+                        batch.extend([selector, pair, value]);
+                    }
+                    if field_first {
+                        batch[group..].rotate_right(1);
+                    }
+                }
+                // Workers start on the same batch, racing to reach the same selectors as
+                // well as distinct selectors over each shared constructor and field.
+                let mut roots = batch.repeat(workers);
+                unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, workers) };
+                for batch in roots.chunks_exact(2 * 128 * 3) {
+                    for slots in batch[..128 * 3].chunks_exact(3) {
+                        assert_eq!(slots[0], slots[2], "{workers} workers, selector visited first");
+                        assert_eq!(heap.word(slots[1], 1), slots[2]);
+                        assert_eq!(heap.word(slots[2], 1), ordinary_code);
+                    }
+                    for slots in batch[128 * 3..].chunks_exact(3) {
+                        assert_eq!(slots[1], slots[0], "{workers} workers, field visited first");
+                        assert_eq!(heap.word(slots[2], 1), slots[0]);
+                        assert_eq!(heap.word(slots[0], 1), ordinary_code);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parallel_major_resolves_selectors_and_preserves_cycles() {
         let mut heap = Heap::new(256);
         let value = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
