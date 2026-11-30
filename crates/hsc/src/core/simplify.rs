@@ -936,6 +936,37 @@ pub fn set_function_valued(names: HashSet<String>) {
     FUNCTION_VALUED.with(|f| *f.borrow_mut() = names);
 }
 
+/// Whether `body` (after its dictionaries) is a recursive group of overloaded bindings built as a
+/// tuple of its members (`f$grp = \ds -> let <members> in (f, g, ..)`, see `tc::bind`) whose
+/// members are all functions by their types: a copy is a tuple of closures.
+fn function_group(name: &str, body: &Core) -> bool {
+    fn members(c: &Core, out: &mut Vec<String>) -> bool {
+        match c {
+            Core::Var(v) => {
+                out.push(v.clone());
+                true
+            }
+            Core::Con(k, fields) if k.starts_with("Builtin.(") => fields.iter().all(|f| members(f, out)),
+            _ => false,
+        }
+    }
+    if !name.ends_with("$grp") {
+        return false;
+    }
+    // Under the members' let, and perhaps lets of the dictionaries they share.
+    let Core::Let(_, t) = body else { return false };
+    let mut tuple: &Core = t;
+    while let Core::Let(_, inner) = tuple {
+        tuple = inner;
+    }
+    // The members are the group's local bindings, named after their globals (`f~u12` once the
+    // simplifier has named them apart).
+    let mut names = Vec::new();
+    let ok = members(tuple, &mut names);
+    let global = |n: &str| n.split('~').next().unwrap_or(n).to_string();
+    ok && !names.is_empty() && names.iter().all(|n| function_valued(&global(n)))
+}
+
 fn function_valued(name: &str) -> bool {
     FUNCTION_VALUED.with(|f| f.borrow().contains(name))
 }
@@ -990,10 +1021,15 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &Rules, run: u32) {
 fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<String> {
     // The largest function copied, the copies of one function, and the nodes copied in one
     // run (a fraction of the program's size, at least one largest function).
-    const MAX_SIZE: usize = 3000;
+    // The nodes copied in one run are a fraction of the program; one function may take a
+    // sixteenth of that (at least MIN_SIZE), and one recursive group (`$grp`, copied as a unit:
+    // ShellCheck's parser is one) a quarter.
+    const MIN_SIZE: usize = 3000;
     const PER_FN: usize = 8;
     let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
-    let budget = (total / 16).max(MAX_SIZE);
+    let budget = (total / 8).max(MIN_SIZE);
+    let max_fn = (budget / 16).max(MIN_SIZE);
+    let max_group = (budget / 4).max(MIN_SIZE);
 
     // Dictionaries known at compile time: constructor dictionaries, aliases of them, and
     // instance functions applied to them only.
@@ -1073,13 +1109,15 @@ fn specialise_dict_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<Stri
         // lets of dictionaries and their fields, or by its type: a parser) is copied, not a value
         // such as an overloaded `primes :: Integral a => [a]`, whose copy would keep the whole
         // list alive.
-        if k > 0 && !is_dict_rhs(cur) && !returns_function(cur) && !function_valued(&b.name) {
+        let group = function_group(&b.name, cur);
+        if k > 0 && !is_dict_rhs(cur) && !returns_function(cur) && !function_valued(&b.name) && !group {
             values_skipped += 1;
         }
+        let max_size = if group { max_group } else { max_fn };
         if k == 0
             || is_dict_rhs(cur)
-            || !(returns_function(cur) || function_valued(&b.name))
-            || size(&b.body, MAX_SIZE + 1) > MAX_SIZE
+            || !(returns_function(cur) || function_valued(&b.name) || group)
+            || size(&b.body, max_size + 1) > max_size
             || !unique_binders(&b.body, &globals, &mut HashSet::new())
         {
             continue;
@@ -12046,6 +12084,45 @@ mod rule_tests {
         simplify_whole_program(&mut binds);
         set_function_valued(HashSet::new());
         assert!(binds.iter().any(|b| b.name.starts_with("T.parser%dspec")), "{:?}", binds.iter().map(|b| &b.name).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn specialises_a_recursive_group_of_function_values_as_a_unit() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.f$grp = \dg -> let f = \x -> g x; g = \x -> bind dg (f x) <big> in (f, g) (tc::bind's
+        // shared group), its members selecting from it: called at T.dMon, the group is copied
+        // once for both members, as their types say they are functions.
+        // Large, as the parser's is: a small group is inlined into its members instead.
+        let big = || Core::Con("T.Big".into(), (0..400).map(|_| v("T.k")).collect());
+        let bind_of = |d: &str| Core::Case(Box::new(v(d)), "db".into(), vec![Alt::Con("T.D:Mon".into(), vec!["bind".into()], v("bind"))]);
+        let grp = Core::Lam(
+            "dg%1".into(),
+            Box::new(Core::Let(
+                vec![
+                    ("T.f~u1".into(), Core::Lam("x".into(), Box::new(app(v("T.g~u2"), v("x"))))),
+                    ("T.g~u2".into(), Core::Lam("y".into(), Box::new(app(app(bind_of("dg%1"), app(v("T.f~u1"), v("y"))), big())))),
+                ],
+                Box::new(Core::Con("Builtin.(,)".into(), vec![v("T.f~u1"), v("T.g~u2")])),
+            )),
+        );
+        let member = |i: usize| {
+            let fields = vec!["s0".to_string(), "s1".to_string()];
+            Core::Lam("dg%1".into(), Box::new(Core::Case(Box::new(app(v("T.f$grp"), v("dg%1"))), "t".into(), vec![Alt::Con("Builtin.(,)".into(), fields.clone(), v(&fields[i]))])))
+        };
+        let bind = Core::Lam("m".into(), Box::new(Core::Lam("k".into(), Box::new(app(v("k"), v("m"))))));
+        let mut binds = vec![
+            TopBind { name: "T.bind".into(), body: bind },
+            TopBind { name: "T.k".into(), body: Core::Lam("x".into(), Box::new(v("x"))) },
+            TopBind { name: "T.dMon".into(), body: Core::Con("T.D:Mon".into(), vec![v("T.bind")]) },
+            TopBind { name: "T.f$grp".into(), body: grp },
+            TopBind { name: "T.f".into(), body: member(0) },
+            TopBind { name: "T.g".into(), body: member(1) },
+            TopBind { name: "T.main".into(), body: app(app(v("T.f"), v("T.dMon")), Core::Lit(Lit::Int(1))) },
+        ];
+        set_function_valued(["T.f".to_string(), "T.g".to_string()].into_iter().collect());
+        simplify_whole_program(&mut binds);
+        set_function_valued(HashSet::new());
+        assert!(binds.iter().any(|b| b.name.starts_with("T.f$grp%dspec")), "{}", binds.iter().map(|b| format!("{} = {}", b.name, super::super::pretty::show(&b.body))).collect::<Vec<_>>().join("\n"));
     }
 
     #[test]
