@@ -355,10 +355,20 @@ impl Worker<'_, '_> {
     #[cold]
     unsafe fn shortcut(&mut self, origin: Word, mut h: Word, force_old: bool) -> Option<Word> {
         let mut addr = origin;
-        for _ in 0..16 {
+        // Classify the object reached on the last step. Like the serial collector,
+        // stop at the limit if another selector would need to be examined.
+        for steps in 0..=16 {
             let next = match heap::kind_of(h) {
-                kind::IND => Some(*((addr + 8) as *const Word)),
-                kind::THUNK if h == THUNK1_HDR => self.selector_field(addr),
+                kind::IND => {
+                    let target = *((addr + 8) as *const Word);
+                    (target != addr).then_some(target)
+                }
+                kind::THUNK if h == THUNK1_HDR => {
+                    if steps == 16 {
+                        return None;
+                    }
+                    self.selector_field(addr)
+                }
                 _ => None,
             };
             let Some(next) = next else {
@@ -371,7 +381,7 @@ impl Worker<'_, '_> {
                 let route = self.shared.route(addr);
                 return Some(self.copy_object(addr, header, h, route == R_OLD || force_old));
             };
-            if next == origin || next == addr || next > Word::MAX >> 8 || next & 7 != 0 {
+            if steps == 16 || next == origin || next == addr || next > Word::MAX >> 8 || next & 7 != 0 {
                 return None;
             }
             let route = self.shared.route(next);

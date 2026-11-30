@@ -1242,6 +1242,49 @@ mod tests {
     }
 
     #[test]
+    fn selector_terminal_identity_matches_serial_gc() {
+        fn collect_chain(depth: usize, self_indirection: bool, target_first: bool, workers: usize) -> bool {
+            let mut heap = Heap::new(256);
+            let con = heap::header(kind::CON, 1, 1);
+            let header = if self_indirection { heap::header(kind::IND, 1, 0) } else { con };
+            let target = heap.try_alloc(2, header).unwrap();
+            heap.set_word(target, 1, if self_indirection { target } else { 0 });
+            let code = 0x1234_5678;
+            let table = SelectorTable::new(&[(code, 1, 1)]);
+            let mut selector = target;
+            for _ in 0..depth {
+                let pair = heap.try_alloc(2, con).unwrap();
+                heap.set_word(pair, 1, selector);
+                selector = heap.try_alloc(3, THUNK1_HDR).unwrap();
+                heap.set_word(selector, 1, code);
+                heap.set_word(selector, 2, pair);
+            }
+            let mut roots = if target_first { [target, selector] } else { [selector, target] };
+            // Repeated batches give each worker both roots.
+            let slots = slots_of(&mut roots).repeat(8);
+            unsafe { collect_major(&mut heap, &slots, 0, &table, workers) };
+            if self_indirection {
+                let moved = roots[usize::from(!target_first)];
+                assert_eq!(heap.word(moved, 1), moved);
+            }
+            roots[0] == roots[1]
+        }
+
+        for (depth, self_indirection, target_first, expected) in [
+            (15, false, false, true),
+            (16, false, false, true),
+            (17, false, false, false),
+            (1, true, false, true),
+            (1, true, true, true),
+        ] {
+            let serial = collect_chain(depth, self_indirection, target_first, 1);
+            assert_eq!(serial, expected, "serial selector chain of length {depth}");
+            assert_eq!(collect_chain(depth, self_indirection, target_first, 8), serial,
+                "parallel selector chain of length {depth}");
+        }
+    }
+
+    #[test]
     fn parallel_major_resolves_selectors_and_preserves_cycles() {
         let mut heap = Heap::new(256);
         let value = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
