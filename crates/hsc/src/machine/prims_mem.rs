@@ -169,24 +169,17 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let Some(a) = force_arg(m, 0) else { return Some(0) };
             state_pair(m, a)
         }
-        // Pinned arrays (and large ones, as GHC pins them) are allocated where they never move.
-        "newPinnedByteArray#" | "newAlignedPinnedByteArray#" | "newByteArray#"
-            if name != "newByteArray#" || matches!(int_arg(m, 0), Some(n) if n >= LARGE_BYTES) =>
-        {
+        // Pinned arrays are allocated where they never move, and so are large unpinned ones (as
+        // GHC never moves a large object), though they do not report themselves pinned.
+        "newPinnedByteArray#" | "newAlignedPinnedByteArray#" => {
             let Some(n) = int_arg(m, 0) else { return Some(0) };
             let align = if name == "newAlignedPinnedByteArray#" { int_arg(m, 1)?.max(1) as usize } else { 16 };
-            let b = m.alloc_pinned_bytes(n.max(0) as usize, align);
+            let b = m.alloc_pinned_bytes(n.max(0) as usize, align, true);
             state_pair(m, b)
         }
         "newByteArray#" => {
             let Some(n) = int_arg(m, 0) else { return Some(0) };
-            let n = n.max(0) as usize;
-            let words = n.div_ceil(8);
-            let b = m.alloc(1 + words);
-            m.heap_set(b, heap::header(kind::BYTES, words as u32, n as u32));
-            for i in 0..words {
-                m.heap_set(b + 8 + 8 * i as Word, 0);
-            }
+            let b = new_byte_array(m, n.max(0) as usize);
             state_pair(m, b)
         }
         "sizeofByteArray#" | "sizeofMutableByteArray#" | "getSizeofMutableByteArray#" => {
@@ -344,16 +337,20 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(b, heap::header(kind::BYTES, heap::size_of(h), n as u32));
             unit(m)
         }
+        // As GHC does: a shrinking array shrinks in place (and stays pinned or not); a growing
+        // one is copied into a new array, unpinned as `newByteArray#` makes it.
         "resizeMutableByteArray#" => {
             let (Some(_), Some(n)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
             let n = n.max(0) as usize;
-            let words = n.div_ceil(8);
-            m.reserve_object(1 + words, 4);
-            let nb = m.alloc_object(1 + words);
-            m.heap_set(nb, heap::header(kind::BYTES, words as u32, n as u32));
-            for i in 0..words {
-                m.heap_set(nb + 8 + 8 * i as Word, 0);
+            let b = m.args[0];
+            if n <= bytes_len(m, b) {
+                let h = m.heap_get(b, 0);
+                m.heap_set(b, heap::header(kind::BYTES, heap::size_of(h), n as u32));
+                return Some(state_pair(m, b));
             }
+            // Room for the array (unless it is large) and the answer's pair after it.
+            m.reserve(if n as i64 >= LARGE_BYTES { 4 } else { 1 + n.div_ceil(8) + 4 });
+            let nb = new_byte_array(m, n);
             let old = m.args[0];
             let k = n.min(bytes_len(m, old));
             // SAFETY: both ranges are inside their arrays.
@@ -399,6 +396,21 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         _ => return atomic_access(m, name).or_else(|| element_access(m, name)),
     };
     Some(r)
+}
+
+/// A new zeroed byte array of `n` bytes (not pinned): a large one never moves, as GHC never
+/// moves a large object. The caller has reserved room for what it allocates after it.
+fn new_byte_array(m: &mut Machine, n: usize) -> Word {
+    if n as i64 >= LARGE_BYTES {
+        return m.alloc_pinned_bytes(n, 16, false);
+    }
+    let words = n.div_ceil(8);
+    let b = m.alloc(1 + words);
+    m.heap_set(b, heap::header(kind::BYTES, words as u32, n as u32));
+    for i in 0..words {
+        m.heap_set(b + 8 + 8 * i as Word, 0);
+    }
+    b
 }
 
 /// The length in bytes of a byte array object.
