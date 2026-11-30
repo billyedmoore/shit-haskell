@@ -5,6 +5,13 @@
 //! come from the headers (`heap::pointer_fields`); which space an address is in comes from its
 //! block's flag (`heap::space`).
 
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
+#[path = "gc_parallel.rs"]
+mod parallel;
+#[path = "gc_parallel_pool.rs"]
+mod pool;
+
 use super::heap::{self, kind, space, Heap, Word, BLOCK_WORDS};
 
 /// Header of an unevaluated single-capture thunk (the only thunks that can be selectors).
@@ -97,7 +104,7 @@ fn stats() -> bool {
 pub fn collect(heap: &mut Heap, roots: &mut [Word], need: usize) {
     let empty = SelectorTable::default();
     let slots = slots_of(roots);
-    collect_with_selectors(heap, &slots, need, &empty);
+    unsafe { collect_with_selectors(heap, &slots, need, 0, &empty) };
 }
 
 /// The location of each word of `roots`, as the collector takes them.
@@ -111,11 +118,25 @@ pub fn slots_of(roots: &mut [Word]) -> Vec<*mut Word> {
 /// marked and kept where they are, or freed. Selector thunks listed in `selectors` whose captured scrutinee is already
 /// evaluated to the matching constructor are short-circuited (avoiding Wadler space leaks).
 /// `need` is the request that triggered it (for the statistics).
-pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize, selectors: &SelectorTable) {
+///
+/// # Safety
+/// Root locations must be aligned, live words outside the heap, kept exclusively for the
+/// collector until it returns. The mutator must be stopped.
+pub(super) unsafe fn collect_with_selectors(
+    heap: &mut Heap, roots: &[*mut Word], need: usize, nursery_used: usize, selectors: &SelectorTable,
+) {
+    let words = (heap.old.len() * BLOCK_WORDS + heap.surv_used + nursery_used).max(roots.len());
+    collect_major(heap, roots, need, selectors, parallel::workers_for(words));
+}
+
+unsafe fn collect_major(
+    heap: &mut Heap, roots: &[*mut Word], need: usize, selectors: &SelectorTable, workers: usize,
+) {
+    let start = stats().then(std::time::Instant::now);
     // The old blocks, large objects and pinned blocks become the from-space.
     let from = std::mem::take(&mut heap.old);
     for &b in &from {
-        heap.region.flags[b as usize] = space::FROM;
+        heap.region.set_flags(b, 1, space::FROM);
     }
     heap.old_free = 0;
     heap.old_lim = 0;
@@ -127,7 +148,7 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
     }
     heap.large_blocks = 0;
     for &b in &heap.pinned_blocks {
-        heap.region.flags[b as usize] = space::PINNED_FROM;
+        heap.region.set_flags(b, 1, space::PINNED_FROM);
     }
     let mut route = [R_NONE; 16];
     for f in [space::NURSERY, space::SURV0, space::SURV1, space::FROM] {
@@ -135,19 +156,24 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
     }
     route[space::LARGE_FROM as usize] = R_LARGE;
     route[space::PINNED_FROM as usize] = R_PIN;
-    let mut c = Copier::new(heap, route, (0, 0), selectors);
-    // SAFETY: the roots are valid words; the sources hold whole objects as their headers say.
-    unsafe {
-        for &r in roots {
-            *r = c.evacuate(*r);
+    let workers = pool::run(workers, |team| {
+        let actual = team.len();
+        if actual > 1 {
+            parallel::copy(heap, roots, route, selectors, team);
+        } else {
+            let mut c = Copier::new(heap, route, (0, 0), selectors);
+            for &r in roots {
+                *r = c.evacuate(*r);
+            }
+            c.scan(&mut Vec::new(), (0, 0));
+            c.finish();
         }
-        c.scan(&mut Vec::new(), (0, 0));
-    }
-    c.finish();
+        actual
+    });
     heap.region.release_all(from);
     for p in from_large {
         let b = heap.region.block_of(p).expect("large object");
-        if heap.region.flags[b as usize] == space::LARGE_FROM {
+        if heap.region.block_flag(b) == space::LARGE_FROM {
             let n = heap.region.used[b as usize];
             heap.region.release(b, n);
         }
@@ -156,7 +182,7 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
     let mut dead = Vec::new();
     let region = &heap.region;
     heap.pinned_blocks.retain(|&b| {
-        let live = region.flags[b as usize] == space::PINNED;
+        let live = region.block_flag(b) == space::PINNED;
         if !live {
             dead.push(b);
         }
@@ -178,9 +204,9 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
     heap.region.trim(heap.old_target / BLOCK_WORDS);
     heap.collections += 1;
     // HSC_GC_STATS: one line per collection.
-    if stats() {
+    if let Some(start) = start {
         eprintln!(
-            "gc {}: live {} words ({} large objects, {} pinned blocks), old target {} words, blocks touched {}, free {}, need {}",
+            "gc {}: live {} words ({} large objects, {} pinned blocks), old target {} words, blocks touched {}, free {}, need {}, workers {}, elapsed_ns {}",
             heap.collections,
             live,
             heap.large.len(),
@@ -188,7 +214,9 @@ pub fn collect_with_selectors(heap: &mut Heap, roots: &[*mut Word], need: usize,
             heap.old_target,
             heap.region.touched_blocks(),
             heap.region.free_blocks,
-            need
+            need,
+            workers,
+            start.elapsed().as_nanos()
         );
     }
 }
@@ -218,7 +246,8 @@ pub fn collect_minor(
     route[to_flag as usize] = R_NONE;
     let to = heap.surv_base(1 - cur);
     let young = (heap.nursery, (heap.young_words as Word) * 8);
-    let start = if stats() { heap.old_live_words() } else { 0 };
+    let start = stats().then(std::time::Instant::now);
+    let start_words = start.map_or(0, |_| heap.old_live_words());
     let surv = (to, to + (heap.nursery_max as Word) * 8);
     let mut c = Copier::new(heap, route, surv, selectors);
     // SAFETY: the survivor spaces and the old blocks are distinct; the to-survivor space holds a
@@ -256,17 +285,18 @@ pub fn collect_minor(
     } else if 2 * surv > used {
         heap.direct_left = 1;
     }
-    if stats() {
+    if let Some(start) = start {
         let old = heap.old_live_words();
         eprintln!(
-            "minor gc {}: survivors {} words, promoted {} words, old {} of {} words, remembered {} -> {}",
+            "minor gc {}: survivors {} words, promoted {} words, old {} of {} words, remembered {} -> {}, elapsed_ns {}",
             heap.minor_collections,
             surv,
-            old - start,
+            old - start_words,
             heap.old_words(),
             heap.old_target,
             remembered.len(),
-            still_young.len()
+            still_young.len(),
+            start.elapsed().as_nanos()
         );
     }
     surv
@@ -278,7 +308,7 @@ pub fn collect_minor(
 struct Copier<'a> {
     base: Word,
     bytes: Word,
-    flags: *const u8,
+    flags: *const AtomicU8,
     route: [u8; 16],
     surv_free: Word,
     surv_lim: Word,
@@ -336,7 +366,7 @@ impl<'a> Copier<'a> {
         let off = v.wrapping_sub(self.base);
         if off < self.bytes {
             // SAFETY: the flags have one byte per block of the region, and `off` is inside it.
-            self.route[(unsafe { *self.flags.add((off >> heap::BLOCK_SHIFT) as usize) } & 15) as usize]
+            self.route[(unsafe { (*self.flags.add((off >> heap::BLOCK_SHIFT) as usize)).load(Relaxed) } & 15) as usize]
         } else {
             R_OUT
         }
@@ -653,7 +683,7 @@ impl<'a> Copier<'a> {
     #[inline(never)]
     fn pin(&mut self, v: Word) {
         let b = self.heap.region.block_of(v).expect("pinned object");
-        self.heap.region.flags[b as usize] = space::PINNED;
+        self.heap.region.set_flags(b, 1, space::PINNED);
     }
 
     /// An indirection at `from`: what it points to is evacuated, and it forwards there.
@@ -949,7 +979,7 @@ mod tests {
         assert_eq!(heap.pinned_blocks, kept, "only the blocks with a live object are kept");
         for b in &blocks {
             if !kept.contains(b) {
-                assert_eq!(heap.region.flags[*b as usize], heap::space::FREE);
+                assert_eq!(heap.region.block_flag(*b), heap::space::FREE);
             }
         }
         assert_eq!(heap.region.flag(big), heap::space::FREE, "the unreached large one is freed");
@@ -1002,6 +1032,94 @@ mod tests {
         let mut none: [Word; 0] = [];
         collect(&mut heap, &mut none, 0);
         assert!(heap.region.pin.iter().take(heap.region.touched_blocks()).all(|&x| x == 0));
+    }
+
+    #[test]
+    fn parallel_major_preserves_sharing_and_reuses_the_team() {
+        let mut heap = Heap::new(256);
+        heap.set_nursery(64, 64);
+        let depth = 6000;
+        let tail = build_list(&mut heap, depth);
+        let pinned = heap.alloc_pinned(3, 64, heap::header(kind::BYTES, 2, 16), true);
+        let dead_pinned = heap.alloc_pinned(512, 32768, heap::header(kind::BYTES, 511, 4088), true);
+        heap.set_word(pinned, 1, 77);
+        let mut at = 0;
+        let cycle = con_in(&heap, &mut at, tail, 0);
+        heap.set_word(cycle, 2, cycle);
+        let old_large = heap.alloc_large(8193, heap::header(kind::ARRAY, 8192, 0));
+        let mut roots: Vec<_> = (0..64)
+            .map(|_| build_list(&mut heap, 500))
+            .collect();
+        for i in 1..8193 {
+            heap.set_word(old_large, i, [cycle, pinned, old_large][i % 3]);
+        }
+        for root in &mut roots {
+            let obj = heap.try_alloc(3, heap::header(kind::CON, 2, 0)).unwrap();
+            heap.set_word(obj, 1, *root);
+            heap.set_word(obj, 2, old_large);
+            *root = obj;
+        }
+        roots.push(old_large);
+        for workers in [8, 2, 8, 4] {
+            let mut slots = slots_of(&mut roots);
+            // A root slot can be repeated across worker batches.
+            slots.extend_from_within(..);
+            unsafe { collect_major(&mut heap, &slots, 0, &SelectorTable::default(), workers) };
+            assert_eq!(roots[64], old_large);
+            assert_eq!(heap.word(pinned, 1), 77);
+            assert_eq!(heap.word(old_large, 2), old_large);
+            assert_eq!(heap.word(old_large, 1), pinned);
+            let shared = heap.word(old_large, 6);
+            assert_eq!(heap.word(shared, 2), shared);
+            assert_eq!(sum_list(&heap, heap.word(shared, 1)), (0..depth as Word).sum());
+            for i in 1..8193 {
+                assert_eq!(heap.word(old_large, i), [shared, pinned, old_large][i % 3]);
+            }
+            for &root in &roots[..64] {
+                assert_eq!(heap.word(root, 2), old_large);
+                assert_eq!(sum_list(&heap, heap.word(root, 1)), (0..500).sum());
+            }
+            let mut small = 0;
+            heap.for_each_old(|p, h| {
+                if heap.region.flag(p) == space::OLD {
+                    small += heap::total_words(h);
+                }
+            });
+            assert_eq!(small, (depth + 64 * 500) * 5 + 65 * 3);
+            assert_eq!(heap.large.len(), 1);
+            assert_eq!(heap.pinned_blocks.len(), 1);
+        }
+        assert!(!heap.is_pinned(dead_pinned));
+    }
+
+    #[test]
+    fn parallel_major_resolves_selectors_and_preserves_cycles() {
+        let mut heap = Heap::new(256);
+        let value = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
+        heap.set_word(value, 1, 31);
+        let pair = heap.try_alloc(3, heap::header(kind::CON, 2, 1)).unwrap();
+        let dead = build_list(&mut heap, 500);
+        heap.set_word(pair, 1, value);
+        heap.set_word(pair, 2, dead);
+        let code = 0x1234_5678;
+        let selector = heap.try_alloc(3, THUNK1_HDR).unwrap();
+        heap.set_word(selector, 1, code);
+        heap.set_word(selector, 2, pair);
+        let cycle = heap.try_alloc(2, heap::header(kind::IND, 1, 0)).unwrap();
+        let cycle2 = heap.try_alloc(2, heap::header(kind::IND, 1, 0)).unwrap();
+        heap.set_word(cycle, 1, cycle2);
+        heap.set_word(cycle2, 1, cycle);
+        let mut roots = [selector, value, cycle, cycle2].repeat(128);
+        let table = SelectorTable::new(&[(code, 1, 1)]);
+        unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, 8) };
+        assert_eq!(heap.word(roots[0], 1), 31);
+        for chunk in roots.chunks_exact(4) {
+            assert_eq!(chunk[0], roots[0]);
+            assert_eq!(chunk[1], roots[0]);
+            assert_eq!(heap::kind_of(heap.word(chunk[2], 0)), kind::IND);
+            assert_eq!(heap::kind_of(heap.word(chunk[3], 0)), kind::IND);
+        }
+        assert!(heap.old_live_words() <= 6, "dead selector fields were collected");
     }
 
     #[test]
@@ -1091,7 +1209,7 @@ mod tests {
 
         let _ = outer_sel;
         let mut roots = [sel2];
-        collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, &table);
+        unsafe { collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, 0, &table) };
         let r = roots[0];
         assert_eq!(heap::kind_of(heap.word(r, 0)), kind::INT);
         assert_eq!(heap.word(r, 1), 99);
@@ -1122,7 +1240,7 @@ mod tests {
 
         let table = SelectorTable::new(&[(sel_code, 1, 1)]);
         let mut roots = [cyc_sel, wrong_sel];
-        collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, &table);
+        unsafe { collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, 0, &table) };
         assert_eq!(heap::kind_of(heap.word(roots[0], 0)), kind::THUNK);
         assert_eq!(heap::kind_of(heap.word(roots[1], 0)), kind::THUNK);
     }
