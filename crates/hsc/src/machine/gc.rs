@@ -1,9 +1,7 @@
-//! The copying collector (Cheney's algorithm over blocks). A minor collection copies the live young
-//! objects into a survivor space or the old generation's blocks; a major one copies everything
-//! live into fresh old blocks and frees the old ones. Large objects are never copied: they are
-//! marked and their fields scanned. The roots are updated to the new addresses. Object layouts
-//! come from the headers (`heap::pointer_fields`); which space an address is in comes from its
-//! block's flag (`heap::space`).
+//! The copying collector (Cheney's algorithm over blocks). A minor collection promotes the live
+//! nursery objects into the old generation; a major one copies all live objects into fresh old
+//! blocks and frees the old ones. Large objects stay in place: a major collection marks them
+//! and scans their fields. The roots are updated to the new addresses.
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -78,15 +76,12 @@ impl SelectorTable {
     }
 }
 
-/// Where the objects of a block go in a collection: what `Copier::route` answers for a block's
-/// flag. To the survivor space, to the old generation, a large object or a pinned block to mark,
-/// or nowhere (the block is not collected); `OUT` is an address outside the region.
-const R_SURV: u8 = 0;
+/// Where the objects of a block go in a collection: to the old generation, to a large object
+/// or pinned block to mark in place, or nowhere (including addresses outside the heap).
 const R_OLD: u8 = 1;
 const R_LARGE: u8 = 2;
 const R_PIN: u8 = 3;
 const R_NONE: u8 = 4;
-const R_OUT: u8 = 5;
 
 /// The old generation's size after a major collection, as a multiple of the live data
 /// (HSC_GC_FACTOR, default 3): the next major collection comes when it has grown past that.
@@ -125,7 +120,7 @@ pub fn slots_of(roots: &mut [Word]) -> Vec<*mut Word> {
 pub(super) unsafe fn collect_with_selectors(
     heap: &mut Heap, roots: &[*mut Word], need: usize, nursery_used: usize, selectors: &SelectorTable,
 ) {
-    let words = ((heap.old.len() + heap.large_blocks) * BLOCK_WORDS + heap.surv_used + nursery_used).max(roots.len());
+    let words = ((heap.old.len() + heap.large_blocks) * BLOCK_WORDS + nursery_used).max(roots.len());
     collect_major(heap, roots, need, selectors, parallel::workers_for(words));
 }
 
@@ -151,7 +146,7 @@ unsafe fn collect_major(
         heap.region.set_flags(b, 1, space::PINNED_FROM);
     }
     let mut route = [R_NONE; 16];
-    for f in [space::NURSERY, space::SURV0, space::SURV1, space::FROM] {
+    for f in [space::NURSERY, space::FROM] {
         route[f as usize] = R_OLD;
     }
     route[space::LARGE_FROM as usize] = R_LARGE;
@@ -159,13 +154,13 @@ unsafe fn collect_major(
     let workers = pool::run(workers, |team| {
         let actual = team.len();
         if actual > 1 {
-            parallel::copy(heap, roots, route, selectors, parallel::Young::default(), team);
+            parallel::copy(heap, roots, route, selectors, &[], team);
         } else {
-            let mut c = Copier::<false>::new(heap, route, (0, 0), selectors);
+            let mut c = Copier::<false>::new(heap, route, selectors);
             for &r in roots {
                 *r = c.evacuate(*r);
             }
-            c.scan(&mut Vec::new(), (0, 0));
+            c.scan();
             c.finish();
         }
         actual
@@ -222,14 +217,8 @@ unsafe fn collect_major(
     }
 }
 
-/// A minor collection. Live objects in the nursery (`used` words of it in use) move to the other
-/// survivor space; live objects in the current survivor space, having survived a collection
-/// there, are promoted into the old generation (after its last object), as are the nursery's
-/// when `heap.direct_left` says so, and what old objects refer to. The roots are the stack's and
-/// so on, and the `remembered` old objects; the old objects left pointing into the young
-/// generation are pushed to `still_young`. Large and pinned objects are not freed (only a major
-/// collection knows which are unreachable).
-/// Answers the number of live words in the new survivor space.
+/// Promotes the live nursery objects, returning the number of words copied.
+/// Large and pinned objects stay where they are until a major collection.
 ///
 /// # Safety
 /// Roots follow the contract of `collect_with_selectors`. Remembered addresses are valid old
@@ -239,12 +228,10 @@ pub(super) unsafe fn collect_minor(
     used: usize,
     roots: &[*mut Word],
     remembered: &[Word],
-    still_young: &mut Vec<Word>,
     selectors: &SelectorTable,
 ) -> usize {
     let estimate = heap.last_minor_work.max(roots.len()).max(remembered.len());
-    let workers = parallel::workers_for(estimate);
-    collect_minor_with_workers(heap, used, roots, remembered, still_young, selectors, workers)
+    collect_minor_with_workers(heap, used, roots, remembered, selectors, parallel::workers_for(estimate))
 }
 
 unsafe fn collect_minor_with_workers(
@@ -252,97 +239,70 @@ unsafe fn collect_minor_with_workers(
     used: usize,
     roots: &[*mut Word],
     remembered: &[Word],
-    still_young: &mut Vec<Word>,
     selectors: &SelectorTable,
     workers: usize,
 ) -> usize {
-    let direct = heap.direct_left > 0;
-    let cur = heap.surv_cur;
-    let (cur_flag, to_flag) = if cur == 0 { (space::SURV0, space::SURV1) } else { (space::SURV1, space::SURV0) };
-    let mut route = [R_NONE; 16];
-    route[space::NURSERY as usize] = if direct { R_OLD } else { R_SURV };
-    route[cur_flag as usize] = R_OLD;
-    route[to_flag as usize] = R_NONE;
-    let to = heap.surv_base(1 - cur);
-    let young = (heap.nursery, (heap.young_words as Word) * 8);
     let start = stats().then(std::time::Instant::now);
-    let start_words = start.map_or(0, |_| heap.old_live_words());
-    let surv = (to, to + (heap.nursery_max as Word) * 8);
-    // Approximate the promotions from the old space footprint without walking blocks.
-    let old_words = |h: &Heap| h.old_words() - ((h.old_lim - h.old_free) / 8) as usize;
-    let old_before = old_words(heap);
-    let (surv, workers) = pool::run(workers, |team| {
+    // Parallel workers can fill and reorder the old tail block. Everything before it
+    // stays put. Count just the blocks and large objects the collection could add to.
+    let old_prefix = heap.old.len().saturating_sub(1);
+    let tail_before = heap.old.last().map_or(0, |&b| ((heap.old_free - heap.region.addr(b)) / 8) as usize);
+    let large_prefix = heap.large.len();
+    let mut route = [R_NONE; 16];
+    route[space::NURSERY as usize] = R_OLD;
+    let workers = pool::run(workers, |team| {
         let actual = team.len();
         if actual > 1 {
-            let young = parallel::Young { survivor: surv, bounds: young, remembered };
-            let result = parallel::copy(heap, roots, route, selectors, young, team);
-            still_young.extend(result.remembered);
-            return (result.words, actual);
-        }
-        let mut c = Copier::<true>::new(heap, route, surv, selectors);
-        for &r in roots {
-            *r = c.evacuate(*r);
-        }
-        // The remembered objects are old: what they reach is promoted eagerly.
-        c.force_old = true;
-        for &obj in remembered {
-            let o = obj as *mut Word;
-            if c.scan_object(o, *o, young) {
-                still_young.push(obj);
+            parallel::copy(heap, roots, route, selectors, remembered, team);
+        } else {
+            let mut c = Copier::<true>::new(heap, route, selectors);
+            for &r in roots {
+                *r = c.evacuate(*r);
             }
+            for &obj in remembered {
+                let o = obj as *mut Word;
+                c.scan_object(o, *o);
+            }
+            c.scan();
+            c.finish();
         }
-        c.scan(still_young, young);
-        let words = ((c.surv_free - to) / 8) as usize;
-        c.finish();
-        (words, actual)
+        actual
     });
-    heap.last_minor_work = surv + old_words(heap).saturating_sub(old_before);
+    let small: usize = heap.old.iter().enumerate().skip(old_prefix)
+        .map(|(i, &b)| ((heap.old_end(i) - heap.region.addr(b)) / 8) as usize)
+        .sum();
+    let large: usize = heap.large[large_prefix..].iter().map(|&p| heap::total_words(heap.word(p, 0))).sum();
+    let copied = small - tail_before + large;
+    heap.last_minor_work = copied;
     heap.minor_collections += 1;
-    // When most of the nursery survives (a program building a large structure), ageing it in
-    // the survivor space only copies it twice: the next collection promotes it directly.
-    if direct {
-        heap.direct_left -= 1;
-    } else if 2 * surv > used {
-        heap.direct_left = 1;
-    }
     if let Some(start) = start {
-        let old = heap.old_live_words();
         eprintln!(
-            "minor gc {}: survivors {} words, promoted {} words, old {} of {} words, remembered {} -> {}, workers {}, elapsed_ns {}",
+            "minor gc {}: promoted {} words, old {} of {} words, remembered {}, workers {}, elapsed_ns {}, nursery_words {}, nursery_used {}",
             heap.minor_collections,
-            surv,
-            old - start_words,
+            copied,
             heap.old_words(),
             heap.old_target,
             remembered.len(),
-            still_young.len(),
             workers,
-            start.elapsed().as_nanos()
+            start.elapsed().as_nanos(),
+            heap.nursery_words,
+            used,
         );
     }
-    surv
+    copied
 }
 
-/// The state of one collection. Objects go to the survivor space (from `surv_free`, up to
-/// `surv_lim`) or to the old generation's last block (from `old_free`, up to `old_lim`; a new
-/// block is started when it is full), as `route` says for the flag of the block they are in.
+/// The state of a serial Cheney scan. Objects are copied into the current old block,
+/// allocating a block when it fills.
 struct Copier<'a, const MINOR: bool> {
     base: Word,
     bytes: Word,
     flags: *const AtomicU8,
     route: [u8; 16],
     nursery: Word,
-    survivor_source: Word,
-    young_space_bytes: Word,
-    surv_free: Word,
-    surv_lim: Word,
-    /// Where the Cheney scan of the survivor space is (it starts at the space's start).
-    surv_scan: Word,
+    nursery_bytes: Word,
     old_free: Word,
     old_lim: Word,
-    /// Eager promotion: while the fields of an old object are scanned, what they reach goes to
-    /// the old generation, not the survivor space.
-    force_old: bool,
     heap: &'a mut Heap,
     /// Large objects reached whose fields are not scanned yet.
     large_todo: Vec<Word>,
@@ -356,7 +316,6 @@ impl<'a, const MINOR: bool> Copier<'a, MINOR> {
     fn new(
         heap: &'a mut Heap,
         route: [u8; 16],
-        surv: (Word, Word),
         selectors: &'a SelectorTable,
     ) -> Self {
         let scan_at = if heap.old.is_empty() { (0, 0) } else { (heap.old.len() - 1, heap.old_free) };
@@ -366,14 +325,9 @@ impl<'a, const MINOR: bool> Copier<'a, MINOR> {
             flags: heap.region.flags.as_ptr(),
             route,
             nursery: heap.nursery,
-            survivor_source: heap.surv_base(heap.surv_cur),
-            young_space_bytes: (heap.nursery_max as Word) * 8,
-            surv_free: surv.0,
-            surv_lim: surv.1,
-            surv_scan: surv.0,
+            nursery_bytes: (heap.nursery_max as Word) * 8,
             old_free: heap.old_free,
             old_lim: heap.old_lim,
-            force_old: false,
             heap,
             large_todo: Vec::new(),
             scan_at,
@@ -391,22 +345,14 @@ impl<'a, const MINOR: bool> Copier<'a, MINOR> {
     #[inline(always)]
     fn route(&self, v: Word) -> u8 {
         if MINOR {
-            // Only the nursery and the previous survivor space can move. Their bounds
-            // are fixed for this collection, even as promotion allocates old blocks.
-            if v.wrapping_sub(self.nursery) < self.young_space_bytes {
-                return self.route[space::NURSERY as usize];
-            }
-            if v.wrapping_sub(self.survivor_source) < self.young_space_bytes {
-                return R_OLD;
-            }
-            return R_NONE;
+            return if v.wrapping_sub(self.nursery) < self.nursery_bytes { R_OLD } else { R_NONE };
         }
         let off = v.wrapping_sub(self.base);
         if off < self.bytes {
             // SAFETY: the flags have one byte per block of the region, and `off` is inside it.
             self.route[(unsafe { (*self.flags.add((off >> heap::BLOCK_SHIFT) as usize)).load(Relaxed) } & 15) as usize]
         } else {
-            R_OUT
+            R_NONE
         }
     }
 
@@ -436,7 +382,6 @@ impl<'a, const MINOR: bool> Copier<'a, MINOR> {
             }
             return v;
         }
-        let t = r | self.force_old as u8;
         let from = v as *mut Word;
         let h = *from;
         let k = heap::kind_of(h);
@@ -451,36 +396,28 @@ impl<'a, const MINOR: bool> Copier<'a, MINOR> {
                 return new_addr;
             }
         }
-        self.copy_to(t, from, h)
+        self.copy_to(from, h)
     }
 
     #[inline(always)]
     unsafe fn copy_object(&mut self, from: *mut Word, h: Word) -> Word {
         let r = self.route(from as Word);
-        assert!(r <= R_OLD, "internal: copying a non-source object");
-        self.copy_to(r | self.force_old as u8, from, h)
+        assert!(r == R_OLD, "internal: copying a non-source object");
+        self.copy_to(from, h)
     }
 
     #[inline(always)]
-    unsafe fn copy_to(&mut self, t: u8, from: *mut Word, h: Word) -> Word {
+    unsafe fn copy_to(&mut self, from: *mut Word, h: Word) -> Word {
         let total = heap::total_words(h);
         let bytes = (total as Word) * 8;
-        let at = if t == R_SURV {
-            let at = self.surv_free;
-            assert!(at + bytes <= self.surv_lim, "internal: collector out of room");
-            self.surv_free = at + bytes;
-            at
-        } else {
-            if self.old_free + bytes > self.old_lim || total > heap::LARGE_WORDS {
-                if total > heap::LARGE_WORDS {
-                    return self.copy_large(from, total);
-                }
-                self.next_block();
-            }
-            let at = self.old_free;
-            self.old_free = at + bytes;
-            at
-        };
+        if total > heap::LARGE_WORDS {
+            return self.copy_large(from, total);
+        }
+        if self.old_free + bytes > self.old_lim {
+            self.next_block();
+        }
+        let at = self.old_free;
+        self.old_free = at + bytes;
         let to = at as *mut Word;
         match total {
             2 => {
@@ -545,38 +482,19 @@ impl<'a, const MINOR: bool> Copier<'a, MINOR> {
         self.large_todo.push(v);
     }
 
-    /// Evacuates the pointer fields of the object at `obj`; answers whether one of them points
-    /// into `young` afterwards.
+    /// Evacuates the pointer fields of the object at `obj`.
     #[inline(always)]
-    unsafe fn scan_object(&mut self, obj: *mut Word, h: Word, young: (Word, Word)) -> bool {
+    unsafe fn scan_object(&mut self, obj: *mut Word, h: Word) {
         let (first, count) = heap::pointer_fields(h);
-        let mut keep = false;
         for i in first..first + count {
             let f = obj.add(i);
-            // The fields not scanned yet point into the sources (or outside them).
             *f = self.evacuate(*f);
-            keep |= (*f).wrapping_sub(young.0) < young.1;
         }
-        keep
     }
 
-    /// Cheney scan: the objects copied (in the order they were copied: the survivor space and
-    /// the old blocks) and the large objects marked give up their pointers, which may copy more
-    /// objects. Objects in the old generation left pointing into `young` are pushed to
-    /// `still_young`.
-    unsafe fn scan(&mut self, still_young: &mut Vec<Word>, young: (Word, Word)) {
+    /// Cheney scan of the copies in allocation order and of the large objects reached.
+    unsafe fn scan(&mut self) {
         loop {
-            let mut progressed = false;
-            self.force_old = false;
-            while self.surv_scan < self.surv_free {
-                progressed = true;
-                let obj = self.surv_scan as *mut Word;
-                let h = *obj;
-                self.scan_object(obj, h, (0, 0));
-                self.surv_scan += (heap::total_words(h) as Word) * 8;
-            }
-            // What old objects reach is promoted.
-            self.force_old = true;
             loop {
                 let (i, mut p) = self.scan_at;
                 if i >= self.heap.old.len() {
@@ -586,22 +504,17 @@ impl<'a, const MINOR: bool> Copier<'a, MINOR> {
                     p = self.heap.region.addr(self.heap.old[i]);
                 }
                 loop {
-                    let last = i + 1 == self.heap.old.len();
-                    let end = if last {
+                    let end = if i + 1 == self.heap.old.len() {
                         self.old_free
                     } else {
-                        let b = self.heap.old[i];
-                        self.heap.region.addr(b) + (self.heap.region.used[b as usize] as Word) * 8
+                        self.heap.old_end(i)
                     };
                     if p >= end {
                         break;
                     }
-                    progressed = true;
                     let obj = p as *mut Word;
                     let h = *obj;
-                    if self.scan_object(obj, h, young) {
-                        still_young.push(p);
-                    }
+                    self.scan_object(obj, h);
                     p += (heap::total_words(h) as Word) * 8;
                 }
                 if i + 1 == self.heap.old.len() {
@@ -610,15 +523,12 @@ impl<'a, const MINOR: bool> Copier<'a, MINOR> {
                 }
                 self.scan_at = (i + 1, 0);
             }
-            while let Some(p) = self.large_todo.pop() {
-                progressed = true;
-                let obj = p as *mut Word;
-                if self.scan_object(obj, *obj, young) {
-                    still_young.push(p);
-                }
-            }
-            if !progressed {
+            if self.large_todo.is_empty() {
                 break;
+            }
+            while let Some(p) = self.large_todo.pop() {
+                let obj = p as *mut Word;
+                self.scan_object(obj, *obj);
             }
         }
     }
@@ -792,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn minor_collection_ages_then_promotes_and_keeps_remembered_targets() {
+    fn minor_collection_promotes_roots_and_remembered_targets_once() {
         let mut heap = Heap::new(4096);
         heap.set_nursery(256, 256);
         // An old REF that points to a young cell (it was remembered by the write barrier).
@@ -804,30 +714,23 @@ mod tests {
         let _garbage = con_in(&heap, &mut at, 0, 0);
         heap.set_word(old_ref, 1, kept);
         let mut roots = [rooted];
-        let mut still = Vec::new();
-        let surv = unsafe { collect_minor(&mut heap, 0, &slots_of(&mut roots), &[old_ref], &mut still, &SelectorTable::default()) };
-        // The remembered object's referents are promoted eagerly (into the old space); the
-        // rooted cell ages in the survivor space; the garbage is gone.
+        let promoted = unsafe { collect_minor(&mut heap, at, &slots_of(&mut roots), &[old_ref], &SelectorTable::default()) };
         let kept2 = heap.word(old_ref, 1);
-        assert!(heap.contains(kept2) && heap.contains(heap.word(kept2, 1)), "eagerly promoted");
-        assert_eq!(surv, 3, "only the rooted cell is in the survivor space");
-        assert!(roots[0].wrapping_sub(heap.surv_base(1)) < 256 * 8, "rooted cell aged");
-        assert!(still.is_empty(), "nothing old points into the young space");
-        // The next minor collection promotes the aged cell.
-        heap.surv_cur = 1;
-        heap.surv_used = surv;
-        let mut still = Vec::new();
-        let surv = unsafe { collect_minor(&mut heap, 0, &slots_of(&mut roots), &[], &mut still, &SelectorTable::default()) };
-        assert_eq!(surv, 0);
-        assert!(heap.contains(roots[0]), "aged cell promoted");
+        assert!(heap.contains(kept2) && heap.contains(heap.word(kept2, 1)));
+        assert!(heap.contains(roots[0]));
+        assert_eq!(promoted, 9, "three live cells, no garbage");
+
+        let previous = roots;
+        let promoted = unsafe { collect_minor(&mut heap, 0, &slots_of(&mut roots), &[], &SelectorTable::default()) };
+        assert_eq!(promoted, 0);
+        assert_eq!(roots, previous, "old objects stay in place during a minor collection");
     }
 
     #[test]
-    fn promotion_fills_block_after_block_and_old_objects_left_young_are_remembered() {
+    fn promotion_fills_block_after_block_and_updates_old_references() {
         let mut heap = Heap::new(1 << 20);
         let cells = 3 * heap::BLOCK_WORDS / 3 + 100;
         heap.set_nursery(4 * cells, 4 * cells);
-        heap.direct_left = 1;
         // A list of `cells` cells in the nursery, rooted at its head: promoted directly, over
         // more than three blocks.
         let mut at = 0;
@@ -838,8 +741,8 @@ mod tests {
         // An old object (remembered, though it points to nothing young yet).
         let old_ref = heap.try_alloc(2, heap::header(kind::REF, 1, 0)).unwrap();
         let mut roots = [tail];
-        let mut still = Vec::new();
-        unsafe { collect_minor(&mut heap, 0, &slots_of(&mut roots), &[old_ref], &mut still, &SelectorTable::default()) };
+        let promoted = unsafe { collect_minor(&mut heap, at, &slots_of(&mut roots), &[old_ref], &SelectorTable::default()) };
+        assert_eq!(promoted, 3 * cells);
         assert!(heap.old.len() >= 4, "{} blocks", heap.old.len());
         let (mut p, mut n) = (roots[0], cells);
         while p != 0 {
@@ -849,23 +752,20 @@ mod tests {
             p = heap.word(p, 2);
         }
         assert_eq!(n, 0);
-        // Now an old object points to a young cell, and a root to another that refers to the
-        // first: the first is promoted (an old object reached it), the second ages, and the old
-        // object left pointing at nothing young is forgotten.
+        // An old object and a new root share a young cell. They both point to its single copy.
         let mut at = 0;
         let young = con_in(&heap, &mut at, 7, 0);
-        let aging = con_in(&heap, &mut at, young, 0);
+        let rooted = con_in(&heap, &mut at, young, 0);
         heap.set_word(old_ref, 1, young);
-        let mut roots = [aging];
-        let mut still = Vec::new();
-        unsafe { collect_minor(&mut heap, 6, &slots_of(&mut roots), &[old_ref], &mut still, &SelectorTable::default()) };
-        assert!(still.is_empty());
+        let mut roots = [rooted];
+        let promoted = unsafe { collect_minor(&mut heap, at, &slots_of(&mut roots), &[old_ref], &SelectorTable::default()) };
+        assert_eq!(promoted, 6);
         assert!(heap.contains(heap.word(old_ref, 1)));
-        assert!(!heap.contains(roots[0]), "aged in the survivor space");
+        assert!(heap.contains(roots[0]));
         assert_eq!(heap.word(roots[0], 1), heap.word(old_ref, 1));
         let mut seen = 0;
         heap.for_each_old(|_, _| seen += 1);
-        assert_eq!(seen, cells + 2);
+        assert_eq!(seen, cells + 3);
     }
 
     #[test]
@@ -900,12 +800,12 @@ mod tests {
         // is not in the nursery).
         let mut at = 0;
         let cell = con_in(&heap, &mut at, 0, 0);
-        let aged = con_in(&heap, &mut at, 0, 0);
+        let rooted = con_in(&heap, &mut at, 0, 0);
         let young = heap.alloc_large(1 + n, heap::header(kind::ARRAY, n as u32, 0));
         for i in 0..n {
             heap.set_word(young, 1 + i, cell);
         }
-        heap.set_word(young, n, aged);
+        heap.set_word(young, n, rooted);
         let lost = heap.alloc_large(1 + n, heap::header(kind::ARRAY, n as u32, 0));
         for i in 0..n {
             heap.set_word(lost, 1 + i, 0);
@@ -913,9 +813,9 @@ mod tests {
         // An old REF pointing at it: storing a non-nursery value records nothing.
         let old_ref = heap.try_alloc(2, heap::header(kind::REF, 1, 0)).unwrap();
         heap.set_word(old_ref, 1, young);
-        let mut roots = [aged];
-        let mut still = Vec::new();
-        unsafe { collect_minor(&mut heap, 6, &slots_of(&mut roots), &[young, lost], &mut still, &SelectorTable::default()) };
+        let mut roots = [rooted];
+        let promoted = unsafe { collect_minor(&mut heap, at, &slots_of(&mut roots), &[young, lost], &SelectorTable::default()) };
+        assert_eq!(promoted, 6);
         assert_eq!(heap.word(old_ref, 1), young);
         assert_eq!(heap.region.flag(young), heap::space::LARGE);
         assert_eq!(heap.region.flag(lost), heap::space::LARGE, "only a major collection frees it");
@@ -923,17 +823,14 @@ mod tests {
         assert!(heap.contains(cell2), "the referent was promoted");
         assert!((1..n).all(|i| heap.word(young, i) == cell2));
         assert_eq!(heap.word(young, n), roots[0]);
-        assert!(roots[0].wrapping_sub(heap.surv_base(1)) < 4096 * 8, "the rooted cell aged");
-        assert_eq!(still, vec![young], "the large object refers to a young one");
+        assert!(heap.contains(roots[0]));
         // More minor collections leave it alone.
         for _ in 0..3 {
-            unsafe { collect_minor(&mut heap, 0, &[], &[], &mut Vec::new(), &SelectorTable::default()) };
+            unsafe { collect_minor(&mut heap, 0, &[], &[], &SelectorTable::default()) };
             assert_eq!(heap.region.flag(young), heap::space::LARGE);
         }
         assert_eq!(heap.large.len(), 3);
         // A major collection frees the unreachable one, and keeps the one the REF holds.
-        heap.surv_cur = 1;
-        heap.surv_used = 0;
         let mut r = [old_ref, arr];
         collect(&mut heap, &mut r, 0);
         assert_eq!(heap.region.flag(lost), heap::space::FREE);
@@ -1004,7 +901,7 @@ mod tests {
         heap.set_word(holder, 2, last);
         heap.set_word(holder, 3, huge);
         for _ in 0..2 {
-            unsafe { collect_minor(&mut heap, 0, &[], &[], &mut Vec::new(), &SelectorTable::default()) };
+            unsafe { collect_minor(&mut heap, 0, &[], &[], &SelectorTable::default()) };
         }
         assert_eq!(heap.pinned_blocks, blocks);
         let mut roots = [holder];
@@ -1131,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_minor_ages_survivors_and_tracks_duplicate_remembered_objects() {
+    fn parallel_minor_promotes_shared_roots_and_deduplicates_remembered_objects() {
         let mut heap = Heap::new(256);
         heap.set_nursery(64, 64);
         let old = heap.alloc_large(2049, heap::header(kind::ARRAY, 2048, 0));
@@ -1143,32 +1040,22 @@ mod tests {
         }
         let mut roots = vec![shared; 128];
         roots.extend((0..16).map(|i| con_in(&heap, &mut at, i, shared)));
-        let mut still = Vec::new();
         let selectors = SelectorTable::default();
-        let used = unsafe {
-            collect_minor_with_workers(&mut heap, at, &slots_of(&mut roots), &[old; 32],
-                &mut still, &selectors, 8)
+        let copied = unsafe {
+            collect_minor_with_workers(&mut heap, at, &slots_of(&mut roots), &[old; 32], &selectors, 8)
         };
-        assert!((16 * 3..=17 * 3).contains(&used));
+        assert_eq!(copied, 17 * 3);
         let shared = roots[0];
         assert_eq!(heap.word(shared, 2), shared);
         assert!(roots[..128].iter().all(|&root| root == shared));
         assert!((1..2049).all(|i| heap.word(old, i) == shared));
-        if heap.contains(shared) {
-            assert!(still.is_empty());
-        } else {
-            assert_eq!(still, [old]);
-        }
 
-        heap.surv_cur = 1;
-        heap.surv_used = used;
-        let mut retained = Vec::new();
-        let used = unsafe {
-            collect_minor_with_workers(&mut heap, 0, &slots_of(&mut roots), &still,
-                &mut retained, &selectors, 8)
+        let previous = roots.clone();
+        let copied = unsafe {
+            collect_minor_with_workers(&mut heap, 0, &slots_of(&mut roots), &[], &selectors, 8)
         };
-        assert_eq!(used, 0);
-        assert!(retained.is_empty());
+        assert_eq!(copied, 0);
+        assert_eq!(roots, previous);
         assert!(heap.contains(roots[0]));
         assert!((1..2049).all(|i| heap.word(old, i) == roots[0]));
         for (i, &cell) in roots[128..].iter().enumerate() {

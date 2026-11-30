@@ -107,10 +107,9 @@ pub fn pointer_fields(h: Word) -> (usize, usize) {
 // The heap is made of blocks: aligned runs of `BLOCK_BYTES` in one large reservation of address
 // space (the region). Each block has a descriptor, found from any address in it by a subtraction
 // and a shift (so it does not depend on the low bits of the address, where pointer tags would go):
-// a flag byte saying what the block holds (`space`), and a count (`Region::used`). The young
-// generation (the nursery and its two survivor spaces) is one contiguous group of blocks; the old
-// generation is a list of blocks the collector fills one after another, and large objects have a
-// group of blocks each.
+// a flag byte saying what the block holds (`space`), and a count (`Region::used`). The nursery
+// is one contiguous group of blocks; the old generation is a list of blocks the collector fills
+// one after another, and large objects have a group of blocks each.
 
 /// The size of a block, as a power of two.
 pub const BLOCK_SHIFT: u32 = 15;
@@ -168,10 +167,8 @@ pub mod space {
     pub const OLD: u8 = 1;
     /// A block of the old generation that the running major collection evacuates.
     pub const FROM: u8 = 2;
-    /// The nursery and the two survivor spaces.
+    /// The nursery.
     pub const NURSERY: u8 = 3;
-    pub const SURV0: u8 = 4;
-    pub const SURV1: u8 = 5;
     /// A large object of the old generation.
     pub const LARGE: u8 = 6;
     /// A large object the running major collection has not reached yet.
@@ -476,8 +473,7 @@ impl Default for Region {
     }
 }
 
-/// The heap: the young generation (a nursery new objects are allocated in by bumping a pointer,
-/// and two survivor spaces), the old generation as blocks, and large and pinned objects.
+/// The heap: the nursery, the old generation as blocks, and large and pinned objects.
 pub struct Heap {
     pub region: Region,
     /// The blocks of the old generation, in the order they were filled; the last is the one
@@ -509,23 +505,14 @@ pub struct Heap {
     /// Whether minor collections are made (otherwise every collection is major, and the
     /// nursery is only an allocation area).
     pub generational: bool,
-    /// The young generation: `nursery_max` words of nursery at `nursery`, then the two survivor
-    /// spaces of as many words (`young_words` in all).
+    /// The start of the contiguous nursery.
     pub nursery: Word,
-    pub young_words: usize,
     /// Minor collections so far.
     pub minor_collections: u64,
-    /// The words of the nursery in use for allocation. `surv_cur` is the survivor space
-    /// holding survivors (`surv_used` words).
+    /// The words of the nursery in use for allocation.
     pub nursery_words: usize,
-    pub surv_cur: usize,
-    /// Live words in the active survivor space. Workers may leave gaps between their chunks.
-    pub surv_used: usize,
-    /// Estimated evacuation work from the previous minor collection.
+    /// The words promoted in the previous minor collection.
     pub last_minor_work: usize,
-    /// Minor collections left that promote the nursery's survivors directly into the old space
-    /// (ageing them in the survivor space did not pay: most of them were promoted anyway).
-    pub direct_left: u32,
     /// The words reserved for the nursery (it grows up to this without moving).
     pub nursery_max: usize,
 }
@@ -550,13 +537,9 @@ impl Heap {
             last_live: 0,
             generational: true,
             nursery: 0,
-            young_words: 0,
             minor_collections: 0,
             nursery_words: 0,
-            surv_cur: 0,
-            surv_used: 0,
             last_minor_work: 0,
-            direct_left: 0,
             nursery_max: 0,
         }
     }
@@ -625,34 +608,20 @@ impl Heap {
         unsafe { std::ptr::write_bytes(lo as *mut u8, 0, (hi - lo) as usize) };
     }
 
-    /// Makes the young generation room for a nursery of up to `max` words (`words` of it in use)
-    /// and two empty survivor spaces of `max` words, in place of the one there was (whose
-    /// objects must have been promoted). Pages never touched cost nothing.
+    /// Replaces the empty nursery with one of up to `max` words (`words` in use).
+    /// Pages never touched cost nothing.
     pub fn set_nursery(&mut self, words: usize, max: usize) {
-        if self.young_words > 0 {
-            let b = self.region.block_of(self.nursery).expect("young generation");
-            self.region.release(b, (self.young_words / BLOCK_WORDS) as u32);
+        if self.nursery_max > 0 {
+            let b = self.region.block_of(self.nursery).expect("nursery");
+            self.region.release(b, (self.nursery_max / BLOCK_WORDS) as u32);
         }
-        // The young generation takes at most a quarter of the reservation (which is small only
-        // where address space is limited), leaving the rest to the old generation.
-        let cap = (self.region.bytes as usize / 8 / 12 / BLOCK_WORDS).max(1) * BLOCK_WORDS;
-        let max = max.div_ceil(BLOCK_WORDS) * BLOCK_WORDS;
-        let max = max.min(cap);
-        let per = (max / BLOCK_WORDS) as u32;
-        let b = self.region.alloc(3 * per, space::NURSERY);
-        self.region.set_flags(b + per, per, space::SURV0);
-        self.region.set_flags(b + 2 * per, per, space::SURV1);
+        // Leave at least three quarters of the reservation for everything outside the nursery.
+        let cap = (self.region.bytes as usize / 8 / 4 / BLOCK_WORDS).max(1) * BLOCK_WORDS;
+        let max = (max.div_ceil(BLOCK_WORDS) * BLOCK_WORDS).min(cap);
+        let b = self.region.alloc((max / BLOCK_WORDS) as u32, space::NURSERY);
         self.nursery = self.region.addr(b);
-        self.young_words = 3 * max;
         self.nursery_max = max;
         self.nursery_words = words.min(max);
-        self.surv_cur = 0;
-        self.surv_used = 0;
-    }
-
-    /// The base address of survivor space `k`.
-    pub fn surv_base(&self, k: usize) -> Word {
-        self.nursery + ((self.nursery_max * (1 + k)) as Word) * 8
     }
 
     /// Whether `p` is an object that never moves: a pinned or a large one (as GHC reports large
