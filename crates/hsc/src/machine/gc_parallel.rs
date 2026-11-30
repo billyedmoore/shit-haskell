@@ -377,12 +377,21 @@ impl Worker<'_, '_> {
                 // Static and in-place objects have stable headers during collection.
                 *object
             };
-            // A scanner can concurrently update pointer fields in a copy or in-place object.
-            // An acquire load also observes initialization of any destination the scanner stored.
+            let read_field = |index| {
+                let slot = object.add(index);
+                if scrutinee.wrapping_sub(self.shared.base) < self.shared.bytes {
+                    // A scanner can update a copied or in-place object's fields. Acquire
+                    // also observes initialization of any destination the scanner stored.
+                    AtomicU64::from_ptr(slot).load(Acquire)
+                } else {
+                    // Static objects can be in read-only memory and are never scanned.
+                    *slot
+                }
+            };
             match heap::kind_of(h) {
-                kind::IND => scrutinee = AtomicU64::from_ptr(object.add(1)).load(Acquire),
+                kind::IND => scrutinee = read_field(1),
                 kind::CON if heap::aux_of(h) == con && (1..=heap::size_of(h)).contains(&field) => {
-                    return Some(AtomicU64::from_ptr(object.add(field as usize)).load(Acquire));
+                    return Some(read_field(field as usize));
                 }
                 _ => break,
             }
