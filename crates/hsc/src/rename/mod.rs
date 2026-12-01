@@ -166,23 +166,34 @@ fn inline_binding(i: usize, target: &str, p: &crate::syntax::ast::InlinePragma, 
 }
 
 fn rule_binding(i: usize, r: crate::syntax::ast::Rule) -> Decl {
-    use crate::syntax::ast::{Body, Clause, Expr, Pat, Rhs};
+    use crate::syntax::ast::{Body, Clause, Expr, Pat, QName, Rhs, Type};
     let act = activation_code(r.activation);
-    let pats = r
-        .binders
-        .into_iter()
-        .map(|(v, ty)| {
-            let var = Pat::Var(v, r.loc);
-            match ty {
-                Some(t) => Pat::Sig(Box::new(var), t, r.loc),
-                None => var,
+    let mut pats = Vec::new();
+    let mut wheres = Vec::new();
+    for (v, ty) in r.binders {
+        match ty {
+            // A binder of a polymorphic (rank-2) type, as `g` of "and/build"
+            // (`forall (g :: forall b. (Bool -> b -> b) -> b -> b) . and (build g) = ..`), cannot
+            // be checked as a parameter: it is declared with its signature in a `where`, bound
+            // to itself (`g = g`, of any type), and `extract_rules` takes `let g = g` for a
+            // variable of the rule.
+            Some(t @ Type::Forall { .. }) => {
+                wheres.push(Decl::Sig { names: vec![v.clone()], ty: t, loc: r.loc });
+                let body = Expr::Var(QName::unqual(v.clone()), r.loc);
+                wheres.push(Decl::Fun {
+                    name: v,
+                    clauses: vec![Clause { pats: Vec::new(), rhs: Rhs { body: Body::Plain(body), wheres: Vec::new() }, loc: r.loc, end: r.loc }],
+                    loc: r.loc,
+                });
             }
-        })
-        .collect();
+            Some(t) => pats.push(Pat::Sig(Box::new(Pat::Var(v, r.loc)), t, r.loc)),
+            None => pats.push(Pat::Var(v, r.loc)),
+        }
+    }
     let body = Expr::List(vec![r.lhs, r.rhs], r.loc);
     Decl::Fun {
         name: format!("{RULE_PREFIX}{i}%{act}"),
-        clauses: vec![Clause { pats, rhs: Rhs { body: Body::Plain(body), wheres: Vec::new() }, loc: r.loc, end: r.loc }],
+        clauses: vec![Clause { pats, rhs: Rhs { body: Body::Plain(body), wheres }, loc: r.loc, end: r.loc }],
         loc: r.loc,
     }
 }
@@ -451,11 +462,6 @@ impl<'a> Renamer<'a> {
             eprintln!("rules: {} has {}", self.module, m.rules.len());
         }
         for (i, r) in m.rules.into_iter().enumerate() {
-            // A binder of a polymorphic (rank-2) type, as "fold/build"'s `g`, cannot be checked
-            // as a parameter here: those rules are built into the simplifier instead.
-            if r.binders.iter().any(|(_, t)| t.as_ref().is_some_and(|t| matches!(t, crate::syntax::ast::Type::Forall { .. }))) {
-                continue;
-            }
             match self.rename_top_decl(rule_binding(i, r)) {
                 Ok(d) => decls.push(d),
                 Err(e) => {

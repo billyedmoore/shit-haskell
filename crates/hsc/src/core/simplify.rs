@@ -137,7 +137,16 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // overloaded functions (copying before them slows `wordfreq` and `interp`).
     // HSC_NO_DICT_SPEC: without it (to compare); HSC_DEBUG_DICT_SPEC: the copies made.
     if dict_spec {
-        specialise_dict_rounds(binds, &mut rules, &groups, 2);
+        let copied = specialise_dict_rounds(binds, &mut rules, &groups, 2);
+        // GHC specialises before its phases 2 and 1, so a copy still meets their rules: a
+        // copied `and [f i | i <- [0 .. n - 1]]` (`eqArray` at `Array Int s`) fuses into a loop
+        // there, through the enumeration rules active only in phase 2. Copies made here, after
+        // those phases, are simplified in them too (only the bindings the rounds made or
+        // changed). HSC_NO_SPEC_PHASES: without it (to compare).
+        if !copied.is_empty() && std::env::var_os("HSC_NO_SPEC_PHASES").is_none() {
+            pass(binds, 2, &rules, &strict_cons, Some(&copied));
+            pass(binds, 1, &rules, &strict_cons, Some(&copied));
+        }
     }
     specialise_static_args(binds, &rules);
     call_by_value(binds);
@@ -1027,7 +1036,8 @@ fn dict_param(name: &str) -> bool {
 
 /// Follow newly copied code in the next round, once its dictionaries and their fields are
 /// available. Keep the total budget and copy identities for the entire traversal.
-fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &DictGroups, run: u32) {
+fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &DictGroups, run: u32) -> HashSet<String> {
+    let mut all_changed = HashSet::new();
     let mut remaining = 500_000;
     let mut copies = DictCopies {
         by_evidence: HashMap::new(),
@@ -1038,9 +1048,11 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
     };
     for r in run..run + 6 {
         let first_new = binds.len();
-        if specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies).is_empty() {
+        let changed = specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies);
+        if changed.is_empty() {
             break;
         }
+        all_changed.extend(changed);
         // Floating moves closed records and fields that the copies already contain to globals
         // of their own: the program does not grow, so it does not spend the evidence budget,
         // which bounds the dictionaries `name_evidence` makes anew.
@@ -1053,6 +1065,10 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
             rules.inlines = extract_inlines(binds);
         }
     }
+    // Bindings floated out of the copies were renamed or removed: keep the ones that remain.
+    let names: HashSet<&str> = binds.iter().map(|b| b.name.as_str()).collect();
+    all_changed.retain(|n| names.contains(n.as_str()));
+    all_changed
 }
 
 /// Specialises overloaded top-level functions at the known dictionaries they are called with,
@@ -6205,9 +6221,15 @@ fn extract_rules(binds: &[TopBind]) -> Vec<RuleDef> {
             vars.push(x);
             cur = *inner;
         }
-        // `let k = arg in ..`: the clause's names for its parameters.
+        // `let k = arg in ..`: the clause's names for its parameters; `let g = g in ..`: a
+        // binder of a polymorphic type, declared in a `where` (see `rename::rule_binding`).
         while let Core::Let(bs, _) = &cur {
             match &bs[..] {
+                [(x, Core::Var(y))] if x == y => {
+                    vars.push(x.clone());
+                    let Core::Let(_, body) = cur else { unreachable!() };
+                    cur = *body;
+                }
                 [(x, Core::Var(y))] if vars.contains(y) => {
                     let (x, y) = (x.clone(), y.clone());
                     let Core::Let(_, mut body) = cur else { unreachable!() };
@@ -6237,6 +6259,13 @@ fn extract_rules(binds: &[TopBind]) -> Vec<RuleDef> {
             continue;
         }
         out.push(RuleDef { name: b.name.clone(), act, vars, head: head.clone(), args, rhs });
+    }
+    if std::env::var_os("HSC_DEBUG_RULE_LIST").is_some() {
+        let all: Vec<&str> = binds.iter().filter(|b| is_rule_binding(&b.name)).map(|b| b.name.as_str()).collect();
+        eprintln!("rules: {} bindings, {} extracted", all.len(), out.len());
+        for n in all {
+            eprintln!("rule binding {n} {}", if out.iter().any(|r| r.name == n) { "ok" } else { "DROPPED" });
+        }
     }
     out
 }
