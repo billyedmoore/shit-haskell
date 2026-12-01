@@ -1195,7 +1195,6 @@ fn specialise_dict_args(
         cands: &'a HashMap<String, (usize, usize, Core)>,
         inlines: &'a HashMap<String, (bool, Act, usize)>,
         new_markers: Vec<TopBind>,
-        groups: &'a DictGroups,
         globals: &'a HashSet<String>,
         known: &'a HashMap<String, String>,
         dict_fields: &'a HashMap<String, (String, Vec<Option<String>>)>,
@@ -1252,6 +1251,12 @@ fn specialise_dict_args(
             }
             if matches!(expr, Core::App(..)) && is_dict_rhs(expr) {
                 builder(self, expr)
+            } else if matches!(expr, Core::Con(k, _) if is_dict_con(k))
+                && is_closed(expr, &|v| self.globals.contains(v) || self.known_dict(v).is_some())
+            {
+                // A dictionary built in place from known ones (a copy's `[D:Stream d ..]`): a
+                // constant, named by `name_evidence` like an instance application.
+                Some(expr.clone())
             } else {
                 None
             }
@@ -1349,14 +1354,10 @@ fn specialise_dict_args(
                                 cur = g;
                             }
                             args.reverse();
-                            let inline_evidence = self.groups.carriers.contains(f) || self.groups.members.contains(f);
-                            let dicts: Option<Vec<Core>> = args[..k].iter().map(|a| {
-                                if inline_evidence {
-                                    self.closed_evidence(a)
-                                } else {
-                                    self.known_evidence(a).map(Core::Var)
-                                }
-                            }).collect();
+                            // Evidence built in place from known dictionaries (an instance applied
+                            // to them, a dictionary record of them) is closed: named, it is known,
+                            // for any callee (a copy's calls pass such evidence, `withContext`).
+                            let dicts: Option<Vec<Core>> = args[..k].iter().map(|a| self.closed_evidence(a)).collect();
                             let n = *nodes;
                             let count = self.copies.per_template.get(f.as_str()).copied().unwrap_or(0);
                             // A small template (`analyze`, used at a dozen monads) may be copied
@@ -1499,7 +1500,6 @@ fn specialise_dict_args(
         cands: &cands,
         inlines: &rules.inlines,
         new_markers: Vec::new(),
-        groups,
         globals: &globals,
         known: &canon_map,
         dict_fields: &dict_fields,
@@ -1648,6 +1648,53 @@ fn recursive_globals(binds: &[TopBind]) -> HashSet<String> {
         }
     }
     out
+}
+
+/// Whether every variable `e` mentions is bound in it or is global (`is_global`).
+fn is_closed(e: &Core, is_global: &dyn Fn(&str) -> bool) -> bool {
+    fn go(e: &Core, is_global: &dyn Fn(&str) -> bool, bound: &mut Vec<String>) -> bool {
+        match e {
+            Core::Var(v) => bound.iter().any(|b| b == v) || is_global(v),
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::App(f, a) => go(f, is_global, bound) && go(a, is_global, bound),
+            Core::Lam(x, b) => {
+                bound.push(x.clone());
+                let ok = go(b, is_global, bound);
+                bound.pop();
+                ok
+            }
+            Core::Let(bs, body) => {
+                let n = bound.len();
+                bound.extend(bs.iter().map(|(x, _)| x.clone()));
+                let ok = bs.iter().all(|(_, r)| go(r, is_global, bound)) && go(body, is_global, bound);
+                bound.truncate(n);
+                ok
+            }
+            Core::Case(sc, b, alts) => {
+                if !go(sc, is_global, bound) {
+                    return false;
+                }
+                bound.push(b.clone());
+                let ok = alts.iter().all(|a| {
+                    let n = bound.len();
+                    let body = match a {
+                        Alt::Con(_, xs, body) => {
+                            bound.extend(xs.iter().cloned());
+                            body
+                        }
+                        Alt::Lit(_, body) | Alt::Default(body) => body,
+                    };
+                    let ok = go(body, is_global, bound);
+                    bound.truncate(n);
+                    ok
+                });
+                bound.pop();
+                ok
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| go(a, is_global, bound)),
+        }
+    }
+    go(e, is_global, &mut Vec::new())
 }
 
 /// What the arguments of a call of a larger INLINE function must be for it to inline there.
@@ -12833,6 +12880,28 @@ mod rule_tests {
         let dead = binds.iter().find(|b| b.name == "T.dead").unwrap();
         assert!(mentions(&dead.body, "T.f"));
         assert_eq!(count("T.shared%dspec"), 1);
+    }
+
+    #[test]
+    fn specialises_at_a_dictionary_built_in_place_from_known_ones() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.f = \dg n -> case dg of D:Mon bind -> bind (T.f dg (n - 1)) T.k, called at
+        // `T.f [T.D:Mon T.bind] 3`: the dictionary is built in place (a copy's superclass record)
+        // but closed, so the call is specialised like one at a named global.
+        let f = Core::Lam("dg%1".into(), Box::new(Core::Lam("n".into(), Box::new(Core::Case(
+            Box::new(v("dg%1")),
+            "db".into(),
+            vec![Alt::Con("T.D:Mon".into(), vec!["bind".into()], app(app(v("bind"), app(app(v("T.f"), v("dg%1")), Core::Prim("-#".into(), vec![v("n"), Core::Lit(Lit::Int(1))]))), v("T.k")))],
+        )))));
+        let bind = Core::Lam("m".into(), Box::new(Core::Lam("k".into(), Box::new(app(v("k"), v("m"))))));
+        let mut binds = vec![
+            TopBind { name: "T.bind".into(), body: bind },
+            TopBind { name: "T.k".into(), body: Core::Lam("x".into(), Box::new(v("x"))) },
+            TopBind { name: "T.f".into(), body: f },
+            TopBind { name: "Main.main".into(), body: app(app(v("T.f"), Core::Con("T.D:Mon".into(), vec![v("T.bind")])), Core::Lit(Lit::Int(3))) },
+        ];
+        specialise_dict_rounds(&mut binds, &Rules::new(vec![]), &DictGroups::default(), 2);
+        assert!(binds.iter().any(|b| b.name.starts_with("T.f%dspec")), "{:?}", binds.iter().map(|b| &b.name).collect::<Vec<_>>());
     }
 
     #[test]
