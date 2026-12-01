@@ -1667,8 +1667,19 @@ fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
             || is_cold_error_fn(name)
             || diverging_error_arity(name).is_some()
     }
+    /// A function that only fails (`error`, `succError`, one whose body always diverges): a
+    /// call of it runs at most once, on the way out.
+    fn fails(name: &str, env: &Env) -> bool {
+        let n = last(name);
+        let n = n.split('%').next().unwrap_or(n);
+        matches!(n, "error" | "errorWithoutStackTrace" | "undefined" | "throw")
+            || is_cold_error_fn(name)
+            || diverging_error_arity(name).is_some()
+            || env.bottoms.contains(name)
+    }
     struct Env<'a> {
         globals: &'a HashSet<String>,
+        bottoms: &'a HashSet<String>,
         arity: &'a HashMap<String, usize>,
     }
     /// A global by name and not bound around the candidate: a recursive group's carrier binds
@@ -1713,6 +1724,13 @@ fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
             h = f;
         }
         let Core::Var(f) = h else { return false };
+        // A failing call, or call-stack evidence (`pushCallStack loc cs`, built to be passed to
+        // `error` and the like): cold or a few cells, nothing to gain, and the constant it would
+        // leave changes how the code around it is simplified (bench/progs/sieve's loop lost its
+        // fusion to `safeRangeSize`'s `error` call stack, 2.2x slower).
+        if fails(f, env) || last(f) == "pushCallStack" {
+            return false;
+        }
         // A head defined without parameters (`showString = (++)`) has an unknown arity: the call
         // may be a partial application, which is cheap to build and better left to inlining.
         let arity = env.arity.get(f).copied().unwrap_or(0);
@@ -1739,6 +1757,20 @@ fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
             Core::App(f, a) => {
+                // The arguments of a call that fails (`error cs msg`, `throw e`, `undefined`)
+                // are built at most once, on the way out: floating them (the call-stack value
+                // passed to `error`, a message) saves nothing, while the constant it leaves
+                // behind changes how the code around it is simplified (`sieve`'s loop in
+                // bench/progs lost its fusion to `safeRangeSize`'s `error` call stack).
+                let mut h: &Core = f;
+                while let Core::App(g, _) = h {
+                    h = g;
+                }
+                if let Core::Var(v) = h {
+                    if global(v, env, scope) && fails(v, env) {
+                        return;
+                    }
+                }
                 go(f, env, scope, under_lam, owner, n, out);
                 go(a, env, scope, under_lam, owner, n, out);
             }
@@ -1788,7 +1820,18 @@ fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
             (b.name.clone(), k)
         })
         .collect();
-    let env = Env { globals: &globals, arity: &arity };
+    let bottoms: HashSet<String> = binds
+        .iter()
+        .filter(|b| {
+            let mut c = &b.body;
+            while let Core::Lam(_, inner) = c {
+                c = inner;
+            }
+            is_bottom_expr(c)
+        })
+        .map(|b| b.name.clone())
+        .collect();
+    let env = Env { globals: &globals, bottoms: &bottoms, arity: &arity };
     let mut out = Vec::new();
     for b in binds.iter_mut() {
         if is_rule_binding(&b.name) {
@@ -13593,6 +13636,8 @@ mod rule_tests {
             TopBind { name: "T.use".into(), body: lam("r", lam("x", v("x"))) },
             TopBind { name: "GHC.Internal.Enum.enumFrom".into(), body: lam("d", lam("n", v("n"))) },
             TopBind { name: "GHC.Internal.Enum.$fEnumInt_8%mi%1".into(), body: lam("n", v("n")) },
+            TopBind { name: "GHC.Internal.Stack.Types.pushCallStack".into(), body: lam("l", lam("c", v("c"))) },
+            TopBind { name: "T.boom".into(), body: lam("m", app(v("GHC.Internal.Err.errorWithoutStackTrace"), v("m"))) },
         ];
         let floated = |body: Core| {
             let mut binds = base();
@@ -13618,6 +13663,11 @@ mod rule_tests {
             lam("x", app(app(v("T.use"), app(app(v("T.two"), s("a")), Core::Lit(Lit::Int(1 << 20)))), v("x"))),
             app(v("T.mk"), s("a")),
             lam("x", Core::Let(vec![("T.mk".into(), lam("p", v("x")))], Box::new(app(v("T.mk"), s("a"))))),
+            // Call-stack evidence and a call that only fails (nothing to gain, see `candidate`),
+            // and anything inside a failing call's arguments.
+            lam("x", app(app(v("T.use"), app(app(v("GHC.Internal.Stack.Types.pushCallStack"), s("loc")), v("T.mk"))), v("x"))),
+            lam("x", app(app(v("T.use"), app(v("T.boom"), s("Int"))), v("x"))),
+            lam("x", app(v("T.boom"), app(v("T.mk"), s("msg")))),
         ] {
             let (n, _) = floated(body.clone());
             assert_eq!(n, 0, "{}", super::super::pretty::show(&body));
