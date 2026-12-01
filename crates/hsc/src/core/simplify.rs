@@ -1019,7 +1019,7 @@ struct DictCopies {
 
 /// The type checker's dictionary parameters: signature, inferred, instance, or method evidence.
 fn dict_param(name: &str) -> bool {
-    ["dg%", "dq%", "di%", "dm%"].iter().any(|prefix| name.starts_with(prefix))
+    ["dg%", "dq%", "di%", "dm%", "imd%"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// Follow newly copied code in the next round, once its dictionaries and their fields are
@@ -4853,22 +4853,18 @@ impl Simp<'_> {
             return;
         }
         let Some((arity, body, scrut)) = self.templates.get(target) else { return };
-        // A call short of one argument inlines too: eta-expansion gave the function a parameter
-        // its callers supply later (`m *> k` in a monad of functions, `ST`'s `\s ->`), and the
-        // lambda left after beta reduction meets that argument when this binding is applied.
-        // A tiny function inlines at any partial call: the lambda left is no bigger than the
-        // call and does no work (a transformer method `state f = \r s -> f s` at `state g`).
-        // Earlier phases can expose more lambdas under an INLINE binding, such as the
-        // continuations returned by Parsec's parserBind. A call can supply the original
-        // arguments even when those extra lambdas have yet to be applied.
         if n == 0 {
             return;
         }
-        if *arity > n + 1 && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL
-            && !self.rules.inlines.get(target).is_some_and(|&(inline, act, original)| {
-                inline && act.active(self.phase) && n >= original
-            })
-        {
+        // An active INLINE pragma uses the source arity plus evidence. Earlier phases may have
+        // exposed more lambdas, as in parserBind, but a call must still supply the original args.
+        let undersaturated = match self.rules.inlines.get(target) {
+            Some(&(true, act, original)) if act.active(self.phase) => n < original,
+            // Ordinary calls may be one short (eta expansion can add a parameter), or shorter
+            // still for a tiny body whose remaining lambda costs no more than the call.
+            _ => *arity > n + 1 && size(body, TINY_PARTIAL + 1) > TINY_PARTIAL,
+        };
+        if undersaturated {
             return;
         }
         let fire = match scrut {
@@ -11563,6 +11559,26 @@ mod rule_tests {
         let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
         assert!(!mentions(&body("T.use"), "T.bind"), "{}", super::super::pretty::show(&body("T.use")));
         assert!(mentions(&body("T.usePlain"), "T.plain"));
+    }
+
+    #[test]
+    fn inline_instance_signature_counts_evidence_before_source_arguments() {
+        let method = "T.$fC%mi";
+        let result = app(v("T.use"), vec![v("imd%1"), v("x"), v("y")]);
+        let body = ["imd%1", "x", "y", "z", "w"].into_iter().rev()
+            .fold(result, |body, p| Core::Lam(p.into(), Box::new(body)));
+        let partial = app(v(method), vec![v("T.evidence"), v("T.x")]);
+        let mut binds = vec![
+            inline_marker(method, "I2%F0"),
+            TopBind { name: method.into(), body },
+            TopBind { name: "T.partial".into(), body: partial.clone() },
+            TopBind { name: "T.saturated".into(), body: app(partial, vec![v("T.y")]) },
+        ];
+
+        assert_eq!(extract_inlines(&binds).get(method), Some(&(true, Act::From(0), 3)));
+        simplify(&mut binds);
+        assert!(mentions(&binds[2].body, method));
+        assert!(!mentions(&binds[3].body, method));
     }
 
     #[test]
