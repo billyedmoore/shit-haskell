@@ -301,9 +301,9 @@ unsafe fn collect_minor_with_workers(
     heap.minor_collections += 1;
     // When most of the nursery survives (a program building a large structure), ageing it in
     // the survivor space only copies it twice: the next collection promotes it directly.
-    if direct {
+    if heap.direct_left > 0 {
         heap.direct_left -= 1;
-    } else if 2 * surv > used {
+    } else if heap.age && 2 * surv > used {
         heap.direct_left = 1;
     }
     if let Some(start) = start {
