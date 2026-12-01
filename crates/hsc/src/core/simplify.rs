@@ -1573,6 +1573,72 @@ fn specialise_dict_args(
     changed
 }
 
+/// The globals that can reach themselves through the calls of global bindings (the members of
+/// the call graph's cycles, Tarjan's strongly connected components, and self-recursive ones).
+fn recursive_globals(binds: &[TopBind]) -> HashSet<String> {
+    let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let edges: Vec<Vec<usize>> = binds
+        .iter()
+        .map(|b| {
+            let mut names = Vec::new();
+            crate::native::mentions(&b.body, &mut names);
+            let mut out: Vec<usize> = names.into_iter().filter_map(|n| index.get(n).copied()).collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+        .collect();
+    let n = binds.len();
+    let (mut order, mut low, mut on_stack) = (vec![usize::MAX; n], vec![0; n], vec![false; n]);
+    let (mut stack, mut out, mut next) = (Vec::new(), HashSet::new(), 0usize);
+    for root in 0..n {
+        if order[root] != usize::MAX {
+            continue;
+        }
+        // Iterative depth-first search: (node, index of its next edge).
+        let mut work = vec![(root, 0usize)];
+        order[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&mut (v, ref mut ei)) = work.last_mut() {
+            if let Some(&w) = edges[v].get(*ei) {
+                *ei += 1;
+                if order[w] == usize::MAX {
+                    order[w] = next;
+                    low[w] = next;
+                    next += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    work.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(order[w]);
+                }
+                continue;
+            }
+            work.pop();
+            if let Some(&(parent, _)) = work.last() {
+                low[parent] = low[parent].min(low[v]);
+            }
+            if low[v] == order[v] {
+                let mut component = Vec::new();
+                while let Some(w) = stack.pop() {
+                    on_stack[w] = false;
+                    component.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                if component.len() > 1 || edges[v].contains(&v) {
+                    out.extend(component.into_iter().map(|w| binds[w].name.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What the arguments of a call of a larger INLINE function must be for it to inline there.
 enum Trigger {
     /// This one a known constructor (the body is a case of it).
@@ -2914,6 +2980,9 @@ fn pass_with_whnf(
         .collect();
     let tune = tuning();
     let mut templates: HashMap<String, (usize, Core, Option<Trigger>)> = HashMap::new();
+    // Globals on a cycle of calls (through other globals too): the interesting-argument
+    // trigger below never fires for them, or inlining unrolls the cycle (`ping`/`pong`).
+    let recursive = recursive_globals(binds);
     let mut bottom_fns: HashMap<String, usize> = HashMap::new();
     let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
     for b in binds.iter() {
@@ -2973,7 +3042,7 @@ fn pass_with_whnf(
                     scrut = Some(Trigger::FunArg(applied));
                 }
             }
-        } else if limit == tune.inline_size && arity > 0 && size(inner, limit + 1) > limit && size(inner, tune.inline_pragma_size + 1) <= tune.inline_pragma_size {
+        } else if limit == tune.inline_size && arity > 0 && !recursive.contains(b.name.as_str()) && size(inner, limit + 1) > limit && size(inner, tune.inline_pragma_size + 1) <= tune.inline_pragma_size {
             // An ordinary function up to the INLINE limit inlines where a parameter it applies
             // is given a function (GHC's discount for an interesting argument): ShellCheck's
             // `analyze f g i`, a loop over the tree, at `doAnalysis f = analyze f blank return`,
@@ -11382,6 +11451,42 @@ mod rule_tests {
         let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
         assert!(!mentions(&body("T.known"), "T.walk"), "{}", super::super::pretty::show(&body("T.known")));
         assert!(mentions(&body("T.unknown"), "T.walk"));
+    }
+
+    #[test]
+    fn interesting_argument_inlining_does_not_unroll_mutual_recursion() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.ping k n = case n of 0 -> []; _ -> T.C (k n) n .. (T.pong k n), T.pong the same
+        // calling T.ping: each is a small function applying k, called with lambdas from many
+        // places. Inlining them there would unroll the cycle (review of #176: -O2 compile 8 s ->
+        // 56 s); they stay calls.
+        let side = |me: &str, other: &str| {
+            let mut fields = vec![app(v("k"), v("n")), app(app(v(other), v("k")), v("n"))];
+            fields.extend((0..45).map(|_| v("n")));
+            let _ = me;
+            Core::Lam("k".into(), Box::new(Core::Lam("n".into(), Box::new(Core::Case(
+                Box::new(v("n")),
+                "b".into(),
+                vec![
+                    Alt::Lit(Lit::Int(0), Core::Con("Builtin.[]".into(), vec![])),
+                    Alt::Default(Core::Con("T.C".into(), fields)),
+                ],
+            )))))
+        };
+        let mut binds = vec![
+            TopBind { name: "T.ping".into(), body: side("T.ping", "T.pong") },
+            TopBind { name: "T.pong".into(), body: side("T.pong", "T.ping") },
+        ];
+        for i in 0..10 {
+            let lam = Core::Lam("x".into(), Box::new(Core::Prim("*#".into(), vec![v("x"), Core::Lit(Lit::Int(i))])));
+            binds.push(TopBind { name: format!("T.h{i}"), body: Core::Lam("m".into(), Box::new(app(app(v("T.ping"), lam), v("m")))) });
+        }
+        simplify(&mut binds);
+        let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
+        for b in binds.iter().filter(|b| b.name.starts_with("T.h")) {
+            assert!(mentions(&b.body, "T.ping") || mentions(&b.body, "T.pong"), "{} = {}", b.name, super::super::pretty::show(&b.body));
+        }
+        assert!(total < 600, "program grew to {total} nodes");
     }
 
     #[test]
