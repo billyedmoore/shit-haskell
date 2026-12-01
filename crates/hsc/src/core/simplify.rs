@@ -11566,6 +11566,27 @@ mod rule_tests {
     }
 
     #[test]
+    fn expanded_dictionary_fields_keep_their_own_inline_markers() {
+        let method = || Core::Lam("x".into(), Box::new(Core::Lam("y".into(), Box::new(v("x")))));
+        let mut binds = vec![
+            TopBind { name: "T.evidence".into(), body: Core::Con("T.D:Evidence".into(), vec![]) },
+            TopBind {
+                name: "T.$fClass".into(),
+                body: Core::Lam("di%1".into(), Box::new(Core::Con("T.D:Class".into(), vec![method(), method()]))),
+            },
+            TopBind { name: "T.dict".into(), body: app(v("T.$fClass"), vec![v("T.evidence")]) },
+            inline_marker(&crate::rename::inline_field_target("T.$fClass", 0), "I1%F0"),
+            inline_marker(&crate::rename::inline_field_target("T.$fClass", 1), "I0%B1"),
+        ];
+        expand_closed_dict_apps(&mut binds, 0);
+        float_con_fields(&mut binds, 0);
+
+        let pragmas = extract_inlines(&binds);
+        assert_eq!(pragmas.get("T.dict%f0"), Some(&(true, Act::From(0), 1)));
+        assert_eq!(pragmas.get("T.dict%f1"), Some(&(true, Act::Before(1), 0)));
+    }
+
+    #[test]
     fn inline_pragma_keeps_arity_when_an_earlier_phase_exposes_lambdas() {
         let lam = |p: &str, body| Core::Lam(p.into(), Box::new(body));
         let app = |f, a| Core::App(Box::new(f), Box::new(a));
