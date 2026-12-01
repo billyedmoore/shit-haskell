@@ -415,7 +415,7 @@ fn total_raw_op(name: &str, args: &[Atom]) -> bool {
         return args.len() == arity && args.iter().all(num);
     }
     let Some(k) = int_op(name) else { return false };
-    let arity = if matches!(k, K::Un(_) | K::Ord | K::Id | K::Chr | K::TagToEnum) { 1 } else { 2 };
+    let arity = if matches!(k, K::Un(_) | K::Clz | K::Ctz | K::Ord | K::Id | K::Chr | K::TagToEnum) { 1 } else { 2 };
     let in_char = matches!(k, K::CharCmp(_) | K::Ord);
     let num = |a: &Atom| match a {
         Atom::Slot(k) => k & RAW != 0,
@@ -440,7 +440,7 @@ fn is_ptr_eq_op(name: &str, args: &[Atom]) -> bool {
 
 /// The inline `Int#`/`Word#`/`Char#` operations (see `Gen::int_fast_path`).
 #[derive(PartialEq, Clone, Copy)]
-enum K { Bin(&'static str), Cmp(&'static str), Shift(&'static str), Div(bool), Un(&'static str), CharCmp(&'static str), Ord, Id, Chr, TagToEnum }
+enum K { Bin(&'static str), Cmp(&'static str), Shift(&'static str), Div(bool), Un(&'static str), Clz, Ctz, CharCmp(&'static str), Ord, Id, Chr, TagToEnum }
 
 fn int_op(name: &str) -> Option<K> {
     Some(match name {
@@ -464,7 +464,9 @@ fn int_op(name: &str) -> Option<K> {
         "eqWord#" => K::Cmp("sete"), "neWord#" => K::Cmp("setne"), "ltWord#" => K::Cmp("setb"),
         "leWord#" => K::Cmp("setbe"), "gtWord#" => K::Cmp("seta"), "geWord#" => K::Cmp("setae"),
         "uncheckedShiftL#" => K::Shift("shlq"), "uncheckedShiftRL#" => K::Shift("shrq"),
-        "not#" => K::Un("notq"), "int2Word#" | "word2Int#" => K::Id,
+        "not#" => K::Un("notq"), "byteSwap#" | "byteSwap64#" => K::Un("bswapq"),
+        "clz#" | "clz64#" => K::Clz, "ctz#" | "ctz64#" => K::Ctz,
+        "int2Word#" | "word2Int#" => K::Id,
         _ => return None,
     })
 }
@@ -3314,6 +3316,31 @@ impl Gen {
                 };
                 self.emit(&format!("{op} {d}"));
             }
+            K::Clz => match s0 {
+                Src::Imm(v) => {
+                    d = self.fresh_reg(p, &avoid);
+                    self.mov_src(Src::Imm((v as u64).leading_zeros() as i64), d);
+                }
+                Src::Reg(r) => {
+                    d = if dead0 { r } else { self.fresh_reg(p, &avoid) };
+                    self.emit("movl $127, %eax");
+                    self.emit(&format!("bsrq {r}, {d}"));
+                    self.emit(&format!("cmoveq %rax, {d}"));
+                    self.emit(&format!("xorq $63, {d}"));
+                }
+            },
+            K::Ctz => match s0 {
+                Src::Imm(v) => {
+                    d = self.fresh_reg(p, &avoid);
+                    self.mov_src(Src::Imm((v as u64).trailing_zeros() as i64), d);
+                }
+                Src::Reg(r) => {
+                    d = if dead0 { r } else { self.fresh_reg(p, &avoid) };
+                    self.emit("movl $64, %eax");
+                    self.emit(&format!("bsfq {r}, {d}"));
+                    self.emit(&format!("cmoveq %rax, {d}"));
+                }
+            },
             K::Ord | K::Id => {
                 d = if dead0 && r0.is_some() {
                     r0.unwrap()
@@ -7344,7 +7371,7 @@ impl Gen {
             return self.double_fast_path(k, args, p, slow);
         }
         let Some(k) = int_op(name) else { return false };
-        let arity = if matches!(k, K::Un(_) | K::Ord | K::Id | K::Chr | K::TagToEnum) { 1 } else { 2 };
+        let arity = if matches!(k, K::Un(_) | K::Clz | K::Ctz | K::Ord | K::Id | K::Chr | K::TagToEnum) { 1 } else { 2 };
         let (in_kind, out_kind) = match k {
             K::CharCmp(_) => (CHAR, INT),
             K::Ord => (CHAR, INT),
@@ -7845,6 +7872,17 @@ impl Gen {
                             }
                         },
                         K::Un(op) => self.emit(&format!("{op} {reg}")),
+                        K::Clz => {
+                            self.emit("movl $127, %eax");
+                            self.emit(&format!("bsrq {reg}, {reg}"));
+                            self.emit(&format!("cmoveq %rax, {reg}"));
+                            self.emit(&format!("xorq $63, {reg}"));
+                        }
+                        K::Ctz => {
+                            self.emit("movl $64, %eax");
+                            self.emit(&format!("bsfq {reg}, {reg}"));
+                            self.emit(&format!("cmoveq %rax, {reg}"));
+                        }
                         K::Ord | K::Id => {}
                         K::Chr => self.emit(&format!("movl {}, {}", low32(reg), low32(reg))),
                         K::Div(_) | K::Cmp(_) | K::CharCmp(_) | K::TagToEnum => unreachable!(),
@@ -7880,6 +7918,17 @@ impl Gen {
                 self.emit(if quot { "movq %rax, %rcx" } else { "movq %rdx, %rcx" });
             }
             K::Un(op) => self.emit(&format!("{op} %rcx")),
+            K::Clz => {
+                self.emit("movl $127, %eax");
+                self.emit("bsrq %rcx, %rcx");
+                self.emit("cmoveq %rax, %rcx");
+                self.emit("xorq $63, %rcx");
+            }
+            K::Ctz => {
+                self.emit("movl $64, %eax");
+                self.emit("bsfq %rcx, %rcx");
+                self.emit("cmoveq %rax, %rcx");
+            }
             K::Ord | K::Id => {}
             // The code point is the low 32 bits (as the runtime takes it).
             K::Chr => self.emit("movl %ecx, %ecx"),
@@ -12412,6 +12461,41 @@ mod sprint6_codegen_tests {
             body.matches("cmoveq ").count() >= 2,
             "expected cmoveq for tagToEnum# and boxed pointer-equality patterns:\n{body}"
         );
+    }
+
+    #[test]
+    fn bit_scans_and_byteswap_compile_inline() {
+        let r0 = RAW | 0;
+        let r1 = RAW | 1;
+        let mk_raw_worker = |op: &str| {
+            let mut c = simple_closure(
+                0,
+                1,
+                2,
+                SExpr::Case(
+                    Box::new(SExpr::Prim(op.into(), vec![Atom::Slot(r0)])),
+                    r1,
+                    vec![SAlt::Default(SExpr::Atom(Atom::Slot(r1)))],
+                ),
+            );
+            c.raw_args = vec![(0, r0)];
+            c.ret_raw = true;
+            c
+        };
+        let prog = make_prog(vec![
+            SGlobal { name: "Test.clz".into(), closure: mk_raw_worker("clz#"), worker: None },
+            SGlobal { name: "Test.ctz".into(), closure: mk_raw_worker("ctz#"), worker: None },
+            SGlobal { name: "Test.bswap".into(), closure: mk_raw_worker("byteSwap#"), worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        let start = asm.find("\n.Lg").expect("generated function label");
+        let end = asm[start..].find("hsc_code_end:").map(|i| start + i).unwrap_or(asm.len());
+        let body = &asm[start..end];
+        assert!(!body.contains("hsc_prim"), "bit scans should not call hsc_prim:\n{body}");
+        assert!(body.contains("bsrq "), "expected inline bsrq for clz#:\n{body}");
+        assert!(body.contains("xorq $63, "), "expected xorq $63 for clz#:\n{body}");
+        assert!(body.contains("bsfq "), "expected inline bsfq for ctz#:\n{body}");
+        assert!(body.contains("bswapq "), "expected inline bswapq for byteSwap#:\n{body}");
     }
 }
 
