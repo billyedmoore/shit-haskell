@@ -1739,24 +1739,33 @@ fn specialise_local_dict_funs(c: &mut Core, globals: &HashSet<String>, arity: &H
     }
     /// A value whose sharing costs nothing: after lets of dictionaries (or of functions), a
     /// lambda, a variable, a literal, or a global applied to fewer arguments than its definition
-    /// takes (a partial application: ShellCheck's local parsers, `try p`, `p >>= k`, are these).
-    /// Building it does no work beyond allocating it, as GHC's values (`exprIsHNF`).
+    /// takes (a partial application: ShellCheck's local parsers, `try p`, `p >>= k`, are these),
+    /// each argument (and each field of a dictionary) a value by the same test. Building it does
+    /// no work beyond allocating it, as GHC's values (`exprIsHNF`): `add2 (tick n)` is not one,
+    /// since sharing it would share `tick n`.
     fn function_value(e: &Core, arity: &HashMap<String, usize>) -> bool {
+        /// A head applied to arguments that are all values.
+        fn args_values<'a>(mut e: &'a Core, arity: &HashMap<String, usize>) -> (&'a Core, usize, bool) {
+            let mut nargs = 0;
+            let mut ok = true;
+            while let Core::App(g, a) = e {
+                nargs += 1;
+                ok &= function_value(a, arity);
+                e = g;
+            }
+            (e, nargs, ok)
+        }
         match e {
             Core::Lam(..) | Core::Var(_) | Core::Lit(_) => true,
             Core::App(..) => {
-                let mut nargs = 0;
-                let mut h = e;
-                while let Core::App(g, _) = h {
-                    nargs += 1;
-                    h = g;
-                }
-                matches!(h, Core::Var(f) if arity.get(f).is_some_and(|&n| nargs < n))
+                let (h, nargs, ok) = args_values(e, arity);
+                ok && matches!(h, Core::Var(f) if arity.get(f).is_some_and(|&n| nargs < n))
             }
-            Core::Con(k, _) => is_dict_con(k),
+            Core::Con(k, fields) => is_dict_con(k) && fields.iter().all(|f| function_value(f, arity)),
             // Lets of dictionaries or of such values: no data that sharing would keep alive.
             Core::Let(bs, body) => {
-                bs.iter().all(|(_, r)| is_dict_rhs(r) || function_value(r, arity)) && function_value(body, arity)
+                bs.iter().all(|(_, r)| (is_dict_rhs(r) && args_values(r, arity).2) || function_value(r, arity))
+                    && function_value(body, arity)
             }
             // A field selected from a dictionary (`case dg of D:Monad .. -> \x -> ..`).
             Core::Case(s, _, alts) => {
@@ -13438,6 +13447,12 @@ mod rule_tests {
         assert_eq!(specialise_local_dict_funs(&mut partial, &globals, &arity), 1);
         let mut saturated = prog(app(app(v("T.mk"), v("dg%1")), Core::Lit(Lit::Int(1))));
         assert_eq!(specialise_local_dict_funs(&mut saturated, &globals, &arity), 0);
+        // A partial application whose argument is work (`add2 (tick n)`): sharing it would share
+        // that work. Left alone; with a partial application as its argument, taken.
+        let mut work_arg = prog(app(v("T.mk"), app(app(v("T.mk"), v("dg%1")), Core::Lit(Lit::Int(1)))));
+        assert_eq!(specialise_local_dict_funs(&mut work_arg, &globals, &arity), 0);
+        let mut value_arg = prog(app(v("T.mk"), app(v("T.mk"), v("dg%1"))));
+        assert_eq!(specialise_local_dict_funs(&mut value_arg, &globals, &arity), 1);
         // A data constructor bound before it is not a dictionary: left alone.
         let mut data = prog(Core::Let(vec![("xs".into(), Core::Con("T.Cons".into(), vec![Core::Lit(Lit::Int(1))]))], Box::new(app(v("T.mk"), v("xs")))));
         assert_eq!(specialise_local_dict_funs(&mut data, &globals, &arity), 0);
