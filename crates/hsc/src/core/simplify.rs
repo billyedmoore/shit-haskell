@@ -4573,6 +4573,33 @@ impl Simp<'_> {
                     self.changed = true;
                     return;
                 }
+                // Exhaustive multi-alternative case whose arms all return the same atom (not bound
+                // by any pattern): collapse to a single default arm so dead/evaluated scrutinees
+                // disappear (e.g. after pushing `integerToInt` into `integerFromWord#`).
+                if let Core::Case(_, _, alts) = c {
+                    if alts.len() > 1 && alts.iter().any(|a| matches!(a, Alt::Default(_))) {
+                        let same_atom = match alts.first().map(|a| match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
+                        }) {
+                            Some(first) if is_atom(first) => {
+                                let ok = alts.iter().all(|a| match a {
+                                    Alt::Con(_, vars, b) => {
+                                        b == first && !matches!(first, Core::Var(v) if vars.iter().any(|x| x == v))
+                                    }
+                                    Alt::Lit(_, b) | Alt::Default(b) => b == first,
+                                });
+                                ok.then(|| first.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(atom) = same_atom {
+                            *alts = vec![Alt::Default(atom)];
+                            self.changed = true;
+                            self.expr(c);
+                            return;
+                        }
+                    }
+                }
                 // `case v as b of _ -> body` is redundant when `body` immediately forces `v` (or
                 // `b`) before any other demand (e.g. from `I#`/`C#` pattern matching wrapping a
                 // strict primitive such as `(I# x) == (I# y) = tagToEnum# (x ==# y)`).
@@ -4591,31 +4618,46 @@ impl Simp<'_> {
                 }
             }
             // Representation identities (Int# and Word# share it; Core is untyped, so coercions
-            // are nothing), and Integer conversions of small literals and of `IS`.
+            // are nothing), and Integer conversions of small literals, `IS`, `intToInteger`,
+            // `integerFromWord#`, and additions/subtractions of multiples of 2^64.
             Core::Prim(p, args)
                 if args.len() == 1
                     && matches!(p.as_str(), "int2Word#" | "word2Int#" | "integerToInt" | "integerToWord" | "unsafeCoerce" | "unsafeCoerce#" | "coerce") =>
             {
                 self.expr_with_eval(&mut args[0], true);
                 let integer = p.starts_with("integer");
-                if integer && matches!(&args[0], Core::Case(_, _, alts) if matches!(&alts[..], [Alt::Default(_)])) {
-                    let Core::Prim(p, mut args) = take(c) else { unreachable!() };
-                    let Core::Case(s, b, mut alts) = args.pop().unwrap() else { unreachable!() };
-                    let Some(Alt::Default(inner)) = alts.pop() else { unreachable!() };
-                    *c = Core::Case(s, b, vec![Alt::Default(Core::Prim(p, vec![inner]))]);
-                    self.changed = true;
-                    self.expr(c);
-                    return;
+                if integer {
+                    let push_case = match &args[0] {
+                        Core::Case(_, _, alts) if matches!(&alts[..], [Alt::Default(_)]) => true,
+                        Core::Case(_, _, alts) if !alts.is_empty() => alts.iter().all(|a| {
+                            let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                            can_fold_integer_to_word64(b)
+                        }),
+                        _ => false,
+                    };
+                    if push_case {
+                        let Core::Prim(p, mut args) = take(c) else { unreachable!() };
+                        let Core::Case(s, b, mut alts) = args.pop().unwrap() else { unreachable!() };
+                        for a in &mut alts {
+                            let (Alt::Con(_, _, body) | Alt::Lit(_, body) | Alt::Default(body)) = a;
+                            let inner = take(body);
+                            *body = Core::Prim(p.clone(), vec![inner]);
+                        }
+                        *c = Core::Case(s, b, alts);
+                        self.changed = true;
+                        self.expr(c);
+                        return;
+                    }
                 }
-                let folded = match &mut args[0] {
-                    _ if !integer => Some(take(&mut args[0])),
-                    Core::Lit(Lit::Integer(t)) => t.parse::<i64>().ok().map(|i| Core::Lit(Lit::Int(i))),
-                    Core::Con(k, fields) if k == "GHC.Num.Integer.IS" && fields.len() == 1 => fields.pop(),
-                    _ => None,
+                let folded = if !integer {
+                    Some(take(&mut args[0]))
+                } else {
+                    fold_integer_to_word64(&mut args[0], p)
                 };
                 if let Some(f) = folded {
                     *c = f;
                     self.changed = true;
+                    self.expr(c);
                 }
             }
             Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
@@ -7204,6 +7246,68 @@ fn is_total_prim_op(p: &str, args: &[Core]) -> bool {
 /// A primitive without effects that cannot fail, on atoms: its result unused, it can go.
 fn is_total_prim(p: &str, args: &[Core]) -> bool {
     is_total_prim_op(p, args) && args.iter().all(is_atom)
+}
+
+fn is_safe_integer_value(e: &Core) -> bool {
+    match e {
+        Core::Lit(Lit::Integer(_)) => true,
+        Core::Var(v) => v == "GHC.Num.Integer.integerOne" || v == "GHC.Num.Integer.integerZero",
+        Core::Con(k, fields) => k == "GHC.Num.Integer.IS" && fields.len() == 1 && is_atom(&fields[0]),
+        Core::Prim(p, args) => p == "intToInteger" && args.len() == 1 && is_atom(&args[0]),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a non-bottom `Integer` guaranteed to be congruent to `0 (mod 2^64)`.
+fn is_zero_mod_2_64(e: &Core) -> bool {
+    matches!(
+        e,
+        Core::Prim(sh, args)
+            if sh == "integerShiftL"
+                && matches!(&args[..], [base, Core::Lit(Lit::Int(n))] if *n >= 64 && is_safe_integer_value(base))
+    )
+}
+
+fn can_fold_integer_to_word64(e: &Core) -> bool {
+    match e {
+        Core::Lit(Lit::Integer(t)) => t.parse::<i64>().is_ok(),
+        Core::Con(k, fields) => k == "GHC.Num.Integer.IS" && fields.len() == 1,
+        Core::Prim(p, args) if p == "intToInteger" && args.len() == 1 => true,
+        Core::App(f, _) => matches!(&**f, Core::Var(v) if v == "GHC.Num.Integer.integerFromWord#"),
+        Core::Prim(p, args) if (p == "integerAdd" || p == "integerSub") && args.len() == 2 => {
+            is_zero_mod_2_64(&args[1]) || (p == "integerAdd" && is_zero_mod_2_64(&args[0]))
+        }
+        _ => false,
+    }
+}
+
+/// Folds `integerToInt` / `integerToWord` (low 64 bits) applied to `e` when `e` is an `Int#`/`Word#`
+/// round-trip (`intToInteger`, `IS`, `integerFromWord#`, literal) or shifts by `>= 64` bits.
+fn fold_integer_to_word64(e: &mut Core, outer_prim: &str) -> Option<Core> {
+    match e {
+        Core::Lit(Lit::Integer(t)) => t.parse::<i64>().ok().map(|i| Core::Lit(Lit::Int(i))),
+        Core::Con(k, fields) if k == "GHC.Num.Integer.IS" && fields.len() == 1 => fields.pop(),
+        Core::Prim(p, args) if p == "intToInteger" && args.len() == 1 => args.pop(),
+        Core::App(f, a) if matches!(&**f, Core::Var(v) if v == "GHC.Num.Integer.integerFromWord#") => {
+            Some(take(a))
+        }
+        Core::Prim(p, args) if (p == "integerAdd" || p == "integerSub") && args.len() == 2 => {
+            if is_zero_mod_2_64(&args[1]) {
+                Some(
+                    fold_integer_to_word64(&mut args[0], outer_prim)
+                        .unwrap_or_else(|| Core::Prim(outer_prim.to_string(), vec![take(&mut args[0])])),
+                )
+            } else if p == "integerAdd" && is_zero_mod_2_64(&args[0]) {
+                Some(
+                    fold_integer_to_word64(&mut args[1], outer_prim)
+                        .unwrap_or_else(|| Core::Prim(outer_prim.to_string(), vec![take(&mut args[1])])),
+                )
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Maximum Core node size of an expression eligible for speculation.
@@ -14369,4 +14473,54 @@ mod rule_tests {
             "expected T.slow to be rewritten by phase-2 rule in specialised copy: {rendered}"
         );
     }
+
+    #[test]
+    fn integer_to_int_folds_round_trips_and_word_to_int_conversion() {
+        let lam = |x: &str, b: Core| Core::Lam(x.into(), Box::new(b));
+        let prim = |p: &str, args: Vec<Core>| Core::Prim(p.into(), args);
+        // Expanded `fromIntegral :: Word -> Int` via `integerFromWord#`:
+        // `case >=# w 0# as u of _ -> integerToInt (case u of { 1# -> intToInteger w; _ -> integerAdd (intToInteger w) (integerShiftL integerOne 64#) })`
+        let word_to_int = |shift_bits: i64| {
+            lam(
+                "w",
+                Core::Case(
+                    Box::new(prim(">=#", vec![v("w"), Core::Lit(Lit::Int(0))])),
+                    "u".into(),
+                    vec![Alt::Default(prim(
+                        "integerToInt",
+                        vec![Core::Case(
+                            Box::new(v("u")),
+                            "b".into(),
+                            vec![
+                                Alt::Lit(Lit::Int(1), prim("intToInteger", vec![v("w")])),
+                                Alt::Default(prim(
+                                    "integerAdd",
+                                    vec![
+                                        prim("intToInteger", vec![v("w")]),
+                                        prim(
+                                            "integerShiftL",
+                                            vec![v("GHC.Num.Integer.integerOne"), Core::Lit(Lit::Int(shift_bits))],
+                                        ),
+                                    ],
+                                )),
+                            ],
+                        )],
+                    ))],
+                ),
+            )
+        };
+        let mut binds = vec![
+            TopBind { name: "T.fromWord64".into(), body: word_to_int(64) },
+            TopBind { name: "T.fromWord63".into(), body: word_to_int(63) },
+            TopBind {
+                name: "T.fromInt".into(),
+                body: lam("x", prim("integerToInt", vec![prim("intToInteger", vec![v("x")])])),
+            },
+        ];
+        simplify(&mut binds);
+        assert_eq!(binds[0].body, lam("w", v("w")), "Word->Int via 2^64 should collapse to identity");
+        assert_ne!(binds[1].body, lam("w", v("w")), "shift by < 64 must not be dropped");
+        assert_eq!(binds[2].body, lam("x", v("x")), "integerToInt (intToInteger x) should collapse to x");
+    }
 }
+
