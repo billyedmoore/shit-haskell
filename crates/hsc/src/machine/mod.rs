@@ -4,6 +4,7 @@
 //! The record's first words are read and written by generated code; their offsets are fixed by
 //! `native::codegen::mach` (see NATIVE.md).
 
+pub mod caf;
 pub mod conc;
 pub mod entry;
 pub mod gc;
@@ -32,6 +33,9 @@ const NURSERY_MAX_WORDS: usize = 1 << 22;
 const REM_WORDS: usize = 1 << 12;
 /// Argument slots of the record (primitive operations take their arguments here).
 pub const ARG_SLOTS: usize = 16;
+
+// Generated code writes `resume` at this offset (`native::codegen::mach::RESUME`).
+const _: () = assert!(std::mem::offset_of!(Machine, resume) == crate::native::codegen::mach::RESUME as usize);
 
 /// The machine record. The first fields are the layout generated code uses.
 #[repr(C)]
@@ -69,7 +73,16 @@ pub struct Machine {
     /// only, so a minor collection does not walk them (read by `hsc_clean_ret` at fixed offsets).
     pub clean_slot: Word,
     pub clean_ret: Word,
+    /// Where the generated code that last called the runtime resumes (written by the `*_rt`
+    /// stubs, `mach::RESUME`): code that can still run, for the collection of CAFs (`caf`).
+    pub resume: Word,
     // Runtime-only state from here on.
+    /// The resume addresses of the code waiting on nested runs (`force`, `apply_nested`).
+    pub resume_stack: Vec<Word>,
+    /// The collection of CAFs: the program's tables and the state of a collection.
+    pub cafs: caf::Cafs,
+    /// The next collection is a major one (`performMajorGC`).
+    pub force_major: bool,
     /// The remembered set: old objects that may point into the nursery (roots of a minor
     /// collection), filled from `rem_buf`'s start up to `rem_ptr`.
     pub rem_buf: Vec<Word>,
@@ -233,6 +246,10 @@ impl Machine {
             rem_end,
             clean_slot: 0,
             clean_ret: 0,
+            resume: 0,
+            resume_stack: Vec::new(),
+            cafs: caf::Cafs::default(),
+            force_major: false,
             rem_buf,
             heap,
             stack: Vec::new(),
@@ -495,14 +512,37 @@ impl Machine {
                 self.selectors = gc::SelectorTable::new(&entries);
             }
         }
+        let generational = self.heap.generational;
+        let used = ((self.hp - self.heap.nursery) / 8) as usize;
+        let budget = (self.heap.old_target * 8).max(64 << 20);
+        // A major collection when the old generation may outgrow its target with this one's
+        // promotions, when much was pinned (only a major collection frees pinned objects), and
+        // for a request larger than the nursery (which empties the survivors too, so that the
+        // young generation can be resized below).
+        let major = !generational
+            || std::mem::take(&mut self.force_major)
+            || self.heap.pinned_since_gc > budget
+            || need > self.heap.nursery_max / 2
+            || self.heap.old_words() + used + self.heap.surv_used > self.heap.old_target;
+        // A major collection keeps a collectable global only while code that can run lists it
+        // (`caf`): their slots are not roots, and the code addresses that can run are gathered.
+        let cafs = major && self.cafs.on;
+        let mut codes: Vec<Word> = Vec::new();
         // Roots: the globals, the record's arguments and registers, the exception, the stable
         // pointers, and the stack (walked from sp, last).
         // The buffer is kept between collections: a deep stack gives millions of roots.
         let mut locs = std::mem::take(&mut self.root_buf);
         locs.clear();
         for i in 0..self.prog.nglobals {
+            if cafs && self.cafs.coll[i] {
+                continue;
+            }
             // SAFETY: the globals table has one slot per global, allocated with the machine.
             locs.push(unsafe { self.globals.add(i) });
+        }
+        if cafs {
+            codes.push(self.resume);
+            codes.extend_from_slice(&self.resume_stack);
         }
         for a in self.args.iter_mut() {
             locs.push(a as *mut Word);
@@ -521,7 +561,7 @@ impl Machine {
             locs.push(t as *mut Word);
             locs.push(v as *mut Word);
         }
-        self.coros.roots(&mut locs);
+        self.coros.roots(&mut locs, cafs.then_some(&mut codes));
         self.sched.roots(&mut |v: &mut Word| locs.push(v as *mut Word));
         for v in self.named.values_mut() {
             locs.push(v as *mut Word);
@@ -529,11 +569,10 @@ impl Machine {
         // In a generational heap, the frames below the barrier (`clean_slot`) are not walked.
         // After the collection, the barrier moves up to the first of the places the walk found
         // below which every slot it walked refers to an old object.
-        let generational = self.heap.generational;
         let (old_slot, old_ret) = (self.clean_slot, self.clean_ret);
         let mut split = Split { depth: CLEAN_DEPTH, last: 0, places: Vec::new() };
         let stack_start = locs.len();
-        stack_walk(self.sp, self.top, &mut locs, old_slot, (0, 0), generational.then_some(&mut split));
+        stack_walk(self.sp, self.top, &mut locs, old_slot, (0, 0), generational.then_some(&mut split), cafs.then_some(&mut codes));
         let stack_end = locs.len();
         let new_slot;
         // A shallow stack gets no barrier: walking it costs little.
@@ -544,7 +583,6 @@ impl Machine {
         let below = split.places.first().map_or(stack_end, |&(_, at)| at);
         // The collector updates the root locations in place.
         let roots = &locs[..];
-        let used = ((self.hp - self.heap.nursery) / 8) as usize;
         if alloc_census::on() {
             // The nursery holds every small object allocated since the last collection.
             alloc_census::tally(self, self.heap.nursery, self.hp);
@@ -558,15 +596,6 @@ impl Machine {
         let n = self.rem_count();
         let remembered: Vec<Word> = self.rem_buf[1..n].to_vec();
         let mut still_young = Vec::new();
-        let budget = (self.heap.old_target * 8).max(64 << 20);
-        // A major collection when the old generation may outgrow its target with this one's
-        // promotions, when much was pinned (only a major collection frees pinned objects), and
-        // for a request larger than the nursery (which empties the survivors too, so that the
-        // young generation can be resized below).
-        let major = !generational
-            || self.heap.pinned_since_gc > budget
-            || need > self.heap.nursery_max / 2
-            || self.heap.old_words() + used + self.heap.surv_used > self.heap.old_target;
         let words = self.heap.nursery_words;
         if !major {
             // SAFETY: roots are live, writable slots outside the heap. The write barrier
@@ -595,11 +624,17 @@ impl Machine {
         } else {
             // A major collection walks the whole stack, the frames below the barrier too.
             if old_slot != 0 {
-                stack_walk(old_slot, 0, &mut locs, 0, (old_slot, old_ret), None);
+                stack_walk(old_slot, 0, &mut locs, 0, (old_slot, old_ret), None, cafs.then_some(&mut codes));
             }
+            let caf = cafs.then(|| gc::CafRun { cafs: &mut self.cafs, globals: self.globals, codes: std::mem::take(&mut codes) });
             // SAFETY: the mutator is stopped and all root locations are live, writable slots
             // outside the heap for the duration of the collection.
-            unsafe { gc::collect_with_selectors(&mut self.heap, &locs, need, used, &self.selectors) };
+            unsafe { gc::collect_with_selectors(&mut self.heap, &locs, need, used, &self.selectors, caf) };
+            if let Some(t) = self.cafs.trace.as_ref() {
+                for &(g, code) in t {
+                    eprintln!("caf keep {} via {} ({code:#x})", self.body_name(self.cafs.global_code(g)), self.body_name(code));
+                }
+            }
             self.heap.surv_used = 0;
             still_young.clear();
             // Every object is old now.
@@ -828,7 +863,12 @@ pub(crate) fn frame_word(ret: Word, back: Word) -> Word {
 
 /// the return addresses (see `native::codegen::frame`). A stop frame links to the outer stack.
 pub fn stack_roots(sp: Word, top: Word, out: &mut Vec<*mut Word>) {
-    stack_walk(sp, top, out, 0, (0, 0), None);
+    stack_walk(sp, top, out, 0, (0, 0), None, None);
+}
+
+/// As `stack_roots`, also pushing every frame's return address to `codes`.
+pub fn stack_roots_codes(sp: Word, top: Word, out: &mut Vec<*mut Word>, codes: Option<&mut Vec<Word>>) {
+    stack_walk(sp, top, out, 0, (0, 0), None, codes);
 }
 
 /// Words of the stack, at least, above the clean-stack barrier and between its places, and that
@@ -962,7 +1002,10 @@ impl Machine {
 /// As `stack_roots`, stopping at the return-address slot `stop` (when not 0), and with the return
 /// address `real.1` in place of the one at slot `real.0`. With `split`, places for the barrier are
 /// looked for.
-fn stack_walk(sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (Word, Word), mut split: Option<&mut Split>) {
+fn stack_walk(
+    sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (Word, Word), mut split: Option<&mut Split>,
+    mut codes: Option<&mut Vec<Word>>,
+) {
     use crate::native::codegen::frame;
     let mut p = sp;
     let mut top = top;
@@ -990,6 +1033,9 @@ fn stack_walk(sp: Word, top: Word, out: &mut Vec<*mut Word>, stop: Word, real: (
         let ret = if p == real.0 { real.1 } else { unsafe { *(p as *const Word) } };
         if ret == 0 {
             break;
+        }
+        if let Some(c) = codes.as_deref_mut() {
+            c.push(ret);
         }
         if let Some(s) = split.as_deref_mut() {
             if sized && depth >= s.last + s.depth {

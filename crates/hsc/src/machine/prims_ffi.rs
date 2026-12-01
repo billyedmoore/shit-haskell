@@ -338,7 +338,9 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             ret_int(m, pid as i64)
         }
         // System.Mem: a collection now.
+        // (GHC's `performGC` is a major collection too.)
         "performGC" | "performMajorGC" | "performBlockingMajorGC" => {
+            m.force_major = true;
             m.collect(0);
             let u = unit(m);
             state_pair(m, u)
