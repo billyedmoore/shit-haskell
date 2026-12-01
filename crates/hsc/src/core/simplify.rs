@@ -99,6 +99,14 @@ pub fn simplify_whole_program(binds: &mut Vec<TopBind>) {
 }
 
 fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
+    // Before inlining, while a constant built from literals is still a call of the function
+    // that builds it (`mkRegex "..."`). HSC_NO_FLOAT: without it (to compare).
+    if whole_program && std::env::var_os("HSC_NO_FLOAT").is_none() {
+        let n = float_closed_constants(binds);
+        if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
+            eprintln!("float: {n} constants floated");
+        }
+    }
     let mut float_budget = usize::MAX;
     float_closed_dicts(binds, 0, &mut float_budget);
     tie_dict_builder_knots(binds);
@@ -1622,6 +1630,176 @@ fn specialise_dict_args(
     binds.extend(made);
     binds.extend(ctx.new_markers);
     changed
+}
+
+/// Full laziness for constants built from literals: a closed call inside a function, such as
+/// ShellCheck's `where re = mkRegex "^-[eEsn]+$"`, is floated to a top-level constant of its own
+/// (`owner%cf1`), so it is built once, as GHC's float-out does, instead of at every call.
+///
+/// hsc never frees a top-level constant (a CAF is a permanent root), so only expressions whose
+/// value is bounded by the program text are floated (`literal_driven`): a saturated call of a
+/// global function that mentions a string literal, whose leaves are literals (integers of at
+/// most 1024 in magnitude), globals (already permanent) and variables bound inside it, with no
+/// local `let` or `case` (no local knot such as `xs = 1 : xs`), and no call of a function
+/// that builds an unbounded structure from a small one (`enumFrom`, `iterate`, `repeat`,
+/// `cycle`), performs effects (`unsafePerformIO`) or fails (`error`). Its value is then a fixed
+/// function of literals: GHC keeps it as long as the function it came from is reachable, which
+/// for most programs is the whole run; hsc keeps it to the end. Returns the constants made.
+fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
+    const MAX_INT: i64 = 1024;
+    const MAX_NODES: usize = 2000;
+    fn last(name: &str) -> &str {
+        name.rsplit_once('.').map_or(name, |(_, n)| n)
+    }
+    fn denied(name: &str) -> bool {
+        let n = last(name);
+        let n = n.split('%').next().unwrap_or(n);
+        matches!(
+            n,
+            "enumFrom" | "enumFromThen" | "iterate" | "iterate'" | "repeat" | "cycle" | "unsafePerformIO"
+                | "unsafeDupablePerformIO" | "unsafeInterleaveIO" | "unsafeDupableInterleaveIO" | "error"
+                | "errorWithoutStackTrace" | "undefined" | "throw" | "fix"
+        )
+            // `[1 ..]` reaches here as an `Enum` instance's method (`$fEnumInt_8%mi..`), named
+            // without the method: no `Enum` instance member is floated.
+            || n.starts_with("$fEnum")
+            || n.starts_with("$cenumFrom")
+            || is_cold_error_fn(name)
+            || diverging_error_arity(name).is_some()
+    }
+    struct Env<'a> {
+        globals: &'a HashSet<String>,
+        arity: &'a HashMap<String, usize>,
+    }
+    /// A global by name and not bound around the candidate: a recursive group's carrier binds
+    /// its members locally under the members' global names (`ShellCheck.Parser.readNormalishWord`
+    /// inside `readConditionContents$grp` is the group's own, not the global wrapper).
+    fn global(v: &str, env: &Env, scope: &[String]) -> bool {
+        env.globals.contains(v) && !scope.iter().any(|s| s == v)
+    }
+    /// Whether `e` is built from literals and globals only (see above); `bound`: the variables
+    /// bound inside the candidate; `strings`: whether a string literal was seen.
+    fn literal_driven(e: &Core, env: &Env, scope: &[String], bound: &mut Vec<String>, strings: &mut bool) -> bool {
+        match e {
+            Core::Lit(l) => match l {
+                Lit::Int(n) => n.unsigned_abs() <= MAX_INT as u64,
+                Lit::Integer(n) => n.parse::<i64>().map_or(false, |n| n.unsigned_abs() <= MAX_INT as u64),
+                Lit::Str(_) => {
+                    *strings = true;
+                    true
+                }
+                Lit::Char(_) | Lit::Double(_) | Lit::Frac(_) => true,
+                Lit::Addr(_) => false,
+            },
+            Core::Var(v) => bound.iter().any(|b| b == v) || global(v, env, scope) && !denied(v),
+            Core::App(f, a) => literal_driven(f, env, scope, bound, strings) && literal_driven(a, env, scope, bound, strings),
+            Core::Lam(x, b) => {
+                bound.push(x.clone());
+                let ok = literal_driven(b, env, scope, bound, strings);
+                bound.pop();
+                ok
+            }
+            Core::Con(_, args) => args.iter().all(|a| literal_driven(a, env, scope, bound, strings)),
+            Core::Let(..) | Core::Case(..) | Core::Prim(..) | Core::Fail(_) => false,
+        }
+    }
+    /// A call worth floating: of a global function, with at least as many arguments as its
+    /// definition's parameters (so the constant is its result, not a partial application).
+    fn candidate(e: &Core, env: &Env, scope: &[String]) -> bool {
+        let mut nargs = 0;
+        let mut h = e;
+        while let Core::App(f, _) = h {
+            nargs += 1;
+            h = f;
+        }
+        let Core::Var(f) = h else { return false };
+        // A head defined without parameters (`showString = (++)`) has an unknown arity: the call
+        // may be a partial application, which is cheap to build and better left to inlining.
+        let arity = env.arity.get(f).copied().unwrap_or(0);
+        if nargs == 0 || !global(f, env, scope) || arity == 0 || nargs < arity {
+            return false;
+        }
+        if size(e, MAX_NODES + 1) > MAX_NODES {
+            return false;
+        }
+        let mut strings = false;
+        literal_driven(e, env, scope, &mut Vec::new(), &mut strings) && strings
+    }
+    fn go(e: &mut Core, env: &Env, scope: &mut Vec<String>, under_lam: bool, owner: &str, n: &mut usize, out: &mut Vec<TopBind>) {
+        if under_lam && matches!(e, Core::App(..)) && candidate(e, env, scope) {
+            *n += 1;
+            let name = format!("{owner}%cf{n}");
+            if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
+                let shown: String = super::pretty::show(e).chars().take(200).collect();
+                eprintln!("float: {name} = {shown}");
+            }
+            out.push(TopBind { name: name.clone(), body: std::mem::replace(e, Core::Var(name)) });
+            return;
+        }
+        match e {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                go(f, env, scope, under_lam, owner, n, out);
+                go(a, env, scope, under_lam, owner, n, out);
+            }
+            Core::Lam(x, b) => {
+                scope.push(x.clone());
+                go(b, env, scope, true, owner, n, out);
+                scope.pop();
+            }
+            Core::Let(bs, b) => {
+                let depth = scope.len();
+                scope.extend(bs.iter().map(|(x, _)| x.clone()));
+                for (_, r) in bs.iter_mut() {
+                    go(r, env, scope, under_lam, owner, n, out);
+                }
+                go(b, env, scope, under_lam, owner, n, out);
+                scope.truncate(depth);
+            }
+            Core::Case(s, cb, alts) => {
+                go(s, env, scope, under_lam, owner, n, out);
+                scope.push(cb.clone());
+                for a in alts {
+                    match a {
+                        Alt::Con(_, xs, b) => {
+                            let depth = scope.len();
+                            scope.extend(xs.iter().cloned());
+                            go(b, env, scope, under_lam, owner, n, out);
+                            scope.truncate(depth);
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => go(b, env, scope, under_lam, owner, n, out),
+                    }
+                }
+                scope.pop();
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| go(a, env, scope, under_lam, owner, n, out)),
+        }
+    }
+    let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
+    let arity: HashMap<String, usize> = binds
+        .iter()
+        .map(|b| {
+            let mut k = 0;
+            let mut c = &b.body;
+            while let Core::Lam(_, inner) = c {
+                k += 1;
+                c = inner;
+            }
+            (b.name.clone(), k)
+        })
+        .collect();
+    let env = Env { globals: &globals, arity: &arity };
+    let mut out = Vec::new();
+    for b in binds.iter_mut() {
+        if is_rule_binding(&b.name) {
+            continue;
+        }
+        let mut n = 0;
+        go(&mut b.body, &env, &mut Vec::new(), false, &b.name, &mut n, &mut out);
+    }
+    let made = out.len();
+    binds.extend(out);
+    made
 }
 
 /// The globals that can reach themselves through the calls of global bindings (the members of
@@ -13401,6 +13579,48 @@ mod rule_tests {
             let records = binds.iter().filter(|b| b.name.starts_with("Main.main%dict_") && matches!(b.body, Core::Con(..))).count();
             assert!(records <= MAX_NEW_EVIDENCE, "{records}");
             assert!(binds.iter().filter(|b| b.name.starts_with("T.f%dspec")).count() <= 64 + 4);
+        }
+    }
+
+    #[test]
+    fn closed_constants_built_from_literals_float_to_top_level() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let s = |t: &str| Core::Lit(Lit::Str(t.into()));
+        let lam = |x: &str, b: Core| Core::Lam(x.into(), Box::new(b));
+        let base = || vec![
+            TopBind { name: "T.mk".into(), body: lam("p", v("p")) },
+            TopBind { name: "T.two".into(), body: lam("a", lam("b", v("a"))) },
+            TopBind { name: "T.use".into(), body: lam("r", lam("x", v("x"))) },
+            TopBind { name: "GHC.Internal.Enum.enumFrom".into(), body: lam("d", lam("n", v("n"))) },
+            TopBind { name: "GHC.Internal.Enum.$fEnumInt_8%mi%1".into(), body: lam("n", v("n")) },
+        ];
+        let floated = |body: Core| {
+            let mut binds = base();
+            binds.push(TopBind { name: "T.f".into(), body });
+            let n = float_closed_constants(&mut binds);
+            (n, binds)
+        };
+        // `\x -> use (mk "lit") x`: built once, as `T.f%cf1`.
+        let (n, binds) = floated(lam("x", app(app(v("T.use"), app(v("T.mk"), s("^a+$"))), v("x"))));
+        assert_eq!(n, 1);
+        let f = binds.iter().find(|b| b.name == "T.f").unwrap();
+        assert_eq!(f.body, lam("x", app(app(v("T.use"), v("T.f%cf1")), v("x"))));
+        assert_eq!(binds.iter().find(|b| b.name == "T.f%cf1").unwrap().body, app(v("T.mk"), s("^a+$")));
+        // Not floated: a free local, no string literal, a partial application, an unbounded
+        // producer, a large integer, a call not under a lambda, and a head bound locally under a
+        // global's name (a recursive group's member).
+        for body in [
+            lam("x", app(app(v("T.two"), s("a")), v("x"))),
+            lam("x", app(app(v("T.use"), app(v("T.mk"), Core::Lit(Lit::Int(3)))), v("x"))),
+            lam("x", app(app(v("T.use"), app(v("T.two"), s("a"))), v("x"))),
+            lam("x", app(app(v("T.use"), app(app(v("GHC.Internal.Enum.enumFrom"), v("T.mk")), s("a"))), v("x"))),
+            lam("x", app(app(v("T.use"), app(app(v("T.two"), s("a")), app(v("GHC.Internal.Enum.$fEnumInt_8%mi%1"), Core::Lit(Lit::Int(1))))), v("x"))),
+            lam("x", app(app(v("T.use"), app(app(v("T.two"), s("a")), Core::Lit(Lit::Int(1 << 20)))), v("x"))),
+            app(v("T.mk"), s("a")),
+            lam("x", Core::Let(vec![("T.mk".into(), lam("p", v("x")))], Box::new(app(v("T.mk"), s("a"))))),
+        ] {
+            let (n, _) = floated(body.clone());
+            assert_eq!(n, 0, "{}", super::super::pretty::show(&body));
         }
     }
 
