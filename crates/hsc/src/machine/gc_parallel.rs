@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use super::{heap, kind, pool, space, CafRef, Heap, Notes, SelectorTable, Word};
+use super::{heap, kind, pool, space, CafRef, Heap, MinorRoute, Notes, SelectorTable, Word};
 use super::{R_LARGE, R_NONE, R_OLD, R_PIN, THUNK1_HDR};
 
 pub(super) fn workers_for(words: usize) -> usize {
@@ -54,6 +54,7 @@ struct Shared<'a> {
     base: Word,
     bytes: Word,
     route: [u8; 16],
+    minor: MinorRoute,
     selectors: &'a SelectorTable,
     work: Mutex<Work>,
     ready: Condvar,
@@ -131,8 +132,11 @@ impl Shared<'_> {
         }
     }
 
-    #[inline]
-    fn route(&self, addr: Word) -> u8 {
+    #[inline(always)]
+    fn route<const MINOR: bool>(&self, addr: Word) -> u8 {
+        if MINOR {
+            return self.minor.route(addr);
+        }
         let offset = addr.wrapping_sub(self.base);
         if offset >= self.bytes {
             return R_NONE;
@@ -152,14 +156,18 @@ struct Roots<'a>(&'a [*mut Word], &'a [*mut Word]);
 unsafe impl Sync for Roots<'_> {}
 
 impl Roots<'_> {
-    unsafe fn visit(&self, worker: &mut Worker<'_, '_>, id: usize) {
+    unsafe fn visit<const MINOR: bool>(&self, worker: &mut Worker<'_, '_>, id: usize) {
         for roots in [self.0, self.1] {
             let chunk = roots.len().div_ceil(worker.shared.workers);
             let start = (id * chunk).min(roots.len());
             let end = (start + chunk).min(roots.len());
             for &slot in &roots[start..end] {
                 let slot = AtomicU64::from_ptr(slot);
-                slot.store(worker.evacuate(slot.load(Relaxed), false), Relaxed);
+                let old = slot.load(Relaxed);
+                let new = worker.evacuate::<MINOR>(old, false);
+                if new != old {
+                    slot.store(new, Relaxed);
+                }
             }
         }
     }
@@ -176,11 +184,12 @@ pub(super) struct Young<'a> {
 /// The mutator is stopped. Root slots satisfy the contract on Roots. All in-heap pointers
 /// refer to whole objects. The routes target disjoint from- and to-spaces. Remembered
 /// objects are old and writable.
-pub(super) unsafe fn copy(
+pub(super) unsafe fn copy<const MINOR: bool>(
     heap: &mut Heap,
     roots: &[*mut Word],
     extra: &[*mut Word],
     route: [u8; 16],
+    minor: MinorRoute,
     selectors: &SelectorTable,
     young: Young<'_>,
     team: &pool::Team<'_>,
@@ -196,6 +205,7 @@ pub(super) unsafe fn copy(
         bytes: heap.region.bytes,
         flags: flags.as_slice(),
         route,
+        minor,
         selectors,
         heap: Mutex::new(heap),
         work: Mutex::new(Work { queue: VecDeque::new(), active: workers }),
@@ -223,7 +233,7 @@ pub(super) unsafe fn copy(
             result: Survivors::default(),
             notes: caf.map(|_| Notes::default()),
         };
-        roots.visit(&mut worker, id);
+        roots.visit::<MINOR>(&mut worker, id);
         let chunk = remembered.len().div_ceil(workers);
         let start = (id * chunk).min(remembered.len());
         for &obj in &remembered[start..(start + chunk).min(remembered.len())] {
@@ -232,11 +242,13 @@ pub(super) unsafe fn copy(
             let defer = worker.defer_fields(h);
             if count > 512 {
                 worker.share_large(obj, h, defer);
+            } else if defer {
+                worker.scan_fields::<MINOR, MINOR, true>(obj, obj + 8 * first as Word, count, true);
             } else {
-                worker.scan_fields(obj, obj + 8 * first as Word, count, true, defer);
+                worker.scan_fields::<MINOR, MINOR, false>(obj, obj + 8 * first as Word, count, true);
             }
         }
-        worker.work();
+        worker.work::<MINOR>();
         worker.seal_block();
         let mut survivors = shared.survivors.lock().unwrap();
         survivors.words += worker.result.words;
@@ -263,20 +275,20 @@ struct Worker<'s, 'h> {
 }
 
 impl Worker<'_, '_> {
-    unsafe fn work(&mut self) {
+    unsafe fn work<const MINOR: bool>(&mut self) {
         loop {
             while self.survivor.scan < self.survivor.free || self.old.scan < self.old.free {
                 while self.survivor.scan < self.survivor.free {
                     let obj = self.survivor.scan;
                     let h = *(obj as *const Word);
                     self.survivor.scan += 8 * heap::total_words(h) as Word;
-                    self.scan_object(obj, h, false);
+                    self.scan_object::<MINOR, false>(obj, h);
                 }
                 while self.old.scan < self.old.free {
                     let obj = self.old.scan;
                     let h = *(obj as *const Word);
                     self.old.scan += 8 * heap::total_words(h) as Word;
-                    self.scan_object(obj, h, true);
+                    self.scan_object::<MINOR, true>(obj, h);
                     // Share a wide frontier even when it hasn't filled a block yet.
                     if self.old.free - self.old.scan >= 1024 * 8 {
                         self.old.share_pending(self.shared, true);
@@ -286,24 +298,36 @@ impl Worker<'_, '_> {
             let Some(scan) = self.shared.take() else { break };
             match scan {
                 Scan::Objects { mut start, end, old } => {
-                    while start < end {
-                        let h = *(start as *const Word);
-                        self.scan_object(start, h, old);
-                        start += 8 * heap::total_words(h) as Word;
+                    if old {
+                        while start < end {
+                            let h = *(start as *const Word);
+                            self.scan_object::<MINOR, true>(start, h);
+                            start += 8 * heap::total_words(h) as Word;
+                        }
+                    } else {
+                        while start < end {
+                            let h = *(start as *const Word);
+                            self.scan_object::<MINOR, false>(start, h);
+                            start += 8 * heap::total_words(h) as Word;
+                        }
                     }
                 }
                 Scan::Fields { object, start, count, defer } => {
-                    self.scan_fields(object, start, count, true, defer);
+                    if defer {
+                        self.scan_fields::<MINOR, MINOR, true>(object, start, count, true);
+                    } else {
+                        self.scan_fields::<MINOR, MINOR, false>(object, start, count, true);
+                    }
                 }
             }
         }
     }
 
-    #[inline]
-    unsafe fn evacuate(&mut self, addr: Word, force_old: bool) -> Word {
-        let route = self.shared.route(addr);
+    #[inline(always)]
+    unsafe fn evacuate<const MINOR: bool>(&mut self, addr: Word, force_old: bool) -> Word {
+        let route = self.shared.route::<MINOR>(addr);
         if route > R_OLD {
-            if route == R_LARGE || route == R_PIN {
+            if !MINOR && (route == R_LARGE || route == R_PIN) {
                 self.mark(addr, route);
             }
             return addr;
@@ -314,7 +338,7 @@ impl Worker<'_, '_> {
             return Self::forwarded(header, h);
         }
         if heap::kind_of(h) == kind::IND || h == THUNK1_HDR {
-            if let Some(to) = self.shortcut(addr, h, force_old) {
+            if let Some(to) = self.shortcut::<MINOR>(addr, h, force_old) {
                 let alias = if heap::kind_of(h) == kind::IND { ALIAS_IND } else { ALIAS_SELECTOR };
                 return match header.compare_exchange(h, forwarding(to) | alias, AcqRel, Acquire) {
                     Ok(_) => to,
@@ -348,9 +372,9 @@ impl Worker<'_, '_> {
 
     /// Recover the source layout without following GC shortcuts. The destination of
     /// a real copy has the original header, and an alias records its own original kind.
-    unsafe fn original_header(&self, addr: Word) -> Word {
+    unsafe fn original_header<const MINOR: bool>(&self, addr: Word) -> Word {
         let object = addr as *mut Word;
-        if self.shared.route(addr) > R_OLD {
+        if self.shared.route::<MINOR>(addr) > R_OLD {
             return *object;
         }
         let header = AtomicU64::from_ptr(object);
@@ -368,7 +392,7 @@ impl Worker<'_, '_> {
     /// Resolve against original fields and headers even when another worker has
     /// evacuated them. Only evacuate the terminal object after checking the chain.
     #[cold]
-    unsafe fn shortcut(&mut self, origin: Word, mut h: Word, force_old: bool) -> Option<Word> {
+    unsafe fn shortcut<const MINOR: bool>(&mut self, origin: Word, mut h: Word, force_old: bool) -> Option<Word> {
         let mut addr = origin;
         // Classify the object reached on the last step. Like the serial collector,
         // stop at the limit if another selector would need to be examined.
@@ -382,7 +406,7 @@ impl Worker<'_, '_> {
                     if steps == 16 {
                         return None;
                     }
-                    self.selector_field(addr)
+                    self.selector_field::<MINOR>(addr)
                 }
                 _ => None,
             };
@@ -393,26 +417,26 @@ impl Worker<'_, '_> {
                 // A failed selector lookup after a successful step ends the chain
                 // at that thunk, including ordinary single-capture thunks.
                 let header = AtomicU64::from_ptr(addr as *mut Word);
-                let route = self.shared.route(addr);
+                let route = self.shared.route::<MINOR>(addr);
                 return Some(self.copy_object(addr, header, h, route == R_OLD || force_old));
             };
             if steps == 16 || next == origin || next == addr || next > Word::MAX >> 8 || next & 7 != 0 {
                 return None;
             }
-            let route = self.shared.route(next);
+            let route = self.shared.route::<MINOR>(next);
             if route > R_OLD {
-                if route == R_LARGE || route == R_PIN {
+                if !MINOR && (route == R_LARGE || route == R_PIN) {
                     self.mark(next, route);
                 }
                 return Some(next);
             }
             addr = next;
-            h = self.original_header(addr);
+            h = self.original_header::<MINOR>(addr);
         }
         None
     }
 
-    unsafe fn selector_field(&self, addr: Word) -> Option<Word> {
+    unsafe fn selector_field<const MINOR: bool>(&self, addr: Word) -> Option<Word> {
         let (con, field) = self.shared.selectors.get(*((addr + 8) as *const Word))?;
         let mut scrutinee = *((addr + 16) as *const Word);
         for _ in 0..8 {
@@ -420,7 +444,7 @@ impl Worker<'_, '_> {
                 break;
             }
             let object = scrutinee as *const Word;
-            let h = self.original_header(scrutinee);
+            let h = self.original_header::<MINOR>(scrutinee);
             match heap::kind_of(h) {
                 kind::IND => scrutinee = *object.add(1),
                 kind::CON => {
@@ -569,15 +593,21 @@ impl Worker<'_, '_> {
         }
     }
 
-    #[inline]
-    unsafe fn scan_object(&mut self, addr: Word, h: Word, old: bool) {
-        if let Some(n) = self.notes.as_mut() {
-            if let Some(code) = n.fresh(h, addr as *const Word) {
-                self.reach(code);
+    #[inline(always)]
+    unsafe fn scan_object<const MINOR: bool, const OLD: bool>(&mut self, addr: Word, h: Word) {
+        if !MINOR {
+            if let Some(n) = self.notes.as_mut() {
+                if let Some(code) = n.fresh(h, addr as *const Word) {
+                    self.reach(code);
+                }
             }
         }
         let (first, count) = heap::pointer_fields(h);
-        self.scan_fields(addr, addr + 8 * first as Word, count, old, false);
+        if MINOR && OLD {
+            self.scan_fields::<true, true, false>(addr, addr + 8 * first as Word, count, true);
+        } else {
+            self.scan_fields::<MINOR, false, false>(addr, addr + 8 * first as Word, count, OLD);
+        }
     }
 
     /// The code `code` can run: the slots of the globals its table lists that were not kept yet
@@ -593,27 +623,42 @@ impl Worker<'_, '_> {
         }
         for slot in slots {
             let slot = AtomicU64::from_ptr(slot);
-            slot.store(self.evacuate(slot.load(Relaxed), false), Relaxed);
+            let old = slot.load(Relaxed);
+            let new = self.evacuate::<false>(old, false);
+            if new != old {
+                slot.store(new, Relaxed);
+            }
         }
     }
 
-    #[inline]
-    unsafe fn scan_fields(&mut self, object: Word, start: Word, count: usize, old: bool, defer: bool) {
-        let young = if old { self.shared.young.1 } else { 0 };
+    #[inline(always)]
+    unsafe fn scan_fields<const MINOR: bool, const CHECK_YOUNG: bool, const DEFER: bool>(
+        &mut self,
+        object: Word,
+        start: Word,
+        count: usize,
+        old: bool,
+    ) {
+        let young_lo = self.shared.young.0;
+        let young_len = self.shared.young.1;
         let at = start as *mut Word;
         let mut keep = false;
         for i in 0..count {
             let slot = at.add(i);
             let from = *slot;
-            let to = self.evacuate(from, old);
-            if !defer {
-                *slot = to;
-            } else if from != to {
-                self.result.deferred.push((slot as Word, to));
+            let to = self.evacuate::<MINOR>(from, old);
+            if to != from {
+                if !DEFER {
+                    *slot = to;
+                } else {
+                    self.result.deferred.push((slot as Word, to));
+                }
             }
-            keep |= to.wrapping_sub(self.shared.young.0) < young;
+            if CHECK_YOUNG {
+                keep |= to.wrapping_sub(young_lo) < young_len;
+            }
         }
-        if keep {
+        if CHECK_YOUNG && keep {
             self.result.remembered.push(object);
         }
     }
