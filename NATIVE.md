@@ -74,7 +74,8 @@ address range (`machine::heap`): a block's flag byte, found from any address in 
 and a shift, says whether it is nursery, survivor space, old generation or a large object. The
 nursery and its two survivor spaces are one contiguous group (the inline write barrier on REF,
 ARRAY, MVAR, TVAR and thunk updates is two compares against its bounds); the old generation is a
-list of blocks that minor collections promote into, and a major collection, due when it has grown
+list of blocks that minor collections promote the nursery's survivors into at once, as GHC does
+(`HSC_GC_AGE=1` ages them once in a survivor space first), and a major collection, due when it has grown
 to 3 times the data live after the last one (`HSC_GC_FACTOR`), copies the live data into fresh
 blocks and frees the old ones. Objects over 1024 words have block groups of their own and are
 never copied, only marked. Roots: the Haskell stacks, the machine record (globals, stable

@@ -222,10 +222,11 @@ unsafe fn collect_major(
     }
 }
 
-/// A minor collection. Live objects in the nursery (`used` words of it in use) move to the other
-/// survivor space; live objects in the current survivor space, having survived a collection
-/// there, are promoted into the old generation (after its last object), as are the nursery's
-/// when `heap.direct_left` says so, and what old objects refer to. The roots are the stack's and
+/// A minor collection. Live objects in the nursery (`used` words of it in use) are promoted into
+/// the old generation (after its last object), unless `heap.age` is on: then they move to the
+/// other survivor space (or are promoted when `heap.direct_left` says so), and those in the
+/// current survivor space, having survived a collection there, are promoted. What old objects
+/// refer to is promoted too. The roots are the stack's and
 /// so on, and the `remembered` old objects; the old objects left pointing into the young
 /// generation are pushed to `still_young`. Large and pinned objects are not freed (only a major
 /// collection knows which are unreachable).
@@ -256,7 +257,7 @@ unsafe fn collect_minor_with_workers(
     selectors: &SelectorTable,
     workers: usize,
 ) -> usize {
-    let direct = heap.direct_left > 0;
+    let direct = !heap.age || heap.direct_left > 0;
     let cur = heap.surv_cur;
     let (cur_flag, to_flag) = if cur == 0 { (space::SURV0, space::SURV1) } else { (space::SURV1, space::SURV0) };
     let mut route = [R_NONE; 16];
@@ -775,8 +776,25 @@ mod tests {
     }
 
     #[test]
+    fn minor_collection_promotes_survivors_at_once_by_default() {
+        let mut heap = Heap::new(4096);
+        heap.set_nursery(256, 256);
+        let mut at = 0;
+        let leaf = con_in(&heap, &mut at, 7, 0);
+        let rooted = con_in(&heap, &mut at, leaf, 0);
+        let _garbage = con_in(&heap, &mut at, 0, 0);
+        let mut roots = [rooted];
+        let mut still = Vec::new();
+        let surv = unsafe { collect_minor(&mut heap, 0, &slots_of(&mut roots), &[], &mut still, &SelectorTable::default()) };
+        assert_eq!(surv, 0, "nothing is left in a survivor space");
+        assert!(heap.contains(roots[0]) && heap.contains(heap.word(roots[0], 1)), "promoted");
+        assert_eq!(heap.word(heap.word(roots[0], 1), 1), 7);
+    }
+
+    #[test]
     fn minor_collection_ages_then_promotes_and_keeps_remembered_targets() {
         let mut heap = Heap::new(4096);
+        heap.age = true;
         heap.set_nursery(256, 256);
         // An old REF that points to a young cell (it was remembered by the write barrier).
         let old_ref = heap.try_alloc(2, heap::header(kind::REF, 1, 0)).unwrap();
@@ -808,6 +826,7 @@ mod tests {
     #[test]
     fn promotion_fills_block_after_block_and_old_objects_left_young_are_remembered() {
         let mut heap = Heap::new(1 << 20);
+        heap.age = true;
         let cells = 3 * heap::BLOCK_WORDS / 3 + 100;
         heap.set_nursery(4 * cells, 4 * cells);
         heap.direct_left = 1;
@@ -854,6 +873,7 @@ mod tests {
     #[test]
     fn large_objects_stay_in_place_and_are_freed_when_unreachable() {
         let mut heap = Heap::new(4096);
+        heap.age = true;
         heap.set_nursery(1024, 1024);
         let n = 3 * heap::BLOCK_WORDS;
         let int = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
@@ -1116,6 +1136,7 @@ mod tests {
     #[test]
     fn parallel_minor_ages_survivors_and_tracks_duplicate_remembered_objects() {
         let mut heap = Heap::new(256);
+        heap.age = true;
         heap.set_nursery(64, 64);
         let old = heap.alloc_large(2049, heap::header(kind::ARRAY, 2048, 0));
         let mut at = 0;

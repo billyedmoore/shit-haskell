@@ -193,6 +193,7 @@ impl Machine {
         // are allocated there; a minor collection promotes the survivors into the old generation.
         let nursery = std::env::var("HSC_NURSERY_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(NURSERY_WORDS);
         heap.generational = nursery > 0;
+        heap.age = std::env::var_os("HSC_GC_AGE").is_some();
         if heap.generational {
             // Room for the global closures (allocated before the first collection).
             let n = nursery.max(4 * prog.nglobals + (1 << 14));

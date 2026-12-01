@@ -526,6 +526,10 @@ pub struct Heap {
     /// Minor collections left that promote the nursery's survivors directly into the old space
     /// (ageing them in the survivor space did not pay: most of them were promoted anyway).
     pub direct_left: u32,
+    /// Whether a minor collection ages the nursery's survivors once in a survivor space before
+    /// promoting them. Off by default: survivors are promoted at once, as GHC does (ageing
+    /// copied a quarter of ShellCheck's survivors twice for no gain). `HSC_GC_AGE=1` turns it on.
+    pub age: bool,
     /// The words reserved for the nursery (it grows up to this without moving).
     pub nursery_max: usize,
 }
@@ -557,6 +561,7 @@ impl Heap {
             surv_used: 0,
             last_minor_work: 0,
             direct_left: 0,
+            age: false,
             nursery_max: 0,
         }
     }
