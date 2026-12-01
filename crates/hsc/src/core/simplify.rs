@@ -1041,10 +1041,14 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
         if specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies).is_empty() {
             break;
         }
-        float_closed_dicts(binds, r, &mut copies.evidence_left);
+        // Floating moves closed records and fields that the copies already contain to globals
+        // of their own: the program does not grow, so it does not spend the evidence budget,
+        // which bounds the dictionaries `name_evidence` makes anew.
+        let mut moved = usize::MAX;
+        float_closed_dicts(binds, r, &mut moved);
         tie_dict_builder_knots(binds);
         expand_closed_dict_apps(binds, first_new);
-        float_con_fields(binds, r, &mut copies.evidence_left);
+        float_con_fields(binds, r, &mut moved);
         if std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none() {
             rules.inlines = extract_inlines(binds);
         }
@@ -1326,8 +1330,9 @@ fn specialise_dict_args(
             // dictionaries floated again.
             for _ in 0..4 {
                 let before = extra.len();
+                let mut moved = usize::MAX;
                 float_dicts_in(&mut b.body, &mut HashSet::new(), true, &format!("{}%dict_", b.name),
-                    &mut n, &mut extra, &mut self.copies.evidence_left);
+                    &mut n, &mut extra, &mut moved);
                 let globals: HashSet<&str> = extra.iter().map(|d| d.name.as_str()).chain(self.known.keys().map(|k| k.as_str())).chain(self.floated.keys().map(|k| k.as_str())).collect();
                 let aliased = inline_global_aliases(&mut b.body, &globals);
                 if extra.len() == before && !aliased {
@@ -1345,7 +1350,6 @@ fn specialise_dict_args(
                 if let Some(same) = self.copies.evidence_by_body.get(&shown).cloned() {
                     rename_free(&mut b.body, &d.name, &same);
                     renamed.push((d.name, same));
-                    self.copies.evidence_left += 1;
                     continue;
                 }
                 // Floated dictionaries are closed (they mention only globals): constants, known.
@@ -1594,7 +1598,7 @@ fn specialise_dict_args(
     ctx.copies.fresh = ctx.fresh;
     FRESH.fetch_max(ctx.fresh, std::sync::atomic::Ordering::Relaxed);
     if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
-        eprintln!("dict spec: {} known, {} candidates, {} copies, {} of {budget} nodes left, {values_skipped} values skipped", known.len(), cands.len(), made.len(), ctx.budget);
+        eprintln!("dict spec: {} known, {} candidates, {} copies, {} of {budget} nodes left, {values_skipped} values skipped, {} new evidence left", known.len(), cands.len(), made.len(), ctx.budget, ctx.copies.evidence_left);
         for b in &made {
             if let Some((original, suffix)) = b.name.rsplit_once("%dspec") {
                 if groups.carriers.contains(original) && suffix.bytes().all(|b| b.is_ascii_digit()) {
@@ -11677,7 +11681,7 @@ mod rule_tests {
             inline_marker(&crate::rename::inline_field_target("T.$fClass", 1), "I0%B1"),
         ];
         expand_closed_dict_apps(&mut binds, 0);
-        float_con_fields(&mut binds, 0);
+        float_con_fields(&mut binds, 0, &mut usize::MAX);
 
         let pragmas = extract_inlines(&binds);
         assert_eq!(pragmas.get("T.dict%f0"), Some(&(true, Act::From(0), 1)));
@@ -12935,7 +12939,7 @@ mod rule_tests {
             TopBind { name: "T.f".into(), body: f },
             TopBind { name: "Main.main".into(), body: app(app(v("T.f"), Core::Con("T.D:Mon".into(), vec![v("T.bind")])), Core::Lit(Lit::Int(3))) },
         ];
-        specialise_dict_rounds(&mut binds, &Rules::new(vec![]), &DictGroups::default(), 2);
+        specialise_dict_rounds(&mut binds, &mut Rules::new(vec![]), &DictGroups::default(), 2);
         assert!(binds.iter().any(|b| b.name.starts_with("T.f%dspec")), "{:?}", binds.iter().map(|b| &b.name).collect::<Vec<_>>());
     }
 
@@ -13014,7 +13018,12 @@ mod rule_tests {
         }
 
         #[test]
-        fn evidence_budget_includes_fields_and_spans_rounds() {
+        fn evidence_budget_counts_new_records_and_copies_stay_bounded() {
+            // 64 distinct dictionaries built in place, each with its own method: each is named
+            // once (64 of the run's budget; their method fields are moved to globals of their
+            // own, which does not grow the program and is not charged), and the copies stay
+            // within the context limits: `T.f` at most 64 direct contexts (a small template) plus
+            // 4 from copies, `T.g` (called only from copies) at most 4.
             let calls = (0..64).fold(int(0), |sum, i| {
                 let method = lam("x", Core::Prim("+#".into(), vec![v("x"), int(i)]));
                 let call = app(v("T.f"), vec![con("T.D:A", vec![method]), int(1)]);
@@ -13025,10 +13034,32 @@ mod rule_tests {
                 recursive("T.g", select("dg%1", "T.D:B", "a", v("a"))),
                 bind("Main.main", calls),
             ];
-            specialise_dict_rounds(&mut binds, &Rules::new(vec![]), &DictGroups::default(), 2);
+            specialise_dict_rounds(&mut binds, &mut Rules::new(vec![]), &DictGroups::default(), 2);
             assert_eq!(lint_program(&binds), Ok(()));
-            assert_eq!(binds.iter().filter(|b| b.name.starts_with("Main.main%dict_")).count(), MAX_NEW_EVIDENCE);
-            assert!(!binds.iter().any(|b| b.name.starts_with("T.g%dspec")));
+            let count = |p: &str| binds.iter().filter(|b| b.name.starts_with(p)).count();
+            assert!(count("Main.main%dict_") <= 2 * 64, "{}", count("Main.main%dict_"));
+            assert!(count("T.f%dspec") <= 64 + 4, "{}", count("T.f%dspec"));
+            assert!(count("T.g%dspec") <= 4, "{}", count("T.g%dspec"));
+        }
+
+        #[test]
+        fn evidence_budget_spans_rounds() {
+            // More distinct dictionaries than the run's budget: at most MAX_NEW_EVIDENCE are named.
+            let calls = (0..200).fold(int(0), |sum, i| {
+                let method = lam("x", Core::Prim("+#".into(), vec![v("x"), int(i)]));
+                let call = app(v("T.f"), vec![con("T.D:A", vec![method]), int(1)]);
+                Core::Prim("+#".into(), vec![sum, call])
+            });
+            let mut binds = vec![
+                recursive("T.f", app(v("T.g"), vec![con("T.D:B", vec![v("dg%1")]), v("n")])),
+                recursive("T.g", select("dg%1", "T.D:B", "a", v("a"))),
+                bind("Main.main", calls),
+            ];
+            specialise_dict_rounds(&mut binds, &mut Rules::new(vec![]), &DictGroups::default(), 2);
+            assert_eq!(lint_program(&binds), Ok(()));
+            let records = binds.iter().filter(|b| b.name.starts_with("Main.main%dict_") && matches!(b.body, Core::Con(..))).count();
+            assert!(records <= MAX_NEW_EVIDENCE, "{records}");
+            assert!(binds.iter().filter(|b| b.name.starts_with("T.f%dspec")).count() <= 64 + 4);
         }
     }
 
