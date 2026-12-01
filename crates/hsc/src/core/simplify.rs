@@ -2411,8 +2411,8 @@ fn is_closed(e: &Core, is_global: &mut dyn FnMut(&str) -> bool) -> bool {
 enum Trigger {
     /// This one a known constructor (the body is a case of it).
     KnownCon(usize),
-    /// One of these a function (the body applies them).
-    FunArg(Vec<usize>),
+    /// At least `min` of these a function (the body applies them).
+    FunArg(Vec<usize>, usize),
 }
 
 /// A key of a closed dictionary expression for finding equal ones: its structure, with local
@@ -3843,10 +3843,24 @@ fn pass_with_whnf(
                     }
                 }
             }
-            if scrut.is_none() && size(inner, 2 * limit + 1) <= 2 * limit {
-                let applied: Vec<usize> = ps.iter().take(arity).enumerate().filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i)).collect();
-                if !applied.is_empty() {
-                    scrut = Some(Trigger::FunArg(applied));
+            if scrut.is_none() {
+                let applied: Vec<usize> = ps
+                    .iter()
+                    .take(arity)
+                    .enumerate()
+                    .filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i))
+                    .collect();
+                if !applied.is_empty() && size(inner, 2 * limit + 1) <= 2 * limit {
+                    scrut = Some(Trigger::FunArg(applied, 1));
+                } else if applied.len() >= 2
+                    && !recursive.contains(b.name.as_str())
+                    && size(inner, 10 * limit + 1) <= 10 * limit
+                {
+                    // A large higher-order INLINE worker template (e.g. IntMap's
+                    // `mergeWithKey' bin' f g1 g2`) specializes at call sites supplying multiple
+                    // known function arguments (`Bin`, `bin`, `const`, `id`, lambdas), turning
+                    // lazy higher-order calls into strict direct calls without thunk allocation.
+                    scrut = Some(Trigger::FunArg(applied, 2));
                 }
             }
         } else if limit == tune.inline_size && arity > 0 && !recursive.contains(b.name.as_str()) && size(inner, limit + 1) > limit && size(inner, tune.inline_pragma_size + 1) <= tune.inline_pragma_size {
@@ -3857,7 +3871,7 @@ fn pass_with_whnf(
             let ps = params(&b.body).0;
             let applied: Vec<usize> = ps.iter().take(arity).enumerate().filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i)).collect();
             if !applied.is_empty() {
-                scrut = Some(Trigger::FunArg(applied));
+                scrut = Some(Trigger::FunArg(applied, 1));
             }
         }
         if arity == 0 || (scrut.is_none() && size(inner, limit + 1) > limit) || mentions(&b.body, &b.name) {
@@ -5701,7 +5715,12 @@ impl Simp<'_> {
                 Some(Core::Var(v)) => self.local_known.contains_key(v.as_str()) || self.known.contains_key(v.as_str()),
                 _ => false,
             },
-            Some(Trigger::FunArg(ps)) => ps.iter().any(|&i| args.get(i).is_some_and(|a| self.is_interesting_fn_arg(a))),
+            Some(Trigger::FunArg(ps, min)) => {
+                ps.iter()
+                    .filter(|&&i| args.get(i).is_some_and(|a| self.is_interesting_fn_arg(a)))
+                    .count()
+                    >= *min
+            }
         };
         if !fire {
             return;
@@ -12461,6 +12480,42 @@ mod rule_tests {
         let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
         assert!(!mentions(&body("T.lam"), "T.bind"), "{}", super::super::pretty::show(&body("T.lam")));
         assert!(mentions(&body("T.opaque"), "T.bind"));
+    }
+
+    #[test]
+    fn inline_pragma_large_higher_order_template_inlines_with_multiple_fn_args() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // T.merge {-# INLINE #-} = \f g x -> T.C (f x) (g x) x .. (over 2x inline_pragma_size,
+        // under 10x): inlines when >=2 applied parameters receive functions, stays a call with 1 or 0.
+        let n = tuning().inline_pragma_size * 4;
+        let mut fields = vec![app(v("f"), v("x")), app(v("g"), v("x"))];
+        fields.extend((0..n).map(|_| v("x")));
+        let body = Core::Con("T.C".into(), fields);
+        let merge = Core::Lam("f".into(), Box::new(Core::Lam("g".into(), Box::new(Core::Lam("x".into(), Box::new(body))))));
+        assert!(size(&merge, usize::MAX) > 2 * tuning().inline_pragma_size);
+        let lam1 = Core::Lam("a".into(), Box::new(app(v("T.h1"), v("a"))));
+        let lam2 = Core::Lam("b".into(), Box::new(app(v("T.h2"), v("b"))));
+        let mut binds = vec![
+            TopBind { name: "T.$rule%inli0%T.merge%I3%A".into(), body: Core::Lit(Lit::Char('i')) },
+            TopBind { name: "T.merge".into(), body: merge },
+            TopBind {
+                name: "T.twoFns".into(),
+                body: Core::Lam("z".into(), Box::new(app(app(app(v("T.merge"), lam1.clone()), lam2), v("z")))),
+            },
+            TopBind {
+                name: "T.oneFn".into(),
+                body: Core::Lam("g".into(), Box::new(Core::Lam("z".into(), Box::new(app(app(app(v("T.merge"), lam1), v("g")), v("z")))))),
+            },
+            TopBind {
+                name: "T.zeroFns".into(),
+                body: Core::Lam("f".into(), Box::new(Core::Lam("g".into(), Box::new(Core::Lam("z".into(), Box::new(app(app(app(v("T.merge"), v("f")), v("g")), v("z")))))))),
+            },
+        ];
+        simplify(&mut binds);
+        let body = |n: &str| binds.iter().find(|b| b.name == n).map(|b| b.body.clone()).unwrap();
+        assert!(!mentions(&body("T.twoFns"), "T.merge"), "{}", super::super::pretty::show(&body("T.twoFns")));
+        assert!(mentions(&body("T.oneFn"), "T.merge"));
+        assert!(mentions(&body("T.zeroFns"), "T.merge"));
     }
 
     #[test]
