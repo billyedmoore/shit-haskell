@@ -3877,7 +3877,16 @@ fn pass_with_whnf(
         if arity == 0 || (scrut.is_none() && size(inner, limit + 1) > limit) || mentions(&b.body, &b.name) {
             continue;
         }
-        if is_rule_binding(&b.name) || b.name == ONE_SHOT || (phase > 0 && rules.protected.contains(&b.name)) {
+        // An explicit phased INLINE pragma (`INLINE [1] build`, `INLINE [1] augment`) schedules
+        // its own activation phase: once `act.active(phase)` holds (checked via `limit` above),
+        // `rules.protected` must not hold it back, so phase-1 back-conversion rules (`foldr/app`,
+        // `mapList`, `filterList`, `eftIntList`, `Map.toAscListBack`) fire before phase 0 inlines
+        // `foldr` and `*FB`.
+        let phased_inline = matches!(rules.inlines.get(&b.name), Some((true, Act::From(_), _)));
+        if is_rule_binding(&b.name)
+            || b.name == ONE_SHOT
+            || (phase > 0 && !phased_inline && rules.protected.contains(&b.name))
+        {
             continue;
         }
         let mut names = HashSet::new();
@@ -4121,6 +4130,11 @@ impl Simp<'_> {
                 } else {
                     (0, 0)
                 };
+                if !self.in_app_head && !cold && self.phase == 1 && self.rewrite(c) {
+                    self.changed = true;
+                    self.expr(c);
+                    return;
+                }
                 let Core::App(f, a) = c else { unreachable!() };
                 let prev_eval = std::mem::replace(&mut self.eval_pos, !pap_non_eval);
                 let prev_head = std::mem::replace(&mut self.in_app_head, true);
@@ -14576,6 +14590,112 @@ mod rule_tests {
         assert_eq!(binds[0].body, lam("w", v("w")), "Word->Int via 2^64 should collapse to identity");
         assert_ne!(binds[1].body, lam("w", v("w")), "shift by < 64 must not be dropped");
         assert_eq!(binds[2].body, lam("x", v("x")), "integerToInt (intToInteger x) should collapse to x");
+    }
+
+    #[test]
+    fn phased_inline_enables_phase_1_back_conversion() {
+        let lam = |x: &str, b: Core| Core::Lam(x.into(), Box::new(b));
+        let list2 = |lhs: Core, rhs: Core| {
+            Core::Con(
+                "Builtin.:".into(),
+                vec![lhs, Core::Con("Builtin.:".into(), vec![rhs, Core::Con("Builtin.[]".into(), vec![])])],
+            )
+        };
+        let mut binds = vec![
+            // T.aug :: ((a -> b -> b) -> b -> b) -> [a] -> [a]; INLINE [1]
+            TopBind {
+                name: "T.aug".into(),
+                body: lam("g", lam("ys", app(v("g"), vec![v("T.cons"), v("ys")]))),
+            },
+            TopBind { name: "T.$rule%inl0%T.aug%I2%F1".into(), body: Core::Lit(Lit::Char('i')) },
+            // T.foldr :: (a -> b -> b) -> b -> [a] -> b; INLINE [0]
+            TopBind {
+                name: "T.foldr".into(),
+                body: lam("k", lam("z", lam("xs", app(v("T.foldr_body"), vec![v("k"), v("z"), v("xs")])))),
+            },
+            TopBind { name: "T.$rule%inl1%T.foldr%I2%F0".into(), body: Core::Lit(Lit::Char('i')) },
+            // T.app (NOINLINE [1], recursive placeholder)
+            TopBind {
+                name: "T.app".into(),
+                body: lam("xs", lam("ys", app(v("T.app"), vec![v("xs"), v("ys")]))),
+            },
+            TopBind { name: "T.$rule%inl2%T.app%N%F1".into(), body: Core::Lit(Lit::Char('i')) },
+            // Rule [~1]: T.app xs ys = T.aug (\c n -> T.foldr c n xs) ys
+            TopBind {
+                name: "T.$rule%0%B1".into(),
+                body: lam(
+                    "xs",
+                    lam(
+                        "ys",
+                        list2(
+                            app(v("T.app"), vec![v("xs"), v("ys")]),
+                            app(
+                                v("T.aug"),
+                                vec![lam("c", lam("n", app(v("T.foldr"), vec![v("c"), v("n"), v("xs")]))), v("ys")],
+                            ),
+                        ),
+                    ),
+                ),
+            },
+            // Fusion rule (Always): T.foldr k z (T.aug g ys) = g k (T.foldr k z ys)
+            // (puts T.aug in rules.protected!)
+            TopBind {
+                name: "T.$rule%1%A".into(),
+                body: lam(
+                    "k",
+                    lam(
+                        "z",
+                        lam(
+                            "g",
+                            lam(
+                                "ys",
+                                list2(
+                                    app(v("T.foldr"), vec![v("k"), v("z"), app(v("T.aug"), vec![v("g"), v("ys")])]),
+                                    app(v("g"), vec![v("k"), app(v("T.foldr"), vec![v("k"), v("z"), v("ys")])]),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            },
+            // Back-conversion rule [1]: T.foldr T.cons ys = \xs -> T.app xs ys
+            TopBind {
+                name: "T.$rule%2%F1".into(),
+                body: lam(
+                    "ys",
+                    list2(
+                        app(v("T.foldr"), vec![v("T.cons"), v("ys")]),
+                        lam("xs", app(v("T.app"), vec![v("xs"), v("ys")])),
+                    ),
+                ),
+            },
+            // Unfused call: must back-convert to T.app (not inline T.foldr_body)
+            TopBind {
+                name: "Main.unfused".into(),
+                body: lam("a", lam("b", app(v("T.app"), vec![v("a"), v("b")]))),
+            },
+            // Fused call: must fuse T.foldr over T.app into nested T.foldr_body without T.app
+            TopBind {
+                name: "Main.fused".into(),
+                body: lam(
+                    "k",
+                    lam("z", lam("a", lam("b", app(v("T.foldr"), vec![v("k"), v("z"), app(v("T.app"), vec![v("a"), v("b")])])))),
+                ),
+            },
+        ];
+        simplify(&mut binds);
+        let unfused = &binds.iter().find(|b| b.name == "Main.unfused").unwrap().body;
+        let fused = &binds.iter().find(|b| b.name == "Main.fused").unwrap().body;
+        let unfused_s = format!("{unfused:?}");
+        let fused_s = format!("{fused:?}");
+        assert!(
+            unfused_s.contains("T.app") && !unfused_s.contains("T.foldr_body"),
+            "unfused T.app should back-convert in phase 1 instead of inlining foldr: {unfused_s}"
+        );
+        assert!(
+            !fused_s.contains("T.app") && !fused_s.contains("T.aug") && fused_s.contains("T.foldr_body"),
+            "fused foldr/app should fuse in phase 2 and inline foldr in phase 0: {fused_s}"
+        );
     }
 }
 
