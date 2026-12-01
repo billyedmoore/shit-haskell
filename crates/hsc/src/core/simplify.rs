@@ -99,10 +99,11 @@ pub fn simplify_whole_program(binds: &mut Vec<TopBind>) {
 }
 
 fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
-    float_closed_dicts(binds, 0);
+    let mut float_budget = usize::MAX;
+    float_closed_dicts(binds, 0, &mut float_budget);
     tie_dict_builder_knots(binds);
     expand_closed_dict_apps(binds, 0);
-    float_con_fields(binds, 0);
+    float_con_fields(binds, 0, &mut float_budget);
     // The rewrite rules, taken before any pass changes their sides, and the functions they
     // mention, which are not inlined while rules may still need to see them (phases 2 and 1).
     // HSC_NO_RULES: without them (to compare, or to rule them out).
@@ -121,10 +122,10 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // simplified; the last cleans up after the calls by value.
     pass(binds, 2, &rules, &strict_cons, None);
     pass(binds, 1, &rules, &strict_cons, None);
-    float_closed_dicts(binds, 1);
+    float_closed_dicts(binds, 1, &mut float_budget);
     tie_dict_builder_knots(binds);
     expand_closed_dict_apps(binds, 0);
-    float_con_fields(binds, 1);
+    float_con_fields(binds, 1, &mut float_budget);
     // The INLINE pragmas the dictionaries expanded since have taken from their instances.
     if pragmas {
         rules.inlines = extract_inlines(binds);
@@ -1008,11 +1009,13 @@ fn returns_function(mut e: &Core) -> bool {
     }
 }
 
-#[derive(Default)]
+const MAX_NEW_EVIDENCE: usize = 128;
+
 struct DictCopies {
     by_evidence: HashMap<(String, Vec<String>), String>,
     evidence_by_body: HashMap<String, String>,
     per_template: HashMap<String, usize>,
+    evidence_left: usize,
     // A memo entry must keep its own name even if another simplifier is using FRESH.
     fresh: u64,
 }
@@ -1026,16 +1029,22 @@ fn dict_param(name: &str) -> bool {
 /// available. Keep the total budget and copy identities for the entire traversal.
 fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &DictGroups, run: u32) {
     let mut remaining = 500_000;
-    let mut copies = DictCopies::default();
+    let mut copies = DictCopies {
+        by_evidence: HashMap::new(),
+        evidence_by_body: HashMap::new(),
+        per_template: HashMap::new(),
+        evidence_left: MAX_NEW_EVIDENCE,
+        fresh: 0,
+    };
     for r in run..run + 6 {
         let first_new = binds.len();
         if specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies).is_empty() {
             break;
         }
-        float_closed_dicts(binds, r);
+        float_closed_dicts(binds, r, &mut copies.evidence_left);
         tie_dict_builder_knots(binds);
         expand_closed_dict_apps(binds, first_new);
-        float_con_fields(binds, r);
+        float_con_fields(binds, r, &mut copies.evidence_left);
         if std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none() {
             rules.inlines = extract_inlines(binds);
         }
@@ -1251,12 +1260,27 @@ fn specialise_dict_args(
             }
             if matches!(expr, Core::App(..)) && is_dict_rhs(expr) {
                 builder(self, expr)
-            } else if matches!(expr, Core::Con(k, _) if is_dict_con(k))
-                && is_closed(expr, &|v| self.globals.contains(v) || self.known_dict(v).is_some())
-            {
-                // A dictionary built in place from known ones (a copy's `[D:Stream d ..]`): a
-                // constant, named by `name_evidence` like an instance application.
-                Some(expr.clone())
+            } else if matches!(expr, Core::Con(k, _) if is_dict_con(k)) {
+                // Replace free local aliases of known dictionaries before moving the record
+                // to top level. A method that captures any other local stays in place.
+                let mut aliases = HashMap::new();
+                if !is_closed(expr, &mut |v| {
+                    if self.globals.contains(v) || self.floated.contains_key(v) {
+                        return true;
+                    }
+                    if let Some(global) = self.local.get(v) {
+                        aliases.insert(v.to_owned(), global);
+                        return true;
+                    }
+                    false
+                }) {
+                    return None;
+                }
+                let mut closed = expr.clone();
+                for (local, global) in aliases {
+                    rename_free(&mut closed, &local, global);
+                }
+                Some(closed)
             } else {
                 None
             }
@@ -1279,14 +1303,14 @@ fn specialise_dict_args(
             if let Some(name) = self.copies.evidence_by_body.get(&key) {
                 return self.known_dict(name);
             }
-            const MAX_NEW_EVIDENCE: usize = 128;
-            if !can_copy || self.new_dicts.len() >= MAX_NEW_EVIDENCE {
+            if !can_copy || self.copies.evidence_left == 0 {
                 return None;
             }
             self.fresh += 1;
             let name = format!("{owner}%dict_{}", self.fresh);
             self.floated.insert(name.clone(), name.clone());
             self.copies.evidence_by_body.insert(key, name.clone());
+            self.copies.evidence_left -= 1;
             self.new_dicts.push(TopBind { name: name.clone(), body: expr });
             Some(name)
         }
@@ -1302,7 +1326,8 @@ fn specialise_dict_args(
             // dictionaries floated again.
             for _ in 0..4 {
                 let before = extra.len();
-                float_dicts_in(&mut b.body, &mut HashSet::new(), true, &format!("{}%dict_", b.name), &mut n, &mut extra);
+                float_dicts_in(&mut b.body, &mut HashSet::new(), true, &format!("{}%dict_", b.name),
+                    &mut n, &mut extra, &mut self.copies.evidence_left);
                 let globals: HashSet<&str> = extra.iter().map(|d| d.name.as_str()).chain(self.known.keys().map(|k| k.as_str())).chain(self.floated.keys().map(|k| k.as_str())).collect();
                 let aliased = inline_global_aliases(&mut b.body, &globals);
                 if extra.len() == before && !aliased {
@@ -1320,6 +1345,7 @@ fn specialise_dict_args(
                 if let Some(same) = self.copies.evidence_by_body.get(&shown).cloned() {
                     rename_free(&mut b.body, &d.name, &same);
                     renamed.push((d.name, same));
+                    self.copies.evidence_left += 1;
                     continue;
                 }
                 // Floated dictionaries are closed (they mention only globals): constants, known.
@@ -1335,7 +1361,7 @@ fn specialise_dict_args(
             }
         }
 
-        fn visit(&mut self, c: &mut Core) {
+        fn visit(&mut self, c: &mut Core, owner: &str) {
             if let Core::App(..) = c {
                 let mut nargs = 0;
                 let mut head = &*c;
@@ -1366,7 +1392,7 @@ fn specialise_dict_args(
                             let limit = if n <= SMALL_TEMPLATE && self.context_limit == DIRECT_CONTEXTS { self.context_limit * 8 } else { self.context_limit };
                             let can_copy = n <= self.budget && count < limit;
                             let dicts = dicts.and_then(|ds| {
-                                ds.into_iter().map(|d| self.name_evidence(d, f, can_copy)).collect()
+                                ds.into_iter().map(|d| self.name_evidence(d, owner, can_copy)).collect()
                             });
                             if let Some(dicts) = dicts {
                                 let key = (f.clone(), dicts);
@@ -1408,7 +1434,7 @@ fn specialise_dict_args(
                                     rest.truncate(nargs - k);
                                     let mut e = Core::Var(name);
                                     for mut a in rest.into_iter().rev() {
-                                        self.visit(&mut a);
+                                        self.visit(&mut a, owner);
                                         e = Core::App(Box::new(e), Box::new(a));
                                     }
                                     *c = e;
@@ -1423,12 +1449,12 @@ fn specialise_dict_args(
             match c {
                 Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
                 Core::App(f, a) => {
-                    self.visit(f);
-                    self.visit(a);
+                    self.visit(f, owner);
+                    self.visit(a, owner);
                 }
                 Core::Lam(x, b) => {
                     self.local.remove(x.as_str());
-                    self.visit(b)
+                    self.visit(b, owner)
                 }
                 Core::Let(bs, body) => {
                     // Evidence bound to a known dictionary (`let d = $fMonadIO in ..`), until a
@@ -1441,12 +1467,12 @@ fn specialise_dict_args(
                         };
                     }
                     for (_, r) in bs {
-                        self.visit(r);
+                        self.visit(r, owner);
                     }
-                    self.visit(body);
+                    self.visit(body, owner);
                 }
                 Core::Case(s, cb, alts) => {
-                    self.visit(s);
+                    self.visit(s, owner);
                     // A case of a known dictionary binds its superclasses, which are known too
                     // (`case $fMonadParsecT_9 of D:Monad dApp .. -> ..`).
                     let scrut = match &**s {
@@ -1467,15 +1493,15 @@ fn specialise_dict_args(
                                         None => self.local.remove(x.as_str()),
                                     };
                                 }
-                                self.visit(b)
+                                self.visit(b, owner)
                             }
-                            Alt::Lit(_, b) | Alt::Default(b) => self.visit(b),
+                            Alt::Lit(_, b) | Alt::Default(b) => self.visit(b, owner),
                         }
                     }
                 }
                 Core::Con(_, args) | Core::Prim(_, args) => {
                     for a in args {
-                        self.visit(a);
+                        self.visit(a, owner);
                     }
                 }
             }
@@ -1549,7 +1575,8 @@ fn specialise_dict_args(
         ctx.changed = false;
         ctx.local.clear();
         ctx.context_limit = if b.name.contains("%dspec") { COPY_CONTEXTS } else { DIRECT_CONTEXTS };
-        ctx.visit(&mut b.body);
+        // Evidence and fields floated from a copy inherit its name and context limit.
+        ctx.visit(&mut b.body, &b.name);
         if ctx.changed {
             changed.insert(b.name.clone());
         }
@@ -1651,8 +1678,8 @@ fn recursive_globals(binds: &[TopBind]) -> HashSet<String> {
 }
 
 /// Whether every variable `e` mentions is bound in it or is global (`is_global`).
-fn is_closed(e: &Core, is_global: &dyn Fn(&str) -> bool) -> bool {
-    fn go(e: &Core, is_global: &dyn Fn(&str) -> bool, bound: &mut Vec<String>) -> bool {
+fn is_closed(e: &Core, is_global: &mut dyn FnMut(&str) -> bool) -> bool {
+    fn go(e: &Core, is_global: &mut dyn FnMut(&str) -> bool, bound: &mut Vec<String>) -> bool {
         match e {
             Core::Var(v) => bound.iter().any(|b| b == v) || is_global(v),
             Core::Lit(_) | Core::Fail(_) => true,
@@ -2239,11 +2266,11 @@ fn is_cheap_value(e: &Core, globals: &HashMap<String, usize>, local: &HashMap<St
 /// with a default method, say) gets those fields as globals of their own, `g%f<i>`: then the
 /// global is known (see `pass`), and cases of it select their field, as they do for
 /// dictionaries of atoms. A top-level binding is as lazy and shared as the field was.
-fn float_con_fields(binds: &mut Vec<TopBind>, run: u32) {
+fn float_con_fields(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
     // The fields of a dictionary built by an INLINE instance are INLINE too.
     let markers = inline_markers(binds);
     let mut idx = 0;
-    while idx < binds.len() {
+    while idx < binds.len() && *budget > 0 {
         if is_rule_binding(&binds[idx].name) {
             idx += 1;
             continue;
@@ -2252,6 +2279,9 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32) {
         let mut extra = Vec::new();
         if let Core::Con(con, fields) = &mut binds[idx].body {
             for (i, f) in fields.iter_mut().enumerate() {
+                if *budget == 0 {
+                    break;
+                }
                 if is_atom(f) {
                     continue;
                 }
@@ -2277,6 +2307,7 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32) {
                 if let Some(suffix) = method_marker.or_else(owner_inline) {
                     extra.push(inline_marker(&name, suffix));
                 }
+                *budget -= 1;
                 extra.push(TopBind { name, body });
             }
         }
@@ -2288,7 +2319,7 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32) {
 /// Class dictionaries built inside a function from globals only (a `Typeable (Maybe [Int])`,
 /// a `Show [Int]`) become top-level bindings, built once, as GHC floats constant evidence:
 /// otherwise each call builds the dictionary again (a TypeRep's fingerprint each time).
-fn float_closed_dicts(binds: &mut Vec<TopBind>, run: u32) {
+fn float_closed_dicts(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
     let mut extra = Vec::new();
     for b in binds.iter_mut() {
         if is_rule_binding(&b.name) {
@@ -2298,7 +2329,7 @@ fn float_closed_dicts(binds: &mut Vec<TopBind>, run: u32) {
         // Each run names its globals apart (`f%dict0_0`, then `f%dict1_0`): deterministic, so
         // that cached modules agree.
         let owner = format!("{}%dict{run}_", b.name);
-        float_dicts_in(&mut b.body, &mut HashSet::new(), false, &owner, &mut n, &mut extra);
+        float_dicts_in(&mut b.body, &mut HashSet::new(), false, &owner, &mut n, &mut extra, budget);
     }
     binds.extend(extra);
 }
@@ -2859,23 +2890,26 @@ fn mentions_any(e: &Core, names: &HashSet<String>) -> bool {
     }
 }
 
-fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owner: &str, n: &mut usize, extra: &mut Vec<TopBind>) {
+fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owner: &str, n: &mut usize, extra: &mut Vec<TopBind>, budget: &mut usize) {
+    if *budget == 0 {
+        return;
+    }
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
         Core::App(f, a) => {
-            float_dicts_in(f, locals, in_lam, owner, n, extra);
-            float_dicts_in(a, locals, in_lam, owner, n, extra);
+            float_dicts_in(f, locals, in_lam, owner, n, extra, budget);
+            float_dicts_in(a, locals, in_lam, owner, n, extra, budget);
         }
         Core::Lam(x, b) => {
             locals.insert(x.clone());
-            float_dicts_in(b, locals, true, owner, n, extra);
+            float_dicts_in(b, locals, true, owner, n, extra, budget);
         }
         Core::Let(bs, body) => {
             let trivial_self = !in_lam && bs.len() == 1 && matches!(&**body, Core::Var(v) if v == &bs[0].0);
             if !trivial_self {
                 // Repeatedly: a closed dictionary of the group (possibly self-recursive, mentioning
                 // no local nor any other binding still in the group) moves out to top level.
-                loop {
+                while *budget > 0 {
                     let group: HashSet<String> = bs.iter().map(|(x, _)| x.clone()).collect();
                     let Some(i) = bs.iter().position(|(x, r)| {
                         if !is_dict_rhs(r) || mentions_any(r, locals) {
@@ -2895,11 +2929,12 @@ fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owne
                         rename_free(r, &x, &global);
                     }
                     rename_free(body, &x, &global);
+                    *budget -= 1;
                     extra.push(TopBind { name: global, body: rhs });
                 }
                 if bs.is_empty() {
                     *c = take(body);
-                    float_dicts_in(c, locals, in_lam, owner, n, extra);
+                    float_dicts_in(c, locals, in_lam, owner, n, extra, budget);
                     return;
                 }
             }
@@ -2907,24 +2942,24 @@ fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owne
                 locals.insert(x.clone());
             }
             for (_, r) in bs.iter_mut() {
-                float_dicts_in(r, locals, in_lam, owner, n, extra);
+                float_dicts_in(r, locals, in_lam, owner, n, extra, budget);
             }
-            float_dicts_in(body, locals, in_lam, owner, n, extra);
+            float_dicts_in(body, locals, in_lam, owner, n, extra, budget);
         }
         Core::Case(s, b, alts) => {
-            float_dicts_in(s, locals, in_lam, owner, n, extra);
+            float_dicts_in(s, locals, in_lam, owner, n, extra, budget);
             locals.insert(b.clone());
             for a in alts {
                 match a {
                     Alt::Con(_, vs, e) => {
                         locals.extend(vs.iter().cloned());
-                        float_dicts_in(e, locals, in_lam, owner, n, extra);
+                        float_dicts_in(e, locals, in_lam, owner, n, extra, budget);
                     }
-                    Alt::Lit(_, e) | Alt::Default(e) => float_dicts_in(e, locals, in_lam, owner, n, extra),
+                    Alt::Lit(_, e) | Alt::Default(e) => float_dicts_in(e, locals, in_lam, owner, n, extra, budget),
                 }
             }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| float_dicts_in(a, locals, in_lam, owner, n, extra)),
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| float_dicts_in(a, locals, in_lam, owner, n, extra, budget)),
     }
 }
 
@@ -12902,6 +12937,99 @@ mod rule_tests {
         ];
         specialise_dict_rounds(&mut binds, &Rules::new(vec![]), &DictGroups::default(), 2);
         assert!(binds.iter().any(|b| b.name.starts_with("T.f%dspec")), "{:?}", binds.iter().map(|b| &b.name).collect::<Vec<_>>());
+    }
+
+    mod dictionary_evidence {
+        use super::*;
+        use crate::core::lint::lint_program;
+
+        fn bind(name: &str, body: Core) -> TopBind {
+            TopBind { name: name.into(), body }
+        }
+
+        fn lam(p: &str, body: Core) -> Core {
+            Core::Lam(p.into(), Box::new(body))
+        }
+
+        fn con(name: &str, fields: Vec<Core>) -> Core {
+            Core::Con(name.into(), fields)
+        }
+
+        fn int(n: i64) -> Core {
+            Core::Lit(Lit::Int(n))
+        }
+
+        fn select(dict: &str, con: &str, field: &str, body: Core) -> Core {
+            Core::Case(Box::new(v(dict)), format!("{field}%case"), vec![
+                Alt::Con(con.into(), vec![field.into()], body),
+            ])
+        }
+
+        fn recursive(name: &str, base: Core) -> TopBind {
+            bind(name, lam("dg%1", lam("n", Core::Case(Box::new(v("n")), "count".into(), vec![
+                Alt::Lit(Lit::Int(0), base),
+                Alt::Default(app(v(name), vec![v("dg%1"), Core::Prim("-#".into(), vec![v("n"), int(1)])])),
+            ]))))
+        }
+
+        #[test]
+        fn hoisted_record_uses_global_superclass() {
+            let mut binds = vec![
+                bind("T.foo", int(42)),
+                bind("T.da", con("T.D:A", vec![v("T.foo")])),
+                bind("T.db", con("T.D:B", vec![v("T.da")])),
+                recursive("T.f", select("dg%1", "T.D:B", "super", app(v("T.g"), vec![
+                    con("T.D:C", vec![v("super")]), v("n"),
+                ]))),
+                recursive("T.g", select("dg%1", "T.D:C", "a", select("a", "T.D:A", "method", v("method")))),
+                bind("Main.main", app(v("T.f"), vec![v("T.db"), int(1)])),
+            ];
+            assert_eq!(lint_program(&binds), Ok(()));
+            simplify_whole_program(&mut binds);
+            assert_eq!(lint_program(&binds), Ok(()));
+            assert!(binds.iter().any(|b| b.name.starts_with("T.g%dspec")));
+        }
+
+        #[test]
+        fn floated_method_uses_copy_context_limit() {
+            let mut method = app(v("T.use"), vec![v("dg%1"), v("x")]);
+            for i in 0..6 {
+                let call = app(v("T.h"), vec![con("T.D:C", vec![int(i)]), v("x")]);
+                method = Core::Prim("+#".into(), vec![call, method]);
+            }
+            let mut binds = vec![
+                bind("T.da", con("T.D:A", vec![int(1)])),
+                bind("T.use", lam("dg%1", lam("x", select("dg%1", "T.D:A", "value",
+                    Core::Prim("+#".into(), vec![v("value"), v("x")]),
+                )))),
+                recursive("T.f", app(v("T.g"), vec![con("T.D:B", vec![lam("x", method)]), v("n")])),
+                recursive("T.g", select("dg%1", "T.D:B", "method", app(v("method"), vec![v("n")]))),
+                recursive("T.h", select("dg%1", "T.D:C", "value", v("value"))),
+                bind("Main.main", app(v("T.f"), vec![v("T.da"), int(1)])),
+            ];
+            assert_eq!(lint_program(&binds), Ok(()));
+            simplify_whole_program(&mut binds);
+            assert_eq!(lint_program(&binds), Ok(()));
+            assert_eq!(binds.iter().filter(|b| b.name.starts_with("T.h%dspec")).count(), 4);
+        }
+
+        #[test]
+        fn evidence_budget_includes_fields_and_spans_rounds() {
+            let calls = (0..64).fold(int(0), |sum, i| {
+                let method = lam("x", Core::Prim("+#".into(), vec![v("x"), int(i)]));
+                let call = app(v("T.f"), vec![con("T.D:A", vec![method]), int(1)]);
+                Core::Prim("+#".into(), vec![sum, call])
+            });
+            let mut binds = vec![
+                recursive("T.f", app(v("T.g"), vec![con("T.D:B", vec![v("dg%1")]), v("n")])),
+                recursive("T.g", select("dg%1", "T.D:B", "a", v("a"))),
+                bind("Main.main", calls),
+            ];
+            specialise_dict_rounds(&mut binds, &Rules::new(vec![]), &DictGroups::default(), 2);
+            assert_eq!(lint_program(&binds), Ok(()));
+            assert_eq!(binds.iter().filter(|b| b.name.starts_with("Main.main%dict_")).count(), MAX_NEW_EVIDENCE);
+            assert!(!binds.iter().any(|b| b.name.starts_with("T.g%dspec")));
+        }
     }
 
     #[test]
