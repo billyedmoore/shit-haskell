@@ -92,6 +92,13 @@ function or thunk, a frame's return address, or a thread's resume address (`Mach
 written by the `*_rt` stubs) lists it, and gives the others a fresh start-up object
 (`machine::caf`). `HSC_KEEP_CAFS=1` keeps every slot a root; `HSC_CAF_TRACE=1` prints why each
 global is kept; `HSC_CAF_POISON=1` makes a reset global stop the program if it is ever entered.
+Two choices that matter: tables per body alone are too coarse (the frames of a long-running
+`main` would keep everything it ever called, so return and resume points get their own), and the
+tables are expanded inline as each function or thunk is scanned (copying in rounds took ~170
+parallel rounds per major collection on ShellCheck). Constants floated out of functions (full
+laziness, `core::simplify`) rely on this: one used only early is freed (`tests/run/
+float_constant_freed.hs`, checked in CI's smoke job), while one used by code that stays callable
+is kept for the run, as in GHC.
 
 Large collections share roots and unscanned to-space ranges among GC workers. Workers allocate
 into private old blocks or survivor chunks and park when idle. `HSC_GC_THREADS` caps the team
