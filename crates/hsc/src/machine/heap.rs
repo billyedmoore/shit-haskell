@@ -39,14 +39,19 @@ pub const fn header(kind: u8, size: u32, aux: u32) -> Word {
     kind as u64 | ((size as u64) << 8) | ((aux as u64) << 32)
 }
 
+/// Header bit set on single-capture selector thunks so the collector only probes `SelectorTable`
+/// for actual selector thunks rather than every single-capture thunk. Lives in bit 31 (top bit of
+/// the `raw_captures` byte, leaving `aux` bits `32..63` untouched for blackhole thread IDs).
+pub const SELECTOR_BIT: Word = 1 << 31;
+
 /// Packs a `FUN` or `THUNK` header whose trailing `raw_captures` free-variable words hold raw
 /// (non-pointer) values skipped by the collector. For closures, bits `8..23` hold `size` (words
-/// after the header, up to 65,535) and bits `24..31` hold `raw_captures` (up to 255). When
-/// `raw_captures == 0`, this is bit-for-bit identical to [`header`].
+/// after the header, up to 65,535), bits `24..30` hold `raw_captures` (up to 127), and bit `31`
+/// is [`SELECTOR_BIT`]. When `raw_captures == 0`, this is bit-for-bit identical to [`header`].
 pub const fn closure_header(kind: u8, size: u32, raw_captures: u32, aux: u32) -> Word {
     debug_assert!(kind == kind::FUN || kind == kind::THUNK);
     debug_assert!(size < (1 << 16), "closure too large");
-    debug_assert!(raw_captures < (1 << 8), "too many raw captures");
+    debug_assert!(raw_captures < (1 << 7), "too many raw captures");
     debug_assert!(raw_captures <= size.saturating_sub(1), "raw captures exceed free vars");
     kind as u64 | ((size as u64) << 8) | ((raw_captures as u64) << 24) | ((aux as u64) << 32)
 }
@@ -69,7 +74,7 @@ pub fn size_of(h: Word) -> u32 {
 pub fn raw_captures_of(h: Word) -> usize {
     let k = kind_of(h);
     if k == kind::FUN || k == kind::THUNK {
-        ((h >> 24) & 0xff) as usize
+        ((h >> 24) & 0x7f) as usize
     } else {
         0
     }
@@ -813,6 +818,14 @@ mod tests {
         let big = header(kind::BYTES, 100_000, 0);
         assert_eq!(size_of(big), 100_000);
         assert_eq!(raw_captures_of(big), 0);
+        // SELECTOR_BIT leaves kind, size, raw_captures, aux, and pointer_fields intact.
+        let sel = closure_header(kind::THUNK, 2, 0, 0) | SELECTOR_BIT;
+        assert_eq!(kind_of(sel), kind::THUNK);
+        assert_eq!(size_of(sel), 2);
+        assert_eq!(raw_captures_of(sel), 0);
+        assert_eq!(aux_of(sel), 0);
+        assert_eq!(total_words(sel), 3);
+        assert_eq!(pointer_fields(sel), (2, 1));
     }
 
     #[test]

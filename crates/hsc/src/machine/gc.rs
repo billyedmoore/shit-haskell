@@ -35,8 +35,12 @@ pub(super) struct CafRef {
 unsafe impl Send for CafRef {}
 unsafe impl Sync for CafRef {}
 
-/// Header of an unevaluated single-capture thunk (the only thunks that can be selectors).
+/// Header of an unevaluated single-capture thunk (used in unit tests).
+#[cfg(test)]
 const THUNK1_HDR: Word = heap::header(kind::THUNK, 2, 0);
+
+/// Header of an unevaluated single-capture selector thunk (tagged with [`heap::SELECTOR_BIT`]).
+pub(super) const SELECTOR_THUNK_HDR: Word = heap::header(kind::THUNK, 2, 0) | heap::SELECTOR_BIT;
 
 /// Open-addressed hash table mapping selector thunk code addresses to `(con_id, field_word)`,
 /// where `field_word` is the 1-based word offset of the selected field in the constructor.
@@ -554,7 +558,7 @@ impl<'a> Copier<'a> {
         if k == kind::IND && *from.add(1) != v {
             return self.indirection::<MINOR>(from);
         }
-        if h == THUNK1_HDR && !self.selectors.is_empty() {
+        if h == SELECTOR_THUNK_HDR {
             if let Some(new_addr) = self.evacuate_selector::<MINOR>(from) {
                 return new_addr;
             }
@@ -837,7 +841,7 @@ impl<'a> Copier<'a> {
                     target = *next_ptr.add(1);
                     continue;
                 }
-                if nh == THUNK1_HDR {
+                if nh == SELECTOR_THUNK_HDR {
                     cur_ptr = next_ptr;
                     ind_ok = true;
                     break;
@@ -1427,7 +1431,7 @@ mod tests {
                 let pair = heap.try_alloc(3, heap::header(kind::CON, 2, 1)).unwrap();
                 heap.set_word(pair, 1, value);
                 heap.set_word(pair, 2, 0);
-                let selector = heap.try_alloc(3, THUNK1_HDR).unwrap();
+                let selector = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
                 heap.set_word(selector, 1, code);
                 heap.set_word(selector, 2, pair);
                 // All worker batches start at a triple boundary. Each scrutinee is
@@ -1465,7 +1469,7 @@ mod tests {
                     }
                     let group = batch.len();
                     for _ in 0..128 {
-                        let selector = heap.try_alloc(3, THUNK1_HDR).unwrap();
+                        let selector = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
                         heap.set_word(selector, 1, code);
                         heap.set_word(selector, 2, pair);
                         batch.extend([selector, pair, value]);
@@ -1508,7 +1512,7 @@ mod tests {
             for _ in 0..depth {
                 let pair = heap.try_alloc(2, con).unwrap();
                 heap.set_word(pair, 1, selector);
-                selector = heap.try_alloc(3, THUNK1_HDR).unwrap();
+                selector = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
                 heap.set_word(selector, 1, code);
                 heap.set_word(selector, 2, pair);
             }
@@ -1547,7 +1551,7 @@ mod tests {
         heap.set_word(pair, 1, value);
         heap.set_word(pair, 2, dead);
         let code = 0x1234_5678;
-        let selector = heap.try_alloc(3, THUNK1_HDR).unwrap();
+        let selector = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
         heap.set_word(selector, 1, code);
         heap.set_word(selector, 2, pair);
         let cycle = heap.try_alloc(2, heap::header(kind::IND, 1, 0)).unwrap();
@@ -1632,23 +1636,23 @@ mod tests {
         heap.set_word(outer_pair, 1, pair);
         heap.set_word(outer_pair, 2, dead_list);
         let sel_code: Word = 0x1000_0000;
-        let inner_sel = heap.try_alloc(3, THUNK1_HDR).unwrap();
+        let inner_sel = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
         heap.set_word(inner_sel, 1, sel_code);
         heap.set_word(inner_sel, 2, outer_pair);
-        let outer_sel = heap.try_alloc(3, THUNK1_HDR).unwrap();
+        let outer_sel = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
         heap.set_word(outer_sel, 1, sel_code);
         heap.set_word(outer_sel, 2, inner_sel);
 
         let table = SelectorTable::new(&[(sel_code, 1, 1)]);
         // Wait: outer_sel captures inner_sel (a THUNK, not a CON yet), so let's test direct selector
         // on `pair` (resolved in 1 step) and chained `sel2 -> sel1 -> kept` where `pair` holds `sel1`.
-        let sel1 = heap.try_alloc(3, THUNK1_HDR).unwrap();
+        let sel1 = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
         heap.set_word(sel1, 1, sel_code);
         heap.set_word(sel1, 2, pair);
         let pair2 = heap.try_alloc(3, heap::header(kind::CON, 2, 1)).unwrap();
         heap.set_word(pair2, 1, sel1);
         heap.set_word(pair2, 2, dead_list);
-        let sel2 = heap.try_alloc(3, THUNK1_HDR).unwrap();
+        let sel2 = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
         heap.set_word(sel2, 1, sel_code);
         heap.set_word(sel2, 2, pair2);
 
@@ -1670,7 +1674,7 @@ mod tests {
         let one = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
         heap.set_word(one, 1, 1);
         let cyc_pair = heap.try_alloc(3, heap::header(kind::CON, 2, 1)).unwrap();
-        let cyc_sel = heap.try_alloc(3, THUNK1_HDR).unwrap();
+        let cyc_sel = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
         heap.set_word(cyc_sel, 1, sel_code);
         heap.set_word(cyc_sel, 2, cyc_pair);
         heap.set_word(cyc_pair, 1, cyc_sel);
@@ -1679,7 +1683,7 @@ mod tests {
         let wrong_con = heap.try_alloc(3, heap::header(kind::CON, 2, 7)).unwrap();
         heap.set_word(wrong_con, 1, one);
         heap.set_word(wrong_con, 2, one);
-        let wrong_sel = heap.try_alloc(3, THUNK1_HDR).unwrap();
+        let wrong_sel = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
         heap.set_word(wrong_sel, 1, sel_code);
         heap.set_word(wrong_sel, 2, wrong_con);
 

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::{heap, kind, pool, space, CafRef, Heap, MinorRoute, Notes, SelectorTable, Word};
-use super::{R_LARGE, R_NONE, R_OLD, R_PIN, THUNK1_HDR};
+use super::{R_LARGE, R_NONE, R_OLD, R_PIN, SELECTOR_THUNK_HDR};
 
 pub(super) fn workers_for(words: usize) -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
@@ -337,7 +337,7 @@ impl Worker<'_, '_> {
         if heap::kind_of(h) == kind::FORWARD {
             return Self::forwarded(header, h);
         }
-        if heap::kind_of(h) == kind::IND || h == THUNK1_HDR {
+        if heap::kind_of(h) == kind::IND || h == SELECTOR_THUNK_HDR {
             if let Some(to) = self.shortcut::<MINOR>(addr, h, force_old) {
                 let alias = if heap::kind_of(h) == kind::IND { ALIAS_IND } else { ALIAS_SELECTOR };
                 return match header.compare_exchange(h, forwarding(to) | alias, AcqRel, Acquire) {
@@ -384,7 +384,7 @@ impl Worker<'_, '_> {
         }
         match h & ALIAS_MASK {
             ALIAS_IND => heap::header(kind::IND, 1, 0),
-            ALIAS_SELECTOR => THUNK1_HDR,
+            ALIAS_SELECTOR => SELECTOR_THUNK_HDR,
             _ => *((h >> 8) as *const Word),
         }
     }
@@ -402,7 +402,7 @@ impl Worker<'_, '_> {
                     let target = *((addr + 8) as *const Word);
                     (target != addr).then_some(target)
                 }
-                kind::THUNK if h == THUNK1_HDR => {
+                kind::THUNK if h == SELECTOR_THUNK_HDR => {
                     if steps == 16 {
                         return None;
                     }
