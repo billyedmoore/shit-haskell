@@ -1042,7 +1042,8 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
     for r in run..run + 12 {
         let first_new = binds.len();
         let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
-        let local: usize = binds.iter_mut().map(|b| specialise_local_dict_funs(&mut b.body, &globals)).sum();
+        let arity: HashMap<String, usize> = binds.iter().map(|b| (b.name.clone(), value_arity(&b.body))).collect();
+        let local: usize = binds.iter_mut().map(|b| specialise_local_dict_funs(&mut b.body, &globals, &arity)).sum();
         if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
             eprintln!("dict spec: {local} local functions specialised");
         }
@@ -1690,223 +1691,314 @@ fn recursive_globals(binds: &[TopBind]) -> HashSet<String> {
 }
 
 /// Specialises local overloaded functions at their one context, as GHC's specialiser does for
-/// let-bound ones: in `let f = \dg -> body in .. f $fMonadIO x ..`, where each call from outside
-/// `f` passes the same evidence (globals or variables in scope at the `let`) and each recursive
-/// call passes `f`'s own dictionary parameters back, the parameters are replaced by that evidence
-/// and dropped from every call. A `where` function with its own `Monad m =>` signature (or one
-/// generalised under NoMonomorphismRestriction) otherwise runs generic inside a specialised copy:
-/// every dictionary it builds is unknown, and so is every overloaded function it calls.
-/// Returns the number of functions specialised.
-fn specialise_local_dict_funs(c: &mut Core, globals: &HashSet<String>) -> usize {
-    fn dict_params(rhs: &Core) -> Vec<String> {
+/// let-bound ones: in `let f = \dg -> \x -> body in .. f $fMonadIO y ..`, where each call from
+/// outside `f` passes the same evidence (globals or variables bound around the `let`) and each
+/// recursive call passes `f`'s own dictionary parameters back, the parameters are replaced by
+/// that evidence and dropped from every call. A `where` function with its own `Monad m =>`
+/// signature (or one generalised under NoMonomorphismRestriction) otherwise runs generic inside
+/// a specialised copy: every dictionary it builds is unknown, and so is every function it calls.
+///
+/// Only a function stays a function: if dropping the dictionaries left no lambda (an overloaded
+/// local *value*, `xs :: forall b. C b => [Int]`), each use would no longer rebuild it but share
+/// one thunk, keeping its value alive between uses and changing how often it is evaluated.
+///
+/// Two traversals, linear in the expression: one records every candidate's calls and, for each
+/// binder, the span of nodes it is in scope over (so "bound around the `let`" is a comparison);
+/// one rewrites. Returns the number of functions specialised.
+fn specialise_local_dict_funs(c: &mut Core, globals: &HashSet<String>, arity: &HashMap<String, usize>) -> usize {
+    struct Cand {
+        params: Vec<String>,
+        /// Pre-order number of the `let` node binding it.
+        at: usize,
+        /// Its group's binders.
+        group: Vec<String>,
+        own: Vec<Vec<String>>,
+        outside: Vec<Vec<String>>,
+        bad: bool,
+    }
+    struct Scan<'a> {
+        arity: &'a HashMap<String, usize>,
+        n: usize,
+        cands: HashMap<String, Cand>,
+        /// Each binder's scope as a span of pre-order numbers; None when bound twice.
+        scope: HashMap<String, Option<(usize, usize)>>,
+        /// The candidates whose right side (under their dictionary lambdas) is being scanned.
+        inside: Vec<String>,
+    }
+    fn dict_params(rhs: &Core) -> (Vec<String>, &Core) {
         let mut ps = Vec::new();
         let mut cur = rhs;
         while let Core::Lam(p, b) = cur {
-            if !["dg%", "dq%", "di%", "dm%"].iter().any(|d| p.starts_with(d)) {
+            if !dict_param(p) {
                 break;
             }
             ps.push(p.clone());
             cur = b;
         }
-        ps
+        (ps, cur)
     }
-    /// The calls of `f` in `c`: `None` if `f` occurs other than applied to at least `k`
-    /// arguments; otherwise, its leading `k` arguments (variables only) at each call.
-    fn calls(c: &Core, f: &str, k: usize, out: &mut Vec<Vec<String>>) -> bool {
-        match c {
-            Core::Var(v) => v != f,
-            Core::Lit(_) | Core::Fail(_) => true,
+    /// A value whose sharing costs nothing: after lets of dictionaries (or of functions), a
+    /// lambda, a variable, a literal, or a global applied to fewer arguments than its definition
+    /// takes (a partial application: ShellCheck's local parsers, `try p`, `p >>= k`, are these).
+    /// Building it does no work beyond allocating it, as GHC's values (`exprIsHNF`).
+    fn function_value(e: &Core, arity: &HashMap<String, usize>) -> bool {
+        match e {
+            Core::Lam(..) | Core::Var(_) | Core::Lit(_) => true,
+            Core::App(..) => {
+                let mut nargs = 0;
+                let mut h = e;
+                while let Core::App(g, _) = h {
+                    nargs += 1;
+                    h = g;
+                }
+                matches!(h, Core::Var(f) if arity.get(f).is_some_and(|&n| nargs < n))
+            }
+            Core::Con(k, _) => is_dict_con(k),
+            // Lets of dictionaries or of such values: no data that sharing would keep alive.
+            Core::Let(bs, body) => {
+                bs.iter().all(|(_, r)| is_dict_rhs(r) || function_value(r, arity)) && function_value(body, arity)
+            }
+            // A field selected from a dictionary (`case dg of D:Monad .. -> \x -> ..`).
+            Core::Case(s, _, alts) => {
+                matches!(&**s, Core::Var(_))
+                    && matches!(&alts[..], [Alt::Con(k, _, b)] if is_dict_con(k) && function_value(b, arity))
+            }
+            _ => false,
+        }
+    }
+    fn bind(scan: &mut Scan, x: &str, span: (usize, usize)) {
+        scan.scope.entry(x.to_string()).and_modify(|s| *s = None).or_insert(Some(span));
+    }
+    /// Pre-order numbering; returns the last number used in `e`.
+    fn walk(e: &Core, scan: &mut Scan) -> usize {
+        scan.n += 1;
+        let me = scan.n;
+        match e {
+            Core::Var(v) => {
+                if let Some(c) = scan.cands.get_mut(v) {
+                    c.bad = true;
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
             Core::App(..) => {
                 let mut args = Vec::new();
-                let mut h = c;
+                let mut h = e;
                 while let Core::App(g, a) = h {
                     args.push(&**a);
                     h = g;
                 }
                 args.reverse();
-                if matches!(h, Core::Var(v) if v == f) {
-                    if args.len() < k {
-                        return false;
-                    }
-                    let mut ev = Vec::with_capacity(k);
-                    for a in &args[..k] {
-                        match a {
-                            Core::Var(v) => ev.push(v.clone()),
-                            _ => return false,
+                let call = match h {
+                    Core::Var(f) => scan.cands.get(f).map(|c| (f.clone(), c.params.len())),
+                    _ => None,
+                };
+                match call {
+                    Some((f, k)) => {
+                        scan.n += 1;
+                        let ev: Option<Vec<String>> = if args.len() >= k {
+                            args[..k].iter().map(|a| match a { Core::Var(v) => Some(v.clone()), _ => None }).collect()
+                        } else {
+                            None
+                        };
+                        let own = scan.inside.contains(&f);
+                        let c = scan.cands.get_mut(&f).unwrap();
+                        match ev {
+                            Some(ev) if own => c.own.push(ev),
+                            Some(ev) => c.outside.push(ev),
+                            None => c.bad = true,
                         }
                     }
-                    out.push(ev);
-                } else if !calls(h, f, k, out) {
-                    return false;
+                    None => {
+                        walk(h, scan);
+                    }
                 }
-                args.iter().all(|a| calls(a, f, k, out))
+                for a in args {
+                    walk(a, scan);
+                }
             }
-            Core::Lam(_, b) => calls(b, f, k, out),
-            Core::Let(bs, b) => bs.iter().all(|(_, r)| calls(r, f, k, out)) && calls(b, f, k, out),
-            Core::Case(s, _, alts) => {
-                calls(s, f, k, out)
-                    && alts.iter().all(|a| match a {
-                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => calls(b, f, k, out),
-                    })
+            Core::Lam(x, b) => {
+                let end = walk(b, scan);
+                bind(scan, x, (me, end));
+                return end;
             }
-            Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| calls(a, f, k, out)),
+            Core::Let(bs, body) => {
+                let group: Vec<String> = bs.iter().map(|(x, _)| x.clone()).collect();
+                for (x, r) in bs {
+                    // Still a function without its dictionaries (or a variable or literal).
+                    let (ps, inner) = dict_params(r);
+                    let function = function_value(inner, scan.arity);
+                    if !ps.is_empty() && function && !scan.cands.contains_key(x) {
+                        scan.cands.insert(x.clone(), Cand { params: ps, at: me, group: group.clone(), own: Vec::new(), outside: Vec::new(), bad: false });
+                    } else if scan.cands.contains_key(x) {
+                        scan.cands.get_mut(x).unwrap().bad = true;
+                    }
+                }
+                for (x, r) in bs {
+                    let (ps, inner) = dict_params(r);
+                    if !ps.is_empty() {
+                        // Under its dictionary lambdas: calls of `x` here are recursive.
+                        scan.inside.push(x.clone());
+                        let start = scan.n;
+                        let end = walk(inner, scan);
+                        scan.inside.pop();
+                        for p in &ps {
+                            bind(scan, p, (start, end));
+                        }
+                    } else {
+                        walk(r, scan);
+                    }
+                }
+                let end = walk(body, scan);
+                for x in &group {
+                    bind(scan, x, (me, end));
+                }
+                return end;
+            }
+            Core::Case(s, cb, alts) => {
+                walk(s, scan);
+                let start = scan.n + 1;
+                for a in alts {
+                    match a {
+                        Alt::Con(_, xs, b) => {
+                            let s0 = scan.n + 1;
+                            let end = walk(b, scan);
+                            for x in xs {
+                                bind(scan, x, (s0, end));
+                            }
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => {
+                            walk(b, scan);
+                        }
+                    }
+                }
+                bind(scan, cb, (start, scan.n));
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    walk(a, scan);
+                }
+            }
+        }
+        scan.n
+    }
+    let mut scan = Scan { arity, n: 0, cands: HashMap::new(), scope: HashMap::new(), inside: Vec::new() };
+    walk(c, &mut scan);
+    // The evidence each specialised function takes, by parameter.
+    let mut by_param: HashMap<String, String> = HashMap::new();
+    let mut chosen: HashMap<String, usize> = HashMap::new();
+    for (f, cand) in &scan.cands {
+        let Some(ev) = cand.outside.first() else { continue };
+        if cand.bad || cand.own.iter().any(|e| *e != cand.params) || cand.outside.iter().any(|e| e != ev) {
+            continue;
+        }
+        // Its name and parameters bound once, so that renaming by name is exact.
+        let once = |x: &String| matches!(scan.scope.get(x), Some(Some(_)));
+        if !once(f) || !cand.params.iter().all(once) {
+            continue;
+        }
+        let in_scope = |v: &String| {
+            if cand.group.contains(v) {
+                return false;
+            }
+            match scan.scope.get(v) {
+                // Bound once, around the `let` (its span starts before the `let` and covers it).
+                Some(Some((start, end))) => *start < cand.at && cand.at <= *end,
+                Some(None) => false,
+                None => globals.contains(v),
+            }
+        };
+        if ev.iter().all(in_scope) {
+            chosen.insert(f.clone(), cand.params.len());
+            for (p, v) in cand.params.iter().zip(ev) {
+                by_param.insert(p.clone(), v.clone());
+            }
         }
     }
-    /// Drops the leading `k` arguments of every call of `f`.
-    fn strip(c: &mut Core, f: &str, k: usize) {
-        match c {
-            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+    /// Drops the chosen functions' dictionary lambdas and the dictionaries at their calls, and
+    /// replaces their parameters by the evidence (followed through parameters of enclosing
+    /// specialised functions).
+    fn rewrite(e: &mut Core, chosen: &HashMap<String, usize>, by_param: &HashMap<String, String>) {
+        match e {
+            Core::Var(v) => {
+                let mut cur = v.clone();
+                let mut hops = 0;
+                while let Some(next) = by_param.get(&cur) {
+                    cur = next.clone();
+                    hops += 1;
+                    if hops > 64 {
+                        break;
+                    }
+                }
+                if cur != *v {
+                    *v = cur;
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
             Core::App(..) => {
                 let mut nargs = 0;
-                let mut h = &*c;
+                let mut h = &*e;
                 while let Core::App(g, _) = h {
                     nargs += 1;
                     h = g;
                 }
-                if matches!(h, Core::Var(v) if v == f) {
-                    let mut args = Vec::with_capacity(nargs);
-                    let mut cur = take(c);
-                    while let Core::App(g, a) = cur {
-                        args.push(*a);
-                        cur = *g;
+                let k = match h {
+                    Core::Var(f) => chosen.get(f).copied(),
+                    _ => None,
+                };
+                match k {
+                    Some(k) if nargs >= k => {
+                        let mut args = Vec::with_capacity(nargs);
+                        let mut cur = take(e);
+                        while let Core::App(g, a) = cur {
+                            args.push(*a);
+                            cur = *g;
+                        }
+                        args.reverse();
+                        let mut out = cur;
+                        for mut a in args.into_iter().skip(k) {
+                            rewrite(&mut a, chosen, by_param);
+                            out = Core::App(Box::new(out), Box::new(a));
+                        }
+                        *e = out;
                     }
-                    args.reverse();
-                    let mut e = cur;
-                    for mut a in args.into_iter().skip(k) {
-                        strip(&mut a, f, k);
-                        e = Core::App(Box::new(e), Box::new(a));
+                    _ => {
+                        if let Core::App(g, a) = e {
+                            rewrite(g, chosen, by_param);
+                            rewrite(a, chosen, by_param);
+                        }
                     }
-                    *c = e;
-                } else if let Core::App(g, a) = c {
-                    strip(g, f, k);
-                    strip(a, f, k);
                 }
             }
-            Core::Lam(_, b) => strip(b, f, k),
-            Core::Let(bs, b) => {
-                bs.iter_mut().for_each(|(_, r)| strip(r, f, k));
-                strip(b, f, k);
+            Core::Lam(_, b) => rewrite(b, chosen, by_param),
+            Core::Let(bs, body) => {
+                for (x, r) in bs.iter_mut() {
+                    if let Some(&k) = chosen.get(x.as_str()) {
+                        let mut rhs = take(r);
+                        for _ in 0..k {
+                            let Core::Lam(_, b) = rhs else { unreachable!() };
+                            rhs = *b;
+                        }
+                        *r = rhs;
+                    }
+                    rewrite(r, chosen, by_param);
+                }
+                rewrite(body, chosen, by_param);
             }
             Core::Case(s, _, alts) => {
-                strip(s, f, k);
+                rewrite(s, chosen, by_param);
                 for a in alts {
                     match a {
-                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => strip(b, f, k),
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => rewrite(b, chosen, by_param),
                     }
                 }
             }
-            Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| strip(a, f, k)),
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| rewrite(a, chosen, by_param)),
         }
     }
-    fn binds_name(c: &Core, x: &str) -> bool {
-        match c {
-            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
-            Core::App(f, a) => binds_name(f, x) || binds_name(a, x),
-            Core::Lam(p, b) => p == x || binds_name(b, x),
-            Core::Let(bs, b) => bs.iter().any(|(n, r)| n == x || binds_name(r, x)) || binds_name(b, x),
-            Core::Case(s, cb, alts) => {
-                cb == x
-                    || binds_name(s, x)
-                    || alts.iter().any(|a| match a {
-                        Alt::Con(_, xs, b) => xs.iter().any(|v| v == x) || binds_name(b, x),
-                        Alt::Lit(_, b) | Alt::Default(b) => binds_name(b, x),
-                    })
-            }
-            Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| binds_name(a, x)),
-        }
+    if !chosen.is_empty() {
+        rewrite(c, &chosen, &by_param);
     }
-    fn go(c: &mut Core, scope: &mut Vec<String>, globals: &HashSet<String>, n: &mut usize) {
-        match c {
-            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
-            Core::App(f, a) => {
-                go(f, scope, globals, n);
-                go(a, scope, globals, n);
-            }
-            Core::Lam(x, b) => {
-                scope.push(x.clone());
-                go(b, scope, globals, n);
-                scope.pop();
-            }
-            Core::Let(bs, body) => {
-                for i in 0..bs.len() {
-                    let ps = dict_params(&bs[i].1);
-                    if ps.is_empty() {
-                        continue;
-                    }
-                    let k = ps.len();
-                    let f = bs[i].0.clone();
-                    // Recursive calls, under the dictionary parameters: each passes them back.
-                    let mut inner = &bs[i].1;
-                    for _ in 0..k {
-                        let Core::Lam(_, b) = inner else { unreachable!() };
-                        inner = b;
-                    }
-                    let mut own = Vec::new();
-                    if !calls(inner, &f, k, &mut own) || own.iter().any(|ev| *ev != ps) {
-                        continue;
-                    }
-                    // Calls from outside: the same evidence, in scope at the `let`.
-                    let mut outside = Vec::new();
-                    let ok = bs.iter().enumerate().all(|(j, (_, r))| j == i || calls(r, &f, k, &mut outside))
-                        && calls(body, &f, k, &mut outside);
-                    let Some(ev) = outside.first().cloned() else { continue };
-                    let names: HashSet<&str> = bs.iter().map(|(x, _)| x.as_str()).collect();
-                    if !ok
-                        || outside.iter().any(|e| *e != ev)
-                        || ev.iter().any(|v| {
-                            names.contains(v.as_str())
-                                || !(globals.contains(v) || scope.contains(v))
-                                || binds_name(body, v)
-                                || bs.iter().any(|(_, r)| binds_name(r, v))
-                        })
-                    {
-                        continue;
-                    }
-                    let mut rhs = take(&mut bs[i].1);
-                    for _ in 0..k {
-                        let Core::Lam(_, b) = rhs else { unreachable!() };
-                        rhs = *b;
-                    }
-                    for (p, v) in ps.iter().zip(&ev) {
-                        subst(&mut rhs, p, &Core::Var(v.clone()));
-                    }
-                    bs[i].1 = rhs;
-                    for (_, r) in bs.iter_mut() {
-                        strip(r, &f, k);
-                    }
-                    strip(body, &f, k);
-                    *n += 1;
-                }
-                let depth = scope.len();
-                scope.extend(bs.iter().map(|(x, _)| x.clone()));
-                for (_, r) in bs.iter_mut() {
-                    go(r, scope, globals, n);
-                }
-                go(body, scope, globals, n);
-                scope.truncate(depth);
-            }
-            Core::Case(s, cb, alts) => {
-                go(s, scope, globals, n);
-                scope.push(cb.clone());
-                for a in alts {
-                    match a {
-                        Alt::Con(_, xs, b) => {
-                            let depth = scope.len();
-                            scope.extend(xs.iter().cloned());
-                            go(b, scope, globals, n);
-                            scope.truncate(depth);
-                        }
-                        Alt::Lit(_, b) | Alt::Default(b) => go(b, scope, globals, n),
-                    }
-                }
-                scope.pop();
-            }
-            Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| go(a, scope, globals, n)),
-        }
-    }
-    let mut n = 0;
-    go(c, &mut Vec::new(), globals, &mut n);
-    n
+    chosen.len()
 }
 
 /// Whether every variable `e` mentions is bound in it or is global (`is_global`).
@@ -13326,6 +13418,68 @@ mod rule_tests {
     }
 
     #[test]
+    fn local_overloaded_values_stay_unshared() {
+        // `xs :: forall b. C b => [Int]` as a local: all its parameters are dictionaries, so
+        // dropping them would make one shared thunk of it (kept alive between uses, evaluated
+        // once): left alone. A function, or a variable, after its dictionaries is taken.
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let globals: HashSet<String> = ["T.d", "T.mk"].iter().map(|s| s.to_string()).collect();
+        let prog = |rhs: Core| Core::Let(vec![("xs".into(), Core::Lam("dg%1".into(), Box::new(rhs)))], Box::new(app(v("xs"), v("T.d"))));
+        let mut value = prog(app(v("T.mk"), v("dg%1")));
+        assert_eq!(specialise_local_dict_funs(&mut value, &globals, &HashMap::new()), 0);
+        let mut function = prog(Core::Lam("n".into(), Box::new(app(v("T.mk"), v("dg%1")))));
+        assert_eq!(specialise_local_dict_funs(&mut function, &globals, &HashMap::new()), 1);
+        let mut variable = prog(v("dg%1"));
+        assert_eq!(specialise_local_dict_funs(&mut variable, &globals, &HashMap::new()), 1);
+        // A partial application of a global (a parser such as `try p`) is a value too; a
+        // saturated call is work, and is left alone.
+        let arity: HashMap<String, usize> = [("T.mk".to_string(), 2)].into_iter().collect();
+        let mut partial = prog(app(v("T.mk"), v("dg%1")));
+        assert_eq!(specialise_local_dict_funs(&mut partial, &globals, &arity), 1);
+        let mut saturated = prog(app(app(v("T.mk"), v("dg%1")), Core::Lit(Lit::Int(1))));
+        assert_eq!(specialise_local_dict_funs(&mut saturated, &globals, &arity), 0);
+        // A data constructor bound before it is not a dictionary: left alone.
+        let mut data = prog(Core::Let(vec![("xs".into(), Core::Con("T.Cons".into(), vec![Core::Lit(Lit::Int(1))]))], Box::new(app(v("T.mk"), v("xs")))));
+        assert_eq!(specialise_local_dict_funs(&mut data, &globals, &arity), 0);
+    }
+
+    #[test]
+    fn local_specialisation_is_linear_in_nested_lets() {
+        // `let f_i = \dg -> dg in (.., f_i T.d)`, nested n deep: one scan for all candidates.
+        let program = |n: usize| {
+            let mut body = Core::Lit(Lit::Int(0));
+            for i in 0..n {
+                let rhs = Core::Lam(format!("dg%{i}"), Box::new(v(&format!("dg%{i}"))));
+                let call = Core::App(Box::new(v(&format!("f{i}"))), Box::new(v("T.d")));
+                body = Core::Let(vec![(format!("f{i}"), rhs)], Box::new(Core::Con("T.Pair".into(), vec![body, call])));
+            }
+            body
+        };
+        let globals: HashSet<String> = ["T.d".to_string()].into_iter().collect();
+        let time = move |n: usize| {
+            (0..3)
+                .map(|_| {
+                    let mut c = program(n);
+                    let start = std::time::Instant::now();
+                    assert_eq!(specialise_local_dict_funs(&mut c, &globals, &HashMap::new()), n);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        // Deeply nested: a thread with room for the recursion (and the tree's drop).
+        let (small, large) = std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || (time(300), time(2400)))
+            .unwrap()
+            .join()
+            .unwrap();
+        // Linear: about 8x for 8x the size (quadratic would be about 64x); slack for noise from
+        // the tests running beside it.
+        assert!(large < small * 24 + std::time::Duration::from_millis(10), "{small:?} -> {large:?}");
+    }
+
+    #[test]
     fn local_overloaded_function_takes_its_one_context() {
         let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
         let globals: HashSet<String> = ["T.dMon", "T.dOther", "T.step"].iter().map(|s| s.to_string()).collect();
@@ -13338,7 +13492,7 @@ mod rule_tests {
 
         // The enclosing function's own dictionary (in scope at the let): taken.
         let mut c = prog("dg%1", call("dg%o"));
-        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 1);
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals, &HashMap::new()), 1);
         let Core::Lam(_, b) = &c else { panic!() };
         let Core::Let(bs, body) = &**b else { panic!() };
         assert_eq!(bs[0].1, Core::Lam("n".into(), Box::new(app(app(v("T.step"), v("dg%o")), app(v("go"), v("n"))))));
@@ -13346,19 +13500,19 @@ mod rule_tests {
 
         // A global dictionary: taken.
         let mut c = prog("dg%1", call("T.dMon"));
-        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 1);
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals, &HashMap::new()), 1);
 
         // Two contexts from outside, a recursive call at another dictionary (polymorphic
         // recursion), or one bound after the let: left alone.
         let mut c = prog("dg%1", app(app(v("T.pair"), call("T.dMon")), call("T.dOther")));
-        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 0);
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals, &HashMap::new()), 0);
         let mut c = prog("T.dOther", call("T.dMon"));
-        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 0);
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals, &HashMap::new()), 0);
         let mut c = prog("dg%1", Core::Lam("dl".into(), Box::new(call("dl"))));
-        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 0);
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals, &HashMap::new()), 0);
         // Used other than called with its dictionaries: left alone.
         let mut c = prog("dg%1", app(v("T.keep"), v("go")));
-        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 0);
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals, &HashMap::new()), 0);
     }
 
     #[test]
