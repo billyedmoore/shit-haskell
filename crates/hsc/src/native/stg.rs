@@ -2295,13 +2295,13 @@ impl Lowering {
             return None;
         }
         // Capture from the enclosing body; raw slots are captured directly in the closure's
-        // trailing raw-capture words (up to the 255-word header limit) so thunks and lambdas
-        // avoid boxing and unboxing them.
+        // trailing raw-capture words (up to the 127-word header limit; bit 31 is SELECTOR_BIT)
+        // so thunks and lambdas avoid boxing and unboxing them.
         let mut outer = self.resolve_at(depth - 1, name)?;
         if let Atom::Slot(r) = outer {
             if r & RAW != 0 {
                 let b = &mut self.bodies[depth];
-                if b.raw_captures.len() < 255
+                if b.raw_captures.len() < 127
                     && b.captures.len() + b.raw_captures.len() + 1 < (1 << 16)
                 {
                     let idx = b.raw_captures.len() as u32;

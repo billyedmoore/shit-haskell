@@ -498,10 +498,13 @@ fn header(kind: u8, size: u64, aux: u64) -> u64 {
     kind as u64 | (size << 8) | (aux << 32)
 }
 
-/// The header word of a `FUN` or `THUNK` closure: `kind | size:16 << 8 | raw_captures:8 << 24 | aux << 32`.
+/// Header bit set on single-capture selector thunks so GC only probes `SelectorTable` for them.
+const SELECTOR_BIT: u64 = 1 << 31;
+
+/// The header word of a `FUN` or `THUNK` closure: `kind | size:16 << 8 | raw_captures:7 << 24 | selector:1 << 31 | aux << 32`.
 fn closure_header(kind: u8, size: u64, raw_captures: u64, aux: u64) -> u64 {
     debug_assert!(kind == FUN || kind == THUNK);
-    debug_assert!(size < (1 << 16) && raw_captures < (1 << 8));
+    debug_assert!(size < (1 << 16) && raw_captures < (1 << 7));
     kind as u64 | (size << 8) | (raw_captures << 24) | (aux << 32)
 }
 
@@ -1271,9 +1274,8 @@ impl Gen {
         g.out
     }
 
-    /// Recognises a single-capture selector thunk (`case Free(0) of Con [.., f_i, ..] -> f_i`)
-    /// so the garbage collector can short-circuit it when `Free(0)` is already evaluated.
-    fn selector_info(&mut self, c: &SClosure) -> Option<(u32, u32)> {
+    /// Pure structural check for a single-capture selector thunk (`case Free(0) of Con [.., f_i, ..] -> f_i`).
+    fn selector_match(c: &SClosure) -> Option<(&str, u32)> {
         if c.arity != 0 || c.captures.len() != 1 || c.raw_captures != 0 {
             return None;
         }
@@ -1298,7 +1300,13 @@ impl Gen {
                 _ => {}
             }
         }
-        let (con, field_word) = found?;
+        found
+    }
+
+    /// Recognises a single-capture selector thunk (`case Free(0) of Con [.., f_i, ..] -> f_i`)
+    /// so the garbage collector can short-circuit it when `Free(0)` is already evaluated.
+    fn selector_info(&mut self, c: &SClosure) -> Option<(u32, u32)> {
+        let (con, field_word) = Self::selector_match(c)?;
         let con_id = self.con_id(con);
         Some((con_id, field_word))
     }
@@ -6863,7 +6871,8 @@ impl Gen {
         let hdr = if c.arity > 0 {
             closure_header(FUN, size, c.raw_captures as u64, c.arity as u64)
         } else {
-            closure_header(THUNK, size, c.raw_captures as u64, 0)
+            let sel = if Self::selector_match(c).is_some() { SELECTOR_BIT } else { 0 };
+            closure_header(THUNK, size, c.raw_captures as u64, 0) | sel
         };
         let _ = writeln!(self.out, "    movabsq ${hdr}, %rcx");
         let _ = writeln!(self.out, "    movq %rcx, {}(%rax)", 8 * base);
@@ -12197,6 +12206,51 @@ mod sprint6_codegen_tests {
         assert!(
             !cont_asm.contains("8(%r14)") && !cont_asm.contains("16(%r14)"),
             "PairRet continuation must not dereference heap pair fields:\n{cont_asm}"
+        );
+    }
+
+    #[test]
+    fn selector_thunk_sets_selector_header_bit() {
+        let mut sel_thunk = simple_closure(
+            0,
+            3,
+            0,
+            SExpr::Case(
+                Box::new(SExpr::Atom(Atom::Free(0))),
+                UNUSED_SLOT,
+                vec![SAlt::Con("Builtin.(,)".into(), vec![1, 2], SExpr::Atom(Atom::Slot(1)))],
+            ),
+        );
+        sel_thunk.captures = vec![Atom::Slot(1)];
+        sel_thunk.uses_closure = true;
+
+        let mut ord_thunk = simple_closure(0, 1, 0, SExpr::Atom(Atom::Free(0)));
+        ord_thunk.captures = vec![Atom::Slot(1)];
+        ord_thunk.uses_closure = true;
+
+        let main = simple_closure(
+            1,
+            4,
+            0,
+            SExpr::Let(
+                vec![
+                    (2, SBind::Closure(sel_thunk)),
+                    (3, SBind::Closure(ord_thunk)),
+                ],
+                Box::new(SExpr::Con("Builtin.(,)".into(), vec![Atom::Slot(2), Atom::Slot(3)])),
+            ),
+        );
+        let prog = make_prog(vec![SGlobal { name: "Main.main".into(), closure: main, worker: None }]);
+        let asm = Gen::program(&prog);
+        let sel_hdr = closure_header(THUNK, 2, 0, 0) | SELECTOR_BIT;
+        let ord_hdr = closure_header(THUNK, 2, 0, 0);
+        assert!(
+            asm.contains(&format!("movabsq ${sel_hdr}, %rcx")),
+            "selector thunk must emit SELECTOR_BIT header ({sel_hdr}):\n{asm}"
+        );
+        assert!(
+            asm.contains(&format!("movabsq ${ord_hdr}, %rcx")),
+            "ordinary 1-capture thunk must not emit SELECTOR_BIT header ({ord_hdr}):\n{asm}"
         );
     }
 }
