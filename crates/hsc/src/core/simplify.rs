@@ -1026,7 +1026,10 @@ fn dict_param(name: &str) -> bool {
 }
 
 /// Follow newly copied code in the next round, once its dictionaries and their fields are
-/// available. Keep the total budget and copy identities for the entire traversal.
+/// available. Keep the total budget and copy identities for the entire traversal. A copy made
+/// in the last round keeps its calls generic (ShellCheck's parser is 7+ copies deep: main ->
+/// checkScript -> parseShell -> readScriptFile -> its group -> readDollarBracedLiteral ->
+/// readBraceEscaped -> linefeed), so the rounds run until nothing changes, up to a bound.
 fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &DictGroups, run: u32) {
     let mut remaining = 500_000;
     let mut copies = DictCopies {
@@ -1036,9 +1039,14 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
         evidence_left: MAX_NEW_EVIDENCE,
         fresh: 0,
     };
-    for r in run..run + 6 {
+    for r in run..run + 12 {
         let first_new = binds.len();
-        if specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies).is_empty() {
+        let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
+        let local: usize = binds.iter_mut().map(|b| specialise_local_dict_funs(&mut b.body, &globals)).sum();
+        if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
+            eprintln!("dict spec: {local} local functions specialised");
+        }
+        if specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies).is_empty() && local == 0 {
             break;
         }
         // Floating moves closed records and fields that the copies already contain to globals
@@ -1346,7 +1354,7 @@ fn specialise_dict_args(
                 for (from, to) in renamed.iter() {
                     rename_free(&mut d.body, from, to);
                 }
-                let shown = dict_key(&d.body);
+                let shown = dict_key_of(&d.name, &d.body);
                 if let Some(same) = self.copies.evidence_by_body.get(&shown).cloned() {
                     rename_free(&mut b.body, &d.name, &same);
                     renamed.push((d.name, same));
@@ -1555,7 +1563,7 @@ fn specialise_dict_args(
         if let Some((copy, _)) = b.name.rsplit_once("%dict_") {
             if copy.contains("%dspec") {
                 ctx.floated.insert(b.name.clone(), b.name.clone());
-                ctx.copies.evidence_by_body.entry(dict_key(&b.body)).or_insert_with(|| b.name.clone());
+                ctx.copies.evidence_by_body.entry(dict_key_of(&b.name, &b.body)).or_insert_with(|| b.name.clone());
             }
         }
     }
@@ -1681,6 +1689,226 @@ fn recursive_globals(binds: &[TopBind]) -> HashSet<String> {
     out
 }
 
+/// Specialises local overloaded functions at their one context, as GHC's specialiser does for
+/// let-bound ones: in `let f = \dg -> body in .. f $fMonadIO x ..`, where each call from outside
+/// `f` passes the same evidence (globals or variables in scope at the `let`) and each recursive
+/// call passes `f`'s own dictionary parameters back, the parameters are replaced by that evidence
+/// and dropped from every call. A `where` function with its own `Monad m =>` signature (or one
+/// generalised under NoMonomorphismRestriction) otherwise runs generic inside a specialised copy:
+/// every dictionary it builds is unknown, and so is every overloaded function it calls.
+/// Returns the number of functions specialised.
+fn specialise_local_dict_funs(c: &mut Core, globals: &HashSet<String>) -> usize {
+    fn dict_params(rhs: &Core) -> Vec<String> {
+        let mut ps = Vec::new();
+        let mut cur = rhs;
+        while let Core::Lam(p, b) = cur {
+            if !["dg%", "dq%", "di%", "dm%"].iter().any(|d| p.starts_with(d)) {
+                break;
+            }
+            ps.push(p.clone());
+            cur = b;
+        }
+        ps
+    }
+    /// The calls of `f` in `c`: `None` if `f` occurs other than applied to at least `k`
+    /// arguments; otherwise, its leading `k` arguments (variables only) at each call.
+    fn calls(c: &Core, f: &str, k: usize, out: &mut Vec<Vec<String>>) -> bool {
+        match c {
+            Core::Var(v) => v != f,
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::App(..) => {
+                let mut args = Vec::new();
+                let mut h = c;
+                while let Core::App(g, a) = h {
+                    args.push(&**a);
+                    h = g;
+                }
+                args.reverse();
+                if matches!(h, Core::Var(v) if v == f) {
+                    if args.len() < k {
+                        return false;
+                    }
+                    let mut ev = Vec::with_capacity(k);
+                    for a in &args[..k] {
+                        match a {
+                            Core::Var(v) => ev.push(v.clone()),
+                            _ => return false,
+                        }
+                    }
+                    out.push(ev);
+                } else if !calls(h, f, k, out) {
+                    return false;
+                }
+                args.iter().all(|a| calls(a, f, k, out))
+            }
+            Core::Lam(_, b) => calls(b, f, k, out),
+            Core::Let(bs, b) => bs.iter().all(|(_, r)| calls(r, f, k, out)) && calls(b, f, k, out),
+            Core::Case(s, _, alts) => {
+                calls(s, f, k, out)
+                    && alts.iter().all(|a| match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => calls(b, f, k, out),
+                    })
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| calls(a, f, k, out)),
+        }
+    }
+    /// Drops the leading `k` arguments of every call of `f`.
+    fn strip(c: &mut Core, f: &str, k: usize) {
+        match c {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(..) => {
+                let mut nargs = 0;
+                let mut h = &*c;
+                while let Core::App(g, _) = h {
+                    nargs += 1;
+                    h = g;
+                }
+                if matches!(h, Core::Var(v) if v == f) {
+                    let mut args = Vec::with_capacity(nargs);
+                    let mut cur = take(c);
+                    while let Core::App(g, a) = cur {
+                        args.push(*a);
+                        cur = *g;
+                    }
+                    args.reverse();
+                    let mut e = cur;
+                    for mut a in args.into_iter().skip(k) {
+                        strip(&mut a, f, k);
+                        e = Core::App(Box::new(e), Box::new(a));
+                    }
+                    *c = e;
+                } else if let Core::App(g, a) = c {
+                    strip(g, f, k);
+                    strip(a, f, k);
+                }
+            }
+            Core::Lam(_, b) => strip(b, f, k),
+            Core::Let(bs, b) => {
+                bs.iter_mut().for_each(|(_, r)| strip(r, f, k));
+                strip(b, f, k);
+            }
+            Core::Case(s, _, alts) => {
+                strip(s, f, k);
+                for a in alts {
+                    match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => strip(b, f, k),
+                    }
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| strip(a, f, k)),
+        }
+    }
+    fn binds_name(c: &Core, x: &str) -> bool {
+        match c {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+            Core::App(f, a) => binds_name(f, x) || binds_name(a, x),
+            Core::Lam(p, b) => p == x || binds_name(b, x),
+            Core::Let(bs, b) => bs.iter().any(|(n, r)| n == x || binds_name(r, x)) || binds_name(b, x),
+            Core::Case(s, cb, alts) => {
+                cb == x
+                    || binds_name(s, x)
+                    || alts.iter().any(|a| match a {
+                        Alt::Con(_, xs, b) => xs.iter().any(|v| v == x) || binds_name(b, x),
+                        Alt::Lit(_, b) | Alt::Default(b) => binds_name(b, x),
+                    })
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| binds_name(a, x)),
+        }
+    }
+    fn go(c: &mut Core, scope: &mut Vec<String>, globals: &HashSet<String>, n: &mut usize) {
+        match c {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                go(f, scope, globals, n);
+                go(a, scope, globals, n);
+            }
+            Core::Lam(x, b) => {
+                scope.push(x.clone());
+                go(b, scope, globals, n);
+                scope.pop();
+            }
+            Core::Let(bs, body) => {
+                for i in 0..bs.len() {
+                    let ps = dict_params(&bs[i].1);
+                    if ps.is_empty() {
+                        continue;
+                    }
+                    let k = ps.len();
+                    let f = bs[i].0.clone();
+                    // Recursive calls, under the dictionary parameters: each passes them back.
+                    let mut inner = &bs[i].1;
+                    for _ in 0..k {
+                        let Core::Lam(_, b) = inner else { unreachable!() };
+                        inner = b;
+                    }
+                    let mut own = Vec::new();
+                    if !calls(inner, &f, k, &mut own) || own.iter().any(|ev| *ev != ps) {
+                        continue;
+                    }
+                    // Calls from outside: the same evidence, in scope at the `let`.
+                    let mut outside = Vec::new();
+                    let ok = bs.iter().enumerate().all(|(j, (_, r))| j == i || calls(r, &f, k, &mut outside))
+                        && calls(body, &f, k, &mut outside);
+                    let Some(ev) = outside.first().cloned() else { continue };
+                    let names: HashSet<&str> = bs.iter().map(|(x, _)| x.as_str()).collect();
+                    if !ok
+                        || outside.iter().any(|e| *e != ev)
+                        || ev.iter().any(|v| {
+                            names.contains(v.as_str())
+                                || !(globals.contains(v) || scope.contains(v))
+                                || binds_name(body, v)
+                                || bs.iter().any(|(_, r)| binds_name(r, v))
+                        })
+                    {
+                        continue;
+                    }
+                    let mut rhs = take(&mut bs[i].1);
+                    for _ in 0..k {
+                        let Core::Lam(_, b) = rhs else { unreachable!() };
+                        rhs = *b;
+                    }
+                    for (p, v) in ps.iter().zip(&ev) {
+                        subst(&mut rhs, p, &Core::Var(v.clone()));
+                    }
+                    bs[i].1 = rhs;
+                    for (_, r) in bs.iter_mut() {
+                        strip(r, &f, k);
+                    }
+                    strip(body, &f, k);
+                    *n += 1;
+                }
+                let depth = scope.len();
+                scope.extend(bs.iter().map(|(x, _)| x.clone()));
+                for (_, r) in bs.iter_mut() {
+                    go(r, scope, globals, n);
+                }
+                go(body, scope, globals, n);
+                scope.truncate(depth);
+            }
+            Core::Case(s, cb, alts) => {
+                go(s, scope, globals, n);
+                scope.push(cb.clone());
+                for a in alts {
+                    match a {
+                        Alt::Con(_, xs, b) => {
+                            let depth = scope.len();
+                            scope.extend(xs.iter().cloned());
+                            go(b, scope, globals, n);
+                            scope.truncate(depth);
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => go(b, scope, globals, n),
+                    }
+                }
+                scope.pop();
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| go(a, scope, globals, n)),
+        }
+    }
+    let mut n = 0;
+    go(c, &mut Vec::new(), globals, &mut n);
+    n
+}
+
 /// Whether every variable `e` mentions is bound in it or is global (`is_global`).
 fn is_closed(e: &Core, is_global: &mut dyn FnMut(&str) -> bool) -> bool {
     fn go(e: &Core, is_global: &mut dyn FnMut(&str) -> bool, bound: &mut Vec<String>) -> bool {
@@ -1740,6 +1968,18 @@ enum Trigger {
 /// binders by position (so that copies named apart are equal) and literals by their bits (two
 /// NaNs print alike but may differ).
 fn dict_key(c: &Core) -> String {
+    dict_key_in(c, Vec::new())
+}
+
+/// The key of global `name`'s body: a dictionary tied to itself (`d = [D:Monad .. (case d of
+/// ..) ..]`, from an instance's superclass knot) refers to itself by position like a binder, so
+/// two such dictionaries floated apart (`%dict_0`, `%dict_6`) are equal, and so are the ones
+/// built over them.
+fn dict_key_of(name: &str, c: &Core) -> String {
+    dict_key_in(c, vec![name.to_string()])
+}
+
+fn dict_key_in(c: &Core, mut scope: Vec<String>) -> String {
     fn go(c: &Core, scope: &mut Vec<String>, out: &mut String) {
         use std::fmt::Write;
         let bind = |scope: &mut Vec<String>, x: &str| scope.push(x.to_string());
@@ -1830,7 +2070,7 @@ fn dict_key(c: &Core) -> String {
         }
     }
     let mut out = String::new();
-    go(c, &mut Vec::new(), &mut out);
+    go(c, &mut scope, &mut out);
     out
 }
 
@@ -13070,6 +13310,55 @@ mod rule_tests {
         let nan = |bits: u64| Core::Con("T.D:C".into(), vec![Core::Lit(Lit::Double(f64::from_bits(bits)))]);
         assert_ne!(dict_key(&nan(0x7ff8_0000_0000_0001)), dict_key(&nan(0x7ff8_0000_0000_0002)));
         assert_ne!(dict_key(&lam("a")), dict_key(&Core::Lam("a".into(), Box::new(Core::Con("T.D:C".into(), vec![v("T.g"), v("a")])))));
+    }
+
+    #[test]
+    fn dictionaries_tied_to_themselves_floated_apart_have_one_key() {
+        // `d0 = [D:C T.g (case d0 of ..)]` and `d6`, the same knot under another name, are
+        // equal; a dictionary naming another global is not.
+        let knot = |other: &str| {
+            Core::Con("T.D:C".into(), vec![v("T.g"), Core::Case(Box::new(v(other)), "s".into(), vec![Alt::Con("T.D:C".into(), vec!["a".into(), "b".into()], v("a"))])])
+        };
+        assert_eq!(dict_key_of("T.d0", &knot("T.d0")), dict_key_of("T.d6", &knot("T.d6")));
+        assert_ne!(dict_key_of("T.d0", &knot("T.d0")), dict_key_of("T.d6", &knot("T.d0")));
+        // Without a self-reference, the key is the plain one (evidence keys agree).
+        assert_eq!(dict_key_of("T.d6", &knot("T.d0")), dict_key(&knot("T.d0")));
+    }
+
+    #[test]
+    fn local_overloaded_function_takes_its_one_context() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let globals: HashSet<String> = ["T.dMon", "T.dOther", "T.step"].iter().map(|s| s.to_string()).collect();
+        // \dg%o -> let go = \dg%1 -> \n -> T.step dg%1 (go dg%1 n) in go dg%o 3
+        let go_rhs = |rec_ev: &str| {
+            Core::Lam("dg%1".into(), Box::new(Core::Lam("n".into(), Box::new(app(app(v("T.step"), v("dg%1")), app(app(v("go"), v(rec_ev)), v("n")))))))
+        };
+        let prog = |rec_ev: &str, outside: Core| Core::Lam("dg%o".into(), Box::new(Core::Let(vec![("go".into(), go_rhs(rec_ev))], Box::new(outside))));
+        let call = |ev: &str| app(app(v("go"), v(ev)), Core::Lit(Lit::Int(3)));
+
+        // The enclosing function's own dictionary (in scope at the let): taken.
+        let mut c = prog("dg%1", call("dg%o"));
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 1);
+        let Core::Lam(_, b) = &c else { panic!() };
+        let Core::Let(bs, body) = &**b else { panic!() };
+        assert_eq!(bs[0].1, Core::Lam("n".into(), Box::new(app(app(v("T.step"), v("dg%o")), app(v("go"), v("n"))))));
+        assert_eq!(**body, app(v("go"), Core::Lit(Lit::Int(3))));
+
+        // A global dictionary: taken.
+        let mut c = prog("dg%1", call("T.dMon"));
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 1);
+
+        // Two contexts from outside, a recursive call at another dictionary (polymorphic
+        // recursion), or one bound after the let: left alone.
+        let mut c = prog("dg%1", app(app(v("T.pair"), call("T.dMon")), call("T.dOther")));
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 0);
+        let mut c = prog("T.dOther", call("T.dMon"));
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 0);
+        let mut c = prog("dg%1", Core::Lam("dl".into(), Box::new(call("dl"))));
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 0);
+        // Used other than called with its dictionaries: left alone.
+        let mut c = prog("dg%1", app(v("T.keep"), v("go")));
+        assert_eq!(specialise_local_dict_funs(&mut c, &globals), 0);
     }
 
     #[test]
