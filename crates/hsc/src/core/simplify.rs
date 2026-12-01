@@ -145,7 +145,16 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // overloaded functions (copying before them slows `wordfreq` and `interp`).
     // HSC_NO_DICT_SPEC: without it (to compare); HSC_DEBUG_DICT_SPEC: the copies made.
     if dict_spec {
-        specialise_dict_rounds(binds, &mut rules, &groups, 2);
+        let copied = specialise_dict_rounds(binds, &mut rules, &groups, 2);
+        // GHC specialises before its phases 2 and 1, so a copy still meets their rules: e.g. a
+        // copied `and [f i | i <- [0 .. n - 1]]` (`eqArray` at `Array Int s`) fuses into a loop
+        // through enumeration rules active only in phase 2. Copies made here, after those phases,
+        // are simplified in them too (only the bindings the rounds made or changed).
+        // HSC_NO_SPEC_PHASES: without it (to compare).
+        if !copied.is_empty() && std::env::var_os("HSC_NO_SPEC_PHASES").is_none() {
+            pass(binds, 2, &rules, &strict_cons, Some(&copied));
+            pass(binds, 1, &rules, &strict_cons, Some(&copied));
+        }
     }
     specialise_static_args(binds, &rules);
     call_by_value(binds);
@@ -1038,7 +1047,8 @@ fn dict_param(name: &str) -> bool {
 /// in the last round keeps its calls generic (ShellCheck's parser is 7+ copies deep: main ->
 /// checkScript -> parseShell -> readScriptFile -> its group -> readDollarBracedLiteral ->
 /// readBraceEscaped -> linefeed), so the rounds run until nothing changes, up to a bound.
-fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &DictGroups, run: u32) {
+fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &DictGroups, run: u32) -> HashSet<String> {
+    let mut all_changed = HashSet::new();
     let mut remaining = 500_000;
     let mut copies = DictCopies {
         by_evidence: HashMap::new(),
@@ -1051,13 +1061,22 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
         let first_new = binds.len();
         let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
         let arity: HashMap<String, usize> = binds.iter().map(|b| (b.name.clone(), value_arity(&b.body))).collect();
-        let local: usize = binds.iter_mut().map(|b| specialise_local_dict_funs(&mut b.body, &globals, &arity)).sum();
+        let mut local = 0usize;
+        for b in binds.iter_mut() {
+            let n = specialise_local_dict_funs(&mut b.body, &globals, &arity);
+            if n > 0 {
+                local += n;
+                all_changed.insert(b.name.clone());
+            }
+        }
         if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
             eprintln!("dict spec: {local} local functions specialised");
         }
-        if specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies).is_empty() && local == 0 {
+        let changed = specialise_dict_args(binds, rules, groups, &mut remaining, &mut copies);
+        if changed.is_empty() && local == 0 {
             break;
         }
+        all_changed.extend(changed);
         // Floating moves closed records and fields that the copies already contain to globals
         // of their own: the program does not grow, so it does not spend the evidence budget,
         // which bounds the dictionaries `name_evidence` makes anew.
@@ -1070,6 +1089,10 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
             rules.inlines = extract_inlines(binds);
         }
     }
+    // Bindings floated out of the copies may be renamed or removed: keep the ones that remain.
+    let names: HashSet<&str> = binds.iter().map(|b| b.name.as_str()).collect();
+    all_changed.retain(|n| names.contains(n.as_str()));
+    all_changed
 }
 
 /// Specialises overloaded top-level functions at the known dictionaries they are called with,
@@ -13991,6 +14014,87 @@ mod rule_tests {
         assert!(
             !rendered.contains("Case(Var(\"s\")") && !rendered.contains("Case(Var(\"s2\")"),
             "field 1 should remain lazy and not be forced: {rendered}"
+        );
+    }
+
+    #[test]
+    fn dict_specialised_copy_meets_phase_2_rules() {
+        // `T.f` is too large to inline before dict specialisation (make it self-recursive) and
+        // invokes a method from dictionary `dg%0`. Once specialised to `T.d = D:C T.slow`, the
+        // phase-2-only rule `T.slow x = T.fast x` (`b1` = Before(1) = phase 2 only) must fire in
+        // the specialised copy.
+        let mut binds = vec![
+            TopBind { name: "T.d".into(), body: Core::Con("D:C".into(), vec![v("T.slow")]) },
+            TopBind {
+                name: "T.slow".into(),
+                body: Core::Lam("x".into(), Box::new(Core::Prim("+#".into(), vec![v("x"), Core::Lit(Lit::Int(1))]))),
+            },
+            TopBind {
+                name: "T.fast".into(),
+                body: Core::Lam("x".into(), Box::new(Core::Prim("+#".into(), vec![v("x"), Core::Lit(Lit::Int(2))]))),
+            },
+            TopBind {
+                name: "T.$rule%0%B1".into(),
+                body: Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Con(
+                        "Builtin.:".into(),
+                        vec![
+                            app(v("T.slow"), vec![v("x")]),
+                            Core::Con("Builtin.:".into(), vec![app(v("T.fast"), vec![v("x")]), Core::Con("Builtin.[]".into(), vec![])]),
+                        ],
+                    )),
+                ),
+            },
+            TopBind {
+                name: "T.f".into(),
+                body: Core::Lam(
+                    "dg%0".into(),
+                    Box::new(Core::Lam(
+                        "n".into(),
+                        Box::new(Core::Case(
+                            Box::new(v("n")),
+                            "nb".into(),
+                            vec![
+                                Alt::Lit(Lit::Int(0), Core::Lit(Lit::Int(0))),
+                                Alt::Default(Core::Case(
+                                    Box::new(v("dg%0")),
+                                    "db".into(),
+                                    vec![Alt::Con(
+                                        "D:C".into(),
+                                        vec!["m".into()],
+                                        Core::Prim(
+                                            "+#".into(),
+                                            vec![
+                                                app(v("m"), vec![v("nb")]),
+                                                app(v("T.f"), vec![v("dg%0"), Core::Prim("-#".into(), vec![v("nb"), Core::Lit(Lit::Int(1))])]),
+                                            ],
+                                        ),
+                                    )],
+                                )),
+                            ],
+                        )),
+                    )),
+                ),
+            },
+            TopBind {
+                name: "Main.main".into(),
+                body: Core::Lam("k".into(), Box::new(app(v("T.f"), vec![v("T.d"), v("k")]))),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let spec = binds
+            .iter()
+            .find(|b| b.name.starts_with("T.f%dspec"))
+            .expect("expected dictionary-specialised copy of T.f");
+        let rendered = format!("{:?}", spec.body);
+        assert!(
+            rendered.contains("T.fast") || rendered.contains("Lit(Int(2))"),
+            "expected phase-2 rule `T.slow -> T.fast` to fire inside specialised copy: {rendered}"
+        );
+        assert!(
+            !rendered.contains("T.slow") && !rendered.contains("Lit(Int(1))\n"),
+            "expected T.slow to be rewritten by phase-2 rule in specialised copy: {rendered}"
         );
     }
 }
