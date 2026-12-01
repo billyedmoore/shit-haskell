@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use super::{heap, kind, pool, space, Heap, Notes, SelectorTable, Word};
+use super::{heap, kind, pool, space, CafRef, Heap, Notes, SelectorTable, Word};
 use super::{R_LARGE, R_NONE, R_OLD, R_PIN, THUNK1_HDR};
 
 pub(super) fn workers_for(words: usize) -> usize {
@@ -62,8 +62,10 @@ struct Shared<'a> {
     surv_end: Word,
     young: (Word, Word),
     survivors: Mutex<Survivors>,
-    /// Note the code of the functions and thunks scanned (a major collection collecting CAFs).
-    note: bool,
+    /// A major collection collecting CAFs: the code of the functions and thunks scanned is
+    /// looked up (`Cafs::reach`, under `caf_lock`) and the slots it lists are evacuated.
+    caf: Option<CafRef>,
+    caf_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -71,8 +73,9 @@ pub(super) struct Survivors {
     pub words: usize,
     pub remembered: Vec<Word>,
     deferred: Vec<(Word, Word)>,
-    /// The code of the functions and thunks scanned (with `note`; repeats possible).
-    pub codes: Vec<Word>,
+    /// Slots of globals listed by the code of large functions or thunks: roots for one more
+    /// copy (as addresses).
+    pub late: Vec<Word>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -142,7 +145,7 @@ impl Shared<'_> {
 
 /// Root slots can be repeated (e.g. by different stack walks). All accesses during the job
 /// are atomic, and evacuating a value that was already updated in place returns that value.
-struct Roots<'a>(&'a [*mut Word]);
+struct Roots<'a>(&'a [*mut Word], &'a [*mut Word]);
 
 // SAFETY: copy requires that the slots are writable, aligned and outside the heap, with
 // no external accesses for the duration of the collection. The pointer list is immutable.
@@ -150,12 +153,14 @@ unsafe impl Sync for Roots<'_> {}
 
 impl Roots<'_> {
     unsafe fn visit(&self, worker: &mut Worker<'_, '_>, id: usize) {
-        let chunk = self.0.len().div_ceil(worker.shared.workers);
-        let start = (id * chunk).min(self.0.len());
-        let end = (start + chunk).min(self.0.len());
-        for &slot in &self.0[start..end] {
-            let slot = AtomicU64::from_ptr(slot);
-            slot.store(worker.evacuate(slot.load(Relaxed), false), Relaxed);
+        for roots in [self.0, self.1] {
+            let chunk = roots.len().div_ceil(worker.shared.workers);
+            let start = (id * chunk).min(roots.len());
+            let end = (start + chunk).min(roots.len());
+            for &slot in &roots[start..end] {
+                let slot = AtomicU64::from_ptr(slot);
+                slot.store(worker.evacuate(slot.load(Relaxed), false), Relaxed);
+            }
         }
     }
 }
@@ -174,11 +179,12 @@ pub(super) struct Young<'a> {
 pub(super) unsafe fn copy(
     heap: &mut Heap,
     roots: &[*mut Word],
+    extra: &[*mut Word],
     route: [u8; 16],
     selectors: &SelectorTable,
     young: Young<'_>,
     team: &pool::Team<'_>,
-    note: bool,
+    caf: Option<CafRef>,
 ) -> Survivors {
     let workers = team.len();
     let flags = heap.region.flags.clone();
@@ -199,13 +205,14 @@ pub(super) unsafe fn copy(
         surv_end: young.survivor.1,
         young: young.bounds,
         survivors: Mutex::new(Survivors::default()),
-        note,
+        caf,
+        caf_lock: Mutex::new(()),
     };
     let mut remembered = young.remembered.to_vec();
     // The write barrier only removes adjacent duplicates. A field must have one scanner.
     remembered.sort_unstable();
     remembered.dedup();
-    let roots = Roots(roots);
+    let roots = Roots(roots, extra);
     team.work(&|id| {
         let (block, old) = if id == 0 { old_tail.unwrap_or_default() } else { Default::default() };
         let mut worker = Worker {
@@ -214,7 +221,7 @@ pub(super) unsafe fn copy(
             old,
             survivor: Range::default(),
             result: Survivors::default(),
-            notes: note.then(Notes::default),
+            notes: caf.map(|_| Notes::default()),
         };
         roots.visit(&mut worker, id);
         let chunk = remembered.len().div_ceil(workers);
@@ -235,9 +242,6 @@ pub(super) unsafe fn copy(
         survivors.words += worker.result.words;
         survivors.remembered.append(&mut worker.result.remembered);
         survivors.deferred.append(&mut worker.result.deferred);
-        if let Some(n) = worker.notes.as_mut() {
-            survivors.codes.append(&mut n.codes);
-        }
     });
     let mut result = shared.survivors.into_inner().unwrap();
     for (slot, value) in result.deferred.drain(..) {
@@ -541,10 +545,17 @@ impl Worker<'_, '_> {
     }
 
     fn share_large(&self, addr: Word, h: Word, defer: bool) {
-        if self.shared.note && matches!(heap::kind_of(h), kind::FUN | kind::THUNK) {
-            // SAFETY: a function or thunk has its code in word 1.
-            let code = unsafe { *((addr + 8) as *const Word) };
-            self.shared.survivors.lock().unwrap().codes.push(code);
+        if let Some(r) = self.shared.caf {
+            if matches!(heap::kind_of(h), kind::FUN | kind::THUNK) {
+                // SAFETY: a function or thunk has its code in word 1; the lock guards the tables.
+                let mut slots = Vec::new();
+                unsafe {
+                    let code = *((addr + 8) as *const Word);
+                    let _held = self.shared.caf_lock.lock().unwrap();
+                    (*r.cafs).reach(code, r.globals, &mut slots);
+                }
+                self.shared.survivors.lock().unwrap().late.extend(slots.into_iter().map(|s| s as Word));
+            }
         }
         let (first, count) = heap::pointer_fields(h);
         let chunk = count.div_ceil(4 * self.shared.workers).max(512);
@@ -561,10 +572,29 @@ impl Worker<'_, '_> {
     #[inline]
     unsafe fn scan_object(&mut self, addr: Word, h: Word, old: bool) {
         if let Some(n) = self.notes.as_mut() {
-            n.note(h, addr as *const Word);
+            if let Some(code) = n.fresh(h, addr as *const Word) {
+                self.reach(code);
+            }
         }
         let (first, count) = heap::pointer_fields(h);
         self.scan_fields(addr, addr + 8 * first as Word, count, old, false);
+    }
+
+    /// The code `code` can run: the slots of the globals its table lists that were not kept yet
+    /// are evacuated (each by the one worker that marked it kept).
+    #[cold]
+    #[inline(never)]
+    unsafe fn reach(&mut self, code: Word) {
+        let Some(r) = self.shared.caf else { return };
+        let mut slots = Vec::new();
+        {
+            let _held = self.shared.caf_lock.lock().unwrap();
+            (*r.cafs).reach(code, r.globals, &mut slots);
+        }
+        for slot in slots {
+            let slot = AtomicU64::from_ptr(slot);
+            slot.store(self.evacuate(slot.load(Relaxed), false), Relaxed);
+        }
     }
 
     #[inline]

@@ -23,6 +23,18 @@ pub(super) struct CafRun<'a> {
     pub codes: Vec<Word>,
 }
 
+/// The copiers' access to a collection's `Cafs` (parallel workers take `Shared::caf_lock`).
+#[derive(Clone, Copy)]
+pub(super) struct CafRef {
+    pub cafs: *mut Cafs,
+    pub globals: *mut Word,
+}
+
+// SAFETY: the collection owns the `Cafs` and the globals table while it runs; workers use them
+// only under the lock.
+unsafe impl Send for CafRef {}
+unsafe impl Sync for CafRef {}
+
 /// Header of an unevaluated single-capture thunk (the only thunks that can be selectors).
 const THUNK1_HDR: Word = heap::header(kind::THUNK, 2, 0);
 
@@ -139,8 +151,8 @@ pub(super) unsafe fn collect_with_selectors(
     collect_major(heap, roots, need, selectors, parallel::workers_for(words), caf);
 }
 
-/// With `caf`, the collection goes in rounds: the roots, then the slots of the globals that the
-/// code of what was reached lists (`Cafs::reach`), until no more are found.
+/// With `caf`, the slots of the collectable globals are evacuated only when the code of
+/// something reached lists them (`Cafs::reach`), and the rest are reset after.
 unsafe fn collect_major(
     heap: &mut Heap, roots: &[*mut Word], need: usize, selectors: &SelectorTable, workers: usize,
     mut caf: Option<CafRun<'_>>,
@@ -169,56 +181,38 @@ unsafe fn collect_major(
     }
     route[space::LARGE_FROM as usize] = R_LARGE;
     route[space::PINNED_FROM as usize] = R_PIN;
-    // The slots of the globals the known code lists.
-    let mut next: Vec<*mut Word> = Vec::new();
+    // The slots of the globals the known code lists are roots too; the copiers add those
+    // listed by the code of the functions and thunks they scan as they go.
+    let mut extra: Vec<*mut Word> = Vec::new();
     if let Some(c) = caf.as_mut() {
         c.cafs.begin();
         for code in std::mem::take(&mut c.codes) {
-            c.cafs.reach(code, c.globals, &mut next);
+            c.cafs.reach(code, c.globals, &mut extra);
         }
     }
-    let noting = caf.is_some();
+    let caf_ref = caf.as_mut().map(|c| CafRef { cafs: &mut *c.cafs as *mut Cafs, globals: c.globals });
     let workers = pool::run(workers, |team| {
         let actual = team.len();
         if actual > 1 {
-            let mut batch = roots;
-            let mut owned;
+            let mut batch = (roots, extra);
             loop {
-                let result = parallel::copy(heap, batch, route, selectors, parallel::Young::default(), &team, noting);
-                if let Some(c) = caf.as_mut() {
-                    for code in result.codes {
-                        c.cafs.reach(code, c.globals, &mut next);
-                    }
-                }
-                if next.is_empty() {
+                let result =
+                    parallel::copy(heap, batch.0, &batch.1, route, selectors, parallel::Young::default(), &team, caf_ref);
+                // (Only the code of a large function or thunk, rare, leaves slots for a round.)
+                if result.late.is_empty() {
                     break;
                 }
-                owned = std::mem::take(&mut next);
-                batch = &owned;
+                batch = (&[], result.late.into_iter().map(|s| s as *mut Word).collect());
             }
         } else {
             let mut c = Copier::new(heap, route, (0, 0), selectors);
-            if noting {
-                c.notes = Some(Notes::default());
+            if let Some(r) = caf_ref {
+                c.caf = Some((r, Notes::default()));
             }
-            let mut batch = roots;
-            let mut owned;
-            loop {
-                for &r in batch {
-                    *r = c.evacuate(*r);
-                }
-                c.scan(&mut Vec::new(), (0, 0));
-                if let (Some(run), Some(notes)) = (caf.as_mut(), c.notes.as_mut()) {
-                    for code in notes.codes.drain(..) {
-                        run.cafs.reach(code, run.globals, &mut next);
-                    }
-                }
-                if next.is_empty() {
-                    break;
-                }
-                owned = std::mem::take(&mut next);
-                batch = &owned;
+            for &r in roots.iter().chain(extra.iter()) {
+                *r = c.evacuate(*r);
             }
+            c.scan(&mut Vec::new(), (0, 0));
             c.finish();
         }
         actual
@@ -226,7 +220,10 @@ unsafe fn collect_major(
     if let Some(c) = caf.as_mut() {
         c.cafs.reset_dead(heap, c.globals);
         if stats() {
-            eprintln!("gc {}: globals kept {}, reset {}", heap.collections + 1, c.cafs.kept, c.cafs.reset);
+            eprintln!(
+                "gc {}: globals kept {}, reset {}, code lookups {}",
+                heap.collections + 1, c.cafs.kept, c.cafs.reset, c.cafs.lookups
+            );
         }
     }
     heap.region.release_all(from);
@@ -334,7 +331,7 @@ unsafe fn collect_minor_with_workers(
         let actual = team.len();
         if actual > 1 {
             let young = parallel::Young { survivor: surv, bounds: young, remembered };
-            let result = parallel::copy(heap, roots, route, selectors, young, &team, false);
+            let result = parallel::copy(heap, roots, &[], route, selectors, young, &team, None);
             still_young.extend(result.remembered);
             return (result.words, actual);
         }
@@ -406,8 +403,8 @@ struct Copier<'a> {
     /// (0: the start of that block).
     scan_at: (usize, Word),
     selectors: &'a SelectorTable,
-    /// In a major collection that collects CAFs: the code of each function and thunk scanned.
-    notes: Option<Notes>,
+    /// In a major collection that collects CAFs: the tables, and the code already looked up.
+    caf: Option<(CafRef, Notes)>,
 }
 
 impl<'a> Copier<'a> {
@@ -433,7 +430,7 @@ impl<'a> Copier<'a> {
             large_todo: Vec::new(),
             scan_at,
             selectors,
-            notes: None,
+            caf: None,
         }
     }
 
@@ -594,8 +591,11 @@ impl<'a> Copier<'a> {
     /// into `young` afterwards.
     #[inline(always)]
     unsafe fn scan_object(&mut self, obj: *mut Word, h: Word, young: (Word, Word)) -> bool {
-        if let Some(n) = self.notes.as_mut() {
-            n.note(h, obj);
+        if let Some((r, notes)) = self.caf.as_mut() {
+            if let Some(code) = notes.fresh(h, obj) {
+                let r = *r;
+                self.reach(r, code);
+            }
         }
         let (first, count) = heap::pointer_fields(h);
         let mut keep = false;
@@ -606,6 +606,18 @@ impl<'a> Copier<'a> {
             keep |= (*f).wrapping_sub(young.0) < young.1;
         }
         keep
+    }
+
+    /// The code `code` can run: the slots of the globals its table lists and that were not
+    /// kept yet are evacuated.
+    #[cold]
+    #[inline(never)]
+    unsafe fn reach(&mut self, r: CafRef, code: Word) {
+        let mut slots = Vec::new();
+        (*r.cafs).reach(code, r.globals, &mut slots);
+        for slot in slots {
+            *slot = self.evacuate(*slot);
+        }
     }
 
     /// Cheney scan: the objects copied (in the order they were copied: the survivor space and
@@ -811,6 +823,97 @@ mod tests {
             p = heap.word(p, 2);
         }
         total
+    }
+
+    /// The CAFs of a major collection: a global is kept when the code of something kept
+    /// (a thunk root, a function in a kept global's value, a listed return point) lists it, and
+    /// the slot of one nothing lists gets a fresh start-up thunk.
+    #[test]
+    fn cafs_are_kept_through_the_code_that_lists_them_and_the_rest_reset() {
+        use crate::machine::caf::{Cafs, Raw};
+        // One buffer holds the "code" (only its addresses matter: three bodies, then the end)
+        // and the tables with 32-bit offsets to it, near each other as in a program.
+        let mut buf: Vec<u32> = vec![0; 64];
+        let at = |i: usize, buf: &Vec<u32>| buf.as_ptr() as Word + 4 * i as Word;
+        let code = at(48, &buf);
+        let (body0, body1, body2, end) = (code, code + 16, code + 32, code + 48);
+        // The body table (3 rows at 0), the return points (1 row at 12), the globals' start-up
+        // entries (5 rows at 16).
+        for (k, b) in [body0, body1, body2].into_iter().enumerate() {
+            buf[3 * k] = b.wrapping_sub(at(0, &buf)) as u32;
+        }
+        let rows = at(0, &buf);
+        // Sets: 1 = {g0}, 2 = {g1}, 3 = {g3}. Body 0 lists g0, body 1 g1, body 2 nothing; the
+        // return point at body2 + 8 lists g3.
+        let pool: Vec<u32> = vec![0, 1, 3];
+        let sets: Vec<[u32; 2]> = vec![[0, 0], [0, 1], [1, 1], [2, 1]];
+        let body_ids: Vec<u32> = vec![1, 2, 0];
+        buf[12] = (body2 + 8).wrapping_sub(at(12, &buf)) as u32;
+        buf[13] = 3;
+        // Globals g0..g4 are collectable CAFs, start-up code: body 2.
+        for g in 0..5 {
+            buf[16 + 2 * g] = -1i32 as u32;
+            buf[17 + 2 * g] = body2.wrapping_sub(at(16, &buf)) as u32;
+        }
+        let bodies = rows as *const [u32; 3];
+        let rets = at(12, &buf) as *const [u32; 2];
+        let starts = at(16, &buf) as *const [i32; 2];
+        let coll: Vec<u8> = vec![0b11111];
+        for (workers, with_ret) in [(1, false), (4, false), (1, true), (4, true)] {
+            let raw = Raw {
+                pool: pool.as_ptr(),
+                sets: sets.as_ptr(),
+                nsets: sets.len(),
+                body: body_ids.as_ptr(),
+                bodies,
+                nbodies: 3,
+                rets,
+                nrets: 1,
+                coll: coll.as_ptr(),
+                code_end: end,
+                globals: starts,
+                nglobals: 5,
+            };
+            let mut cafs = Cafs::new(raw);
+            assert!(cafs.on);
+            let mut heap = Heap::new(256);
+            heap.set_nursery(64, 64);
+            // The globals' values: g0 a list, g1 a constructor holding a function of body 0, g2
+            // and g4 lists, g3 a list.
+            let mut globals: Vec<Word> = vec![0; 5];
+            globals[0] = build_list(&mut heap, 10);
+            let fun = heap.try_alloc(2, heap::header(kind::FUN, 1, 1)).unwrap();
+            heap.set_word(fun, 1, body0);
+            let con = heap.try_alloc(2, heap::header(kind::CON, 1, 3)).unwrap();
+            heap.set_word(con, 1, fun);
+            globals[1] = con;
+            globals[2] = build_list(&mut heap, 20);
+            globals[3] = build_list(&mut heap, 30);
+            globals[4] = build_list(&mut heap, 40);
+            // The root: a thunk of body 1.
+            let thunk = heap.try_alloc(3, heap::header(kind::THUNK, 2, 0)).unwrap();
+            heap.set_word(thunk, 1, body1);
+            heap.set_word(thunk, 2, 0);
+            let mut roots = vec![thunk];
+            let slots = slots_of(&mut roots);
+            let codes = if with_ret { vec![body2 + 8, 0, end] } else { vec![0, end] };
+            let run = CafRun { cafs: &mut cafs, globals: globals.as_mut_ptr(), codes };
+            unsafe { collect_major(&mut heap, &slots, 0, &SelectorTable::default(), workers, Some(run)) };
+            assert_eq!(sum_list(&heap, globals[0]), (0..10).sum());
+            assert_eq!(heap.word(heap.word(globals[1], 1), 1), body0);
+            for g in [2, 4] {
+                assert_eq!(heap.word(globals[g], 0), heap::header(kind::THUNK, 1, 0), "global {g}");
+                assert_eq!(heap.word(globals[g], 1), body2);
+            }
+            if with_ret {
+                assert_eq!(sum_list(&heap, globals[3]), (0..30).sum());
+                assert_eq!((cafs.kept, cafs.reset), (3, 2));
+            } else {
+                assert_eq!(heap.word(globals[3], 0), heap::header(kind::THUNK, 1, 0));
+                assert_eq!((cafs.kept, cafs.reset), (2, 3));
+            }
+            assert_eq!(heap.word(roots[0], 1), body1);
+        }
     }
 
     #[test]
