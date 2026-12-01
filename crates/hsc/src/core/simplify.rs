@@ -6763,20 +6763,64 @@ fn extract_rules(binds: &[TopBind]) -> Vec<RuleDef> {
         };
         let mut vars = Vec::new();
         let mut cur = b.body.clone();
-        while let Core::Lam(x, inner) = cur {
-            vars.push(x);
-            cur = *inner;
-        }
-        // `let k = arg in ..`: the clause's names for its parameters.
-        while let Core::Let(bs, _) = &cur {
-            match &bs[..] {
-                [(x, Core::Var(y))] if vars.contains(y) => {
-                    let (x, y) = (x.clone(), y.clone());
-                    let Core::Let(_, mut body) = cur else { unreachable!() };
-                    subst(&mut body, &x, &Core::Var(y));
+        // Peel parameter/dictionary lambdas, the typechecker's polymorphic-binding dictionary
+        // wrapper (`let { $rule = inner; d1 = dq; ... } in $rule`), parameter/dictionary alias
+        // lets, and `let g = g` polymorphic (rank-2) rule binders declared in a `where` (see
+        // `rename::rule_binding`).
+        loop {
+            match cur {
+                Core::Lam(x, inner) => {
+                    vars.push(x);
+                    cur = *inner;
+                }
+                Core::Let(bs, body)
+                    if matches!(body.as_ref(), Core::Var(n) if *n == b.name)
+                        && bs.iter().filter(|(x, _)| *x == b.name).count() == 1
+                        && bs.iter().all(|(x, rhs)| {
+                            *x == b.name || matches!(rhs, Core::Var(y) if y != x && *y != b.name)
+                        }) =>
+                {
+                    let mut inner = None;
+                    let mut aliases = Vec::new();
+                    for (x, rhs) in bs {
+                        if x == b.name {
+                            inner = Some(rhs);
+                        } else {
+                            let Core::Var(y) = rhs else { unreachable!() };
+                            aliases.push((x, y));
+                        }
+                    }
+                    let mut inner = inner.unwrap();
+                    for (x, y) in &aliases {
+                        let mut target = y.as_str();
+                        for _ in 0..aliases.len() {
+                            match aliases.iter().find(|(k, _)| k == target) {
+                                Some((_, next)) => target = next.as_str(),
+                                None => break,
+                            }
+                        }
+                        subst(&mut inner, x, &Core::Var(target.to_string()));
+                    }
+                    cur = inner;
+                }
+                Core::Let(bs, mut body)
+                    if !bs.is_empty()
+                        && bs.iter().all(|(x, rhs)| matches!(rhs, Core::Var(y) if x == y || vars.contains(y))) =>
+                {
+                    for (x, rhs) in bs {
+                        let Core::Var(y) = rhs else { unreachable!() };
+                        if x == y {
+                            vars.push(x);
+                        } else {
+                            subst(&mut body, &x, &Core::Var(y));
+                        }
+                    }
                     cur = *body;
                 }
-                _ => break,
+                other => {
+                    cur = other;
+                    break;
+                }
             }
         }
         let Core::Con(cons, sides) = &cur else { continue };
@@ -10707,6 +10751,64 @@ mod rule_tests {
         let Core::Let(bs, body) = out else { panic!("{out:?}") };
         assert_eq!(bs[0].1, app(v("T.g"), vec![v("a")]));
         assert_eq!(*body, pair(v(&bs[0].0), v(&bs[0].0)));
+    }
+
+    #[test]
+    fn extract_rules_handles_rank2_and_constrained_wrappers() {
+        let list2 = |lhs: Core, rhs: Core| {
+            Core::Con(
+                "Builtin.:".into(),
+                vec![lhs, Core::Con("Builtin.:".into(), vec![rhs, Core::Con("Builtin.[]".into(), vec![])])],
+            )
+        };
+        // Rank-2 binder without class constraints: `let g = g in [T.and (T.build g), g T.c T.t]`.
+        let plain = TopBind {
+            name: "T.$rule%0%A".into(),
+            body: Core::Let(
+                vec![("g".into(), v("g"))],
+                Box::new(list2(
+                    app(v("T.and"), vec![app(v("T.build"), vec![v("g")])]),
+                    app(v("g"), vec![v("T.c"), v("T.t")]),
+                )),
+            ),
+        };
+        // Class-constrained rank-2 rule as emitted by the typechecker:
+        // `\dq -> let { $rule = \arg -> let x = arg in let g = g in [T.elem d1 x (T.build g), g (T.eq d2 x) T.f]; d1 = dq; d2 = dq } in $rule`
+        let inner = Core::Lam(
+            "arg".into(),
+            Box::new(Core::Let(
+                vec![("x".into(), v("arg"))],
+                Box::new(Core::Let(
+                    vec![("g".into(), v("g"))],
+                    Box::new(list2(
+                        app(v("T.elem"), vec![v("d1"), v("x"), app(v("T.build"), vec![v("g")])]),
+                        app(v("g"), vec![app(v("T.eq"), vec![v("d2"), v("x")]), v("T.f")]),
+                    )),
+                )),
+            )),
+        );
+        let constrained = TopBind {
+            name: "T.$rule%1%A".into(),
+            body: Core::Lam(
+                "dq".into(),
+                Box::new(Core::Let(
+                    vec![("T.$rule%1%A".into(), inner), ("d1".into(), v("dq")), ("d2".into(), v("dq"))],
+                    Box::new(v("T.$rule%1%A")),
+                )),
+            ),
+        };
+        let rules = extract_rules(&[plain, constrained]);
+        assert_eq!(rules.len(), 2);
+        let out_and = rewrite_with(rules.clone(), 2, app(v("T.and"), vec![app(v("T.build"), vec![v("k")])]))
+            .expect("and/build fires");
+        assert_eq!(out_and, app(v("k"), vec![v("T.c"), v("T.t")]));
+        let out_elem = rewrite_with(
+            rules,
+            2,
+            app(v("T.elem"), vec![v("T.dEq"), v("a"), app(v("T.build"), vec![v("k")])]),
+        )
+        .expect("elem/build fires");
+        assert_eq!(out_elem, app(v("k"), vec![app(v("T.eq"), vec![v("T.dEq"), v("a")]), v("T.f")]));
     }
 
     #[test]
