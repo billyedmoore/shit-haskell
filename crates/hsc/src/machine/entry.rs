@@ -43,6 +43,15 @@ pub struct NativeTable {
     /// Selector thunk table: `[code_off: i32, con_id: u32, field_word: u32]` relative to `selectors`.
     pub selectors: *const [u32; 3],
     pub nselectors: u64,
+    /// Static reference tables (`machine::caf`, `native::srt`).
+    pub caf_pool: *const u32,
+    pub caf_sets: *const [u32; 2],
+    pub ncaf_sets: u64,
+    pub caf_body: *const u32,
+    pub caf_rets: *const [u32; 2],
+    pub ncaf_rets: u64,
+    pub caf_coll: *const u8,
+    pub code_end: *const u8,
 }
 
 /// The static name written at a relative byte offset and length in the program's read-only data.
@@ -96,6 +105,20 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
     }
     m.globals = gvec.as_mut_ptr();
     m.global_vec = gvec;
+    m.cafs = super::caf::Cafs::new(super::caf::Raw {
+        pool: t.caf_pool,
+        sets: t.caf_sets,
+        nsets: t.ncaf_sets as usize,
+        body: t.caf_body,
+        bodies: t.bodies,
+        nbodies: t.nbodies as usize,
+        rets: t.caf_rets,
+        nrets: t.ncaf_rets as usize,
+        coll: t.caf_coll,
+        code_end: t.code_end as Word,
+        globals: t.globals,
+        nglobals,
+    });
     // The stack: the state token, then the stop frame above it. The stop frame records no outer stack.
     let stop = hsc_stop_ret as usize as Word;
     let a = m.sp - 24;
@@ -169,8 +192,11 @@ impl Machine {
         self.sp = a;
         // The nested run uses the argument slots: the caller's arguments are saved (and are roots).
         self.saved_args.push(self.args);
+        // The code that called the runtime resumes after the nested run (see `caf`).
+        self.resume_stack.push(self.resume);
         // SAFETY: the entry runs generated code on this machine's stack.
         let status = unsafe { hsc_enter_eval(self as *mut Machine, v) };
+        self.resume = self.resume_stack.pop().unwrap_or(0);
         self.args = self.saved_args.pop().unwrap_or([0; ARG_SLOTS]);
         self.sp = outer_sp;
         self.top = outer_top;
@@ -465,8 +491,10 @@ impl Machine {
         self.sp = base;
         self.nargs = n as Word;
         self.saved_args.push(self.args);
+        self.resume_stack.push(self.resume);
         // SAFETY: the entry runs generated code on this machine's stack.
         let status = unsafe { hsc_enter(self as *mut Machine, f) };
+        self.resume = self.resume_stack.pop().unwrap_or(0);
         self.args = self.saved_args.pop().unwrap_or([0; super::ARG_SLOTS]);
         self.sp = outer_sp;
         self.top = outer_top;

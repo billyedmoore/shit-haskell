@@ -65,7 +65,7 @@ impl Team<'_> {
         self.len
     }
 
-    pub(super) fn work(self, job: Job<'_>) {
+    pub(super) fn work(&self, job: Job<'_>) {
         let pool = self.pool.expect("parallel team");
         // An unwinding worker could strand peers waiting for its GC work or a forwarding header.
         // A half-evacuated heap cannot continue.

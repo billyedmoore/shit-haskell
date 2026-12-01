@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use super::{heap, kind, pool, space, Heap, SelectorTable, Word};
+use super::{heap, kind, pool, space, Heap, Notes, SelectorTable, Word};
 use super::{R_LARGE, R_NONE, R_OLD, R_PIN, THUNK1_HDR};
 
 pub(super) fn workers_for(words: usize) -> usize {
@@ -62,6 +62,8 @@ struct Shared<'a> {
     surv_end: Word,
     young: (Word, Word),
     survivors: Mutex<Survivors>,
+    /// Note the code of the functions and thunks scanned (a major collection collecting CAFs).
+    note: bool,
 }
 
 #[derive(Default)]
@@ -69,6 +71,8 @@ pub(super) struct Survivors {
     pub words: usize,
     pub remembered: Vec<Word>,
     deferred: Vec<(Word, Word)>,
+    /// The code of the functions and thunks scanned (with `note`; repeats possible).
+    pub codes: Vec<Word>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -173,7 +177,8 @@ pub(super) unsafe fn copy(
     route: [u8; 16],
     selectors: &SelectorTable,
     young: Young<'_>,
-    team: pool::Team<'_>,
+    team: &pool::Team<'_>,
+    note: bool,
 ) -> Survivors {
     let workers = team.len();
     let flags = heap.region.flags.clone();
@@ -194,6 +199,7 @@ pub(super) unsafe fn copy(
         surv_end: young.survivor.1,
         young: young.bounds,
         survivors: Mutex::new(Survivors::default()),
+        note,
     };
     let mut remembered = young.remembered.to_vec();
     // The write barrier only removes adjacent duplicates. A field must have one scanner.
@@ -208,6 +214,7 @@ pub(super) unsafe fn copy(
             old,
             survivor: Range::default(),
             result: Survivors::default(),
+            notes: note.then(Notes::default),
         };
         roots.visit(&mut worker, id);
         let chunk = remembered.len().div_ceil(workers);
@@ -228,6 +235,9 @@ pub(super) unsafe fn copy(
         survivors.words += worker.result.words;
         survivors.remembered.append(&mut worker.result.remembered);
         survivors.deferred.append(&mut worker.result.deferred);
+        if let Some(n) = worker.notes.as_mut() {
+            survivors.codes.append(&mut n.codes);
+        }
     });
     let mut result = shared.survivors.into_inner().unwrap();
     for (slot, value) in result.deferred.drain(..) {
@@ -245,6 +255,7 @@ struct Worker<'s, 'h> {
     old: Range,
     survivor: Range,
     result: Survivors,
+    notes: Option<Notes>,
 }
 
 impl Worker<'_, '_> {
@@ -530,6 +541,11 @@ impl Worker<'_, '_> {
     }
 
     fn share_large(&self, addr: Word, h: Word, defer: bool) {
+        if self.shared.note && matches!(heap::kind_of(h), kind::FUN | kind::THUNK) {
+            // SAFETY: a function or thunk has its code in word 1.
+            let code = unsafe { *((addr + 8) as *const Word) };
+            self.shared.survivors.lock().unwrap().codes.push(code);
+        }
         let (first, count) = heap::pointer_fields(h);
         let chunk = count.div_ceil(4 * self.shared.workers).max(512);
         for offset in (0..count).step_by(chunk) {
@@ -544,6 +560,9 @@ impl Worker<'_, '_> {
 
     #[inline]
     unsafe fn scan_object(&mut self, addr: Word, h: Word, old: bool) {
+        if let Some(n) = self.notes.as_mut() {
+            n.note(h, addr as *const Word);
+        }
         let (first, count) = heap::pointer_fields(h);
         self.scan_fields(addr, addr + 8 * first as Word, count, old, false);
     }

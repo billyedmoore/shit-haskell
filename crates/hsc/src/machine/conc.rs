@@ -150,11 +150,11 @@ impl Coros {
     }
 
     /// Roots of every suspended thread's context, for the collector.
-    pub fn roots(&mut self, out: &mut Vec<*mut Word>) {
+    pub fn roots(&mut self, out: &mut Vec<*mut Word>, mut codes: Option<&mut Vec<Word>>) {
         for slot in self.slots.iter_mut() {
             if let Some(c) = slot.as_deref_mut() {
                 if c.suspended {
-                    c.ctx.roots(out);
+                    c.ctx.roots(out, codes.as_deref_mut());
                 }
             }
         }
@@ -182,6 +182,8 @@ extern "C" fn coro_main(arg: usize) {
             m.tid = id;
             m.prim_nargs = 0;
             m.saved_args.clear();
+            m.resume_stack.clear();
+            m.resume = 0;
             m.stm_log.clear();
             m.stm_depth = 0;
             m.stm_retry = false;
@@ -332,6 +334,10 @@ pub struct Ctx {
     stm_log: Vec<(Word, Word)>,
     stm_depth: u32,
     stm_retry: bool,
+    /// Where the thread's generated code resumes, and the outer resume addresses of its nested
+    /// runs (code that can still run, for `caf`).
+    resume: Word,
+    resume_stack: Vec<Word>,
 }
 
 impl Ctx {
@@ -350,6 +356,8 @@ impl Ctx {
             stm_log: Vec::new(),
             stm_depth: 0,
             stm_retry: false,
+            resume: 0,
+            resume_stack: Vec::new(),
         }
     }
 
@@ -366,6 +374,8 @@ impl Ctx {
         self.prim_failed = m.prim_failed;
         self.stm_depth = m.stm_depth;
         self.stm_retry = m.stm_retry;
+        self.resume = m.resume;
+        std::mem::swap(&mut self.resume_stack, &mut m.resume_stack);
         if !m.saved_args.is_empty() {
             std::mem::swap(&mut self.saved_args, &mut m.saved_args);
             self.args_len = ARG_SLOTS;
@@ -391,6 +401,8 @@ impl Ctx {
         m.prim_failed = self.prim_failed;
         m.stm_depth = self.stm_depth;
         m.stm_retry = self.stm_retry;
+        m.resume = self.resume;
+        std::mem::swap(&mut m.resume_stack, &mut self.resume_stack);
         m.tid = tid;
         let k = self.args_len;
         m.prim_nargs = k;
@@ -403,9 +415,16 @@ impl Ctx {
         }
     }
 
-    /// The heap pointers of the context, for the collector.
-    pub fn roots(&mut self, out: &mut Vec<*mut Word>) {
-        super::stack_roots(self.sp, self.top, out);
+    /// The heap pointers of the context, for the collector (and, with `codes`, the code
+    /// addresses it can resume at: its frames' return addresses and resume addresses).
+    pub fn roots(&mut self, out: &mut Vec<*mut Word>, codes: Option<&mut Vec<Word>>) {
+        if let Some(c) = codes {
+            c.push(self.resume);
+            c.extend_from_slice(&self.resume_stack);
+            super::stack_roots_codes(self.sp, self.top, out, Some(c));
+        } else {
+            super::stack_roots(self.sp, self.top, out);
+        }
         for a in self.args[..self.args_len].iter_mut() {
             out.push(a);
         }

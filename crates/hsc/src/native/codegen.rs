@@ -98,6 +98,8 @@ pub mod mach {
     pub const NURSERY_HI: i64 = 208;
     pub const REM_PTR: i64 = 216;
     pub const REM_END: i64 = 224;
+    /// Where the generated code that last called the runtime (a `*_rt` stub) resumes.
+    pub const RESUME: i64 = 248;
 }
 
 /// Where an expression's result goes.
@@ -233,6 +235,24 @@ pub struct Gen {
     string_pool: HashMap<Vec<u8>, String>,
     /// The frame slots still used after the scrutinee being generated returns (innermost last).
     live: Vec<std::collections::HashSet<u32>>,
+    /// Static reference tables (`srt`): the collectable globals, by global index.
+    caf_coll: Vec<bool>,
+    /// The distinct sets, by id (id 0 is the empty set).
+    caf_sets: Vec<super::srt::Set>,
+    caf_ids: HashMap<super::srt::Set, u32>,
+    /// The set id of each body, in the order of `body_names`.
+    caf_body_ids: Vec<u32>,
+    /// Return points whose set is smaller than their body's: (return label, set id).
+    caf_rets: Vec<(String, u32)>,
+    /// The body being generated: its tables and its whole set.
+    caf_body: Option<super::srt::BodySrt>,
+    caf_body_set: super::srt::Set,
+    /// Like `live`: what the code after each enclosing scrutinee being generated may load.
+    caf_cont: Vec<super::srt::Set>,
+    /// What the code of the expression being generated, and what follows it, may load.
+    caf_here: Option<super::srt::Set>,
+    /// A global's entry label, to its worker's set (its entry's set includes it).
+    caf_worker_sets: HashMap<String, super::srt::Set>,
     /// The slots each join point's code uses (a jump to it uses them).
     join_uses: HashMap<u32, std::collections::HashSet<u32>>,
     /// The worker entries in program-global index order.
@@ -586,6 +606,16 @@ impl Gen {
             ret_raw: false,
             ret_pair: None,
             live: Vec::new(),
+            caf_coll: Vec::new(),
+            caf_sets: vec![super::srt::Set::from(Vec::new())],
+            caf_ids: HashMap::new(),
+            caf_body_ids: Vec::new(),
+            caf_rets: Vec::new(),
+            caf_body: None,
+            caf_body_set: super::srt::Set::from(Vec::new()),
+            caf_cont: Vec::new(),
+            caf_here: None,
+            caf_worker_sets: HashMap::new(),
             join_uses: HashMap::new(),
             cache: Vec::new(),
             raw_uses: HashMap::new(),
@@ -762,6 +792,7 @@ impl Gen {
             g.emit("movq %rcx, (%rbp)");
             g.emit("jmp hsc_enter_thunk");
             let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, frame_size);
+            g.caf_ret_here(&ret_lbl);
             g.put_label(&ret_lbl);
             if preserve_rcx {
                 g.emit("movq 8(%rbp), %rcx");
@@ -834,6 +865,73 @@ impl Gen {
     fn put_label(&mut self, l: &str) {
         self.out.push_str(l);
         self.out.push_str(":\n");
+    }
+
+    /// The id of a set of collectable globals in the program's tables.
+    fn caf_id(&mut self, set: &super::srt::Set) -> u32 {
+        if set.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.caf_ids.get(set) {
+            return id;
+        }
+        let id = self.caf_sets.len() as u32;
+        self.caf_sets.push(set.clone());
+        self.caf_ids.insert(set.clone(), id);
+        id
+    }
+
+    /// What the code after a return to a case with alternatives `alts` may load: theirs, and
+    /// what follows the enclosing scrutinees being generated.
+    fn caf_after(&mut self, alts: &[SAlt]) -> super::srt::Set {
+        let coll = &self.caf_coll;
+        let Some(body) = self.caf_body.as_mut() else { return self.caf_body_set.clone() };
+        let own = body.alts(alts, coll);
+        match self.caf_cont.last() {
+            Some(outer) if !outer.is_empty() => super::srt::union(&own, outer).into(),
+            _ => own,
+        }
+    }
+
+    /// A scrutinee of a case with alternatives `alts` is being generated (see `live`).
+    fn caf_push(&mut self, alts: &[SAlt]) {
+        let set = self.caf_after(alts);
+        self.caf_cont.push(set);
+    }
+
+    fn caf_pop(&mut self) {
+        self.caf_cont.pop();
+    }
+
+    /// After a call to the runtime: the address it returns to gets the table of the expression
+    /// being generated (`caf_here`), when smaller than its body's.
+    fn caf_resume(&mut self) {
+        let Some(set) = self.caf_here.clone() else { return };
+        if set.len() < self.caf_body_set.len() {
+            let l = self.label("r");
+            self.put_label(&l);
+            let id = self.caf_id(&set);
+            self.caf_rets.push((l, id));
+        }
+    }
+
+    /// A return point whose continuation is the rest of the expression being generated.
+    fn caf_ret_here(&mut self, cont: &str) {
+        let Some(set) = self.caf_here.clone() else { return };
+        if set.len() < self.caf_body_set.len() {
+            let id = self.caf_id(&set);
+            self.caf_rets.push((cont.to_string(), id));
+        }
+    }
+
+    /// The return point `cont` of a case with alternatives `alts`: its table, when smaller than
+    /// its body's (a return address not listed uses its body's).
+    fn caf_ret(&mut self, cont: &str, alts: &[SAlt]) {
+        let set = self.caf_after(alts);
+        if set.len() < self.caf_body_set.len() {
+            let id = self.caf_id(&set);
+            self.caf_rets.push((cont.to_string(), id));
+        }
     }
 
     /// Generates the assembly of a whole program.
@@ -928,6 +1026,20 @@ impl Gen {
                 break;
             }
         }
+        // Static reference tables: which globals are collectable, and each global's worker set.
+        {
+            let permanent: Vec<u32> = super::RTS_GLOBALS.iter().filter_map(|n| prog.index.get(*n).copied()).collect();
+            let nullary = &g.nullary_globals;
+            g.caf_coll = super::srt::collectable(prog, |gi| nullary.contains_key(&gi), &permanent);
+            for (gi, gl) in prog.globals.iter().enumerate() {
+                if let (Some((w, _)), Some(_)) = (&gl.worker, &g.workers[gi]) {
+                    let (_, set) = super::srt::BodySrt::new(w, &g.caf_coll);
+                    if !set.is_empty() {
+                        g.caf_worker_sets.insert(global_labels[gi].clone(), set);
+                    }
+                }
+            }
+        }
         g.out.push_str("    .text\n");
         if std::env::var_os("HSC_DEBUG").is_some() {
             // Each runtime routine (a `hsc_` label) gets a type and size, for profilers.
@@ -965,10 +1077,15 @@ impl Gen {
             });
             g.body_names.push((label.clone(), name.clone()));
             g.closure_code(&label, &c, &name);
+            let set = g.caf_body_set.clone();
+            let id = g.caf_id(&set);
+            g.caf_body_ids.push(id);
             if let Some(sym) = symbol {
                 let _ = writeln!(g.out, "    .size {sym}, .-{sym}");
             }
         }
+        // The end of the bodies' code (a code address at or past it belongs to no body).
+        g.out.push_str("hsc_code_end:\n");
         // Immutable tables in .rodata using 32-bit relative offsets (zero dynamic relocations).
         g.out.push_str("    .section .rodata\n    .p2align 3\n");
         g.out.push_str("hsc_globals:\n");
@@ -1078,6 +1195,44 @@ impl Gen {
                 let _ = writeln!(g.out, "    .ascii \"{}\"", escape(n));
             }
         }
+        // Static reference tables (`machine::caf`): the sets as (offset, length) into the pool of
+        // global indices; each body's set id (in body-table order); the return points with a
+        // smaller set than their body's, as (code_off: i32 relative to `hsc_caf_rets`, set id);
+        // and a bitmap of the collectable globals.
+        let caf_sets = std::mem::take(&mut g.caf_sets);
+        g.out.push_str("    .p2align 2\nhsc_caf_pool:\n");
+        for set in &caf_sets {
+            for chunk in set.chunks(16) {
+                let row: Vec<String> = chunk.iter().map(|x| x.to_string()).collect();
+                let _ = writeln!(g.out, "    .long {}", row.join(", "));
+            }
+        }
+        g.out.push_str("    .p2align 2\nhsc_caf_sets:\n");
+        let mut off = 0usize;
+        for set in &caf_sets {
+            let _ = writeln!(g.out, "    .long {off}, {}", set.len());
+            off += set.len();
+        }
+        g.out.push_str("    .p2align 2\nhsc_caf_body:\n");
+        let caf_body = std::mem::take(&mut g.caf_body_ids);
+        assert_eq!(caf_body.len(), bodies_count, "internal: a body without its table");
+        for chunk in caf_body.chunks(16) {
+            let row: Vec<String> = chunk.iter().map(|x| x.to_string()).collect();
+            let _ = writeln!(g.out, "    .long {}", row.join(", "));
+        }
+        g.out.push_str("    .p2align 2\nhsc_caf_rets:\n");
+        let caf_rets = std::mem::take(&mut g.caf_rets);
+        for (l, id) in &caf_rets {
+            let _ = writeln!(g.out, "    .long {l} - hsc_caf_rets, {id}");
+        }
+        g.out.push_str("hsc_caf_coll:\n");
+        for chunk in g.caf_coll.chunks(8 * 32) {
+            let row: Vec<String> = chunk
+                .chunks(8)
+                .map(|bits| bits.iter().enumerate().fold(0u8, |b, (i, &on)| b | ((on as u8) << i)).to_string())
+                .collect();
+            let _ = writeln!(g.out, "    .byte {}", row.join(", "));
+        }
         // Selector thunks: [code_off: i32, con_id: u32, field_word: u32] relative to `hsc_selectors`.
         let selectors = std::mem::take(&mut g.selectors);
         g.out.push_str("    .p2align 2\nhsc_selectors:\n");
@@ -1101,14 +1256,16 @@ impl Gen {
         // The table the runtime reads (`machine::entry::NativeTable`).
         let _ = writeln!(
             g.out,
-            "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}",
+            "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}, hsc_caf_pool, hsc_caf_sets, {}, hsc_caf_body, hsc_caf_rets, {}, hsc_caf_coll, hsc_code_end",
             prog.globals.len(),
             cons.len(),
             prims.len(),
             main_index,
             bodies_count,
             rts.len(),
-            selectors.len()
+            selectors.len(),
+            caf_sets.len(),
+            caf_rets.len()
         );
         g.out.push_str("    .section .note.GNU-stack,\"\",@progbits\n");
         g.out
@@ -2119,6 +2276,15 @@ impl Gen {
     fn closure_code(&mut self, label: &str, c: &SClosure, name: &str) {
         self.current_name = name.to_string();
         self.cur_nslots = c.nslots;
+        {
+            let (body, mut set) = super::srt::BodySrt::new(c, &self.caf_coll);
+            if let Some(w) = self.caf_worker_sets.get(label) {
+                set = super::srt::union(&set, w).into();
+            }
+            self.caf_body = Some(body);
+            self.caf_body_set = set;
+            self.caf_cont.clear();
+        }
         self.known_kind.clear();
         self.inline_joins.clear();
         self.rax_slot = None;
@@ -2384,12 +2550,23 @@ impl Gen {
     /// tail call, and a worker call use the numbers cached in registers; anything else finds them
     /// in their slots. Every expression ends in a transfer of control, so nothing is cached after it.
     fn expr(&mut self, e: &SExpr, p: Pos) {
+        // What the code from here may load: this expression's, and what follows the enclosing
+        // scrutinees (the table of the runtime calls made while generating it, `caf_resume`).
+        let saved_here = self.caf_here.take();
+        if let Some(body) = self.caf_body.as_mut() {
+            let own = body.node(e, &self.caf_coll);
+            self.caf_here = Some(match self.caf_cont.last() {
+                Some(outer) if !outer.is_empty() => super::srt::union(&own, outer).into(),
+                _ => own,
+            });
+        }
         self.drop_dead(e, p);
         if !self.keeps_cache(e, p) {
             self.flush(p);
         }
         self.expr_node(e, p);
         self.cache.clear();
+        self.caf_here = saved_here;
     }
 
     /// Records the frame slots (raw and boxed pointer) each expression in `e` uses (its own,
@@ -4086,11 +4263,14 @@ impl Gen {
                         g.emit("movq %rax, (%rbp)");
                         let sp = Pos { f: p.f, mode: Mode::Scrut, pushed: p.pushed + 1 };
                         g.live.push(live.clone());
+                        g.caf_push(alts);
                         g.slow_only = true;
                         g.prim(name, args, sp);
                         g.live.pop();
+                        g.caf_pop();
                         let size = if p.pushed == 0 { p.f.size_word() } else { 0 };
                         let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                        g.caf_ret(&cont, alts);
                         g.put_label(&cont);
                         g.emit("addq $8, %rbp");
                         for &s in &newly_checked {
@@ -4152,11 +4332,14 @@ impl Gen {
                         g.emit("movq %rax, (%rbp)");
                         let sp = Pos { f: p.f, mode: Mode::Scrut, pushed: p.pushed + 1 };
                         g.live.push(live.clone());
+                        g.caf_push(alts);
                         g.slow_only = true;
                         g.prim(name, args, sp);
                         g.live.pop();
+                        g.caf_pop();
                         let size = if p.pushed == 0 { p.f.size_word() } else { 0 };
                         let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                        g.caf_ret(&cont, alts);
                         g.put_label(&cont);
                         g.emit("addq $8, %rbp");
                         for &s in &newly_checked {
@@ -4221,11 +4404,14 @@ impl Gen {
                 g.emit("movq %rax, (%rbp)");
                 let sp = Pos { f: p.f, mode: Mode::Scrut, pushed: p.pushed + 1 };
                 g.live.push(live.clone());
+                g.caf_push(alts);
                 g.slow_only = true;
                 g.prim(name, args, sp);
                 g.live.pop();
+                g.caf_pop();
                 let size = if p.pushed == 0 { p.f.size_word() } else { 0 };
                 let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                g.caf_ret(&cont, alts);
                 g.put_label(&cont);
                 g.emit("addq $8, %rbp");
                 for &s in &newly_checked {
@@ -4711,8 +4897,10 @@ impl Gen {
                         if need_fast_clear {
                             let live = self.case_live(alts, *bslot, p);
                             self.live.push(live);
+                            self.caf_push(alts);
                             self.clear_dead(std::slice::from_ref(a), Pos { mode: Mode::Scrut, ..p });
                             self.live.pop();
+                            self.caf_pop();
                         }
                         if raw_binder {
                             let r = self.fresh_reg(p, &[]);
@@ -4850,8 +5038,10 @@ impl Gen {
                             });
                         if need_fast_clear {
                             self.live.push(live.clone());
+                            self.caf_push(alts);
                             self.clear_dead(std::slice::from_ref(a), Pos { mode: Mode::Scrut, ..p });
                             self.live.pop();
+                            self.caf_pop();
                         }
                         let fast_kind = self.known_kind.clone();
                         // A live scrutinee slot gets the evaluated cell written back, so later uses
@@ -4900,10 +5090,13 @@ impl Gen {
                             let _ = writeln!(g.out, "    leaq {cont}(%rip), %rax");
                             g.emit("movq %rax, (%rbp)");
                             g.live.push(live);
+                            g.caf_push(alts);
                             g.clear_dead(std::slice::from_ref(a), sp);
                             g.live.pop();
+                            g.caf_pop();
                             g.emit("jmp hsc_enter_thunk");
                             let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                            g.caf_ret(&cont, alts);
                             g.put_label(&cont);
                             g.emit("addq $8, %rbp");
                             if let Some(s) = write_back {
@@ -4992,10 +5185,13 @@ impl Gen {
                                                 let _ = writeln!(g.out, "    leaq {cont}(%rip), %rax");
                                                 g.emit("movq %rax, (%rbp)");
                                                 g.live.push(live.clone());
+                                                g.caf_push(alts);
                                                 g.slow_only = true;
                                                 g.expr(scrut, sp);
                                                 g.live.pop();
+                                                g.caf_pop();
                                                 let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                                                g.caf_ret(&cont, alts);
                                                 g.put_label(&cont);
                                                 g.emit("addq $8, %rbp");
                                                 if let Some(rs) = mv_ref_slot {
@@ -5084,10 +5280,13 @@ impl Gen {
                                             let _ = writeln!(g.out, "    leaq {cont}(%rip), %rax");
                                             g.emit("movq %rax, (%rbp)");
                                             g.live.push(live.clone());
+                                            g.caf_push(alts);
                                             g.slow_only = true;
                                             g.expr(scrut, sp);
                                             g.live.pop();
+                                            g.caf_pop();
                                             let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                                            g.caf_ret(&cont, alts);
                                             g.put_label(&cont);
                                             g.emit("addq $8, %rbp");
                                             if let Some(rs) = mv_ref_slot {
@@ -5286,10 +5485,13 @@ impl Gen {
                                                         let _ = writeln!(g.out, "    leaq {cont}(%rip), %rax");
                                                         g.emit("movq %rax, (%rbp)");
                                                         g.live.push(live.clone());
+                                                        g.caf_push(alts);
                                                         g.slow_only = true;
                                                         g.expr(scrut, sp);
                                                         g.live.pop();
+                                                        g.caf_pop();
                                                         let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                                                        g.caf_ret(&cont, alts);
                                                         g.put_label(&cont);
                                                         g.emit("addq $8, %rbp");
                                                         if let Some(aslot) = arr_slot {
@@ -5488,10 +5690,13 @@ impl Gen {
                                                     let _ = writeln!(g.out, "    leaq {cont}(%rip), %rax");
                                                     g.emit("movq %rax, (%rbp)");
                                                     g.live.push(live.clone());
+                                                    g.caf_push(alts);
                                                     g.slow_only = true;
                                                     g.expr(scrut, sp);
                                                     g.live.pop();
+                                                    g.caf_pop();
                                                     let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                                                    g.caf_ret(&cont, alts);
                                                     g.put_label(&cont);
                                                     g.emit("addq $8, %rbp");
                                                     for slot_opt in [arr_slot, idx_slot, val_slot_k] {
@@ -5575,10 +5780,13 @@ impl Gen {
                                     let _ = writeln!(g.out, "    leaq {cont}(%rip), %rax");
                                     g.emit("movq %rax, (%rbp)");
                                     g.live.push(live.clone());
+                                    g.caf_push(alts);
                                     g.slow_only = true;
                                     g.expr(scrut, sp);
                                     g.live.pop();
+                                    g.caf_pop();
                                     let _ = writeln!(g.out, "    .quad {}, {}", frame::BODY, size);
+                                    g.caf_ret(&cont, alts);
                                     g.put_label(&cont);
                                     g.emit("addq $8, %rbp");
                                     for &(s, _) in &checked_slots {
@@ -5697,8 +5905,10 @@ impl Gen {
                         && self.keeps_cache(scrut, sp)
                     {
                         self.live.push(live.clone());
+                        self.caf_push(alts);
                         self.flush_live_raws(p);
                         self.live.pop();
+                        self.caf_pop();
                     } else {
                         self.flush(p);
                     }
@@ -5719,8 +5929,10 @@ impl Gen {
                 let _ = writeln!(self.out, "    leaq {cont}(%rip), %rax");
                 self.emit("movq %rax, (%rbp)");
                 self.live.push(live.clone());
+                self.caf_push(alts);
                 self.expr(scrut, sp);
                 self.live.pop();
+                self.caf_pop();
                 // The info of the return address: its kind at -16 and the size of the frame above it
                 // at -8. Control reaches the label only by a return, never by falling through. A case
                 // in a scrutinee (nested) has the outer case's return address above it, not the
@@ -5730,6 +5942,7 @@ impl Gen {
                 } else {
                     let _ = writeln!(self.out, "    .quad {}, {}", frame::BODY, size);
                 }
+                self.caf_ret(&cont, alts);
                 self.put_label(&cont);
                 if raw_binder && self.returns_raw(scrut) {
                     let [SAlt::Default(body)] = &alts[..] else {
@@ -6986,6 +7199,7 @@ impl Gen {
             g.emit("movl $2, %esi");
             let _ = writeln!(g.out, "    movabsq ${saved_top}, %rax");
             g.emit("call hsc_gc_rt");
+                    g.caf_resume();
             g.emit("movsd (%rbp), %xmm0");
             g.emit("addq $8, %rbp");
             g.reload_cache(&cached, p);
@@ -7377,6 +7591,7 @@ impl Gen {
                     g.emit("movl $2, %esi");
                     let _ = writeln!(g.out, "    movabsq ${saved_top}, %rax");
                     g.emit("call hsc_gc_rt");
+                    g.caf_resume();
                     g.emit("movq (%rbp), %rcx");
                     g.emit("addq $8, %rbp");
                     g.reload_cache(&cached, p);
@@ -8601,6 +8816,7 @@ impl Gen {
         let _ = nargs;
         self.emit_top(p);
         let _ = writeln!(self.out, "    call {name}_rt");
+        self.caf_resume();
     }
 
     /// Analyzes whether `body` can tail-loop back to `entry_label` (with `self_arity` stack args),
@@ -9507,6 +9723,8 @@ hsc_wb_slow:
     ret
 
 hsc_gc_rt:
+    movq (%rsp), %r15
+    movq %r15, 248(%rbx)
     movq %r12, 0(%rbx)
     movq %rax, 24(%rbx)
     movq %rbp, 16(%rbx)
@@ -9520,6 +9738,8 @@ hsc_gc_rt:
     ret
 
 hsc_yield_rt:
+    movq (%rsp), %r15
+    movq %r15, 248(%rbx)
     movq %r12, 0(%rbx)
     movq %rax, 24(%rbx)
     movq %rbp, 16(%rbx)
@@ -9535,6 +9755,8 @@ hsc_yield_rt:
     ret
 
 hsc_prim_rt:
+    movq (%rsp), %r15
+    movq %r15, 248(%rbx)
     movq %r12, 0(%rbx)
     movq %rax, 24(%rbx)
     movq %rbp, 16(%rbx)
@@ -9551,6 +9773,8 @@ hsc_prim_rt:
     ret
 
 hsc_fail_rt:
+    movq (%rsp), %r15
+    movq %r15, 248(%rbx)
     movq %r12, 0(%rbx)
     movq %rax, 24(%rbx)
     movq %rbp, 16(%rbx)
@@ -9564,6 +9788,8 @@ hsc_fail_rt:
     jmp hsc_raise_pending
 
 hsc_lit_matches_rt:
+    movq (%rsp), %r15
+    movq %r15, 248(%rbx)
     movq %r12, 0(%rbx)
     movq %rax, 24(%rbx)
     movq %rbp, 16(%rbx)
@@ -9577,6 +9803,8 @@ hsc_lit_matches_rt:
     ret
 
 hsc_mk_literal_rt:
+    movq (%rsp), %r15
+    movq %r15, 248(%rbx)
     movq %r12, 0(%rbx)
     movq %rax, 24(%rbx)
     movq %rbp, 16(%rbx)

@@ -12,7 +12,16 @@ mod parallel;
 #[path = "gc_parallel_pool.rs"]
 mod pool;
 
+use super::caf::{Cafs, Notes};
 use super::heap::{self, kind, space, Heap, Word, BLOCK_WORDS};
+
+/// The CAF part of a major collection (see `caf`): the tables, the globals' slots, and the code
+/// addresses known to be able to run (return addresses on the stacks, resume addresses).
+pub(super) struct CafRun<'a> {
+    pub cafs: &'a mut Cafs,
+    pub globals: *mut Word,
+    pub codes: Vec<Word>,
+}
 
 /// Header of an unevaluated single-capture thunk (the only thunks that can be selectors).
 const THUNK1_HDR: Word = heap::header(kind::THUNK, 2, 0);
@@ -104,7 +113,7 @@ fn stats() -> bool {
 pub fn collect(heap: &mut Heap, roots: &mut [Word], need: usize) {
     let empty = SelectorTable::default();
     let slots = slots_of(roots);
-    unsafe { collect_with_selectors(heap, &slots, need, 0, &empty) };
+    unsafe { collect_with_selectors(heap, &slots, need, 0, &empty, None) };
 }
 
 /// The location of each word of `roots`, as the collector takes them.
@@ -124,13 +133,17 @@ pub fn slots_of(roots: &mut [Word]) -> Vec<*mut Word> {
 /// collector until it returns. The mutator must be stopped.
 pub(super) unsafe fn collect_with_selectors(
     heap: &mut Heap, roots: &[*mut Word], need: usize, nursery_used: usize, selectors: &SelectorTable,
+    caf: Option<CafRun<'_>>,
 ) {
     let words = ((heap.old.len() + heap.large_blocks) * BLOCK_WORDS + heap.surv_used + nursery_used).max(roots.len());
-    collect_major(heap, roots, need, selectors, parallel::workers_for(words));
+    collect_major(heap, roots, need, selectors, parallel::workers_for(words), caf);
 }
 
+/// With `caf`, the collection goes in rounds: the roots, then the slots of the globals that the
+/// code of what was reached lists (`Cafs::reach`), until no more are found.
 unsafe fn collect_major(
     heap: &mut Heap, roots: &[*mut Word], need: usize, selectors: &SelectorTable, workers: usize,
+    mut caf: Option<CafRun<'_>>,
 ) {
     let start = stats().then(std::time::Instant::now);
     // The old blocks, large objects and pinned blocks become the from-space.
@@ -156,20 +169,66 @@ unsafe fn collect_major(
     }
     route[space::LARGE_FROM as usize] = R_LARGE;
     route[space::PINNED_FROM as usize] = R_PIN;
+    // The slots of the globals the known code lists.
+    let mut next: Vec<*mut Word> = Vec::new();
+    if let Some(c) = caf.as_mut() {
+        c.cafs.begin();
+        for code in std::mem::take(&mut c.codes) {
+            c.cafs.reach(code, c.globals, &mut next);
+        }
+    }
+    let noting = caf.is_some();
     let workers = pool::run(workers, |team| {
         let actual = team.len();
         if actual > 1 {
-            parallel::copy(heap, roots, route, selectors, parallel::Young::default(), team);
+            let mut batch = roots;
+            let mut owned;
+            loop {
+                let result = parallel::copy(heap, batch, route, selectors, parallel::Young::default(), &team, noting);
+                if let Some(c) = caf.as_mut() {
+                    for code in result.codes {
+                        c.cafs.reach(code, c.globals, &mut next);
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                owned = std::mem::take(&mut next);
+                batch = &owned;
+            }
         } else {
             let mut c = Copier::new(heap, route, (0, 0), selectors);
-            for &r in roots {
-                *r = c.evacuate(*r);
+            if noting {
+                c.notes = Some(Notes::default());
             }
-            c.scan(&mut Vec::new(), (0, 0));
+            let mut batch = roots;
+            let mut owned;
+            loop {
+                for &r in batch {
+                    *r = c.evacuate(*r);
+                }
+                c.scan(&mut Vec::new(), (0, 0));
+                if let (Some(run), Some(notes)) = (caf.as_mut(), c.notes.as_mut()) {
+                    for code in notes.codes.drain(..) {
+                        run.cafs.reach(code, run.globals, &mut next);
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                owned = std::mem::take(&mut next);
+                batch = &owned;
+            }
             c.finish();
         }
         actual
     });
+    if let Some(c) = caf.as_mut() {
+        c.cafs.reset_dead(heap, c.globals);
+        if stats() {
+            eprintln!("gc {}: globals kept {}, reset {}", heap.collections + 1, c.cafs.kept, c.cafs.reset);
+        }
+    }
     heap.region.release_all(from);
     for p in from_large {
         let b = heap.region.block_of(p).expect("large object");
@@ -275,7 +334,7 @@ unsafe fn collect_minor_with_workers(
         let actual = team.len();
         if actual > 1 {
             let young = parallel::Young { survivor: surv, bounds: young, remembered };
-            let result = parallel::copy(heap, roots, route, selectors, young, team);
+            let result = parallel::copy(heap, roots, route, selectors, young, &team, false);
             still_young.extend(result.remembered);
             return (result.words, actual);
         }
@@ -347,6 +406,8 @@ struct Copier<'a> {
     /// (0: the start of that block).
     scan_at: (usize, Word),
     selectors: &'a SelectorTable,
+    /// In a major collection that collects CAFs: the code of each function and thunk scanned.
+    notes: Option<Notes>,
 }
 
 impl<'a> Copier<'a> {
@@ -372,6 +433,7 @@ impl<'a> Copier<'a> {
             large_todo: Vec::new(),
             scan_at,
             selectors,
+            notes: None,
         }
     }
 
@@ -532,6 +594,9 @@ impl<'a> Copier<'a> {
     /// into `young` afterwards.
     #[inline(always)]
     unsafe fn scan_object(&mut self, obj: *mut Word, h: Word, young: (Word, Word)) -> bool {
+        if let Some(n) = self.notes.as_mut() {
+            n.note(h, obj);
+        }
         let (first, count) = heap::pointer_fields(h);
         let mut keep = false;
         for i in first..first + count {
@@ -1085,7 +1150,7 @@ mod tests {
             let mut slots = slots_of(&mut roots);
             // A root slot can be repeated across worker batches.
             slots.extend_from_within(..);
-            unsafe { collect_major(&mut heap, &slots, 0, &SelectorTable::default(), workers) };
+            unsafe { collect_major(&mut heap, &slots, 0, &SelectorTable::default(), workers, None) };
             assert_eq!(roots[64], old_large);
             assert_eq!(heap.word(pinned, 1), 77);
             assert_eq!(heap.word(old_large, 2), old_large);
@@ -1182,7 +1247,7 @@ mod tests {
                 roots.extend([pair, selector, value]);
             }
             let mut roots = roots.repeat(8);
-            unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, workers) };
+            unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, workers, None) };
             for (i, slots) in roots.chunks_exact(3).enumerate() {
                 let [pair, selector, value] = [slots[0], slots[1], slots[2]];
                 assert_eq!(selector, value, "{workers} workers, selector {i}");
@@ -1224,7 +1289,7 @@ mod tests {
                 // Workers start on the same batch, racing to reach the same selectors as
                 // well as distinct selectors over each shared constructor and field.
                 let mut roots = batch.repeat(workers);
-                unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, workers) };
+                unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, workers, None) };
                 for batch in roots.chunks_exact(2 * 128 * 3) {
                     for slots in batch[..128 * 3].chunks_exact(3) {
                         assert_eq!(slots[0], slots[2], "{workers} workers, selector visited first");
@@ -1262,7 +1327,7 @@ mod tests {
             let mut roots = if target_first { [target, selector] } else { [selector, target] };
             // Repeated batches give each worker both roots.
             let slots = slots_of(&mut roots).repeat(8);
-            unsafe { collect_major(&mut heap, &slots, 0, &table, workers) };
+            unsafe { collect_major(&mut heap, &slots, 0, &table, workers, None) };
             if self_indirection {
                 let moved = roots[usize::from(!target_first)];
                 assert_eq!(heap.word(moved, 1), moved);
@@ -1303,7 +1368,7 @@ mod tests {
         heap.set_word(cycle2, 1, cycle);
         let mut roots = [selector, value, cycle, cycle2].repeat(128);
         let table = SelectorTable::new(&[(code, 1, 1)]);
-        unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, 8) };
+        unsafe { collect_major(&mut heap, &slots_of(&mut roots), 0, &table, 8, None) };
         assert_eq!(heap.word(roots[0], 1), 31);
         for chunk in roots.chunks_exact(4) {
             assert_eq!(chunk[0], roots[0]);
@@ -1401,7 +1466,7 @@ mod tests {
 
         let _ = outer_sel;
         let mut roots = [sel2];
-        unsafe { collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, 0, &table) };
+        unsafe { collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, 0, &table, None) };
         let r = roots[0];
         assert_eq!(heap::kind_of(heap.word(r, 0)), kind::INT);
         assert_eq!(heap.word(r, 1), 99);
@@ -1432,7 +1497,7 @@ mod tests {
 
         let table = SelectorTable::new(&[(sel_code, 1, 1)]);
         let mut roots = [cyc_sel, wrong_sel];
-        unsafe { collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, 0, &table) };
+        unsafe { collect_with_selectors(&mut heap, &slots_of(&mut roots), 0, 0, &table, None) };
         assert_eq!(heap::kind_of(heap.word(roots[0], 0)), kind::THUNK);
         assert_eq!(heap::kind_of(heap.word(roots[1], 0)), kind::THUNK);
     }
