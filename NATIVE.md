@@ -84,6 +84,15 @@ thread's stack that an earlier one found clean (its frames point to old objects 
 return-address barrier, `hsc_clean_ret`, marks where it starts and moves down when a return
 reaches it (`machine::mod`).
 
+Top-level constants (CAFs) are collected like GHC's: codegen emits static reference tables
+(`native::srt`) listing, for each body, each return point and each runtime-call resume point, the
+collectable globals (CAFs, and functions that can reach one) its code may still load. A major
+collection does not take those globals' slots as roots: it keeps one when the code of a live
+function or thunk, a frame's return address, or a thread's resume address (`Machine::resume`,
+written by the `*_rt` stubs) lists it, and gives the others a fresh start-up object
+(`machine::caf`). `HSC_KEEP_CAFS=1` keeps every slot a root; `HSC_CAF_TRACE=1` prints why each
+global is kept; `HSC_CAF_POISON=1` makes a reset global stop the program if it is ever entered.
+
 Large collections share roots and unscanned to-space ranges among GC workers. Workers allocate
 into private old blocks or survivor chunks and park when idle. `HSC_GC_THREADS` caps the team
 (default: available CPUs, up to eight). A setting of one uses the serial collector, as does a child

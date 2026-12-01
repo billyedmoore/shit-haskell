@@ -27,6 +27,34 @@ pub struct Raw {
     pub nglobals: usize,
 }
 
+// HSC_CAF_POISON: the code of the objects a reset slot gets (with %r14 the object): reports the
+// global and stops, so that a reset global something still uses shows up in tests.
+std::arch::global_asm!(
+    ".text",
+    ".globl hsc_caf_poisoned",
+    "hsc_caf_poisoned:",
+    "mov rdi, rbx",
+    "mov rsi, r14",
+    "and rsp, -16",
+    "call {dead}",
+    "ud2",
+    dead = sym caf_poisoned,
+);
+
+extern "C" {
+    fn hsc_caf_poisoned();
+}
+
+extern "C" fn caf_poisoned(m: *mut super::Machine, obj: Word) -> ! {
+    // SAFETY: the code is entered with the machine record in %rbx.
+    let m = unsafe { &*m };
+    // SAFETY: a slot per global.
+    let g = (0..m.prog.nglobals).find(|&g| unsafe { *m.globals.add(g) } == obj);
+    let name = g.map_or_else(|| "?".to_string(), |g| m.body_name(m.cafs.global_code(g)));
+    eprintln!("hsc: global {name} was reset by the collector but is still used");
+    std::process::abort();
+}
+
 /// Entries of the code-address cache (a power of two).
 const CACHE: usize = 1 << 12;
 
@@ -48,8 +76,11 @@ pub struct Cafs {
     /// Statistics of the last collection: globals kept, globals reset.
     pub kept: usize,
     pub reset: usize,
+    pub lookups: usize,
     /// HSC_CAF_TRACE: each global kept by the last collection, with the code that listed it.
     pub trace: Option<Vec<(usize, Word)>>,
+    /// HSC_CAF_POISON: reset slots get objects that stop the program when entered (by object).
+    poison: bool,
 }
 
 impl Cafs {
@@ -63,7 +94,8 @@ impl Cafs {
             .collect();
         let on = !keep && coll.iter().any(|&c| c);
         let trace = std::env::var_os("HSC_CAF_TRACE").map(|_| Vec::new());
-        Cafs { on, raw: Some(raw), coll, trace, ..Cafs::default() }
+        let poison = std::env::var_os("HSC_CAF_POISON").is_some();
+        Cafs { on, raw: Some(raw), coll, trace, poison, ..Cafs::default() }
     }
 
     fn load(&mut self) {
@@ -113,6 +145,7 @@ impl Cafs {
         self.done.iter_mut().for_each(|d| *d = false);
         self.kept = 0;
         self.reset = 0;
+        self.lookups = 0;
         if let Some(t) = self.trace.as_mut() {
             t.clear();
         }
@@ -134,6 +167,7 @@ impl Cafs {
         let id = if c == code && e != 0 {
             e - 1
         } else {
+            self.lookups += 1;
             let id = self.lookup(code);
             self.cache[h] = (code, id + 1);
             id
@@ -163,6 +197,7 @@ impl Cafs {
     /// generation (the value it had is not reachable from any code that can run).
     pub fn reset_dead(&mut self, heap: &mut Heap, globals: *mut Word) {
         let Some(r) = self.raw else { return };
+
         let base = r.globals as usize;
         for g in 0..r.nglobals {
             if !self.coll[g] || self.live[g] {
@@ -170,33 +205,37 @@ impl Cafs {
             }
             // SAFETY: one start-up entry per global; its code offset is relative to the table.
             let [kind_arity, off] = unsafe { *r.globals.add(g) };
-            let code = base.wrapping_add_signed(off as isize) as Word;
+            let mut code = base.wrapping_add_signed(off as isize) as Word;
+            if self.poison {
+                code = hsc_caf_poisoned as usize as Word;
+            }
             let h = if kind_arity > 0 { heap::header(kind::FUN, 1, kind_arity as u32) } else { heap::header(kind::THUNK, 1, 0) };
             let p = heap.try_alloc(2, h).expect("old generation allocation");
             heap.set_word(p, 1, code);
             // SAFETY: the globals table has a slot per global.
             unsafe { *globals.add(g) = p };
             self.reset += 1;
+
         }
     }
 }
 
-/// The code words of the functions and thunks a copier scans, noted once each (a small cache
-/// drops most repeats).
+/// The code words of the functions and thunks a copier scans: a small cache of those looked up
+/// lately (most repeat), so that few go to `Cafs::reach`.
 pub struct Notes {
     seen: Box<[Word; 256]>,
-    pub codes: Vec<Word>,
 }
 
 impl Default for Notes {
     fn default() -> Self {
-        Notes { seen: Box::new([0; 256]), codes: Vec::new() }
+        Notes { seen: Box::new([0; 256]) }
     }
 }
 
 impl Notes {
+    /// The code of a function or thunk with header `h` at `obj`, unless seen lately.
     #[inline(always)]
-    pub fn note(&mut self, h: Word, obj: *const Word) {
+    pub fn fresh(&mut self, h: Word, obj: *const Word) -> Option<Word> {
         let k = heap::kind_of(h);
         if k == kind::FUN || k == kind::THUNK {
             // SAFETY: a function or thunk has its code in word 1.
@@ -204,8 +243,9 @@ impl Notes {
             let i = ((code >> 3) ^ (code >> 11)) as usize & 255;
             if self.seen[i] != code {
                 self.seen[i] = code;
-                self.codes.push(code);
+                return Some(code);
             }
         }
+        None
     }
 }
