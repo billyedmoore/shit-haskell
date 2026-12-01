@@ -54,6 +54,15 @@ jobs:
           ./smoke/native | tee smoke/native.txt
           diff smoke/expected.txt smoke/interp.txt
           diff smoke/expected.txt smoke/native.txt
+      - name: Retention check (a floated constant is freed)
+        run: |
+          # The words live after the last major collection: small when the constant `pick` used
+          # is freed (~15k, GHC ~44 KB), millions when it is kept (HSC_KEEP_CAFS=1).
+          target/release/hsc --native tests/run/float_constant_freed.hs -o smoke/retain
+          live() { env "$@" HSC_GC_STATS=1 ./smoke/retain 2>&1 >/dev/null | sed -nE 's/^gc [0-9]+: live ([0-9]+) words.*/\1/p' | tail -1; }
+          on=$(live HSC_KEEP_CAFS=0); off=$(live HSC_KEEP_CAFS=1)
+          echo "live words: $on (kept: $off)"
+          test -n "$on" && test "$on" -lt 200000 && test "$off" -gt 1000000
 
   corpus:
     name: Corpus against GHC (${{ matrix.backend }})
