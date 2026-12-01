@@ -920,6 +920,21 @@ fn build_program(
     for f in &o.flags {
         key.push_str(&format!("flag {f}\n"));
     }
+    // The switches that change what the optimiser or code generator emits: toggling one must
+    // rebuild the executable rather than reuse one built without it.
+    for var in [
+        "HSC_NO_FLOAT",
+        "HSC_NO_DICT_SPEC",
+        "HSC_NO_RULES",
+        "HSC_NO_INLINE_PRAGMAS",
+        "HSC_NO_ETA",
+        "HSC_NO_WORKERS",
+        "HSC_ALLOC_SITES",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            key.push_str(&format!("env {var}={}\n", value.to_string_lossy()));
+        }
+    }
     if let Some((module, name)) = &o.main_is {
         key.push_str(&format!("main {module}.{name}\n"));
     }
