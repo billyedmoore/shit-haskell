@@ -151,11 +151,17 @@ pub const RAW_RESULT_PRIMS: &[&str] = &[
     "ord#", "chr#",
     "+##", "-##", "*##", "/##", "==##", "/=##", "<##", "<=##", ">##", ">=##",
     "sqrtDouble#", "negateDouble#", "fabsDouble#", "int2Double#", "double2Int#",
+    "reallyUnsafePtrEquality#", "reallyUnsafePtrEquality", "unsafePtrEquality#",
 ];
+
+/// Pointer-equality primitives: take boxed pointers (without forcing them) and return raw `Int#` 0/1.
+pub fn is_ptr_eq_prim(p: &str) -> bool {
+    matches!(p, "reallyUnsafePtrEquality#" | "reallyUnsafePtrEquality" | "unsafePtrEquality#")
+}
 
 /// Primitives that can take raw operands in every argument (those, and `tagToEnum#`).
 fn raw_operand_prim(p: &str) -> bool {
-    p == "tagToEnum#" || RAW_RESULT_PRIMS.contains(&p)
+    p == "tagToEnum#" || (RAW_RESULT_PRIMS.contains(&p) && !is_ptr_eq_prim(p))
 }
 
 fn is_bytes_index_prim(p: &str) -> bool {
@@ -316,7 +322,7 @@ fn push_case_whnf(
                 added.push(v.clone());
             }
         }
-        Core::Prim(p, args) if RAW_RESULT_PRIMS.contains(&p.as_str()) => {
+        Core::Prim(p, args) if RAW_RESULT_PRIMS.contains(&p.as_str()) && !is_ptr_eq_prim(p) => {
             for a in args {
                 if let Core::Var(v) = a {
                     if !whnf.contains(v.as_str()) {

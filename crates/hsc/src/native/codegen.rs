@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use super::stg::{
-    Atom, SAlt, SBind, SClosure, SExpr, SLit, SProgram, MAX_REG_RAW_ARGS, MAX_STATIC_STR_LEN, RAW,
-    RAW_CHAR, RAW_DOUBLE, RAW_MASK, UNUSED_SLOT,
+    is_ptr_eq_prim, Atom, SAlt, SBind, SClosure, SExpr, SLit, SProgram, MAX_REG_RAW_ARGS,
+    MAX_STATIC_STR_LEN, RAW, RAW_CHAR, RAW_DOUBLE, RAW_MASK, UNUSED_SLOT,
 };
 use crate::core::Lit;
 
@@ -427,6 +427,15 @@ fn total_raw_op(name: &str, args: &[Atom]) -> bool {
         && k != K::TagToEnum
         && args.iter().all(num)
         && (!matches!(k, K::Div(_)) || magic_divisor(&args[1]).is_some())
+}
+
+/// Whether `name args` is an inline pointer-equality comparison on two boxed pointer atoms.
+fn is_ptr_eq_op(name: &str, args: &[Atom]) -> bool {
+    is_ptr_eq_prim(name)
+        && args.len() == 2
+        && args.iter().all(|a| {
+            matches!(a, Atom::Slot(k) if *k & RAW == 0) || matches!(a, Atom::Free(_) | Atom::Global(_))
+        })
 }
 
 /// The inline `Int#`/`Word#`/`Char#` operations (see `Gen::int_fast_path`).
@@ -3020,9 +3029,58 @@ impl Gen {
         }
     }
 
+    /// Compares two boxed pointer atoms (`reallyUnsafePtrEquality#`), setting x86-64 ZF iff equal.
+    fn emit_ptr_eq_cmp(&mut self, a0: &Atom, a1: &Atom, p: Pos) {
+        let lookup = |a: &Atom| match a {
+            Atom::Slot(k)
+                if *k & RAW == 0
+                    && !matches!(self.known_kind.get(k), Some(KnownVal::StaticCon(_))) =>
+            {
+                self.cached(*k)
+            }
+            _ => None,
+        };
+        let (c0, c1) = (lookup(a0), lookup(a1));
+        let r0 = match c0 {
+            Some(r) => r,
+            None => {
+                self.load(a0, p, "%rcx");
+                "%rcx"
+            }
+        };
+        let r1 = match c1 {
+            Some(r) => r,
+            None => {
+                self.load(a1, p, "%rdx");
+                "%rdx"
+            }
+        };
+        self.emit(&format!("cmpq {r1}, {r0}"));
+    }
+
     /// A total inline operation on raw numbers (`total_raw_op`) whose result goes to raw slot
     /// `dest`, kept in a cache register. Reuses a dead source register in place when possible.
     fn raw_op(&mut self, name: &str, args: &[Atom], dest: u32, after: &SExpr, p: Pos) {
+        if is_ptr_eq_prim(name) {
+            let mut avoid = Vec::new();
+            for a in args {
+                if let Atom::Slot(k) = a {
+                    if *k & RAW == 0
+                        && !matches!(self.known_kind.get(k), Some(KnownVal::StaticCon(_)))
+                    {
+                        if let Some(r) = self.cached(*k) {
+                            avoid.push(r);
+                        }
+                    }
+                }
+            }
+            let d = self.fresh_reg(p, &avoid);
+            self.emit_ptr_eq_cmp(&args[0], &args[1], p);
+            self.emit(&format!("sete {}", byte_reg(d)));
+            self.emit(&format!("movzbl {}, {}", byte_reg(d), low32(d)));
+            self.cache_put(dest, d, true);
+            return;
+        }
         if let Some(dk) = double_op(name) {
             let same_args = args.len() == 2 && args[0] == args[1];
             if dk == D::IntToDouble {
@@ -3762,18 +3820,24 @@ impl Gen {
         enum CmpKind {
             Int(&'static str, bool),
             Double(DCmp),
+            PtrEq,
         }
         let cmp_kind = match int_op(name) {
             Some(K::Cmp(set)) => CmpKind::Int(set, false),
             Some(K::CharCmp(set)) => CmpKind::Int(set, true),
             _ => match double_op(name) {
                 Some(D::Cmp(dc)) => CmpKind::Double(dc),
+                _ if is_ptr_eq_op(name, args) => CmpKind::PtrEq,
                 _ => return false,
             },
         };
-        let is_double = matches!(cmp_kind, CmpKind::Double(_));
+        let is_int_cmp = matches!(cmp_kind, CmpKind::Int(..));
         let emit_cmp = |g: &mut Self| -> (&'static str, bool) {
             match cmp_kind {
+                CmpKind::PtrEq => {
+                    g.emit_ptr_eq_cmp(&args[0], &args[1], p);
+                    ("e", false)
+                }
                 CmpKind::Double(dc) => {
                     g.load_raw_xmm(&args[0], p, "%xmm0");
                     if args[0] == args[1] {
@@ -3905,7 +3969,7 @@ impl Gen {
             | [SAlt::Lit(Lit::Int(1), t_body), SAlt::Lit(Lit::Int(0), f_body), ..] => Some((t_body, f_body)),
             _ => None,
         };
-        if !is_double {
+        if is_int_cmp {
             let is_char = matches!(cmp_kind, CmpKind::Int(_, true));
             let adjust = |c: &'static str| if flipped { Self::flip_cc(c) } else { c };
             if let Some((t1, f1)) = two_way {
@@ -4788,7 +4852,7 @@ impl Gen {
             SExpr::Case(scrut, b, alts)
                 if *b & RAW != 0
                     && matches!(&alts[..], [SAlt::Default(_)])
-                    && matches!(scrut.as_ref(), SExpr::Prim(name, args) if total_raw_op(name, args)) =>
+                    && matches!(scrut.as_ref(), SExpr::Prim(name, args) if total_raw_op(name, args) || is_ptr_eq_op(name, args)) =>
             {
                 let (SExpr::Prim(name, args), [SAlt::Default(body)]) = (scrut.as_ref(), &alts[..]) else { unreachable!() };
                 if self.compare_and_branch(name, args, *b, body, p) {
@@ -5757,17 +5821,21 @@ impl Gen {
                         self.fast_done = None;
                         if fast {
                             let prim_out_kind = if !raw_binder {
-                                int_op(name)
-                                    .and_then(|k| match k {
-                                        K::TagToEnum => None,
-                                        K::Chr => Some(CHAR),
-                                        _ => Some(INT),
-                                    })
-                                    .or_else(|| {
-                                        double_op(name).map(|d| {
-                                            if matches!(d, D::Cmp(_) | D::DoubleToInt) { INT } else { DOUBLE }
+                                if is_ptr_eq_prim(name) {
+                                    Some(INT)
+                                } else {
+                                    int_op(name)
+                                        .and_then(|k| match k {
+                                            K::TagToEnum => None,
+                                            K::Chr => Some(CHAR),
+                                            _ => Some(INT),
                                         })
-                                    })
+                                        .or_else(|| {
+                                            double_op(name).map(|d| {
+                                                if matches!(d, D::Cmp(_) | D::DoubleToInt) { INT } else { DOUBLE }
+                                            })
+                                        })
+                                }
                             } else {
                                 None
                             };
@@ -7218,6 +7286,41 @@ impl Gen {
         true
     }
 
+    /// Inline fast path for `reallyUnsafePtrEquality#` / `unsafePtrEquality#`: compares two boxed
+    /// pointer atoms directly with `cmpq` without forcing them, allocating, or calling `hsc_prim`.
+    fn ptr_eq_fast_path(&mut self, name: &str, args: &[Atom], p: Pos) -> bool {
+        if !is_ptr_eq_op(name, args) {
+            return false;
+        }
+        if self.raw_dest.is_some() {
+            let mut avoid = Vec::new();
+            for a in args {
+                if let Atom::Slot(k) = a {
+                    if *k & RAW == 0
+                        && !matches!(self.known_kind.get(k), Some(KnownVal::StaticCon(_)))
+                    {
+                        if let Some(r) = self.cached(*k) {
+                            avoid.push(r);
+                        }
+                    }
+                }
+            }
+            let reg = self.fresh_reg(p, &avoid);
+            self.emit_ptr_eq_cmp(&args[0], &args[1], p);
+            self.emit(&format!("sete {}", byte_reg(reg)));
+            self.emit(&format!("movzbl {}, {}", byte_reg(reg), low32(reg)));
+            self.fast_raw_reg = Some(reg);
+        } else {
+            self.emit_ptr_eq_cmp(&args[0], &args[1], p);
+            let (zero, one) = self.bool_cells();
+            self.emit(&format!("leaq {zero}(%rip), %r14"));
+            self.emit(&format!("leaq {one}(%rip), %rax"));
+            self.emit("cmoveq %rax, %r14");
+        }
+        self.fast_ret(p);
+        true
+    }
+
     /// An `Int#` operation on arguments that are already INT cells, computed inline; otherwise (or
     /// when a division could fault) control goes to `slow`, the runtime's primitive. (Thread
     /// switches wait for a function's entry, see `closure_code`.) Answers whether the fast path
@@ -7225,6 +7328,9 @@ impl Gen {
     fn int_fast_path(&mut self, name: &str, args: &[Atom], p: Pos, slow: &str) -> bool {
         self.fast_checked_slots.clear();
         let rax_slot = self.rax_slot.take();
+        if self.ptr_eq_fast_path(name, args, p) {
+            return true;
+        }
         if self.raw_dest.is_none() && self.mutvar_fast_path(name, args, p, slow) {
             return true;
         }
@@ -8647,7 +8753,9 @@ impl Gen {
             SExpr::App(_, args) | SExpr::CallWorker(_, args) => args.iter().all(static_atom),
             SExpr::Fail(_) => true,
             SExpr::Prim(name, args) => {
-                name == "tagToEnum#" || (self.ret_raw && total_raw_op(name, args))
+                name == "tagToEnum#"
+                    || (!self.ret_raw && is_ptr_eq_op(name, args))
+                    || (self.ret_raw && total_raw_op(name, args))
             }
             SExpr::Case(scrut, bslot, alts) => {
                 let scrut_ok = match scrut.as_ref() {
@@ -8655,6 +8763,7 @@ impl Gen {
                     SExpr::Prim(name, args) => {
                         *bslot & RAW != 0
                             && (total_raw_op(name, args)
+                                || is_ptr_eq_op(name, args)
                                 || int_op(name).is_some()
                                 || double_op(name).is_some())
                     }
@@ -12251,6 +12360,57 @@ mod sprint6_codegen_tests {
         assert!(
             asm.contains(&format!("movabsq ${ord_hdr}, %rcx")),
             "ordinary 1-capture thunk must not emit SELECTOR_BIT header ({ord_hdr}):\n{asm}"
+        );
+    }
+
+    #[test]
+    fn inline_ptr_eq_emits_cmpq_without_ffi() {
+        let r0 = RAW | 0;
+        // 1. Fused branch: case reallyUnsafePtrEquality# x y as r of _ -> case r of 1# -> True; _ -> False
+        let branch_body = SExpr::Case(
+            Box::new(SExpr::Prim("reallyUnsafePtrEquality#".into(), vec![Atom::Slot(1), Atom::Slot(2)])),
+            r0,
+            vec![SAlt::Default(SExpr::Case(
+                Box::new(SExpr::Atom(Atom::Slot(r0))),
+                UNUSED_SLOT,
+                vec![
+                    SAlt::Lit(Lit::Int(1), SExpr::Con("GHC.Types.True".into(), vec![])),
+                    SAlt::Default(SExpr::Con("GHC.Types.False".into(), vec![])),
+                ],
+            ))],
+        );
+        // 2. Fused tagToEnum#: case reallyUnsafePtrEquality# x y as r of _ -> tagToEnum# r
+        let tag_body = SExpr::Case(
+            Box::new(SExpr::Prim("reallyUnsafePtrEquality#".into(), vec![Atom::Slot(1), Atom::Slot(2)])),
+            r0,
+            vec![SAlt::Default(SExpr::Prim("tagToEnum#".into(), vec![Atom::Slot(r0)]))],
+        );
+        // 3. Direct boxed tail prim: reallyUnsafePtrEquality# x y
+        let boxed_body = SExpr::Prim("reallyUnsafePtrEquality#".into(), vec![Atom::Slot(1), Atom::Slot(2)]);
+        let prog = make_prog(vec![
+            SGlobal { name: "Test.ptrBranch".into(), closure: simple_closure(2, 3, 1, branch_body), worker: None },
+            SGlobal { name: "Test.ptrTag".into(), closure: simple_closure(2, 3, 1, tag_body), worker: None },
+            SGlobal { name: "Test.ptrBoxed".into(), closure: simple_closure(2, 3, 0, boxed_body), worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        let start = asm.find("\n.Lg").expect("generated function label");
+        let end = asm[start..].find("hsc_code_end:").map(|i| start + i).unwrap_or(asm.len());
+        let body = &asm[start..end];
+        assert!(
+            !body.contains("hsc_prim"),
+            "pointer equality should be inlined without calling hsc_prim:\n{body}"
+        );
+        assert!(
+            !body.contains("hsc_eval"),
+            "pointer equality must not force its operands:\n{body}"
+        );
+        assert!(
+            body.matches("cmpq ").count() >= 3,
+            "expected cmpq for all three pointer-equality patterns:\n{body}"
+        );
+        assert!(
+            body.matches("cmoveq ").count() >= 2,
+            "expected cmoveq for tagToEnum# and boxed pointer-equality patterns:\n{body}"
         );
     }
 }
