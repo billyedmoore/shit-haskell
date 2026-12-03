@@ -47,8 +47,8 @@ const O1: Tuning = Tuning {
     rounds: 8,
     inline_budget: 64,
     spec_size: 115,
-    spec_per_fn: 4,
-    spec_total: 48,
+    spec_per_fn: 8,
+    spec_total: 96,
     push_size: 30,
     push_call_size: 90,
 };
@@ -59,8 +59,8 @@ const O2: Tuning = Tuning {
     rounds: 12,
     inline_budget: 128,
     spec_size: 160,
-    spec_per_fn: 8,
-    spec_total: 128,
+    spec_per_fn: 12,
+    spec_total: 192,
     push_size: 45,
     push_call_size: 135,
 };
@@ -156,7 +156,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             pass(binds, 1, &rules, &strict_cons, Some(&copied));
         }
     }
-    specialise_static_args(binds, &rules);
+    specialise_static_args(binds, &rules, false);
     call_by_value(binds);
     pass(binds, 0, &rules, &strict_cons, None);
     // Fusion in phase 0 makes local loops: their calls by value, and a clean-up of the
@@ -173,8 +173,10 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
         pass(binds, 0, &rules, &strict_cons, Some(&changed));
     }
     // A second specialization pass catches higher-order/dictionary calls exposed by phase-0
-    // inlining (e.g. `fromListWith` -> `insertWithKey`) and wrappers newly eta-expanded above.
-    let post_spec = specialise_static_args(binds, &rules);
+    // inlining (e.g. `fromListWith` -> `insertWithKey`), wrappers newly eta-expanded above, and
+    // rule-headed combinators (`elem`, `any`, `all`, `map`, `filter`, `lookup`, ...) whose rewrite
+    // rules have already had their chance to fire in phases 2, 1, and 0.
+    let post_spec = specialise_static_args(binds, &rules, true);
     if !post_spec.is_empty() {
         let mut clean = post_spec;
         clean.extend(call_by_value(binds));
@@ -276,7 +278,11 @@ pub(crate) fn extract_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool
 /// `span`, `filter`) on static global function arguments (`dropWhile isSpace` → `dropWhile$spec`),
 /// turning indirect `hsc_apply` calls into direct calls (or inlined bodies) and shrinking recursive
 /// thunk captures.
-fn specialise_static_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<String> {
+fn specialise_static_args(
+    binds: &mut Vec<TopBind>,
+    rules: &Rules,
+    allow_rule_heads: bool,
+) -> HashSet<String> {
     let Tuning { spec_size, spec_per_fn, spec_total, .. } = tuning();
 
     let top_globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
@@ -490,7 +496,7 @@ fn specialise_static_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<St
 
     let mut cands: HashMap<String, Cand> = HashMap::new();
     for b in binds.iter() {
-        if is_rule_binding(&b.name) || rules.by_head.contains_key(&b.name) {
+        if is_rule_binding(&b.name) || (!allow_rule_heads && rules.by_head.contains_key(&b.name)) {
             continue;
         }
         let (ps, inner) = params(&b.body);
@@ -657,16 +663,201 @@ fn specialise_static_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<St
         ClosedLam(Core, String),
     }
 
+    type SpecKey = (String, Vec<Option<String>>);
+
+    fn match_call(
+        c: &Core,
+        cur_bind: &str,
+        cands: &HashMap<String, Cand>,
+        top_globals: &HashSet<String>,
+        global_fns: &HashSet<String>,
+        known_dicts: &HashSet<String>,
+    ) -> Option<(String, Vec<Option<SpecArg>>, Vec<Option<String>>, bool)> {
+        if !matches!(c, Core::App(..)) {
+            return None;
+        }
+        let mut arg_refs: Vec<&Core> = Vec::new();
+        let mut head = c;
+        while let Core::App(g, a) = head {
+            arg_refs.push(a);
+            head = g;
+        }
+        let Core::Var(f) = head else { return None };
+        if f == cur_bind {
+            return None;
+        }
+        let cand = cands.get(f.as_str())?;
+        arg_refs.reverse();
+        let nargs = arg_refs.len();
+        let mut spec_entries: Vec<Option<SpecArg>> = Vec::with_capacity(cand.arity);
+        let mut has_dict = false;
+        for i in 0..cand.arity {
+            let entry = if i < nargs {
+                match cand.static_pos[i] {
+                    Some(StaticKind::Dict) => match arg_refs[i] {
+                        Core::Var(g) if g != f && known_dicts.contains(g.as_str()) => {
+                            has_dict = true;
+                            Some(SpecArg::Global(g.clone()))
+                        }
+                        _ => None,
+                    },
+                    Some(StaticKind::Fn) => match arg_refs[i] {
+                        Core::Var(g) if g != f && global_fns.contains(g.as_str()) => {
+                            Some(SpecArg::Global(g.clone()))
+                        }
+                        lam @ Core::Lam(..)
+                            if size(lam, 33) <= 32
+                                && is_closed_wrt_globals(lam, top_globals, &mut HashSet::new()) =>
+                        {
+                            Some(SpecArg::ClosedLam(lam.clone(), format!("{lam:?}")))
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            spec_entries.push(entry);
+        }
+        if !spec_entries.iter().any(|s| s.is_some()) || !spec_entries.iter().any(|s| s.is_none()) {
+            return None;
+        }
+        let key_args: Vec<Option<String>> = spec_entries
+            .iter()
+            .map(|e| match e {
+                Some(SpecArg::Global(g)) => Some(format!("G:{g}")),
+                Some(SpecArg::ClosedLam(_, k)) => Some(format!("L:{k}")),
+                None => None,
+            })
+            .collect();
+        Some((f.clone(), spec_entries, key_args, has_dict))
+    }
+
+    // Pre-scan call sites to rank (function, static-args) keys by call-site frequency so hot
+    // combinators (e.g. `elem $fEqChar`) win the specialisation budget over one-off cold calls.
+    #[allow(clippy::too_many_arguments)]
+    fn count_calls(
+        c: &Core,
+        cur_bind: &str,
+        cands: &HashMap<String, Cand>,
+        top_globals: &HashSet<String>,
+        global_fns: &HashSet<String>,
+        known_dicts: &HashSet<String>,
+        counts: &mut HashMap<SpecKey, (usize, bool, usize)>,
+        order: &mut usize,
+    ) {
+        if let Some((f_name, _, key_args, has_dict)) =
+            match_call(c, cur_bind, cands, top_globals, global_fns, known_dicts)
+        {
+            let drop_mask: Vec<bool> = key_args.iter().map(|k| k.is_some()).collect();
+            let key = (f_name, key_args);
+            counts
+                .entry(key)
+                .and_modify(|(cnt, hd, _)| {
+                    *cnt += 1;
+                    *hd |= has_dict;
+                })
+                .or_insert_with(|| {
+                    let ord = *order;
+                    *order += 1;
+                    (1, has_dict, ord)
+                });
+            let mut arg_refs: Vec<&Core> = Vec::new();
+            let mut cur = c;
+            while let Core::App(g, a) = cur {
+                arg_refs.push(a);
+                cur = g;
+            }
+            arg_refs.reverse();
+            for (i, a) in arg_refs.into_iter().enumerate() {
+                if !drop_mask.get(i).copied().unwrap_or(false) {
+                    count_calls(a, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+                }
+            }
+            return;
+        }
+        match c {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                count_calls(f, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+                count_calls(a, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+            }
+            Core::Lam(_, b) => {
+                count_calls(b, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+            }
+            Core::Let(bs, body) => {
+                for (_, r) in bs {
+                    count_calls(r, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+                }
+                count_calls(body, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+            }
+            Core::Case(s, _, alts) => {
+                count_calls(s, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+                for a in alts {
+                    match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                            count_calls(b, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+                        }
+                    }
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    count_calls(a, cur_bind, cands, top_globals, global_fns, known_dicts, counts, order);
+                }
+            }
+        }
+    }
+
+    let mut counts: HashMap<SpecKey, (usize, bool, usize)> = HashMap::new();
+    let mut order = 0usize;
+    for b in binds.iter().rev() {
+        if is_rule_binding(&b.name) {
+            continue;
+        }
+        count_calls(&b.body, &b.name, &cands, &top_globals, &global_fns, &known_dicts, &mut counts, &mut order);
+    }
+    if counts.is_empty() {
+        return HashSet::new();
+    }
+    let mut ranked: Vec<(SpecKey, usize, bool, usize)> = counts
+        .into_iter()
+        .map(|(k, (cnt, hd, ord))| (k, cnt, hd, ord))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)));
+    let mut allowed: HashSet<SpecKey> = HashSet::new();
+    let mut per_fn_selected: HashMap<String, usize> = HashMap::new();
+    let debug_spec = std::env::var_os("HSC_DEBUG_SPEC").is_some();
+    for (key, cnt, hd, _) in ranked {
+        if allowed.len() >= spec_total {
+            break;
+        }
+        let fn_cnt = per_fn_selected.entry(key.0.clone()).or_default();
+        if *fn_cnt >= spec_per_fn {
+            continue;
+        }
+        *fn_cnt += 1;
+        if debug_spec {
+            eprintln!(
+                "spec(post={allow_rule_heads}): {} {:?} (calls={cnt}, dict={hd})",
+                key.0, key.1
+            );
+        }
+        allowed.insert(key);
+    }
+    if allowed.is_empty() {
+        return HashSet::new();
+    }
+
     struct SpecCtx<'a> {
         cands: &'a HashMap<String, Cand>,
         top_globals: &'a HashSet<String>,
         global_fns: &'a HashSet<String>,
         known_dicts: &'a HashSet<String>,
-        created: HashMap<(String, Vec<Option<String>>), String>,
+        allowed: &'a HashSet<SpecKey>,
+        created: HashMap<SpecKey, String>,
         closed_lams: HashMap<String, String>,
-        per_fn: HashMap<String, usize>,
-        spec_per_fn: usize,
-        spec_total: usize,
         new_binds: Vec<TopBind>,
         changed: HashSet<String>,
         fresh: u64,
@@ -674,206 +865,150 @@ fn specialise_static_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<St
 
     impl SpecCtx<'_> {
         fn visit(&mut self, c: &mut Core, cur_bind: &str) {
-            if matches!(c, Core::App(..)) {
-                let mut nargs = 0;
-                let mut head = &*c;
-                while let Core::App(g, _) = head {
-                    nargs += 1;
-                    head = g;
-                }
-                if let Core::Var(f) = head {
-                    if f != cur_bind {
-                        if let Some(cand) = self.cands.get(f.as_str()) {
-                            if nargs >= cand.arity {
-                                let mut arg_refs: Vec<&Core> = Vec::with_capacity(nargs);
-                                let mut cur_e = &*c;
-                                while let Core::App(g, a) = cur_e {
-                                    arg_refs.push(a);
-                                    cur_e = g;
-                                }
-                                arg_refs.reverse();
-                                let mut spec_entries: Vec<Option<SpecArg>> = Vec::with_capacity(cand.arity);
-                                for i in 0..cand.arity {
-                                    let entry = match cand.static_pos[i] {
-                                        Some(StaticKind::Dict) => match arg_refs[i] {
-                                            Core::Var(g) if g != f && self.known_dicts.contains(g.as_str()) => {
-                                                Some(SpecArg::Global(g.clone()))
-                                            }
-                                            _ => None,
-                                        },
-                                        Some(StaticKind::Fn) => match arg_refs[i] {
-                                            Core::Var(g) if g != f && self.global_fns.contains(g.as_str()) => {
-                                                Some(SpecArg::Global(g.clone()))
-                                            }
-                                            lam @ Core::Lam(..)
-                                                if size(lam, 33) <= 32
-                                                    && is_closed_wrt_globals(lam, self.top_globals, &mut HashSet::new()) =>
-                                            {
-                                                Some(SpecArg::ClosedLam(lam.clone(), format!("{lam:?}")))
-                                            }
-                                            _ => None,
-                                        },
-                                        None => None,
-                                    };
-                                    spec_entries.push(entry);
-                                }
-                                if spec_entries.iter().any(|s| s.is_some())
-                                    && spec_entries.iter().any(|s| s.is_none())
-                                {
-                                    let f_name = f.clone();
-                                    let key_args: Vec<Option<String>> = spec_entries
-                                        .iter()
-                                        .map(|e| match e {
-                                            Some(SpecArg::Global(g)) => Some(format!("G:{g}")),
-                                            Some(SpecArg::ClosedLam(_, k)) => Some(format!("L:{k}")),
-                                            None => None,
-                                        })
-                                        .collect();
-                                    let key = (f_name.clone(), key_args);
-                                    let spec_name = if let Some(existing) = self.created.get(&key) {
-                                        Some(existing.clone())
-                                    } else if self.new_binds.len() < self.spec_total
-                                        && self.per_fn.get(&f_name).copied().unwrap_or(0) < self.spec_per_fn
-                                    {
-                                        // Materialize any closed lambda args as deduplicated top-level helpers.
-                                        let spec_args: Vec<Option<String>> = spec_entries
-                                            .into_iter()
-                                            .map(|e| match e {
-                                                Some(SpecArg::Global(g)) => Some(g),
-                                                Some(SpecArg::ClosedLam(mut lam, k)) => {
-                                                    if let Some(existing_lam) = self.closed_lams.get(&k) {
-                                                        Some(existing_lam.clone())
-                                                    } else {
-                                                        self.fresh += 1;
-                                                        let lname = format!("{f_name}$lam${}", self.fresh);
-                                                        freshen(&mut lam, &format!("~sl{}", self.fresh), &mut HashMap::new());
-                                                        self.closed_lams.insert(k, lname.clone());
-                                                        self.new_binds.push(TopBind { name: lname.clone(), body: lam });
-                                                        Some(lname)
-                                                    }
-                                                }
-                                                None => None,
-                                            })
-                                            .collect();
-                                        self.fresh += 1;
-                                        let sname = format!("{f_name}$spec${}", self.fresh);
-                                        let mut lams = Vec::new();
-                                        let mut inner = cand.body.clone();
-                                        loop {
-                                            if one_shot_lambda(&inner).is_some() {
-                                                let Core::App(_, lam) = inner else { unreachable!() };
-                                                inner = *lam;
-                                            }
-                                            match inner {
-                                                Core::Lam(x, b) => {
-                                                    lams.push(x);
-                                                    inner = *b;
-                                                }
-                                                other => {
-                                                    inner = other;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        let mut fmap = HashMap::new();
-                                        freshen(&mut inner, &format!("~sp{}", self.fresh), &mut fmap);
-                                        for (p, g) in lams.iter().zip(&spec_args) {
-                                            if let Some(g) = g {
-                                                subst(&mut inner, p, &Core::Var(g.clone()));
-                                            }
-                                        }
-                                        match &cand.kind {
-                                            CandKind::Direct => {
-                                                rewrite_self(&mut inner, &f_name, &sname, &spec_args);
-                                            }
-                                            CandKind::LocalLoop { go_arity, go_param_map } => {
-                                                let mut go_dropped: Vec<Option<String>> = vec![None; *go_arity];
-                                                for (i, g) in spec_args.iter().enumerate() {
-                                                    if let Some(g) = g {
-                                                        for &j in &go_param_map[i] {
-                                                            go_dropped[j] = Some(g.clone());
-                                                        }
-                                                    }
-                                                }
-                                                if go_dropped.iter().any(|x| x.is_some())
-                                                    && go_dropped.iter().any(|x| x.is_none())
-                                                {
-                                                    if let Core::Let(bs, let_body) = &mut inner {
-                                                        if bs.len() == 1 {
-                                                            let go_freshened = bs[0].0.clone();
-                                                            let mut go_lams = Vec::new();
-                                                            let mut go_inner = take(&mut bs[0].1);
-                                                            loop {
-                                                                if one_shot_lambda(&go_inner).is_some() {
-                                                                    let Core::App(_, lam) = go_inner else { unreachable!() };
-                                                                    go_inner = *lam;
-                                                                }
-                                                                match go_inner {
-                                                                    Core::Lam(x, b) => {
-                                                                        go_lams.push(x);
-                                                                        go_inner = *b;
-                                                                    }
-                                                                    other => {
-                                                                        go_inner = other;
-                                                                        break;
-                                                                    }
-                                                                }
-                                                            }
-                                                            for (q, g) in go_lams.iter().zip(&go_dropped) {
-                                                                if let Some(g) = g {
-                                                                    subst(&mut go_inner, q, &Core::Var(g.clone()));
-                                                                }
-                                                            }
-                                                            rewrite_self(&mut go_inner, &go_freshened, &go_freshened, &go_dropped);
-                                                            for (q, g) in go_lams.into_iter().zip(&go_dropped).rev() {
-                                                                if g.is_none() {
-                                                                    go_inner = Core::Lam(q, Box::new(go_inner));
-                                                                }
-                                                            }
-                                                            bs[0].1 = go_inner;
-                                                            rewrite_self(let_body, &go_freshened, &go_freshened, &go_dropped);
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        for (p, g) in lams.into_iter().zip(&spec_args).rev() {
-                                            if g.is_none() {
-                                                inner = Core::Lam(p, Box::new(inner));
-                                            }
-                                        }
-                                        *self.per_fn.entry(f_name.clone()).or_default() += 1;
-                                        self.created.insert(key.clone(), sname.clone());
-                                        self.new_binds.push(TopBind { name: sname.clone(), body: inner });
-                                        Some(sname)
+            if let Some((f_name, spec_entries, key_args, _)) = match_call(
+                c,
+                cur_bind,
+                self.cands,
+                self.top_globals,
+                self.global_fns,
+                self.known_dicts,
+            ) {
+                let key = (f_name.clone(), key_args);
+                if self.allowed.contains(&key) {
+                    let cand = &self.cands[f_name.as_str()];
+                    let spec_name = if let Some(existing) = self.created.get(&key) {
+                        existing.clone()
+                    } else {
+                        // Materialize any closed lambda args as deduplicated top-level helpers.
+                        let spec_args: Vec<Option<String>> = spec_entries
+                            .into_iter()
+                            .map(|e| match e {
+                                Some(SpecArg::Global(g)) => Some(g),
+                                Some(SpecArg::ClosedLam(mut lam, k)) => {
+                                    if let Some(existing_lam) = self.closed_lams.get(&k) {
+                                        Some(existing_lam.clone())
                                     } else {
-                                        None
-                                    };
-                                    if let Some(sname) = spec_name {
-                                        let drop_mask: Vec<bool> = key.1.iter().map(|k| k.is_some()).collect();
-                                        let mut args = Vec::new();
-                                        let mut cur = take(c);
-                                        while let Core::App(g, a) = cur {
-                                            args.push(*a);
-                                            cur = *g;
+                                        self.fresh += 1;
+                                        let lname = format!("{f_name}$lam${}", self.fresh);
+                                        freshen(&mut lam, &format!("~sl{}", self.fresh), &mut HashMap::new());
+                                        self.closed_lams.insert(k, lname.clone());
+                                        self.new_binds.push(TopBind { name: lname.clone(), body: lam });
+                                        Some(lname)
+                                    }
+                                }
+                                None => None,
+                            })
+                            .collect();
+                        self.fresh += 1;
+                        let sname = format!("{f_name}$spec${}", self.fresh);
+                        let mut lams = Vec::new();
+                        let mut inner = cand.body.clone();
+                        loop {
+                            if one_shot_lambda(&inner).is_some() {
+                                let Core::App(_, lam) = inner else { unreachable!() };
+                                inner = *lam;
+                            }
+                            match inner {
+                                Core::Lam(x, b) => {
+                                    lams.push(x);
+                                    inner = *b;
+                                }
+                                other => {
+                                    inner = other;
+                                    break;
+                                }
+                            }
+                        }
+                        let mut fmap = HashMap::new();
+                        freshen(&mut inner, &format!("~sp{}", self.fresh), &mut fmap);
+                        for (p, g) in lams.iter().zip(&spec_args) {
+                            if let Some(g) = g {
+                                subst(&mut inner, p, &Core::Var(g.clone()));
+                            }
+                        }
+                        match &cand.kind {
+                            CandKind::Direct => {
+                                rewrite_self(&mut inner, &f_name, &sname, &spec_args);
+                            }
+                            CandKind::LocalLoop { go_arity, go_param_map } => {
+                                let mut go_dropped: Vec<Option<String>> = vec![None; *go_arity];
+                                for (i, g) in spec_args.iter().enumerate() {
+                                    if let Some(g) = g {
+                                        for &j in &go_param_map[i] {
+                                            go_dropped[j] = Some(g.clone());
                                         }
-                                        args.reverse();
-                                        let mut e = Core::Var(sname);
-                                        for (i, mut a) in args.into_iter().enumerate() {
-                                            if drop_mask.get(i).copied().unwrap_or(false) {
-                                                continue;
+                                    }
+                                }
+                                if go_dropped.iter().any(|x| x.is_some())
+                                    && go_dropped.iter().any(|x| x.is_none())
+                                {
+                                    if let Core::Let(bs, let_body) = &mut inner {
+                                        if bs.len() == 1 {
+                                            let go_freshened = bs[0].0.clone();
+                                            let mut go_lams = Vec::new();
+                                            let mut go_inner = take(&mut bs[0].1);
+                                            loop {
+                                                if one_shot_lambda(&go_inner).is_some() {
+                                                    let Core::App(_, lam) = go_inner else { unreachable!() };
+                                                    go_inner = *lam;
+                                                }
+                                                match go_inner {
+                                                    Core::Lam(x, b) => {
+                                                        go_lams.push(x);
+                                                        go_inner = *b;
+                                                    }
+                                                    other => {
+                                                        go_inner = other;
+                                                        break;
+                                                    }
+                                                }
                                             }
-                                            self.visit(&mut a, cur_bind);
-                                            e = Core::App(Box::new(e), Box::new(a));
+                                            for (q, g) in go_lams.iter().zip(&go_dropped) {
+                                                if let Some(g) = g {
+                                                    subst(&mut go_inner, q, &Core::Var(g.clone()));
+                                                }
+                                            }
+                                            rewrite_self(&mut go_inner, &go_freshened, &go_freshened, &go_dropped);
+                                            for (q, g) in go_lams.into_iter().zip(&go_dropped).rev() {
+                                                if g.is_none() {
+                                                    go_inner = Core::Lam(q, Box::new(go_inner));
+                                                }
+                                            }
+                                            bs[0].1 = go_inner;
+                                            rewrite_self(let_body, &go_freshened, &go_freshened, &go_dropped);
                                         }
-                                        *c = e;
-                                        self.changed.insert(cur_bind.to_string());
-                                        return;
                                     }
                                 }
                             }
                         }
+                        for (p, g) in lams.into_iter().zip(&spec_args).rev() {
+                            if g.is_none() {
+                                inner = Core::Lam(p, Box::new(inner));
+                            }
+                        }
+                        self.created.insert(key.clone(), sname.clone());
+                        self.new_binds.push(TopBind { name: sname.clone(), body: inner });
+                        sname
+                    };
+                    let drop_mask: Vec<bool> = key.1.iter().map(|k| k.is_some()).collect();
+                    let mut args = Vec::new();
+                    let mut cur = take(c);
+                    while let Core::App(g, a) = cur {
+                        args.push(*a);
+                        cur = *g;
                     }
+                    args.reverse();
+                    let mut e = Core::Var(spec_name);
+                    for (i, mut a) in args.into_iter().enumerate() {
+                        if drop_mask.get(i).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        self.visit(&mut a, cur_bind);
+                        e = Core::App(Box::new(e), Box::new(a));
+                    }
+                    *c = e;
+                    self.changed.insert(cur_bind.to_string());
+                    return;
                 }
             }
             match c {
@@ -911,17 +1046,13 @@ fn specialise_static_args(binds: &mut Vec<TopBind>, rules: &Rules) -> HashSet<St
         top_globals: &top_globals,
         global_fns: &global_fns,
         known_dicts: &known_dicts,
+        allowed: &allowed,
         created: HashMap::new(),
         closed_lams: HashMap::new(),
-        per_fn: HashMap::new(),
-        spec_per_fn,
-        spec_total,
         new_binds: Vec::new(),
         changed: HashSet::new(),
         fresh: FRESH.load(std::sync::atomic::Ordering::Relaxed),
     };
-    // Reverse order visits user/Main modules before base libraries so user hot calls get first
-    // priority in the `spec_total` budget.
     for b in binds.iter_mut().rev() {
         if is_rule_binding(&b.name) {
             continue;
@@ -14576,6 +14707,207 @@ mod rule_tests {
         assert_eq!(binds[0].body, lam("w", v("w")), "Word->Int via 2^64 should collapse to identity");
         assert_ne!(binds[1].body, lam("w", v("w")), "shift by < 64 must not be dropped");
         assert_eq!(binds[2].body, lam("x", v("x")), "integerToInt (intToInteger x) should collapse to x");
+    }
+
+    #[test]
+    fn specialise_static_args_allows_rule_heads_only_post_rules() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let eq_fn = Core::Lam(
+            "a".into(),
+            Box::new(Core::Lam(
+                "b".into(),
+                Box::new(Core::Prim("==#".into(), vec![v("a"), v("b")])),
+            )),
+        );
+        let dict = Core::Con("GHC.Classes.D:Eq".into(), vec![v("T.eqInt")]);
+        let elem_body = Core::Lam(
+            "d".into(),
+            Box::new(Core::Lam(
+                "x".into(),
+                Box::new(Core::Lam(
+                    "xs".into(),
+                    Box::new(Core::Case(
+                        Box::new(v("xs")),
+                        "cb".into(),
+                        vec![
+                            Alt::Con("Builtin.[]".into(), vec![], Core::Con(FALSE.into(), vec![])),
+                            Alt::Con(
+                                "Builtin.:".into(),
+                                vec!["h".into(), "t".into()],
+                                Core::Case(
+                                    Box::new(v("d")),
+                                    "db".into(),
+                                    vec![Alt::Con(
+                                        "GHC.Classes.D:Eq".into(),
+                                        vec!["eq".into()],
+                                        Core::Case(
+                                            Box::new(app(app(v("eq"), v("x")), v("h"))),
+                                            "c".into(),
+                                            vec![
+                                                Alt::Lit(Lit::Int(1), Core::Con(TRUE.into(), vec![])),
+                                                Alt::Default(app(
+                                                    app(app(v("T.elem"), v("d")), v("x")),
+                                                    v("t"),
+                                                )),
+                                            ],
+                                        ),
+                                    )],
+                                ),
+                            ),
+                        ],
+                    )),
+                )),
+            )),
+        );
+        let caller = Core::Lam(
+            "x".into(),
+            Box::new(Core::Lam(
+                "xs".into(),
+                Box::new(app(app(app(v("T.elem"), v("T.dEqInt")), v("x")), v("xs"))),
+            )),
+        );
+        let make_binds = || {
+            vec![
+                TopBind { name: "T.eqInt".into(), body: eq_fn.clone() },
+                TopBind { name: "T.dEqInt".into(), body: dict.clone() },
+                TopBind { name: "T.elem".into(), body: elem_body.clone() },
+                TopBind { name: "T.caller".into(), body: caller.clone() },
+            ]
+        };
+        let mut by_head = HashMap::new();
+        by_head.insert("T.elem".to_string(), Vec::new());
+        let rules = Rules { by_head, protected: HashSet::new(), inlines: HashMap::new() };
+
+        let mut before = make_binds();
+        let changed_before = specialise_static_args(&mut before, &rules, false);
+        assert!(changed_before.is_empty(), "rule-headed fn must not be specialised before phase 0");
+
+        let mut after = make_binds();
+        let changed_after = specialise_static_args(&mut after, &rules, true);
+        assert!(!changed_after.is_empty(), "rule-headed fn should be specialised after phase 0");
+        assert!(after.iter().any(|b| b.name.starts_with("T.elem$spec$")));
+    }
+
+    #[test]
+    fn specialise_static_args_handles_partial_applications() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let pred = Core::Lam("x".into(), Box::new(Core::Con(TRUE.into(), vec![])));
+        let filter_body = Core::Lam(
+            "p".into(),
+            Box::new(Core::Lam(
+                "xs".into(),
+                Box::new(Core::Case(
+                    Box::new(v("xs")),
+                    "cb".into(),
+                    vec![
+                        Alt::Con("Builtin.[]".into(), vec![], Core::Con("Builtin.[]".into(), vec![])),
+                        Alt::Con(
+                            "Builtin.:".into(),
+                            vec!["h".into(), "t".into()],
+                            Core::Case(
+                                Box::new(app(v("p"), v("h"))),
+                                "b".into(),
+                                vec![
+                                    Alt::Con(
+                                        TRUE.into(),
+                                        vec![],
+                                        Core::Con(
+                                            "Builtin.:".into(),
+                                            vec![v("h"), app(app(v("T.filter"), v("p")), v("t"))],
+                                        ),
+                                    ),
+                                    Alt::Default(app(app(v("T.filter"), v("p")), v("t"))),
+                                ],
+                            ),
+                        ),
+                    ],
+                )),
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "T.pred".into(), body: pred },
+            TopBind { name: "T.filter".into(), body: filter_body },
+            TopBind { name: "T.usePartial".into(), body: app(v("T.filter"), v("T.pred")) },
+        ];
+        let rules = Rules { by_head: HashMap::new(), protected: HashSet::new(), inlines: HashMap::new() };
+        let changed = specialise_static_args(&mut binds, &rules, true);
+        assert!(changed.contains("T.usePartial"));
+        let spec_name = binds
+            .iter()
+            .find(|b| b.name.starts_with("T.filter$spec$"))
+            .expect("expected partial-app specialisation of T.filter")
+            .name
+            .clone();
+        let use_body = &binds.iter().find(|b| b.name == "T.usePartial").unwrap().body;
+        assert_eq!(*use_body, Core::Var(spec_name));
+    }
+
+    #[test]
+    fn specialise_static_args_prioritizes_frequent_call_sites() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let filter_body = Core::Lam(
+            "p".into(),
+            Box::new(Core::Lam(
+                "xs".into(),
+                Box::new(Core::Case(
+                    Box::new(v("xs")),
+                    "cb".into(),
+                    vec![
+                        Alt::Con("Builtin.[]".into(), vec![], Core::Con("Builtin.[]".into(), vec![])),
+                        Alt::Con(
+                            "Builtin.:".into(),
+                            vec!["h".into(), "t".into()],
+                            Core::Case(
+                                Box::new(app(v("p"), v("h"))),
+                                "b".into(),
+                                vec![
+                                    Alt::Con(
+                                        TRUE.into(),
+                                        vec![],
+                                        Core::Con(
+                                            "Builtin.:".into(),
+                                            vec![v("h"), app(app(v("T.filter"), v("p")), v("t"))],
+                                        ),
+                                    ),
+                                    Alt::Default(app(app(v("T.filter"), v("p")), v("t"))),
+                                ],
+                            ),
+                        ),
+                    ],
+                )),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.filter".into(), body: filter_body }];
+        // `T.hot` is defined early (visited last in reverse order) but called 5 times;
+        // 16 cold predicates are defined later (visited first in reverse order) and called once.
+        binds.push(TopBind {
+            name: "T.hot".into(),
+            body: Core::Lam("x".into(), Box::new(Core::Con(TRUE.into(), vec![]))),
+        });
+        binds.push(TopBind {
+            name: "T.hotCaller".into(),
+            body: Core::Lam(
+                "xs".into(),
+                Box::new(Core::Con(
+                    "Builtin.(,,,,)".into(),
+                    (0..5).map(|_| app(app(v("T.filter"), v("T.hot")), v("xs"))).collect(),
+                )),
+            ),
+        });
+        for i in 0..16 {
+            let pname = format!("T.cold{i}");
+            binds.push(TopBind {
+                name: pname.clone(),
+                body: Core::Lam("x".into(), Box::new(Core::Con(FALSE.into(), vec![]))),
+            });
+            binds.push(TopBind {
+                name: format!("T.coldCaller{i}"),
+                body: Core::Lam("xs".into(), Box::new(app(app(v("T.filter"), v(&pname)), v("xs")))),
+            });
+        }
+        let rules = Rules { by_head: HashMap::new(), protected: HashSet::new(), inlines: HashMap::new() };
+        let changed = specialise_static_args(&mut binds, &rules, true);
+        assert!(changed.contains("T.hotCaller"), "frequent call site T.hot must win specialisation budget");
     }
 }
 
