@@ -148,7 +148,18 @@ pub const RAW_RESULT_PRIMS: &[&str] = &[
     ">#", ">=#", "plusWord#", "minusWord#", "timesWord#", "and#", "or#", "xor#", "eqWord#",
     "neWord#", "ltWord#", "leWord#", "gtWord#", "geWord#", "uncheckedShiftL#",
     "uncheckedShiftRL#", "not#", "clz#", "clz64#", "ctz#", "ctz64#", "byteSwap#", "byteSwap64#",
-    "int2Word#", "word2Int#", "eqChar#", "neChar#", "ltChar#", "leChar#", "gtChar#", "geChar#",
+    "int2Word#", "word2Int#",
+    "intToInt8#", "word8ToInt8#", "int8ToInt8#", "narrow8Int#",
+    "intToInt16#", "word16ToInt16#", "int16ToInt16#", "narrow16Int#",
+    "intToInt32#", "word32ToInt32#", "int32ToInt32#", "narrow32Int#",
+    "wordToWord8#", "int8ToWord8#", "word8ToWord8#", "narrow8Word#",
+    "wordToWord16#", "int16ToWord16#", "word16ToWord16#", "narrow16Word#",
+    "wordToWord32#", "int32ToWord32#", "word32ToWord32#", "narrow32Word#",
+    "wordToWord64#", "word64ToWord#", "int64ToWord64#", "word64ToInt64#", "intToInt64#",
+    "int64ToInt#", "word8ToWord#", "word16ToWord#", "word32ToWord#", "int8ToInt#",
+    "int16ToInt#", "int32ToInt#", "word8ToInt#", "word16ToInt#", "word32ToInt#",
+    "word64ToInt#", "int64ToWord#", "word64ToWord64#", "int64ToInt64#",
+    "eqChar#", "neChar#", "ltChar#", "leChar#", "gtChar#", "geChar#",
     "ord#", "chr#",
     "+##", "-##", "*##", "/##", "==##", "/=##", "<##", "<=##", ">##", ">=##",
     "sqrtDouble#", "negateDouble#", "fabsDouble#", "int2Double#", "double2Int#",
@@ -165,27 +176,57 @@ fn raw_operand_prim(p: &str) -> bool {
     p == "tagToEnum#" || (RAW_RESULT_PRIMS.contains(&p) && !is_ptr_eq_prim(p))
 }
 
-fn is_bytes_index_prim(p: &str) -> bool {
-    matches!(p, "indexIntArray#" | "indexWordArray#" | "indexInt8Array#" | "indexWord8Array#")
+/// Numeric result kind (`NUM_INT` or `NUM_CHAR`) for an inline byte-array or `OffAddr#` element suffix.
+fn bytes_elem_num_kind(rest: &str) -> Option<u8> {
+    let elem = if let Some(e) = rest.strip_prefix("Word8ArrayAs").and_then(|r| r.strip_suffix('#')) {
+        e
+    } else if let Some(e) = rest.strip_prefix("Word8OffAddrAs").and_then(|r| r.strip_suffix('#')) {
+        e
+    } else if let Some(e) = rest.strip_suffix("OffAddr#") {
+        e
+    } else if let Some(e) = rest.strip_suffix("Array#") {
+        e
+    } else {
+        return None;
+    };
+    Some(match elem {
+        "Int" | "Int64" | "Int8" | "Int16" | "Int32"
+        | "Word" | "Word64" | "Word8" | "Word16" | "Word32" => NUM_INT,
+        "Char" | "WideChar" => NUM_CHAR,
+        _ => return None,
+    })
 }
 
-fn is_bytes_read_prim(p: &str) -> bool {
-    matches!(p, "readIntArray#" | "readWordArray#" | "readInt8Array#" | "readWord8Array#")
+fn bytes_index_kind(p: &str) -> Option<u8> {
+    p.strip_prefix("index").and_then(bytes_elem_num_kind)
+}
+
+fn bytes_read_kind(p: &str) -> Option<u8> {
+    p.strip_prefix("read").and_then(bytes_elem_num_kind)
+}
+
+fn is_bytes_index_prim(p: &str) -> bool {
+    bytes_index_kind(p).is_some()
 }
 
 fn is_bytes_write_prim(p: &str) -> bool {
-    matches!(p, "writeIntArray#" | "writeWordArray#" | "writeInt8Array#" | "writeWord8Array#")
+    p.strip_prefix("write").and_then(bytes_elem_num_kind).is_some()
 }
 
 /// Whether argument `idx` of primitive `p` can be passed in a raw slot.
 fn prim_arg_accepts_raw(p: &str, idx: usize) -> bool {
     raw_operand_prim(p)
-        || ((is_bytes_index_prim(p) || is_bytes_read_prim(p)) && idx == 1)
+        || (p == "plusAddr#" && idx == 1)
+        || ((is_bytes_index_prim(p) || bytes_read_kind(p).is_some()) && idx == 1)
         || (is_bytes_write_prim(p) && (idx == 1 || idx == 2))
 }
 
 fn prim_accepts_any_raw(p: &str) -> bool {
-    raw_operand_prim(p) || is_bytes_index_prim(p) || is_bytes_read_prim(p) || is_bytes_write_prim(p)
+    raw_operand_prim(p)
+        || p == "plusAddr#"
+        || is_bytes_index_prim(p)
+        || bytes_read_kind(p).is_some()
+        || is_bytes_write_prim(p)
 }
 
 /// A raw slot holding a `Char#` (its boxed form is a CHAR cell).
@@ -3479,6 +3520,7 @@ impl Lowering {
                     };
                 let raw_kind = match scrut_core.as_ref() {
                     Core::Prim(p, _) => raw_prim_result_kind(p)
+                        .or_else(|| bytes_index_kind(p))
                         .or(ret_pair_raw_kind)
                         .unwrap_or(NUM_INT),
                     _ => raw_call.or(ret_pair_raw_kind).unwrap_or(NUM_INT),
@@ -3539,17 +3581,21 @@ impl Lowering {
                 } else {
                     UNUSED_SLOT
                 };
-                let can_fuse_bytes_read = !raw
-                    && bslot == UNUSED_SLOT
-                    && matches!(
-                        &scrut,
+                let fused_bytes_read_kind = if !raw && bslot == UNUSED_SLOT {
+                    match &scrut {
                         SExpr::Prim(p, args)
-                            if is_bytes_read_prim(p)
-                                && args.len() == 3
+                            if args.len() == 3
                                 && !matches!(args[0], Atom::Lit(_))
                                 && !matches!(args[0], Atom::Slot(k) if k & RAW != 0)
-                                && !matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_)))
-                    );
+                                && !matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_))) =>
+                        {
+                            bytes_read_kind(p)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 // Only one alternative runs, so their locals share the slots after the binder: the
                 // frame needs the largest alternative's, not their sum.
                 let (base, raw_base) = {
@@ -3574,7 +3620,7 @@ impl Lowering {
                             (Vec::new(), Vec::new())
                         }
                     };
-                    let lowered_alt = if can_fuse_bytes_read && alt_idx == 0 {
+                    let lowered_alt = if let (Some(read_kind), 0) = (fused_bytes_read_kind, alt_idx) {
                         if let Alt::Con(name, vars, body) = a {
                             if name == "Builtin.(,)" && vars.len() == 2 && vars[0] != vars[1] {
                                 let inserted_v1 = self
@@ -3598,7 +3644,7 @@ impl Lowering {
                                     UNUSED_SLOT
                                 };
                                 let s1 = if val_raw {
-                                    self.bind_raw(&vars[1], NUM_INT)
+                                    self.bind_raw(&vars[1], read_kind)
                                 } else if free_mentions(body, &vars[1]) {
                                     self.bind_local(&vars[1])
                                 } else {
