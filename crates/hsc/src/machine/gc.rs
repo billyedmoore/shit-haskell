@@ -280,7 +280,7 @@ unsafe fn collect_major(
         if stats() {
             eprintln!(
                 "gc {}: globals kept {}, reset {}, code lookups {}",
-                heap.collections + 1, c.cafs.kept, c.cafs.reset, c.cafs.lookups
+                heap.collections + 1, c.cafs.kept, c.cafs.reset, c.cafs.lookups.load(Relaxed)
             );
         }
     }
@@ -548,22 +548,21 @@ impl<'a> Copier<'a> {
             }
             return v;
         }
-        let t = r | self.force_old as u8;
         let from = v as *mut Word;
         let h = *from;
         let k = heap::kind_of(h);
         if k == kind::FORWARD {
             return *from.add(1);
         }
-        if k == kind::IND && *from.add(1) != v {
-            return self.indirection::<MINOR>(from);
+        if k == kind::IND {
+            return self.indirection::<MINOR>(v, r, from, h);
         }
         if h == SELECTOR_THUNK_HDR {
             if let Some(new_addr) = self.evacuate_selector::<MINOR>(from) {
                 return new_addr;
             }
         }
-        self.copy_to(t, from, h)
+        self.copy_to(r | self.force_old as u8, from, h)
     }
 
     #[inline(always)]
@@ -873,16 +872,60 @@ impl<'a> Copier<'a> {
         self.heap.region.set_flags(b, 1, space::PINNED);
     }
 
-    /// An indirection at `from`: what it points to is evacuated, and it forwards there.
+    /// Follows a bounded chain of indirections without recursion, forwarding `origin_ptr`
+    /// to the resolved target so subsequent references hit `FORWARD` in one step. Falls back
+    /// to copying `origin_ptr` on self-cycles, loops, or chains exceeding 16 hops.
     ///
     /// # Safety
     /// As for `evacuate`.
     #[inline(never)]
-    unsafe fn indirection<const MINOR: bool>(&mut self, from: *mut Word) -> Word {
-        let new_addr = self.evacuate::<MINOR>(*from.add(1));
-        *from = kind::FORWARD as Word;
-        *from.add(1) = new_addr;
-        new_addr
+    unsafe fn indirection<const MINOR: bool>(
+        &mut self,
+        origin: Word,
+        origin_r: u8,
+        origin_ptr: *mut Word,
+        origin_h: Word,
+    ) -> Word {
+        let mut v = origin;
+        let mut from = origin_ptr;
+        for _ in 0..16 {
+            let next = *from.add(1);
+            if next == v || next == origin {
+                return self.copy_to(origin_r | self.force_old as u8, origin_ptr, origin_h);
+            }
+            let nr = self.route::<MINOR>(next);
+            if nr > R_OLD {
+                if !MINOR && nr < R_NONE {
+                    self.keep_in_place(next, nr);
+                }
+                *origin_ptr = kind::FORWARD as Word;
+                *origin_ptr.add(1) = next;
+                return next;
+            }
+            let nf = next as *mut Word;
+            let nh = *nf;
+            let nk = heap::kind_of(nh);
+            if nk == kind::FORWARD {
+                let to = *nf.add(1);
+                *origin_ptr = kind::FORWARD as Word;
+                *origin_ptr.add(1) = to;
+                return to;
+            }
+            v = next;
+            from = nf;
+            if nk != kind::IND {
+                let to = if nh == SELECTOR_THUNK_HDR {
+                    self.evacuate_selector::<MINOR>(from)
+                        .unwrap_or_else(|| self.copy_to(nr | self.force_old as u8, from, nh))
+                } else {
+                    self.copy_to(nr | self.force_old as u8, from, nh)
+                };
+                *origin_ptr = kind::FORWARD as Word;
+                *origin_ptr.add(1) = to;
+                return to;
+            }
+        }
+        self.copy_to(origin_r | self.force_old as u8, origin_ptr, origin_h)
     }
 }
 
@@ -1744,6 +1787,71 @@ mod tests {
             assert_eq!(r.route(0), R_NONE);
             assert_eq!(r.route(nursery.wrapping_sub(8)), R_NONE);
             assert_eq!(r.route(surv1 + span), R_NONE);
+        }
+    }
+
+    #[test]
+    fn indirection_chains_lassos_and_selector_bridges_work_serial_and_parallel() {
+        for workers in [1, 8] {
+            let mut heap = Heap::new(256);
+            // 6-, 7-, and 8-word constructors to exercise inline copy arms.
+            let mut big_objs = Vec::new();
+            for total in [6u32, 7, 8] {
+                let fields = total - 1;
+                let con = heap.try_alloc(total as usize, heap::header(kind::CON, fields, total)).unwrap();
+                for f in 1..=fields {
+                    let v = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
+                    heap.set_word(v, 1, (total * 100 + f) as Word);
+                    heap.set_word(con, f as usize, v);
+                }
+                // Wrap in a 3-hop IND chain.
+                let mut cur = con;
+                for _ in 0..3 {
+                    let ind = heap.try_alloc(2, heap::header(kind::IND, 1, 0)).unwrap();
+                    heap.set_word(ind, 1, cur);
+                    cur = ind;
+                }
+                big_objs.push(cur);
+            }
+            // IND -> selector thunk -> value.
+            let val = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
+            heap.set_word(val, 1, 12345);
+            let pair = heap.try_alloc(3, heap::header(kind::CON, 2, 1)).unwrap();
+            heap.set_word(pair, 1, val);
+            heap.set_word(pair, 2, 0);
+            let sel_code: Word = 0x3333_0000;
+            let sel = heap.try_alloc(3, SELECTOR_THUNK_HDR).unwrap();
+            heap.set_word(sel, 1, sel_code);
+            heap.set_word(sel, 2, pair);
+            let ind_to_sel = heap.try_alloc(2, heap::header(kind::IND, 1, 0)).unwrap();
+            heap.set_word(ind_to_sel, 1, sel);
+            // Lasso into a 2-cycle: entry -> a -> b -> a.
+            let cyc_a = heap.try_alloc(2, heap::header(kind::IND, 1, 0)).unwrap();
+            let cyc_b = heap.try_alloc(2, heap::header(kind::IND, 1, 0)).unwrap();
+            let lasso = heap.try_alloc(2, heap::header(kind::IND, 1, 0)).unwrap();
+            heap.set_word(cyc_a, 1, cyc_b);
+            heap.set_word(cyc_b, 1, cyc_a);
+            heap.set_word(lasso, 1, cyc_a);
+
+            let table = SelectorTable::new(&[(sel_code, 1, 1)]);
+            let mut roots = [big_objs[0], big_objs[1], big_objs[2], ind_to_sel, val, lasso].repeat(64);
+            let slots = slots_of(&mut roots);
+            unsafe { collect_major(&mut heap, &slots, 0, &table, workers, None) };
+            for chunk in roots.chunks_exact(6) {
+                for (idx, total) in [6u32, 7, 8].into_iter().enumerate() {
+                    let obj = chunk[idx];
+                    assert_eq!(obj, roots[idx], "workers={workers} shared CON {total}");
+                    assert_eq!(heap::kind_of(heap.word(obj, 0)), kind::CON);
+                    assert_eq!(heap::size_of(heap.word(obj, 0)), total - 1);
+                    for f in 1..total {
+                        let field_int = heap.word(obj, f as usize);
+                        assert_eq!(heap.word(field_int, 1), (total * 100 + f) as Word);
+                    }
+                }
+                assert_eq!(chunk[3], roots[4], "workers={workers} IND->selector resolves to val");
+                assert_eq!(heap.word(chunk[3], 1), 12345);
+                assert_eq!(heap::kind_of(heap.word(chunk[5], 0)), kind::IND, "workers={workers} lasso stays IND");
+            }
         }
     }
 }
