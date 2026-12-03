@@ -46,6 +46,8 @@ struct Work {
     queue: VecDeque<Scan>,
     /// Workers processing roots, scanning, or holding an unpublished part of their block.
     active: usize,
+    /// Workers currently sleeping on `Shared::ready`.
+    waiters: usize,
 }
 
 struct Shared<'a> {
@@ -64,7 +66,8 @@ struct Shared<'a> {
     young: (Word, Word),
     survivors: Mutex<Survivors>,
     /// A major collection collecting CAFs: the code of the functions and thunks scanned is
-    /// looked up (`Cafs::reach`, under `caf_lock`) and the slots it lists are evacuated.
+    /// looked up (`Cafs::reach_parallel` lock-free, or `Cafs::reach` under `caf_lock` when tracing)
+    /// and the slots it lists are evacuated.
     caf: Option<CafRef>,
     caf_lock: Mutex<()>,
 }
@@ -110,8 +113,14 @@ impl Range {
 
 impl Shared<'_> {
     fn offer(&self, scan: Scan) {
-        self.work.lock().unwrap().queue.push_back(scan);
-        self.ready.notify_one();
+        let wake = {
+            let mut work = self.work.lock().unwrap();
+            work.queue.push_back(scan);
+            work.waiters > 0
+        };
+        if wake {
+            self.ready.notify_one();
+        }
     }
 
     /// Called only after completing all local work. The last idle worker establishes
@@ -128,7 +137,9 @@ impl Shared<'_> {
                 self.ready.notify_all();
                 return None;
             }
+            work.waiters += 1;
             work = self.ready.wait(work).unwrap();
+            work.waiters -= 1;
         }
     }
 
@@ -208,7 +219,7 @@ pub(super) unsafe fn copy<const MINOR: bool>(
         minor,
         selectors,
         heap: Mutex::new(heap),
-        work: Mutex::new(Work { queue: VecDeque::new(), active: workers }),
+        work: Mutex::new(Work { queue: VecDeque::new(), active: workers, waiters: 0 }),
         ready: Condvar::new(),
         workers,
         surv_next: AtomicU64::new(young.survivor.0),
@@ -349,36 +360,42 @@ impl Worker<'_, '_> {
         self.copy_object(addr, header, h, route == R_OLD || force_old)
     }
 
+    #[inline(always)]
     fn forwarded(header: &AtomicU64, h: Word) -> Word {
-        (Self::published_header(header, h) & !ALIAS_MASK) >> 8
+        let h = if h == CLAIMED { Self::wait_published(header) } else { h };
+        (h & !ALIAS_MASK) >> 8
     }
 
-    fn published_header(header: &AtomicU64, mut h: Word) -> Word {
-        if h == CLAIMED {
-            for _ in 0..64 {
-                std::hint::spin_loop();
-                h = header.load(Acquire);
-                if h != CLAIMED {
-                    return h;
-                }
-            }
-            while h == CLAIMED {
-                std::thread::yield_now();
-                h = header.load(Acquire);
+    #[cold]
+    #[inline(never)]
+    fn wait_published(header: &AtomicU64) -> Word {
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            let h = header.load(Acquire);
+            if h != CLAIMED {
+                return h;
             }
         }
-        h
+        loop {
+            std::thread::yield_now();
+            let h = header.load(Acquire);
+            if h != CLAIMED {
+                return h;
+            }
+        }
     }
 
     /// Recover the source layout without following GC shortcuts. The destination of
     /// a real copy has the original header, and an alias records its own original kind.
+    #[inline(always)]
     unsafe fn original_header<const MINOR: bool>(&self, addr: Word) -> Word {
         let object = addr as *mut Word;
         if self.shared.route::<MINOR>(addr) > R_OLD {
             return *object;
         }
         let header = AtomicU64::from_ptr(object);
-        let h = Self::published_header(header, header.load(Acquire));
+        let raw = header.load(Acquire);
+        let h = if raw == CLAIMED { Self::wait_published(header) } else { raw };
         if heap::kind_of(h) != kind::FORWARD {
             return h;
         }
@@ -495,6 +512,9 @@ impl Worker<'_, '_> {
             3 => *(dst.add(1) as *mut [Word; 2]) = *(src as *const [Word; 2]),
             4 => *(dst.add(1) as *mut [Word; 3]) = *(src as *const [Word; 3]),
             5 => *(dst.add(1) as *mut [Word; 4]) = *(src as *const [Word; 4]),
+            6 => *(dst.add(1) as *mut [Word; 5]) = *(src as *const [Word; 5]),
+            7 => *(dst.add(1) as *mut [Word; 6]) = *(src as *const [Word; 6]),
+            8 => *(dst.add(1) as *mut [Word; 7]) = *(src as *const [Word; 7]),
             _ => std::ptr::copy_nonoverlapping(src, dst.add(1), words - 1),
         }
         header.store(forwarding(to), Release);
@@ -525,8 +545,8 @@ impl Worker<'_, '_> {
     #[cold]
     fn next_block(&mut self) {
         self.old.share_pending(self.shared, true);
-        self.seal_block();
         let mut heap = self.shared.heap.lock().unwrap();
+        self.seal_block_locked(&mut heap);
         self.block = heap.region.alloc(1, space::OLD);
         let start = heap.region.addr(self.block);
         self.old = Range::new(start, start + heap::BLOCK_BYTES as Word);
@@ -535,6 +555,12 @@ impl Worker<'_, '_> {
     fn seal_block(&mut self) {
         if self.old.limit != 0 {
             let mut heap = self.shared.heap.lock().unwrap();
+            self.seal_block_locked(&mut heap);
+        }
+    }
+
+    fn seal_block_locked(&mut self, heap: &mut Heap) {
+        if self.old.limit != 0 {
             let used = ((self.old.free - heap.region.addr(self.block)) / 8) as u32;
             heap.region.used[self.block as usize] = used;
             heap.old.push(self.block);
@@ -571,14 +597,20 @@ impl Worker<'_, '_> {
     fn share_large(&self, addr: Word, h: Word, defer: bool) {
         if let Some(r) = self.shared.caf {
             if matches!(heap::kind_of(h), kind::FUN | kind::THUNK) {
-                // SAFETY: a function or thunk has its code in word 1; the lock guards the tables.
+                // SAFETY: a function or thunk has its code in word 1.
                 let mut slots = Vec::new();
                 unsafe {
                     let code = *((addr + 8) as *const Word);
-                    let _held = self.shared.caf_lock.lock().unwrap();
-                    (*r.cafs).reach(code, r.globals, &mut slots);
+                    if (*r.cafs).tracing() {
+                        let _held = self.shared.caf_lock.lock().unwrap();
+                        (*r.cafs).reach(code, r.globals, &mut slots);
+                    } else {
+                        (*r.cafs).reach_parallel(code, r.globals, &mut slots);
+                    }
                 }
-                self.shared.survivors.lock().unwrap().late.extend(slots.into_iter().map(|s| s as Word));
+                if !slots.is_empty() {
+                    self.shared.survivors.lock().unwrap().late.extend(slots.into_iter().map(|s| s as Word));
+                }
             }
         }
         let (first, count) = heap::pointer_fields(h);
@@ -617,9 +649,11 @@ impl Worker<'_, '_> {
     unsafe fn reach(&mut self, code: Word) {
         let Some(r) = self.shared.caf else { return };
         let mut slots = Vec::new();
-        {
+        if (*r.cafs).tracing() {
             let _held = self.shared.caf_lock.lock().unwrap();
             (*r.cafs).reach(code, r.globals, &mut slots);
+        } else {
+            (*r.cafs).reach_parallel(code, r.globals, &mut slots);
         }
         for slot in slots {
             let slot = AtomicU64::from_ptr(slot);

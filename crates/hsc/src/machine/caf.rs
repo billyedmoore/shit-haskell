@@ -5,6 +5,8 @@
 //! at. The slot of a global no live code lists is given a fresh copy of its start-up object: no
 //! code that can run reads it, so its value can go. `HSC_KEEP_CAFS=1` keeps every slot a root.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
 use super::heap::{self, kind, Heap, Word};
 
 /// The program's tables (`hsc_caf_*` in the generated code), as read by the runtime.
@@ -68,15 +70,16 @@ pub struct Cafs {
     rets: Vec<(Word, u32)>,
     /// Collectable globals, by index.
     pub coll: Vec<bool>,
-    /// Code address -> set id + 1 (0: empty entry).
+    /// Code address -> set id + 1 (0: empty entry), used on the serial path.
     cache: Vec<(Word, u32)>,
-    /// This collection: the globals kept, and the sets already expanded.
-    pub live: Vec<bool>,
-    done: Vec<bool>,
+    /// This collection: the globals kept, and the sets already expanded (atomic for lock-free
+    /// parallel marking).
+    pub live: Vec<AtomicBool>,
+    done: Vec<AtomicBool>,
     /// Statistics of the last collection: globals kept, globals reset.
     pub kept: usize,
     pub reset: usize,
-    pub lookups: usize,
+    pub lookups: AtomicUsize,
     /// HSC_CAF_TRACE: each global kept by the last collection, with the code that listed it.
     pub trace: Option<Vec<(usize, Word)>>,
     /// HSC_CAF_POISON: reset slots get objects that stop the program when entered (by object).
@@ -120,8 +123,8 @@ impl Cafs {
         }
         self.rets.sort_unstable();
         self.cache = vec![(0, 0); CACHE];
-        self.live = vec![false; r.nglobals];
-        self.done = vec![false; r.nsets];
+        self.live = (0..r.nglobals).map(|_| AtomicBool::new(false)).collect();
+        self.done = (0..r.nsets).map(|_| AtomicBool::new(false)).collect();
     }
 
     /// The set id of a code address: a listed return point's, else its body's (0: none).
@@ -141,14 +144,20 @@ impl Cafs {
     /// Starts a major collection.
     pub fn begin(&mut self) {
         self.load();
-        self.live.iter_mut().for_each(|l| *l = false);
-        self.done.iter_mut().for_each(|d| *d = false);
+        self.live.iter().for_each(|l| l.store(false, Relaxed));
+        self.done.iter().for_each(|d| d.store(false, Relaxed));
         self.kept = 0;
         self.reset = 0;
-        self.lookups = 0;
+        self.lookups.store(0, Relaxed);
         if let Some(t) = self.trace.as_mut() {
             t.clear();
         }
+    }
+
+    /// Whether diagnostic tracing (`HSC_CAF_TRACE`) is active.
+    #[inline(always)]
+    pub fn tracing(&self) -> bool {
+        self.trace.is_some()
     }
 
     /// The start-up code address of global `g` (its entry), for diagnostics.
@@ -167,28 +176,65 @@ impl Cafs {
         let id = if c == code && e != 0 {
             e - 1
         } else {
-            self.lookups += 1;
+            self.lookups.fetch_add(1, Relaxed);
             let id = self.lookup(code);
             self.cache[h] = (code, id + 1);
             id
         };
-        if id == 0 || self.done[id as usize] {
+        if id == 0 || self.done[id as usize].load(Relaxed) {
             return;
         }
-        self.done[id as usize] = true;
+        self.done[id as usize].store(true, Relaxed);
         let Some(r) = self.raw else { return };
         // SAFETY: set ids index `sets`, whose ranges lie in the pool.
         let [off, len] = unsafe { *r.sets.add(id as usize) };
         for k in 0..len as usize {
             let g = unsafe { *r.pool.add(off as usize + k) } as usize;
-            if g < self.live.len() && self.coll[g] && !self.live[g] {
-                self.live[g] = true;
-                self.kept += 1;
+            if g < self.live.len() && self.coll[g] && !self.live[g].load(Relaxed) {
+                self.live[g].store(true, Relaxed);
                 if let Some(t) = self.trace.as_mut() {
                     t.push((g, code));
                 }
                 // SAFETY: the globals table has a slot per global.
                 out.push(unsafe { globals.add(g) });
+            }
+        }
+    }
+
+    /// The set id of a body entry address (`FUN`/`THUNK` word 1): skips the return-point table.
+    fn lookup_body(&self, code: Word) -> u32 {
+        let Some(r) = self.raw else { return 0 };
+        if self.body_starts.is_empty() || code < self.body_starts[0] || code >= r.code_end {
+            return 0;
+        }
+        let i = self.body_starts.partition_point(|&s| s <= code) - 1;
+        // SAFETY: one id per body.
+        unsafe { *r.body.add(i) }
+    }
+
+    /// Lock-free parallel reach: claims the set and its collectable globals atomically so
+    /// concurrent GC workers do not contend on `caf_lock`. Only used when `tracing()` is false,
+    /// and only for `FUN`/`THUNK` body entry addresses (stack return points run serially before).
+    pub fn reach_parallel(&self, code: Word, globals: *mut Word, out: &mut Vec<*mut Word>) {
+        let id = self.lookup_body(code);
+        if id == 0 {
+            return;
+        }
+        let d = &self.done[id as usize];
+        if d.load(Relaxed) || d.swap(true, Relaxed) {
+            return;
+        }
+        let Some(r) = self.raw else { return };
+        // SAFETY: set ids index `sets`, whose ranges lie in the pool.
+        let [off, len] = unsafe { *r.sets.add(id as usize) };
+        for k in 0..len as usize {
+            let g = unsafe { *r.pool.add(off as usize + k) } as usize;
+            if g < self.live.len() && self.coll[g] {
+                let l = &self.live[g];
+                if !l.load(Relaxed) && !l.swap(true, Relaxed) {
+                    // SAFETY: the globals table has a slot per global.
+                    out.push(unsafe { globals.add(g) });
+                }
             }
         }
     }
@@ -200,7 +246,11 @@ impl Cafs {
 
         let base = r.globals as usize;
         for g in 0..r.nglobals {
-            if !self.coll[g] || self.live[g] {
+            if !self.coll[g] {
+                continue;
+            }
+            if self.live[g].load(Relaxed) {
+                self.kept += 1;
                 continue;
             }
             // SAFETY: one start-up entry per global; its code offset is relative to the table.
@@ -215,20 +265,22 @@ impl Cafs {
             // SAFETY: the globals table has a slot per global.
             unsafe { *globals.add(g) = p };
             self.reset += 1;
-
         }
     }
 }
 
+/// Entries of the per-worker seen-code cache (a power of two, 16 KB: fits in L1).
+const NOTES_LEN: usize = 2048;
+
 /// The code words of the functions and thunks a copier scans: a small cache of those looked up
 /// lately (most repeat), so that few go to `Cafs::reach`.
 pub struct Notes {
-    seen: Box<[Word; 256]>,
+    seen: Box<[Word; NOTES_LEN]>,
 }
 
 impl Default for Notes {
     fn default() -> Self {
-        Notes { seen: Box::new([0; 256]) }
+        Notes { seen: Box::new([0; NOTES_LEN]) }
     }
 }
 
@@ -240,7 +292,7 @@ impl Notes {
         if k == kind::FUN || k == kind::THUNK {
             // SAFETY: a function or thunk has its code in word 1.
             let code = unsafe { *obj.add(1) };
-            let i = ((code >> 3) ^ (code >> 11)) as usize & 255;
+            let i = ((code >> 3) ^ (code >> 14)) as usize & (NOTES_LEN - 1);
             if self.seen[i] != code {
                 self.seen[i] = code;
                 return Some(code);
