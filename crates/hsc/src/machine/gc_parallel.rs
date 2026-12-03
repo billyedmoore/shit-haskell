@@ -2,7 +2,7 @@
 //! current old block and survivor chunk. The queue shares unscanned ranges, with exactly one scanner per field.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::{heap, kind, pool, space, CafRef, Heap, MinorRoute, Notes, SelectorTable, Word};
@@ -24,9 +24,11 @@ pub(super) fn workers_for(words: usize) -> usize {
 /// collector the source payload stays immutable, even while a selector examines it.
 const CLAIMED: Word = Word::MAX;
 
-// Packed forwarding addresses are word-aligned. Use a spare bit to record that this
-// forwarding word aliases a short-circuited selector thunk instead of a real copy.
+// Packed forwarding addresses are word-aligned. Use two spare bits to record the
+// original header when this address aliases another object instead of copying itself.
+const ALIAS_IND: Word = 1 << 8;
 const ALIAS_SELECTOR: Word = 2 << 8;
+const ALIAS_MASK: Word = ALIAS_IND | ALIAS_SELECTOR;
 
 fn forwarding(to: Word) -> Word {
     // Native user addresses fit in 56 bits, including on x86-64 with five-level paging.
@@ -58,8 +60,6 @@ struct Shared<'a> {
     selectors: &'a SelectorTable,
     work: Mutex<Work>,
     ready: Condvar,
-    /// Approximate queue length so workers only publish mid-block frontiers when peers need work.
-    queued: AtomicUsize,
     workers: usize,
     surv_next: AtomicU64,
     surv_end: Word,
@@ -112,16 +112,10 @@ impl Range {
 }
 
 impl Shared<'_> {
-    #[inline(always)]
-    fn needs_work(&self) -> bool {
-        self.queued.load(Relaxed) < self.workers
-    }
-
     fn offer(&self, scan: Scan) {
         let wake = {
             let mut work = self.work.lock().unwrap();
             work.queue.push_back(scan);
-            self.queued.store(work.queue.len(), Relaxed);
             work.waiters > 0
         };
         if wake {
@@ -132,19 +126,10 @@ impl Shared<'_> {
     /// Called only after completing all local work. The last idle worker establishes
     /// termination: there is nobody left who could publish more to an empty queue.
     fn take(&self) -> Option<Scan> {
-        if self.queued.load(Relaxed) == 0 {
-            for _ in 0..64 {
-                std::hint::spin_loop();
-                if self.queued.load(Relaxed) > 0 {
-                    break;
-                }
-            }
-        }
         let mut work = self.work.lock().unwrap();
         work.active -= 1;
         loop {
             if let Some(scan) = work.queue.pop_front() {
-                self.queued.store(work.queue.len(), Relaxed);
                 work.active += 1;
                 return Some(scan);
             }
@@ -236,7 +221,6 @@ pub(super) unsafe fn copy<const MINOR: bool>(
         heap: Mutex::new(heap),
         work: Mutex::new(Work { queue: VecDeque::new(), active: workers, waiters: 0 }),
         ready: Condvar::new(),
-        queued: AtomicUsize::new(0),
         workers,
         surv_next: AtomicU64::new(young.survivor.0),
         surv_end: young.survivor.1,
@@ -310,17 +294,14 @@ impl Worker<'_, '_> {
                     let h = *(obj as *const Word);
                     self.survivor.scan += 8 * heap::total_words(h) as Word;
                     self.scan_object::<MINOR, false>(obj, h);
-                    if self.survivor.free - self.survivor.scan >= 512 * 8 && self.shared.needs_work() {
-                        self.survivor.share_pending(self.shared, false);
-                    }
                 }
                 while self.old.scan < self.old.free {
                     let obj = self.old.scan;
                     let h = *(obj as *const Word);
                     self.old.scan += 8 * heap::total_words(h) as Word;
                     self.scan_object::<MINOR, true>(obj, h);
-                    // Share a wide frontier when peers need work, even before filling a block.
-                    if self.old.free - self.old.scan >= 512 * 8 && self.shared.needs_work() {
+                    // Share a wide frontier even when it hasn't filled a block yet.
+                    if self.old.free - self.old.scan >= 1024 * 8 {
                         self.old.share_pending(self.shared, true);
                     }
                 }
@@ -333,21 +314,12 @@ impl Worker<'_, '_> {
                             let h = *(start as *const Word);
                             self.scan_object::<MINOR, true>(start, h);
                             start += 8 * heap::total_words(h) as Word;
-                            if self.old.free - self.old.scan >= 512 * 8 && self.shared.needs_work() {
-                                self.old.share_pending(self.shared, true);
-                            }
                         }
                     } else {
                         while start < end {
                             let h = *(start as *const Word);
                             self.scan_object::<MINOR, false>(start, h);
                             start += 8 * heap::total_words(h) as Word;
-                            if self.survivor.free - self.survivor.scan >= 512 * 8 && self.shared.needs_work() {
-                                self.survivor.share_pending(self.shared, false);
-                            }
-                            if self.old.free - self.old.scan >= 512 * 8 && self.shared.needs_work() {
-                                self.old.share_pending(self.shared, true);
-                            }
                         }
                     }
                 }
@@ -376,48 +348,10 @@ impl Worker<'_, '_> {
         if heap::kind_of(h) == kind::FORWARD {
             return Self::forwarded(header, h);
         }
-        if heap::kind_of(h) == kind::IND {
-            // Fast-path indirection chains inline without claiming or aliasing the IND node:
-            // its payload is immutable during GC, and leaving the IND header intact preserves
-            // `original_header` for concurrent selector resolution while avoiding a second CAS.
-            let origin = addr;
-            let mut cur = addr;
-            for _ in 0..16 {
-                let next = *((cur + 8) as *const Word);
-                if next == cur || next == origin {
-                    return self.copy_object(origin, header, h, route == R_OLD || force_old);
-                }
-                let nr = self.shared.route::<MINOR>(next);
-                if nr > R_OLD {
-                    if !MINOR && (nr == R_LARGE || nr == R_PIN) {
-                        self.mark(next, nr);
-                    }
-                    return next;
-                }
-                let nhdr = AtomicU64::from_ptr(next as *mut Word);
-                let nh = nhdr.load(Acquire);
-                let nk = heap::kind_of(nh);
-                if nk == kind::FORWARD {
-                    return Self::forwarded(nhdr, nh);
-                }
-                cur = next;
-                if nk != kind::IND {
-                    if nh == SELECTOR_THUNK_HDR {
-                        if let Some(to) = self.shortcut::<MINOR>(cur, nh, force_old) {
-                            return match nhdr.compare_exchange(nh, forwarding(to) | ALIAS_SELECTOR, AcqRel, Acquire) {
-                                Ok(_) => to,
-                                Err(actual) => Self::forwarded(nhdr, actual),
-                            };
-                        }
-                    }
-                    return self.copy_object(cur, nhdr, nh, nr == R_OLD || force_old);
-                }
-            }
-            return self.copy_object(origin, header, h, route == R_OLD || force_old);
-        }
-        if h == SELECTOR_THUNK_HDR {
+        if heap::kind_of(h) == kind::IND || h == SELECTOR_THUNK_HDR {
             if let Some(to) = self.shortcut::<MINOR>(addr, h, force_old) {
-                return match header.compare_exchange(h, forwarding(to) | ALIAS_SELECTOR, AcqRel, Acquire) {
+                let alias = if heap::kind_of(h) == kind::IND { ALIAS_IND } else { ALIAS_SELECTOR };
+                return match header.compare_exchange(h, forwarding(to) | alias, AcqRel, Acquire) {
                     Ok(_) => to,
                     Err(actual) => Self::forwarded(header, actual),
                 };
@@ -429,7 +363,7 @@ impl Worker<'_, '_> {
     #[inline(always)]
     fn forwarded(header: &AtomicU64, h: Word) -> Word {
         let h = if h == CLAIMED { Self::wait_published(header) } else { h };
-        (h & !ALIAS_SELECTOR) >> 8
+        (h & !ALIAS_MASK) >> 8
     }
 
     #[cold]
@@ -452,7 +386,7 @@ impl Worker<'_, '_> {
     }
 
     /// Recover the source layout without following GC shortcuts. The destination of
-    /// a real copy has the original header, and a selector alias records its original header.
+    /// a real copy has the original header, and an alias records its own original kind.
     #[inline(always)]
     unsafe fn original_header<const MINOR: bool>(&self, addr: Word) -> Word {
         let object = addr as *mut Word;
@@ -465,10 +399,10 @@ impl Worker<'_, '_> {
         if heap::kind_of(h) != kind::FORWARD {
             return h;
         }
-        if h & ALIAS_SELECTOR != 0 {
-            SELECTOR_THUNK_HDR
-        } else {
-            *((h >> 8) as *const Word)
+        match h & ALIAS_MASK {
+            ALIAS_IND => heap::header(kind::IND, 1, 0),
+            ALIAS_SELECTOR => SELECTOR_THUNK_HDR,
+            _ => *((h >> 8) as *const Word),
         }
     }
 
