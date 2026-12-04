@@ -9,3 +9,14 @@ license = "MIT"
 
 [profile.release]
 debug = 1
+
+# Opt-in quick-iteration build (`cargo build --profile fast`, binary in target/fast/hsc):
+# release optimisation, but incremental with many codegen units so rebuilds after a small edit
+# are quicker. The RTS is in the same crate and is compiled this way too, so programs built by a
+# `fast` hsc run measurably slower than with a release hsc: use it to check behaviour, generated
+# code or one-binary A/B allocation counts, never for walltime results.
+[profile.fast]
+inherits = "release"
+incremental = true
+codegen-units = 256
+debug = "line-tables-only"
