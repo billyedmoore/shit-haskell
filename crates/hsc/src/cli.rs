@@ -920,21 +920,7 @@ fn build_program(
     for f in &o.flags {
         key.push_str(&format!("flag {f}\n"));
     }
-    // The switches that change what the optimiser or code generator emits: toggling one must
-    // rebuild the executable rather than reuse one built without it.
-    for var in [
-        "HSC_NO_FLOAT",
-        "HSC_NO_DICT_SPEC",
-        "HSC_NO_RULES",
-        "HSC_NO_INLINE_PRAGMAS",
-        "HSC_NO_ETA",
-        "HSC_NO_WORKERS",
-        "HSC_ALLOC_SITES",
-    ] {
-        if let Some(value) = std::env::var_os(var) {
-            key.push_str(&format!("env {var}={}\n", value.to_string_lossy()));
-        }
-    }
+    key.push_str(&exe_env_key(std::env::vars_os()));
     if let Some((module, name)) = &o.main_is {
         key.push_str(&format!("main {module}.{name}\n"));
     }
@@ -1030,6 +1016,23 @@ fn build_program(
     Ok(0)
 }
 
+/// The environment switches that change what the optimiser or code generator emits, as lines of
+/// an executable's build record: toggling one must rebuild the executable rather than reuse one
+/// built without it. Every `HSC_NO_*` switch counts (new ones need no listing here) except
+/// `HSC_NO_CACHE`, which changes only where interfaces come from; so does `HSC_ALLOC_SITES`.
+/// Sorted by name, so the record does not depend on the environment's order.
+fn exe_env_key(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> String {
+    let mut lines: Vec<String> = vars
+        .filter_map(|(k, v)| {
+            let k = k.into_string().ok()?;
+            let affects = (k.starts_with("HSC_NO_") && k != "HSC_NO_CACHE") || k == "HSC_ALLOC_SITES";
+            affects.then(|| format!("env {k}={}\n", v.to_string_lossy()))
+        })
+        .collect();
+    lines.sort();
+    lines.concat()
+}
+
 /// A file's size and modification time, as one word.
 fn stamp(p: &Path) -> String {
     match std::fs::metadata(p) {
@@ -1076,3 +1079,36 @@ pub fn payload_offset(bytes: &[u8]) -> Option<usize> {
     (bytes.len() - 16).checked_sub(len)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::exe_env_key;
+    use std::ffi::OsString;
+
+    fn key(vars: &[(&str, &str)]) -> String {
+        exe_env_key(vars.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))))
+    }
+
+    #[test]
+    fn exe_env_key_covers_every_no_switch_and_alloc_sites() {
+        let k = key(&[
+            ("HSC_NO_RULES", "1"),
+            ("HSC_NO_SOME_FUTURE_PASS", ""),
+            ("HSC_ALLOC_SITES", "1"),
+            ("HSC_NO_CACHE", "1"),
+            ("HSC_DEBUG_RULES", "1"),
+            ("HSC_TIME", "1"),
+            ("PATH", "/bin"),
+        ]);
+        assert_eq!(k, "env HSC_ALLOC_SITES=1\nenv HSC_NO_RULES=1\nenv HSC_NO_SOME_FUTURE_PASS=\n");
+    }
+
+    #[test]
+    fn exe_env_key_is_order_independent_and_distinguishes_switches() {
+        let a = key(&[("HSC_NO_ETA", "1"), ("HSC_NO_FLOAT", "1")]);
+        assert_eq!(a, key(&[("HSC_NO_FLOAT", "1"), ("HSC_NO_ETA", "1")]));
+        assert_ne!(a, key(&[("HSC_NO_ETA", "1")]));
+        // A switch is on when present, whatever its value: `=0` still changes the build.
+        assert_ne!(key(&[]), key(&[("HSC_NO_ETA", "0")]));
+        assert_eq!(key(&[]), key(&[("HSC_NO_CACHE", "1"), ("HSC_DEBUG", "1")]));
+    }
+}

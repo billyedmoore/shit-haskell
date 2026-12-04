@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare native program runtime: before/after hsc against GHC, level for level.
+r"""Compare native program runtime: before/after hsc against GHC, level for level.
 
 Every program is built by each compiler at each optimisation level (`-O0`, `-O1`, `-O2` by
 default): hsc with `--native -On`, GHC with `-On`. Builds and correctness warmups are untimed.
@@ -8,10 +8,30 @@ build. Run without competing local jobs.
 
 Writes `times.json` (samples, commands, metadata) and `chart.md` (a report) to the work
 directory; `--summary` appends the report to a file too (a CI step summary).
+
+Build-time environment: `--before-env KEY=VALUE` / `--after-env KEY=VALUE` set a variable and
+`--before-unset KEY` / `--after-unset KEY` remove an inherited one, for that side's hsc builds
+only (repeatable). The `HSC_NO_*` switches are on when present, whatever the value, so turning
+an inherited one off needs `--*-unset`, not `=0`. GHC builds and every timed run use the same
+unmodified environment. Each side's builds get a module cache of their own when their `HSC_*`
+build environments differ (hsc's cache key does not include them). Every build starts from an
+empty output directory, so a rerun in the same work directory always rebuilds.
+
+One-binary A/B of an optimisation switch, e.g. with and without inline propagation at -O2:
+
+    python3 tools/runtimebench.py --before target/release/hsc --after target/release/hsc \
+        --before-env HSC_NO_INLINE_PROP=1 --levels 2 --runs 5 --cpu auto
+
+Limits: this measures the switch inside one compiler, not a commit against its parent: code
+the switch does not guard (and passes reacting to its absence) stays as built. The variables are
+read by hsc itself, so a misspelt name silently compares a build with itself; check the
+recorded `build_env` (and the generated code, if in doubt). Use a release-profile hsc for
+walltime numbers, not the `fast` profile.
 """
 
 import argparse
 import hashlib
+import re
 import json
 import math
 import os
@@ -39,6 +59,55 @@ def run(command, env, cwd, stdin, log, timeout):
     if proc.returncode:
         raise SystemExit(f"exit {proc.returncode}: see {log}")
     return elapsed, (proc.stdout, proc.stderr, proc.returncode)
+
+
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+# Variables this tool sets or clears itself for every build.
+RESERVED = {"XDG_CACHE_HOME", "HSC_NO_CACHE", "HSC_NATIVE", "HSC_TIME", "HSC_TIME_TC", "HSC_PROGRESS",
+            "HSC_DEBUG_CACHE", "HSC_DEBUG_SCHEME", "HSC_DEBUG_BINDS", "GHCRTS"}
+
+
+def build_overrides(parser, side, sets, unsets):
+    """A side's validated build-time overrides: {"set": {key: value}, "unset": [key]}."""
+    assigned, removed = {}, []
+    for item in sets or []:
+        key, eq, value = item.partition("=")
+        if not eq or not ENV_NAME.match(key):
+            parser.error(f"--{side}-env takes KEY=VALUE with a variable name, not {item!r}")
+        if key in assigned and assigned[key] != value:
+            parser.error(f"--{side}-env sets {key} twice")
+        assigned[key] = value
+    for key in unsets or []:
+        if not ENV_NAME.match(key):
+            parser.error(f"--{side}-unset takes a variable name, not {key!r}")
+        if key in assigned:
+            parser.error(f"{key} is both set and unset for {side}")
+        if key not in removed:
+            removed.append(key)
+    clash = sorted(RESERVED & (set(assigned) | set(removed)))
+    if clash:
+        parser.error(f"--{side}-env/--{side}-unset cannot change {', '.join(clash)}: runtimebench sets them")
+    if "\0" in "".join(assigned.values()):
+        parser.error(f"--{side}-env values cannot contain NUL")
+    return {"set": dict(sorted(assigned.items())), "unset": sorted(removed)}
+
+
+def build_env(base, overrides, work):
+    """The environment of one side's hsc builds, with a module cache for its HSC_* settings."""
+    env = dict(base)
+    for key in overrides["unset"]:
+        env.pop(key, None)
+    env.update(overrides["set"])
+    hsc = sorted((k, v) for k, v in env.items() if k.startswith("HSC_"))
+    if hsc != sorted((k, v) for k, v in base.items() if k.startswith("HSC_")):
+        digest = hashlib.sha256(json.dumps(hsc).encode()).hexdigest()[:16]
+        env["XDG_CACHE_HOME"] = str(work / f"cache-{digest}")
+    return env
+
+
+def describe_overrides(overrides):
+    parts = [f"`{k}={v}`" for k, v in overrides["set"].items()] + [f"unset `{k}`" for k in overrides["unset"]]
+    return ", ".join(parts) if parts else "none"
 
 
 def compiler_path(command):
@@ -83,6 +152,11 @@ def report(evidence, levels):
         f"CPU: {meta['cpu_model']}, affinity {meta['cpu'] if meta['cpu'] is not None else 'inherited'}. "
         f"GHC {meta['ghc']}.",
         "Ratios below 1 favour After.", ""]
+    overrides = evidence.get("build_env", {})
+    if any(o["set"] or o["unset"] for o in overrides.values()):
+        lines[-1:-1] = [f"hsc build environment: Before {describe_overrides(overrides['before'])}; "
+                        f"After {describe_overrides(overrides['after'])}. "
+                        "GHC builds and every timed run use the unmodified environment."]
     programs = evidence["programs"]
     for level in levels:
         before, after, ghc = (f"{who} -O{level}" for who in ("Before", "After", "GHC"))
@@ -120,7 +194,14 @@ def main():
     parser.add_argument("--work", type=Path, default=Path("target/runtimebench"))
     parser.add_argument("--summary", type=Path, help="also append the report to this file")
     parser.add_argument("--timeout", type=float, default=600)
+    for side in ("before", "after"):
+        parser.add_argument(f"--{side}-env", action="append", metavar="KEY=VALUE",
+                            help=f"set a variable for the {side} hsc builds only; repeatable")
+        parser.add_argument(f"--{side}-unset", action="append", metavar="KEY",
+                            help=f"remove a variable for the {side} hsc builds only; repeatable")
     args = parser.parse_args()
+    overrides = {side: build_overrides(parser, side, getattr(args, f"{side}_env"), getattr(args, f"{side}_unset"))
+                 for side in ("before", "after")}
     if args.runs < 1 or args.warmups < 0 or args.timeout <= 0:
         parser.error("runs/timeout must be positive and warmups nonnegative")
     try:
@@ -152,14 +233,17 @@ def main():
                 "HSC_DEBUG_CACHE", "HSC_DEBUG_SCHEME", "HSC_DEBUG_BINDS", "GHCRTS"):
         env.pop(key, None)
     before, after, ghc = compiler_path(args.before), compiler_path(args.after), compiler_path(args.ghc)
+    before_env, after_env = (build_env(env, overrides[side], work) for side in ("before", "after"))
     compilers = []
     for level in levels:
-        compilers += [(f"Before -O{level}", before, ["--native", f"-O{level}"]),
-                      (f"After -O{level}", after, ["--native", f"-O{level}"]),
-                      (f"GHC -O{level}", ghc, [f"-O{level}"])]
-    labels = [name for name, _, _ in compilers]
-    evidence = dict(runs=args.runs, warmups=args.warmups, levels=levels,
-                    metadata=metadata(args, before, after, ghc), programs={})
+        compilers += [(f"Before -O{level}", before, ["--native", f"-O{level}"], before_env),
+                      (f"After -O{level}", after, ["--native", f"-O{level}"], after_env),
+                      (f"GHC -O{level}", ghc, [f"-O{level}"], env)]
+    labels = [name for name, _, _, _ in compilers]
+    meta = metadata(args, before, after, ghc)
+    meta["build_cache"] = {"before": before_env["XDG_CACHE_HOME"], "after": after_env["XDG_CACHE_HOME"]}
+    evidence = dict(runs=args.runs, warmups=args.warmups, levels=levels, metadata=meta,
+                    build_env=overrides, programs={})
     for source in sources:
         program = work / source.stem
         program.mkdir(exist_ok=True)
@@ -167,13 +251,16 @@ def main():
         flags = shlex.split(flags_file.read_text()) if flags_file.exists() else []
         stdin = input_file.read_bytes() if input_file.exists() else b""
         builds, commands = {}, {}
-        for name, compiler, options in compilers:
+        for name, compiler, options, build in compilers:
             out = program / name.replace(" ", "")
-            out.mkdir(exist_ok=True)
+            # A fresh directory: hsc ignores -fforce-recomp and reuses an executable its build
+            # record calls up to date, which would carry a previous run's build over.
+            shutil.rmtree(out, ignore_errors=True)
+            out.mkdir()
             executable = out / "program"
             command = [compiler, "-v0", "-fforce-recomp", *flags, *options,
                        str(source), "-outputdir", str(out), "-o", str(executable)]
-            run(command, env, source.parent, b"", out / "build", args.timeout)
+            run(command, build, source.parent, b"", out / "build", args.timeout)
             builds[name], commands[name] = command, [str(executable)]
         expected = None
 
