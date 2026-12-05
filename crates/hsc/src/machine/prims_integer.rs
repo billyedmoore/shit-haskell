@@ -307,29 +307,235 @@ fn sub_mag64(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
+/// Adds `src * k` into `dst[..src.len()]` and returns the carry out.
+#[inline(always)]
+unsafe fn addmul_limb(dst: *mut u64, src: *const u64, len: usize, k: u64) -> u64 {
+    let k128 = k as u128;
+    let mut carry = 0u128;
+    let mut i = 0usize;
+    while i + 4 <= len {
+        let t0 = (*dst.add(i) as u128) + (*src.add(i) as u128) * k128 + carry;
+        *dst.add(i) = t0 as u64;
+        let t1 = (*dst.add(i + 1) as u128) + (*src.add(i + 1) as u128) * k128 + (t0 >> 64);
+        *dst.add(i + 1) = t1 as u64;
+        let t2 = (*dst.add(i + 2) as u128) + (*src.add(i + 2) as u128) * k128 + (t1 >> 64);
+        *dst.add(i + 2) = t2 as u64;
+        let t3 = (*dst.add(i + 3) as u128) + (*src.add(i + 3) as u128) * k128 + (t2 >> 64);
+        *dst.add(i + 3) = t3 as u64;
+        carry = t3 >> 64;
+        i += 4;
+    }
+    while i < len {
+        let t = (*dst.add(i) as u128) + (*src.add(i) as u128) * k128 + carry;
+        *dst.add(i) = t as u64;
+        carry = t >> 64;
+        i += 1;
+    }
+    carry as u64
+}
+
+/// Schoolbook `out[..a.len() + b.len()] = a * b` (caller provides zeroed `out`).
+fn mul_schoolbook(a: &[u64], b: &[u64], out: &mut [u64]) {
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    let llen = long.len();
+    for (i, &x) in short.iter().enumerate() {
+        if x == 0 {
+            continue;
+        }
+        // SAFETY: `out.len() >= i + llen + 1` and `long.len() == llen`.
+        let mut carry = unsafe { addmul_limb(out.as_mut_ptr().add(i), long.as_ptr(), llen, x) };
+        let mut k = i + llen;
+        while carry != 0 {
+            let (s, c) = out[k].overflowing_add(carry);
+            out[k] = s;
+            carry = c as u64;
+            k += 1;
+        }
+    }
+}
+
+/// Schoolbook squaring `out[..2 * a.len()] = a * a` (caller provides zeroed `out`).
+fn sqr_schoolbook(a: &[u64], out: &mut [u64]) {
+    let n = a.len();
+    // 1. Off-diagonal products `a[i] * a[j]` for `j > i`.
+    for i in 0..n {
+        let x = a[i];
+        if x == 0 || i + 1 >= n {
+            continue;
+        }
+        let rem = n - (i + 1);
+        // SAFETY: `out` has `2 * n` words; `2 * i + 1 + rem = i + n < 2 * n`.
+        let mut carry = unsafe {
+            addmul_limb(out.as_mut_ptr().add(2 * i + 1), a.as_ptr().add(i + 1), rem, x)
+        };
+        let mut k = i + n;
+        while carry != 0 {
+            let (s, c) = out[k].overflowing_add(carry);
+            out[k] = s;
+            carry = c as u64;
+            k += 1;
+        }
+    }
+    // 2. Double the off-diagonal sum (`<< 1`).
+    let mut bit = 0u64;
+    for w in out.iter_mut().take(2 * n) {
+        let next_bit = *w >> 63;
+        *w = (*w << 1) | bit;
+        bit = next_bit;
+    }
+    // 3. Add diagonal squares `a[i]^2` at positions `2*i` and `2*i + 1`.
+    let mut carry = 0u64;
+    for (i, &x) in a.iter().enumerate() {
+        let sq = (x as u128) * (x as u128);
+        let lo = sq as u64;
+        let hi = (sq >> 64) as u64;
+        let (s0, c0a) = out[2 * i].overflowing_add(lo);
+        let (s0, c0b) = s0.overflowing_add(carry);
+        out[2 * i] = s0;
+        let c0 = (c0a as u64) + (c0b as u64);
+        let (s1, c1a) = out[2 * i + 1].overflowing_add(hi);
+        let (s1, c1b) = s1.overflowing_add(c0);
+        out[2 * i + 1] = s1;
+        carry = (c1a as u64) + (c1b as u64);
+    }
+}
+
+/// Adds `src` into `dst` (with carry propagation); caller guarantees `dst` is wide enough.
+#[inline]
+fn add_into(dst: &mut [u64], src: &[u64]) {
+    let mut carry = 0u64;
+    for i in 0..src.len() {
+        let (s1, c1) = dst[i].overflowing_add(src[i]);
+        let (s2, c2) = s1.overflowing_add(carry);
+        dst[i] = s2;
+        carry = (c1 as u64) + (c2 as u64);
+    }
+    let mut k = src.len();
+    while carry != 0 {
+        let (s, c) = dst[k].overflowing_add(carry);
+        dst[k] = s;
+        carry = c as u64;
+        k += 1;
+    }
+}
+
+/// Subtracts `src` from `dst` (`dst >= src`).
+#[inline]
+fn sub_into(dst: &mut [u64], src: &[u64]) {
+    let mut borrow = 0u64;
+    for i in 0..src.len() {
+        let (d1, b1) = dst[i].overflowing_sub(src[i]);
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        dst[i] = d2;
+        borrow = (b1 as u64) + (b2 as u64);
+    }
+    let mut k = src.len();
+    while borrow != 0 {
+        let (d, b) = dst[k].overflowing_sub(borrow);
+        dst[k] = d;
+        borrow = b as u64;
+        k += 1;
+    }
+}
+
+const KARATSUBA_CUTOFF: usize = 32;
+
+fn mul_mag64_slice(mut a: &[u64], mut b: &[u64], out: &mut [u64]) {
+    while a.last() == Some(&0) {
+        a = &a[..a.len() - 1];
+    }
+    while b.last() == Some(&0) {
+        b = &b[..b.len() - 1];
+    }
+    if a.is_empty() || b.is_empty() {
+        return;
+    }
+    let same = a.as_ptr() == b.as_ptr() && a.len() == b.len();
+    if a.len().min(b.len()) < KARATSUBA_CUTOFF {
+        if same {
+            sqr_schoolbook(a, out);
+        } else {
+            mul_schoolbook(a, b, out);
+        }
+        return;
+    }
+    // Split at half of the larger operand; when inputs are very unbalanced, split the larger one.
+    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+    if long.len() >= 2 * short.len() {
+        let chunk = short.len();
+        let mut prod = vec![0u64; 2 * chunk];
+        let mut pos = 0usize;
+        while pos < long.len() {
+            let end = (pos + chunk).min(long.len());
+            let sub = &long[pos..end];
+            let plen = sub.len() + short.len();
+            prod[..plen].fill(0);
+            mul_mag64_slice(sub, short, &mut prod[..plen]);
+            add_into(&mut out[pos..], &prod[..plen]);
+            pos = end;
+        }
+        return;
+    }
+    let m = long.len() / 2;
+    let (a0, a1) = (&a[..m], &a[m..]);
+    let (b0, b1) = (&b[..m], &b[m..]);
+    // z0 = a0 * b0 (stored directly at out[..2*m])
+    mul_mag64_slice(a0, b0, &mut out[..2 * m]);
+    // z2 = a1 * b1 (stored directly at out[2*m..])
+    let z2_len = a1.len() + b1.len();
+    mul_mag64_slice(a1, b1, &mut out[2 * m..2 * m + z2_len]);
+    // sa = a0 + a1, sb = b0 + b1
+    let mut sa = vec![0u64; a0.len().max(a1.len()) + 1];
+    sa[..a0.len()].copy_from_slice(a0);
+    add_into(&mut sa, a1);
+    while sa.last() == Some(&0) {
+        sa.pop();
+    }
+    let mut z1 = if same {
+        let mut z = vec![0u64; 2 * sa.len()];
+        mul_mag64_slice(&sa, &sa, &mut z);
+        z
+    } else {
+        let mut sb = vec![0u64; b0.len().max(b1.len()) + 1];
+        sb[..b0.len()].copy_from_slice(b0);
+        add_into(&mut sb, b1);
+        while sb.last() == Some(&0) {
+            sb.pop();
+        }
+        let mut z = vec![0u64; sa.len() + sb.len()];
+        mul_mag64_slice(&sa, &sb, &mut z);
+        z
+    };
+    // z1 = (a0 + a1)*(b0 + b1) - z0 - z2
+    let mut z0_end = 2 * m;
+    while z0_end > 0 && out[z0_end - 1] == 0 {
+        z0_end -= 1;
+    }
+    if z0_end > 0 {
+        sub_into(&mut z1, &out[..z0_end]);
+    }
+    let mut z2_end = z2_len;
+    while z2_end > 0 && out[2 * m + z2_end - 1] == 0 {
+        z2_end -= 1;
+    }
+    if z2_end > 0 {
+        sub_into(&mut z1, &out[2 * m..2 * m + z2_end]);
+    }
+    let mut z1_len = z1.len();
+    while z1_len > 0 && z1[z1_len - 1] == 0 {
+        z1_len -= 1;
+    }
+    if z1_len > 0 {
+        add_into(&mut out[m..], &z1[..z1_len]);
+    }
+}
+
 fn mul_mag64(a: &[u64], b: &[u64]) -> Vec<u64> {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
-    let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
     let mut out = vec![0u64; a.len() + b.len()];
-    for (i, &x) in short.iter().enumerate() {
-        let x = x as u128;
-        let mut carry = 0u128;
-        let row = &mut out[i..i + long.len()];
-        for (o, &y) in row.iter_mut().zip(long) {
-            let t = (*o as u128) + x * (y as u128) + carry;
-            *o = t as u64;
-            carry = t >> 64;
-        }
-        let mut k = i + long.len();
-        while carry != 0 {
-            let t = (out[k] as u128) + carry;
-            out[k] = t as u64;
-            carry = t >> 64;
-            k += 1;
-        }
-    }
+    mul_mag64_slice(a, b, &mut out);
     while out.last() == Some(&0) {
         out.pop();
     }
@@ -362,6 +568,109 @@ fn div_rem_u128_by_u64(hi: u64, lo: u64, d: u64) -> (u64, u64) {
     }
 }
 
+/// Knuth Algorithm D core operating on pre-allocated normalized `un[..a.len()+1]` and `vn[..b.len()]`.
+fn divrem_knuth_core(a: &[u64], b: &[u64], un: &mut [u64], vn: &mut [u64], q: &mut [u64]) {
+    let n = b.len();
+    let m = a.len() - n;
+    let s = b[n - 1].leading_zeros();
+    if s == 0 {
+        vn[..n].copy_from_slice(b);
+        un[..a.len()].copy_from_slice(a);
+        un[a.len()] = 0;
+    } else {
+        let rs = 64 - s;
+        let mut carry = 0u64;
+        for i in 0..n {
+            let w = b[i];
+            vn[i] = (w << s) | carry;
+            carry = w >> rs;
+        }
+        carry = 0;
+        for i in 0..a.len() {
+            let w = a[i];
+            un[i] = (w << s) | carry;
+            carry = w >> rs;
+        }
+        un[a.len()] = carry;
+    }
+    let top_u64 = vn[n - 1];
+    let top = top_u64 as u128;
+    let next = vn[n - 2] as u128;
+    let vp = vn.as_ptr();
+    let up = un.as_mut_ptr();
+    for j in (0..=m).rev() {
+        // SAFETY: `j + n <= a.len() < un.len()` and `n >= 2`.
+        unsafe {
+            let u_hi = *up.add(j + n);
+            let u_lo = *up.add(j + n - 1);
+            let (mut qhat, mut rhat) = if u_hi == top_u64 {
+                (u64::MAX as u128, (u_lo as u128) + top)
+            } else {
+                let (qh, rh) = div_rem_u128_by_u64(u_hi, u_lo, top_u64);
+                (qh as u128, rh as u128)
+            };
+            let u_next = *up.add(j + n - 2) as u128;
+            while rhat < (1u128 << 64) && qhat * next > ((rhat << 64) | u_next) {
+                qhat -= 1;
+                rhat += top;
+            }
+            // Multiply and subtract `qhat * vn` from `un[j..=j+n]`.
+            let uj = up.add(j);
+            let mut borrow = 0u64;
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let p0 = qhat * (*vp.add(i) as u128) + (borrow as u128);
+                let (d0, b0) = (*uj.add(i)).overflowing_sub(p0 as u64);
+                *uj.add(i) = d0;
+                let bw0 = (p0 >> 64) as u64 + (b0 as u64);
+
+                let p1 = qhat * (*vp.add(i + 1) as u128) + (bw0 as u128);
+                let (d1, b1) = (*uj.add(i + 1)).overflowing_sub(p1 as u64);
+                *uj.add(i + 1) = d1;
+                let bw1 = (p1 >> 64) as u64 + (b1 as u64);
+
+                let p2 = qhat * (*vp.add(i + 2) as u128) + (bw1 as u128);
+                let (d2, b2) = (*uj.add(i + 2)).overflowing_sub(p2 as u64);
+                *uj.add(i + 2) = d2;
+                let bw2 = (p2 >> 64) as u64 + (b2 as u64);
+
+                let p3 = qhat * (*vp.add(i + 3) as u128) + (bw2 as u128);
+                let (d3, b3) = (*uj.add(i + 3)).overflowing_sub(p3 as u64);
+                *uj.add(i + 3) = d3;
+                borrow = (p3 >> 64) as u64 + (b3 as u64);
+                i += 4;
+            }
+            while i < n {
+                let p = qhat * (*vp.add(i) as u128) + (borrow as u128);
+                let (d, b1) = (*uj.add(i)).overflowing_sub(p as u64);
+                *uj.add(i) = d;
+                borrow = (p >> 64) as u64 + (b1 as u64);
+                i += 1;
+            }
+            let (d, underflow) = (*uj.add(n)).overflowing_sub(borrow);
+            *uj.add(n) = d;
+            if underflow {
+                qhat -= 1;
+                let mut carry = 0u64;
+                for i in 0..n {
+                    let (s1, c1) = (*uj.add(i)).overflowing_add(*vp.add(i));
+                    let (s2, c2) = s1.overflowing_add(carry);
+                    *uj.add(i) = s2;
+                    carry = (c1 as u64) + (c2 as u64);
+                }
+                *uj.add(n) = (*uj.add(n)).wrapping_add(carry);
+            }
+            q[j] = qhat as u64;
+        }
+    }
+    if s != 0 {
+        let rs = 64 - s;
+        for i in 0..n {
+            un[i] = (un[i] >> s) | (un[i + 1] << rs);
+        }
+    }
+}
+
 /// Truncated division of non-empty base-2^64 magnitudes: Knuth's Algorithm D.
 fn divrem_mag64(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
     debug_assert!(!b.is_empty() && *b.last().unwrap() != 0);
@@ -385,70 +694,19 @@ fn divrem_mag64(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
     }
     let n = b.len();
     let m = a.len() - n;
-    let s = b[n - 1].leading_zeros();
-    let shl = |x: &[u64], extra: bool| -> Vec<u64> {
-        let mut out = Vec::with_capacity(x.len() + usize::from(extra));
-        let mut carry = 0u64;
-        for &w in x {
-            if s == 0 {
-                out.push(w);
-            } else {
-                out.push((w << s) | carry);
-                carry = w >> (64 - s);
-            }
-        }
-        if extra {
-            out.push(carry);
-        }
-        out
-    };
-    let vn = shl(b, false);
-    let mut un = shl(a, true);
     let mut q = vec![0u64; m + 1];
-    let top_u64 = vn[n - 1];
-    let top = top_u64 as u128;
-    let next = vn[n - 2] as u128;
-    for j in (0..=m).rev() {
-        let u_hi = un[j + n];
-        let u_lo = un[j + n - 1];
-        let (mut qhat, mut rhat) = if u_hi == top_u64 {
-            (u64::MAX as u128, (u_lo as u128) + top)
-        } else {
-            let (qh, rh) = div_rem_u128_by_u64(u_hi, u_lo, top_u64);
-            (qh as u128, rh as u128)
-        };
-        let u_next = un[j + n - 2] as u128;
-        while rhat < (1u128 << 64) && qhat * next > ((rhat << 64) | u_next) {
-            qhat -= 1;
-            rhat += top;
-        }
-        // Multiply and subtract qhat * vn from un[j..=j+n].
-        let mut borrow = 0u64;
-        for i in 0..n {
-            // qhat <= 2^64-1, vn[i] <= 2^64-1, borrow <= 2^64-1 => p <= 2^128 - 2^64 (never overflows).
-            let p = qhat * (vn[i] as u128) + (borrow as u128);
-            let (d, b1) = un[j + i].overflowing_sub(p as u64);
-            un[j + i] = d;
-            borrow = (p >> 64) as u64 + (b1 as u64);
-        }
-        let (d, underflow) = un[j + n].overflowing_sub(borrow);
-        un[j + n] = d;
-        if underflow {
-            qhat -= 1;
-            let mut carry = 0u64;
-            for i in 0..n {
-                let (s1, c1) = un[j + i].overflowing_add(vn[i]);
-                let (s2, c2) = s1.overflowing_add(carry);
-                un[j + i] = s2;
-                carry = (c1 as u64) + (c2 as u64);
-            }
-            un[j + n] = un[j + n].wrapping_add(carry);
-        }
-        q[j] = qhat as u64;
-    }
-    let mut r: Vec<u64> = (0..n)
-        .map(|i| if s == 0 { un[i] } else { (un[i] >> s) | (un[i + 1] << (64 - s)) })
-        .collect();
+    let mut r = if a.len() + 1 <= 512 {
+        let mut un = [0u64; 512];
+        let mut vn = [0u64; 512];
+        divrem_knuth_core(a, b, &mut un[..a.len() + 1], &mut vn[..n], &mut q);
+        un[..n].to_vec()
+    } else {
+        let mut un = vec![0u64; a.len() + 1];
+        let mut vn = vec![0u64; n];
+        divrem_knuth_core(a, b, &mut un, &mut vn, &mut q);
+        un.truncate(n);
+        un
+    };
     while q.last() == Some(&0) {
         q.pop();
     }
@@ -474,18 +732,39 @@ fn mul_big_by_u64(m: &mut Machine, big_arg: usize, out_neg: bool, big_len: usize
     let saved_hp = m.hp;
     let dst_bp = m.alloc(1 + max_words);
     let k128 = k as u128;
-    let mut carry = 0u128;
+    let mut carry = 0u64;
     // SAFETY: `src_bp` has `big_len` limbs; `dst_bp` was just allocated with `1 + max_words` words.
     unsafe {
         let src = (src_bp as *const u64).add(1);
         let dst = (dst_bp as *mut u64).add(1);
-        for i in 0..big_len {
-            let t = (*src.add(i) as u128) * k128 + carry;
+        let mut i = 0usize;
+        while i + 4 <= big_len {
+            let p0 = (*src.add(i) as u128) * k128;
+            let p1 = (*src.add(i + 1) as u128) * k128;
+            let p2 = (*src.add(i + 2) as u128) * k128;
+            let p3 = (*src.add(i + 3) as u128) * k128;
+            let (s0, c0) = (p0 as u64).overflowing_add(carry);
+            *dst.add(i) = s0;
+            let (s1, c1a) = (p1 as u64).overflowing_add((p0 >> 64) as u64);
+            let (s1, c1b) = s1.overflowing_add(c0 as u64);
+            *dst.add(i + 1) = s1;
+            let (s2, c2a) = (p2 as u64).overflowing_add((p1 >> 64) as u64);
+            let (s2, c2b) = s2.overflowing_add((c1a | c1b) as u64);
+            *dst.add(i + 2) = s2;
+            let (s3, c3a) = (p3 as u64).overflowing_add((p2 >> 64) as u64);
+            let (s3, c3b) = s3.overflowing_add((c2a | c2b) as u64);
+            *dst.add(i + 3) = s3;
+            carry = ((p3 >> 64) as u64).wrapping_add((c3a | c3b) as u64);
+            i += 4;
+        }
+        while i < big_len {
+            let t = (*src.add(i) as u128) * k128 + (carry as u128);
             *dst.add(i) = t as u64;
-            carry = t >> 64;
+            carry = (t >> 64) as u64;
+            i += 1;
         }
         let words = if carry != 0 {
-            *dst.add(big_len) = carry as u64;
+            *dst.add(big_len) = carry;
             big_len + 1
         } else {
             // Reclaim the unused top limb word immediately (no other allocation intervened).

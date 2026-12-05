@@ -2756,6 +2756,7 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     }
     crate::native::stg::collapse_case_chains(&mut binds);
     crate::native::strict_ops::evaluate_double_operands(&mut binds, &strict_cons);
+    numeric.strict_cons = strict_cons;
     let prog = crate::native::stg::Lowering::program(&binds, &numeric);
     let mut text = crate::native::codegen::Gen::program(&prog);
     text.push_str(&crate::native::program_main());
@@ -2808,11 +2809,65 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
             }
         }
         // The program's C symbols are found by name at run time (`crate::ccall`).
-        // Exclude `libhsc.a` from `-rdynamic` so `--gc-sections` strips unused compiler/RTS code.
+        // Export only symbols from compiled C objects via `--dynamic-list` (falling back to
+        // `-rdynamic` if archives are linked or `nm` is unavailable) so `--gc-sections` strips
+        // unused compiler/RTS code and `.dynsym` stays minimal.
+        let mut c_obj_files: Vec<&str> = Vec::new();
+        let mut has_static_archive = false;
+        for item in &c_objs {
+            if item.ends_with(".a") {
+                has_static_archive = true;
+            } else if !item.starts_with('-') {
+                c_obj_files.push(item.as_str());
+            }
+        }
+        let mut dyn_list_flag: Option<String> = None;
+        let mut use_rdynamic = has_static_archive;
+        if !has_static_archive && !c_obj_files.is_empty() {
+            match std::process::Command::new("nm")
+                .args(["-g", "--defined-only", "-j"])
+                .args(&c_obj_files)
+                .output()
+            {
+                Ok(out_nm) if out_nm.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out_nm.stdout);
+                    let mut syms: Vec<&str> = stdout
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.ends_with(':'))
+                        .collect();
+                    syms.sort_unstable();
+                    syms.dedup();
+                    if !syms.is_empty() {
+                        let list_path = dir.join("exports.list");
+                        let mut body = String::from("{\n");
+                        for s in syms {
+                            body.push_str("  ");
+                            body.push_str(s);
+                            body.push_str(";\n");
+                        }
+                        body.push_str("};\n");
+                        if std::fs::write(&list_path, body).is_ok() {
+                            dyn_list_flag = Some(format!("-Wl,--dynamic-list={}", list_path.display()));
+                        } else {
+                            use_rdynamic = true;
+                        }
+                    }
+                }
+                _ => {
+                    use_rdynamic = true;
+                }
+            }
+        }
+        args.push(r.as_str());
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        args.push("-no-pie");
+        if use_rdynamic {
+            args.extend_from_slice(&["-rdynamic", "-Wl,--exclude-libs,libhsc.a"]);
+        } else if let Some(ref flag) = dyn_list_flag {
+            args.push(flag.as_str());
+        }
         args.extend_from_slice(&[
-            r.as_str(),
-            "-rdynamic",
-            "-Wl,--exclude-libs,libhsc.a",
             "-Wl,--gc-sections",
             "-Wl,--as-needed",
             "-o",

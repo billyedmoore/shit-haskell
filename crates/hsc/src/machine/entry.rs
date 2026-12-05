@@ -96,13 +96,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
         m.heap_set(p + 8, code as Word);
         gvec.push(p);
     }
-    m.rts_globals.reserve(t.nrts as usize);
-    let rts_base = t.rts as *const u8;
-    for i in 0..t.nrts as usize {
-        let [off, len, idx] = *t.rts.add(i);
-        let name = std::str::from_utf8(std::slice::from_raw_parts(rts_base.add(off as usize), len as usize)).unwrap_or("");
-        m.rts_globals.insert(name, idx as usize);
-    }
+    m.rts_raw = (t.rts, t.nrts as usize);
     m.globals = gvec.as_mut_ptr();
     m.global_vec = gvec;
     m.cafs = super::caf::Cafs::new(super::caf::Raw {
@@ -137,15 +131,61 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
     status
 }
 
+#[cfg(all(unix, target_arch = "x86_64"))]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl hsc_run_on_stack",
+    "hsc_run_on_stack:",
+    "push rbp",
+    "mov rbp, rsp",
+    "mov rsp, rdi",
+    "and rsp, -16",
+    "mov rdi, rsi",
+    "call {run_entry}",
+    "mov rsp, rbp",
+    "pop rbp",
+    "ret",
+    run_entry = sym hsc_run_entry,
+);
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+extern "C" {
+    fn hsc_run_on_stack(stack_top: usize, table: *const NativeTable) -> i32;
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+extern "C" fn hsc_run_entry(table: *const NativeTable) -> i32 {
+    // SAFETY: `hsc_native_main` passes the table generated for this program.
+    unsafe { run(table) }
+}
+
 /// Entry point called by the program's `main`.
 #[no_mangle]
 pub extern "C" fn hsc_native_main(table: *const NativeTable) -> i32 {
     // Nested evaluations from the runtime (a primitive forcing an argument) use the native stack, and
-    // a chain of lazy values can be deep, so the program runs on a thread with a large stack, as the
-    // interpreter does.
-    // Where the address space is limited (`ulimit -v`), a smaller stack is taken.
-    let t = table as usize;
+    // a chain of lazy values can be deep, so the program runs on a large stack, as the interpreter
+    // does. Switching directly to a `MAP_NORESERVE` stack on the main OS thread avoids pthread
+    // creation, signal-mask juggling, and join teardown on every invocation.
     let mut size: usize = (4 << 30).min(super::heap::address_space_limit() / 4);
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    {
+        loop {
+            if let Some(stack) = super::conc::CStack::new(size) {
+                // SAFETY: `stack` is a valid mmap'd stack with a guard page at its base, and
+                // `table` points to the program's static `NativeTable`.
+                let status = unsafe { hsc_run_on_stack(stack.top(), table) };
+                // Process exits immediately after `hsc_native_main`; skip munmap.
+                std::mem::forget(stack);
+                return status;
+            }
+            if size <= 64 << 20 {
+                break;
+            }
+            size /= 2;
+        }
+    }
+    let t = table as usize;
     loop {
         let spawned = std::thread::Builder::new().stack_size(size).spawn(move || {
             // SAFETY: the object's `main` passes the table generated for this program.
@@ -222,12 +262,20 @@ pub extern "C" fn hsc_remember(m: *mut Machine, obj: Word) {
     unsafe { &mut *m }.remember(obj);
 }
 
-/// The collector, called when the heap is full: `words` are needed.
+/// The collector, called when the heap is full: `words` are needed. Also acts as a preemption
+/// safe point so allocating loops do not need a separate per-iteration `hsc_preempt` check.
+/// Returns 1 when an asynchronous exception is pending in `exc`, else 0.
 #[no_mangle]
-pub extern "C" fn hsc_gc(m: *mut Machine, words: u64) {
-    // SAFETY: generated code passes the machine record.
+pub extern "C" fn hsc_gc(m: *mut Machine, words: u64) -> u64 {
+    if super::conc::safe_point(m) {
+        return 1;
+    }
+    // SAFETY: re-derive after `safe_point` (another thread may have allocated or collected).
     let m = unsafe { &mut *m };
-    m.collect(words as usize);
+    if m.hp.saturating_add(words * 8) > m.hplim {
+        m.collect(words as usize);
+    }
+    0
 }
 
 /// A preemption point at a function's entry (see `conc::safe_point`): answers 1 with an

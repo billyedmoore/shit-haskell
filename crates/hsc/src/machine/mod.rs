@@ -24,8 +24,10 @@ use heap::{kind, Heap, Word};
 const STACK_WORDS: usize = 1 << 26;
 /// Words of the old generation at start (the first major collection comes when it is full).
 const HEAP_WORDS: usize = 1 << 22;
-/// Words of the nursery (8 MB, near GHC's 4 MB allocation area: it mostly stays in the cache).
+/// Words of the starting nursery (8 MB); grows up to `NURSERY_MAX_WORDS` under survival and
+/// shrinks down to `NURSERY_MIN_WORDS` (2 MB, cache-resident) when survival is very low.
 const NURSERY_WORDS: usize = 1 << 20;
+const NURSERY_MIN_WORDS: usize = 1 << 18;
 /// The nursery grows up to this while many of its objects survive (a program building a large
 /// structure), so that it is not copied in small steps; it shrinks back when few survive.
 const NURSERY_MAX_WORDS: usize = 1 << 22;
@@ -60,11 +62,11 @@ pub struct Machine {
     pub args: [Word; ARG_SLOTS],
     /// The number of the running Haskell thread (generated code marks the thunks it evaluates).
     pub tid: Word,
-    /// The nursery's address range `[nursery_lo, nursery_hi)`: an object outside it that is
-    /// given a pointer into it is remembered (the write barrier). When the heap is not
-    /// generational the range is everything, so the barrier never fires.
+    /// The nursery's address range `[nursery_lo, nursery_lo + nursery_len)`: an object outside it
+    /// that is given a pointer into it is remembered (the write barrier). When the heap is not
+    /// generational the range is `[0, Word::MAX)`, so the barrier never fires.
     pub nursery_lo: Word,
-    pub nursery_hi: Word,
+    pub nursery_len: Word,
     /// The remembered set's buffer: the next entry, and its end (`rem_buf`).
     pub rem_ptr: Word,
     pub rem_end: Word,
@@ -115,8 +117,8 @@ pub struct Machine {
     pub named: std::collections::HashMap<String, Word>,
     /// The global closures (the GC roots `globals` points to).
     pub global_vec: Vec<Word>,
-    /// The bindings the runtime uses, by name: their index among the globals.
-    pub rts_globals: std::collections::HashMap<&'static str, usize>,
+    /// The bindings the runtime uses (`NativeTable::rts`), scanned lazily on cold paths.
+    pub rts_raw: (*const [u32; 3], usize),
     /// The program's name, as the runtime reports errors.
     pub prog_name: String,
     /// The bodies of the program in address order, with their names (for diagnostics).
@@ -215,8 +217,8 @@ impl Machine {
         }
         let base = heap.nursery;
         let limit = base + (heap.nursery_words as Word) * 8;
-        let (nursery_lo, nursery_hi) =
-            if heap.generational { (base, base + (heap.young_words as Word) * 8) } else { (0, Word::MAX) };
+        let (nursery_lo, nursery_len) =
+            if heap.generational { (base, (heap.young_words as Word) * 8) } else { (0, Word::MAX) };
         let mut rem_buf: Vec<Word> = vec![0; REM_WORDS];
         let rem_ptr = rem_buf.as_mut_ptr() as Word + 8;
         let rem_end = rem_buf.as_ptr() as Word + (REM_WORDS as Word) * 8;
@@ -241,7 +243,7 @@ impl Machine {
             code: 0,
             args: [0; ARG_SLOTS],
             nursery_lo,
-            nursery_hi,
+            nursery_len,
             rem_ptr,
             rem_end,
             clean_slot: 0,
@@ -267,7 +269,7 @@ impl Machine {
             stm_retry: false,
             named: std::collections::HashMap::new(),
             global_vec: Vec::new(),
-            rts_globals: std::collections::HashMap::new(),
+            rts_raw: (std::ptr::null(), 0),
             prog_name: std::env::args().next().and_then(|a| std::path::Path::new(&a).file_name().map(|s| s.to_string_lossy().into_owned())).unwrap_or_else(|| "main".into()),
             saved_args: Vec::new(),
             prim_failed: false,
@@ -353,7 +355,9 @@ impl Machine {
     pub fn heap_write(&mut self, obj: Word, i: usize, v: Word) {
         // SAFETY: callers pass live objects and a field index within them.
         unsafe { *((obj as *mut Word).add(i)) = v };
-        if (obj < self.nursery_lo || obj >= self.nursery_hi) && v >= self.nursery_lo && v < self.nursery_hi {
+        if obj.wrapping_sub(self.nursery_lo) >= self.nursery_len
+            && v.wrapping_sub(self.nursery_lo) < self.nursery_len
+        {
             self.remember(obj);
         }
     }
@@ -393,7 +397,7 @@ impl Machine {
                 }
             }
         }
-        if self.rts_globals.contains_key("GHC.Internal.Exception.errorCallException") {
+        if self.rts_global("GHC.Internal.Exception.errorCallException").is_some() {
             // The text is built first: the function is read after the allocation (which may collect).
             let text = prims::string_list(self, msg);
             let f = self.rts_global("GHC.Internal.Exception.errorCallException").unwrap_or(0);
@@ -412,7 +416,23 @@ impl Machine {
 
     /// A binding the runtime uses, if the program has it.
     pub fn rts_global(&self, name: &str) -> Option<Word> {
-        self.rts_globals.get(name).map(|i| self.global_vec[*i])
+        let (ptr, count) = self.rts_raw;
+        if ptr.is_null() || count == 0 {
+            return None;
+        }
+        let base = ptr as *const u8;
+        let target = name.as_bytes();
+        for i in 0..count {
+            // SAFETY: `rts_raw` points to immutable `.rodata` entries emitted by codegen.
+            let [off, len, idx] = unsafe { *ptr.add(i) };
+            if len as usize == target.len() {
+                let bytes = unsafe { std::slice::from_raw_parts(base.add(off as usize), len as usize) };
+                if bytes == target {
+                    return Some(self.global_vec[idx as usize]);
+                }
+            }
+        }
+        None
     }
 
     /// The name of the constructor of an evaluated object.
@@ -521,9 +541,10 @@ impl Machine {
         // young generation can be resized below).
         let major = !generational
             || std::mem::take(&mut self.force_major)
+            || self.heap.nepotism_major
             || self.heap.pinned_since_gc > budget
             || need > self.heap.nursery_max / 2
-            || self.heap.old_words() + used + self.heap.surv_used > self.heap.old_target;
+            || self.heap.old_words() + self.heap.surv_used >= self.heap.old_target;
         // A major collection keeps a collectable global only while code that can run lists it
         // (`caf`): their slots are not roots, and the code addresses that can run are gathered.
         let cafs = major && self.cafs.on;
@@ -534,7 +555,7 @@ impl Machine {
         let mut locs = std::mem::take(&mut self.root_buf);
         locs.clear();
         for i in 0..self.prog.nglobals {
-            if cafs && self.cafs.coll[i] {
+            if cafs && self.cafs.is_collectable(i) {
                 continue;
             }
             // SAFETY: the globals table has one slot per global, allocated with the machine.
@@ -605,10 +626,10 @@ impl Machine {
             };
             self.heap.surv_cur = 1 - cur;
             self.heap.surv_used = surv;
-            let usual = NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14));
+            let floor = NURSERY_MIN_WORDS.max(4 * self.prog.nglobals + (1 << 14));
             if 4 * surv > words && 2 * words <= self.heap.nursery_max {
                 self.heap.nursery_words = 2 * words;
-            } else if 32 * surv < words && words / 2 >= usual {
+            } else if 32 * surv < words && words / 2 >= floor {
                 self.heap.nursery_words = words / 2;
             }
             // The young objects are the survivors now (the nursery is empty): the slots
@@ -690,7 +711,7 @@ impl Machine {
         self.resv = 0;
         if generational {
             self.nursery_lo = self.hp;
-            self.nursery_hi = self.hp + (self.heap.young_words as Word) * 8;
+            self.nursery_len = (self.heap.young_words as Word) * 8;
         }
         if std::env::var_os("HSC_GC_CENSUS").is_some() {
             self.census();

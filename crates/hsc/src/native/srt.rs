@@ -401,6 +401,7 @@ mod tests {
         SProgram {
             globals: globals.into_iter().enumerate().map(|(i, c)| SGlobal { name: format!("M.g{i}"), closure: c, worker: None }).collect(),
             index: HashMap::new(),
+            con_raw: HashMap::new(),
         }
     }
 

@@ -465,7 +465,8 @@ impl Worker<'_, '_> {
             match heap::kind_of(h) {
                 kind::IND => scrutinee = *object.add(1),
                 kind::CON => {
-                    if heap::aux_of(h) == con && (1..=heap::size_of(h)).contains(&field) {
+                    let boxed = heap::size_of(h).saturating_sub(heap::raw_captures_of(h) as u32);
+                    if heap::aux_of(h) == con && (1..=boxed).contains(&field) {
                         return Some(*object.add(field as usize));
                     }
                     break;

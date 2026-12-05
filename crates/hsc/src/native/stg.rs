@@ -255,10 +255,726 @@ pub struct NumericParams {
     /// Bindings whose entire Haskell type scheme is monomorphic (no type variables or predicates),
     /// ensuring all return paths of a non-existential constructor have identical field types.
     pub monomorphic_ret: std::collections::HashSet<String>,
+    /// Constructor strict-field flags (`extract_strict_cons`), populated before `reachable` drops
+    /// constructor wrappers.
+    pub strict_cons: HashMap<String, Vec<bool>>,
 }
 pub const NUM_INT: u8 = 1;
 pub const NUM_CHAR: u8 = 2;
 pub const NUM_DOUBLE: u8 = 3;
+
+/// Physical heap layout for a data constructor whose strict primitive fields (`Int`/`Word`/`Char`/`Double`)
+/// are stored unboxed as trailing raw words after its boxed pointer fields.
+#[derive(Clone, Debug)]
+struct UnboxedCon {
+    arity: usize,
+    /// Per original Core field index: `0` if boxed pointer, else `NUM_INT`/`NUM_CHAR`/`NUM_DOUBLE`.
+    field_kinds: Vec<u8>,
+    /// Physical word index -> original Core field index (boxed fields first, then raw fields).
+    phys_to_core: Vec<usize>,
+    /// Number of trailing raw words (`> 0`).
+    raw_count: u32,
+}
+
+type UnboxedCons = HashMap<String, UnboxedCon>;
+
+fn compute_unboxed_cons(binds: &[TopBind], numeric: &NumericParams) -> UnboxedCons {
+    if std::env::var_os("HSC_NO_UNBOX_CON").is_some() {
+        return HashMap::new();
+    }
+    let mut out: UnboxedCons = HashMap::new();
+    for (name, strict_flags) in &numeric.strict_cons {
+        if crate::native::RTS_CONS.contains(&name.as_str())
+            || name.starts_with("Builtin.")
+            || name.starts_with("GHC.Types.")
+            || name.starts_with("GHC.Num.")
+        {
+            continue;
+        }
+        let Some(num_params) = numeric.params.get(name) else { continue };
+        let arity = strict_flags.len();
+        if arity == 0 || arity > 64 || num_params.len() != arity {
+            continue;
+        }
+        let field_kinds: Vec<u8> = strict_flags
+            .iter()
+            .zip(num_params)
+            .map(|(&strict, &k)| if strict { k } else { 0 })
+            .collect();
+        let raw_count = field_kinds.iter().filter(|&&k| k != 0).count() as u32;
+        if raw_count == 0 || raw_count > 64 {
+            continue;
+        }
+        let mut phys_to_core = Vec::with_capacity(arity);
+        for (i, &k) in field_kinds.iter().enumerate() {
+            if k == 0 {
+                phys_to_core.push(i);
+            }
+        }
+        for (i, &k) in field_kinds.iter().enumerate() {
+            if k != 0 {
+                phys_to_core.push(i);
+            }
+        }
+        out.insert(name.clone(), UnboxedCon { arity, field_kinds, phys_to_core, raw_count });
+    }
+    // Infer additional unboxed numeric fields for non-escaping constructors whose fields are
+    // provably WHNF (or total O(1) numeric primops on WHNF operands) at every construction site.
+    infer_whnf_unboxed_cons(binds, numeric, &mut out);
+    if out.is_empty() {
+        return out;
+    }
+    // Verify every reachable construction and pattern match agrees on arity.
+    fn check_arity(e: &Core, out: &mut UnboxedCons) {
+        match e {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                check_arity(f, out);
+                check_arity(a, out);
+            }
+            Core::Lam(_, b) => check_arity(b, out),
+            Core::Let(bs, body) => {
+                for (_, r) in bs {
+                    check_arity(r, out);
+                }
+                check_arity(body, out);
+            }
+            Core::Case(s, _, alts) => {
+                check_arity(s, out);
+                for a in alts {
+                    match a {
+                        Alt::Con(c, vars, b) => {
+                            if out.get(c).is_some_and(|l| l.arity != vars.len()) {
+                                out.remove(c);
+                            }
+                            check_arity(b, out);
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => check_arity(b, out),
+                    }
+                }
+            }
+            Core::Con(c, args) => {
+                if out.get(c).is_some_and(|l| l.arity != args.len()) {
+                    out.remove(c);
+                }
+                for a in args {
+                    check_arity(a, out);
+                }
+            }
+            Core::Prim(_, args) => {
+                for a in args {
+                    check_arity(a, out);
+                }
+            }
+        }
+    }
+    for b in binds {
+        check_arity(&b.body, &mut out);
+    }
+    out
+}
+
+fn is_total_raw_prim(p: &str) -> bool {
+    matches!(
+        p,
+        "+#" | "-#" | "*#" | "andI#" | "orI#" | "xorI#" | "negateInt#" | "notI#"
+            | "==#" | "/=#" | "<#" | "<=#" | ">#" | ">=#"
+            | "plusWord#" | "minusWord#" | "timesWord#" | "and#" | "or#" | "xor#" | "not#"
+            | "eqWord#" | "neWord#" | "ltWord#" | "leWord#" | "gtWord#" | "geWord#"
+            | "clz#" | "clz64#" | "ctz#" | "ctz64#" | "byteSwap#" | "byteSwap64#"
+            | "int2Word#" | "word2Int#"
+            | "eqChar#" | "neChar#" | "ltChar#" | "leChar#" | "gtChar#" | "geChar#" | "ord#"
+            | "+##" | "-##" | "*##" | "/##" | "==##" | "/=##" | "<##" | "<=##" | ">##" | ">=##"
+            | "sqrtDouble#" | "negateDouble#" | "fabsDouble#" | "int2Double#" | "double2Int#"
+    )
+}
+
+fn is_whnf_or_total_prim(e: &Core, whnf: &std::collections::HashSet<String>) -> bool {
+    match e {
+        Core::Lit(_) | Core::Con(_, _) => true,
+        Core::Var(v) => whnf.contains(v.as_str()),
+        Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
+            is_whnf_or_total_prim(&args[0], whnf)
+        }
+        Core::Prim(p, args) if is_total_raw_prim(p) => {
+            args.iter().all(|a| is_whnf_or_total_prim(a, whnf))
+        }
+        _ => false,
+    }
+}
+
+fn build_unboxed_con(field_kinds: Vec<u8>) -> Option<UnboxedCon> {
+    let arity = field_kinds.len();
+    let raw_count = field_kinds.iter().filter(|&&k| k != 0).count() as u32;
+    if arity == 0 || arity > 64 || raw_count == 0 || raw_count > 64 {
+        return None;
+    }
+    let mut phys_to_core = Vec::with_capacity(arity);
+    for (i, &k) in field_kinds.iter().enumerate() {
+        if k == 0 {
+            phys_to_core.push(i);
+        }
+    }
+    for (i, &k) in field_kinds.iter().enumerate() {
+        if k != 0 {
+            phys_to_core.push(i);
+        }
+    }
+    Some(UnboxedCon { arity, field_kinds, phys_to_core, raw_count })
+}
+
+fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut UnboxedCons) {
+    use std::collections::HashSet;
+    let mut arities: HashMap<&str, usize> = HashMap::with_capacity(binds.len());
+    let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = HashMap::with_capacity(binds.len());
+    for b in binds {
+        let mut params = Vec::new();
+        let mut cur = &b.body;
+        while let Core::Lam(p, inner) = cur {
+            params.push(p.as_str());
+            cur = inner;
+        }
+        arities.insert(b.name.as_str(), params.len());
+        bodies.insert(b.name.as_str(), (params, cur));
+    }
+
+    let mut escaped: HashSet<&str> = HashSet::new();
+    let mut has_non_self_caller: HashSet<&str> = HashSet::new();
+    let mut con_seen: HashSet<&str> = HashSet::new();
+    let mut con_bad_arity: HashSet<&str> = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan<'a>(
+        e: &'a Core,
+        owner: &str,
+        arities: &HashMap<&'a str, usize>,
+        numeric: &NumericParams,
+        shadowed: &mut HashMap<&'a str, usize>,
+        escaped: &mut HashSet<&'a str>,
+        has_non_self_caller: &mut HashSet<&'a str>,
+        con_seen: &mut HashSet<&'a str>,
+        con_bad_arity: &mut HashSet<&'a str>,
+    ) {
+        match e {
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::Var(v) => {
+                if !shadowed.contains_key(v.as_str()) {
+                    if arities.contains_key(v.as_str()) || numeric.params.contains_key(v.as_str()) {
+                        escaped.insert(v.as_str());
+                    }
+                }
+            }
+            Core::App(_, _) => {
+                let mut cur = e;
+                let mut args = Vec::new();
+                while let Core::App(f, a) = cur {
+                    args.push(a.as_ref());
+                    cur = f.as_ref();
+                }
+                args.reverse();
+                if let Core::Var(g) = cur {
+                    if !shadowed.contains_key(g.as_str()) {
+                        if let Some(&arity) = arities.get(g.as_str()) {
+                            if arity > 0 && args.len() == arity {
+                                if g.as_str() != owner {
+                                    has_non_self_caller.insert(g.as_str());
+                                }
+                                for a in args {
+                                    scan(
+                                        a,
+                                        owner,
+                                        arities,
+                                        numeric,
+                                        shadowed,
+                                        escaped,
+                                        has_non_self_caller,
+                                        con_seen,
+                                        con_bad_arity,
+                                    );
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                scan(
+                    cur,
+                    owner,
+                    arities,
+                    numeric,
+                    shadowed,
+                    escaped,
+                    has_non_self_caller,
+                    con_seen,
+                    con_bad_arity,
+                );
+                for a in args {
+                    scan(
+                        a,
+                        owner,
+                        arities,
+                        numeric,
+                        shadowed,
+                        escaped,
+                        has_non_self_caller,
+                        con_seen,
+                        con_bad_arity,
+                    );
+                }
+            }
+            Core::Lam(p, body) => {
+                *shadowed.entry(p.as_str()).or_insert(0) += 1;
+                scan(body, owner, arities, numeric, shadowed, escaped, has_non_self_caller, con_seen, con_bad_arity);
+                if let Some(c) = shadowed.get_mut(p.as_str()) {
+                    *c -= 1;
+                    if *c == 0 {
+                        shadowed.remove(p.as_str());
+                    }
+                }
+            }
+            Core::Let(lbs, body) => {
+                for (n, _) in lbs {
+                    *shadowed.entry(n.as_str()).or_insert(0) += 1;
+                }
+                for (_, r) in lbs {
+                    scan(r, owner, arities, numeric, shadowed, escaped, has_non_self_caller, con_seen, con_bad_arity);
+                }
+                scan(body, owner, arities, numeric, shadowed, escaped, has_non_self_caller, con_seen, con_bad_arity);
+                for (n, _) in lbs {
+                    if let Some(c) = shadowed.get_mut(n.as_str()) {
+                        *c -= 1;
+                        if *c == 0 {
+                            shadowed.remove(n.as_str());
+                        }
+                    }
+                }
+            }
+            Core::Case(s, b, alts) => {
+                scan(s, owner, arities, numeric, shadowed, escaped, has_non_self_caller, con_seen, con_bad_arity);
+                *shadowed.entry(b.as_str()).or_insert(0) += 1;
+                for alt in alts {
+                    match alt {
+                        Alt::Con(c, vars, body) => {
+                            if let Some(np) = numeric.params.get(c.as_str()) {
+                                if np.len() != vars.len() {
+                                    con_bad_arity.insert(c.as_str());
+                                }
+                            }
+                            for v in vars {
+                                *shadowed.entry(v.as_str()).or_insert(0) += 1;
+                            }
+                            scan(body, owner, arities, numeric, shadowed, escaped, has_non_self_caller, con_seen, con_bad_arity);
+                            for v in vars {
+                                if let Some(cnt) = shadowed.get_mut(v.as_str()) {
+                                    *cnt -= 1;
+                                    if *cnt == 0 {
+                                        shadowed.remove(v.as_str());
+                                    }
+                                }
+                            }
+                        }
+                        Alt::Lit(_, body) | Alt::Default(body) => {
+                            scan(body, owner, arities, numeric, shadowed, escaped, has_non_self_caller, con_seen, con_bad_arity);
+                        }
+                    }
+                }
+                if let Some(c) = shadowed.get_mut(b.as_str()) {
+                    *c -= 1;
+                    if *c == 0 {
+                        shadowed.remove(b.as_str());
+                    }
+                }
+            }
+            Core::Con(c, args) => {
+                con_seen.insert(c.as_str());
+                if let Some(np) = numeric.params.get(c.as_str()) {
+                    if np.len() != args.len() {
+                        con_bad_arity.insert(c.as_str());
+                    }
+                }
+                for a in args {
+                    scan(a, owner, arities, numeric, shadowed, escaped, has_non_self_caller, con_seen, con_bad_arity);
+                }
+            }
+            Core::Prim(_, args) => {
+                for a in args {
+                    scan(a, owner, arities, numeric, shadowed, escaped, has_non_self_caller, con_seen, con_bad_arity);
+                }
+            }
+        }
+    }
+
+    for b in binds {
+        let (params, body) = &bodies[b.name.as_str()];
+        let mut shadowed: HashMap<&str, usize> = HashMap::new();
+        for &p in params {
+            *shadowed.entry(p).or_insert(0) += 1;
+        }
+        scan(
+            body,
+            b.name.as_str(),
+            &arities,
+            numeric,
+            &mut shadowed,
+            &mut escaped,
+            &mut has_non_self_caller,
+            &mut con_seen,
+            &mut con_bad_arity,
+        );
+    }
+
+    let cands: Vec<(&str, &[u8])> = numeric
+        .params
+        .iter()
+        .filter_map(|(name, np)| {
+            let n = name.as_str();
+            if crate::native::RTS_CONS.contains(&n)
+                || n.starts_with("Builtin.")
+                || n.starts_with("GHC.Types.")
+                || n.starts_with("GHC.Num.")
+                || escaped.contains(n)
+                || !con_seen.contains(n)
+                || con_bad_arity.contains(n)
+                || np.is_empty()
+                || np.len() > 64
+            {
+                return None;
+            }
+            let already_all = out.get(n).is_some_and(|l| {
+                l.arity == np.len() && np.iter().enumerate().all(|(i, &k)| k == 0 || l.field_kinds[i] != 0)
+            });
+            if already_all { None } else { Some((n, np.as_slice())) }
+        })
+        .collect();
+    if cands.is_empty() {
+        return;
+    }
+
+    fn push_strict_con_whnf(
+        con: &str,
+        vars: &[String],
+        numeric: &NumericParams,
+        out: &UnboxedCons,
+        whnf: &mut HashSet<String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let (removed, mut added) = push_con_alt_whnf(con, vars, out, whnf);
+        if let Some(flags) = numeric.strict_cons.get(con).filter(|f| f.len() == vars.len()) {
+            for (i, v) in vars.iter().enumerate() {
+                if flags[i] && !vars[i + 1..].iter().any(|u| u == v) && whnf.insert(v.clone()) {
+                    added.push(v.clone());
+                }
+            }
+        }
+        if matches!(con, "GHC.Types.I#" | "GHC.Types.W#" | "GHC.Types.C#" | "GHC.Types.D#") && vars.len() == 1 {
+            if whnf.insert(vars[0].clone()) {
+                added.push(vars[0].clone());
+            }
+        }
+        (removed, added)
+    }
+
+    loop {
+        let mut param_whnf: HashMap<&str, Vec<bool>> = HashMap::new();
+        for b in binds {
+            let f = b.name.as_str();
+            let arity = arities[f];
+            if arity > 0
+                && !escaped.contains(f)
+                && has_non_self_caller.contains(f)
+                && !crate::native::RTS_GLOBALS.contains(&f)
+                && f != "hsc$main"
+                && f != "Main.main"
+                && f != crate::core::MAIN_ENTRY
+            {
+                param_whnf.insert(f, vec![true; arity]);
+            }
+        }
+
+        // Greatest fixed point: shrink `param_whnf[g][j]` whenever any call passes a non-WHNF arg.
+        loop {
+            let mut changed = false;
+            #[allow(clippy::too_many_arguments)]
+            fn check_calls<'a>(
+                e: &'a Core,
+                arities: &HashMap<&'a str, usize>,
+                numeric: &NumericParams,
+                out: &UnboxedCons,
+                shadowed: &mut HashMap<&'a str, usize>,
+                whnf: &mut HashSet<String>,
+                param_whnf: &mut HashMap<&'a str, Vec<bool>>,
+                changed: &mut bool,
+            ) {
+                match e {
+                    Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+                    Core::App(_, _) => {
+                        let mut cur = e;
+                        let mut args = Vec::new();
+                        while let Core::App(f, a) = cur {
+                            args.push(a.as_ref());
+                            cur = f.as_ref();
+                        }
+                        args.reverse();
+                        if let Core::Var(g) = cur {
+                            if !shadowed.contains_key(g.as_str()) {
+                                if let Some(flags) = param_whnf.get_mut(g.as_str()) {
+                                    if args.len() == flags.len() {
+                                        for (j, a) in args.iter().enumerate() {
+                                            if flags[j] && !is_whnf_or_total_prim(a, whnf) {
+                                                flags[j] = false;
+                                                *changed = true;
+                                            }
+                                        }
+                                        for a in args {
+                                            check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        check_calls(cur, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        for a in args {
+                            check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        }
+                    }
+                    Core::Lam(p, body) => {
+                        let rem = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
+                        *shadowed.entry(p.as_str()).or_insert(0) += 1;
+                        check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        if let Some(c) = shadowed.get_mut(p.as_str()) {
+                            *c -= 1;
+                            if *c == 0 {
+                                shadowed.remove(p.as_str());
+                            }
+                        }
+                        pop_removed_whnf(rem, whnf);
+                    }
+                    Core::Let(lbs, body) => {
+                        let rem = push_shadow_whnf(lbs.iter().map(|(n, _)| n.as_str()), whnf);
+                        for (n, _) in lbs {
+                            *shadowed.entry(n.as_str()).or_insert(0) += 1;
+                        }
+                        for (_, r) in lbs {
+                            check_calls(r, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        }
+                        let mut added = Vec::new();
+                        for (n, r) in lbs {
+                            if !lbs.iter().any(|(_, rhs)| free_mentions(rhs, n))
+                                && is_whnf_or_total_prim(r, whnf)
+                                && whnf.insert(n.clone())
+                            {
+                                added.push(n.clone());
+                            }
+                        }
+                        check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        pop_added_whnf(added, whnf);
+                        for (n, _) in lbs {
+                            if let Some(c) = shadowed.get_mut(n.as_str()) {
+                                *c -= 1;
+                                if *c == 0 {
+                                    shadowed.remove(n.as_str());
+                                }
+                            }
+                        }
+                        pop_removed_whnf(rem, whnf);
+                    }
+                    Core::Case(s, b, alts) => {
+                        check_calls(s, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        let added = push_case_whnf(s, b, whnf);
+                        *shadowed.entry(b.as_str()).or_insert(0) += 1;
+                        for alt in alts {
+                            match alt {
+                                Alt::Con(c, vars, body) => {
+                                    let saved = push_strict_con_whnf(c, vars, numeric, out, whnf);
+                                    for v in vars {
+                                        *shadowed.entry(v.as_str()).or_insert(0) += 1;
+                                    }
+                                    check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                                    for v in vars {
+                                        if let Some(cnt) = shadowed.get_mut(v.as_str()) {
+                                            *cnt -= 1;
+                                            if *cnt == 0 {
+                                                shadowed.remove(v.as_str());
+                                            }
+                                        }
+                                    }
+                                    pop_con_alt_whnf(saved, whnf);
+                                }
+                                Alt::Lit(_, body) | Alt::Default(body) => {
+                                    check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                                }
+                            }
+                        }
+                        if let Some(c) = shadowed.get_mut(b.as_str()) {
+                            *c -= 1;
+                            if *c == 0 {
+                                shadowed.remove(b.as_str());
+                            }
+                        }
+                        pop_added_whnf(added, whnf);
+                    }
+                    Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                        check_calls(&args[0], arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.clone()));
+                        check_calls(&args[1], arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        if ins {
+                            if let Core::Var(v) = &args[0] {
+                                whnf.remove(v.as_str());
+                            }
+                        }
+                    }
+                    Core::Con(_, args) | Core::Prim(_, args) => {
+                        for a in args {
+                            check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                        }
+                    }
+                }
+            }
+            for b in binds {
+                let (params, body) = &bodies[b.name.as_str()];
+                let mut shadowed: HashMap<&str, usize> = HashMap::new();
+                let mut whnf: HashSet<String> = HashSet::new();
+                for (i, &p) in params.iter().enumerate() {
+                    *shadowed.entry(p).or_insert(0) += 1;
+                    if param_whnf.get(b.name.as_str()).is_some_and(|fs| fs[i]) {
+                        whnf.insert(p.to_string());
+                    }
+                }
+                check_calls(body, &arities, numeric, out, &mut shadowed, &mut whnf, &mut param_whnf, &mut changed);
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Check every `Core::Con(c, args)` for candidate constructors using the converged `param_whnf`.
+        let mut field_ok: HashMap<&str, Vec<bool>> = cands
+            .iter()
+            .map(|&(name, np)| (name, np.iter().map(|&k| k != 0).collect()))
+            .collect();
+        fn check_cons<'a>(
+            e: &'a Core,
+            numeric: &NumericParams,
+            out: &UnboxedCons,
+            whnf: &mut HashSet<String>,
+            field_ok: &mut HashMap<&'a str, Vec<bool>>,
+        ) {
+            match e {
+                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+                Core::App(f, a) => {
+                    check_cons(f, numeric, out, whnf, field_ok);
+                    check_cons(a, numeric, out, whnf, field_ok);
+                }
+                Core::Lam(p, body) => {
+                    let rem = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
+                    check_cons(body, numeric, out, whnf, field_ok);
+                    pop_removed_whnf(rem, whnf);
+                }
+                Core::Let(lbs, body) => {
+                    let rem = push_shadow_whnf(lbs.iter().map(|(n, _)| n.as_str()), whnf);
+                    for (_, r) in lbs {
+                        check_cons(r, numeric, out, whnf, field_ok);
+                    }
+                    let mut added = Vec::new();
+                    for (n, r) in lbs {
+                        if !lbs.iter().any(|(_, rhs)| free_mentions(rhs, n))
+                            && is_whnf_or_total_prim(r, whnf)
+                            && whnf.insert(n.clone())
+                        {
+                            added.push(n.clone());
+                        }
+                    }
+                    check_cons(body, numeric, out, whnf, field_ok);
+                    pop_added_whnf(added, whnf);
+                    pop_removed_whnf(rem, whnf);
+                }
+                Core::Case(s, b, alts) => {
+                    check_cons(s, numeric, out, whnf, field_ok);
+                    let added = push_case_whnf(s, b, whnf);
+                    for alt in alts {
+                        match alt {
+                            Alt::Con(c, vars, body) => {
+                                let saved = push_strict_con_whnf(c, vars, numeric, out, whnf);
+                                check_cons(body, numeric, out, whnf, field_ok);
+                                pop_con_alt_whnf(saved, whnf);
+                            }
+                            Alt::Lit(_, body) | Alt::Default(body) => {
+                                check_cons(body, numeric, out, whnf, field_ok);
+                            }
+                        }
+                    }
+                    pop_added_whnf(added, whnf);
+                }
+                Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                    check_cons(&args[0], numeric, out, whnf, field_ok);
+                    let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.clone()));
+                    check_cons(&args[1], numeric, out, whnf, field_ok);
+                    if ins {
+                        if let Core::Var(v) = &args[0] {
+                            whnf.remove(v.as_str());
+                        }
+                    }
+                }
+                Core::Con(c, args) => {
+                    if let Some(ok) = field_ok.get_mut(c.as_str()) {
+                        if ok.len() == args.len() {
+                            for (i, a) in args.iter().enumerate() {
+                                if ok[i] && !is_whnf_or_total_prim(a, whnf) {
+                                    ok[i] = false;
+                                }
+                            }
+                        } else {
+                            ok.fill(false);
+                        }
+                    }
+                    for a in args {
+                        check_cons(a, numeric, out, whnf, field_ok);
+                    }
+                }
+                Core::Prim(_, args) => {
+                    for a in args {
+                        check_cons(a, numeric, out, whnf, field_ok);
+                    }
+                }
+            }
+        }
+        for b in binds {
+            let (params, body) = &bodies[b.name.as_str()];
+            let mut whnf: HashSet<String> = HashSet::new();
+            for (i, &p) in params.iter().enumerate() {
+                if param_whnf.get(b.name.as_str()).is_some_and(|fs| fs[i]) {
+                    whnf.insert(p.to_string());
+                }
+            }
+            check_cons(body, numeric, out, &mut whnf, &mut field_ok);
+        }
+
+        let mut grew = false;
+        for &(name, np) in &cands {
+            let ok = &field_ok[name];
+            let mut kinds = out
+                .get(name)
+                .map(|l| l.field_kinds.clone())
+                .unwrap_or_else(|| vec![0u8; np.len()]);
+            let mut this_grew = false;
+            for i in 0..np.len() {
+                if kinds[i] == 0 && ok[i] && np[i] != 0 {
+                    kinds[i] = np[i];
+                    this_grew = true;
+                }
+            }
+            if this_grew {
+                if let Some(layout) = build_unboxed_con(kinds) {
+                    out.insert(name.to_string(), layout);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+}
 
 /// Raw slot tag bits for a numeric kind (`NUM_INT`, `NUM_CHAR`, `NUM_DOUBLE`).
 pub fn raw_kind_bits(kind: u8) -> u32 {
@@ -382,17 +1098,47 @@ fn can_call_worker(
     })
 }
 
+/// Temporarily removes shadowed pattern variables and adds unboxed raw pattern variables to `whnf`.
+fn push_con_alt_whnf(
+    con: &str,
+    vars: &[String],
+    unboxed: &UnboxedCons,
+    whnf: &mut std::collections::HashSet<String>,
+) -> (Vec<String>, Vec<String>) {
+    let removed = push_shadow_whnf(vars.iter().map(|v| v.as_str()), whnf);
+    let mut added = Vec::new();
+    if let Some(layout) = unboxed.get(con).filter(|l| l.arity == vars.len()) {
+        for (i, v) in vars.iter().enumerate() {
+            if layout.field_kinds[i] != 0 && !vars[i + 1..].iter().any(|u| u == v) {
+                if whnf.insert(v.clone()) {
+                    added.push(v.clone());
+                }
+            }
+        }
+    }
+    (removed, added)
+}
+
+fn pop_con_alt_whnf(
+    (removed, added): (Vec<String>, Vec<String>),
+    whnf: &mut std::collections::HashSet<String>,
+) {
+    pop_added_whnf(added, whnf);
+    pop_removed_whnf(removed, whnf);
+}
+
 /// Whether every use of `x` in `e` can take it raw: as an operand of an inline primitive, as the
 /// scrutinee of a case on literals whose binder is unused, as a raw argument of a worker call,
-/// or as the body's result (boxed once, when returned).
+/// as an unboxed constructor field, or as the body's result (boxed once, when returned).
 fn raw_uses(
     e: &Core,
     x: &str,
     w: &Workers,
     strict_map: &Workers,
+    unboxed: &UnboxedCons,
     whnf: &mut std::collections::HashSet<String>,
 ) -> bool {
-    raw_uses_in(e, x, w, strict_map, whnf, true, None)
+    raw_uses_in(e, x, w, strict_map, unboxed, whnf, true, None)
 }
 
 fn raw_uses_with_pair(
@@ -400,20 +1146,23 @@ fn raw_uses_with_pair(
     x: &str,
     w: &Workers,
     strict_map: &Workers,
+    unboxed: &UnboxedCons,
     whnf: &mut std::collections::HashSet<String>,
     ret_pair: Option<&PairRet>,
 ) -> bool {
-    raw_uses_in(e, x, w, strict_map, whnf, true, ret_pair)
+    raw_uses_in(e, x, w, strict_map, unboxed, whnf, true, ret_pair)
 }
 
 /// Whether an argument lowered via `atom()` can mention raw variable `x` without boxing `x` in
-/// the enclosing body: constructors recurse into their fields, and any non-atomic expression
-/// (thunk or lambda) becomes a closure that captures `x` raw in its trailing raw-capture words.
+/// the enclosing body: constructors recurse into their fields (accepting `x` raw in unboxed fields),
+/// and any non-atomic expression (thunk or lambda) becomes a closure that captures `x` raw in its
+/// trailing raw-capture words.
 fn raw_uses_atom(
     a: &Core,
     x: &str,
     w: &Workers,
     strict_map: &Workers,
+    unboxed: &UnboxedCons,
     whnf: &mut std::collections::HashSet<String>,
 ) -> bool {
     if !mentions(a, x) {
@@ -421,8 +1170,21 @@ fn raw_uses_atom(
     }
     match a {
         Core::Var(_) | Core::Lit(_) => false,
-        Core::Con(_, args) => args.iter().all(|sub| raw_uses_atom(sub, x, w, strict_map, whnf)),
-        other => raw_uses_in(other, x, w, strict_map, whnf, true, None),
+        Core::Con(con, args) => {
+            if let Some(layout) = unboxed.get(con).filter(|l| l.arity == args.len()) {
+                args.iter().enumerate().all(|(i, sub)| {
+                    if layout.field_kinds[i] != 0 {
+                        matches!(sub, Core::Var(v) if v == x)
+                            || raw_uses_in(sub, x, w, strict_map, unboxed, whnf, false, None)
+                    } else {
+                        raw_uses_atom(sub, x, w, strict_map, unboxed, whnf)
+                    }
+                })
+            } else {
+                args.iter().all(|sub| raw_uses_atom(sub, x, w, strict_map, unboxed, whnf))
+            }
+        }
+        other => raw_uses_in(other, x, w, strict_map, unboxed, whnf, true, None),
     }
 }
 
@@ -434,6 +1196,7 @@ fn raw_uses_in(
     x: &str,
     w: &Workers,
     strict_map: &Workers,
+    unboxed: &UnboxedCons,
     whnf: &mut std::collections::HashSet<String>,
     result: bool,
     ret_pair: Option<&PairRet>,
@@ -444,7 +1207,7 @@ fn raw_uses_in(
         // An operand that is not an atom becomes a thunk, which can capture `x` raw.
         Core::Prim(p, args) if prim_accepts_any_raw(p) => args.iter().enumerate().all(|(i, a)| {
             (prim_arg_accepts_raw(p, i) && matches!(a, Core::Var(v) if v == x))
-                || raw_uses_atom(a, x, w, strict_map, whnf)
+                || raw_uses_atom(a, x, w, strict_map, unboxed, whnf)
         }),
         Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
             if mentions(&args[0], x) {
@@ -452,23 +1215,23 @@ fn raw_uses_in(
             }
             if let Core::Var(v) = &args[0] {
                 let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
-                let ok = raw_uses_in(&args[1], x, w, strict_map, whnf, result, ret_pair);
+                let ok = raw_uses_in(&args[1], x, w, strict_map, unboxed, whnf, result, ret_pair);
                 if inserted {
                     whnf.remove(v.as_str());
                 }
                 ok
             } else {
-                raw_uses_in(&args[1], x, w, strict_map, whnf, result, ret_pair)
+                raw_uses_in(&args[1], x, w, strict_map, unboxed, whnf, result, ret_pair)
             }
         }
         Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-            raw_uses_in(&args[0], x, w, strict_map, whnf, result, ret_pair)
+            raw_uses_in(&args[0], x, w, strict_map, unboxed, whnf, result, ret_pair)
         }
         Core::Case(s, b, alts) if matches!(&**s, Core::Var(v) if v == x) => {
             let added = push_case_whnf(s, b, whnf);
             let ok = alts.iter().all(|a| match a {
                 Alt::Lit(Lit::Int(_) | Lit::Char(_), body) | Alt::Default(body) => {
-                    !mentions(body, b) && raw_uses_in(body, x, w, strict_map, whnf, result, ret_pair)
+                    !mentions(body, b) && raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair)
                 }
                 _ => false,
             });
@@ -488,21 +1251,21 @@ fn raw_uses_in(
                     return g != x
                         && args.iter().zip(raw).all(|(a, r)| match a {
                             Core::Var(v) if v == x => *r,
-                            a if *r => raw_uses_in(a, x, w, strict_map, whnf, false, None),
-                            a => raw_uses_atom(a, x, w, strict_map, whnf),
+                            a if *r => raw_uses_in(a, x, w, strict_map, unboxed, whnf, false, None),
+                            a => raw_uses_atom(a, x, w, strict_map, unboxed, whnf),
                         });
                 }
             }
             // Otherwise the function and arguments are lowered via `atom()`.
-            raw_uses_atom(f, x, w, strict_map, whnf)
-                && args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, whnf))
+            raw_uses_atom(f, x, w, strict_map, unboxed, whnf)
+                && args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, unboxed, whnf))
         }
         Core::Lam(p, b) => {
             if p == x {
                 return true;
             }
             let removed = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
-            let ok = raw_uses_in(b, x, w, strict_map, whnf, true, None);
+            let ok = raw_uses_in(b, x, w, strict_map, unboxed, whnf, true, None);
             pop_removed_whnf(removed, whnf);
             ok
         }
@@ -523,7 +1286,7 @@ fn raw_uses_in(
                     true
                 } else {
                     let removed = push_shadow_whnf(params, whnf);
-                    let ok = raw_uses_in(cur, x, w, strict_map, whnf, result, ret_pair);
+                    let ok = raw_uses_in(cur, x, w, strict_map, unboxed, whnf, result, ret_pair);
                     pop_removed_whnf(removed, whnf);
                     ok
                 };
@@ -534,7 +1297,7 @@ fn raw_uses_in(
                     return true;
                 }
                 let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
-                let ok = raw_uses_in(body, x, w, strict_map, whnf, result, ret_pair);
+                let ok = raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair);
                 pop_removed_whnf(removed, whnf);
                 ok
             } else {
@@ -543,16 +1306,16 @@ fn raw_uses_in(
                 }
                 let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
                 let binds_ok = binds.iter().all(|(_, r)| match r {
-                    Core::Con(_, args) => args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, whnf)),
-                    other => raw_uses_in(other, x, w, strict_map, whnf, true, None),
+                    Core::Con(..) => raw_uses_atom(r, x, w, strict_map, unboxed, whnf),
+                    other => raw_uses_in(other, x, w, strict_map, unboxed, whnf, true, None),
                 });
-                let ok = binds_ok && raw_uses_in(body, x, w, strict_map, whnf, result, ret_pair);
+                let ok = binds_ok && raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair);
                 pop_removed_whnf(removed, whnf);
                 ok
             }
         }
         Core::Case(s, b, alts) => {
-            if !raw_uses_in(s, x, w, strict_map, whnf, false, None) {
+            if !raw_uses_in(s, x, w, strict_map, unboxed, whnf, false, None) {
                 return false;
             }
             if b == x {
@@ -560,17 +1323,17 @@ fn raw_uses_in(
             }
             let added = push_case_whnf(s, b, whnf);
             let ok = alts.iter().all(|a| match a {
-                Alt::Con(_, vars, body) => {
+                Alt::Con(con, vars, body) => {
                     if vars.iter().any(|v| v == x) {
                         return true;
                     }
-                    let removed = push_shadow_whnf(vars.iter().map(|v| v.as_str()), whnf);
-                    let ok = raw_uses_in(body, x, w, strict_map, whnf, result, ret_pair);
-                    pop_removed_whnf(removed, whnf);
+                    let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                    let ok = raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair);
+                    pop_con_alt_whnf(saved, whnf);
                     ok
                 }
                 Alt::Lit(_, body) | Alt::Default(body) => {
-                    raw_uses_in(body, x, w, strict_map, whnf, result, ret_pair)
+                    raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair)
                 }
             });
             pop_added_whnf(added, whnf);
@@ -583,35 +1346,35 @@ fn raw_uses_in(
                     if con == &pr.con && args.len() == 2 {
                         let f0 = if pr.raw0 != 0 {
                             matches!(&args[0], Core::Var(v) if v == x)
-                                || raw_uses_in(&args[0], x, w, strict_map, whnf, false, None)
+                                || raw_uses_in(&args[0], x, w, strict_map, unboxed, whnf, false, None)
                         } else {
-                            raw_uses_atom(&args[0], x, w, strict_map, whnf)
+                            raw_uses_atom(&args[0], x, w, strict_map, unboxed, whnf)
                         };
                         let f1 = if pr.raw1 != 0 {
                             matches!(&args[1], Core::Var(v) if v == x)
-                                || raw_uses_in(&args[1], x, w, strict_map, whnf, false, None)
+                                || raw_uses_in(&args[1], x, w, strict_map, unboxed, whnf, false, None)
                         } else {
-                            raw_uses_atom(&args[1], x, w, strict_map, whnf)
+                            raw_uses_atom(&args[1], x, w, strict_map, unboxed, whnf)
                         };
                         return f0 && f1;
                     }
                 }
             }
-            args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, whnf))
+            raw_uses_atom(e, x, w, strict_map, unboxed, whnf)
         }
         Core::Prim(p, args) => {
             if strict_integer_arity(p).is_some_and(|n| n == args.len()) {
                 args.iter().all(|a| !mentions(a, x))
             } else {
-                args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, whnf))
+                args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, unboxed, whnf))
             }
         }
     }
 }
 
-/// Whether `e` uses `x` as a number: an operand of an inline primitive, or the scrutinee of a
-/// case with number or character literal alternatives.
-fn numeric_use(e: &Core, x: &str) -> bool {
+/// Whether `e` uses `x` as a number: an operand of an inline primitive, the scrutinee of a
+/// case with number or character literal alternatives, or an unboxed constructor field.
+fn numeric_use(e: &Core, x: &str, unboxed: &UnboxedCons) -> bool {
     match e {
         Core::Prim(p, args)
             if args
@@ -627,17 +1390,31 @@ fn numeric_use(e: &Core, x: &str) -> bool {
         {
             true
         }
+        Core::Con(con, args) => {
+            if let Some(layout) = unboxed.get(con).filter(|l| l.arity == args.len()) {
+                if args
+                    .iter()
+                    .enumerate()
+                    .any(|(i, a)| layout.field_kinds[i] != 0 && matches!(a, Core::Var(v) if v == x))
+                {
+                    return true;
+                }
+            }
+            args.iter().any(|a| numeric_use(a, x, unboxed))
+        }
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
-        Core::App(f, a) => numeric_use(f, x) || numeric_use(a, x),
-        Core::Lam(_, b) => numeric_use(b, x),
-        Core::Let(binds, body) => binds.iter().any(|(_, r)| numeric_use(r, x)) || numeric_use(body, x),
+        Core::App(f, a) => numeric_use(f, x, unboxed) || numeric_use(a, x, unboxed),
+        Core::Lam(_, b) => numeric_use(b, x, unboxed),
+        Core::Let(binds, body) => {
+            binds.iter().any(|(_, r)| numeric_use(r, x, unboxed)) || numeric_use(body, x, unboxed)
+        }
         Core::Case(s, _, alts) => {
-            numeric_use(s, x)
+            numeric_use(s, x, unboxed)
                 || alts.iter().any(|a| match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => numeric_use(b, x),
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => numeric_use(b, x, unboxed),
                 })
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| numeric_use(a, x)),
+        Core::Prim(_, args) => args.iter().any(|a| numeric_use(a, x, unboxed)),
     }
 }
 
@@ -1062,10 +1839,11 @@ fn pair_returns(
                                         handled = true;
                                         unpack_callers.insert(g.clone());
                                         let entry = field_numeric_use.entry(g.clone()).or_insert([false, false]);
-                                        if vars[0] != vars[1] && numeric_use(rhs, &vars[0]) {
+                                        let no_unboxed = UnboxedCons::new();
+                                        if vars[0] != vars[1] && numeric_use(rhs, &vars[0], &no_unboxed) {
                                             entry[0] = true;
                                         }
-                                        if numeric_use(rhs, &vars[1]) {
+                                        if numeric_use(rhs, &vars[1], &no_unboxed) {
                                             entry[1] = true;
                                         }
                                         for a in args {
@@ -1677,10 +2455,15 @@ fn pair_returns(
 /// it (strict parameter) or no strict numeric parameter exists / the function is self-recursive
 /// (WHNF-guarded parameter, invoked only at call sites passing a guaranteed-WHNF argument).
 pub fn workers(binds: &[TopBind], numeric: &NumericParams) -> Workers {
-    workers_with_strict(binds, numeric).0
+    let unboxed = compute_unboxed_cons(binds, numeric);
+    workers_with_strict(binds, numeric, &unboxed).0
 }
 
-fn workers_with_strict(binds: &[TopBind], numeric: &NumericParams) -> (Workers, Workers) {
+fn workers_with_strict(
+    binds: &[TopBind],
+    numeric: &NumericParams,
+    unboxed: &UnboxedCons,
+) -> (Workers, Workers) {
     let mut w: Workers = HashMap::new();
     let mut strict_map: Workers = HashMap::new();
     let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = HashMap::new();
@@ -1704,7 +2487,9 @@ fn workers_with_strict(binds: &[TopBind], numeric: &NumericParams) -> (Workers, 
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                types.and_then(|t| t.get(i)).is_some_and(|k| *k != 0) && evaluated.contains(*p) && numeric_use(cur, p)
+                types.and_then(|t| t.get(i)).is_some_and(|k| *k != 0)
+                    && evaluated.contains(*p)
+                    && numeric_use(cur, p, unboxed)
             })
             .collect();
         let has_strict = strict_raw.iter().any(|r| *r);
@@ -1719,7 +2504,7 @@ fn workers_with_strict(binds: &[TopBind], numeric: &NumericParams) -> (Workers, 
             let whnf_raw: Vec<bool> = params
                 .iter()
                 .enumerate()
-                .map(|(i, p)| types.and_then(|t| t.get(i)).is_some_and(|k| *k != 0) && numeric_use(cur, p))
+                .map(|(i, p)| types.and_then(|t| t.get(i)).is_some_and(|k| *k != 0) && numeric_use(cur, p, unboxed))
                 .collect();
             if whnf_raw.iter().any(|r| *r) {
                 strict_map.insert(b.name.clone(), strict_raw);
@@ -1742,10 +2527,10 @@ fn workers_with_strict(binds: &[TopBind], numeric: &NumericParams) -> (Workers, 
             }
             for (i, p) in params.iter().enumerate() {
                 if raw[i]
-                    && !raw_uses(body, p, &w, &strict_map, &mut init_whnf)
+                    && !raw_uses(body, p, &w, &strict_map, unboxed, &mut init_whnf)
                     && !(mentions(body, &name)
                         && no_bad_raw_case(body, p)
-                        && has_unboxed_recursive_path(body, p, &name, &w, &strict_map, &mut init_whnf))
+                        && has_unboxed_recursive_path(body, p, &name, &w, &strict_map, unboxed, &mut init_whnf))
                 {
                     raw[i] = false;
                     changed = true;
@@ -1812,6 +2597,7 @@ fn has_self_raw_call(
     target: &str,
     w: &Workers,
     strict_map: &Workers,
+    unboxed: &UnboxedCons,
     whnf: &mut std::collections::HashSet<String>,
 ) -> bool {
     match e {
@@ -1822,37 +2608,39 @@ fn has_self_raw_call(
         Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
             if let Core::Var(v) = &args[0] {
                 let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
-                let ok = has_self_raw_call(&args[1], target, w, strict_map, whnf);
+                let ok = has_self_raw_call(&args[1], target, w, strict_map, unboxed, whnf);
                 if inserted {
                     whnf.remove(v.as_str());
                 }
                 ok
             } else {
-                has_self_raw_call(&args[1], target, w, strict_map, whnf)
+                has_self_raw_call(&args[1], target, w, strict_map, unboxed, whnf)
             }
         }
         Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-            has_self_raw_call(&args[0], target, w, strict_map, whnf)
+            has_self_raw_call(&args[0], target, w, strict_map, unboxed, whnf)
         }
         Core::Let(binds, body) => {
             let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
-            let ok = has_self_raw_call(body, target, w, strict_map, whnf);
+            let ok = has_self_raw_call(body, target, w, strict_map, unboxed, whnf);
             pop_removed_whnf(removed, whnf);
             ok
         }
         Core::Case(s, b, alts) => {
-            if has_self_raw_call(s, target, w, strict_map, whnf) {
+            if has_self_raw_call(s, target, w, strict_map, unboxed, whnf) {
                 return true;
             }
             let added = push_case_whnf(s, b, whnf);
             let ok = alts.iter().any(|a| match a {
-                Alt::Con(_, vars, body) => {
-                    let removed = push_shadow_whnf(vars.iter().map(|v| v.as_str()), whnf);
-                    let ok = has_self_raw_call(body, target, w, strict_map, whnf);
-                    pop_removed_whnf(removed, whnf);
+                Alt::Con(con, vars, body) => {
+                    let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                    let ok = has_self_raw_call(body, target, w, strict_map, unboxed, whnf);
+                    pop_con_alt_whnf(saved, whnf);
                     ok
                 }
-                Alt::Lit(_, body) | Alt::Default(body) => has_self_raw_call(body, target, w, strict_map, whnf),
+                Alt::Lit(_, body) | Alt::Default(body) => {
+                    has_self_raw_call(body, target, w, strict_map, unboxed, whnf)
+                }
             });
             pop_added_whnf(added, whnf);
             ok
@@ -1870,6 +2658,7 @@ fn has_unboxed_recursive_path(
     target: &str,
     w: &Workers,
     strict_map: &Workers,
+    unboxed: &UnboxedCons,
     whnf: &mut std::collections::HashSet<String>,
 ) -> bool {
     match e {
@@ -1879,17 +2668,17 @@ fn has_unboxed_recursive_path(
             }
             if let Core::Var(v) = &args[0] {
                 let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
-                let ok = has_unboxed_recursive_path(&args[1], x, target, w, strict_map, whnf);
+                let ok = has_unboxed_recursive_path(&args[1], x, target, w, strict_map, unboxed, whnf);
                 if inserted {
                     whnf.remove(v.as_str());
                 }
                 ok
             } else {
-                has_unboxed_recursive_path(&args[1], x, target, w, strict_map, whnf)
+                has_unboxed_recursive_path(&args[1], x, target, w, strict_map, unboxed, whnf)
             }
         }
         Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-            has_unboxed_recursive_path(&args[0], x, target, w, strict_map, whnf)
+            has_unboxed_recursive_path(&args[0], x, target, w, strict_map, unboxed, whnf)
         }
         Core::Let(binds, body) => {
             if binds.iter().any(|(n, _)| n == x) {
@@ -1910,7 +2699,7 @@ fn has_unboxed_recursive_path(
                     true
                 } else {
                     let removed = push_shadow_whnf(params, whnf);
-                    let ok = raw_uses_in(cur, x, w, strict_map, whnf, true, None);
+                    let ok = raw_uses_in(cur, x, w, strict_map, unboxed, whnf, true, None);
                     pop_removed_whnf(removed, whnf);
                     ok
                 };
@@ -1918,28 +2707,28 @@ fn has_unboxed_recursive_path(
                     return false;
                 }
                 let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
-                let ok = has_unboxed_recursive_path(body, x, target, w, strict_map, whnf);
+                let ok = has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf);
                 pop_removed_whnf(removed, whnf);
                 ok
             } else {
                 let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
                 let binds_ok = binds.iter().all(|(_, r)| match r {
-                    Core::Con(_, args) => args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, whnf)),
-                    other => raw_uses_in(other, x, w, strict_map, whnf, true, None),
+                    Core::Con(..) => raw_uses_atom(r, x, w, strict_map, unboxed, whnf),
+                    other => raw_uses_in(other, x, w, strict_map, unboxed, whnf, true, None),
                 });
                 let ok = binds_ok
                     && (binds.iter().any(|(_, r)| {
                         !matches!(r, Core::Var(_) | Core::Lit(_) | Core::Con(..))
-                            && numeric_use(r, x)
-                            && has_self_raw_call(r, target, w, strict_map, whnf)
-                    }) || has_unboxed_recursive_path(body, x, target, w, strict_map, whnf));
+                            && numeric_use(r, x, unboxed)
+                            && has_self_raw_call(r, target, w, strict_map, unboxed, whnf)
+                    }) || has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf));
                 pop_removed_whnf(removed, whnf);
                 ok
             }
         }
         Core::Case(s, b, alts) => {
             let scrut_is_x = matches!(&**s, Core::Var(v) if v == x);
-            if !scrut_is_x && !raw_uses_in(s, x, w, strict_map, whnf, false, None) {
+            if !scrut_is_x && !raw_uses_in(s, x, w, strict_map, unboxed, whnf, false, None) {
                 return false;
             }
             if b == x {
@@ -1947,32 +2736,32 @@ fn has_unboxed_recursive_path(
             }
             let added = push_case_whnf(s, b, whnf);
             let ok = alts.iter().any(|a| match a {
-                Alt::Con(_, vars, body) => {
+                Alt::Con(con, vars, body) => {
                     if scrut_is_x || vars.iter().any(|v| v == x) {
                         return false;
                     }
-                    let removed = push_shadow_whnf(vars.iter().map(|v| v.as_str()), whnf);
-                    let ok = (raw_uses_in(body, x, w, strict_map, whnf, true, None)
-                        && has_self_raw_call(body, target, w, strict_map, whnf))
-                        || has_unboxed_recursive_path(body, x, target, w, strict_map, whnf);
-                    pop_removed_whnf(removed, whnf);
+                    let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                    let ok = (raw_uses_in(body, x, w, strict_map, unboxed, whnf, true, None)
+                        && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
+                        || has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf);
+                    pop_con_alt_whnf(saved, whnf);
                     ok
                 }
                 Alt::Lit(l, body) => {
                     if scrut_is_x && (!matches!(l, Lit::Int(_) | Lit::Char(_)) || mentions(body, b)) {
                         return false;
                     }
-                    (raw_uses_in(body, x, w, strict_map, whnf, true, None)
-                        && has_self_raw_call(body, target, w, strict_map, whnf))
-                        || has_unboxed_recursive_path(body, x, target, w, strict_map, whnf)
+                    (raw_uses_in(body, x, w, strict_map, unboxed, whnf, true, None)
+                        && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
+                        || has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf)
                 }
                 Alt::Default(body) => {
                     if scrut_is_x && mentions(body, b) {
                         return false;
                     }
-                    (raw_uses_in(body, x, w, strict_map, whnf, true, None)
-                        && has_self_raw_call(body, target, w, strict_map, whnf))
-                        || has_unboxed_recursive_path(body, x, target, w, strict_map, whnf)
+                    (raw_uses_in(body, x, w, strict_map, unboxed, whnf, true, None)
+                        && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
+                        || has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf)
                 }
             });
             pop_added_whnf(added, whnf);
@@ -1980,9 +2769,9 @@ fn has_unboxed_recursive_path(
         }
         Core::Con(_, args) => args.iter().any(|a| {
             !matches!(a, Core::Var(_) | Core::Lit(_) | Core::Con(..))
-                && numeric_use(a, x)
-                && raw_uses_in(a, x, w, strict_map, whnf, true, None)
-                && has_self_raw_call(a, target, w, strict_map, whnf)
+                && numeric_use(a, x, unboxed)
+                && raw_uses_in(a, x, w, strict_map, unboxed, whnf, true, None)
+                && has_self_raw_call(a, target, w, strict_map, unboxed, whnf)
         }),
         _ => false,
     }
@@ -1999,6 +2788,8 @@ pub struct SGlobal {
 pub struct SProgram {
     pub globals: Vec<SGlobal>,
     pub index: HashMap<String, u32>,
+    /// Number of trailing unboxed raw words in constructors with unboxed strict primitive fields.
+    pub con_raw: HashMap<String, u32>,
 }
 
 /// The lowering state of one closure body being built.
@@ -2055,6 +2846,8 @@ pub struct Lowering {
     raw_returns: HashMap<String, u8>,
     /// The workers that return a 2-field constructor unboxed in `(%r14, %rax)` (see `pair_returns`).
     pair_returns: HashMap<String, PairRet>,
+    /// Data constructors with unboxed strict primitive fields.
+    unboxed_cons: UnboxedCons,
 }
 
 impl Body {
@@ -2089,11 +2882,16 @@ impl Lowering {
     pub fn program(binds: &[TopBind], numeric: &NumericParams) -> SProgram {
         let index: HashMap<String, u32> = binds.iter().enumerate().map(|(i, b)| (b.name.clone(), i as u32)).collect();
         let no_workers = std::env::var_os("HSC_NO_WORKERS").is_some();
+        let unboxed_cons = compute_unboxed_cons(binds, numeric);
         let (workers, worker_strict) = if no_workers {
             (HashMap::new(), HashMap::new())
         } else {
-            workers_with_strict(binds, numeric)
+            workers_with_strict(binds, numeric, &unboxed_cons)
         };
+        let con_raw: HashMap<String, u32> = unboxed_cons
+            .iter()
+            .map(|(k, v)| (k.clone(), v.raw_count))
+            .collect();
         let mut lw = Lowering {
             index: index.clone(),
             bodies: Vec::new(),
@@ -2103,6 +2901,7 @@ impl Lowering {
             numeric: numeric.clone(),
             raw_returns: HashMap::new(),
             pair_returns: HashMap::new(),
+            unboxed_cons,
         };
         if !no_workers {
             lw.raw_returns = raw_returns(binds, &lw.workers, &lw.worker_strict, numeric);
@@ -2149,7 +2948,7 @@ impl Lowering {
                 SGlobal { name: b.name.clone(), closure, worker }
             })
             .collect();
-        SProgram { globals, index }
+        SProgram { globals, index, con_raw }
     }
 
     /// The closure of a top-level or delayed expression: a lambda's parameters, or a thunk.
@@ -2669,6 +3468,7 @@ impl Lowering {
                                 binder,
                                 &self.workers,
                                 &self.worker_strict,
+                                &self.unboxed_cons,
                                 whnf,
                                 cur_ret_pair.as_ref(),
                             );
@@ -2690,7 +3490,7 @@ impl Lowering {
                     let b = self.bodies.last().expect("body");
                     (b.nslots, b.nraw)
                 };
-                let scrut = self.strict_in(scrut_core, if raw { Ctx::RawScrut } else { Ctx::Scrut });
+                let mut scrut = self.strict_in(scrut_core, if raw { Ctx::RawScrut } else { Ctx::Scrut });
                 let (scrut_top, scrut_raw_top) = {
                     let b = self.bodies.last_mut().expect("body");
                     let t = (b.nslots, b.nraw);
@@ -2698,8 +3498,23 @@ impl Lowering {
                     b.nraw = scrut_raw_base;
                     t
                 };
+                let mut box_scrut_wrap: Option<(u32, SBind)> = None;
                 let scrut_raw_slot = match &scrut {
-                    SExpr::Atom(Atom::Slot(r)) if r & RAW != 0 => Some(*r),
+                    SExpr::Atom(Atom::Slot(r)) if r & RAW != 0 => {
+                        let bad_raw_alt = alts.iter().any(|a| match a {
+                            Alt::Con(..) => true,
+                            Alt::Lit(l, _) => !matches!(l, Lit::Int(_) | Lit::Char(_)),
+                            Alt::Default(_) => false,
+                        });
+                        if bad_raw_alt {
+                            let tmp = self.bodies.last_mut().expect("body").fresh_slot();
+                            box_scrut_wrap = Some((tmp, SBind::BoxRaw(*r)));
+                            scrut = SExpr::Atom(Atom::Slot(tmp));
+                            None
+                        } else {
+                            Some(*r)
+                        }
+                    }
                     _ => None,
                 };
                 let needs_bslot = raw
@@ -2749,14 +3564,14 @@ impl Lowering {
                 );
                 let mut lowered = Vec::with_capacity(alts.len());
                 for (alt_idx, a) in alts.iter().enumerate() {
-                    let removed_alt_whnf = {
+                    let saved_alt_whnf = {
                         let b = self.bodies.last_mut().expect("body");
                         b.nslots = base;
                         b.nraw = raw_base;
-                        if let Alt::Con(_, vars, _) = a {
-                            push_shadow_whnf(vars.iter().map(|v| v.as_str()), &mut b.whnf)
+                        if let Alt::Con(con, vars, _) = a {
+                            push_con_alt_whnf(con, vars, &self.unboxed_cons, &mut b.whnf)
                         } else {
-                            Vec::new()
+                            (Vec::new(), Vec::new())
                         }
                     };
                     let lowered_alt = if can_fuse_bytes_read && alt_idx == 0 {
@@ -2774,6 +3589,7 @@ impl Lowering {
                                         &vars[1],
                                         &self.workers,
                                         &self.worker_strict,
+                                        &self.unboxed_cons,
                                         &mut self.bodies.last_mut().expect("body").whnf,
                                     );
                                 let s0 = if free_mentions(body, &vars[0]) {
@@ -2804,7 +3620,7 @@ impl Lowering {
                     };
                     lowered.push(lowered_alt);
                     let b = self.bodies.last_mut().expect("body");
-                    pop_removed_whnf(removed_alt_whnf, &mut b.whnf);
+                    pop_con_alt_whnf(saved_alt_whnf, &mut b.whnf);
                     top = top.max(b.nslots);
                     raw_top = raw_top.max(b.nraw);
                 }
@@ -2822,7 +3638,11 @@ impl Lowering {
                 }
                 b.nslots = top;
                 b.nraw = raw_top;
-                SExpr::Case(Box::new(scrut), bslot, lowered)
+                let case_expr = SExpr::Case(Box::new(scrut), bslot, lowered);
+                match box_scrut_wrap {
+                    Some(bind) => SExpr::Let(vec![bind], Box::new(case_expr)),
+                    None => case_expr,
+                }
             }
             Core::Con(name, args) => {
                 let ret_pair = if self.ctx() == Ctx::Tail {
@@ -2833,7 +3653,7 @@ impl Lowering {
                 } else {
                     None
                 };
-                if let Some(pr) = ret_pair.filter(|pr| pr.raw0 != 0 || pr.raw1 != 0) {
+                if let Some(pr) = ret_pair.as_ref().filter(|pr| pr.raw0 != 0 || pr.raw1 != 0) {
                     let kinds = [pr.raw0, pr.raw1];
                     let mut evals: Vec<(u32, SExpr)> = Vec::new();
                     let mut atoms: [Option<Atom>; 2] = [None, None];
@@ -2842,10 +3662,7 @@ impl Lowering {
                             continue;
                         }
                         let direct = match a {
-                            Core::Var(v) => match self.resolve(v) {
-                                at @ Atom::Slot(k) if k & RAW != 0 => Some(at),
-                                _ => None,
-                            },
+                            Core::Var(v) if self.is_direct_raw_var(v) => Some(self.resolve(v)),
                             Core::Lit(l @ (Lit::Int(_) | Lit::Char(_) | Lit::Double(_))) => {
                                 Some(Atom::Lit(slit(l)))
                             }
@@ -2873,6 +3690,48 @@ impl Lowering {
                         e = SExpr::Case(Box::new(scrut), slot, vec![SAlt::Default(e)]);
                     }
                     return e;
+                }
+                if ret_pair.is_none() {
+                    if let Some(layout) = self.unboxed_cons.get(name).filter(|l| l.arity == args.len()).cloned() {
+                        let mut evals: Vec<(u32, SExpr)> = Vec::new();
+                        let mut core_atoms: Vec<Option<Atom>> = vec![None; args.len()];
+                        for (i, a) in args.iter().enumerate() {
+                            let kind = layout.field_kinds[i];
+                            if kind == 0 {
+                                continue;
+                            }
+                            let direct = match a {
+                                Core::Var(v) if self.is_direct_raw_var(v) => Some(self.resolve(v)),
+                                Core::Lit(l @ (Lit::Int(_) | Lit::Char(_) | Lit::Double(_))) => {
+                                    Some(Atom::Lit(slit(l)))
+                                }
+                                _ => None,
+                            };
+                            match direct {
+                                Some(at) => core_atoms[i] = Some(at),
+                                None => {
+                                    let scrut = self.strict_in(a, Ctx::RawScrut);
+                                    let slot = self.bind_raw(&format!("u%{}", self.next_join), kind);
+                                    self.next_join += 1;
+                                    evals.push((slot, scrut));
+                                    core_atoms[i] = Some(Atom::Slot(slot));
+                                }
+                            }
+                        }
+                        let mark = self.pending_len();
+                        let resolved: Vec<Atom> = args
+                            .iter()
+                            .zip(core_atoms)
+                            .map(|(a, at)| at.unwrap_or_else(|| self.atom(a)))
+                            .collect();
+                        let phys_atoms: Vec<Atom> =
+                            layout.phys_to_core.iter().map(|&ci| resolved[ci].clone()).collect();
+                        let mut e = self.allocating(mark, SExpr::Con(name.clone(), phys_atoms));
+                        for (slot, scrut) in evals.into_iter().rev() {
+                            e = SExpr::Case(Box::new(scrut), slot, vec![SAlt::Default(e)]);
+                        }
+                        return e;
+                    }
                 }
                 let mark = self.pending_len();
                 let atoms = args.iter().map(|a| self.atom(a)).collect();
@@ -2969,6 +3828,60 @@ impl Lowering {
         }
     }
 
+    /// Whether `name` resolves to a raw slot in the current or an enclosing body (without mutating captures).
+    fn is_direct_raw_var(&self, name: &str) -> bool {
+        for b in self.bodies.iter().rev() {
+            if let Some(&s) = b.locals.get(name) {
+                return s & RAW != 0;
+            }
+            if b.raw_capture_index.contains_key(name) {
+                return true;
+            }
+            if b.capture_index.contains_key(name) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Lowers a lazy `Core::Con(con, args)` as `SBind::Con` if all unboxed raw fields are already
+    /// direct raw variables or numeric literals; returns `None` if evaluation/unboxing is required
+    /// (in which case callers lower it as a lazy `SBind::Closure` thunk).
+    fn try_direct_con_bind(&mut self, con: &str, args: &[Core]) -> Option<SBind> {
+        let Some(layout) = self.unboxed_cons.get(con).filter(|l| l.arity == args.len()).cloned() else {
+            let atoms: Vec<Atom> = args.iter().map(|a| self.atom(a)).collect();
+            return Some(SBind::Con(con.to_string(), atoms));
+        };
+        let all_raw_direct = args.iter().enumerate().all(|(i, a)| {
+            layout.field_kinds[i] == 0
+                || match a {
+                    Core::Var(v) => self.is_direct_raw_var(v),
+                    Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_)) => true,
+                    _ => false,
+                }
+        });
+        if !all_raw_direct {
+            return None;
+        }
+        let core_atoms: Vec<Atom> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if layout.field_kinds[i] != 0 {
+                    match a {
+                        Core::Var(v) => self.resolve(v),
+                        Core::Lit(l) => Atom::Lit(slit(l)),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    self.atom(a)
+                }
+            })
+            .collect();
+        let phys_atoms: Vec<Atom> = layout.phys_to_core.iter().map(|&ci| core_atoms[ci].clone()).collect();
+        Some(SBind::Con(con.to_string(), phys_atoms))
+    }
+
     /// Lowers the argument preparation and `SExpr::CallWorker` of an exact worker call, returning
     /// `(raw_arg_evals, pending_let_binds, call_worker)` so callers can wrap them outside an
     /// unpacking `SExpr::Case` for `PairRet` workers.
@@ -2990,10 +3903,7 @@ impl Lowering {
                 continue;
             }
             let direct = match a {
-                Core::Var(v) => match self.resolve(v) {
-                    at @ Atom::Slot(k) if k & RAW != 0 => Some(at),
-                    _ => None,
-                },
+                Core::Var(v) if self.is_direct_raw_var(v) => Some(self.resolve(v)),
                 Core::Lit(l @ (Lit::Int(_) | Lit::Char(_) | Lit::Double(_))) => Some(Atom::Lit(slit(l))),
                 _ => None,
             };
@@ -3072,11 +3982,12 @@ impl Lowering {
         let mut out = Vec::with_capacity(binds.len());
         for (slot, (_, rhs)) in slots.into_iter().zip(binds) {
             if let Core::Con(con, args) = rhs {
-                let atoms: Vec<Atom> = args.iter().map(|a| self.atom(a)).collect();
-                out.push((slot, SBind::Con(con.clone(), atoms)));
-            } else {
-                out.push((slot, SBind::Closure(self.closure_of(rhs))));
+                if let Some(bind) = self.try_direct_con_bind(con, args) {
+                    out.push((slot, bind));
+                    continue;
+                }
             }
+            out.push((slot, SBind::Closure(self.closure_of(rhs))));
         }
         let mut all: Vec<(u32, SBind)> = self.bodies.last_mut().expect("body").pending.drain(mark..).collect();
         all.extend(out);
@@ -3086,10 +3997,28 @@ impl Lowering {
     fn alt(&mut self, a: &Alt) -> SAlt {
         match a {
             Alt::Con(name, vars, body) => {
+                if let Some(layout) = self.unboxed_cons.get(name).filter(|l| l.arity == vars.len()).cloned() {
+                    let core_slots: Vec<u32> = vars
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            if !free_mentions(body, v) || vars[i + 1..].iter().any(|u| u == v) {
+                                UNUSED_SLOT
+                            } else if layout.field_kinds[i] != 0 {
+                                self.bind_raw(v, layout.field_kinds[i])
+                            } else {
+                                self.bind_local(v)
+                            }
+                        })
+                        .collect();
+                    let phys_slots: Vec<u32> = layout.phys_to_core.iter().map(|&ci| core_slots[ci]).collect();
+                    return SAlt::Con(name.clone(), phys_slots, self.strict(body));
+                }
                 let slots = vars
                     .iter()
-                    .map(|v| {
-                        if free_mentions(body, v) {
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if free_mentions(body, v) && !vars[i + 1..].iter().any(|u| u == v) {
                             self.bind_local(v)
                         } else {
                             UNUSED_SLOT
@@ -3128,10 +4057,16 @@ impl Lowering {
             Core::Lit(Lit::Integer(s)) if s.parse::<i64>().is_ok() => Atom::Lit(SLit::Integer(s.clone())),
             Core::Lit(Lit::Str(s)) if s.len() <= MAX_STATIC_STR_LEN => Atom::Lit(SLit::Str(s.clone())),
             Core::Con(con, args) => {
-                let atoms: Vec<Atom> = args.iter().map(|a| self.atom(a)).collect();
+                if let Some(bind) = self.try_direct_con_bind(con, args) {
+                    let b = self.bodies.last_mut().expect("body");
+                    let s = b.fresh_slot();
+                    b.pending.push((s, bind));
+                    return Atom::Slot(s);
+                }
+                let c = self.closure_of(e);
                 let b = self.bodies.last_mut().expect("body");
                 let s = b.fresh_slot();
-                b.pending.push((s, SBind::Con(con.clone(), atoms)));
+                b.pending.push((s, SBind::Closure(c)));
                 Atom::Slot(s)
             }
             other => {
@@ -5468,6 +6403,7 @@ mod raw_slot_tests {
             params: [("Test.eval".to_string(), vec![0, 0])].into_iter().collect(),
             results: HashMap::new(),
             monomorphic_ret: ["Test.eval".to_string()].into_iter().collect(),
+            strict_cons: HashMap::new(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, raw) = prog.globals[0].worker.as_ref().expect("Test.eval should get PairRet worker");
