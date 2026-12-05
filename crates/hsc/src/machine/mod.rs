@@ -593,15 +593,15 @@ impl Machine {
         }
         let cur = self.heap.surv_cur;
         let to_surv = (self.heap.surv_base(1 - cur), self.heap.nursery_max);
-        let n = self.rem_count();
-        let remembered: Vec<Word> = self.rem_buf[1..n].to_vec();
         let mut still_young = Vec::new();
         let words = self.heap.nursery_words;
         if !major {
+            // The mutator is stopped and the buffer is rebuilt only after collection returns.
+            let remembered = &self.rem_buf[1..self.rem_count()];
             // SAFETY: roots are live, writable slots outside the heap. The write barrier
             // recorded live old objects in the remembered set, and the mutator is stopped.
             let surv = unsafe {
-                gc::collect_minor(&mut self.heap, used, roots, &remembered, &mut still_young, &self.selectors)
+                gc::collect_minor(&mut self.heap, used, roots, remembered, &mut still_young, &self.selectors)
             };
             self.heap.surv_cur = 1 - cur;
             self.heap.surv_used = surv;
