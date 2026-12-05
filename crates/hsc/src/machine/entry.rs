@@ -133,7 +133,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 std::arch::global_asm!(
-    ".text",
+    ".section .text.hsc_run_on_stack,\"ax\",@progbits",
     ".p2align 4",
     ".globl hsc_run_on_stack",
     "hsc_run_on_stack:",
@@ -142,16 +142,20 @@ std::arch::global_asm!(
     "mov rsp, rdi",
     "and rsp, -16",
     "mov rdi, rsi",
-    "call {run_entry}",
+    "call rdx",
     "mov rsp, rbp",
     "pop rbp",
     "ret",
-    run_entry = sym hsc_run_entry,
+    ".previous",
 );
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 extern "C" {
-    fn hsc_run_on_stack(stack_top: usize, table: *const NativeTable) -> i32;
+    fn hsc_run_on_stack(
+        stack_top: usize,
+        table: *const NativeTable,
+        entry: extern "C" fn(*const NativeTable) -> i32,
+    ) -> i32;
 }
 
 #[cfg(all(unix, target_arch = "x86_64"))]
@@ -174,7 +178,7 @@ pub extern "C" fn hsc_native_main(table: *const NativeTable) -> i32 {
             if let Some(stack) = super::conc::CStack::new(size) {
                 // SAFETY: `stack` is a valid mmap'd stack with a guard page at its base, and
                 // `table` points to the program's static `NativeTable`.
-                let status = unsafe { hsc_run_on_stack(stack.top(), table) };
+                let status = unsafe { hsc_run_on_stack(stack.top(), table, hsc_run_entry) };
                 // Process exits immediately after `hsc_native_main`; skip munmap.
                 std::mem::forget(stack);
                 return status;
