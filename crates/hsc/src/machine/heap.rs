@@ -63,17 +63,17 @@ pub fn kind_of(h: Word) -> u8 {
 /// The number of words after the header.
 pub fn size_of(h: Word) -> u32 {
     let k = kind_of(h);
-    if k == kind::FUN || k == kind::THUNK {
+    if matches!(k, kind::CON | kind::FUN | kind::THUNK | kind::IND) {
         ((h >> 8) & 0xffff) as u32
     } else {
         ((h >> 8) & 0xff_ffff) as u32
     }
 }
 
-/// The number of trailing raw (non-pointer) free-variable words in a `FUN` or `THUNK` closure.
+/// The number of trailing raw (non-pointer) words in a `CON`, `FUN`, or `THUNK` object.
 pub fn raw_captures_of(h: Word) -> usize {
     let k = kind_of(h);
-    if k == kind::FUN || k == kind::THUNK {
+    if matches!(k, kind::CON | kind::FUN | kind::THUNK) {
         ((h >> 24) & 0x7f) as usize
     } else {
         0
@@ -95,7 +95,9 @@ pub fn total_words(h: Word) -> usize {
 pub fn pointer_fields(h: Word) -> (usize, usize) {
     let n = size_of(h) as usize;
     match kind_of(h) {
-        kind::CON | kind::ARRAY | kind::REF => (1, n),
+        // Boxed pointer fields come first, followed by `raw_captures_of(h)` trailing raw words.
+        kind::CON => (1, n.saturating_sub(raw_captures_of(h))),
+        kind::ARRAY | kind::REF => (1, n),
         // word 1 is the code entry (raw); boxed pointer captures come first, followed by
         // `raw_captures_of(h)` trailing raw words
         kind::FUN | kind::THUNK => (2, n.saturating_sub(1 + raw_captures_of(h))),
@@ -260,10 +262,26 @@ impl Region {
             if let Some(p) = p {
                 let base = (p + CHUNK_BYTES - 1) & !(CHUNK_BYTES - 1);
                 let blocks = want / BLOCK_BYTES;
+                // Allocate via `vec![0u8; blocks]` (`calloc` / lazy zero pages) and reinterpret
+                // as `Vec<AtomicU8>` (`AtomicU8` has the exact same layout and zero value as `u8`,
+                // `space::FREE == 0`).
+                const _: () = assert!(
+                    std::mem::size_of::<AtomicU8>() == std::mem::size_of::<u8>()
+                        && std::mem::align_of::<AtomicU8>() == std::mem::align_of::<u8>()
+                        && space::FREE == 0
+                );
+                let mut raw_flags = vec![0u8; blocks];
+                let flags = unsafe {
+                    let ptr = raw_flags.as_mut_ptr() as *mut AtomicU8;
+                    let len = raw_flags.len();
+                    let cap = raw_flags.capacity();
+                    std::mem::forget(raw_flags);
+                    Vec::from_raw_parts(ptr, len, cap)
+                };
                 return Region {
                     base: base as Word,
                     bytes: want as Word,
-                    flags: Arc::new((0..blocks).map(|_| AtomicU8::new(space::FREE)).collect()),
+                    flags: Arc::new(flags),
                     used: vec![0; blocks],
                     pin: vec![0; blocks],
                     free: std::collections::BTreeMap::new(),
@@ -347,6 +365,12 @@ impl Region {
     /// A group of `n` contiguous blocks (the lowest free run that fits, or fresh ones), given
     /// `flag`; its first block's count is `n`.
     pub fn alloc(&mut self, n: u32, flag: u8) -> u32 {
+        self.alloc_with_thp(n, flag, true)
+    }
+
+    /// Like `alloc`, optionally skipping default `MADV_HUGEPAGE` advice when the caller advises
+    /// subspaces individually.
+    pub fn alloc_with_thp(&mut self, n: u32, flag: u8, thp: bool) -> u32 {
         let found = if n == 1 {
             self.free.first_key_value().map(|(&s, _)| s)
         } else {
@@ -361,7 +385,7 @@ impl Region {
                 self.free_blocks -= n as usize;
                 s
             }
-            None => self.fresh(n),
+            None => self.fresh(n, thp),
         };
         self.set_flags(b, n, flag);
         self.used[b as usize] = n;
@@ -369,7 +393,7 @@ impl Region {
     }
 
     /// `n` blocks never handed out before, from whole chunks (the rest of the last chunk is free).
-    fn fresh(&mut self, n: u32) -> u32 {
+    fn fresh(&mut self, n: u32, thp: bool) -> u32 {
         let take = n.div_ceil(CHUNK_BLOCKS) * CHUNK_BLOCKS;
         if (self.top as usize + take as usize) * BLOCK_BYTES > self.bytes as usize {
             exhausted(&format!("{} MB reserved, all in use", self.bytes >> 20));
@@ -382,15 +406,17 @@ impl Region {
         // pass is mostly page faults. The first 2 MB of a large group and the first single chunk
         // stay on small pages, so a small program touching only a few KB does not pay a 2 MB
         // zero-fault.
-        if take > CHUNK_BLOCKS {
-            if take >= 3 * CHUNK_BLOCKS {
-                advise(lo + CHUNK_BYTES as Word, hi, MADV_HUGEPAGE);
+        if thp {
+            if take > CHUNK_BLOCKS {
+                if take >= 3 * CHUNK_BLOCKS {
+                    advise(lo + CHUNK_BYTES as Word, hi, MADV_HUGEPAGE);
+                }
+            } else {
+                if self.chunks > 0 {
+                    advise(lo, hi, MADV_HUGEPAGE);
+                }
+                self.chunks += 1;
             }
-        } else {
-            if self.chunks > 0 {
-                advise(lo, hi, MADV_HUGEPAGE);
-            }
-            self.chunks += 1;
         }
         if take > n {
             self.release(b + n, take - n);
@@ -533,6 +559,14 @@ pub struct Heap {
     pub direct_left: u32,
     /// The words reserved for the nursery (it grows up to this without moving).
     pub nursery_max: usize,
+    /// Words promoted to old space solely via the remembered set since the last major GC.
+    pub rem_promoted_since_major: usize,
+    /// Threshold of remembered-set-only promotions before requesting a major GC to clear dead old
+    /// objects causing generational nepotism; backs off when a triggered major GC finds mostly live
+    /// old-gen data.
+    pub nepotism_threshold: usize,
+    /// Set when remembered-set-only promotions suggest generational nepotism from dead old objects.
+    pub nepotism_major: bool,
 }
 
 impl Heap {
@@ -563,6 +597,9 @@ impl Heap {
             last_minor_work: 0,
             direct_left: 0,
             nursery_max: 0,
+            rem_promoted_since_major: 0,
+            nepotism_threshold: 1 << 18,
+            nepotism_major: false,
         }
     }
 
@@ -644,10 +681,21 @@ impl Heap {
         let max = max.div_ceil(BLOCK_WORDS) * BLOCK_WORDS;
         let max = max.min(cap);
         let per = (max / BLOCK_WORDS) as u32;
-        let b = self.region.alloc(3 * per, space::NURSERY);
+        let b = self.region.alloc_with_thp(3 * per, space::NURSERY, false);
         self.region.set_flags(b + per, per, space::SURV0);
         self.region.set_flags(b + 2 * per, per, space::SURV1);
-        self.nursery = self.region.addr(b);
+        let base = self.region.addr(b);
+        let sub_bytes = (max as Word) * 8;
+        if sub_bytes >= 3 * CHUNK_BYTES as Word {
+            // Keep the first 2 MB of nursery, surv0, and surv1 on 4 KB pages so small programs
+            // and small minor GCs never pay a 2 MB THP zero-fault.
+            for k in 0..3u64 {
+                let lo = base + k * sub_bytes + CHUNK_BYTES as Word;
+                let hi = base + (k + 1) * sub_bytes;
+                advise(lo, hi, MADV_HUGEPAGE);
+            }
+        }
+        self.nursery = base;
         self.young_words = 3 * max;
         self.nursery_max = max;
         self.nursery_words = words.min(max);

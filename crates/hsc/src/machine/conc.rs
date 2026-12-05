@@ -79,7 +79,7 @@ pub struct CStack {
 }
 
 impl CStack {
-    fn new(len: usize) -> Option<CStack> {
+    pub(super) fn new(len: usize) -> Option<CStack> {
         const PROT_RW: i32 = 3;
         const FLAGS: i32 = 0x02 | 0x20 | 0x4000 | 0x20000; // private, anonymous, no reserve, stack
         // SAFETY: a fresh anonymous mapping.
@@ -92,7 +92,7 @@ impl CStack {
         Some(CStack { base, len })
     }
 
-    fn top(&self) -> usize {
+    pub(super) fn top(&self) -> usize {
         self.base as usize + self.len
     }
 }
@@ -364,7 +364,9 @@ impl Ctx {
     #[inline]
     fn save_into(&mut self, m: &mut Machine) {
         // The barrier is the running thread's: other threads' stacks are walked whole.
-        m.disarm_clean();
+        if m.clean_slot != 0 {
+            m.disarm_clean();
+        }
         self.sp = m.sp;
         self.top = m.top;
         self.r1 = m.r1;
@@ -375,7 +377,9 @@ impl Ctx {
         self.stm_depth = m.stm_depth;
         self.stm_retry = m.stm_retry;
         self.resume = m.resume;
-        std::mem::swap(&mut self.resume_stack, &mut m.resume_stack);
+        if !m.resume_stack.is_empty() || !self.resume_stack.is_empty() {
+            std::mem::swap(&mut self.resume_stack, &mut m.resume_stack);
+        }
         if !m.saved_args.is_empty() {
             std::mem::swap(&mut self.saved_args, &mut m.saved_args);
             self.args_len = ARG_SLOTS;
@@ -383,7 +387,9 @@ impl Ctx {
         } else {
             let k = m.prim_nargs;
             self.args_len = k;
-            self.args[..k].copy_from_slice(&m.args[..k]);
+            if k > 0 {
+                self.args[..k].copy_from_slice(&m.args[..k]);
+            }
         }
         if !m.stm_log.is_empty() {
             std::mem::swap(&mut self.stm_log, &mut m.stm_log);
@@ -402,11 +408,15 @@ impl Ctx {
         m.stm_depth = self.stm_depth;
         m.stm_retry = self.stm_retry;
         m.resume = self.resume;
-        std::mem::swap(&mut m.resume_stack, &mut self.resume_stack);
+        if !self.resume_stack.is_empty() || !m.resume_stack.is_empty() {
+            std::mem::swap(&mut m.resume_stack, &mut self.resume_stack);
+        }
         m.tid = tid;
         let k = self.args_len;
         m.prim_nargs = k;
-        m.args[..k].copy_from_slice(&self.args[..k]);
+        if k > 0 {
+            m.args[..k].copy_from_slice(&self.args[..k]);
+        }
         if !self.saved_args.is_empty() {
             std::mem::swap(&mut m.saved_args, &mut self.saved_args);
         }
@@ -495,7 +505,7 @@ pub fn switch(mp: *mut Machine) {
             let me = (*mp).sched.current();
             let next = (*mp).sched.pick_next();
             if next != me {
-                let (from_sp, to) = {
+                let (me_coro, to) = {
                     let m = &mut *mp;
                     let me_coro: *mut Coro = m.coros.get_mut(me);
                     (*me_coro).ctx.save_into(m);
@@ -504,14 +514,13 @@ pub fn switch(mp: *mut Machine) {
                         Some(c) => c.sp,
                         None => panic!("internal: thread {next} has no coroutine"),
                     };
-                    (std::ptr::addr_of_mut!((*me_coro).sp), to)
+                    (me_coro, to)
                 };
-                hsc_coro_swap(from_sp, to);
+                hsc_coro_swap(std::ptr::addr_of_mut!((*me_coro).sp), to);
                 let m = &mut *mp;
                 if !m.coros.dead.is_empty() {
                     m.coros.dead.clear();
                 }
-                let me_coro: *mut Coro = m.coros.get_mut(me);
                 (*me_coro).suspended = false;
                 (*me_coro).ctx.restore_from(m, me);
             }
@@ -722,9 +731,9 @@ fn take_full(m: &mut Machine) -> Option<Word> {
     Some(v)
 }
 
-/// Puts into an empty `MVar` (argument 0): the waiting readers see the value, the first taker takes it.
-fn put_empty(m: &mut Machine, v: Word) {
-    let mv = m.args[0];
+/// Puts into an empty `MVar` `mv`: the waiting readers see the value, the first taker takes it.
+#[inline]
+fn put_empty_mv(m: &mut Machine, mv: Word, v: Word) {
     let key = key_of(m, mv);
     loop {
         match m.sched.pop_waiter(key) {
@@ -741,13 +750,19 @@ fn put_empty(m: &mut Machine, v: Word) {
     }
 }
 
-/// Waits in the queue of the `MVar` in argument 0. Answers the value handed over, or None with the
-/// exception raised in `exc`.
-fn wait(mp: *mut Machine, kind_: WaitKind, value: Option<Word>) -> Option<Word> {
+/// Puts into an empty `MVar` (argument 0): the waiting readers see the value, the first taker takes it.
+fn put_empty(m: &mut Machine, v: Word) {
+    let mv = m.args[0];
+    put_empty_mv(m, mv, v);
+}
+
+/// Waits in the queue of the `MVar` with queue key `key`. Answers the value handed over, or None
+/// with the exception raised in `exc`.
+#[inline]
+fn wait_key(mp: *mut Machine, key: u64, kind_: WaitKind, value: Option<Word>) -> Option<Word> {
     // SAFETY: the reference ends before `switch`.
     let blocked = unsafe {
         let m = &mut *mp;
-        let key = key_of(m, m.args[0]);
         m.sched.enqueue(key, kind_, value, kind_ == WaitKind::Reader)
     };
     if blocked {
@@ -759,6 +774,141 @@ fn wait(mp: *mut Machine, kind_: WaitKind, value: Option<Word>) -> Option<Word> 
         return None;
     }
     Some(m.sched.take_handoff().unwrap_or(0))
+}
+
+/// Waits in the queue of the `MVar` in argument 0. Answers the value handed over, or None with the
+/// exception raised in `exc`.
+fn wait(mp: *mut Machine, kind_: WaitKind, value: Option<Word>) -> Option<Word> {
+    // SAFETY: reading the queue key before blocking.
+    let key = unsafe {
+        let m = &*mp;
+        key_of(m, m.args[0])
+    };
+    wait_key(mp, key, kind_, value)
+}
+
+/// Direct native entry for `takeMVar#` when the caller immediately unpacks `(# s', v #)`:
+/// returns `v` directly (no `Builtin.(,)` pair allocation, no `prim_dispatch` lookup, and no
+/// `m.args`/`Ctx.args` traffic when `mv` is already an `MVAR` and no preemption is pending), or 0
+/// with an exception raised in `m.exc`.
+#[no_mangle]
+pub extern "C" fn hsc_take_mvar(mp: *mut Machine, mv: Word) -> Word {
+    if !PREEMPT.load(Ordering::Relaxed) {
+        // SAFETY: machine is owned by the running thread until `wait_key` switches.
+        let m = unsafe { &mut *mp };
+        if mv != 0 && heap::kind_of(m.heap_get(mv, 0)) == kind::MVAR {
+            let v = m.heap_get(mv, 1);
+            let key = key_of(m, mv);
+            if v != 0 {
+                m.heap_set(mv + 8, 0);
+                if m.sched.front_kind(key) == Some(WaitKind::Putter) {
+                    if let Some(w) = m.sched.pop_waiter(key) {
+                        m.heap_write(mv, 1, w.value.unwrap_or(0));
+                        m.sched.wake(w.thread, None);
+                    }
+                }
+                return v;
+            }
+            return wait_key(mp, key, WaitKind::Taker, None).unwrap_or(0);
+        }
+    }
+    // Preemption pending or `mv` is a thunk/indirection: root `mv` in `m.args[0]`.
+    let (saved0, prev_nargs) = unsafe {
+        let m = &mut *mp;
+        let s0 = m.args[0];
+        let prev = m.prim_nargs;
+        m.args[0] = mv;
+        m.prim_nargs = prev.max(1);
+        (s0, prev)
+    };
+    let r = if safe_point(mp) {
+        0
+    } else {
+        // SAFETY: this thread has the turn.
+        let m = unsafe { &mut *mp };
+        match force_mvar(m) {
+            None => 0,
+            Some(mv_now) => {
+                let v = m.heap_get(mv_now, 1);
+                let key = key_of(m, mv_now);
+                if v != 0 {
+                    m.heap_set(mv_now + 8, 0);
+                    if m.sched.front_kind(key) == Some(WaitKind::Putter) {
+                        if let Some(w) = m.sched.pop_waiter(key) {
+                            m.heap_write(mv_now, 1, w.value.unwrap_or(0));
+                            m.sched.wake(w.thread, None);
+                        }
+                    }
+                    v
+                } else {
+                    wait_key(mp, key, WaitKind::Taker, None).unwrap_or(0)
+                }
+            }
+        }
+    };
+    // SAFETY: restore caller's `m.args[0]` and `m.prim_nargs`.
+    unsafe {
+        let m = &mut *mp;
+        m.args[0] = saved0;
+        m.prim_nargs = prev_nargs;
+    }
+    r
+}
+
+/// Direct native entry for `putMVar#` when the caller ignores or statically materialises `()`:
+/// returns 1 on success, or 0 with an exception raised in `m.exc`.
+#[no_mangle]
+pub extern "C" fn hsc_put_mvar(mp: *mut Machine, mv: Word, val: Word) -> Word {
+    if !PREEMPT.load(Ordering::Relaxed) {
+        // SAFETY: machine is owned by the running thread until `wait_key` switches.
+        let m = unsafe { &mut *mp };
+        if mv != 0 && heap::kind_of(m.heap_get(mv, 0)) == kind::MVAR {
+            if m.heap_get(mv, 1) == 0 {
+                put_empty_mv(m, mv, val);
+                return 1;
+            }
+            let key = key_of(m, mv);
+            return wait_key(mp, key, WaitKind::Putter, Some(val)).is_some() as Word;
+        }
+    }
+    // Preemption pending or `mv` is a thunk/indirection: root `mv` and `val` in `m.args[0..2]`.
+    let (saved0, saved1, prev_nargs) = unsafe {
+        let m = &mut *mp;
+        let s0 = m.args[0];
+        let s1 = m.args[1];
+        let prev = m.prim_nargs;
+        m.args[0] = mv;
+        m.args[1] = val;
+        m.prim_nargs = prev.max(2);
+        (s0, s1, prev)
+    };
+    let ok = if safe_point(mp) {
+        false
+    } else {
+        // SAFETY: this thread has the turn.
+        let m = unsafe { &mut *mp };
+        match force_mvar(m) {
+            None => false,
+            Some(mv_now) => {
+                let v = m.args[1];
+                if m.heap_get(mv_now, 1) == 0 {
+                    put_empty_mv(m, mv_now, v);
+                    true
+                } else {
+                    let key = key_of(m, mv_now);
+                    wait_key(mp, key, WaitKind::Putter, Some(v)).is_some()
+                }
+            }
+        }
+    };
+    // SAFETY: restore caller's `m.args[0..2]` and `m.prim_nargs`.
+    unsafe {
+        let m = &mut *mp;
+        m.args[0] = saved0;
+        m.args[1] = saved1;
+        m.prim_nargs = prev_nargs;
+    }
+    ok as Word
 }
 
 fn triple(m: &mut Machine, flag: i64, v: Word) -> Word {

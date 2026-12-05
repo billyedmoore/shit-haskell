@@ -68,8 +68,6 @@ pub struct Cafs {
     loaded: bool,
     body_starts: Vec<Word>,
     rets: Vec<(Word, u32)>,
-    /// Collectable globals, by index.
-    pub coll: Vec<bool>,
     /// Code address -> set id + 1 (0: empty entry), used on the serial path.
     cache: Vec<(Word, u32)>,
     /// This collection: the globals kept, and the sets already expanded (atomic for lock-free
@@ -91,14 +89,28 @@ impl Cafs {
     /// anything but "0").
     pub fn new(raw: Raw) -> Cafs {
         let keep = std::env::var("HSC_KEEP_CAFS").is_ok_and(|v| v != "0");
-        let coll: Vec<bool> = (0..raw.nglobals)
+        let any_coll = if keep || raw.coll.is_null() || raw.nglobals == 0 {
+            false
+        } else {
+            let nbytes = raw.nglobals.div_ceil(8);
             // SAFETY: the bitmap has a bit per global (codegen `hsc_caf_coll`).
-            .map(|i| !raw.coll.is_null() && unsafe { *raw.coll.add(i / 8) } & (1 << (i % 8)) != 0)
-            .collect();
-        let on = !keep && coll.iter().any(|&c| c);
+            unsafe { std::slice::from_raw_parts(raw.coll, nbytes) }.iter().any(|&b| b != 0)
+        };
+        let on = !keep && any_coll;
         let trace = std::env::var_os("HSC_CAF_TRACE").map(|_| Vec::new());
         let poison = std::env::var_os("HSC_CAF_POISON").is_some();
-        Cafs { on, raw: Some(raw), coll, trace, poison, ..Cafs::default() }
+        Cafs { on, raw: Some(raw), trace, poison, ..Cafs::default() }
+    }
+
+    /// Whether global `i` is collectable (reads the `.rodata` bitmap directly).
+    #[inline(always)]
+    pub fn is_collectable(&self, i: usize) -> bool {
+        let Some(r) = self.raw else { return false };
+        if r.coll.is_null() || i >= r.nglobals {
+            return false;
+        }
+        // SAFETY: `r.coll` has a bit per global for `0..r.nglobals`.
+        unsafe { *r.coll.add(i / 8) & (1 << (i % 8)) != 0 }
     }
 
     fn load(&mut self) {
@@ -190,7 +202,7 @@ impl Cafs {
         let [off, len] = unsafe { *r.sets.add(id as usize) };
         for k in 0..len as usize {
             let g = unsafe { *r.pool.add(off as usize + k) } as usize;
-            if g < self.live.len() && self.coll[g] && !self.live[g].load(Relaxed) {
+            if g < self.live.len() && self.is_collectable(g) && !self.live[g].load(Relaxed) {
                 self.live[g].store(true, Relaxed);
                 if let Some(t) = self.trace.as_mut() {
                     t.push((g, code));
@@ -229,7 +241,7 @@ impl Cafs {
         let [off, len] = unsafe { *r.sets.add(id as usize) };
         for k in 0..len as usize {
             let g = unsafe { *r.pool.add(off as usize + k) } as usize;
-            if g < self.live.len() && self.coll[g] {
+            if g < self.live.len() && self.is_collectable(g) {
                 let l = &self.live[g];
                 if !l.load(Relaxed) && !l.swap(true, Relaxed) {
                     // SAFETY: the globals table has a slot per global.
@@ -246,7 +258,7 @@ impl Cafs {
 
         let base = r.globals as usize;
         for g in 0..r.nglobals {
-            if !self.coll[g] {
+            if !self.is_collectable(g) {
                 continue;
             }
             if self.live[g].load(Relaxed) {

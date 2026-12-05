@@ -52,7 +52,8 @@ pub(super) fn int_arg(m: &mut Machine, k: usize) -> Option<i64> {
 fn unbox(m: &mut Machine, v: Word) -> Option<Word> {
     let mut v = v;
     loop {
-        if heap::kind_of(m.heap_get(v, 0)) != kind::CON || heap::size_of(m.heap_get(v, 0)) != 1 {
+        let h = m.heap_get(v, 0);
+        if heap::kind_of(h) != kind::CON || heap::size_of(h) != 1 || heap::raw_captures_of(h) != 0 {
             return Some(v);
         }
         let inner = m.heap_get(v, 1);
@@ -167,7 +168,13 @@ fn generic_call_at(
         let h = m.heap_get(v, 0);
         match class {
             'd' | 'f' => {
-                let x = if heap::kind_of(h) == kind::DOUBLE { f64::from_bits(m.heap_get(v, 1)) } else { m.heap_get(v, 1) as i64 as f64 };
+                let x = if heap::kind_of(h) == kind::DOUBLE
+                    || (heap::kind_of(h) == kind::CON && heap::size_of(h) == 1 && heap::raw_captures_of(h) == 1)
+                {
+                    f64::from_bits(m.heap_get(v, 1))
+                } else {
+                    m.heap_get(v, 1) as i64 as f64
+                };
                 if nf < floats.len() {
                     floats[nf] = if class == 'f' { crate::ccall::float_arg(x) } else { x };
                     nf += 1;
@@ -177,7 +184,7 @@ fn generic_call_at(
                 let w = match heap::kind_of(h) {
                 kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as u64,
                 kind::BYTES => v + 8,
-                kind::CON => {
+                kind::CON if heap::raw_captures_of(h) == 0 => {
                     // Bool: True is the second constructor.
                     (m.con_name(v) == "GHC.Types.True") as u64
                 }

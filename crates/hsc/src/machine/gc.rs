@@ -203,6 +203,7 @@ unsafe fn collect_major(
     mut caf: Option<CafRun<'_>>,
 ) {
     let start = stats().then(std::time::Instant::now);
+    let old_before_major = heap.old_live_words();
     // The old blocks, large objects and pinned blocks become the from-space.
     let from = std::mem::take(&mut heap.old);
     for &b in &from {
@@ -311,9 +312,16 @@ unsafe fn collect_major(
     heap.region.release_all(dead);
     heap.pinned_since_gc = 0;
     let live = heap.old_live_words();
+    let was_nepotism = std::mem::take(&mut heap.nepotism_major);
     heap.last_live = live;
     heap.last_minor_work = 0;
+    heap.rem_promoted_since_major = 0;
     heap.old_target = live.saturating_mul(factor()).max(heap.min_old);
+    if was_nepotism && 2 * live >= old_before_major {
+        heap.nepotism_threshold = heap.nepotism_threshold.saturating_mul(2).max(heap.old_target);
+    } else {
+        heap.nepotism_threshold = (1 << 18).max(live.saturating_mul(2));
+    }
     // The next cycle needs at most its growth and a copy of the live data: free blocks beyond
     // that are given back.
     heap.region.trim(heap.old_target / BLOCK_WORDS);
@@ -387,13 +395,13 @@ unsafe fn collect_minor_with_workers(
     // Approximate the promotions from the old space footprint without walking blocks.
     let old_words = |h: &Heap| h.old_words() - ((h.old_lim - h.old_free) / 8) as usize;
     let old_before = old_words(heap);
-    let (surv, workers) = pool::run(workers, |team| {
+    let (surv, workers, rem_promoted) = pool::run(workers, |team| {
         let actual = team.len();
         if actual > 1 {
             let young = parallel::Young { survivor: surv, bounds: young, remembered };
             let result = parallel::copy::<true>(heap, roots, &[], route, minor, selectors, young, &team, None);
             still_young.extend(result.remembered);
-            return (result.words, actual);
+            return (result.words, actual, 0usize);
         }
         let mut c = Copier::new(heap, route, minor, surv, selectors);
         for &r in roots {
@@ -403,26 +411,43 @@ unsafe fn collect_minor_with_workers(
                 *r = new;
             }
         }
-        // The remembered objects are old: what they reach is promoted eagerly.
-        c.force_old = true;
-        for &obj in remembered {
-            let o = obj as *mut Word;
-            if c.scan_object::<true, true>(o, *o, young) {
-                still_young.push(obj);
+        // The remembered objects are old: what they reach is promoted eagerly. Drain the old
+        // scan queue right after scanning `remembered` so we can measure how many words were
+        // promoted through old-gen references (generational nepotism) without perturbing
+        // root-evacuation aging order.
+        let rem_promoted = if remembered.is_empty() {
+            0
+        } else {
+            let old_before_rem = c.heap.old_words() - ((c.old_lim - c.old_free) / 8) as usize;
+            c.force_old = true;
+            for &obj in remembered {
+                let o = obj as *mut Word;
+                if c.scan_object::<true, true>(o, *o, young) {
+                    still_young.push(obj);
+                }
             }
-        }
+            c.scan_old::<true>(still_young, young);
+            let old_after_rem = c.heap.old_words() - ((c.old_lim - c.old_free) / 8) as usize;
+            old_after_rem.saturating_sub(old_before_rem)
+        };
         c.scan::<true>(still_young, young);
         let words = ((c.surv_free - to) / 8) as usize;
         c.finish();
-        (words, actual)
+        (words, actual, rem_promoted)
     });
     heap.last_minor_work = surv + old_words(heap).saturating_sub(old_before);
     heap.minor_collections += 1;
+    if remembered.len() >= 256 {
+        heap.rem_promoted_since_major = heap.rem_promoted_since_major.saturating_add(rem_promoted);
+        if heap.rem_promoted_since_major >= heap.nepotism_threshold {
+            heap.nepotism_major = true;
+        }
+    }
     // When most of the nursery survives (a program building a large structure), ageing it in
     // the survivor space only copies it twice: the next collection promotes it directly.
     if direct {
         heap.direct_left -= 1;
-    } else if 2 * surv > used {
+    } else if 2 * surv > used && used >= (1 << 20) {
         heap.direct_left = 1;
     }
     if let Some(start) = start {
@@ -722,39 +747,8 @@ impl<'a> Copier<'a> {
                 self.surv_scan += (heap::total_words(h) as Word) * 8;
             }
             // What old objects reach is promoted.
-            self.force_old = true;
-            loop {
-                let (i, mut p) = self.scan_at;
-                if i >= self.heap.old.len() {
-                    break;
-                }
-                if p == 0 {
-                    p = self.heap.region.addr(self.heap.old[i]);
-                }
-                loop {
-                    let last = i + 1 == self.heap.old.len();
-                    let end = if last {
-                        self.old_free
-                    } else {
-                        let b = self.heap.old[i];
-                        self.heap.region.addr(b) + (self.heap.region.used[b as usize] as Word) * 8
-                    };
-                    if p >= end {
-                        break;
-                    }
-                    progressed = true;
-                    let obj = p as *mut Word;
-                    let h = *obj;
-                    if self.scan_object::<MINOR, MINOR>(obj, h, young) {
-                        still_young.push(p);
-                    }
-                    p += (heap::total_words(h) as Word) * 8;
-                }
-                if i + 1 == self.heap.old.len() {
-                    self.scan_at = (i, p);
-                    break;
-                }
-                self.scan_at = (i + 1, 0);
+            if self.scan_old::<MINOR>(still_young, young) {
+                progressed = true;
             }
             while let Some(p) = self.large_todo.pop() {
                 progressed = true;
@@ -767,6 +761,49 @@ impl<'a> Copier<'a> {
                 break;
             }
         }
+    }
+
+    unsafe fn scan_old<const MINOR: bool>(
+        &mut self,
+        still_young: &mut Vec<Word>,
+        young: (Word, Word),
+    ) -> bool {
+        let mut progressed = false;
+        self.force_old = true;
+        loop {
+            let (i, mut p) = self.scan_at;
+            if i >= self.heap.old.len() {
+                break;
+            }
+            if p == 0 {
+                p = self.heap.region.addr(self.heap.old[i]);
+            }
+            loop {
+                let last = i + 1 == self.heap.old.len();
+                let end = if last {
+                    self.old_free
+                } else {
+                    let b = self.heap.old[i];
+                    self.heap.region.addr(b) + (self.heap.region.used[b as usize] as Word) * 8
+                };
+                if p >= end {
+                    break;
+                }
+                progressed = true;
+                let obj = p as *mut Word;
+                let h = *obj;
+                if self.scan_object::<MINOR, MINOR>(obj, h, young) {
+                    still_young.push(p);
+                }
+                p += (heap::total_words(h) as Word) * 8;
+            }
+            if i + 1 == self.heap.old.len() {
+                self.scan_at = (i, p);
+                break;
+            }
+            self.scan_at = (i + 1, 0);
+        }
+        progressed
     }
 
     /// Short-circuits a chain of selector thunks (bounded depth, cycle-safe) when each thunk's
@@ -801,7 +838,7 @@ impl<'a> Copier<'a> {
                 if sk == kind::CON
                     && heap::aux_of(sh) == con_id
                     && field_word >= 1
-                    && field_word <= heap::size_of(sh)
+                    && field_word <= heap::size_of(sh).saturating_sub(heap::raw_captures_of(sh) as u32)
                 {
                     matched = Some(*sp.add(field_word as usize));
                 }

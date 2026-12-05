@@ -252,9 +252,14 @@ pub(crate) fn extract_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool
             continue;
         }
         let mut forced = HashSet::new();
-        while let Core::Case(s, _, alts) = cur {
+        let mut alias: HashMap<&str, &str> = HashMap::new();
+        while let Core::Case(s, binder, alts) = cur {
             let (Core::Var(v), [Alt::Default(next)]) = (&**s, &alts[..]) else { break };
-            forced.insert(v.as_str());
+            let orig = alias.get(v.as_str()).copied().unwrap_or(v.as_str());
+            forced.insert(orig);
+            if !binder.is_empty() {
+                alias.insert(binder.as_str(), orig);
+            }
             cur = next;
         }
         if forced.is_empty() {
@@ -264,7 +269,9 @@ pub(crate) fn extract_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool
         if con != &b.name || args.len() != params.len() {
             continue;
         }
-        if args.iter().zip(&params).all(|(a, p)| matches!(a, Core::Var(v) if v == p)) {
+        if args.iter().zip(&params).all(|(a, &p)| {
+            matches!(a, Core::Var(v) if alias.get(v.as_str()).copied().unwrap_or(v.as_str()) == p)
+        }) {
             let flags: Vec<bool> = params.iter().map(|p| forced.contains(p)).collect();
             if flags.iter().any(|&f| f) {
                 out.insert(b.name.clone(), flags);
@@ -2794,6 +2801,144 @@ fn expand_by_one(rhs: &Core, f: &str, globals: &HashMap<String, usize>, local: &
     (k >= 1 && k != BOTTOM).then_some(n)
 }
 
+/// Local call-arity analysis: when a single-binding local function `f` of arity `n >= 1` is called
+/// with at least `n + 1` arguments at every external use in `let_body`, and inside its own RHS
+/// every recursive call is either at arity `>= n + 1` or bound to a tail-position one-shot
+/// continuation called with `>= 1` argument under at most one return-lambda (the fused `foldl'`
+/// / CPS pattern), eta-expanding `f` to `n + 1` never shares a partial application or duplicates
+/// work.
+fn call_arity_expand_by_one(rhs: &Core, f: &str, let_body: &Core) -> Option<usize> {
+    let (ps, rhs_body) = params(rhs);
+    let n = ps.len();
+    if n == 0 || !mentions(let_body, f) {
+        return None;
+    }
+    fn no_conts(e: &Core, conts: &HashSet<&str>) -> bool {
+        if conts.is_empty() {
+            return true;
+        }
+        match e {
+            Core::Var(v) => !conts.contains(v.as_str()),
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::App(f, a) => no_conts(f, conts) && no_conts(a, conts),
+            Core::Lam(_, b) => no_conts(b, conts),
+            Core::Let(bs, b) => bs.iter().all(|(_, r)| no_conts(r, conts)) && no_conts(b, conts),
+            Core::Case(s, _, alts) => {
+                no_conts(s, conts)
+                    && alts.iter().all(|a| match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => no_conts(b, conts),
+                    })
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| no_conts(a, conts)),
+        }
+    }
+    fn all_calls_at_least(e: &Core, f: &str, min_arity: usize) -> bool {
+        match e {
+            Core::Var(v) => v != f,
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::App(..) => {
+                let mut args = Vec::new();
+                let mut h = e;
+                while let Core::App(g, a) = h {
+                    args.push(&**a);
+                    h = g;
+                }
+                let head_ok = match h {
+                    Core::Var(v) if v == f => args.len() >= min_arity,
+                    _ => all_calls_at_least(h, f, min_arity),
+                };
+                head_ok && args.iter().all(|a| all_calls_at_least(a, f, min_arity))
+            }
+            Core::Lam(_, b) => all_calls_at_least(b, f, min_arity),
+            Core::Let(bs, b) => {
+                bs.iter().all(|(_, r)| all_calls_at_least(r, f, min_arity)) && all_calls_at_least(b, f, min_arity)
+            }
+            Core::Case(s, _, alts) => {
+                all_calls_at_least(s, f, min_arity)
+                    && alts.iter().all(|a| match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => all_calls_at_least(b, f, min_arity),
+                    })
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| all_calls_at_least(a, f, min_arity)),
+        }
+    }
+    fn is_exact_call(e: &Core, f: &str, n: usize, conts: &HashSet<&str>) -> bool {
+        let mut args = Vec::new();
+        let mut h = e;
+        while let Core::App(g, a) = h {
+            args.push(&**a);
+            h = g;
+        }
+        matches!(h, Core::Var(v) if v == f)
+            && args.len() == n
+            && args.iter().all(|a| no_conts(a, conts) && all_calls_at_least(a, f, n + 1))
+    }
+    fn check_rhs<'a>(e: &'a Core, f: &str, n: usize, conts: &mut HashSet<&'a str>, can_peel_lam: bool) -> bool {
+        match e {
+            Core::Var(v) => v != f && !conts.contains(v.as_str()),
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::Lam(_, b) => {
+                if can_peel_lam {
+                    check_rhs(b, f, n, conts, false)
+                } else {
+                    no_conts(b, conts) && all_calls_at_least(b, f, n + 1)
+                }
+            }
+            Core::Case(s, _, alts) => {
+                no_conts(s, conts)
+                    && all_calls_at_least(s, f, n + 1)
+                    && alts.iter().all(|a| {
+                        let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                        check_rhs(b, f, n, conts, can_peel_lam)
+                    })
+            }
+            Core::Let(bs, body) => {
+                if can_peel_lam && bs.len() == 1 && is_exact_call(&bs[0].1, f, n, conts) {
+                    let k = bs[0].0.as_str();
+                    let inserted = conts.insert(k);
+                    let ok = check_rhs(body, f, n, conts, true);
+                    if inserted {
+                        conts.remove(k);
+                    }
+                    ok
+                } else {
+                    bs.iter().all(|(_, r)| no_conts(r, conts) && all_calls_at_least(r, f, n + 1))
+                        && check_rhs(body, f, n, conts, can_peel_lam)
+                }
+            }
+            Core::App(..) => {
+                if can_peel_lam {
+                    if let Some(Core::Lam(_, b)) = one_shot_lambda(e) {
+                        return check_rhs(b, f, n, conts, false);
+                    }
+                }
+                let mut args = Vec::new();
+                let mut h = e;
+                while let Core::App(g, a) = h {
+                    args.push(&**a);
+                    h = g;
+                }
+                if !args.iter().all(|a| no_conts(a, conts) && all_calls_at_least(a, f, n + 1)) {
+                    return false;
+                }
+                match h {
+                    Core::Var(v) if v == f => args.len() >= n + 1,
+                    Core::Var(v) if conts.contains(v.as_str()) => !args.is_empty(),
+                    _ => no_conts(h, conts) && all_calls_at_least(h, f, n + 1),
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                args.iter().all(|a| no_conts(a, conts) && all_calls_at_least(a, f, n + 1))
+            }
+        }
+    }
+    if !all_calls_at_least(let_body, f, n + 1) {
+        return None;
+    }
+    let mut conts = HashSet::new();
+    check_rhs(rhs_body, f, n, &mut conts, true).then_some(n)
+}
+
 /// `\xs -> body` (through `oneShot` markers) as `\xs -> \e -> body e`.
 fn add_param(rhs: &mut Core, fresh: &mut u64) {
     let mut cur = rhs;
@@ -2869,8 +3014,11 @@ fn eta_locals(c: &mut Core, globals: &HashMap<String, usize>, calls: &HashMap<St
                     local.insert(x.clone(), n);
                 }
             }
+            let single = binds.len() == 1;
             for (x, r) in binds.iter_mut() {
-                if let Some(n) = expand_by_one(r, x, globals, local) {
+                if let Some(n) = expand_by_one(r, x, globals, local)
+                    .or_else(|| single.then(|| call_arity_expand_by_one(r, x, body)).flatten())
+                {
                     local.insert(x.clone(), n + 1);
                     add_param(r, fresh);
                 }
@@ -3061,7 +3209,7 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &HashMap<Strin
         Core::Case(s, _, alts) => {
             let cheap = match &**s {
                 Core::Var(_) => true,
-                Core::Prim(p, args) => is_total_prim(p, args),
+                Core::Prim(p, args) => is_cheap_arity_prim(p, args),
                 _ => false,
             };
             if !cheap {
@@ -4362,6 +4510,10 @@ impl Simp<'_> {
                             self.changed = true;
                         }
                     }
+                    if let Some(xs) = is_list_identity_loop(name, rhs) {
+                        *rhs = Core::Lam(xs.clone(), Box::new(Core::Var(xs)));
+                        self.changed = true;
+                    }
                 }
                 for (name, rhs) in &kept {
                     if let Core::Con(con, args) = rhs {
@@ -5638,7 +5790,16 @@ impl Simp<'_> {
                 None => break,
             }
         }
-        if target == "GHC.Internal.Base.foldr" && !self.rules.by_head.contains_key(g) {
+        if matches!(
+            target,
+            "GHC.Internal.Base.foldr"
+                | "GHC.Internal.List.length"
+                | "GHC.Internal.List.foldl'"
+                | "GHC.Internal.List.foldl"
+                | "GHC.Internal.List.null"
+                | "GHC.Internal.List.elem"
+        ) && !self.rules.by_head.contains_key(g)
+        {
             g = target;
         }
         // "foldr/literal" (arguments are already simplified, so a single-use list binding has
@@ -5667,6 +5828,36 @@ impl Simp<'_> {
                 }
                 if std::env::var_os("HSC_DEBUG_RULES").is_some() {
                     eprintln!("rule foldr/literal fired in {}", self.this);
+                }
+                *c = out;
+                self.rule_budget -= 1;
+                return true;
+            }
+        }
+        // `xs ++ []` == `xs` and `[] ++ ys` == `ys` (coinductively exact on all finite, infinite,
+        // and partial lists, avoiding redundant list-copying thunks such as the tail of `concatMap`).
+        if target == "GHC.Internal.Base.++" && args.len() >= 2 {
+            let is_nil = |e: &Core| match e {
+                Core::Con(k, fs) if k == "Builtin.[]" && fs.is_empty() => true,
+                Core::Lit(Lit::Str(s)) if s.is_empty() => true,
+                Core::Var(v) => {
+                    matches!(
+                        self.known.get(v.as_str()).or_else(|| self.local_known.get(v.as_str())),
+                        Some((k, fs)) if k == "Builtin.[]" && fs.is_empty()
+                    ) || matches!(self.literals.get(v.as_str()), Some(Lit::Str(s)) if s.is_empty())
+                }
+                _ => false,
+            };
+            let replacement = if is_nil(args[1]) {
+                Some(args[0].clone())
+            } else if is_nil(args[0]) {
+                Some(args[1].clone())
+            } else {
+                None
+            };
+            if let Some(mut out) = replacement {
+                for a in args.iter().skip(2) {
+                    out = Core::App(Box::new(out), Box::new((*a).clone()));
                 }
                 *c = out;
                 self.rule_budget -= 1;
@@ -7180,6 +7371,54 @@ const USED_ONLY_IN_BOTTOM_FUEL: usize = 4096;
 /// The longest explicit list "foldr/literal" unrolls.
 const FOLDR_LITERAL_MAX: usize = 8;
 
+/// Recognizes a self-recursive list-copying identity loop:
+/// `name = \xs -> case xs of { Builtin.[] -> []; Builtin.: x xs' -> x : name xs'; [_ -> bottom] }`,
+/// returning `Some(xs)` when `name` is coinductively identical to `\xs -> xs`.
+fn is_list_identity_loop(name: &str, rhs: &Core) -> Option<String> {
+    let Core::Lam(xs, body) = rhs else { return None };
+    let Core::Case(scrut, _, alts) = body.as_ref() else { return None };
+    if !matches!(scrut.as_ref(), Core::Var(v) if v == xs) {
+        return None;
+    }
+    let mut saw_nil = false;
+    let mut saw_cons = false;
+    for alt in alts {
+        match alt {
+            Alt::Con(c, fs, b) if c == "Builtin.[]" && fs.is_empty() => {
+                let nil_body = matches!(b, Core::Con(k, args) if k == "Builtin.[]" && args.is_empty())
+                    || matches!(b, Core::Lit(Lit::Str(s)) if s.is_empty());
+                if !nil_body {
+                    return None;
+                }
+                saw_nil = true;
+            }
+            Alt::Con(c, fs, b) if c == "Builtin.:" && fs.len() == 2 => {
+                let (x, xs_tail) = (&fs[0], &fs[1]);
+                if x == xs_tail || x == name || xs_tail == name {
+                    return None;
+                }
+                let Core::Con(k, args) = b else { return None };
+                if k != "Builtin.:" || args.len() != 2 {
+                    return None;
+                }
+                let head_ok = matches!(&args[0], Core::Var(v) if v == x);
+                let tail_ok = matches!(
+                    &args[1],
+                    Core::App(f, a) if matches!(f.as_ref(), Core::Var(fv) if fv == name)
+                        && matches!(a.as_ref(), Core::Var(av) if av == xs_tail)
+                );
+                if !(head_ok && tail_ok) {
+                    return None;
+                }
+                saw_cons = true;
+            }
+            Alt::Default(b) if is_bottom_expr(b) => {}
+            _ => return None,
+        }
+    }
+    (saw_nil && saw_cons).then(|| xs.clone())
+}
+
 /// The list parameter of a recursive local function `f` that a "list unroll" template can
 /// unroll: the body is `case p_i of` with a cons alternative `x : xs`, and every occurrence of
 /// `f` is a call with at least `ps.len()` arguments whose `i`th is `xs` (so each unrolled step
@@ -7396,6 +7635,23 @@ fn is_total_prim_op(p: &str, args: &[Core]) -> bool {
 /// A primitive without effects that cannot fail, on atoms: its result unused, it can go.
 fn is_total_prim(p: &str, args: &[Core]) -> bool {
     is_total_prim_op(p, args) && args.iter().all(is_atom)
+}
+
+/// A pure, O(1) primitive cheap enough to allow eta-expansion across a `case` scrutinising it
+/// (matching GHC's `primOpIsCheap`): total primops plus immutable array reads and sizes.
+fn is_cheap_arity_prim(p: &str, args: &[Core]) -> bool {
+    let immutable_array = matches!(
+        p,
+        "indexArray#"
+            | "indexSmallArray#"
+            | "sizeofArray#"
+            | "sizeofSmallArray#"
+            | "sizeofByteArray#"
+            | "sizeofMutableArray#"
+            | "sizeofSmallMutableArray#"
+            | "sizeofMutableByteArray#"
+    ) || (p.starts_with("index") && p.ends_with("Array#"));
+    (is_total_prim_op(p, args) || immutable_array) && args.iter().all(is_atom)
 }
 
 fn is_safe_integer_value(e: &Core) -> bool {
@@ -7933,6 +8189,7 @@ fn uniquify(c: &mut Core, globals: &HashSet<String>, seen: &mut HashSet<String>,
 #[derive(Default)]
 struct Occ {
     count: u32,
+    ext_count: u32,
     under_lambda: bool,
     recursive: bool,
 }
@@ -7965,15 +8222,19 @@ fn unique_binders(c: &Core, globals: &HashSet<String>, names: &mut HashSet<Strin
 }
 
 /// Counts the uses of each let-bound local. `depth` maps a let-bound name in scope to the lambda
-/// depth of its binding, and whether its own group's right-hand sides are being walked.
-fn occurrences(c: &Core, lam: i32, depth: &mut HashMap<String, (i32, bool)>, occ: &mut HashMap<String, Occ>) {
+/// depth of its binding, whether its own RHS is being walked (for `recursive`), and whether any
+/// RHS in its `Let` group is being walked (for `ext_count`, which detects dead recursive groups).
+fn occurrences(c: &Core, lam: i32, depth: &mut HashMap<String, (i32, bool, bool)>, occ: &mut HashMap<String, Occ>) {
     match c {
         Core::Var(v) => {
-            if let Some(&(d, in_rhs)) = depth.get(v) {
+            if let Some(&(d, in_own_rhs, in_group_rhs)) = depth.get(v) {
                 let o = occ.entry(v.clone()).or_default();
                 o.count += 1;
+                if !in_group_rhs {
+                    o.ext_count += 1;
+                }
                 o.under_lambda |= lam > d;
-                o.recursive |= in_rhs;
+                o.recursive |= in_own_rhs;
             }
         }
         Core::Lit(_) | Core::Fail(_) => {}
@@ -7984,15 +8245,27 @@ fn occurrences(c: &Core, lam: i32, depth: &mut HashMap<String, (i32, bool)>, occ
         Core::Lam(_, b) => occurrences(b, lam + 1, depth, occ),
         Core::Let(bindings, body) => {
             for (name, _) in bindings {
-                depth.insert(name.clone(), (lam, false));
+                depth.insert(name.clone(), (lam, false, true));
                 occ.entry(name.clone()).or_default();
             }
             for (name, rhs) in bindings {
-                depth.insert(name.clone(), (lam, true));
+                depth.insert(name.clone(), (lam, true, true));
                 occurrences(rhs, lam, depth, occ);
-                depth.insert(name.clone(), (lam, false));
+                depth.insert(name.clone(), (lam, false, true));
+            }
+            for (name, _) in bindings {
+                depth.insert(name.clone(), (lam, false, false));
             }
             occurrences(body, lam, depth, occ);
+            // If no binder in this Let group is referenced anywhere in `body`, the entire group
+            // (including self-recursive or mutually recursive bindings) is unreachable and dead.
+            if bindings.iter().all(|(name, _)| occ.get(name).is_none_or(|o| o.ext_count == 0)) {
+                for (name, _) in bindings {
+                    if let Some(o) = occ.get_mut(name) {
+                        o.count = 0;
+                    }
+                }
+            }
         }
         Core::Case(s, _, alts) => {
             occurrences(s, lam, depth, occ);
@@ -12770,7 +13043,8 @@ mod rule_tests {
             inline_marker(&crate::rename::inline_field_target("T.$fClass", 1), "I0%B1"),
         ];
         expand_closed_dict_apps(&mut binds, 0);
-        float_con_fields(&mut binds, 0, &mut usize::MAX);
+        let mut budget = usize::MAX;
+        float_con_fields(&mut binds, 0, &mut budget);
 
         let pragmas = extract_inlines(&binds);
         assert_eq!(pragmas.get("T.dict%f0"), Some(&(true, Act::From(0), 1)));
