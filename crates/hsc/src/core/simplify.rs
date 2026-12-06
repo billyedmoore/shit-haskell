@@ -154,6 +154,33 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
         if !copied.is_empty() && std::env::var_os("HSC_NO_SPEC_PHASES").is_none() {
             pass(binds, 2, &rules, &strict_cons, Some(&copied));
             pass(binds, 1, &rules, &strict_cons, Some(&copied));
+            // Simplifying specialised copies and their floated dicts can reduce dictionary
+            // projections and expose nested dictionary constructors / knots (`D:Monad` inside
+            // `$fMonadStateReaderT`): float, expand, and untie them before phase 0.
+            let after_spec = binds.len();
+            let mut moved = usize::MAX;
+            float_closed_dicts(binds, 200, &mut moved);
+            tie_dict_builder_knots(binds);
+            for sub in 0..3u32 {
+                let before = binds.len();
+                expand_closed_dict_apps(binds, after_spec);
+                float_con_fields(binds, 200 + sub, &mut moved);
+                if binds.len() == before {
+                    break;
+                }
+            }
+            if pragmas {
+                rules.inlines = extract_inlines(binds);
+            }
+            if binds.len() > after_spec {
+                let mut post_changed = copied;
+                for b in &binds[after_spec..] {
+                    if !is_rule_binding(&b.name) {
+                        post_changed.insert(b.name.clone());
+                    }
+                }
+                pass(binds, 1, &rules, &strict_cons, Some(&post_changed));
+            }
         }
     }
     specialise_static_args(binds, &rules, false);
@@ -1309,10 +1336,23 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
         let mut moved = usize::MAX;
         float_closed_dicts(binds, r, &mut moved);
         tie_dict_builder_knots(binds);
-        dedup_floated_dicts(binds, first_new, &mut copies.evidence_by_body);
-        expand_closed_dict_apps(binds, first_new);
-        dedup_floated_dicts(binds, first_new, &mut copies.evidence_by_body);
-        float_con_fields(binds, r, &mut moved);
+        for sub in 0..3u32 {
+            let before = binds.len();
+            dedup_floated_dicts(binds, first_new, &mut copies.evidence_by_body);
+            expand_closed_dict_apps(binds, first_new);
+            dedup_floated_dicts(binds, first_new, &mut copies.evidence_by_body);
+            float_con_fields(binds, r * 10 + sub, &mut moved);
+            if binds.len() == before {
+                break;
+            }
+        }
+        // Include newly floated/expanded dictionary bindings so `pass(2)` and `pass(1)`
+        // simplify them alongside the specialised copies.
+        for b in &binds[first_new..] {
+            if !is_rule_binding(&b.name) {
+                all_changed.insert(b.name.clone());
+            }
+        }
         if std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none() {
             rules.inlines = extract_inlines(binds);
         }
@@ -3245,9 +3285,105 @@ fn is_cheap_value(e: &Core, globals: &HashMap<String, usize>, local: &HashMap<St
 /// with a default method, say) gets those fields as globals of their own, `g%f<i>`: then the
 /// global is known (see `pass`), and cases of it select their field, as they do for
 /// dictionaries of atoms. A top-level binding is as lazy and shared as the field was.
+/// Unties a top-level dictionary knot or let-wrapped dictionary constructor:
+///   `owner = let d1 = e1; ... in let this = [D:C ...] in this`
+///   `owner = let d1 = e1; ... in [D:C ...]`
+/// Since `owner` is top-level (no enclosing locals), lifting helper bindings to top-level
+/// globals `{owner}%l{run}_{k}` preserves exact laziness and sharing while exposing
+/// `owner = [D:C ...]` as a known dictionary constructor.
+fn untie_top_dict_let(
+    owner: &str,
+    body: &mut Core,
+    run: u32,
+    extra: &mut Vec<TopBind>,
+    budget: &mut usize,
+) {
+    if !matches!(body, Core::Let(..)) {
+        return;
+    }
+    let mut cur = &*body;
+    let mut layer_info: Vec<Vec<(&str, bool)>> = Vec::new();
+    let mut total_binds = 0usize;
+    while let Core::Let(bs, inner) = cur {
+        let mut row = Vec::with_capacity(bs.len());
+        for (x, r) in bs {
+            if x == owner {
+                return;
+            }
+            let is_dict = matches!(r, Core::Con(con, _) if is_dict_con(con));
+            row.push((x.as_str(), is_dict));
+        }
+        total_binds += bs.len();
+        layer_info.push(row);
+        cur = inner;
+    }
+    let this_target: Option<(usize, usize)> = match cur {
+        Core::Con(con, _) if is_dict_con(con) => None,
+        Core::Var(v) => {
+            let mut found = None;
+            for (li, row) in layer_info.iter().enumerate().rev() {
+                if let Some(bi) = row.iter().rposition(|(x, _)| *x == v.as_str()) {
+                    if row[bi].1 {
+                        found = Some((li, bi));
+                    }
+                    break;
+                }
+            }
+            match found {
+                Some(pos) => Some(pos),
+                None => return,
+            }
+        }
+        _ => return,
+    };
+    let helpers = total_binds - usize::from(this_target.is_some());
+    if helpers > *budget {
+        return;
+    }
+    let n_layers = layer_info.len();
+    drop(layer_info);
+    let mut expr = take(body);
+    let mut helper_k = 0usize;
+    let mut captured_con: Option<Core> = None;
+    for li in 0..n_layers {
+        let Core::Let(mut bs, mut inner) = expr else { unreachable!() };
+        let mut new_names = Vec::with_capacity(bs.len());
+        for (bi, _) in bs.iter().enumerate() {
+            if this_target == Some((li, bi)) {
+                new_names.push(owner.to_string());
+            } else {
+                let g = format!("{owner}%l{run}_{helper_k}");
+                helper_k += 1;
+                new_names.push(g);
+            }
+        }
+        let renames: Vec<(String, String)> = bs
+            .iter()
+            .zip(&new_names)
+            .map(|((x, _), g)| (x.clone(), g.clone()))
+            .collect();
+        for (from, to) in &renames {
+            for (_, r) in bs.iter_mut() {
+                rename_free(r, from, to);
+            }
+            rename_free(&mut inner, from, to);
+        }
+        for (bi, ((_, rhs), g)) in bs.into_iter().zip(new_names).enumerate() {
+            if this_target == Some((li, bi)) {
+                captured_con = Some(rhs);
+            } else {
+                *budget -= 1;
+                extra.push(TopBind { name: g, body: rhs });
+            }
+        }
+        expr = *inner;
+    }
+    *body = captured_con.unwrap_or(expr);
+}
+
 fn float_con_fields(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
     // The fields of a dictionary built by an INLINE instance are INLINE too.
-    let markers = inline_markers(binds);
+    let mut markers = inline_markers(binds);
     let mut idx = 0;
     while idx < binds.len() && *budget > 0 {
         if is_rule_binding(&binds[idx].name) {
@@ -3256,6 +3392,7 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
         }
         let owner = binds[idx].name.clone();
         let mut extra = Vec::new();
+        untie_top_dict_let(&owner, &mut binds[idx].body, run, &mut extra, budget);
         if let Core::Con(con, fields) = &mut binds[idx].body {
             for (i, f) in fields.iter_mut().enumerate() {
                 if *budget == 0 {
@@ -3281,10 +3418,17 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
                 }
                 let method_marker = is_dict_con(con)
                     .then(|| crate::rename::inline_field_target(&owner, i))
-                    .and_then(|target| markers.get(&target));
-                let owner_inline = || markers.get(&owner).filter(|suffix| suffix.starts_with('I'));
+                    .and_then(|target| markers.get(&target))
+                    .cloned();
+                let owner_inline = || {
+                    markers
+                        .get(&owner)
+                        .filter(|suffix| suffix.starts_with('I'))
+                        .cloned()
+                };
                 if let Some(suffix) = method_marker.or_else(owner_inline) {
-                    extra.push(inline_marker(&name, suffix));
+                    markers.insert(name.clone(), suffix.clone());
+                    extra.push(inline_marker(&name, &suffix));
                 }
                 *budget -= 1;
                 extra.push(TopBind { name, body });

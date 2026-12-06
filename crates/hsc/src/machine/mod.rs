@@ -139,6 +139,8 @@ pub struct Machine {
     pub(super) selectors_loaded: bool,
     /// The root locations of the last collection (the buffer is reused).
     root_buf: Vec<*mut Word>,
+    /// Old objects still pointing into the young generation after a minor collection (reused).
+    still_young_buf: Vec<Word>,
     /// The end of the room the last `reserve` made in the nursery (allocating a large object
     /// lowers `hplim`, but never below it).
     resv: Word,
@@ -280,6 +282,7 @@ impl Machine {
             selectors_raw: (std::ptr::null(), 0),
             selectors_loaded: false,
             root_buf: Vec::new(),
+            still_young_buf: Vec::new(),
             bodies: entry::DiagnosticBodies::default(),
             resv: 0,
             new_large: Vec::new(),
@@ -614,7 +617,8 @@ impl Machine {
         }
         let cur = self.heap.surv_cur;
         let to_surv = (self.heap.surv_base(1 - cur), self.heap.nursery_max);
-        let mut still_young = Vec::new();
+        let mut still_young = std::mem::take(&mut self.still_young_buf);
+        still_young.clear();
         let words = self.heap.nursery_words;
         if !major {
             // The mutator is stopped and the buffer is rebuilt only after collection returns.
@@ -661,10 +665,27 @@ impl Machine {
             // Every object is old now.
             new_slot = split.places.first().map_or(0, |&(slot, _)| slot);
         }
-        self.rem_ptr = self.rem_buf.as_mut_ptr() as Word + 8;
-        for obj in still_young {
-            self.remember(obj);
+        // Bulk-rebuild the remembered set from `still_young` (entry 0 is the sentinel 0),
+        // skipping adjacent duplicates as `remember` does, without per-entry pointer arithmetic.
+        let need_rem = 1 + still_young.len();
+        if need_rem > self.rem_buf.len() {
+            self.rem_buf.resize(need_rem.next_power_of_two(), 0);
+            self.rem_end = self.rem_buf.as_ptr() as Word + (self.rem_buf.len() as Word) * 8;
         }
+        let mut rem_n = 1usize;
+        let mut prev: Word = 0;
+        for &obj in &still_young {
+            if obj != prev {
+                self.rem_buf[rem_n] = obj;
+                rem_n += 1;
+                prev = obj;
+            }
+        }
+        self.rem_ptr = self.rem_buf.as_mut_ptr() as Word + (rem_n as Word) * 8;
+        if still_young.capacity() > 4 * still_young.len().max(1 << 14) {
+            still_young.shrink_to(2 * still_young.len());
+        }
+        self.still_young_buf = still_young;
         if generational {
             // The nursery is empty now: resized (survivors are promoted first) for a request
             // larger than it, and back to its usual size once such an object has been promoted.
