@@ -1,19 +1,20 @@
 //! Global type-checking environment, accumulated across modules.
 
 use super::types::{Pred, Scheme, Ty};
+use crate::fx::FxHashMap;
 use std::collections::HashMap;
 
 /// A global environment only gains keys. Remember their insertion order so a module's
 /// additions can be collected without copying or scanning every earlier module's keys.
 #[derive(Clone)]
 pub struct EnvMap<V> {
-    entries: HashMap<String, V>,
+    entries: FxHashMap<String, V>,
     added: Vec<String>,
 }
 
 impl<V> Default for EnvMap<V> {
     fn default() -> Self {
-        Self { entries: HashMap::new(), added: Vec::new() }
+        Self { entries: FxHashMap::default(), added: Vec::new() }
     }
 }
 
@@ -54,7 +55,7 @@ impl<V> EnvMap<V> {
 
 // Expose read-only HashMap operations; every insertion must go through the journal above.
 impl<V> std::ops::Deref for EnvMap<V> {
-    type Target = HashMap<String, V>;
+    type Target = FxHashMap<String, V>;
     fn deref(&self) -> &Self::Target { &self.entries }
 }
 
@@ -150,8 +151,8 @@ pub struct InstInfo {
 #[derive(Clone, Default)]
 pub struct Instances {
     entries: Vec<InstInfo>,
-    by_class: HashMap<String, Vec<usize>>,
-    by_dict: HashMap<String, usize>,
+    by_class: FxHashMap<String, Vec<usize>>,
+    by_dict: FxHashMap<String, usize>,
 }
 
 impl Instances {

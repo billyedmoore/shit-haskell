@@ -9,6 +9,7 @@ pub mod core;
 pub mod diagnostic;
 pub mod driver;
 pub mod filelock;
+pub mod fx;
 pub mod hsc2hs;
 pub mod interp;
 pub mod machine;

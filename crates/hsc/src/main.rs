@@ -202,7 +202,7 @@ fn runghc(args: Vec<String>) -> ExitCode {
             let as_io = std::fs::write(&path, &io).map_err(|x| x.to_string()).and_then(|()| {
                 // Checked first, quietly: an expression that is not an IO action is printed.
                 let mut d = driver::Driver::new(vec![dir.clone()], driver::default_package_dirs(), Vec::new());
-                driver::compile_with(&mut d, &path, &[]).map(|_| ())
+                driver::check_with(&mut d, &path, &[])
             });
             if as_io.is_err() {
                 let _ = std::fs::write(&path, &shown);

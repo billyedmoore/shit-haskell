@@ -801,9 +801,10 @@ pub fn compile(o: &Opts) -> Result<i32, String> {
         d.entry_module = module.clone();
         d.entry_name = name.clone();
     }
+    let needs_compile = o.flags.iter().any(|f| f == "-dcore-lint") || std::env::var_os("HSC_DEBUG_BINDS").is_some();
     for (m, path) in &targets {
         if m == main_module {
-            if o.no_code || (o.no_link && !o.flags.iter().any(|f| f == "-dcore-lint")) {
+            if o.no_code || !needs_compile {
                 driver::check_with(&mut d, path, &o.flags)?;
             } else {
                 driver::compile_with(&mut d, path, &o.flags)?;

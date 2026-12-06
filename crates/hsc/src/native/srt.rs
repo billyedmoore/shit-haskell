@@ -3,7 +3,7 @@
 //! (`machine::caf`) keeps a CAF's value only while some live object, frame or running code has it
 //! in its table; see `target/realworld/notes/caf-gc.md`.
 
-use std::collections::HashMap;
+use crate::fx::FxHashMap as HashMap;
 use std::rc::Rc;
 
 use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SProgram};
@@ -158,8 +158,8 @@ impl BodySrt {
         let mut s = BodySrt::default();
         // Join points: the globals of each right-hand side (D) and the join points it jumps to
         // (E), then closed over E.
-        let mut direct: HashMap<u32, Vec<u32>> = HashMap::new();
-        let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut direct: HashMap<u32, Vec<u32>> = HashMap::default();
+        let mut jumps: HashMap<u32, Vec<u32>> = HashMap::default();
         s.joins_of(&c.body, None, coll, &mut direct, &mut jumps);
         if !direct.is_empty() {
             let ids: Vec<u32> = direct.keys().copied().collect();
@@ -400,8 +400,8 @@ mod tests {
     fn prog(globals: Vec<SClosure>) -> SProgram {
         SProgram {
             globals: globals.into_iter().enumerate().map(|(i, c)| SGlobal { name: format!("M.g{i}"), closure: c, worker: None }).collect(),
-            index: HashMap::new(),
-            con_raw: HashMap::new(),
+            index: HashMap::default(),
+            con_raw: HashMap::default(),
         }
     }
 

@@ -8,7 +8,7 @@
 //! bindings are inferred soundly by fixpoint over all call sites and known enclosing numeric
 //! variables from `NumericParams`.
 
-use std::collections::{HashMap, HashSet};
+use crate::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::core::{Alt, Core, Lit, TopBind};
 
@@ -74,7 +74,7 @@ struct Lifter<'a> {
 
 impl<'a> Lifter<'a> {
     fn lift_top_bind(&mut self, body: &mut Core) {
-        let mut env: HashMap<String, u8> = HashMap::new();
+        let mut env: HashMap<String, u8> = HashMap::default();
         let kinds = self.numeric.params.get(self.owner).cloned();
         let mut cur = body;
         let mut idx = 0usize;
@@ -347,7 +347,7 @@ impl<'a> Lifter<'a> {
 
         // Step 2: greatest-fixpoint refinement against all recursive calls in `inner`.
         loop {
-            let mut body_env: HashMap<String, u8> = HashMap::new();
+            let mut body_env: HashMap<String, u8> = HashMap::default();
             for fv in fvs {
                 if let Some(&k) = env.get(fv) {
                     if k != 0 {
@@ -561,9 +561,9 @@ fn free_locals(e: &Core, self_name: &str, globals: &HashSet<String>) -> Vec<Stri
             }
         }
     }
-    let mut bound = HashSet::new();
+    let mut bound = HashSet::default();
     bound.insert(self_name);
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut out = Vec::new();
     walk(e, &mut bound, globals, &mut seen, &mut out);
     out

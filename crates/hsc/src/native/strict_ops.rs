@@ -7,7 +7,7 @@
 //! the same for operands evaluated before, but hides a strict worker's raw parameters from the
 //! numeric analysis: `loop !acc i` loses its unboxed loop.)
 
-use std::collections::{HashMap, HashSet};
+use crate::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::core::{Alt, Core, TopBind};
 
@@ -22,7 +22,7 @@ fn strict_operands(prim: &str) -> bool {
 
 pub fn evaluate_double_operands(binds: &mut [TopBind], strict: &HashMap<String, Vec<bool>>) {
     for b in binds {
-        let mut cx = Cx { fresh: 0, evaluated: HashSet::new(), strict };
+        let mut cx = Cx { fresh: 0, evaluated: HashSet::default(), strict };
         cx.expr(&mut b.body);
     }
 }
@@ -125,7 +125,7 @@ mod tests {
     }
 
     fn run(mut e: Core) -> Core {
-        Cx { fresh: 0, evaluated: HashSet::new(), strict: &HashMap::new() }.expr(&mut e);
+        Cx { fresh: 0, evaluated: HashSet::default(), strict: &HashMap::default() }.expr(&mut e);
         e
     }
 
@@ -161,7 +161,7 @@ mod tests {
         );
         let strict: HashMap<String, Vec<bool>> = [("T.P".to_string(), vec![true, false])].into_iter().collect();
         let mut out = e.clone();
-        Cx { fresh: 0, evaluated: HashSet::new(), strict: &strict }.expr(&mut out);
+        Cx { fresh: 0, evaluated: HashSet::default(), strict: &strict }.expr(&mut out);
         // Only the lazy field is evaluated first.
         let expected = Core::Case(
             Box::new(var("p%0")),

@@ -3,7 +3,7 @@
 //! free variables, or globals. Arguments and constructor fields are atoms (variables or literals);
 //! anything else is allocated as a thunk.
 
-use std::collections::HashMap;
+use crate::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::core::{Alt, Core, Lit, TopBind};
 
@@ -295,7 +295,7 @@ pub struct NumericParams {
     pub results: HashMap<String, (usize, u8)>,
     /// Bindings whose entire Haskell type scheme is monomorphic (no type variables or predicates),
     /// ensuring all return paths of a non-existential constructor have identical field types.
-    pub monomorphic_ret: std::collections::HashSet<String>,
+    pub monomorphic_ret: crate::fx::FxHashSet<String>,
     /// Constructor strict-field flags (`extract_strict_cons`), populated before `reachable` drops
     /// constructor wrappers.
     pub strict_cons: HashMap<String, Vec<bool>>,
@@ -321,9 +321,9 @@ type UnboxedCons = HashMap<String, UnboxedCon>;
 
 fn compute_unboxed_cons(binds: &[TopBind], numeric: &NumericParams) -> UnboxedCons {
     if std::env::var_os("HSC_NO_UNBOX_CON").is_some() {
-        return HashMap::new();
+        return HashMap::default();
     }
-    let mut out: UnboxedCons = HashMap::new();
+    let mut out: UnboxedCons = HashMap::default();
     for (name, strict_flags) in &numeric.strict_cons {
         if crate::native::RTS_CONS.contains(&name.as_str())
             || name.starts_with("Builtin.")
@@ -430,7 +430,7 @@ fn is_total_raw_prim(p: &str) -> bool {
     )
 }
 
-fn is_whnf_or_total_prim(e: &Core, whnf: &std::collections::HashSet<String>) -> bool {
+fn is_whnf_or_total_prim(e: &Core, whnf: &crate::fx::FxHashSet<String>) -> bool {
     match e {
         Core::Lit(_) | Core::Con(_, _) => true,
         Core::Var(v) => whnf.contains(v.as_str()),
@@ -465,9 +465,8 @@ fn build_unboxed_con(field_kinds: Vec<u8>) -> Option<UnboxedCon> {
 }
 
 fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut UnboxedCons) {
-    use std::collections::HashSet;
-    let mut arities: HashMap<&str, usize> = HashMap::with_capacity(binds.len());
-    let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = HashMap::with_capacity(binds.len());
+    let mut arities: HashMap<&str, usize> = crate::fx::map_with_capacity(binds.len());
+    let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = crate::fx::map_with_capacity(binds.len());
     for b in binds {
         let mut params = Vec::new();
         let mut cur = &b.body;
@@ -479,10 +478,10 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
         bodies.insert(b.name.as_str(), (params, cur));
     }
 
-    let mut escaped: HashSet<&str> = HashSet::new();
-    let mut has_non_self_caller: HashSet<&str> = HashSet::new();
-    let mut con_seen: HashSet<&str> = HashSet::new();
-    let mut con_bad_arity: HashSet<&str> = HashSet::new();
+    let mut escaped: HashSet<&str> = HashSet::default();
+    let mut has_non_self_caller: HashSet<&str> = HashSet::default();
+    let mut con_seen: HashSet<&str> = HashSet::default();
+    let mut con_bad_arity: HashSet<&str> = HashSet::default();
 
     #[allow(clippy::too_many_arguments)]
     fn scan<'a>(
@@ -647,7 +646,7 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
 
     for b in binds {
         let (params, body) = &bodies[b.name.as_str()];
-        let mut shadowed: HashMap<&str, usize> = HashMap::new();
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
         for &p in params {
             *shadowed.entry(p).or_insert(0) += 1;
         }
@@ -715,7 +714,7 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
     }
 
     loop {
-        let mut param_whnf: HashMap<&str, Vec<bool>> = HashMap::new();
+        let mut param_whnf: HashMap<&str, Vec<bool>> = HashMap::default();
         for b in binds {
             let f = b.name.as_str();
             let arity = arities[f];
@@ -873,8 +872,8 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
             }
             for b in binds {
                 let (params, body) = &bodies[b.name.as_str()];
-                let mut shadowed: HashMap<&str, usize> = HashMap::new();
-                let mut whnf: HashSet<String> = HashSet::new();
+                let mut shadowed: HashMap<&str, usize> = HashMap::default();
+                let mut whnf: HashSet<String> = HashSet::default();
                 for (i, &p) in params.iter().enumerate() {
                     *shadowed.entry(p).or_insert(0) += 1;
                     if param_whnf.get(b.name.as_str()).is_some_and(|fs| fs[i]) {
@@ -981,7 +980,7 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
         }
         for b in binds {
             let (params, body) = &bodies[b.name.as_str()];
-            let mut whnf: HashSet<String> = HashSet::new();
+            let mut whnf: HashSet<String> = HashSet::default();
             for (i, &p) in params.iter().enumerate() {
                 if param_whnf.get(b.name.as_str()).is_some_and(|fs| fs[i]) {
                     whnf.insert(p.to_string());
@@ -1049,7 +1048,7 @@ fn total_raw_prim(p: &str) -> bool {
 
 /// Whether `e` is guaranteed to evaluate to WHNF without diverging or throwing an exception,
 /// given that every variable in `whnf` is already in WHNF (or raw).
-fn is_whnf_expr(e: &Core, whnf: &std::collections::HashSet<String>) -> bool {
+fn is_whnf_expr(e: &Core, whnf: &crate::fx::FxHashSet<String>) -> bool {
     match e {
         Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_) | Lit::Addr(_)) => true,
         Core::Var(v) => whnf.contains(v.as_str()),
@@ -1066,7 +1065,7 @@ fn is_whnf_expr(e: &Core, whnf: &std::collections::HashSet<String>) -> bool {
 fn push_case_whnf(
     scrut: &Core,
     binder: &str,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
 ) -> Vec<String> {
     let mut added = Vec::new();
     if !whnf.contains(binder) {
@@ -1098,7 +1097,7 @@ fn push_case_whnf(
 /// Temporarily removes shadowed names from `whnf` and returns the entries that were present.
 fn push_shadow_whnf<'a>(
     names: impl IntoIterator<Item = &'a str>,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
 ) -> Vec<String> {
     let mut removed = Vec::new();
     for n in names {
@@ -1109,13 +1108,13 @@ fn push_shadow_whnf<'a>(
     removed
 }
 
-fn pop_added_whnf(added: Vec<String>, whnf: &mut std::collections::HashSet<String>) {
+fn pop_added_whnf(added: Vec<String>, whnf: &mut crate::fx::FxHashSet<String>) {
     for n in added {
         whnf.remove(&n);
     }
 }
 
-fn pop_removed_whnf(removed: Vec<String>, whnf: &mut std::collections::HashSet<String>) {
+fn pop_removed_whnf(removed: Vec<String>, whnf: &mut crate::fx::FxHashSet<String>) {
     for n in removed {
         whnf.insert(n);
     }
@@ -1128,7 +1127,7 @@ fn can_call_worker(
     args: &[&Core],
     w: &Workers,
     strict_map: &Workers,
-    whnf: &std::collections::HashSet<String>,
+    whnf: &crate::fx::FxHashSet<String>,
 ) -> bool {
     let Some(raw) = w.get(g).filter(|r| r.len() == args.len()) else {
         return false;
@@ -1144,7 +1143,7 @@ fn push_con_alt_whnf(
     con: &str,
     vars: &[String],
     unboxed: &UnboxedCons,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
 ) -> (Vec<String>, Vec<String>) {
     let removed = push_shadow_whnf(vars.iter().map(|v| v.as_str()), whnf);
     let mut added = Vec::new();
@@ -1162,7 +1161,7 @@ fn push_con_alt_whnf(
 
 fn pop_con_alt_whnf(
     (removed, added): (Vec<String>, Vec<String>),
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
 ) {
     pop_added_whnf(added, whnf);
     pop_removed_whnf(removed, whnf);
@@ -1177,7 +1176,7 @@ fn raw_uses(
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
 ) -> bool {
     raw_uses_in(e, x, w, strict_map, unboxed, whnf, true, None)
 }
@@ -1188,7 +1187,7 @@ fn raw_uses_with_pair(
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
     ret_pair: Option<&PairRet>,
 ) -> bool {
     raw_uses_in(e, x, w, strict_map, unboxed, whnf, true, ret_pair)
@@ -1204,7 +1203,7 @@ fn raw_uses_atom(
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
 ) -> bool {
     if !mentions(a, x) {
         return true;
@@ -1238,7 +1237,7 @@ fn raw_uses_in(
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
     result: bool,
     ret_pair: Option<&PairRet>,
 ) -> bool {
@@ -1476,7 +1475,7 @@ fn raw_returns(
         out: &HashMap<String, u8>,
         w_all: &Workers,
         strict_map: &Workers,
-        whnf: &mut std::collections::HashSet<String>,
+        whnf: &mut crate::fx::FxHashSet<String>,
     ) -> bool {
         match e {
             Core::Con(..) | Core::Lam(..) => false,
@@ -1549,7 +1548,7 @@ fn raw_returns(
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut w_all = w.clone();
     let mut bodies = Vec::new();
     for b in binds {
@@ -1566,7 +1565,7 @@ fn raw_returns(
         if params.len() == *n {
             out.insert(b.name.clone(), *kind);
             w_all.entry(b.name.clone()).or_insert_with(|| vec![false; *n]);
-            let mut init_whnf = std::collections::HashSet::new();
+            let mut init_whnf = crate::fx::FxHashSet::default();
             if let Some(raw) = w.get(&b.name) {
                 for (p, r) in params.iter().zip(raw) {
                     if *r {
@@ -1614,8 +1613,8 @@ fn pair_returns(
     unboxed: &UnboxedCons,
 ) -> HashMap<String, PairRet> {
     let mut w_all = w.clone();
-    let mut arities: HashMap<&str, usize> = HashMap::new();
-    let mut bodies: HashMap<&str, (&Core, Vec<&str>)> = HashMap::new();
+    let mut arities: HashMap<&str, usize> = HashMap::default();
+    let mut bodies: HashMap<&str, (&Core, Vec<&str>)> = HashMap::default();
     for b in binds {
         if raw_rets.contains_key(&b.name) {
             continue;
@@ -1646,7 +1645,7 @@ fn pair_returns(
         w_all: &Workers,
         strict_map: &Workers,
         unboxed: &UnboxedCons,
-        whnf: &mut std::collections::HashSet<String>,
+        whnf: &mut crate::fx::FxHashSet<String>,
         shadowed: &mut HashMap<String, usize>,
         out: &mut Vec<PairExit>,
     ) -> bool {
@@ -1750,11 +1749,11 @@ fn pair_returns(
         }
     }
 
-    let mut fn_exits: HashMap<String, Vec<PairExit>> = HashMap::new();
-    let mut pair_con: HashMap<String, Option<String>> = HashMap::new();
+    let mut fn_exits: HashMap<String, Vec<PairExit>> = HashMap::default();
+    let mut pair_con: HashMap<String, Option<String>> = HashMap::default();
     for (&name, (body, params)) in &bodies {
-        let mut whnf = std::collections::HashSet::new();
-        let mut shadowed = HashMap::new();
+        let mut whnf = crate::fx::FxHashSet::default();
+        let mut shadowed = HashMap::default();
         for p in params {
             *shadowed.entry((*p).to_string()).or_default() += 1;
         }
@@ -1833,14 +1832,14 @@ fn pair_returns(
         .filter_map(|(k, v)| v.map(|c| (k, c)))
         .collect();
     if pair_con.is_empty() {
-        return HashMap::new();
+        return HashMap::default();
     }
 
     // Scan all call sites to find unpacking callers, non-unpacking callers (to avoid regressing
     // existing raw-parameter workers), and numeric uses of unpacked fields.
-    let mut unpack_callers: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut non_unpack_callers: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut field_numeric_use: HashMap<String, [bool; 2]> = HashMap::new();
+    let mut unpack_callers: crate::fx::FxHashSet<String> = crate::fx::FxHashSet::default();
+    let mut non_unpack_callers: crate::fx::FxHashSet<String> = crate::fx::FxHashSet::default();
+    let mut field_numeric_use: HashMap<String, [bool; 2]> = HashMap::default();
 
     #[allow(clippy::too_many_arguments)]
     fn scan_pair_calls(
@@ -1850,10 +1849,10 @@ fn pair_returns(
         w_all: &Workers,
         strict_map: &Workers,
         unboxed: &UnboxedCons,
-        whnf: &mut std::collections::HashSet<String>,
+        whnf: &mut crate::fx::FxHashSet<String>,
         shadowed: &mut HashMap<String, usize>,
-        unpack_callers: &mut std::collections::HashSet<String>,
-        non_unpack_callers: &mut std::collections::HashSet<String>,
+        unpack_callers: &mut crate::fx::FxHashSet<String>,
+        non_unpack_callers: &mut crate::fx::FxHashSet<String>,
         field_numeric_use: &mut HashMap<String, [bool; 2]>,
     ) {
         match e {
@@ -2176,8 +2175,8 @@ fn pair_returns(
     }
 
     for b in binds {
-        let mut whnf = std::collections::HashSet::new();
-        let mut shadowed = HashMap::new();
+        let mut whnf = crate::fx::FxHashSet::default();
+        let mut shadowed = HashMap::default();
         let mut cur = &b.body;
         let mut params = Vec::new();
         while let Core::Lam(p, inner) = cur {
@@ -2213,7 +2212,7 @@ fn pair_returns(
     pair_con.retain(|f, _| !(w.contains_key(f) && non_unpack_callers.contains(f)));
     loop {
         let before = pair_con.len();
-        let valid: std::collections::HashSet<String> = pair_con.keys().cloned().collect();
+        let valid: crate::fx::FxHashSet<String> = pair_con.keys().cloned().collect();
         pair_con.retain(|f, _| {
             fn_exits[f].iter().all(|ex| match ex {
                 PairExit::Con(_) => true,
@@ -2224,7 +2223,7 @@ fn pair_returns(
             break;
         }
     }
-    let mut reachable: std::collections::HashSet<String> = unpack_callers
+    let mut reachable: crate::fx::FxHashSet<String> = unpack_callers
         .into_iter()
         .filter(|f| pair_con.contains_key(f))
         .collect();
@@ -2246,7 +2245,7 @@ fn pair_returns(
     }
     pair_con.retain(|f, _| reachable.contains(f));
     if pair_con.is_empty() {
-        return HashMap::new();
+        return HashMap::default();
     }
 
     // Propagate callers' numeric field uses forward along tail calls.
@@ -2282,7 +2281,7 @@ fn pair_returns(
         e: &Core,
         field_idx: usize,
         monomorphic: bool,
-        whnf: &std::collections::HashSet<String>,
+        whnf: &crate::fx::FxHashSet<String>,
         var_kind: &HashMap<String, u8>,
         self_pair_vars: &HashMap<String, usize>,
         raw_rets: &HashMap<String, u8>,
@@ -2375,7 +2374,7 @@ fn pair_returns(
         monomorphic: bool,
         numeric: &NumericParams,
         unboxed: &UnboxedCons,
-        whnf: &mut std::collections::HashSet<String>,
+        whnf: &mut crate::fx::FxHashSet<String>,
         var_kind: &mut HashMap<String, u8>,
         self_pair_vars: &mut HashMap<String, usize>,
         raw_rets: &HashMap<String, u8>,
@@ -2662,15 +2661,15 @@ fn pair_returns(
         }
     }
 
-    let mut raw_fields: HashMap<String, [u8; 2]> = HashMap::new();
+    let mut raw_fields: HashMap<String, [u8; 2]> = HashMap::default();
     for (f, con) in &pair_con {
         let mut r = [0u8; 2];
         if con == "Builtin.(,)" {
             let monomorphic = numeric.monomorphic_ret.contains(f);
             let (body, params) = &bodies[f.as_str()];
-            let mut whnf = std::collections::HashSet::new();
-            let mut var_kind = HashMap::new();
-            let mut self_pair_vars = HashMap::new();
+            let mut whnf = crate::fx::FxHashSet::default();
+            let mut var_kind = HashMap::default();
+            let mut self_pair_vars = HashMap::default();
             if let Some(raw) = w.get(f) {
                 let pkinds = numeric.params.get(f);
                 for (i, (p, &is_r)) in params.iter().zip(raw).enumerate() {
@@ -2760,9 +2759,9 @@ fn workers_with_strict(
     numeric: &NumericParams,
     unboxed: &UnboxedCons,
 ) -> (Workers, Workers) {
-    let mut w: Workers = HashMap::new();
-    let mut strict_map: Workers = HashMap::new();
-    let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = HashMap::new();
+    let mut w: Workers = HashMap::default();
+    let mut strict_map: Workers = HashMap::default();
+    let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = HashMap::default();
     for b in binds {
         let mut params = Vec::new();
         let mut cur = &b.body;
@@ -2815,7 +2814,7 @@ fn workers_with_strict(
         for name in names {
             let (params, body) = &bodies[name.as_str()];
             let mut raw = w[&name].clone();
-            let mut init_whnf = std::collections::HashSet::new();
+            let mut init_whnf = crate::fx::FxHashSet::default();
             for (p, r) in params.iter().zip(&raw) {
                 if *r {
                     init_whnf.insert((*p).to_string());
@@ -2894,7 +2893,7 @@ fn has_self_raw_call(
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
 ) -> bool {
     match e {
         Core::App(..) => {
@@ -2955,7 +2954,7 @@ fn has_unboxed_recursive_path(
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
-    whnf: &mut std::collections::HashSet<String>,
+    whnf: &mut crate::fx::FxHashSet<String>,
 ) -> bool {
     match e {
         Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
@@ -3108,7 +3107,7 @@ struct Body {
     /// Objects for the non-atomic arguments of the operation being lowered in this body.
     pending: Vec<(u32, SBind)>,
     /// Variables known to be in WHNF (or raw) at the current point in this body.
-    whnf: std::collections::HashSet<String>,
+    whnf: crate::fx::FxHashSet<String>,
     /// Where the expression being lowered is (see `Ctx`).
     ctx: Ctx,
     /// The kind of the raw result this body returns (a worker returning its number raw).
@@ -3150,16 +3149,16 @@ impl Body {
     fn new() -> Body {
         // Slot 0 is the closure itself.
         Body {
-            locals: HashMap::new(),
+            locals: HashMap::default(),
             nslots: 1,
             nraw: 0,
             captures: Vec::new(),
-            capture_index: HashMap::new(),
+            capture_index: HashMap::default(),
             raw_captures: Vec::new(),
-            raw_capture_index: HashMap::new(),
-            joins: HashMap::new(),
+            raw_capture_index: HashMap::default(),
+            joins: HashMap::default(),
             pending: Vec::new(),
-            whnf: std::collections::HashSet::new(),
+            whnf: crate::fx::FxHashSet::default(),
             ctx: Ctx::Tail,
             ret_raw: None,
             ret_pair: None,
@@ -3180,7 +3179,7 @@ impl Lowering {
         let no_workers = std::env::var_os("HSC_NO_WORKERS").is_some();
         let unboxed_cons = compute_unboxed_cons(binds, numeric);
         let (workers, worker_strict) = if no_workers {
-            (HashMap::new(), HashMap::new())
+            (HashMap::default(), HashMap::default())
         } else {
             workers_with_strict(binds, numeric, &unboxed_cons)
         };
@@ -3195,8 +3194,8 @@ impl Lowering {
             workers,
             worker_strict,
             numeric: numeric.clone(),
-            raw_returns: HashMap::new(),
-            pair_returns: HashMap::new(),
+            raw_returns: HashMap::default(),
+            pair_returns: HashMap::default(),
             unboxed_cons,
         };
         if !no_workers {
@@ -4516,7 +4515,7 @@ fn compact_raw_slots(c: &mut SClosure) {
         }
     }
 
-    let mut joins = HashMap::new();
+    let mut joins = HashMap::default();
     let body_in = liveness(&c.body, 0, all_mask, &mut joins, &mut adj, &mut active, &atom_bit, &interfere);
     let mut raw_entry_mask = 0u64;
     for &(_, r) in c.raw_args.iter().chain(c.raw_free.iter()) {
@@ -4712,7 +4711,7 @@ fn redirect(e: &Core, j: &str) -> Core {
 /// Whether a let is lowered as a join point: one non-recursive binding all of whose uses in the
 /// body are calls with as many arguments as it has parameters, in tail position.
 fn is_join(binds: &[(String, Core)], body: &Core) -> bool {
-    let mut memo = HashMap::new();
+    let mut memo = HashMap::default();
     is_join_memo(binds, body, &mut memo)
 }
 
@@ -5460,7 +5459,7 @@ pub fn collapse_case_chains(binds: &mut [TopBind]) {
             let var_owned = var.to_string();
             let b_fresh = format!("{b1}%eq");
             let mut steps: Vec<(Lit, Core)> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = crate::fx::FxHashSet::default();
             let mut cur_ref: &Core = e;
             let mut count = 0usize;
             while let Some((v, lit, ic, hit, miss, _)) = match_eq_step(cur_ref) {
@@ -5565,7 +5564,7 @@ mod raw_slot_tests {
     fn numeric_all(binds: &[TopBind]) -> NumericParams {
         NumericParams {
             params: binds.iter().map(|b| (b.name.clone(), vec![NUM_INT; 8])).collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             ..Default::default()
         }
     }
@@ -5681,7 +5680,7 @@ mod raw_slot_tests {
         }];
         let untyped = NumericParams {
             params: [("Test.f".to_string(), vec![0, 0])].into_iter().collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             ..Default::default()
         };
         assert!(workers(&binds, &untyped).is_empty());
@@ -6134,7 +6133,7 @@ mod raw_slot_tests {
             ]
             .into_iter()
             .collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             ..Default::default()
         };
         let prog = Lowering::program(&binds, &numeric);
@@ -6244,7 +6243,7 @@ mod raw_slot_tests {
         let binds = vec![TopBind { name: "Test.go".into(), body: go_body }];
         let numeric = NumericParams {
             params: [("Test.go".to_string(), vec![NUM_INT, NUM_INT])].into_iter().collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             ..Default::default()
         };
         let prog = Lowering::program(&binds, &numeric);
@@ -6311,7 +6310,7 @@ mod raw_slot_tests {
         let binds = vec![TopBind { name: "Test.clearBit".into(), body }];
         let numeric = NumericParams {
             params: [("Test.clearBit".to_string(), vec![0, NUM_INT, 0])].into_iter().collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             ..Default::default()
         };
         let prog = Lowering::program(&binds, &numeric);
@@ -6367,7 +6366,7 @@ mod raw_slot_tests {
         ];
         let numeric = NumericParams {
             params: [("Test.f".to_string(), vec![NUM_INT])].into_iter().collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             ..Default::default()
         };
         let prog = Lowering::program(&binds, &numeric);
@@ -6426,7 +6425,7 @@ mod raw_slot_tests {
         ];
         let numeric = NumericParams {
             params: [("Test.loop".to_string(), vec![NUM_INT, NUM_INT])].into_iter().collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             ..Default::default()
         };
         let prog = Lowering::program(&binds, &numeric);
@@ -6592,7 +6591,7 @@ mod raw_slot_tests {
         ];
         let numeric = NumericParams {
             params: [("Test.build".to_string(), vec![NUM_INT, NUM_INT])].into_iter().collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             ..Default::default()
         };
         let prog = Lowering::program(&binds, &numeric);
@@ -6713,9 +6712,9 @@ mod raw_slot_tests {
         ];
         let numeric = NumericParams {
             params: [("Test.eval".to_string(), vec![0, 0])].into_iter().collect(),
-            results: HashMap::new(),
+            results: HashMap::default(),
             monomorphic_ret: ["Test.eval".to_string()].into_iter().collect(),
-            strict_cons: HashMap::new(),
+            strict_cons: HashMap::default(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, raw) = prog.globals[0].worker.as_ref().expect("Test.eval should get PairRet worker");
@@ -6802,8 +6801,8 @@ mod raw_slot_tests {
         let binds = vec![TopBind { name: "Test.go".into(), body: go_body }];
         let numeric = NumericParams {
             params: [("Test.P".to_string(), vec![NUM_DOUBLE, NUM_DOUBLE])].into_iter().collect(),
-            results: HashMap::new(),
-            monomorphic_ret: std::collections::HashSet::new(),
+            results: HashMap::default(),
+            monomorphic_ret: crate::fx::FxHashSet::default(),
             strict_cons: [("Test.P".to_string(), vec![true, true])].into_iter().collect(),
         };
         let prog = Lowering::program(&binds, &numeric);
