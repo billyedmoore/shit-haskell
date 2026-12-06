@@ -366,6 +366,9 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // evaluate field `i` before constructing the result (eliminating inner thunks such as
     // `State.Strict` computations returning `(a, s)` whose callers always force `a`).
     if whole_program {
+        if std::env::var_os("HSC_NO_FLOAT").is_none() {
+            float_closed_con_trees(binds);
+        }
         let strict_res_changed = caller_strict_result_fields(binds, &strict_cons);
         if !strict_res_changed.is_empty() {
             let no_rules = Rules {
@@ -409,6 +412,9 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     }
 }
 
+static LAST_STRICT_CONS: std::sync::Mutex<Option<HashMap<String, Vec<bool>>>> =
+    std::sync::Mutex::new(None);
+
 /// Identifies constructors whose wrapper binding forces one or more fields before building the
 /// `Core::Con` (`\c0..ck -> case c_i of _ -> ... -> Con(name, [c0..ck])`).
 pub(crate) fn extract_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool>> {
@@ -449,6 +455,9 @@ pub(crate) fn extract_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool
                 out.insert(b.name.clone(), flags);
             }
         }
+    }
+    if let Ok(mut guard) = LAST_STRICT_CONS.lock() {
+        *guard = Some(out.clone());
     }
     out
 }
@@ -2356,6 +2365,171 @@ fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
         }
         let mut n = 0;
         go(&mut b.body, &env, &mut Vec::new(), false, &b.name, &mut n, &mut out);
+    }
+    let made = out.len();
+    binds.extend(out);
+    made
+}
+
+/// Floats closed, pure, multi-constructor constant trees (such as literal lists `["ka", "lo", ...]`)
+/// out of lambdas into deduplicated top-level CAFs so loops do not reallocate them on every call.
+fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
+    const MAX_NODES: usize = 256;
+    let direct: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let mut whnf_globals: HashSet<String> = HashSet::new();
+    for b in binds.iter() {
+        if is_rule_binding(&b.name) {
+            continue;
+        }
+        let mut cur = &b.body;
+        for _ in 0..8 {
+            match cur {
+                Core::Var(v) => match direct.get(v.as_str()) {
+                    Some(next) if v != &b.name => cur = next,
+                    _ => break,
+                },
+                Core::Lit(_) | Core::Con(..) | Core::Lam(..) => {
+                    whnf_globals.insert(b.name.clone());
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    let existing: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
+
+    fn skipped_con(con: &str) -> bool {
+        is_dict_con(con)
+            || con == "GHC.Internal.Stack.Types.PushCallStack"
+            || con == "GHC.Internal.Stack.Types.SrcLoc"
+    }
+
+    fn count_con_allocs(
+        e: &Core,
+        whnf_globals: &HashSet<String>,
+        scope: &[String],
+    ) -> Option<usize> {
+        match e {
+            Core::Lit(Lit::Addr(_)) => None,
+            Core::Lit(_) => Some(0),
+            Core::Var(v) => {
+                if !scope.iter().any(|s| s == v) && whnf_globals.contains(v.as_str()) {
+                    Some(0)
+                } else {
+                    None
+                }
+            }
+            Core::Con(con, args) => {
+                if skipped_con(con) {
+                    return None;
+                }
+                let mut total = usize::from(!args.is_empty());
+                for a in args {
+                    total += count_con_allocs(a, whnf_globals, scope)?;
+                }
+                Some(total)
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn go(
+        c: &mut Core,
+        whnf_globals: &HashSet<String>,
+        existing: &HashSet<String>,
+        scope: &mut Vec<String>,
+        in_lam: bool,
+        owner: &str,
+        n: &mut usize,
+        dedup: &mut HashMap<String, String>,
+        out: &mut Vec<TopBind>,
+    ) {
+        if in_lam {
+            if let Core::Con(con, args) = c {
+                if !args.is_empty()
+                    && !skipped_con(con)
+                    && size(c, MAX_NODES + 1) <= MAX_NODES
+                    && count_con_allocs(c, whnf_globals, scope).is_some_and(|k| k >= 2)
+                {
+                    let key = format!("{c:?}");
+                    let name = if let Some(prev) = dedup.get(&key) {
+                        prev.clone()
+                    } else {
+                        let mut cand = format!("{owner}%ct{}", *n);
+                        *n += 1;
+                        while existing.contains(&cand) {
+                            cand = format!("{owner}%ct{}", *n);
+                            *n += 1;
+                        }
+                        let body = std::mem::replace(c, Core::Var(cand.clone()));
+                        out.push(TopBind { name: cand.clone(), body });
+                        dedup.insert(key, cand.clone());
+                        return;
+                    };
+                    *c = Core::Var(name);
+                    return;
+                }
+            }
+        }
+        match c {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                go(f, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                go(a, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+            }
+            Core::Lam(x, b) => {
+                scope.push(x.clone());
+                go(b, whnf_globals, existing, scope, true, owner, n, dedup, out);
+                scope.pop();
+            }
+            Core::Let(bs, body) => {
+                let mark = scope.len();
+                for (name, _) in bs.iter() {
+                    scope.push(name.clone());
+                }
+                for (_, rhs) in bs.iter_mut() {
+                    go(rhs, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                }
+                go(body, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                scope.truncate(mark);
+            }
+            Core::Case(s, b, alts) => {
+                go(s, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                scope.push(b.clone());
+                for alt in alts.iter_mut() {
+                    match alt {
+                        Alt::Con(_, xs, rhs) => {
+                            let mark = scope.len();
+                            for x in xs.iter() {
+                                scope.push(x.clone());
+                            }
+                            go(rhs, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                            scope.truncate(mark);
+                        }
+                        Alt::Lit(_, rhs) | Alt::Default(rhs) => {
+                            go(rhs, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                        }
+                    }
+                }
+                scope.pop();
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args.iter_mut() {
+                    go(a, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                }
+            }
+        }
+    }
+
+    let mut dedup: HashMap<String, String> = HashMap::new();
+    let mut out = Vec::new();
+    for b in binds.iter_mut() {
+        if is_rule_binding(&b.name) {
+            continue;
+        }
+        let mut n = 0usize;
+        go(&mut b.body, &whnf_globals, &existing, &mut Vec::new(), false, &b.name, &mut n, &mut dedup, &mut out);
     }
     let made = out.len();
     binds.extend(out);
@@ -7415,9 +7589,38 @@ fn bang_lets(c: &mut Core) -> bool {
 /// parameters already replaced by globals: a use's argument named by one of those stands for the
 /// global. Walking each `let`'s body for its own calls took time quadratic in the nesting
 /// (cabal-install's Main, thousands of nested local functions).
+#[derive(Clone, PartialEq, Eq)]
+enum ConstArg {
+    Var(String),
+    Int(i64),
+    Char(char),
+    Double(u64),
+}
+
+impl ConstArg {
+    fn from_core(e: &Core) -> Option<Self> {
+        match e {
+            Core::Var(x) => Some(ConstArg::Var(x.clone())),
+            Core::Lit(Lit::Int(n)) => Some(ConstArg::Int(*n)),
+            Core::Lit(Lit::Char(c)) => Some(ConstArg::Char(*c)),
+            Core::Lit(Lit::Double(d)) if !d.is_nan() => Some(ConstArg::Double(d.to_bits())),
+            _ => None,
+        }
+    }
+
+    fn to_core(&self) -> Core {
+        match self {
+            ConstArg::Var(v) => Core::Var(v.clone()),
+            ConstArg::Int(n) => Core::Lit(Lit::Int(*n)),
+            ConstArg::Char(c) => Core::Lit(Lit::Char(*c)),
+            ConstArg::Double(bits) => Core::Lit(Lit::Double(f64::from_bits(*bits))),
+        }
+    }
+}
+
 struct Uses {
-    calls: HashMap<String, Vec<Option<Vec<Option<String>>>>>,
-    replaced: HashMap<String, String>,
+    calls: HashMap<String, Vec<Option<Vec<Option<ConstArg>>>>>,
+    replaced: HashMap<String, ConstArg>,
 }
 
 fn constant_args_in(c: &mut Core, globals: &HashSet<String>) {
@@ -7460,9 +7663,9 @@ fn let_functions(c: &Core, out: &mut HashSet<String>) {
     }
 }
 
-/// Every use of the candidates in `e`: a call (its arguments' variable names, None for others)
-/// where the candidate heads an application, else None.
-fn uses_of(e: &Core, candidates: &HashSet<String>, out: &mut HashMap<String, Vec<Option<Vec<Option<String>>>>>) {
+/// Every use of the candidates in `e`: a call (its arguments' variable names or primitive
+/// literals, None for others) where the candidate heads an application, else None.
+fn uses_of(e: &Core, candidates: &HashSet<String>, out: &mut HashMap<String, Vec<Option<Vec<Option<ConstArg>>>>>) {
     match e {
         Core::Var(v) => {
             if candidates.contains(v) {
@@ -7480,7 +7683,7 @@ fn uses_of(e: &Core, candidates: &HashSet<String>, out: &mut HashMap<String, Vec
             args.reverse();
             match head {
                 Core::Var(v) if candidates.contains(v) => {
-                    let call = args.iter().map(|a| match a { Core::Var(x) => Some(x.clone()), _ => None }).collect();
+                    let call = args.iter().map(|a| ConstArg::from_core(a)).collect();
                     out.entry(v.clone()).or_default().push(Some(call));
                 }
                 other => uses_of(other, candidates, out),
@@ -7549,17 +7752,18 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
     if params.is_empty() {
         return;
     }
-    // Every use: the variable names of its arguments (None for a non-variable), or None when
-    // the use is not the head of a call.
-    // A parameter replaced by a global since the walk is that global now.
-    let now = |v: &String| -> String {
-        let mut v = v;
-        while let Some(g) = uses.replaced.get(v) {
-            v = g;
+    // A parameter already replaced by a global or literal since the walk stands for that value.
+    let now = |a: &ConstArg| -> ConstArg {
+        let mut cur = a.clone();
+        while let ConstArg::Var(v) = &cur {
+            match uses.replaced.get(v) {
+                Some(next) => cur = next.clone(),
+                None => break,
+            }
         }
-        v.clone()
+        cur
     };
-    let calls: Vec<Option<Vec<Option<String>>>> = uses
+    let calls: Vec<Option<Vec<Option<ConstArg>>>> = uses
         .calls
         .get(f)
         .map(|cs| cs.iter().map(|c| c.as_ref().map(|args| args.iter().map(|a| a.as_ref().map(&now)).collect())).collect())
@@ -7567,15 +7771,24 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
     if calls.is_empty() || calls.iter().any(|c| c.is_none()) {
         return;
     }
-    let calls: Vec<Vec<Option<String>>> = calls.into_iter().flatten().collect();
-    let mut constant: Vec<Option<String>> = vec![None; params.len()];
+    let calls: Vec<Vec<Option<ConstArg>>> = calls.into_iter().flatten().collect();
+    let mut constant: Vec<Option<ConstArg>> = vec![None; params.len()];
     for (i, p) in params.iter().enumerate() {
-        let mut g: Option<&str> = None;
+        let mut val: Option<&ConstArg> = None;
         let mut ok = true;
         for call in &calls {
             match call.get(i) {
-                Some(Some(v)) if v == p => {}
-                Some(Some(v)) if globals.contains(v) && g.is_none_or(|g| g == v) => g = Some(v),
+                Some(Some(ConstArg::Var(v))) if v == p => {}
+                Some(Some(arg @ ConstArg::Var(v)))
+                    if globals.contains(v) && val.is_none_or(|g| g == arg) =>
+                {
+                    val = Some(arg);
+                }
+                Some(Some(arg @ (ConstArg::Int(_) | ConstArg::Char(_) | ConstArg::Double(_))))
+                    if val.is_none_or(|g| g == arg) =>
+                {
+                    val = Some(arg);
+                }
                 _ => {
                     ok = false;
                     break;
@@ -7583,7 +7796,7 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
             }
         }
         if ok {
-            constant[i] = g.map(str::to_string);
+            constant[i] = val.cloned();
         }
     }
     // At least one parameter must remain: dropping them all would make `f` a shared thunk
@@ -7592,7 +7805,7 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
         return;
     }
     let f = f.clone();
-    // The function without those parameters, the global in their place.
+    // The function without those parameters, the global or literal in their place.
     let rhs = &mut binds[0].1;
     let mut lams = Vec::new();
     let mut cur = take(rhs);
@@ -7602,9 +7815,9 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
     }
     let mut inner = cur;
     for (x, k) in lams.iter().zip(&constant) {
-        if let Some(g) = k {
-            subst(&mut inner, x, &Core::Var(g.clone()));
-            uses.replaced.insert(x.clone(), g.clone());
+        if let Some(arg) = k {
+            subst(&mut inner, x, &arg.to_core());
+            uses.replaced.insert(x.clone(), arg.clone());
         }
     }
     for (x, k) in lams.into_iter().zip(&constant).rev() {
@@ -7619,7 +7832,7 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
 
 /// Removes, from every call of `f`, the arguments at the positions `constant` marks. A spine
 /// whose head is `f` is one call: only its arguments are walked, not its partial applications.
-fn drop_args(c: &mut Core, f: &str, constant: &[Option<String>]) {
+fn drop_args(c: &mut Core, f: &str, constant: &[Option<ConstArg>]) {
     let is_call = {
         let mut head = &*c;
         while let Core::App(g, _) = head {
@@ -9344,6 +9557,253 @@ pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind]) {
         if !strict.is_empty() {
             by_value(&mut b.body, &strict, &mut fresh);
         }
+    }
+    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
+    let strict_cons = LAST_STRICT_CONS
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(|| extract_strict_cons(binds));
+    hoist_double_operands(binds, &strict_cons);
+}
+
+/// Pre-evaluates operands of inline `Double#` primitives outside an enclosing `case Prim(...) of`
+/// so `native::strict_ops::evaluate_double_operands` does not wrap the `Prim` in a nested `Case`
+/// (which would break raw `Double#` slot binding and emit heap `DOUBLE` boxes + join points).
+/// Also reuses already-evaluated `case v as b of _ -> ...` binders for `Double#` operands.
+fn hoist_double_operands(binds: &mut [TopBind], strict_cons: &HashMap<String, Vec<bool>>) {
+    fn is_double_strict_prim(p: &str) -> bool {
+        matches!(
+            p,
+            "+##"
+                | "-##"
+                | "*##"
+                | "/##"
+                | "==##"
+                | "/=##"
+                | "<##"
+                | "<=##"
+                | ">##"
+                | ">=##"
+                | "sqrtDouble#"
+                | "negateDouble#"
+                | "fabsDouble#"
+        )
+    }
+
+    struct HoistCx<'a> {
+        fresh: u64,
+        strict: &'a HashMap<String, Vec<bool>>,
+        /// Variables known to `native::strict_ops::evaluate_double_operands` as already in WHNF
+        /// (case binders and strict constructor pattern variables in the current top-level bind).
+        evaluated: HashSet<String>,
+        /// Map from an already-evaluated variable `v` to its in-scope `Case` binder `b`
+        /// (from an enclosing `case v as b of ...`).
+        eval_alias: HashMap<String, String>,
+    }
+
+    impl HoistCx<'_> {
+        fn remove_shadowed(&mut self, name: &str) -> (bool, Option<String>, Vec<(String, String)>) {
+            let was_eval = self.evaluated.remove(name);
+            let old_key = self.eval_alias.remove(name);
+            let mut old_vals = Vec::new();
+            self.eval_alias.retain(|k, v| {
+                if v == name {
+                    old_vals.push((k.clone(), v.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            (was_eval, old_key, old_vals)
+        }
+
+        fn restore_shadowed(
+            &mut self,
+            name: &str,
+            was_eval: bool,
+            old_key: Option<String>,
+            old_vals: Vec<(String, String)>,
+        ) {
+            if was_eval {
+                self.evaluated.insert(name.to_string());
+            } else {
+                self.evaluated.remove(name);
+            }
+            if let Some(v) = old_key {
+                self.eval_alias.insert(name.to_string(), v);
+            } else {
+                self.eval_alias.remove(name);
+            }
+            for (k, v) in old_vals {
+                self.eval_alias.insert(k, v);
+            }
+        }
+
+        fn expr(&mut self, c: &mut Core) {
+            match c {
+                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+                Core::App(f, a) => {
+                    self.expr(f);
+                    self.expr(a);
+                }
+                Core::Lam(p, body) => {
+                    let saved = self.remove_shadowed(p);
+                    self.expr(body);
+                    self.restore_shadowed(p, saved.0, saved.1, saved.2);
+                }
+                Core::Let(bs, body) => {
+                    let mut saved = Vec::with_capacity(bs.len());
+                    for (n, _) in bs.iter() {
+                        saved.push((n.clone(), self.remove_shadowed(n)));
+                    }
+                    for (_, rhs) in bs.iter_mut() {
+                        self.expr(rhs);
+                    }
+                    self.expr(body);
+                    for (n, (we, ok, ov)) in saved.into_iter().rev() {
+                        self.restore_shadowed(&n, we, ok, ov);
+                    }
+                }
+                Core::Case(scrut, binder, alts) => {
+                    let is_dbl_prim =
+                        matches!(&**scrut, Core::Prim(p, _) if is_double_strict_prim(p));
+                    let mut wraps: Vec<(String, String)> = Vec::new();
+                    if is_dbl_prim {
+                        if let Core::Prim(_, args) = scrut.as_mut() {
+                            for a in args.iter_mut() {
+                                self.expr(a);
+                            }
+                            for a in args.iter_mut() {
+                                let Core::Var(v) = a else { continue };
+                                if let Some((_, nb)) = wraps.iter().find(|(w, _)| w == v) {
+                                    *v = nb.clone();
+                                    continue;
+                                }
+                                if self.evaluated.contains(v.as_str()) {
+                                    continue;
+                                }
+                                if let Some(b) = self.eval_alias.get(v.as_str()) {
+                                    if self.evaluated.contains(b.as_str()) {
+                                        *v = b.clone();
+                                        continue;
+                                    }
+                                }
+                                self.fresh += 1;
+                                let nb = format!("{v}~dov{}", self.fresh);
+                                wraps.push((v.clone(), nb.clone()));
+                                *v = nb;
+                            }
+                        }
+                    } else {
+                        self.expr(scrut);
+                    }
+
+                    // Record hoisted wrappers and the case binder while traversing alternatives.
+                    let mut wrap_saved: Vec<(String, Option<String>, String)> = Vec::new();
+                    for (orig_v, nb) in &wraps {
+                        self.evaluated.insert(nb.clone());
+                        let prev = self.eval_alias.insert(orig_v.clone(), nb.clone());
+                        wrap_saved.push((orig_v.clone(), prev, nb.clone()));
+                    }
+
+                    let scrut_var = match scrut.as_ref() {
+                        Core::Var(v) if !binder.is_empty() && v != binder => Some(v.clone()),
+                        _ => None,
+                    };
+                    let b_saved = self.remove_shadowed(binder);
+                    let b_added = if !binder.is_empty() {
+                        self.evaluated.insert(binder.clone())
+                    } else {
+                        false
+                    };
+                    let scrut_alias_prev = scrut_var
+                        .as_ref()
+                        .map(|v| (v.clone(), self.eval_alias.insert(v.clone(), binder.clone())));
+
+                    for alt in alts.iter_mut() {
+                        match alt {
+                            Alt::Con(con, vars, body) => {
+                                let mut vsaved = Vec::with_capacity(vars.len());
+                                for v in vars.iter() {
+                                    vsaved.push((v.clone(), self.remove_shadowed(v)));
+                                }
+                                if let Some(flags) = self.strict.get(con.as_str()) {
+                                    for (v, &f) in vars.iter().zip(flags) {
+                                        if f {
+                                            self.evaluated.insert(v.clone());
+                                        }
+                                    }
+                                }
+                                self.expr(body);
+                                for (v, (we, ok, ov)) in vsaved.into_iter().rev() {
+                                    self.restore_shadowed(&v, we, ok, ov);
+                                }
+                            }
+                            Alt::Lit(_, body) | Alt::Default(body) => self.expr(body),
+                        }
+                    }
+
+                    if let Some((v, prev)) = scrut_alias_prev {
+                        if let Some(p) = prev {
+                            self.eval_alias.insert(v, p);
+                        } else {
+                            self.eval_alias.remove(&v);
+                        }
+                    }
+                    if b_added {
+                        self.evaluated.remove(binder.as_str());
+                    }
+                    self.restore_shadowed(binder, b_saved.0, b_saved.1, b_saved.2);
+                    for (orig_v, prev, nb) in wrap_saved.into_iter().rev() {
+                        self.evaluated.remove(&nb);
+                        if let Some(p) = prev {
+                            self.eval_alias.insert(orig_v, p);
+                        } else {
+                            self.eval_alias.remove(&orig_v);
+                        }
+                    }
+
+                    if !wraps.is_empty() {
+                        let mut out = std::mem::replace(c, Core::Fail(String::new()));
+                        for (v, nb) in wraps.into_iter().rev() {
+                            out = Core::Case(Box::new(Core::Var(v)), nb, vec![Alt::Default(out)]);
+                        }
+                        *c = out;
+                    }
+                }
+                Core::Con(_, args) => args.iter_mut().for_each(|a| self.expr(a)),
+                Core::Prim(name, args) => {
+                    for a in args.iter_mut() {
+                        self.expr(a);
+                    }
+                    if is_double_strict_prim(name) {
+                        for a in args.iter_mut() {
+                            let Core::Var(v) = a else { continue };
+                            if !self.evaluated.contains(v.as_str()) {
+                                if let Some(b) = self.eval_alias.get(v.as_str()) {
+                                    if self.evaluated.contains(b.as_str()) {
+                                        *v = b.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
+    for b in binds.iter_mut() {
+        let mut cx = HoistCx {
+            fresh,
+            strict: strict_cons,
+            evaluated: HashSet::new(),
+            eval_alias: HashMap::new(),
+        };
+        cx.expr(&mut b.body);
+        fresh = cx.fresh;
     }
     FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
 }
