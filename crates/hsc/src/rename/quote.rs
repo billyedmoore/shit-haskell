@@ -44,6 +44,16 @@ impl<'a> Renamer<'a> {
     pub(super) fn quote_pat(&self, p: &Pat, loc: Loc) -> RR<Expr> {
         Q { rn: self, bound: HashSet::new(), loc, source_binders: true }.pat(p)
     }
+
+    /// The code building a quoted declaration list (`[d| .. |]`), of type `Quote m => m [Dec]`.
+    pub(super) fn quote_decls(&self, ds: &[Decl], loc: Loc) -> RR<Expr> {
+        let mut bound = HashSet::new();
+        bound_in_decls(ds, &mut bound);
+        let q = Q { rn: self, bound, loc, source_binders: false };
+        let built = q.top_decs(ds)?;
+        let seq = Expr::Var(QName { qual: Some("GHC.Internal.Base".into()), name: "sequence".into() }, loc);
+        Ok(app(seq, q.list(built)))
+    }
 }
 
 impl Q<'_, '_> {
@@ -71,10 +81,6 @@ impl Q<'_, '_> {
         Expr::Con(QName { qual: Some("GHC.Internal.Maybe".into()), name: "Nothing".into() }, self.loc)
     }
 
-    fn pure(&self, x: Expr) -> Expr {
-        app(Expr::Var(QName { qual: Some("GHC.Internal.Base".into()), name: "pure".into() }, self.loc), x)
-    }
-
     fn err<T>(&self, what: &str) -> RR<T> {
         Err(RnError { loc: self.loc, msg: format!("{what} in a Template Haskell quotation is not supported yet") })
     }
@@ -83,9 +89,14 @@ impl Q<'_, '_> {
 
     /// The `Name` of a renamed reference: a local bound in the quotation is `mkName`, a global
     /// is `mkNameG_v`/`_d`/`_tc` of its package and module.
+    fn syn_con(&self, n: &str) -> Expr {
+        Expr::Con(QName { qual: Some(SYN.into()), name: n.into() }, self.loc)
+    }
+
     fn name(&self, q: &QName, kind: &str) -> Expr {
         match &q.qual {
             None => app(self.syn("mkName"), self.str(&q.name)),
+            Some(module) if module == super::LOCAL_IN_QUOTE => app(self.syn("mkName"), self.str(&q.name)),
             Some(module) => {
                 let module = if module == "Builtin" { "GHC.Types".to_string() } else { module.clone() };
                 let pkg = package_of_module(&module, &self.rn.module);
@@ -93,6 +104,10 @@ impl Q<'_, '_> {
                 app(f, self.str(&q.name))
             }
         }
+    }
+
+    fn source_name(&self, n: &str) -> Expr {
+        app(self.syn("mkName"), self.str(n))
     }
 
     fn binder(&self, n: &str) -> Expr {
@@ -276,8 +291,28 @@ impl Q<'_, '_> {
     fn decs(&self, ds: &[Decl]) -> RR<Vec<Expr>> {
         let mut out = Vec::new();
         for d in ds {
-            match d {
-                Decl::Fun { name, clauses, .. } => {
+            self.push_decl(d, &mut out, false)?;
+        }
+        Ok(out)
+    }
+
+    fn top_decs(&self, ds: &[Decl]) -> RR<Vec<Expr>> {
+        let mut out = Vec::new();
+        for d in ds {
+            self.push_decl(d, &mut out, true)?;
+        }
+        Ok(out)
+    }
+
+    fn push_decl(&self, d: &Decl, out: &mut Vec<Expr>, top: bool) -> RR<()> {
+        let loc = self.loc;
+        match d {
+            Decl::Fun { name, clauses, .. } => {
+                if clauses.len() == 1 && clauses[0].pats.is_empty() {
+                    let (body, wheres) = self.rhs(&clauses[0].rhs)?;
+                    let pat = app(self.lib("varP"), self.binder(name));
+                    out.push(app(app(app(self.lib("valD"), pat), body), self.list(wheres)));
+                } else {
                     let cs = clauses
                         .iter()
                         .map(|c| {
@@ -288,20 +323,243 @@ impl Q<'_, '_> {
                         .collect::<RR<Vec<_>>>()?;
                     out.push(app(app(self.lib("funD"), self.binder(name)), self.list(cs)));
                 }
-                Decl::PatBind { pat, rhs, .. } => {
-                    let (body, wheres) = self.rhs(rhs)?;
-                    out.push(app(app(app(self.lib("valD"), self.pat(pat)?), body), self.list(wheres)));
+            }
+            Decl::PatBind { pat, rhs, .. } => {
+                let (body, wheres) = self.rhs(rhs)?;
+                out.push(app(app(app(self.lib("valD"), self.pat(pat)?), body), self.list(wheres)));
+            }
+            Decl::Sig { names, ty, .. } => {
+                for n in names {
+                    out.push(app(app(self.lib("sigD"), self.binder(n)), self.ty(ty)?));
                 }
-                Decl::Sig { names, ty, .. } => {
-                    for n in names {
-                        out.push(app(app(self.lib("sigD"), self.binder(n)), self.ty(ty)?));
+            }
+            Decl::DefaultSig { names, ty, .. } => {
+                for n in names {
+                    out.push(app(app(self.lib("defaultSigD"), self.source_name(n)), self.ty(ty)?));
+                }
+            }
+            Decl::Fixity { assoc, prec, ops, .. } => {
+                if top {
+                    let f = match assoc {
+                        Assoc::Left => "infixLD",
+                        Assoc::Right => "infixRD",
+                        Assoc::None => "infixND",
+                    };
+                    for op in ops {
+                        out.push(app(app(self.lib(f), Expr::Lit(Lit::Int(prec.to_string()), loc)), self.source_name(op)));
                     }
                 }
-                Decl::Fixity { .. } => {}
-                _ => return self.err("this declaration"),
             }
+            Decl::Data(dd) if top => {
+                let cxt = self.cxt(&dd.context)?;
+                let name = self.source_name(&dd.name);
+                let tvs = self.bndr_tvs(&dd.tyvars)?;
+                let derivs = self.deriv_clauses(&dd.deriving)?;
+                if dd.newtype && dd.cons.len() == 1 {
+                    let con = self.con_decl(&dd.cons[0])?;
+                    let e = app(app(app(app(app(app(self.lib("newtypeD"), cxt), name), self.list(tvs)), self.nothing()), con), self.list(derivs));
+                    out.push(e);
+                } else {
+                    let cons = dd.cons.iter().map(|c| self.con_decl(c)).collect::<RR<Vec<_>>>()?;
+                    let e = app(app(app(app(app(app(self.lib("dataD"), cxt), name), self.list(tvs)), self.nothing()), self.list(cons)), self.list(derivs));
+                    out.push(e);
+                }
+            }
+            Decl::TypeSyn { name, tyvars, rhs, .. } if top => {
+                let tvs = self.bndr_tvs(tyvars)?;
+                out.push(app(app(app(self.lib("tySynD"), self.source_name(name)), self.list(tvs)), self.ty(rhs)?));
+            }
+            Decl::Class(cd) if top => {
+                let cxt = self.cxt(&cd.context)?;
+                let name = self.source_name(&cd.name);
+                let tvs = self.bndr_tvs(&cd.tyvars)?;
+                let fds = cd
+                    .fundeps
+                    .iter()
+                    .map(|(l, r)| {
+                        let ls = l.iter().map(|n| self.source_name(n)).collect();
+                        let rs = r.iter().map(|n| self.source_name(n)).collect();
+                        app(app(self.syn_con("FunDep"), self.list(ls)), self.list(rs))
+                    })
+                    .collect();
+                let body = self.top_decs(&cd.decls)?;
+                out.push(app(app(app(app(app(self.lib("classD"), cxt), name), self.list(tvs)), self.list(fds)), self.list(body)));
+            }
+            Decl::Instance(id) if top => {
+                let overlap = match id.overlap.as_deref() {
+                    Some("OVERLAPPABLE") => self.just(self.syn_con("Overlappable")),
+                    Some("OVERLAPPING") => self.just(self.syn_con("Overlapping")),
+                    Some("OVERLAPS") => self.just(self.syn_con("Overlaps")),
+                    Some("INCOHERENT") => self.just(self.syn_con("Incoherent")),
+                    _ => self.nothing(),
+                };
+                let cxt = self.cxt(&id.context)?;
+                let head = self.ty(&id.head)?;
+                let body = self.top_decs(&id.decls)?;
+                out.push(app(app(app(app(self.lib("instanceWithOverlapD"), overlap), cxt), head), self.list(body)));
+            }
+            Decl::Deriving(sd) if top => {
+                let strat = self.deriv_strategy(sd.strategy, sd.via.as_ref())?;
+                let cxt = self.cxt(&sd.context)?;
+                let head = self.ty(&sd.head)?;
+                out.push(app(app(app(self.lib("standaloneDerivWithStrategyD"), strat), cxt), head));
+            }
+            Decl::TypeFamily { name, params, equations, data, .. } if top => {
+                let tvs = self.bndr_tvs(params)?;
+                if *data {
+                    out.push(app(app(app(self.lib("dataFamilyD"), self.source_name(name)), self.list(tvs)), self.nothing()));
+                } else if let Some(eqs) = equations {
+                    let eq_exprs = eqs
+                        .iter()
+                        .map(|eq| self.ty_syn_eqn(&QName { qual: Some(super::LOCAL_IN_QUOTE.into()), name: name.clone() }, eq))
+                        .collect::<RR<Vec<_>>>()?;
+                    out.push(app(
+                        app(app(app(app(self.lib("closedTypeFamilyD"), self.source_name(name)), self.list(tvs)), self.lib("noSig")), self.nothing()),
+                        self.list(eq_exprs),
+                    ));
+                } else {
+                    out.push(app(app(app(app(self.lib("openTypeFamilyD"), self.source_name(name)), self.list(tvs)), self.lib("noSig")), self.nothing()));
+                }
+            }
+            Decl::TypeInstance { name, equation, .. } => {
+                let eqn = self.ty_syn_eqn(name, equation)?;
+                out.push(app(self.lib("tySynInstD"), eqn));
+            }
+            Decl::Default { types, .. } if top => {
+                let ts = types.iter().map(|t| self.ty(t)).collect::<RR<Vec<_>>>()?;
+                out.push(app(self.lib("defaultD"), self.list(ts)));
+            }
+            Decl::KindSig { name, kind, .. } if top => {
+                out.push(app(app(self.lib("kiSigD"), self.source_name(name)), self.ty(kind)?));
+            }
+            Decl::IPBind { name, expr, .. } => {
+                out.push(app(app(self.lib("implicitParamBindD"), self.str(name)), self.exp(expr)?));
+            }
+            Decl::Many(inner) => {
+                for sub in inner {
+                    self.push_decl(sub, out, top)?;
+                }
+            }
+            _ => return self.err("this declaration"),
         }
-        Ok(out)
+        Ok(())
+    }
+
+    fn cxt(&self, preds: &[Type]) -> RR<Expr> {
+        let ps = preds.iter().map(|p| self.ty(p)).collect::<RR<Vec<_>>>()?;
+        Ok(app(self.lib("cxt"), self.list(ps)))
+    }
+
+    fn bndr_tvs(&self, tvs: &[TyVarBind]) -> RR<Vec<Expr>> {
+        tvs.iter()
+            .map(|b| {
+                let vis = if b.inferred { self.lib("bndrInvis") } else { self.lib("bndrReq") };
+                let n = self.source_name(&b.name);
+                Ok(match &b.kind {
+                    Some(k) => app(app(app(self.lib("kindedBndrTV"), n), vis), self.ty(k)?),
+                    None => app(app(self.lib("plainBndrTV"), n), vis),
+                })
+            })
+            .collect()
+    }
+
+    fn spec_tvs(&self, tvs: &[TyVarBind]) -> RR<Vec<Expr>> {
+        tvs.iter()
+            .map(|b| {
+                let spec = if b.inferred { self.lib("inferredSpec") } else { self.lib("specifiedSpec") };
+                let n = self.source_name(&b.name);
+                Ok(match &b.kind {
+                    Some(k) => app(app(app(self.lib("kindedInvisTV"), n), spec), self.ty(k)?),
+                    None => app(app(self.lib("plainInvisTV"), n), spec),
+                })
+            })
+            .collect()
+    }
+
+    fn bang_type(&self, f: &Field) -> RR<Expr> {
+        let strictness = if f.strict { self.lib("sourceStrict") } else { self.lib("noSourceStrictness") };
+        let b = app(app(self.lib("bang"), self.lib("noSourceUnpackedness")), strictness);
+        Ok(app(app(self.lib("bangType"), b), self.ty(&f.ty)?))
+    }
+
+    fn con_decl(&self, c: &ConDecl) -> RR<Expr> {
+        let base = if let Some(res) = &c.gadt_result {
+            let names = self.list(vec![self.source_name(&c.name)]);
+            let res_ty = self.ty(res)?;
+            match &c.fields {
+                ConFields::Positional(fs) => {
+                    let bts = fs.iter().map(|f| self.bang_type(f)).collect::<RR<Vec<_>>>()?;
+                    app(app(app(self.lib("gadtC"), names), self.list(bts)), res_ty)
+                }
+                ConFields::Record(groups) => {
+                    let mut vbs = Vec::new();
+                    for (ns, f) in groups {
+                        for n in ns {
+                            let label = super::iface::field_label(n);
+                            vbs.push(app(app(self.lib("varBangType"), self.source_name(label)), self.bang_type(f)?));
+                        }
+                    }
+                    app(app(app(self.lib("recGadtC"), names), self.list(vbs)), res_ty)
+                }
+            }
+        } else {
+            match &c.fields {
+                ConFields::Positional(fs) if c.infix && fs.len() == 2 => {
+                    app(app(app(self.lib("infixC"), self.bang_type(&fs[0])?), self.source_name(&c.name)), self.bang_type(&fs[1])?)
+                }
+                ConFields::Positional(fs) => {
+                    let bts = fs.iter().map(|f| self.bang_type(f)).collect::<RR<Vec<_>>>()?;
+                    app(app(self.lib("normalC"), self.source_name(&c.name)), self.list(bts))
+                }
+                ConFields::Record(groups) => {
+                    let mut vbs = Vec::new();
+                    for (ns, f) in groups {
+                        for n in ns {
+                            let label = super::iface::field_label(n);
+                            vbs.push(app(app(self.lib("varBangType"), self.source_name(label)), self.bang_type(f)?));
+                        }
+                    }
+                    app(app(self.lib("recC"), self.source_name(&c.name)), self.list(vbs))
+                }
+            }
+        };
+        if !c.exist.is_empty() || !c.context.is_empty() {
+            let tvs = self.spec_tvs(&c.exist)?;
+            let cxt = self.cxt(&c.context)?;
+            Ok(app(app(app(self.lib("forallC"), self.list(tvs)), cxt), base))
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn deriv_strategy(&self, strategy: Option<Strategy>, via: Option<&Type>) -> RR<Expr> {
+        if let Some(v) = via {
+            return Ok(self.just(app(self.lib("viaStrategy"), self.ty(v)?)));
+        }
+        Ok(match strategy {
+            Some(Strategy::Stock) => self.just(self.lib("stockStrategy")),
+            Some(Strategy::Newtype) => self.just(self.lib("newtypeStrategy")),
+            Some(Strategy::Anyclass) => self.just(self.lib("anyclassStrategy")),
+            None => self.nothing(),
+        })
+    }
+
+    fn deriv_clauses(&self, ds: &[Deriving]) -> RR<Vec<Expr>> {
+        ds.iter()
+            .map(|d| {
+                let strat = self.deriv_strategy(d.strategy, d.via.as_ref())?;
+                let cls = d.classes.iter().map(|c| self.ty(c)).collect::<RR<Vec<_>>>()?;
+                Ok(app(app(self.lib("derivClause"), strat), self.list(cls)))
+            })
+            .collect()
+    }
+
+    fn ty_syn_eqn(&self, name: &QName, eq: &TypeEquation) -> RR<Expr> {
+        let mut lhs = app(self.lib("conT"), self.name(name, "mkNameG_tc"));
+        for a in &eq.args {
+            lhs = app(app(self.lib("appT"), lhs), self.ty(a)?);
+        }
+        Ok(app(app(app(self.lib("tySynEqn"), self.nothing()), lhs), self.ty(&eq.rhs)?))
     }
 
     // ----- patterns -----
@@ -337,6 +595,7 @@ impl Q<'_, '_> {
             Pat::Bang(x, _) => app(self.lib("bangP"), self.pat(x)?),
             Pat::Sig(x, t, _) => app(app(self.lib("sigP"), self.pat(x)?), self.ty(t)?),
             Pat::View(e, x, _) => app(app(self.lib("viewP"), self.exp(e)?), self.pat(x)?),
+            Pat::Splice(e, _) => (**e).clone(),
             _ => return self.err("this pattern"),
         })
     }
@@ -350,6 +609,12 @@ impl Q<'_, '_> {
                 (_, "->") => self.lib("arrowT"),
                 (_, "[]") => self.lib("listT"),
                 (_, "()") => app(self.lib("tupleT"), Expr::Lit(Lit::Int("0".into()), self.loc)),
+                (_, "~") => self.lib("equalityT"),
+                (_, "*") => self.lib("starT"),
+                (Some("GHC.Types" | "Builtin"), "Type") => self.lib("starT"),
+                (Some("GHC.Types" | "Builtin"), "Constraint") => self.lib("constraintT"),
+                (_, "'[]") => self.lib("promotedNilT"),
+                (_, "':") => self.lib("promotedConsT"),
                 (_, n) if n.starts_with('\'') => {
                     let bare = QName { qual: q.qual.clone(), name: n[1..].to_string() };
                     app(self.lib("promotedT"), self.name(&bare, "mkNameG_d"))
@@ -367,15 +632,7 @@ impl Q<'_, '_> {
                 acc
             }
             Type::Forall { binders, body, .. } => {
-                let tvs = binders
-                    .iter()
-                    .map(|b| {
-                        let flag = if b.inferred { "InferredSpec" } else { "SpecifiedSpec" };
-                        let spec = Expr::Con(QName { qual: Some(SYN.into()), name: flag.into() }, self.loc);
-                        let tv = app(app(Expr::Con(QName { qual: Some(SYN.into()), name: "PlainTV".into() }, self.loc), self.binder(&b.name)), spec);
-                        self.pure(tv)
-                    })
-                    .collect();
+                let tvs = self.spec_tvs(binders)?;
                 let (cxt, inner) = match body.as_ref() {
                     Type::Qual(c, b) => (c.iter().map(|x| self.ty(x)).collect::<RR<Vec<_>>>()?, b.as_ref()),
                     other => (Vec::new(), other),
@@ -389,6 +646,7 @@ impl Q<'_, '_> {
             Type::Sig(x, k) => app(app(self.lib("sigT"), self.ty(x)?), self.ty(k)?),
             Type::Lit(Lit::Int(n), _) => app(self.lib("litT"), app(self.lib("numTyLit"), Expr::Lit(Lit::Int(n.clone()), self.loc))),
             Type::Lit(Lit::Str(s), _) => app(self.lib("litT"), app(self.lib("strTyLit"), self.str(s))),
+            Type::Wild(_) => self.lib("wildCardT"),
             Type::Splice(e, _) => (**e).clone(),
             _ => return self.err("this type"),
         })
@@ -402,8 +660,14 @@ fn bound_in_expr(e: &Expr, out: &mut HashSet<String>) {
     out.extend(found);
 }
 
-fn collect_decls(ds: &mut [Decl], out: &mut Vec<String>) {
-    for d in ds.iter() {
+fn bound_in_decls(ds: &[Decl], out: &mut HashSet<String>) {
+    let mut found: Vec<String> = Vec::new();
+    collect_decls(ds, &mut found);
+    out.extend(found);
+}
+
+fn collect_decls(ds: &[Decl], out: &mut Vec<String>) {
+    for d in ds {
         match d {
             Decl::Fun { name, clauses, .. } => {
                 out.push(name.clone());
@@ -416,14 +680,35 @@ fn collect_decls(ds: &mut [Decl], out: &mut Vec<String>) {
                 pat_binders(pat, out);
                 rhs_binders(rhs, out);
             }
+            Decl::Data(dd) => {
+                for c in &dd.cons {
+                    if let ConFields::Record(groups) = &c.fields {
+                        for (ns, _) in groups {
+                            for n in ns {
+                                out.push(super::iface::field_label(n).to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Decl::Class(cd) => {
+                for sub in &cd.decls {
+                    if let Decl::Sig { names, .. } = sub {
+                        out.extend(names.iter().cloned());
+                    }
+                }
+                collect_decls(&cd.decls, out);
+            }
+            Decl::Instance(id) => collect_decls(&id.decls, out),
+            Decl::IPBind { expr, .. } => expr_binders(expr, out),
+            Decl::Many(inner) => collect_decls(inner, out),
             _ => {}
         }
     }
 }
 
 fn rhs_binders(r: &Rhs, out: &mut Vec<String>) {
-    let mut wheres = r.wheres.clone();
-    collect_decls(&mut wheres, out);
+    collect_decls(&r.wheres, out);
     match &r.body {
         Body::Plain(e) => expr_binders(e, out),
         Body::Guarded(alts) => {
@@ -442,7 +727,7 @@ fn stmts_binders(ss: &[Stmt], out: &mut Vec<String>) {
                 pat_binders(pat, out);
                 expr_binders(expr, out);
             }
-            Stmt::Let { decls, .. } => collect_decls(&mut decls.clone(), out),
+            Stmt::Let { decls, .. } => collect_decls(decls, out),
             Stmt::Expr { expr, .. } => expr_binders(expr, out),
         }
     }
@@ -455,7 +740,7 @@ fn expr_binders(e: &Expr, out: &mut Vec<String>) {
             expr_binders(b, out);
         }
         Expr::Let(ds, b, _) => {
-            collect_decls(&mut ds.clone(), out);
+            collect_decls(ds, out);
             expr_binders(b, out);
         }
         Expr::Case(s, alts, _) => {
@@ -494,6 +779,30 @@ fn expr_binders(e: &Expr, out: &mut Vec<String>) {
         Expr::Tuple(xs, _) => xs.iter().flatten().for_each(|x| expr_binders(x, out)),
         Expr::List(xs, _) => xs.iter().for_each(|x| expr_binders(x, out)),
         Expr::Sig(x, _, _) | Expr::TyApp(x, _, _) | Expr::LeftSection(x, _, _) | Expr::RightSection(_, x, _) => expr_binders(x, out),
+        Expr::RecCon { fields, .. } => {
+            for (_, v) in fields {
+                if let Some(v) = v {
+                    expr_binders(v, out);
+                }
+            }
+        }
+        Expr::RecUpd(r, fields, _) => {
+            expr_binders(r, out);
+            for (_, v) in fields {
+                if let Some(v) = v {
+                    expr_binders(v, out);
+                }
+            }
+        }
+        Expr::ArithSeq { from, then, to, .. } => {
+            expr_binders(from, out);
+            if let Some(t) = then {
+                expr_binders(t, out);
+            }
+            if let Some(u) = to {
+                expr_binders(u, out);
+            }
+        }
         _ => {}
     }
 }

@@ -183,7 +183,7 @@ instance Quasi IO where
   qReport True  msg = hPutStrLn stderr ("Template Haskell error: " ++ msg)
   qReport False msg = hscWarning msg
 
-  qLookupName _ _       = badIO "lookupName"
+  qLookupName           = hscLookupName
   qReify                = hscReify
   qReifyFixity          = hscReifyFixity
   qReifyType _          = badIO "reifyFixity"
@@ -199,9 +199,9 @@ instance Quasi IO where
   -- hsc: dependent files only matter for recompilation checks, which cabal does.
   qAddDependentFile _   = pure ()
   qAddTempFile _        = badIO "addTempFile"
-  qAddTopDecls _        = badIO "addTopDecls"
+  qAddTopDecls          = hscAddTopDecls
   qAddForeignFilePath _ _ = badIO "addForeignFilePath"
-  qAddModFinalizer _    = badIO "addModFinalizer"
+  qAddModFinalizer      = hscAddModFinalizer
   qAddCorePlugin _      = badIO "addCorePlugin"
   qGetQ                 = hscGetQ
   qPutQ                 = hscPutQ
@@ -276,8 +276,26 @@ hscReify (Name (OccName occ) flavour) = do
   types <- readIORef hscReifyTable
   values <- readIORef hscReifyValues
   let table = types ++ values
-  let matches (m, o, _) = o == occ && case flavour of
-        NameG _ _ (ModName m') -> m == m'
+  let nsMatches ns i = case ns of
+        TcClsName -> case i of
+          TyConI _ -> True
+          ClassI _ _ -> True
+          FamilyI _ _ -> True
+          PrimTyConI _ _ _ -> True
+          _ -> False
+        DataName -> case i of
+          DataConI _ _ _ -> True
+          PatSynI _ _ -> True
+          _ -> False
+        VarName -> case i of
+          VarI _ _ _ -> True
+          ClassOpI _ _ _ -> True
+          _ -> False
+        FldName _ -> case i of
+          VarI _ _ _ -> True
+          _ -> False
+  let matches (m, o, i) = o == occ && case flavour of
+        NameG ns _ (ModName m') -> m == m' && nsMatches ns i
         _ -> True
   case [i | e@(_, _, i) <- table, matches e] of
     (i : _) -> pure i
@@ -496,6 +514,82 @@ hscPutQ x = do
   st <- readIORef hscQState
   writeIORef hscQState ((rep, unsafeCoerce x) : filter (\(r, _) -> r /= rep) st)
   where rep = typeRep (Proxy :: Proxy a)
+
+-- | hsc: the global names in scope for 'lookupTypeName' and 'lookupValueName', encoded as
+-- newline-separated lines @tag\tkey\tpkg\tmod\tocc@ where tag is @T@ (type/class),
+-- @V@ (value/field/method), or @D@ (data constructor).
+{-# NOINLINE hscLookupData #-}
+hscLookupData :: IORef String
+hscLookupData = unsafePerformIO (newIORef "")
+
+-- | hsc: local variable names in scope at the current expression/pattern splice site.
+{-# NOINLINE hscLocalVars #-}
+hscLocalVars :: IORef [String]
+hscLocalVars = unsafePerformIO (newIORef [])
+
+hscLookupName :: Bool -> String -> IO (Maybe Name)
+hscLookupName wantType target = do
+  locals <- if wantType then pure [] else readIORef hscLocalVars
+  if target `elem` locals
+    then pure (Just (mkName target))
+    else do
+      raw <- readIORef hscLookupData
+      pure (findLine raw)
+  where
+    findLine [] = Nothing
+    findLine xs =
+      let (ln, rest) = break (== '\n') xs
+          next = case rest of { [] -> []; (_ : r) -> r }
+      in case matchLine ln of
+           Just n -> Just n
+           Nothing -> findLine next
+    matchLine ln = case splitTab ln of
+      [tag, key, pkg, md, occ]
+        | key == target && wantType && tag == "T" -> Just (mkNameG_tc pkg md occ)
+        | key == target && not wantType && tag == "V" -> Just (mkNameG_v pkg md occ)
+        | key == target && not wantType && tag == "D" -> Just (mkNameG_d pkg md occ)
+      _ -> Nothing
+    splitTab [] = [""]
+    splitTab xs =
+      let (h, t) = break (== '\t') xs
+      in case t of
+           [] -> [h]
+           (_ : r) -> h : splitTab r
+
+-- | hsc: top-level declarations added via 'addTopDecls' during the current splice run.
+{-# NOINLINE hscAddedTopDecls #-}
+hscAddedTopDecls :: IORef [Dec]
+hscAddedTopDecls = unsafePerformIO (newIORef [])
+
+hscAddTopDecls :: [Dec] -> IO ()
+hscAddTopDecls ds = do { cur <- readIORef hscAddedTopDecls; writeIORef hscAddedTopDecls (cur ++ ds) }
+
+-- | hsc: forces a splice thunk to WHNF so its compile-time Q actions run.
+hscForceSplice :: a -> IO ()
+hscForceSplice x = x `seq` pure ()
+
+-- | hsc: prints the declarations accumulated via 'addTopDecls' for a native splice run.
+hscPrintTopDecls :: IO ()
+hscPrintTopDecls = readIORef hscAddedTopDecls >>= hscPrintSplice
+
+-- | hsc: module finalizers registered via 'addModFinalizer' during the current splice run,
+-- stored in LIFO order to match GHC's execution order.
+{-# NOINLINE hscModFinalizers #-}
+hscModFinalizers :: IORef [Q ()]
+hscModFinalizers = unsafePerformIO (newIORef [])
+
+hscAddModFinalizer :: Q () -> IO ()
+hscAddModFinalizer act = do { cur <- readIORef hscModFinalizers; writeIORef hscModFinalizers (act : cur) }
+
+hscRunModFinalizers :: IO ()
+hscRunModFinalizers = do
+  writeIORef hscLocalVars []
+  fs <- atomicModifyIORef' hscModFinalizers (\xs -> ([], xs))
+  case fs of
+    [] -> pure ()
+    _  -> do
+      mapM_ runQ fs
+      hscRunModFinalizers
 
 -- | hsc: where the splice that is running is, set by the compiler before it runs the splice.
 {-# NOINLINE hscLocation #-}

@@ -1253,16 +1253,18 @@ impl Driver {
     ) -> Result<usize, String> {
         let mut groups_end = 0;
         while let Some(i) = m.decls.iter().position(|d| matches!(d, Decl::Splice(..))) {
-            // The declarations before the splice(s) may have expression splices of their own.
+            // The declarations before the splice(s) may have expression splices of their own
+            // (which may also call `addTopDecls`, shifting the splice index).
             let mut before = Module { decls: m.decls[..i].to_vec(), ..m.clone() };
             self.expand_expr_splices(&mut before, exts, path, groups_end, Some(recorded), replay.as_deref_mut())?;
             m.decls.splice(..i, before.decls.iter().cloned());
+            let i = before.decls.len();
             if let Some(q) = replay.as_deref_mut() {
                 let Decl::Splice(_, loc) = m.decls[i] else { unreachable!() };
                 let Some(('D', line)) = q.pop_front() else {
                     return Err(format!("{}:{}:{}: error:\n    internal: missing recorded declaration splice", path.display(), loc.line, loc.col));
                 };
-                let generated = crate::th::native_decs(&line, vec![loc])
+                let generated = crate::th::replay_decs(&line, loc)
                     .map_err(|e| format!("{}:{}:{}: error:\n    {e}", path.display(), loc.line, loc.col))?;
                 groups_end = i + generated.len();
                 m.decls.splice(i..=i, generated);
@@ -1281,7 +1283,12 @@ impl Driver {
             let mut j = i;
             let mut batch = Vec::new();
             while let Some(Decl::Splice(body, loc)) = m.decls.get(j) {
-                batch.push(crate::th::Splice { body: body.clone(), loc: *loc });
+                batch.push(crate::th::Splice {
+                    kind: crate::th::SpliceKind::Dec,
+                    body: body.clone(),
+                    loc: *loc,
+                    locals: Vec::new(),
+                });
                 j += 1;
             }
             if batch.len() > 1 {
@@ -1332,7 +1339,8 @@ impl Driver {
         let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, before);
         classes.extend(reached);
         let table = crate::th::reify_table(before, &m.name, &imported, classes, first);
-        let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(before, &m.name, &imported), first);
+        let lookup_data = crate::rename::splice_scope(m, before, exts, &self.ifaces);
+        let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(before, &m.name, &imported), &lookup_data, first);
         let smod = crate::th::decl_splices_module(m, before.to_vec(), splices, table, setup, &path.display().to_string());
         let mark = self.binds.len();
         let user_module = self.checker.user_module;
@@ -1345,11 +1353,7 @@ impl Driver {
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
             match crate::th::run_decl_splices(&self.binds, &m.name, locs.clone(), pre) {
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&m.name, splices.len(), pre_io).and_then(|out| {
-                        let lines = crate::th::native_splice_lines(&out, locs.len())?;
-                        let decs = crate::th::native_decs(&out, locs)?;
-                        Ok((decs, Some(lines)))
-                    })
+                    self.native_splices(&m.name, splices.len(), pre_io).and_then(|out| crate::th::native_decs(&out, locs))
                 }
                 r => r,
             }
@@ -1425,7 +1429,7 @@ impl Driver {
             .filter_map(|(k, s)| {
                 let occ = k.strip_prefix(&prefix)?;
                 let plain = occ.starts_with(|c: char| c.is_lowercase() || c == '_') && occ.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-                (plain && !occ.starts_with("hsc'splice")).then(|| (occ.to_string(), s.clone()))
+                (plain && !occ.starts_with("hsc'")).then(|| (occ.to_string(), s.clone()))
             })
             .collect();
         if values.is_empty() {
@@ -1533,10 +1537,34 @@ impl Driver {
             syns.entry(occ).or_default().push((m, syn));
         }
         let loc = bodies.first().map(|b| b.loc()).unwrap_or_default();
+        let mut cons: HashMap<&str, Vec<(&String, &str)>> = HashMap::new();
+        for (module, dd) in self.checker.env.data_decls.values() {
+            for c in &dd.cons {
+                cons.entry(c.name.as_str()).or_default().push((module, dd.name.as_str()));
+            }
+        }
         let mut work: Vec<Want> = crate::th::quoted_types(bodies)
             .into_iter()
             .map(|q| (q.qual.map(|m| m.trim_start_matches("%G:").to_string()), q.name))
             .collect();
+        // String literals in splice bodies may be passed to `lookupTypeName` / `lookupValueName`
+        // and then to `reify`; seed any matching known types, synonyms, or data constructors.
+        for s in crate::th::splice_string_lits(bodies) {
+            let (qual, occ) = match s.rfind('.') {
+                Some(i) if i > 0 && s[..i].chars().next().is_some_and(char::is_uppercase) && i + 1 < s.len() => {
+                    (Some(s[..i].to_string()), &s[i + 1..])
+                }
+                _ => (None, s.as_str()),
+            };
+            if data.contains_key(occ) || syns.contains_key(occ) {
+                work.push((qual.clone(), occ.to_string()));
+            }
+            if let Some(parents) = cons.get(occ) {
+                for (m, tname) in parents {
+                    work.push((Some((*m).clone()), (*tname).to_string()));
+                }
+            }
+        }
         // The types in the instance heads of quoted classes (`instance Lift Int8`) may be reified
         // too (th-reify-many checks each type it meets against them); a few hundred at most.
         let mut seeded = 0usize;
@@ -1735,7 +1763,7 @@ impl Driver {
                 lines.push(line);
             }
             let joined = lines.join("\n");
-            let results = crate::th::native_exps(&joined, locs)
+            let results = crate::th::replay_exps(&joined, locs)
                 .map_err(|e| format!("{}:{}:{}: error:\n    {e}", path.display(), first.line, first.col))?;
             crate::th::fill_splices(m, &results);
             return Ok(());
@@ -1752,16 +1780,18 @@ impl Driver {
         }
         let t0 = std::time::Instant::now();
         let timing = std::env::var_os("HSC_TIME_SPLICES").is_some();
+        let lookup_data = crate::rename::splice_scope(m, &m.decls, exts, &self.ifaces);
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = !earlier.is_empty();
         let name = if own { m.name.clone() } else { format!("HscSplice{n}") };
+        let kinds: Vec<crate::th::SpliceKind> = splices.iter().map(|s| s.kind).collect();
         let bodies: Vec<&crate::syntax::ast::Expr> = splices.iter().map(|s| &s.body).collect();
         let (imported, reached) = self.quoted_types_closure(&bodies, &m.name, &earlier);
         let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, &earlier);
         classes.extend(reached);
         let table = crate::th::reify_table(&earlier, &m.name, &imported, classes, first);
-        let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(&earlier, &m.name, &imported), first);
+        let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(&earlier, &m.name, &imported), &lookup_data, first);
         let mut smod = crate::th::splice_module(m, &splices, &name, table, setup, &path.display().to_string());
         smod.decls.splice(0..0, earlier);
         // Splices and quasi-quotations inside a splice's body run first, as in GHC (path's
@@ -1774,21 +1804,17 @@ impl Driver {
         let saved_env = self.checker.env.clone();
         let saved_kinds = self.checker.kinds.clone();
         let saved_families = self.checker.metas.families.clone();
-        let results = (|| -> Result<(Vec<crate::syntax::ast::Expr>, Option<Vec<String>>), String> {
+        let results = (|| -> Result<(Vec<crate::th::SpliceResult>, Vec<Decl>, Option<Vec<String>>), String> {
             self.compile_module(smod, exts.clone(), path, None, None)?;
             let pre = if own { self.reify_values(&m.name, exts, path, first)? } else { None };
             if timing {
                 eprintln!("splices compiled: {:?}", t0.elapsed());
             }
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_splices(&self.binds, &name, splices.len(), locs.clone(), pre) {
+            match crate::th::run_splices(&self.binds, &name, kinds.clone(), locs.clone(), pre) {
                 // Too costly for the interpreter: the splices run as a native program.
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&name, splices.len(), pre_io).and_then(|out| {
-                        let lines = crate::th::native_splice_lines(&out, locs.len())?;
-                        let exps = crate::th::native_exps(&out, locs)?;
-                        Ok((exps, Some(lines)))
-                    })
+                    self.native_splices(&name, splices.len(), pre_io).and_then(|out| crate::th::native_results(&out, &kinds, locs))
                 }
                 r => r,
             }
@@ -1805,7 +1831,7 @@ impl Driver {
         } else {
             self.ifaces.remove(&m.name);
         }
-        let (exps, recs) = results?;
+        let (results, added_top_decls, recs) = results?;
         if let Some(slot) = recorded.as_deref_mut() {
             if let Some(list) = slot {
                 if let Some(lines) = recs {
@@ -1815,7 +1841,8 @@ impl Driver {
                 }
             }
         }
-        crate::th::fill_splices(m, &exps);
+        crate::th::fill_splices(m, &results);
+        m.decls.extend(added_top_decls);
         Ok(())
     }
 

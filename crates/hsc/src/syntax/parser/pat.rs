@@ -23,6 +23,20 @@ impl Parser {
                     head = *f;
                 }
                 args.reverse();
+                if let Expr::Var(q, loc) = &head {
+                    if q.qual.is_none() && q.name == crate::th::QUASI_QUOTE && args.len() == 2 {
+                        let loc = *loc;
+                        let mut it = args.into_iter();
+                        let quoter = it.next().expect("quoter");
+                        let text = it.next().expect("text");
+                        let quote_pat = Expr::Var(
+                            QName { qual: Some("%G:GHC.Internal.TH.Quote".into()), name: "quotePat".into() },
+                            loc,
+                        );
+                        let body = Expr::App(Box::new(Expr::App(Box::new(quote_pat), Box::new(quoter))), Box::new(text));
+                        return Ok(Pat::Splice(Box::new(body), loc));
+                    }
+                }
                 match head {
                     Expr::Con(q, loc) => {
                         let mut pats = Vec::with_capacity(args.len());
@@ -125,6 +139,14 @@ impl Parser {
                     }
                 }
                 Pat::OpChain(out, loc)
+            }
+            Expr::Splice(false, body, loc) => Pat::Splice(body, loc),
+            Expr::Splice(true, _, loc) => {
+                return Err(ParseError {
+                    line: loc.line,
+                    col: loc.col,
+                    msg: "Typed splices are not allowed in patterns".into(),
+                });
             }
             _ => return self.err("parse error in pattern"),
         })

@@ -633,7 +633,7 @@ impl Checker {
                 self.loc = *loc;
                 self.err("Template Haskell splices are not supported yet")
             }
-            Expr::NameQuote(_, _, loc) | Expr::QuoteType(_, loc) | Expr::QuotePat(_, loc) => {
+            Expr::NameQuote(_, _, loc) | Expr::QuoteType(_, loc) | Expr::QuotePat(_, loc) | Expr::QuoteDecls(_, loc) => {
                 self.loc = *loc;
                 self.err("internal: a quotation reached the type checker")
             }
@@ -1403,6 +1403,7 @@ impl Checker {
                 Ok(CPat::View(ce, Box::new(self.check_pat(sub, &r)?)))
             }
             Pat::OpChain(..) => self.err("internal: unresolved pattern operator"),
+            Pat::Splice(..) => self.err("internal: unexpanded pattern splice"),
         }
     }
 

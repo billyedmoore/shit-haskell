@@ -723,7 +723,13 @@ impl<'a> Renamer<'a> {
     }
 
     fn collect_own(&mut self, decls: &[Decl]) -> RR<()> {
-        let module = self.module.clone();
+        self.own = collect_own_for(decls, &self.module, self.boot)?;
+        Ok(())
+    }
+}
+
+fn collect_own_for(decls: &[Decl], module: &str, boot: bool) -> RR<Vec<Entity>> {
+        let module = module.to_string();
         let mut seen_vals: HashSet<String> = HashSet::new();
         let mut seen_types: HashSet<String> = HashSet::new();
         let mut own = Vec::new();
@@ -760,7 +766,7 @@ impl<'a> Renamer<'a> {
                     let fields = if *record { args.clone() } else { Vec::new() };
                     own.push(entity(EntKind::PatSyn, &module, name, Vec::new(), fields));
                 }
-                Decl::Sig { names, loc, .. } if self.boot => {
+                Decl::Sig { names, loc, .. } if boot => {
                     for n in names {
                         add_val(n, *loc, &mut seen_vals)?;
                         own.push(entity(EntKind::Var, &module, n, vec![], vec![]));
@@ -862,9 +868,10 @@ impl<'a> Renamer<'a> {
                 }
             }
         }
-        self.own = own;
-        Ok(())
-    }
+        Ok(own)
+}
+
+impl<'a> Renamer<'a> {
 
     // ----- lookup -----------------------------------------------------------
 
@@ -1347,7 +1354,7 @@ impl<'a> Renamer<'a> {
                 for n in &names {
                     // Pattern synonym builders (`$bP`) are generated with their own signatures.
                     let generated = n.starts_with("$b");
-                    if !self.boot && !generated && !self.own.iter().any(|e| e.kind == EntKind::Var && e.occ() == n) {
+                    if !self.boot && self.in_quote == 0 && !generated && !self.own.iter().any(|e| e.kind == EntKind::Var && e.occ() == n) {
                         return Err(RnError {
                             loc,
                             msg: format!("The type signature for ‘{n}’ lacks an accompanying binding"),
@@ -1441,7 +1448,8 @@ impl<'a> Renamer<'a> {
             Decl::Class(mut cd) => {
                 check_type_binders(&cd.tyvars, cd.loc)?;
                 cd.context = self.types(cd.context)?;
-                let class = QName { qual: Some(self.module.clone()), name: cd.name.clone() };
+                let class_mod = if self.in_quote > 0 { LOCAL_IN_QUOTE.to_string() } else { self.module.clone() };
+                let class = QName { qual: Some(class_mod), name: cd.name.clone() };
                 let mut decls = Vec::new();
                 for d in std::mem::take(&mut cd.decls) {
                     decls.push(match d {
@@ -1567,7 +1575,7 @@ impl<'a> Renamer<'a> {
                 loc,
             },
             Decl::KindSig { name, kind, loc } => {
-                if !self.own.iter().any(|e| !e.kind.is_value() && e.occ() == name) {
+                if self.in_quote == 0 && !self.own.iter().any(|e| !e.kind.is_value() && e.occ() == name) {
                     return Err(RnError {
                         loc,
                         msg: format!("The standalone kind signature for ‘{name}’ lacks an accompanying declaration"),
@@ -1641,8 +1649,8 @@ impl<'a> Renamer<'a> {
     /// An associated family of a class, by its occurrence name: its global name.
     fn class_assoc(&self, g: &QName, occ: &str) -> Option<QName> {
         let module = g.qual.as_deref()?;
-        let class = if module == self.module {
-            self.own.iter().find(|e| e.kind == EntKind::Class && e.occ() == g.name)
+        let class = if module == self.module || module == LOCAL_IN_QUOTE {
+            self.own.iter().rev().find(|e| e.kind == EntKind::Class && e.occ() == g.name)
         } else {
             self.ifaces.values().find_map(|i| {
                 i.exports
@@ -1656,8 +1664,8 @@ impl<'a> Renamer<'a> {
 
     fn class_methods(&self, g: &QName) -> Option<Vec<String>> {
         let module = g.qual.as_deref()?;
-        if module == self.module {
-            let class = self.own.iter().find(|e| e.kind == EntKind::Class && e.occ() == g.name)?;
+        if module == self.module || module == LOCAL_IN_QUOTE {
+            let class = self.own.iter().rev().find(|e| e.kind == EntKind::Class && e.occ() == g.name)?;
             return Some(class.subs.iter().filter(|s| s.kind.is_value()).map(|s| s.occ().to_string()).collect());
         }
         // The methods any module exports the class with: a re-export of the bare class
@@ -1972,6 +1980,63 @@ impl<'a> Renamer<'a> {
                 self.in_quote -= 1;
                 self.locals.truncate(depth);
                 self.quote_pat(&renamed?, loc)?
+            }
+            Expr::QuoteDecls(decls, loc) => {
+                let saved_own = self.own.clone();
+                let saved_vals = self.vals.clone();
+                let saved_types = self.types.clone();
+                let saved_fixities = self.fixities.clone();
+                let saved_local_fixities = self.local_fixities.clone();
+                let depth = self.locals.len();
+                let saved_in_quote = self.in_quote;
+                let res = (|| -> RR<Vec<Decl>> {
+                    let qown = collect_own_for(&decls, LOCAL_IN_QUOTE, false)?;
+                    self.push();
+                    for e in &qown {
+                        self.own.push(e.clone());
+                        if e.kind.is_value() {
+                            self.vals.insert(e.occ().to_string(), vec![e.clone()]);
+                            if e.kind == EntKind::Var {
+                                self.locals.last_mut().expect("scope").insert(e.occ().to_string(), e.occ().to_string());
+                            }
+                        } else {
+                            self.types.insert(e.occ().to_string(), vec![e.clone()]);
+                        }
+                        for sub in &e.subs {
+                            if sub.kind.is_value() {
+                                self.vals.insert(sub.occ().to_string(), vec![sub.clone()]);
+                                if matches!(sub.kind, EntKind::Field | EntKind::Method) {
+                                    self.locals.last_mut().expect("scope").insert(sub.occ().to_string(), sub.occ().to_string());
+                                }
+                            } else {
+                                self.types.insert(sub.occ().to_string(), vec![sub.clone()]);
+                            }
+                        }
+                    }
+                    for d in &decls {
+                        if let Decl::Fixity { assoc, prec, ops, .. } = d {
+                            for op in ops {
+                                self.fixities.insert(GName::new(LOCAL_IN_QUOTE, op.clone()), (*assoc, *prec));
+                                self.local_fixities.insert(op.clone(), (*assoc, *prec));
+                            }
+                        }
+                    }
+                    self.in_quote += 1;
+                    let mut out = Vec::with_capacity(decls.len());
+                    for d in decls {
+                        out.push(self.top_decl(d)?);
+                    }
+                    Ok(out)
+                })();
+                self.own = saved_own;
+                self.vals = saved_vals;
+                self.types = saved_types;
+                self.fixities = saved_fixities;
+                self.local_fixities = saved_local_fixities;
+                self.locals.truncate(depth);
+                self.in_quote = saved_in_quote;
+                let renamed = res?;
+                self.quote_decls(&renamed, loc)?
             }
             Expr::Quote(kind, body, loc) => {
                 // The names in a quoted expression are resolved as in any expression; the
@@ -2409,6 +2474,12 @@ impl<'a> Renamer<'a> {
             Pat::Bang(p, loc) => Pat::Bang(Box::new(self.pat(*p, mode)?), loc),
             Pat::Sig(p, t, loc) => Pat::Sig(Box::new(self.pat(*p, mode)?), self.partial_signature(t, false)?, loc),
             Pat::View(e, p, loc) => Pat::View(Box::new(self.expr(*e)?), Box::new(self.pat(*p, mode)?), loc),
+            Pat::Splice(e, loc) => {
+                if self.in_quote == 0 {
+                    return Err(RnError { loc, msg: "A pattern splice needs TemplateHaskell".into() });
+                }
+                Pat::Splice(Box::new(self.expr(*e)?), loc)
+            }
             Pat::OpChain(items, loc) => {
                 let mut toks: Vec<Tk<Pat, QName>> = Vec::with_capacity(items.len());
                 for it in items {
@@ -3122,6 +3193,7 @@ fn name_duplicate_fields(decls: &mut [Decl]) {
 
 /// The qualifier the renamer gives a variable a quotation uses but does not have in scope.
 pub(crate) const UNBOUND_IN_QUOTE: &str = "%unbound";
+pub(crate) const LOCAL_IN_QUOTE: &str = "%quote";
 
 /// A named expression hole survives renaming so the type checker can report its expected type.
 pub(crate) const EXPR_HOLE: &str = "%hole";
@@ -3223,7 +3295,7 @@ pub fn pat_vars(p: &Pat) -> Vec<(String, Loc)> {
 fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
     match p {
         Pat::Var(v, l) => out.push((v.clone(), *l)),
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::View(..) => {
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::View(..) => {
             if let Pat::View(_, inner, _) = p {
                 collect_pat_vars(inner, out);
             }
@@ -3414,6 +3486,7 @@ fn pat_to_expr(p: &Pat) -> Option<Expr> {
         Pat::List(ps, loc) => Expr::List(ps.iter().map(pat_to_expr).collect::<Option<_>>()?, *loc),
         Pat::Sig(q, t, loc) => Expr::Sig(Box::new(pat_to_expr(q)?), t.clone(), *loc),
         Pat::Bang(q, _) | Pat::Lazy(q, _) => pat_to_expr(q)?,
+        Pat::Splice(e, loc) => Expr::Splice(false, Box::new(e.as_ref().clone()), *loc),
         Pat::OpChain(items, loc) => Expr::OpChain(
             items
                 .iter()
@@ -3449,7 +3522,7 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
             Some(i) => args[i].clone(),
             None => Pat::Var(v.clone(), *loc),
         },
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::OpChain(..) => p.clone(),
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::OpChain(..) | Pat::Splice(..) => p.clone(),
         Pat::Con(q, ps, loc) => Pat::Con(q.clone(), ps.iter().map(s).collect(), *loc),
         Pat::Rec { con, fields, dotdot, loc } => Pat::Rec {
             con: con.clone(),
@@ -3561,4 +3634,98 @@ fn rebound_literal_pat(lit: Expr, loc: Loc) -> Pat {
     let test = Expr::Lam(vec![Pat::Var(x, loc)], Box::new(eq), loc);
     let true_con = QName { qual: Some("%G:GHC.Types".into()), name: "True".into() };
     Pat::View(Box::new(test), Box::new(Pat::Con(true_con, Vec::new(), loc)), loc)
+}
+
+/// Encodes every unambiguous global name in scope (from `m`'s imports and `decls`) as
+/// newline-separated `tag\tkey\tpkg\tmod\tocc` lines for `lookupTypeName` / `lookupValueName`.
+pub fn splice_scope(
+    m: &Module,
+    decls: &[Decl],
+    extensions: &crate::syntax::extensions::Extensions,
+    ifaces: &BTreeMap<String, Iface>,
+) -> String {
+    let mut rn = Renamer {
+        module: m.name.clone(),
+        ifaces,
+        fixities: HashMap::new(),
+        rebindable: false,
+        partial_type_signatures: false,
+        named_wildcards: false,
+        data_kinds: extensions.is_on("DataKinds"),
+        report_unticked_promotions: false,
+        warnings: Vec::new(),
+        empty_data_decls: true,
+        local_fixities: HashMap::new(),
+        vals: HashMap::new(),
+        types: HashMap::new(),
+        qvals: HashMap::new(),
+        qtypes: HashMap::new(),
+        own: Vec::new(),
+        family_subs: HashMap::new(),
+        locals: Vec::new(),
+        counter: 0,
+        pat_seen: None,
+        duplicate_record_fields: extensions.is_on("DuplicateRecordFields"),
+        warn_duplicate_exports: false,
+        boot: false,
+        in_quote: 0,
+        patsyns: HashMap::new(),
+    };
+    let explicit_prelude = m.imports.iter().any(|i| i.module == PRELUDE);
+    let mut imports = m.imports.clone();
+    if extensions.is_on("ImplicitPrelude") && !explicit_prelude && rn.module != PRELUDE {
+        imports.insert(
+            0,
+            Import {
+                module: PRELUDE.to_string(),
+                package: None,
+                qualified: false,
+                alias: None,
+                hiding: false,
+                items: None,
+                loc: m.loc,
+            },
+        );
+    }
+    for imp in &imports {
+        let _ = rn.process_import(imp);
+    }
+    if let Ok(own) = collect_own_for(decls, &rn.module, false) {
+        for e in &own {
+            rn.add_entity(e.clone(), true, Some(&rn.module.clone()));
+            for s in &e.subs {
+                rn.add_entity(s.clone(), true, Some(&rn.module.clone()));
+            }
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let push_entry = |lines: &mut Vec<String>, key: &str, ents: &[Entity], current: &str| {
+        if ents.len() != 1 {
+            return;
+        }
+        let e = &ents[0];
+        let tag = match e.kind {
+            EntKind::TyCon | EntKind::Class => 'T',
+            EntKind::Con => 'D',
+            EntKind::Var | EntKind::Field | EntKind::Method | EntKind::PatSyn => 'V',
+        };
+        let module = if e.global.module == BUILTIN { "GHC.Types" } else { &e.global.module };
+        let pkg = package_of_module(module, current);
+        let occ = iface::field_label(&e.global.name);
+        lines.push(format!("{tag}\t{key}\t{pkg}\t{module}\t{occ}"));
+    };
+    for (occ, ents) in &rn.types {
+        push_entry(&mut lines, occ, ents, &rn.module);
+    }
+    for ((q, occ), ents) in &rn.qtypes {
+        push_entry(&mut lines, &format!("{q}.{occ}"), ents, &rn.module);
+    }
+    for (occ, ents) in &rn.vals {
+        push_entry(&mut lines, occ, ents, &rn.module);
+    }
+    for ((q, occ), ents) in &rn.qvals {
+        push_entry(&mut lines, &format!("{q}.{occ}"), ents, &rn.module);
+    }
+    lines.sort();
+    lines.join("\n")
 }
