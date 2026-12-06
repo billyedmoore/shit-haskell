@@ -2004,14 +2004,8 @@ impl Driver {
                 }
                 let key = format!("{}.{name}", module.name);
                 if let Some(scheme) = self.checker.env.values.get(&key) {
-                    let ty = self.checker.show(&scheme.ty);
-                    let preds: Vec<_> = scheme.preds.iter().map(|p| self.checker.show_pred(p)).collect();
-                    let context = match preds.as_slice() {
-                        [] => String::new(),
-                        [one] => format!("{one} => "),
-                        _ => format!("({}) => ", preds.join(", ")),
-                    };
-                    let message = format!("Top-level binding with no type signature: {name} :: {context}{ty}");
+                    let sig = self.checker.show_scheme(scheme);
+                    let message = format!("Top-level binding with no type signature: {name} :: {sig}");
                     warnings.push((loc, message, Warning::MissingSignatures, fatal));
                 }
             };

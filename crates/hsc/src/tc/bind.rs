@@ -396,7 +396,32 @@ impl Checker {
         }
 
         let gen = |t: &Ty, metas: &Metas| -> Ty { generalise_ty(metas, t, &qmetas) };
-        let names: Vec<String> = (0..qmetas.len()).map(|i| format!("t{i}")).collect();
+        let mut used_names = std::collections::HashSet::new();
+        let mut names = Vec::with_capacity(qmetas.len());
+        let mut next_letter = 0u32;
+        for &m in &qmetas {
+            let hint = self
+                .metas
+                .names
+                .get(m as usize)
+                .and_then(|n| n.as_deref())
+                .filter(|n| !n.is_empty() && !n.starts_with('_'));
+            let name = match hint {
+                Some(base) if used_names.insert(base.to_string()) => base.to_string(),
+                Some(base) => (1..)
+                    .map(|i| format!("{base}{i}"))
+                    .find(|n| used_names.insert(n.clone()))
+                    .unwrap(),
+                None => loop {
+                    let cand = super::types::gen_name(next_letter);
+                    next_letter += 1;
+                    if used_names.insert(cand.clone()) {
+                        break cand;
+                    }
+                },
+            };
+            names.push(name);
+        }
         let debug_groups = std::env::var_os("HSC_DEBUG_GROUPS").is_some();
         for (k, t) in &mono {
             let ty = gen(t, &self.metas);
@@ -522,7 +547,7 @@ impl Checker {
                 let used = has_gen(&scheme.ty, i as u32) || scheme.preds.iter().any(|p| p.args.iter().any(|a| has_gen(a, i as u32)));
                 let in_kind = self.sig_kind_vars.get(key).is_none_or(|kv| kv.contains(n));
                 if is_kind_var_name(n) && (!used || in_kind) {
-                    let m = self.metas.fresh(self.level);
+                    let m = self.metas.fresh_named(self.level, n);
                     if let Ty::Meta(i) = m {
                         self.flex_kinds.push(i);
                     }
@@ -604,8 +629,9 @@ impl Checker {
                 return Err(super::TcError {
                     loc: w.loc,
                     msg: format!(
-                        "Could not deduce ({}) from the context of the type signature for ‘{}’",
+                        "Could not deduce ‘{}’ {}\nfrom the context of the type signature for ‘{}’",
                         self.show_pred(&p),
+                        w.origin.describe(),
                         super::types::unqualify(key)
                     ),
                 });
@@ -644,7 +670,7 @@ impl Checker {
         loop {
             match self.metas.prune(&cur) {
                 Ty::Forall(ids, preds, body) => {
-                    let sk: Vec<Ty> = ids.iter().map(|_| self.metas.fresh_skolem("r")).collect();
+                    let sk = self.metas.skolemise_bound(&ids);
                     for p in &preds {
                         let d = self.fresh_name("dq");
                         given_dicts.push((super::types::subst_bound_pred(p, &ids, &sk), d.clone()));

@@ -32,12 +32,51 @@ pub struct TcError {
 
 pub type TR<T> = Result<T, TcError>;
 
+/// Where a wanted constraint came from, for GHC-style `arising from ...` messages.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum WantedOrigin {
+    /// Use of a variable, function, operator, constructor, or class method.
+    UseOf(String),
+    /// A numeric or overloaded literal.
+    Literal(String),
+    /// Superclasses of an instance declaration.
+    Superclass,
+    /// Implicit parameter `?x`.
+    ImplicitParam(String),
+    /// Template Haskell quotation.
+    Quote,
+    /// `Typeable` constraint.
+    Typeable,
+    /// Generic fallback.
+    #[default]
+    Other,
+}
+
+impl WantedOrigin {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::UseOf(name) => {
+                let occ = types::unqualify(name);
+                let occ = occ.split('%').next().unwrap_or(occ);
+                format!("arising from a use of ‘{occ}’")
+            }
+            Self::Literal(lit) => format!("arising from the literal ‘{lit}’"),
+            Self::Superclass => "arising from the superclasses of an instance declaration".to_string(),
+            Self::ImplicitParam(name) => format!("arising from a use of implicit parameter ‘?{name}’"),
+            Self::Quote => "arising from a Template Haskell quotation".to_string(),
+            Self::Typeable => "arising from a ‘Typeable’ constraint".to_string(),
+            Self::Other => "arising from a use of a class method".to_string(),
+        }
+    }
+}
+
 /// A constraint whose evidence (a Core expression bound to `ev`) is still needed.
 #[derive(Clone, Debug)]
 pub struct Wanted {
     pub pred: Pred,
     pub ev: String,
     pub loc: Loc,
+    pub origin: WantedOrigin,
 }
 
 /// A dictionary available in scope, as a Core expression.
@@ -233,16 +272,15 @@ impl Checker {
     }
 
     pub(crate) fn show_type_pair(&self, first: &Ty, second: &Ty) -> (String, String) {
-        let (a, b) = (self.show(first), self.show(second));
-        if a == b {
-            types::show_ty_pair_qualified(&self.metas, first, second)
-        } else {
-            (a, b)
-        }
+        types::show_ty_pair(&self.metas, first, second)
     }
 
     pub fn show_pred(&self, p: &Pred) -> String {
         types::show_pred(&self.metas, p)
+    }
+
+    pub fn show_scheme(&self, s: &Scheme) -> String {
+        types::show_scheme(&self.metas, s)
     }
 
     pub(crate) fn show_signature(
@@ -471,7 +509,7 @@ impl Checker {
                 self.unify_fam(&x1, &x2)
             }
             (Ty::Forall(i1, p1, b1), Ty::Forall(i2, p2, b2)) if i1.len() == i2.len() && p1.len() == p2.len() => {
-                let sk: Vec<Ty> = (0..i1.len()).map(|k| self.metas.fresh_skolem(&format!("r{k}"))).collect();
+                let sk = self.metas.skolemise_bound(&i1);
                 for (q1, q2) in p1.iter().zip(&p2) {
                     if q1.class == q2.class && q1.args.len() == q2.args.len() {
                         for (u, v) in q1.args.iter().zip(&q2.args) {
@@ -701,21 +739,31 @@ impl Checker {
         })())
     }
 
+    pub(super) fn format_unify_error(&self, actual: &Ty, expected: &Ty, err: types::UnifyError) -> TcError {
+        let msg = match err {
+            types::UnifyError::Occurs(i, rhs) => {
+                let (v, r) = self.show_type_pair(&Ty::Meta(i), &rhs);
+                format!("Occurs check: cannot construct the infinite type: {v} ~ {r}")
+            }
+            types::UnifyError::Mismatch => {
+                if let Some((sub_a, sub_e)) = types::find_mismatch(&self.metas, actual, expected) {
+                    let (a, e, sa, se) = types::show_mismatch_types(&self.metas, actual, expected, &sub_a, &sub_e);
+                    format!("Couldn't match type ‘{sa}’ with ‘{se}’
+Expected: {e}
+  Actual: {a}")
+                } else {
+                    let (a, e) = self.show_type_pair(actual, expected);
+                    format!("Couldn't match expected type ‘{e}’ with actual type ‘{a}’")
+                }
+            }
+        };
+        TcError { loc: self.loc, msg }
+    }
+
     fn unify_at_raw(&mut self, actual: &Ty, expected: &Ty) -> TR<()> {
         match self.metas.unify(actual, expected) {
             Ok(()) => Ok(()),
-            Err(types::UnifyError::Occurs) => {
-                let (a, e) = (self.show(actual), self.show(expected));
-                self.err(format!(
-                    "Occurs check: cannot construct the infinite type: {a} ~ {e}"
-                ))
-            }
-            Err(types::UnifyError::Mismatch) => {
-                let (a, e) = self.show_type_pair(actual, expected);
-                self.err(format!(
-                    "Couldn't match expected type ‘{e}’ with actual type ‘{a}’"
-                ))
-            }
+            Err(err) => Err(self.format_unify_error(actual, expected, err)),
         }
     }
 
@@ -809,7 +857,7 @@ impl Checker {
                 0,
                 Scheme {
                     nvars: n as u32,
-                    names: (0..n).map(|i| format!("t{i}")).collect(),
+                    names: (0..n).map(|i| types::gen_name(i as u32)).collect(),
                     visible: (0..n as u32).collect(),
                     preds: vec![],
                     ty,
@@ -833,7 +881,7 @@ impl Checker {
                     i,
                     Scheme {
                         nvars: n as u32,
-                        names: (0..n).map(|k| format!("t{k}")).collect(),
+                        names: (0..n).map(|k| types::gen_name(k as u32)).collect(),
                         visible: (0..n as u32).collect(),
                         preds: vec![],
                         ty: Ty::fun(vars[i].clone(), res.clone()),
@@ -1089,7 +1137,7 @@ mod application_scope_tests {
         tc.givens.push(Given { pred: Pred { class: "C".into(), args: Vec::new() }, ev: Core::Var("d".into()) });
         tc.wanted.push(Wanted {
             pred: Pred { class: solve::EQ_CLASS.into(), args: vec![Ty::con("A"), Ty::con("B")] },
-            ev: "bad".into(), loc: Loc { line: 1, col: 1 },
+            ev: "bad".into(), loc: Loc { line: 1, col: 1 }, origin: WantedOrigin::Other,
         });
         assert!(tc.alt_end_binds(mark).is_err());
         assert_eq!(tc.skol_apps, initial);

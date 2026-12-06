@@ -1931,7 +1931,7 @@ impl<'a> Renamer<'a> {
                 } else if is_type {
                     let e = self.lookup_global(&q, Ns::Type).map_err(|c| {
                         if c.is_empty() {
-                            RnError { loc, msg: format!("Not in scope: type constructor or class ‘{}’", q.name) }
+                            self.unbound(&q, loc, Ns::Type, false)
                         } else {
                             self.ambiguous(&q, &c, loc)
                         }

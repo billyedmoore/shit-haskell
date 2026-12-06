@@ -1,2 +1,4 @@
 visible_type_application_shared_wildcard.hs:5:33: error:
-Couldn't match expected type ‘(Bool, Bool)’ with actual type ‘(Bool, Char)’
+Couldn't match type ‘Char’ with ‘Bool’
+Expected: (Bool, Bool)
+  Actual: (Bool, Char)
