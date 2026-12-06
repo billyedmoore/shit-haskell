@@ -816,6 +816,17 @@ Expected: {e}
             }
             self.kinds.tycons.insert(Ty::tuple_con(n), k);
         }
+        for n in 2..=64usize {
+            let mut reps = con("Builtin.'[]");
+            for i in (0..n).rev() {
+                reps = app(app(con("Builtin.':"), Kind::Gen(i as u32)), reps);
+            }
+            let mut k = app(type_con.clone(), app(con("GHC.Types.'TupleRep"), reps));
+            for i in (0..n).rev() {
+                k = arr(app(type_con.clone(), Kind::Gen(i as u32)), k);
+            }
+            self.kinds.tycons.insert(format!("Builtin.(#{}#)", ",".repeat(n - 1)), k);
+        }
         for n in 2..=6usize {
             let mut reps = con("Builtin.'[]");
             for i in (0..n).rev() {
