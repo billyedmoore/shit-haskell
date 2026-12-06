@@ -308,7 +308,7 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "getMaskingState#" => int_result(mask() as i64),
 
         // ----- MVar# -----
-        "newMVar#" => with_state(cell_of(Value::MVar(Rc::new(RefCell::new(None))))),
+        "newMVar#" => with_state(cell_of(rt.new_mvar(None))),
         "takeMVar#" => mvar(rt, &args[0]).and_then(|(mv, key)| match take_full(&mv, key) {
             Some(c) => with_state(c),
             None => handed(wait(rt, key, WaitKind::Taker, None)?),
@@ -349,7 +349,7 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "isEmptyMVar#" => mvar(rt, &args[0]).and_then(|(mv, _)| int_result(mv.borrow().is_none() as i64)),
 
         // ----- transactions -----
-        "newTVar#" => with_state(cell_of(Value::Ref(Rc::new(RefCell::new(args[0].clone()))))),
+        "newTVar#" => with_state(cell_of(rt.new_ref(args[0].clone()))),
         "readTVar#" | "readTVarIO#" => tvar(rt, &args[0]).and_then(|r| {
             let contents = r.borrow().clone();
             with_state(contents)

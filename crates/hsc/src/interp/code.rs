@@ -1,9 +1,9 @@
 //! Resolution of Core into executable code. Variables become frame slots, captured
 //! free variables, or global indices, so that evaluation never compares names.
 //!
-//! Every lambda is a flat closure: it copies the cells of the variables it uses from
-//! the enclosing frame. Every function invocation and every top-level binding has a
-//! frame of slots for its own binders.
+//! Every lambda and every suspended thunk is a flat closure: it copies only the cells
+//! of the variables it actually uses from the enclosing frame. Frames are never shared
+//! across thunks, so dead frame slots can be cleared eagerly before forcing scrutinees.
 
 use std::collections::HashMap;
 
@@ -35,10 +35,22 @@ pub enum Code {
     Str(String),
     App(Box<Code>, Box<Code>),
     Lam(&'static LamInfo),
+    /// A flat suspended computation (0-argument closure) capturing only its free variables.
+    Thunk(&'static ThunkInfo),
     /// Recursive bindings into frame slots, then the body.
     Let(Vec<(u32, Code)>, Box<Code>),
     /// Forces the scrutinee into a slot, then selects an alternative.
-    Case(Box<Code>, u32, Vec<CAlt>),
+    Case {
+        scrut: Box<Code>,
+        bslot: u32,
+        alts: Vec<CAlt>,
+        /// Slots `< clear_limit` that may still be read inside `alts`.
+        live_slots: Box<[u32]>,
+        /// Whether `alts` may read any `Acc::Free(_)` from the current frame.
+        uses_free: bool,
+        /// Number of slots allocated in the current scope before this `Case`.
+        clear_limit: u32,
+    },
     Con(&'static str, Vec<Code>),
     Prim(String, Vec<Code>),
     Fail(String),
@@ -60,15 +72,24 @@ pub struct LamInfo {
     pub body: Code,
 }
 
-/// The compiled program: global names and their code, with frame sizes.
+#[derive(Debug)]
+pub struct ThunkInfo {
+    /// Accesses, in the creating frame, of the captured variables.
+    pub captures: Vec<Acc>,
+    /// Number of frame slots required when this thunk is forced.
+    pub nslots: u32,
+    pub body: Code,
+}
+
+/// The compiled program: global names and their compiled top-level thunks.
 pub struct Program {
     pub names: Vec<String>,
     pub index: HashMap<String, u32>,
-    pub bodies: Vec<(Code, u32)>,
+    pub bodies: Vec<ThunkInfo>,
 }
 
-/// One function being compiled: the names bound in it, in lexical order, and the
-/// variables it captures from enclosing functions.
+/// One function or thunk being compiled: the names bound in it, in lexical order, and
+/// the variables it captures from enclosing scopes.
 struct Scope {
     /// Visible local binders: (name, slot). Searched from the end, so inner
     /// bindings shadow outer ones.
@@ -84,7 +105,7 @@ struct Compiler<'g> {
     globals: &'g HashMap<String, u32>,
     scopes: Vec<Scope>,
     /// Every name the top-level binding being compiled mentions (locals are unique, so this
-    /// tells whether a case binder is used without searching its alternatives each time).
+    /// tells whether a case or pattern binder is used without searching its alternatives each time).
     mentioned: std::collections::HashSet<String>,
 }
 
@@ -154,11 +175,49 @@ impl Compiler<'_> {
         }
     }
 
+    fn compile_thunk(&mut self, c: &Core) -> Code {
+        self.new_scope();
+        let body_code = self.expr(c);
+        let scope = self.scopes.pop().expect("scope");
+        let info = ThunkInfo {
+            captures: scope.capture_accs,
+            nslots: scope.nslots,
+            body: body_code,
+        };
+        Code::Thunk(Box::leak(Box::new(info)))
+    }
+
+    /// Compiles an expression in a delayed (argument) position: variables, simple literals,
+    /// and lambdas are built directly without creating an extra thunk indirection; all other
+    /// expressions become flat `Code::Thunk` closures capturing only their free variables.
+    fn delay_expr(&mut self, c: &Core) -> Code {
+        match c {
+            Core::Var(v) => Code::Var(self.var(v)),
+            Core::Lit(l @ (Lit::Char(_) | Lit::Int(_) | Lit::Integer(_) | Lit::Double(_))) => {
+                self.lit(l)
+            }
+            Core::Lam(_, _) => self.expr(c),
+            _ => self.compile_thunk(c),
+        }
+    }
+
+    /// Compiles the RHS of a recursive `let` binding. Unlike `delay_expr`, a bare variable
+    /// `let x = y` must stay a thunk so `x`'s pre-allocated cell preserves recursion/blackholing.
+    fn let_rhs(&mut self, c: &Core) -> Code {
+        match c {
+            Core::Lit(l @ (Lit::Char(_) | Lit::Int(_) | Lit::Integer(_) | Lit::Double(_))) => {
+                self.lit(l)
+            }
+            Core::Lam(_, _) => self.expr(c),
+            _ => self.compile_thunk(c),
+        }
+    }
+
     fn expr(&mut self, c: &Core) -> Code {
         match c {
             Core::Var(v) => Code::Var(self.var(v)),
             Core::Lit(l) => self.lit(l),
-            Core::App(f, a) => Code::App(Box::new(self.expr(f)), Box::new(self.expr(a))),
+            Core::App(f, a) => Code::App(Box::new(self.expr(f)), Box::new(self.delay_expr(a))),
             Core::Lam(x, body) => {
                 self.new_scope();
                 self.bind(x);
@@ -177,39 +236,159 @@ impl Compiler<'_> {
                 let codes: Vec<(u32, Code)> = binds
                     .iter()
                     .zip(slots)
-                    .map(|((_, b), slot)| (slot, self.expr(b)))
+                    .map(|((_, b), slot)| (slot, self.let_rhs(b)))
                     .collect();
                 let body_code = self.expr(body);
                 self.scopes.last_mut().expect("scope").locals.truncate(mark);
                 Code::Let(codes, Box::new(body_code))
             }
             Core::Case(scrut, b, alts) => {
+                let cutoff = self.scopes.last().expect("scope").nslots;
                 let scrut_code = self.expr(scrut);
                 let mark = self.scopes.last().expect("scope").locals.len();
                 // An unused binder needs no slot; its cell is then never read.
                 let used = self.mentioned.contains(b.as_str());
                 let bslot = if used { self.bind(b) } else { u32::MAX };
                 let mut out = Vec::with_capacity(alts.len());
+                let mut live_slots = Vec::new();
+                let mut uses_free = false;
                 for alt in alts {
-                    match alt {
+                    let compiled_alt = match alt {
                         Alt::Con(name, vars, body) => {
                             let m2 = self.scopes.last().expect("scope").locals.len();
-                            let slots: Vec<u32> = vars.iter().map(|v| self.bind(v)).collect();
+                            let slots: Vec<u32> = vars
+                                .iter()
+                                .map(|v| {
+                                    if self.mentioned.contains(v.as_str()) {
+                                        self.bind(v)
+                                    } else {
+                                        u32::MAX
+                                    }
+                                })
+                                .collect();
                             let body_code = self.expr(body);
                             self.scopes.last_mut().expect("scope").locals.truncate(m2);
-                            out.push(CAlt::Con(leak(name), slots, body_code));
+                            collect_live(&body_code, cutoff, &mut live_slots, &mut uses_free);
+                            CAlt::Con(leak(name), slots, body_code)
                         }
-                        Alt::Lit(l, body) => out.push(CAlt::Lit(l.clone(), self.expr(body))),
-                        Alt::Default(body) => out.push(CAlt::Default(self.expr(body))),
-                    }
+                        Alt::Lit(l, body) => {
+                            let body_code = self.expr(body);
+                            collect_live(&body_code, cutoff, &mut live_slots, &mut uses_free);
+                            CAlt::Lit(l.clone(), body_code)
+                        }
+                        Alt::Default(body) => {
+                            let body_code = self.expr(body);
+                            collect_live(&body_code, cutoff, &mut live_slots, &mut uses_free);
+                            CAlt::Default(body_code)
+                        }
+                    };
+                    out.push(compiled_alt);
                 }
                 self.scopes.last_mut().expect("scope").locals.truncate(mark);
-                Code::Case(Box::new(scrut_code), bslot, out)
+                Code::Case {
+                    scrut: Box::new(scrut_code),
+                    bslot,
+                    alts: out,
+                    live_slots: live_slots.into_boxed_slice(),
+                    uses_free,
+                    clear_limit: cutoff,
+                }
             }
-            Core::Con(name, args) => Code::Con(leak(name), args.iter().map(|a| self.expr(a)).collect()),
-            Core::Prim(name, args) => Code::Prim(name.clone(), args.iter().map(|a| self.expr(a)).collect()),
+            Core::Con(name, args) => {
+                Code::Con(leak(name), args.iter().map(|a| self.delay_expr(a)).collect())
+            }
+            Core::Prim(name, args) => {
+                if name == "seq" {
+                    if let [a, b] = args.as_slice() {
+                        let cutoff = self.scopes.last().expect("scope").nslots;
+                        let scrut_code = self.expr(a);
+                        let body_code = self.expr(b);
+                        let mut live_slots = Vec::new();
+                        let mut uses_free = false;
+                        collect_live(&body_code, cutoff, &mut live_slots, &mut uses_free);
+                        return Code::Case {
+                            scrut: Box::new(scrut_code),
+                            bslot: u32::MAX,
+                            alts: vec![CAlt::Default(body_code)],
+                            live_slots: live_slots.into_boxed_slice(),
+                            uses_free,
+                            clear_limit: cutoff,
+                        };
+                    }
+                }
+                let compiled = if name == "ratioLit" {
+                    args.iter().map(|a| self.expr(a)).collect()
+                } else {
+                    args.iter().map(|a| self.delay_expr(a)).collect()
+                };
+                Code::Prim(name.clone(), compiled)
+            }
             Core::Fail(msg) => Code::Fail(msg.clone()),
         }
+    }
+}
+
+fn record_acc(acc: Acc, cutoff: u32, slots: &mut Vec<u32>, uses_free: &mut bool) {
+    match acc {
+        Acc::Local(s) if s < cutoff => {
+            if !slots.contains(&s) {
+                slots.push(s);
+            }
+        }
+        Acc::Free(_) => *uses_free = true,
+        Acc::Local(_) | Acc::Global(_) => {}
+    }
+}
+
+/// Records every local slot `< cutoff` and whether any `Acc::Free` of the current scope is
+/// referenced by `code`. Does not descend into nested `LamInfo`/`ThunkInfo` bodies because
+/// those run in their own frames and declare their outer accesses in `captures`.
+fn collect_live(code: &Code, cutoff: u32, slots: &mut Vec<u32>, uses_free: &mut bool) {
+    match code {
+        Code::Var(acc) => record_acc(*acc, cutoff, slots, uses_free),
+        Code::Lam(info) => {
+            for &acc in &info.captures {
+                record_acc(acc, cutoff, slots, uses_free);
+            }
+        }
+        Code::Thunk(info) => {
+            for &acc in &info.captures {
+                record_acc(acc, cutoff, slots, uses_free);
+            }
+        }
+        Code::App(f, a) => {
+            collect_live(f, cutoff, slots, uses_free);
+            collect_live(a, cutoff, slots, uses_free);
+        }
+        Code::Let(binds, body) => {
+            for (_, rhs) in binds {
+                collect_live(rhs, cutoff, slots, uses_free);
+            }
+            collect_live(body, cutoff, slots, uses_free);
+        }
+        Code::Case { scrut, alts, .. } => {
+            collect_live(scrut, cutoff, slots, uses_free);
+            for alt in alts {
+                match alt {
+                    CAlt::Con(_, _, b) | CAlt::Lit(_, b) | CAlt::Default(b) => {
+                        collect_live(b, cutoff, slots, uses_free);
+                    }
+                }
+            }
+        }
+        Code::Con(_, args) | Code::Prim(_, args) => {
+            for a in args {
+                collect_live(a, cutoff, slots, uses_free);
+            }
+        }
+        Code::Integer(_)
+        | Code::Int(_)
+        | Code::Double(_)
+        | Code::Frac(_)
+        | Code::Addr(_)
+        | Code::Char(_)
+        | Code::Str(_)
+        | Code::Fail(_) => {}
     }
 }
 
@@ -291,7 +470,11 @@ pub fn compile_program(binds: Vec<TopBind>) -> Program {
         let code = comp.expr(&b.body);
         let scope = comp.scopes.pop().expect("scope");
         debug_assert!(scope.captures.is_empty(), "top-level code captures nothing");
-        bodies.push((code, scope.nslots));
+        bodies.push(ThunkInfo {
+            captures: Vec::new(),
+            nslots: scope.nslots,
+            body: code,
+        });
         if timing {
             slow.push((t0.elapsed(), b.name.clone()));
         }

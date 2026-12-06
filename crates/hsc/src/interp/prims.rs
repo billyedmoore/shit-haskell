@@ -371,7 +371,7 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
                     _ => break,
                 }
             }
-            Ok(Value::Vec(Rc::new(RefCell::new(cells))))
+            Ok(rt.new_vec(cells))
         }
         "vecIndex" => match rt.force(&args[0])? {
             Value::Vec(v) => {
@@ -417,7 +417,7 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
                         _ => break,
                     }
                 }
-                Ok(Value::Vec(Rc::new(RefCell::new(cells))))
+                Ok(rt.new_vec(cells))
             }
             _ => Err(RtError::Fail("internal: vecUpdate of a non-vector".into())),
         },
@@ -510,7 +510,7 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
             let _ = std::io::stderr().write_all(s.as_bytes());
             Ok(io_result(unit_value()))
         }
-        "newRef" => Ok(io_result(Value::Ref(Rc::new(RefCell::new(args[0].clone()))))),
+        "newRef" => Ok(io_result(rt.new_ref(args[0].clone()))),
         "readRef" => match rt.force(&args[0])? {
             Value::Ref(r) => {
                 let cell = r.borrow().clone();
@@ -528,7 +528,7 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         "vecNewIO" => {
             // A mutable vector of `n` slots, all holding the same (lazy) element.
             let n = int(rt, &args[0])?.max(0) as usize;
-            Ok(io_result(Value::Vec(Rc::new(RefCell::new(vec![args[1].clone(); n])))))
+            Ok(io_result(rt.new_vec(vec![args[1].clone(); n])))
         }
         "vecReadIO" => match rt.force(&args[0])? {
             Value::Vec(v) => {
@@ -556,7 +556,7 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         "vecCopyIO" => match rt.force(&args[0])? {
             Value::Vec(v) => {
                 let copy = v.borrow().clone();
-                Ok(io_result(Value::Vec(Rc::new(RefCell::new(copy)))))
+                Ok(io_result(rt.new_vec(copy)))
             }
             _ => Err(RtError::Fail("internal: copy of a non-array".into())),
         },

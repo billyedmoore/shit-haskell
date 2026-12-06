@@ -28,6 +28,13 @@ pub fn sched() -> *mut S {
     unsafe { (*SCHED.0.get()).get_or_insert_with(|| Sched::new(SLICE_MS)) as *mut S }
 }
 
+/// Whether more than one Haskell thread currently exists (without initializing the scheduler).
+#[inline]
+pub fn multi_threaded() -> bool {
+    // SAFETY: only the baton holder reads `SCHED`.
+    unsafe { (*SCHED.0.get()).as_ref().is_some_and(Sched::multi) }
+}
+
 /// Runs `f` on the scheduler. `f` must not switch threads.
 pub fn with<R>(f: impl FnOnce(&mut S) -> R) -> R {
     // SAFETY: only the baton holder runs this, and `f` returns before any other thread runs.
