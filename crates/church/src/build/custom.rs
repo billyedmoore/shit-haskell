@@ -1,0 +1,291 @@
+//! Zero-GHC `build-type: Custom` driver: lazily solves & builds `setup-depends` (including `Cabal`
+//! from Hackage into the store), compiles `Setup.hs` using `hsc`, runs `./Setup configure / build
+//! / copy / register --gen-pkg-config`, and registers the resulting `.conf` into the store DB.
+
+use crate::build::graph::execute_plan;
+use crate::build::hsc_driver::run_hsc;
+use crate::build::simple::BuildContext;
+use crate::config::ChurchDirs;
+use crate::hackage::index::HackageIndex;
+use crate::pkgdb::{parse_conf, PackageDb, PackageStack};
+use crate::solver::plan::{PlanUnit, UnitStyle};
+use crate::solver::provider::{solve_install_plan, CompKey, SolveRequest, SolveScope};
+use crate::syntax::version::VersionRange;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_custom_unit(
+    ctx: &BuildContext<'_>,
+    dirs: &ChurchDirs,
+    index: Option<&HackageIndex>,
+    unit: &PlanUnit,
+    pkg_dir: &Path,
+    reuse_cabal_packages: bool,
+    offline: bool,
+    jobs: usize,
+) -> Result<bool, String> {
+    if unit.style == UnitStyle::Store {
+        let is_lib = matches!(unit.comp, CompKey::Lib(_));
+        if (is_lib && ctx.store.has_lib_unit(&unit.unit_id))
+            || (!is_lib && ctx.store.has_exe_unit(&unit.unit_id))
+        {
+            return Ok(false);
+        }
+    }
+
+    let gpd = unit
+        .gpd
+        .as_ref()
+        .ok_or_else(|| format!("missing GPD for custom package {}", unit.pkg_name))?;
+
+    // 1. Solve & build `setup-depends` (defaulting to `base`, `Cabal`) in isolated `Setup` scope!
+    let mut setup_targets: Vec<(String, CompKey, VersionRange)> = Vec::new();
+    if let Some(ref cs) = gpd.custom_setup {
+        for dep in &cs.setup_depends {
+            setup_targets.push((dep.package.clone(), CompKey::Lib(None), dep.range.clone()));
+        }
+    }
+    if !setup_targets.iter().any(|(p, _, _)| p == "base") {
+        setup_targets.push(("base".into(), CompKey::Lib(None), VersionRange::Any));
+    }
+    if !setup_targets.iter().any(|(p, _, _)| p == "Cabal") {
+        setup_targets.push(("Cabal".into(), CompKey::Lib(None), VersionRange::Any));
+    }
+
+    let boot_db = PackageStack::load(&[ctx.compiler.global_db.clone()])?;
+    let setup_plan = solve_install_plan(&SolveRequest {
+        local_packages: &[],
+        root_targets: setup_targets,
+        project: ctx.project,
+        compiler: ctx.compiler,
+        boot_db: &boot_db,
+        index,
+        dist_dir: ctx.dist_dir,
+        backend: ctx.backend,
+        opt_level: ctx.opt_level,
+        extra_ghc_opts: &[],
+        scope: SolveScope::Setup,
+    })?;
+
+    execute_plan(
+        &setup_plan,
+        dirs,
+        ctx.project,
+        ctx.compiler,
+        ctx.store,
+        index,
+        ctx.dist_dir,
+        ctx.local_pkg_db,
+        ctx.backend,
+        ctx.opt_level,
+        &[],
+        reuse_cabal_packages,
+        offline,
+        jobs,
+        ctx.verbose,
+    )?;
+
+    // 2. Compile `Setup.hs` (or `Setup.lhs`) with `hsc`!
+    let setup_src = [pkg_dir.join("Setup.hs"), pkg_dir.join("Setup.lhs")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("no Setup.hs or Setup.lhs found in {}", pkg_dir.display()))?;
+
+    let _lock = if unit.style == UnitStyle::Store {
+        Some(ctx.store.lock_unit(&unit.unit_id)?)
+    } else {
+        None
+    };
+
+    let staging = match unit.style {
+        UnitStyle::Store => ctx.store.staging_dir(&unit.unit_id)?,
+        _ => ctx.dist_dir.join("custom").join(&unit.unit_id),
+    };
+    std::fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    let work_dir = staging.join("_setup_work");
+    std::fs::create_dir_all(&work_dir).map_err(|e| format!("{}: {e}", work_dir.display()))?;
+
+    let setup_bin = work_dir.join("Setup");
+    let mut args = vec![
+        "--make".to_string(),
+        "-o".to_string(),
+        setup_bin.display().to_string(),
+        "-odir".to_string(),
+        work_dir.display().to_string(),
+        "-hidir".to_string(),
+        work_dir.display().to_string(),
+        "-package-env=-".to_string(),
+        "-clear-package-db".to_string(),
+        "-global-package-db".to_string(),
+        "-package-db".to_string(),
+        ctx.store.package_db.display().to_string(),
+        "-hide-all-packages".to_string(),
+    ];
+    for tid in &setup_plan.targets {
+        args.push("-package-id".into());
+        args.push(tid.clone());
+    }
+    args.push(setup_src.display().to_string());
+
+    run_hsc(
+        ctx.compiler,
+        pkg_dir,
+        &work_dir.join("setup.rsp"),
+        &args,
+        None,
+        ctx.verbose,
+    )?;
+
+    // 3. Create temporary `hsc` GHC-compat shim dir for `./Setup` (zero GHC!)
+    let shims_dir = work_dir.join("shims");
+    let st = Command::new(&ctx.compiler.hsc_bin)
+        .arg("--install-ghc-shims")
+        .arg(&shims_dir)
+        .status()
+        .map_err(|e| format!("install shims for Setup.hs: {e}"))?;
+    if !st.success() {
+        return Err("failed to create hsc shims for Setup.hs".into());
+    }
+
+    let dist_setup = work_dir.join("dist");
+    let prefix = match unit.style {
+        UnitStyle::Store => ctx.store.unit_dir(&unit.unit_id),
+        _ => staging.clone(),
+    };
+
+    // 4. Run `./Setup configure`
+    let mut cfg_cmd = Command::new(&setup_bin);
+    cfg_cmd
+        .arg("configure")
+        .arg(format!("--builddir={}", dist_setup.display()))
+        .arg(format!("--prefix={}", prefix.display()))
+        .arg(format!("--libdir={}", prefix.join("lib").display()))
+        .arg("--libsubdir=")
+        .arg(format!("--datadir={}", prefix.join("share").display()))
+        .arg("--datasubdir=")
+        .arg(format!("--with-ghc={}", shims_dir.join("ghc").display()))
+        .arg(format!(
+            "--with-ghc-pkg={}",
+            shims_dir.join("ghc-pkg").display()
+        ))
+        .arg(format!(
+            "--with-hsc2hs={}",
+            shims_dir.join("hsc2hs").display()
+        ))
+        .arg("--package-db=clear")
+        .arg("--package-db=global")
+        .arg(format!("--package-db={}", ctx.store.package_db.display()))
+        .arg(format!("--ipid={}", unit.unit_id))
+        .current_dir(pkg_dir);
+
+    if ctx.local_pkg_db.is_dir() {
+        cfg_cmd.arg(format!("--package-db={}", ctx.local_pkg_db.display()));
+    }
+    if !unit.flags.is_empty() {
+        let fl: Vec<String> = unit
+            .flags
+            .iter()
+            .map(|(k, &v)| format!("{}{k}", if v { "" } else { "-" }))
+            .collect();
+        cfg_cmd.arg(format!("--flags={}", fl.join(" ")));
+    }
+    for dep_uid in &unit.depends {
+        if let Some(du) = ctx.plan.units.get(dep_uid) {
+            cfg_cmd.arg(format!("--dependency={}={dep_uid}", du.pkg_name));
+        }
+    }
+
+    run_setup_step(&mut cfg_cmd, "configure", &unit.pkg_name)?;
+
+    // 5. Run `./Setup build`
+    let mut bld_cmd = Command::new(&setup_bin);
+    bld_cmd
+        .arg("build")
+        .arg(format!("--builddir={}", dist_setup.display()))
+        .current_dir(pkg_dir);
+    run_setup_step(&mut bld_cmd, "build", &unit.pkg_name)?;
+
+    // 6. Run `./Setup copy` into staging (using `--destdir` for store atomicity)
+    let mut copy_cmd = Command::new(&setup_bin);
+    copy_cmd
+        .arg("copy")
+        .arg(format!("--builddir={}", dist_setup.display()));
+    if unit.style == UnitStyle::Store {
+        let destdir = work_dir.join("destdir");
+        copy_cmd.arg(format!("--destdir={}", destdir.display()));
+        copy_cmd.current_dir(pkg_dir);
+        run_setup_step(&mut copy_cmd, "copy", &unit.pkg_name)?;
+        // Move destdir/<prefix>/* into staging
+        let stripped_prefix = prefix.strip_prefix("/").unwrap_or(&prefix);
+        let copied_root = destdir.join(stripped_prefix);
+        if copied_root.is_dir() {
+            copy_dir_recursive(&copied_root, &staging)?;
+        }
+    } else {
+        copy_cmd.current_dir(pkg_dir);
+        run_setup_step(&mut copy_cmd, "copy", &unit.pkg_name)?;
+    }
+
+    // 7. Run `./Setup register --gen-pkg-config=...` and register into DB
+    let conf_out = work_dir.join("pkg.conf");
+    let mut reg_cmd = Command::new(&setup_bin);
+    reg_cmd
+        .arg("register")
+        .arg(format!("--builddir={}", dist_setup.display()))
+        .arg(format!("--gen-pkg-config={}", conf_out.display()))
+        .current_dir(pkg_dir);
+    run_setup_step(&mut reg_cmd, "register", &unit.pkg_name)?;
+
+    let conf_text = std::fs::read_to_string(&conf_out)
+        .map_err(|e| format!("reading generated pkg.conf: {e}"))?;
+    let mut pkgs = parse_conf(&conf_text)?;
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    if let Some(mut pkg_conf) = pkgs.pop() {
+        pkg_conf.set("id", unit.unit_id.clone());
+        pkg_conf.set("key", unit.unit_id.clone());
+        match unit.style {
+            UnitStyle::Store => {
+                ctx.store
+                    .commit_lib_unit(&unit.unit_id, &staging, &pkg_conf)?;
+            }
+            UnitStyle::Local => {
+                PackageDb::register_atomic(ctx.local_pkg_db, &pkg_conf)?;
+            }
+            UnitStyle::PreExisting => {}
+        }
+    }
+
+    Ok(true)
+}
+
+fn run_setup_step(cmd: &mut Command, step: &str, pkg: &str) -> Result<(), String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Setup {step} for {pkg}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Setup {step} failed for {pkg}:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        let target: PathBuf = dst.join(entry.file_name());
+        if p.is_dir() {
+            copy_dir_recursive(&p, &target)?;
+        } else {
+            std::fs::copy(&p, &target)
+                .map_err(|e| format!("copy {} -> {}: {e}", p.display(), target.display()))?;
+        }
+    }
+    Ok(())
+}

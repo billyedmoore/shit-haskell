@@ -1,0 +1,25 @@
+[package]
+name = "church"
+description = "CHURCH — Cabal Hates Us Running Custom Haskell: drop-in cabal-install replacement for hsc"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = "1"
+glob = "0.3"
+libc = "0.2"
+pubgrub = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+ureq = { version = "2", features = ["tls"] }
+
+[lib]
+name = "church"
+path = "src/lib.rs"
+
+[[bin]]
+name = "church"
+path = "src/main.rs"

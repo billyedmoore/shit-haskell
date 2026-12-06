@@ -240,6 +240,17 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
             _ if a.starts_with("-O") && a.len() > 2 && a[2..].chars().all(|c| c.is_ascii_digit()) => {
                 o.opt_level = a[2..].parse::<u32>().map_or(2, |n| n.min(2) as u8);
             }
+            "-F" => o.flags.push("-F".into()),
+            "-pgmF" => {
+                let pgm = value(&mut i)?;
+                o.flags.push(format!("-pgmF={pgm}"));
+            }
+            "-optF" => {
+                let opt = value(&mut i)?;
+                o.flags.push(format!("-optF={opt}"));
+            }
+            _ if a.starts_with("-optF") => o.flags.push(format!("-optF={}", &a[5..])),
+            _ if a.starts_with("-pgmF") => o.flags.push(format!("-pgmF={}", &a[5..])),
             _ if VALUE_FLAGS.contains(&a) => i += 1,
             _ if a.starts_with("-v") && a[2..].chars().all(|c| c.is_ascii_digit()) => {
                 o.verbosity = a[2..].parse().unwrap_or(1);
@@ -361,6 +372,7 @@ pub fn info(what: &str) -> String {
                 ("Have interpreter", "NO".into()),
                 ("Object splitting supported", "NO".into()),
                 ("Have native code generator", "YES".into()),
+                ("Per-module native objects", "NO".into()),
                 ("target has RTS linker", "NO".into()),
                 ("Target default backend", "native code generator".into()),
                 ("Support dynamic-too", "NO".into()),
@@ -579,6 +591,18 @@ fn package_dirs(o: &Opts) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<String>), S
         }
         for lib in p.list("extra-libraries") {
             let flag = format!("-hsc-lib={lib}");
+            if !visible.contains(&flag) {
+                visible.push(flag);
+            }
+        }
+        for dir in p.list("extra-lib-dirs") {
+            let flag = format!("-hsc-libdir={dir}");
+            if !visible.contains(&flag) {
+                visible.push(flag);
+            }
+        }
+        for opt in p.list("ld-options") {
+            let flag = format!("-hsc-ldopt={opt}");
             if !visible.contains(&flag) {
                 visible.push(flag);
             }
@@ -931,6 +955,9 @@ fn build_program(
     for f in &o.flags {
         key.push_str(&format!("flag {f}\n"));
     }
+    for l in &o.link_opts {
+        key.push_str(&format!("link {l}\n"));
+    }
     key.push_str(&exe_env_key(std::env::vars_os()));
     if let Some((module, name)) = &o.main_is {
         key.push_str(&format!("main {module}.{name}\n"));
@@ -991,13 +1018,20 @@ fn build_program(
             c_sources.push((PathBuf::from(inp), Vec::new()));
         }
     }
-    // The C code of the packages' library archives, and the C libraries they need.
+    // The C code of the packages' library archives, and the C libraries/linker options they need.
     for f in &o.flags {
         if let Some(a) = f.strip_prefix("-hsc-archive=") {
             c_sources.push((PathBuf::from(a), Vec::new()));
         } else if let Some(l) = f.strip_prefix("-hsc-lib=") {
             c_sources.push((PathBuf::from(format!("-l{l}")), Vec::new()));
+        } else if let Some(d) = f.strip_prefix("-hsc-libdir=") {
+            c_sources.push((PathBuf::from(format!("-L{d}")), Vec::new()));
+        } else if let Some(opt) = f.strip_prefix("-hsc-ldopt=") {
+            c_sources.push((PathBuf::from(opt), Vec::new()));
         }
+    }
+    for opt in &o.link_opts {
+        c_sources.push((PathBuf::from(opt), Vec::new()));
     }
     // The RTS functions library C code calls (include/Rts.h) and base's C helpers: their (weak)
     // definitions, in every program.

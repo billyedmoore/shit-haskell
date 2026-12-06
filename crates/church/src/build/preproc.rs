@@ -1,0 +1,344 @@
+//! Haskell source preprocessors (`.hsc` via `hsc-hsc2hs`, `.x` via `alex`, `.y`/`.ly` via
+//! `happy`, `.chs` via `c2hs`) and `pkgconfig-depends` resolution via `pkg-config`.
+
+use crate::config::CompilerInfo;
+use crate::syntax::cabal::{BuildInfo, PkgConfigDep};
+use crate::syntax::version::Version;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Resolved `pkg-config` flags merged into `BuildInfo`.
+#[derive(Clone, Debug, Default)]
+pub struct PkgConfigFlags {
+    pub include_dirs: Vec<String>,
+    pub cc_options: Vec<String>,
+    pub cpp_options: Vec<String>,
+    pub extra_lib_dirs: Vec<String>,
+    pub extra_libraries: Vec<String>,
+    pub ld_options: Vec<String>,
+}
+
+/// Validates and resolves `pkgconfig-depends` using system `pkg-config`.
+pub fn resolve_pkgconfig(deps: &[PkgConfigDep]) -> Result<PkgConfigFlags, String> {
+    let mut out = PkgConfigFlags::default();
+    if deps.is_empty() {
+        return Ok(out);
+    }
+    for dep in deps {
+        let ver_out = Command::new("pkg-config")
+            .args(["--modversion", &dep.name])
+            .output()
+            .map_err(|e| format!("failed to run `pkg-config` for `{}`: {e}", dep.name))?;
+        if !ver_out.status.success() {
+            return Err(format!(
+                "pkg-config package `{}` not found on system",
+                dep.name
+            ));
+        }
+        let ver_str = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+        if let Ok(ver) = Version::parse(ver_str.split('-').next().unwrap_or(&ver_str)) {
+            if !dep.range.matches(&ver) {
+                return Err(format!(
+                    "pkg-config package `{}` version {ver} does not satisfy {}",
+                    dep.name, dep.range
+                ));
+            }
+        }
+        if let Ok(cflags) = Command::new("pkg-config")
+            .args(["--cflags", &dep.name])
+            .output()
+        {
+            if cflags.status.success() {
+                for tok in String::from_utf8_lossy(&cflags.stdout).split_whitespace() {
+                    if let Some(dir) = tok.strip_prefix("-I") {
+                        out.include_dirs.push(dir.to_string());
+                    } else if tok.starts_with("-D") || tok.starts_with("-U") {
+                        out.cc_options.push(tok.to_string());
+                        out.cpp_options.push(tok.to_string());
+                    } else {
+                        out.cc_options.push(tok.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(libs) = Command::new("pkg-config")
+            .args(["--libs", &dep.name])
+            .output()
+        {
+            if libs.status.success() {
+                for tok in String::from_utf8_lossy(&libs.stdout).split_whitespace() {
+                    if let Some(dir) = tok.strip_prefix("-L") {
+                        out.extra_lib_dirs.push(dir.to_string());
+                    } else if let Some(lib) = tok.strip_prefix("-l") {
+                        out.extra_libraries.push(lib.to_string());
+                    } else {
+                        out.ld_options.push(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Runs preprocessors (`.hsc`, `.x`, `.y`, `.ly`, `.chs`) for all modules in `module_names`
+/// (and optional `main_is`) found in `hs_source_dirs`, emitting generated `.hs` files into
+/// `out_dir` (which is placed ahead of `hs_source_dirs` in `-i`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_preprocessors(
+    pkg_dir: &Path,
+    hs_source_dirs: &[PathBuf],
+    module_names: &[String],
+    main_is: Option<&str>,
+    out_dir: &Path,
+    autogen_dir: &Path,
+    bi: &BuildInfo,
+    dep_include_dirs: &[PathBuf],
+    compiler: &CompilerInfo,
+    tool_path_env: &str,
+    extra_hsc2hs_opts: &[String],
+) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("{}: {e}", out_dir.display()))?;
+
+    let mut rel_stems: Vec<String> = module_names
+        .iter()
+        .map(|m| m.replace('.', "/"))
+        .collect();
+    if let Some(m) = main_is {
+        let stem = Path::new(m)
+            .with_extension("")
+            .to_string_lossy()
+            .into_owned();
+        if !rel_stems.contains(&stem) {
+            rel_stems.push(stem);
+        }
+    }
+
+    for stem in &rel_stems {
+        for src_dir in hs_source_dirs {
+            // If a plain `.hs` or `.lhs` already exists at this stem, no preprocessing needed.
+            if src_dir.join(format!("{stem}.hs")).is_file()
+                || src_dir.join(format!("{stem}.lhs")).is_file()
+            {
+                break;
+            }
+            let out_hs = out_dir.join(format!("{stem}.hs"));
+            let hsc_file = src_dir.join(format!("{stem}.hsc"));
+            if hsc_file.is_file() {
+                run_hsc2hs(
+                    pkg_dir,
+                    &hsc_file,
+                    &out_hs,
+                    autogen_dir,
+                    bi,
+                    dep_include_dirs,
+                    compiler,
+                    extra_hsc2hs_opts,
+                )?;
+                break;
+            }
+            let x_file = src_dir.join(format!("{stem}.x"));
+            if x_file.is_file() {
+                run_alex(&x_file, &out_hs, tool_path_env)?;
+                break;
+            }
+            let y_file = src_dir.join(format!("{stem}.y"));
+            if y_file.is_file() {
+                run_happy(&y_file, &out_hs, tool_path_env)?;
+                break;
+            }
+            let ly_file = src_dir.join(format!("{stem}.ly"));
+            if ly_file.is_file() {
+                run_happy(&ly_file, &out_hs, tool_path_env)?;
+                break;
+            }
+            let chs_file = src_dir.join(format!("{stem}.chs"));
+            if chs_file.is_file() {
+                run_c2hs(&chs_file, &out_hs, autogen_dir, bi, dep_include_dirs, tool_path_env)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hsc2hs(
+    pkg_dir: &Path,
+    input: &Path,
+    output: &Path,
+    autogen_dir: &Path,
+    bi: &BuildInfo,
+    dep_include_dirs: &[PathBuf],
+    compiler: &CompilerInfo,
+    extra_opts: &[String],
+) -> Result<(), String> {
+    if is_fresh(input, output) {
+        return Ok(());
+    }
+    if let Some(p) = output.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    let hsc2hs = compiler
+        .hsc2hs_bin
+        .as_ref()
+        .ok_or("sibling `hsc-hsc2hs` binary not found alongside `hsc`")?;
+    let mut cmd = Command::new(hsc2hs);
+    cmd.arg("-o").arg(output);
+    cmd.arg(format!("-I{}", autogen_dir.display()));
+    cmd.arg(format!("-I{}", compiler.libdir.join("include").display()));
+    for inc in &bi.include_dirs {
+        let abs = if Path::new(inc).is_absolute() {
+            PathBuf::from(inc)
+        } else {
+            pkg_dir.join(inc)
+        };
+        cmd.arg(format!("-I{}", abs.display()));
+    }
+    for inc in dep_include_dirs {
+        cmd.arg(format!("-I{}", inc.display()));
+    }
+    let macros_h = autogen_dir.join("cabal_macros.h");
+    if macros_h.is_file() {
+        cmd.arg("--cflag=-include");
+        cmd.arg(format!("--cflag={}", macros_h.display()));
+    }
+    let ghc_int = compiler.ghc_compat_version.numbers[0] * 100
+        + compiler.ghc_compat_version.numbers.get(1).copied().unwrap_or(0);
+    cmd.arg(format!("--cflag=-D__GLASGOW_HASKELL__={ghc_int}"));
+    for opt in &bi.cc_options {
+        cmd.arg(format!("--cflag={opt}"));
+    }
+    for opt in &bi.cpp_options {
+        if opt.starts_with("-D") || opt.starts_with("-U") || opt.starts_with("-I") {
+            cmd.arg(format!("--cflag={opt}"));
+        }
+    }
+    for opt in &bi.hsc2hs_options {
+        cmd.arg(opt);
+    }
+    for opt in extra_opts {
+        cmd.arg(opt);
+    }
+    cmd.arg(input);
+    cmd.current_dir(pkg_dir);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run hsc-hsc2hs on {}: {e}", input.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "hsc-hsc2hs failed on {}:\n{}{}",
+            input.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn run_alex(input: &Path, output: &Path, path_env: &str) -> Result<(), String> {
+    if is_fresh(input, output) {
+        return Ok(());
+    }
+    if let Some(p) = output.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    let out = Command::new("alex")
+        .env("PATH", path_env)
+        .arg("-g")
+        .arg(input)
+        .arg("-o")
+        .arg(output)
+        .output()
+        .map_err(|e| format!("failed to run `alex` on {}: {e}", input.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "alex failed on {}:\n{}{}",
+            input.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn run_happy(input: &Path, output: &Path, path_env: &str) -> Result<(), String> {
+    if is_fresh(input, output) {
+        return Ok(());
+    }
+    if let Some(p) = output.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    let out = Command::new("happy")
+        .env("PATH", path_env)
+        .arg("-gca")
+        .arg(input)
+        .arg("-o")
+        .arg(output)
+        .output()
+        .map_err(|e| format!("failed to run `happy` on {}: {e}", input.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "happy failed on {}:\n{}{}",
+            input.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn run_c2hs(
+    input: &Path,
+    output: &Path,
+    autogen_dir: &Path,
+    bi: &BuildInfo,
+    dep_include_dirs: &[PathBuf],
+    path_env: &str,
+) -> Result<(), String> {
+    if is_fresh(input, output) {
+        return Ok(());
+    }
+    if let Some(p) = output.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    let mut cmd = Command::new("c2hs");
+    cmd.env("PATH", path_env);
+    cmd.arg("-o").arg(output);
+    cmd.arg(format!("--cppopts=-I{}", autogen_dir.display()));
+    for inc in &bi.include_dirs {
+        cmd.arg(format!("--cppopts=-I{inc}"));
+    }
+    for inc in dep_include_dirs {
+        cmd.arg(format!("--cppopts=-I{}", inc.display()));
+    }
+    let macros_h = autogen_dir.join("cabal_macros.h");
+    if macros_h.is_file() {
+        cmd.arg(format!("--cppopts=-include {}", macros_h.display()));
+    }
+    cmd.arg(input);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run `c2hs` on {}: {e}", input.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "c2hs failed on {}:\n{}{}",
+            input.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn is_fresh(input: &Path, output: &Path) -> bool {
+    let Ok(in_m) = std::fs::metadata(input).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(out_m) = std::fs::metadata(output).and_then(|m| m.modified()) else {
+        return false;
+    };
+    out_m >= in_m
+}
