@@ -613,7 +613,29 @@ impl Checker {
                     };
                     return Err(super::TcError { loc: extra.loc(), msg: format!("{msg}\nType: {ty}") });
                 }
-                Ok(self.inst_var_explicit(&key, &scheme, loc, &explicit))
+                let mark = self.wanted.len();
+                let res = self.inst_var_explicit(&key, &scheme, loc, &explicit);
+                let hint_sites: Vec<(String, &Type)> = scheme
+                    .preds
+                    .iter()
+                    .zip(self.wanted[mark..].iter())
+                    .filter_map(|(pred_template, w)| {
+                        if pred_template.class == super::solve::TYPEABLE_CLASS && pred_template.args.len() == 1 {
+                            if let Ty::Gen(v) = pred_template.args[0] {
+                                let pos = scheme.visible.iter().position(|&idx| idx == v)?;
+                                let ast_ty = *tys.get(pos)?;
+                                return Some((w.ev.clone(), ast_ty));
+                            }
+                        }
+                        None
+                    })
+                    .collect();
+                for (ev, ast_ty) in hint_sites {
+                    if let Some(k) = self.ast_type_kind_hint(ast_ty) {
+                        self.typeable_kind_hints.insert(ev, k);
+                    }
+                }
+                Ok(res)
             }
             Expr::OpChain(_, loc) => {
                 self.loc = *loc;
@@ -961,7 +983,24 @@ impl Checker {
                     let body = Expr::Var(QName::unqual(v), *loc);
                     return self.infer(&Expr::Let(vec![sig, binding], Box::new(body), *loc));
                 }
+                let mark = self.wanted.len();
                 let c = self.check(e, &scheme.ty)?;
+                if let Type::App(head, inner) = t {
+                    if let Type::Con(q, _) = head.as_ref() {
+                        if matches!(q.name.as_str(), "TypeRep" | "Proxy") {
+                            if let Some(k) = self.ast_type_kind_hint(inner) {
+                                let evs: Vec<String> = self.wanted[mark..]
+                                    .iter()
+                                    .filter(|w| w.pred.class == super::solve::TYPEABLE_CLASS)
+                                    .map(|w| w.ev.clone())
+                                    .collect();
+                                for ev in evs {
+                                    self.typeable_kind_hints.entry(ev).or_insert_with(|| k.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 Ok((c, scheme.ty))
             }
             Expr::Wild(loc) => self.report_hole("_", *loc, None),

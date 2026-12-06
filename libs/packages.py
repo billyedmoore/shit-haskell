@@ -14,11 +14,11 @@ ref = os.path.join(here, "..", "ref")
 PACKAGES = [
     ("rts", "1.0.2", None, [], [], ["-Iinclude"], []),
     ("ghc-prim", "0.13.0", None, [], ["ghc-prim"], [], ["rts"]),
-    ("ghc-bignum", "1.3", None, [], ["ghc-bignum/src"], [], ["ghc-prim"]),
+    ("ghc-bignum", "1.3", None, [], ["ghc-bignum/src"], ["-XNoPolyKinds"], ["ghc-prim"]),
     ("ghc-internal", "9.1202.0", None, [], ["ghc-internal/src"],
-     ["-c-source=../cbits/SetEnv.c", "-c-source=../cbits/md5.c", "-c-source=../cbits/sysconf.c",
+     ["-XNoPolyKinds", "-c-source=../cbits/SetEnv.c", "-c-source=../cbits/md5.c", "-c-source=../cbits/sysconf.c",
       "-c-source=../cbits/iconv.c"], ["ghc-bignum", "ghc-prim", "rts"]),
-    ("base", "4.21.0.0", None, [], ["base/src"], [], ["ghc-internal", "ghc-prim", "ghc-bignum"]),
+    ("base", "4.21.0.0", None, [], ["base/src"], ["-XNoPolyKinds"], ["ghc-internal", "ghc-prim", "ghc-bignum"]),
     # GHC's compatibility package over ghc-bignum (crypton's default flag depends on it).
     ("integer-gmp", "1.1", "src/libraries/integer-gmp", ["src", "LICENSE"], ["integer-gmp/src"],
      ["-XHaskell2010", "-I../../include"], ["base", "ghc-prim", "ghc-bignum", "ghc-internal"]),

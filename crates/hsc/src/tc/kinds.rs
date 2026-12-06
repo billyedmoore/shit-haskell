@@ -1,37 +1,211 @@
-//! Kind checking for declarations and signatures. Kinds are `Type`, arrows, and unification
-//! variables. Declared types get inferred kinds, generalised over any left-over variables
-//! (GHC2021 enables PolyKinds). Signatures must have kind `Type`.
+//! Kind checking and polymorphic kind inference for declarations and signatures.
+//!
+//! Kinds include `Type` (`Kind::Star`, canonical for `TYPE ('BoxedRep 'Lifted)`),
+//! kind constructors (`TYPE`, `CONSTRAINT`, `Constraint`, `RuntimeRep`, `Symbol`,
+//! `Natural`, `Char`, promoted types/constructors), kind applications (`TYPE r`,
+//! `Maybe a`), kind arrows, unification metas, generalised variables (`Gen`), and
+//! nested `forall` binders (`Forall` / `Bound`).
+//!
+//! Under `PolyKinds` (default in GHC2021), unsolved kind metas on declarations are
+//! generalised in left-to-right order of appearance (respecting explicit `forall`
+//! binder order when given). Under `NoPolyKinds`, unsolved metas default to `Type`.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::convert::global_tycon_name;
-use super::types::{unqualify, Ty, ARROW};
+use super::types::{unqualify, Ty, ARROW, LIST};
 use super::{Checker, TcError, TR};
-use crate::syntax::ast::{ClassDecl, DataDecl, Decl, Loc, Type};
+use crate::syntax::ast::{ClassDecl, ConDecl, ConFields, DataDecl, Decl, Lit, Loc, TyVarBind, Type, TypeEquation};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
+    /// `Type` (canonical form of `TYPE ('BoxedRep 'Lifted)`).
     Star,
+    /// A kind constructor (`GHC.Prim.TYPE`, `GHC.Types.Constraint`, `GHC.Types.Symbol`,
+    /// `GHC.Num.Integer.Natural`, `GHC.Types.RuntimeRep`, `GHC.Types.'IntRep`, ...).
+    Con(String),
+    /// Kind application (`TYPE r`, `Maybe a`, `'BoxedRep 'Lifted`, ...).
+    App(Rc<Kind>, Rc<Kind>),
+    /// Function arrow in kinds (`k1 -> k2`).
     Arr(Rc<Kind>, Rc<Kind>),
+    /// Unification variable during kind inference.
     Meta(u32),
-    /// A generalised kind variable of a declaration's kind.
+    /// A generalised kind variable of a declaration's kind (0-based index).
     Gen(u32),
+    /// A nested `forall k1 .. kn. body` in a kind.
+    Forall(Vec<u32>, Rc<Kind>),
+    /// A variable bound by an enclosing `Kind::Forall`.
+    Bound(u32),
 }
 
-fn arr(a: Kind, b: Kind) -> Kind {
+pub fn arr(a: Kind, b: Kind) -> Kind {
     Kind::Arr(Rc::new(a), Rc::new(b))
 }
 
-fn show(k: &Kind) -> String {
+pub fn lifted_rep() -> Kind {
+    Kind::App(
+        Rc::new(Kind::Con("GHC.Types.'BoxedRep".into())),
+        Rc::new(Kind::Con("GHC.Types.'Lifted".into())),
+    )
+}
+
+pub fn is_lifted_rep(k: &Kind) -> bool {
+    match k {
+        Kind::Con(n) => matches!(n.as_str(), "GHC.Types.LiftedRep" | "GHC.Types.'LiftedRep"),
+        Kind::App(f, a) => {
+            matches!(f.as_ref(), Kind::Con(n) if n == "GHC.Types.'BoxedRep")
+                && matches!(a.as_ref(), Kind::Con(n) if n == "GHC.Types.'Lifted")
+        }
+        _ => false,
+    }
+}
+
+pub fn kapp(f: Kind, a: Kind) -> Kind {
+    match &f {
+        Kind::Con(n) if n == "GHC.Prim.TYPE" && is_lifted_rep(&a) => Kind::Star,
+        Kind::Con(n) if n == "GHC.Prim.CONSTRAINT" && is_lifted_rep(&a) => {
+            Kind::Con("GHC.Types.Constraint".into())
+        }
+        _ => Kind::App(Rc::new(f), Rc::new(a)),
+    }
+}
+
+pub fn canonical_kind_con(name: &str) -> Kind {
+    match name {
+        "GHC.Types.Type" | "Data.Kind.Type" | "*" | "★" => Kind::Star,
+        "GHC.Types.TYPE" | "GHC.Prim.TYPE" => Kind::Con("GHC.Prim.TYPE".into()),
+        "GHC.Types.CONSTRAINT" | "GHC.Prim.CONSTRAINT" => Kind::Con("GHC.Prim.CONSTRAINT".into()),
+        "GHC.Types.Constraint" | "Data.Kind.Constraint" => Kind::Con("GHC.Types.Constraint".into()),
+        "GHC.Types.LiftedRep" | "GHC.Types.'LiftedRep" => lifted_rep(),
+        "GHC.Types.UnliftedRep" => Kind::App(
+            Rc::new(Kind::Con("GHC.Types.'BoxedRep".into())),
+            Rc::new(Kind::Con("GHC.Types.'Unlifted".into())),
+        ),
+        "GHC.Types.UnliftedType" => Kind::App(
+            Rc::new(Kind::Con("GHC.Prim.TYPE".into())),
+            Rc::new(Kind::App(
+                Rc::new(Kind::Con("GHC.Types.'BoxedRep".into())),
+                Rc::new(Kind::Con("GHC.Types.'Unlifted".into())),
+            )),
+        ),
+        "GHC.Types.ZeroBitRep" => Kind::App(
+            Rc::new(Kind::Con("GHC.Types.'TupleRep".into())),
+            Rc::new(Kind::Con("Builtin.'[]".into())),
+        ),
+        "GHC.Types.ZeroBitType" => Kind::App(
+            Rc::new(Kind::Con("GHC.Prim.TYPE".into())),
+            Rc::new(Kind::App(
+                Rc::new(Kind::Con("GHC.Types.'TupleRep".into())),
+                Rc::new(Kind::Con("Builtin.'[]".into())),
+            )),
+        ),
+        "GHC.Internal.TypeNats.Nat" | "GHC.TypeNats.Nat" | "GHC.TypeLits.Nat" | "GHC.Num.Natural.Natural" => {
+            Kind::Con("GHC.Num.Integer.Natural".into())
+        }
+        "GHC.Internal.TypeLits.Symbol" | "GHC.TypeLits.Symbol" => Kind::Con("GHC.Types.Symbol".into()),
+        "GHC.Types.List" => Kind::Con(LIST.into()),
+        _ => Kind::Con(name.to_string()),
+    }
+}
+
+/// Number of distinct top-level generic kind variables (`Gen(0)..Gen(n-1)`) in a kind.
+pub fn count_gens(k: &Kind) -> usize {
+    fn go(k: &Kind, max: &mut Option<u32>) {
+        match k {
+            Kind::Gen(g) => *max = Some(max.map_or(*g, |m| m.max(*g))),
+            Kind::Arr(a, b) | Kind::App(a, b) => {
+                go(a, max);
+                go(b, max);
+            }
+            Kind::Forall(_, body) => go(body, max),
+            _ => {}
+        }
+    }
+    let mut max = None;
+    go(k, &mut max);
+    max.map_or(0, |m| m as usize + 1)
+}
+
+/// Splits a kind into its arrow parameter kinds and final result kind (peeling top-level `Forall`).
+pub fn split_arrows(k: &Kind) -> (Vec<Kind>, Kind) {
+    let mut params = Vec::new();
+    let mut cur = k;
+    loop {
+        match cur {
+            Kind::Forall(_, body) => cur = body,
+            Kind::Arr(a, b) => {
+                params.push((**a).clone());
+                cur = b;
+            }
+            other => return (params, other.clone()),
+        }
+    }
+}
+
+/// Splits a kind application chain into head and arguments.
+pub fn split_apps(mut k: &Kind) -> (&Kind, Vec<&Kind>) {
+    let mut args = Vec::new();
+    while let Kind::App(f, a) = k {
+        args.push(a.as_ref());
+        k = f;
+    }
+    args.reverse();
+    (k, args)
+}
+
+/// Returns whether a kind still contains any unsolved unification meta.
+pub fn has_meta(k: &Kind) -> bool {
+    match k {
+        Kind::Meta(_) => true,
+        Kind::Arr(a, b) | Kind::App(a, b) => has_meta(a) || has_meta(b),
+        Kind::Forall(_, body) => has_meta(body),
+        _ => false,
+    }
+}
+
+/// Converts a concrete `Kind` into a checker `Ty` for `Typeable` evidence generation.
+pub fn kind_to_ty(k: &Kind) -> Ty {
+    match k {
+        Kind::Star => Ty::con("GHC.Types.Type"),
+        Kind::Con(c) if c == "GHC.Types.Constraint" => Ty::app(
+            Ty::con("GHC.Prim.CONSTRAINT"),
+            Ty::app(Ty::con("GHC.Types.'BoxedRep"), Ty::con("GHC.Types.'Lifted")),
+        ),
+        Kind::Con(c) => Ty::Con(c.clone()),
+        Kind::Arr(a, b) => Ty::fun(kind_to_ty(a), kind_to_ty(b)),
+        Kind::App(f, a) => Ty::app(kind_to_ty(f), kind_to_ty(a)),
+        Kind::Forall(_, body) => kind_to_ty(body),
+        Kind::Meta(_) | Kind::Gen(_) | Kind::Bound(_) => Ty::con("GHC.Types.Type"),
+    }
+}
+
+pub fn show(k: &Kind) -> String {
     match k {
         Kind::Star => "*".into(),
+        Kind::Con(n) => unqualify(n).to_string(),
+        Kind::App(f, a) => {
+            let r = match a.as_ref() {
+                Kind::Arr(..) | Kind::App(..) | Kind::Forall(..) => format!("({})", show(a)),
+                _ => show(a),
+            };
+            format!("{} {r}", show(f))
+        }
         Kind::Arr(a, b) => {
-            let l = if matches!(**a, Kind::Arr(..)) { format!("({})", show(a)) } else { show(a) };
+            let l = if matches!(**a, Kind::Arr(..) | Kind::Forall(..)) {
+                format!("({})", show(a))
+            } else {
+                show(a)
+            };
             format!("{l} -> {}", show(b))
         }
         Kind::Meta(m) => format!("k{m}"),
         Kind::Gen(g) => format!("k{g}"),
+        Kind::Bound(b) => format!("b{b}"),
+        Kind::Forall(vs, body) => {
+            let binders = vs.iter().map(|v| format!("b{v}")).collect::<Vec<_>>().join(" ");
+            format!("forall {binders}. {}", show(body))
+        }
     }
 }
 
@@ -40,19 +214,27 @@ fn show(k: &Kind) -> String {
 pub struct KindEnv {
     pub tycons: super::env::EnvMap<Kind>,
     metas: Vec<Option<Kind>>,
+    bound_counter: u32,
 }
 
 impl KindEnv {
-    fn fresh(&mut self) -> Kind {
+    pub fn fresh(&mut self) -> Kind {
         self.metas.push(None);
         Kind::Meta(self.metas.len() as u32 - 1)
     }
 
+    fn fresh_bound(&mut self) -> u32 {
+        self.bound_counter += 1;
+        self.bound_counter
+    }
+
     /// A kind with its solved variables substituted (unsolved ones are `Type`): what is saved
-    /// for a module in the module cache.
+    /// for a module in the module cache, and what `NoPolyKinds` defaults to.
     pub fn resolve(&self, k: &Kind) -> Kind {
-        match self.prune(k) {
+        match self.normalize_head(k) {
             Kind::Arr(a, b) => Kind::Arr(Rc::new(self.resolve(&a)), Rc::new(self.resolve(&b))),
+            Kind::App(f, a) => kapp(self.resolve(&f), self.resolve(&a)),
+            Kind::Forall(vs, body) => Kind::Forall(vs, Rc::new(self.resolve(&body))),
             Kind::Meta(_) => Kind::Star,
             other => other,
         }
@@ -69,9 +251,74 @@ impl KindEnv {
         cur
     }
 
-    fn unify(&mut self, a: &Kind, b: &Kind) -> Result<(), ()> {
-        let a = self.prune(a);
-        let b = self.prune(b);
+    fn is_lifted_rep_pruned(&self, k: &Kind) -> bool {
+        match self.prune(k) {
+            Kind::Con(n) => matches!(n.as_str(), "GHC.Types.LiftedRep" | "GHC.Types.'LiftedRep"),
+            Kind::App(f, a) => {
+                matches!(self.prune(&f), Kind::Con(n) if n == "GHC.Types.'BoxedRep")
+                    && matches!(self.prune(&a), Kind::Con(n) if n == "GHC.Types.'Lifted")
+            }
+            _ => false,
+        }
+    }
+
+    fn normalize_head(&self, k: &Kind) -> Kind {
+        let k = self.prune(k);
+        if let Kind::App(ref f, ref a) = k {
+            match self.prune(f) {
+                Kind::Con(ref n) if n == "GHC.Prim.TYPE" && self.is_lifted_rep_pruned(a) => {
+                    return Kind::Star;
+                }
+                Kind::Con(ref n) if n == "GHC.Prim.CONSTRAINT" && self.is_lifted_rep_pruned(a) => {
+                    return Kind::Con("GHC.Types.Constraint".into());
+                }
+                _ => {}
+            }
+        }
+        k
+    }
+
+    fn is_type_kind(&self, k: &Kind) -> bool {
+        match self.normalize_head(k) {
+            Kind::Star => true,
+            Kind::App(f, _) => matches!(self.prune(&f), Kind::Con(n) if n == "GHC.Prim.TYPE"),
+            _ => false,
+        }
+    }
+
+    fn is_constraint_kind(&self, k: &Kind) -> bool {
+        match self.normalize_head(k) {
+            Kind::Con(n) if n == "GHC.Types.Constraint" => true,
+            Kind::App(f, _) => matches!(self.prune(&f), Kind::Con(n) if n == "GHC.Prim.CONSTRAINT"),
+            _ => false,
+        }
+    }
+
+    fn subst_bound(k: &Kind, map: &[(u32, Kind)]) -> Kind {
+        match k {
+            Kind::Bound(b) => map.iter().find(|(id, _)| id == b).map_or_else(|| k.clone(), |(_, v)| v.clone()),
+            Kind::Arr(a, b) => arr(Self::subst_bound(a, map), Self::subst_bound(b, map)),
+            Kind::App(f, a) => kapp(Self::subst_bound(f, map), Self::subst_bound(a, map)),
+            Kind::Forall(vs, body) => {
+                let filtered: Vec<(u32, Kind)> = map.iter().filter(|(id, _)| !vs.contains(id)).cloned().collect();
+                Kind::Forall(vs.clone(), Rc::new(Self::subst_bound(body, &filtered)))
+            }
+            _ => k.clone(),
+        }
+    }
+
+    pub fn instantiate_forall(&mut self, k: &Kind) -> Kind {
+        let mut cur = self.normalize_head(k);
+        while let Kind::Forall(vs, body) = cur {
+            let subst: Vec<(u32, Kind)> = vs.iter().map(|&id| (id, self.fresh())).collect();
+            cur = self.normalize_head(&Self::subst_bound(&body, &subst));
+        }
+        cur
+    }
+
+    pub fn unify(&mut self, a: &Kind, b: &Kind) -> Result<(), ()> {
+        let a = self.normalize_head(a);
+        let b = self.normalize_head(b);
         match (&a, &b) {
             (Kind::Meta(x), Kind::Meta(y)) if x == y => Ok(()),
             (Kind::Meta(x), t) | (t, Kind::Meta(x)) => {
@@ -82,18 +329,61 @@ impl KindEnv {
                 Ok(())
             }
             (Kind::Star, Kind::Star) => Ok(()),
+            (Kind::Star, Kind::App(f, r)) | (Kind::App(f, r), Kind::Star)
+                if matches!(self.prune(f), Kind::Con(ref n) if n == "GHC.Prim.TYPE") =>
+            {
+                let lifted = lifted_rep();
+                self.unify(r, &lifted)
+            }
+            (Kind::Con(c), Kind::App(f, r)) | (Kind::App(f, r), Kind::Con(c))
+                if c == "GHC.Types.Constraint"
+                    && matches!(self.prune(f), Kind::Con(ref n) if n == "GHC.Prim.CONSTRAINT") =>
+            {
+                let lifted = lifted_rep();
+                self.unify(r, &lifted)
+            }
+            (Kind::Con(x), Kind::Con(y)) if x == y => Ok(()),
             (Kind::Gen(x), Kind::Gen(y)) if x == y => Ok(()),
+            (Kind::Bound(x), Kind::Bound(y)) if x == y => Ok(()),
             (Kind::Arr(a1, b1), Kind::Arr(a2, b2)) => {
                 self.unify(a1, a2)?;
                 self.unify(b1, b2)
+            }
+            (Kind::App(f1, a1), Kind::App(f2, a2)) => {
+                self.unify(f1, f2)?;
+                self.unify(a1, a2)
+            }
+            (Kind::Forall(vs1, b1), Kind::Forall(vs2, b2)) if vs1.len() == vs2.len() => {
+                let fresh: Vec<Kind> = (0..vs1.len()).map(|_| self.fresh()).collect();
+                let s1: Vec<(u32, Kind)> = vs1.iter().copied().zip(fresh.iter().cloned()).collect();
+                let s2: Vec<(u32, Kind)> = vs2.iter().copied().zip(fresh).collect();
+                let body1 = Self::subst_bound(b1, &s1);
+                let body2 = Self::subst_bound(b2, &s2);
+                self.unify(&body1, &body2)
+            }
+            (Kind::Forall(vs, body), other) | (other, Kind::Forall(vs, body)) => {
+                let subst: Vec<(u32, Kind)> = vs.iter().map(|&id| (id, self.fresh())).collect();
+                let inst = Self::subst_bound(body, &subst);
+                self.unify(&inst, other)
             }
             _ => Err(()),
         }
     }
 
-    fn zonk(&self, k: &Kind) -> Kind {
-        match self.prune(k) {
+    pub fn zonk(&self, k: &Kind) -> Kind {
+        match self.normalize_head(k) {
             Kind::Arr(a, b) => Kind::Arr(self.zonk_rc(&a), self.zonk_rc(&b)),
+            Kind::App(f, a) => {
+                let (f2, a2) = (self.zonk_rc(&f), self.zonk_rc(&a));
+                match f2.as_ref() {
+                    Kind::Con(n) if n == "GHC.Prim.TYPE" && is_lifted_rep(&a2) => Kind::Star,
+                    Kind::Con(n) if n == "GHC.Prim.CONSTRAINT" && is_lifted_rep(&a2) => {
+                        Kind::Con("GHC.Types.Constraint".into())
+                    }
+                    _ => Kind::App(f2, a2),
+                }
+            }
+            Kind::Forall(vs, body) => Kind::Forall(vs, self.zonk_rc(&body)),
             other => other,
         }
     }
@@ -101,7 +391,7 @@ impl KindEnv {
     /// Keep closed arrow tails shared; solved metas are observed anew on every walk.
     fn zonk_rc(&self, k: &Rc<Kind>) -> Rc<Kind> {
         match &**k {
-            Kind::Star | Kind::Gen(_) => k.clone(),
+            Kind::Star | Kind::Gen(_) | Kind::Bound(_) | Kind::Con(_) => k.clone(),
             Kind::Meta(m) if self.metas[*m as usize].is_none() => k.clone(),
             Kind::Arr(a, b) => {
                 let (a2, b2) = (self.zonk_rc(a), self.zonk_rc(b));
@@ -111,13 +401,34 @@ impl KindEnv {
                     Rc::new(Kind::Arr(a2, b2))
                 }
             }
+            Kind::App(f, a) => {
+                let (f2, a2) = (self.zonk_rc(f), self.zonk_rc(a));
+                match f2.as_ref() {
+                    Kind::Con(n) if n == "GHC.Prim.TYPE" && is_lifted_rep(&a2) => Rc::new(Kind::Star),
+                    Kind::Con(n) if n == "GHC.Prim.CONSTRAINT" && is_lifted_rep(&a2) => {
+                        Rc::new(Kind::Con("GHC.Types.Constraint".into()))
+                    }
+                    _ if Rc::ptr_eq(f, &f2) && Rc::ptr_eq(a, &a2) => k.clone(),
+                    _ => Rc::new(Kind::App(f2, a2)),
+                }
+            }
+            Kind::Forall(vs, body) => {
+                let b2 = self.zonk_rc(body);
+                if Rc::ptr_eq(body, &b2) {
+                    k.clone()
+                } else {
+                    Rc::new(Kind::Forall(vs.clone(), b2))
+                }
+            }
             _ => Rc::new(self.zonk(k)),
         }
     }
 
     /// Replaces unsolved metas by generic kind variables, in order of appearance.
-    fn generalise(&mut self, k: &Kind, map: &mut Vec<u32>) -> Kind {
-        match self.prune(k) {
+    /// Callers can pre-seed `map` with explicit `forall` binder metas (filtered to
+    /// unsolved metas that actually appear) to fix their order.
+    pub fn generalise(&mut self, k: &Kind, map: &mut Vec<u32>) -> Kind {
+        match self.normalize_head(k) {
             Kind::Meta(m) => {
                 let idx = match map.iter().position(|x| *x == m) {
                     Some(i) => i,
@@ -132,12 +443,33 @@ impl KindEnv {
                 let a2 = self.generalise(&a, map);
                 arr(a2, self.generalise(&b, map))
             }
+            Kind::App(f, a) => {
+                let f2 = self.generalise(&f, map);
+                let a2 = self.generalise(&a, map);
+                kapp(f2, a2)
+            }
+            Kind::Forall(vs, body) => Kind::Forall(vs, Rc::new(self.generalise(&body, map))),
             other => other,
         }
     }
 
+    /// Generalises `k`, placing any unsolved metas from `explicit_order` that appear in `k`
+    /// first, followed by any remaining unsolved metas in left-to-right order of appearance.
+    fn generalise_with_order(&mut self, k: &Kind, explicit_order: &[u32]) -> Kind {
+        let zonked = self.zonk(k);
+        let mut map = Vec::new();
+        for &m in explicit_order {
+            if let Kind::Meta(pm) = self.prune(&Kind::Meta(m)) {
+                if occurs(&zonked, pm) && !map.contains(&pm) {
+                    map.push(pm);
+                }
+            }
+        }
+        self.generalise(&zonked, &mut map)
+    }
+
     /// Instantiates generic kind variables with fresh metas.
-    fn instantiate(&mut self, k: &Kind, args: &mut Vec<Kind>) -> Kind {
+    pub fn instantiate(&mut self, k: &Kind, args: &mut Vec<Kind>) -> Kind {
         match k {
             Kind::Gen(g) => {
                 while args.len() <= *g as usize {
@@ -150,6 +482,12 @@ impl KindEnv {
                 let a2 = self.instantiate(a, args);
                 arr(a2, self.instantiate(b, args))
             }
+            Kind::App(f, a) => {
+                let f2 = self.instantiate(f, args);
+                let a2 = self.instantiate(a, args);
+                kapp(f2, a2)
+            }
+            Kind::Forall(vs, body) => Kind::Forall(vs.clone(), Rc::new(self.instantiate(body, args))),
             other => other.clone(),
         }
     }
@@ -158,7 +496,8 @@ impl KindEnv {
 fn occurs(k: &Kind, m: u32) -> bool {
     match k {
         Kind::Meta(x) => *x == m,
-        Kind::Arr(a, b) => occurs(a, m) || occurs(b, m),
+        Kind::Arr(a, b) | Kind::App(a, b) => occurs(a, m) || occurs(b, m),
+        Kind::Forall(_, body) => occurs(body, m),
         _ => false,
     }
 }
@@ -219,10 +558,61 @@ mod sharing_tests {
         assert!(env.unify(&Kind::Star, &arr(Kind::Star, Kind::Star)).is_err());
         assert!(env.unify(&variable, &variable).is_ok());
     }
+
+    #[test]
+    fn type_rep_and_lifted_star_unify() {
+        let mut env = KindEnv::default();
+        let r = env.fresh();
+        let type_r = kapp(Kind::Con("GHC.Prim.TYPE".into()), r.clone());
+        env.unify(&type_r, &Kind::Star).unwrap();
+        assert_eq!(env.zonk(&r), lifted_rep());
+        assert_eq!(env.zonk(&type_r), Kind::Star);
+        let int_rep = kapp(Kind::Con("GHC.Prim.TYPE".into()), Kind::Con("GHC.Types.'IntRep".into()));
+        assert!(env.unify(&int_rep, &Kind::Star).is_err());
+    }
 }
 
 /// Environment of type variables in a declaration: name to kind.
 type TyVars = HashMap<String, Kind>;
+
+/// Local data constructors in the module currently being kind-checked, so promoted data
+/// constructors can be kind-checked before `env.datacons` is populated.
+type LocalCons<'a> = HashMap<String, (&'a DataDecl, &'a ConDecl)>;
+
+fn is_wired_in_kind(full: &str) -> bool {
+    matches!(
+        full,
+        "Builtin.()"
+            | "Builtin.[]"
+            | "Builtin.->"
+            | "Builtin.~"
+            | "Builtin.~~"
+            | "GHC.Types.->"
+            | "GHC.Types.~"
+            | "GHC.Types.~~"
+            | "GHC.Types.Any"
+            | "GHC.Prim.TYPE"
+            | "GHC.Types.TYPE"
+            | "GHC.Prim.CONSTRAINT"
+            | "GHC.Types.CONSTRAINT"
+            | "GHC.Prim.FUN"
+            | "GHC.Prim.Proxy#"
+            | "GHC.Prim.Int#"
+            | "GHC.Prim.Word#"
+            | "GHC.Prim.Int8#"
+            | "GHC.Prim.Word8#"
+            | "GHC.Prim.Int16#"
+            | "GHC.Prim.Word16#"
+            | "GHC.Prim.Int32#"
+            | "GHC.Prim.Word32#"
+            | "GHC.Prim.Int64#"
+            | "GHC.Prim.Word64#"
+            | "GHC.Prim.Float#"
+            | "GHC.Prim.Double#"
+            | "GHC.Prim.Char#"
+            | "GHC.Prim.Addr#"
+    )
+}
 
 fn kind_constructor_locations(ty: &Type, locations: &mut Vec<(String, Loc)>) {
     match ty {
@@ -271,6 +661,65 @@ fn kind_for_diagnostic(ty: &Ty) -> Ty {
     Ty::app(kind_for_diagnostic(constructor), kind_for_diagnostic(argument))
 }
 
+fn lit_kind_con(l: &Lit) -> String {
+    match l {
+        Lit::Int(s) => format!("#{s}"),
+        Lit::Str(s) => format!("#{s:?}"),
+        Lit::Char(c) => format!("#{c:?}"),
+        Lit::Frac(s) => format!("#{s}"),
+        Lit::Prim(p) => format!("#{p:?}"),
+    }
+}
+
+fn strip_promoted_tick(full: &str) -> Option<String> {
+    match full.rfind('.') {
+        Some(i) => full[i + 1..].strip_prefix('\'').map(|bare| format!("{}.{bare}", &full[..i])),
+        None => full.strip_prefix('\'').map(str::to_string),
+    }
+}
+
+fn split_type_arrows(mut t: &Type) -> (Vec<&TyVarBind>, Vec<&Type>, &Type) {
+    let mut binders = Vec::new();
+    while let Type::Forall { binders: bs, body, .. } = t {
+        binders.extend(bs.iter());
+        t = body;
+    }
+    let mut args = Vec::new();
+    while let Type::Fun(a, b) = t {
+        args.push(a.as_ref());
+        t = b;
+    }
+    (binders, args, t)
+}
+
+struct PendingData<'a> {
+    dd: &'a DataDecl,
+    vars: TyVars,
+    kvars: TyVars,
+    has_sig: bool,
+}
+
+struct PendingSyn<'a> {
+    rhs: &'a Type,
+    loc: Loc,
+    vars: TyVars,
+    kvars: TyVars,
+    res_k: Kind,
+    has_sig: bool,
+}
+
+struct PendingClass<'a> {
+    cd: &'a ClassDecl,
+    vars: TyVars,
+    kvars: TyVars,
+}
+
+struct PendingFamily<'a> {
+    full: String,
+    equations: &'a [TypeEquation],
+    has_sig: bool,
+}
+
 impl Checker {
     pub(super) fn warn_kind_constructors(&mut self, kinds: &[Type]) {
         for kind in kinds {
@@ -317,8 +766,95 @@ impl Checker {
         Err(TcError { loc, msg })
     }
 
+    /// Converts a checker `Ty` (such as a synonym RHS or constructor scheme) into a `Kind`,
+    /// substituting `Ty::Gen(i)` via `gen_args` (allocating fresh metas if needed).
+    fn kind_from_ty(&mut self, ty: &Ty, gen_args: &mut Vec<Kind>) -> Kind {
+        match ty {
+            Ty::Con(c) => canonical_kind_con(c),
+            Ty::Gen(i) => {
+                while gen_args.len() <= *i as usize {
+                    let m = self.kinds.fresh();
+                    gen_args.push(m);
+                }
+                gen_args[*i as usize].clone()
+            }
+            Ty::App(f, a) => {
+                if let Some((x, y)) = ty.as_fun() {
+                    let kx = self.kind_from_ty(x, gen_args);
+                    let ky = self.kind_from_ty(y, gen_args);
+                    return arr(kx, ky);
+                }
+                let kf = self.kind_from_ty(f, gen_args);
+                let ka = self.kind_from_ty(a, gen_args);
+                kapp(kf, ka)
+            }
+            Ty::Qual(_, body) | Ty::Forall(_, _, body) => self.kind_from_ty(body, gen_args),
+            Ty::Meta(_) | Ty::Skol(..) | Ty::Bound(_) => self.kinds.fresh(),
+        }
+    }
+
+    /// Promoted kind of a data constructor `Mod.'Con` (or builtin promoted constructor).
+    fn promoted_con_kind(&mut self, name: &str, local_cons: &LocalCons<'_>) -> Option<Kind> {
+        // Builtin promoted constructors: `'[]`, `':`, `'()`, `'(,)`, ...
+        if name == "Builtin.'[]" {
+            let a = self.kinds.fresh();
+            return Some(kapp(Kind::Con(LIST.into()), a));
+        }
+        if name == "Builtin.':" {
+            let a = self.kinds.fresh();
+            let list_a = kapp(Kind::Con(LIST.into()), a.clone());
+            return Some(arr(a, arr(list_a.clone(), list_a)));
+        }
+        if name == "Builtin.'()" {
+            return Some(Kind::Con("Builtin.()".into()));
+        }
+        if let Some(inner) = name.strip_prefix("Builtin.'(").and_then(|r| r.strip_suffix(')')) {
+            if !inner.is_empty() && inner.chars().all(|c| c == ',') {
+                let n = inner.len() + 1;
+                let vars: Vec<Kind> = (0..n).map(|_| self.kinds.fresh()).collect();
+                let res = vars.iter().cloned().fold(Kind::Con(Ty::tuple_con(n)), kapp);
+                return Some(vars.into_iter().rev().fold(res, |acc, v| arr(v, acc)));
+            }
+        }
+        let value_key = strip_promoted_tick(name)?;
+        if let Some(dc) = self.env.datacons.get(&value_key).cloned() {
+            let mut gen_args = Vec::new();
+            return Some(self.kind_from_ty(&dc.scheme.ty, &mut gen_args));
+        }
+        if let Some((dd, cd)) = local_cons.get(&value_key).copied() {
+            let mut kvars = HashMap::new();
+            let mut bound = Vec::new();
+            let mut order = Vec::new();
+            let res = match &cd.gadt_result {
+                Some(r) => self.kind_from_type_full(r, &mut kvars, &mut bound, false, &mut order),
+                None => {
+                    let head = Kind::Con(format!("{}.{}", self.module, dd.name));
+                    dd.tyvars.iter().fold(head, |acc, tv| {
+                        let kv = kvars.entry(tv.name.clone()).or_insert_with(|| self.kinds.fresh()).clone();
+                        kapp(acc, kv)
+                    })
+                }
+            };
+            let fields: Vec<Kind> = match &cd.fields {
+                ConFields::Positional(fs) => fs
+                    .iter()
+                    .map(|f| self.kind_from_type_full(&f.ty, &mut kvars, &mut bound, false, &mut order))
+                    .collect(),
+                ConFields::Record(groups) => groups
+                    .iter()
+                    .flat_map(|(ns, f)| {
+                        let fk = self.kind_from_type_full(&f.ty, &mut kvars, &mut bound, false, &mut order);
+                        std::iter::repeat_n(fk, ns.len())
+                    })
+                    .collect(),
+            };
+            return Some(fields.into_iter().rev().fold(res, |acc, f| arr(f, acc)));
+        }
+        None
+    }
+
     /// The kind of a type, unifying as needed.
-    fn kind_of(&mut self, t: &Type, vars: &mut TyVars, loc: Loc) -> TR<Kind> {
+    fn kind_of(&mut self, t: &Type, vars: &mut TyVars, kvars: &mut TyVars, local_cons: &LocalCons<'_>, loc: Loc) -> TR<Kind> {
         match t {
             Type::Var(name, _) => match vars.get(name) {
                 Some(k) => Ok(k.clone()),
@@ -328,24 +864,25 @@ impl Checker {
                     Ok(k)
                 }
             },
-            Type::Con(q, l) => {
-                let name = global_tycon_name(q);
-                let l = if l.line == 0 { loc } else { *l };
-                match self.kinds.tycons.get(&name).cloned() {
-                    Some(k) => {
-                        let mut args = Vec::new();
-                        Ok(self.kinds.instantiate(&k, &mut args))
-                    }
-                    None => {
-                        // Classes, promoted constructors and unknown names are not checked.
-                        let _ = l;
-                        Ok(self.kinds.fresh())
-                    }
+            Type::Con(q, _) => {
+                if q.qual.is_none() && q.name.starts_with('?') {
+                    let a = self.kinds.fresh();
+                    return Ok(arr(a, Kind::Con("GHC.Types.Constraint".into())));
                 }
+                let name = global_tycon_name(q);
+                if let Some(k) = self.kinds.tycons.get(&name).cloned() {
+                    let mut args = Vec::new();
+                    return Ok(self.kinds.instantiate(&k, &mut args));
+                }
+                if let Some(k) = self.promoted_con_kind(&name, local_cons) {
+                    return Ok(k);
+                }
+                Ok(self.kinds.fresh())
             }
             Type::App(f, a) => {
-                let kf = self.kind_of(f, vars, loc)?;
-                let ka = self.kind_of(a, vars, loc)?;
+                let kf = self.kind_of(f, vars, kvars, local_cons, loc)?;
+                let kf = self.kinds.instantiate_forall(&kf);
+                let ka = self.kind_of(a, vars, kvars, local_cons, loc)?;
                 let r = self.kinds.fresh();
                 let expected = arr(ka, r.clone());
                 if self.kinds.unify(&kf, &expected).is_err() {
@@ -359,52 +896,120 @@ impl Checker {
                 Ok(r)
             }
             Type::Fun(a, b) => {
-                self.expect_star(a, vars, loc)?;
-                self.expect_star(b, vars, loc)?;
+                self.expect_type(a, vars, kvars, local_cons, loc)?;
+                self.expect_type(b, vars, kvars, local_cons, loc)?;
                 Ok(Kind::Star)
             }
             Type::List(e, _) => {
-                self.expect_star(e, vars, loc)?;
+                self.expect_type(e, vars, kvars, local_cons, loc)?;
                 Ok(Kind::Star)
             }
             Type::Tuple(ts, _) => {
+                if ts.is_empty() {
+                    return Ok(Kind::Star);
+                }
+                let mut ks = Vec::with_capacity(ts.len());
                 for x in ts {
-                    self.expect_star(x, vars, loc)?;
+                    ks.push(self.kind_of(x, vars, kvars, local_cons, loc)?);
+                }
+                if ks.iter().any(|k| self.kinds.is_constraint_kind(k)) {
+                    let c = Kind::Con("GHC.Types.Constraint".into());
+                    for (x, k) in ts.iter().zip(&ks) {
+                        if !self.kinds.is_constraint_kind(k) && self.kinds.unify(k, &c).is_err() {
+                            let shown = show(&self.kinds.zonk(k));
+                            let head = type_head_name(x);
+                            return self.kind_err(loc, format!("Expected a constraint, but ‘{head}’ has kind ‘{shown}’"));
+                        }
+                    }
+                    return Ok(c);
+                }
+                for (x, k) in ts.iter().zip(&ks) {
+                    self.check_is_type_kind(x, k, loc)?;
                 }
                 Ok(Kind::Star)
             }
             Type::Forall { binders, body, .. } => {
+                let mut saved_vars = Vec::with_capacity(binders.len());
+                let mut saved_kvars = Vec::with_capacity(binders.len());
                 for b in binders {
-                    let k = self.kinds.fresh();
-                    vars.insert(b.name.clone(), k);
+                    let k = match &b.kind {
+                        Some(tk) => self.kind_from_type_in_scope(tk, kvars),
+                        None => self.kinds.fresh(),
+                    };
+                    saved_vars.push((b.name.clone(), vars.insert(b.name.clone(), k)));
+                    if !kvars.contains_key(&b.name) {
+                        let km = self.kinds.fresh();
+                        saved_kvars.push((b.name.clone(), kvars.insert(b.name.clone(), km)));
+                    }
                 }
-                self.expect_star(body, vars, loc)?;
-                Ok(Kind::Star)
+                let res = self.kind_of(body, vars, kvars, local_cons, loc);
+                for (name, old) in saved_vars.into_iter().rev() {
+                    match old {
+                        Some(v) => { vars.insert(name, v); }
+                        None => { vars.remove(&name); }
+                    }
+                }
+                for (name, old) in saved_kvars.into_iter().rev() {
+                    match old {
+                        Some(v) => { kvars.insert(name, v); }
+                        None => { kvars.remove(&name); }
+                    }
+                }
+                let kb = res?;
+                if self.kinds.is_constraint_kind(&kb) {
+                    Ok(Kind::Con("GHC.Types.Constraint".into()))
+                } else if matches!(self.kinds.prune(&kb), Kind::Meta(_)) {
+                    Ok(kb)
+                } else {
+                    self.check_is_type_kind(body, &kb, loc)?;
+                    Ok(Kind::Star)
+                }
             }
             Type::Qual(ctx, body) => {
                 for c in ctx {
-                    self.kind_of(c, vars, loc)?;
+                    self.expect_constraint(c, vars, kvars, local_cons, loc)?;
                 }
-                self.expect_star(body, vars, loc)?;
-                Ok(Kind::Star)
+                let kb = self.kind_of(body, vars, kvars, local_cons, loc)?;
+                if self.kinds.is_constraint_kind(&kb) {
+                    Ok(Kind::Con("GHC.Types.Constraint".into()))
+                } else if matches!(self.kinds.prune(&kb), Kind::Meta(_)) {
+                    Ok(kb)
+                } else {
+                    self.check_is_type_kind(body, &kb, loc)?;
+                    Ok(Kind::Star)
+                }
             }
             Type::Sig(t, k) => {
-                let kt = self.kind_of(t, vars, loc)?;
-                let ks = self.kind_from_type(k);
+                let kt = self.kind_of(t, vars, kvars, local_cons, loc)?;
+                let ks = self.kind_from_type_in_scope(k, kvars);
+                // Allow `() :: Constraint` (empty constraint tuple shares syntax with unit).
+                if (matches!(&**t, Type::Tuple(ts, _) if ts.is_empty())
+                    || matches!(&**t, Type::Con(q, _) if global_tycon_name(q) == "Builtin.()"))
+                    && self.kinds.is_constraint_kind(&ks)
+                {
+                    return Ok(ks);
+                }
                 if self.kinds.unify(&kt, &ks).is_err() {
                     return self.kind_err(loc, "Kind mismatch in a kind signature".into());
                 }
                 Ok(kt)
             }
-            Type::Lit(..) | Type::Wild(_) | Type::Splice(..) => Ok(self.kinds.fresh()),
-            Type::OpChain(..) => Ok(self.kinds.fresh()),
+            Type::Lit(l, _) => Ok(match l {
+                Lit::Int(_) => Kind::Con("GHC.Num.Integer.Natural".into()),
+                Lit::Str(_) => Kind::Con("GHC.Types.Symbol".into()),
+                Lit::Char(_) => Kind::Con("GHC.Types.Char".into()),
+                _ => self.kinds.fresh(),
+            }),
+            Type::Wild(_) | Type::Splice(..) | Type::OpChain(..) => Ok(self.kinds.fresh()),
         }
     }
 
-    fn expect_star(&mut self, t: &Type, vars: &mut TyVars, loc: Loc) -> TR<()> {
-        let k = self.kind_of(t, vars, loc)?;
-        if self.kinds.unify(&k, &Kind::Star).is_err() {
-            let shown = show(&self.kinds.zonk(&k));
+    fn check_is_type_kind(&mut self, t: &Type, k: &Kind, loc: Loc) -> TR<()> {
+        if self.kinds.is_type_kind(k) {
+            return Ok(());
+        }
+        if self.kinds.unify(k, &Kind::Star).is_err() {
+            let shown = show(&self.kinds.zonk(k));
             let head = type_head_name(t);
             let msg = if shown.contains("->") {
                 format!("Expected a type, but ‘{head}’ has kind ‘{shown}’\n‘{head}’ needs more type arguments here.")
@@ -417,23 +1022,91 @@ impl Checker {
         Ok(())
     }
 
-    /// Kinds written in signatures: `Type`, `k1 -> k2`, kind variables, and `forall r.` (as in
-    /// `(Type -> Type) -> forall r. TYPE r -> Type`, whose `TYPE r` is a type's kind here).
-    fn kind_from_type(&mut self, t: &Type) -> Kind {
-        let mut kvars = HashMap::new();
-        self.kind_from_type_vars(t, &mut kvars)
+    fn expect_type(&mut self, t: &Type, vars: &mut TyVars, kvars: &mut TyVars, local_cons: &LocalCons<'_>, loc: Loc) -> TR<()> {
+        let k = self.kind_of(t, vars, kvars, local_cons, loc)?;
+        self.check_is_type_kind(t, &k, loc)
     }
 
-    /// A kind written in a signature. Kind variables get one unification variable each, shared
-    /// through `kvars`, so that a standalone kind signature `k -> Type` is polymorphic in `k`.
-    fn kind_from_type_vars(&mut self, t: &Type, kvars: &mut HashMap<String, Kind>) -> Kind {
+    fn expect_constraint(&mut self, c: &Type, vars: &mut TyVars, kvars: &mut TyVars, local_cons: &LocalCons<'_>, loc: Loc) -> TR<()> {
+        if matches!(c, Type::Tuple(ts, _) if ts.is_empty())
+            || matches!(c, Type::Con(q, _) if global_tycon_name(q) == "Builtin.()")
+        {
+            return Ok(());
+        }
+        let k = self.kind_of(c, vars, kvars, local_cons, loc)?;
+        if self.kinds.is_constraint_kind(&k) {
+            return Ok(());
+        }
+        // Unify meta constraint variables (e.g. `data Dict c where Dict :: c => Dict c`) with
+        // `Constraint`, while tolerating `Star` from legacy/unannotated open type families.
+        if matches!(self.kinds.prune(&k), Kind::Meta(_)) {
+            let _ = self.kinds.unify(&k, &Kind::Con("GHC.Types.Constraint".into()));
+        }
+        Ok(())
+    }
+
+    /// Converts a kind annotation in an existing `kvars` scope (not at top-level signature).
+    fn kind_from_type_in_scope(&mut self, t: &Type, kvars: &mut HashMap<String, Kind>) -> Kind {
+        let mut bound = Vec::new();
+        let mut order = Vec::new();
+        self.kind_from_type_full(t, kvars, &mut bound, false, &mut order)
+    }
+
+    /// Converts a kind written in a signature or annotation into a `Kind`.
+    ///
+    /// - `top_level`: top-level `forall k1 .. kn.` binds `kvars` and records their metas in
+    ///   `explicit_order`; nested `forall`s under arrows become `Kind::Forall` / `Kind::Bound`.
+    /// - Type synonyms (`Type`, `LiftedRep`, `Nat`, `UnliftedType`, user kind synonyms) are
+    ///   expanded through `self.env.synonyms`.
+    fn kind_from_type_full(
+        &mut self,
+        t: &Type,
+        kvars: &mut HashMap<String, Kind>,
+        bound: &mut Vec<(String, u32)>,
+        top_level: bool,
+        explicit_order: &mut Vec<u32>,
+    ) -> Kind {
         match t {
+            Type::Forall { binders, body, .. } => {
+                if top_level {
+                    for b in binders {
+                        let k = match kvars.get(&b.name) {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let m = self.kinds.fresh();
+                                kvars.insert(b.name.clone(), m.clone());
+                                m
+                            }
+                        };
+                        if let Kind::Meta(id) = k {
+                            if !explicit_order.contains(&id) {
+                                explicit_order.push(id);
+                            }
+                        }
+                    }
+                    self.kind_from_type_full(body, kvars, bound, true, explicit_order)
+                } else {
+                    let mut ids = Vec::with_capacity(binders.len());
+                    let mark = bound.len();
+                    for b in binders {
+                        let id = self.kinds.fresh_bound();
+                        ids.push(id);
+                        bound.push((b.name.clone(), id));
+                    }
+                    let inner = self.kind_from_type_full(body, kvars, bound, false, explicit_order);
+                    bound.truncate(mark);
+                    Kind::Forall(ids, Rc::new(inner))
+                }
+            }
             Type::Fun(a, b) => {
-                let a = self.kind_from_type_vars(a, kvars);
-                let b = self.kind_from_type_vars(b, kvars);
-                arr(a, b)
+                let ka = self.kind_from_type_full(a, kvars, bound, false, explicit_order);
+                let kb = self.kind_from_type_full(b, kvars, bound, false, explicit_order);
+                arr(ka, kb)
             }
             Type::Var(n, _) => {
+                if let Some((_, id)) = bound.iter().rev().find(|(name, _)| name == n) {
+                    return Kind::Bound(*id);
+                }
                 if let Some(k) = kvars.get(n) {
                     return k.clone();
                 }
@@ -441,155 +1114,585 @@ impl Checker {
                 kvars.insert(n.clone(), k.clone());
                 k
             }
-            Type::Forall { body, .. } => self.kind_from_type_vars(body, kvars),
-            _ => Kind::Star,
+            Type::Con(q, _) => {
+                let name = global_tycon_name(q);
+                if let Some(syn) = self.env.synonyms.get(&name).cloned() {
+                    if syn.nparams == 0 {
+                        let mut gen_args = Vec::new();
+                        return self.kind_from_ty(&syn.rhs, &mut gen_args);
+                    }
+                }
+                canonical_kind_con(&name)
+            }
+            Type::App(..) => {
+                let mut args = Vec::new();
+                let mut head = t;
+                while let Type::App(f, a) = head {
+                    args.push(a.as_ref());
+                    head = f;
+                }
+                args.reverse();
+                let arg_kinds: Vec<Kind> = args
+                    .into_iter()
+                    .map(|a| self.kind_from_type_full(a, kvars, bound, false, explicit_order))
+                    .collect();
+                if let Type::Con(q, _) = head {
+                    let name = global_tycon_name(q);
+                    if let Some(syn) = self.env.synonyms.get(&name).cloned() {
+                        let n = syn.nparams as usize;
+                        if arg_kinds.len() >= n {
+                            let mut gen_args = arg_kinds[..n].to_vec();
+                            let base = self.kind_from_ty(&syn.rhs, &mut gen_args);
+                            return arg_kinds[n..].iter().cloned().fold(base, kapp);
+                        }
+                    }
+                }
+                let hk = self.kind_from_type_full(head, kvars, bound, false, explicit_order);
+                arg_kinds.into_iter().fold(hk, kapp)
+            }
+            Type::List(e, _) => {
+                let ke = self.kind_from_type_full(e, kvars, bound, false, explicit_order);
+                kapp(Kind::Con(LIST.into()), ke)
+            }
+            Type::Tuple(ts, _) => {
+                if ts.is_empty() {
+                    Kind::Con("Builtin.()".into())
+                } else {
+                    let elems: Vec<Kind> = ts
+                        .iter()
+                        .map(|x| self.kind_from_type_full(x, kvars, bound, false, explicit_order))
+                        .collect();
+                    elems.into_iter().fold(Kind::Con(Ty::tuple_con(ts.len())), kapp)
+                }
+            }
+            Type::Sig(inner, _) => self.kind_from_type_full(inner, kvars, bound, top_level, explicit_order),
+            Type::Qual(_, body) => self.kind_from_type_full(body, kvars, bound, false, explicit_order),
+            Type::Lit(l, _) => Kind::Con(lit_kind_con(l)),
+            Type::Wild(_) | Type::Splice(..) | Type::OpChain(..) => self.kinds.fresh(),
         }
     }
 
-    /// Infers kinds for the type constructors declared in a module, then checks signatures.
+    /// Infers kinds for all type constructors, synonyms, classes, and type/data families
+    /// declared in a module (in two passes for mutual recursion), then checks value signatures.
     pub fn check_kinds(&mut self, decls: &[Decl]) -> TR<()> {
-        // Data declarations first, then classes; these may refer to each other.
-        let mut pending: Vec<(&Decl, Kind)> = Vec::new();
-        // StandaloneKindSignatures: `type T :: kind` gives the kind of `data T`, and so the kinds
-        // of its parameters.
+        // Pass 0: collect standalone kind signatures and local data constructors.
         let mut sigs: HashMap<String, &Type> = HashMap::new();
-        for d in decls {
-            if let Decl::KindSig { name, kind, .. } = d {
-                sigs.insert(name.clone(), kind);
-            }
-        }
+        let mut local_cons: LocalCons<'_> = HashMap::new();
         for d in decls {
             match d {
-                Decl::Data(dd) => {
-                    let name = format!("{}.{}", self.module, dd.name);
-                    let mut vars: TyVars = HashMap::new();
-                    let mut kvars: HashMap<String, Kind> = HashMap::new();
-                    let sig_kind = match sigs.get(&dd.name) {
-                        Some(sig) => Some(self.kind_from_type_vars(sig, &mut kvars)),
-                        None => None,
-                    };
-                    let mut rest = sig_kind.clone();
-                    let mut params = Vec::new();
-                    for tv in &dd.tyvars {
-                        let from_sig = match rest.take() {
-                            Some(Kind::Arr(a, r)) => {
-                                rest = Some((*r).clone());
-                                Some((*a).clone())
-                            }
-                            _ => None,
-                        };
-                        let k = match (&tv.kind, from_sig) {
-                            (Some(k), _) => self.kind_from_type_vars(k, &mut kvars),
-                            (None, Some(k)) => k,
-                            (None, None) => self.kinds.fresh(),
-                        };
-                        vars.insert(tv.name.clone(), k.clone());
-                        params.push(k);
-                    }
-                    let has_sig = sig_kind.is_some();
-                    let kind = match sig_kind {
-                        Some(k) => k,
-                        None => params.into_iter().rev().fold(Kind::Star, |acc, p| arr(p, acc)),
-                    };
-                    if has_sig {
-                        // A declared kind is polymorphic: its variables are generalised before the
-                        // body is checked, and each constructor sees its own copy of the parameters.
-                        let mut map = Vec::new();
-                        let general = self.kinds.generalise(&kind, &mut map);
-                        self.kinds.tycons.insert(name.clone(), general);
-                        for tv in &dd.tyvars {
-                            let k = self.kinds.fresh();
-                            vars.insert(tv.name.clone(), k);
-                        }
-                    } else {
-                        self.kinds.tycons.insert(name.clone(), kind.clone());
-                    }
-                    pending.push((d, kind));
-                    self.check_data_fields(dd, &mut vars)?;
+                Decl::KindSig { name, kind, .. } => {
+                    sigs.insert(name.clone(), kind);
                 }
-                Decl::TypeSyn { name, tyvars, rhs, loc, .. } => {
-                    let full = format!("{}.{name}", self.module);
-                    let mut vars: TyVars = HashMap::new();
-                    let mut params = Vec::new();
-                    for tv in tyvars {
-                        let k = self.kinds.fresh();
-                        vars.insert(tv.name.clone(), k.clone());
-                        params.push(k);
+                Decl::Data(dd) => {
+                    for c in &dd.cons {
+                        local_cons.insert(format!("{}.{}", self.module, c.name), (dd, c));
                     }
-                    let kr = self.kind_of(rhs, &mut vars, *loc)?;
-                    let kind = params.into_iter().rev().fold(kr, |acc, p| arr(p, acc));
-                    self.kinds.tycons.insert(full, kind);
                 }
                 _ => {}
             }
         }
+
+        // Pass 1: register initial kinds for every Data, TypeSyn, Class, and TypeFamily in this module.
+        let mut pending_data: Vec<PendingData<'_>> = Vec::new();
+        let mut pending_syns: Vec<PendingSyn<'_>> = Vec::new();
+        let mut pending_classes: Vec<PendingClass<'_>> = Vec::new();
+        let mut pending_families: Vec<PendingFamily<'_>> = Vec::new();
+        // (full_name, explicit_order) for declarations that still need generalisation/defaulting.
+        let mut to_generalise: Vec<(String, Vec<u32>)> = Vec::new();
+
         for d in decls {
-            if let Decl::Class(cd) = d {
-                self.check_class_kinds(cd)?;
+            match d {
+                Decl::Data(dd) => {
+                    let full = format!("{}.{}", self.module, dd.name);
+                    if is_wired_in_kind(&full) {
+                        continue;
+                    }
+                    let mut vars: TyVars = HashMap::new();
+                    let mut kvars: TyVars = HashMap::new();
+                    let mut explicit_order: Vec<u32> = Vec::new();
+                    let mut bound = Vec::new();
+                    if let Some(sig) = sigs.get(&dd.name) {
+                        let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
+                        let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
+                        self.kinds.tycons.insert(full, general);
+                        let mut rest = Some(sig_kind);
+                        for tv in &dd.tyvars {
+                            let from_sig = match rest.take() {
+                                Some(Kind::Arr(a, r)) => {
+                                    rest = Some((*r).clone());
+                                    Some((*a).clone())
+                                }
+                                _ => None,
+                            };
+                            let k = match (&tv.kind, from_sig) {
+                                (Some(tk), _) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                (None, Some(k)) => k,
+                                (None, None) => self.kinds.fresh(),
+                            };
+                            vars.insert(tv.name.clone(), k);
+                        }
+                        pending_data.push(PendingData { dd, vars, kvars, has_sig: true });
+                    } else {
+                        let res_k = if let Some(ksig) = &dd.kind_sig {
+                            let (binders, _arrows, ret) = split_type_arrows(ksig);
+                            for b in binders {
+                                let m = self.kinds.fresh();
+                                kvars.insert(b.name.clone(), m.clone());
+                                if let Kind::Meta(id) = m {
+                                    explicit_order.push(id);
+                                }
+                            }
+                            self.kind_from_type_in_scope(ret, &mut kvars)
+                        } else {
+                            Kind::Star
+                        };
+                        let mut params = Vec::with_capacity(dd.tyvars.len());
+                        for tv in &dd.tyvars {
+                            let k = match &tv.kind {
+                                Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                None => self.kinds.fresh(),
+                            };
+                            vars.insert(tv.name.clone(), k.clone());
+                            params.push(k);
+                        }
+                        let kind = params.into_iter().rev().fold(res_k, |acc, p| arr(p, acc));
+                        self.kinds.tycons.insert(full.clone(), kind);
+                        to_generalise.push((full, explicit_order));
+                        pending_data.push(PendingData { dd, vars, kvars, has_sig: false });
+                    }
+                }
+                Decl::TypeSyn { name, tyvars, rhs, loc, .. } => {
+                    let full = format!("{}.{name}", self.module);
+                    if is_wired_in_kind(&full) {
+                        continue;
+                    }
+                    let mut vars: TyVars = HashMap::new();
+                    let mut kvars: TyVars = HashMap::new();
+                    let mut explicit_order: Vec<u32> = Vec::new();
+                    let mut bound = Vec::new();
+                    if let Some(sig) = sigs.get(name) {
+                        let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
+                        let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
+                        self.kinds.tycons.insert(full, general);
+                        let mut rest = sig_kind;
+                        for tv in tyvars {
+                            let k = match rest {
+                                Kind::Arr(a, r) => {
+                                    rest = (*r).clone();
+                                    (*a).clone()
+                                }
+                                other => {
+                                    rest = other;
+                                    self.kinds.fresh()
+                                }
+                            };
+                            vars.insert(tv.name.clone(), k);
+                        }
+                        pending_syns.push(PendingSyn { rhs, loc: *loc, vars, kvars, res_k: rest, has_sig: true });
+                    } else {
+                        let mut params = Vec::with_capacity(tyvars.len());
+                        for tv in tyvars {
+                            let k = match &tv.kind {
+                                Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                None => self.kinds.fresh(),
+                            };
+                            vars.insert(tv.name.clone(), k.clone());
+                            params.push(k);
+                        }
+                        let res_k = self.kinds.fresh();
+                        let kind = params.into_iter().rev().fold(res_k.clone(), |acc, p| arr(p, acc));
+                        self.kinds.tycons.insert(full.clone(), kind);
+                        to_generalise.push((full, explicit_order));
+                        pending_syns.push(PendingSyn { rhs, loc: *loc, vars, kvars, res_k, has_sig: false });
+                    }
+                }
+                Decl::Class(cd) => {
+                    let full = format!("{}.{}", self.module, cd.name);
+                    let mut vars: TyVars = HashMap::new();
+                    let mut kvars: TyVars = HashMap::new();
+                    let mut explicit_order: Vec<u32> = Vec::new();
+                    let mut bound = Vec::new();
+                    if !is_wired_in_kind(&full) {
+                        if let Some(sig) = sigs.get(&cd.name) {
+                            let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
+                            let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
+                            self.kinds.tycons.insert(full, general);
+                            let mut rest = Some(sig_kind);
+                            for tv in &cd.tyvars {
+                                let from_sig = match rest.take() {
+                                    Some(Kind::Arr(a, r)) => {
+                                        rest = Some((*r).clone());
+                                        Some((*a).clone())
+                                    }
+                                    _ => None,
+                                };
+                                let k = match (&tv.kind, from_sig) {
+                                    (Some(tk), _) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                    (None, Some(k)) => k,
+                                    (None, None) => self.kinds.fresh(),
+                                };
+                                vars.insert(tv.name.clone(), k);
+                            }
+                        } else {
+                            let mut params = Vec::with_capacity(cd.tyvars.len());
+                            for tv in &cd.tyvars {
+                                let k = match &tv.kind {
+                                    Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                    None => self.kinds.fresh(),
+                                };
+                                vars.insert(tv.name.clone(), k.clone());
+                                params.push(k);
+                            }
+                            let kind = params
+                                .into_iter()
+                                .rev()
+                                .fold(Kind::Con("GHC.Types.Constraint".into()), |acc, p| arr(p, acc));
+                            self.kinds.tycons.insert(full.clone(), kind);
+                            to_generalise.push((full, explicit_order));
+                        }
+                    } else {
+                        for tv in &cd.tyvars {
+                            let k = match &tv.kind {
+                                Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                None => self.kinds.fresh(),
+                            };
+                            vars.insert(tv.name.clone(), k);
+                        }
+                    }
+                    // Associated type families inside the class share the class parameters' kinds.
+                    for sub in &cd.decls {
+                        if let Decl::TypeFamily { name, params, result_kind, equations, .. } = sub {
+                            let ffull = format!("{}.{name}", self.module);
+                            if is_wired_in_kind(&ffull) {
+                                continue;
+                            }
+                            let mut fkvars = kvars.clone();
+                            let mut forder = Vec::new();
+                            let mut fbound = Vec::new();
+                            if let Some(sig) = sigs.get(name) {
+                                let sk = self.kind_from_type_full(sig, &mut fkvars, &mut fbound, true, &mut forder);
+                                let general = self.kinds.generalise_with_order(&sk, &forder);
+                                self.kinds.tycons.insert(ffull, general);
+                            } else {
+                                let mut pks = Vec::with_capacity(params.len());
+                                for p in params {
+                                    let pk = match &p.kind {
+                                        Some(tk) => self.kind_from_type_in_scope(tk, &mut fkvars),
+                                        None => match vars.get(&p.name) {
+                                            Some(ck) => ck.clone(),
+                                            None => Kind::Star,
+                                        },
+                                    };
+                                    pks.push(pk);
+                                }
+                                let rk = match result_kind {
+                                    Some(rk) => self.kind_from_type_in_scope(rk, &mut fkvars),
+                                    None => Kind::Star,
+                                };
+                                let fkind = pks.into_iter().rev().fold(rk, |acc, p| arr(p, acc));
+                                self.kinds.tycons.insert(ffull.clone(), fkind);
+                                to_generalise.push((ffull.clone(), forder));
+                                if let Some(eqs) = equations {
+                                    pending_families.push(PendingFamily { full: ffull, equations: eqs, has_sig: false });
+                                }
+                            }
+                        }
+                    }
+                    pending_classes.push(PendingClass { cd, vars, kvars });
+                }
+                Decl::TypeFamily { name, params, result_kind, equations, .. } => {
+                    let full = format!("{}.{name}", self.module);
+                    if is_wired_in_kind(&full) {
+                        continue;
+                    }
+                    let mut kvars: TyVars = HashMap::new();
+                    let mut explicit_order: Vec<u32> = Vec::new();
+                    let mut bound = Vec::new();
+                    if let Some(sig) = sigs.get(name) {
+                        let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
+                        let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
+                        self.kinds.tycons.insert(full.clone(), general);
+                        if let Some(eqs) = equations {
+                            pending_families.push(PendingFamily { full, equations: eqs, has_sig: true });
+                        }
+                    } else {
+                        let closed = equations.is_some();
+                        let mut pks = Vec::with_capacity(params.len());
+                        for p in params {
+                            let pk = match &p.kind {
+                                Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                // GHC rule: open type/data families default unannotated params & result to `*`;
+                                // closed type families infer them from their equations.
+                                None if closed => self.kinds.fresh(),
+                                None => Kind::Star,
+                            };
+                            pks.push(pk);
+                        }
+                        let rk = match result_kind {
+                            Some(rk) => self.kind_from_type_in_scope(rk, &mut kvars),
+                            None if closed => self.kinds.fresh(),
+                            None => Kind::Star,
+                        };
+                        let fkind = pks.into_iter().rev().fold(rk, |acc, p| arr(p, acc));
+                        self.kinds.tycons.insert(full.clone(), fkind);
+                        to_generalise.push((full.clone(), explicit_order));
+                        if let Some(eqs) = equations {
+                            pending_families.push(PendingFamily { full, equations: eqs, has_sig: false });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        // Generalise the inferred kinds of this module's type constructors.
-        let prefix = format!("{}.", self.module);
-        let names: Vec<String> = self.kinds.tycons.keys().filter(|k| k.starts_with(&prefix)).cloned().collect();
-        for n in names {
-            let k = self.kinds.tycons[&n].clone();
-            let mut map = Vec::new();
-            let g = self.kinds.generalise(&k, &mut map);
-            self.kinds.tycons.insert(n, g);
+
+        // Pass 2: check bodies of Data, TypeSyn, Class, and closed TypeFamily declarations.
+        for mut pd in pending_data {
+            for ctx in &pd.dd.context {
+                self.expect_constraint(ctx, &mut pd.vars, &mut pd.kvars, &local_cons, pd.dd.loc)?;
+            }
+            if pd.has_sig {
+                // For a datatype with a standalone kind signature, constructors see fresh copies
+                // of header parameters if H98; GADT constructors always bind their own variables.
+                let mut h98_vars = pd.vars.clone();
+                for tv in &pd.dd.tyvars {
+                    h98_vars.entry(tv.name.clone()).or_insert_with(|| self.kinds.fresh());
+                }
+                self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons)?;
+            } else {
+                self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons)?;
+            }
         }
-        // Signatures must be of kind Type.
+        for mut ps in pending_syns {
+            let kr = self.kind_of(ps.rhs, &mut ps.vars, &mut ps.kvars, &local_cons, ps.loc)?;
+            if !ps.has_sig {
+                let _ = self.kinds.unify(&kr, &ps.res_k);
+            }
+        }
+        for mut pc in pending_classes {
+            self.check_class_kinds(pc.cd, &mut pc.vars, &mut pc.kvars, &local_cons)?;
+        }
+        for pf in pending_families {
+            self.check_family_equations(&pf.full, pf.equations, pf.has_sig, &local_cons)?;
+        }
+
+        // Pass 3: generalise (PolyKinds) or default to `*` (NoPolyKinds) this module's inferred kinds.
+        for (name, explicit_order) in to_generalise {
+            if let Some(k) = self.kinds.tycons.get(&name).cloned() {
+                let final_kind = if self.poly_kinds {
+                    self.kinds.generalise_with_order(&k, &explicit_order)
+                } else {
+                    self.kinds.resolve(&k)
+                };
+                self.kinds.tycons.insert(name, final_kind);
+            }
+        }
+
+        // Pass 4: top-level value signatures must have a type kind (`Type` or `TYPE r`).
         for d in decls {
             if let Decl::Sig { ty, loc, .. } = d {
                 let mut vars: TyVars = HashMap::new();
-                self.expect_star(ty, &mut vars, *loc)?;
+                let mut kvars: TyVars = HashMap::new();
+                self.expect_type(ty, &mut vars, &mut kvars, &local_cons, *loc)?;
             }
         }
         Ok(())
     }
 
-    fn check_data_fields(&mut self, dd: &DataDecl, vars: &mut TyVars) -> TR<()> {
+    fn check_data_fields(&mut self, dd: &DataDecl, vars: &mut TyVars, kvars: &mut TyVars, local_cons: &LocalCons<'_>) -> TR<()> {
         for c in &dd.cons {
-            let mut cvars = vars.clone();
+            // GADT constructors bind their own type variables independently of the data header.
+            let mut cvars = if c.gadt_result.is_some() { HashMap::new() } else { vars.clone() };
+            let mut ckvars = if c.gadt_result.is_some() { HashMap::new() } else { kvars.clone() };
             for e in &c.exist {
-                let k = self.kinds.fresh();
+                let k = match &e.kind {
+                    Some(tk) => self.kind_from_type_in_scope(tk, &mut ckvars),
+                    None => self.kinds.fresh(),
+                };
                 cvars.insert(e.name.clone(), k);
             }
             for ctx in &c.context {
-                self.kind_of(ctx, &mut cvars, c.loc)?;
+                self.expect_constraint(ctx, &mut cvars, &mut ckvars, local_cons, c.loc)?;
             }
             match &c.fields {
-                crate::syntax::ast::ConFields::Positional(fs) => {
+                ConFields::Positional(fs) => {
                     for f in fs {
-                        self.expect_star(&f.ty, &mut cvars, c.loc)?;
+                        self.expect_type(&f.ty, &mut cvars, &mut ckvars, local_cons, c.loc)?;
                     }
                 }
-                crate::syntax::ast::ConFields::Record(groups) => {
+                ConFields::Record(groups) => {
                     for (_, f) in groups {
-                        self.expect_star(&f.ty, &mut cvars, c.loc)?;
+                        self.expect_type(&f.ty, &mut cvars, &mut ckvars, local_cons, c.loc)?;
                     }
                 }
             }
             if let Some(r) = &c.gadt_result {
-                self.expect_star(r, &mut cvars, c.loc)?;
+                self.expect_type(r, &mut cvars, &mut ckvars, local_cons, c.loc)?;
             }
         }
         Ok(())
     }
 
-    fn check_class_kinds(&mut self, cd: &ClassDecl) -> TR<()> {
-        let mut vars: TyVars = HashMap::new();
-        for tv in &cd.tyvars {
-            let k = self.kinds.fresh();
-            vars.insert(tv.name.clone(), k);
-        }
+    fn check_class_kinds(&mut self, cd: &ClassDecl, vars: &mut TyVars, kvars: &mut TyVars, local_cons: &LocalCons<'_>) -> TR<()> {
         for c in &cd.context {
-            self.kind_of(c, &mut vars, cd.loc)?;
+            self.expect_constraint(c, vars, kvars, local_cons, cd.loc)?;
         }
         for d in &cd.decls {
-            if let Decl::Sig { ty, loc, .. } = d {
+            if let Decl::Sig { ty, loc, .. } | Decl::DefaultSig { ty, loc, .. } = d {
                 let mut mvars = vars.clone();
-                self.expect_star(ty, &mut mvars, *loc)?;
+                let mut mkvars = kvars.clone();
+                self.expect_type(ty, &mut mvars, &mut mkvars, local_cons, *loc)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Looks up the polymorphic kind of a type constructor or promoted data constructor.
+    pub(super) fn lookup_tycon_kind(&mut self, c: &str) -> Option<Kind> {
+        if let Some(k) = self.kinds.tycons.get(c).cloned() {
+            return Some(k);
+        }
+        let empty = HashMap::new();
+        if let Some(k) = self.promoted_con_kind(c, &empty) {
+            return Some(self.kinds.generalise(&k, &mut Vec::new()));
+        }
+        None
+    }
+
+    /// Infers the kind of a checker `Ty`, instantiating poly-kinded constructors and unifying
+    /// across applications. Used when generating kind arguments for `Typeable` evidence.
+    pub(super) fn infer_ty_kind(&mut self, ty: &Ty, skol_kinds: &mut HashMap<u32, Kind>) -> Kind {
+        let ty = self.metas.zonk(ty);
+        match &ty {
+            Ty::Con(c) => {
+                if let Some(rest) = c.strip_prefix('#') {
+                    return if rest.starts_with('"') {
+                        Kind::Con("GHC.Types.Symbol".into())
+                    } else if rest.starts_with('\'') {
+                        Kind::Con("GHC.Types.Char".into())
+                    } else {
+                        Kind::Con("GHC.Num.Integer.Natural".into())
+                    };
+                }
+                if let Some(k) = self.lookup_tycon_kind(c) {
+                    return self.kinds.instantiate(&k, &mut Vec::new());
+                }
+                self.kinds.fresh()
+            }
+            Ty::App(f, a) => {
+                if let Some((x, y)) = ty.as_fun() {
+                    let _ = self.infer_ty_kind(x, skol_kinds);
+                    let _ = self.infer_ty_kind(y, skol_kinds);
+                    return Kind::Star;
+                }
+                let kf = self.infer_ty_kind(f, skol_kinds);
+                let kf = self.kinds.instantiate_forall(&kf);
+                let ka = self.infer_ty_kind(a, skol_kinds);
+                let r = self.kinds.fresh();
+                let _ = self.kinds.unify(&kf, &arr(ka, r.clone()));
+                r
+            }
+            Ty::Skol(id, _) => {
+                if let Some(k) = skol_kinds.get(id) {
+                    return k.clone();
+                }
+                for (cls, kname) in [
+                    ("GHC.Internal.TypeLits.KnownSymbol", "GHC.Types.Symbol"),
+                    ("GHC.Internal.TypeNats.KnownNat", "GHC.Num.Integer.Natural"),
+                    ("GHC.Internal.TypeLits.KnownChar", "GHC.Types.Char"),
+                ] {
+                    let pred = super::types::Pred { class: cls.into(), args: vec![ty.clone()] };
+                    if self.find_given(&pred).is_some() {
+                        let k = Kind::Con(kname.into());
+                        skol_kinds.insert(*id, k.clone());
+                        return k;
+                    }
+                }
+                let k = self.kinds.fresh();
+                skol_kinds.insert(*id, k.clone());
+                k
+            }
+            Ty::Qual(_, _) | Ty::Forall(_, _, _) => Kind::Star,
+            Ty::Meta(_) | Ty::Gen(_) | Ty::Bound(_) => self.kinds.fresh(),
+        }
+    }
+
+    /// Infers the kind of a `Kind` expression (for nested poly-kinded constructors in `KindRep`).
+    pub(super) fn kind_of_kind(&mut self, k: &Kind) -> Kind {
+        match k {
+            Kind::Star => Kind::Star,
+            Kind::Con(c) => {
+                if let Some(rest) = c.strip_prefix('#') {
+                    return if rest.starts_with('"') {
+                        Kind::Con("GHC.Types.Symbol".into())
+                    } else if rest.starts_with('\'') {
+                        Kind::Con("GHC.Types.Char".into())
+                    } else {
+                        Kind::Con("GHC.Num.Integer.Natural".into())
+                    };
+                }
+                if let Some(ck) = self.lookup_tycon_kind(c) {
+                    return self.kinds.instantiate(&ck, &mut Vec::new());
+                }
+                self.kinds.fresh()
+            }
+            Kind::App(f, a) => {
+                let kf = self.kind_of_kind(f);
+                let kf = self.kinds.instantiate_forall(&kf);
+                let ka = self.kind_of_kind(a);
+                let r = self.kinds.fresh();
+                let _ = self.kinds.unify(&kf, &arr(ka, r.clone()));
+                r
+            }
+            Kind::Arr(_, _) | Kind::Forall(_, _) => Kind::Star,
+            Kind::Meta(_) | Kind::Gen(_) | Kind::Bound(_) => self.kinds.fresh(),
+        }
+    }
+
+    /// Infers the kind of an AST type when it carries an explicit kind signature
+    /// (e.g. `Proxy :: Bool -> Type`, `'Nothing :: Maybe Int`), so `Typeable` can
+    /// recover kind arguments that `convert_type` erases.
+    pub(super) fn ast_type_kind_hint(&mut self, t: &Type) -> Option<Kind> {
+        fn has_sig(t: &Type) -> bool {
+            match t {
+                Type::Sig(..) => true,
+                Type::App(f, a) | Type::Fun(f, a) => has_sig(f) || has_sig(a),
+                Type::List(e, _) => has_sig(e),
+                Type::Tuple(ts, _) => ts.iter().any(has_sig),
+                Type::Forall { body, .. } | Type::Qual(_, body) => has_sig(body),
+                _ => false,
+            }
+        }
+        if !has_sig(t) {
+            return None;
+        }
+        let mut vars = HashMap::new();
+        let mut kvars = HashMap::new();
+        let local_cons = HashMap::new();
+        let k = self.kind_of(t, &mut vars, &mut kvars, &local_cons, t.loc()).ok()?;
+        Some(self.kinds.zonk(&k))
+    }
+
+    fn check_family_equations(&mut self, full: &str, equations: &[TypeEquation], has_sig: bool, local_cons: &LocalCons<'_>) -> TR<()> {
+        let Some(base_kind) = self.kinds.tycons.get(full).cloned() else {
+            return Ok(());
+        };
+        for eq in equations {
+            let mut evars: TyVars = HashMap::new();
+            let mut ekvars: TyVars = HashMap::new();
+            let mut fk = if has_sig {
+                self.kinds.instantiate(&base_kind, &mut Vec::new())
+            } else {
+                base_kind.clone()
+            };
+            for arg in &eq.args {
+                let ka = self.kind_of(arg, &mut evars, &mut ekvars, local_cons, eq.loc)?;
+                fk = self.kinds.instantiate_forall(&fk);
+                let rest = self.kinds.fresh();
+                let _ = self.kinds.unify(&fk, &arr(ka, rest.clone()));
+                fk = rest;
+            }
+            let krhs = self.kind_of(&eq.rhs, &mut evars, &mut ekvars, local_cons, eq.loc)?;
+            let _ = self.kinds.unify(&krhs, &fk);
         }
         Ok(())
     }

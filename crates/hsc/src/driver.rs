@@ -1865,6 +1865,7 @@ impl Driver {
         self.checker.applicative_do = exts.is_on("ApplicativeDo");
         self.checker.newtype_deriving = exts.is_on("GeneralizedNewtypeDeriving");
         self.checker.derive_anyclass = exts.is_on("DeriveAnyClass");
+        self.checker.poly_kinds = exts.is_on("PolyKinds");
         // The renamer also adds the implicit Prelude import. Keep only the
         // broad imports that appear in the source for the import-list warning.
         let broad_imports: Vec<_> = if source.is_some()

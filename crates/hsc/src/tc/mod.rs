@@ -128,6 +128,9 @@ pub struct Checker {
     /// The call sites of `HasCallStack` functions in user code: the evidence name of each
     /// `?callStack` wanted, with the called function's name and the call's location.
     pub callsites: HashMap<String, (String, Loc)>,
+    /// Explicit kind hints for `Typeable` wanteds created from visible type applications
+    /// with kind signatures (e.g. `typeRep @(Proxy :: Bool -> Type)`).
+    pub typeable_kind_hints: HashMap<String, kinds::Kind>,
     /// Checking a `.hs-boot` file: its signatures are the module's values, without bindings.
     pub boot: bool,
     /// Variables bound by nested `forall`s in the type being converted (innermost last).
@@ -168,6 +171,8 @@ pub struct Checker {
     pub deferred_eqs: Vec<(Ty, Ty, Loc)>,
     /// Annotated kinds of skolem variables in scope (e.g. from kind-annotated instance heads).
     pub skol_kinds: HashMap<u32, String>,
+    /// PolyKinds is on in the module being checked: unsolved declaration kind metas are generalised.
+    pub poly_kinds: bool,
 }
 
 /// The module name of built-in syntax.
@@ -226,6 +231,7 @@ impl Checker {
             bound_counter: 0,
             source_name: String::new(),
             callsites: HashMap::new(),
+            typeable_kind_hints: HashMap::new(),
             kinds: kinds::KindEnv::default(),
             scoped: Vec::new(),
             scoped_type_variables: true,
@@ -246,6 +252,7 @@ impl Checker {
             flex_kinds: Vec::new(),
             deferred_eqs: Vec::new(),
             skol_kinds: HashMap::new(),
+            poly_kinds: true,
         };
         c.install_builtins();
         c
@@ -778,14 +785,27 @@ Expected: {e}
 
     /// Registers the built-in type constructors, syntax and their Core wrappers.
     fn install_builtin_kinds(&mut self) {
+        use std::rc::Rc;
         use kinds::Kind;
         let star = Kind::Star;
-        let arr = |a: Kind, b: Kind| Kind::Arr(std::rc::Rc::new(a), std::rc::Rc::new(b));
+        let arr = |a: Kind, b: Kind| Kind::Arr(Rc::new(a), Rc::new(b));
+        let app = |a: Kind, b: Kind| Kind::App(Rc::new(a), Rc::new(b));
+        let con = |s: &str| Kind::Con(s.into());
+        let constraint = con("GHC.Types.Constraint");
+        let runtime_rep = con("GHC.Types.RuntimeRep");
+        let multiplicity = con("GHC.Types.Multiplicity");
+        let type_con = con("GHC.Prim.TYPE");
+        let zero_bit_type = app(type_con.clone(), app(con("GHC.Types.'TupleRep"), con("Builtin.'[]")));
+
         self.kinds.tycons.insert("Builtin.()".into(), star.clone());
         self.kinds.tycons.insert(LIST.into(), arr(star.clone(), star.clone()));
-        self.kinds
-            .tycons
-            .insert(types::ARROW.into(), arr(star.clone(), arr(star.clone(), star.clone())));
+        self.kinds.tycons.insert("GHC.Types.List".into(), arr(star.clone(), star.clone()));
+        let arrow_kind = arr(
+            app(type_con.clone(), Kind::Gen(0)),
+            arr(app(type_con.clone(), Kind::Gen(1)), star.clone()),
+        );
+        self.kinds.tycons.insert(types::ARROW.into(), arrow_kind.clone());
+        self.kinds.tycons.insert("GHC.Types.->".into(), arrow_kind);
         for n in 2..=64usize {
             let mut k = star.clone();
             for _ in 0..n {
@@ -793,6 +813,80 @@ Expected: {e}
             }
             self.kinds.tycons.insert(Ty::tuple_con(n), k);
         }
+        for n in 2..=6usize {
+            let mut reps = con("Builtin.'[]");
+            for i in (0..n).rev() {
+                reps = app(app(con("Builtin.':"), Kind::Gen(i as u32)), reps);
+            }
+            let mut k = app(type_con.clone(), app(con("GHC.Types.'SumRep"), reps));
+            for i in (0..n).rev() {
+                k = arr(app(type_con.clone(), Kind::Gen(i as u32)), k);
+            }
+            self.kinds.tycons.insert(format!("Builtin.(#|{n}#)"), k);
+        }
+        // Wired-in primitive kinds and representation-polymorphic constructors.
+        let type_kind = arr(runtime_rep.clone(), star.clone());
+        self.kinds.tycons.insert("GHC.Prim.TYPE".into(), type_kind.clone());
+        self.kinds.tycons.insert("GHC.Types.TYPE".into(), type_kind.clone());
+        self.kinds.tycons.insert("GHC.Prim.CONSTRAINT".into(), type_kind.clone());
+        self.kinds.tycons.insert("GHC.Types.CONSTRAINT".into(), type_kind);
+        self.kinds.tycons.insert("GHC.Types.Type".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.Constraint".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.Symbol".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.Char".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.Bool".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.RuntimeRep".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.Levity".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.Multiplicity".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Num.Integer.Natural".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.Any".into(), Kind::Gen(0));
+        self.kinds.tycons.insert(
+            "GHC.Prim.FUN".into(),
+            arr(multiplicity, arr(app(type_con.clone(), Kind::Gen(0)), arr(app(type_con.clone(), Kind::Gen(1)), star.clone()))),
+        );
+        self.kinds.tycons.insert("GHC.Prim.Proxy#".into(), arr(Kind::Gen(0), zero_bit_type));
+        for (prim, rep) in [
+            ("GHC.Prim.Int#", "GHC.Types.'IntRep"),
+            ("GHC.Prim.Word#", "GHC.Types.'WordRep"),
+            ("GHC.Prim.Int8#", "GHC.Types.'Int8Rep"),
+            ("GHC.Prim.Word8#", "GHC.Types.'Word8Rep"),
+            ("GHC.Prim.Int16#", "GHC.Types.'Int16Rep"),
+            ("GHC.Prim.Word16#", "GHC.Types.'Word16Rep"),
+            ("GHC.Prim.Int32#", "GHC.Types.'Int32Rep"),
+            ("GHC.Prim.Word32#", "GHC.Types.'Word32Rep"),
+            ("GHC.Prim.Int64#", "GHC.Types.'Int64Rep"),
+            ("GHC.Prim.Word64#", "GHC.Types.'Word64Rep"),
+            ("GHC.Prim.Float#", "GHC.Types.'FloatRep"),
+            ("GHC.Prim.Double#", "GHC.Types.'DoubleRep"),
+            ("GHC.Prim.Char#", "GHC.Types.'WordRep"),
+            ("GHC.Prim.Addr#", "GHC.Types.'AddrRep"),
+        ] {
+            self.kinds.tycons.insert(prim.into(), app(type_con.clone(), con(rep)));
+        }
+        // Equality, coercion, Typeable and type-level literal classes.
+        let eq_kind = arr(Kind::Gen(0), arr(Kind::Gen(0), constraint.clone()));
+        let heq_kind = arr(Kind::Gen(0), arr(Kind::Gen(1), constraint.clone()));
+        self.kinds.tycons.insert("Builtin.~".into(), eq_kind.clone());
+        self.kinds.tycons.insert("GHC.Types.~".into(), eq_kind.clone());
+        self.kinds.tycons.insert("Builtin.~~".into(), heq_kind.clone());
+        self.kinds.tycons.insert("GHC.Types.~~".into(), heq_kind);
+        self.kinds.tycons.insert("GHC.Types.Coercible".into(), eq_kind);
+        self.kinds.tycons.insert(
+            "GHC.Internal.Data.Typeable.Internal.Typeable".into(),
+            arr(Kind::Gen(0), constraint.clone()),
+        );
+        self.kinds.tycons.insert(
+            "GHC.Internal.TypeLits.KnownSymbol".into(),
+            arr(con("GHC.Types.Symbol"), constraint.clone()),
+        );
+        self.kinds.tycons.insert(
+            "GHC.Internal.TypeNats.KnownNat".into(),
+            arr(con("GHC.Num.Integer.Natural"), constraint.clone()),
+        );
+        self.kinds.tycons.insert(
+            "GHC.Internal.TypeLits.KnownChar".into(),
+            arr(con("GHC.Types.Char"), constraint),
+        );
     }
 
     fn install_builtins(&mut self) {

@@ -185,9 +185,9 @@ impl Checker {
         self.warnings.clear();
         let decls = &m.decls;
 
-        // 0. Kinds of this module's type constructors.
+        // 0. Check synonym cycles, register families and synonyms so kind checking can expand
+        // type synonyms in kind annotations (`Type`, `LiftedRep`, `Nat`, `UnliftedType`, ...).
         check_type_synonym_cycles(&m.name, decls)?;
-        self.check_kinds(decls)?;
 
         // Type families: declared first, so that equations and uses can refer to them.
         let mut family_decls: Vec<&Decl> = Vec::new();
@@ -234,6 +234,7 @@ impl Checker {
                 break;
             }
         }
+        self.check_kinds(decls)?;
         self.warn_kind_constructors(&m.kind_annotations);
         for d in decls {
             if let Decl::Data(dd) = d {
@@ -2119,6 +2120,7 @@ impl Checker {
                     context: Vec::new(),
                     name: "[]".to_string(),
                     tyvars: vec![TyVarBind { name: "a".into(), kind: None, inferred: false }],
+                    kind_sig: None,
                     erased_kind_variables: Vec::new(),
                     cons: vec![
                         con("[]", Vec::new(), false),
@@ -2157,6 +2159,7 @@ impl Checker {
                 context: Vec::new(),
                 name: occ.to_string(),
                 tyvars,
+                kind_sig: None,
                 erased_kind_variables: Vec::new(),
                 cons: vec![ConDecl {
                     name: occ.to_string(),

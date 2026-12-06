@@ -435,9 +435,9 @@ impl Parser {
                             }
                             Ok(Type::Con(QName { qual: q.qual, name: format!("'{}", q.name) }, loc))
                         }
-                        tuple @ Type::Tuple(..) => {
+                        Type::Tuple(elems, _) => {
                             self.require_data_kinds(loc, "A promoted tuple")?;
-                            Ok(tuple)
+                            Ok(promoted_tuple(elems, loc))
                         }
                         other => Ok(other),
                     },
@@ -687,4 +687,15 @@ fn promoted_list(elems: Vec<Type>, loc: Loc) -> Type {
         );
     }
     acc
+}
+
+/// A promoted tuple `'(,) t1 t2 ...` built from its elements.
+fn promoted_tuple(elems: Vec<Type>, loc: Loc) -> Type {
+    let name = if elems.is_empty() {
+        "'()".to_string()
+    } else {
+        format!("'({})", ",".repeat(elems.len() - 1))
+    };
+    let head = Type::Con(QName::unqual(name), loc);
+    elems.into_iter().fold(head, |acc, e| Type::App(Box::new(acc), Box::new(e)))
 }
