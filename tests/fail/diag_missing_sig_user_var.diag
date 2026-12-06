@@ -1,0 +1,2 @@
+diag_missing_sig_user_var.hs:6:1: error: [-Wmissing-signatures]
+Top-level binding with no type signature: measureBox :: Box item => item -> Int

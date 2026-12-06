@@ -1,0 +1,2 @@
+Ambiguous type variable ‘a0’ arising from a use of ‘show’
+  prevents the constraint ‘(Show a0)’ from being solved.

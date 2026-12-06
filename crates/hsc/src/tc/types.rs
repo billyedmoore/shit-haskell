@@ -220,8 +220,12 @@ pub fn subst_gen_pred(p: &Pred, args: &[Ty]) -> Pred {
 pub struct Metas {
     pub subst: Vec<Option<Ty>>,
     pub levels: Vec<u32>,
+    /// Optional user-written name hint for each unification variable, used in diagnostics.
+    pub names: Vec<Option<String>>,
     pub skolems: u32,
     pub skol_binds: HashMap<u32, Ty>,
+    /// User-written names of variables bound by nested `forall`s, by bound id.
+    pub bound_names: HashMap<u32, String>,
     /// The global names of the type families in scope (see `unify_refine`).
     pub families: std::collections::HashSet<String>,
 }
@@ -229,19 +233,49 @@ pub struct Metas {
 #[derive(Debug, PartialEq)]
 pub enum UnifyError {
     Mismatch,
-    Occurs,
+    Occurs(u32, Ty),
 }
 
 impl Metas {
     pub fn fresh(&mut self, level: u32) -> Ty {
         self.subst.push(None);
         self.levels.push(level);
+        self.names.push(None);
+        Ty::Meta(self.subst.len() as u32 - 1)
+    }
+
+    pub fn fresh_named(&mut self, level: u32, name: impl Into<String>) -> Ty {
+        let name = name.into();
+        self.subst.push(None);
+        self.levels.push(level);
+        self.names.push((!name.is_empty()).then_some(name));
         Ty::Meta(self.subst.len() as u32 - 1)
     }
 
     pub fn fresh_skolem(&mut self, name: &str) -> Ty {
         self.skolems += 1;
         Ty::Skol(self.skolems, name.to_string())
+    }
+
+    /// Skolemises bound variables of a nested `forall`, preserving user-written names when known.
+    pub fn skolemise_bound(&mut self, ids: &[u32]) -> Vec<Ty> {
+        ids.iter()
+            .enumerate()
+            .map(|(k, id)| {
+                let name = self.bound_names.get(id).cloned().unwrap_or_else(|| gen_name(k as u32));
+                self.fresh_skolem(&name)
+            })
+            .collect()
+    }
+
+    /// Instantiates bound variables of a nested `forall` with fresh metas carrying their name hints.
+    pub fn instantiate_bound(&mut self, ids: &[u32], level: u32) -> Vec<Ty> {
+        ids.iter()
+            .map(|id| match self.bound_names.get(id).cloned() {
+                Some(name) => self.fresh_named(level, name),
+                None => self.fresh(level),
+            })
+            .collect()
     }
 
     /// Resolves the outermost meta chain of a type (and locally refined rigid variables).
@@ -356,7 +390,7 @@ impl Metas {
             }
             (Ty::Forall(i1, p1, b1), Ty::Forall(i2, p2, b2)) if i1.len() == i2.len() && p1.len() == p2.len() => {
                 // Alpha-equivalence: both bodies over the same fresh rigid variables.
-                let sk: Vec<Ty> = (0..i1.len()).map(|k| self.fresh_skolem(&format!("r{k}"))).collect();
+                let sk = self.skolemise_bound(i1);
                 let x = subst_bound(b1, i1, &sk);
                 let y = subst_bound(b2, i2, &sk);
                 self.unify(&x, &y)
@@ -461,12 +495,18 @@ impl Metas {
         let mut metas = Vec::new();
         self.free_metas(t, &mut metas);
         if metas.contains(&i) {
-            return Err(UnifyError::Occurs);
+            return Err(UnifyError::Occurs(i, t.clone()));
         }
         let level = self.levels[i as usize];
         for m in metas {
             if self.levels[m as usize] > level {
                 self.levels[m as usize] = level;
+            }
+        }
+        // Preserve a user-written name hint when unifying a named meta with an unnamed one.
+        if let Ty::Meta(j) = t {
+            if self.names[*j as usize].is_none() {
+                self.names[*j as usize] = self.names[i as usize].clone();
             }
         }
         self.subst[i as usize] = Some(t.clone());
@@ -475,91 +515,226 @@ impl Metas {
 
     /// Instantiates a scheme's quantified variables with fresh metas at `level`.
     pub fn instantiate(&mut self, s: &Scheme, level: u32) -> (Ty, Vec<Pred>, Vec<Ty>) {
-        let args: Vec<Ty> = (0..s.nvars).map(|_| self.fresh(level)).collect();
+        let args: Vec<Ty> = (0..s.nvars)
+            .map(|i| match s.names.get(i as usize) {
+                Some(name) if !name.is_empty() => self.fresh_named(level, name),
+                _ => self.fresh(level),
+            })
+            .collect();
         let ty = subst_gen(&s.ty, &args);
         let preds = s.preds.iter().map(|p| subst_gen_pred(p, &args)).collect();
         (ty, preds, args)
     }
 }
 
-/// Renders a type the way GHC does in messages: unqualified names, `[a]`, `(a, b)`.
-pub fn show_ty(m: &Metas, t: &Ty) -> String {
-    show_ty_with_names(m, t, false, None)
+/// Assigns consistent, collision-free display names to rigid, unification, and bound
+/// variables across all types and predicates shown in one diagnostic.
+pub(crate) struct TyNamer {
+    skols: HashMap<u32, String>,
+    metas: HashMap<u32, String>,
+    bounds: HashMap<u32, String>,
+    gens: Vec<String>,
 }
 
-pub(super) fn show_ty_qualified(m: &Metas, t: &Ty) -> String {
-    show_ty_with_names(m, t, true, None)
+struct TyNameCollector {
+    skols: Vec<(u32, String)>,
+    metas: Vec<u32>,
+    bounds: Vec<u32>,
 }
 
-pub(super) fn show_ty_pair_qualified(m: &Metas, first: &Ty, second: &Ty) -> (String, String) {
-    fn collect_skolems(m: &Metas, t: &Ty, variables: &mut Vec<(u32, String)>) {
+impl TyNameCollector {
+    fn new() -> Self {
+        Self { skols: Vec::new(), metas: Vec::new(), bounds: Vec::new() }
+    }
+
+    fn collect_ty(&mut self, m: &Metas, t: &Ty) {
         match m.prune(t) {
-            Ty::Skol(id, name) => variables.push((id, name)),
+            Ty::Meta(id) => self.metas.push(id),
+            Ty::Skol(id, name) => self.skols.push((id, name)),
+            Ty::Bound(id) => self.bounds.push(id),
             Ty::App(f, a) => {
-                collect_skolems(m, &f, variables);
-                collect_skolems(m, &a, variables);
+                self.collect_ty(m, &f);
+                self.collect_ty(m, &a);
+            }
+            Ty::Qual(ps, b) => {
+                for p in &ps {
+                    self.collect_pred(m, p);
+                }
+                self.collect_ty(m, &b);
+            }
+            Ty::Forall(ids, ps, b) => {
+                self.bounds.extend(ids);
+                for p in &ps {
+                    self.collect_pred(m, p);
+                }
+                self.collect_ty(m, &b);
+            }
+            Ty::Con(_) | Ty::Gen(_) => {}
+        }
+    }
+
+    fn collect_pred(&mut self, m: &Metas, p: &Pred) {
+        for a in &p.args {
+            self.collect_ty(m, a);
+        }
+    }
+
+    fn finish(self, m: &Metas, gens: Vec<String>) -> TyNamer {
+        let mut used: HashSet<String> = self.skols.iter().map(|(_, n)| n.clone()).collect();
+        for g in &gens {
+            if !g.is_empty() {
+                used.insert(g.clone());
+            }
+        }
+        let mut skol_first = HashMap::new();
+        let mut skols = HashMap::new();
+        for (id, name) in self.skols {
+            if skols.contains_key(&id) {
+                continue;
+            }
+            if *skol_first.entry(name.clone()).or_insert(id) == id {
+                skols.insert(id, name);
+            } else {
+                let distinct = (1..)
+                    .map(|i| format!("{name}{i}"))
+                    .find(|n| used.insert(n.clone()))
+                    .unwrap();
+                skols.insert(id, distinct);
+            }
+        }
+        let mut metas = HashMap::new();
+        for id in self.metas {
+            if metas.contains_key(&id) {
+                continue;
+            }
+            let base = m
+                .names
+                .get(id as usize)
+                .and_then(|n| n.as_deref())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("t");
+            let name = (0..)
+                .map(|i| format!("{base}{i}"))
+                .find(|n| used.insert(n.clone()))
+                .unwrap();
+            metas.insert(id, name);
+        }
+        let mut bounds = HashMap::new();
+        let mut letter = 0u32;
+        for id in self.bounds {
+            if bounds.contains_key(&id) {
+                continue;
+            }
+            let name = match m.bound_names.get(&id).filter(|n| !n.is_empty()) {
+                Some(base) if used.insert(base.clone()) => base.clone(),
+                Some(base) => (1..)
+                    .map(|i| format!("{base}{i}"))
+                    .find(|n| used.insert(n.clone()))
+                    .unwrap(),
+                None => loop {
+                    let cand = gen_name(letter);
+                    letter += 1;
+                    if used.insert(cand.clone()) {
+                        break cand;
+                    }
+                },
+            };
+            bounds.insert(id, name);
+        }
+        TyNamer { skols, metas, bounds, gens }
+    }
+}
+
+impl TyNamer {
+    pub(crate) fn for_types(m: &Metas, tys: &[&Ty]) -> Self {
+        let mut c = TyNameCollector::new();
+        for t in tys {
+            c.collect_ty(m, t);
+        }
+        c.finish(m, Vec::new())
+    }
+
+    pub(crate) fn for_pred(m: &Metas, p: &Pred) -> Self {
+        let mut c = TyNameCollector::new();
+        c.collect_pred(m, p);
+        c.finish(m, Vec::new())
+    }
+
+    pub(crate) fn for_scheme(m: &Metas, s: &Scheme) -> Self {
+        let mut c = TyNameCollector::new();
+        for p in &s.preds {
+            c.collect_pred(m, p);
+        }
+        c.collect_ty(m, &s.ty);
+        c.finish(m, s.names.clone())
+    }
+
+    pub(crate) fn meta_name(&self, id: u32) -> String {
+        self.metas.get(&id).cloned().unwrap_or_else(|| format!("t{id}"))
+    }
+
+    pub(crate) fn show_ty(&self, m: &Metas, t: &Ty, qualified: bool) -> String {
+        self.show_ty_prec(m, t, 0, qualified)
+    }
+
+    fn show_context(&self, m: &Metas, preds: &[Pred], qualified: bool) -> String {
+        match preds {
+            [] => String::new(),
+            [p] => format!("{} => ", self.show_pred(m, p, qualified)),
+            _ => {
+                let parts: Vec<String> = preds.iter().map(|p| self.show_pred(m, p, qualified)).collect();
+                format!("({}) => ", parts.join(", "))
+            }
+        }
+    }
+
+    fn show_ty_prec(&self, m: &Metas, t: &Ty, prec: u8, qualified: bool) -> String {
+        let t = m.prune(t);
+        match &t {
+            Ty::Forall(ids, preds, body) => {
+                let mut s = String::new();
+                if !ids.is_empty() {
+                    let vars: Vec<String> = ids
+                        .iter()
+                        .map(|id| self.bounds.get(id).cloned().unwrap_or_else(|| gen_name(*id)))
+                        .collect();
+                    s.push_str(&format!("forall {}. ", vars.join(" ")));
+                }
+                s.push_str(&self.show_context(m, preds, qualified));
+                s.push_str(&self.show_ty_prec(m, body, 0, qualified));
+                return if prec > 0 { format!("({s})") } else { s };
+            }
+            Ty::Qual(preds, body) => {
+                let s = format!("{}{}", self.show_context(m, preds, qualified), self.show_ty_prec(m, body, 0, qualified));
+                return if prec > 0 { format!("({s})") } else { s };
             }
             _ => {}
         }
-    }
-
-    let first_qualified = show_ty_qualified(m, first);
-    let second_qualified = show_ty_qualified(m, second);
-    if first_qualified != second_qualified {
-        return (first_qualified, second_qualified);
-    }
-
-    // Two differently bound type variables can have the same source name.
-    let mut variables = Vec::new();
-    collect_skolems(m, first, &mut variables);
-    collect_skolems(m, second, &mut variables);
-    let mut used: HashSet<_> = variables.iter().map(|(_, name)| name.clone()).collect();
-    let mut first_ids = HashMap::new();
-    let mut renamed = HashMap::new();
-    for (id, name) in variables {
-        if *first_ids.entry(name.clone()).or_insert(id) != id && !renamed.contains_key(&id) {
-            let distinct = (1..).map(|i| format!("{name}{i}")).find(|n| used.insert(n.clone())).unwrap();
-            renamed.insert(id, distinct);
-        }
-    }
-    if renamed.is_empty() {
-        return (first_qualified, second_qualified);
-    }
-    (
-        show_ty_with_names(m, first, true, Some(&renamed)),
-        show_ty_with_names(m, second, true, Some(&renamed)),
-    )
-}
-
-fn show_ty_with_names(m: &Metas, t: &Ty, qualified: bool, renamed: Option<&HashMap<u32, String>>) -> String {
-    fn go(m: &Metas, t: &Ty, prec: u8, qualified: bool, renamed: Option<&HashMap<u32, String>>) -> String {
-        let t = m.prune(t);
         if let Some((a, b)) = t.as_fun() {
-            let s = format!("{} -> {}", go(m, a, 1, qualified, renamed), go(m, b, 0, qualified, renamed));
+            let s = format!("{} -> {}", self.show_ty_prec(m, a, 1, qualified), self.show_ty_prec(m, b, 0, qualified));
             return if prec > 0 { format!("({s})") } else { s };
         }
         let (head, args) = t.split_apps();
         match head {
-            Ty::Con(c) if c == LIST && args.len() == 1 => format!("[{}]", go(m, args[0], 0, qualified, renamed)),
+            Ty::Con(c) if c == LIST && args.len() == 1 => format!("[{}]", self.show_ty_prec(m, args[0], 0, qualified)),
             Ty::Con(c) if tuple_arity(c) == Some(args.len()) && args.len() >= 2 => {
-                let parts: Vec<String> = args.iter().map(|a| go(m, a, 0, qualified, renamed)).collect();
+                let parts: Vec<String> = args.iter().map(|a| self.show_ty_prec(m, a, 0, qualified)).collect();
                 format!("({})", parts.join(", "))
             }
             _ => {
                 let mut s = match head {
                     Ty::Con(c) if qualified && !c.starts_with("Builtin.") => c.clone(),
                     Ty::Con(c) => unqualify(c).to_string(),
-                    Ty::Meta(i) => format!("t{i}"),
-                    Ty::Skol(id, name) => renamed.and_then(|names| names.get(id)).unwrap_or(name).clone(),
-                    Ty::Gen(i) => gen_name(*i),
-                    Ty::Bound(i) => format!("b{i}"),
-                    Ty::Forall(..) => "(forall)".to_string(),
-                    Ty::Qual(..) => "(constrained)".to_string(),
+                    Ty::Meta(i) => self.metas.get(i).cloned().unwrap_or_else(|| format!("t{i}")),
+                    Ty::Skol(id, name) => self.skols.get(id).cloned().unwrap_or_else(|| name.clone()),
+                    Ty::Gen(i) => self.gens.get(*i as usize).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| gen_name(*i)),
+                    Ty::Bound(i) => self.bounds.get(i).cloned().unwrap_or_else(|| gen_name(*i)),
+                    Ty::Forall(..) | Ty::Qual(..) => self.show_ty_prec(m, head, 2, qualified),
                     Ty::App(..) => unreachable!("split_apps returns a non-application head"),
                 };
                 for a in &args {
                     s.push(' ');
-                    s.push_str(&go(m, a, 2, qualified, renamed));
+                    s.push_str(&self.show_ty_prec(m, a, 2, qualified));
                 }
                 if prec > 1 && !args.is_empty() {
                     format!("({s})")
@@ -569,33 +744,113 @@ fn show_ty_with_names(m: &Metas, t: &Ty, qualified: bool, renamed: Option<&HashM
             }
         }
     }
-    go(m, t, 0, qualified, renamed)
+
+    pub(crate) fn show_pred(&self, m: &Metas, p: &Pred, qualified: bool) -> String {
+        if unqualify(&p.class) == "~" && p.args.len() == 2 {
+            return format!(
+                "{} ~ {}",
+                self.show_ty_prec(m, &p.args[0], 0, qualified),
+                self.show_ty_prec(m, &p.args[1], 0, qualified),
+            );
+        }
+        let mut s = if qualified && !p.class.starts_with("Builtin.") {
+            p.class.clone()
+        } else {
+            unqualify(&p.class).to_string()
+        };
+        for a in &p.args {
+            s.push(' ');
+            s.push_str(&self.show_ty_prec(m, a, 2, qualified));
+        }
+        s
+    }
+}
+
+/// Renders a type the way GHC does in messages: unqualified names, `[a]`, `(a, b)`.
+pub fn show_ty(m: &Metas, t: &Ty) -> String {
+    let namer = TyNamer::for_types(m, &[t]);
+    namer.show_ty(m, t, false)
+}
+
+pub(super) fn show_ty_qualified(m: &Metas, t: &Ty) -> String {
+    let namer = TyNamer::for_types(m, &[t]);
+    namer.show_ty(m, t, true)
+}
+
+/// Renders a pair of types under one shared variable naming context, qualifying type constructors
+/// when distinct types would otherwise render identically.
+pub(super) fn show_ty_pair(m: &Metas, first: &Ty, second: &Ty) -> (String, String) {
+    let namer = TyNamer::for_types(m, &[first, second]);
+    let a = namer.show_ty(m, first, false);
+    let b = namer.show_ty(m, second, false);
+    if a == b {
+        (namer.show_ty(m, first, true), namer.show_ty(m, second, true))
+    } else {
+        (a, b)
+    }
+}
+
+/// Renders `(actual, expected, sub_actual, sub_expected)` under one shared variable naming context.
+pub(super) fn show_mismatch_types(
+    m: &Metas, actual: &Ty, expected: &Ty, sub_a: &Ty, sub_e: &Ty,
+) -> (String, String, String, String) {
+    let namer = TyNamer::for_types(m, &[actual, expected, sub_a, sub_e]);
+    let (a, e) = (namer.show_ty(m, actual, false), namer.show_ty(m, expected, false));
+    let (sa, se) = (namer.show_ty(m, sub_a, false), namer.show_ty(m, sub_e, false));
+    if a == e || sa == se {
+        (
+            namer.show_ty(m, actual, true),
+            namer.show_ty(m, expected, true),
+            namer.show_ty(m, sub_a, true),
+            namer.show_ty(m, sub_e, true),
+        )
+    } else {
+        (a, e, sa, se)
+    }
+}
+
+/// Finds the deepest mismatched argument pair when `actual` and `expected` share the same
+/// outermost head and arity (e.g. `Maybe Int` vs `Maybe Bool` -> `Some((Int, Bool))`),
+/// returning `None` for top-level mismatches (e.g. `Int` vs `Bool`, `Maybe Int` vs `IO Int`).
+pub(super) fn find_mismatch(m: &Metas, actual: &Ty, expected: &Ty) -> Option<(Ty, Ty)> {
+    let a = m.prune(actual);
+    let e = m.prune(expected);
+    let (ha, args_a) = a.split_apps();
+    let (he, args_e) = e.split_apps();
+    if !args_a.is_empty() && args_a.len() == args_e.len() && m.prune(ha) == m.prune(he) {
+        for (xa, xe) in args_a.iter().zip(args_e.iter()) {
+            let za = m.zonk(xa);
+            let ze = m.zonk(xe);
+            if za != ze {
+                return Some(find_mismatch(m, &za, &ze).unwrap_or((za, ze)));
+            }
+        }
+    }
+    None
 }
 
 pub fn show_pred(m: &Metas, p: &Pred) -> String {
     show_pred_with_names(m, p, false)
 }
 
-pub(crate) fn show_pred_with_names(m: &Metas, p: &Pred, qualified: bool) -> String {
-    let mut s = if qualified && !p.class.starts_with("Builtin.") {
-        p.class.clone()
-    } else {
-        unqualify(&p.class).to_string()
-    };
-    for a in &p.args {
-        s.push(' ');
-        s.push_str(&show_ty_atomic(m, a, qualified));
-    }
-    s
+/// Renders a polymorphic scheme using its user-written quantified type variable names.
+pub fn show_scheme(m: &Metas, s: &Scheme) -> String {
+    let namer = TyNamer::for_scheme(m, s);
+    format!("{}{}", namer.show_context(m, &s.preds, false), namer.show_ty(m, &s.ty, false))
 }
 
-fn show_ty_atomic(m: &Metas, t: &Ty, qualified: bool) -> String {
-    let s = show_ty_with_names(m, t, qualified, None);
-    if s.contains(' ') && !s.starts_with('[') && !s.starts_with('(') {
-        format!("({s})")
-    } else {
-        s
-    }
+pub(crate) fn show_pred_with_names(m: &Metas, p: &Pred, qualified: bool) -> String {
+    let namer = TyNamer::for_pred(m, p);
+    namer.show_pred(m, p, qualified)
+}
+
+/// Renders a predicate and the display names of the listed unification variables under one shared
+/// naming context, for ambiguous type variable diagnostics.
+pub(super) fn show_pred_and_metas(m: &Metas, p: &Pred, metas: &[u32]) -> (String, Vec<String>) {
+    let namer = TyNamer::for_pred(m, p);
+    let pred = namer.show_pred(m, p, false);
+    let vars = metas.iter().map(|&id| namer.meta_name(id)).collect();
+    (pred, vars)
 }
 
 /// Arity of a built-in tuple constructor name such as `Builtin.(,,)`.
@@ -634,7 +889,7 @@ pub fn unqualify(name: &str) -> &str {
     }
 }
 
-fn gen_name(i: u32) -> String {
+pub(super) fn gen_name(i: u32) -> String {
     let letters = b"abcdefghijklmnopqrstuvwxyz";
     if (i as usize) < letters.len() {
         (letters[i as usize] as char).to_string()
@@ -698,5 +953,89 @@ mod substitution_sharing_tests {
         assert_eq!(subst_gen(&quantified, &[]), expected);
         let missing = Ty::app(Ty::con("Wrapper"), Ty::Gen(7));
         assert_eq!(subst_gen(&missing, &[Ty::con("Unused")]), missing);
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_pretty_tests {
+    use super::*;
+
+    #[test]
+    fn meta_names_use_user_hints_and_avoid_raw_internal_ids() {
+        let mut metas = Metas::default();
+        // Advance counter to simulate a large module with many prior unification variables.
+        for _ in 0..1500 {
+            metas.fresh(0);
+        }
+        let item_scheme = Scheme {
+            nvars: 2,
+            names: vec!["key".into(), "val".into()],
+            visible: vec![0, 1],
+            preds: vec![Pred { class: "M.D".into(), args: vec![Ty::Gen(0), Ty::Gen(1)] }],
+            ty: Ty::tuple(vec![Ty::Gen(0), Ty::Gen(1)]),
+        };
+        let (_, preds, args) = metas.instantiate(&item_scheme, 0);
+        let ids: Vec<u32> = args.iter().map(|t| match t { Ty::Meta(i) => *i, _ => unreachable!() }).collect();
+        let (pred_str, vars) = show_pred_and_metas(&metas, &preds[0], &ids);
+        assert_eq!(pred_str, "D key0 val0");
+        assert_eq!(vars, vec!["key0", "val0"]);
+
+        // Propagate hint when unifying a named meta with an unnamed meta.
+        let unnamed = metas.fresh(0);
+        metas.unify(&args[0], &unnamed).unwrap();
+        assert_eq!(show_ty(&metas, &unnamed), "key0");
+
+        // Anonymous metas render as t0, t1 instead of t1503.
+        let anon1 = metas.fresh(0);
+        let anon2 = metas.fresh(0);
+        assert_eq!(show_ty(&metas, &Ty::fun(anon1, anon2)), "t0 -> t1");
+    }
+
+    #[test]
+    fn nested_forall_and_qual_render_with_user_names() {
+        let mut metas = Metas::default();
+        metas.bound_names.insert(42, "item".into());
+        let ty = Ty::Forall(
+            vec![42],
+            vec![Pred { class: "GHC.Show.Show".into(), args: vec![Ty::Bound(42)] }],
+            Rc::new(Ty::fun(Ty::Bound(42), Ty::con("GHC.Base.String"))),
+        );
+        assert_eq!(show_ty(&metas, &ty), "forall item. Show item => item -> String");
+
+        let sks = metas.skolemise_bound(&[42]);
+        assert_eq!(show_ty(&metas, &sks[0]), "item");
+    }
+
+    #[test]
+    fn find_mismatch_only_descends_into_matching_outer_constructors() {
+        let metas = Metas::default();
+        let maybe_int = Ty::app(Ty::con("Maybe"), Ty::con("Int"));
+        let maybe_bool = Ty::app(Ty::con("Maybe"), Ty::con("Bool"));
+        let io_int = Ty::app(Ty::con("IO"), Ty::con("Int"));
+
+        assert_eq!(find_mismatch(&metas, &maybe_int, &maybe_bool), Some((Ty::con("Int"), Ty::con("Bool"))));
+        assert_eq!(find_mismatch(&metas, &maybe_int, &io_int), None);
+        assert_eq!(find_mismatch(&metas, &Ty::con("Int"), &Ty::con("Bool")), None);
+    }
+
+    #[test]
+    fn meta_naming_avoids_colliding_with_in_scope_skolem() {
+        let mut metas = Metas::default();
+        let sk = metas.fresh_skolem("a0");
+        let m = metas.fresh_named(0, "a");
+        assert_eq!(show_ty(&metas, &Ty::fun(sk, m)), "a0 -> a1");
+    }
+
+    #[test]
+    fn show_scheme_uses_user_written_quantified_names() {
+        let metas = Metas::default();
+        let s = Scheme {
+            nvars: 1,
+            names: vec!["item".into()],
+            visible: vec![0],
+            preds: vec![Pred { class: "Main.Box".into(), args: vec![Ty::Gen(0)] }],
+            ty: Ty::fun(Ty::Gen(0), Ty::con("GHC.Types.Int")),
+        };
+        assert_eq!(show_scheme(&metas, &s), "Box item => item -> Int");
     }
 }

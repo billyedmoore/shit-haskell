@@ -111,7 +111,7 @@ impl Checker {
         let args: Vec<Ty> = args.into_iter().cloned().collect();
         let wanted_rep = |this: &mut Self, ty: Ty, work: &mut Vec<Wanted>| -> Core {
             let ev = this.fresh_name("tya");
-            work.push(Wanted { pred: Pred { class: TYPEABLE_CLASS.into(), args: vec![ty] }, ev: ev.clone(), loc });
+            work.push(Wanted { pred: Pred { class: TYPEABLE_CLASS.into(), args: vec![ty] }, ev: ev.clone(), loc, origin: super::WantedOrigin::Typeable });
             this.typeable_rep_of(&ev, &class)
         };
         if let Ty::App(f, x) = &t {
@@ -555,7 +555,7 @@ impl Checker {
                 for part in parts {
                     let ev = self.fresh_name("ctw");
                     evs.push(Core::Var(ev.clone()));
-                    work.push(Wanted { pred: part, ev, loc: w.loc });
+                    work.push(Wanted { pred: part, ev, loc: w.loc, origin: w.origin.clone() });
                 }
                 binds.push((w.ev.clone(), Core::Con(Ty::tuple_con(n), evs)));
                 continue;
@@ -579,7 +579,7 @@ impl Checker {
                     for p in parts {
                         let ev = self.fresh_name("cf");
                         evs.push(Core::Var(ev.clone()));
-                        work.push(Wanted { pred: p, ev, loc: w.loc });
+                        work.push(Wanted { pred: p, ev, loc: w.loc, origin: w.origin.clone() });
                     }
                     let n = evs.len();
                     let ev = match n {
@@ -636,7 +636,7 @@ impl Checker {
                     if matches!(self.metas.prune(&pred.args[0]), Ty::Meta(_))
                         || matches!(self.metas.prune(&pred.args[1]), Ty::Meta(_))
                     {
-                        residual.push(Wanted { pred, ev: w.ev, loc: w.loc });
+                        residual.push(Wanted { pred, ..w });
                         continue;
                     }
                 }
@@ -746,7 +746,7 @@ impl Checker {
                 for p in ctx {
                     let e = self.fresh_name("qd");
                     evs.push(e.clone());
-                    work.push(Wanted { pred: p, ev: e, loc: w.loc });
+                    work.push(Wanted { pred: p, ev: e, loc: w.loc, origin: w.origin.clone() });
                 }
                 // The context's dictionaries go to the given; the superclass selection follows.
                 core = core_apply_base(core, &evs);
@@ -767,6 +767,7 @@ impl Checker {
                             pred: cp,
                             ev,
                             loc: w.loc,
+                            origin: w.origin.clone(),
                         });
                     }
                     let core = args
@@ -778,7 +779,13 @@ impl Checker {
                     if keep_unsolved || self.pred_has_metas(&pred) {
                         residual.push(Wanted { pred, ..w });
                     } else {
-                        let msg = format!("No instance for ({}) arising from a use of a class method", self.show_pred(&pred));
+                        let pred_str = self.show_pred(&pred);
+                        let arising = w.origin.describe();
+                        let msg = if !self.givens.is_empty() && pred_has_skolems(&self.metas, &pred) {
+                            format!("Could not deduce ‘{pred_str}’ {arising}")
+                        } else {
+                            format!("No instance for ‘{pred_str}’ {arising}")
+                        };
                         return Err(super::TcError { loc: w.loc, msg });
                     }
                 }
@@ -965,7 +972,7 @@ impl Checker {
         let Ty::Forall(ids, ctx, head) = self.metas.zonk(&pred.args[0]) else {
             return self.err("internal: malformed quantified constraint");
         };
-        let sk: Vec<Ty> = ids.iter().map(|_| self.metas.fresh_skolem("q")).collect();
+        let sk = self.metas.skolemise_bound(&ids);
         let ctx: Vec<Pred> = ctx.iter().map(|p| super::types::subst_bound_pred(p, &ids, &sk)).collect();
         let head = super::types::subst_bound(&head, &ids, &sk);
         let (h, hargs) = head.split_apps();
@@ -980,11 +987,11 @@ impl Checker {
             self.add_given(Given { pred: p.clone(), ev: Core::Var(d.clone()) });
         }
         let ev = self.fresh_name("qh");
-        let r = self.solve(vec![Wanted { pred: head_pred.clone(), ev: ev.clone(), loc }]);
+        let r = self.solve(vec![Wanted { pred: head_pred.clone(), ev: ev.clone(), loc, origin: super::WantedOrigin::Other }]);
         self.givens.truncate(mark);
         let (binds, residual) = r?;
         if !residual.is_empty() {
-            let msg = format!("Could not deduce ({}) for a quantified constraint", self.show_pred(&head_pred));
+            let msg = format!("Could not deduce ‘{}’ for a quantified constraint", self.show_pred(&head_pred));
             return Err(super::TcError { loc, msg });
         }
         let body = Core::Let(binds, Box::new(Core::Var(ev)));
@@ -1774,13 +1781,26 @@ impl Checker {
     /// Reports the first unresolved constraint as an ambiguity error.
     pub fn ambiguity_error<T>(&self, w: &Wanted) -> TR<T> {
         let p = self.metas_zonk_pred(&w.pred);
-        Err(super::TcError {
-            loc: w.loc,
-            msg: format!(
-                "Ambiguous type variable arising from a use requiring ({})",
-                self.show_pred(&p)
+        let mut metas = Vec::new();
+        for a in &p.args {
+            self.metas.free_metas(a, &mut metas);
+        }
+        let arising = w.origin.describe();
+        let (pred_str, vars) = super::types::show_pred_and_metas(&self.metas, &p, &metas);
+        let msg = match vars.as_slice() {
+            [] => format!("No instance for ‘{pred_str}’ {arising}"),
+            [tv] => format!(
+                "Ambiguous type variable ‘{tv}’ {arising}\n  prevents the constraint ‘({pred_str})’ from being solved."
             ),
-        })
+            _ => {
+                let tvs: Vec<String> = vars.iter().map(|v| format!("‘{v}’")).collect();
+                format!(
+                    "Ambiguous type variables {} {arising}\n  prevents the constraint ‘({pred_str})’ from being solved.",
+                    tvs.join(", ")
+                )
+            }
+        };
+        Err(super::TcError { loc: w.loc, msg })
     }
 
     /// A given with no Core evidence available yet, used for skolemised signatures.
@@ -1861,6 +1881,20 @@ impl Checker {
             walk(t, &apps)
         }
     }
+}
+
+fn pred_has_skolems(m: &super::types::Metas, p: &Pred) -> bool {
+    fn ty_has_skolems(m: &super::types::Metas, t: &Ty) -> bool {
+        match m.prune(t) {
+            Ty::Skol(..) => true,
+            Ty::App(f, a) => ty_has_skolems(m, &f) || ty_has_skolems(m, &a),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                ty_has_skolems(m, &b) || ps.iter().any(|p| pred_has_skolems(m, p))
+            }
+            _ => false,
+        }
+    }
+    p.args.iter().any(|a| ty_has_skolems(m, a))
 }
 
 fn skol_occurs(id: u32, t: &Ty) -> bool {

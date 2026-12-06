@@ -46,6 +46,24 @@ impl Warning {
         })
     }
 
+    fn in_default(self) -> bool {
+        matches!(
+            self,
+            Self::Tabs
+                | Self::MissingFields
+                | Self::UnrecognisedPragmas
+                | Self::MissingMethods
+                | Self::DuplicateExports
+                | Self::DeprecatedFlags
+                | Self::DataKindsTypeConstructors
+                | Self::IncompleteMinimal
+        )
+    }
+
+    fn in_standard(self) -> bool {
+        self.in_default()
+    }
+
     fn in_wall(self) -> bool {
         !matches!(
             self,
@@ -63,32 +81,88 @@ pub(crate) struct WarningOptions {
 impl Default for WarningOptions {
     fn default() -> Self {
         let mut enabled = [false; Warning::ALL.len()];
-        enabled[Warning::Tabs as usize] = true;
-        enabled[Warning::MissingFields as usize] = true;
-        enabled[Warning::UnrecognisedPragmas as usize] = true;
-        enabled[Warning::MissingMethods as usize] = true;
-        enabled[Warning::DuplicateExports as usize] = true;
-        enabled[Warning::DeprecatedFlags as usize] = true;
-        enabled[Warning::DataKindsTypeConstructors as usize] = true;
-        enabled[Warning::IncompleteMinimal as usize] = true;
+        for warning in Warning::ALL {
+            enabled[warning as usize] = warning.in_default();
+        }
         Self { enabled, fatal: [false; Warning::ALL.len()] }
     }
 }
 
 impl WarningOptions {
-    pub(crate) fn apply(&mut self, flag: &str) {
-        match flag {
-            "-Wall" | "-Wno-all" | "-Weverything" | "-w" | "-Wno-everything" => {
-                for warning in Warning::ALL.into_iter().filter(|w| w.name().is_some()) {
-                    if !matches!(flag, "-Wall" | "-Wno-all") || warning.in_wall() {
-                        self.enabled[warning as usize] = matches!(flag, "-Wall" | "-Weverything");
-                    }
-                }
+    fn apply_group(&mut self, group: &str, enable: Option<bool>, fatal: Option<bool>) -> bool {
+        let filter: fn(Warning) -> bool = match group {
+            "default" => |w| w.in_default(),
+            "standard" | "extra" => |w| w.in_standard(),
+            "all" => |w| w.in_wall(),
+            "everything" => |_| true,
+            "compat" => |_| false,
+            _ => return false,
+        };
+        for warning in Warning::ALL.into_iter().filter(|w| w.name().is_some() && filter(*w)) {
+            let index = warning as usize;
+            if let Some(on) = enable {
+                self.enabled[index] = on;
             }
+            if let Some(is_fatal) = fatal {
+                self.fatal[index] = is_fatal;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn apply(&mut self, flag: &str) {
+        let normalized;
+        let flag = if let Some(rest) = flag.strip_prefix("-fno-warn-") {
+            normalized = format!("-Wno-{rest}");
+            normalized.as_str()
+        } else if let Some(rest) = flag.strip_prefix("-fwarn-") {
+            normalized = format!("-W{rest}");
+            normalized.as_str()
+        } else {
+            flag
+        };
+        match flag {
+            "-W" => {
+                self.apply_group("standard", Some(true), None);
+            }
+            "-Wextra" => {
+                self.apply_group("extra", Some(true), None);
+            }
+            "-Wno-extra" => {
+                self.apply_group("extra", Some(false), None);
+            }
+            "-Wall" => {
+                self.apply_group("all", Some(true), None);
+            }
+            "-Wno-all" => {
+                self.apply_group("all", Some(false), None);
+            }
+            "-Wdefault" => {
+                self.apply_group("default", Some(true), None);
+            }
+            "-Wno-default" => {
+                self.apply_group("default", Some(false), None);
+            }
+            "-Weverything" => {
+                self.apply_group("everything", Some(true), None);
+            }
+            "-w" | "-Wno-everything" => {
+                self.apply_group("everything", Some(false), None);
+            }
+            "-Wcompat" | "-Wno-compat" => {}
             "-Werror" => self.fatal.fill(true),
             "-Wwarn" | "-Wno-error" => self.fatal.fill(false),
             _ => {
                 let Some(flag) = flag.strip_prefix("-W") else { return };
+                if let Some(group) = flag.strip_prefix("error=") {
+                    if self.apply_group(group, Some(true), Some(true)) {
+                        return;
+                    }
+                } else if let Some(group) = flag.strip_prefix("no-error=").or_else(|| flag.strip_prefix("warn=")) {
+                    if self.apply_group(group, None, Some(false)) {
+                        return;
+                    }
+                }
                 for warning in Warning::ALL {
                     let Some(name) = warning.name() else { continue };
                     let index = warning as usize;
@@ -193,5 +267,64 @@ pub(crate) fn one_edit_apart(a: &str, b: &str) -> bool {
                 || std::iter::once(x).chain(a).eq(b)
         }
         (None, None) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_flags_support_groups_errors_and_legacy_aliases() {
+        let mut opts = WarningOptions::default();
+        assert_eq!(opts.level(Warning::Tabs), Some(false));
+        assert_eq!(opts.level(Warning::MissingSignatures), None);
+
+        opts.apply("-W");
+        assert_eq!(opts.level(Warning::Tabs), Some(false));
+        assert_eq!(opts.level(Warning::MissingSignatures), None);
+
+        opts.apply("-Wall");
+        assert_eq!(opts.level(Warning::MissingSignatures), Some(false));
+
+        opts.apply("-Wno-default");
+        assert_eq!(opts.level(Warning::Tabs), None);
+        assert_eq!(opts.level(Warning::MissingSignatures), Some(false));
+
+        opts.apply("-Wdefault");
+        assert_eq!(opts.level(Warning::Tabs), Some(false));
+
+        opts.apply("-Werror=all");
+        assert_eq!(opts.level(Warning::Tabs), Some(true));
+        assert_eq!(opts.level(Warning::MissingSignatures), Some(true));
+        assert_eq!(opts.level(Warning::MissingExportLists), None);
+
+        opts.apply("-Wwarn=tabs");
+        assert_eq!(opts.level(Warning::Tabs), Some(false));
+        assert_eq!(opts.level(Warning::MissingSignatures), Some(true));
+
+        opts.apply("-Wno-error=all");
+        assert_eq!(opts.level(Warning::MissingSignatures), Some(false));
+
+        opts.apply("-fno-warn-tabs");
+        assert_eq!(opts.level(Warning::Tabs), None);
+        opts.apply("-fwarn-tabs");
+        assert_eq!(opts.level(Warning::Tabs), Some(false));
+
+        opts.apply("-w");
+        assert_eq!(opts.level(Warning::Tabs), None);
+        assert_eq!(opts.level(Warning::MissingSignatures), None);
+    }
+
+    #[test]
+    fn warning_and_error_headers_include_flag_and_source_context() {
+        let src = "f x = x\n";
+        let loc = Loc { line: 1, col: 7 };
+        let w = warning(Path::new("M.hs"), Some(src), loc, "Top-level binding", Warning::MissingSignatures, false);
+        assert!(w.starts_with("M.hs:1:7: warning: [-Wmissing-signatures]\n    Top-level binding"));
+        assert!(w.contains("1 | f x = x"));
+
+        let e = warning(Path::new("M.hs"), Some(src), loc, "Top-level binding", Warning::MissingSignatures, true);
+        assert!(e.starts_with("M.hs:1:7: error: [-Wmissing-signatures]"));
     }
 }
