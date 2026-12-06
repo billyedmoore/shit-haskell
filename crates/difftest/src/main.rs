@@ -16,8 +16,10 @@
 //! agree byte for byte.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::symlink;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -44,6 +46,8 @@ const FNV_PRIME: u64 = 0x0100_0000_01b3;
 struct Opts {
     oracle: String,
     hsc: String,
+    /// PATH used for hsc and the executables it produces: stripped of GHC/ghcup tools.
+    hsc_path: OsString,
     jobs: usize,
     filter: Option<String>,
     timeout: Duration,
@@ -134,7 +138,14 @@ fn main() {
     }
     opts.work = fs::canonicalize(&opts.work).expect("work dir exists");
     opts.oracle = resolve_compiler(&opts.oracle);
-    opts.hsc = resolve_compiler(&opts.hsc);
+    opts.hsc = resolve_in_path(&opts.hsc);
+    opts.hsc_path = match build_hsc_path(&opts.work, std::env::var_os("PATH").as_deref()) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("difftest: cannot build GHC-free PATH for hsc: {e}");
+            std::process::exit(2);
+        }
+    };
 
     let version = match oracle_version(&opts.oracle) {
         Ok(v) => v,
@@ -201,6 +212,7 @@ fn parse_args(args: Vec<String>) -> Result<Opts, String> {
     let mut o = Opts {
         oracle: "ghc".into(),
         hsc: "target/release/hsc".into(),
+        hsc_path: OsString::new(),
         jobs: thread::available_parallelism().map(|n| n.get()).unwrap_or(2).div_ceil(2),
         filter: None,
         timeout: Duration::from_secs(60),
@@ -257,6 +269,104 @@ fn resolve_compiler(cmd: &str) -> String {
         }
     } else {
         cmd.to_string()
+    }
+}
+
+/// Resolves a compiler path before PATH is sanitized: bare names are looked up on the current
+/// PATH so an hsc binary sitting next to host tools remains runnable.
+fn resolve_in_path(cmd: &str) -> String {
+    if cmd.contains('/') {
+        return resolve_compiler(cmd);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(cmd);
+            if candidate.is_file() {
+                return resolve_compiler(&candidate.display().to_string());
+            }
+        }
+    }
+    cmd.to_string()
+}
+
+const GHC_TOOL_NAMES: &[&str] = &[
+    "ghc", "ghc-pkg", "ghci", "runghc", "runhaskell", "hsc2hs", "ghcup", "haddock", "hp2ps", "hpc",
+];
+const GHC_TOOL_PREFIXES: &[&str] = &[
+    "ghc-", "ghc-pkg-", "ghci-", "runghc-", "runhaskell-", "hsc2hs-", "haddock-",
+];
+const SYSTEM_TOOL_NAMES: &[&str] = &["gcc", "as", "ld", "ar", "nm", "sh"];
+
+fn is_ghc_tool(name: &str) -> bool {
+    GHC_TOOL_NAMES.contains(&name) || GHC_TOOL_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn dir_has_ghc_tools(dir: &Path) -> bool {
+    let path_mentions_ghc = dir.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+        s.contains("ghcup") || s == "ghc" || s.starts_with("ghc-")
+    });
+    if path_mentions_ghc {
+        return true;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    rd.flatten().any(|e| e.file_name().to_str().is_some_and(is_ghc_tool))
+}
+
+fn dir_has_system_tools(dir: &Path) -> bool {
+    SYSTEM_TOOL_NAMES.iter().any(|t| dir.join(t).exists())
+}
+
+/// Builds a PATH containing no GHC or ghcup tools while keeping system build tools (`gcc`, `as`,
+/// `ld`, `ar`, `nm`, `sh`). Pure GHC directories are dropped; mixed directories (such as `/usr/bin`
+/// on a distro with apt-installed GHC) are mirrored as symlinks minus the GHC binaries.
+fn build_hsc_path(work: &Path, raw_path: Option<&OsStr>) -> Result<OsString, String> {
+    let mut kept = Vec::new();
+    let shadow_root = work.join("no-ghc-path");
+    let _ = fs::remove_dir_all(&shadow_root);
+    let mut shadow_idx = 0usize;
+    if let Some(raw) = raw_path {
+        for dir in std::env::split_paths(raw) {
+            if !dir.is_dir() {
+                continue;
+            }
+            if !dir_has_ghc_tools(&dir) {
+                kept.push(dir);
+                continue;
+            }
+            if !dir_has_system_tools(&dir) {
+                continue;
+            }
+            let shadow = shadow_root.join(format!("bin-{shadow_idx}"));
+            shadow_idx += 1;
+            fs::create_dir_all(&shadow).map_err(|e| format!("{}: {e}", shadow.display()))?;
+            let entries = fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_str().is_some_and(is_ghc_tool) {
+                    continue;
+                }
+                let _ = symlink(entry.path(), shadow.join(&name));
+            }
+            kept.push(shadow);
+        }
+    }
+    for dir in &kept {
+        for tool in GHC_TOOL_NAMES {
+            if dir.join(tool).exists() {
+                return Err(format!("GHC tool `{tool}` still present in {}", dir.display()));
+            }
+        }
+    }
+    std::env::join_paths(&kept).map_err(|e| e.to_string())
+}
+
+fn apply_hsc_env(cmd: &mut Command, hsc_path: Option<&OsStr>) {
+    if let Some(path) = hsc_path {
+        cmd.env("PATH", path)
+            .env_remove("GHC_PACKAGE_PATH")
+            .env_remove("GHC_ENVIRONMENT")
+            .env_remove("GHCRTS");
     }
 }
 
@@ -338,7 +448,7 @@ fn check(opts: &Opts, t: &Test, version: &str) -> Verdict {
         Err(e) => return Verdict::Fail(format!("oracle could not be run: {e}")),
     };
     let run = t.runs_program();
-    let hsc = match execute(&opts.hsc, t, &opts.work.join("hsc"), opts.timeout, run) {
+    let hsc = match execute(&opts.hsc, t, &opts.work.join("hsc"), opts.timeout, run, Some(&opts.hsc_path)) {
         Ok(o) => o,
         Err(e) => return Verdict::Fail(format!("compiler could not be run: {e}")),
     };
@@ -445,7 +555,7 @@ fn oracle_outcome(opts: &Opts, t: &Test, version: &str) -> Result<Outcome, Strin
         }
     }
     let run = t.runs_program();
-    let o = execute(&opts.oracle, t, &opts.work.join("oracle"), opts.timeout, run)?;
+    let o = execute(&opts.oracle, t, &opts.work.join("oracle"), opts.timeout, run, None)?;
     let timed_out = o.ran.as_ref().is_some_and(|r| r.timed_out);
     if !timed_out {
         let _ = fs::create_dir_all(&cache_dir);
@@ -482,7 +592,7 @@ fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Compile one test with `compiler`, and run the result when `run` is set.
-fn execute(compiler: &str, t: &Test, work: &Path, timeout: Duration, run: bool) -> Result<Outcome, String> {
+fn execute(compiler: &str, t: &Test, work: &Path, timeout: Duration, run: bool, hsc_path: Option<&OsStr>) -> Result<Outcome, String> {
     let outdir = work.join(&t.category).join(&t.stem);
     let objdir = outdir.join("obj");
     let bin = outdir.join("prog");
@@ -490,6 +600,7 @@ fn execute(compiler: &str, t: &Test, work: &Path, timeout: Duration, run: bool) 
     fs::create_dir_all(&objdir).map_err(|e| format!("{}: {e}", objdir.display()))?;
 
     let mut cmd = Command::new(compiler);
+    apply_hsc_env(&mut cmd, hsc_path);
     cmd.current_dir(&t.dir)
         .arg("-v0")
         .arg("-outputdir")
@@ -523,6 +634,7 @@ fn execute(compiler: &str, t: &Test, work: &Path, timeout: Duration, run: bool) 
     };
     if compile_ok && run {
         let mut rc = Command::new(&bin);
+        apply_hsc_env(&mut rc, hsc_path);
         rc.current_dir(&outdir);
         let r = run_proc(rc, &t.stdin, timeout).map_err(|e| format!("{}: {e}", bin.display()))?;
         out.ran = Some(Ran {
@@ -696,17 +808,18 @@ fn bench(opts: &Opts, tests: &[Test], n: usize, version: &str) -> String {
         if !t.runs_program() {
             continue;
         }
-        let built = |compiler: &str, side: &str| -> Result<PathBuf, String> {
-            let o = execute(compiler, t, &opts.work.join(format!("bench-{side}")), opts.timeout, false)?;
+        let built = |compiler: &str, side: &str, hsc_path: Option<&OsStr>| -> Result<PathBuf, String> {
+            let o = execute(compiler, t, &opts.work.join(format!("bench-{side}")), opts.timeout, false, hsc_path)?;
             if !o.compile_ok {
                 return Err(format!("{side} did not compile it: {}", first_line(&o.compile_err)));
             }
             Ok(opts.work.join(format!("bench-{side}")).join(&t.category).join(&t.stem).join("prog"))
         };
-        let timed = |bin: &Path| -> Result<(Duration, Proc), String> {
+        let timed = |bin: &Path, hsc_path: Option<&OsStr>| -> Result<(Duration, Proc), String> {
             let mut best: Option<(Duration, Proc)> = None;
             for _ in 0..n {
                 let mut cmd = Command::new(bin);
+                apply_hsc_env(&mut cmd, hsc_path);
                 cmd.current_dir(bin.parent().unwrap_or(Path::new(".")));
                 let start = Instant::now();
                 let p = run_proc(cmd, &t.stdin, opts.timeout).map_err(|e| e.to_string())?;
@@ -721,9 +834,9 @@ fn bench(opts: &Opts, tests: &[Test], n: usize, version: &str) -> String {
             best.ok_or_else(|| "not run".into())
         };
         let line = (|| -> Result<String, String> {
-            let (ob, hb) = (built(&opts.oracle, "oracle")?, built(&opts.hsc, "hsc")?);
-            let (od, op) = timed(&ob)?;
-            let (hd, hp) = timed(&hb)?;
+            let (ob, hb) = (built(&opts.oracle, "oracle", None)?, built(&opts.hsc, "hsc", Some(&opts.hsc_path))?);
+            let (od, op) = timed(&ob, None)?;
+            let (hd, hp) = timed(&hb, Some(&opts.hsc_path))?;
             if op.stdout != hp.stdout || op.code != hp.code {
                 return Err(format!("outputs differ: {}", first_diff(&op.stdout, &hp.stdout)));
             }
@@ -741,4 +854,45 @@ fn bench(opts: &Opts, tests: &[Test], n: usize, version: &str) -> String {
         out.push_str(&format!("geometric mean of the ratios: {mean:.1}x over {} programs\n", logs.len()));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_hsc_path_strips_ghc_and_preserves_system_tools() {
+        let root = std::env::temp_dir().join(format!("difftest-no-ghc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ghcup_dir = root.join(".ghcup/bin");
+        let pure_sys = root.join("sys-bin");
+        let mixed_dir = root.join("mixed-bin");
+        let work = root.join("work");
+        for d in [&ghcup_dir, &pure_sys, &mixed_dir, &work] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(ghcup_dir.join("ghc"), b"").unwrap();
+        fs::write(ghcup_dir.join("ghc-pkg"), b"").unwrap();
+        fs::write(ghcup_dir.join("ghcup"), b"").unwrap();
+        fs::write(pure_sys.join("as"), b"").unwrap();
+        fs::write(pure_sys.join("ld"), b"").unwrap();
+        fs::write(mixed_dir.join("gcc"), b"").unwrap();
+        fs::write(mixed_dir.join("ghc"), b"").unwrap();
+        fs::write(mixed_dir.join("ghc-9.12.2"), b"").unwrap();
+        fs::write(mixed_dir.join("ghc-pkg"), b"").unwrap();
+        fs::write(mixed_dir.join("runghc"), b"").unwrap();
+        fs::write(mixed_dir.join("hsc2hs"), b"").unwrap();
+
+        let raw = std::env::join_paths([&ghcup_dir, &pure_sys, &mixed_dir]).unwrap();
+        let sanitized = build_hsc_path(&work, Some(&raw)).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&sanitized).collect();
+
+        assert_eq!(dirs.len(), 2, "expected pure_sys and filtered mixed_dir, got {dirs:?}");
+        assert_eq!(dirs[0], pure_sys);
+        assert!(dirs[1].join("gcc").exists(), "gcc must remain available");
+        for tool in ["ghc", "ghc-9.12.2", "ghc-pkg", "runghc", "hsc2hs", "ghcup"] {
+            assert!(!dirs.iter().any(|d| d.join(tool).exists()), "{tool} leaked into sanitized PATH");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 }
