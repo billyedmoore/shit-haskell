@@ -226,7 +226,7 @@ impl Lexer {
     fn run(&mut self) -> Result<(), LexError> {
         let mut bol = true;
         loop {
-            let (saw_nl, saw_space, pragma) = self.skip_space()?;
+            let (saw_nl, saw_space, pragma, scc_pos) = self.skip_space()?;
             bol |= saw_nl;
             if let Some(mut pragma) = pragma {
                 pragma.first_on_line = bol;
@@ -234,7 +234,12 @@ impl Lexer {
                 bol = false;
                 continue;
             }
-            let (line, col) = (self.line, self.col);
+            let (line, mut col) = (self.line, self.col);
+            if let Some((scc_line, scc_col)) = scc_pos {
+                if scc_line == line {
+                    col = scc_col;
+                }
+            }
             if self.pos >= self.chars.len() {
                 self.toks.push(Token {
                     tok: Tok::Eof,
@@ -274,12 +279,16 @@ impl Lexer {
     }
 
     /// Skips whitespace and comments, stopping at a pragma that participates in layout.
-    fn skip_space(&mut self) -> Result<(bool, bool, Option<Token>), LexError> {
+    fn skip_space(&mut self) -> Result<(bool, bool, Option<Token>, Option<(u32, u32)>), LexError> {
         let (mut nl, mut sp) = (false, false);
+        let mut scc_pos: Option<(u32, u32)> = None;
         loop {
             match self.peek(0) {
                 Some(c) if c.is_whitespace() => {
-                    nl |= c == '\n';
+                    if c == '\n' {
+                        nl = true;
+                        scc_pos = None;
+                    }
                     sp = true;
                     if c == '\t' {
                         let loc = super::ast::Loc { line: self.line, col: self.col };
@@ -299,7 +308,7 @@ impl Lexer {
                 Some('{') if self.peek(1) == Some('-') => {
                     if self.peek(2) == Some('#') {
                         let (line, col) = (self.line, self.col);
-                        let (newline, tok) = self.pragma()?;
+                        let (newline, tok, is_scc) = self.pragma()?;
                         if let Some(tok) = tok {
                             let pragma = Token {
                                 tok, line, col,
@@ -309,15 +318,24 @@ impl Lexer {
                                 space_before: true,
                                 space_after: true,
                             };
-                            return Ok((nl, sp, Some(pragma)));
+                            return Ok((nl, sp, Some(pragma), scc_pos));
                         }
-                        nl |= newline;
+                        if is_scc && !newline && scc_pos.is_none() {
+                            scc_pos = Some((line, col));
+                        }
+                        if newline {
+                            nl = true;
+                            scc_pos = None;
+                        }
                     } else {
-                        nl |= self.block_comment()?;
+                        if self.block_comment()? {
+                            nl = true;
+                            scc_pos = None;
+                        }
                     }
                     sp = true;
                 }
-                _ => return Ok((nl, sp, None)),
+                _ => return Ok((nl, sp, None, scc_pos)),
             }
         }
     }
@@ -361,7 +379,7 @@ impl Lexer {
         }
     }
 
-    fn pragma(&mut self) -> Result<(bool, Option<Tok>), LexError> {
+    fn pragma(&mut self) -> Result<(bool, Option<Tok>, bool), LexError> {
         let (line, col) = (self.line, self.col);
         self.bump();
         self.bump();
@@ -394,7 +412,7 @@ impl Lexer {
             let padding = body.len() - body.trim_start().len();
             let at = super::ast::Loc { line, col: col as u32 + 3 }.after(&body[..padding]);
             self.unknown_pragmas.push((at, name));
-            return Ok((nl, None));
+            return Ok((nl, None, false));
         }
         let name = match name.as_str() {
             "NOTINLINE" => "NOINLINE".into(),
@@ -407,7 +425,7 @@ impl Lexer {
             let padding = after_name.len() - after_name.trim_start().len();
             let body_loc = super::ast::Loc { line, col: col as u32 + 3 }.after(&body[..body_start + padding]);
             if name == "MINIMAL" {
-                return Ok((nl, Some(Tok::Minimal(after_name.trim_start().to_string(), body_loc))));
+                return Ok((nl, Some(Tok::Minimal(after_name.trim_start().to_string(), body_loc)), false));
             }
             // A RULES body keeps its line breaks (its rules' positions count lines from here).
             let rest = if name == "RULES" {
@@ -422,8 +440,9 @@ impl Lexer {
                 col: col as u32,
                 body_loc,
             });
+            return Ok((nl, None, false));
         }
-        Ok((nl, None))
+        Ok((nl, None, name == "SCC"))
     }
 
     fn lex_token(&mut self) -> Result<Tok, LexError> {

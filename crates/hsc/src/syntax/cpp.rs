@@ -351,6 +351,14 @@ impl Preprocessor {
         if depth > 16 {
             return Err("macro expansion too deep".into());
         }
+        let (out, changed) = self.expand_line_once(line)?;
+        if changed && (out.contains("MIN_VERSION_") || self.defs.keys().any(|k| out.contains(k.as_str()))) {
+            return self.expand_line(&out, depth + 1);
+        }
+        Ok(out)
+    }
+
+    fn expand_line_once(&self, line: &str) -> Result<(String, bool), String> {
         let chars: Vec<char> = line.chars().collect();
         let mut out = String::with_capacity(line.len());
         let mut i = 0;
@@ -416,15 +424,11 @@ impl Preprocessor {
             out.push(c);
             i += 1;
         }
-        if changed && (out.contains("MIN_VERSION_") || self.defs.keys().any(|k| out.contains(k.as_str()))) {
-            return self.expand_line(&out, depth + 1);
-        }
-        Ok(out)
+        Ok((out, changed))
     }
 
-    fn eval_cond(&self, expr: &str) -> Result<bool, String> {
-        // `defined X` and `defined(X)` are resolved before macro expansion.
-        let mut with_defined = String::new();
+    fn resolve_defined(&self, expr: &str) -> String {
+        let mut with_defined = String::with_capacity(expr.len());
         let chars: Vec<char> = expr.chars().collect();
         let mut i = 0;
         while i < chars.len() {
@@ -436,13 +440,13 @@ impl Preprocessor {
                 let word: String = chars[start..i].iter().collect();
                 if word == "defined" {
                     let mut j = i;
-                    while j < chars.len() && chars[j] == ' ' {
+                    while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
                         j += 1;
                     }
                     let paren = j < chars.len() && chars[j] == '(';
                     if paren {
                         j += 1;
-                        while j < chars.len() && chars[j] == ' ' {
+                        while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
                             j += 1;
                         }
                     }
@@ -452,7 +456,7 @@ impl Preprocessor {
                     }
                     let name: String = chars[s..j].iter().collect();
                     if paren {
-                        while j < chars.len() && chars[j] == ' ' {
+                        while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
                             j += 1;
                         }
                         if j < chars.len() && chars[j] == ')' {
@@ -469,7 +473,25 @@ impl Preprocessor {
             with_defined.push(chars[i]);
             i += 1;
         }
-        let expanded = self.expand_line(&with_defined, 0)?;
+        with_defined
+    }
+
+    fn eval_cond(&self, expr: &str) -> Result<bool, String> {
+        // Resolve `defined X` / `defined(X)` before each macro expansion step so both direct
+        // uses and macros expanding to `defined(...)` work without expanding the tested name.
+        let mut cur = expr.to_string();
+        for depth in 0..=16 {
+            cur = self.resolve_defined(&cur);
+            let (next, changed) = self.expand_line_once(&cur)?;
+            cur = next;
+            if !changed {
+                break;
+            }
+            if depth == 16 {
+                return Err("macro expansion too deep".into());
+            }
+        }
+        let expanded = self.resolve_defined(&cur);
         let mut p = ExprParser { toks: tokenize(&expanded)?, pos: 0 };
         let v = p.ternary().map_err(|e| format!("{e}: {} (as {})", expr.trim(), expanded.trim()))?;
         if p.pos != p.toks.len() {

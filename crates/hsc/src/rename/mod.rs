@@ -104,6 +104,8 @@ pub struct Renamer<'a> {
     qtypes: HashMap<(String, String), Vec<Entity>>,
     /// Top-level entities defined by this module, with their sub-entities.
     own: Vec<Entity>,
+    /// Constructors of local `data instance` declarations, keyed by their data family's global name.
+    family_subs: HashMap<GName, Vec<Entity>>,
     /// Stack of local scopes: occurrence name to unique name.
     locals: Vec<HashMap<String, String>>,
     counter: usize,
@@ -254,6 +256,7 @@ pub(crate) fn rename_module_with_warnings(
         qvals: HashMap::new(),
         qtypes: HashMap::new(),
         own: Vec::new(),
+        family_subs: HashMap::new(),
         locals: Vec::new(),
         counter: 0,
         pat_seen: None,
@@ -522,6 +525,31 @@ impl<'a> Renamer<'a> {
         // Some headers discard their result kind after parsing. Resolve those saved expressions
         // for diagnostics without changing the declarations checked below.
         let kind_annotations = m.kind_annotations.into_iter().filter_map(|kind| self.ty(kind).ok()).collect();
+
+        // Constructors of local `data instance` declarations belong to their data family even
+        // when the family is imported from another module (e.g. `U.Vector(BitVec)`).
+        for d in &decls {
+            if let Decl::TypeInstance { name: family, equation, .. } = d {
+                let mut head = &equation.rhs;
+                while let Type::App(f, _) = head {
+                    head = f;
+                }
+                let Type::Con(rep, _) = head else { continue };
+                if !rep.name.starts_with("R:") {
+                    continue;
+                }
+                let Some(cons) = self.own.iter().find(|e| e.kind == EntKind::TyCon && e.occ() == rep.name).map(|e| e.subs.clone()) else {
+                    continue;
+                };
+                let fam_mod = family.qual.as_deref().unwrap_or(&self.module);
+                let entry = self.family_subs.entry(GName::new(fam_mod, &family.name)).or_default();
+                for c in cons {
+                    if !entry.iter().any(|o| o.global == c.global) {
+                        entry.push(c);
+                    }
+                }
+            }
+        }
 
         // Exports.
         let mut warnings = std::mem::take(&mut self.warnings);
@@ -2505,6 +2533,13 @@ impl<'a> Renamer<'a> {
     /// module (or any other) exports them, beyond the ones an import brought into scope.
     fn all_children(&self, e: &Entity) -> Vec<Entity> {
         let mut out = e.subs.clone();
+        if let Some(extra) = self.family_subs.get(&e.global) {
+            for c in extra {
+                if !out.iter().any(|o| o.global == c.global) {
+                    out.push(c.clone());
+                }
+            }
+        }
         let defining = self.ifaces.get(&e.global.module).into_iter();
         for iface in defining.chain(self.ifaces.values()) {
             for x in iface.exports.iter().filter(|x| x.global == e.global) {
@@ -2857,12 +2892,12 @@ impl<'a> Renamer<'a> {
             errors.sort_by(|a, b| (a.loc, &a.msg).cmp(&(b.loc, &b.msg)));
             return Err(RnErrors(errors));
         }
-        let alone: Vec<Entity> = out.iter().filter(|e| e.kind.is_value()).cloned().collect();
+        let alone: Vec<Entity> = out.clone();
         for (parent, children) in &parents {
             for v in &alone {
-                if children.iter().any(|c| c.global == v.global) {
+                if children.iter().any(|c| c.global == v.global && c.kind.is_value() == v.kind.is_value()) {
                     if let Some(t) = out.iter_mut().find(|t| t.global == *parent && !t.kind.is_value()) {
-                        if !t.subs.iter().any(|c| c.global == v.global) {
+                        if !t.subs.iter().any(|c| c.global == v.global && c.kind.is_value() == v.kind.is_value()) {
                             t.subs.push(v.clone());
                         }
                     }

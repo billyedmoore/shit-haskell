@@ -167,6 +167,15 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
             args.get(*i).cloned().ok_or_else(|| format!("{a} needs a value"))
         };
         match a {
+            "+RTS" => {
+                while i + 1 < args.len() {
+                    i += 1;
+                    if args[i] == "-RTS" {
+                        break;
+                    }
+                }
+            }
+            "-RTS" => {}
             "--version" | "-V" => o.info = Some("version".into()),
             "--numeric-version" => o.info = Some("numeric-version".into()),
             "--info" => o.info = Some("info".into()),
@@ -794,7 +803,7 @@ pub fn compile(o: &Opts) -> Result<i32, String> {
     }
     for (m, path) in &targets {
         if m == main_module {
-            if o.no_code {
+            if o.no_code || (o.no_link && !o.flags.iter().any(|f| f == "-dcore-lint")) {
                 driver::check_with(&mut d, path, &o.flags)?;
             } else {
                 driver::compile_with(&mut d, path, &o.flags)?;
@@ -809,12 +818,13 @@ pub fn compile(o: &Opts) -> Result<i32, String> {
         if !home {
             continue;
         }
+        let splices = d.recorded_splices.get(&m).map(|v| v.as_slice()).unwrap_or(&[]);
         if o.no_code {
             if o.write_interface {
-                write_interface(o, d.real_name(&m), &path, &o.hisuf)?;
+                write_interface(o, d.real_name(&m), &path, &o.hisuf, splices)?;
             }
         } else {
-            write_outputs(o, d.real_name(&m), &path)?;
+            write_outputs(o, d.real_name(&m), &path, splices)?;
         }
     }
     Ok(0)
@@ -846,17 +856,17 @@ fn abi_hash(o: &Opts, search: &[PathBuf], modules: &[&String]) -> Result<i32, St
 }
 
 /// The interface and object files of a module of the program.
-fn write_interface(o: &Opts, module: &str, path: &Path, suffix: &str) -> Result<(), String> {
+fn write_interface(o: &Opts, module: &str, path: &Path, suffix: &str, splices: &[(char, String)]) -> Result<(), String> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let hi_dir = o.hidir.clone().or_else(|| o.odir.clone());
-    driver::write_interface(&out_path(&hi_dir, module, path, suffix), module, &abs, path, &o.flags)
+    driver::write_interface_with_splices(&out_path(&hi_dir, module, path, suffix), module, &abs, path, &o.flags, splices)
 }
 
-fn write_outputs(o: &Opts, module: &str, path: &Path) -> Result<(), String> {
-    write_interface(o, module, path, &o.hisuf)?;
+fn write_outputs(o: &Opts, module: &str, path: &Path, splices: &[(char, String)]) -> Result<(), String> {
+    write_interface(o, module, path, &o.hisuf, splices)?;
     empty_object(&out_path(&o.odir, module, path, &o.osuf))?;
     if o.dynamic_too {
-        write_interface(o, module, path, &o.dynhisuf)?;
+        write_interface(o, module, path, &o.dynhisuf, splices)?;
         empty_object(&out_path(&o.odir, module, path, &o.dynosuf))?;
     }
     Ok(())
@@ -954,7 +964,7 @@ fn build_program(
     // The program's own modules get their interface and object files, as GHC writes them.
     for (m, path, home) in d.sources.clone() {
         if home && (o.odir.is_some() || o.hidir.is_some()) {
-            write_outputs(o, &m, &path)?;
+            write_outputs(o, &m, &path, d.recorded_splices.get(&m).map(|v| v.as_slice()).unwrap_or(&[]))?;
         }
     }
     if o.dump_core {
