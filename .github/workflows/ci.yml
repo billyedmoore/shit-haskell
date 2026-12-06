@@ -39,6 +39,10 @@ jobs:
         run: python3 -m unittest tools/test_runtimebench.py
       - name: Rust unit tests
         run: cargo test -p hsc --lib
+      - name: GHC independence tests
+        run: |
+          cargo test --release -p hsc --test no_ghc
+          cargo test -p difftest
       - name: Smoke test (interpreter and native)
         run: |
           mkdir -p smoke
