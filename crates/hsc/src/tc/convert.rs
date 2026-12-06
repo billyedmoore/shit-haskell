@@ -35,7 +35,7 @@ impl Checker {
 
         let mark = self.scoped.len();
         for name in wildcards {
-            let wildcard = self.meta();
+            let wildcard = self.metas.fresh_named(self.level, &name);
             self.scoped.push((name, wildcard));
         }
         let loc = std::mem::replace(&mut self.loc, arg.loc());
@@ -125,6 +125,7 @@ impl Checker {
                 for b in binders {
                     self.bound_counter += 1;
                     ids.push(self.bound_counter);
+                    self.metas.bound_names.insert(self.bound_counter, b.name.clone());
                     self.bound_scope.push((b.name.clone(), self.bound_counter));
                 }
                 let inner = self.convert_type(body, tvs);

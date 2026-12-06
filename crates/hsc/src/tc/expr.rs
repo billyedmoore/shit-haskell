@@ -9,6 +9,14 @@ use crate::core::{Alt, Core, Lit as CLit};
 use crate::syntax::ast::{Alt as AstAlt, Body, Clause, Decl, Expr, Lit, Loc, Pat, QName, Rhs, Stmt, Type};
 
 /// The qualified key of a renamed name: `M.x` for globals, the unique name for locals.
+fn display_qname_tc(q: &QName) -> String {
+    let base = q.name.split('%').next().unwrap_or(&q.name);
+    match &q.qual {
+        Some(m) if !m.starts_with('%') => format!("{m}.{base}"),
+        _ => base.to_string(),
+    }
+}
+
 pub fn qkey(q: &QName) -> String {
     match &q.qual {
         Some(m) => format!("{m}.{}", q.name),
@@ -360,7 +368,7 @@ impl Checker {
             loop {
                 match self.metas.prune(&tf) {
                     Ty::Forall(ids, ps, body) => {
-                        let args: Vec<Ty> = ids.iter().map(|_| self.meta()).collect();
+                        let args = self.metas.instantiate_bound(&ids, self.level);
                         found.extend(ps.iter().map(|p| super::types::subst_bound_pred(p, &ids, &args)));
                         tf = super::types::subst_bound(&body, &ids, &args);
                     }
@@ -408,7 +416,7 @@ impl Checker {
         loop {
             match self.metas.prune(&tf) {
                 Ty::Forall(ids, ps, body) => {
-                    let args: Vec<Ty> = ids.iter().map(|_| self.meta()).collect();
+                    let args = self.metas.instantiate_bound(&ids, self.level);
                     pending_dicts.extend(ps.iter().map(|p| super::types::subst_bound_pred(p, &ids, &args)));
                     tf = super::types::subst_bound(&body, &ids, &args);
                 }
@@ -509,7 +517,7 @@ impl Checker {
             match cur {
                 Ty::Forall(ids, preds, body) => {
                     peeled = true;
-                    let sk: Vec<Ty> = ids.iter().map(|_| self.metas.fresh_skolem("r")).collect();
+                    let sk = self.metas.skolemise_bound(&ids);
                     all_preds.extend(preds.iter().map(|p| super::types::subst_bound_pred(p, &ids, &sk)));
                     cur = self.metas.prune(&super::types::subst_bound(&body, &ids, &sk));
                 }
@@ -543,7 +551,7 @@ impl Checker {
                     .lookup_var(&key)
                     .ok_or_else(|| super::TcError {
                         loc: *loc,
-                        msg: format!("Variable not in scope: {key}"),
+                        msg: format!("Variable not in scope: {}", display_qname_tc(q)),
                     })?;
                 let (core, ty) = self.inst_var(&key, &scheme, *loc);
                 Ok((core, ty))
@@ -558,7 +566,7 @@ impl Checker {
                 }
                 let scheme = self.lookup_var(&key).ok_or_else(|| super::TcError {
                     loc: *loc,
-                    msg: format!("Data constructor not in scope: {key}"),
+                    msg: format!("Data constructor not in scope: {}", display_qname_tc(q)),
                 })?;
                 Ok(self.inst_var(&key, &scheme, *loc))
             }
@@ -586,7 +594,7 @@ impl Checker {
                 let key = self.resolve_key(&qkey(q));
                 let scheme = self.lookup_var(&key).ok_or_else(|| super::TcError {
                     loc,
-                    msg: format!("Variable not in scope: {key}"),
+                    msg: format!("Variable not in scope: {}", display_qname_tc(q)),
                 })?;
                 let explicit = tys.iter().map(|t| self.visible_type_argument(t)).collect::<TR<Vec<_>>>()?;
                 let available = scheme.visible.len();
@@ -644,6 +652,7 @@ impl Checker {
                     pred: super::types::Pred { class: format!("{TH}.Quote"), args: vec![m.clone()] },
                     ev,
                     loc: *loc,
+                    origin: super::WantedOrigin::Quote,
                 });
                 let ty = match (*kind, body) {
                     ('T', Some(b)) => {
@@ -674,6 +683,7 @@ impl Checker {
                     pred: super::types::Pred { class: format!("?{name}"), args: vec![t.clone()] },
                     ev: ev.clone(),
                     loc: *loc,
+                    origin: super::WantedOrigin::ImplicitParam(name.clone()),
                 });
                 Ok((Core::Var(ev), t))
             }
@@ -1058,7 +1068,7 @@ impl Checker {
             };
             let ev = self.fresh_name("qd");
             let pred = Pred { class: super::solve::QUANTIFIED_CLASS.into(), args: vec![Ty::Forall(Vec::new(), ctx, std::rc::Rc::new(head))] };
-            self.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc });
+            self.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc, origin: w.origin });
             let applied = dparams.iter().fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
             binds.push((w.ev, applied));
         }
@@ -1066,7 +1076,18 @@ impl Checker {
     }
 
     pub fn inst_var_explicit(&mut self, name: &str, scheme: &Scheme, loc: Loc, explicit: &[Ty]) -> (Core, Ty) {
-        let mut args: Vec<Ty> = (0..scheme.nvars).map(|_| self.metas.fresh(self.level)).collect();
+        self.inst_var_with_origin(name, scheme, loc, explicit, super::WantedOrigin::UseOf(name.to_string()))
+    }
+
+    fn inst_var_with_origin(
+        &mut self, name: &str, scheme: &Scheme, loc: Loc, explicit: &[Ty], origin: super::WantedOrigin,
+    ) -> (Core, Ty) {
+        let mut args: Vec<Ty> = (0..scheme.nvars)
+            .map(|i| match scheme.names.get(i as usize) {
+                Some(n) if !n.is_empty() => self.metas.fresh_named(self.level, n),
+                _ => self.metas.fresh(self.level),
+            })
+            .collect();
         for (&index, ty) in scheme.visible.iter().zip(explicit) {
             args[index as usize] = ty.clone();
         }
@@ -1090,6 +1111,7 @@ impl Checker {
                 pred: p,
                 ev: ev.clone(),
                 loc,
+                origin: origin.clone(),
             });
             core = Core::App(Box::new(core), Box::new(Core::Var(ev)));
         }
@@ -1098,14 +1120,14 @@ impl Checker {
         loop {
             match self.metas.prune(&ty) {
                 Ty::Qual(ps, body) => {
-                    core = self.apply_dicts(core, ps, loc);
+                    core = self.apply_dicts_with_origin(core, ps, loc, &origin);
                     ty = (*body).clone();
                 }
                 Ty::Forall(ids, ps, body) => {
                     // A polymorphic variable: instantiated at every use.
-                    let args: Vec<Ty> = ids.iter().map(|_| self.meta()).collect();
+                    let args = self.metas.instantiate_bound(&ids, self.level);
                     let ps: Vec<Pred> = ps.iter().map(|p| super::types::subst_bound_pred(p, &ids, &args)).collect();
-                    core = self.apply_dicts(core, ps, loc);
+                    core = self.apply_dicts_with_origin(core, ps, loc, &origin);
                     ty = super::types::subst_bound(&body, &ids, &args);
                 }
                 _ => break,
@@ -1115,10 +1137,16 @@ impl Checker {
     }
 
     /// Applies a Core expression to the dictionaries of predicates, requesting them as wanted.
-    fn apply_dicts(&mut self, mut core: Core, preds: Vec<Pred>, loc: Loc) -> Core {
+    fn apply_dicts(&mut self, core: Core, preds: Vec<Pred>, loc: Loc) -> Core {
+        self.apply_dicts_with_origin(core, preds, loc, &super::WantedOrigin::Other)
+    }
+
+    fn apply_dicts_with_origin(
+        &mut self, mut core: Core, preds: Vec<Pred>, loc: Loc, origin: &super::WantedOrigin,
+    ) -> Core {
         for p in preds {
             let ev = self.fresh_name("d");
-            self.wanted.push(Wanted { pred: p, ev: ev.clone(), loc });
+            self.wanted.push(Wanted { pred: p, ev: ev.clone(), loc, origin: origin.clone() });
             core = Core::App(Box::new(core), Box::new(Core::Var(ev)));
         }
         core
@@ -1128,7 +1156,7 @@ impl Checker {
         let key = self.resolve_key(&qkey(op));
         let scheme = self.lookup_var(&key).ok_or_else(|| super::TcError {
             loc,
-            msg: format!("Variable not in scope: {key}"),
+            msg: format!("Variable not in scope: {}", display_qname_tc(op)),
         })?;
         Ok(self.inst_var(&key, &scheme, loc))
     }
@@ -1136,13 +1164,13 @@ impl Checker {
     fn infer_lit(&mut self, l: &Lit) -> TR<(Core, Ty)> {
         match l {
             Lit::Int(s) => {
-                let (fi, fty) = self.lookup_inst("Base.fromInteger")?;
+                let (fi, fty) = self.lookup_inst_with_origin("Base.fromInteger", super::WantedOrigin::Literal(s.clone()))?;
                 let (arg, res) = split_fun_ty(&fty);
                 self.unify_at(&arg, &Ty::con("GHC.Num.Integer.Integer"))?;
                 Ok((Core::App(Box::new(fi), Box::new(Core::Lit(CLit::Integer(s.clone())))), res))
             }
             Lit::Frac(s) => {
-                let (fr, fty) = self.lookup_inst("Base.fromRational")?;
+                let (fr, fty) = self.lookup_inst_with_origin("Base.fromRational", super::WantedOrigin::Literal(s.clone()))?;
                 let (arg, res) = split_fun_ty(&fty);
                 self.unify_at(&arg, &Ty::apps(Ty::Con(self.resolve_type("Base.Ratio")), vec![Ty::con("GHC.Num.Integer.Integer")]))?;
                 let lit = Core::Prim("ratioLit".into(), vec![Core::Lit(CLit::Frac(s.clone()))]);
@@ -1151,7 +1179,10 @@ impl Checker {
             Lit::Char(c) => Ok((Core::Lit(CLit::Char(*c)), Ty::con("GHC.Types.Char"))),
             Lit::Str(s) if self.overloaded_strings => {
                 // OverloadedStrings: `fromString "s"` at any IsString type.
-                let (fs, fty) = self.lookup_inst("GHC.Internal.Data.String.fromString")?;
+                let (fs, fty) = self.lookup_inst_with_origin(
+                    "GHC.Internal.Data.String.fromString",
+                    super::WantedOrigin::Literal(format!("{s:?}")),
+                )?;
                 let (arg, res) = split_fun_ty(&fty);
                 self.unify_at(&arg, &Ty::list(Ty::con("GHC.Types.Char")))?;
                 Ok((Core::App(Box::new(fs), Box::new(Core::Lit(CLit::Str(s.clone())))), res))
@@ -1167,12 +1198,18 @@ impl Checker {
     /// Looks up a Prelude function and instantiates it (the caller adds the wanteds).
     fn lookup_inst(&mut self, name: &str) -> TR<(Core, Ty)> {
         let name = self.resolve_key(name);
+        let origin = super::WantedOrigin::UseOf(name.clone());
+        self.lookup_inst_with_origin(&name, origin)
+    }
+
+    fn lookup_inst_with_origin(&mut self, name: &str, origin: super::WantedOrigin) -> TR<(Core, Ty)> {
+        let name = self.resolve_key(name);
         let name = name.as_str();
         let scheme = self.lookup_var(name).ok_or_else(|| super::TcError {
             loc: self.loc,
             msg: format!("internal: {name} is not defined in the Prelude"),
         })?;
-        Ok(self.inst_var(name, &scheme, self.loc))
+        Ok(self.inst_var_with_origin(name, &scheme, self.loc, &[], origin))
     }
 
     /// Checks a list of patterns against types, binding their variables.
@@ -1206,7 +1243,7 @@ impl Checker {
         if !matches!(p, Pat::Var(..) | Pat::Wild(_)) {
             match self.metas.prune(ty) {
                 Ty::Forall(ids, preds, body) => {
-                    let args: Vec<Ty> = ids.iter().map(|_| self.meta()).collect();
+                    let args = self.metas.instantiate_bound(&ids, self.level);
                     let inst = super::types::subst_bound(&body, &ids, &args);
                     if preds.is_empty() {
                         return self.check_pat(p, &inst);
@@ -1375,7 +1412,7 @@ impl Checker {
     fn con_pattern_types(&mut self, key: &str, n: usize, ty: &Ty) -> TR<(Vec<Ty>, Vec<CPat>)> {
         let con = self.env.datacons.get(key).cloned().ok_or_else(|| super::TcError {
             loc: self.loc,
-            msg: format!("Data constructor not in scope: {key}"),
+            msg: format!("Data constructor not in scope: {}", super::types::unqualify(key)),
         })?;
         if con.arity != n {
             return self.err(format!(
@@ -1419,10 +1456,7 @@ impl Checker {
         }
         match refined {
             Ok(()) => {}
-            Err(_) => {
-                let (r, t) = (self.show(&cur), self.show(ty));
-                return self.err(format!("Couldn't match expected type ‘{t}’ with actual type ‘{r}’"));
-            }
+            Err(err) => return Err(self.format_unify_error(&cur, ty, err)),
         }
         // A scrutinee type stuck on a family of unknowns (`XRec pass (HsType pass)` in a local
         // function without a signature) is not refined: its equality with the pattern's type
@@ -1438,11 +1472,18 @@ impl Checker {
             self.metas.free_metas(&self.metas.zonk(&a), &mut scrut_metas);
             self.metas.free_metas(&self.metas.zonk(&b), &mut scrut_metas);
         }
-        for v in &vars {
+        for (idx, v) in vars.iter().enumerate() {
             if let Ty::Meta(m) = self.metas.prune(v) {
                 if !scrut_metas.contains(&m) {
-                    self.metas.skolems += 1;
-                    let sk = Ty::Skol(self.metas.skolems, format!("x{}", self.metas.skolems));
+                    let name = con
+                        .scheme
+                        .names
+                        .get(idx)
+                        .filter(|n| !n.is_empty())
+                        .cloned()
+                        .or_else(|| self.metas.names.get(m as usize).and_then(|n| n.clone()))
+                        .unwrap_or_else(|| super::types::gen_name(idx as u32));
+                    let sk = self.metas.fresh_skolem(&name);
                     self.metas.subst[m as usize] = Some(sk);
                 }
             }
@@ -1495,7 +1536,7 @@ impl Checker {
             Lit::Prim(_) => unreachable!("handled above"),
             Lit::Int(s) => {
                 let s = if negative { format!("-{s}") } else { s.clone() };
-                let (fi, fty) = self.lookup_inst("Base.fromInteger")?;
+                let (fi, fty) = self.lookup_inst_with_origin("Base.fromInteger", super::WantedOrigin::Literal(s.clone()))?;
                 let (arg, res) = split_fun_ty(&fty);
                 self.unify_at(&arg, &Ty::con("GHC.Num.Integer.Integer"))?;
                 self.unify_at(&res, ty)?;
@@ -1503,7 +1544,7 @@ impl Checker {
             }
             Lit::Frac(s) => {
                 let s = if negative { format!("-{s}") } else { s.clone() };
-                let (fr, fty) = self.lookup_inst("Base.fromRational")?;
+                let (fr, fty) = self.lookup_inst_with_origin("Base.fromRational", super::WantedOrigin::Literal(s.clone()))?;
                 let (arg, res) = split_fun_ty(&fty);
                 self.unify_at(&arg, &Ty::apps(Ty::Con(self.resolve_type("Base.Ratio")), vec![Ty::con("GHC.Num.Integer.Integer")]))?;
                 self.unify_at(&res, ty)?;
@@ -1515,7 +1556,10 @@ impl Checker {
                 return Ok(CPat::Lit(CLit::Char(*c)));
             }
             Lit::Str(s) if self.overloaded_strings => {
-                let (fs, fty) = self.lookup_inst("GHC.Internal.Data.String.fromString")?;
+                let (fs, fty) = self.lookup_inst_with_origin(
+                    "GHC.Internal.Data.String.fromString",
+                    super::WantedOrigin::Literal(format!("{s:?}")),
+                )?;
                 let (arg, res) = split_fun_ty(&fty);
                 self.unify_at(&arg, &Ty::list(Ty::con("GHC.Types.Char")))?;
                 self.unify_at(&res, ty)?;
@@ -1907,7 +1951,7 @@ impl Checker {
         let key = qkey(con);
         let info = self.env.datacons.get(&key).cloned().ok_or_else(|| super::TcError {
             loc,
-            msg: format!("Data constructor not in scope: {key}"),
+            msg: format!("Data constructor not in scope: {}", display_qname_tc(con)),
         })?;
         // The constructor is instantiated like a plain constructor reference, so its context
         // dictionaries are passed (as wanteds) ahead of the fields, as the wrapper expects.

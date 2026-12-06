@@ -240,7 +240,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
                 dirs.extend(a[2..].split(':').filter(|d| !d.is_empty()).map(PathBuf::from));
             }
             _ if a.starts_with("-X") || a == "-dcore-lint" => o.flags.push(a.to_string()),
-            _ if a.starts_with("-W") || a == "-w" => o.flags.push(a.to_string()),
+            _ if a.starts_with("-W") || a == "-w" || a.starts_with("-fwarn-") || a.starts_with("-fno-warn-") => o.flags.push(a.to_string()),
             _ if a.starts_with("-D") || a.starts_with("-U") => o.flags.push(a.to_string()),
             _ if a.starts_with("-I") && a.len() > 2 => o.flags.push(format!("-I{}", absolute(&a[2..]).display())),
             _ if a.starts_with("-optP") => {

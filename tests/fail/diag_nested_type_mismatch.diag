@@ -1,0 +1,3 @@
+Couldn't match type ‘Int’ with ‘Bool’
+Expected: Maybe Bool
+  Actual: Maybe Int

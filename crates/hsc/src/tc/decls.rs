@@ -137,7 +137,7 @@ impl Checker {
             let mut wanted = Vec::new();
             for p in &actual.ctx {
                 let ev = self.fresh_name("bootw");
-                wanted.push(Wanted { pred: super::types::subst_gen_pred(p, &actual_vars), ev: ev.clone(), loc: self.loc });
+                wanted.push(Wanted { pred: super::types::subst_gen_pred(p, &actual_vars), ev: ev.clone(), loc: self.loc, origin: super::WantedOrigin::Other });
                 body = Core::App(Box::new(body), Box::new(Core::Var(ev)));
             }
             let solved = self.solve(wanted).and_then(|solved| {
@@ -482,14 +482,7 @@ impl Checker {
         self.top_binds_from_evidence(binds);
         let residual = self.default_residual(residual)?;
         if let Some(w) = residual.first() {
-            let p = self.metas_zonk_pred(&w.pred);
-            return Err(TcError {
-                loc: w.loc,
-                msg: format!(
-                    "Ambiguous type variable arising from a use requiring ({})",
-                    self.show_pred(&p)
-                ),
-            });
+            return self.ambiguity_error(w);
         }
 
         // 10. Publish this module's schemes to the global environment.
@@ -1424,7 +1417,7 @@ impl Checker {
             let (actual, preds, _) = tc.metas.instantiate(supplied, tc.level);
             tc.unify_at(&actual, &expected)?;
             let wanted: Vec<_> = preds.into_iter().map(|pred| Wanted {
-                pred, ev: tc.fresh_name("imw"), loc,
+                pred, ev: tc.fresh_name("imw"), loc, origin: super::WantedOrigin::Other,
             }).collect();
             let args: Vec<_> = wanted.iter().map(|w| Core::Var(w.ev.clone())).collect();
             let (evidence, residual) = tc.solve_allowing_unsolved(wanted)?;
@@ -1600,6 +1593,7 @@ impl Checker {
                 pred: p,
                 ev: ev.clone(),
                 loc: id.loc,
+                origin: super::WantedOrigin::Superclass,
             });
             super_vars.push(Core::Var(ev));
         }
@@ -1611,7 +1605,7 @@ impl Checker {
             self.givens.truncate(givens_len);
             return Err(TcError {
                 loc: w.loc,
-                msg: format!("No instance for ({}) arising from the superclasses of an instance declaration", self.show_pred(&p)),
+                msg: format!("No instance for ‘{}’ arising from the superclasses of an instance declaration", self.show_pred(&p)),
             });
         }
 
@@ -1685,7 +1679,7 @@ impl Checker {
                             for p in ds.preds.iter().skip(1) {
                                 let pred = super::types::subst_gen_pred(p, &dargs);
                                 let ev = self.fresh_name("dd");
-                                wanted.push(super::Wanted { pred, ev: ev.clone(), loc: id.loc });
+                                wanted.push(super::Wanted { pred, ev: ev.clone(), loc: id.loc, origin: super::WantedOrigin::UseOf(occ.clone()) });
                                 core = Core::App(Box::new(core), Box::new(Core::Var(ev)));
                             }
                             let solved = self.solve(wanted);

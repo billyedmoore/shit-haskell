@@ -1,3 +1,5 @@
-Couldn't match expected type ‘[a1]’ with actual type ‘[a]’
+Couldn't match type ‘a’ with ‘a1’
+Expected: [a1]
+  Actual: [a]
 In an expression type signature
 In an instance method for ‘f’
