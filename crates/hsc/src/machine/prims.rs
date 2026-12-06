@@ -22,8 +22,8 @@ static SMALL_INTS: [[Word; 2]; SMALL_INT_COUNT] = {
     cells
 };
 
-#[inline]
-fn cached_int(n: i64) -> Option<Word> {
+#[inline(always)]
+pub(super) fn cached_int(n: i64) -> Option<Word> {
     if (SMALL_INT_MIN..=SMALL_INT_MAX).contains(&n) {
         Some(SMALL_INTS[(n - SMALL_INT_MIN) as usize].as_ptr() as Word)
     } else {
@@ -85,13 +85,13 @@ pub(super) fn ordinary_name(name: &str) -> Option<&'static str> {
 
 /// Entry for a name already classified as ordinary. Keep the literal's early return and the
 /// failure flag's lifetime identical to `run`.
-pub(super) fn run_ordinary(m: &mut Machine, id: usize, name: &'static str, nargs: usize) -> Word {
+pub(super) fn run_ordinary(m: &mut Machine, id: usize, known: u8, nargs: usize) -> Word {
+    let name = m.prog.prim_name(id);
     if name == "ratioLit" {
         return force_arg(m, 0).unwrap_or(0);
     }
     m.prim_failed = false;
     // The module that ran this primitive before runs it again, without the others' name matches.
-    let known = m.ordinary_module.get(id).copied().unwrap_or(0);
     if known != 0 {
         if let Some(r) = run_module(m, known, name, nargs) {
             return r;
@@ -102,9 +102,7 @@ pub(super) fn run_ordinary(m: &mut Machine, id: usize, name: &'static str, nargs
     }
     for module in 1..=MODULES {
         if let Some(r) = run_module(m, module, name, nargs) {
-            if let Some(slot) = m.ordinary_module.get_mut(id) {
-                *slot = module;
-            }
+            m.prim_dispatch[id] = super::PrimDispatch::Ordinary(module);
             return r;
         }
         if m.prim_failed {
@@ -156,6 +154,9 @@ pub struct CCall {
 /// A C call primitive by its program-local id (see `CPlan`).
 pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
     m.prim_failed = false;
+    if m.ccall_plans.is_empty() {
+        m.ccall_plans.resize(m.prog.nprims, CPlan::Unknown);
+    }
     match m.ccall_plans[id].clone() {
         CPlan::Dynamic(c) => {
             return super::prims_ffi::generic_dynamic(m, &c.sig, c.ret, c.safe, c.interruptible).unwrap_or(0);

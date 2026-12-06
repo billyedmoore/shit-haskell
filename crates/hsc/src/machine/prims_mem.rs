@@ -5,7 +5,6 @@
 use super::heap::{self, kind, Word};
 use super::prims::{con_value, force_arg, int_value};
 use super::Machine;
-use crate::native::codegen::CHAR;
 
 /// The state-passing answer `(# s, v #)`.
 #[inline]
@@ -53,6 +52,238 @@ fn int_arg(m: &mut Machine, k: usize) -> Option<i64> {
 
 /// The size from which GHC allocates byte arrays pinned (a large object: 3276 bytes on 64 bits).
 const LARGE_BYTES: i64 = 3277;
+
+/// Pre-classified hot memory primitives dispatched directly from `hsc_prim` without `PRIM_SLACK`.
+/// Every `MemOp` manages its own exact allocation/reservation and returns WHNF (or 0 on exception).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemOp {
+    NewMutVar,
+    ReadMutVar,
+    WriteMutVar,
+    NewArray,
+    ReadArray,
+    WriteArray,
+    IndexArray,
+    NewByteArray,
+    IndexWord8Array,
+    ReadWord8Array,
+    WriteWord8Array,
+    IndexCharArray,
+    ReadCharArray,
+    WriteCharArray,
+    IndexIntArray,
+    ReadIntArray,
+    WriteIntArray,
+    SizeofArray,
+    SizeofByteArray,
+    UnsafeFreezeThaw,
+}
+
+#[inline(always)]
+fn force_fast(m: &mut Machine, k: usize) -> Option<Word> {
+    let v = m.args[k];
+    if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+        force_arg(m, k)
+    } else {
+        Some(v)
+    }
+}
+
+#[inline(always)]
+fn int_arg_fast(m: &mut Machine, k: usize) -> Option<i64> {
+    let v = force_fast(m, k)?;
+    Some(m.heap_get(v, 1) as i64)
+}
+
+impl MemOp {
+    pub(super) fn classify(name: &str) -> Option<Self> {
+        Some(match name {
+            "newMutVar#" => Self::NewMutVar,
+            "readMutVar#" => Self::ReadMutVar,
+            "writeMutVar#" => Self::WriteMutVar,
+            "newArray#" => Self::NewArray,
+            "readArray#" => Self::ReadArray,
+            "writeArray#" => Self::WriteArray,
+            "indexArray#" => Self::IndexArray,
+            "newByteArray#" => Self::NewByteArray,
+            "indexWord8Array#" => Self::IndexWord8Array,
+            "readWord8Array#" => Self::ReadWord8Array,
+            "writeWord8Array#" => Self::WriteWord8Array,
+            "indexCharArray#" => Self::IndexCharArray,
+            "readCharArray#" => Self::ReadCharArray,
+            "writeCharArray#" => Self::WriteCharArray,
+            "indexIntArray#" => Self::IndexIntArray,
+            "readIntArray#" => Self::ReadIntArray,
+            "writeIntArray#" => Self::WriteIntArray,
+            "sizeofArray#" | "sizeofMutableArray#" => Self::SizeofArray,
+            "sizeofByteArray#" | "sizeofMutableByteArray#" => Self::SizeofByteArray,
+            "unsafeFreezeArray#" | "unsafeThawArray#" | "unsafeFreezeByteArray#" | "unsafeThawByteArray#" => {
+                Self::UnsafeFreezeThaw
+            }
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    pub(super) fn run(self, m: &mut Machine) -> Word {
+        match self {
+            Self::NewMutVar => {
+                if m.hp + 40 > m.hplim {
+                    m.collect(5);
+                }
+                let v = m.args[0];
+                let r = m.hp;
+                let pair = r + 16;
+                m.hp = pair + 24;
+                m.heap_set(r, heap::header(kind::REF, 1, 0));
+                m.heap_set(r + 8, v);
+                m.heap_set(pair, heap::header(kind::CON, 2, 1));
+                m.heap_set(pair + 8, 0);
+                m.heap_set(pair + 16, r);
+                pair
+            }
+            Self::ReadMutVar => {
+                let Some(r) = force_fast(m, 0) else { return 0 };
+                let v = m.heap_get(r, 1);
+                state_pair_rooted(m, v)
+            }
+            Self::WriteMutVar => {
+                let Some(r) = force_fast(m, 0) else { return 0 };
+                let v = m.args[1];
+                m.heap_write(r, 1, v);
+                unit(m)
+            }
+            Self::NewArray => {
+                let Some(n) = int_arg_fast(m, 0) else { return 0 };
+                let n = n.max(0) as usize;
+                m.reserve_object(1 + n, 4);
+                let a = m.alloc_object(1 + n);
+                let init = m.args[1];
+                m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
+                for i in 0..n {
+                    m.heap_set(a + 8 + 8 * i as Word, init);
+                }
+                state_pair(m, a)
+            }
+            Self::ReadArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let a = m.args[0];
+                let v = m.heap_get(a, 1 + i as usize);
+                state_pair_rooted(m, v)
+            }
+            Self::WriteArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let a = m.args[0];
+                let v = m.args[2];
+                m.heap_write(a, 1 + i as usize, v);
+                unit(m)
+            }
+            Self::IndexArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let a = m.args[0];
+                let v = m.heap_get(a, 1 + i as usize);
+                if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+                    m.force(v).unwrap_or(0)
+                } else {
+                    v
+                }
+            }
+            Self::NewByteArray => {
+                let Some(n) = int_arg_fast(m, 0) else { return 0 };
+                let n = n.max(0) as usize;
+                if n as i64 >= LARGE_BYTES {
+                    let b = m.alloc_pinned_bytes(n, 16, false);
+                    return state_pair_rooted(m, b);
+                }
+                let words = n.div_ceil(8);
+                m.reserve(1 + words + 4);
+                let b = m.alloc(1 + words);
+                m.heap_set(b, heap::header(kind::BYTES, words as u32, n as u32));
+                // SAFETY: `b` has `words` payload words after the header.
+                unsafe { std::ptr::write_bytes((b + 8) as *mut u8, 0, words * 8) };
+                state_pair(m, b)
+            }
+            Self::IndexWord8Array | Self::ReadWord8Array => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                let byte = unsafe { *((b + 8) as *const u8).offset(i as isize) };
+                // `byte` is 0..=255, always a static `SMALL_INTS` cell (zero allocation).
+                let v = int_value(m, byte as i64);
+                if matches!(self, Self::ReadWord8Array) { state_pair(m, v) } else { v }
+            }
+            Self::WriteWord8Array => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                unsafe { *((b + 8) as *mut u8).offset(i as isize) = v as u8 };
+                unit(m)
+            }
+            Self::IndexCharArray | Self::ReadCharArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                let byte = unsafe { *((b + 8) as *const u8).offset(i as isize) };
+                // `byte` is 0..=255, always a static `CHARLIKE` cell (zero allocation).
+                let v = super::prims::char_code_value(m, byte as u32);
+                if matches!(self, Self::ReadCharArray) { state_pair(m, v) } else { v }
+            }
+            Self::WriteCharArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                unsafe { *((b + 8) as *mut u8).offset(i as isize) = v as u8 };
+                unit(m)
+            }
+            Self::IndexIntArray | Self::ReadIntArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                let val = unsafe { (((b + 8) as *const u8).offset((i * 8) as isize) as *const i64).read_unaligned() };
+                if matches!(self, Self::ReadIntArray) {
+                    m.reserve(5);
+                    let v = int_value(m, val);
+                    state_pair(m, v)
+                } else {
+                    int_value(m, val)
+                }
+            }
+            Self::WriteIntArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                unsafe { (((b + 8) as *mut u8).offset((i * 8) as isize) as *mut i64).write_unaligned(v) };
+                unit(m)
+            }
+            Self::SizeofArray => {
+                let Some(a) = force_fast(m, 0) else { return 0 };
+                let n = heap::size_of(m.heap_get(a, 0)) as i64;
+                int_value(m, n)
+            }
+            Self::SizeofByteArray => {
+                let Some(b) = force_fast(m, 0) else { return 0 };
+                let n = (m.heap_get(b, 0) >> 32) as i64;
+                int_value(m, n)
+            }
+            Self::UnsafeFreezeThaw => {
+                let Some(a) = force_fast(m, 0) else { return 0 };
+                state_pair_rooted(m, a)
+            }
+        }
+    }
+}
 
 /// Runs a memory primitive, if `name` is one.
 pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
@@ -369,9 +600,34 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 return Some(0);
             };
             let (src, dst) = (m.args[0], m.args[2]);
-            let vals: Vec<Word> = (0..n.max(0) as usize).map(|i| m.heap_get(src, 1 + so as usize + i)).collect();
-            for (i, v) in vals.into_iter().enumerate() {
-                m.heap_write(dst, 1 + dof as usize + i, v);
+            let count = n.max(0) as usize;
+            let so = so as usize;
+            let dof = dof as usize;
+            if count > 0 {
+                let dst_old = dst.wrapping_sub(m.nursery_lo) >= m.nursery_len;
+                let mut saw_young = false;
+                if src == dst && dof > so {
+                    for i in (0..count).rev() {
+                        let v = m.heap_get(src, 1 + so + i);
+                        // SAFETY: caller ensures indices lie within `dst`.
+                        unsafe { *((dst as *mut Word).add(1 + dof + i)) = v };
+                        if dst_old && v.wrapping_sub(m.nursery_lo) < m.nursery_len {
+                            saw_young = true;
+                        }
+                    }
+                } else {
+                    for i in 0..count {
+                        let v = m.heap_get(src, 1 + so + i);
+                        // SAFETY: caller ensures indices lie within `dst`.
+                        unsafe { *((dst as *mut Word).add(1 + dof + i)) = v };
+                        if dst_old && v.wrapping_sub(m.nursery_lo) < m.nursery_len {
+                            saw_young = true;
+                        }
+                    }
+                }
+                if saw_young {
+                    m.remember(dst);
+                }
             }
             unit(m)
         }
@@ -669,10 +925,8 @@ fn element_access(m: &mut Machine, name: &str) -> Option<Word> {
 }
 
 /// A `Char#` object.
+#[inline(always)]
 fn char_object(m: &mut Machine, c: char) -> Word {
-    let p = m.alloc(2);
-    m.heap_set(p, heap::header(CHAR, 1, 0));
-    m.heap_set(p + 8, c as Word);
-    p
+    super::prims::char_code_value(m, c as u32)
 }
 

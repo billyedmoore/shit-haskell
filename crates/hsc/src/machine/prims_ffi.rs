@@ -588,7 +588,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let (mb, mo) = addr_arg(m, 1)?;
             let fmt = c_string(raw(fb, fo));
             let msg = c_string(raw(mb, mo));
-            let prog = m.prog_name.clone();
+            let prog = m.prog_name().to_owned();
             eprintln!("{}: {}", prog, fmt.replacen("%s", &msg, 1));
             let u = unit(m);
             state_pair(m, u)
@@ -612,9 +612,10 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             // typechecker boxes again by the declared result type.
             let v = force_arg(m, 0)?;
             let given = unbox(m, v)?;
-            let stored = m.named.get(name).copied().unwrap_or(0);
+            let named = m.named.get_or_insert_with(std::collections::HashMap::new);
+            let stored = named.get(name).copied().unwrap_or(0);
             let result = if stored == 0 {
-                m.named.insert(name.to_string(), given);
+                named.insert(name.to_string(), given);
                 given
             } else {
                 stored

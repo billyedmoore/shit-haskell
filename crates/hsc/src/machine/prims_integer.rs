@@ -174,6 +174,26 @@ unsafe fn limbs_of<'a>(bp: Word, len: usize) -> &'a [u64] {
 
 #[inline(always)]
 fn is_value(m: &mut Machine, n: i64) -> Word {
+    if let Some(iv) = super::prims::cached_int(n) {
+        if m.hp + 16 <= m.hplim {
+            let p = m.hp;
+            m.hp += 16;
+            m.heap_set(p, heap::header(kind::CON, 1, CON_IS));
+            m.heap_set(p + 8, iv);
+            return p;
+        }
+        return con1_id(m, CON_IS, iv);
+    }
+    if m.hp + 32 <= m.hplim {
+        let iv = m.hp;
+        let p = iv + 16;
+        m.hp = p + 16;
+        m.heap_set(iv, heap::header(kind::INT, 1, 0));
+        m.heap_set(iv + 8, n as Word);
+        m.heap_set(p, heap::header(kind::CON, 1, CON_IS));
+        m.heap_set(p + 8, iv);
+        return p;
+    }
     m.reserve(4);
     let iv = int_value(m, n);
     con1_id(m, CON_IS, iv)
@@ -568,39 +588,51 @@ fn div_rem_u128_by_u64(hi: u64, lo: u64, d: u64) -> (u64, u64) {
     }
 }
 
-/// Knuth Algorithm D core operating on pre-allocated normalized `un[..a.len()+1]` and `vn[..b.len()]`.
-fn divrem_knuth_core(a: &[u64], b: &[u64], un: &mut [u64], vn: &mut [u64], q: &mut [u64]) {
+/// Knuth Algorithm D core operating on caller-provided (possibly uninitialized) scratch buffers:
+/// `un` needs `>= a.len() + 1` elements, `vn` needs `>= b.len()`, `q` needs `>= a.len() - b.len() + 1`.
+/// Initializes `q[..q_len]` (quotient) and `un[..r_len]` (remainder) with leading zeros stripped,
+/// returning `(q_len, r_len)`.
+fn divrem_knuth_core(
+    a: &[u64],
+    b: &[u64],
+    un: &mut [std::mem::MaybeUninit<u64>],
+    vn: &mut [std::mem::MaybeUninit<u64>],
+    q: &mut [std::mem::MaybeUninit<u64>],
+) -> (usize, usize) {
     let n = b.len();
     let m = a.len() - n;
+    debug_assert!(n >= 2 && un.len() >= a.len() + 1 && vn.len() >= n && q.len() >= m + 1);
+    let up = un.as_mut_ptr().cast::<u64>();
+    let vp = vn.as_mut_ptr().cast::<u64>();
+    let qp = q.as_mut_ptr().cast::<u64>();
     let s = b[n - 1].leading_zeros();
-    if s == 0 {
-        vn[..n].copy_from_slice(b);
-        un[..a.len()].copy_from_slice(a);
-        un[a.len()] = 0;
-    } else {
-        let rs = 64 - s;
-        let mut carry = 0u64;
-        for i in 0..n {
-            let w = b[i];
-            vn[i] = (w << s) | carry;
-            carry = w >> rs;
+    // SAFETY: caller guarantees `un`, `vn`, `q` have the required lengths; every element read
+    // below is initialized first.
+    unsafe {
+        if s == 0 {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), vp, n);
+            std::ptr::copy_nonoverlapping(a.as_ptr(), up, a.len());
+            *up.add(a.len()) = 0;
+        } else {
+            let rs = 64 - s;
+            let mut carry = 0u64;
+            for i in 0..n {
+                let w = *b.get_unchecked(i);
+                *vp.add(i) = (w << s) | carry;
+                carry = w >> rs;
+            }
+            carry = 0;
+            for i in 0..a.len() {
+                let w = *a.get_unchecked(i);
+                *up.add(i) = (w << s) | carry;
+                carry = w >> rs;
+            }
+            *up.add(a.len()) = carry;
         }
-        carry = 0;
-        for i in 0..a.len() {
-            let w = a[i];
-            un[i] = (w << s) | carry;
-            carry = w >> rs;
-        }
-        un[a.len()] = carry;
-    }
-    let top_u64 = vn[n - 1];
-    let top = top_u64 as u128;
-    let next = vn[n - 2] as u128;
-    let vp = vn.as_ptr();
-    let up = un.as_mut_ptr();
-    for j in (0..=m).rev() {
-        // SAFETY: `j + n <= a.len() < un.len()` and `n >= 2`.
-        unsafe {
+        let top_u64 = *vp.add(n - 1);
+        let top = top_u64 as u128;
+        let next = *vp.add(n - 2) as u128;
+        for j in (0..=m).rev() {
             let u_hi = *up.add(j + n);
             let u_lo = *up.add(j + n - 1);
             let (mut qhat, mut rhat) = if u_hi == top_u64 {
@@ -660,14 +692,23 @@ fn divrem_knuth_core(a: &[u64], b: &[u64], un: &mut [u64], vn: &mut [u64], q: &m
                 }
                 *uj.add(n) = (*uj.add(n)).wrapping_add(carry);
             }
-            q[j] = qhat as u64;
+            *qp.add(j) = qhat as u64;
         }
-    }
-    if s != 0 {
-        let rs = 64 - s;
-        for i in 0..n {
-            un[i] = (un[i] >> s) | (un[i + 1] << rs);
+        if s != 0 {
+            let rs = 64 - s;
+            for i in 0..n {
+                *up.add(i) = (*up.add(i) >> s) | (*up.add(i + 1) << rs);
+            }
         }
+        let mut q_len = m + 1;
+        while q_len > 0 && *qp.add(q_len - 1) == 0 {
+            q_len -= 1;
+        }
+        let mut r_len = n;
+        while r_len > 0 && *up.add(r_len - 1) == 0 {
+            r_len -= 1;
+        }
+        (q_len, r_len)
     }
 }
 
@@ -694,26 +735,33 @@ fn divrem_mag64(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
     }
     let n = b.len();
     let m = a.len() - n;
-    let mut q = vec![0u64; m + 1];
-    let mut r = if a.len() + 1 <= 512 {
-        let mut un = [0u64; 512];
-        let mut vn = [0u64; 512];
-        divrem_knuth_core(a, b, &mut un[..a.len() + 1], &mut vn[..n], &mut q);
-        un[..n].to_vec()
+    if a.len() + 1 <= 512 {
+        let mut un = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+        let mut vn = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+        let mut q = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+        let (q_len, r_len) = divrem_knuth_core(a, b, &mut un, &mut vn, &mut q);
+        // SAFETY: `divrem_knuth_core` initialized `q[..q_len]` and `un[..r_len]`.
+        let (qv, rv) = unsafe {
+            (
+                std::slice::from_raw_parts(q.as_ptr().cast::<u64>(), q_len).to_vec(),
+                std::slice::from_raw_parts(un.as_ptr().cast::<u64>(), r_len).to_vec(),
+            )
+        };
+        (qv, rv)
     } else {
-        let mut un = vec![0u64; a.len() + 1];
-        let mut vn = vec![0u64; n];
-        divrem_knuth_core(a, b, &mut un, &mut vn, &mut q);
-        un.truncate(n);
-        un
-    };
-    while q.last() == Some(&0) {
-        q.pop();
+        let mut un = vec![std::mem::MaybeUninit::<u64>::uninit(); a.len() + 1];
+        let mut vn = vec![std::mem::MaybeUninit::<u64>::uninit(); n];
+        let mut q = vec![std::mem::MaybeUninit::<u64>::uninit(); m + 1];
+        let (q_len, r_len) = divrem_knuth_core(a, b, &mut un, &mut vn, &mut q);
+        // SAFETY: `divrem_knuth_core` initialized `q[..q_len]` and `un[..r_len]`.
+        let (qv, rv) = unsafe {
+            (
+                std::slice::from_raw_parts(q.as_ptr().cast::<u64>(), q_len).to_vec(),
+                std::slice::from_raw_parts(un.as_ptr().cast::<u64>(), r_len).to_vec(),
+            )
+        };
+        (qv, rv)
     }
-    while r.last() == Some(&0) {
-        r.pop();
-    }
-    (q, r)
 }
 
 // ----- Direct heap-writing fast paths (zero Rust Vec allocation) --------------------------------
@@ -1074,8 +1122,23 @@ fn op_mul(m: &mut Machine) -> Option<Word> {
             mul_big_by_u64(m, 1, xn != neg, len, xm)
         }
         (IntView::Big { neg: an, bp: abp, len: alen }, IntView::Big { neg: bn, bp: bbp, len: blen }) => {
-            let prod = unsafe { mul_mag64(limbs_of(abp, alen), limbs_of(bbp, blen)) };
-            encode_u64_limbs(m, an != bn, &prod)
+            let total = alen + blen;
+            if total <= 512 {
+                let mut buf = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+                // SAFETY: `total <= 512`; we zero `buf[..total]` before slicing it as `&mut [u64]`,
+                // and no GC occurs while `limbs_of` slices are live.
+                let out = unsafe {
+                    let p = buf.as_mut_ptr().cast::<u64>();
+                    std::ptr::write_bytes(p, 0, total);
+                    let out = std::slice::from_raw_parts_mut(p, total);
+                    mul_mag64_slice(limbs_of(abp, alen), limbs_of(bbp, blen), out);
+                    &*out
+                };
+                encode_u64_limbs(m, an != bn, out)
+            } else {
+                let prod = unsafe { mul_mag64(limbs_of(abp, alen), limbs_of(bbp, blen)) };
+                encode_u64_limbs(m, an != bn, &prod)
+            }
         }
     })
 }
@@ -1120,13 +1183,27 @@ fn op_divop(m: &mut Machine, kind: DivKind) -> Option<Word> {
             let (xn, xm) = small_sign_mag(x);
             let b_limbs = unsafe { limbs_of(bbp, blen) };
             let (q, r) = divrem_mag64(&[xm], b_limbs);
-            finish_divop(m, xn, bn, b_limbs, q, r, kind)
+            finish_divop(m, xn, bn, b_limbs, &q, &r, kind)
         }
         (IntView::Big { neg: an, bp: abp, len: alen }, IntView::Big { neg: bn, bp: bbp, len: blen }) => {
-            let (q, r) = unsafe { divrem_mag64(limbs_of(abp, alen), limbs_of(bbp, blen)) };
-            // Re-read `b_limbs` safely (no GC has happened yet).
-            let b_limbs = unsafe { limbs_of(bbp, blen) };
-            finish_divop(m, an, bn, b_limbs, q, r, kind)
+            let (a_limbs, b_limbs) = unsafe { (limbs_of(abp, alen), limbs_of(bbp, blen)) };
+            if blen >= 2 && alen + 1 <= 512 && cmp_mag64(a_limbs, b_limbs) != Ordering::Less {
+                let mut un = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+                let mut vn = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+                let mut q = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+                let (q_len, r_len) = divrem_knuth_core(a_limbs, b_limbs, &mut un, &mut vn, &mut q);
+                // SAFETY: `q[..q_len]` and `un[..r_len]` are initialized on the Rust stack (GC-safe).
+                let (qs, rs) = unsafe {
+                    (
+                        std::slice::from_raw_parts(q.as_ptr().cast::<u64>(), q_len),
+                        std::slice::from_raw_parts(un.as_ptr().cast::<u64>(), r_len),
+                    )
+                };
+                finish_divop(m, an, bn, b_limbs, qs, rs, kind)
+            } else {
+                let (q, r) = divrem_mag64(a_limbs, b_limbs);
+                finish_divop(m, an, bn, b_limbs, &q, &r, kind)
+            }
         }
     })
 }
@@ -1136,28 +1213,28 @@ fn finish_divop(
     a_neg: bool,
     b_neg: bool,
     b_limbs: &[u64],
-    q: Vec<u64>,
-    r: Vec<u64>,
+    q: &[u64],
+    r: &[u64],
     kind: DivKind,
 ) -> Word {
     let q_neg = a_neg != b_neg;
     match kind {
-        DivKind::Quot => encode_u64_limbs(m, q_neg, &q),
-        DivKind::Rem => encode_u64_limbs(m, a_neg, &r),
+        DivKind::Quot => encode_u64_limbs(m, q_neg, q),
+        DivKind::Rem => encode_u64_limbs(m, a_neg, r),
         DivKind::Div => {
             if !r.is_empty() && q_neg {
-                let q1 = add_mag64(&q, &[1]);
+                let q1 = add_mag64(q, &[1]);
                 encode_u64_limbs(m, true, &q1)
             } else {
-                encode_u64_limbs(m, q_neg, &q)
+                encode_u64_limbs(m, q_neg, q)
             }
         }
         DivKind::Mod => {
             if !r.is_empty() && q_neg {
-                let r1 = sub_mag64(b_limbs, &r);
+                let r1 = sub_mag64(b_limbs, r);
                 encode_u64_limbs(m, b_neg, &r1)
             } else {
-                encode_u64_limbs(m, a_neg, &r)
+                encode_u64_limbs(m, a_neg, r)
             }
         }
     }
@@ -1204,12 +1281,27 @@ fn op_quotrem(m: &mut Machine, is_divmod: bool) -> Option<Word> {
             let (xn, xm) = small_sign_mag(x);
             let b_limbs = unsafe { limbs_of(bbp, blen) };
             let (q, r) = divrem_mag64(&[xm], b_limbs);
-            finish_quotrem(m, xn, bn, b_limbs, q, r, is_divmod)
+            finish_quotrem(m, xn, bn, b_limbs, &q, &r, is_divmod)
         }
         (IntView::Big { neg: an, bp: abp, len: alen }, IntView::Big { neg: bn, bp: bbp, len: blen }) => {
-            let (q, r) = unsafe { divrem_mag64(limbs_of(abp, alen), limbs_of(bbp, blen)) };
-            let b_limbs = unsafe { limbs_of(bbp, blen) };
-            finish_quotrem(m, an, bn, b_limbs, q, r, is_divmod)
+            let (a_limbs, b_limbs) = unsafe { (limbs_of(abp, alen), limbs_of(bbp, blen)) };
+            if blen >= 2 && alen + 1 <= 512 && cmp_mag64(a_limbs, b_limbs) != Ordering::Less {
+                let mut un = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+                let mut vn = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+                let mut q = [std::mem::MaybeUninit::<u64>::uninit(); 512];
+                let (q_len, r_len) = divrem_knuth_core(a_limbs, b_limbs, &mut un, &mut vn, &mut q);
+                // SAFETY: `q[..q_len]` and `un[..r_len]` are initialized on the Rust stack (GC-safe).
+                let (qs, rs) = unsafe {
+                    (
+                        std::slice::from_raw_parts(q.as_ptr().cast::<u64>(), q_len),
+                        std::slice::from_raw_parts(un.as_ptr().cast::<u64>(), r_len),
+                    )
+                };
+                finish_quotrem(m, an, bn, b_limbs, qs, rs, is_divmod)
+            } else {
+                let (q, r) = divrem_mag64(a_limbs, b_limbs);
+                finish_quotrem(m, an, bn, b_limbs, &q, &r, is_divmod)
+            }
         }
     })
 }
@@ -1307,19 +1399,25 @@ fn finish_quotrem(
     a_neg: bool,
     b_neg: bool,
     b_limbs: &[u64],
-    q: Vec<u64>,
-    r: Vec<u64>,
+    q: &[u64],
+    r: &[u64],
     is_divmod: bool,
 ) -> Word {
     let q_neg = a_neg != b_neg;
-    let (q_out_neg, q_limbs, r_out_neg, r_limbs) = if is_divmod && !r.is_empty() && q_neg {
-        (true, add_mag64(&q, &[1]), b_neg, sub_mag64(b_limbs, &r))
+    let (qv, rv) = if is_divmod && !r.is_empty() && q_neg {
+        let q1 = add_mag64(q, &[1]);
+        let r1 = sub_mag64(b_limbs, r);
+        let qv = encode_u64_limbs(m, true, &q1);
+        m.args[0] = qv;
+        let rv = encode_u64_limbs(m, b_neg, &r1);
+        (m.args[0], rv)
     } else {
-        (q_neg, q, a_neg, r)
+        let qv = encode_u64_limbs(m, q_neg, q);
+        m.args[0] = qv;
+        let rv = encode_u64_limbs(m, a_neg, r);
+        (m.args[0], rv)
     };
-    let qv = encode_u64_limbs(m, q_out_neg, &q_limbs);
     m.args[0] = qv;
-    let rv = encode_u64_limbs(m, r_out_neg, &r_limbs);
     m.args[1] = rv;
     m.reserve(3);
     super::prims_num::con_pair(m, m.args[0], m.args[1])

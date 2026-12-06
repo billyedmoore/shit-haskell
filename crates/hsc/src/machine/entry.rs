@@ -152,16 +152,17 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 std::arch::global_asm!(
-    ".section .text.hsc_run_on_stack,\"ax\",@progbits",
+    ".section .text.hsc_call_on_stack,\"ax\",@progbits",
     ".p2align 4",
-    ".globl hsc_run_on_stack",
-    "hsc_run_on_stack:",
+    ".globl hsc_call_on_stack",
+    "hsc_call_on_stack:",
     "push rbp",
     "mov rbp, rsp",
     "mov rsp, rdi",
     "and rsp, -16",
     "mov rdi, rsi",
-    "call rdx",
+    "mov rsi, rdx",
+    "call rcx",
     "mov rsp, rbp",
     "pop rbp",
     "ret",
@@ -169,67 +170,103 @@ std::arch::global_asm!(
 );
 
 #[cfg(all(unix, target_arch = "x86_64"))]
+#[allow(improper_ctypes)]
 extern "C" {
-    fn hsc_run_on_stack(
+    fn hsc_call_on_stack(
         stack_top: usize,
-        table: *const NativeTable,
-        entry: extern "C" fn(*const NativeTable) -> i32,
+        m: *mut Machine,
+        arg: Word,
+        entry: unsafe extern "C" fn(*mut Machine, Word) -> i32,
     ) -> i32;
 }
 
+/// Nested runtime evaluation depth at which thread 1 lazily switches from the OS stack onto a
+/// large `MAP_NORESERVE` C stack (`big_cstack`), avoiding startup `getrlimit`/`mmap`/`mprotect`
+/// syscalls and cold stack page faults for ordinary programs while preserving deep-recursion safety.
 #[cfg(all(unix, target_arch = "x86_64"))]
-extern "C" fn hsc_run_entry(table: *const NativeTable) -> i32 {
-    // SAFETY: `hsc_native_main` passes the table generated for this program.
-    unsafe { run(table) }
-}
+const BIG_CSTACK_DEPTH: usize = 128;
 
 /// Entry point called by the program's `main`.
 #[no_mangle]
 pub extern "C" fn hsc_native_main(table: *const NativeTable) -> i32 {
-    // Nested evaluations from the runtime (a primitive forcing an argument) use the native stack, and
-    // a chain of lazy values can be deep, so the program runs on a large stack, as the interpreter
-    // does. Switching directly to a `MAP_NORESERVE` stack on the main OS thread avoids pthread
-    // creation, signal-mask juggling, and join teardown on every invocation.
-    let mut size: usize = (4 << 30).min(super::heap::address_space_limit() / 4);
     #[cfg(all(unix, target_arch = "x86_64"))]
     {
-        loop {
-            if let Some(stack) = super::conc::CStack::new(size) {
-                // SAFETY: `stack` is a valid mmap'd stack with a guard page at its base, and
-                // `table` points to the program's static `NativeTable`.
-                let status = unsafe { hsc_run_on_stack(stack.top(), table, hsc_run_entry) };
-                // Process exits immediately after `hsc_native_main`; skip munmap.
-                std::mem::forget(stack);
-                return status;
-            }
-            if size <= 64 << 20 {
-                break;
-            }
-            size /= 2;
-        }
+        // SAFETY: `table` points to the program's static `NativeTable`. Thread 1 starts on the OS
+        // stack and lazily switches onto `big_cstack` if nested runtime evaluations reach
+        // `BIG_CSTACK_DEPTH`.
+        return unsafe { run(table) };
     }
-    let t = table as usize;
-    loop {
-        let spawned = std::thread::Builder::new().stack_size(size).spawn(move || {
-            // SAFETY: the object's `main` passes the table generated for this program.
-            unsafe { run(t as *const NativeTable) }
-        });
-        match spawned {
-            Ok(h) => {
-                // This thread only waits: signals go to the program's threads.
-                crate::signals::block_all();
-                return h.join().unwrap_or(1);
+    #[cfg(not(all(unix, target_arch = "x86_64")))]
+    {
+        let mut size: usize = (4 << 30).min(super::heap::address_space_limit() / 4);
+        let t = table as usize;
+        loop {
+            let spawned = std::thread::Builder::new().stack_size(size).spawn(move || {
+                // SAFETY: the object's `main` passes the table generated for this program.
+                unsafe { run(t as *const NativeTable) }
+            });
+            match spawned {
+                Ok(h) => {
+                    // This thread only waits: signals go to the program's threads.
+                    crate::signals::block_all();
+                    return h.join().unwrap_or(1);
+                }
+                Err(e) if size <= 64 << 20 => {
+                    eprintln!("hsc runtime: cannot start the main thread: {e}");
+                    return 1;
+                }
+                Err(_) => size /= 2,
             }
-            Err(e) if size <= 64 << 20 => {
-                eprintln!("hsc runtime: cannot start the main thread: {e}");
-                return 1;
-            }
-            Err(_) => size /= 2,
         }
     }
 }
 
 impl Machine {
+    /// Runs `entry(self, arg)`, lazily switching thread 1 onto `big_cstack` if nested runtime
+    /// evaluation depth reaches `BIG_CSTACK_DEPTH`.
+    #[inline]
+    unsafe fn enter_nested(
+        &mut self,
+        arg: Word,
+        entry: unsafe extern "C" fn(*mut Machine, Word) -> i32,
+    ) -> i32 {
+        #[cfg(all(unix, target_arch = "x86_64"))]
+        if self.resume_stack.len() == BIG_CSTACK_DEPTH && self.tid == 1 && !self.on_big_cstack {
+            return self.enter_on_big_cstack(arg, entry);
+        }
+        entry(self as *mut Machine, arg)
+    }
+
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cold]
+    #[inline(never)]
+    unsafe fn enter_on_big_cstack(
+        &mut self,
+        arg: Word,
+        entry: unsafe extern "C" fn(*mut Machine, Word) -> i32,
+    ) -> i32 {
+        if self.big_cstack.is_none() {
+            let mut size: usize = (4 << 30).min(super::heap::address_space_limit() / 4);
+            loop {
+                if let Some(stack) = super::conc::CStack::new(size) {
+                    self.big_cstack = Some(stack);
+                    break;
+                }
+                if size <= 64 << 20 {
+                    break;
+                }
+                size /= 2;
+            }
+        }
+        let Some(top) = self.big_cstack.as_ref().map(|s| s.top()) else {
+            return entry(self as *mut Machine, arg);
+        };
+        self.on_big_cstack = true;
+        let status = hsc_call_on_stack(top, self as *mut Machine, arg, entry);
+        self.on_big_cstack = false;
+        status
+    }
+
     /// The value of an object, evaluated: a runtime call for a thunk runs it to weak head normal form
     /// on this stack, above the current frame. Returns None when the evaluation raised (the exception
     /// is in `exc`).
@@ -258,7 +295,7 @@ impl Machine {
         // The code that called the runtime resumes after the nested run (see `caf`).
         self.resume_stack.push(self.resume);
         // SAFETY: the entry runs generated code on this machine's stack.
-        let status = unsafe { hsc_enter_eval(self as *mut Machine, v) };
+        let status = unsafe { self.enter_nested(v, hsc_enter_eval) };
         self.resume = self.resume_stack.pop().unwrap_or(0);
         self.args = self.saved_args.pop().unwrap_or([0; ARG_SLOTS]);
         self.sp = outer_sp;
@@ -338,26 +375,57 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
         super::PrimDispatch::Unclassified => m.classify_prim(idx),
         d => d,
     };
-    if let super::PrimDispatch::Conc(op) = dispatch {
-        let r = op.run_fast(mp);
-        // SAFETY: re-derive after possible coroutine switch.
-        unsafe {
-            let m = &mut *mp;
-            m.args[..nargs].fill(0);
-            m.prim_nargs = prev_nargs;
-        }
-        return r;
-    }
-    // A primitive builds its result from several allocations, holding the earlier objects in Rust
-    // locals; a collection between them would move those objects. So the collection happens before
-    // it runs, and the room it needs is reserved then.
-    m.reserve(PRIM_SLACK);
     let r = match dispatch {
-        super::PrimDispatch::Int(op) => op.run(m),
-        super::PrimDispatch::Integer(op) => op.run(m),
-        super::PrimDispatch::Ordinary(name) => super::prims::run_ordinary(m, idx, name, nargs),
-        super::PrimDispatch::CCall => super::prims::run_ccall(m, idx, nargs),
-        super::PrimDispatch::Conc(_) | super::PrimDispatch::Unclassified => unreachable!(),
+        super::PrimDispatch::Conc(op) => {
+            let r = op.run_fast(mp);
+            // SAFETY: re-derive after possible coroutine switch.
+            unsafe {
+                let m = &mut *mp;
+                m.args[..nargs].fill(0);
+                m.prim_nargs = prev_nargs;
+            }
+            return r;
+        }
+        // Fast-path ops manage their own exact allocation/reservation and always return WHNF (or 0).
+        super::PrimDispatch::Int(op) => {
+            let r = op.run(m);
+            unsafe {
+                let m = &mut *mp;
+                m.args[..nargs].fill(0);
+                m.prim_nargs = prev_nargs;
+            }
+            return r;
+        }
+        super::PrimDispatch::Integer(op) => {
+            let r = op.run(m);
+            unsafe {
+                let m = &mut *mp;
+                m.args[..nargs].fill(0);
+                m.prim_nargs = prev_nargs;
+            }
+            return r;
+        }
+        super::PrimDispatch::Mem(op) => {
+            let r = op.run(m);
+            unsafe {
+                let m = &mut *mp;
+                m.args[..nargs].fill(0);
+                m.prim_nargs = prev_nargs;
+            }
+            return r;
+        }
+        super::PrimDispatch::Ordinary(module) => {
+            // A primitive builds its result from several allocations, holding the earlier objects in
+            // Rust locals; a collection between them would move those objects. So the collection
+            // happens before it runs, and the room it needs is reserved then.
+            m.reserve(PRIM_SLACK);
+            super::prims::run_ordinary(m, idx, module, nargs)
+        }
+        super::PrimDispatch::CCall => {
+            m.reserve(PRIM_SLACK);
+            super::prims::run_ccall(m, idx, nargs)
+        }
+        super::PrimDispatch::Unclassified => unreachable!(),
     };
     // SAFETY: re-derive in case the primitive switched coroutines.
     let m = unsafe { &mut *mp };
@@ -564,7 +632,7 @@ impl Machine {
         self.saved_args.push(self.args);
         self.resume_stack.push(self.resume);
         // SAFETY: the entry runs generated code on this machine's stack.
-        let status = unsafe { hsc_enter(self as *mut Machine, f) };
+        let status = unsafe { self.enter_nested(f, hsc_enter) };
         self.resume = self.resume_stack.pop().unwrap_or(0);
         self.args = self.saved_args.pop().unwrap_or([0; super::ARG_SLOTS]);
         self.sp = outer_sp;
