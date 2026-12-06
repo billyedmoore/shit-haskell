@@ -27,10 +27,10 @@ module Data.Text.Internal.Unsafe.Char
 
 import Control.Monad.ST (ST)
 import Data.Text.Internal.Encoding.Utf8
-import GHC.Exts (Char(..), Int(..), chr#, ord#, word2Int#)
+import GHC.Exts (Char(..), Int(..), chr#, int2Word#, ord#, word2Int#)
 import GHC.Word (Word8(..), Word16(..), Word32(..))
 import qualified Data.Text.Array as A
-import Data.Text.Internal.PrimCompat ( word8ToWord#, word16ToWord#, word32ToWord# )
+import Data.Text.Internal.PrimCompat ( word8ToWord#, word16ToWord#, word32ToWord#, wordToWord8# )
 #if defined(ASSERTS)
 import GHC.Stack (HasCallStack)
 #endif
@@ -59,30 +59,31 @@ unsafeWrite ::
     HasCallStack =>
 #endif
     A.MArray s -> Int -> Char -> ST s Int
-unsafeWrite marr i c = case utf8Length c of
-    1 -> do
-        let n0 = intToWord8 (ord c)
-        A.unsafeWrite marr i n0
-        return 1
-    2 -> do
-        let (n0, n1) = ord2 c
-        A.unsafeWrite marr i     n0
-        A.unsafeWrite marr (i+1) n1
-        return 2
-    3 -> do
-        let (n0, n1, n2) = ord3 c
-        A.unsafeWrite marr i     n0
-        A.unsafeWrite marr (i+1) n1
-        A.unsafeWrite marr (i+2) n2
-        return 3
-    _ -> do
-        let (n0, n1, n2, n3) = ord4 c
-        A.unsafeWrite marr i     n0
-        A.unsafeWrite marr (i+1) n1
-        A.unsafeWrite marr (i+2) n2
-        A.unsafeWrite marr (i+3) n3
-        return 4
+unsafeWrite marr i c
+  | n < 0x80 = do
+      A.unsafeWrite marr i (intToWord8 n)
+      return 1
+  | n < 0x800 = do
+      let (n0, n1) = ord2 c
+      A.unsafeWrite marr i     n0
+      A.unsafeWrite marr (i+1) n1
+      return 2
+  | n < 0x10000 = do
+      let (n0, n1, n2) = ord3 c
+      A.unsafeWrite marr i     n0
+      A.unsafeWrite marr (i+1) n1
+      A.unsafeWrite marr (i+2) n2
+      return 3
+  | otherwise = do
+      let (n0, n1, n2, n3) = ord4 c
+      A.unsafeWrite marr i     n0
+      A.unsafeWrite marr (i+1) n1
+      A.unsafeWrite marr (i+2) n2
+      A.unsafeWrite marr (i+3) n3
+      return 4
+  where n = ord c
 {-# INLINE unsafeWrite #-}
 
 intToWord8 :: Int -> Word8
-intToWord8 = fromIntegral
+intToWord8 (I# i#) = W8# (wordToWord8# (int2Word# i#))
+{-# INLINE intToWord8 #-}

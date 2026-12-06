@@ -100,19 +100,26 @@ asks :: MonadReader r m
     => (r -> a) -- ^ The selector function to apply to the environment.
     -> m a
 asks = reader
+{-# INLINE asks #-}
 
 -- ----------------------------------------------------------------------------
 -- The partially applied function type is a simple reader monad
 
 instance MonadReader r ((->) r) where
     ask       = id
+    {-# INLINE ask #-}
     local f m = m . f
+    {-# INLINE local #-}
     reader    = id
+    {-# INLINE reader #-}
 
 instance Monad m => MonadReader r (ReaderT r m) where
     ask = ReaderT.ask
+    {-# INLINE ask #-}
     local = ReaderT.local
+    {-# INLINE local #-}
     reader = ReaderT.reader
+    {-# INLINE reader #-}
 
 -- | @since 2.3
 instance (Monad m, Monoid w) => MonadReader r (CPSRWS.RWST r w s m) where
@@ -144,28 +151,43 @@ instance MonadReader r' m => MonadReader r' (ContT r m) where
 {- | @since 2.2 -}
 instance MonadReader r m => MonadReader r (ExceptT e m) where
     ask   = lift ask
+    {-# INLINE ask #-}
     local = mapExceptT . local
+    {-# INLINE local #-}
     reader = lift . reader
+    {-# INLINE reader #-}
 
 instance MonadReader r m => MonadReader r (IdentityT m) where
     ask   = lift ask
+    {-# INLINE ask #-}
     local = mapIdentityT . local
+    {-# INLINE local #-}
     reader = lift . reader
+    {-# INLINE reader #-}
 
 instance MonadReader r m => MonadReader r (MaybeT m) where
     ask   = lift ask
+    {-# INLINE ask #-}
     local = mapMaybeT . local
+    {-# INLINE local #-}
     reader = lift . reader
+    {-# INLINE reader #-}
 
 instance MonadReader r m => MonadReader r (Lazy.StateT s m) where
     ask   = lift ask
+    {-# INLINE ask #-}
     local = Lazy.mapStateT . local
+    {-# INLINE local #-}
     reader = lift . reader
+    {-# INLINE reader #-}
 
 instance MonadReader r m => MonadReader r (Strict.StateT s m) where
     ask   = lift ask
+    {-# INLINE ask #-}
     local = Strict.mapStateT . local
+    {-# INLINE local #-}
     reader = lift . reader
+    {-# INLINE reader #-}
 
 -- | @since 2.3
 instance (Monoid w, MonadReader r m) => MonadReader r (CPS.WriterT w m) where

@@ -1,3 +1,4 @@
+{-# LANGUAGE MagicHash #-}
 {-# LANGUAGE NoImplicitPrelude #-}
 {-# LANGUAGE Trustworthy #-}
 
@@ -178,31 +179,44 @@ generalCategory = toEnum . GC.generalCategory
 
 -- | Selects the first 128 characters of the Unicode character set,
 -- corresponding to the ASCII character set.
+{-# INLINE isAscii #-}
 isAscii                 :: Char -> Bool
-isAscii c               =  c <  '\x80'
+isAscii (C# c#)         =  isTrue# (ord# c# <# 128#)
 
 -- | Selects the first 256 characters of the Unicode character set,
 -- corresponding to the ISO 8859-1 (Latin-1) character set.
+{-# INLINE isLatin1 #-}
 isLatin1                :: Char -> Bool
-isLatin1 c              =  c <= '\xff'
+isLatin1 (C# c#)        =  isTrue# (ord# c# <=# 255#)
 
 -- | Selects ASCII lower-case letters,
 -- i.e. characters satisfying both 'isAscii' and 'isLower'.
+{-# INLINE isAsciiLower #-}
 isAsciiLower :: Char -> Bool
-isAsciiLower c          =  c >= 'a' && c <= 'z'
+isAsciiLower (C# c#)    =  isTrue# (int2Word# (ord# c# -# 97#) `leWord#` 25##)
 
 -- | Selects ASCII upper-case letters,
 -- i.e. characters satisfying both 'isAscii' and 'isUpper'.
+{-# INLINE isAsciiUpper #-}
 isAsciiUpper :: Char -> Bool
-isAsciiUpper c          =  c >= 'A' && c <= 'Z'
+isAsciiUpper (C# c#)    =  isTrue# (int2Word# (ord# c# -# 65#) `leWord#` 25##)
 
 -- | Selects control characters, which are the non-printing characters of
 -- the Latin-1 subset of Unicode.
+{-# INLINE isControl #-}
 isControl               :: Char -> Bool
 -- Select characters with category 'Control'.
 -- By definition (https://www.unicode.org/reports/tr44/#General_Category_Values)
 -- “a C0 or C1 control code”, i.e. the 0x00-0x1f, 0x7f, and 0x80-0x9f.
-isControl c = case generalCategory c of
+isControl (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then isTrue# (n# <# 32#) || isTrue# (n# ==# 127#)
+     else isControlSlow (C# c#)
+
+{-# NOINLINE isControlSlow #-}
+isControlSlow :: Char -> Bool
+isControlSlow c = case generalCategory c of
         Control -> True
         _       -> False
 
@@ -219,8 +233,17 @@ isControl c = case generalCategory c of
 -- * 'Surrogate'
 -- * 'PrivateUse'
 -- * 'NotAssigned'
+{-# INLINE isPrint #-}
 isPrint                 :: Char -> Bool
-isPrint c = case generalCategory c of
+isPrint (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then isTrue# (int2Word# (n# -# 32#) `leWord#` 94##)
+     else isPrintSlow (C# c#)
+
+{-# NOINLINE isPrintSlow #-}
+isPrintSlow :: Char -> Bool
+isPrintSlow c = case generalCategory c of
         LineSeparator      -> False
         ParagraphSeparator -> False
         Control            -> False
@@ -232,6 +255,7 @@ isPrint c = case generalCategory c of
 
 -- | Returns 'True' for any Unicode space character, and the control
 -- characters @\\t@, @\\n@, @\\r@, @\\f@, @\\v@.
+{-# INLINE isSpace #-}
 isSpace                 :: Char -> Bool
 -- isSpace includes non-breaking space
 -- The magic 0x377 isn't really that magical. As of 2014, all the codepoints
@@ -239,11 +263,19 @@ isSpace                 :: Char -> Bool
 -- any new spaces appearing below there. It would probably be best to
 -- use branchless ||, but currently the eqLit transformation will undo that,
 -- so we'll do it like this until there's a way around that.
-isSpace c
-  | uc <= 0x377 = uc == 32 || uc - 0x9 <= 4 || uc == 0xa0
-  | otherwise = generalCategory c == Space
-  where
-    uc = fromIntegral (ord c) :: Word
+isSpace (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <=# 0x377#)
+     then isTrue# (n# ==# 32#)
+          || isTrue# (int2Word# (n# -# 9#) `leWord#` 4##)
+          || isTrue# (n# ==# 0xa0#)
+     else isSpaceSlow (C# c#)
+
+{-# NOINLINE isSpaceSlow #-}
+isSpaceSlow :: Char -> Bool
+isSpaceSlow c = case generalCategory c of
+        Space -> True
+        _     -> False
 
 -- | Selects upper-case or title-case alphabetic Unicode characters (letters).
 -- Title case is used by a small number of letter ligatures like the
@@ -259,8 +291,17 @@ isSpace c
 -- @\'ǅ\'@ (@U+01C5@ Latin capital letter d with small letter z with caron) or
 -- @\'ᾯ\'@ (@U+1FAF@ Greek capital letter omega with dasia and perispomeni and
 -- prosgegrammeni).
+{-# INLINE isUpper #-}
 isUpper                 :: Char -> Bool
-isUpper c = case generalCategory c of
+isUpper (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then isTrue# (int2Word# (n# -# 65#) `leWord#` 25##)
+     else isUpperSlow (C# c#)
+
+{-# NOINLINE isUpperSlow #-}
+isUpperSlow :: Char -> Bool
+isUpperSlow c = case generalCategory c of
         UppercaseLetter -> True
         TitlecaseLetter -> True
         _               -> False
@@ -291,15 +332,24 @@ isUpperCase = DCP.isUppercase
 -- characters with the 'GeneralCategory' 'LowercaseLetter'.
 --
 -- See 'isLowerCase' for a more intuitive predicate.
+{-# INLINE isLower #-}
 isLower                 :: Char -> Bool
-isLower c = case generalCategory c of
+isLower (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then isTrue# (int2Word# (n# -# 97#) `leWord#` 25##)
+     else isLowerSlow (C# c#)
+
+{-# NOINLINE isLowerSlow #-}
+isLowerSlow :: Char -> Bool
+isLowerSlow c = case generalCategory c of
         LowercaseLetter -> True
         _               -> False
 
 -- | Selects lower-case Unicode letter-like characters.
 --
 -- __Note:__ this predicate selects characters with the Unicode property
--- @Lowercase@, which includes letter-like characters such as:
+-- @Lowercase@, which include letter-like characters such as:
 -- @\'ⓐ\'@ (@U+24D0@ circled Latin small letter a) and
 -- @\'ⅳ\'@ (@U+2173@ small Roman numeral four).
 --
@@ -327,8 +377,17 @@ isLowerCase = DCP.isLowercase
 -- <http://www.unicode.org/reports/tr44/tr44-14.html#GC_Values_Table Unicode Character Database>,
 -- part of the Unicode standard. The same document defines what is
 -- and is not a \"Letter\".
+{-# INLINE isAlpha #-}
 isAlpha                 :: Char -> Bool
-isAlpha c = case generalCategory c of
+isAlpha (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then isTrue# (int2Word# ((n# `orI#` 32#) -# 97#) `leWord#` 25##)
+     else isAlphaSlow (C# c#)
+
+{-# NOINLINE isAlphaSlow #-}
+isAlphaSlow :: Char -> Bool
+isAlphaSlow c = case generalCategory c of
         UppercaseLetter -> True
         LowercaseLetter -> True
         TitlecaseLetter -> True
@@ -355,8 +414,18 @@ isAlpha c = case generalCategory c of
 -- * 'DecimalNumber'
 -- * 'LetterNumber'
 -- * 'OtherNumber'
+{-# INLINE isAlphaNum #-}
 isAlphaNum              :: Char -> Bool
-isAlphaNum c = case generalCategory c of
+isAlphaNum (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then isTrue# (int2Word# ((n# `orI#` 32#) -# 97#) `leWord#` 25##)
+          || isTrue# (int2Word# (n# -# 48#) `leWord#` 9##)
+     else isAlphaNumSlow (C# c#)
+
+{-# NOINLINE isAlphaNumSlow #-}
+isAlphaNumSlow :: Char -> Bool
+isAlphaNumSlow c = case generalCategory c of
         UppercaseLetter -> True
         LowercaseLetter -> True
         TitlecaseLetter -> True
@@ -369,8 +438,9 @@ isAlphaNum c = case generalCategory c of
 
 
 -- | Selects ASCII digits, i.e. @\'0\'@..@\'9\'@.
+{-# INLINE isDigit #-}
 isDigit                 :: Char -> Bool
-isDigit c               =  (fromIntegral (ord c - ord '0') :: Word) <= 9
+isDigit (C# c#)         =  isTrue# (int2Word# (ord# c# -# 48#) `leWord#` 9##)
 
 -- We use an addition and an unsigned comparison instead of two signed
 -- comparisons because it's usually faster and puts less strain on branch
@@ -378,15 +448,18 @@ isDigit c               =  (fromIntegral (ord c - ord '0') :: Word) <= 9
 -- that follow up with an actual conversion.
 
 -- | Selects ASCII octal digits, i.e. @\'0\'@..@\'7\'@.
+{-# INLINE isOctDigit #-}
 isOctDigit              :: Char -> Bool
-isOctDigit c            =  (fromIntegral (ord c - ord '0') :: Word) <= 7
+isOctDigit (C# c#)      =  isTrue# (int2Word# (ord# c# -# 48#) `leWord#` 7##)
 
 -- | Selects ASCII hexadecimal digits,
 -- i.e. @\'0\'@..@\'9\'@, @\'a\'@..@\'f\'@, @\'A\'@..@\'F\'@.
+{-# INLINE isHexDigit #-}
 isHexDigit              :: Char -> Bool
-isHexDigit c            =  isDigit c ||
-                           (fromIntegral (ord c - ord 'A')::Word) <= 5 ||
-                           (fromIntegral (ord c - ord 'a')::Word) <= 5
+isHexDigit (C# c#)      =
+  let n# = ord# c#
+  in isTrue# (int2Word# (n# -# 48#) `leWord#` 9##)
+     || isTrue# (int2Word# ((n# `orI#` 32#) -# 97#) `leWord#` 5##)
 
 -- | Selects Unicode punctuation characters, including various kinds
 -- of connectors, brackets and quotes.
@@ -482,13 +555,25 @@ isSymbol c = case generalCategory c of
 -- Any other character is returned unchanged.
 {-# INLINE toUpper #-}
 toUpper                 :: Char -> Char
-toUpper = C.toSimpleUpperCase
+toUpper (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then if isTrue# (int2Word# (n# -# 97#) `leWord#` 25##)
+          then C# (chr# (n# -# 32#))
+          else C# c#
+     else C.toSimpleUpperCase (C# c#)
 
 -- | Convert a letter to the corresponding lower-case letter, if any.
 -- Any other character is returned unchanged.
 {-# INLINE toLower #-}
 toLower                 :: Char -> Char
-toLower = C.toSimpleLowerCase
+toLower (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then if isTrue# (int2Word# (n# -# 65#) `leWord#` 25##)
+          then C# (chr# (n# +# 32#))
+          else C# c#
+     else C.toSimpleLowerCase (C# c#)
 
 -- | Convert a letter to the corresponding title-case or upper-case
 -- letter, if any.  (Title case differs from upper case only for a small

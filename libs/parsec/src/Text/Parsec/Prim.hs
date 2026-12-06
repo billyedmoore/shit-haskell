@@ -247,21 +247,29 @@ instance Functor (Reply s u) where
 
 instance Functor (ParsecT s u m) where
     fmap f p = parsecMap f p
+    {-# INLINE fmap #-}
 
 parsecMap :: (a -> b) -> ParsecT s u m a -> ParsecT s u m b
+{-# INLINE parsecMap #-}
 parsecMap f p
     = ParsecT $ \s cok cerr eok eerr ->
       unParser p s (cok . f) cerr (eok . f) eerr
 
 instance Applicative.Applicative (ParsecT s u m) where
     pure = parserReturn
+    {-# INLINE pure #-}
     (<*>) = ap -- TODO: Can this be optimized?
+    {-# INLINE (<*>) #-}
     p1 *> p2 = p1 `parserBind` const p2
+    {-# INLINE (*>) #-}
     p1 <* p2 = do { x1 <- p1 ; void p2 ; return x1 }
+    {-# INLINE (<*) #-}
 
 instance Applicative.Alternative (ParsecT s u m) where
     empty = mzero
+    {-# INLINE empty #-}
     (<|>) = mplus
+    {-# INLINE (<|>) #-}
 
     -- TODO: https://github.com/haskell/parsec/issues/179
     -- investigate what's wrong with haddock
@@ -271,8 +279,11 @@ instance Applicative.Alternative (ParsecT s u m) where
 
 instance Monad (ParsecT s u m) where
     return = Applicative.pure
+    {-# INLINE return #-}
     p >>= f = parserBind p f
+    {-# INLINE (>>=) #-}
     (>>) = (Applicative.*>)
+    {-# INLINE (>>) #-}
 #if !MIN_VERSION_base(4,13,0)
     fail = Fail.fail
 #endif
@@ -308,6 +319,7 @@ instance (MonadError e m) => MonadError e (ParsecT s u m) where
             runParsecT (h e) s
 
 parserReturn :: a -> ParsecT s u m a
+{-# INLINE parserReturn #-}
 parserReturn x
     = ParsecT $ \s _ _ eok _ ->
       eok x s (unknownError s)
@@ -369,13 +381,16 @@ parserFail msg
 
 instance MonadPlus (ParsecT s u m) where
     mzero = parserZero
+    {-# INLINE mzero #-}
     mplus p1 p2 = parserPlus p1 p2
+    {-# INLINE mplus #-}
 
 -- | @parserZero@ always fails without consuming any input. @parserZero@ is defined
 -- equal to the 'mzero' member of the 'MonadPlus' class and to the 'Control.Applicative.empty' member
 -- of the 'Control.Applicative.Alternative' class.
 
 parserZero :: ParsecT s u m a
+{-# INLINE parserZero #-}
 parserZero
     = ParsecT $ \s _ _ _ eerr ->
       eerr $ unknownError s
@@ -396,6 +411,7 @@ instance MonadTrans (ParsecT s u) where
     lift amb = ParsecT $ \s _ _ eok _ -> do
                a <- amb
                eok a s $ unknownError s
+    {-# INLINE lift #-}
 
 infix  0 <?>
 infixr 1 <|>
@@ -414,6 +430,7 @@ infixr 1 <|>
 
 (<?>) :: (ParsecT s u m a) -> String -> (ParsecT s u m a)
 p <?> msg = label p msg
+{-# INLINE (<?>) #-}
 
 -- | This combinator implements choice. The parser @p \<|> q@ first
 -- applies @p@. If it succeeds, the value of @p@ is returned. If @p@
@@ -429,11 +446,13 @@ p <?> msg = label p msg
 
 (<|>) :: (ParsecT s u m a) -> (ParsecT s u m a) -> (ParsecT s u m a)
 p1 <|> p2 = mplus p1 p2
+{-# INLINE (<|>) #-}
 
 -- | A synonym for @\<?>@, but as a function instead of an operator.
 label :: ParsecT s u m a -> String -> ParsecT s u m a
 label p msg
   = labels p [msg]
+{-# INLINE label #-}
 
 labels :: ParsecT s u m a -> [String] -> ParsecT s u m a
 labels p msgs =
@@ -595,6 +614,7 @@ tokens' showTokens nextposs tts@(tok:toks)
 -- >  identifier  = many1 letter
 
 try :: ParsecT s u m a -> ParsecT s u m a
+{-# INLINE try #-}
 try p =
     ParsecT $ \s cok _ eok eerr ->
     unParser p s cok eerr eok eerr

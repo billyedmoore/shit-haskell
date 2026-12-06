@@ -121,6 +121,7 @@ where @action1@ returns an 'Either' to represent errors.
 -}
 liftEither :: MonadError e m => Either e a -> m a
 liftEither = either throwError pure
+{-# INLINE liftEither #-}
 
 instance MonadError IOException IO where
     throwError = ioError
@@ -137,13 +138,17 @@ instance MonadError () Maybe where
 
 instance MonadError e (Either e) where
     throwError             = Left
+    {-# INLINE throwError #-}
     Left  l `catchError` h = h l
     Right r `catchError` _ = Right r
+    {-# INLINE catchError #-}
 
 {- | @since 2.2 -}
 instance Monad m => MonadError e (ExceptT e m) where
     throwError = ExceptT.throwE
+    {-# INLINE throwError #-}
     catchError = ExceptT.catchE
+    {-# INLINE catchError #-}
 
 -- ---------------------------------------------------------------------------
 -- Instances for other mtl transformers
@@ -153,15 +158,21 @@ instance Monad m => MonadError e (ExceptT e m) where
 
 instance MonadError e m => MonadError e (IdentityT m) where
     throwError = lift . throwError
+    {-# INLINE throwError #-}
     catchError = Identity.liftCatch catchError
+    {-# INLINE catchError #-}
 
 instance MonadError e m => MonadError e (MaybeT m) where
     throwError = lift . throwError
+    {-# INLINE throwError #-}
     catchError = Maybe.liftCatch catchError
+    {-# INLINE catchError #-}
 
 instance MonadError e m => MonadError e (ReaderT r m) where
     throwError = lift . throwError
+    {-# INLINE throwError #-}
     catchError = Reader.liftCatch catchError
+    {-# INLINE catchError #-}
 
 instance (Monoid w, MonadError e m) => MonadError e (LazyRWS.RWST r w s m) where
     throwError = lift . throwError
@@ -173,11 +184,15 @@ instance (Monoid w, MonadError e m) => MonadError e (StrictRWS.RWST r w s m) whe
 
 instance MonadError e m => MonadError e (LazyState.StateT s m) where
     throwError = lift . throwError
+    {-# INLINE throwError #-}
     catchError = LazyState.liftCatch catchError
+    {-# INLINE catchError #-}
 
 instance MonadError e m => MonadError e (StrictState.StateT s m) where
     throwError = lift . throwError
+    {-# INLINE throwError #-}
     catchError = StrictState.liftCatch catchError
+    {-# INLINE catchError #-}
 
 instance (Monoid w, MonadError e m) => MonadError e (LazyWriter.WriterT w m) where
     throwError = lift . throwError

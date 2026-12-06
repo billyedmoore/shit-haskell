@@ -91,6 +91,7 @@ streamLn ::
 #endif
   Text -> Stream Char
 streamLn = stream' True
+{-# INLINE [0] streamLn #-}
 
 -- | Shared implementation of 'stream' and 'streamLn'.
 stream' ::
@@ -103,21 +104,16 @@ stream' addNl (Text arr off len) = Stream next off (betweenSize (len `shiftR` 2)
       maxLen = if addNl then len + 1 else len
       !end = off+len
       next !i
-          | i < end = Yield chr (i + l)
+          | i < end =
+              let !n0 = A.unsafeIndex arr i
+              in if n0 < 0x80
+                 then Yield (unsafeChr8 n0) (i + 1)
+                 else case U8.utf8LengthByLeader n0 of
+                   2 -> Yield (U8.chr2 n0 (A.unsafeIndex arr (i + 1))) (i + 2)
+                   3 -> Yield (U8.chr3 n0 (A.unsafeIndex arr (i + 1)) (A.unsafeIndex arr (i + 2))) (i + 3)
+                   _ -> Yield (U8.chr4 n0 (A.unsafeIndex arr (i + 1)) (A.unsafeIndex arr (i + 2)) (A.unsafeIndex arr (i + 3))) (i + 4)
           | addNl && i == end = Yield '\n' (i + 1)
           | otherwise = Done
-          where
-            n0 = A.unsafeIndex arr i
-            n1 = A.unsafeIndex arr (i + 1)
-            n2 = A.unsafeIndex arr (i + 2)
-            n3 = A.unsafeIndex arr (i + 3)
-
-            l  = U8.utf8LengthByLeader n0
-            chr = case l of
-              1 -> unsafeChr8 n0
-              2 -> U8.chr2 n0 n1
-              3 -> U8.chr3 n0 n1 n2
-              _ -> U8.chr4 n0 n1 n2 n3
 {-# INLINE [0] stream' #-}
 
 -- | /O(n)/ Converts 'Text' into a 'Stream' 'Char', but iterates

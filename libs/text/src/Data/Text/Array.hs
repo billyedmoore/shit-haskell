@@ -150,6 +150,7 @@ getSizeofMArray (MutableByteArray marr) = ST $ \s0# ->
   -- unsafe in the presence of 'shrinkMutableByteArray#' and 'resizeMutableByteArray#'.
   case getSizeofMutableByteArray# marr s0# of
     (# s1#, word8len# #) -> (# s1#, I# word8len# #)
+{-# INLINE getSizeofMArray #-}
 
 #if defined(ASSERTS)
 checkBoundsM :: HasCallStack => MArray s -> Int -> Int -> ST s ()
@@ -189,6 +190,7 @@ empty = runST (new 0 >>= unsafeFreeze)
 -- its result.
 run :: (forall s. ST s (MArray s)) -> Array
 run k = runST (k >>= unsafeFreeze)
+{-# INLINE run #-}
 
 -- | Run an action in the ST monad and return an immutable array of
 -- its result paired with whatever else the action returns.

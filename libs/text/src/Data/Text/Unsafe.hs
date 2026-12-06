@@ -42,15 +42,13 @@ import GHC.IO (unsafeDupablePerformIO)
 -- omits the check for the empty case, so there is an obligation on
 -- the programmer to provide a proof that the 'Text' is non-empty.
 unsafeHead :: Text -> Char
-unsafeHead (Text arr off _len) = case utf8LengthByLeader m0 of
-    1 -> unsafeChr8 m0
-    2 -> chr2 m0 m1
-    3 -> chr3 m0 m1 m2
-    _ -> chr4 m0 m1 m2 m3
-    where m0 = A.unsafeIndex arr off
-          m1 = A.unsafeIndex arr (off+1)
-          m2 = A.unsafeIndex arr (off+2)
-          m3 = A.unsafeIndex arr (off+3)
+unsafeHead (Text arr off _len)
+  | m0 < 0x80 = unsafeChr8 m0
+  | otherwise = case utf8LengthByLeader m0 of
+      2 -> chr2 m0 (A.unsafeIndex arr (off+1))
+      3 -> chr3 m0 (A.unsafeIndex arr (off+1)) (A.unsafeIndex arr (off+2))
+      _ -> chr4 m0 (A.unsafeIndex arr (off+1)) (A.unsafeIndex arr (off+2)) (A.unsafeIndex arr (off+3))
+  where m0 = A.unsafeIndex arr off
 {-# INLINE unsafeHead #-}
 
 -- | /O(1)/ A variant of 'tail' for non-empty 'Text'. 'unsafeTail'
@@ -85,23 +83,21 @@ iterArray ::
   HasCallStack =>
 #endif
   A.Array -> Int -> Iter
-iterArray arr j = Iter chr l
+iterArray arr j
+  | m0 < 0x80 = Iter (unsafeChr8 m0) 1
+  | otherwise = case utf8LengthByLeader m0 of
+      2 -> Iter (chr2 m0 (A.unsafeIndex arr (j+1))) 2
+      3 -> Iter (chr3 m0 (A.unsafeIndex arr (j+1)) (A.unsafeIndex arr (j+2))) 3
+      _ -> Iter (chr4 m0 (A.unsafeIndex arr (j+1)) (A.unsafeIndex arr (j+2)) (A.unsafeIndex arr (j+3))) 4
   where m0 = A.unsafeIndex arr j
-        m1 = A.unsafeIndex arr (j+1)
-        m2 = A.unsafeIndex arr (j+2)
-        m3 = A.unsafeIndex arr (j+3)
-        l = utf8LengthByLeader m0
-        chr = case l of
-            1 -> unsafeChr8 m0
-            2 -> chr2 m0 m1
-            3 -> chr3 m0 m1 m2
-            _ -> chr4 m0 m1 m2 m3
 {-# INLINE iterArray #-}
 
 -- | /O(1)/ Iterate one step through a UTF-8 array, returning the
 -- delta to add to give the next offset to iterate at.
 iter_ :: Text -> Int -> Int
-iter_ (Text arr off _len) i = utf8LengthByLeader m
+iter_ (Text arr off _len) i
+  | m < 0x80  = 1
+  | otherwise = utf8LengthByLeader m
   where m = A.unsafeIndex arr (off+i)
 {-# INLINE iter_ #-}
 

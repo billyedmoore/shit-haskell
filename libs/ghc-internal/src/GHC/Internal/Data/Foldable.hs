@@ -1223,6 +1223,7 @@ concatMap f xs = build (\c n -> foldr (\x b -> foldr c b (f x)) n xs)
 -- >>> and (repeat True)
 -- * Hangs forever *
 and :: Foldable t => t Bool -> Bool
+{-# INLINE and #-}
 and = getAll #. foldMap All
 
 -- | 'or' returns the disjunction of a container of Bools.  For the
@@ -1251,6 +1252,7 @@ and = getAll #. foldMap All
 -- >>> or (repeat False)
 -- * Hangs forever *
 or :: Foldable t => t Bool -> Bool
+{-# INLINE or #-}
 or = getAny #. foldMap Any
 
 -- | Determines whether any element of the structure satisfies the predicate.
@@ -1274,6 +1276,7 @@ or = getAny #. foldMap Any
 -- >>> any (> 3) [0, -1..]
 -- * Hangs forever *
 any :: Foldable t => (a -> Bool) -> t a -> Bool
+{-# INLINE any #-}
 any p = getAny #. foldMap (Any #. p)
 
 -- | Determines whether all elements of the structure satisfy the predicate.
@@ -1297,6 +1300,7 @@ any p = getAny #. foldMap (Any #. p)
 -- >>> all (> 3) [4..]
 -- * Hangs forever *
 all :: Foldable t => (a -> Bool) -> t a -> Bool
+{-# INLINE all #-}
 all p = getAll #. foldMap (All #. p)
 
 -- | The largest element of a non-empty structure with respect to the

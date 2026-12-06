@@ -1697,12 +1697,12 @@ tooLarge _ = error (prel_list_str ++ "!!: index too large")
 negIndex :: HasCallStack => a
 negIndex = error $ prel_list_str ++ "!!: negative index"
 
-{-# INLINABLE (!!) #-}
+{-# INLINE (!!) #-}
 xs !! n
   | n < 0     = negIndex
-  | otherwise = foldr (\x r k -> case k of
-                                   0 -> x
-                                   _ -> r (k-1)) tooLarge xs n
+  | otherwise = indexNonNeg tooLarge xs n
+-- indexNonNeg and its RULES live at the end of this file so HasCallStack
+-- line numbers below (e.g. errorEmptyList) match upstream GHC.
 #endif
 
 -- | List index (subscript) operator, starting from 0. Returns 'Nothing'
@@ -2037,3 +2037,23 @@ errorEmptyList fun =
 
 prel_list_str :: String
 prel_list_str = "Prelude."
+
+#if !defined(USE_REPORT_PRELUDE)
+{-# NOINLINE [0] indexNonNeg #-}
+indexNonNeg :: (Int -> a) -> [a] -> Int -> a
+indexNonNeg err xs0 !n0 = go xs0 n0
+  where
+    go []     !k = err k
+    go (x:xs) !k = case k of
+                     0 -> x
+                     _ -> go xs (k - 1)
+
+{-# RULES
+"indexNonNeg/cons"  [~0] forall err x xs n.
+    indexNonNeg err (x : xs) n = case n of { 0 -> x; _ -> indexNonNeg err xs (n - 1) }
+"indexNonNeg/nil"   [~0] forall err n.
+    indexNonNeg err [] n = err n
+"indexNonNeg/build" [~0] forall err (g :: forall b. (a -> b -> b) -> b -> b) n.
+    indexNonNeg err (build g) n = g (\x r k -> case k of { 0 -> x; _ -> r (k - 1) }) err n
+ #-}
+#endif
