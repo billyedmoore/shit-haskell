@@ -1428,6 +1428,7 @@ impl Conv<'_> {
                     out.push(Decl::TypeFamily {
                         name,
                         params,
+                        result_kind: None,
                         equations: None,
                         abstract_closed: None,
                         data: false,
@@ -1441,6 +1442,7 @@ impl Conv<'_> {
                     out.push(Decl::TypeFamily {
                         name,
                         params,
+                        result_kind: None,
                         equations: None,
                         abstract_closed: None,
                         data: true,
@@ -1578,6 +1580,7 @@ impl Conv<'_> {
                     out.push(Decl::TypeFamily {
                         name,
                         params,
+                        result_kind: None,
                         equations: Some(equations),
                         abstract_closed: None,
                         data: false,
