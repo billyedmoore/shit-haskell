@@ -363,6 +363,61 @@ library
 }
 
 #[test]
+fn solver_cabal_pre34_unqualified_internal_sublib() {
+    let tmp = std::env::temp_dir().join(format!("church-test-unqual-sublib-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let compiler = fake_compiler(false);
+    let boot = boot_stack_with_base();
+    let project = ProjectConfig::default();
+
+    for (ver, pkg, sub) in [("2.4", "mydoc", "xml-light"), ("3.0", "mylib30", "grammar")] {
+        let cabal = format!(
+            "cabal-version: {ver}\nname: {pkg}\nversion: 1.0\nlibrary {sub}\n  build-depends: base >= 4.18\nlibrary\n  build-depends: base >= 4.18, {sub}\n"
+        );
+        let lp = LocalPackage {
+            dir: tmp.join(pkg),
+            cabal_file: tmp.join(format!("{pkg}/{pkg}.cabal")),
+            gpd: parse_cabal(&cabal).unwrap(),
+            cabal_hash: format!("hash-{pkg}"),
+        };
+
+        let plan = solve_install_plan(&SolveRequest {
+            local_packages: &[lp],
+            root_targets: vec![(pkg.into(), CompKey::Lib(None), VersionRange::Any)],
+            project: &project,
+            compiler: &compiler,
+            boot_db: &boot,
+            index: None,
+            dist_dir: &tmp.join("dist"),
+            backend: "native",
+            opt_level: 1,
+            extra_ghc_opts: &[],
+            scope: SolveScope::Main,
+        })
+        .unwrap();
+
+        let pos = |comp: CompKey| {
+            plan.order
+                .iter()
+                .position(|uid| {
+                    let u = &plan.units[uid];
+                    u.pkg_name == pkg && u.comp == comp
+                })
+                .unwrap()
+        };
+        let sub_idx = pos(CompKey::Lib(Some(sub.into())));
+        let main_idx = pos(CompKey::Lib(None));
+        assert!(sub_idx < main_idx, "expected {pkg}:{sub} before {pkg}:lib");
+        let main_uid = &plan.order[main_idx];
+        let sub_uid = &plan.order[sub_idx];
+        assert!(plan.units[main_uid].depends.contains(sub_uid));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn autogen_and_store_hashing_and_cli_and_buildinfo() {
     let gpd = parse_cabal(
         "cabal-version: 3.0\nname: my-app\nversion: 1.4.2\nsynopsis: Demo\nlibrary\n  build-depends: base\n",

@@ -449,7 +449,33 @@ impl<'a> CabalProvider<'a> {
         deps: &[Dependency],
         out: &mut PgMap<SolverPkg, Range<SolverVer>>,
     ) {
+        let gpd_opt = self.get_gpd(pkg, ver).ok().flatten();
+        let allow_unqualified_sublib = gpd_opt.as_ref().is_some_and(|g| {
+            !g.sub_libraries.is_empty()
+                && g.spec_version
+                    .as_ref()
+                    .is_none_or(|sv| *sv < Version::new(vec![3, 4]))
+        });
         for d in deps {
+            // Cabal < 3.4 syntax: internal sublibraries can be listed unqualified in `build-depends`
+            // (e.g. `xml-light` in `pandoc` 2.4, `frontend`/`grammar` in `happy-lib` 3.0).
+            if d.sublibs.is_empty()
+                && allow_unqualified_sublib
+                && d.package != pkg
+                && gpd_opt
+                    .as_ref()
+                    .is_some_and(|g| g.sub_library(&d.package).is_some())
+            {
+                let sub_comp = CompKey::Lib(Some(d.package.clone()));
+                if &sub_comp != comp {
+                    insert_intersect(
+                        out,
+                        SolverPkg::Comp(pkg.to_string(), sub_comp),
+                        Range::exact(SolverVer::real(ver.clone())),
+                    );
+                }
+                continue;
+            }
             let range = if d.package == pkg {
                 // Internal dependency on own library/sublibrary is always pinned to exact same version!
                 Range::exact(SolverVer::real(ver.clone()))
@@ -969,10 +995,22 @@ pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String>
                     .map(|t| t.evaluate(&req.compiler.eval_env, &flags).build_info)
                     .unwrap_or_default(),
             };
+            let allow_unqualified_sublib = !gpd.sub_libraries.is_empty()
+                && gpd
+                    .spec_version
+                    .as_ref()
+                    .is_none_or(|sv| *sv < Version::new(vec![3, 4]));
             for d in &bi.build_depends {
                 if d.sublibs.is_empty() {
-                    let target = (d.package.clone(), CompKey::Lib(None));
-                    if !(d.package == *pkg && matches!(comp, CompKey::Lib(None)))
+                    let target = if allow_unqualified_sublib
+                        && d.package != *pkg
+                        && gpd.sub_library(&d.package).is_some()
+                    {
+                        (pkg.clone(), CompKey::Lib(Some(d.package.clone())))
+                    } else {
+                        (d.package.clone(), CompKey::Lib(None))
+                    };
+                    if !(target.0 == *pkg && target.1 == *comp)
                         && active_set.contains(&target)
                         && !deps.contains(&target)
                     {
