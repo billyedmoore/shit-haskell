@@ -266,7 +266,7 @@ unsafe fn collect_major(
             }
             for &r in roots.iter().chain(extra.iter()) {
                 let old = *r;
-                let new = c.evacuate::<false>(old);
+                let new = c.evacuate::<false, true>(old);
                 if new != old {
                     *r = new;
                 }
@@ -404,11 +404,21 @@ unsafe fn collect_minor_with_workers(
             return (result.words, actual, 0usize);
         }
         let mut c = Copier::new(heap, route, minor, surv, selectors);
-        for &r in roots {
-            let old = *r;
-            let new = c.evacuate::<true>(old);
-            if new != old {
-                *r = new;
+        if direct {
+            for &r in roots {
+                let old = *r;
+                let new = c.evacuate::<true, true>(old);
+                if new != old {
+                    *r = new;
+                }
+            }
+        } else {
+            for &r in roots {
+                let old = *r;
+                let new = c.evacuate::<true, false>(old);
+                if new != old {
+                    *r = new;
+                }
             }
         }
         // The remembered objects are old: what they reach is promoted eagerly. Drain the old
@@ -419,14 +429,21 @@ unsafe fn collect_minor_with_workers(
             0
         } else {
             let old_before_rem = c.heap.old_words() - ((c.old_lim - c.old_free) / 8) as usize;
-            c.force_old = true;
-            for &obj in remembered {
-                let o = obj as *mut Word;
-                if c.scan_object::<true, true>(o, *o, young) {
-                    still_young.push(obj);
+            if c.surv_free == to {
+                for &obj in remembered {
+                    let o = obj as *mut Word;
+                    c.scan_object::<true, true, false>(o, *o, young);
                 }
+                c.scan_old::<true, false>(still_young, young);
+            } else {
+                for &obj in remembered {
+                    let o = obj as *mut Word;
+                    if c.scan_object::<true, true, true>(o, *o, young).1 {
+                        still_young.push(obj);
+                    }
+                }
+                c.scan_old::<true, true>(still_young, young);
             }
-            c.scan_old::<true>(still_young, young);
             let old_after_rem = c.heap.old_words() - ((c.old_lim - c.old_free) / 8) as usize;
             old_after_rem.saturating_sub(old_before_rem)
         };
@@ -477,15 +494,13 @@ struct Copier<'a> {
     flags: *const AtomicU8,
     route: [u8; 16],
     minor: MinorRoute,
+    surv_start: Word,
     surv_free: Word,
     surv_lim: Word,
     /// Where the Cheney scan of the survivor space is (it starts at the space's start).
     surv_scan: Word,
     old_free: Word,
     old_lim: Word,
-    /// Eager promotion: while the fields of an old object are scanned, what they reach goes to
-    /// the old generation, not the survivor space.
-    force_old: bool,
     heap: &'a mut Heap,
     /// Large objects reached whose fields are not scanned yet.
     large_todo: Vec<Word>,
@@ -512,12 +527,12 @@ impl<'a> Copier<'a> {
             flags: heap.region.flags.as_ptr(),
             route,
             minor,
+            surv_start: surv.0,
             surv_free: surv.0,
             surv_lim: surv.1,
             surv_scan: surv.0,
             old_free: heap.old_free,
             old_lim: heap.old_lim,
-            force_old: false,
             heap,
             large_todo: Vec::new(),
             scan_at,
@@ -565,52 +580,86 @@ impl<'a> Copier<'a> {
     /// # Safety
     /// `v` is a valid pointer word; source objects lie wholly in their blocks.
     #[inline(always)]
-    unsafe fn evacuate<const MINOR: bool>(&mut self, v: Word) -> Word {
-        let r = self.route::<MINOR>(v);
+    unsafe fn evacuate<const MINOR: bool, const FORCE_OLD: bool>(&mut self, v: Word) -> Word {
+        let mut r = self.route::<MINOR>(v);
         if r > R_OLD {
             if !MINOR && r < R_NONE {
                 self.keep_in_place(v, r);
             }
             return v;
         }
-        let from = v as *mut Word;
-        let h = *from;
+        let mut from = v as *mut Word;
+        let mut h = *from;
         let k = heap::kind_of(h);
         if k == kind::FORWARD {
             return *from.add(1);
         }
+        let mut ind_origin: *mut Word = std::ptr::null_mut();
         if k == kind::IND {
-            return self.indirection::<MINOR>(v, r, from, h);
-        }
-        if h == SELECTOR_THUNK_HDR {
-            if let Some(new_addr) = self.evacuate_selector::<MINOR>(from) {
+            // Fast path for the common 1-hop IND -> value indirection without an out-of-line call.
+            let next = *from.add(1);
+            if next != v {
+                let nr = self.route::<MINOR>(next);
+                if nr > R_OLD {
+                    if !MINOR && nr < R_NONE {
+                        self.keep_in_place(next, nr);
+                    }
+                    *from = kind::FORWARD as Word;
+                    *from.add(1) = next;
+                    return next;
+                }
+                let nf = next as *mut Word;
+                let nh = *nf;
+                let nk = heap::kind_of(nh);
+                if nk == kind::FORWARD {
+                    let to = *nf.add(1);
+                    *from = kind::FORWARD as Word;
+                    *from.add(1) = to;
+                    return to;
+                }
+                if nk != kind::IND && nh != SELECTOR_THUNK_HDR {
+                    ind_origin = from;
+                    from = nf;
+                    h = nh;
+                    r = nr;
+                } else {
+                    return self.indirection::<MINOR, FORCE_OLD>(v, r, from, h);
+                }
+            }
+        } else if h == SELECTOR_THUNK_HDR {
+            if let Some(new_addr) = self.evacuate_selector::<MINOR, FORCE_OLD>(from) {
                 return new_addr;
             }
         }
-        self.copy_to(r | self.force_old as u8, from, h)
+        let to = self.copy_to::<FORCE_OLD>(r, from, h);
+        if !ind_origin.is_null() {
+            *ind_origin = kind::FORWARD as Word;
+            *ind_origin.add(1) = to;
+        }
+        to
     }
 
     #[inline(always)]
-    unsafe fn copy_object<const MINOR: bool>(&mut self, from: *mut Word, h: Word) -> Word {
+    unsafe fn copy_object<const MINOR: bool, const FORCE_OLD: bool>(&mut self, from: *mut Word, h: Word) -> Word {
         let r = self.route::<MINOR>(from as Word);
         assert!(r <= R_OLD, "internal: copying a non-source object");
-        self.copy_to(r | self.force_old as u8, from, h)
+        self.copy_to::<FORCE_OLD>(r, from, h)
     }
 
     #[inline(always)]
-    unsafe fn copy_to(&mut self, t: u8, from: *mut Word, h: Word) -> Word {
+    unsafe fn copy_to<const FORCE_OLD: bool>(&mut self, r: u8, from: *mut Word, h: Word) -> Word {
         let total = heap::total_words(h);
+        if total > 8 {
+            return self.copy_to_big::<FORCE_OLD>(r, from, total);
+        }
         let bytes = (total as Word) * 8;
-        let at = if t == R_SURV {
+        let at = if !FORCE_OLD && r == R_SURV {
             let at = self.surv_free;
             assert!(at + bytes <= self.surv_lim, "internal: collector out of room");
             self.surv_free = at + bytes;
             at
         } else {
-            if self.old_free + bytes > self.old_lim || total > heap::LARGE_WORDS {
-                if total > heap::LARGE_WORDS {
-                    return self.copy_large(from, total);
-                }
+            if self.old_free + bytes > self.old_lim {
                 self.next_block();
             }
             let at = self.old_free;
@@ -634,8 +683,35 @@ impl<'a> Copier<'a> {
             6 => *(to as *mut [Word; 6]) = *(from as *const [Word; 6]),
             7 => *(to as *mut [Word; 7]) = *(from as *const [Word; 7]),
             8 => *(to as *mut [Word; 8]) = *(from as *const [Word; 8]),
-            _ => std::ptr::copy_nonoverlapping(from, to, total),
+            _ => std::hint::unreachable_unchecked(),
         }
+        *from = kind::FORWARD as Word;
+        *from.add(1) = at;
+        at
+    }
+
+    /// Out-of-line copy path for objects larger than 8 words (including large objects).
+    #[cold]
+    #[inline(never)]
+    unsafe fn copy_to_big<const FORCE_OLD: bool>(&mut self, r: u8, from: *mut Word, total: usize) -> Word {
+        let bytes = (total as Word) * 8;
+        let at = if !FORCE_OLD && r == R_SURV {
+            let at = self.surv_free;
+            assert!(at + bytes <= self.surv_lim, "internal: collector out of room");
+            self.surv_free = at + bytes;
+            at
+        } else {
+            if total > heap::LARGE_WORDS {
+                return self.copy_large(from, total);
+            }
+            if self.old_free + bytes > self.old_lim {
+                self.next_block();
+            }
+            let at = self.old_free;
+            self.old_free = at + bytes;
+            at
+        };
+        std::ptr::copy_nonoverlapping(from, at as *mut Word, total);
         *from = kind::FORWARD as Word;
         *from.add(1) = at;
         at
@@ -681,30 +757,104 @@ impl<'a> Copier<'a> {
         self.large_todo.push(v);
     }
 
-    /// Evacuates the pointer fields of the object at `obj`; answers whether one of them points
-    /// into `young` afterwards.
+    /// Evacuates the pointer fields of the object at `obj`; returns `(total_words, keep_young)`
+    /// where `keep_young` is whether any pointer field points into `young` afterwards.
     #[inline(always)]
-    unsafe fn scan_object<const MINOR: bool, const CHECK_YOUNG: bool>(
+    unsafe fn scan_object<const MINOR: bool, const FORCE_OLD: bool, const CHECK_YOUNG: bool>(
         &mut self,
         obj: *mut Word,
         h: Word,
         young: (Word, Word),
-    ) -> bool {
-        if !MINOR {
-            if let Some((r, notes)) = self.caf.as_mut() {
-                if let Some(code) = notes.fresh(h, obj) {
-                    let r = *r;
-                    self.reach(r, code);
+    ) -> (usize, bool) {
+        let k = heap::kind_of(h);
+        if k == kind::CON {
+            let size = ((h >> 8) & 0xffff) as usize;
+            let raw = ((h >> 24) & 0x7f) as usize;
+            let ptrs = size.saturating_sub(raw);
+            let total = (size + 1).max(2);
+            if ptrs == 2 {
+                let f1 = obj.add(1);
+                let f2 = obj.add(2);
+                let o1 = *f1;
+                let o2 = *f2;
+                let n1 = self.evacuate::<MINOR, FORCE_OLD>(o1);
+                if n1 != o1 {
+                    *f1 = n1;
+                }
+                let n2 = self.evacuate::<MINOR, FORCE_OLD>(o2);
+                if n2 != o2 {
+                    *f2 = n2;
+                }
+                let keep = CHECK_YOUNG
+                    && (n1.wrapping_sub(young.0) < young.1 || n2.wrapping_sub(young.0) < young.1);
+                return (total, keep);
+            }
+            if ptrs == 0 {
+                return (total, false);
+            }
+            if ptrs == 1 {
+                let f1 = obj.add(1);
+                let o1 = *f1;
+                let n1 = self.evacuate::<MINOR, FORCE_OLD>(o1);
+                if n1 != o1 {
+                    *f1 = n1;
+                }
+                let keep = CHECK_YOUNG && n1.wrapping_sub(young.0) < young.1;
+                return (total, keep);
+            }
+            let mut keep = false;
+            for i in 1..=ptrs {
+                let f = obj.add(i);
+                let old = *f;
+                let new = self.evacuate::<MINOR, FORCE_OLD>(old);
+                if new != old {
+                    *f = new;
+                }
+                if CHECK_YOUNG {
+                    keep |= new.wrapping_sub(young.0) < young.1;
                 }
             }
+            return (total, keep);
+        }
+        if k <= kind::CHAR {
+            // INT (2), DOUBLE (3), CHAR (4): no pointer fields, never a CAF carrier.
+            let total = (((h >> 8) & 0xff_ffff) as usize + 1).max(2);
+            return (total, false);
+        }
+        if k == kind::FUN || k == kind::THUNK {
+            if !MINOR {
+                if let Some((r, notes)) = self.caf.as_mut() {
+                    if let Some(code) = notes.fresh(h, obj) {
+                        let r = *r;
+                        self.reach(r, code);
+                    }
+                }
+            }
+            let size = ((h >> 8) & 0xffff) as usize;
+            let raw = ((h >> 24) & 0x7f) as usize;
+            let ptrs = size.saturating_sub(1 + raw);
+            let total = (size + 1).max(2);
+            let mut keep = false;
+            for i in 2..2 + ptrs {
+                let f = obj.add(i);
+                let old = *f;
+                let new = self.evacuate::<MINOR, FORCE_OLD>(old);
+                if new != old {
+                    *f = new;
+                }
+                if CHECK_YOUNG {
+                    keep |= new.wrapping_sub(young.0) < young.1;
+                }
+            }
+            return (total, keep);
         }
         let (first, count) = heap::pointer_fields(h);
+        let total = heap::total_words(h);
         let mut keep = false;
         for i in first..first + count {
             let f = obj.add(i);
-            // The fields not scanned yet point into the sources (or outside them).
             let old = *f;
-            let new = self.evacuate::<MINOR>(old);
+            let new = self.evacuate::<MINOR, FORCE_OLD>(old);
             if new != old {
                 *f = new;
             }
@@ -712,7 +862,7 @@ impl<'a> Copier<'a> {
                 keep |= new.wrapping_sub(young.0) < young.1;
             }
         }
-        keep
+        (total, keep)
     }
 
     /// The code `code` can run: the slots of the globals its table lists and that were not
@@ -724,7 +874,7 @@ impl<'a> Copier<'a> {
         (*r.cafs).reach(code, r.globals, &mut slots);
         for slot in slots {
             let old = *slot;
-            let new = self.evacuate::<false>(old);
+            let new = self.evacuate::<false, true>(old);
             if new != old {
                 *slot = new;
             }
@@ -738,22 +888,30 @@ impl<'a> Copier<'a> {
     unsafe fn scan<const MINOR: bool>(&mut self, still_young: &mut Vec<Word>, young: (Word, Word)) {
         loop {
             let mut progressed = false;
-            self.force_old = false;
-            while self.surv_scan < self.surv_free {
-                progressed = true;
-                let obj = self.surv_scan as *mut Word;
-                let h = *obj;
-                self.scan_object::<MINOR, false>(obj, h, (0, 0));
-                self.surv_scan += (heap::total_words(h) as Word) * 8;
+            if MINOR {
+                while self.surv_scan < self.surv_free {
+                    progressed = true;
+                    let obj = self.surv_scan as *mut Word;
+                    let h = *obj;
+                    let (words, _) = self.scan_object::<true, false, false>(obj, h, (0, 0));
+                    self.surv_scan += (words as Word) * 8;
+                }
             }
             // What old objects reach is promoted.
-            if self.scan_old::<MINOR>(still_young, young) {
+            let old_prog = if !MINOR {
+                self.scan_old::<false, false>(still_young, young)
+            } else if self.surv_free == self.surv_start {
+                self.scan_old::<true, false>(still_young, young)
+            } else {
+                self.scan_old::<true, true>(still_young, young)
+            };
+            if old_prog {
                 progressed = true;
             }
             while let Some(p) = self.large_todo.pop() {
                 progressed = true;
                 let obj = p as *mut Word;
-                if self.scan_object::<MINOR, MINOR>(obj, *obj, young) {
+                if self.scan_object::<MINOR, true, MINOR>(obj, *obj, young).1 {
                     still_young.push(p);
                 }
             }
@@ -763,46 +921,66 @@ impl<'a> Copier<'a> {
         }
     }
 
-    unsafe fn scan_old<const MINOR: bool>(
+    unsafe fn scan_old<const MINOR: bool, const CHECK_YOUNG: bool>(
         &mut self,
         still_young: &mut Vec<Word>,
         young: (Word, Word),
     ) -> bool {
         let mut progressed = false;
-        self.force_old = true;
-        loop {
-            let (i, mut p) = self.scan_at;
-            if i >= self.heap.old.len() {
-                break;
-            }
-            if p == 0 {
-                p = self.heap.region.addr(self.heap.old[i]);
-            }
-            loop {
-                let last = i + 1 == self.heap.old.len();
-                let end = if last {
-                    self.old_free
-                } else {
-                    let b = self.heap.old[i];
-                    self.heap.region.addr(b) + (self.heap.region.used[b as usize] as Word) * 8
-                };
-                if p >= end {
-                    break;
+        let (mut i, mut p0) = self.scan_at;
+        while i < self.heap.old.len() {
+            let mut p = if p0 != 0 {
+                let start = p0;
+                p0 = 0;
+                start
+            } else {
+                self.heap.region.addr(self.heap.old[i])
+            };
+            if i + 1 < self.heap.old.len() {
+                let b = self.heap.old[i];
+                let end = self.heap.region.addr(b) + (self.heap.region.used[b as usize] as Word) * 8;
+                while p < end {
+                    progressed = true;
+                    let obj = p as *mut Word;
+                    let h = *obj;
+                    let (words, keep) = self.scan_object::<MINOR, true, CHECK_YOUNG>(obj, h, young);
+                    if CHECK_YOUNG && keep {
+                        still_young.push(p);
+                    }
+                    p += (words as Word) * 8;
                 }
-                progressed = true;
-                let obj = p as *mut Word;
-                let h = *obj;
-                if self.scan_object::<MINOR, MINOR>(obj, h, young) {
-                    still_young.push(p);
+                i += 1;
+            } else {
+                while i + 1 == self.heap.old.len() && p < self.old_free {
+                    progressed = true;
+                    let obj = p as *mut Word;
+                    let h = *obj;
+                    let (words, keep) = self.scan_object::<MINOR, true, CHECK_YOUNG>(obj, h, young);
+                    if CHECK_YOUNG && keep {
+                        still_young.push(p);
+                    }
+                    p += (words as Word) * 8;
                 }
-                p += (heap::total_words(h) as Word) * 8;
+                if i + 1 == self.heap.old.len() {
+                    self.scan_at = (i, p);
+                    return progressed;
+                }
+                let b = self.heap.old[i];
+                let end = self.heap.region.addr(b) + (self.heap.region.used[b as usize] as Word) * 8;
+                while p < end {
+                    progressed = true;
+                    let obj = p as *mut Word;
+                    let h = *obj;
+                    let (words, keep) = self.scan_object::<MINOR, true, CHECK_YOUNG>(obj, h, young);
+                    if CHECK_YOUNG && keep {
+                        still_young.push(p);
+                    }
+                    p += (words as Word) * 8;
+                }
+                i += 1;
             }
-            if i + 1 == self.heap.old.len() {
-                self.scan_at = (i, p);
-                break;
-            }
-            self.scan_at = (i + 1, 0);
         }
+        self.scan_at = (i, p0);
         progressed
     }
 
@@ -813,7 +991,7 @@ impl<'a> Copier<'a> {
     /// # Safety
     /// As for `evacuate`.
     #[inline(never)]
-    unsafe fn evacuate_selector<const MINOR: bool>(&mut self, from: *mut Word) -> Option<Word> {
+    unsafe fn evacuate_selector<const MINOR: bool, const FORCE_OLD: bool>(&mut self, from: *mut Word) -> Option<Word> {
         let mut cur_ptr = from;
         let mut steps = 0u32;
         for _ in 0..16 {
@@ -882,7 +1060,7 @@ impl<'a> Copier<'a> {
                     ind_ok = true;
                     break;
                 }
-                let new_addr = self.copy_object::<MINOR>(next_ptr, nh);
+                let new_addr = self.copy_object::<MINOR, FORCE_OLD>(next_ptr, nh);
                 *from = kind::FORWARD as Word;
                 *from.add(1) = new_addr;
                 return Some(new_addr);
@@ -893,7 +1071,7 @@ impl<'a> Copier<'a> {
         }
         // Only forward if we resolved at least one selector and stopped cleanly (not at depth 16).
         if steps > 0 && steps < 16 && cur_ptr != from {
-            let new_addr = self.copy_object::<MINOR>(cur_ptr, *cur_ptr);
+            let new_addr = self.copy_object::<MINOR, FORCE_OLD>(cur_ptr, *cur_ptr);
             *from = kind::FORWARD as Word;
             *from.add(1) = new_addr;
             return Some(new_addr);
@@ -915,8 +1093,9 @@ impl<'a> Copier<'a> {
     ///
     /// # Safety
     /// As for `evacuate`.
+    #[cold]
     #[inline(never)]
-    unsafe fn indirection<const MINOR: bool>(
+    unsafe fn indirection<const MINOR: bool, const FORCE_OLD: bool>(
         &mut self,
         origin: Word,
         origin_r: u8,
@@ -928,7 +1107,7 @@ impl<'a> Copier<'a> {
         for _ in 0..16 {
             let next = *from.add(1);
             if next == v || next == origin {
-                return self.copy_to(origin_r | self.force_old as u8, origin_ptr, origin_h);
+                return self.copy_to::<FORCE_OLD>(origin_r, origin_ptr, origin_h);
             }
             let nr = self.route::<MINOR>(next);
             if nr > R_OLD {
@@ -952,17 +1131,17 @@ impl<'a> Copier<'a> {
             from = nf;
             if nk != kind::IND {
                 let to = if nh == SELECTOR_THUNK_HDR {
-                    self.evacuate_selector::<MINOR>(from)
-                        .unwrap_or_else(|| self.copy_to(nr | self.force_old as u8, from, nh))
+                    self.evacuate_selector::<MINOR, FORCE_OLD>(from)
+                        .unwrap_or_else(|| self.copy_to::<FORCE_OLD>(nr, from, nh))
                 } else {
-                    self.copy_to(nr | self.force_old as u8, from, nh)
+                    self.copy_to::<FORCE_OLD>(nr, from, nh)
                 };
                 *origin_ptr = kind::FORWARD as Word;
                 *origin_ptr.add(1) = to;
                 return to;
             }
         }
-        self.copy_to(origin_r | self.force_old as u8, origin_ptr, origin_h)
+        self.copy_to::<FORCE_OLD>(origin_r, origin_ptr, origin_h)
     }
 }
 
