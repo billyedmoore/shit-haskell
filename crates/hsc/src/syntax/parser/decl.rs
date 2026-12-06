@@ -281,7 +281,7 @@ impl Parser {
         args.reverse();
 
         match head {
-            Expr::Var(q, _) if q.qual.is_none() => {
+            Expr::Var(q, _) if q.qual.is_none() && q.name != crate::th::QUASI_QUOTE => {
                 let pats = args
                     .into_iter()
                     .map(|a| self.expr_to_pat(a))

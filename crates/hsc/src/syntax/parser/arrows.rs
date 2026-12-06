@@ -847,7 +847,7 @@ impl UsedVars {
             Expr::AsPat(_, inner, _) | Expr::LazyPat(inner, _) | Expr::BangPat(inner, _) => {
                 self.visit_expr(inner);
             }
-            Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::NameQuote(..) | Expr::Splice(..) => {
+            Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..) | Expr::NameQuote(..) | Expr::Splice(..) => {
                 self.all = true;
             }
             Expr::IPVar(..) | Expr::Con(..) | Expr::Lit(..) | Expr::Wild(_) => {}
@@ -881,6 +881,9 @@ impl UsedVars {
                         self.visit_pat(sub);
                     }
                 }
+            }
+            Pat::Splice(..) => {
+                self.all = true;
             }
             Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) => {}
         }

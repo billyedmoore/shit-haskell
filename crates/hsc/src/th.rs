@@ -11,10 +11,27 @@ use crate::interp::{Runtime, Value};
 use crate::syntax::ast::*;
 use crate::syntax::token::PrimLit;
 
-/// A splice taken out of a module: what it runs, as an expression of type `Q Exp`.
+/// What syntactic category a splice produces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SpliceKind {
+    Exp,
+    Pat,
+    Dec,
+}
+
+/// The AST produced by an expression or pattern splice.
+pub enum SpliceResult {
+    Exp(Expr),
+    Pat(Pat),
+}
+
+/// A splice taken out of a module: what it runs, as an expression of type `Q Exp`, `Q Pat`, or
+/// `Q [Dec]`, together with the local variables in scope at the splice site.
 pub struct Splice {
+    pub kind: SpliceKind,
     pub body: Expr,
     pub loc: Loc,
+    pub locals: Vec<String>,
 }
 
 /// The name the placeholder of the i-th splice has until the splice has run.
@@ -22,10 +39,20 @@ fn placeholder(i: usize) -> String {
     format!("hsc'splice{i}")
 }
 
+/// The action forcing splice `i` (running its Q effects), for a native run.
+fn forcer(i: usize) -> String {
+    format!("hsc'force{i}")
+}
+
 /// The action printing splice `i`'s result, for a native run (see `native_splice_main`).
 fn printer(i: usize) -> String {
     format!("hsc'print{i}")
 }
+
+const RUN_FINALIZERS: &str = "hsc'runFinalizers";
+const RUN_FINALIZERS_IO: &str = "hsc'runFinalizersIO";
+const TOP_DECLS: &str = "hsc'topDecls";
+const PRINT_TOP_DECLS: &str = "hsc'printTopDecls";
 
 /// A qualified name in the Template Haskell library, by module (a `%G:` name, which the renamer
 /// resolves directly, whatever the module imports).
@@ -37,24 +64,28 @@ fn app(f: Expr, a: Expr) -> Expr {
     Expr::App(Box::new(f), Box::new(a))
 }
 
-/// Takes the splices out of a module (those not inside a quotation, which belong to the
-/// quotation), leaving placeholders; quasi-quotations are splices of their quoter.
+/// Takes the expression and pattern splices out of a module (those not inside a quotation, which
+/// belong to the quotation), leaving placeholders; quasi-quotations are splices of their quoter.
 pub fn take_splices(m: &mut Module) -> Vec<Splice> {
     let mut out = Vec::new();
-    walk_decls(&mut m.decls, &mut |e: &mut Expr| take_one(e, &mut out));
+    let mut locals = Vec::new();
+    walk_decls(&mut m.decls, &mut locals, &mut |node, ls| match node {
+        WalkNode::Expr(e) => take_one_expr(e, ls, &mut out),
+        WalkNode::Pat(p) => take_one_pat(p, ls, &mut out),
+    });
     out
 }
 
-fn take_one(e: &mut Expr, out: &mut Vec<Splice>) -> bool {
+fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>) -> bool {
     match e {
         // A quotation's splices are part of it.
-        Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) => true,
+        Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..) => true,
         Expr::Splice(typed, body, loc) => {
             let loc = *loc;
             let inner = std::mem::replace(body.as_mut(), Expr::Wild(loc));
             // `$$e` with `e :: Code Q t`: its expression is `unTypeCode e`.
             let inner = if *typed { app(th_var("GHC.Internal.TH.Syntax", "unTypeCode", loc), inner) } else { inner };
-            out.push(Splice { body: inner, loc });
+            out.push(Splice { kind: SpliceKind::Exp, body: inner, loc, locals: locals.to_vec() });
             *e = Expr::Var(QName::unqual(placeholder(out.len() - 1)), loc);
             true
         }
@@ -68,7 +99,7 @@ fn take_one(e: &mut Expr, out: &mut Vec<Splice>) -> bool {
             let loc = *loc;
             let quote_exp = th_var("GHC.Internal.TH.Quote", "quoteExp", loc);
             let body = app(app(quote_exp, (**quoter).clone()), (**text).clone());
-            out.push(Splice { body, loc });
+            out.push(Splice { kind: SpliceKind::Exp, body, loc, locals: locals.to_vec() });
             *e = Expr::Var(QName::unqual(placeholder(out.len() - 1)), loc);
             true
         }
@@ -76,59 +107,99 @@ fn take_one(e: &mut Expr, out: &mut Vec<Splice>) -> bool {
     }
 }
 
+fn take_one_pat(p: &mut Pat, locals: &[String], out: &mut Vec<Splice>) -> bool {
+    if let Pat::Splice(body, loc) = p {
+        let loc = *loc;
+        let inner = std::mem::replace(body.as_mut(), Expr::Wild(loc));
+        out.push(Splice { kind: SpliceKind::Pat, body: inner, loc, locals: locals.to_vec() });
+        *p = Pat::Var(placeholder(out.len() - 1), loc);
+        return true;
+    }
+    false
+}
+
 /// The function a quasi-quotation `[q|text|]` is parsed as an application of.
 pub const QUASI_QUOTE: &str = "hsc'quasiquote";
 
-/// Puts the expressions the splices produced in place of their placeholders.
-pub fn fill_splices(m: &mut Module, results: &[Expr]) {
+/// Puts the expressions and patterns the splices produced in place of their placeholders.
+pub fn fill_splices(m: &mut Module, results: &[SpliceResult]) {
     // A splice module whose splices contain splices of their own is filled too (the nested
-    // ones): its printers name its own splices, whose placeholders share the names.
-    let mut printers = Vec::new();
+    // ones): its printers/forcers name its own splices, whose placeholders share the names.
+    let mut helpers = Vec::new();
     m.decls.retain(|d| {
-        let keep = !matches!(d, Decl::Fun { name, .. } if name.starts_with("hsc'print"));
-        if !keep {
-            printers.push(d.clone());
+        let is_helper = matches!(
+            d,
+            Decl::Fun { name, .. }
+                if name.starts_with("hsc'print")
+                    || name.starts_with("hsc'force")
+                    || name == RUN_FINALIZERS
+                    || name == RUN_FINALIZERS_IO
+                    || name == TOP_DECLS
+                    || name == PRINT_TOP_DECLS
+        );
+        if is_helper {
+            helpers.push(d.clone());
         }
-        keep
+        !is_helper
     });
     fill_splices_in(m, results);
-    m.decls.extend(printers);
+    m.decls.extend(helpers);
 }
 
-fn fill_splices_in(m: &mut Module, results: &[Expr]) {
-    walk_decls(&mut m.decls, &mut |e: &mut Expr| {
-        if let Expr::Var(q, _) = e {
-            if q.qual.is_none() {
-                if let Some(i) = q.name.strip_prefix("hsc'splice").and_then(|n| n.parse::<usize>().ok()) {
-                    if let Some(r) = results.get(i) {
-                        *e = r.clone();
+fn fill_splices_in(m: &mut Module, results: &[SpliceResult]) {
+    let mut locals = Vec::new();
+    walk_decls(&mut m.decls, &mut locals, &mut |node, _| match node {
+        WalkNode::Expr(e) => {
+            if matches!(e, Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..)) {
+                return true;
+            }
+            if let Expr::Var(q, _) = e {
+                if q.qual.is_none() {
+                    if let Some(i) = q.name.strip_prefix("hsc'splice").and_then(|n| n.parse::<usize>().ok()) {
+                        if let Some(SpliceResult::Exp(r)) = results.get(i) {
+                            *e = r.clone();
+                        }
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        WalkNode::Pat(p) => {
+            if let Pat::Var(name, _) = p {
+                if let Some(i) = name.strip_prefix("hsc'splice").and_then(|n| n.parse::<usize>().ok()) {
+                    if let Some(SpliceResult::Pat(r)) = results.get(i) {
+                        *p = r.clone();
                     }
                     return true;
                 }
             }
+            false
         }
-        false
     });
 }
 
-/// The module the splices of `m` are compiled in: `m`'s imports, and one binding per splice
-/// that runs it (`unsafePerformIO (runQ splice)`, an `Exp`).
+/// The module the expression/pattern splices of `m` are compiled in: `m`'s imports, and one
+/// binding per splice that runs it (`unsafePerformIO (runQ splice)`, an `Exp` or `Pat`).
 pub fn splice_module(m: &Module, splices: &[Splice], name: &str, table: Expr, setup: Expr, file: &str) -> Module {
-    let exp = Type::Con(QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Exp".into() }, m.loc);
-    splice_module_at(m.imports.clone(), Vec::new(), splices, name, exp, table, setup, (file, &m.name))
+    splice_module_at(m.imports.clone(), Vec::new(), splices, name, table, setup, (file, &m.name))
 }
 
 /// The module a batch of declaration splices runs in: the module's name and imports, the
 /// declarations before the splices, and the splices (each a `[Dec]`).
 pub fn decl_splices_module(m: &Module, before: Vec<Decl>, splices: &[Splice], table: Expr, setup: Expr, file: &str) -> Module {
-    let loc = splices.first().map_or(m.loc, |s| s.loc);
-    let decs = Type::List(Box::new(Type::Con(QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Dec".into() }, loc)), loc);
-    splice_module_at(m.imports.clone(), before, splices, &m.name, decs, table, setup, (file, &m.name))
+    splice_module_at(m.imports.clone(), before, splices, &m.name, table, setup, (file, &m.name))
 }
 
 /// The IO action that sets, before a splice runs, the extensions on in the module (for
-/// `isExtEnabled`) and the fixities `reifyFixity` answers from (module, operator, assoc, prec).
-pub fn splice_setup(exts: &[String], fixities: &[(String, String, crate::syntax::ast::Assoc, u8)], loc: Loc) -> Expr {
+/// `isExtEnabled`), the fixities `reifyFixity` answers from, and the scope table `lookupTypeName`
+/// and `lookupValueName` answer from.
+pub fn splice_setup(
+    exts: &[String],
+    fixities: &[(String, String, crate::syntax::ast::Assoc, u8)],
+    lookup_data: &str,
+    loc: Loc,
+) -> Expr {
     let str = |x: &str| Expr::Lit(Lit::Str(x.to_string()), loc);
     let syn = |n: &str| Expr::Con(QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: n.into() }, loc);
     // TH's `Extension` constructors spell some names as GHC's command line does not.
@@ -155,16 +226,18 @@ pub fn splice_setup(exts: &[String], fixities: &[(String, String, crate::syntax:
         loc,
     );
     let write = |var: &str, v: Expr| app(app(th_var("GHC.Internal.IORef", "writeIORef", loc), th_var("GHC.Internal.TH.Syntax", var, loc)), v);
-    app(app(th_var("GHC.Internal.Base", ">>", loc), write("hscExtensions", names)), write("hscFixities", fix))
+    let then = |a: Expr, b: Expr| app(app(th_var("GHC.Internal.Base", ">>", loc), a), b);
+    then(write("hscExtensions", names), then(write("hscFixities", fix), write("hscLookupData", str(lookup_data))))
 }
 
 /// The type names quoted (`''T`) in the splices: the types of other modules `reify` may be asked about.
 pub fn quoted_types(splices: &[&Expr]) -> Vec<QName> {
     let mut out = Vec::new();
+    let mut locals = Vec::new();
     for e in splices {
         let mut e = (*e).clone();
-        walk_expr(&mut e, &mut |x: &mut Expr| {
-            if let Expr::NameQuote(true, q, _) = x {
+        walk_expr(&mut e, &mut locals, &mut |node, _| {
+            if let WalkNode::Expr(Expr::NameQuote(true, q, _)) = node {
                 if !out.contains(q) {
                     out.push(q.clone());
                 }
@@ -175,8 +248,27 @@ pub fn quoted_types(splices: &[&Expr]) -> Vec<QName> {
     out
 }
 
+/// String literals appearing in splice bodies, used to seed `reify` tables for types/constructors
+/// looked up via `lookupTypeName` / `lookupValueName`.
+pub fn splice_string_lits(splices: &[&Expr]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut locals = Vec::new();
+    for e in splices {
+        let mut e = (*e).clone();
+        walk_expr(&mut e, &mut locals, &mut |node, _| {
+            if let WalkNode::Expr(Expr::Lit(Lit::Str(s), _)) = node {
+                if !s.is_empty() && !out.contains(s) {
+                    out.push(s.clone());
+                }
+            }
+            false
+        });
+    }
+    out
+}
+
 /// `at` is the file and module the splices are in, for `location`.
-fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice], name: &str, result: Type, table: Expr, setup: Expr, at: (&str, &str)) -> Module {
+fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice], name: &str, table: Expr, setup: Expr, at: (&str, &str)) -> Module {
     let module_loc = splices.first().map_or(Loc::default(), |s| s.loc);
     let mut decls = before;
     // The reify table and the setup are bound once and shared by the splices (a table can be large).
@@ -189,26 +281,43 @@ fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice],
     decls.push(shared("hsc'setup", setup));
     let table = Expr::Var(QName::unqual("hsc'reifyTable"), module_loc);
     let setup = Expr::Var(QName::unqual("hsc'setup"), module_loc);
+    let mk_io_unit = |loc: Loc| {
+        Type::App(
+            Box::new(Type::Con(QName { qual: Some("%G:GHC.Types".into()), name: "IO".into() }, loc)),
+            Box::new(Type::Con(QName { qual: Some("%G:Builtin".into()), name: "()".into() }, loc)),
+        )
+    };
     for (i, s) in splices.iter().enumerate() {
         let loc = s.loc;
-        // The reify table is set before the splice runs.
-        let set_table = app(app(th_var("GHC.Internal.IORef", "writeIORef", loc), th_var("GHC.Internal.TH.Syntax", "hscReifyTable", loc)), table.clone());
-        let then = || th_var("GHC.Internal.Base", ">>", loc);
+        let result = match s.kind {
+            SpliceKind::Exp => Type::Con(QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Exp".into() }, loc),
+            SpliceKind::Pat => Type::Con(QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Pat".into() }, loc),
+            SpliceKind::Dec => Type::List(Box::new(Type::Con(QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Dec".into() }, loc)), loc),
+        };
+        // The reify table, location, and local variables in scope are set before the splice runs.
+        let write_ref = |var: &str, v: Expr| app(app(th_var("GHC.Internal.IORef", "writeIORef", loc), th_var("GHC.Internal.TH.Syntax", var, loc)), v);
+        let set_table = write_ref("hscReifyTable", table.clone());
+        let then = |a: Expr, b: Expr| app(app(th_var("GHC.Internal.Base", ">>", loc), a), b);
         let str = |x: &str| Expr::Lit(Lit::Str(x.to_string()), loc);
         let pos = Expr::Tuple(vec![Some(lit_int(&loc.line.to_string(), loc)), Some(lit_int(&loc.col.to_string(), loc))], loc);
         let mut here = Expr::Con(QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Loc".into() }, loc);
         for x in [str(at.0), str("main"), str(at.1), pos.clone(), pos] {
             here = app(here, x);
         }
-        let set_loc = app(app(th_var("GHC.Internal.IORef", "writeIORef", loc), th_var("GHC.Internal.TH.Syntax", "hscLocation", loc)), here);
+        let set_loc = write_ref("hscLocation", here);
+        let local_list = Expr::List(s.locals.iter().map(|v| str(v)).collect(), loc);
+        let set_locals = write_ref("hscLocalVars", local_list);
         let run = app(
             th_var("GHC.Internal.IO.Unsafe", "unsafePerformIO", loc),
-            app(
-                app(then(), setup.clone()),
-                app(app(then(), set_table), app(app(then(), set_loc), app(th_var("GHC.Internal.TH.Syntax", "runQ", loc), s.body.clone()))),
+            then(
+                setup.clone(),
+                then(
+                    set_table,
+                    then(set_loc, then(set_locals, app(th_var("GHC.Internal.TH.Syntax", "runQ", loc), s.body.clone()))),
+                ),
             ),
         );
-        let typed = Expr::Sig(Box::new(run), result.clone(), loc);
+        let typed = Expr::Sig(Box::new(run), result, loc);
         decls.push(Decl::Fun {
             name: placeholder(i),
             clauses: vec![Clause {
@@ -219,11 +328,19 @@ fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice],
             }],
             loc,
         });
+        let io_unit = mk_io_unit(loc);
+        let force = app(th_var("GHC.Internal.TH.Syntax", "hscForceSplice", loc), Expr::Var(QName::unqual(placeholder(i)), loc));
+        decls.push(Decl::Fun {
+            name: forcer(i),
+            clauses: vec![Clause {
+                pats: Vec::new(),
+                rhs: Rhs { body: Body::Plain(Expr::Sig(Box::new(force), io_unit.clone(), loc)), wheres: Vec::new() },
+                loc,
+                end: loc,
+            }],
+            loc,
+        });
         // For a native run of the splices: the action printing the result (`hscPrintSplice`).
-        let io_unit = Type::App(
-            Box::new(Type::Con(QName { qual: Some("%G:GHC.Types".into()), name: "IO".into() }, loc)),
-            Box::new(Type::Con(QName { qual: Some("%G:Builtin".into()), name: "()".into() }, loc)),
-        );
         let print = app(th_var("GHC.Internal.TH.Syntax", "hscPrintSplice", loc), Expr::Var(QName::unqual(placeholder(i)), loc));
         decls.push(Decl::Fun {
             name: printer(i),
@@ -236,157 +353,329 @@ fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice],
             loc,
         });
     }
+    let unit = Type::Con(QName { qual: Some("%G:Builtin".into()), name: "()".into() }, module_loc);
+    let io_unit = mk_io_unit(module_loc);
+    let decs_ty = Type::List(Box::new(Type::Con(QName { qual: Some("%G:GHC.Internal.TH.Syntax".into()), name: "Dec".into() }, module_loc)), module_loc);
+    let run_fin_io = th_var("GHC.Internal.TH.Syntax", "hscRunModFinalizers", module_loc);
+    decls.push(shared(
+        RUN_FINALIZERS,
+        Expr::Sig(Box::new(app(th_var("GHC.Internal.IO.Unsafe", "unsafePerformIO", module_loc), run_fin_io.clone())), unit, module_loc),
+    ));
+    decls.push(shared(RUN_FINALIZERS_IO, Expr::Sig(Box::new(run_fin_io), io_unit.clone(), module_loc)));
+    let read_top = app(
+        th_var("GHC.Internal.IORef", "readIORef", module_loc),
+        th_var("GHC.Internal.TH.Syntax", "hscAddedTopDecls", module_loc),
+    );
+    decls.push(shared(
+        TOP_DECLS,
+        Expr::Sig(Box::new(app(th_var("GHC.Internal.IO.Unsafe", "unsafePerformIO", module_loc), read_top)), decs_ty, module_loc),
+    ));
+    decls.push(shared(
+        PRINT_TOP_DECLS,
+        Expr::Sig(Box::new(th_var("GHC.Internal.TH.Syntax", "hscPrintTopDecls", module_loc)), io_unit, module_loc),
+    ));
     Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports, decls, kind_annotations: Vec::new(), loc: module_loc, rules: Vec::new(), inlines: Vec::new() }
 }
 
-// ----- walking the expressions of a module -----------------------------------------------
+// ----- walking the expressions and patterns of a module ----------------------------------
 
-/// Calls `f` on every expression of the declarations, outermost first; `f` answers whether it
-/// has dealt with the expression (its parts are then not visited).
-pub fn walk_decls(ds: &mut [Decl], f: &mut dyn FnMut(&mut Expr) -> bool) {
-    for d in ds {
-        walk_decl(d, f);
+fn push_pat_vars(p: &Pat, out: &mut Vec<String>) {
+    match p {
+        Pat::Var(v, _) => out.push(v.clone()),
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            for x in ps {
+                push_pat_vars(x, out);
+            }
+        }
+        Pat::Rec { fields, .. } => {
+            for (q, fp) in fields {
+                match fp {
+                    Some(x) => push_pat_vars(x, out),
+                    None => out.push(q.name.clone()),
+                }
+            }
+        }
+        Pat::As(v, x, _) => {
+            out.push(v.clone());
+            push_pat_vars(x, out);
+        }
+        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => push_pat_vars(x, out),
+        Pat::OpChain(items, _) => {
+            for it in items {
+                if let PatOpItem::Operand(x) = it {
+                    push_pat_vars(x, out);
+                }
+            }
+        }
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) => {}
     }
 }
 
-fn walk_decl(d: &mut Decl, f: &mut dyn FnMut(&mut Expr) -> bool) {
+fn push_decl_binders(ds: &[Decl], out: &mut Vec<String>) {
+    for d in ds {
+        match d {
+            Decl::Fun { name, .. } => out.push(name.clone()),
+            Decl::PatBind { pat, .. } => push_pat_vars(pat, out),
+            Decl::Many(inner) => push_decl_binders(inner, out),
+            _ => {}
+        }
+    }
+}
+
+enum WalkNode<'a> {
+    Expr(&'a mut Expr),
+    Pat(&'a mut Pat),
+}
+
+/// Calls `f` on every expression and pattern of the declarations, outermost first;
+/// returning `true` skips visiting children.
+fn walk_decls(ds: &mut [Decl], locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+    for d in ds {
+        walk_decl(d, locals, f);
+    }
+}
+
+fn walk_decl(d: &mut Decl, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
     match d {
         Decl::Fun { clauses, .. } => {
             for c in clauses {
-                walk_rhs(&mut c.rhs, f);
+                for p in &mut c.pats {
+                    walk_pat(p, locals, f);
+                }
+                let mark = locals.len();
+                for p in &c.pats {
+                    push_pat_vars(p, locals);
+                }
+                walk_rhs(&mut c.rhs, locals, f);
+                locals.truncate(mark);
             }
         }
-        Decl::PatBind { rhs, .. } => walk_rhs(rhs, f),
-        Decl::IPBind { expr, .. } => walk_expr(expr, f),
-        Decl::Instance(id) => walk_decls(&mut id.decls, f),
-        Decl::Class(cd) => walk_decls(&mut cd.decls, f),
-        Decl::Many(ds) => walk_decls(ds, f),
+        Decl::PatBind { pat, rhs, .. } => {
+            walk_pat(pat, locals, f);
+            walk_rhs(rhs, locals, f);
+        }
+        Decl::IPBind { expr, .. } => walk_expr(expr, locals, f),
+        Decl::Instance(id) => walk_decls(&mut id.decls, locals, f),
+        Decl::Class(cd) => walk_decls(&mut cd.decls, locals, f),
+        Decl::Many(ds) => walk_decls(ds, locals, f),
         _ => {}
     }
 }
 
-fn walk_rhs(r: &mut Rhs, f: &mut dyn FnMut(&mut Expr) -> bool) {
+fn walk_rhs(r: &mut Rhs, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+    let mark = locals.len();
+    push_decl_binders(&r.wheres, locals);
     match &mut r.body {
-        Body::Plain(e) => walk_expr(e, f),
+        Body::Plain(e) => walk_expr(e, locals, f),
         Body::Guarded(alts) => {
             for (gs, e) in alts {
-                walk_stmts(gs, f);
-                walk_expr(e, f);
+                let gmark = locals.len();
+                walk_stmts_in_scope(gs, locals, f);
+                walk_expr(e, locals, f);
+                locals.truncate(gmark);
             }
         }
     }
-    walk_decls(&mut r.wheres, f);
+    walk_decls(&mut r.wheres, locals, f);
+    locals.truncate(mark);
 }
 
-fn walk_stmts(ss: &mut [Stmt], f: &mut dyn FnMut(&mut Expr) -> bool) {
+fn walk_stmts(ss: &mut [Stmt], locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+    let mark = locals.len();
+    walk_stmts_in_scope(ss, locals, f);
+    locals.truncate(mark);
+}
+
+fn walk_stmts_in_scope(ss: &mut [Stmt], locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
     for s in ss {
         match s {
-            Stmt::Bind { expr, .. } | Stmt::Expr { expr, .. } => walk_expr(expr, f),
-            Stmt::Let { decls, .. } => walk_decls(decls, f),
+            Stmt::Bind { pat, expr, .. } => {
+                walk_pat(pat, locals, f);
+                walk_expr(expr, locals, f);
+                push_pat_vars(pat, locals);
+            }
+            Stmt::Expr { expr, .. } => walk_expr(expr, locals, f),
+            Stmt::Let { decls, .. } => {
+                push_decl_binders(decls, locals);
+                walk_decls(decls, locals, f);
+            }
         }
     }
 }
 
-fn walk_expr(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
-    if f(e) {
+fn walk_pat(p: &mut Pat, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+    if f(WalkNode::Pat(p), locals) {
+        return;
+    }
+    match p {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            for x in ps {
+                walk_pat(x, locals, f);
+            }
+        }
+        Pat::Rec { fields, .. } => {
+            for (_, x) in fields {
+                if let Some(x) = x {
+                    walk_pat(x, locals, f);
+                }
+            }
+        }
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) => walk_pat(x, locals, f),
+        Pat::View(e, x, _) => {
+            walk_expr(e, locals, f);
+            walk_pat(x, locals, f);
+        }
+        Pat::OpChain(items, _) => {
+            for it in items {
+                if let PatOpItem::Operand(x) = it {
+                    walk_pat(x, locals, f);
+                }
+            }
+        }
+        Pat::Splice(e, _) => walk_expr(e, locals, f),
+        Pat::Wild(_) | Pat::Var(..) | Pat::Lit(..) | Pat::NegLit(..) => {}
+    }
+}
+
+fn walk_expr(e: &mut Expr, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+    if f(WalkNode::Expr(e), locals) {
         return;
     }
     match e {
         Expr::App(a, b) | Expr::ViewPat(a, b, _) => {
-            walk_expr(a, f);
-            walk_expr(b, f);
+            walk_expr(a, locals, f);
+            walk_expr(b, locals, f);
         }
         Expr::TyApp(a, _, _) | Expr::Sig(a, _, _) | Expr::AsPat(_, a, _) | Expr::LazyPat(a, _) | Expr::BangPat(a, _) => {
-            walk_expr(a, f)
+            walk_expr(a, locals, f)
         }
         Expr::OpChain(items, _) => {
             for it in items {
                 if let OpItem::Operand(x) = it {
-                    walk_expr(x, f);
+                    walk_expr(x, locals, f);
                 }
             }
         }
-        Expr::Lam(_, body, _) => walk_expr(body, f),
+        Expr::Lam(pats, body, _) => {
+            for p in pats.iter_mut() {
+                walk_pat(p, locals, f);
+            }
+            let mark = locals.len();
+            for p in pats.iter() {
+                push_pat_vars(p, locals);
+            }
+            walk_expr(body, locals, f);
+            locals.truncate(mark);
+        }
         Expr::Let(ds, body, _) => {
-            walk_decls(ds, f);
-            walk_expr(body, f);
+            let mark = locals.len();
+            push_decl_binders(ds, locals);
+            walk_decls(ds, locals, f);
+            walk_expr(body, locals, f);
+            locals.truncate(mark);
         }
         Expr::If(a, b, c, _) => {
-            walk_expr(a, f);
-            walk_expr(b, f);
-            walk_expr(c, f);
+            walk_expr(a, locals, f);
+            walk_expr(b, locals, f);
+            walk_expr(c, locals, f);
         }
         Expr::MultiIf(alts, _) => {
             for (gs, x) in alts {
-                walk_stmts(gs, f);
-                walk_expr(x, f);
+                let mark = locals.len();
+                walk_stmts_in_scope(gs, locals, f);
+                walk_expr(x, locals, f);
+                locals.truncate(mark);
             }
         }
         Expr::Case(s, alts, _) => {
-            walk_expr(s, f);
+            walk_expr(s, locals, f);
             for a in alts {
-                walk_rhs(&mut a.rhs, f);
+                walk_pat(&mut a.pat, locals, f);
+                let mark = locals.len();
+                push_pat_vars(&a.pat, locals);
+                walk_rhs(&mut a.rhs, locals, f);
+                locals.truncate(mark);
             }
         }
         Expr::LamCase(alts, _) => {
             for a in alts {
-                walk_rhs(&mut a.rhs, f);
+                walk_pat(&mut a.pat, locals, f);
+                let mark = locals.len();
+                push_pat_vars(&a.pat, locals);
+                walk_rhs(&mut a.rhs, locals, f);
+                locals.truncate(mark);
             }
         }
-        Expr::Do(ss, _) => walk_stmts(ss, f),
+        Expr::Do(ss, _) => walk_stmts(ss, locals, f),
         Expr::Tuple(xs, _) => {
             for x in xs.iter_mut().flatten() {
-                walk_expr(x, f);
+                walk_expr(x, locals, f);
             }
         }
         Expr::List(xs, _) => {
             for x in xs {
-                walk_expr(x, f);
+                walk_expr(x, locals, f);
             }
         }
         Expr::ArithSeq { from, then, to, .. } => {
-            walk_expr(from, f);
+            walk_expr(from, locals, f);
             if let Some(t) = then {
-                walk_expr(t, f);
+                walk_expr(t, locals, f);
             }
             if let Some(t) = to {
-                walk_expr(t, f);
+                walk_expr(t, locals, f);
             }
         }
         Expr::ListComp(body, branches, _) => {
-            walk_expr(body, f);
+            let mark = locals.len();
+            for b in branches.iter() {
+                for s in b {
+                    match s {
+                        Stmt::Bind { pat, .. } => push_pat_vars(pat, locals),
+                        Stmt::Let { decls, .. } => push_decl_binders(decls, locals),
+                        Stmt::Expr { .. } => {}
+                    }
+                }
+            }
+            walk_expr(body, locals, f);
+            locals.truncate(mark);
             for b in branches {
-                walk_stmts(b, f);
+                walk_stmts(b, locals, f);
             }
         }
-        Expr::LeftSection(a, _, _) | Expr::RightSection(_, a, _) => walk_expr(a, f),
+        Expr::LeftSection(a, _, _) | Expr::RightSection(_, a, _) => walk_expr(a, locals, f),
         Expr::RecCon { fields, .. } => {
             for (_, v) in fields {
                 if let Some(v) = v {
-                    walk_expr(v, f);
+                    walk_expr(v, locals, f);
                 }
             }
         }
         Expr::RecUpd(r, fields, _) => {
-            walk_expr(r, f);
+            walk_expr(r, locals, f);
             for (_, v) in fields {
                 if let Some(v) = v {
-                    walk_expr(v, f);
+                    walk_expr(v, locals, f);
                 }
             }
         }
-        Expr::Splice(_, x, _) => walk_expr(x, f),
+        Expr::Splice(_, x, _) => walk_expr(x, locals, f),
         _ => {}
     }
 }
 
-/// Whether a module has splices or quasi-quotations to run.
+/// Whether a module has expression/pattern splices or quasi-quotations to run.
 pub fn has_splices(m: &Module) -> bool {
     let mut m = m.clone();
     let mut found = false;
-    walk_decls(&mut m.decls, &mut |e: &mut Expr| {
+    let mut locals = Vec::new();
+    walk_decls(&mut m.decls, &mut locals, &mut |node, ls| {
         let mut sink = Vec::new();
-        if take_one(e, &mut sink) && !sink.is_empty() {
+        let hit = match node {
+            WalkNode::Expr(e) => take_one_expr(e, ls, &mut sink),
+            WalkNode::Pat(p) => take_one_pat(p, ls, &mut sink),
+        };
+        if hit && !sink.is_empty() {
             found = true;
         }
         found
@@ -396,20 +685,42 @@ pub fn has_splices(m: &Module) -> bool {
 
 // ----- running the splices ---------------------------------------------------------------
 
-/// Runs the splice bindings of a compiled program and converts what each produced (a Template
-/// Haskell `Exp`) to source syntax, also returning their serialised forms for interface recording
-/// when all values are serialisable.
-pub fn run_splices(binds: &[crate::core::TopBind], module: &str, count: usize, locs: Vec<Loc>, pre: Option<String>) -> Result<(Vec<Expr>, Option<Vec<String>>), String> {
+/// Runs the expression/pattern splice bindings of a compiled program, runs any module finalizers
+/// registered by them, and returns the converted splice results, any declarations added via
+/// `addTopDecls`, and serialised forms for interface recording when all values are serialisable
+/// expression splices without `addTopDecls`.
+pub fn run_splices(
+    binds: &[crate::core::TopBind],
+    module: &str,
+    kinds: Vec<SpliceKind>,
+    locs: Vec<Loc>,
+    pre: Option<String>,
+) -> Result<(Vec<SpliceResult>, Vec<Decl>, Option<Vec<String>>), String> {
+    let count = kinds.len();
     let names: Vec<String> = (0..count).map(|i| format!("{module}.{}", placeholder(i))).collect();
+    let fin_name = format!("{module}.{RUN_FINALIZERS}");
+    let top_name = format!("{module}.{TOP_DECLS}");
     let mut roots = names.clone();
+    roots.push(fin_name.clone());
+    roots.push(top_name.clone());
     roots.extend(pre.clone());
     with_runtime(binds, roots, move |rt| {
-        run_pre(rt, pre.as_deref(), locs.first().copied().unwrap_or_default())?;
+        let first_loc = locs.first().copied().unwrap_or_default();
+        run_pre(rt, pre.as_deref(), first_loc)?;
         let mut out = Vec::with_capacity(count);
-        let mut recs: Option<Vec<String>> = Some(Vec::with_capacity(count));
-        for (name, loc) in names.iter().zip(locs) {
+        let mut recs: Option<Vec<String>> = if kinds.iter().all(|k| *k == SpliceKind::Exp) {
+            Some(Vec::with_capacity(count))
+        } else {
+            None
+        };
+        for ((name, kind), loc) in names.iter().zip(kinds).zip(locs) {
             let cell = rt.global(name).ok_or_else(|| format!("internal: splice {name} was not compiled"))?;
-            out.push(Conv { rt, loc }.exp(&cell)?);
+            let conv = Conv { rt, loc };
+            match kind {
+                SpliceKind::Exp => out.push(SpliceResult::Exp(conv.exp(&cell)?)),
+                SpliceKind::Pat => out.push(SpliceResult::Pat(conv.pat(&cell)?)),
+                SpliceKind::Dec => return Err("internal: declaration splice in expression splice batch".into()),
+            }
             if let Some(list) = &mut recs {
                 let mut s = String::new();
                 if serialize_cell(rt, &cell, &mut s).is_ok() {
@@ -419,19 +730,32 @@ pub fn run_splices(binds: &[crate::core::TopBind], module: &str, count: usize, l
                 }
             }
         }
-        Ok((out, recs))
+        let fin_cell = rt.global(&fin_name).ok_or_else(|| format!("internal: {fin_name} was not compiled"))?;
+        Conv { rt, loc: first_loc }.force(&fin_cell)?;
+        let top_cell = rt.global(&top_name).ok_or_else(|| format!("internal: {top_name} was not compiled"))?;
+        let added = Conv { rt, loc: first_loc }.top_decs(&top_cell)?;
+        if !added.is_empty() {
+            recs = None;
+        }
+        Ok((out, added, recs))
     })
 }
 
-/// Runs a batch of declaration splices (the splice bindings of `module`, each a `[Dec]`) and
-/// concatenates the declarations they produced, also returning their serialised forms for
-/// interface recording when all values are serialisable.
+/// Runs a batch of declaration splices (the splice bindings of `module`, each a `[Dec]`), runs
+/// any module finalizers registered by them, and concatenates the declarations they produced
+/// together with any declarations added via `addTopDecls`, also returning serialised forms for
+/// interface recording when all values are serialisable and no `addTopDecls` were emitted.
 pub fn run_decl_splices(binds: &[crate::core::TopBind], module: &str, locs: Vec<Loc>, pre: Option<String>) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
     let names: Vec<String> = (0..locs.len()).map(|i| format!("{module}.{}", placeholder(i))).collect();
+    let fin_name = format!("{module}.{RUN_FINALIZERS}");
+    let top_name = format!("{module}.{TOP_DECLS}");
     let mut roots = names.clone();
+    roots.push(fin_name.clone());
+    roots.push(top_name.clone());
     roots.extend(pre.clone());
     with_runtime(binds, roots, move |rt| {
-        run_pre(rt, pre.as_deref(), locs.first().copied().unwrap_or_default())?;
+        let first_loc = locs.first().copied().unwrap_or_default();
+        run_pre(rt, pre.as_deref(), first_loc)?;
         let mut out = Vec::new();
         let mut recs: Option<Vec<String>> = Some(Vec::with_capacity(names.len()));
         for (name, loc) in names.iter().zip(locs) {
@@ -446,6 +770,14 @@ pub fn run_decl_splices(binds: &[crate::core::TopBind], module: &str, locs: Vec<
                 }
             }
         }
+        let fin_cell = rt.global(&fin_name).ok_or_else(|| format!("internal: {fin_name} was not compiled"))?;
+        Conv { rt, loc: first_loc }.force(&fin_cell)?;
+        let top_cell = rt.global(&top_name).ok_or_else(|| format!("internal: {top_name} was not compiled"))?;
+        let added = Conv { rt, loc: first_loc }.top_decs(&top_cell)?;
+        if !added.is_empty() {
+            recs = None;
+        }
+        out.extend(added);
         Ok((out, recs))
     })
 }
@@ -1049,7 +1381,8 @@ impl Conv<'_> {
         self.decs_of(&ds)
     }
 
-    /// Value declarations (`FunD`, `ValD`, `SigD`).
+    /// Value/class/instance/local declarations (`FunD`, `ValD`, `SigD`, `DefaultSigD`, `InfixD`,
+    /// associated families, `ImplicitParamBindD`).
     fn decs_of(&self, ds: &[crate::interp::Cell]) -> CR<Vec<Decl>> {
         let loc = self.loc;
         let mut out = Vec::new();
@@ -1075,9 +1408,48 @@ impl Conv<'_> {
                     }
                 }
                 "SigD" => out.push(Decl::Sig { names: vec![self.binder(&a[0])?], ty: self.ty(&a[1])?, loc }),
+                "DefaultSigD" => out.push(Decl::DefaultSig { names: vec![self.binder(&a[0])?], ty: self.ty(&a[1])?, loc }),
+                "InfixD" => {
+                    let (_, fa) = self.con(&a[0])?;
+                    let prec: u8 = self.integer(&fa[0])?.parse().unwrap_or(9);
+                    let assoc = match self.con(&fa[1])?.0.as_str() {
+                        "InfixL" => Assoc::Left,
+                        "InfixR" => Assoc::Right,
+                        _ => Assoc::None,
+                    };
+                    out.push(Decl::Fixity { assoc, prec, ops: vec![self.binder(&a[2])?], loc });
+                }
                 "TySynInstD" => {
                     let (name, equation) = self.ty_syn_eqn(&a[0])?;
                     out.push(Decl::TypeInstance { name, equation, loc });
+                }
+                "OpenTypeFamilyD" => {
+                    let (name, params, injective) = self.type_family_head(&a[0])?;
+                    out.push(Decl::TypeFamily {
+                        name,
+                        params,
+                        equations: None,
+                        abstract_closed: None,
+                        data: false,
+                        injective,
+                        loc,
+                    });
+                }
+                "DataFamilyD" => {
+                    let name = self.binder(&a[0])?;
+                    let params = self.tyvar_binds(&a[1], false)?;
+                    out.push(Decl::TypeFamily {
+                        name,
+                        params,
+                        equations: None,
+                        abstract_closed: None,
+                        data: true,
+                        injective: Vec::new(),
+                        loc,
+                    });
+                }
+                "ImplicitParamBindD" => {
+                    out.push(Decl::IPBind { name: self.string(&a[0])?, expr: self.exp(&a[1])?, loc });
                 }
                 // Pragmas and kind signatures inside instance/where blocks change nothing here.
                 "PragmaD" | "KiSigD" => {}
@@ -1085,6 +1457,20 @@ impl Conv<'_> {
             }
         }
         Ok(out)
+    }
+
+    fn type_family_head(&self, c: &crate::interp::Cell) -> CR<(String, Vec<TyVarBind>, Vec<String>)> {
+        let (_, ha) = self.con(c)?;
+        let name = self.binder(&ha[0])?;
+        let params = self.tyvar_binds(&ha[1], false)?;
+        let injective = match self.maybe(&ha[3])? {
+            Some(inj) => {
+                let (_, ia) = self.con(&inj)?;
+                self.list(&ia[1])?.iter().map(|n| self.binder(n)).collect::<CR<_>>()?
+            }
+            None => Vec::new(),
+        };
+        Ok((name, params, injective))
     }
 
     /// Converts a Template Haskell `TySynEqn (Maybe [TyVarBndr ()]) Type Type` to `(family, equation)`.
@@ -1122,17 +1508,49 @@ impl Conv<'_> {
         for d in self.list(c)? {
             let (k, a) = self.con(&d)?;
             match k.as_str() {
-                "FunD" | "ValD" | "SigD" | "TySynInstD" => out.extend(self.decs_of(&[d.clone()])?),
+                "FunD" | "ValD" | "SigD" | "DefaultSigD" | "InfixD" | "TySynInstD" | "OpenTypeFamilyD" | "DataFamilyD" | "ImplicitParamBindD" => {
+                    out.extend(self.decs_of(&[d.clone()])?);
+                }
                 "DataD" | "NewtypeD" => {
                     let newtype = k == "NewtypeD";
                     let context = self.cxt(&a[0])?;
                     let name = self.binder(&a[1])?;
                     let tyvars = self.tyvar_binds(&a[2], false)?;
-                    let cons = if newtype { vec![self.con_decl(&a[4])?] } else { self.list(&a[4])?.iter().map(|x| self.con_decl(x)).collect::<CR<_>>()? };
+                    let mut cons = Vec::new();
+                    if newtype {
+                        cons.extend(self.con_decls(&a[4])?);
+                    } else {
+                        for x in self.list(&a[4])? {
+                            cons.extend(self.con_decls(&x)?);
+                        }
+                    }
                     let deriving = self.deriv_clauses(&a[5])?;
                     out.push(Decl::Data(DataDecl { newtype, context, name, tyvars, kind_sig: None, erased_kind_variables: Vec::new(), cons, deriving, loc }));
                 }
                 "TySynD" => out.push(Decl::TypeSyn { name: self.binder(&a[0])?, tyvars: self.tyvar_binds(&a[1], false)?, erased_kind_variables: Vec::new(), rhs: self.ty(&a[2])?, loc }),
+                "ClassD" => {
+                    let context = self.cxt(&a[0])?;
+                    let name = self.binder(&a[1])?;
+                    let tyvars = self.tyvar_binds(&a[2], false)?;
+                    let mut fundeps = Vec::new();
+                    for fd in self.list(&a[3])? {
+                        let (_, fda) = self.con(&fd)?;
+                        let from = self.list(&fda[0])?.iter().map(|n| self.binder(n)).collect::<CR<_>>()?;
+                        let to = self.list(&fda[1])?.iter().map(|n| self.binder(n)).collect::<CR<_>>()?;
+                        fundeps.push((from, to));
+                    }
+                    let decls = self.decs(&a[4])?;
+                    out.push(Decl::Class(ClassDecl {
+                        context,
+                        name,
+                        tyvars,
+                        erased_kind_variables: Vec::new(),
+                        fundeps,
+                        decls,
+                        minimal: None,
+                        loc,
+                    }));
+                }
                 "InstanceD" => {
                     let overlap = match self.maybe(&a[0])? {
                         Some(o) => Some(self.con(&o)?.0.to_uppercase()),
@@ -1145,12 +1563,29 @@ impl Conv<'_> {
                     }));
                 }
                 "StandaloneDerivD" => {
-                    let strategy = match self.maybe(&a[0])? {
+                    let (strategy, via) = match self.maybe(&a[0])? {
                         Some(s) => self.strategy(&s)?,
-                        None => None,
+                        None => (None, None),
                     };
-                    out.push(Decl::Deriving(StandaloneDeriving { strategy, via: None, context: self.cxt(&a[1])?, head: self.ty(&a[2])?, unboxed_head: false, loc }));
+                    out.push(Decl::Deriving(StandaloneDeriving { strategy, via, context: self.cxt(&a[1])?, head: self.ty(&a[2])?, unboxed_head: false, loc }));
                 }
+                "ClosedTypeFamilyD" => {
+                    let (name, params, injective) = self.type_family_head(&a[0])?;
+                    let mut equations = Vec::new();
+                    for eq in self.list(&a[1])? {
+                        equations.push(self.ty_syn_eqn(&eq)?.1);
+                    }
+                    out.push(Decl::TypeFamily {
+                        name,
+                        params,
+                        equations: Some(equations),
+                        abstract_closed: None,
+                        data: false,
+                        injective,
+                        loc,
+                    });
+                }
+                "DefaultD" => out.push(Decl::Default { types: self.cxt(&a[0])?, loc }),
                 // Pragmas and kind signatures change nothing here.
                 "PragmaD" | "KiSigD" => {}
                 other => return Err(format!("Template Haskell declaration {other} is not supported yet")),
@@ -1183,41 +1618,76 @@ impl Conv<'_> {
         Ok(Field { ty: self.ty(&pa[1])?, strict })
     }
 
-    fn con_decl(&self, c: &crate::interp::Cell) -> CR<ConDecl> {
+    fn rec_fields(&self, c: &crate::interp::Cell) -> CR<Vec<(Vec<String>, Field)>> {
+        let mut groups = Vec::new();
+        for f in self.list(c)? {
+            // `(name, bang, type)`.
+            let (_, fa) = self.con(&f)?;
+            let (_, bang) = self.con(&fa[1])?;
+            let strict = self.con(&bang[1])?.0 == "SourceStrict";
+            groups.push((vec![self.binder(&fa[0])?], Field { ty: self.ty(&fa[2])?, strict }));
+        }
+        Ok(groups)
+    }
+
+    fn con_decls(&self, c: &crate::interp::Cell) -> CR<Vec<ConDecl>> {
         let loc = self.loc;
         let (k, a) = self.con(c)?;
-        let plain = |name: String, fields: ConFields, infix: bool| ConDecl { name, exist: Vec::new(), context: Vec::new(), fields, gadt_result: None, gadt_forall: false, infix, loc };
+        let plain = |name: String, fields: ConFields, infix: bool, gadt_result: Option<Type>| ConDecl {
+            name,
+            exist: Vec::new(),
+            context: Vec::new(),
+            fields,
+            gadt_result,
+            gadt_forall: false,
+            infix,
+            loc,
+        };
         Ok(match k.as_str() {
-            "NormalC" => plain(self.binder(&a[0])?, ConFields::Positional(self.list(&a[1])?.iter().map(|f| self.field(f)).collect::<CR<_>>()?), false),
-            "RecC" => {
-                let mut groups = Vec::new();
-                for f in self.list(&a[1])? {
-                    // `(name, bang, type)`.
-                    let (_, fa) = self.con(&f)?;
-                    let (_, bang) = self.con(&fa[1])?;
-                    let strict = self.con(&bang[1])?.0 == "SourceStrict";
-                    groups.push((vec![self.binder(&fa[0])?], Field { ty: self.ty(&fa[2])?, strict }));
+            "NormalC" => vec![plain(self.binder(&a[0])?, ConFields::Positional(self.list(&a[1])?.iter().map(|f| self.field(f)).collect::<CR<_>>()?), false, None)],
+            "RecC" => vec![plain(self.binder(&a[0])?, ConFields::Record(self.rec_fields(&a[1])?), false, None)],
+            "InfixC" => vec![plain(self.binder(&a[1])?, ConFields::Positional(vec![self.field(&a[0])?, self.field(&a[2])?]), true, None)],
+            "GadtC" => {
+                let fields = ConFields::Positional(self.list(&a[1])?.iter().map(|f| self.field(f)).collect::<CR<_>>()?);
+                let res = self.ty(&a[2])?;
+                let mut out = Vec::new();
+                for n in self.list(&a[0])? {
+                    out.push(plain(self.binder(&n)?, fields.clone(), false, Some(res.clone())));
                 }
-                plain(self.binder(&a[0])?, ConFields::Record(groups), false)
+                out
             }
-            "InfixC" => plain(self.binder(&a[1])?, ConFields::Positional(vec![self.field(&a[0])?, self.field(&a[2])?]), true),
+            "RecGadtC" => {
+                let fields = ConFields::Record(self.rec_fields(&a[1])?);
+                let res = self.ty(&a[2])?;
+                let mut out = Vec::new();
+                for n in self.list(&a[0])? {
+                    out.push(plain(self.binder(&n)?, fields.clone(), false, Some(res.clone())));
+                }
+                out
+            }
             "ForallC" => {
-                let mut inner = self.con_decl(&a[2])?;
-                inner.exist = self.tyvar_binds(&a[0], true)?;
-                inner.gadt_forall = inner.gadt_result.is_some();
-                inner.context = self.cxt(&a[1])?;
+                let exist = self.tyvar_binds(&a[0], true)?;
+                let context = self.cxt(&a[1])?;
+                let mut inner = self.con_decls(&a[2])?;
+                for cd in &mut inner {
+                    cd.exist = exist.clone();
+                    cd.gadt_forall = cd.gadt_result.is_some();
+                    cd.context = context.clone();
+                }
                 inner
             }
             other => return Err(format!("Template Haskell constructor {other} is not supported yet")),
         })
     }
 
-    fn strategy(&self, c: &crate::interp::Cell) -> CR<Option<Strategy>> {
-        Ok(match self.con(c)?.0.as_str() {
-            "StockStrategy" => Some(Strategy::Stock),
-            "NewtypeStrategy" => Some(Strategy::Newtype),
-            "AnyclassStrategy" => Some(Strategy::Anyclass),
-            _ => None,
+    fn strategy(&self, c: &crate::interp::Cell) -> CR<(Option<Strategy>, Option<Type>)> {
+        let (k, a) = self.con(c)?;
+        Ok(match k.as_str() {
+            "StockStrategy" => (Some(Strategy::Stock), None),
+            "NewtypeStrategy" => (Some(Strategy::Newtype), None),
+            "AnyclassStrategy" => (Some(Strategy::Anyclass), None),
+            "ViaStrategy" => (None, Some(self.ty(&a[0])?)),
+            _ => (None, None),
         })
     }
 
@@ -1225,16 +1695,27 @@ impl Conv<'_> {
         let mut out = Vec::new();
         for d in self.list(c)? {
             let (_, da) = self.con(&d)?;
-            let strategy = match self.maybe(&da[0])? {
+            let (strategy, via) = match self.maybe(&da[0])? {
                 Some(s) => self.strategy(&s)?,
-                None => None,
+                None => (None, None),
             };
-            out.push(Deriving { loc: self.loc, strategy, classes: self.cxt(&da[1])?, via: None });
+            out.push(Deriving { loc: self.loc, strategy, classes: self.cxt(&da[1])?, via });
         }
         Ok(out)
     }
 
     // ----- patterns -----
+
+    fn uinfix_pat(&self, c: &crate::interp::Cell, out: &mut Vec<PatOpItem>) -> CR<()> {
+        let (k, a) = self.con(c)?;
+        if k != "UInfixP" {
+            out.push(PatOpItem::Operand(self.pat(c)?));
+            return Ok(());
+        }
+        self.uinfix_pat(&a[0], out)?;
+        out.push(PatOpItem::Op(self.name(&a[1])?, self.loc));
+        self.uinfix_pat(&a[2], out)
+    }
 
     fn pat(&self, c: &crate::interp::Cell) -> CR<Pat> {
         let loc = self.loc;
@@ -1257,7 +1738,12 @@ impl Conv<'_> {
                 }
             }
             "ConP" => Pat::Con(self.name(&a[0])?, self.list(&a[2])?.iter().map(|p| self.pat(p)).collect::<CR<_>>()?, loc),
-            "InfixP" | "UInfixP" => Pat::Con(self.name(&a[1])?, vec![self.pat(&a[0])?, self.pat(&a[2])?], loc),
+            "InfixP" => Pat::Con(self.name(&a[1])?, vec![self.pat(&a[0])?, self.pat(&a[2])?], loc),
+            "UInfixP" => {
+                let mut items = Vec::new();
+                self.uinfix_pat(c, &mut items)?;
+                Pat::OpChain(items, loc)
+            }
             "ParensP" => self.pat(&a[0])?,
             "TildeP" => Pat::Lazy(Box::new(self.pat(&a[0])?), loc),
             "BangP" => Pat::Bang(Box::new(self.pat(&a[0])?), loc),
@@ -2126,13 +2612,17 @@ impl Reify {
 // ----- splices run natively ----------------------------------------------------------------
 
 /// The entry of a native program that runs a splice module's splices (those the interpreter's
-/// budget does not allow): it sets the reify table of values (`pre_io`), then prints each
-/// splice's result in order (`hscPrintSplice`), under the top handler.
+/// budget does not allow): it sets the reify table of values (`pre_io`), forces every splice's
+/// Q actions, runs registered module finalizers, then prints each splice's result and any
+/// `addTopDecls` declarations in order, under the top handler.
 pub fn native_splice_main(module: &str, count: usize, pre_io: Option<String>) -> crate::core::Core {
     use crate::core::Core::{App, Var};
     let then = |a: crate::core::Core, b: crate::core::Core| App(Box::new(App(Box::new(Var("GHC.Internal.Base.thenIO".into())), Box::new(a))), Box::new(b));
     let mut actions: Vec<crate::core::Core> = pre_io.into_iter().map(Var).collect();
+    actions.extend((0..count).map(|i| Var(format!("{module}.{}", forcer(i)))));
+    actions.push(Var(format!("{module}.{RUN_FINALIZERS_IO}")));
     actions.extend((0..count).map(|i| Var(format!("{module}.{}", printer(i)))));
+    actions.push(Var(format!("{module}.{PRINT_TOP_DECLS}")));
     let last = actions.pop().unwrap_or_else(|| App(Box::new(Var("GHC.Internal.Base.returnIO".into())), Box::new(crate::core::Core::Con("Builtin.()".into(), vec![]))));
     let body = actions.into_iter().rev().fold(last, |acc, a| then(a, acc));
     let run_main = App(Box::new(Var("GHC.Internal.TopHandler.runMainIO".into())), Box::new(body));
@@ -2141,7 +2631,11 @@ pub fn native_splice_main(module: &str, count: usize, pre_io: Option<String>) ->
 
 /// The roots a native splice program needs besides `native_splice_main`'s.
 pub fn native_splice_roots(module: &str, count: usize) -> Vec<String> {
-    (0..count).map(|i| format!("{module}.{}", printer(i))).collect()
+    let mut roots: Vec<String> = (0..count).map(|i| format!("{module}.{}", forcer(i))).collect();
+    roots.push(format!("{module}.{RUN_FINALIZERS_IO}"));
+    roots.extend((0..count).map(|i| format!("{module}.{}", printer(i))));
+    roots.push(format!("{module}.{PRINT_TOP_DECLS}"));
+    roots
 }
 
 /// A serialised value (`hscSerialize`) as an interpreter value, for `Conv`.
@@ -2292,20 +2786,64 @@ fn native_lines(out: &str, count: usize) -> CR<Vec<crate::interp::Cell>> {
         .collect()
 }
 
-/// The expressions a native splice program produced.
-pub fn native_exps(out: &str, locs: Vec<Loc>) -> Result<Vec<Expr>, String> {
-    let cells = native_lines(out, locs.len())?;
+/// The expression/pattern splice results, `addTopDecls` declarations, and optional recorded lines
+/// a native splice program produced.
+pub fn native_results(out: &str, kinds: &[SpliceKind], locs: Vec<Loc>) -> Result<(Vec<SpliceResult>, Vec<Decl>, Option<Vec<String>>), String> {
+    let lines = native_splice_lines(out, locs.len() + 1)?;
+    let cells: Vec<crate::interp::Cell> = lines
+        .iter()
+        .map(|l| Reader { s: l.as_bytes(), pos: 0 }.value().map(Reader::cell))
+        .collect::<CR<_>>()?;
     let rt = Runtime::new(Vec::new(), "hsc-splice".into());
-    cells.iter().zip(locs).map(|(c, loc)| Conv { rt: &rt, loc }.exp(c)).collect()
+    let first_loc = locs.first().copied().unwrap_or_default();
+    let mut results = Vec::with_capacity(locs.len());
+    for ((c, &kind), loc) in cells[..locs.len()].iter().zip(kinds).zip(locs) {
+        let conv = Conv { rt: &rt, loc };
+        match kind {
+            SpliceKind::Exp => results.push(SpliceResult::Exp(conv.exp(c)?)),
+            SpliceKind::Pat => results.push(SpliceResult::Pat(conv.pat(c)?)),
+            SpliceKind::Dec => return Err("internal: declaration splice in expression splice batch".into()),
+        }
+    }
+    let added = Conv { rt: &rt, loc: first_loc }.top_decs(&cells[cells.len() - 1])?;
+    let recs = if added.is_empty() && kinds.iter().all(|k| *k == SpliceKind::Exp) {
+        Some(lines[..lines.len() - 1].to_vec())
+    } else {
+        None
+    };
+    Ok((results, added, recs))
 }
 
-/// The declarations a native declaration-splice program produced.
-pub fn native_decs(out: &str, locs: Vec<Loc>) -> Result<Vec<Decl>, String> {
-    let cells = native_lines(out, locs.len())?;
+/// The declarations a native declaration-splice program produced (including `addTopDecls`),
+/// plus optional recorded lines when no `addTopDecls` were emitted.
+pub fn native_decs(out: &str, locs: Vec<Loc>) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
+    let lines = native_splice_lines(out, locs.len() + 1)?;
+    let cells: Vec<crate::interp::Cell> = lines
+        .iter()
+        .map(|l| Reader { s: l.as_bytes(), pos: 0 }.value().map(Reader::cell))
+        .collect::<CR<_>>()?;
     let rt = Runtime::new(Vec::new(), "hsc-splice".into());
+    let first_loc = locs.first().copied().unwrap_or_default();
     let mut decls = Vec::new();
-    for (c, loc) in cells.iter().zip(locs) {
+    for (c, loc) in cells[..locs.len()].iter().zip(locs) {
         decls.extend(Conv { rt: &rt, loc }.top_decs(c)?);
     }
-    Ok(decls)
+    let added = Conv { rt: &rt, loc: first_loc }.top_decs(&cells[cells.len() - 1])?;
+    let recs = if added.is_empty() { Some(lines[..lines.len() - 1].to_vec()) } else { None };
+    decls.extend(added);
+    Ok((decls, recs))
+}
+
+/// Replays recorded expression splice lines from an interface file.
+pub fn replay_exps(out: &str, locs: Vec<Loc>) -> Result<Vec<SpliceResult>, String> {
+    let cells = native_lines(out, locs.len())?;
+    let rt = Runtime::new(Vec::new(), "hsc-splice".into());
+    cells.iter().zip(locs).map(|(c, loc)| Conv { rt: &rt, loc }.exp(c).map(SpliceResult::Exp)).collect()
+}
+
+/// Replays a single recorded declaration splice line from an interface file.
+pub fn replay_decs(line: &str, loc: Loc) -> Result<Vec<Decl>, String> {
+    let cell = Reader::cell(Reader { s: line.as_bytes(), pos: 0 }.value()?);
+    let rt = Runtime::new(Vec::new(), "hsc-splice".into());
+    Conv { rt: &rt, loc }.top_decs(&cell)
 }

@@ -361,6 +361,7 @@ bin_enum!(Pat {
     0 => Var(a, b), 1 => Wild(a), 2 => Lit(a, b), 3 => NegLit(a, b), 4 => Con(a, b, c),
     5 => Rec { con, fields, dotdot, loc }, 6 => Tuple(a, b), 7 => List(a, b), 8 => As(a, b, c),
     9 => Lazy(a, b), 10 => Bang(a, b), 11 => Sig(a, b, c), 12 => View(a, b, c), 13 => OpChain(a, b),
+    14 => Splice(a, b),
 });
 bin_enum!(PatOpItem { 0 => Operand(a), 1 => Op(a, b) });
 

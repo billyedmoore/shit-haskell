@@ -164,11 +164,17 @@ impl Parser {
     fn is_prefix_occurrence(&self) -> bool {
         let t = self.raw();
         // Preceded by white space or an opening token (`($x)`, `[$x]`, `[|$x|]`, `, $x`), as GHC lexes it.
+        // Pattern prefixes (`\$p`, `x@$p`, `~$p`, `!$p`) also open a splice.
+        let is_splice_tok = matches!(&t.tok, Tok::VarSym(s) if s == "$" || s == "$$");
         let opening = self.pos > 0
-            && matches!(
+            && (matches!(
                 self.toks[self.pos - 1].tok,
                 Tok::Special('(' | '[' | ',' | '{' | ';') | Tok::QuoteOpen(_)
-            )
+            ) || (is_splice_tok
+                && (matches!(
+                    &self.toks[self.pos - 1].tok,
+                    Tok::Res(ROp::Backslash | ROp::At | ROp::Tilde)
+                ) || matches!(&self.toks[self.pos - 1].tok, Tok::VarSym(s) if s == "!"))))
             && self.toks[self.pos - 1].end_line == t.line;
         (t.space_before || opening) && !t.space_after
     }
@@ -547,8 +553,31 @@ impl Parser {
                     self.bump();
                     return Ok(quoted);
                 }
-                // Declaration quotations are not looked into (yet): their tokens are skipped,
-                // nested brackets included.
+                if kind == 'd' {
+                    self.ctx.push(super::Ctx::Explicit);
+                    let parsed = if self.real() && matches!(self.tok(), Tok::QuoteClose(false)) {
+                        Ok(Vec::new())
+                    } else {
+                        self.block(|p| p.topdecl("")).map(|raw| {
+                            let mut flat = Vec::new();
+                            for d in raw {
+                                match d {
+                                    Decl::Many(ds) => flat.extend(ds),
+                                    other => flat.push(other),
+                                }
+                            }
+                            group_binds(flat)
+                        })
+                    };
+                    self.ctx.pop();
+                    let decls = parsed?;
+                    if !matches!(self.tok(), Tok::QuoteClose(false)) {
+                        return self.unexpected();
+                    }
+                    self.bump();
+                    return Ok(Expr::QuoteDecls(decls, loc));
+                }
+                // Any other unknown quote bracket: skip balanced tokens.
                 let mut depth = 1;
                 loop {
                     match self.tok() {

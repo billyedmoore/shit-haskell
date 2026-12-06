@@ -401,6 +401,8 @@ pub enum Expr {
     QuoteType(Type, Loc),
     /// `[p| pattern |]`.
     QuotePat(Box<Pat>, Loc),
+    /// `[d| declarations |]`.
+    QuoteDecls(Vec<Decl>, Loc),
     /// A Template Haskell name quotation: `'f`, `'Con` (false) or `''T` (true).
     NameQuote(bool, QName, Loc),
     /// A Template Haskell splice: `$(e)`, `$x` (false) or `$$(e)` (true, typed).
@@ -438,6 +440,7 @@ impl Expr {
             | Expr::Quote(_, _, l)
             | Expr::QuoteType(_, l)
             | Expr::QuotePat(_, l)
+            | Expr::QuoteDecls(_, l)
             | Expr::NameQuote(_, _, l)
             | Expr::Splice(_, _, l) => *l,
             Expr::App(f, _) => f.loc(),
@@ -475,6 +478,8 @@ pub enum Pat {
     View(Box<Expr>, Box<Pat>, Loc),
     /// Infix constructor patterns such as `x : xs`, resolved by fixity.
     OpChain(Vec<PatOpItem>, Loc),
+    /// Template Haskell pattern splice `$(e)` or `$x` (and pattern quasi-quotations).
+    Splice(Box<Expr>, Loc),
 }
 
 #[derive(Clone, Debug, PartialEq)]
