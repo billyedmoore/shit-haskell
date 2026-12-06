@@ -181,13 +181,33 @@ enum RegPtrMode {
 }
 
 #[derive(Clone)]
-struct WorkerInfo {
-    label: String,
-    raw: Vec<bool>,
-    ret_raw: bool,
-    ret_pair: Option<(bool, bool)>,
-    uses_closure: bool,
-    reg_ptrs: bool,
+pub(crate) struct WorkerInfo {
+    pub(crate) label: String,
+    pub(crate) raw: Vec<bool>,
+    pub(crate) ret_raw: bool,
+    pub(crate) ret_pair: Option<(bool, bool)>,
+    pub(crate) uses_closure: bool,
+    pub(crate) reg_ptrs: bool,
+}
+
+/// Header encoding for static multi-field constructor/address objects in `.data.rel.ro`.
+enum StaticConHdr {
+    Raw(u64),
+    Sym { lo32: u32, hi_sym: String },
+}
+
+/// Whole-program global metadata computed once before partitioning into per-unit objects.
+pub(crate) struct ProgramGlobalInfo {
+    pub(crate) known_globals: Vec<(u32, String, bool, Option<String>)>,
+    pub(crate) global_error_arity: Vec<Option<usize>>,
+    pub(crate) nullary_globals: HashMap<u32, String>,
+    pub(crate) nullary_cons: Vec<String>,
+    pub(crate) static_lit_globals: HashMap<u32, SLit>,
+    pub(crate) workers: Vec<Option<WorkerInfo>>,
+    pub(crate) caf_coll: Vec<bool>,
+    pub(crate) global_names: Vec<String>,
+    pub(crate) entry_syms: Vec<String>,
+    pub(crate) fast_syms: Vec<Option<String>>,
 }
 
 pub struct Gen {
@@ -227,7 +247,7 @@ pub struct Gen {
     /// Static objects (label, header, payload: a number or a label).
     statics: Vec<(String, u64, String)>,
     /// Multi-field static constructor objects emitted in `.data.rel.ro`: `(label, header, fields)`.
-    rel_cons: Vec<(String, u64, Vec<String>)>,
+    rel_cons: Vec<(String, StaticConHdr, Vec<String>)>,
     /// Deduplicated static multi-field constructors, keyed by `(con_id, field_labels)`.
     static_cons: HashMap<(u32, Vec<String>), String>,
     /// Deduplicated static numeric/char/IS literal cells, keyed by `(header, payload_bits)`.
@@ -322,6 +342,24 @@ pub struct Gen {
     rodata_tables: Vec<(String, Vec<String>)>,
     /// Out-of-line cold stubs (yield, GC, slow paths, failures) flushed after each closure body.
     cold_out: String,
+    /// True when emitting an independent linkable unit `.o` file rather than a monolithic program.
+    unit_mode: bool,
+    /// Unique per-unit hex tag used to namespace `.globl` nested-closure and return-point symbols.
+    unit_tag: String,
+    /// Program global names indexed by global index (used in unit mode for `hs_s_*` and SRT metadata).
+    unit_global_names: Vec<String>,
+    /// Nullary constructor names referenced via `hs_c0_*` in unit mode.
+    unit_nullary_cons: std::collections::HashSet<String>,
+    /// Single-capture selector thunks in unit mode: `(body_sym, con_name, field_word)`.
+    unit_selectors: Vec<(String, String, u32)>,
+    /// `.globl hs_k_*` aliases to local `.L...` return-point labels in unit mode.
+    unit_ret_aliases: Vec<(String, String)>,
+    /// `.globl hs_n_*` aliases to local static-literal labels in unit mode.
+    unit_lit_aliases: Vec<(String, String)>,
+    /// Emitted bodies in unit mode: `(sym, debug_name, unfiltered_srt_global_indices)`.
+    unit_bodies: Vec<(String, String, Vec<u32>)>,
+    /// Candidate SRT return points in unit mode: `(sym, body_idx, unfiltered_srt_global_indices)`.
+    unit_rets: Vec<(String, u32, Vec<u32>)>,
 }
 
 /// Known static property of a boxed frame slot on the current control-flow path.
@@ -784,6 +822,15 @@ impl Gen {
             uses_charlike: false,
             rodata_tables: Vec::new(),
             cold_out: String::new(),
+            unit_mode: false,
+            unit_tag: String::new(),
+            unit_global_names: Vec::new(),
+            unit_nullary_cons: std::collections::HashSet::new(),
+            unit_selectors: Vec::new(),
+            unit_ret_aliases: Vec::new(),
+            unit_lit_aliases: Vec::new(),
+            unit_bodies: Vec::new(),
+            unit_rets: Vec::new(),
         }
     }
 
@@ -796,6 +843,20 @@ impl Gen {
         } else {
             let _ = writeln!(self.out, "    movabsq ${val}, %rcx");
             let _ = writeln!(self.out, "    movq %rcx, {off}(%rax)");
+        }
+    }
+
+    /// Stores a `CON` object header at `off(%rax)`: uses a single immediate in monolithic mode
+    /// or for fixed `RTS_CONS` IDs, and two 32-bit stores with a linker-resolved `hs_c_*` high
+    /// half for non-`RTS_CONS` constructors in per-unit mode.
+    fn store_con_header_at_rax(&mut self, id: u32, nfields: usize, raw_count: usize, off: usize) {
+        if self.unit_mode && (id as usize) >= super::RTS_CONS.len() {
+            let lo = CON as u32 | ((nfields as u32) << 8) | ((raw_count as u32) << 24);
+            let sym = super::objcache::con_sym(&self.con_names[id as usize]);
+            let _ = writeln!(self.out, "    movl ${lo}, {off}(%rax)");
+            let _ = writeln!(self.out, "    movl ${sym}, {}(%rax)", off + 4);
+        } else {
+            self.store_imm_at_rax(con_header(nfields as u64, raw_count as u64, id as u64), off);
         }
     }
 
@@ -1058,6 +1119,17 @@ impl Gen {
         i
     }
 
+    /// Immediate operand for a constructor ID: numeric in monolithic mode or for fixed `RTS_CONS`,
+    /// or a linker-resolved `hs_c_*` absolute symbol in per-unit mode.
+    fn con_id_imm(&mut self, name: &str) -> String {
+        let id = self.con_id(name);
+        if self.unit_mode && (id as usize) >= super::RTS_CONS.len() {
+            super::objcache::con_sym(name)
+        } else {
+            id.to_string()
+        }
+    }
+
     fn prim_id(&mut self, name: &str) -> u32 {
         if let Some(&i) = self.prim_ids.get(name) {
             return i;
@@ -1068,6 +1140,28 @@ impl Gen {
         i
     }
 
+    /// Immediate operand for a primitive ID: numeric in monolithic mode, or `hs_p_*` in per-unit mode.
+    fn prim_id_imm(&mut self, name: &str) -> String {
+        let id = self.prim_id(name);
+        if self.unit_mode {
+            super::objcache::prim_sym(name)
+        } else {
+            id.to_string()
+        }
+    }
+
+    /// Loads global `g`'s live closure slot into `reg`: single RIP-relative load in unit mode,
+    /// or indexed load from `m.globals` in monolithic mode.
+    fn emit_load_global(&mut self, g: u32, reg: &str) {
+        if self.unit_mode {
+            let sym = super::objcache::slot_sym(&self.unit_global_names[g as usize]);
+            let _ = writeln!(self.out, "    movq {sym}(%rip), {reg}");
+        } else {
+            let _ = writeln!(self.out, "    movq {}(%rbx), {reg}", mach::GLOBALS);
+            let _ = writeln!(self.out, "    movq {}({reg}), {reg}", 8 * g as i64);
+        }
+    }
+
     fn emit(&mut self, line: &str) {
         self.out.push_str("    ");
         self.out.push_str(line);
@@ -1075,6 +1169,11 @@ impl Gen {
     }
 
     fn put_label(&mut self, l: &str) {
+        if self.unit_mode && l.starts_with("hs_") {
+            self.out.push_str("    .globl ");
+            self.out.push_str(l);
+            self.out.push('\n');
+        }
         self.out.push_str(l);
         self.out.push_str(":\n");
     }
@@ -1120,10 +1219,18 @@ impl Gen {
     fn caf_resume(&mut self) {
         let Some(set) = self.caf_here.clone() else { return };
         if set.len() < self.caf_body_set.len() {
-            let l = self.label("r");
-            self.put_label(&l);
-            let id = self.caf_id(&set);
-            self.caf_rets.push((l, id));
+            if self.unit_mode {
+                let n = self.next_id();
+                let sym = format!("hs_k_{}_{n}", self.unit_tag);
+                self.put_label(&sym);
+                let body_idx = self.unit_bodies.len() as u32;
+                self.unit_rets.push((sym, body_idx, set.to_vec()));
+            } else {
+                let l = self.label("r");
+                self.put_label(&l);
+                let id = self.caf_id(&set);
+                self.caf_rets.push((l, id));
+            }
         }
     }
 
@@ -1131,8 +1238,16 @@ impl Gen {
     fn caf_ret_here(&mut self, cont: &str) {
         let Some(set) = self.caf_here.clone() else { return };
         if set.len() < self.caf_body_set.len() {
-            let id = self.caf_id(&set);
-            self.caf_rets.push((cont.to_string(), id));
+            if self.unit_mode {
+                let n = self.next_id();
+                let sym = format!("hs_k_{}_{n}", self.unit_tag);
+                self.unit_ret_aliases.push((sym.clone(), cont.to_string()));
+                let body_idx = self.unit_bodies.len() as u32;
+                self.unit_rets.push((sym, body_idx, set.to_vec()));
+            } else {
+                let id = self.caf_id(&set);
+                self.caf_rets.push((cont.to_string(), id));
+            }
         }
     }
 
@@ -1141,8 +1256,16 @@ impl Gen {
     fn caf_ret(&mut self, cont: &str, alts: &[SAlt]) {
         let set = self.caf_after(alts);
         if set.len() < self.caf_body_set.len() {
-            let id = self.caf_id(&set);
-            self.caf_rets.push((cont.to_string(), id));
+            if self.unit_mode {
+                let n = self.next_id();
+                let sym = format!("hs_k_{}_{n}", self.unit_tag);
+                self.unit_ret_aliases.push((sym.clone(), cont.to_string()));
+                let body_idx = self.unit_bodies.len() as u32;
+                self.unit_rets.push((sym, body_idx, set.to_vec()));
+            } else {
+                let id = self.caf_id(&set);
+                self.caf_rets.push((cont.to_string(), id));
+            }
         }
     }
 
@@ -1473,11 +1596,21 @@ impl Gen {
             let _ = writeln!(g.out, "{l}:\n    .quad {h}, {w}");
         }
         for (l, h, fields) in std::mem::take(&mut g.rel_cons) {
-            let _ = write!(g.out, "{l}:\n    .quad {h}");
-            for f in fields {
-                let _ = write!(g.out, ", {f}");
+            match h {
+                StaticConHdr::Raw(raw) => {
+                    let _ = write!(g.out, "{l}:\n    .quad {raw}");
+                    for f in fields {
+                        let _ = write!(g.out, ", {f}");
+                    }
+                    g.out.push('\n');
+                }
+                StaticConHdr::Sym { lo32, hi_sym } => {
+                    let _ = writeln!(g.out, "{l}:\n    .long {lo32}, {hi_sym}");
+                    if !fields.is_empty() {
+                        let _ = writeln!(g.out, "    .quad {}", fields.join(", "));
+                    }
+                }
             }
-            g.out.push('\n');
         }
         let main_index = prog.index.get("hsc$main")
             .or_else(|| prog.index.get(crate::core::MAIN_ENTRY))
@@ -1485,7 +1618,7 @@ impl Gen {
         // The table the runtime reads (`machine::entry::NativeTable`).
         let _ = writeln!(
             g.out,
-            "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}, hsc_caf_pool, hsc_caf_sets, {}, hsc_caf_body, hsc_caf_rets, {}, hsc_caf_coll, hsc_code_end",
+            "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}, hsc_caf_pool, hsc_caf_sets, {}, hsc_caf_body, hsc_caf_rets, {}, hsc_caf_coll, hsc_code_end, 0",
             prog.globals.len(),
             cons.len(),
             prims.len(),
@@ -1531,10 +1664,13 @@ impl Gen {
 
     /// Recognises a single-capture selector thunk (`case Free(0) of Con [.., f_i, ..] -> f_i`)
     /// so the garbage collector can short-circuit it when `Free(0)` is already evaluated.
-    fn selector_info(&mut self, c: &SClosure) -> Option<(u32, u32)> {
+    /// Returns `(con_name, con_id_imm, field_word)` (plus numeric `con_id` for monolithic mode).
+    fn selector_info(&mut self, c: &SClosure) -> Option<(String, u32, String, u32)> {
         let (con, field_word) = Self::selector_match(c)?;
-        let con_id = self.con_id(con);
-        Some((con_id, field_word))
+        let con_name = con.to_string();
+        let con_id = self.con_id(&con_name);
+        let con_imm = self.con_id_imm(&con_name);
+        Some((con_name, con_id, con_imm, field_word))
     }
 
     /// Marks local pointer slot `k` as holding 0 or a valid heap pointer on the current path.
@@ -1687,8 +1823,7 @@ impl Gen {
                 if let Some(lbl) = self.nullary_globals.get(g) {
                     let _ = writeln!(self.out, "    leaq {lbl}(%rip), {reg}");
                 } else {
-                    let _ = writeln!(self.out, "    movq {}(%rbx), {reg}", mach::GLOBALS);
-                    let _ = writeln!(self.out, "    movq {}({reg}), {reg}", 8 * *g as i64);
+                    self.emit_load_global(*g, reg);
                 }
             }
             Atom::Lit(l) => {
@@ -3405,7 +3540,7 @@ impl Gen {
             }
         }
         let (con_name, leaf) = found?;
-        let con_id = self.con_id(con_name);
+        let con_id = self.con_id_imm(con_name);
         let full_lbl = self.label("full");
         let fast_lbl = self.label("fast");
         let ret_raw = c.ret_raw;
@@ -3949,8 +4084,12 @@ impl Gen {
         self.loop_known_kinds.clear();
         self.self_reg_ptr_args.clear();
         let sel_info = self.selector_info(c);
-        if let Some((con_id, field_word)) = sel_info {
-            self.selectors.push((label.to_string(), con_id, field_word));
+        if let Some((ref con_name, con_id, _, field_word)) = sel_info {
+            if self.unit_mode {
+                self.unit_selectors.push((label.to_string(), con_name.clone(), field_word));
+            } else {
+                self.selectors.push((label.to_string(), con_id, field_word));
+            }
         }
         if !reg_ptrs_entry && self.direct_thunk_tail_call(label, c) {
             self.current_self = None;
@@ -4008,7 +4147,7 @@ impl Gen {
         // Frameless fast path for single-capture selector thunks (e.g. `fst`/`snd` in `break`):
         // if `Free(0)` is already the target `CON` (or 1-hop `IND` to it), extract the field and
         // tail-jump to `hsc_eval` without allocating a stack frame.
-        if let Some((con_id, field_word)) = sel_info {
+        if let Some((_, _, ref con_imm, field_word)) = sel_info {
             let sel_slow = self.label("sel_slow");
             let sel_chk = self.label("sel_chk");
             self.emit("movq 16(%r14), %rax");
@@ -4022,7 +4161,7 @@ impl Gen {
             self.put_label(&sel_chk);
             let _ = writeln!(self.out, "    cmpb ${CON}, (%rax)");
             let _ = writeln!(self.out, "    jne {sel_slow}");
-            let _ = writeln!(self.out, "    cmpl ${con_id}, 4(%rax)");
+            let _ = writeln!(self.out, "    cmpl ${con_imm}, 4(%rax)");
             let _ = writeln!(self.out, "    jne {sel_slow}");
             let _ = writeln!(self.out, "    movq {}(%rax), %r14", 8 * field_word as i64);
             self.emit("jmp hsc_eval");
@@ -7343,7 +7482,7 @@ impl Gen {
                     self.alloc(1 + args.len(), p);
                     self.count_site("ret", name);
                     self.count_ret_to_update(p);
-                    self.store_imm_at_rax(con_header(args.len() as u64, raw_count as u64, id as u64), 0);
+                    self.store_con_header_at_rax(id, args.len(), raw_count, 0);
                     for (i, a) in args.iter().enumerate() {
                         self.store_con_field(a, i >= boxed_count, 8 * (i + 1), &[], &empty_static, p);
                     }
@@ -7507,8 +7646,7 @@ impl Gen {
                             let id = self.con_id(name);
                             let raw_count = self.con_raw_count(name);
                             let boxed_count = args.len().saturating_sub(raw_count);
-                            let hdr = con_header(args.len() as u64, raw_count as u64, id as u64);
-                            self.store_imm_at_rax(hdr, 8 * base);
+                            self.store_con_header_at_rax(id, args.len(), raw_count, 8 * base);
                             for (i, a) in args.iter().enumerate() {
                                 self.store_con_field(a, i >= boxed_count, 8 * (base + 1 + i), &let_offs, static_map, p);
                             }
@@ -7534,8 +7672,7 @@ impl Gen {
                     let id = self.con_id(name);
                     let raw_count = self.con_raw_count(name);
                     let boxed_count = args.len().saturating_sub(raw_count);
-                    let hdr = con_header(args.len() as u64, raw_count as u64, id as u64);
-                    self.store_imm_at_rax(hdr, 8 * off);
+                    self.store_con_header_at_rax(id, args.len(), raw_count, 8 * off);
                     for (i, a) in args.iter().enumerate() {
                         self.store_con_field(a, i >= boxed_count, 8 * (off + 1 + i), &let_offs, static_map, p);
                     }
@@ -9344,7 +9481,7 @@ impl Gen {
         let all_int = end >= 8 && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Int(_), _)));
         let all_char = !all_int && end >= 8 && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Char(_), _)));
         let mut fallthrough_idx: Option<usize> = None;
-        let mut other_con_guard: Option<(usize, String, u32, String)> = None;
+        let mut other_con_guard: Option<(usize, String, String, String)> = None;
         if all_int || all_char {
             let has_def = end < alts.len();
             let def_lbl = if has_def { labels[end].clone() } else { self.label("fail") };
@@ -9462,14 +9599,14 @@ impl Gen {
             }
         } else if let [SAlt::Con(name, _, _)] = alts {
             // Single-constructor match: invert to `jne fail` (cold) so alt 0 falls straight through.
-            let id = self.con_id(name);
+            let id = self.con_id_imm(name);
             let fl = self.label("fail");
             let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
             let _ = writeln!(self.out, "    jne {fl}");
             fail_lbl = Some(fl);
             fallthrough_idx = Some(0);
         } else if let [SAlt::Con(name, _, b0), SAlt::Default(b1)] = alts {
-            let id = self.con_id(name);
+            let id = self.con_id_imm(name);
             let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
             if fast_body.is_none() && self.is_cold_error(b0) && !self.is_cold_error(b1) {
                 // Alt 0 is a cold error: branch to it so the hot default falls straight through.
@@ -9501,8 +9638,8 @@ impl Gen {
                 };
                 let other_idx = 1 - hot_idx;
                 let (hot_name, other_name) = if hot_idx == 0 { (n0, n1) } else { (n1, n0) };
-                let hot_id = self.con_id(hot_name);
-                let other_id = self.con_id(other_name);
+                let hot_id = self.con_id_imm(hot_name);
+                let other_id = self.con_id_imm(other_name);
                 let chk_other = self.label("conchk");
                 let fail_target = if alts.len() == 3 {
                     labels[2].clone()
@@ -9516,7 +9653,7 @@ impl Gen {
                 fallthrough_idx = Some(hot_idx);
                 other_con_guard = Some((other_idx, chk_other, other_id, fail_target));
             } else {
-                let id = self.con_id(n0);
+                let id = self.con_id_imm(n0);
                 let fail_target = if alts.len() == 3 {
                     labels[2].clone()
                 } else {
@@ -9538,7 +9675,7 @@ impl Gen {
             for (a, l) in alts.iter().zip(&labels) {
                 match a {
                     SAlt::Con(name, _, _) => {
-                        let id = self.con_id(name);
+                        let id = self.con_id_imm(name);
                         if load_con_tag {
                             let _ = writeln!(self.out, "    cmpl ${id}, %ecx");
                         } else {
@@ -9655,7 +9792,7 @@ impl Gen {
                 g.safe_slots = alt_safe;
                 g.known_kind = alt_kind.clone();
                 g.known_min = alt_min.clone();
-                if let Some((oidx, ref chk_lbl, other_id, ref fail_target)) = other_con_guard {
+                if let Some((oidx, ref chk_lbl, ref other_id, ref fail_target)) = other_con_guard {
                     if idx == oidx {
                         g.put_label(chk_lbl);
                         let _ = writeln!(g.out, "    cmpl ${other_id}, 4(%r14)");
@@ -9788,8 +9925,7 @@ impl Gen {
                 if let Some(lbl) = self.nullary_globals.get(g) {
                     let _ = writeln!(self.out, "    leaq {lbl}(%rip), {reg}");
                 } else {
-                    let _ = writeln!(self.out, "    movq {}(%rbx), {reg}", mach::GLOBALS);
-                    let _ = writeln!(self.out, "    movq {}({reg}), {reg}", 8 * *g as i64);
+                    self.emit_load_global(*g, reg);
                 }
             }
             Atom::Lit(l) => self.literal(l, p, reg),
@@ -9861,7 +9997,7 @@ impl Gen {
                     return Some(lbl.clone());
                 }
                 let lbl = self.label("addr");
-                self.rel_cons.push((lbl.clone(), header(ADDR, 2, 0), vec!["0".into(), t.clone()]));
+                self.rel_cons.push((lbl.clone(), StaticConHdr::Raw(header(ADDR, 2, 0)), vec!["0".into(), t.clone()]));
                 self.static_addrs.insert(t, lbl.clone());
                 lbl
             }
@@ -9896,6 +10032,11 @@ impl Gen {
     }
 
     fn nullary_con(&mut self, id: u32) -> String {
+        if self.unit_mode {
+            let name = self.con_names[id as usize].clone();
+            self.unit_nullary_cons.insert(name.clone());
+            return super::objcache::con0_sym(&name);
+        }
         if let Some(label) = self.nullary_cons.get(&id) {
             return label.clone();
         }
@@ -9923,7 +10064,13 @@ impl Gen {
             return lbl.clone();
         }
         let lbl = self.label("scon");
-        let hdr = con_header(fields.len() as u64, raw_count as u64, id as u64);
+        let hdr = if self.unit_mode && (id as usize) >= super::RTS_CONS.len() {
+            let lo32 = CON as u32 | ((fields.len() as u32) << 8) | ((raw_count as u32) << 24);
+            let hi_sym = super::objcache::con_sym(&self.con_names[id as usize]);
+            StaticConHdr::Sym { lo32, hi_sym }
+        } else {
+            StaticConHdr::Raw(con_header(fields.len() as u64, raw_count as u64, id as u64))
+        };
         self.rel_cons.push((lbl.clone(), hdr, fields));
         self.static_cons.insert(key, lbl.clone());
         lbl
@@ -10174,7 +10321,12 @@ impl Gen {
         local_static: &HashMap<u32, String>,
         p: Pos,
     ) {
-        let code = self.label("c");
+        let code = if self.unit_mode {
+            let n = self.next_id();
+            format!("hs_b_{}_{n}", self.unit_tag)
+        } else {
+            self.label("c")
+        };
         self.pending.push((code.clone(), c.clone(), format!("{}/closure", self.current_name), RegPtrMode::None));
         let size = (c.captures.len() as u64 + 1).max(1);
         self.count_site(if c.arity > 0 { "fun" } else { "thunk" }, &format!("{}w", size + 1));
@@ -10262,7 +10414,7 @@ impl Gen {
     fn emit_prim_rt(&mut self, name: &str, args: &[Atom], p: Pos) {
         self.flush(p);
         self.zero_unsafe_slots(p, true);
-        let id = self.prim_id(name);
+        let id = self.prim_id_imm(name);
         for (i, a) in args.iter().enumerate() {
             if let Atom::Slot(k) = a {
                 if k & RAW != 0 {
@@ -11549,7 +11701,7 @@ impl Gen {
             Imm(i64),
             StaticLbl(String),
             Free(Option<i64>, i64),
-            Global(i64),
+            Global(u32),
         }
         let mut reg_moves: Vec<(usize, &'static str)> = Vec::new();
         let mut non_reg: Vec<(usize, NonReg)> = Vec::new();
@@ -11597,7 +11749,7 @@ impl Gen {
                     if let Some(lbl) = self.nullary_globals.get(g) {
                         non_reg.push((dst_idx, NonReg::StaticLbl(lbl.clone())));
                     } else {
-                        non_reg.push((dst_idx, NonReg::Global(8 * *g as i64)));
+                        non_reg.push((dst_idx, NonReg::Global(*g)));
                     }
                 }
                 Atom::Lit(l) => {
@@ -11652,9 +11804,8 @@ impl Gen {
                 NonReg::Free(None, f_off) => {
                     let _ = writeln!(self.out, "    movq {f_off}(%r14), {dst}");
                 }
-                NonReg::Global(g_off) => {
-                    let _ = writeln!(self.out, "    movq {}(%rbx), {dst}", mach::GLOBALS);
-                    let _ = writeln!(self.out, "    movq {g_off}({dst}), {dst}");
+                NonReg::Global(g) => {
+                    self.emit_load_global(g, dst);
                 }
             }
         }
@@ -13068,6 +13219,669 @@ fn escape(s: &str) -> String {
     out
 }
 
+fn can_reg_ptr(c: &SClosure) -> bool {
+    !c.uses_closure
+        && c.arity >= 1
+        && c.raw_args.iter().all(|(a, _)| *a == 0)
+        && c.raw_free.is_empty()
+        && c.raw_args.len() + c.arity as usize <= CACHE_REGS.len()
+        && c.nslots <= 64
+}
+
+/// Canonical cross-unit label for a zero-arity global whose body is a static literal, plus an
+/// optional nullary constructor name that must be emitted in `glue.s` (for empty strings).
+fn static_literal_global_label(name: &str, l: &SLit) -> Option<(String, Option<&'static str>)> {
+    match l {
+        SLit::Char(c) => {
+            let code = crate::syntax::lexer::char_code(*c) as u64;
+            if code < 256 {
+                let lbl = if code == 0 {
+                    "hsc_charlike".to_string()
+                } else {
+                    format!("hsc_charlike+{}", 16 * code)
+                };
+                Some((lbl, None))
+            } else {
+                Some((super::objcache::lit_sym(name), None))
+            }
+        }
+        SLit::Str(s) if s.is_empty() => {
+            Some((super::objcache::con0_sym("Builtin.[]"), Some("Builtin.[]")))
+        }
+        SLit::Str(s) if s.len() <= MAX_STATIC_STR_LEN => {
+            Some((super::objcache::lit_sym(name), None))
+        }
+        SLit::Integer(s) => {
+            s.parse::<i64>().ok()?;
+            Some((super::objcache::lit_sym(name), None))
+        }
+        SLit::Int(_) | SLit::Double(_) | SLit::Addr(_) => {
+            Some((super::objcache::lit_sym(name), None))
+        }
+        _ => None,
+    }
+}
+
+/// Computes whole-program global metadata once before partitioning into independently compiled
+/// and cached unit objects.
+pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
+    let used_workers = collect_called_workers(prog);
+    let n = prog.globals.len();
+    let mut known_globals = Vec::with_capacity(n);
+    let mut global_error_arity = Vec::with_capacity(n);
+    let mut nullary_globals: HashMap<u32, String> = HashMap::new();
+    let mut nullary_con_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut nullary_cons: Vec<String> = Vec::new();
+    let mut static_lit_globals: HashMap<u32, SLit> = HashMap::new();
+    let mut workers = Vec::with_capacity(n);
+    let mut global_names = Vec::with_capacity(n);
+    let mut entry_syms = Vec::with_capacity(n);
+    let mut fast_syms = Vec::with_capacity(n);
+
+    for (gi, gl) in prog.globals.iter().enumerate() {
+        let entry = super::objcache::entry_sym(&gl.name);
+        let arity = if gl.closure.captures.is_empty() { gl.closure.arity } else { 0 };
+        let fast = (arity > 0 && can_reg_ptr(&gl.closure)).then(|| super::objcache::fast_sym(&gl.name));
+        global_names.push(gl.name.clone());
+        entry_syms.push(entry.clone());
+        fast_syms.push(fast.clone());
+        known_globals.push((arity, entry, gl.closure.uses_closure, fast));
+        global_error_arity.push(crate::core::simplify::diverging_error_arity(&gl.name));
+
+        if gl.closure.arity == 0 && gl.closure.captures.is_empty() {
+            match &gl.closure.body {
+                SExpr::Con(name, args) if args.is_empty() => {
+                    let lbl = super::objcache::con0_sym(name);
+                    nullary_globals.insert(gi as u32, lbl);
+                    if nullary_con_set.insert(name.clone()) {
+                        nullary_cons.push(name.clone());
+                    }
+                }
+                SExpr::Atom(Atom::Lit(l)) => {
+                    if let Some((lbl, extra_con)) = static_literal_global_label(&gl.name, l) {
+                        nullary_globals.insert(gi as u32, lbl);
+                        if let Some(c) = extra_con {
+                            if nullary_con_set.insert(c.to_string()) {
+                                nullary_cons.push(c.to_string());
+                            }
+                        }
+                        if matches!(l, SLit::Int(_) | SLit::Char(_) | SLit::Double(_)) {
+                            static_lit_globals.insert(gi as u32, l.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let worker = if used_workers.contains(&(gi as u32)) {
+            gl.worker.as_ref().map(|(c, raw)| {
+                let wl = super::objcache::worker_sym(&gl.name);
+                let reg_ptrs = can_reg_ptr(c);
+                WorkerInfo {
+                    label: wl,
+                    raw: raw.clone(),
+                    ret_raw: c.ret_raw,
+                    ret_pair: c.ret_pair,
+                    uses_closure: c.uses_closure,
+                    reg_ptrs,
+                }
+            })
+        } else {
+            None
+        };
+        workers.push(worker);
+    }
+
+    // Propagate static WHNF cells and known global function entries through zero-arity global
+    // aliases, mirroring `Gen::program`.
+    loop {
+        let mut changed = false;
+        for (gi, gl) in prog.globals.iter().enumerate() {
+            let key = gi as u32;
+            if gl.closure.arity == 0 && gl.closure.captures.is_empty() {
+                if let SExpr::Atom(Atom::Global(target)) = &gl.closure.body {
+                    if !nullary_globals.contains_key(&key) {
+                        if let Some(lbl) = nullary_globals.get(target).cloned() {
+                            nullary_globals.insert(key, lbl);
+                            changed = true;
+                        }
+                    }
+                    if !static_lit_globals.contains_key(&key) {
+                        if let Some(lit) = static_lit_globals.get(target).cloned() {
+                            static_lit_globals.insert(key, lit);
+                            changed = true;
+                        }
+                    }
+                    if known_globals[gi].0 == 0 {
+                        let info = known_globals[*target as usize].clone();
+                        if info.0 > 0 && !info.2 {
+                            known_globals[gi] = info;
+                            changed = true;
+                        }
+                    }
+                    if global_error_arity[gi].is_none() {
+                        if let Some(min) = global_error_arity[*target as usize] {
+                            global_error_arity[gi] = Some(min);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let permanent: Vec<u32> =
+        super::RTS_GLOBALS.iter().filter_map(|n| prog.index.get(*n).copied()).collect();
+    let caf_coll = super::srt::collectable(prog, |gi| nullary_globals.contains_key(&gi), &permanent);
+
+    ProgramGlobalInfo {
+        known_globals,
+        global_error_arity,
+        nullary_globals,
+        nullary_cons,
+        static_lit_globals,
+        workers,
+        caf_coll,
+        global_names,
+        entry_syms,
+        fast_syms,
+    }
+}
+
+/// Generates the standalone runtime assembly (`RUNTIME_ASM` + `main` + `hsc_charlike`),
+/// cached once per compiler build and linked after `glue.o`.
+pub(crate) fn runtime_asm(debug: bool) -> String {
+    let mut out = String::with_capacity(RUNTIME_ASM.len() + 8192);
+    out.push_str("    .text\n");
+    if debug {
+        let mut current: Option<&str> = None;
+        for line in RUNTIME_ASM.lines() {
+            if let Some(name) =
+                line.strip_suffix(':').filter(|n| n.starts_with("hsc_") && !n.contains(' '))
+            {
+                if let Some(prev) = current {
+                    let _ = writeln!(out, "    .size {prev}, .-{prev}");
+                }
+                let _ = writeln!(out, "    .type {name}, @function");
+                current = Some(name);
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if let Some(prev) = current {
+            let _ = writeln!(out, "    .size {prev}, .-{prev}");
+        }
+    } else {
+        out.push_str(RUNTIME_ASM);
+    }
+    out.push_str(&super::program_main());
+    let char_hdr = header(CHAR, 1, 0);
+    out.push_str("    .section .rodata\n    .p2align 3\n    .globl hsc_charlike\nhsc_charlike:\n");
+    for code in 0..256u64 {
+        let _ = writeln!(out, "    .quad {char_hdr}, {code}");
+    }
+    out.push_str("    .section .note.GNU-stack,\"\",@progbits\n");
+    out
+}
+
+/// Generates independent assembly and sidecar metadata for a single subset of globals.
+pub(crate) fn gen_unit(
+    prog: &SProgram,
+    info: &ProgramGlobalInfo,
+    unit_globals: &[u32],
+    tag: &str,
+    debug: bool,
+) -> (String, super::objcache::UnitMeta) {
+    let mut g = Gen::new();
+    g.unit_mode = true;
+    g.unit_tag = tag.to_string();
+    g.unit_global_names = info.global_names.clone();
+    g.con_raw = prog.con_raw.clone();
+    g.known_globals = info.known_globals.clone();
+    g.global_error_arity = info.global_error_arity.clone();
+    g.nullary_globals = info.nullary_globals.clone();
+    g.static_lit_globals = info.static_lit_globals.clone();
+    g.workers = info.workers.clone();
+    // Unfiltered SRT analysis: every global is treated as potentially collectable so cached
+    // unit metadata stays valid across programs with different reachability/CAF sets.
+    g.caf_coll = vec![true; prog.globals.len()];
+    g.out.reserve((unit_globals.len() * 1024).max(16384));
+
+    for c in super::RTS_CONS {
+        g.con_id(c);
+    }
+
+    for &gi in unit_globals {
+        let i = gi as usize;
+        let gl = &prog.globals[i];
+        let entry_sym = info.entry_syms[i].clone();
+        if gl.closure.arity == 0 && gl.closure.captures.is_empty() {
+            if let SExpr::Atom(Atom::Lit(l)) = &gl.closure.body {
+                if let Some((target_sym, _)) = static_literal_global_label(&gl.name, l) {
+                    if target_sym.starts_with("hs_n_") {
+                        let local_lbl = g
+                            .static_literal_label(l)
+                            .expect("static literal global must produce local label");
+                        g.unit_lit_aliases.push((target_sym, local_lbl));
+                    }
+                }
+            }
+        }
+        let reg_mode = match &info.fast_syms[i] {
+            Some(fl) => RegPtrMode::GlobalDual(fl.clone()),
+            None => RegPtrMode::None,
+        };
+        g.pending.push((entry_sym.clone(), gl.closure.clone(), gl.name.clone(), reg_mode));
+        if let (Some((wc, _)), Some(wi)) = (&gl.worker, &info.workers[i]) {
+            let (_, wset) = super::srt::BodySrt::new(wc, &g.caf_coll);
+            if !wset.is_empty() {
+                g.caf_worker_sets.insert(entry_sym, wset);
+            }
+            let w_mode = if wi.reg_ptrs { RegPtrMode::WorkerDirect } else { RegPtrMode::None };
+            g.pending.push((wi.label.clone(), wc.clone(), format!("{}/worker", gl.name), w_mode));
+        }
+    }
+
+    g.out.push_str("    .text\n");
+    let mut n = 0usize;
+    while let Some((label, c, name, reg_mode)) = g.pending.pop() {
+        if !c.raw_args.is_empty() {
+            g.emit(".p2align 4");
+        }
+        let symbol = debug.then(|| {
+            n += 1;
+            let clean: String =
+                name.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' }).collect();
+            let sym = format!("hs_{clean}_{tag}_{n}");
+            let _ = writeln!(g.out, "    .type {sym}, @function\n{sym}:");
+            sym
+        });
+        g.closure_code_with(&label, &c, &name, reg_mode);
+        let set = g.caf_body_set.to_vec();
+        g.unit_bodies.push((label, name, set));
+        if let Some(sym) = symbol {
+            let _ = writeln!(g.out, "    .size {sym}, .-{sym}");
+        }
+    }
+    for (sym, target) in std::mem::take(&mut g.unit_ret_aliases) {
+        let _ = writeln!(g.out, "    .globl {sym}\n    .set {sym}, {target}");
+    }
+
+    g.out.push_str("    .section .rodata\n");
+    for (tbl, entries) in std::mem::take(&mut g.rodata_tables) {
+        let _ = writeln!(g.out, "    .p2align 2\n{tbl}:");
+        for entry in entries {
+            let _ = writeln!(g.out, "    .long {entry}");
+        }
+    }
+    let statics = std::mem::take(&mut g.statics);
+    let mut rel_statics = Vec::new();
+    if !statics.is_empty() {
+        g.out.push_str("    .p2align 3\n");
+    }
+    for (l, h, w) in statics {
+        if w.starts_with('.') {
+            rel_statics.push((l, h, w));
+        } else {
+            let _ = writeln!(g.out, "{l}:\n    .quad {h}, {w}");
+        }
+    }
+    for (l, bytes) in std::mem::take(&mut g.strings) {
+        let _ = writeln!(g.out, "{l}:");
+        if !bytes.is_empty() {
+            g.out.push_str("    .ascii \"");
+            escape_bytes(&bytes, &mut g.out);
+            g.out.push_str("\"\n");
+        }
+    }
+
+    let rel_cons = std::mem::take(&mut g.rel_cons);
+    if !rel_statics.is_empty() || !rel_cons.is_empty() {
+        g.out.push_str("    .section .data.rel.ro,\"aw\",@progbits\n    .p2align 3\n");
+        for (l, h, w) in rel_statics {
+            let _ = writeln!(g.out, "{l}:\n    .quad {h}, {w}");
+        }
+        for (l, h, fields) in rel_cons {
+            match h {
+                StaticConHdr::Raw(raw) => {
+                    let _ = write!(g.out, "{l}:\n    .quad {raw}");
+                    for f in fields {
+                        let _ = write!(g.out, ", {f}");
+                    }
+                    g.out.push('\n');
+                }
+                StaticConHdr::Sym { lo32, hi_sym } => {
+                    let _ = writeln!(g.out, "{l}:\n    .long {lo32}, {hi_sym}");
+                    if !fields.is_empty() {
+                        let _ = writeln!(g.out, "    .quad {}", fields.join(", "));
+                    }
+                }
+            }
+        }
+    }
+    for (sym, target) in std::mem::take(&mut g.unit_lit_aliases) {
+        let _ = writeln!(g.out, "    .globl {sym}\n    .set {sym}, {target}");
+    }
+    g.out.push_str("    .section .note.GNU-stack,\"\",@progbits\n");
+
+    let mut meta_global_names: Vec<String> = Vec::new();
+    let mut gi_to_local: HashMap<u32, u32> = HashMap::new();
+    let mut intern_srt = |gis: &[u32]| -> Vec<u32> {
+        gis.iter()
+            .map(|&gi| {
+                if let Some(&id) = gi_to_local.get(&gi) {
+                    id
+                } else {
+                    let id = meta_global_names.len() as u32;
+                    meta_global_names.push(info.global_names[gi as usize].clone());
+                    gi_to_local.insert(gi, id);
+                    id
+                }
+            })
+            .collect()
+    };
+
+    let bodies = std::mem::take(&mut g.unit_bodies)
+        .into_iter()
+        .map(|(sym, name, srt)| {
+            let mapped = intern_srt(&srt);
+            (sym, name, mapped)
+        })
+        .collect();
+    let rets = std::mem::take(&mut g.unit_rets)
+        .into_iter()
+        .map(|(sym, body_idx, srt)| {
+            let mapped = intern_srt(&srt);
+            (sym, body_idx, mapped)
+        })
+        .collect();
+    let mut nullary_cons: Vec<String> = g.unit_nullary_cons.into_iter().collect();
+    nullary_cons.sort();
+    let cons: Vec<String> = g.con_names[super::RTS_CONS.len()..].to_vec();
+
+    let meta = super::objcache::UnitMeta {
+        global_names: meta_global_names,
+        bodies,
+        rets,
+        selectors: std::mem::take(&mut g.unit_selectors),
+        cons,
+        nullary_cons,
+        prims: std::mem::take(&mut g.prim_names),
+    };
+    (g.out, meta)
+}
+
+/// Generates the small per-program glue object (`hsc_table`, `hsc_globals`, `hsc_global_slots`,
+/// `hsc_body_table`, `hsc_caf_*`, `hsc_selectors`, `hsc_con_names`, `hsc_prim_names`, `hs_c_*`,
+/// `hs_c0_*`, `hs_p_*`, `hsc_code_end`) linking all ordered unit objects together.
+pub(crate) fn gen_glue(
+    prog: &SProgram,
+    info: &ProgramGlobalInfo,
+    metas: &[super::objcache::UnitMeta],
+) -> String {
+    let mut out = String::with_capacity((prog.globals.len() * 128).max(16384));
+
+    // `glue.o` is linked immediately after the last unit `.o` and before `runtime.o`, so
+    // `hsc_code_end` marks the exact upper bound of unit body code addresses.
+    out.push_str("    .text\n    .globl hsc_code_end\nhsc_code_end:\n    nop\n");
+
+    // Assign whole-program constructor IDs (with `RTS_CONS` fixed at `0..RTS_CONS.len()`).
+    let mut con_ids: HashMap<String, u32> = HashMap::new();
+    let mut cons: Vec<String> = Vec::new();
+    let mut intern_con = |name: &str| -> u32 {
+        if let Some(&id) = con_ids.get(name) {
+            return id;
+        }
+        let id = cons.len() as u32;
+        con_ids.insert(name.to_string(), id);
+        cons.push(name.to_string());
+        id
+    };
+    for &c in super::RTS_CONS {
+        intern_con(c);
+    }
+    let mut all_nullary_cons: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for c in &info.nullary_cons {
+        intern_con(c);
+        all_nullary_cons.insert(c.clone());
+    }
+    for meta in metas {
+        for c in &meta.cons {
+            intern_con(c);
+        }
+        for c in &meta.nullary_cons {
+            intern_con(c);
+            all_nullary_cons.insert(c.clone());
+        }
+        for (_, c, _) in &meta.selectors {
+            intern_con(c);
+        }
+    }
+
+    // Assign whole-program primitive IDs.
+    let mut prim_ids: HashMap<String, u32> = HashMap::new();
+    let mut prims: Vec<String> = Vec::new();
+    for meta in metas {
+        for p in &meta.prims {
+            if !prim_ids.contains_key(p) {
+                let id = prims.len() as u32;
+                prim_ids.insert(p.clone(), id);
+                prims.push(p.clone());
+            }
+        }
+    }
+
+    // Linker-resolved absolute symbols for constructor and primitive IDs.
+    for (id, name) in cons.iter().enumerate() {
+        let sym = super::objcache::con_sym(name);
+        let _ = writeln!(out, "    .globl {sym}\n    .set {sym}, {id}");
+    }
+    for (id, name) in prims.iter().enumerate() {
+        let sym = super::objcache::prim_sym(name);
+        let _ = writeln!(out, "    .globl {sym}\n    .set {sym}, {id}");
+    }
+
+    out.push_str("    .section .rodata\n    .p2align 3\n");
+    out.push_str("hsc_globals:\n");
+    for (gl, entry_sym) in prog.globals.iter().zip(&info.entry_syms) {
+        let kind = if gl.closure.arity > 0 { gl.closure.arity as i32 } else { -1 };
+        let _ = writeln!(out, "    .long {kind}, {entry_sym} - hsc_globals");
+    }
+
+    // Static nullary constructor cells shared across all units (`hs_c0_*`).
+    if !all_nullary_cons.is_empty() {
+        out.push_str("    .p2align 3\n");
+        for name in &all_nullary_cons {
+            let id = con_ids[name];
+            let sym = super::objcache::con0_sym(name);
+            let hdr = header(CON, 0, id as u64);
+            let _ = writeln!(out, "    .globl {sym}\n{sym}:\n    .quad {hdr}, 0");
+        }
+    }
+
+    out.push_str("    .p2align 2\nhsc_con_names:\n");
+    let mut off = cons.len() * 8;
+    for n in &cons {
+        let _ = writeln!(out, "    .long {off}, {}", n.len());
+        off += n.len();
+    }
+    for n in &cons {
+        if !n.is_empty() {
+            let _ = writeln!(out, "    .ascii \"{}\"", escape(n));
+        }
+    }
+
+    out.push_str("    .p2align 2\nhsc_prim_names:\n");
+    let mut off = prims.len() * 8;
+    for n in &prims {
+        let _ = writeln!(out, "    .long {off}, {}", n.len());
+        off += n.len();
+    }
+    for n in &prims {
+        if !n.is_empty() {
+            let _ = writeln!(out, "    .ascii \"{}\"", escape(n));
+        }
+    }
+
+    // Body table in exact linker order (`unit_0.o`, ..., `unit_N.o`).
+    let bodies_count: usize = metas.iter().map(|m| m.bodies.len()).sum();
+    out.push_str("    .p2align 2\n    .globl hsc_body_table\nhsc_body_table:\n");
+    let mut off = bodies_count * 12;
+    for meta in metas {
+        for (sym, name, _) in &meta.bodies {
+            let _ = writeln!(out, "    .long {sym} - hsc_body_table, {off}, {}", name.len());
+            off += name.len();
+        }
+    }
+    for meta in metas {
+        for (_, name, _) in &meta.bodies {
+            if !name.is_empty() {
+                let _ = writeln!(out, "    .ascii \"{}\"", escape(name));
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "    .p2align 3\n    .globl hsc_nbodies\nhsc_nbodies:\n    .quad {bodies_count}"
+    );
+
+    // RTS globals table.
+    let rts: Vec<(&str, u32)> =
+        super::RTS_GLOBALS.iter().filter_map(|n| prog.index.get(*n).map(|i| (*n, *i))).collect();
+    out.push_str("    .p2align 2\nhsc_rts_globals:\n");
+    let mut off = rts.len() * 12;
+    for (n, idx) in &rts {
+        let _ = writeln!(out, "    .long {off}, {}, {idx}", n.len());
+        off += n.len();
+    }
+    for (n, _) in &rts {
+        if !n.is_empty() {
+            let _ = writeln!(out, "    .ascii \"{}\"", escape(n));
+        }
+    }
+
+    // Filter per-unit unfiltered SRTs against this program's `info.caf_coll`.
+    let empty_set: super::srt::Set = Vec::new().into();
+    let mut caf_sets: Vec<super::srt::Set> = vec![empty_set.clone()];
+    let mut caf_ids: HashMap<super::srt::Set, u32> = HashMap::from([(empty_set, 0)]);
+    let mut caf_id = |set: super::srt::Set| -> u32 {
+        if let Some(&id) = caf_ids.get(&set) {
+            return id;
+        }
+        let id = caf_sets.len() as u32;
+        caf_ids.insert(set.clone(), id);
+        caf_sets.push(set);
+        id
+    };
+    let mut caf_body_ids: Vec<u32> = Vec::with_capacity(bodies_count);
+    let mut caf_rets: Vec<(&str, u32)> = Vec::new();
+    for meta in metas {
+        let mapped: Vec<Option<u32>> = meta
+            .global_names
+            .iter()
+            .map(|name| prog.index.get(name).copied().filter(|&gi| info.caf_coll[gi as usize]))
+            .collect();
+        let mut body_lens: Vec<usize> = Vec::with_capacity(meta.bodies.len());
+        for (_, _, raw_srt) in &meta.bodies {
+            let mut v: Vec<u32> = raw_srt.iter().filter_map(|&idx| mapped[idx as usize]).collect();
+            v.sort_unstable();
+            v.dedup();
+            body_lens.push(v.len());
+            let id = caf_id(v.into());
+            caf_body_ids.push(id);
+        }
+        for (ret_sym, body_idx, raw_ret_srt) in &meta.rets {
+            let mut v: Vec<u32> =
+                raw_ret_srt.iter().filter_map(|&idx| mapped[idx as usize]).collect();
+            v.sort_unstable();
+            v.dedup();
+            if v.len() < body_lens[*body_idx as usize] {
+                let id = caf_id(v.into());
+                caf_rets.push((ret_sym.as_str(), id));
+            }
+        }
+    }
+
+    out.push_str("    .p2align 2\nhsc_caf_pool:\n");
+    for set in &caf_sets {
+        for chunk in set.chunks(16) {
+            let row: Vec<String> = chunk.iter().map(|x| x.to_string()).collect();
+            let _ = writeln!(out, "    .long {}", row.join(", "));
+        }
+    }
+    out.push_str("    .p2align 2\nhsc_caf_sets:\n");
+    let mut off = 0usize;
+    for set in &caf_sets {
+        let _ = writeln!(out, "    .long {off}, {}", set.len());
+        off += set.len();
+    }
+    out.push_str("    .p2align 2\nhsc_caf_body:\n");
+    assert_eq!(caf_body_ids.len(), bodies_count, "internal: a body without its table");
+    for chunk in caf_body_ids.chunks(16) {
+        let row: Vec<String> = chunk.iter().map(|x| x.to_string()).collect();
+        let _ = writeln!(out, "    .long {}", row.join(", "));
+    }
+    out.push_str("    .p2align 2\nhsc_caf_rets:\n");
+    for (sym, id) in &caf_rets {
+        let _ = writeln!(out, "    .long {sym} - hsc_caf_rets, {id}");
+    }
+    out.push_str("hsc_caf_coll:\n");
+    for chunk in info.caf_coll.chunks(8 * 32) {
+        let row: Vec<String> = chunk
+            .chunks(8)
+            .map(|bits| bits.iter().enumerate().fold(0u8, |b, (i, &on)| b | ((on as u8) << i)).to_string())
+            .collect();
+        let _ = writeln!(out, "    .byte {}", row.join(", "));
+    }
+
+    // Selector thunks across all units.
+    let mut selector_count = 0usize;
+    out.push_str("    .p2align 2\nhsc_selectors:\n");
+    for meta in metas {
+        for (sym, con_name, field_word) in &meta.selectors {
+            let cid = con_ids[con_name];
+            let _ = writeln!(out, "    .long {sym} - hsc_selectors, {cid}, {field_word}");
+            selector_count += 1;
+        }
+    }
+
+    // Per-global `.bss` slots referenced directly by symbol (`hs_s_*`) from unit code.
+    out.push_str("    .section .bss\n    .p2align 3\nhsc_global_slots:\n");
+    for gl in &prog.globals {
+        let sym = super::objcache::slot_sym(&gl.name);
+        let _ = writeln!(out, "    .globl {sym}\n{sym}:\n    .zero 8");
+    }
+
+    let main_index = prog
+        .index
+        .get("hsc$main")
+        .or_else(|| prog.index.get(crate::core::MAIN_ENTRY))
+        .or_else(|| prog.index.get("Main.main"))
+        .copied()
+        .unwrap_or(0);
+
+    out.push_str("    .section .data.rel.ro,\"aw\",@progbits\n    .p2align 3\n");
+    let _ = writeln!(
+        out,
+        "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}, hsc_caf_pool, hsc_caf_sets, {}, hsc_caf_body, hsc_caf_rets, {}, hsc_caf_coll, hsc_code_end, hsc_global_slots",
+        prog.globals.len(),
+        cons.len(),
+        prims.len(),
+        main_index,
+        bodies_count,
+        rts.len(),
+        selector_count,
+        caf_sets.len(),
+        caf_rets.len(),
+    );
+    out.push_str("    .section .note.GNU-stack,\"\",@progbits\n");
+    out
+}
+
 /// The runtime routines of generated code (see NATIVE.md for the protocols):
 /// `hsc_eval`: evaluate R1 to WHNF and return it to the continuation on top of the stack;
 /// `hsc_apply`: apply R1 to %rcx arguments on top of the stack, the continuation above them;
@@ -13084,6 +13898,17 @@ const RUNTIME_ASM: &str = r#"
     .globl hsc_apply
     .globl hsc_raise_pending
     .globl hsc_mask_ret
+    .globl hsc_upd_ret
+    .globl hsc_catch_ret
+    .globl hsc_wb_slow
+    .globl hsc_gc_rt
+    .globl hsc_yield_rt
+    .globl hsc_prim_rt
+    .globl hsc_take_mvar_rt
+    .globl hsc_put_mvar_rt
+    .globl hsc_fail_rt
+    .globl hsc_lit_matches_rt
+    .globl hsc_mk_literal_rt
 hsc_enter_eval:
     pushq %rbx
     pushq %rbp

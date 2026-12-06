@@ -431,7 +431,8 @@ impl Machine {
             if len as usize == target.len() {
                 let bytes = unsafe { std::slice::from_raw_parts(base.add(off as usize), len as usize) };
                 if bytes == target {
-                    return Some(self.global_vec[idx as usize]);
+                    // SAFETY: `self.globals` has `self.prog.nglobals` slots initialized in `entry::run`.
+                    return Some(unsafe { *self.globals.add(idx as usize) });
                 }
             }
         }

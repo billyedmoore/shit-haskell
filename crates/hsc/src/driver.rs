@@ -2941,11 +2941,13 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
         return Err(format!("runtime library not found: {}", runtime.display()));
     }
     // The build directory sits beside the output, not in the temporary directory, which may be a small tmpfs.
+    static BUILD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = BUILD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out_dir = std::path::Path::new(out).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    let dir = out_dir.join(format!(".hsc-build-{}", std::process::id()));
+    let dir = out_dir.join(format!(".hsc-build-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let asm = dir.join("program.s");
-    let obj = dir.join("program.o");
+    // HSC_DEBUG keeps the symbols and the generated assembly (its directory is printed).
+    let debug = std::env::var_os("HSC_DEBUG").is_some();
     // With the real base, main runs under its top handler, and stdout is flushed when the program
     // exits, as GHC's `hs_exit` does: `hsc$main` is `runMainIO Main.main >> flushStdHandles`.
     let mut binds = binds.to_vec();
@@ -2977,127 +2979,172 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     crate::native::strict_ops::evaluate_double_operands(&mut binds, &strict_cons);
     numeric.strict_cons = strict_cons;
     let prog = crate::native::stg::Lowering::program(&binds, &numeric);
-    let mut text = crate::native::codegen::Gen::program(&prog);
-    text.push_str(&crate::native::program_main());
-    std::fs::write(&asm, &text).map_err(|e| e.to_string())?;
-    // The assembler of a large program needs much memory (1.4 GB for cabal-install's 760 MB of
-    // assembly): the text and the lowered program are freed first, or the machine runs short (the
-    // assembly then took an hour instead of 40 s).
-    drop(text);
-    drop(prog);
-    drop(binds);
-    // The allocator keeps freed memory for reuse; given back, the assembler has it (with the swap
-    // full, the kernel otherwise evicts the assembler's own pages, which it reads back endlessly).
-    #[cfg(target_os = "linux")]
-    {
-        extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        // SAFETY: malloc_trim only returns free heap memory to the system.
-        unsafe { malloc_trim(0) };
-    }
-    timing::add("codegen", t);
-    let t_link = std::time::Instant::now();
+    let monolithic = std::env::var_os("HSC_ALLOC_SITES").is_some()
+        || std::env::var_os("HSC_NO_PER_UNIT").is_some()
+        || prog.index.len() != prog.globals.len();
     let run = |args: &[&str]| -> Result<(), String> {
         let st = std::process::Command::new("gcc").args(args).status().map_err(|e| format!("gcc: {e}"))?;
         if st.success() { Ok(()) } else { Err(format!("gcc {} failed", args.join(" "))) }
     };
-    // HSC_DEBUG keeps the symbols and the generated assembly (its directory is printed).
-    let debug = std::env::var_os("HSC_DEBUG").is_some();
-    let c_objs = compile_c_sources(c_sources, &dir)?;
-    let c_objs: Vec<String> = c_objs.iter().map(|p| p.display().to_string()).collect();
-    let asm_str = asm.display().to_string();
-    let obj_str = obj.display().to_string();
-    let assemble = match std::process::Command::new("as").args(["-o", &obj_str, &asm_str]).status() {
-        Ok(st) if st.success() => Ok(()),
-        Ok(_) => Err(format!("as -o {obj_str} {asm_str} failed")),
-        Err(_) => run(&["-c", &asm_str, "-o", &obj_str]),
+    let prog_objs: Result<Vec<PathBuf>, String> = if monolithic {
+        let asm = dir.join("program.s");
+        let obj = dir.join("program.o");
+        let mut text = crate::native::codegen::Gen::program(&prog);
+        text.push_str(&crate::native::program_main());
+        std::fs::write(&asm, &text).map_err(|e| e.to_string())?;
+        // The assembler of a large program needs much memory (1.4 GB for cabal-install's 760 MB of
+        // assembly): the text and the lowered program are freed first, or the machine runs short (the
+        // assembly then took an hour instead of 40 s).
+        drop(text);
+        drop(prog);
+        drop(binds);
+        // The allocator keeps freed memory for reuse; given back, the assembler has it (with the swap
+        // full, the kernel otherwise evicts the assembler's own pages, which it reads back endlessly).
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            // SAFETY: malloc_trim only returns free heap memory to the system.
+            unsafe { malloc_trim(0) };
+        }
+        timing::add("codegen", t);
+        let t_asm = std::time::Instant::now();
+        let asm_str = asm.display().to_string();
+        let obj_str = obj.display().to_string();
+        let res = match std::process::Command::new("as").args(["-o", &obj_str, &asm_str]).status() {
+            Ok(st) if st.success() => Ok(vec![obj]),
+            Ok(_) => Err(format!("as -o {obj_str} {asm_str} failed")),
+            Err(_) => run(&["-c", &asm_str, "-o", &obj_str]).map(|()| vec![obj]),
+        };
+        timing::add("assemble", t_asm);
+        res
+    } else {
+        let res = crate::native::objcache::build_objects(&prog, &dir, debug).map(|(objs, _, _)| objs);
+        drop(prog);
+        drop(binds);
+        #[cfg(target_os = "linux")]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> i32;
+            }
+            // SAFETY: malloc_trim only returns free heap memory to the system.
+            unsafe { malloc_trim(0) };
+        }
+        timing::add("codegen", t);
+        res
     };
-    let result = assemble.and_then(|()| {
-        timing::add("assemble", t_link);
+    let result = prog_objs.and_then(|objs| {
         let t_link = std::time::Instant::now();
         let r = (|| {
-        let (o, r) = (obj.display().to_string(), runtime.display().to_string());
-        let mut args = vec![o.as_str()];
-        let mut deferred_libs: Vec<&str> = Vec::new();
-        for item in &c_objs {
-            if matches!(item.as_str(), "-lstdc++" | "-lc++") {
-                deferred_libs.push(item.as_str());
-            } else {
-                args.push(item.as_str());
-            }
-        }
-        // The program's C symbols are found by name at run time (`crate::ccall`).
-        // Export only symbols from compiled C objects via `--dynamic-list` (falling back to
-        // `-rdynamic` if archives are linked or `nm` is unavailable) so `--gc-sections` strips
-        // unused compiler/RTS code and `.dynsym` stays minimal.
-        let mut c_obj_files: Vec<&str> = Vec::new();
-        let mut has_static_archive = false;
-        for item in &c_objs {
-            if item.ends_with(".a") {
-                has_static_archive = true;
-            } else if !item.starts_with('-') {
-                c_obj_files.push(item.as_str());
-            }
-        }
-        let mut dyn_list_flag: Option<String> = None;
-        let mut use_rdynamic = has_static_archive;
-        if !has_static_archive && !c_obj_files.is_empty() {
-            match std::process::Command::new("nm")
-                .args(["-g", "--defined-only", "-j"])
-                .args(&c_obj_files)
-                .output()
-            {
-                Ok(out_nm) if out_nm.status.success() => {
-                    let stdout = String::from_utf8_lossy(&out_nm.stdout);
-                    let mut syms: Vec<&str> = stdout
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty() && !l.ends_with(':'))
-                        .collect();
-                    syms.sort_unstable();
-                    syms.dedup();
-                    if !syms.is_empty() {
-                        let list_path = dir.join("exports.list");
-                        let mut body = String::from("{\n");
-                        for s in syms {
-                            body.push_str("  ");
-                            body.push_str(s);
-                            body.push_str(";\n");
+            let c_objs = compile_c_sources(c_sources, &dir)?;
+            let c_objs: Vec<String> = c_objs.iter().map(|p| p.display().to_string()).collect();
+            let obj_strs: Vec<String> = objs.iter().map(|p| p.display().to_string()).collect();
+            let r = runtime.display().to_string();
+            let mut rsp_arg: Option<String> = None;
+            let mut args: Vec<&str> = Vec::new();
+            if obj_strs.len() > 64 {
+                let rsp_path = dir.join("objs.rsp");
+                let mut body = String::new();
+                for s in &obj_strs {
+                    body.push('"');
+                    for ch in s.chars() {
+                        if ch == '\\' || ch == '"' {
+                            body.push('\\');
                         }
-                        body.push_str("};\n");
-                        if std::fs::write(&list_path, body).is_ok() {
-                            dyn_list_flag = Some(format!("-Wl,--dynamic-list={}", list_path.display()));
-                        } else {
-                            use_rdynamic = true;
+                        body.push(ch);
+                    }
+                    body.push_str("\"\n");
+                }
+                std::fs::write(&rsp_path, body).map_err(|e| e.to_string())?;
+                rsp_arg = Some(format!("@{}", rsp_path.display()));
+            }
+            if let Some(ref flag) = rsp_arg {
+                args.push(flag.as_str());
+            } else {
+                for s in &obj_strs {
+                    args.push(s.as_str());
+                }
+            }
+            let mut deferred_libs: Vec<&str> = Vec::new();
+            for item in &c_objs {
+                if matches!(item.as_str(), "-lstdc++" | "-lc++") {
+                    deferred_libs.push(item.as_str());
+                } else {
+                    args.push(item.as_str());
+                }
+            }
+            // The program's C symbols are found by name at run time (`crate::ccall`).
+            // Export only symbols from compiled C objects via `--dynamic-list` (falling back to
+            // `-rdynamic` if archives are linked or `nm` is unavailable) so `--gc-sections` strips
+            // unused compiler/RTS code and `.dynsym` stays minimal.
+            let mut c_obj_files: Vec<&str> = Vec::new();
+            let mut has_static_archive = false;
+            for item in &c_objs {
+                if item.ends_with(".a") {
+                    has_static_archive = true;
+                } else if !item.starts_with('-') {
+                    c_obj_files.push(item.as_str());
+                }
+            }
+            let mut dyn_list_flag: Option<String> = None;
+            let mut use_rdynamic = has_static_archive;
+            if !has_static_archive && !c_obj_files.is_empty() {
+                match std::process::Command::new("nm")
+                    .args(["-g", "--defined-only", "-j"])
+                    .args(&c_obj_files)
+                    .output()
+                {
+                    Ok(out_nm) if out_nm.status.success() => {
+                        let stdout = String::from_utf8_lossy(&out_nm.stdout);
+                        let mut syms: Vec<&str> = stdout
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty() && !l.ends_with(':'))
+                            .collect();
+                        syms.sort_unstable();
+                        syms.dedup();
+                        if !syms.is_empty() {
+                            let list_path = dir.join("exports.list");
+                            let mut body = String::from("{\n");
+                            for s in syms {
+                                body.push_str("  ");
+                                body.push_str(s);
+                                body.push_str(";\n");
+                            }
+                            body.push_str("};\n");
+                            if std::fs::write(&list_path, body).is_ok() {
+                                dyn_list_flag = Some(format!("-Wl,--dynamic-list={}", list_path.display()));
+                            } else {
+                                use_rdynamic = true;
+                            }
                         }
                     }
-                }
-                _ => {
-                    use_rdynamic = true;
+                    _ => {
+                        use_rdynamic = true;
+                    }
                 }
             }
-        }
-        args.push(r.as_str());
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        args.push("-no-pie");
-        if use_rdynamic {
-            args.extend_from_slice(&["-rdynamic", "-Wl,--exclude-libs,libhsc.a"]);
-        } else if let Some(ref flag) = dyn_list_flag {
-            args.push(flag.as_str());
-        }
-        args.extend_from_slice(&[
-            "-Wl,--gc-sections",
-            "-Wl,--as-needed",
-            "-o",
-            out,
-        ]);
-        if !debug {
-            args.push("-s");
-        }
-        args.extend_from_slice(&["-lpthread", "-ldl", "-lm", "-lgcc_s"]);
-        args.extend(deferred_libs);
-        run(&args)
+            args.push(r.as_str());
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            args.push("-no-pie");
+            if use_rdynamic {
+                args.extend_from_slice(&["-rdynamic", "-Wl,--exclude-libs,libhsc.a"]);
+            } else if let Some(ref flag) = dyn_list_flag {
+                args.push(flag.as_str());
+            }
+            args.extend_from_slice(&[
+                "-Wl,--gc-sections",
+                "-Wl,--as-needed",
+                "-o",
+                out,
+            ]);
+            if !debug {
+                args.push("-s");
+            }
+            args.extend_from_slice(&["-lpthread", "-ldl", "-lm", "-lgcc_s"]);
+            args.extend(deferred_libs);
+            run(&args)
         })();
         timing::add("link", t_link);
         r

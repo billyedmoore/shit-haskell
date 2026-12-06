@@ -7,6 +7,7 @@
 
 pub mod codegen;
 pub mod lift;
+pub mod objcache;
 pub mod srt;
 pub mod stg;
 pub mod strict_ops;
