@@ -315,15 +315,16 @@ impl Checker {
         }
         // Newtype deriving and standalone deriving, once this module's classes are known.
         let mut instance_locs = HashMap::new();
+        let mut pending_newtypes = Vec::new();
         for d in decls {
             if let Decl::Data(dd) = d {
-                self.register_newtype_deriving(dd, None, &mut instance_locs)?;
+                self.register_newtype_deriving(dd, None, &mut instance_locs, &mut pending_newtypes)?;
             }
         }
         for d in decls {
             if let Decl::Deriving(sd) = d {
                 self.loc = sd.loc;
-                let mut instances = self.standalone_derive(sd, &mut instance_locs)?;
+                let mut instances = self.standalone_derive(sd, &mut instance_locs, &mut pending_newtypes)?;
                 for decl in &mut instances {
                     if let Decl::Instance(id) = decl {
                         id.unboxed_head = sd.unboxed_head;
@@ -447,6 +448,9 @@ impl Checker {
         if !self.boot {
             for cd in &class_decls {
                 self.class_defaults(cd)?;
+            }
+            for pending in pending_newtypes {
+                self.standalone_newtype_body(pending)?;
             }
             let slow = std::env::var_os("HSC_TIME_TC").is_some();
             for id in &all_insts {
@@ -1829,6 +1833,7 @@ impl Checker {
         dd: &DataDecl,
         standalone: Option<(&Type, &[Type], &str)>,
         declared: &mut HashMap<String, Loc>,
+        pending: &mut Vec<PendingNewtypeBody>,
     ) -> TR<()> {
         use crate::syntax::ast::Strategy;
         self.loc = dd.loc;
@@ -1853,7 +1858,7 @@ impl Checker {
                     if !self.env.classes.contains_key(&cls_name) {
                         continue;
                     }
-                    let (tvs_len, head, ctx, ret_idx) = if let Some((sd_arg, sd_ctx, _)) = standalone {
+                    let (tvs_len, head, ctx, deferred_rep) = if let Some((sd_arg, sd_ctx, _)) = standalone {
                         let mut tvs = Vec::new();
                         let converted = self.convert_type(sd_arg, &mut tvs)?;
                         let head = self.normalize(&converted);
@@ -1863,15 +1868,7 @@ impl Checker {
                             ctx.extend(self.convert_context_item(c, &mut tvs)?);
                         }
                         let rep_pred = Pred { class: cls_name.clone(), args: vec![rep] };
-                        let ret_idx = match ctx.iter().position(|p| *p == rep_pred) {
-                            Some(i) => i,
-                            None => {
-                                let i = ctx.len();
-                                ctx.push(rep_pred);
-                                i
-                            }
-                        };
-                        (tvs.len(), head, ctx, ret_idx)
+                        (tvs.len(), head, ctx, Some(rep_pred))
                     } else {
                         let eta = self.constructor_class_arity(&cls_name);
                         let kept: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).take(dd.tyvars.len().saturating_sub(eta)).collect();
@@ -1880,7 +1877,7 @@ impl Checker {
                         let head_args: Vec<Ty> = (0..kept.len() as u32).map(Ty::Gen).collect();
                         let head = Ty::apps(Ty::Con(format!("{}.{}", self.module, dd.name)), head_args);
                         let ctx = vec![Pred { class: cls_name.clone(), args: vec![rep] }];
-                        (tvs.len(), head, ctx, 0)
+                        (tvs.len(), head, ctx, None)
                     };
                     self.check_duplicate_instance(&cls_name, std::slice::from_ref(&head), &[], declared)?;
                     let dict = match self.prior_instance(&cls_name, std::slice::from_ref(&head), &[], &ctx) {
@@ -1888,21 +1885,26 @@ impl Checker {
                         None => self.fresh_derived_dict("Via", &cls_name, &dd.name),
                     };
                     declared.insert(dict.clone(), dd.loc);
-                    let n_ctx = ctx.len();
                     self.env.instances.push(InstInfo {
                         class: cls_name.clone(),
                         nvars: tvs_len as u32,
-                        ctx,
+                        ctx: ctx.clone(),
                         head: vec![head],
                         dict: dict.clone(),
                         kinds: Vec::new(),
                     });
-                    let params: Vec<String> = (0..n_ctx).map(|_| self.fresh_name("gd")).collect();
-                    let mut body = Core::Var(params[ret_idx].clone());
-                    for p in params.into_iter().rev() {
-                        body = Core::Lam(p, Box::new(body));
+                    if let Some(rep_pred) = deferred_rep {
+                        pending.push(PendingNewtypeBody {
+                            dict,
+                            nvars: tvs_len as u32,
+                            ctx,
+                            rep_pred,
+                            loc: dd.loc,
+                        });
+                    } else {
+                        let p = self.fresh_name("gd");
+                        self.out.push(TopBind { name: dict, body: Core::Lam(p.clone(), Box::new(Core::Var(p))) });
                     }
-                    self.out.push(TopBind { name: dict, body });
                 }
                 continue;
             }
@@ -1961,7 +1963,7 @@ impl Checker {
                 if !ok {
                     continue;
                 }
-                let (tvs_len, heads, ctx, ret_idx) = if let Some((sd_arg, sd_ctx, defining)) = standalone {
+                let (tvs_len, heads, ctx, deferred_rep) = if let Some((sd_arg, sd_ctx, defining)) = standalone {
                     let saved_mod = std::mem::replace(&mut self.module, defining.to_string());
                     let mut rep_tvs = kept.clone();
                     let rep_template_res = self.convert_type(&rep_ast, &mut rep_tvs);
@@ -1994,17 +1996,9 @@ impl Checker {
                     let mut ctx_args = pre.clone();
                     ctx_args.push(rep);
                     let rep_pred = Pred { class: cls_name.clone(), args: ctx_args };
-                    let ret_idx = match ctx.iter().position(|p| *p == rep_pred) {
-                        Some(i) => i,
-                        None => {
-                            let i = ctx.len();
-                            ctx.push(rep_pred);
-                            i
-                        }
-                    };
                     let mut heads = pre;
                     heads.push(head);
-                    (tvs.len(), heads, ctx, ret_idx)
+                    (tvs.len(), heads, ctx, Some(rep_pred))
                 } else {
                     let mut tvs = kept.clone();
                     let rep = self.convert_type(&rep_ast, &mut tvs)?;
@@ -2019,7 +2013,7 @@ impl Checker {
                     let mut heads = pre;
                     heads.push(head);
                     let ctx = vec![Pred { class: cls_name.clone(), args: ctx_args }];
-                    (tvs.len(), heads, ctx, 0)
+                    (tvs.len(), heads, ctx, None)
                 };
                 self.check_duplicate_instance(&cls_name, &heads, &[], declared)?;
                 let dict = match self.prior_instance(&cls_name, &heads, &[], &ctx) {
@@ -2027,23 +2021,71 @@ impl Checker {
                     None => self.fresh_derived_dict("GND", &cls_name, &dd.name),
                 };
                 declared.insert(dict.clone(), dd.loc);
-                let n_ctx = ctx.len();
                 self.env.instances.push(InstInfo {
                     class: cls_name.clone(),
                     nvars: tvs_len as u32,
-                    ctx,
+                    ctx: ctx.clone(),
                     head: heads,
                     dict: dict.clone(),
                     kinds: Vec::new(),
                 });
-                let params: Vec<String> = (0..n_ctx).map(|_| self.fresh_name("gd")).collect();
-                let mut body = Core::Var(params[ret_idx].clone());
-                for p in params.into_iter().rev() {
-                    body = Core::Lam(p, Box::new(body));
+                if let Some(rep_pred) = deferred_rep {
+                    pending.push(PendingNewtypeBody {
+                        dict,
+                        nvars: tvs_len as u32,
+                        ctx,
+                        rep_pred,
+                        loc: dd.loc,
+                    });
+                } else {
+                    let p = self.fresh_name("gd");
+                    self.out.push(TopBind { name: dict, body: Core::Lam(p.clone(), Box::new(Core::Var(p))) });
                 }
-                self.out.push(TopBind { name: dict, body });
             }
         }
+        Ok(())
+    }
+
+    /// Emits the dictionary body for a standalone `deriving newtype` / `deriving via` instance
+    /// by solving its representation constraint from the user-supplied instance context.
+    fn standalone_newtype_body(&mut self, pending: PendingNewtypeBody) -> TR<()> {
+        self.loc = pending.loc;
+        let skolems: Vec<Ty> = (0..pending.nvars)
+            .map(|i| self.metas.fresh_skolem(&format!("nt{i}")))
+            .collect();
+        let params: Vec<String> = (0..pending.ctx.len()).map(|_| self.fresh_name("gd")).collect();
+        let givens_len = self.givens.len();
+        for (p, d) in pending.ctx.iter().zip(&params) {
+            let pred = super::types::subst_gen_pred(p, &skolems);
+            self.add_given(Given { pred, ev: Core::Var(d.clone()) });
+        }
+        let wanted_pred = super::types::subst_gen_pred(&pending.rep_pred, &skolems);
+        let ev = self.fresh_name("nd");
+        let outer_wanted = std::mem::take(&mut self.wanted);
+        let solved = self.solve(vec![Wanted {
+            pred: wanted_pred,
+            ev: ev.clone(),
+            loc: pending.loc,
+            origin: super::WantedOrigin::Other,
+        }]);
+        self.wanted = outer_wanted;
+        self.givens.truncate(givens_len);
+        let (binds, residual) = solved?;
+        if let Some(w) = residual.first() {
+            let p = self.metas_zonk_pred(&w.pred);
+            return Err(TcError {
+                loc: w.loc,
+                msg: format!(
+                    "No instance for ‘{}’ arising from a ‘deriving’ clause",
+                    self.show_pred(&p)
+                ),
+            });
+        }
+        let mut body = super::expr::wrap_let(binds, Core::Var(ev));
+        for p in params.into_iter().rev() {
+            body = Core::Lam(p, Box::new(body));
+        }
+        self.out.push(TopBind { name: pending.dict, body });
         Ok(())
     }
 
@@ -2068,7 +2110,12 @@ impl Checker {
         }
     }
 
-    fn standalone_derive(&mut self, sd: &crate::syntax::ast::StandaloneDeriving, declared: &mut HashMap<String, Loc>) -> TR<Vec<Decl>> {
+    fn standalone_derive(
+        &mut self,
+        sd: &crate::syntax::ast::StandaloneDeriving,
+        declared: &mut HashMap<String, Loc>,
+        pending: &mut Vec<PendingNewtypeBody>,
+    ) -> TR<Vec<Decl>> {
         use crate::syntax::ast::{Deriving, Type};
         let (cls, arg) = match &sd.head {
             Type::App(c, a) => (c.as_ref().clone(), a.as_ref().clone()),
@@ -2191,7 +2238,7 @@ impl Checker {
             ..dd
         };
         // A newtype's class instance by newtype deriving (no generated code).
-        let via_newtype = self.register_newtype_deriving(&synthetic, Some((&arg, &sd.context, &defining)), declared);
+        let via_newtype = self.register_newtype_deriving(&synthetic, Some((&arg, &sd.context, &defining)), declared, pending);
         // The constructors and the instance head are named in the declaring module.
         let here = std::mem::replace(&mut self.module, defining);
         let derived = via_newtype.and_then(|_| self.derive_instances(&synthetic));
@@ -2210,6 +2257,14 @@ impl Checker {
             })
             .collect())
     }
+}
+
+struct PendingNewtypeBody {
+    dict: String,
+    nvars: u32,
+    ctx: Vec<Pred>,
+    rep_pred: Pred,
+    loc: Loc,
 }
 
 fn check_type_synonym_cycles(module: &str, decls: &[Decl]) -> TR<()> {

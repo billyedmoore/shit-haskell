@@ -309,7 +309,7 @@ fn subst_ast_type(t: &Type, map: &[(&str, &Type)]) -> Type {
 
 /// A derived `Generic1` instance needs `Functor f` for each composition `f :.: ..` whose outer
 /// functor is headed by a type variable (the conversions map over it).
-fn generic1_context(dd: &DataDecl, loc: Loc, last: Option<&str>) -> Vec<Type> {
+fn generic1_context(checker: &Checker, dd: &DataDecl, loc: Loc, last: Option<&str>) -> Vec<Type> {
     fn walk(r: &FieldRep, loc: Loc, out: &mut Vec<Type>) {
         if let FieldRep::Comp(f, inner) = r {
             if matches!(spine(f).0, Type::Var(..)) {
@@ -325,7 +325,7 @@ fn generic1_context(dd: &DataDecl, loc: Loc, last: Option<&str>) -> Vec<Type> {
     let mut out = Vec::new();
     for c in &dd.cons {
         for t in field_types(c) {
-            walk(&field_rep(&t, last), loc, &mut out);
+            walk(&field_rep(checker, &t, last), loc, &mut out);
         }
     }
     out
@@ -519,7 +519,7 @@ fn instance(checker: &Checker, dd: &DataDecl, class: &QName, decls: Vec<Decl>, d
     // A Generic instance needs nothing of its fields' types.
     let mut context = match class.name.as_str() {
         "Generic" => Vec::new(),
-        "Generic1" => generic1_context(dd, loc, last.as_deref()),
+        "Generic1" => generic1_context(checker, dd, loc, last.as_deref()),
         _ => field_context(checker, class, dd, loc, last.as_deref()),
     };
     // `Data` has `Typeable` as its superclass: each type parameter must be Typeable, as GHC infers.
@@ -1249,7 +1249,9 @@ enum FieldRep {
     Comp(Type, Box<FieldRep>),
 }
 
-fn field_rep(t: &Type, last: Option<&str>) -> FieldRep {
+fn field_rep(checker: &Checker, t: &Type, last: Option<&str>) -> FieldRep {
+    let expanded = expand_synonyms(checker, t, 0);
+    let t = &expanded;
     if let Type::Con(q, _) = t {
         let unlifted = match q.name.as_str() {
             "Addr#" => Some(("UAddr", "uAddr#")),
@@ -1295,7 +1297,7 @@ fn field_rep(t: &Type, last: Option<&str>) -> FieldRep {
             if matches!(a.as_ref(), Type::Var(x, _) if x == v) {
                 return FieldRep::Rec1((**f).clone());
             }
-            return FieldRep::Comp((**f).clone(), Box::new(field_rep(a, last)));
+            return FieldRep::Comp((**f).clone(), Box::new(field_rep(checker, a, last)));
         }
     }
     // A shape Generic1 cannot represent (the parameter under a function arrow, say): as a constant.
@@ -1313,7 +1315,16 @@ fn derive_generic(checker: &mut Checker, dd: &DataDecl, one: bool) -> Vec<Decl> 
     let prom = |m: &str, n: &str| Type::Con(QName { qual: Some(m.into()), name: format!("'{n}") }, loc);
     let sym = |s: &str| Type::Lit(Lit::Str(s.to_string()), loc);
     let tapp = |f: Type, args: Vec<Type>| args.into_iter().fold(f, |acc, a| Type::App(Box::new(acc), Box::new(a)));
-    let pkg = if module.starts_with("GHC.Internal.") { "ghc-internal" } else { "main" };
+    const PRIM: &[&str] = &["GHC.Types", "GHC.Classes", "GHC.CString", "GHC.Prim", "GHC.Tuple", "GHC.Magic", "GHC.PrimopWrappers"];
+    let pkg = if module.starts_with("GHC.Internal.") {
+        "ghc-internal"
+    } else if PRIM.iter().any(|p| module == *p || module.starts_with(&format!("{p}."))) {
+        "ghc-prim"
+    } else if module.starts_with("GHC.Num.") {
+        "ghc-bignum"
+    } else {
+        "main"
+    };
     let bool_ty = |b: bool| prom("GHC.Types", if b { "True" } else { "False" });
     let last: Option<String> = if one { dd.tyvars.last().map(|t| t.name.clone()) } else { None };
     fn rep_ty(r: &FieldRep, gty: &dyn Fn(&str) -> Type, tapp: &dyn Fn(Type, Vec<Type>) -> Type) -> Type {
@@ -1336,7 +1347,7 @@ fn derive_generic(checker: &mut Checker, dd: &DataDecl, one: bool) -> Vec<Decl> 
         let sels: Vec<(Option<String>, FieldRep, bool)> = fields
             .iter()
             .enumerate()
-            .map(|(i, t)| (names.get(i).cloned(), field_rep(t, last.as_deref()), stricts.get(i).copied().unwrap_or(false)))
+            .map(|(i, t)| (names.get(i).cloned(), field_rep(checker, t, last.as_deref()), stricts.get(i).copied().unwrap_or(false)))
             .collect();
         let leaf = |(name, r, strict): &(Option<String>, FieldRep, bool)| -> Type {
             let sel_name = match name {
@@ -1453,7 +1464,7 @@ fn derive_generic(checker: &mut Checker, dd: &DataDecl, one: bool) -> Vec<Decl> 
     let mut from_alts = Vec::new();
     let mut to_alts = Vec::new();
     for (i, c) in dd.cons.iter().enumerate() {
-        let reps: Vec<FieldRep> = field_types(c).iter().map(|t| field_rep(t, last.as_deref())).collect();
+        let reps: Vec<FieldRep> = field_types(c).iter().map(|t| field_rep(checker, t, last.as_deref())).collect();
         let vars = fresh_vars(checker, "g", reps.len());
         let reprs = fresh_vars(checker, "gr", reps.len());
         let wrapped: Vec<Expr> = reps.iter().zip(&vars).map(|(r, v)| wrap(r, local(v, loc), checker, loc, &gcon, &fmap)).collect();

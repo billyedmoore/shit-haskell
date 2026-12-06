@@ -679,6 +679,9 @@ impl Parser {
                 self.expect_special(')')?;
                 return Ok(Expr::Con(QName::unqual("()"), loc));
             }
+            if lead == 0 && self.at_special(',') {
+                return self.unboxed_tuple_rest(vec![None], loc);
+            }
             // UnboxedSums: `(# | e | #)` is alternative 1 of 3, built as a constructor.
             loop {
                 if self.at_res(ROp::Bar) {
@@ -862,7 +865,11 @@ impl Parser {
     fn unboxed_tuple_rest(&mut self, mut elems: Vec<Option<Expr>>, loc: Loc) -> PResult<Expr> {
         while self.at_special(',') {
             self.bump();
-            elems.push(Some(self.expr()?));
+            if self.at_special(',') || self.at_varsym("#") {
+                elems.push(None);
+            } else {
+                elems.push(Some(self.expr()?));
+            }
         }
         if !self.at_varsym("#") {
             return self.unexpected();

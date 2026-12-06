@@ -565,6 +565,9 @@ impl Checker {
         for (a, b, loc) in pending {
             let a2 = self.normalize(&a);
             let b2 = self.normalize(&b);
+            if a2 == b2 {
+                continue;
+            }
             if std::env::var_os("HSC_DEBUG_DEFER").is_some() {
                 eprintln!("deferred: {} ~ {}  now  {} ~ {}", self.show(&a), self.show(&b), self.show(&a2), self.show(&b2));
             }
