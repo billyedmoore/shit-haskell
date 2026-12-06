@@ -88,6 +88,7 @@ pub fn execute_plan(
         ready: VecDeque<String>,
         in_degree: HashMap<String, usize>,
         in_flight: usize,
+        started: usize,
         completed: usize,
         built_count: usize,
         error: Option<String>,
@@ -98,6 +99,7 @@ pub fn execute_plan(
             ready,
             in_degree,
             in_flight: 0,
+            started: 0,
             completed: 0,
             built_count: 0,
             error: None,
@@ -128,7 +130,7 @@ pub fn execute_plan(
                 };
 
                 loop {
-                    let next_uid = {
+                    let (next_uid, unit_idx) = {
                         let (lock, cvar) = &*state;
                         let mut st = lock.lock().unwrap();
                         loop {
@@ -137,7 +139,8 @@ pub fn execute_plan(
                             }
                             if let Some(uid) = st.ready.pop_front() {
                                 st.in_flight += 1;
-                                break uid;
+                                st.started += 1;
+                                break (uid, st.started);
                             }
                             if st.in_flight == 0 {
                                 return;
@@ -156,6 +159,7 @@ pub fn execute_plan(
                         reuse_cabal_packages,
                         offline,
                         jobs,
+                        unit_idx,
                         total_units,
                     );
 
@@ -219,6 +223,7 @@ fn build_one_unit(
     reuse_cabal_packages: bool,
     offline: bool,
     jobs: usize,
+    unit_idx: usize,
     total_units: usize,
 ) -> Result<bool, String> {
     // Fast store check before unpacking tarball!
@@ -265,7 +270,7 @@ fn build_one_unit(
 
     if ctx.verbose > 0 {
         eprintln!(
-            "Building {}-{} ({}) [/{total_units}]",
+            "Building {}-{} ({}) [{unit_idx}/{total_units}]",
             unit.pkg_name,
             unit.version,
             unit.comp.cabal_name()

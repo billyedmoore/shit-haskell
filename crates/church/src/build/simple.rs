@@ -270,8 +270,8 @@ pub fn build_simple_unit(
                         &reexports,
                         &visibility,
                         &stack,
-                        &format!("${{pkgroot}}/../{}/lib", unit.unit_id),
-                        has_inc.then(|| format!("${{pkgroot}}/../{}/include", unit.unit_id)),
+                        &format!("${{pkgroot}}/{}/lib", unit.unit_id),
+                        has_inc.then(|| format!("${{pkgroot}}/{}/include", unit.unit_id)),
                         has_archive.then_some(archive_name),
                     );
                     ctx.store.commit_lib_unit(&unit.unit_id, &staging, &conf)?;

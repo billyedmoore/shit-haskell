@@ -27,12 +27,14 @@ impl TargetMeta {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct TimestampSigned {
-    pub targets: HashMap<String, TargetMeta>,
+    #[serde(alias = "targets")]
+    pub meta: HashMap<String, TargetMeta>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct SnapshotSigned {
-    pub targets: HashMap<String, TargetMeta>,
+    #[serde(alias = "targets")]
+    pub meta: HashMap<String, TargetMeta>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

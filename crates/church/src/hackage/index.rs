@@ -220,7 +220,7 @@ pub fn update_hackage_index(dirs: &ChurchDirs, verbose: u8) -> Result<(), String
 
     // 2. Fetch snapshot.json
     let snap_bytes = http_get_bytes(&agent, &format!("{HACKAGE_URL}/snapshot.json"))?;
-    if let Some(expected_snap) = ts.signed.targets.get("<repo>/snapshot.json") {
+    if let Some(expected_snap) = ts.signed.meta.get("<repo>/snapshot.json") {
         let actual_sha = crate::hackage::security::sha256_bytes(&snap_bytes);
         if let Some(exp_sha) = expected_snap.sha256() {
             if actual_sha != exp_sha {
@@ -237,10 +237,10 @@ pub fn update_hackage_index(dirs: &ChurchDirs, verbose: u8) -> Result<(), String
 
     let tar_meta = snap
         .signed
-        .targets
+        .meta
         .get("<repo>/01-index.tar")
         .ok_or("snapshot.json missing <repo>/01-index.tar")?;
-    let tar_gz_meta = snap.signed.targets.get("<repo>/01-index.tar.gz");
+    let tar_gz_meta = snap.signed.meta.get("<repo>/01-index.tar.gz");
 
     let tar_path = dirs.hackage_dir.join("01-index.tar");
     let cache_path = dirs.hackage_dir.join("01-index.church-idx");
