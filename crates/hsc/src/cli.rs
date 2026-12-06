@@ -1035,7 +1035,8 @@ fn exe_env_key(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsStrin
     let mut lines: Vec<String> = vars
         .filter_map(|(k, v)| {
             let k = k.into_string().ok()?;
-            let affects = (k.starts_with("HSC_NO_") && k != "HSC_NO_CACHE") || k == "HSC_ALLOC_SITES";
+            let affects = (k.starts_with("HSC_NO_") && k != "HSC_NO_CACHE" && k != "HSC_NO_NATIVE_CACHE")
+                || k == "HSC_ALLOC_SITES";
             affects.then(|| format!("env {k}={}\n", v.to_string_lossy()))
         })
         .collect();

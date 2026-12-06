@@ -617,10 +617,16 @@ pub fn instance_key(env: &Env, module: &str, zonk: impl Fn(&Ty) -> Ty) -> String
 /// The directory of this compiler build's entries (created; other builds' directories removed
 /// the first time).
 pub fn dir() -> Option<std::path::PathBuf> {
+    sub_dir("modules")
+}
+
+/// A compiler-versioned cache subdirectory (`~/.cache/hsc/<what>/<compiler_id>/`), created on
+/// demand while pruning directories from older compiler builds beyond the two most recent.
+pub fn sub_dir(what: &str) -> Option<std::path::PathBuf> {
     if std::env::var_os("HSC_NO_CACHE").is_some() {
         return None;
     }
-    let base = crate::driver::cache_dir("modules");
+    let base = crate::driver::cache_dir(what);
     let id = compiler_id()?;
     let d = base.join(&id);
     if !d.is_dir() {

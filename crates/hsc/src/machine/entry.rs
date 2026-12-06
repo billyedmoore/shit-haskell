@@ -52,6 +52,9 @@ pub struct NativeTable {
     pub ncaf_rets: u64,
     pub caf_coll: *const u8,
     pub code_end: *const u8,
+    /// Optional `.bss` slot array (`nglobals` words) for multi-object linking where each global's
+    /// slot is referenced by symbol (`hs_s_*`); null in monolithic mode.
+    pub global_slots: *mut Word,
 }
 
 /// The static name written at a relative byte offset and length in the program's read-only data.
@@ -83,22 +86,38 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
         m.selectors_raw = (t.selectors, t.nselectors as usize);
     }
     // The global closures: functions of their arity, or thunks, allocated on the heap.
-    let mut gvec: Vec<Word> = Vec::with_capacity(nglobals);
-    for i in 0..nglobals {
-        let [kind_arity, off] = *t.globals.add(i);
-        let code = globals_base.wrapping_add_signed(off as isize);
-        let p = m.alloc_no_gc(2);
-        if kind_arity > 0 {
-            m.heap_set(p, heap::header(kind::FUN, 1, kind_arity as u32));
-        } else {
-            m.heap_set(p, heap::header(kind::THUNK, 1, 0));
+    if !t.global_slots.is_null() {
+        for i in 0..nglobals {
+            let [kind_arity, off] = *t.globals.add(i);
+            let code = globals_base.wrapping_add_signed(off as isize);
+            let p = m.alloc_no_gc(2);
+            if kind_arity > 0 {
+                m.heap_set(p, heap::header(kind::FUN, 1, kind_arity as u32));
+            } else {
+                m.heap_set(p, heap::header(kind::THUNK, 1, 0));
+            }
+            m.heap_set(p + 8, code as Word);
+            *t.global_slots.add(i) = p;
         }
-        m.heap_set(p + 8, code as Word);
-        gvec.push(p);
+        m.globals = t.global_slots;
+    } else {
+        let mut gvec: Vec<Word> = Vec::with_capacity(nglobals);
+        for i in 0..nglobals {
+            let [kind_arity, off] = *t.globals.add(i);
+            let code = globals_base.wrapping_add_signed(off as isize);
+            let p = m.alloc_no_gc(2);
+            if kind_arity > 0 {
+                m.heap_set(p, heap::header(kind::FUN, 1, kind_arity as u32));
+            } else {
+                m.heap_set(p, heap::header(kind::THUNK, 1, 0));
+            }
+            m.heap_set(p + 8, code as Word);
+            gvec.push(p);
+        }
+        m.globals = gvec.as_mut_ptr();
+        m.global_vec = gvec;
     }
     m.rts_raw = (t.rts, t.nrts as usize);
-    m.globals = gvec.as_mut_ptr();
-    m.global_vec = gvec;
     m.cafs = super::caf::Cafs::new(super::caf::Raw {
         pool: t.caf_pool,
         sets: t.caf_sets,
@@ -122,7 +141,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
     m.stack_store(a - 8, 0);
     m.sp = a - 8;
     m.nargs = 1;
-    let main = m.global_vec[t.main_index as usize];
+    let main = *m.globals.add(t.main_index as usize);
     let status = hsc_enter(&mut *m as *mut Machine, main);
     // The runtime's apply-frame address is referenced for the over-application path.
     let _ = hsc_apply_ret as usize;
