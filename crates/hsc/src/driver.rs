@@ -3004,7 +3004,6 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
         crate::core::simplify::evaluate_strict_callback_args(&mut binds);
     }
     crate::native::stg::collapse_case_chains(&mut binds);
-    crate::native::strict_ops::evaluate_double_operands(&mut binds, &strict_cons);
     numeric.strict_cons = strict_cons;
     let prog = crate::native::stg::Lowering::program(&binds, &numeric);
     let monolithic = std::env::var_os("HSC_ALLOC_SITES").is_some()

@@ -340,6 +340,9 @@ pub struct Gen {
     uses_charlike: bool,
     /// PC-relative 32-bit `.rodata` lookup/jump tables `(label, entries)`.
     rodata_tables: Vec<(String, Vec<String>)>,
+    /// Read-through shadow copies of raw `DOUBLE` slots held in `%xmm0` or `XMM_SHADOW_REGS`.
+    /// Canonical values always live in `cache`/frame slots; cleared on labels, calls, and overwrites.
+    xmm_shadow: Vec<(u32, &'static str)>,
     /// Out-of-line cold stubs (yield, GC, slow paths, failures) flushed after each closure body.
     cold_out: String,
     /// True when emitting an independent linkable unit `.o` file rather than a monolithic program.
@@ -400,6 +403,10 @@ enum Src {
 /// they are stored back (`Gen::flush`) before any code that calls out, allocates or jumps to a
 /// label reached from elsewhere.
 const CACHE_REGS: [&str; 6] = ["%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"];
+
+/// Caller-saved XMM registers holding read-through shadow copies of raw `Double` slots across
+/// straight-line SSE2 arithmetic (avoiding GP<->XMM domain crossings on back-to-back FP ops).
+const XMM_SHADOW_REGS: [&str; 6] = ["%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7"];
 
 /// The low byte of a cache or scratch register (for `setcc` / `movsbq` / `movzbq`).
 fn byte_reg(r: &str) -> &'static str {
@@ -821,6 +828,7 @@ impl Gen {
             deferred_rax_slot: None,
             uses_charlike: false,
             rodata_tables: Vec::new(),
+            xmm_shadow: Vec::new(),
             cold_out: String::new(),
             unit_mode: false,
             unit_tag: String::new(),
@@ -947,10 +955,12 @@ impl Gen {
         let saved_safe = self.safe_slots;
         let saved_cache = self.cache.clone();
         let saved_kind = self.known_kind.clone();
+        let saved_xmm = std::mem::take(&mut self.xmm_shadow);
         f(self);
         self.safe_slots = saved_safe;
         self.cache = saved_cache;
         self.known_kind = saved_kind;
+        self.xmm_shadow = saved_xmm;
         let chunk = std::mem::replace(&mut self.out, saved);
         self.cold_out.push_str(&chunk);
     }
@@ -1163,12 +1173,16 @@ impl Gen {
     }
 
     fn emit(&mut self, line: &str) {
+        if line.starts_with("call ") {
+            self.xmm_shadow.clear();
+        }
         self.out.push_str("    ");
         self.out.push_str(line);
         self.out.push('\n');
     }
 
     fn put_label(&mut self, l: &str) {
+        self.xmm_shadow.clear();
         if self.unit_mode && l.starts_with("hs_") {
             self.out.push_str("    .globl ");
             self.out.push_str(l);
@@ -1740,6 +1754,10 @@ impl Gen {
     #[inline]
     fn evict_slot(&mut self, k: u32) {
         if k != UNUSED_SLOT {
+            if k & RAW != 0 {
+                let idx = raw_idx(k);
+                self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != idx);
+            }
             self.cache.retain(|c| !same_cache_slot(c.slot, k));
         }
     }
@@ -4844,6 +4862,10 @@ impl Gen {
 
     /// Records that `reg` holds slot `k`'s value; `dirty` when the stack slot does not have it.
     fn cache_put(&mut self, k: u32, reg: &'static str, dirty: bool) {
+        if dirty && k & RAW != 0 {
+            let idx = raw_idx(k);
+            self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != idx);
+        }
         self.cache.retain(|c| !same_cache_slot(c.slot, k) && c.reg != reg);
         self.cache.push(Cached { slot: k, reg, dirty });
     }
@@ -4916,16 +4938,124 @@ impl Gen {
         }
     }
 
+    fn xmm_shadow_for(&self, a: &Atom, prefer_xmm0: bool) -> Option<&'static str> {
+        let Atom::Slot(k) = a else { return None };
+        if *k & RAW == 0 || raw_slot_kind(*k) != DOUBLE {
+            return None;
+        }
+        let idx = raw_idx(*k);
+        if prefer_xmm0 && self.xmm_shadow.iter().any(|&(s, r)| raw_idx(s) == idx && r == "%xmm0") {
+            return Some("%xmm0");
+        }
+        if let Some(&(_, r)) = self.xmm_shadow.iter().find(|&&(s, r)| raw_idx(s) == idx && r != "%xmm0") {
+            return Some(r);
+        }
+        self.xmm_shadow.iter().find(|&&(s, _)| raw_idx(s) == idx).map(|&(_, r)| r)
+    }
+
+    fn xmm_shadow_record_result(&mut self, dest: u32, after: &SExpr, p: Pos) {
+        if dest & RAW == 0 || raw_slot_kind(dest) != DOUBLE || !self.raw_live(dest, after, p) {
+            return;
+        }
+        let idx = raw_idx(dest);
+        let xr = self
+            .xmm_shadow
+            .iter()
+            .find(|&&(s, r)| raw_idx(s) == idx && r != "%xmm0")
+            .map(|&(_, r)| r)
+            .or_else(|| {
+                XMM_SHADOW_REGS
+                    .iter()
+                    .copied()
+                    .find(|&r| !self.xmm_shadow.iter().any(|&(_, used)| used == r))
+            })
+            .or_else(|| {
+                self.xmm_shadow
+                    .iter()
+                    .find(|&&(s, r)| r != "%xmm0" && !self.raw_live(s, after, p))
+                    .map(|&(_, r)| r)
+            })
+            .or_else(|| self.xmm_shadow.iter().find(|&&(_, r)| r != "%xmm0").map(|&(_, r)| r))
+            .unwrap_or(XMM_SHADOW_REGS[0]);
+        self.emit(&format!("movapd %xmm0, {xr}"));
+        self.xmm_shadow.retain(|&(s, r)| raw_idx(s) != idx && r != xr && r != "%xmm0");
+        self.xmm_shadow.push((dest, xr));
+        self.xmm_shadow.push((dest, "%xmm0"));
+    }
+
+    fn load_raw_double_operands(
+        &mut self,
+        args: &[Atom],
+        p: Pos,
+        allow_same_xmm0: bool,
+        allow_shadow_rhs: bool,
+    ) -> (&'static str, bool) {
+        let same_args = args.len() == 2 && args[0] == args[1];
+        let hit0 = self.xmm_shadow_for(&args[0], true);
+        let hit1 = args
+            .get(1)
+            .filter(|_| !same_args)
+            .and_then(|a1| self.xmm_shadow_for(a1, false));
+        if !same_args && hit1 == Some("%xmm0") && hit0 != Some("%xmm0") {
+            self.emit("movapd %xmm0, %xmm1");
+            match hit0 {
+                Some(r) => self.emit(&format!("movapd {r}, %xmm0")),
+                None => self.load_raw_xmm(&args[0], p, "%xmm0"),
+            }
+            return ("%xmm1", true);
+        }
+        let wrote_xmm0 = match hit0 {
+            Some("%xmm0") => false,
+            Some(r) => {
+                self.emit(&format!("movapd {r}, %xmm0"));
+                true
+            }
+            None => {
+                self.load_raw_xmm(&args[0], p, "%xmm0");
+                true
+            }
+        };
+        let rhs = match args.get(1) {
+            None => "%xmm1",
+            Some(_) if same_args => {
+                if allow_same_xmm0 {
+                    "%xmm0"
+                } else {
+                    self.emit("movapd %xmm0, %xmm1");
+                    "%xmm1"
+                }
+            }
+            Some(_) if hit1.is_some() => {
+                let r1 = hit1.unwrap();
+                if allow_shadow_rhs && r1 != "%xmm0" {
+                    r1
+                } else {
+                    self.emit(&format!("movapd {r1}, %xmm1"));
+                    "%xmm1"
+                }
+            }
+            Some(a1) => {
+                self.load_raw_xmm(a1, p, "%xmm1");
+                "%xmm1"
+            }
+        };
+        (rhs, wrote_xmm0)
+    }
+
     /// Emits `ucomisd` (with IEEE-754 NaN handling for `==`/`/=`) comparing `%xmm0` against `%xmm1`,
     /// returning the x86 condition code suffix (`"a"`, `"ae"`, or `"ne"`) that holds when true.
     fn emit_dcmp_flags(&mut self, c: DCmp) -> &'static str {
+        self.emit_dcmp_flags_rhs(c, "%xmm1")
+    }
+
+    fn emit_dcmp_flags_rhs(&mut self, c: DCmp, rhs: &str) -> &'static str {
         match c {
-            DCmp::Lt => { self.emit("ucomisd %xmm0, %xmm1"); "a" }
-            DCmp::Le => { self.emit("ucomisd %xmm0, %xmm1"); "ae" }
-            DCmp::Gt => { self.emit("ucomisd %xmm1, %xmm0"); "a" }
-            DCmp::Ge => { self.emit("ucomisd %xmm1, %xmm0"); "ae" }
+            DCmp::Lt => { self.emit(&format!("ucomisd %xmm0, {rhs}")); "a" }
+            DCmp::Le => { self.emit(&format!("ucomisd %xmm0, {rhs}")); "ae" }
+            DCmp::Gt => { self.emit(&format!("ucomisd {rhs}, %xmm0")); "a" }
+            DCmp::Ge => { self.emit(&format!("ucomisd {rhs}, %xmm0")); "ae" }
             DCmp::Eq | DCmp::Ne => {
-                self.emit("ucomisd %xmm1, %xmm0");
+                self.emit(&format!("ucomisd {rhs}, %xmm0"));
                 if c == DCmp::Eq {
                     self.emit("sete %cl");
                     self.emit("setnp %dl");
@@ -4994,8 +5124,7 @@ impl Gen {
             return;
         }
         if let Some(dk) = double_op(name) {
-            let same_args = args.len() == 2 && args[0] == args[1];
-            if dk == D::IntToDouble {
+            let (rhs_xmm, wrote_xmm0) = if dk == D::IntToDouble {
                 let s0 = self.raw_src(&args[0], p, &[]);
                 match s0 {
                     Src::Reg(r) => self.emit(&format!("cvtsi2sdq {r}, %xmm0")),
@@ -5004,15 +5133,17 @@ impl Gen {
                         self.emit("cvtsi2sdq %rcx, %xmm0");
                     }
                 }
+                ("%xmm1", true)
             } else {
-                self.load_raw_xmm(&args[0], p, "%xmm0");
-                if let Some(a1) = args.get(1) {
-                    if !same_args {
-                        self.load_raw_xmm(a1, p, "%xmm1");
-                    } else if matches!(dk, D::Cmp(_)) {
-                        self.emit("movapd %xmm0, %xmm1");
-                    }
-                }
+                self.load_raw_double_operands(
+                    args,
+                    p,
+                    !matches!(dk, D::Cmp(_)),
+                    matches!(dk, D::Bin(_) | D::Cmp(_)),
+                )
+            };
+            if wrote_xmm0 || matches!(dk, D::Bin(_) | D::Sqrt | D::IntToDouble) {
+                self.xmm_shadow.retain(|&(_, r)| r != "%xmm0");
             }
             let mut avoid: Vec<&str> = Vec::new();
             let mut dead_reg: Option<&'static str> = None;
@@ -5032,8 +5163,7 @@ impl Gen {
             let d = dead_reg.unwrap_or_else(|| self.fresh_reg(p, &avoid));
             match dk {
                 D::Bin(op) => {
-                    let rhs = if same_args { "%xmm0" } else { "%xmm1" };
-                    self.emit(&format!("{op} {rhs}, %xmm0"));
+                    self.emit(&format!("{op} {rhs_xmm}, %xmm0"));
                     self.emit(&format!("movq %xmm0, {d}"));
                 }
                 D::Sqrt => {
@@ -5051,13 +5181,16 @@ impl Gen {
                     self.emit(&format!("cvttsd2siq %xmm0, {d}"));
                 }
                 D::Cmp(c) => {
-                    let cc = self.emit_dcmp_flags(c);
+                    let cc = self.emit_dcmp_flags_rhs(c, rhs_xmm);
                     self.emit(&format!("set{cc} {}", byte_reg(d)));
                     self.emit(&format!("movzbl {}, {}", byte_reg(d), low32(d)));
                 }
             }
             self.set_known_min(dest, None);
             self.cache_put(dest, d, true);
+            if matches!(dk, D::Bin(_) | D::Sqrt | D::IntToDouble) {
+                self.xmm_shadow_record_result(dest, after, p);
+            }
             return;
         }
         let k = int_op(name).expect("internal: not an inline operation");
@@ -6069,13 +6202,11 @@ impl Gen {
                     ("e", false)
                 }
                 CmpKind::Double(dc) => {
-                    g.load_raw_xmm(&args[0], p, "%xmm0");
-                    if args[0] == args[1] {
-                        g.emit("movapd %xmm0, %xmm1");
-                    } else {
-                        g.load_raw_xmm(&args[1], p, "%xmm1");
+                    let (rhs, wrote_xmm0) = g.load_raw_double_operands(args, p, false, true);
+                    if wrote_xmm0 {
+                        g.xmm_shadow.retain(|&(_, r)| r != "%xmm0");
                     }
-                    (g.emit_dcmp_flags(dc), false)
+                    (g.emit_dcmp_flags_rhs(dc, rhs), false)
                 }
                 CmpKind::Int(set, is_char) => {
                     let s0 = g.raw_src(&args[0], p, &[]);
@@ -10452,6 +10583,11 @@ impl Gen {
             return false;
         }
         let dest = self.raw_dest;
+        self.xmm_shadow.retain(|&(_, r)| r != "%xmm0");
+        if let Some(d) = dest {
+            let idx = raw_idx(d);
+            self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != idx);
+        }
         let same_args = arity == 2 && args[0] == args[1];
         let needs_check = |idx: usize| -> bool {
             if idx == 1 && same_args {
@@ -12693,6 +12829,7 @@ impl Gen {
     fn rt_call(&mut self, name: &str, p: Pos, nargs: usize) {
         let _ = nargs;
         self.emit_top(p);
+        self.xmm_shadow.clear();
         let _ = writeln!(self.out, "    call {name}_rt");
         self.caf_resume();
     }
@@ -17206,6 +17343,66 @@ mod sprint6_codegen_tests {
         assert!(
             idx_asm.contains("hsc_charlike"),
             "indexCharOffAddr# should use static hsc_charlike table:\n{idx_asm}"
+        );
+    }
+
+    #[test]
+    fn xmm_shadow_reuses_xmm_registers_across_double_chain_and_cmp() {
+        let rx = RAW | RAW_DOUBLE | 0;
+        let ry = RAW | RAW_DOUBLE | 1;
+        let rd = RAW | RAW_DOUBLE | 2;
+        let rsq = RAW | RAW_DOUBLE | 3;
+        let rcmp = RAW | 4;
+        let rroot = RAW | RAW_DOUBLE | 5;
+        let rres = RAW | RAW_DOUBLE | 6;
+        // d = x -## y; sq = d *## d; if sq <## 1.0 then 0.0 else d +## sqrtDouble# sq
+        let body = SExpr::Case(
+            Box::new(SExpr::Prim("-##".into(), vec![Atom::Slot(rx), Atom::Slot(ry)])),
+            rd,
+            vec![SAlt::Default(SExpr::Case(
+                Box::new(SExpr::Prim("*##".into(), vec![Atom::Slot(rd), Atom::Slot(rd)])),
+                rsq,
+                vec![SAlt::Default(SExpr::Case(
+                    Box::new(SExpr::Prim("<##".into(), vec![Atom::Slot(rsq), Atom::Lit(SLit::Double(1.0))])),
+                    rcmp,
+                    vec![SAlt::Default(SExpr::Case(
+                        Box::new(SExpr::Atom(Atom::Slot(rcmp))),
+                        UNUSED_SLOT,
+                        vec![
+                            SAlt::Lit(Lit::Int(1), SExpr::Atom(Atom::Lit(SLit::Double(0.0)))),
+                            SAlt::Default(SExpr::Case(
+                                Box::new(SExpr::Prim("sqrtDouble#".into(), vec![Atom::Slot(rsq)])),
+                                rroot,
+                                vec![SAlt::Default(SExpr::Case(
+                                    Box::new(SExpr::Prim("+##".into(), vec![Atom::Slot(rd), Atom::Slot(rroot)])),
+                                    rres,
+                                    vec![SAlt::Default(SExpr::Atom(Atom::Slot(rres)))],
+                                ))],
+                            )),
+                        ],
+                    ))],
+                ))],
+            ))],
+        );
+        let mut c = simple_closure(0, 1, 7, body);
+        c.raw_args = vec![(0, rx), (0, ry)];
+        c.ret_raw = true;
+        let prog = make_prog(vec![SGlobal { name: "Test.dchain".into(), closure: c, worker: None }]);
+        let asm = Gen::program(&prog);
+        let start = asm.find("\n.Lg").expect("generated function label");
+        let end = asm[start..].find("hsc_code_end:").map(|i| start + i).unwrap_or(asm.len());
+        let fn_asm = &asm[start..end];
+        assert!(fn_asm.contains("movapd %xmm0, %xmm2"), "expected shadow spill to %xmm2:\n{fn_asm}");
+        assert!(fn_asm.contains("ucomisd %xmm0, %xmm1"), "expected fused ucomisd using live %xmm0:\n{fn_asm}");
+        assert!(
+            fn_asm.contains("ja ") && fn_asm.contains("sqrtsd %xmm0, %xmm0"),
+            "expected zero-reload sqrtsd after fused ucomisd:\n{fn_asm}"
+        );
+        let sqrtsd_pos = fn_asm.find("sqrtsd %xmm0, %xmm0").unwrap();
+        let between_cmp_and_sqrt = &fn_asm[fn_asm.find("ucomisd ").unwrap()..sqrtsd_pos];
+        assert!(
+            !between_cmp_and_sqrt.contains(", %xmm0"),
+            "sqrtsd should reuse %xmm0 without reloading from GP/stack:\n{between_cmp_and_sqrt}"
         );
     }
 }
