@@ -416,7 +416,7 @@ bin_enum!(ConFields { 0 => Positional(a), 1 => Record(a) });
 bin_struct!(ConDecl { name, exist, context, fields, gadt_result, gadt_forall, infix, loc });
 bin_enum!(Strategy { 0 => Stock, 1 => Newtype, 2 => Anyclass });
 bin_struct!(Deriving { loc, strategy, classes, via });
-bin_struct!(DataDecl { newtype, context, name, tyvars, erased_kind_variables, cons, deriving, loc });
+bin_struct!(DataDecl { newtype, context, name, tyvars, kind_sig, erased_kind_variables, cons, deriving, loc });
 bin_enum!(Assoc { 0 => Left, 1 => Right, 2 => None });
 
 bin_struct!(GName { module, name });
@@ -430,7 +430,7 @@ bin_enum!(Ty {
     0 => Con(a), 1 => App(a, b), 2 => Meta(a), 3 => Skol(a, b), 4 => Gen(a), 5 => Qual(a, b), 6 => Bound(a), 7 => Forall(a, b, c),
 });
 bin_struct!(Scheme { nvars, names, visible, preds, ty });
-bin_enum!(Kind { 0 => Star, 1 => Arr(a, b), 2 => Meta(a), 3 => Gen(a) });
+bin_enum!(Kind { 0 => Star, 1 => Arr(a, b), 2 => Meta(a), 3 => Gen(a), 4 => Con(a), 5 => App(a, b), 6 => Forall(a, b), 7 => Bound(a) });
 bin_struct!(TyConInfo { arity, cons });
 bin_struct!(DataCon { name, tycon, tag, arity, scheme, fields, newtype, strict });
 bin_struct!(Synonym { nparams, rhs });
@@ -581,7 +581,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 14";
+const MAGIC: &str = "hsc-module-cache 15";
 
 /// A cached module: the keys of the modules it imports (as they were), its interface, Core and
 /// environment additions, and the extra state the driver keeps.

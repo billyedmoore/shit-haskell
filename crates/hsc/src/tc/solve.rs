@@ -94,10 +94,385 @@ impl Checker {
         Some(Core::Con(dict_con, vec![Core::Lam(x, Box::new(body))]))
     }
 
+    /// Whether `t` is `Type` (`TYPE ('BoxedRep 'Lifted)`), represented directly by `TrType`.
+    fn is_lifted_type_ty(t: &Ty) -> bool {
+        match t {
+            Ty::Con(c) => matches!(c.as_str(), "GHC.Types.Type" | "Data.Kind.Type"),
+            Ty::App(f, a)
+                if matches!(f.as_ref(), Ty::Con(c) if matches!(c.as_str(), "GHC.Prim.TYPE" | "GHC.Types.TYPE")) =>
+            {
+                match a.as_ref() {
+                    Ty::Con(c) => matches!(c.as_str(), "GHC.Types.LiftedRep" | "GHC.Types.'LiftedRep"),
+                    Ty::App(b, l) => {
+                        matches!(b.as_ref(), Ty::Con(c) if c == "GHC.Types.'BoxedRep")
+                            && matches!(l.as_ref(), Ty::Con(c) if c == "GHC.Types.'Lifted")
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn core_list(items: Vec<Core>) -> Core {
+        items.into_iter().rev().fold(Core::Con("Builtin.[]".into(), vec![]), |acc, x| {
+            Core::Con("Builtin.:".into(), vec![x, acc])
+        })
+    }
+
+    fn kind_rep_star_core() -> Core {
+        Core::Con(
+            "GHC.Types.KindRepTYPE".into(),
+            vec![Core::Con(
+                "GHC.Types.BoxedRep".into(),
+                vec![Core::Con("GHC.Types.Lifted".into(), vec![])],
+            )],
+        )
+    }
+
+    fn runtime_rep_core(k: &super::kinds::Kind) -> Option<Core> {
+        use super::kinds::Kind;
+        match k {
+            Kind::Con(n) => match n.as_str() {
+                "GHC.Types.LiftedRep" | "GHC.Types.'LiftedRep" => Some(Core::Con(
+                    "GHC.Types.BoxedRep".into(),
+                    vec![Core::Con("GHC.Types.Lifted".into(), vec![])],
+                )),
+                "GHC.Types.UnliftedRep" => Some(Core::Con(
+                    "GHC.Types.BoxedRep".into(),
+                    vec![Core::Con("GHC.Types.Unlifted".into(), vec![])],
+                )),
+                "GHC.Types.ZeroBitRep" => {
+                    Some(Core::Con("GHC.Types.TupleRep".into(), vec![Core::Con("Builtin.[]".into(), vec![])]))
+                }
+                "GHC.Types.'IntRep" => Some(Core::Con("GHC.Types.IntRep".into(), vec![])),
+                "GHC.Types.'Int8Rep" => Some(Core::Con("GHC.Types.Int8Rep".into(), vec![])),
+                "GHC.Types.'Int16Rep" => Some(Core::Con("GHC.Types.Int16Rep".into(), vec![])),
+                "GHC.Types.'Int32Rep" => Some(Core::Con("GHC.Types.Int32Rep".into(), vec![])),
+                "GHC.Types.'Int64Rep" => Some(Core::Con("GHC.Types.Int64Rep".into(), vec![])),
+                "GHC.Types.'WordRep" => Some(Core::Con("GHC.Types.WordRep".into(), vec![])),
+                "GHC.Types.'Word8Rep" => Some(Core::Con("GHC.Types.Word8Rep".into(), vec![])),
+                "GHC.Types.'Word16Rep" => Some(Core::Con("GHC.Types.Word16Rep".into(), vec![])),
+                "GHC.Types.'Word32Rep" => Some(Core::Con("GHC.Types.Word32Rep".into(), vec![])),
+                "GHC.Types.'Word64Rep" => Some(Core::Con("GHC.Types.Word64Rep".into(), vec![])),
+                "GHC.Types.'AddrRep" => Some(Core::Con("GHC.Types.AddrRep".into(), vec![])),
+                "GHC.Types.'FloatRep" => Some(Core::Con("GHC.Types.FloatRep".into(), vec![])),
+                "GHC.Types.'DoubleRep" => Some(Core::Con("GHC.Types.DoubleRep".into(), vec![])),
+                _ => None,
+            },
+            Kind::App(f, a) if matches!(f.as_ref(), Kind::Con(n) if n == "GHC.Types.'BoxedRep") => {
+                match a.as_ref() {
+                    Kind::Con(n) if n == "GHC.Types.'Lifted" => Some(Core::Con(
+                        "GHC.Types.BoxedRep".into(),
+                        vec![Core::Con("GHC.Types.Lifted".into(), vec![])],
+                    )),
+                    Kind::Con(n) if n == "GHC.Types.'Unlifted" => Some(Core::Con(
+                        "GHC.Types.BoxedRep".into(),
+                        vec![Core::Con("GHC.Types.Unlifted".into(), vec![])],
+                    )),
+                    _ => None,
+                }
+            }
+            Kind::App(f, a)
+                if matches!(f.as_ref(), Kind::Con(n) if matches!(n.as_str(), "GHC.Types.'TupleRep" | "GHC.Types.'SumRep")) =>
+            {
+                let con = if matches!(f.as_ref(), Kind::Con(n) if n == "GHC.Types.'TupleRep") {
+                    "GHC.Types.TupleRep"
+                } else {
+                    "GHC.Types.SumRep"
+                };
+                let mut cur = a.as_ref();
+                let mut elems = Vec::new();
+                loop {
+                    match cur {
+                        Kind::Con(n) if n == "Builtin.'[]" => break,
+                        Kind::App(cons_h, tl) => {
+                            if let Kind::App(cons, hd) = cons_h.as_ref() {
+                                if matches!(cons.as_ref(), Kind::Con(n) if n == "Builtin.':") {
+                                    elems.push(Self::runtime_rep_core(hd)?);
+                                    cur = tl.as_ref();
+                                    continue;
+                                }
+                            }
+                            return None;
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(Core::Con(con.into(), vec![Self::core_list(elems)]))
+            }
+            _ => None,
+        }
+    }
+
+    fn typeable_con_kind(&mut self, c: &str, fallback_arity: usize) -> super::kinds::Kind {
+        if let Some(k) = self.lookup_tycon_kind(c) {
+            return k;
+        }
+        let mut k = super::kinds::Kind::Star;
+        for _ in 0..fallback_arity {
+            k = super::kinds::arr(super::kinds::Kind::Star, k);
+        }
+        k
+    }
+
+    fn tycon_core(&mut self, c: &str, visiting: &mut std::collections::HashSet<String>) -> Core {
+        let (modl, name, arity) = self.typeable_tycon(c);
+        let (n_kinds, krep) = if visiting.insert(c.to_string()) {
+            let con_kind = self.typeable_con_kind(c, arity);
+            let nk = super::kinds::count_gens(&con_kind);
+            let kr = self.kind_to_kind_rep_core(&con_kind, visiting);
+            visiting.remove(c);
+            (nk, kr)
+        } else {
+            (0, Self::kind_rep_star_core())
+        };
+        let mk = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTypeableTyCon#".into());
+        let m = Core::Lit(crate::core::Lit::Str(modl));
+        let n = Core::Lit(crate::core::Lit::Str(name));
+        let nk_lit = Core::Lit(crate::core::Lit::Int(n_kinds as i64));
+        Core::App(
+            Box::new(Core::App(
+                Box::new(Core::App(Box::new(Core::App(Box::new(mk), Box::new(m))), Box::new(n))),
+                Box::new(nk_lit),
+            )),
+            Box::new(krep),
+        )
+    }
+
+    fn kind_to_kind_rep_core(&mut self, k: &super::kinds::Kind, visiting: &mut std::collections::HashSet<String>) -> Core {
+        use super::kinds::{arr, count_gens, split_apps, Kind};
+        match k {
+            Kind::Star => Self::kind_rep_star_core(),
+            Kind::Gen(g) => Core::Con("GHC.Types.KindRepVar".into(), vec![Core::Lit(crate::core::Lit::Int(*g as i64))]),
+            Kind::Arr(a, b) => {
+                let ra = self.kind_to_kind_rep_core(a, visiting);
+                let rb = self.kind_to_kind_rep_core(b, visiting);
+                Core::Con("GHC.Types.KindRepFun".into(), vec![ra, rb])
+            }
+            Kind::Forall(_, body) => self.kind_to_kind_rep_core(body, visiting),
+            Kind::Meta(_) | Kind::Bound(_) => Self::kind_rep_star_core(),
+            Kind::Con(c) if c == "GHC.Types.Constraint" => {
+                let tc_con = self.tycon_core("GHC.Prim.CONSTRAINT", visiting);
+                let tc_boxed = self.tycon_core("GHC.Types.'BoxedRep", visiting);
+                let tc_lifted = self.tycon_core("GHC.Types.'Lifted", visiting);
+                let lifted_rep = Core::Con(
+                    "GHC.Types.KindRepTyConApp".into(),
+                    vec![
+                        tc_boxed,
+                        Self::core_list(vec![Core::Con(
+                            "GHC.Types.KindRepTyConApp".into(),
+                            vec![tc_lifted, Core::Con("Builtin.[]".into(), vec![])],
+                        )]),
+                    ],
+                );
+                Core::Con("GHC.Types.KindRepTyConApp".into(), vec![tc_con, Self::core_list(vec![lifted_rep])])
+            }
+            Kind::App(f, r) if matches!(f.as_ref(), Kind::Con(n) if n == "GHC.Prim.TYPE") => {
+                if let Some(rr) = Self::runtime_rep_core(r) {
+                    return Core::Con("GHC.Types.KindRepTYPE".into(), vec![rr]);
+                }
+                let tc = self.tycon_core("GHC.Prim.TYPE", visiting);
+                let rr = self.kind_to_kind_rep_core(r, visiting);
+                Core::Con("GHC.Types.KindRepTyConApp".into(), vec![tc, Self::core_list(vec![rr])])
+            }
+            Kind::Con(_) | Kind::App(..) => {
+                let (head, kargs) = split_apps(k);
+                if let Kind::Con(c) = head {
+                    if let Some(text) = c.strip_prefix('#') {
+                        if kargs.is_empty() {
+                            let (sort, body) = if text.starts_with('"') {
+                                ("GHC.Types.TypeLitSymbol", text.trim_matches('"').to_string())
+                            } else if text.starts_with('\'') {
+                                ("GHC.Types.TypeLitChar", text.trim_matches('\'').to_string())
+                            } else {
+                                ("GHC.Types.TypeLitNat", text.to_string())
+                            };
+                            return Core::Con(
+                                "GHC.Types.KindRepTypeLitD".into(),
+                                vec![Core::Con(sort.into(), vec![]), Core::Lit(crate::core::Lit::Str(body))],
+                            );
+                        }
+                    }
+                    if (c == super::types::ARROW || c == "GHC.Types.->") && kargs.len() == 2 {
+                        let ra = self.kind_to_kind_rep_core(kargs[0], visiting);
+                        let rb = self.kind_to_kind_rep_core(kargs[1], visiting);
+                        return Core::Con("GHC.Types.KindRepFun".into(), vec![ra, rb]);
+                    }
+                    let tc = self.tycon_core(c, visiting);
+                    let c_kind = self.typeable_con_kind(c, kargs.len());
+                    let n_kinds_c = count_gens(&c_kind);
+                    let mut rep_args: Vec<Core> = Vec::with_capacity(n_kinds_c + kargs.len());
+                    if n_kinds_c > 0 {
+                        let mut c_metas = Vec::new();
+                        let mut fk = self.kinds.instantiate(&c_kind, &mut c_metas);
+                        while c_metas.len() < n_kinds_c {
+                            c_metas.push(self.kinds.fresh());
+                        }
+                        for ka in &kargs {
+                            let k_of_ka = self.kind_of_kind(ka);
+                            fk = self.kinds.instantiate_forall(&fk);
+                            let r = self.kinds.fresh();
+                            let _ = self.kinds.unify(&fk, &arr(k_of_ka, r.clone()));
+                            fk = r;
+                        }
+                        for cm in &c_metas {
+                            let z = self.kinds.zonk(cm);
+                            rep_args.push(self.kind_to_kind_rep_core(&z, visiting));
+                        }
+                    }
+                    for ka in kargs {
+                        rep_args.push(self.kind_to_kind_rep_core(ka, visiting));
+                    }
+                    return Core::Con("GHC.Types.KindRepTyConApp".into(), vec![tc, Self::core_list(rep_args)]);
+                }
+                let mut acc = self.kind_to_kind_rep_core(head, visiting);
+                for ka in kargs {
+                    let ra = self.kind_to_kind_rep_core(ka, visiting);
+                    acc = Core::Con("GHC.Types.KindRepApp".into(), vec![acc, ra]);
+                }
+                acc
+            }
+        }
+    }
+
+    fn build_typeable_con_core(&mut self, c: &str, con_kind: &super::kinds::Kind, kind_args: Vec<Core>) -> Core {
+        let (modl, name, _) = self.typeable_tycon(c);
+        let n_kinds = super::kinds::count_gens(con_kind);
+        let mut visiting = std::collections::HashSet::new();
+        visiting.insert(c.to_string());
+        let krep = self.kind_to_kind_rep_core(con_kind, &mut visiting);
+        let mk = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTypeablePolyCon#".into());
+        let m = Core::Lit(crate::core::Lit::Str(modl));
+        let n = Core::Lit(crate::core::Lit::Str(name));
+        let nk = Core::Lit(crate::core::Lit::Int(n_kinds as i64));
+        let kvs = Self::core_list(kind_args);
+        Core::App(
+            Box::new(Core::App(
+                Box::new(Core::App(
+                    Box::new(Core::App(Box::new(Core::App(Box::new(mk), Box::new(m))), Box::new(n))),
+                    Box::new(nk),
+                )),
+                Box::new(krep),
+            )),
+            Box::new(kvs),
+        )
+    }
+
+    fn find_meta_in_arg_kind(&self, target: u32, cur_k: &super::kinds::Kind, cur_some_tr: Core) -> Option<Core> {
+        use super::kinds::Kind;
+        match self.kinds.zonk(cur_k) {
+            Kind::Meta(m) if m == target => Some(cur_some_tr),
+            Kind::Arr(a, b) => {
+                let left = Core::App(
+                    Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.trFunArg#".into())),
+                    Box::new(cur_some_tr.clone()),
+                );
+                if let Some(found) = self.find_meta_in_arg_kind(target, &a, left) {
+                    return Some(found);
+                }
+                let right = Core::App(
+                    Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.trFunRes#".into())),
+                    Box::new(cur_some_tr),
+                );
+                self.find_meta_in_arg_kind(target, &b, right)
+            }
+            Kind::App(f, a) => {
+                let left = Core::App(
+                    Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.trAppFun#".into())),
+                    Box::new(cur_some_tr.clone()),
+                );
+                if let Some(found) = self.find_meta_in_arg_kind(target, &f, left) {
+                    return Some(found);
+                }
+                let right = Core::App(
+                    Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.trAppArg#".into())),
+                    Box::new(cur_some_tr),
+                );
+                self.find_meta_in_arg_kind(target, &a, right)
+            }
+            _ => None,
+        }
+    }
+
+    fn kind_to_some_typerep_core(
+        &mut self,
+        k: &super::kinds::Kind,
+        arg_kinds: &[super::kinds::Kind],
+        arg_reps: &[Core],
+        class: &str,
+        work: &mut Vec<Wanted>,
+        loc: crate::syntax::ast::Loc,
+    ) -> Core {
+        use super::kinds::{has_meta, kind_to_ty, Kind};
+        let zk = self.kinds.zonk(k);
+        if !has_meta(&zk) {
+            let ty = kind_to_ty(&zk);
+            let ev = self.fresh_name("tya");
+            work.push(Wanted { pred: Pred { class: TYPEABLE_CLASS.into(), args: vec![ty] }, ev: ev.clone(), loc, origin: super::WantedOrigin::Typeable });
+            let tr = self.typeable_rep_of(&ev, class);
+            return Core::App(
+                Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.mkSomeTypeRep#".into())),
+                Box::new(tr),
+            );
+        }
+        match zk {
+            Kind::Meta(m) => {
+                for (ak, ar) in arg_kinds.iter().zip(arg_reps.iter()) {
+                    let base = Core::App(
+                        Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.trKindOf#".into())),
+                        Box::new(ar.clone()),
+                    );
+                    if let Some(found) = self.find_meta_in_arg_kind(m, ak, base) {
+                        return found;
+                    }
+                }
+                Core::App(
+                    Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.mkSomeTypeRep#".into())),
+                    Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrType".into())),
+                )
+            }
+            Kind::Arr(a, b) => {
+                let ra = self.kind_to_some_typerep_core(&a, arg_kinds, arg_reps, class, work, loc);
+                let rb = self.kind_to_some_typerep_core(&b, arg_kinds, arg_reps, class, work, loc);
+                Core::App(
+                    Box::new(Core::App(
+                        Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.mkSomeTrFun#".into())),
+                        Box::new(ra),
+                    )),
+                    Box::new(rb),
+                )
+            }
+            Kind::App(f, a) => {
+                let rf = self.kind_to_some_typerep_core(&f, arg_kinds, arg_reps, class, work, loc);
+                let ra = self.kind_to_some_typerep_core(&a, arg_kinds, arg_reps, class, work, loc);
+                Core::App(
+                    Box::new(Core::App(
+                        Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.mkSomeTrApp#".into())),
+                        Box::new(rf),
+                    )),
+                    Box::new(ra),
+                )
+            }
+            Kind::Forall(_, body) => self.kind_to_some_typerep_core(&body, arg_kinds, arg_reps, class, work, loc),
+            _ => Core::App(
+                Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.mkSomeTypeRep#".into())),
+                Box::new(Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrType".into())),
+            ),
+        }
+    }
+
     /// The evidence for `Typeable t` from the structure of `t`: a constructor's representation
-    /// comes from its name, and an application's from its parts (whose evidence is wanted).
+    /// comes from its name, kind representation, and kind arguments, and an application's from
+    /// its parts (whose evidence is wanted).
     /// Returns `None` when `t` is not yet known (a unification variable) or a given applies.
-    fn typeable_evidence(&mut self, pred: &Pred, work: &mut Vec<Wanted>, loc: crate::syntax::ast::Loc) -> TR<Option<Core>> {
+    fn typeable_evidence(
+        &mut self,
+        pred: &Pred,
+        ev_name: &str,
+        work: &mut Vec<Wanted>,
+        loc: crate::syntax::ast::Loc,
+    ) -> TR<Option<Core>> {
         let class = match self.class(TYPEABLE_CLASS) {
             Some(c) => c.dict_con.clone(),
             None => return Ok(None),
@@ -106,6 +481,10 @@ impl Checker {
             return Ok(Some(ev));
         }
         let t = self.metas.zonk(&pred.args[0]);
+        if Self::is_lifted_type_ty(&t) {
+            let rep = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrType".into());
+            return Ok(Some(Core::Con(class, vec![rep])));
+        }
         let (head, args) = t.split_apps();
         let head = head.clone();
         let args: Vec<Ty> = args.into_iter().cloned().collect();
@@ -151,33 +530,59 @@ impl Checker {
                 let mk = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTypeableLit#".into());
                 Core::App(Box::new(Core::App(Box::new(mk), Box::new(Core::Lit(crate::core::Lit::Int(sort))))), Box::new(s))
             }
-            // A constructor applied to arguments: its representation applied to theirs. The
-            // constructor's own representation is wanted separately: that evidence is closed, so it
-            // is built once at top level, not at each use under a `Typeable a` given (which builds
-            // a `TyCon`, hashing its names).
-            Ty::Con(c) if !args.is_empty() && self.typeable_tycon(c).2 >= args.len() => {
-                let mut rep = wanted_rep(self, Ty::Con(c.clone()), work);
-                for a in args {
-                    let ra = wanted_rep(self, a, work);
-                    let app = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrApp".into());
-                    rep = Core::App(Box::new(Core::App(Box::new(app), Box::new(rep))), Box::new(ra));
-                }
-                rep
-            }
             Ty::Con(c) => {
-                let (modl, name, arity) = self.typeable_tycon(c);
-                // Plain String literals: the module may have OverloadedStrings on.
-                let m = Core::Lit(crate::core::Lit::Str(modl));
-                let n = Core::Lit(crate::core::Lit::Str(name));
-                let k = Core::Lit(crate::core::Lit::Int(arity.max(args.len()) as i64));
-                let mk = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTypeableCon#".into());
-                let mut rep = Core::App(Box::new(Core::App(Box::new(Core::App(Box::new(mk), Box::new(m))), Box::new(n))), Box::new(k));
-                for a in args {
-                    let ra = wanted_rep(self, a, work);
-                    let app = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrApp".into());
-                    rep = Core::App(Box::new(Core::App(Box::new(app), Box::new(rep))), Box::new(ra));
+                let arity = self.typeable_tycon(c).2;
+                let con_kind = self.typeable_con_kind(c, arity.max(args.len()));
+                let n_kinds = super::kinds::count_gens(&con_kind);
+                if n_kinds == 0 {
+                    // Monomorphic constructor: keep top-level sharing when applied to arguments.
+                    let param_count = super::kinds::split_arrows(&con_kind).0.len();
+                    let mut rep = if !args.is_empty() && param_count >= args.len() {
+                        wanted_rep(self, Ty::Con(c.clone()), work)
+                    } else {
+                        self.build_typeable_con_core(c, &con_kind, Vec::new())
+                    };
+                    for a in args {
+                        let ra = wanted_rep(self, a, work);
+                        let app = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrApp".into());
+                        rep = Core::App(Box::new(Core::App(Box::new(app), Box::new(rep))), Box::new(ra));
+                    }
+                    rep
+                } else {
+                    // Poly-kinded constructor: infer kind arguments from applied type arguments
+                    // (and any explicit kind signature hint), extracting runtime kinds from
+                    // argument `TypeRep`s when a kind variable is polymorphic.
+                    let arg_reps: Vec<Core> = args.iter().map(|a| wanted_rep(self, a.clone(), work)).collect();
+                    let mut k_metas = Vec::new();
+                    let mut fk = self.kinds.instantiate(&con_kind, &mut k_metas);
+                    while k_metas.len() < n_kinds {
+                        k_metas.push(self.kinds.fresh());
+                    }
+                    let mut skol_kinds = std::collections::HashMap::new();
+                    let mut arg_kinds = Vec::with_capacity(args.len());
+                    for a in &args {
+                        let ka = self.infer_ty_kind(a, &mut skol_kinds);
+                        arg_kinds.push(ka.clone());
+                        fk = self.kinds.instantiate_forall(&fk);
+                        let res = self.kinds.fresh();
+                        let _ = self.kinds.unify(&fk, &super::kinds::arr(ka, res.clone()));
+                        fk = res;
+                    }
+                    if let Some(hint) = self.typeable_kind_hints.get(ev_name).cloned() {
+                        let _ = self.kinds.unify(&fk, &hint);
+                    }
+                    let mut kind_arg_cores = Vec::with_capacity(n_kinds);
+                    for km in &k_metas {
+                        let core = self.kind_to_some_typerep_core(km, &arg_kinds, &arg_reps, &class, work, loc);
+                        kind_arg_cores.push(core);
+                    }
+                    let mut rep = self.build_typeable_con_core(c, &con_kind, kind_arg_cores);
+                    for ra in arg_reps {
+                        let app = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrApp".into());
+                        rep = Core::App(Box::new(Core::App(Box::new(app), Box::new(rep))), Box::new(ra));
+                    }
+                    rep
                 }
-                rep
             }
             // A variable applied to arguments: the variable's representation (a given) applied.
             _ if !args.is_empty() => {
@@ -220,6 +625,27 @@ impl Checker {
     fn typeable_tycon(&self, c: &str) -> (String, String, usize) {
         if c == super::types::LIST {
             return ("GHC.Types".into(), "List".into(), 1);
+        }
+        if c == "Builtin.'[]" {
+            return ("GHC.Types".into(), "'[]".into(), 0);
+        }
+        if c == "Builtin.':" {
+            return ("GHC.Types".into(), "':".into(), 2);
+        }
+        if c == "Builtin.'()" {
+            return ("GHC.Tuple".into(), "'()".into(), 0);
+        }
+        if let Some(inner) = c.strip_prefix("Builtin.'(").and_then(|r| r.strip_suffix(')')) {
+            if !inner.is_empty() && inner.chars().all(|ch| ch == ',') {
+                let n = inner.len() + 1;
+                return ("GHC.Tuple".into(), format!("'({inner})"), n);
+            }
+        }
+        if matches!(c, "GHC.Types.TYPE" | "GHC.Prim.TYPE") {
+            return ("GHC.Prim".into(), "TYPE".into(), 1);
+        }
+        if matches!(c, "GHC.Types.CONSTRAINT" | "GHC.Prim.CONSTRAINT") {
+            return ("GHC.Prim".into(), "CONSTRAINT".into(), 1);
         }
         if let Some(inner) = c.strip_prefix("Builtin.(").and_then(|r| r.strip_suffix(')')) {
             if inner.is_empty() {
@@ -616,7 +1042,7 @@ impl Checker {
             }
             // Typeable is solved by the compiler: a representation built from the type's structure.
             if pred.class == TYPEABLE_CLASS && pred.args.len() == 1 {
-                if let Some(ev) = self.typeable_evidence(&pred, &mut work, w.loc)? {
+                if let Some(ev) = self.typeable_evidence(&pred, &w.ev, &mut work, w.loc)? {
                     binds.push((w.ev.clone(), ev));
                     continue;
                 }

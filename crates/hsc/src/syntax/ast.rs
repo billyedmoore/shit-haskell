@@ -233,6 +233,7 @@ pub enum Decl {
     TypeFamily {
         name: String,
         params: Vec<TyVarBind>,
+        result_kind: Option<Type>,
         equations: Option<Vec<TypeEquation>>,
         /// Location of the `..` in an abstract closed family from an hs-boot file.
         abstract_closed: Option<Loc>,
@@ -663,6 +664,8 @@ pub struct DataDecl {
     pub context: Vec<Type>,
     pub name: String,
     pub tyvars: Vec<TyVarBind>,
+    /// Trailing kind signature on the data header (`data T a :: k -> Type`), if any.
+    pub kind_sig: Option<Type>,
     /// Kind variables in the head that are erased from the datatype parameters.
     pub erased_kind_variables: Vec<String>,
     pub cons: Vec<ConDecl>,

@@ -1392,6 +1392,10 @@ impl<'a> Renamer<'a> {
                     check_newtype(&dd)?;
                 }
                 dd.tyvars = self.tyvar_binds(std::mem::take(&mut dd.tyvars))?;
+                dd.kind_sig = match dd.kind_sig.take() {
+                    Some(k) => Some(self.ty(k)?),
+                    None => None,
+                };
                 dd.context = self.types(dd.context)?;
                 let parameter_scope = TyVarBind::declaration_scope(&dd.tyvars, &dd.erased_kind_variables);
                 for constraint in &dd.context {
@@ -1440,6 +1444,7 @@ impl<'a> Renamer<'a> {
             }
             Decl::Class(mut cd) => {
                 check_type_binders(&cd.tyvars, cd.loc)?;
+                cd.tyvars = self.tyvar_binds(std::mem::take(&mut cd.tyvars))?;
                 cd.context = self.types(cd.context)?;
                 let class = QName { qual: Some(self.module.clone()), name: cd.name.clone() };
                 let mut decls = Vec::new();
@@ -1583,6 +1588,7 @@ impl<'a> Renamer<'a> {
             Decl::TypeFamily {
                 name,
                 params,
+                result_kind,
                 equations,
                 abstract_closed,
                 data,
@@ -1590,6 +1596,11 @@ impl<'a> Renamer<'a> {
                 loc,
             } => {
                 check_type_binders(&params, loc)?;
+                let params = self.tyvar_binds(params)?;
+                let result_kind = match result_kind {
+                    Some(k) => Some(self.ty(k)?),
+                    None => None,
+                };
                 if let Some(loc) = abstract_closed.filter(|_| !self.boot) {
                     return Err(RnError {
                         loc,
@@ -1607,6 +1618,7 @@ impl<'a> Renamer<'a> {
                 Decl::TypeFamily {
                     name,
                     params,
+                    result_kind,
                     equations,
                     abstract_closed,
                     data,

@@ -411,6 +411,49 @@ mkTypeableCon# modl name arity = mkTrCon (mkTyCon (packageOfModule modl) modl na
     star = KindRepTYPE (BoxedRep Lifted)
     arrows n = if n <= 0 then star else KindRepFun star (arrows (n - 1))
 
+-- | Compiler support: build a 'TyCon' from its module, name, kind-variable arity and 'KindRep'.
+mkTypeableTyCon# :: [Char] -> [Char] -> Int -> KindRep -> TyCon
+mkTypeableTyCon# modl name n_kinds krep =
+  mkTyCon (packageOfModule modl) modl name n_kinds krep
+
+-- | Compiler support: build a 'TypeRep' for a (possibly poly-kinded) type constructor
+-- instantiated with its kind arguments.
+mkTypeablePolyCon# :: [Char] -> [Char] -> Int -> KindRep -> [SomeTypeRep] -> TypeRep a
+mkTypeablePolyCon# modl name n_kinds krep kind_vars =
+  mkTrCon (mkTyCon (packageOfModule modl) modl name n_kinds krep) kind_vars
+
+-- | Compiler support: runtime kind extraction and composition for poly-kinded 'Typeable'
+-- evidence when a kind argument comes from a polymorphic argument's 'TypeRep'.
+mkSomeTypeRep# :: TypeRep a -> SomeTypeRep
+mkSomeTypeRep# r = SomeTypeRep r
+
+trKindOf# :: TypeRep a -> SomeTypeRep
+trKindOf# r = SomeTypeRep (typeRepKind r)
+
+trFunArg# :: SomeTypeRep -> SomeTypeRep
+trFunArg# (SomeTypeRep (TrFun { trFunArg = a })) = SomeTypeRep a
+trFunArg# _ = SomeTypeRep TrType
+
+trFunRes# :: SomeTypeRep -> SomeTypeRep
+trFunRes# (SomeTypeRep (TrFun { trFunRes = b })) = SomeTypeRep b
+trFunRes# _ = SomeTypeRep TrType
+
+trAppFun# :: SomeTypeRep -> SomeTypeRep
+trAppFun# (SomeTypeRep (TrApp { trAppFun = f })) = SomeTypeRep f
+trAppFun# (SomeTypeRep TrType) = SomeTypeRep trTYPE
+trAppFun# _ = SomeTypeRep TrType
+
+trAppArg# :: SomeTypeRep -> SomeTypeRep
+trAppArg# (SomeTypeRep (TrApp { trAppArg = a })) = SomeTypeRep a
+trAppArg# (SomeTypeRep TrType) = SomeTypeRep trLiftedRep
+trAppArg# _ = SomeTypeRep TrType
+
+mkSomeTrFun# :: SomeTypeRep -> SomeTypeRep -> SomeTypeRep
+mkSomeTrFun# a b = SomeTypeRep (mkTrFun trMany (unsafeCoerceRep a) (unsafeCoerceRep b))
+
+mkSomeTrApp# :: SomeTypeRep -> SomeTypeRep -> SomeTypeRep
+mkSomeTrApp# f a = SomeTypeRep (mkTrApp (unsafeCoerceRep f) (unsafeCoerceRep a))
+
 -- | Compiler support: the representation of a type-level literal, from its kind (0 for a
 -- natural number, 1 for a symbol, 2 for a character) and its text as 'show' gives it.
 mkTypeableLit# :: Int -> [Char] -> TypeRep a
@@ -1017,8 +1060,10 @@ ghcPrimPackage = tyConPackage (typeRepTyCon (typeRep @Bool))
 
 -- hsc: GHC's FUN, made directly (the representation of @(->)@ is built from it, see 'trArrow#').
 funTyCon :: TyCon
-funTyCon = mkTyCon ghcPrimPackage "GHC.Prim" "FUN" 0 (KindRepFun star (KindRepFun star star))
-  where star = KindRepTYPE (BoxedRep Lifted)
+funTyCon = mkTyCon ghcPrimPackage "GHC.Prim" "FUN" 3
+  (KindRepFun (KindRepTyConApp tyConTYPE [KindRepVar 1])
+              (KindRepFun (KindRepTyConApp tyConTYPE [KindRepVar 2])
+                          (KindRepTYPE (BoxedRep Lifted))))
 
 -- | Compiler support: the representation of an unsaturated arrow, @(->)@ or @(->) a@ before its
 -- arguments are applied: @FUN 'Many@ with its runtime representations, as 'bareArrow' builds it

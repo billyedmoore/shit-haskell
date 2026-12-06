@@ -561,11 +561,7 @@ impl Parser {
                 rest = body;
             }
             while let Type::Fun(arg, result) = rest {
-                let kind = match &**arg {
-                    Type::Var(..) => None,
-                    arg => Some(arg.clone()),
-                };
-                tyvars.push(TyVarBind { name: format!("k%{}", tyvars.len()), kind, inferred: false });
+                tyvars.push(TyVarBind { name: format!("k%{}", tyvars.len()), kind: Some((**arg).clone()), inferred: false });
                 rest = result;
             }
         }
@@ -590,6 +586,7 @@ impl Parser {
                     context,
                     name,
                     tyvars,
+                    kind_sig: kind,
                     erased_kind_variables,
                     cons: Vec::new(),
                     deriving: Vec::new(),
@@ -619,6 +616,7 @@ impl Parser {
                     context,
                     name,
                     tyvars,
+                    kind_sig: kind,
                     erased_kind_variables,
                     cons: Vec::new(),
                     deriving: Vec::new(),
@@ -664,6 +662,7 @@ impl Parser {
             context,
             name,
             tyvars,
+            kind_sig: kind,
             erased_kind_variables,
             cons,
             deriving,
@@ -759,10 +758,10 @@ impl Parser {
     fn type_family(&mut self, loc: Loc, module: &str, data: bool) -> PResult<Decl> {
         let (head, arguments) = self.head_with_kind_arguments()?;
         let (name, params, invisible_binders) = self.decl_head(head, &arguments)?;
-        let mut has_result_kind = self.at_res(ROp::DColon);
-        if has_result_kind {
+        let mut result_kind = None;
+        if self.at_res(ROp::DColon) {
             self.bump();
-            self.kind_type()?;
+            result_kind = Some(self.kind_type()?);
         }
         // TypeFamilyDependencies: `= r | r -> a` names the result and the parameters it determines.
         let mut injective = Vec::new();
@@ -775,9 +774,12 @@ impl Parser {
             }
             self.bump();
             let result = self.atype()?;
-            has_result_kind = matches!(result, Type::Sig(..));
+            if let Type::Sig(_, kind) = &result {
+                result_kind = Some((**kind).clone());
+            }
             injective = self.family_result(&name, &params, &result)?;
         }
+        let has_result_kind = result_kind.is_some();
         let mut abstract_closed = None;
         let equations = if self.at_kw(Kw::Where) {
             if data {
@@ -825,6 +827,7 @@ impl Parser {
         Ok(Decl::TypeFamily {
             name,
             params,
+            result_kind,
             equations,
             abstract_closed,
             data,
@@ -1705,11 +1708,15 @@ impl Parser {
                 self.bump();
                 if let Some(result) = self.atype().ok().filter(|_| self.at_res(ROp::Bar)) {
                     let (name, params, invisible_binders) = self.decl_head(head, &arguments)?;
+                    let result_kind = match &result {
+                        Type::Sig(_, kind) => Some((**kind).clone()),
+                        _ => None,
+                    };
                     let injective = self.family_result(&name, &params, &result)?;
                     if let Some(class) = class {
                         self.note_invisible_binder_kind(&name, class.name, invisible_binders, class.complete_kind);
                     }
-                    return Ok(Decl::TypeFamily { name, params, equations: None, abstract_closed: None, data: false, injective, loc });
+                    return Ok(Decl::TypeFamily { name, params, result_kind, equations: None, abstract_closed: None, data: false, injective, loc });
                 }
                 (self.pos, self.ctx, self.semi_done) = save;
                 let erased_kind_variables = self.family_pattern_kind_variables(&arguments)?;
@@ -1721,16 +1728,19 @@ impl Parser {
                 });
             }
             let (name, params, invisible_binders) = self.decl_head(head, &arguments)?;
-            if self.at_res(ROp::DColon) {
+            let result_kind = if self.at_res(ROp::DColon) {
                 self.bump();
-                self.sigtype()?;
-            }
+                Some(self.sigtype()?)
+            } else {
+                None
+            };
             if let Some(class) = class {
                 self.note_invisible_binder_kind(&name, class.name, invisible_binders, class.complete_kind);
             }
             return Ok(Decl::TypeFamily {
                 name,
                 params,
+                result_kind,
                 equations: None,
                 abstract_closed: None,
                 data: false,
