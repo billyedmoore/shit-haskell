@@ -482,12 +482,36 @@ impl Parser {
                         self.expect_special(')')?;
                         return Ok(Type::Con(QName::unqual("()"), loc));
                     }
-                    let mut elems = vec![self.sigtype()?];
+                    if self.at_special(',') {
+                        let mut n = 1;
+                        while self.at_special(',') {
+                            self.bump();
+                            n += 1;
+                        }
+                        if !self.at_varsym("#") {
+                            return self.unexpected();
+                        }
+                        self.bump();
+                        self.expect_special(')')?;
+                        let name = format!("({})", ",".repeat(n - 1));
+                        return Ok(Type::Con(QName::unqual(name), loc));
+                    }
+                    let mut first = self.sigtype()?;
+                    if self.at_res(ROp::DColon) {
+                        let kind = self.kind_signature()?;
+                        first = Type::Sig(Box::new(first), Box::new(kind));
+                    }
+                    let mut elems = vec![first];
                     // UnboxedSums: `(# a | b #)` is the sum type constructor applied to its parts.
                     if self.at_res(ROp::Bar) {
                         while self.at_res(ROp::Bar) {
                             self.bump();
-                            elems.push(self.sigtype()?);
+                            let mut elem = self.sigtype()?;
+                            if self.at_res(ROp::DColon) {
+                                let kind = self.kind_signature()?;
+                                elem = Type::Sig(Box::new(elem), Box::new(kind));
+                            }
+                            elems.push(elem);
                         }
                         if !self.at_varsym("#") {
                             return self.unexpected();
@@ -502,7 +526,12 @@ impl Parser {
                     }
                     while self.at_special(',') {
                         self.bump();
-                        elems.push(self.sigtype()?);
+                        let mut elem = self.sigtype()?;
+                        if self.at_res(ROp::DColon) {
+                            let kind = self.kind_signature()?;
+                            elem = Type::Sig(Box::new(elem), Box::new(kind));
+                        }
+                        elems.push(elem);
                     }
                     if !self.at_varsym("#") {
                         return self.unexpected();
@@ -553,16 +582,20 @@ impl Parser {
                     let name = format!("({})", ",".repeat(n - 1));
                     return Ok(Type::Con(QName::unqual(name), loc));
                 }
-                let first = self.sigtype_with_head(declaration_head)?;
+                let mut first = self.sigtype_with_head(declaration_head)?;
                 if self.at_res(ROp::DColon) {
                     let kind = self.kind_signature()?;
-                    self.expect_special(')')?;
-                    return Ok(Type::Sig(Box::new(first), Box::new(kind)));
+                    first = Type::Sig(Box::new(first), Box::new(kind));
                 }
                 let mut elems = vec![first];
                 while self.at_special(',') {
                     self.bump();
-                    elems.push(self.sigtype()?);
+                    let mut elem = self.sigtype()?;
+                    if self.at_res(ROp::DColon) {
+                        let kind = self.kind_signature()?;
+                        elem = Type::Sig(Box::new(elem), Box::new(kind));
+                    }
+                    elems.push(elem);
                 }
                 self.expect_special(')')?;
                 if elems.len() == 1 {

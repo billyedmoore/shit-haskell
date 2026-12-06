@@ -135,6 +135,7 @@ pub fn lex_with(src: &str, magic_hash: bool, unicode: bool) -> Result<Lexed, Lex
 pub(crate) fn lex_for_module(src: &str, exts: &super::extensions::Extensions) -> Result<Lexed, LexError> {
     let mut lexer = Lexer::new(src.chars().collect(), exts.is_on("MagicHash"), exts.is_on("UnicodeSyntax"));
     lexer.binary = exts.is_on("BinaryLiterals");
+    lexer.hex_float = exts.is_on("HexFloatLiterals");
     lexer.foreign_interface = exts.is_on("ForeignFunctionInterface");
     lexer.finish()
 }
@@ -159,6 +160,7 @@ struct Lexer {
     unicode: bool,
     tabs: Option<(super::ast::Loc, usize)>,
     binary: bool,
+    hex_float: bool,
     foreign_interface: bool,
     saw_binary: bool,
     numeric_separator: Option<super::ast::Loc>,
@@ -178,6 +180,7 @@ impl Lexer {
             unicode,
             tabs: None,
             binary: true,
+            hex_float: false,
             foreign_interface: true,
             saw_binary: false,
             numeric_separator: None,
@@ -672,6 +675,56 @@ impl Lexer {
                 if digits.contains('_') {
                     self.numeric_separator.get_or_insert(loc);
                 }
+                if r == 16 && self.hex_float {
+                    let mut frac = String::new();
+                    let mut is_hex_float = false;
+                    if self.peek(0) == Some('.') && self.peek(1).is_some_and(|c| c.is_ascii_hexdigit()) {
+                        self.bump();
+                        let flen = self.digit_sequence_len(0, 16);
+                        frac = (0..flen).map(|_| self.bump()).collect();
+                        if frac.contains('_') {
+                            self.numeric_separator.get_or_insert(loc);
+                        }
+                        is_hex_float = true;
+                    }
+                    let mut bin_exp: i64 = 0;
+                    if matches!(self.peek(0), Some('p' | 'P')) {
+                        let exp_ok = match self.peek(1) {
+                            Some('+' | '-') => self.peek(2).is_some_and(|c| c.is_ascii_digit()),
+                            Some(c) => c.is_ascii_digit(),
+                            None => false,
+                        };
+                        if exp_ok {
+                            self.bump();
+                            let neg = if self.peek(0) == Some('-') {
+                                self.bump();
+                                true
+                            } else {
+                                if self.peek(0) == Some('+') {
+                                    self.bump();
+                                }
+                                false
+                            };
+                            let exp_digits = self.take_digits();
+                            if exp_digits.contains('_') {
+                                self.numeric_separator.get_or_insert(loc);
+                            }
+                            let clean_exp: String = exp_digits.chars().filter(|c| *c != '_').collect();
+                            let mag = clean_exp.parse::<i64>().unwrap_or(i64::MAX / 2);
+                            bin_exp = if neg { -mag } else { mag };
+                            is_hex_float = true;
+                        }
+                    }
+                    if is_hex_float {
+                        let hashes = self.take_hashes();
+                        let dec = hex_float_to_decimal(&digits, &frac, bin_exp);
+                        return Ok(match hashes {
+                            0 => Tok::Float(dec),
+                            1 => Tok::Prim(PrimLit::Float(dec)),
+                            _ => Tok::Prim(PrimLit::Double(dec)),
+                        });
+                    }
+                }
                 let hashes = self.take_hashes();
                 let value = to_decimal(&digits, r);
                 return Ok(match hashes {
@@ -883,6 +936,79 @@ pub fn char_code(c: char) -> u32 {
         v - SURROGATE_HOME + 0xD800
     } else {
         v
+    }
+}
+
+/// Converts a hexadecimal floating-point literal (`int.frac * 2^bin_exp`) to a decimal
+/// (or scientific notation) string accepted by `ratio_parts` and `str::parse::<f64>`.
+fn hex_float_to_decimal(int_hex: &str, frac_hex: &str, bin_exp: i64) -> String {
+    const BASE: u64 = 1_000_000_000;
+    let frac_clean: String = frac_hex.chars().filter(|c| *c != '_').collect();
+    let mut limbs: Vec<u64> = vec![0];
+    for ch in int_hex.chars().chain(frac_clean.chars()).filter(|c| *c != '_') {
+        let mut carry = ch.to_digit(16).unwrap_or(0) as u64;
+        for limb in limbs.iter_mut() {
+            let v = *limb * 16 + carry;
+            *limb = v % BASE;
+            carry = v / BASE;
+        }
+        while carry > 0 {
+            limbs.push(carry % BASE);
+            carry /= BASE;
+        }
+    }
+    if limbs.iter().all(|&l| l == 0) {
+        return "0.0".to_string();
+    }
+    let e = bin_exp.saturating_sub(4 * frac_clean.len() as i64);
+    let mul_limbs = |limbs: &mut Vec<u64>, factor: u64| {
+        let mut carry = 0u64;
+        for limb in limbs.iter_mut() {
+            let v = *limb * factor + carry;
+            *limb = v % BASE;
+            carry = v / BASE;
+        }
+        while carry > 0 {
+            limbs.push(carry % BASE);
+            carry /= BASE;
+        }
+    };
+    let format_limbs = |limbs: &[u64]| -> String {
+        let mut out = String::new();
+        for (i, limb) in limbs.iter().rev().enumerate() {
+            if i == 0 {
+                out.push_str(&limb.to_string());
+            } else {
+                out.push_str(&format!("{limb:09}"));
+            }
+        }
+        out
+    };
+    if e >= 0 {
+        if e > 4096 {
+            // Exceeds Double::MAX (~2^1024); preserve overflow behavior without allocating huge limbs.
+            return "1e10000".to_string();
+        }
+        let mut rem = e as u32;
+        while rem > 0 {
+            let chunk = rem.min(29);
+            mul_limbs(&mut limbs, 1u64 << chunk);
+            rem -= chunk;
+        }
+        format!("{}.0", format_limbs(&limbs))
+    } else {
+        let k = (-e) as u64;
+        if k > 4096 {
+            // Below smallest Double subnormal (2^-1074); preserve underflow behavior.
+            return "0.0".to_string();
+        }
+        let mut rem = k as u32;
+        while rem > 0 {
+            let chunk = rem.min(9);
+            mul_limbs(&mut limbs, 5u64.pow(chunk));
+            rem -= chunk;
+        }
+        format!("{}e-{k}", format_limbs(&limbs))
     }
 }
 

@@ -943,7 +943,14 @@ impl Parser {
     /// The rest of an equation whose left-hand side has been parsed.
     fn equation_from(&mut self, lhs: Type, erased_kind_variables: Vec<String>) -> PResult<(QName, TypeEquation)> {
         self.expect_res(ROp::Eq)?;
-        let rhs = self.without_erased_kind_wildcards("the right-hand side of a type family equation", Self::sigtype)?;
+        let rhs = self.without_erased_kind_wildcards("the right-hand side of a type family equation", |p| {
+            let mut rhs = p.sigtype()?;
+            if p.at_res(ROp::DColon) {
+                let kind = p.kind_signature()?;
+                rhs = Type::Sig(Box::new(rhs), Box::new(kind));
+            }
+            Ok(rhs)
+        })?;
         // An infix head `a == b` (one operator) is the family applied to both operands.
         let (name, args, loc) = match lhs {
             Type::OpChain(items, _) if items.len() == 3 => {

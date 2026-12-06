@@ -443,6 +443,9 @@ impl Checker {
         }
         let a = self.normalize(actual);
         let e = self.normalize(expected);
+        if a == e {
+            return Ok(());
+        }
         let a_meta = matches!(self.metas.prune(&a), Ty::Meta(_));
         let e_meta = matches!(self.metas.prune(&e), Ty::Meta(_));
         // `m ~ ST (PrimState m)`: the variable occurs only under a stuck family application, which

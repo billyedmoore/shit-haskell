@@ -109,8 +109,10 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
     let magic = exts.is_on("MagicHash");
     let unicode = exts.is_on("UnicodeSyntax");
     let binary = exts.is_on("BinaryLiterals");
+    let hex_float = exts.is_on("HexFloatLiterals");
     let foreign_interface = exts.is_on("ForeignFunctionInterface");
     let lexed = if (!magic && src.contains('#')) || (unicode && !src.is_ascii()) || (!binary && lexed.saw_binary)
+        || (hex_float && (src.contains("0x") || src.contains("0X")))
         || (!foreign_interface && src.contains("foreign"))
     {
         lexer::lex_for_module(src, &exts).map_err(|e| at(e.line, e.col, e.msg))?
