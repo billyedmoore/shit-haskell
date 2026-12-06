@@ -85,6 +85,10 @@ impl Parser {
                 if s == "#" && *self.peek_raw(1) == Tok::Special(')') {
                     return None;
                 }
+                // Arrows: `-<`, `-<<`, `>-`, `>>-` are reserved arrow command operators.
+                if self.exts.is_on("Arrows") && matches!(s.as_str(), "-<" | "-<<" | ">-" | ">>-") {
+                    return None;
+                }
                 QName::unqual(s)
             }
             Tok::ConSym(s) => QName::unqual(s),
@@ -262,6 +266,9 @@ impl Parser {
                 ];
                 Ok(args.into_iter().fold(var("%G:GHC.Internal.StaticPtr", "mkStaticPtr#"), |f, a| Expr::App(Box::new(f), Box::new(a))))
             }
+            Tok::VarId(s) if s == "proc" && self.real() && self.exts.is_on("Arrows") => {
+                self.proc_expr(loc)
+            }
             Tok::VarId(s) if s == "mdo" && self.real() && self.exts.is_on("RecursiveDo") => {
                 self.bump();
                 let mut stmts = self.block(|p| p.stmt())?;
@@ -279,7 +286,7 @@ impl Parser {
     }
 
     /// DoAndIfThenElse: a virtual or explicit semicolon may precede `then` or `else`.
-    fn skip_semi_before(&mut self, kw: Kw) {
+    pub(super) fn skip_semi_before(&mut self, kw: Kw) {
         let next = if self.cur() == super::Cur::VSemi {
             self.peek_raw(0).clone()
         } else if self.at_special(';') {
@@ -320,14 +327,15 @@ impl Parser {
         matches!(
             self.tok(),
             Tok::Kw(Kw::Do | Kw::Case | Kw::If | Kw::Let) | Tok::Res(ROp::Backslash)
-        )
+        ) || (self.exts.is_on("Arrows") && matches!(self.tok(), Tok::VarId(s) if s == "proc"))
     }
 
-    fn starts_aexp(&self) -> bool {
+    pub(super) fn starts_aexp(&self) -> bool {
         if !self.real() {
             return false;
         }
         match self.tok() {
+            Tok::VarId(s) if s == "proc" && self.exts.is_on("Arrows") => false,
             Tok::VarId(_)
             | Tok::ConId(_)
             | Tok::QVarId(..)
@@ -352,7 +360,7 @@ impl Parser {
         }
     }
 
-    fn aexp_postfix(&mut self) -> PResult<Expr> {
+    pub(super) fn aexp_postfix(&mut self) -> PResult<Expr> {
         let mut e = self.aexp()?;
         loop {
             if self.at_special('{') {
@@ -903,6 +911,9 @@ impl Parser {
         self.bump();
         if self.at_special(']') {
             self.bump();
+            if self.exts.is_on("OverloadedLists") {
+                return Ok(Expr::List(Vec::new(), loc));
+            }
             return Ok(Expr::Con(QName::unqual("[]"), loc));
         }
         let first = self.list_elem()?;

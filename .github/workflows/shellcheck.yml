@@ -68,7 +68,7 @@ jobs:
         env:
           HSC_LIBDIR: ${{ github.workspace }}/libs
         run: >-
-          python3 tooling/tools/realworld.py --hsc target/release/hsc --work rw --runs 5 --build-timeout 15000
+          python3 tooling/tools/realworld.py --program shellcheck --hsc target/release/hsc --work rw --runs 5 --build-timeout 15000
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save ShellCheck builds
         # Saved after every successful run (a new key each time; old entries age out), so the

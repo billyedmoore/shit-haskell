@@ -170,6 +170,7 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
                 "Show" => Some(derive_show(checker, dd)),
                 "Enum" => Some(derive_enum(checker, dd)),
                 "Bounded" => Some(derive_bounded(checker, dd)),
+                "Ix" => Some(derive_ix(checker, dd, &class_qname)),
                 "Read" => Some(derive_read(checker, dd)),
                 "Functor" => Some(derive_functor(checker, dd)),
                 "Foldable" => Some(derive_foldable(checker, dd)),
@@ -246,7 +247,7 @@ fn eta_reducible(dd: &DataDecl, name: &str) -> bool {
 pub fn is_stock(name: &str) -> bool {
     matches!(
         name,
-        "Eq" | "Ord" | "Show" | "Enum" | "Bounded" | "Read" | "Functor" | "Foldable" | "Traversable"
+        "Eq" | "Ord" | "Show" | "Enum" | "Bounded" | "Ix" | "Read" | "Functor" | "Foldable" | "Traversable"
     )
 }
 
@@ -987,6 +988,220 @@ fn derive_bounded(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
             fun("minBound", vec![clause(vec![], mk("minBound"), loc)], loc),
             fun("maxBound", vec![clause(vec![], mk("maxBound"), loc)], loc),
         ];
+    }
+    Vec::new()
+}
+
+/// `Ix`: enumerations (via constructor tags) and single-constructor product types (lexicographic).
+fn derive_ix(checker: &mut Checker, dd: &DataDecl, class_qname: &QName) -> Vec<Decl> {
+    use crate::syntax::ast::Stmt;
+    let loc = dd.loc;
+    let module = checker.module.clone();
+    let ix_mod = class_qname.qual.as_deref().unwrap_or("GHC.Internal.Ix");
+    let ix_var = |m: &str| {
+        Expr::Var(
+            QName {
+                qual: Some(ix_mod.to_string()),
+                name: m.to_string(),
+            },
+            loc,
+        )
+    };
+    if dd.cons.is_empty() {
+        return vec![
+            fun("range", vec![clause(vec![Pat::Wild(loc)], Expr::List(Vec::new(), loc), loc)], loc),
+            fun("unsafeIndex", vec![clause(vec![Pat::Wild(loc), Pat::Wild(loc)], base_var("undefined", loc), loc)], loc),
+            fun("inRange", vec![clause(vec![Pat::Wild(loc), Pat::Wild(loc)], base_con("False", loc), loc)], loc),
+        ];
+    }
+    if dd.cons.iter().all(|c| arity(c) == 0) {
+        let l = checker.fresh_name("l");
+        let u = checker.fresh_name("u");
+        let tag = checker.fresh_name("tag");
+        let to_alts: Vec<Alt> = dd
+            .cons
+            .iter()
+            .enumerate()
+            .map(|(i, c)| Alt {
+                pat: Pat::Lit(Lit::Int(i.to_string()), loc),
+                rhs: Rhs { body: Body::Plain(con_expr(&module, &c.name, loc)), wheres: Vec::new() },
+                loc,
+            })
+            .chain(std::iter::once(Alt {
+                pat: Pat::Wild(loc),
+                rhs: Rhs {
+                    body: Body::Plain(app(base_var("error", loc), vec![text("Ix.range: bad tag", loc)])),
+                    wheres: Vec::new(),
+                },
+                loc,
+            }))
+            .collect();
+        let range_body = Expr::ListComp(
+            Box::new(Expr::Case(Box::new(local(&tag, loc)), to_alts, loc)),
+            vec![vec![Stmt::Bind {
+                pat: Pat::Var(tag, loc),
+                expr: app(
+                    base_var("enumFromTo", loc),
+                    vec![
+                        tag_of(dd, &module, local(&l, loc), loc),
+                        tag_of(dd, &module, local(&u, loc), loc),
+                    ],
+                ),
+                loc,
+            }]],
+            loc,
+        );
+        let range_fn = fun(
+            "range",
+            vec![clause(vec![Pat::Tuple(vec![Pat::Var(l, loc), Pat::Var(u, loc)], loc)], range_body, loc)],
+            loc,
+        );
+
+        let l2 = checker.fresh_name("l");
+        let i2 = checker.fresh_name("i");
+        let sub_prim = Expr::Var(QName { qual: Some("GHC.Prim".into()), name: "-#".into() }, loc);
+        let boxed_i = Expr::Con(QName { qual: Some("GHC.Types".into()), name: "I#".into() }, loc);
+        let unsafe_index_body = app(
+            boxed_i,
+            vec![app(
+                sub_prim,
+                vec![
+                    tag_of_prim(dd, &module, local(&i2, loc), loc),
+                    tag_of_prim(dd, &module, local(&l2, loc), loc),
+                ],
+            )],
+        );
+        let unsafe_index_fn = fun(
+            "unsafeIndex",
+            vec![clause(
+                vec![Pat::Tuple(vec![Pat::Var(l2, loc), Pat::Wild(loc)], loc), Pat::Var(i2, loc)],
+                unsafe_index_body,
+                loc,
+            )],
+            loc,
+        );
+
+        let l3 = checker.fresh_name("l");
+        let u3 = checker.fresh_name("u");
+        let i3 = checker.fresh_name("i");
+        let ti = checker.fresh_name("ti");
+        let le_prim = Expr::Var(QName { qual: Some("GHC.Prim".into()), name: "<=#".into() }, loc);
+        let is_true = Expr::Var(QName { qual: Some("GHC.Types".into()), name: "isTrue#".into() }, loc);
+        let in_range_check = app(
+            base_var("&&", loc),
+            vec![
+                app(
+                    is_true.clone(),
+                    vec![app(le_prim.clone(), vec![tag_of_prim(dd, &module, local(&l3, loc), loc), local(&ti, loc)])],
+                ),
+                app(
+                    is_true,
+                    vec![app(le_prim, vec![local(&ti, loc), tag_of_prim(dd, &module, local(&u3, loc), loc)])],
+                ),
+            ],
+        );
+        let in_range_body = Expr::Case(
+            Box::new(tag_of_prim(dd, &module, local(&i3, loc), loc)),
+            vec![Alt {
+                pat: Pat::Bang(Box::new(Pat::Var(ti, loc)), loc),
+                rhs: Rhs { body: Body::Plain(in_range_check), wheres: Vec::new() },
+                loc,
+            }],
+            loc,
+        );
+        let in_range_fn = fun(
+            "inRange",
+            vec![clause(
+                vec![Pat::Tuple(vec![Pat::Var(l3, loc), Pat::Var(u3, loc)], loc), Pat::Var(i3, loc)],
+                in_range_body,
+                loc,
+            )],
+            loc,
+        );
+        return vec![range_fn, unsafe_index_fn, in_range_fn];
+    }
+    if dd.cons.len() == 1 {
+        let c = &dd.cons[0];
+        let n = arity(c);
+        let ls = fresh_vars(checker, "l", n);
+        let us = fresh_vars(checker, "u", n);
+        let xs = fresh_vars(checker, "x", n);
+        let pl = con_pat(&module, &c.name, ls.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
+        let pu = con_pat(&module, &c.name, us.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
+        let quals: Vec<Stmt> = (0..n)
+            .map(|k| Stmt::Bind {
+                pat: Pat::Var(xs[k].clone(), loc),
+                expr: app(
+                    ix_var("range"),
+                    vec![Expr::Tuple(vec![Some(local(&ls[k], loc)), Some(local(&us[k], loc))], loc)],
+                ),
+                loc,
+            })
+            .collect();
+        let range_elem = app(
+            con_expr(&module, &c.name, loc),
+            xs.iter().map(|v| local(v, loc)).collect(),
+        );
+        let range_fn = fun(
+            "range",
+            vec![clause(
+                vec![Pat::Tuple(vec![pl, pu], loc)],
+                Expr::ListComp(Box::new(range_elem), vec![quals], loc),
+                loc,
+            )],
+            loc,
+        );
+
+        let ls2 = fresh_vars(checker, "l", n);
+        let us2 = fresh_vars(checker, "u", n);
+        let is2 = fresh_vars(checker, "i", n);
+        let pl2 = con_pat(&module, &c.name, ls2.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
+        let pu2 = con_pat(&module, &c.name, us2.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
+        let pi2 = con_pat(&module, &c.name, is2.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
+        let mut idx_acc = app(
+            ix_var("unsafeIndex"),
+            vec![
+                Expr::Tuple(vec![Some(local(&ls2[0], loc)), Some(local(&us2[0], loc))], loc),
+                local(&is2[0], loc),
+            ],
+        );
+        for k in 1..n {
+            let pair = Expr::Tuple(vec![Some(local(&ls2[k], loc)), Some(local(&us2[k], loc))], loc);
+            let sz = app(ix_var("unsafeRangeSize"), vec![pair.clone()]);
+            let idx_k = app(ix_var("unsafeIndex"), vec![pair, local(&is2[k], loc)]);
+            idx_acc = app(base_var("+", loc), vec![app(base_var("*", loc), vec![idx_acc, sz]), idx_k]);
+        }
+        let unsafe_index_fn = fun(
+            "unsafeIndex",
+            vec![clause(vec![Pat::Tuple(vec![pl2, pu2], loc), pi2], idx_acc, loc)],
+            loc,
+        );
+
+        let ls3 = fresh_vars(checker, "l", n);
+        let us3 = fresh_vars(checker, "u", n);
+        let is3 = fresh_vars(checker, "i", n);
+        let pl3 = con_pat(&module, &c.name, ls3.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
+        let pu3 = con_pat(&module, &c.name, us3.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
+        let pi3 = con_pat(&module, &c.name, is3.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
+        let mut cond: Option<Expr> = None;
+        for k in (0..n).rev() {
+            let pair = Expr::Tuple(vec![Some(local(&ls3[k], loc)), Some(local(&us3[k], loc))], loc);
+            let check = app(ix_var("inRange"), vec![pair, local(&is3[k], loc)]);
+            cond = Some(match cond {
+                None => check,
+                Some(rest) => app(base_var("&&", loc), vec![check, rest]),
+            });
+        }
+        let in_range_fn = fun(
+            "inRange",
+            vec![clause(
+                vec![Pat::Tuple(vec![pl3, pu3], loc), pi3],
+                cond.unwrap_or_else(|| base_con("True", loc)),
+                loc,
+            )],
+            loc,
+        );
+        return vec![range_fn, unsafe_index_fn, in_range_fn];
     }
     Vec::new()
 }

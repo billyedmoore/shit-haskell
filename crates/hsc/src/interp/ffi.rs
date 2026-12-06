@@ -29,6 +29,7 @@ extern "C" {
     fn fstat(fd: i32, buf: *mut u8) -> i32;
     fn stat(path: *const u8, buf: *mut u8) -> i32;
     fn lstat(path: *const u8, buf: *mut u8) -> i32;
+    fn readdir(dir: *mut std::ffi::c_void) -> *mut u8;
 }
 
 /// The descriptor record `poll` takes.
@@ -448,11 +449,54 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             Ok(io_result_of(unit_value()))
         })(),
         "strlen" => (|| {
-            let (buf, off) = addr_of(rt, &args[0])?;
-            let data = buf.borrow();
-            let n = data[off..].iter().take_while(|&&b| b != 0).count();
-            ret_int(n as i64)
+            if let Ok((buf, off)) = addr_of(rt, &args[0]) {
+                let data = buf.borrow();
+                let n = data[off..].iter().take_while(|&&b| b != 0).count();
+                ret_int(n as i64)
+            } else {
+                let ptr = raw_word(rt, &args[0])? as *const std::ffi::c_char;
+                if ptr.is_null() {
+                    return ret_int(0);
+                }
+                // SAFETY: ptr is a NUL-terminated C string returned from C code.
+                let n = unsafe { std::ffi::CStr::from_ptr(ptr).to_bytes().len() };
+                ret_int(n as i64)
+            }
         })(),
+        // Directory stream helpers from `unix/cbits/HsUnix.c` (Linux x86-64 `struct dirent`:
+        // `d_type` at byte 18, `d_name` at byte 19).
+        "__hscore_readdir" => (|| {
+            let dir = raw_word(rt, &args[0])? as *mut std::ffi::c_void;
+            let (out_buf, out_off) = addr_of(rt, &args[1])?;
+            // SAFETY: dir is a DIR* returned by opendir.
+            let ent = unsafe { readdir(dir) };
+            let ptr_bytes = (ent as usize as u64).to_le_bytes();
+            let mut data = out_buf.borrow_mut();
+            if out_off + 8 <= data.len() {
+                data[out_off..out_off + 8].copy_from_slice(&ptr_bytes);
+            }
+            ret_int(if ent.is_null() { -1 } else { 0 })
+        })(),
+        "__hscore_d_name" => (|| {
+            let ent = raw_word(rt, &args[0])? as *const u8;
+            if ent.is_null() {
+                return Ok(io_result_of(Value::Addr(Rc::new(RefCell::new(Vec::new())), 0)));
+            }
+            // SAFETY: ent is a live struct dirent* from readdir; d_name is a NUL-terminated string at offset 19.
+            let name_ptr = unsafe { ent.add(19) as *const std::ffi::c_char };
+            let bytes = unsafe { std::ffi::CStr::from_ptr(name_ptr).to_bytes_with_nul().to_vec() };
+            Ok(io_result_of(Value::Addr(Rc::new(RefCell::new(bytes)), 0)))
+        })(),
+        "__hscore_d_type" => (|| {
+            let ent = raw_word(rt, &args[0])? as *const u8;
+            if ent.is_null() {
+                return ret_int(0);
+            }
+            // SAFETY: ent is a live struct dirent* from readdir; d_type is a byte at offset 18.
+            let ty = unsafe { *ent.add(18) as i8 as i64 };
+            ret_int(ty)
+        })(),
+        "__hscore_free_dirent" => Ok(io_result_of(unit_value())),
         "rtsSupportsBoundThreads" | "rts_isThreaded" => ret_int(0),
         // The C library's memory functions, on addresses into byte buffers.
         "memcpy" | "memmove" => (|| {

@@ -4214,14 +4214,21 @@ fn compact_raw_slots(c: &mut SClosure) {
                         SAlt::Lit(_, b) | SAlt::Default(b) => (&[][..], b),
                     };
                     let mut branch_in = liveness(b, live_after, all_mask, joins, adj, active, atom_bit, interfere);
+                    let mut con_def_mask = 0u64;
                     for &s in con_slots {
                         if s & RAW != 0 {
                             let d = (s & !RAW_MASK) as usize;
+                            con_def_mask |= 1u64 << d;
                             *active |= 1u64 << d;
-                            interfere(adj, d, branch_in);
-                            branch_in &= !(1u64 << d);
                         }
                     }
+                    for &s in con_slots {
+                        if s & RAW != 0 {
+                            let d = (s & !RAW_MASK) as usize;
+                            interfere(adj, d, branch_in | con_def_mask);
+                        }
+                    }
+                    branch_in &= !con_def_mask;
                     alts_in |= branch_in;
                 }
                 if *bslot & RAW != 0 {
