@@ -6,6 +6,7 @@ The programs and their inputs are downloaded when this runs (pinned versions, ch
 SHA-256 sums), never stored in the repository:
 
   shellcheck  ShellCheck from Hackage, linting real shell scripts (neofetch, nvm.sh)
+  pandoc      Pandoc from Hackage, converting Pandoc's MANUAL.txt to HTML5 and LaTeX
 
 Each program is built with `cabal build` twice in its own store: with GHC (`-w ghc`) and with hsc
 through its ghc shims (`hsc --install-ghc-shims`, `HSC_NATIVE=1`), at the optimisation level
@@ -51,6 +52,26 @@ PROGRAMS = {
             ["-x", "-a", "-o", "all", "-f", "json1", "{input}"],
         ],
     },
+    "pandoc": {
+        "package": "pandoc-cli-3.9",
+        "target": "exe:pandoc",
+        "exe": "pandoc",
+        "constraints": [
+            "pandoc -http -embed_data_files",
+            "pandoc-cli -lua -server -repl",
+        ],
+        "inputs": {
+            "MANUAL.txt": (
+                "https://raw.githubusercontent.com/jgm/pandoc/3.9/MANUAL.txt",
+                "3aafeb8ad2064ea3",
+            ),
+        },
+        # Two different writers over the same Markdown parse.
+        "runs": [
+            ["-f", "markdown", "-t", "html5", "{input}"],
+            ["-f", "markdown", "-t", "latex", "{input}"],
+        ],
+    },
 }
 
 
@@ -81,6 +102,8 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
         f.write("packages: .\n")
         if compiler == "hsc":
             f.write("allow-newer: base, ghc-prim\n")
+        if spec.get("constraints"):
+            f.write("constraints: " + ",\n             ".join(spec["constraints"]) + "\n")
     if compiler == "hsc":
         # hsc optimises the whole program when it links the executable, so a cached build tree
         # (its dependencies built by an earlier hsc, in the store) is reused but the executable is
@@ -109,7 +132,10 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
         subprocess.run(["tail", "-40", logf])
         sys.exit(f"{name}: the {compiler} build failed (log {logf})")
     exe = subprocess.run(
-        ["cabal", f"--store-dir={store}", "list-bin", spec["target"], "-w", with_compiler],
+        [
+            "cabal", f"--store-dir={store}", "list-bin", spec["target"], "-w", with_compiler,
+            f"--enable-optimization={min(opt, 2)}",
+        ],
         cwd=pkg_dir, env=env, capture_output=True, text=True, check=True,
     ).stdout.strip().splitlines()[-1]
     return exe, secs

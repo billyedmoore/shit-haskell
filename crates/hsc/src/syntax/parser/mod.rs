@@ -5,6 +5,7 @@
 //! demand from the context stack. The parse-error(t) rule is implemented by the
 //! block parser: when an implicit block cannot continue, its context is popped.
 
+mod arrows;
 mod decl;
 mod expr;
 mod pat;

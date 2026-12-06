@@ -317,7 +317,7 @@ impl Checker {
         let mut instance_locs = HashMap::new();
         for d in decls {
             if let Decl::Data(dd) = d {
-                self.register_newtype_deriving(dd, &mut instance_locs)?;
+                self.register_newtype_deriving(dd, None, &mut instance_locs)?;
             }
         }
         for d in decls {
@@ -1830,7 +1830,12 @@ impl Checker {
 
     /// Newtype deriving: the dictionary of the derived class at the representation type
     /// serves as the dictionary of the newtype, because newtypes are erased at run time.
-    fn register_newtype_deriving(&mut self, dd: &DataDecl, declared: &mut HashMap<String, Loc>) -> TR<()> {
+    fn register_newtype_deriving(
+        &mut self,
+        dd: &DataDecl,
+        standalone: Option<(&Type, &[Type], &str)>,
+        declared: &mut HashMap<String, Loc>,
+    ) -> TR<()> {
         use crate::syntax::ast::Strategy;
         self.loc = dd.loc;
         // The representation of a newtype (its one field), for newtype deriving.
@@ -1854,29 +1859,56 @@ impl Checker {
                     if !self.env.classes.contains_key(&cls_name) {
                         continue;
                     }
-                    let eta = self.constructor_class_arity(&cls_name);
-                    let kept: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).take(dd.tyvars.len().saturating_sub(eta)).collect();
-                    let mut tvs = kept.clone();
-                    let rep = self.convert_type(via, &mut tvs)?;
-                    let head_args: Vec<Ty> = (0..kept.len() as u32).map(Ty::Gen).collect();
-                    let head = Ty::apps(Ty::Con(format!("{}.{}", self.module, dd.name)), head_args);
-                    let ctx = vec![Pred { class: cls_name.clone(), args: vec![rep] }];
+                    let (tvs_len, head, ctx, ret_idx) = if let Some((sd_arg, sd_ctx, _)) = standalone {
+                        let mut tvs = Vec::new();
+                        let converted = self.convert_type(sd_arg, &mut tvs)?;
+                        let head = self.normalize(&converted);
+                        let rep = self.convert_type(via, &mut tvs)?;
+                        let mut ctx = Vec::new();
+                        for c in sd_ctx {
+                            ctx.extend(self.convert_context_item(c, &mut tvs)?);
+                        }
+                        let rep_pred = Pred { class: cls_name.clone(), args: vec![rep] };
+                        let ret_idx = match ctx.iter().position(|p| *p == rep_pred) {
+                            Some(i) => i,
+                            None => {
+                                let i = ctx.len();
+                                ctx.push(rep_pred);
+                                i
+                            }
+                        };
+                        (tvs.len(), head, ctx, ret_idx)
+                    } else {
+                        let eta = self.constructor_class_arity(&cls_name);
+                        let kept: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).take(dd.tyvars.len().saturating_sub(eta)).collect();
+                        let mut tvs = kept.clone();
+                        let rep = self.convert_type(via, &mut tvs)?;
+                        let head_args: Vec<Ty> = (0..kept.len() as u32).map(Ty::Gen).collect();
+                        let head = Ty::apps(Ty::Con(format!("{}.{}", self.module, dd.name)), head_args);
+                        let ctx = vec![Pred { class: cls_name.clone(), args: vec![rep] }];
+                        (tvs.len(), head, ctx, 0)
+                    };
                     self.check_duplicate_instance(&cls_name, std::slice::from_ref(&head), &[], declared)?;
                     let dict = match self.prior_instance(&cls_name, std::slice::from_ref(&head), &[], &ctx) {
                         Some(i) => { self.dict_counter += 1; self.env.instances.remove(i).dict },
                         None => self.fresh_derived_dict("Via", &cls_name, &dd.name),
                     };
                     declared.insert(dict.clone(), dd.loc);
+                    let n_ctx = ctx.len();
                     self.env.instances.push(InstInfo {
                         class: cls_name.clone(),
-                        nvars: tvs.len() as u32,
+                        nvars: tvs_len as u32,
                         ctx,
                         head: vec![head],
                         dict: dict.clone(),
                         kinds: Vec::new(),
                     });
-                    let d_name = self.fresh_name("gd");
-                    self.out.push(TopBind { name: dict, body: Core::Lam(d_name.clone(), Box::new(Core::Var(d_name))) });
+                    let params: Vec<String> = (0..n_ctx).map(|_| self.fresh_name("gd")).collect();
+                    let mut body = Core::Var(params[ret_idx].clone());
+                    for p in params.into_iter().rev() {
+                        body = Core::Lam(p, Box::new(body));
+                    }
+                    self.out.push(TopBind { name: dict, body });
                 }
                 continue;
             }
@@ -1935,38 +1967,87 @@ impl Checker {
                 if !ok {
                     continue;
                 }
-                let mut tvs = kept.clone();
-                let rep = self.convert_type(&rep_ast, &mut tvs)?;
-                let mut pre: Vec<Ty> = Vec::with_capacity(pre_args.len());
-                for t in &pre_args {
-                    pre.push(self.convert_type(t, &mut tvs)?);
-                }
-                let head_args: Vec<Ty> = (0..kept.len() as u32).map(Ty::Gen).collect();
-                let head = Ty::apps(Ty::Con(format!("{}.{}", self.module, dd.name)), head_args);
-                let mut ctx_args = pre.clone();
-                ctx_args.push(rep);
-                let mut heads = pre;
-                heads.push(head);
-                let ctx = vec![Pred { class: cls_name.clone(), args: ctx_args }];
+                let (tvs_len, heads, ctx, ret_idx) = if let Some((sd_arg, sd_ctx, defining)) = standalone {
+                    let saved_mod = std::mem::replace(&mut self.module, defining.to_string());
+                    let mut rep_tvs = kept.clone();
+                    let rep_template_res = self.convert_type(&rep_ast, &mut rep_tvs);
+                    self.module = saved_mod;
+                    let rep_template = rep_template_res?;
+                    let mut tvs = Vec::new();
+                    let converted = self.convert_type(sd_arg, &mut tvs)?;
+                    let head = self.normalize(&converted);
+                    let mut pre: Vec<Ty> = Vec::with_capacity(pre_args.len());
+                    for t in &pre_args {
+                        pre.push(self.convert_type(t, &mut tvs)?);
+                    }
+                    let head_app_args: Vec<Ty> = head.split_apps().1.into_iter().cloned().collect();
+                    let rep = if head_app_args.len() >= kept.len() {
+                        let base = subst_gen(&rep_template, &head_app_args[..kept.len()]);
+                        Ty::apps(base, head_app_args[kept.len()..].to_vec())
+                    } else {
+                        let mut sub_args = head_app_args;
+                        while sub_args.len() < kept.len() {
+                            let idx = tvs.len() as u32;
+                            tvs.push(format!("$gnd{idx}"));
+                            sub_args.push(Ty::Gen(idx));
+                        }
+                        subst_gen(&rep_template, &sub_args)
+                    };
+                    let mut ctx = Vec::new();
+                    for c in sd_ctx {
+                        ctx.extend(self.convert_context_item(c, &mut tvs)?);
+                    }
+                    let mut ctx_args = pre.clone();
+                    ctx_args.push(rep);
+                    let rep_pred = Pred { class: cls_name.clone(), args: ctx_args };
+                    let ret_idx = match ctx.iter().position(|p| *p == rep_pred) {
+                        Some(i) => i,
+                        None => {
+                            let i = ctx.len();
+                            ctx.push(rep_pred);
+                            i
+                        }
+                    };
+                    let mut heads = pre;
+                    heads.push(head);
+                    (tvs.len(), heads, ctx, ret_idx)
+                } else {
+                    let mut tvs = kept.clone();
+                    let rep = self.convert_type(&rep_ast, &mut tvs)?;
+                    let mut pre: Vec<Ty> = Vec::with_capacity(pre_args.len());
+                    for t in &pre_args {
+                        pre.push(self.convert_type(t, &mut tvs)?);
+                    }
+                    let head_args: Vec<Ty> = (0..kept.len() as u32).map(Ty::Gen).collect();
+                    let head = Ty::apps(Ty::Con(format!("{}.{}", self.module, dd.name)), head_args);
+                    let mut ctx_args = pre.clone();
+                    ctx_args.push(rep);
+                    let mut heads = pre;
+                    heads.push(head);
+                    let ctx = vec![Pred { class: cls_name.clone(), args: ctx_args }];
+                    (tvs.len(), heads, ctx, 0)
+                };
                 self.check_duplicate_instance(&cls_name, &heads, &[], declared)?;
                 let dict = match self.prior_instance(&cls_name, &heads, &[], &ctx) {
                     Some(i) => { self.dict_counter += 1; self.env.instances.remove(i).dict },
                     None => self.fresh_derived_dict("GND", &cls_name, &dd.name),
                 };
                 declared.insert(dict.clone(), dd.loc);
+                let n_ctx = ctx.len();
                 self.env.instances.push(InstInfo {
                     class: cls_name.clone(),
-                    nvars: tvs.len() as u32,
+                    nvars: tvs_len as u32,
                     ctx,
                     head: heads,
                     dict: dict.clone(),
                     kinds: Vec::new(),
                 });
-                let d_name = self.fresh_name("gd");
-                self.out.push(TopBind {
-                    name: dict,
-                    body: Core::Lam(d_name.clone(), Box::new(Core::Var(d_name))),
-                });
+                let params: Vec<String> = (0..n_ctx).map(|_| self.fresh_name("gd")).collect();
+                let mut body = Core::Var(params[ret_idx].clone());
+                for p in params.into_iter().rev() {
+                    body = Core::Lam(p, Box::new(body));
+                }
+                self.out.push(TopBind { name: dict, body });
             }
         }
         Ok(())
@@ -2115,10 +2196,10 @@ impl Checker {
             loc: sd.loc,
             ..dd
         };
+        // A newtype's class instance by newtype deriving (no generated code).
+        let via_newtype = self.register_newtype_deriving(&synthetic, Some((&arg, &sd.context, &defining)), declared);
         // The constructors and the instance head are named in the declaring module.
         let here = std::mem::replace(&mut self.module, defining);
-        // A newtype's class instance by newtype deriving (no generated code).
-        let via_newtype = self.register_newtype_deriving(&synthetic, declared);
         let derived = via_newtype.and_then(|_| self.derive_instances(&synthetic));
         self.module = here;
         // A standalone deriving declaration states its own context and head; the inferred ones

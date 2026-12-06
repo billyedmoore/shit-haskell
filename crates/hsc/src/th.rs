@@ -397,37 +397,178 @@ pub fn has_splices(m: &Module) -> bool {
 // ----- running the splices ---------------------------------------------------------------
 
 /// Runs the splice bindings of a compiled program and converts what each produced (a Template
-/// Haskell `Exp`) to source syntax.
-pub fn run_splices(binds: &[crate::core::TopBind], module: &str, count: usize, locs: Vec<Loc>, pre: Option<String>) -> Result<Vec<Expr>, String> {
+/// Haskell `Exp`) to source syntax, also returning their serialised forms for interface recording
+/// when all values are serialisable.
+pub fn run_splices(binds: &[crate::core::TopBind], module: &str, count: usize, locs: Vec<Loc>, pre: Option<String>) -> Result<(Vec<Expr>, Option<Vec<String>>), String> {
     let names: Vec<String> = (0..count).map(|i| format!("{module}.{}", placeholder(i))).collect();
     let mut roots = names.clone();
     roots.extend(pre.clone());
     with_runtime(binds, roots, move |rt| {
         run_pre(rt, pre.as_deref(), locs.first().copied().unwrap_or_default())?;
         let mut out = Vec::with_capacity(count);
+        let mut recs: Option<Vec<String>> = Some(Vec::with_capacity(count));
         for (name, loc) in names.iter().zip(locs) {
             let cell = rt.global(name).ok_or_else(|| format!("internal: splice {name} was not compiled"))?;
             out.push(Conv { rt, loc }.exp(&cell)?);
+            if let Some(list) = &mut recs {
+                let mut s = String::new();
+                if serialize_cell(rt, &cell, &mut s).is_ok() {
+                    list.push(s);
+                } else {
+                    recs = None;
+                }
+            }
         }
-        Ok(out)
+        Ok((out, recs))
     })
 }
 
 /// Runs a batch of declaration splices (the splice bindings of `module`, each a `[Dec]`) and
-/// concatenates the declarations they produced.
-pub fn run_decl_splices(binds: &[crate::core::TopBind], module: &str, locs: Vec<Loc>, pre: Option<String>) -> Result<Vec<Decl>, String> {
+/// concatenates the declarations they produced, also returning their serialised forms for
+/// interface recording when all values are serialisable.
+pub fn run_decl_splices(binds: &[crate::core::TopBind], module: &str, locs: Vec<Loc>, pre: Option<String>) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
     let names: Vec<String> = (0..locs.len()).map(|i| format!("{module}.{}", placeholder(i))).collect();
     let mut roots = names.clone();
     roots.extend(pre.clone());
     with_runtime(binds, roots, move |rt| {
         run_pre(rt, pre.as_deref(), locs.first().copied().unwrap_or_default())?;
         let mut out = Vec::new();
+        let mut recs: Option<Vec<String>> = Some(Vec::with_capacity(names.len()));
         for (name, loc) in names.iter().zip(locs) {
             let cell = rt.global(name).ok_or_else(|| format!("internal: splice {name} was not compiled"))?;
             out.extend(Conv { rt, loc }.top_decs(&cell)?);
+            if let Some(list) = &mut recs {
+                let mut s = String::new();
+                if serialize_cell(rt, &cell, &mut s).is_ok() {
+                    list.push(s);
+                } else {
+                    recs = None;
+                }
+            }
         }
-        Ok(out)
+        Ok((out, recs))
     })
+}
+
+/// Serialises an evaluated Template Haskell value into the `hscSerialize` single-line format so
+/// interface files can replay splices without re-running compile-time IO.
+fn serialize_cell(rt: &Runtime, cell: &crate::interp::Cell, out: &mut String) -> Result<(), ()> {
+    use std::fmt::Write;
+    let v = rt.force(cell).map_err(|_| ())?;
+    match v {
+        Value::Char(ch) => {
+            let _ = write!(out, "#{ch}");
+            Ok(())
+        }
+        Value::Int(i) => {
+            let _ = write!(out, "%{i}");
+            Ok(())
+        }
+        Value::Integer(n) => {
+            let _ = write!(out, "%{}", n.to_decimal());
+            Ok(())
+        }
+        Value::Double(d) => {
+            let _ = write!(out, "={}", d.to_bits());
+            Ok(())
+        }
+        Value::Bytes(ba) => {
+            out.push('@');
+            let data = ba.data.borrow();
+            for (idx, b) in data.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{b}");
+            }
+            out.push('@');
+            Ok(())
+        }
+        Value::Con(cv) => {
+            let name = unqualify(cv.name);
+            if name == "Bytes" && cv.args.len() == 3 {
+                let off = cell_usize(rt, &cv.args[1])?;
+                let size = cell_usize(rt, &cv.args[2])?;
+                let Value::Con(fp) = rt.force(&cv.args[0]).map_err(|_| ())? else { return Err(()) };
+                let bytes: Vec<u8> = match rt.force(&fp.args[0]).map_err(|_| ())? {
+                    Value::Addr(buf, base) => {
+                        let buf = buf.borrow();
+                        let start = (base + off).min(buf.len());
+                        buf[start..(start + size).min(buf.len())].to_vec()
+                    }
+                    Value::Bytes(ba) => {
+                        let buf = ba.data.borrow();
+                        let start = off.min(buf.len());
+                        buf[start..(start + size).min(buf.len())].to_vec()
+                    }
+                    _ => return Err(()),
+                };
+                out.push_str("(Bytes (FP @");
+                for (idx, b) in bytes.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{b}");
+                }
+                let _ = write!(out, "@) %0 %{})", bytes.len());
+                return Ok(());
+            }
+            if name == ":" && cv.args.len() == 2 {
+                if let Ok(Value::Char(first)) = rt.force(&cv.args[0]) {
+                    let mut chars = vec![first];
+                    let mut cur = cv.args[1].clone();
+                    let mut is_str = true;
+                    loop {
+                        match rt.force(&cur) {
+                            Ok(Value::Con(c)) if unqualify(c.name) == "[]" && c.args.is_empty() => break,
+                            Ok(Value::Con(c)) if unqualify(c.name) == ":" && c.args.len() == 2 => {
+                                if let Ok(Value::Char(ch)) = rt.force(&c.args[0]) {
+                                    chars.push(ch);
+                                    cur = c.args[1].clone();
+                                } else {
+                                    is_str = false;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                is_str = false;
+                                break;
+                            }
+                        }
+                    }
+                    if is_str {
+                        out.push('"');
+                        for (idx, ch) in chars.iter().enumerate() {
+                            if idx > 0 {
+                                out.push(',');
+                            }
+                            let _ = write!(out, "{ch}");
+                        }
+                        out.push('"');
+                        return Ok(());
+                    }
+                }
+            }
+            out.push('(');
+            out.push_str(if name == ":" { "(:)" } else { name });
+            for arg in &cv.args {
+                out.push(' ');
+                serialize_cell(rt, arg, out)?;
+            }
+            out.push(')');
+            Ok(())
+        }
+        _ => Err(()),
+    }
+}
+
+fn cell_usize(rt: &Runtime, cell: &crate::interp::Cell) -> Result<usize, ()> {
+    match rt.force(cell).map_err(|_| ())? {
+        Value::Int(i) => usize::try_from(i).map_err(|_| ()),
+        Value::Integer(n) => n.to_decimal().parse().map_err(|_| ()),
+        Value::Con(cv) if cv.args.len() == 1 => cell_usize(rt, &cv.args[0]),
+        _ => Err(()),
+    }
 }
 
 /// The error of a splice run that exceeded the interpreter's allocation budget: the caller runs
@@ -1291,10 +1432,11 @@ fn rt_error_text(e: &crate::interp::RtError) -> String {
 pub fn reify_table(local: &[Decl], module: &str, imported: &[(String, DataDecl)], classes: Vec<Expr>, loc: Loc) -> Expr {
     let mut entries = classes;
     let mut locals = Vec::new();
+    let mut type_syns: Vec<(String, Vec<TyVarBind>, Type)> = Vec::new();
     let mut data_fams: Vec<(String, Vec<TyVarBind>)> = Vec::new();
     let mut rep_datas: Vec<DataDecl> = Vec::new();
     let mut type_insts: Vec<(String, Vec<Type>, String)> = Vec::new();
-    collect_data(local, &mut locals, &mut data_fams, &mut rep_datas, &mut type_insts);
+    collect_data(local, &mut locals, &mut type_syns, &mut data_fams, &mut rep_datas, &mut type_insts);
     let mut data_insts: Vec<(String, Vec<Type>, DataDecl)> = Vec::new();
     for (fam, args, rep) in type_insts {
         if let Some(dd) = rep_datas.iter().find(|d| d.name == rep) {
@@ -1304,6 +1446,9 @@ pub fn reify_table(local: &[Decl], module: &str, imported: &[(String, DataDecl)]
     let r_local = Reify { loc, global: None };
     for dd in locals {
         r_local.entries(&dd, module, &mut entries);
+    }
+    for (name, tyvars, rhs) in &type_syns {
+        r_local.type_syn_entry(name, tyvars, rhs, module, &mut entries);
     }
     for (fam_name, fam_params) in &data_fams {
         let insts: Vec<&(String, Vec<Type>, DataDecl)> = data_insts.iter().filter(|(n, _, _)| n == fam_name).collect();
@@ -1328,6 +1473,7 @@ fn type_head_name(mut t: &Type) -> Option<&str> {
 fn collect_data(
     ds: &[Decl],
     out: &mut Vec<DataDecl>,
+    type_syns: &mut Vec<(String, Vec<TyVarBind>, Type)>,
     data_fams: &mut Vec<(String, Vec<TyVarBind>)>,
     rep_datas: &mut Vec<DataDecl>,
     type_insts: &mut Vec<(String, Vec<Type>, String)>,
@@ -1336,6 +1482,9 @@ fn collect_data(
         match d {
             Decl::Data(dd) if dd.name.starts_with("R:") => rep_datas.push(dd.clone()),
             Decl::Data(dd) => out.push(dd.clone()),
+            Decl::TypeSyn { name, tyvars, rhs, .. } => {
+                type_syns.push((name.clone(), tyvars.clone(), rhs.clone()));
+            }
             Decl::TypeFamily { name, params, equations: None, .. } => {
                 if !data_fams.iter().any(|(n, _)| n == name) {
                     data_fams.push((name.clone(), params.clone()));
@@ -1348,7 +1497,7 @@ fn collect_data(
                     }
                 }
             }
-            Decl::Many(inner) => collect_data(inner, out, data_fams, rep_datas, type_insts),
+            Decl::Many(inner) => collect_data(inner, out, type_syns, data_fams, rep_datas, type_insts),
             _ => {}
         }
     }
@@ -1496,6 +1645,23 @@ impl Reify {
             let info = self.con_data_con_info(c, &dd.name, &result, &dd.tyvars);
             out.push(entry(&c.name, info));
         }
+    }
+
+    fn type_syn_entry(&self, name: &str, tyvars: &[TyVarBind], rhs: &Type, module: &str, out: &mut Vec<Expr>) {
+        let loc = self.loc;
+        let tvs: Vec<Expr> = tyvars
+            .iter()
+            .map(|tv| {
+                let k = match &tv.kind {
+                    Some(k) => self.kind_ty(k),
+                    None => self.arity_kind(Self::ast_var_arity(rhs, &tv.name)),
+                };
+                app(app(app(self.syn("KindedTV"), self.mk_name(&tv.name)), self.syn("BndrReq")), k)
+            })
+            .collect();
+        let dec = app(app(app(self.syn("TySynD"), self.own(true, name)), Expr::List(tvs, loc)), self.ty(rhs));
+        let entry = Expr::Tuple(vec![Some(self.str(module)), Some(self.str(name)), Some(app(self.syn("TyConI"), dec))], loc);
+        out.push(entry);
     }
 
     fn data_family_entries(&self, fam_name: &str, fam_params: &[TyVarBind], insts: &[&(String, Vec<Type>, DataDecl)], module: &str, out: &mut Vec<Expr>) {
@@ -2041,6 +2207,11 @@ impl Reader<'_> {
                 let (a, b): (f64, f64) = (num.parse().map_err(|_| bad())?, den.parse().map_err(|_| bad())?);
                 Ok(Value::Double(a / b))
             }
+            Some(b'=') => {
+                self.pos += 1;
+                let bits: u64 = self.number().parse().map_err(|_| bad())?;
+                Ok(Value::Double(f64::from_bits(bits)))
+            }
             Some(b'@') => {
                 self.pos += 1;
                 let end = self.s[self.pos..].iter().position(|&b| b == b'@').ok_or_else(bad)? + self.pos;
@@ -2104,13 +2275,18 @@ impl Reader<'_> {
     }
 }
 
-/// Converts the output of a native splice program: one serialised result per line.
-fn native_lines(out: &str, count: usize) -> CR<Vec<crate::interp::Cell>> {
+/// The last `count` serialised result lines of a native splice program.
+pub fn native_splice_lines(out: &str, count: usize) -> CR<Vec<String>> {
     let lines: Vec<&str> = out.lines().collect();
     if lines.len() < count {
         return Err(format!("internal: the splice program printed {} results of {count}", lines.len()));
     }
-    lines[lines.len() - count..]
+    Ok(lines[lines.len() - count..].iter().map(|s| (*s).to_string()).collect())
+}
+
+/// Converts the output of a native splice program: one serialised result per line.
+fn native_lines(out: &str, count: usize) -> CR<Vec<crate::interp::Cell>> {
+    native_splice_lines(out, count)?
         .iter()
         .map(|l| Reader { s: l.as_bytes(), pos: 0 }.value().map(Reader::cell))
         .collect()

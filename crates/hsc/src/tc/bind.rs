@@ -148,7 +148,21 @@ impl Checker {
         let mut out = Vec::new();
         for scc in tarjan(unsigned.len(), &edges) {
             let group: Vec<&Item> = scc.iter().map(|&p| &items[unsigned[p]]).collect();
-            out.extend(self.infer_scc(&group)?);
+            // Compiler-generated Template Haskell metadata tables (`hsc'reifyTable`, `hsc'setup`)
+            // can contain tens of thousands of plain String/list literals; disabling overloaded
+            // literals avoids generating tens of thousands of redundant IsString/IsList constraints.
+            let synthetic_th = group.len() == 1 && matches!(group[0].occ.as_str(), "hsc'reifyTable" | "hsc'setup");
+            let saved = (self.overloaded_strings, self.overloaded_lists);
+            if synthetic_th {
+                self.overloaded_strings = false;
+                self.overloaded_lists = false;
+            }
+            let res = self.infer_scc(&group);
+            if synthetic_th {
+                self.overloaded_strings = saved.0;
+                self.overloaded_lists = saved.1;
+            }
+            out.extend(res?);
         }
         for it in &items {
             if let (true, Kind::Fun(clauses)) = (it.signed, &it.kind) {

@@ -1,7 +1,7 @@
 //! The driver: finds and loads modules, runs the renamer and type checker over them in
 //! dependency order, and assembles the program's Core.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::core::TopBind;
@@ -46,6 +46,10 @@ pub struct Driver {
     renamed: BTreeMap<String, (String, PathBuf)>,
     /// Per-package direct dependency import directories (`pkg_dir -> dep_dirs`).
     pkg_deps: HashMap<PathBuf, Vec<PathBuf>>,
+    /// Serialised Template Haskell splice outputs recorded while compiling home modules, so
+    /// `write_interface` can store them in `.hi` and downstream builds can replay them without
+    /// re-running compile-time IO.
+    pub recorded_splices: HashMap<String, Vec<(char, String)>>,
 }
 
 /// Where a module was found: its source, the flags it is compiled with, and whether it is one of
@@ -161,6 +165,9 @@ pub const PKGDEP_FLAG: &str = "-hsc-pkgdep=";
 /// The flag naming an interface module's source as its package's build was given it.
 pub const SOURCE_NAME_FLAG: &str = "-hsc-source-name=";
 
+/// The flag naming a file of pre-recorded Template Haskell splice outputs carried by an interface.
+pub const SPLICES_FLAG: &str = "-hsc-splices=";
+
 /// hsc's cache directory for `what` (under `$XDG_CACHE_HOME/hsc` or `~/.cache/hsc`).
 pub fn cache_dir(what: &str) -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
@@ -209,11 +216,20 @@ pub fn read_interface(path: &Path) -> Option<(PathBuf, Vec<String>)> {
     let mut name: Option<String> = None;
     let (mut text, mut boot): (Option<Vec<u8>>, Option<Vec<u8>>) = (None, None);
     let mut headers: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut splices: Vec<(char, Vec<u8>)> = Vec::new();
     while let Some(l) = line(&mut pos) {
         if let Some(v) = l.strip_prefix("header: ") {
             let (name, n) = v.rsplit_once(' ')?;
             let n: usize = n.parse().ok()?;
             headers.push((name.to_string(), bytes.get(pos..pos + n)?.to_vec()));
+            pos += n;
+            continue;
+        }
+        if let Some(v) = l.strip_prefix("splice: ") {
+            let (kind, n) = v.split_once(' ')?;
+            let kind = kind.chars().next()?;
+            let n: usize = n.parse().ok()?;
+            splices.push((kind, bytes.get(pos..pos + n)?.to_vec()));
             pos += n;
             continue;
         }
@@ -243,6 +259,10 @@ pub fn read_interface(path: &Path) -> Option<(PathBuf, Vec<String>)> {
         key.extend_from_slice(n.as_bytes());
         key.extend_from_slice(h);
     }
+    for (k, s) in &splices {
+        key.push(*k as u8);
+        key.extend_from_slice(s);
+    }
     let dir = cache_dir("ifaces").join(md5_hex(&key));
     // The headers the interface carries, in an include directory of their own.
     if !headers.is_empty() {
@@ -269,6 +289,23 @@ pub fn read_interface(path: &Path) -> Option<(PathBuf, Vec<String>)> {
         std::fs::write(&tmp, &text).ok()?;
         std::fs::rename(&tmp, &file).ok()?;
     }
+    if !splices.is_empty() {
+        let sf = file.with_extension("splices");
+        if !sf.is_file() {
+            std::fs::create_dir_all(sf.parent()?).ok()?;
+            let mut buf = Vec::new();
+            for (k, s) in &splices {
+                buf.push(*k as u8);
+                buf.push(b' ');
+                buf.extend_from_slice(s);
+                buf.push(b'\n');
+            }
+            let tmp = sf.with_extension(format!("splices.tmp{}", std::process::id()));
+            std::fs::write(&tmp, &buf).ok()?;
+            std::fs::rename(&tmp, &sf).ok()?;
+        }
+        flags.push(format!("{SPLICES_FLAG}{}", sf.display()));
+    }
     flags.push(PREPROCESSED_FLAG.to_string());
     if let Some(n) = name {
         flags.push(format!("{SOURCE_NAME_FLAG}{n}"));
@@ -281,6 +318,17 @@ pub fn read_interface(path: &Path) -> Option<(PathBuf, Vec<String>)> {
 /// with (those of the preprocessor dropped). The file is left alone when it already says the same,
 /// so that its time stamp shows when the module last changed.
 pub fn write_interface(path: &Path, module: &str, source: &Path, name: &Path, flags: &[String]) -> Result<(), String> {
+    write_interface_with_splices(path, module, source, name, flags, &[])
+}
+
+pub fn write_interface_with_splices(
+    path: &Path,
+    module: &str,
+    source: &Path,
+    name: &Path,
+    flags: &[String],
+    splices: &[(char, String)],
+) -> Result<(), String> {
     let pre = |p: &Path| -> Result<String, String> {
         let src = read_source(p).map_err(|e| format!("{}: {e}", p.display()))?;
         preprocess_if_needed(src, p, flags)
@@ -295,7 +343,7 @@ pub fn write_interface(path: &Path, module: &str, source: &Path, name: &Path, fl
         let cpp = f == "-cpp" || f == "-XCPP" || f.starts_with("-I") || f.starts_with("-D") || f.starts_with("-U")
             || f.starts_with("-include=") || f.starts_with("-optP") || f.starts_with("-hsc-pkgver=")
             || f.starts_with("-hsc-archive=") || f.starts_with("-hsc-lib=") || f.starts_with(REEXPORT_FLAG)
-            || f.starts_with(PKGDEP_FLAG);
+            || f.starts_with(PKGDEP_FLAG) || f.starts_with(SPLICES_FLAG);
         if !cpp {
             out.push_str(&format!("flag: {f}\n"));
         }
@@ -303,6 +351,9 @@ pub fn write_interface(path: &Path, module: &str, source: &Path, name: &Path, fl
     out.push_str(&format!("text: {}\n{text}", text.len()));
     if let Some(b) = boot {
         out.push_str(&format!("boot: {}\n{b}", b.len()));
+    }
+    for (kind, payload) in splices {
+        out.push_str(&format!("splice: {kind} {}\n{payload}", payload.len()));
     }
     // A module with capi imports: the headers of its include directories go with it, since the
     // wrappers are compiled with the program, after the package's sources are gone.
@@ -325,6 +376,17 @@ pub fn write_interface(path: &Path, module: &str, source: &Path, name: &Path, fl
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn read_recorded_splices(path: &Path) -> Option<VecDeque<(char, String)>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut out = VecDeque::new();
+    for line in text.lines() {
+        let (kind, payload) = line.split_once(' ')?;
+        let kind = kind.chars().next()?;
+        out.push_back((kind, payload.to_string()));
+    }
+    Some(out)
 }
 
 /// The default library directory: `libs/` at the project root.
@@ -371,6 +433,7 @@ impl Driver {
             pkg_deps,
             keys: HashMap::new(),
             boot_deps: HashMap::new(),
+            recorded_splices: HashMap::new(),
         }
     }
 
@@ -853,6 +916,11 @@ impl Driver {
         if exts.is_on("MonadComprehensions") && !path_text.contains("/libs/ghc-internal/") && !path_text.contains("/libs/ghc-prim/") {
             deps.push("GHC.Internal.Control.Monad".into());
         }
+        if exts.is_on("Arrows") && !path_text.contains("/libs/ghc-internal/") && !path_text.contains("/libs/ghc-prim/") {
+            deps.push("GHC.Internal.Control.Arrow".into());
+            deps.push("GHC.Internal.Control.Category".into());
+            deps.push("GHC.Internal.Data.Either".into());
+        }
         if exts.is_on("OverloadedLists") && module != "GHC.Internal.IsList" && !path_text.contains("/libs/ghc-prim/") {
             deps.push("GHC.Internal.IsList".into());
         }
@@ -879,7 +947,26 @@ impl Driver {
         let named: Option<PathBuf> = flags.iter().find_map(|f| f.strip_prefix(SOURCE_NAME_FLAG)).map(PathBuf::from);
         let shown: PathBuf = named.clone().unwrap_or_else(|| path.clone());
         let splice_path: PathBuf = named.filter(|p| p.is_file()).unwrap_or_else(|| path.clone());
-        self.expand_splices(&mut parsed, &exts, &splice_path)?;
+        let replay = flags
+            .iter()
+            .find_map(|f| f.strip_prefix(SPLICES_FLAG))
+            .and_then(|p| read_recorded_splices(Path::new(p)));
+        let replayed = has_splices && replay.is_some();
+        if replayed {
+            // Replayed splices may emit `%G:` references to TH/IO runtime modules that were
+            // loaded during the original splice run. Ensure they are loaded and tracked as deps.
+            for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.TH.Quote", "GHC.Internal.IO.Unsafe", "GHC.Internal.TopHandler"] {
+                if module != lib && !self.loading.iter().any(|m| m == lib) {
+                    if self.find_module(lib).is_some() {
+                        self.load(lib)?;
+                        if !deps.iter().any(|d| d == lib) {
+                            deps.push(lib.into());
+                        }
+                    }
+                }
+            }
+        }
+        self.expand_splices(&mut parsed, &exts, &splice_path, replay)?;
         // What the module adds is saved when it can be loaded back on its own: no splices
         // (their results depend on more than the source).
         // (A `{-# SOURCE #-}` import depends on the boot file, keyed `{boot}M`.)
@@ -939,7 +1026,7 @@ impl Driver {
         };
         let module_loc = parsed.loc;
         let boot_key = self.boot_key(module);
-        let cacheable = cache_file.is_some() && !has_splices && dep_keys.is_some() && (!completing_boot || boot_key.is_some());
+        let cacheable = cache_file.is_some() && (!has_splices || replayed) && dep_keys.is_some() && (!completing_boot || boot_key.is_some());
         let mut snapshot = cacheable.then(|| {
             let _time = timing::scope("cache snapshot");
             if completing_boot {
@@ -1130,10 +1217,25 @@ impl Driver {
     }
 
     /// Runs the Template Haskell splices and quasi-quotations of a module, whose imports are
-    /// loaded, and puts what they produce in their place (see `crate::th`).
-    fn expand_splices(&mut self, m: &mut Module, exts: &Extensions, path: &Path) -> Result<(), String> {
-        let groups_end = self.expand_decl_splices(m, exts, path)?;
-        self.expand_expr_splices(m, exts, path, groups_end)
+    /// loaded, and puts what they produce in their place (see `crate::th`). When `replay` is
+    /// provided (from an `.hi` interface), replays those pre-recorded splice outputs instead of
+    /// executing compile-time code.
+    fn expand_splices(
+        &mut self,
+        m: &mut Module,
+        exts: &Extensions,
+        path: &Path,
+        mut replay: Option<VecDeque<(char, String)>>,
+    ) -> Result<(), String> {
+        let mut recorded: Option<Vec<(char, String)>> = if replay.is_none() { Some(Vec::new()) } else { None };
+        let groups_end = self.expand_decl_splices(m, exts, path, &mut recorded, replay.as_mut())?;
+        self.expand_expr_splices(m, exts, path, groups_end, Some(&mut recorded), replay.as_mut())?;
+        if let Some(recs) = recorded {
+            if !recs.is_empty() {
+                self.recorded_splices.insert(m.name.clone(), recs);
+            }
+        }
+        Ok(())
     }
 
     /// The declaration splices of a module, in order: each runs with the declarations before it
@@ -1141,18 +1243,36 @@ impl Driver {
     /// and the declarations it produces take its place.
     /// Answers where the last declaration group ends (what a declaration splice produced last),
     /// which the expression splices after it may refer to.
-    fn expand_decl_splices(&mut self, m: &mut Module, exts: &Extensions, path: &Path) -> Result<usize, String> {
+    fn expand_decl_splices(
+        &mut self,
+        m: &mut Module,
+        exts: &Extensions,
+        path: &Path,
+        recorded: &mut Option<Vec<(char, String)>>,
+        mut replay: Option<&mut VecDeque<(char, String)>>,
+    ) -> Result<usize, String> {
         let mut groups_end = 0;
         while let Some(i) = m.decls.iter().position(|d| matches!(d, Decl::Splice(..))) {
+            // The declarations before the splice(s) may have expression splices of their own.
+            let mut before = Module { decls: m.decls[..i].to_vec(), ..m.clone() };
+            self.expand_expr_splices(&mut before, exts, path, groups_end, Some(recorded), replay.as_deref_mut())?;
+            m.decls.splice(..i, before.decls.iter().cloned());
+            if let Some(q) = replay.as_deref_mut() {
+                let Decl::Splice(_, loc) = m.decls[i] else { unreachable!() };
+                let Some(('D', line)) = q.pop_front() else {
+                    return Err(format!("{}:{}:{}: error:\n    internal: missing recorded declaration splice", path.display(), loc.line, loc.col));
+                };
+                let generated = crate::th::native_decs(&line, vec![loc])
+                    .map_err(|e| format!("{}:{}:{}: error:\n    {e}", path.display(), loc.line, loc.col))?;
+                groups_end = i + generated.len();
+                m.decls.splice(i..=i, generated);
+                continue;
+            }
             // (The top handler too, for a native run of the splices.)
             for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.IO.Unsafe", "GHC.Internal.TopHandler"] {
                 self.load(lib)?;
             }
             self.load_booted()?;
-            // The declarations before the splice(s) may have expression splices of their own.
-            let mut before = Module { decls: m.decls[..i].to_vec(), ..m.clone() };
-            self.expand_expr_splices(&mut before, exts, path, groups_end)?;
-            m.decls.splice(..i, before.decls.iter().cloned());
             // A contiguous run of declaration splices (like generics-sop's 196 `deriveGeneric`
             // calls) can run in a single splice module and runtime when none quotes a class
             // (which could observe instances generated by an earlier splice in the run). If the
@@ -1167,14 +1287,28 @@ impl Driver {
             if batch.len() > 1 {
                 let bodies: Vec<&crate::syntax::ast::Expr> = batch.iter().map(|s| &s.body).collect();
                 if self.quoted_classes(&bodies, &[], "", &[]).is_empty() {
-                    if let Ok(generated) = self.run_decl_splice_batch(m, &before.decls, &batch, exts, path) {
+                    if let Ok((generated, recs)) = self.run_decl_splice_batch(m, &before.decls, &batch, exts, path) {
+                        if let Some(list) = recorded {
+                            if let Some(lines) = recs {
+                                list.extend(lines.into_iter().map(|s| ('D', s)));
+                            } else {
+                                *recorded = None;
+                            }
+                        }
                         groups_end = i + generated.len();
                         m.decls.splice(i..j, generated);
                         continue;
                     }
                 }
             }
-            let generated = self.run_decl_splice_batch(m, &before.decls, &batch[..1], exts, path)?;
+            let (generated, recs) = self.run_decl_splice_batch(m, &before.decls, &batch[..1], exts, path)?;
+            if let Some(list) = recorded {
+                if let Some(lines) = recs {
+                    list.extend(lines.into_iter().map(|s| ('D', s)));
+                } else {
+                    *recorded = None;
+                }
+            }
             groups_end = i + generated.len();
             m.decls.splice(i..=i, generated);
         }
@@ -1190,11 +1324,11 @@ impl Driver {
         splices: &[crate::th::Splice],
         exts: &Extensions,
         path: &Path,
-    ) -> Result<Vec<Decl>, String> {
+    ) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
         let locs: Vec<crate::syntax::ast::Loc> = splices.iter().map(|s| s.loc).collect();
         let first = locs[0];
         let bodies: Vec<&crate::syntax::ast::Expr> = splices.iter().map(|s| &s.body).collect();
-        let (imported, reached) = self.quoted_types_closure(&bodies, &m.name);
+        let (imported, reached) = self.quoted_types_closure(&bodies, &m.name, before);
         let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, before);
         classes.extend(reached);
         let table = crate::th::reify_table(before, &m.name, &imported, classes, first);
@@ -1205,13 +1339,17 @@ impl Driver {
         let saved_env = self.checker.env.clone();
         let saved_kinds = self.checker.kinds.clone();
         let saved_families = self.checker.metas.families.clone();
-        let run = (|| -> Result<Vec<Decl>, String> {
+        let run = (|| -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
             self.compile_module(smod, exts.clone(), path, None, None)?;
             let pre = self.reify_values(&m.name, exts, path, first)?;
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
             match crate::th::run_decl_splices(&self.binds, &m.name, locs.clone(), pre) {
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&m.name, splices.len(), pre_io).and_then(|out| crate::th::native_decs(&out, locs))
+                    self.native_splices(&m.name, splices.len(), pre_io).and_then(|out| {
+                        let lines = crate::th::native_splice_lines(&out, locs.len())?;
+                        let decs = crate::th::native_decs(&out, locs)?;
+                        Ok((decs, Some(lines)))
+                    })
                 }
                 r => r,
             }
@@ -1316,6 +1454,7 @@ impl Driver {
         &self,
         bodies: &[&crate::syntax::ast::Expr],
         current: &str,
+        local_decls: &[Decl],
     ) -> (Vec<(String, crate::syntax::ast::DataDecl)>, Vec<crate::syntax::ast::Expr>) {
         use crate::syntax::ast::{ConFields, Type};
         // A name to follow: its module when known, and its occurrence.
@@ -1364,11 +1503,30 @@ impl Driver {
             let occ = crate::tc::types::unqualify(key).to_string();
             (key[..key.len() - occ.len()].trim_end_matches('.').to_string(), occ)
         };
-        // The data types and synonyms by occurrence, once.
-        let mut data: HashMap<&str, Vec<(&String, &crate::syntax::ast::DataDecl)>> = HashMap::new();
+        // The data types and synonyms by occurrence, once (including local declarations before
+        // the splice, whose constructor fields may refer to imported types that `reify` visits).
+        let current_mod = current.to_string();
+        let mut data: HashMap<&str, Vec<(&str, &crate::syntax::ast::DataDecl)>> = HashMap::new();
         for (module, dd) in self.checker.env.data_decls.values() {
-            data.entry(dd.name.as_str()).or_default().push((module, dd));
+            data.entry(dd.name.as_str()).or_default().push((module.as_str(), dd));
         }
+        let mut local_syns: HashMap<&str, Vec<&Type>> = HashMap::new();
+        fn add_local<'a>(
+            ds: &'a [Decl],
+            cur: &'a str,
+            data: &mut HashMap<&'a str, Vec<(&'a str, &'a crate::syntax::ast::DataDecl)>>,
+            local_syns: &mut HashMap<&'a str, Vec<&'a Type>>,
+        ) {
+            for d in ds {
+                match d {
+                    Decl::Data(dd) => data.entry(dd.name.as_str()).or_default().push((cur, dd)),
+                    Decl::TypeSyn { name, rhs, .. } => local_syns.entry(name.as_str()).or_default().push(rhs),
+                    Decl::Many(inner) => add_local(inner, cur, data, local_syns),
+                    _ => {}
+                }
+            }
+        }
+        add_local(local_decls, &current_mod, &mut data, &mut local_syns);
         let mut syns: HashMap<String, Vec<(String, &crate::tc::env::Synonym)>> = HashMap::new();
         for (key, syn) in self.checker.env.synonyms.iter() {
             let (m, occ) = split(key);
@@ -1404,7 +1562,7 @@ impl Driver {
             // The module named, if it has the name (a local declaration's qualifier may be an
             // import's alias instead: then any module's).
             let in_named = module.as_deref().is_some_and(|w| {
-                data.get(n.as_str()).into_iter().flatten().any(|(m, _)| m.as_str() == w)
+                data.get(n.as_str()).into_iter().flatten().any(|(m, _)| *m == w)
                     || syns.get(n).into_iter().flatten().any(|(m, _)| m == w)
             });
             let fits = |m: &str| !in_named || module.as_deref() == Some(m);
@@ -1419,8 +1577,14 @@ impl Driver {
                     }
                 }
                 work.extend(fields);
-                if m.as_str() != current && !out.iter().any(|(om, d)| om == *m && d.name == dd.name) {
-                    out.push(((*m).clone(), (*dd).clone()));
+                if *m != current && !out.iter().any(|(om, d)| om == *m && d.name == dd.name) {
+                    out.push(((*m).to_string(), (*dd).clone()));
+                }
+            }
+            if fits(current) {
+                for rhs in local_syns.get(n.as_str()).into_iter().flatten() {
+                    found = true;
+                    names(rhs, &mut work);
                 }
             }
             // A synonym (`String`), or a primitive type (`Int#`): entries of their own.
@@ -1539,11 +1703,43 @@ impl Driver {
     /// The expression splices of a module. Those after a declaration splice may refer to the
     /// declarations of the groups before it (the first `groups_end`): they are compiled with
     /// those, under the module's own name.
-    fn expand_expr_splices(&mut self, m: &mut Module, exts: &Extensions, path: &Path, groups_end: usize) -> Result<(), String> {
+    fn expand_expr_splices(
+        &mut self,
+        m: &mut Module,
+        exts: &Extensions,
+        path: &Path,
+        groups_end: usize,
+        mut recorded: Option<&mut Option<Vec<(char, String)>>>,
+        replay: Option<&mut VecDeque<(char, String)>>,
+    ) -> Result<(), String> {
         if !(exts.is_on("TemplateHaskell") || exts.is_on("QuasiQuotes")) || !crate::th::has_splices(m) {
             return Ok(());
         }
         let groups_end = groups_end.min(m.decls.len());
+        // The splices of the declarations after the last group; those before it have run.
+        let mut later = Module { decls: m.decls.split_off(groups_end), ..m.clone() };
+        let splices = crate::th::take_splices(&mut later);
+        let earlier = m.decls.clone();
+        m.decls.extend(later.decls);
+        if splices.is_empty() {
+            return Ok(());
+        }
+        let locs: Vec<crate::syntax::ast::Loc> = splices.iter().map(|s| s.loc).collect();
+        let first = locs.first().copied().unwrap_or(m.loc);
+        if let Some(q) = replay {
+            let mut lines = Vec::with_capacity(splices.len());
+            for loc in &locs {
+                let Some(('E', line)) = q.pop_front() else {
+                    return Err(format!("{}:{}:{}: error:\n    internal: missing recorded expression splice", path.display(), loc.line, loc.col));
+                };
+                lines.push(line);
+            }
+            let joined = lines.join("\n");
+            let results = crate::th::native_exps(&joined, locs)
+                .map_err(|e| format!("{}:{}:{}: error:\n    {e}", path.display(), first.line, first.col))?;
+            crate::th::fill_splices(m, &results);
+            return Ok(());
+        }
         for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.TH.Quote", "GHC.Internal.IO.Unsafe", "GHC.Internal.TopHandler"] {
             self.load(lib)?;
         }
@@ -1556,19 +1752,12 @@ impl Driver {
         }
         let t0 = std::time::Instant::now();
         let timing = std::env::var_os("HSC_TIME_SPLICES").is_some();
-        // The splices of the declarations after the last group; those before it have run.
-        let mut later = Module { decls: m.decls.split_off(groups_end), ..m.clone() };
-        let splices = crate::th::take_splices(&mut later);
-        let earlier = m.decls.clone();
-        m.decls.extend(later.decls);
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let own = !earlier.is_empty();
         let name = if own { m.name.clone() } else { format!("HscSplice{n}") };
-        let locs: Vec<crate::syntax::ast::Loc> = splices.iter().map(|s| s.loc).collect();
-        let first = locs.first().copied().unwrap_or(m.loc);
         let bodies: Vec<&crate::syntax::ast::Expr> = splices.iter().map(|s| &s.body).collect();
-        let (imported, reached) = self.quoted_types_closure(&bodies, &m.name);
+        let (imported, reached) = self.quoted_types_closure(&bodies, &m.name, &earlier);
         let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, &earlier);
         classes.extend(reached);
         let table = crate::th::reify_table(&earlier, &m.name, &imported, classes, first);
@@ -1578,14 +1767,14 @@ impl Driver {
         // Splices and quasi-quotations inside a splice's body run first, as in GHC (path's
         // `$(TH.lift ([OsPath.pstr|.|] <> ..))`).
         if crate::th::has_splices(&smod) {
-            self.expand_expr_splices(&mut smod, exts, path, 0)?;
+            self.expand_expr_splices(&mut smod, exts, path, 0, None, None)?;
         }
         let user_module = self.checker.user_module;
         let mark = self.binds.len();
         let saved_env = self.checker.env.clone();
         let saved_kinds = self.checker.kinds.clone();
         let saved_families = self.checker.metas.families.clone();
-        let results = (|| -> Result<Vec<crate::syntax::ast::Expr>, String> {
+        let results = (|| -> Result<(Vec<crate::syntax::ast::Expr>, Option<Vec<String>>), String> {
             self.compile_module(smod, exts.clone(), path, None, None)?;
             let pre = if own { self.reify_values(&m.name, exts, path, first)? } else { None };
             if timing {
@@ -1595,7 +1784,11 @@ impl Driver {
             match crate::th::run_splices(&self.binds, &name, splices.len(), locs.clone(), pre) {
                 // Too costly for the interpreter: the splices run as a native program.
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&name, splices.len(), pre_io).and_then(|out| crate::th::native_exps(&out, locs))
+                    self.native_splices(&name, splices.len(), pre_io).and_then(|out| {
+                        let lines = crate::th::native_splice_lines(&out, locs.len())?;
+                        let exps = crate::th::native_exps(&out, locs)?;
+                        Ok((exps, Some(lines)))
+                    })
                 }
                 r => r,
             }
@@ -1612,7 +1805,17 @@ impl Driver {
         } else {
             self.ifaces.remove(&m.name);
         }
-        crate::th::fill_splices(m, &results?);
+        let (exps, recs) = results?;
+        if let Some(slot) = recorded.as_deref_mut() {
+            if let Some(list) = slot {
+                if let Some(lines) = recs {
+                    list.extend(lines.into_iter().map(|s| ('E', s)));
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+        crate::th::fill_splices(m, &exps);
         Ok(())
     }
 
@@ -1867,6 +2070,11 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     if exts.is_on("MonadComprehensions") {
         deps.push("GHC.Internal.Control.Monad".into());
     }
+    if exts.is_on("Arrows") {
+        deps.push("GHC.Internal.Control.Arrow".into());
+        deps.push("GHC.Internal.Control.Category".into());
+        deps.push("GHC.Internal.Data.Either".into());
+    }
     let source = Driver::source_imports(&src);
     for dep in &deps {
         d.load_dependency(&parsed, dep, source.contains(dep), main_file, &src)?;
@@ -1878,7 +2086,7 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     }
     let name = parsed.name.clone();
     let mut parsed = parsed;
-    d.expand_splices(&mut parsed, &exts, main_file)?;
+    d.expand_splices(&mut parsed, &exts, main_file, None)?;
     let entry = (name == d.entry_module).then(|| d.entry_name.clone());
     d.compile_module(parsed, exts, main_file, Some(&src), entry.as_deref())?;
     d.sources.push((name.clone(), main_file.to_path_buf(), true));
@@ -1924,13 +2132,28 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
     }
     {
         let _t = timing::scope("optimise");
+        let prog = std::env::var_os("HSC_PROGRESS").is_some();
+        let step = |label: &str, t0: &mut std::time::Instant| {
+            if prog {
+                let rss = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0);
+                eprintln!("opt phase {label}: {:.3}s (rss {} MB)", t0.elapsed().as_secs_f64(), rss * 4096 / (1 << 20));
+                *t0 = std::time::Instant::now();
+            }
+        };
+        let mut t0 = std::time::Instant::now();
+        if prog { eprintln!("optimise start: {} binds, opt_level={}", binds.len(), crate::core::opt_level()); }
         crate::core::opt::inline_prim_wrappers(&mut binds);
+        step("inline_prim_wrappers", &mut t0);
         crate::core::opt::base_sized_prims(&mut binds);
+        step("base_sized_prims", &mut t0);
         crate::core::opt::specialise_literals(&mut binds);
+        step("specialise_literals", &mut t0);
         crate::core::opt::resolve_known_methods(&mut binds);
+        step("resolve_known_methods", &mut t0);
         if crate::core::opt_level() > 0 {
             crate::core::simplify::set_function_valued(function_valued(&d.checker.env));
             crate::core::simplify::simplify_whole_program(&mut binds);
+            step("simplify_whole_program", &mut t0);
         } else {
             // -O0 is GHC's: the program's own modules are compiled as written, and the packages
             // are as optimised as ever (GHC's come compiled with -O). Package modules do not
@@ -1940,11 +2163,13 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
             let home = home_binding_filter(&d.sources);
             let (mut own, mut packages): (Vec<_>, Vec<_>) = binds.into_iter().partition(|b| home(&b.name));
             crate::core::simplify::simplify(&mut packages);
+            step("simplify_packages", &mut t0);
             packages.append(&mut own);
             binds = packages;
         }
         // An alias left as a thunk would change pointer identity (`casArray#`).
         crate::core::opt::eliminate_alias_thunks(&mut binds);
+        step("eliminate_alias_thunks", &mut t0);
     }
     if flags.iter().any(|f| f == "-dcore-lint") {
         crate::core::lint::lint_program(&binds).map_err(|e| format!("Core lint after optimization: {e}"))?;
