@@ -8275,8 +8275,9 @@ impl Gen {
                                     }
                                 }
                             } else if let Some(op) = name.strip_prefix("read").and_then(bytes_elem_ops) {
+                                let base_lit_addr = op.on_addr && matches!(args[0], Atom::Lit(SLit::Addr(_)));
                                 if args.len() == 3
-                                    && !matches!(args[0], Atom::Lit(_))
+                                    && (!matches!(args[0], Atom::Lit(_)) || base_lit_addr)
                                     && !is_raw(&args[0])
                                     && !matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_)))
                                 {
@@ -8286,10 +8287,11 @@ impl Gen {
                                             self.slot_uses(body, &mut uses);
                                             if !uses.contains(bslot) {
                                                 let base_kind = op.base_kind();
-                                                let arr_known = matches!(
-                                                    &args[0],
-                                                    Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(base_kind))
-                                                );
+                                                let arr_known = base_lit_addr
+                                                    || matches!(
+                                                        &args[0],
+                                                        Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(base_kind))
+                                                    );
                                                 let idx_known = is_raw(&args[1])
                                                     || matches!(args[1], Atom::Lit(_))
                                                     || matches!(
@@ -11784,13 +11786,14 @@ impl Gen {
             return true;
         }
         if name == "plusAddr#" && args.len() == 2 {
-            if matches!(args[0], Atom::Lit(_))
+            let base_lit_addr = matches!(args[0], Atom::Lit(SLit::Addr(_)));
+            if (matches!(args[0], Atom::Lit(_)) && !base_lit_addr)
                 || is_raw(&args[0])
                 || matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_)))
             {
                 return false;
             }
-            if !matches!(&args[0], Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(ADDR))) {
+            if !base_lit_addr && !matches!(&args[0], Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(ADDR))) {
                 self.load(&args[0], p, "%rax");
                 self.emit(&format!("cmpb ${ADDR}, (%rax)"));
                 self.emit(&format!("jne {slow}"));
@@ -11851,9 +11854,14 @@ impl Gen {
             "read" => 3,
             _ => 4,
         };
-        if args.len() != arity || matches!(args[0], Atom::Lit(_)) || is_raw(&args[0]) {
+        if args.len() != arity || is_raw(&args[0]) {
             return false;
         }
+        let base_lit_addr = match &args[0] {
+            Atom::Lit(SLit::Addr(s)) if op.on_addr => Some(s.as_str()),
+            Atom::Lit(_) => return false,
+            _ => None,
+        };
         if matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_))) {
             return false;
         }
@@ -11861,7 +11869,9 @@ impl Gen {
             return false;
         }
         let base_kind = op.base_kind();
-        if !matches!(&args[0], Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(base_kind))) {
+        if base_lit_addr.is_none()
+            && !matches!(&args[0], Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(base_kind)))
+        {
             self.load(&args[0], p, "%rax");
             self.emit(&format!("cmpb ${base_kind}, (%rax)"));
             self.emit(&format!("jne {slow}"));
@@ -11896,9 +11906,16 @@ impl Gen {
         }
         let element = |g: &mut Self| {
             g.operand(&args[1], p, "%rdx");
-            g.load(&args[0], p, "%rax");
-            if op.on_addr {
-                g.emit_resolve_addr_rax();
+            if let Some(s) = base_lit_addr {
+                let mut bytes = addr_literal_bytes(s);
+                bytes.push(0);
+                let t = g.string_label(&bytes);
+                g.emit(&format!("leaq {t}(%rip), %rax"));
+            } else {
+                g.load(&args[0], p, "%rax");
+                if op.on_addr {
+                    g.emit_resolve_addr_rax();
+                }
             }
         };
         if access == "write" {

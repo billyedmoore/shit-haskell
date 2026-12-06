@@ -1051,7 +1051,7 @@ fn total_raw_prim(p: &str) -> bool {
 /// given that every variable in `whnf` is already in WHNF (or raw).
 fn is_whnf_expr(e: &Core, whnf: &std::collections::HashSet<String>) -> bool {
     match e {
-        Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_)) => true,
+        Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_) | Lit::Addr(_)) => true,
         Core::Var(v) => whnf.contains(v.as_str()),
         Core::Prim(p, args) if total_raw_prim(p) => args.iter().all(|a| is_whnf_expr(a, whnf)),
         Core::Prim(p, args) if matches!(p.as_str(), "lazy" | "oneShot" | "inline" | "noinline") && args.len() == 1 => {
@@ -3495,7 +3495,8 @@ impl Lowering {
                         if RAW_RESULT_PRIMS.contains(&p.as_str())
                             || (is_bytes_index_prim(p)
                                 && args.len() == 2
-                                && !matches!(args[0], Core::Lit(_))
+                                && (!matches!(args[0], Core::Lit(_))
+                                    || (p.contains("OffAddr") && matches!(args[0], Core::Lit(Lit::Addr(_)))))
                                 && !matches!(&args[1], Core::Lit(l) if !matches!(l, Lit::Int(_))))
                 ) || raw_call.is_some()
                     || ret_pair_raw_kind.is_some();
@@ -3585,7 +3586,8 @@ impl Lowering {
                     match &scrut {
                         SExpr::Prim(p, args)
                             if args.len() == 3
-                                && !matches!(args[0], Atom::Lit(_))
+                                && (!matches!(args[0], Atom::Lit(_))
+                                    || (p.contains("OffAddr") && matches!(args[0], Atom::Lit(SLit::Addr(_)))))
                                 && !matches!(args[0], Atom::Slot(k) if k & RAW != 0)
                                 && !matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_))) =>
                         {
@@ -4098,8 +4100,8 @@ impl Lowering {
                 }
                 other => other,
             },
-            // Numbers, small Integers, characters and short strings are static objects; the others are built when they are used.
-            Core::Lit(l @ (Lit::Int(_) | Lit::Double(_) | Lit::Char(_))) => Atom::Lit(slit(l)),
+            // Numbers, small Integers, characters, Addr# tables and short strings are static objects; the others are built when they are used.
+            Core::Lit(l @ (Lit::Int(_) | Lit::Double(_) | Lit::Char(_) | Lit::Addr(_))) => Atom::Lit(slit(l)),
             Core::Lit(Lit::Integer(s)) if s.parse::<i64>().is_ok() => Atom::Lit(SLit::Integer(s.clone())),
             Core::Lit(Lit::Str(s)) if s.len() <= MAX_STATIC_STR_LEN => Atom::Lit(SLit::Str(s.clone())),
             Core::Con(con, args) => {

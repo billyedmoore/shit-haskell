@@ -80,6 +80,9 @@ pub(super) struct Survivors {
     /// Slots of globals listed by the code of large functions or thunks: roots for one more
     /// copy (as addresses).
     pub late: Vec<Word>,
+    /// Whether any large object was split across field ranges (the only way `remembered` can
+    /// receive duplicate object addresses across workers).
+    had_large_split: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -265,14 +268,17 @@ pub(super) unsafe fn copy<const MINOR: bool>(
         survivors.words += worker.result.words;
         survivors.remembered.append(&mut worker.result.remembered);
         survivors.deferred.append(&mut worker.result.deferred);
+        survivors.had_large_split |= worker.result.had_large_split;
     });
     let mut result = shared.survivors.into_inner().unwrap();
     for (slot, value) in result.deferred.drain(..) {
         *(slot as *mut Word) = value;
     }
     // Different ranges of one large array can each have surviving young pointers.
-    result.remembered.sort_unstable();
-    result.remembered.dedup();
+    if result.had_large_split {
+        result.remembered.sort_unstable();
+        result.remembered.dedup();
+    }
     result
 }
 
@@ -571,7 +577,7 @@ impl Worker<'_, '_> {
     }
 
     #[cold]
-    unsafe fn mark(&self, addr: Word, route: u8) {
+    unsafe fn mark(&mut self, addr: Word, route: u8) {
         let b = ((addr - self.shared.base) >> heap::BLOCK_SHIFT) as usize;
         let flag = &self.shared.flags[b];
         if route == R_PIN {
@@ -595,7 +601,8 @@ impl Worker<'_, '_> {
         !self.shared.selectors.is_empty() && matches!(heap::kind_of(h), kind::CON | kind::IND)
     }
 
-    fn share_large(&self, addr: Word, h: Word, defer: bool) {
+    fn share_large(&mut self, addr: Word, h: Word, defer: bool) {
+        self.result.had_large_split = true;
         if let Some(r) = self.shared.caf {
             if matches!(heap::kind_of(h), kind::FUN | kind::THUNK) {
                 // SAFETY: a function or thunk has its code in word 1.
