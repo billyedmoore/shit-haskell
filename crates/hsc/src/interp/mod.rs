@@ -5,6 +5,7 @@
 pub mod bigint;
 pub mod code;
 pub mod conc;
+pub mod gc;
 pub mod prims;
 pub mod prims_conc;
 pub mod prims_ghc;
@@ -17,20 +18,18 @@ use std::rc::Rc;
 
 use crate::core::{Lit, TopBind};
 use bigint::BigInt;
-use code::{Acc, CAlt, Code, LamInfo};
+use code::{Acc, CAlt, Code, LamInfo, ThunkInfo};
 
 pub type Cell = Rc<RefCell<Thunk>>;
 
-/// The slots of one function invocation (or top-level binding), and its captures.
+/// The slots of one function invocation (or thunk evaluation), and its captures.
 pub struct Frame {
-    pub slots: RefCell<Vec<Cell>>,
+    pub slots: Vec<Cell>,
     pub free: Rc<Vec<Cell>>,
 }
 
-pub type FrameRef = Rc<Frame>;
-
 pub enum Thunk {
-    Pending(&'static Code, FrameRef),
+    Pending(&'static ThunkInfo, Rc<Vec<Cell>>),
     Done(Value),
     /// Not yet initialised (a recursive binding); forcing it is an infinite loop.
     Blackhole,
@@ -104,6 +103,20 @@ pub enum RtError {
     Retry,
 }
 
+impl std::fmt::Debug for RtError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RtError::Fail(s) => f.debug_tuple("Fail").field(s).finish(),
+            RtError::Error(s) => f.debug_tuple("Error").field(s).finish(),
+            RtError::ErrorLoc(s, loc) => f.debug_tuple("ErrorLoc").field(s).field(loc).finish(),
+            RtError::Exit(c) => f.debug_tuple("Exit").field(c).finish(),
+            RtError::Thrown(_) => f.write_str("Thrown(<value>)"),
+            RtError::Async(_) => f.write_str("Async(<value>)"),
+            RtError::Retry => f.write_str("Retry"),
+        }
+    }
+}
+
 pub type RR = Result<Value, RtError>;
 
 pub struct Runtime {
@@ -119,38 +132,33 @@ pub struct Runtime {
     pub ratio_con: &'static str,
     /// The RTS's named pointer slots (`getOrSet…Store`), by name.
     pub ffi_slots: RefCell<std::collections::HashMap<String, Value>>,
+    /// Shared `Thunk::Blackhole` placeholder for uninitialised frame slots.
+    placeholder: Cell,
+    /// Shared empty capture list for closures and thunks with zero free variables.
+    empty_free: Rc<Vec<Cell>>,
+    /// Cycle-collecting garbage collector for this runtime.
+    pub(crate) gc: gc::Gc,
+}
+
+#[inline]
+fn count_cell_alloc() {
+    let budget = BUDGET.with(|b| b.get());
+    if budget != usize::MAX {
+        let n = ALLOCATED.with(|a| {
+            let next = a.get() + 1;
+            a.set(next);
+            next
+        });
+        if n == budget {
+            // The caller (a splice too costly for the interpreter) runs it another way.
+            std::panic::panic_any(BudgetExceeded);
+        }
+    }
 }
 
 pub(super) fn new_cell(t: Thunk) -> Cell {
-    let c = Rc::new(RefCell::new(t));
-    TRACKED.with(|tr| {
-        if let Some((v, limit)) = tr.borrow_mut().as_mut() {
-            let n = ALLOCATED.with(|a| {
-                a.set(a.get() + 1);
-                a.get()
-            });
-            if n == BUDGET.with(|b| b.get()) {
-                // The caller (a splice too costly for the interpreter) runs it another way.
-                std::panic::panic_any(BudgetExceeded);
-            }
-            v.push(Rc::downgrade(&c));
-            // The cells freed since are dropped from the list (a weak reference keeps its cell's
-            // memory), when it has doubled.
-            if v.len() >= *limit {
-                v.retain(|w| w.strong_count() > 0);
-                *limit = (2 * v.len()).max(1 << 16);
-            }
-        }
-    });
-    c
-}
-
-/// The cells allocated on this thread while tracking is on (`track_cells`), and the length at
-/// which the dead ones are dropped next.
-type Tracked = Option<(Vec<std::rc::Weak<RefCell<Thunk>>>, usize)>;
-
-thread_local! {
-    static TRACKED: RefCell<Tracked> = const { RefCell::new(None) };
+    count_cell_alloc();
+    Rc::new(RefCell::new(t))
 }
 
 thread_local! {
@@ -161,35 +169,17 @@ thread_local! {
 /// The panic payload of an evaluation that allocated more cells than `track_cells` allows.
 pub struct BudgetExceeded;
 
-/// Records every cell this thread allocates from now on, for `free_tracked`; allocating more
-/// than `budget` cells panics with `BudgetExceeded`.
+/// Caps the number of cells this thread may allocate; allocating more than `budget` cells
+/// panics with `BudgetExceeded`. Cycle reclamation itself is handled by `Runtime`'s collector.
 pub fn track_cells(budget: usize) {
-    TRACKED.with(|tr| *tr.borrow_mut() = Some((Vec::new(), 1 << 16)));
     ALLOCATED.with(|a| a.set(0));
     BUDGET.with(|b| b.set(budget));
 }
 
-/// Empties the cells allocated since `track_cells` that are still alive. The interpreter's
-/// reference counts leak cycles (a recursive closure refers to its own frame); a Template
-/// Haskell splice's runtime would otherwise keep everything it allocated for the rest of the
-/// compilation.
+/// Resets the thread's cell allocation budget set by `track_cells`.
 pub fn free_tracked() {
-    let cells = TRACKED.with(|tr| tr.borrow_mut().take()).map(|(v, _)| v).unwrap_or_default();
-    for w in cells {
-        if let Some(c) = w.upgrade() {
-            if let Ok(mut t) = c.try_borrow_mut() {
-                *t = Thunk::Blackhole;
-            }
-        }
-    }
-}
-
-fn blank_frame(nslots: u32, free: Rc<Vec<Cell>>) -> FrameRef {
-    let placeholder = new_cell(Thunk::Blackhole);
-    Rc::new(Frame {
-        slots: RefCell::new(vec![placeholder; nslots as usize]),
-        free,
-    })
+    ALLOCATED.with(|a| a.set(0));
+    BUDGET.with(|b| b.set(usize::MAX));
 }
 
 impl Runtime {
@@ -199,10 +189,86 @@ impl Runtime {
     /// stay in memory for the rest of the compilation.
     pub fn break_cycles(&self) {
         for c in &self.cells {
-            *c.borrow_mut() = Thunk::Blackhole;
+            if let Ok(mut t) = c.try_borrow_mut() {
+                *t = Thunk::Blackhole;
+            }
         }
         self.stable.borrow_mut().clear();
         self.ffi_slots.borrow_mut().clear();
+        self.gc.break_all();
+    }
+
+    /// Runs a cycle-collection pass now and returns the number of unreachable nodes reclaimed.
+    pub fn collect_garbage(&self) -> usize {
+        self.gc.collect()
+    }
+
+    /// Returns current cycle-collector statistics for this runtime.
+    pub fn gc_stats(&self) -> gc::GcStats {
+        self.gc.stats()
+    }
+
+    /// Sets the minimum mutable-allocation threshold between automatic collections.
+    pub fn set_gc_threshold(&self, threshold: usize) {
+        self.gc.set_threshold(threshold);
+    }
+
+    /// Allocates a mutable thunk cell (`Pending` or `Blackhole`) and registers it with the GC.
+    pub(super) fn new_thunk(&self, t: Thunk) -> Cell {
+        let c = new_cell(t);
+        self.gc.register_cell(&c);
+        c
+    }
+
+    /// Allocates a mutable reference (`IORef` / `TVar`) and registers it with the GC.
+    pub(super) fn new_ref(&self, cell: Cell) -> Value {
+        let r = Rc::new(RefCell::new(cell));
+        self.gc.register_ref(&r);
+        Value::Ref(r)
+    }
+
+    /// Allocates a boxed array (`Array#` / `MutableArray#`) and registers it with the GC.
+    pub(super) fn new_vec(&self, cells: Vec<Cell>) -> Value {
+        let v = Rc::new(RefCell::new(cells));
+        self.gc.register_vec(&v);
+        Value::Vec(v)
+    }
+
+    /// Allocates an `MVar#` and registers it with the GC.
+    pub(super) fn new_mvar(&self, cell: Option<Cell>) -> Value {
+        let m = Rc::new(RefCell::new(cell));
+        self.gc.register_mvar(&m);
+        Value::MVar(m)
+    }
+
+    #[inline]
+    fn blank_frame(&self, nslots: u32, free: Rc<Vec<Cell>>) -> Frame {
+        Frame {
+            slots: vec![self.placeholder.clone(); nslots as usize],
+            free,
+        }
+    }
+
+    #[inline]
+    fn capture_free(&self, captures: &[Acc], frame: &Frame) -> Rc<Vec<Cell>> {
+        if captures.is_empty() {
+            self.empty_free.clone()
+        } else {
+            Rc::new(captures.iter().map(|a| self.access(*a, frame)).collect())
+        }
+    }
+
+    #[inline]
+    fn clear_dead_slots(&self, frame: &mut Frame, clear_limit: u32, live_slots: &[u32], uses_free: bool) {
+        let limit = (clear_limit as usize).min(frame.slots.len());
+        for s in 0..limit {
+            if !live_slots.contains(&(s as u32)) {
+                frame.slots[s] = self.placeholder.clone();
+            }
+        }
+        if !uses_free && !frame.free.is_empty() {
+            frame.free = self.empty_free.clone();
+        }
     }
 
     /// Compiles the program and creates a cell for each top-level binding. Top-level
@@ -214,13 +280,15 @@ impl Runtime {
         if std::env::var_os("HSC_TIME_SPLICES").is_some() {
             eprintln!("interpreter code compiled in {:?}", t0.elapsed());
         }
-        let empty: Rc<Vec<Cell>> = Rc::new(Vec::new());
+        let empty_free: Rc<Vec<Cell>> = Rc::new(Vec::new());
+        let placeholder = Rc::new(RefCell::new(Thunk::Blackhole));
         let mut cells = Vec::with_capacity(prog.bodies.len());
-        for (body, nslots) in prog.bodies {
-            let body: &'static Code = Box::leak(Box::new(body));
-            let frame = blank_frame(nslots, empty.clone());
-            cells.push(new_cell(Thunk::Pending(body, frame)));
+        for info in prog.bodies {
+            let info: &'static ThunkInfo = Box::leak(Box::new(info));
+            cells.push(new_cell(Thunk::Pending(info, empty_free.clone())));
         }
+        let gc = gc::Gc::new();
+        gc.set_globals(&cells, &placeholder);
         Runtime {
             cells,
             index: prog.index,
@@ -229,6 +297,9 @@ impl Runtime {
             weaks: RefCell::new(Vec::new()),
             ffi_slots: RefCell::new(std::collections::HashMap::new()),
             ratio_con: if prog_has_real_base { "GHC.Internal.Real.:%" } else { "Base.:%" },
+            placeholder,
+            empty_free,
+            gc,
         }
     }
 
@@ -236,9 +307,10 @@ impl Runtime {
         self.index.get(name).map(|i| self.cells[*i as usize].clone())
     }
 
-    fn access(&self, acc: Acc, frame: &FrameRef) -> Cell {
+    #[inline]
+    fn access(&self, acc: Acc, frame: &Frame) -> Cell {
         match acc {
-            Acc::Local(i) => frame.slots.borrow()[i as usize].clone(),
+            Acc::Local(i) => frame.slots[i as usize].clone(),
             Acc::Free(i) => frame.free[i as usize].clone(),
             Acc::Global(i) => self.cells[i as usize].clone(),
         }
@@ -247,7 +319,7 @@ impl Runtime {
     pub fn force(&self, cell: &Cell) -> RR {
         enum Step {
             Ret(Value),
-            Run(&'static Code, FrameRef),
+            Run(&'static ThunkInfo, Rc<Vec<Cell>>),
             Wait,
         }
         loop {
@@ -262,10 +334,10 @@ impl Runtime {
                         return Err(RtError::Error("<<loop>>".into()))
                     }
                     Thunk::Busy(_) => Step::Wait,
-                    Thunk::Pending(code, frame) => {
-                        let (code, frame) = (*code, frame.clone());
+                    Thunk::Pending(info, free) => {
+                        let (info, free) = (*info, free.clone());
                         *t = Thunk::Busy(me);
-                        Step::Run(code, frame)
+                        Step::Run(info, free)
                     }
                 }
             };
@@ -277,15 +349,29 @@ impl Runtime {
                         return Err(prims_conc::interrupt_error(self, i));
                     }
                 }
-                Step::Run(code, frame) => {
-                    return match self.eval(code, &frame) {
+                Step::Run(info, free) => {
+                    // Only retain `free` for thunk restoration if another thread or an STM
+                    // transaction could interrupt this evaluation and re-force a shared cell.
+                    let backup = if Rc::strong_count(cell) > 1
+                        && (conc::in_stm() || conc::multi_threaded())
+                    {
+                        Some(free.clone())
+                    } else {
+                        None
+                    };
+                    let frame = self.blank_frame(info.nslots, free);
+                    return match self.eval(&info.body, frame) {
                         Ok(v) => {
                             *cell.borrow_mut() = Thunk::Done(v.clone());
                             Ok(v)
                         }
                         Err(e @ (RtError::Async(_) | RtError::Exit(_) | RtError::Retry)) => {
-                            // Interrupted, not failed: the thunk can be evaluated again.
-                            *cell.borrow_mut() = Thunk::Pending(code, frame);
+                            // Interrupted, not failed: restore the thunk when another caller may retry it.
+                            if let Some(saved_free) = backup {
+                                *cell.borrow_mut() = Thunk::Pending(info, saved_free);
+                            } else {
+                                *cell.borrow_mut() = Thunk::Blackhole;
+                            }
                             Err(e)
                         }
                         Err(e) => {
@@ -298,34 +384,46 @@ impl Runtime {
         }
     }
 
-    /// The cell for an expression: shared for variables, a value for literals, and a
-    /// suspended computation otherwise.
-    fn delay(&self, code: &'static Code, frame: &FrameRef) -> Cell {
+    /// The cell for an expression: shared for variables, a value for literals/lambdas, and a
+    /// flat suspended thunk otherwise.
+    fn delay(&self, code: &'static Code, frame: &Frame) -> Cell {
         match code {
             Code::Var(acc) => self.access(*acc, frame),
             Code::Char(c) => new_cell(Thunk::Done(Value::Char(crate::syntax::lexer::char_code(*c)))),
             Code::Integer(b) => new_cell(Thunk::Done(prims::integer_con((**b).clone()))),
             Code::Int(i) => new_cell(Thunk::Done(Value::Int(*i))),
-            _ => new_cell(Thunk::Pending(code, frame.clone())),
+            Code::Double(d) => new_cell(Thunk::Done(Value::Double(*d))),
+            Code::Lam(info) => new_cell(Thunk::Done(Value::Fun(Rc::new(FunVal {
+                info,
+                free: self.capture_free(&info.captures, frame),
+            })))),
+            Code::Thunk(info) => {
+                let free = self.capture_free(&info.captures, frame);
+                self.new_thunk(Thunk::Pending(info, free))
+            }
+            _ => unreachable!("unexpected non-thunk code in delay: {code:?}"),
         }
     }
 
     /// Evaluates code to weak head normal form. Calls and `let`/`case` continuations in
     /// tail position loop rather than recurse, so tail-recursive programs run in
     /// constant Rust stack.
-    pub fn eval(&self, code: &'static Code, frame: &FrameRef) -> RR {
+    pub fn eval(&self, code: &'static Code, mut frame: Frame) -> RR {
         if conc::stack_exhausted() {
             return Err(RtError::Error("stack overflow".into()));
         }
         let mut code = code;
-        let mut frame = frame.clone();
         'outer: loop {
+            if self.gc.needs_collect() {
+                self.gc.collect();
+            }
             if let Some(i) = conc::safe_point() {
                 return Err(prims_conc::interrupt_error(self, i));
             }
             match code {
                 Code::Var(acc) => {
                     let cell = self.access(*acc, &frame);
+                    drop(frame);
                     return self.force(&cell);
                 }
                 Code::Integer(b) => return Ok(prims::integer_con((**b).clone())),
@@ -336,56 +434,124 @@ impl Runtime {
                 Code::Str(s) => return Ok(string_value(s)),
                 Code::Addr(bytes) => return Ok(Value::Addr(Rc::new(RefCell::new((**bytes).clone())), 0)),
                 Code::App(f, a) => {
-                    let fv = self.eval(f, &frame)?;
                     let arg = self.delay(a, &frame);
+                    let fv = match &**f {
+                        Code::Var(acc) => {
+                            let fcell = self.access(*acc, &frame);
+                            drop(frame);
+                            self.force(&fcell)?
+                        }
+                        _ => self.eval(f, frame)?,
+                    };
                     match fv {
                         Value::Fun(fun) => {
                             let info: &'static LamInfo = fun.info;
-                            let new_frame = blank_frame(info.nslots, fun.free.clone());
-                            new_frame.slots.borrow_mut()[0] = arg;
-                            frame = new_frame;
+                            frame = self.blank_frame(info.nslots, fun.free.clone());
+                            frame.slots[0] = arg;
                             code = &info.body;
                         }
                         _ => return Err(RtError::Fail("internal: application of a non-function".into())),
                     }
                 }
                 Code::Lam(info) => {
-                    let captured: Vec<Cell> = info.captures.iter().map(|a| self.access(*a, &frame)).collect();
-                    return Ok(Value::Fun(Rc::new(FunVal {
-                        info,
-                        free: Rc::new(captured),
-                    })));
+                    let free = self.capture_free(&info.captures, &frame);
+                    return Ok(Value::Fun(Rc::new(FunVal { info, free })));
+                }
+                Code::Thunk(info) => {
+                    let free = self.capture_free(&info.captures, &frame);
+                    frame = self.blank_frame(info.nslots, free);
+                    code = &info.body;
                 }
                 Code::Let(binds, body) => {
-                    let mut cells = Vec::with_capacity(binds.len());
-                    {
-                        let mut slots = frame.slots.borrow_mut();
-                        for (slot, _) in binds {
-                            let cell = new_cell(Thunk::Blackhole);
-                            slots[*slot as usize] = cell.clone();
-                            cells.push(cell);
-                        }
+                    let mut deferred: Vec<(Cell, &'static Code)> = Vec::with_capacity(binds.len());
+                    for (slot, bound) in binds {
+                        let cell = match bound {
+                            Code::Char(c) => {
+                                new_cell(Thunk::Done(Value::Char(crate::syntax::lexer::char_code(*c))))
+                            }
+                            Code::Integer(b) => new_cell(Thunk::Done(prims::integer_con((**b).clone()))),
+                            Code::Int(i) => new_cell(Thunk::Done(Value::Int(*i))),
+                            Code::Double(d) => new_cell(Thunk::Done(Value::Double(*d))),
+                            _ => {
+                                let c = self.new_thunk(Thunk::Blackhole);
+                                deferred.push((c.clone(), bound));
+                                c
+                            }
+                        };
+                        frame.slots[*slot as usize] = cell;
                     }
-                    for ((_, bound), cell) in binds.iter().zip(&cells) {
-                        *cell.borrow_mut() = Thunk::Pending(bound, frame.clone());
+                    for (cell, bound) in deferred {
+                        match bound {
+                            Code::Lam(info) => {
+                                let free = self.capture_free(&info.captures, &frame);
+                                *cell.borrow_mut() =
+                                    Thunk::Done(Value::Fun(Rc::new(FunVal { info, free })));
+                            }
+                            Code::Thunk(info) => {
+                                let free = self.capture_free(&info.captures, &frame);
+                                *cell.borrow_mut() = Thunk::Pending(info, free);
+                            }
+                            _ => unreachable!("unexpected non-thunk code in let: {bound:?}"),
+                        }
                     }
                     code = body;
                 }
-                Code::Case(scrut, bslot, alts) => {
-                    let v = self.eval(scrut, &frame)?;
+                Code::Case {
+                    scrut,
+                    bslot,
+                    alts,
+                    live_slots,
+                    uses_free,
+                    clear_limit,
+                } => {
+                    let v = match &**scrut {
+                        Code::Var(acc) => {
+                            let cell = self.access(*acc, &frame);
+                            self.clear_dead_slots(&mut frame, *clear_limit, live_slots, *uses_free);
+                            self.force(&cell)?
+                        }
+                        Code::Prim(name, args) if name != "ratioLit" => {
+                            let cells: Vec<Cell> =
+                                args.iter().map(|a| self.delay(a, &frame)).collect();
+                            self.clear_dead_slots(&mut frame, *clear_limit, live_slots, *uses_free);
+                            prims::call(self, name, &cells)?
+                        }
+                        _ => {
+                            let nslots = frame.slots.len();
+                            let saved_slots: Vec<(u32, Cell)> = live_slots
+                                .iter()
+                                .map(|&s| (s, frame.slots[s as usize].clone()))
+                                .collect();
+                            let saved_free = if *uses_free {
+                                frame.free.clone()
+                            } else {
+                                self.empty_free.clone()
+                            };
+                            let v = self.eval(scrut, frame)?;
+                            let mut next_slots = vec![self.placeholder.clone(); nslots];
+                            for (s, c) in saved_slots {
+                                next_slots[s as usize] = c;
+                            }
+                            frame = Frame {
+                                slots: next_slots,
+                                free: saved_free,
+                            };
+                            v
+                        }
+                    };
                     if *bslot != u32::MAX {
-                        frame.slots.borrow_mut()[*bslot as usize] = new_cell(Thunk::Done(v.clone()));
+                        frame.slots[*bslot as usize] = new_cell(Thunk::Done(v.clone()));
                     }
                     for alt in alts {
                         match alt {
                             CAlt::Con(name, slots, body) => {
                                 if let Value::Con(c) = &v {
                                     if c.name == *name {
-                                        let mut fs = frame.slots.borrow_mut();
                                         for (slot, cell) in slots.iter().zip(&c.args) {
-                                            fs[*slot as usize] = cell.clone();
+                                            if *slot != u32::MAX {
+                                                frame.slots[*slot as usize] = cell.clone();
+                                            }
                                         }
-                                        drop(fs);
                                         code = body;
                                         continue 'outer;
                                     }
@@ -398,7 +564,7 @@ impl Runtime {
                                 }
                             }
                             CAlt::Default(body) => {
-                                                code = body;
+                                code = body;
                                 continue 'outer;
                             }
                         }
@@ -415,15 +581,8 @@ impl Runtime {
                             return Ok(prims::ratio_literal(s, self.ratio_con));
                         }
                     }
-                    if name == "seq" {
-                        // `seq a b` forces `a`, then continues with `b` in tail position.
-                        if let [a, b] = args.as_slice() {
-                            self.eval(a, &frame)?;
-                            code = b;
-                            continue 'outer;
-                        }
-                    }
                     let cells: Vec<Cell> = args.iter().map(|a| self.delay(a, &frame)).collect();
+                    drop(frame);
                     return prims::call(self, name, &cells);
                 }
                 Code::Fail(msg) => return Err(RtError::Fail(msg.clone())),
@@ -435,9 +594,9 @@ impl Runtime {
         match f {
             Value::Fun(fun) => {
                 let info = fun.info;
-                let frame = blank_frame(info.nslots, fun.free.clone());
-                frame.slots.borrow_mut()[0] = arg;
-                self.eval(&info.body, &frame)
+                let mut frame = self.blank_frame(info.nslots, fun.free.clone());
+                frame.slots[0] = arg;
+                self.eval(&info.body, frame)
             }
             _ => Err(RtError::Fail("internal: application of a non-function".into())),
         }
@@ -459,6 +618,12 @@ impl Runtime {
                 _ => return Ok(out),
             }
         }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.break_cycles();
     }
 }
 

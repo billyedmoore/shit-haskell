@@ -562,7 +562,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
     }
     let r: RR = match name {
         // ----- MutVar# -----
-        "newMutVar#" => state_result(Value::Ref(Rc::new(RefCell::new(args[0].clone())))),
+        "newMutVar#" => state_result(rt.new_ref(args[0].clone())),
         // atomicModifyMutVar2# mv f: the contents become the first component of `f old`, lazily; the
         // answer is (# s, old, f old #).
         "atomicModifyMutVar2#" => match rt.force(&args[0]) {
@@ -617,7 +617,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
                 _ => return Err(RtError::Fail("internal: newArray# size".into())),
             };
             let cells: Vec<Cell> = (0..n).map(|_| args[1].clone()).collect();
-            state_result(Value::Vec(Rc::new(RefCell::new(cells))))
+            state_result(rt.new_vec(cells))
         }),
         "readArray#" => array_index(rt, &args[0], &args[1]).map(|c| pair_cells_value(unit_cell(), c)),
         "indexArray#" => array_index(rt, &args[0], &args[1]).and_then(|c| rt.force(&c)).map(|v| v),
@@ -986,7 +986,7 @@ fn copy_array(rt: &Runtime, src: &Cell, off: &Cell, n: &Cell) -> Result<Value, R
     match rt.force(src)? {
         Value::Vec(v) => {
             let cells: Vec<Cell> = v.borrow()[off..off + n].to_vec();
-            Ok(Value::Vec(Rc::new(RefCell::new(cells))))
+            Ok(rt.new_vec(cells))
         }
         _ => Err(RtError::Fail("internal: copy of a non-array".into())),
     }

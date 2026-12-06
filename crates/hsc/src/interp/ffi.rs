@@ -629,8 +629,11 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             }
             ret_int(pid as i64)
         })(),
-        // System.Mem: memory is reference counted, so there is nothing to collect.
-        "performGC" | "performMajorGC" | "performBlockingMajorGC" => Ok(io_result_of(unit_value())),
+        // System.Mem: run the interpreter's cycle collector.
+        "performGC" | "performMajorGC" | "performBlockingMajorGC" => {
+            rt.collect_garbage();
+            Ok(io_result_of(unit_value()))
+        }
         "getppid" => {
             // SAFETY: getppid has no arguments.
             ret_int(unsafe { getppid() } as i64)
