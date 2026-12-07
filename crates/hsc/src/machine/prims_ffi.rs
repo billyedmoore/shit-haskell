@@ -166,10 +166,13 @@ fn generic_call_at(
     safe: bool,
     interruptible: bool,
 ) -> Option<Word> {
-    // Fixed arrays, not vectors: a call allocates nothing on the Rust heap (`ccall::call` takes 20
-    // integer and 8 floating arguments at most).
-    let (mut ints, mut ni) = ([0u64; 20], 0usize);
+    // Fixed arrays, not vectors: a call allocates nothing on the Rust heap.
+    // On x86-64 System V ABI, the first 6 integer args go in GP registers, the first 8 FP args
+    // go in XMM registers, and any overflow arguments (int or FP) are placed on the stack in
+    // left-to-right order.
+    let (mut ints, mut ni) = ([0u64; 6], 0usize);
     let (mut floats, mut nf) = ([0f64; 8], 0usize);
+    let (mut stack, mut ns) = ([0u64; crate::ccall::MAX_STACK_ARGS], 0usize);
     let nargs = sig.len();
     if arg_offset + nargs > m.args.len() {
         m.exc = m.error_value("FFI call exceeds maximum supported argument count");
@@ -191,12 +194,15 @@ fn generic_call_at(
                 if nf < floats.len() {
                     floats[nf] = if class == b'f' { crate::ccall::float_arg(x) } else { x };
                     nf += 1;
+                } else if ns < stack.len() {
+                    stack[ns] = if class == b'f' { (x as f32).to_bits() as u64 } else { x.to_bits() };
+                    ns += 1;
                 }
             }
             _ => {
                 let w = match heap::kind_of(h) {
                     kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as u64,
-                    kind::BYTES => v + 8,
+                    kind::BYTES | kind::ARRAY => v + 8,
                     kind::CON if heap::raw_captures_of(h) == 0 => {
                         // Bool: True is `CON_TRUE` in `RTS_CONS`.
                         (heap::aux_of(h) == super::prims::CON_TRUE) as u64
@@ -206,15 +212,18 @@ fn generic_call_at(
                 if ni < ints.len() {
                     ints[ni] = w;
                     ni += 1;
+                } else if ns < stack.len() {
+                    stack[ns] = w;
+                    ns += 1;
                 }
             }
         }
     }
-    let (ints, floats) = (&ints[..ni], &floats[..nf]);
+    let (ints, floats, stack) = (&ints[..ni], &floats[..nf], &stack[..ns]);
     // SAFETY: the foreign import declares the function's type; no collection happens during the call.
     // A safe call lets the other threads run meanwhile.
     let answer = if safe {
-        let a = super::conc::foreign_call(m, interruptible, || unsafe { crate::ccall::call(f, ints, floats, ret) });
+        let a = super::conc::foreign_call(m, interruptible, || unsafe { crate::ccall::call_args(f, ints, floats, stack, ret) });
         // An exception thrown to the thread during the call is raised as it returns (its result
         // is dropped), as GHC raises it on resuming the thread.
         if super::conc::check(m) {
@@ -222,7 +231,7 @@ fn generic_call_at(
         }
         a
     } else {
-        unsafe { crate::ccall::call(f, ints, floats, ret) }
+        unsafe { crate::ccall::call_args(f, ints, floats, stack, ret) }
     };
     m.reserve(16);
     let value = match (answer, ret) {

@@ -163,11 +163,14 @@ fn int_arg_fast(m: &mut Machine, k: usize) -> Option<i64> {
 
 #[inline(always)]
 fn raw_addr_forced(m: &Machine, a: Word) -> *mut u8 {
-    if heap::kind_of(m.heap_get(a, 0)) != kind::ADDR {
-        return std::ptr::null_mut();
+    match heap::kind_of(m.heap_get(a, 0)) {
+        kind::ADDR => {
+            let (base, off) = (m.heap_get(a, 1), m.heap_get(a, 2) as i64);
+            if base == 0 { off as *mut u8 } else { (base as i64 + 8 + off) as *mut u8 }
+        }
+        kind::INT => m.heap_get(a, 1) as *mut u8,
+        _ => std::ptr::null_mut(),
     }
-    let (base, off) = (m.heap_get(a, 1), m.heap_get(a, 2) as i64);
-    if base == 0 { off as *mut u8 } else { (base as i64 + 8 + off) as *mut u8 }
 }
 
 impl MemOp {
@@ -1326,6 +1329,10 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             }
             if name.starts_with("clone") && name != "cloneMutableArray#" { a } else { state_pair(m, a) }
         }
+        "eqStablePtr#" => {
+            let (Some(x), Some(y)) = (addr_ptr(m, 0), addr_ptr(m, 1)) else { return Some(0) };
+            int_value(m, (x == y) as i64)
+        }
         "seq#" => {
             // Forcing runs Haskell code, which may use up the reserved room.
             let Some(v) = force_arg(m, 0) else { return Some(0) };
@@ -1362,15 +1369,11 @@ fn clamp(off: i64, n: i64, len: usize) -> (usize, usize) {
     (off, (n.max(0) as usize).min(len - off))
 }
 
-/// The machine address an `Addr#` argument names: a byte array's data plus an offset, or a raw
-/// address (an ADDR object without an array).
+/// The machine address an `Addr#` (or coerced `StablePtr#`) argument names: a byte array's data
+/// plus an offset, a raw address (an ADDR object without an array), or a raw word (INT).
 fn addr_ptr(m: &mut Machine, k: usize) -> Option<*mut u8> {
     let a = force_arg(m, k)?;
-    if heap::kind_of(m.heap_get(a, 0)) != kind::ADDR {
-        return Some(std::ptr::null_mut());
-    }
-    let (base, off) = (m.heap_get(a, 1), m.heap_get(a, 2) as i64);
-    Some(if base == 0 { off as *mut u8 } else { (base as i64 + 8 + off) as *mut u8 })
+    Some(raw_addr_forced(m, a))
 }
 
 /// The element types of byte arrays and addresses: the name, the width in bytes, the kind.
