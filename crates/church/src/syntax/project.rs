@@ -2,8 +2,8 @@
 //! parser and precedence merger.
 
 use crate::syntax::cabal::{
-    parse_bool, parse_comma_or_space_list, parse_path_list, parse_raw_document,
-    split_shell_words, split_top_level_commas, RawItem,
+    parse_bool, parse_comma_or_space_list, parse_cond, parse_path_list, parse_raw_document,
+    split_shell_words, split_top_level_commas, EvalEnv, RawItem,
 };
 use crate::syntax::version::VersionRange;
 use std::collections::BTreeMap;
@@ -18,6 +18,10 @@ pub struct ProjectConfig {
     pub allow_newer: Vec<AllowBoundSpec>,
     pub allow_older: Vec<AllowBoundSpec>,
     pub package_settings: BTreeMap<String, PackageSettings>,
+    /// Top-level `flags:` in `cabal.project`, applied to local packages that declare the flag.
+    pub default_flags: BTreeMap<String, bool>,
+    /// `program-options { ghc-options: ... }` applied to local packages.
+    pub program_ghc_options: Vec<String>,
     pub optimization: Option<u8>,
     pub with_compiler: Option<PathBuf>,
     pub store_dir: Option<PathBuf>,
@@ -154,6 +158,11 @@ impl ProjectConfig {
                 .or_default()
                 .merge_from(st);
         }
+        for (k, &v) in &other.default_flags {
+            self.default_flags.insert(k.clone(), v);
+        }
+        self.program_ghc_options
+            .extend(other.program_ghc_options.iter().cloned());
         if other.optimization.is_some() {
             self.optimization = other.optimization;
         }
@@ -236,132 +245,205 @@ pub fn parse_project_file(path: &Path) -> Result<ProjectConfig, String> {
 pub fn parse_project_str(input: &str, base_dir: Option<&Path>) -> Result<ProjectConfig, String> {
     let raw = parse_raw_document(input)?;
     let mut cfg = ProjectConfig::default();
+    let env = EvalEnv::default();
+    apply_project_items(&raw, &mut cfg, base_dir, &env)?;
+    Ok(cfg)
+}
+
+fn apply_project_items(
+    raw: &[RawItem],
+    cfg: &mut ProjectConfig,
+    base_dir: Option<&Path>,
+    env: &EvalEnv,
+) -> Result<(), String> {
+    let empty_flags = BTreeMap::new();
+    let mut prev_if_taken: Option<bool> = None;
 
     for item in raw {
         match item {
-            RawItem::Field { name, value, .. } => match name.as_str() {
-                "import" => {
-                    if let Some(dir) = base_dir {
-                        for imp in parse_path_list(&value) {
-                            let imp_path = dir.join(&imp);
-                            if imp_path.is_file() {
-                                let sub = parse_project_file(&imp_path)?;
-                                cfg.merge_from(&sub);
+            RawItem::Field { name, value, .. } => {
+                prev_if_taken = None;
+                match name.as_str() {
+                    "import" => {
+                        if let Some(dir) = base_dir {
+                            for imp in parse_path_list(value) {
+                                let imp_path = dir.join(&imp);
+                                if imp_path.is_file() {
+                                    let sub = parse_project_file(&imp_path)?;
+                                    cfg.merge_from(&sub);
+                                }
                             }
                         }
                     }
-                }
-                "packages" => cfg.packages.extend(parse_path_list(&value)),
-                "optional-packages" => cfg.optional_packages.extend(parse_path_list(&value)),
-                "constraints" => {
-                    for entry in split_top_level_commas(&value) {
-                        if let Some(c) = parse_constraint(&entry)? {
-                            cfg.constraints.push(c);
+                    "packages" => cfg.packages.extend(parse_path_list(value)),
+                    "optional-packages" => cfg.optional_packages.extend(parse_path_list(value)),
+                    "flags" => {
+                        for (f, b) in parse_flag_assignments(value) {
+                            cfg.default_flags.insert(f, b);
                         }
                     }
-                }
-                "allow-newer" => {
-                    cfg.allow_newer.extend(parse_allow_bounds(&value));
-                }
-                "allow-older" => {
-                    cfg.allow_older.extend(parse_allow_bounds(&value));
-                }
-                "optimization" => {
-                    cfg.optimization = parse_opt_level(&value);
-                }
-                "with-compiler" => {
-                    let v = value.trim();
-                    if !v.is_empty() {
-                        cfg.with_compiler = Some(PathBuf::from(v));
+                    "constraints" => {
+                        for entry in split_top_level_commas(value) {
+                            if let Some(c) = parse_constraint(&entry)? {
+                                cfg.constraints.push(c);
+                            }
+                        }
                     }
-                }
-                "store-dir" => {
-                    let v = value.trim();
-                    if !v.is_empty() {
-                        cfg.store_dir = Some(PathBuf::from(v));
+                    "allow-newer" => {
+                        cfg.allow_newer.extend(parse_allow_bounds(value));
                     }
-                }
-                "builddir" => {
-                    let v = value.trim();
-                    if !v.is_empty() {
-                        cfg.builddir = Some(PathBuf::from(v));
+                    "allow-older" => {
+                        cfg.allow_older.extend(parse_allow_bounds(value));
                     }
-                }
-                "jobs" => {
-                    let v = value.trim();
-                    if v == "$ncpus" {
-                        cfg.jobs = Some(
-                            std::thread::available_parallelism()
-                                .map(|n| n.get())
-                                .unwrap_or(4),
-                        );
-                    } else if let Ok(n) = v.parse::<usize>() {
-                        cfg.jobs = Some(n.max(1));
+                    "optimization" => {
+                        cfg.optimization = parse_opt_level(value);
                     }
-                }
-                "tests" => cfg.tests = parse_bool(&value),
-                "benchmarks" => cfg.benchmarks = parse_bool(&value),
-                "index-state" => {
-                    let v = value.trim();
-                    if !v.is_empty() {
-                        cfg.index_state = Some(v.to_string());
+                    "disable-optimization" => {
+                        if parse_bool(value) == Some(true) {
+                            cfg.optimization = Some(0);
+                        }
                     }
-                }
-                "write-ghc-environment-files" => {
-                    cfg.write_ghc_env_files = Some(value.trim().to_ascii_lowercase());
-                }
-                "reuse-cabal-packages" => cfg.reuse_cabal_packages = parse_bool(&value),
-                "offline" => cfg.offline = parse_bool(&value),
-                "hsc-backend" => cfg.hsc_backend = Some(value.trim().to_ascii_lowercase()),
-                "package-dbs" => {
-                    for p in parse_path_list(&value) {
-                        cfg.extra_package_dbs.push(PathBuf::from(p));
+                    "with-compiler" => {
+                        let v = value.trim();
+                        if !v.is_empty() {
+                            cfg.with_compiler = Some(PathBuf::from(v));
+                        }
                     }
+                    "store-dir" => {
+                        let v = value.trim();
+                        if !v.is_empty() {
+                            cfg.store_dir = Some(PathBuf::from(v));
+                        }
+                    }
+                    "builddir" => {
+                        let v = value.trim();
+                        if !v.is_empty() {
+                            cfg.builddir = Some(PathBuf::from(v));
+                        }
+                    }
+                    "jobs" => {
+                        let v = value.trim();
+                        if v == "$ncpus" {
+                            cfg.jobs = Some(
+                                std::thread::available_parallelism()
+                                    .map(|n| n.get())
+                                    .unwrap_or(4),
+                            );
+                        } else if let Ok(n) = v.parse::<usize>() {
+                            cfg.jobs = Some(n.max(1));
+                        }
+                    }
+                    "tests" => cfg.tests = parse_bool(value),
+                    "benchmarks" => cfg.benchmarks = parse_bool(value),
+                    "index-state" => {
+                        let v = value.trim();
+                        if !v.is_empty() {
+                            cfg.index_state = Some(v.to_string());
+                        }
+                    }
+                    "write-ghc-environment-files" => {
+                        cfg.write_ghc_env_files = Some(value.trim().to_ascii_lowercase());
+                    }
+                    "reuse-cabal-packages" => cfg.reuse_cabal_packages = parse_bool(value),
+                    "offline" => cfg.offline = parse_bool(value),
+                    "hsc-backend" => cfg.hsc_backend = Some(value.trim().to_ascii_lowercase()),
+                    "package-dbs" => {
+                        for p in parse_path_list(value) {
+                            cfg.extra_package_dbs.push(PathBuf::from(p));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             RawItem::Section {
                 kind, args, items, ..
             } => match kind.as_str() {
+                "if" => {
+                    let taken = parse_cond(args)
+                        .map(|c| c.eval(env, &empty_flags))
+                        .unwrap_or(false);
+                    if taken {
+                        apply_project_items(items, cfg, base_dir, env)?;
+                    }
+                    prev_if_taken = Some(taken);
+                }
+                "elif" => {
+                    if let Some(already) = prev_if_taken {
+                        if !already {
+                            let taken = parse_cond(args)
+                                .map(|c| c.eval(env, &empty_flags))
+                                .unwrap_or(false);
+                            if taken {
+                                apply_project_items(items, cfg, base_dir, env)?;
+                            }
+                            prev_if_taken = Some(taken);
+                        }
+                    }
+                }
+                "else" => {
+                    if let Some(already) = prev_if_taken {
+                        if !already {
+                            apply_project_items(items, cfg, base_dir, env)?;
+                        }
+                    }
+                    prev_if_taken = None;
+                }
                 "package" => {
+                    prev_if_taken = None;
                     let pkg_name = args.trim().to_string();
                     let entry = cfg.package_settings.entry(pkg_name).or_default();
                     for sub in items {
                         if let RawItem::Field { name, value, .. } = sub {
                             match name.as_str() {
                                 "ghc-options" | "hsc-options" => {
-                                    entry.ghc_options.extend(split_shell_words(&value));
+                                    entry.ghc_options.extend(split_shell_words(value));
                                 }
                                 "flags" => {
-                                    for (f, b) in parse_flag_assignments(&value) {
+                                    for (f, b) in parse_flag_assignments(value) {
                                         entry.flags.insert(f, b);
                                     }
                                 }
-                                "optimization" => entry.optimization = parse_opt_level(&value),
-                                "tests" => entry.tests = parse_bool(&value),
-                                "benchmarks" => entry.benchmarks = parse_bool(&value),
+                                "optimization" => entry.optimization = parse_opt_level(value),
+                                "disable-optimization" => {
+                                    if parse_bool(value) == Some(true) {
+                                        entry.optimization = Some(0);
+                                    }
+                                }
+                                "tests" => entry.tests = parse_bool(value),
+                                "benchmarks" => entry.benchmarks = parse_bool(value),
                                 "extra-include-dirs" => {
-                                    for d in parse_path_list(&value) {
+                                    for d in parse_path_list(value) {
                                         entry.extra_include_dirs.push(PathBuf::from(d));
                                     }
                                 }
                                 "extra-lib-dirs" => {
-                                    for d in parse_path_list(&value) {
+                                    for d in parse_path_list(value) {
                                         entry.extra_lib_dirs.push(PathBuf::from(d));
                                     }
                                 }
                                 "configure-options" => {
-                                    entry.configure_options.extend(split_shell_words(&value));
+                                    entry.configure_options.extend(split_shell_words(value));
                                 }
                                 "hsc2hs-options" => {
-                                    entry.hsc2hs_options.extend(split_shell_words(&value));
+                                    entry.hsc2hs_options.extend(split_shell_words(value));
                                 }
                                 _ => {}
                             }
                         }
                     }
                 }
+                "program-options" => {
+                    prev_if_taken = None;
+                    for sub in items {
+                        if let RawItem::Field { name, value, .. } = sub {
+                            if matches!(name.as_str(), "ghc-options" | "hsc-options") {
+                                cfg.program_ghc_options.extend(split_shell_words(value));
+                            }
+                        }
+                    }
+                }
                 "source-repository-package" => {
+                    prev_if_taken = None;
                     let mut srp = SourceRepoPackage::default();
                     for sub in items {
                         if let RawItem::Field { name, value, .. } = sub {
@@ -369,7 +451,7 @@ pub fn parse_project_str(input: &str, base_dir: Option<&Path>) -> Result<Project
                                 "type" => srp.repo_type = value.trim().to_ascii_lowercase(),
                                 "location" => srp.location = value.trim().to_string(),
                                 "tag" => srp.tag = Some(value.trim().to_string()),
-                                "subdir" => srp.subdirs.extend(parse_path_list(&value)),
+                                "subdir" => srp.subdirs.extend(parse_path_list(value)),
                                 _ => {}
                             }
                         }
@@ -378,11 +460,13 @@ pub fn parse_project_str(input: &str, base_dir: Option<&Path>) -> Result<Project
                         cfg.source_repo_packages.push(srp);
                     }
                 }
-                _ => {}
+                _ => {
+                    prev_if_taken = None;
+                }
             },
         }
     }
-    Ok(cfg)
+    Ok(())
 }
 
 pub fn parse_opt_level(s: &str) -> Option<u8> {

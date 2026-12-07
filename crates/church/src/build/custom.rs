@@ -148,11 +148,35 @@ pub fn build_custom_unit(
         return Err("failed to create hsc shims for Setup.hs".into());
     }
 
+    // Build PATH with shims_dir + built build-tool-depends bin dirs + inherited PATH
+    let setup_path_env = {
+        let mut dirs_vec: Vec<PathBuf> = vec![shims_dir.clone()];
+        for tid in &unit.tool_depends {
+            let store_bin = ctx.store.unit_dir(tid).join("bin");
+            if store_bin.is_dir() {
+                dirs_vec.push(store_bin);
+            } else if let Some(tu) = ctx.plan.units.get(tid) {
+                if let Some(ref bp) = tu.bin_path {
+                    if let Some(parent) = bp.parent() {
+                        dirs_vec.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+        if let Some(cur) = std::env::var_os("PATH") {
+            dirs_vec.extend(std::env::split_paths(&cur));
+        }
+        std::env::join_paths(dirs_vec)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+
     let dist_setup = work_dir.join("dist");
     let prefix = match unit.style {
         UnitStyle::Store => ctx.store.unit_dir(&unit.unit_id),
         _ => staging.clone(),
     };
+    let is_lib = matches!(unit.comp, CompKey::Lib(_));
 
     // 4. Run `./Setup configure`
     let mut cfg_cmd = Command::new(&setup_bin);
@@ -175,12 +199,24 @@ pub fn build_custom_unit(
         ))
         .arg("--package-db=clear")
         .arg("--package-db=global")
-        .arg(format!("--package-db={}", ctx.store.package_db.display()))
-        .arg(format!("--ipid={}", unit.unit_id))
+        .env("PATH", &setup_path_env)
         .current_dir(pkg_dir);
 
+    for db in &ctx.project.extra_package_dbs {
+        if db.exists() {
+            cfg_cmd.arg(format!("--package-db={}", db.display()));
+        }
+    }
+    cfg_cmd.arg(format!("--package-db={}", ctx.store.package_db.display()));
     if ctx.local_pkg_db.is_dir() {
         cfg_cmd.arg(format!("--package-db={}", ctx.local_pkg_db.display()));
+    }
+    cfg_cmd.arg(format!("--ipid={}", unit.unit_id));
+    if matches!(unit.comp, CompKey::Test(_)) {
+        cfg_cmd.arg("--enable-tests");
+    }
+    if matches!(unit.comp, CompKey::Bench(_)) {
+        cfg_cmd.arg("--enable-benchmarks");
     }
     if !unit.flags.is_empty() {
         let fl: Vec<String> = unit
@@ -192,25 +228,87 @@ pub fn build_custom_unit(
     }
     for dep_uid in &unit.depends {
         if let Some(du) = ctx.plan.units.get(dep_uid) {
-            cfg_cmd.arg(format!("--dependency={}={dep_uid}", du.pkg_name));
+            match &du.comp {
+                CompKey::Lib(Some(sub)) => {
+                    cfg_cmd.arg(format!("--dependency={}:{sub}={dep_uid}", du.pkg_name));
+                }
+                _ => {
+                    cfg_cmd.arg(format!("--dependency={}={dep_uid}", du.pkg_name));
+                }
+            }
         }
     }
 
     run_setup_step(&mut cfg_cmd, "configure", &unit.pkg_name)?;
 
-    // 5. Run `./Setup build`
+    // 5. Run `./Setup build` (targeting the specific component)
     let mut bld_cmd = Command::new(&setup_bin);
     bld_cmd
         .arg("build")
         .arg(format!("--builddir={}", dist_setup.display()))
+        .env("PATH", &setup_path_env)
         .current_dir(pkg_dir);
+    match &unit.comp {
+        CompKey::Lib(None) => {
+            bld_cmd.arg(format!("lib:{}", unit.pkg_name));
+        }
+        CompKey::Lib(Some(sub)) => {
+            bld_cmd.arg(format!("lib:{sub}"));
+        }
+        CompKey::Exe(e) => {
+            bld_cmd.arg(format!("exe:{e}"));
+        }
+        CompKey::Test(t) => {
+            bld_cmd.arg(format!("test:{t}"));
+        }
+        CompKey::Bench(b) => {
+            bld_cmd.arg(format!("bench:{b}"));
+        }
+    }
     run_setup_step(&mut bld_cmd, "build", &unit.pkg_name)?;
+
+    if !is_lib {
+        // Non-library Custom component (executable, test-suite, benchmark)
+        let comp_name = unit.comp.name_opt().unwrap_or(&unit.pkg_name);
+        let built_bin = dist_setup
+            .join("build")
+            .join(comp_name)
+            .join(comp_name);
+        match unit.style {
+            UnitStyle::Store => {
+                let bin_out = staging.join("bin");
+                std::fs::create_dir_all(&bin_out)
+                    .map_err(|e| format!("{}: {e}", bin_out.display()))?;
+                if built_bin.is_file() {
+                    std::fs::copy(&built_bin, bin_out.join(comp_name))
+                        .map_err(|e| format!("copy custom exe {}: {e}", built_bin.display()))?;
+                }
+                let _ = std::fs::remove_dir_all(&work_dir);
+                ctx.store.commit_exe_unit(&unit.unit_id, &staging)?;
+            }
+            UnitStyle::Local => {
+                if let Some(ref dest) = unit.bin_path {
+                    if let Some(p) = dest.parent() {
+                        std::fs::create_dir_all(p)
+                            .map_err(|e| format!("{}: {e}", p.display()))?;
+                    }
+                    if built_bin.is_file() {
+                        std::fs::copy(&built_bin, dest)
+                            .map_err(|e| format!("copy custom exe {}: {e}", built_bin.display()))?;
+                    }
+                }
+            }
+            UnitStyle::PreExisting => {}
+        }
+        return Ok(true);
+    }
 
     // 6. Run `./Setup copy` into staging (using `--destdir` for store atomicity)
     let mut copy_cmd = Command::new(&setup_bin);
     copy_cmd
         .arg("copy")
-        .arg(format!("--builddir={}", dist_setup.display()));
+        .arg(format!("--builddir={}", dist_setup.display()))
+        .env("PATH", &setup_path_env);
     if unit.style == UnitStyle::Store {
         let destdir = work_dir.join("destdir");
         copy_cmd.arg(format!("--destdir={}", destdir.display()));
@@ -234,6 +332,7 @@ pub fn build_custom_unit(
         .arg("register")
         .arg(format!("--builddir={}", dist_setup.display()))
         .arg(format!("--gen-pkg-config={}", conf_out.display()))
+        .env("PATH", &setup_path_env)
         .current_dir(pkg_dir);
     run_setup_step(&mut reg_cmd, "register", &unit.pkg_name)?;
 

@@ -44,7 +44,15 @@ pub fn build_configure_unit(
     }
 
     if configure_script.is_file() {
-        let stamp_file = pkg_dir.join(".church-configured");
+        let pkg_canon = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+        let stamp_key = crate::hackage::security::sha256_bytes(
+            pkg_canon.to_string_lossy().as_bytes(),
+        );
+        let stamps_dir = ctx.dist_dir.join("configure-stamps");
+        let _cfg_lock = crate::pkgdb::FileLock::exclusive(
+            &stamps_dir.join(format!("{}.lock", &stamp_key[..16])),
+        )?;
+        let stamp_file = stamps_dir.join(format!("{}.ok", &stamp_key[..16]));
         let buildinfo_file = pkg_dir.join(format!("{}.buildinfo", unit.pkg_name));
         if !stamp_file.is_file() {
             let pkg_settings = ctx.project.settings_for(&unit.pkg_name);

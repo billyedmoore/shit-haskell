@@ -120,11 +120,10 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
     let (project_root, mut project) = load_merged_project(&cwd, &dirs, cli)?;
 
-    let compiler = CompilerInfo::probe(
-        cli.with_compiler
-            .as_deref()
-            .or(project.with_compiler.as_deref()),
-    )?;
+    let compiler = CompilerInfo::probe(effective_project_compiler(
+        cli.with_compiler.as_deref(),
+        project.with_compiler.as_deref(),
+    ))?;
     let store = Store::open(
         &dirs,
         &compiler,
@@ -151,9 +150,34 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
     });
 
     // Discover local workspace packages + git source-repository-packages
-    let mut local_packages = discover_local_packages(&project_root, &project, &dirs, &dist_dir)?;
+    let (mut local_packages, workspace_pkgs) =
+        discover_local_packages(&project_root, &project, &dirs, &dist_dir)?;
 
-    // Apply CLI `-f` flags to all local packages (or matching package)
+    // Apply top-level `flags:` and `program-options { ghc-options: ... }` from cabal.project
+    // to workspace local packages (per-package settings & CLI `-f` take higher precedence).
+    if !project.default_flags.is_empty() || !project.program_ghc_options.is_empty() {
+        for lp in &local_packages {
+            if !workspace_pkgs.is_empty() && !workspace_pkgs.contains(&lp.gpd.name) {
+                continue;
+            }
+            let st = project
+                .package_settings
+                .entry(lp.gpd.name.clone())
+                .or_default();
+            for (fname, fval) in &project.default_flags {
+                if lp.gpd.flags.iter().any(|f| f.name == *fname) && !st.flags.contains_key(fname) {
+                    st.flags.insert(fname.clone(), *fval);
+                }
+            }
+            if !project.program_ghc_options.is_empty() {
+                let mut combined = project.program_ghc_options.clone();
+                combined.extend(st.ghc_options.iter().cloned());
+                st.ghc_options = combined;
+            }
+        }
+    }
+
+    // Apply CLI `-f` flags to all local packages (highest precedence)
     if !cli.flags.is_empty() {
         for lp in &local_packages {
             let st = project
@@ -186,6 +210,7 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
             &boot_db,
             index.as_ref(),
             &mut local_packages,
+            &workspace_pkgs,
             &dist_dir,
             &local_pkg_db,
             &backend,
@@ -201,14 +226,15 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
         || cli.enable_tests.or(project.tests).unwrap_or(false);
     let include_benches = cli.command == CommandKind::Bench
         || cli.enable_benchmarks.or(project.benchmarks).unwrap_or(false);
-    let targets = resolve_targets(
+    let targets = resolve_targets_with_env(
         &local_packages,
+        Some(&workspace_pkgs),
         &cli.targets,
         &cli.command,
         include_tests,
         include_benches,
-        &compiler.eval_env,
-        &project,
+        Some(&compiler.eval_env),
+        Some(&project),
     )?;
 
     if targets.is_empty() && !matches!(cli.command, CommandKind::Exec | CommandKind::Repl) {
@@ -584,6 +610,7 @@ fn cmd_install(
     boot_db: &PackageStack,
     index: Option<&HackageIndex>,
     local_packages: &mut [LocalPackage],
+    workspace_pkgs: &BTreeSet<String>,
     dist_dir: &Path,
     local_pkg_db: &Path,
     backend: &str,
@@ -611,14 +638,15 @@ fn cmd_install(
 
     for spec in &specs {
         // Check local packages first
-        if let Ok(local_t) = resolve_targets(
+        if let Ok(local_t) = resolve_targets_with_env(
             local_packages,
+            Some(workspace_pkgs),
             &[spec.clone()],
             &CommandKind::Install,
             false,
             false,
-            &compiler.eval_env,
-            project,
+            Some(&compiler.eval_env),
+            Some(project),
         ) {
             if !local_t.is_empty() {
                 for (p, c) in local_t {
@@ -643,13 +671,13 @@ fn cmd_install(
         let range = VersionRange::Eq(ver);
         if cli.install_lib {
             if let Some(ref lib_tree) = gpd.library {
-                if is_component_buildable(&gpd, lib_tree, &compiler.eval_env, project, true) {
+                if is_component_buildable(&gpd, lib_tree, &compiler.eval_env, Some(project), true) {
                     root_targets.push((pkg_name.clone(), CompKey::Lib(None), range.clone()));
                 }
             }
         }
         for (exe_name, exe_tree) in &gpd.executables {
-            if is_component_buildable(&gpd, exe_tree, &compiler.eval_env, project, false) {
+            if is_component_buildable(&gpd, exe_tree, &compiler.eval_env, Some(project), false) {
                 root_targets.push((pkg_name.clone(), CompKey::Exe(exe_name.clone()), range.clone()));
             }
         }
@@ -991,17 +1019,67 @@ fn load_merged_project(
     Ok((project_root, cfg))
 }
 
+/// Chooses the explicit compiler path to probe.
+/// An explicit CLI `-w` / `--with-compiler` is always honored, whereas a generic
+/// `with-compiler: ghc` or `with-compiler: ghc-*` in `cabal.project` is ignored so
+/// CHURCH auto-discovers `hsc` in GHC-free environments.
+pub fn effective_project_compiler<'a>(
+    cli: Option<&'a Path>,
+    project: Option<&'a Path>,
+) -> Option<&'a Path> {
+    if cli.is_some() {
+        return cli;
+    }
+    let p = project?;
+    if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+        if fname == "ghc" || fname.starts_with("ghc-") {
+            return None;
+        }
+    }
+    Some(p)
+}
+
+fn dir_has_cabal_file(d: &Path) -> bool {
+    std::fs::read_dir(d).ok().is_some_and(|mut rd| {
+        rd.any(|e| {
+            e.ok()
+                .is_some_and(|e| e.path().is_file() && e.path().extension().is_some_and(|x| x == "cabal"))
+        })
+    })
+}
+
 fn find_upwards(start: &Path, filename: &str) -> Option<PathBuf> {
+    let start_has_cabal = dir_has_cabal_file(start);
+    let start_canon = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     let mut cur = Some(start);
     while let Some(d) = cur {
         let cand = d.join(filename);
         if cand.is_file() {
-            return Some(cand);
-        }
-        // Stop walking up if this dir itself has a `.cabal` file (local single-package project)
-        if std::fs::read_dir(d).ok().is_some_and(|mut rd| {
-            rd.any(|e| e.ok().is_some_and(|e| e.path().extension().is_some_and(|x| x == "cabal")))
-        }) {
+            if d == start || !start_has_cabal {
+                return Some(cand);
+            }
+            // If CWD itself has a `.cabal` file, only attach to an ancestor `cabal.project`
+            // if that project actually includes a package in `start`.
+            if let Ok(proj) = parse_project_file(&cand) {
+                let mut found = Vec::new();
+                let pats: Vec<String> = if proj.packages.is_empty() {
+                    vec![".".into()]
+                } else {
+                    proj.packages.clone()
+                };
+                for pat in &pats {
+                    let _ = collect_cabal_files_from_spec(d, pat, &mut found, true);
+                }
+                for pat in &proj.optional_packages {
+                    let _ = collect_cabal_files_from_spec(d, pat, &mut found, true);
+                }
+                if found
+                    .iter()
+                    .any(|cf| cf.parent().is_some_and(|p| p == start_canon))
+                {
+                    return Some(cand);
+                }
+            }
             return None;
         }
         cur = d.parent();
@@ -1027,8 +1105,8 @@ fn discover_local_packages(
     project: &ProjectConfig,
     dirs: &ChurchDirs,
     dist_dir: &Path,
-) -> Result<Vec<LocalPackage>, String> {
-    let mut cabal_files: Vec<PathBuf> = Vec::new();
+) -> Result<(Vec<LocalPackage>, BTreeSet<String>), String> {
+    let mut workspace_files: Vec<PathBuf> = Vec::new();
     let patterns: Vec<String> = if project.packages.is_empty() {
         vec![".".into()]
     } else {
@@ -1036,11 +1114,14 @@ fn discover_local_packages(
     };
 
     for pat in &patterns {
-        collect_cabal_files_from_spec(project_root, pat, &mut cabal_files, false)?;
+        collect_cabal_files_from_spec(project_root, pat, &mut workspace_files, false)?;
     }
     for pat in &project.optional_packages {
-        let _ = collect_cabal_files_from_spec(project_root, pat, &mut cabal_files, true);
+        let _ = collect_cabal_files_from_spec(project_root, pat, &mut workspace_files, true);
     }
+    let workspace_file_set: BTreeSet<PathBuf> = workspace_files.iter().cloned().collect();
+
+    let mut cabal_files = workspace_files;
 
     // Fetch `source-repository-package` git dependencies
     let git_root = dist_dir.join("src");
@@ -1055,11 +1136,15 @@ fn discover_local_packages(
     cabal_files.dedup();
 
     let mut out = Vec::new();
+    let mut workspace_pkgs = BTreeSet::new();
     for cf in cabal_files {
         let bytes = std::fs::read(&cf).map_err(|e| format!("{}: {e}", cf.display()))?;
         let text = String::from_utf8_lossy(&bytes);
         let gpd = parse_cabal(&text).map_err(|e| format!("{}: {e}", cf.display()))?;
         let dir = cf.parent().unwrap_or(project_root).to_path_buf();
+        if workspace_file_set.contains(&cf) {
+            workspace_pkgs.insert(gpd.name.clone());
+        }
         out.push(LocalPackage {
             dir,
             cabal_file: cf,
@@ -1067,7 +1152,7 @@ fn discover_local_packages(
             cabal_hash: sha256_bytes(&bytes),
         });
     }
-    Ok(out)
+    Ok((out, workspace_pkgs))
 }
 
 fn collect_cabal_files_from_spec(
@@ -1134,7 +1219,41 @@ pub fn resolve_targets(
     env: &crate::syntax::cabal::EvalEnv,
     project: &ProjectConfig,
 ) -> Result<Vec<(String, CompKey)>, String> {
+    resolve_targets_with_env(
+        locals,
+        None,
+        selectors,
+        cmd,
+        include_tests,
+        include_benches,
+        Some(env),
+        Some(project),
+    )
+}
+
+/// Like [`resolve_targets`], but also restricts wildcard selectors (`all`, `libs`, `exes`,
+/// `tests`, `benches`) to workspace members (excluding `source-repository-package` overrides)
+/// and skips components that evaluate to `buildable: False` under the active flags and
+/// compiler environment.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_targets_with_env(
+    locals: &[LocalPackage],
+    workspace_pkgs: Option<&BTreeSet<String>>,
+    selectors: &[String],
+    cmd: &CommandKind,
+    include_tests: bool,
+    include_benches: bool,
+    eval_env: Option<&crate::syntax::cabal::EvalEnv>,
+    project: Option<&ProjectConfig>,
+) -> Result<Vec<(String, CompKey)>, String> {
     let mut out: BTreeSet<(String, CompKey)> = BTreeSet::new();
+
+    let is_workspace = |lp: &LocalPackage| -> bool {
+        match workspace_pkgs {
+            Some(ws) if !ws.is_empty() => ws.contains(&lp.gpd.name),
+            _ => true,
+        }
+    };
 
     let effective_selectors: Vec<String> = if selectors.is_empty() {
         match cmd {
@@ -1151,17 +1270,17 @@ pub fn resolve_targets(
         let sel = sel.trim();
         let before = out.len();
 
-        // 1. Global wildcards
+        // 1. Global wildcards (restricted to workspace members, skipping non-buildable components)
         match sel {
             "all" | "." => {
-                for lp in locals {
+                for lp in locals.iter().filter(|l| is_workspace(l)) {
                     add_pkg_components(
                         lp,
                         true,
                         true,
                         include_tests,
                         include_benches,
-                        env,
+                        eval_env,
                         project,
                         &mut out,
                     );
@@ -1169,26 +1288,62 @@ pub fn resolve_targets(
                 continue;
             }
             "lib" | "libs" => {
-                for lp in locals {
-                    add_pkg_components(lp, true, false, false, false, env, project, &mut out);
+                for lp in locals.iter().filter(|l| is_workspace(l)) {
+                    add_pkg_components(
+                        lp,
+                        true,
+                        false,
+                        false,
+                        false,
+                        eval_env,
+                        project,
+                        &mut out,
+                    );
                 }
                 continue;
             }
             "exe" | "exes" => {
-                for lp in locals {
-                    add_pkg_components(lp, false, true, false, false, env, project, &mut out);
+                for lp in locals.iter().filter(|l| is_workspace(l)) {
+                    add_pkg_components(
+                        lp,
+                        false,
+                        true,
+                        false,
+                        false,
+                        eval_env,
+                        project,
+                        &mut out,
+                    );
                 }
                 continue;
             }
             "test" | "tests" => {
-                for lp in locals {
-                    add_pkg_components(lp, false, false, true, false, env, project, &mut out);
+                for lp in locals.iter().filter(|l| is_workspace(l)) {
+                    add_pkg_components(
+                        lp,
+                        false,
+                        false,
+                        true,
+                        false,
+                        eval_env,
+                        project,
+                        &mut out,
+                    );
                 }
                 continue;
             }
             "bench" | "benches" => {
-                for lp in locals {
-                    add_pkg_components(lp, false, false, false, true, env, project, &mut out);
+                for lp in locals.iter().filter(|l| is_workspace(l)) {
+                    add_pkg_components(
+                        lp,
+                        false,
+                        false,
+                        false,
+                        true,
+                        eval_env,
+                        project,
+                        &mut out,
+                    );
                 }
                 continue;
             }
@@ -1212,29 +1367,57 @@ pub fn resolve_targets(
                             true,
                             include_tests,
                             include_benches,
-                            env,
+                            eval_env,
                             project,
                             &mut out,
                         ),
                         "lib" => {
                             if let Some(ref lib_tree) = lp.gpd.library {
-                                if is_component_buildable(&lp.gpd, lib_tree, env, project, true) {
+                                if eval_env.is_none_or(|env| is_component_buildable(&lp.gpd, lib_tree, env, project, true)) {
                                     out.insert((lp.gpd.name.clone(), CompKey::Lib(None)));
                                 }
                             }
                         }
-                        "libs" => {
-                            add_pkg_components(lp, true, false, false, false, env, project, &mut out)
-                        }
-                        "exes" => {
-                            add_pkg_components(lp, false, true, false, false, env, project, &mut out)
-                        }
-                        "tests" => {
-                            add_pkg_components(lp, false, false, true, false, env, project, &mut out)
-                        }
-                        "benches" => {
-                            add_pkg_components(lp, false, false, false, true, env, project, &mut out)
-                        }
+                        "libs" => add_pkg_components(
+                            lp,
+                            true,
+                            false,
+                            false,
+                            false,
+                            eval_env,
+                            project,
+                            &mut out,
+                        ),
+                        "exes" => add_pkg_components(
+                            lp,
+                            false,
+                            true,
+                            false,
+                            false,
+                            eval_env,
+                            project,
+                            &mut out,
+                        ),
+                        "tests" => add_pkg_components(
+                            lp,
+                            false,
+                            false,
+                            true,
+                            false,
+                            eval_env,
+                            project,
+                            &mut out,
+                        ),
+                        "benches" => add_pkg_components(
+                            lp,
+                            false,
+                            false,
+                            false,
+                            true,
+                            eval_env,
+                            project,
+                            &mut out,
+                        ),
                         other => {
                             // Could be `<pkg>:<component_name>`
                             match_bare_component(lp, other, &mut out);
@@ -1258,7 +1441,7 @@ pub fn resolve_targets(
                             true,
                             include_tests,
                             include_benches,
-                            env,
+                            eval_env,
                             project,
                             &mut out,
                         );
@@ -1274,7 +1457,8 @@ pub fn resolve_targets(
                 if out.len() == before {
                     if let Ok(canon) = std::fs::canonicalize(sel) {
                         for lp in locals {
-                            let ld = std::fs::canonicalize(&lp.dir).unwrap_or_else(|_| lp.dir.clone());
+                            let ld =
+                                std::fs::canonicalize(&lp.dir).unwrap_or_else(|_| lp.dir.clone());
                             if canon == ld || canon == lp.cabal_file {
                                 add_pkg_components(
                                     lp,
@@ -1282,7 +1466,7 @@ pub fn resolve_targets(
                                     true,
                                     include_tests,
                                     include_benches,
-                                    env,
+                                    eval_env,
                                     project,
                                     &mut out,
                                 );
@@ -1316,11 +1500,36 @@ fn tree_can_be_buildable<T: crate::syntax::cabal::Mergeable>(
     true
 }
 
+fn project_flags_for(
+    gpd: &crate::syntax::cabal::GenericPackageDescription,
+    project: Option<&ProjectConfig>,
+) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    let Some(proj) = project else {
+        return out;
+    };
+    for c in &proj.constraints {
+        if c.package == "any" {
+            if let ConstraintKind::Flags(ref fs) = c.kind {
+                for (k, v) in fs {
+                    if gpd.flags.iter().any(|f| f.name.eq_ignore_ascii_case(k)) {
+                        out.insert(k.to_ascii_lowercase(), *v);
+                    }
+                }
+            }
+        }
+    }
+    for (name, val) in proj.flag_constraints_for(&gpd.name) {
+        out.insert(name, val);
+    }
+    out
+}
+
 fn is_component_buildable<T: crate::syntax::cabal::Mergeable>(
     gpd: &crate::syntax::cabal::GenericPackageDescription,
     tree: &crate::syntax::cabal::CondTree<T>,
     env: &crate::syntax::cabal::EvalEnv,
-    project: &ProjectConfig,
+    project: Option<&ProjectConfig>,
     is_main_lib: bool,
 ) -> bool {
     let mut fixed = BTreeMap::new();
@@ -1329,8 +1538,9 @@ fn is_component_buildable<T: crate::syntax::cabal::Mergeable>(
             fixed.insert(f.name.clone(), f.default);
         }
     }
-    for (name, val) in project.flag_constraints_for(&gpd.name) {
-        fixed.insert(name, val);
+    let proj_flags = project_flags_for(gpd, project);
+    for (name, val) in &proj_flags {
+        fixed.insert(name.clone(), *val);
     }
     let simplified = tree.simplify(env, &fixed);
     if !tree_can_be_buildable(&simplified) {
@@ -1341,8 +1551,8 @@ fn is_component_buildable<T: crate::syntax::cabal::Mergeable>(
         for f in &gpd.flags {
             defaults.insert(f.name.clone(), f.default);
         }
-        for (name, val) in project.flag_constraints_for(&gpd.name) {
-            defaults.insert(name, val);
+        for (name, val) in &proj_flags {
+            defaults.insert(name.clone(), *val);
         }
         if !tree.evaluate(env, &defaults).build_info().is_buildable() {
             return false;
@@ -1358,40 +1568,40 @@ fn add_pkg_components(
     exes: bool,
     tests: bool,
     benches: bool,
-    env: &crate::syntax::cabal::EvalEnv,
-    project: &ProjectConfig,
+    eval_env: Option<&crate::syntax::cabal::EvalEnv>,
+    project: Option<&ProjectConfig>,
     out: &mut BTreeSet<(String, CompKey)>,
 ) {
     let p = &lp.gpd.name;
     if libs {
         if let Some(ref lib_tree) = lp.gpd.library {
-            if is_component_buildable(&lp.gpd, lib_tree, env, project, true) {
+            if eval_env.is_none_or(|env| is_component_buildable(&lp.gpd, lib_tree, env, project, true)) {
                 out.insert((p.clone(), CompKey::Lib(None)));
             }
         }
         for (sub, sub_tree) in &lp.gpd.sub_libraries {
-            if is_component_buildable(&lp.gpd, sub_tree, env, project, false) {
+            if eval_env.is_none_or(|env| is_component_buildable(&lp.gpd, sub_tree, env, project, false)) {
                 out.insert((p.clone(), CompKey::Lib(Some(sub.clone()))));
             }
         }
     }
     if exes {
         for (e, exe_tree) in &lp.gpd.executables {
-            if is_component_buildable(&lp.gpd, exe_tree, env, project, false) {
+            if eval_env.is_none_or(|env| is_component_buildable(&lp.gpd, exe_tree, env, project, false)) {
                 out.insert((p.clone(), CompKey::Exe(e.clone())));
             }
         }
     }
     if tests {
         for (t, test_tree) in &lp.gpd.test_suites {
-            if is_component_buildable(&lp.gpd, test_tree, env, project, false) {
+            if eval_env.is_none_or(|env| is_component_buildable(&lp.gpd, test_tree, env, project, false)) {
                 out.insert((p.clone(), CompKey::Test(t.clone())));
             }
         }
     }
     if benches {
         for (b, bench_tree) in &lp.gpd.benchmarks {
-            if is_component_buildable(&lp.gpd, bench_tree, env, project, false) {
+            if eval_env.is_none_or(|env| is_component_buildable(&lp.gpd, bench_tree, env, project, false)) {
                 out.insert((p.clone(), CompKey::Bench(b.clone())));
             }
         }

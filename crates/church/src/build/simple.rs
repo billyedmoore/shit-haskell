@@ -90,6 +90,7 @@ pub fn build_simple_unit(
     let pkcfg = resolve_pkgconfig(&bi.pkgconfig_depends)?;
     bi.include_dirs.extend(pkcfg.include_dirs);
     bi.cc_options.extend(pkcfg.cc_options);
+    bi.cxx_options.extend(pkcfg.cxx_options);
     bi.cpp_options.extend(pkcfg.cpp_options);
     bi.extra_lib_dirs.extend(pkcfg.extra_lib_dirs);
     bi.extra_libraries.extend(pkcfg.extra_libraries);
@@ -220,6 +221,7 @@ pub fn build_simple_unit(
                     &bi,
                     &dep_include_dirs,
                     &pkg_settings.extra_include_dirs,
+                    &eff_ghc_opts,
                     ctx.compiler,
                     eff_opt,
                 )?;
@@ -262,6 +264,11 @@ pub fn build_simple_unit(
                         )?;
                     }
                     let _ = std::fs::remove_dir_all(&work_dir);
+                    let inc_dirs = if has_inc {
+                        vec![format!("${{pkgroot}}/{}/include", unit.unit_id)]
+                    } else {
+                        Vec::new()
+                    };
                     let conf = make_package_conf(
                         unit,
                         gpd,
@@ -271,7 +278,7 @@ pub fn build_simple_unit(
                         &visibility,
                         &stack,
                         &format!("${{pkgroot}}/{}/lib", unit.unit_id),
-                        has_inc.then(|| format!("${{pkgroot}}/{}/include", unit.unit_id)),
+                        &inc_dirs,
                         has_archive.then_some(archive_name),
                     );
                     ctx.store.commit_lib_unit(&unit.unit_id, &staging, &conf)?;
@@ -328,12 +335,43 @@ pub fn build_simple_unit(
                 build_out.join(name).join(name)
             });
 
-            // Compute incremental fingerprint
+            // Compute incremental fingerprint (including C/C++/asm sources, headers, and local dep fingerprints)
+            let mut fp_dirs = hs_source_dirs.clone();
+            for inc in &bi.include_dirs {
+                let p = Path::new(inc);
+                let abs = if p.is_absolute() { p.to_path_buf() } else { pkg_dir.join(p) };
+                if abs.is_dir() && !fp_dirs.contains(&abs) {
+                    fp_dirs.push(abs);
+                }
+            }
             let mut extra_files = Vec::new();
             if let Ok(rd) = std::fs::read_dir(pkg_dir) {
                 for e in rd.flatten() {
                     if e.path().extension().is_some_and(|x| x == "cabal") {
                         extra_files.push(e.path());
+                    }
+                }
+            }
+            for src in bi
+                .c_sources
+                .iter()
+                .chain(bi.cxx_sources.iter())
+                .chain(bi.asm_sources.iter())
+            {
+                let p = Path::new(src);
+                extra_files.push(if p.is_absolute() { p.to_path_buf() } else { pkg_dir.join(p) });
+            }
+            for dep_uid in unit.depends.iter().chain(unit.tool_depends.iter()) {
+                if let Some(du) = ctx.plan.units.get(dep_uid) {
+                    if du.style == UnitStyle::Local {
+                        let dep_bdir = InstallPlan::local_comp_build_dir(
+                            ctx.dist_dir,
+                            ctx.compiler,
+                            &du.pkg_name,
+                            &du.version,
+                            &du.comp,
+                        );
+                        extra_files.push(dep_bdir.join("church.fingerprint"));
                     }
                 }
             }
@@ -345,7 +383,7 @@ pub fn build_simple_unit(
                 &unit.flags,
                 &unit.depends,
                 &eff_ghc_opts,
-                &hs_source_dirs,
+                &fp_dirs,
                 &extra_files,
             );
             let output_exists = if is_lib {
@@ -397,6 +435,7 @@ pub fn build_simple_unit(
                 &bi,
                 &dep_include_dirs,
                 &pkg_settings.extra_include_dirs,
+                &eff_ghc_opts,
                 ctx.compiler,
                 eff_opt,
             )?;
@@ -428,24 +467,28 @@ pub fn build_simple_unit(
                         &all_objs,
                     )?;
                 }
-                let inc_dir = if !bi.install_includes.is_empty() || !bi.include_dirs.is_empty() {
+                let mut inc_dirs: Vec<String> = Vec::new();
+                if !bi.install_includes.is_empty() {
                     let inc_out = bdir.join("include");
-                    let copied = copy_install_includes(
+                    if copy_install_includes(
                         pkg_dir,
                         &bi.include_dirs,
                         &bi.install_includes,
                         &inc_out,
-                    )?;
-                    if copied {
-                        Some(inc_out.display().to_string())
-                    } else {
-                        bi.include_dirs
-                            .first()
-                            .map(|d| pkg_dir.join(d).display().to_string())
+                    )? {
+                        inc_dirs.push(inc_out.display().to_string());
                     }
-                } else {
-                    None
-                };
+                }
+                if inc_dirs.is_empty() && !bi.include_dirs.is_empty() {
+                    for d in &bi.include_dirs {
+                        let p = Path::new(d);
+                        let abs = if p.is_absolute() { p.to_path_buf() } else { pkg_dir.join(p) };
+                        let s = abs.display().to_string();
+                        if !inc_dirs.contains(&s) {
+                            inc_dirs.push(s);
+                        }
+                    }
+                }
                 let conf = make_package_conf(
                     unit,
                     gpd,
@@ -455,7 +498,7 @@ pub fn build_simple_unit(
                     &visibility,
                     &stack,
                     &build_out.display().to_string(),
-                    inc_dir,
+                    &inc_dirs,
                     has_archive.then_some(archive_name),
                 );
                 PackageDb::register_atomic(ctx.local_pkg_db, &conf)?;
@@ -809,7 +852,7 @@ fn locate_main_file(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_package_conf(
+pub fn make_package_conf(
     unit: &PlanUnit,
     gpd: &GenericPackageDescription,
     bi: &BuildInfo,
@@ -818,7 +861,7 @@ fn make_package_conf(
     visibility: &str,
     stack: &PackageStack,
     lib_dir_expr: &str,
-    inc_dir_expr: Option<String>,
+    inc_dir_exprs: &[String],
     hs_library: Option<String>,
 ) -> InstalledPackage {
     let mut p = InstalledPackage::default();
@@ -830,7 +873,7 @@ fn make_package_conf(
     p.set("version", unit.version.to_string());
     if let CompKey::Lib(Some(sub)) = &unit.comp {
         p.set("package-name", unit.pkg_name.clone());
-        p.set("library-name", sub.clone());
+        p.set("lib-name", sub.clone());
     }
     p.set("visibility", visibility);
     p.set("id", unit.unit_id.clone());
@@ -838,7 +881,8 @@ fn make_package_conf(
     if !gpd.license.is_empty() {
         p.set("license", gpd.license.clone());
     }
-    p.set("abi", &unit.unit_id[unit.unit_id.len().saturating_sub(16)..]);
+    let abi_hex = crate::hackage::security::sha256_bytes(unit.unit_id.as_bytes());
+    p.set("abi", &abi_hex[..32]);
     p.set(
         "exposed",
         if visibility == "public" {
@@ -861,15 +905,24 @@ fn make_package_conf(
         p.set("exposed-modules", exp_entries.join(", "));
     }
     if !bi.other_modules.is_empty() {
-        p.set("hidden-modules", bi.other_modules.join(", "));
+        // Cabal's InstalledPackageInfo FieldGrammar parses `hidden-modules` with `FSep`
+        // (space-separated only — commas cause `ghc-pkg dump` parse failures in Custom Setup!).
+        p.set("hidden-modules", bi.other_modules.join(" "));
     }
     p.set("import-dirs", quote_conf_item(lib_dir_expr));
     p.set("library-dirs", quote_conf_item(lib_dir_expr));
     if let Some(hs_lib) = hs_library {
         p.set("hs-libraries", hs_lib);
     }
-    if let Some(inc) = inc_dir_expr {
-        p.set("include-dirs", quote_conf_item(&inc));
+    if !inc_dir_exprs.is_empty() {
+        p.set(
+            "include-dirs",
+            inc_dir_exprs
+                .iter()
+                .map(|s| quote_conf_item(s))
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
     }
     if !bi.includes.is_empty() {
         p.set(
