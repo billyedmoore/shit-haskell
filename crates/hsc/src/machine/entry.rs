@@ -85,19 +85,31 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
     if !t.selectors.is_null() && t.nselectors > 0 {
         m.selectors_raw = (t.selectors, t.nselectors as usize);
     }
-    // The global closures: functions of their arity, or thunks, allocated on the heap.
+    // The global closures: functions of their arity, or thunks. In a generational heap, allocate
+    // them directly in the old generation (matching `caf::reset_dead`) so global slots never hold
+    // young pointers and minor collections can skip scanning `0..nglobals`.
+    let alloc_global = |m: &mut Machine, kind_arity: i32, code: usize| -> Word {
+        let h = if kind_arity > 0 {
+            heap::header(kind::FUN, 1, kind_arity as u32)
+        } else {
+            heap::header(kind::THUNK, 1, 0)
+        };
+        if m.heap.generational {
+            let p = m.heap.try_alloc(2, h).expect("old generation allocation for global");
+            m.heap.set_word(p, 1, code as Word);
+            p
+        } else {
+            let p = m.alloc_no_gc(2);
+            m.heap_set(p, h);
+            m.heap_set(p + 8, code as Word);
+            p
+        }
+    };
     if !t.global_slots.is_null() {
         for i in 0..nglobals {
             let [kind_arity, off] = *t.globals.add(i);
             let code = globals_base.wrapping_add_signed(off as isize);
-            let p = m.alloc_no_gc(2);
-            if kind_arity > 0 {
-                m.heap_set(p, heap::header(kind::FUN, 1, kind_arity as u32));
-            } else {
-                m.heap_set(p, heap::header(kind::THUNK, 1, 0));
-            }
-            m.heap_set(p + 8, code as Word);
-            *t.global_slots.add(i) = p;
+            *t.global_slots.add(i) = alloc_global(&mut m, kind_arity, code);
         }
         m.globals = t.global_slots;
     } else {
@@ -105,14 +117,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
         for i in 0..nglobals {
             let [kind_arity, off] = *t.globals.add(i);
             let code = globals_base.wrapping_add_signed(off as isize);
-            let p = m.alloc_no_gc(2);
-            if kind_arity > 0 {
-                m.heap_set(p, heap::header(kind::FUN, 1, kind_arity as u32));
-            } else {
-                m.heap_set(p, heap::header(kind::THUNK, 1, 0));
-            }
-            m.heap_set(p + 8, code as Word);
-            gvec.push(p);
+            gvec.push(alloc_global(&mut m, kind_arity, code));
         }
         m.globals = gvec.as_mut_ptr();
         m.global_vec = gvec;
@@ -635,6 +640,60 @@ pub extern "C" fn hsc_mk_literal(m: *mut Machine, ptr: *const u8, len: u64, kind
     }
     let text = String::from_utf8_lossy(bytes);
     super::prims::literal(m, &text, kind_)
+}
+
+/// Lazily builds an O(1) dense constructor-tag jump table from a `.rodata` descriptor
+/// `[n: u32, default_off: u32, (con_id: u32, target_off: u32) * n]` and publishes it to `*slot`.
+/// Output layout: `[min_id: u32, span: u32, off_0: u32, ..., off_{span - 1}: u32]`.
+#[no_mangle]
+pub extern "C" fn hsc_con_switch_init(desc: *const u32, slot: *mut *const u32) -> *const u32 {
+    use std::sync::atomic::{AtomicPtr, Ordering};
+    // SAFETY: `slot` is an 8-byte aligned `.bss` pointer slot emitted by codegen.
+    let cell = unsafe { &*(slot as *const AtomicPtr<u32>) };
+    let existing = cell.load(Ordering::Acquire);
+    if !existing.is_null() {
+        return existing;
+    }
+    // SAFETY: `desc` points to `[n, default_off, (con_id, off) * n]` in immutable `.rodata`.
+    let (n, default_off, pairs) = unsafe {
+        let n = *desc as usize;
+        let default_off = *desc.add(1);
+        let pairs = std::slice::from_raw_parts(desc.add(2), n * 2);
+        (n, default_off, pairs)
+    };
+    let mut min_id = u32::MAX;
+    let mut max_id = 0u32;
+    for i in 0..n {
+        let id = pairs[i * 2];
+        if id < min_id {
+            min_id = id;
+        }
+        if id > max_id {
+            max_id = id;
+        }
+    }
+    let span = if n == 0 { 0usize } else { (max_id - min_id) as usize + 1 };
+    let mut table = vec![default_off; 2 + span];
+    table[0] = min_id;
+    table[1] = span as u32;
+    // Fill in reverse so earlier alternatives win if a constructor appears twice.
+    for i in (0..n).rev() {
+        let id = pairs[i * 2];
+        let off = pairs[i * 2 + 1];
+        table[2 + (id - min_id) as usize] = off;
+    }
+    let boxed = table.into_boxed_slice();
+    let ptr = Box::into_raw(boxed) as *mut u32;
+    match cell.compare_exchange(std::ptr::null_mut(), ptr, Ordering::Release, Ordering::Acquire) {
+        Ok(_) => ptr as *const u32,
+        Err(winner) => {
+            // SAFETY: `ptr` was just allocated with length `2 + span` and never published.
+            unsafe {
+                let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, 2 + span));
+            }
+            winner as *const u32
+        }
+    }
 }
 
 impl Machine {

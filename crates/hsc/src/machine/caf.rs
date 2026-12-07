@@ -66,8 +66,10 @@ pub struct Cafs {
     pub on: bool,
     raw: Option<Raw>,
     loaded: bool,
-    body_starts: Vec<Word>,
-    rets: Vec<(Word, u32)>,
+    body_first: Word,
+    rets_sorted: Option<Vec<(Word, u32)>>,
+    ret_cache: crate::fx::FxHashMap<Word, Option<u32>>,
+    ret_queries: usize,
     /// Code address -> set id + 1 (0: empty entry), used on the serial path.
     cache: Vec<(Word, u32)>,
     /// This collection: the globals kept, and the sets already expanded (atomic for lock-free
@@ -119,38 +121,102 @@ impl Cafs {
         }
         self.loaded = true;
         let Some(r) = self.raw else { return };
-        let base = r.bodies as usize;
-        // SAFETY: the tables are immutable `.rodata` emitted by codegen with these lengths.
-        unsafe {
-            self.body_starts = (0..r.nbodies)
-                .map(|i| base.wrapping_add_signed((*r.bodies.add(i))[0] as i32 as isize) as Word)
-                .collect();
-            let rbase = r.rets as usize;
-            self.rets = (0..r.nrets)
-                .map(|i| {
-                    let [off, id] = *r.rets.add(i);
-                    (rbase.wrapping_add_signed(off as i32 as isize) as Word, id)
-                })
-                .collect();
+        if r.nbodies > 0 {
+            let base = r.bodies as usize;
+            // SAFETY: `r.bodies` is immutable `.rodata` sorted by code address.
+            self.body_first = base.wrapping_add_signed(unsafe { (*r.bodies)[0] } as i32 as isize) as Word;
         }
-        self.rets.sort_unstable();
         self.cache = vec![(0, 0); CACHE];
         self.live = (0..r.nglobals).map(|_| AtomicBool::new(false)).collect();
         self.done = (0..r.nsets).map(|_| AtomicBool::new(false)).collect();
     }
 
+    fn build_rets_sorted(&mut self) {
+        if self.rets_sorted.is_some() {
+            return;
+        }
+        let Some(r) = self.raw else { return };
+        let rbase = r.rets as usize;
+        // SAFETY: `r.rets` is immutable `.rodata` with `r.nrets` entries.
+        let mut v: Vec<(Word, u32)> = (0..r.nrets)
+            .map(|i| {
+                let [off, id] = unsafe { *r.rets.add(i) };
+                (rbase.wrapping_add_signed(off as i32 as isize) as Word, id)
+            })
+            .collect();
+        v.sort_unstable();
+        self.rets_sorted = Some(v);
+    }
+
+    /// Batch-resolves return-point SRT overrides for a slice of stack return addresses without
+    /// sorting the entire `.rodata` return table on the first major collection.
+    pub fn prefetch_rets(&mut self, codes: &[Word]) {
+        let Some(r) = self.raw else { return };
+        if r.nbodies == 0 || r.nrets == 0 || self.rets_sorted.is_some() {
+            return;
+        }
+        let mut missed: Vec<Word> = Vec::new();
+        for &code in codes {
+            if code < self.body_first || code >= r.code_end {
+                continue;
+            }
+            if !self.ret_cache.contains_key(&code) {
+                missed.push(code);
+            }
+        }
+        if missed.is_empty() {
+            return;
+        }
+        missed.sort_unstable();
+        missed.dedup();
+        self.ret_queries += missed.len();
+        if r.nrets <= 4096 || self.ret_queries > 1024 {
+            self.build_rets_sorted();
+            return;
+        }
+        let mut bloom = 0u64;
+        for &c in &missed {
+            self.ret_cache.insert(c, None);
+            bloom |= 1u64 << (((c >> 2) ^ (c >> 15)) & 63);
+        }
+        let rbase = r.rets as usize;
+        // SAFETY: `r.rets` has `r.nrets` immutable entries in `.rodata`.
+        for i in 0..r.nrets {
+            let [off, id] = unsafe { *r.rets.add(i) };
+            let a = rbase.wrapping_add_signed(off as i32 as isize) as Word;
+            let bit = 1u64 << (((a >> 2) ^ (a >> 15)) & 63);
+            if (bloom & bit) != 0 && missed.binary_search(&a).is_ok() {
+                self.ret_cache.insert(a, Some(id));
+            }
+        }
+    }
+
     /// The set id of a code address: a listed return point's, else its body's (0: none).
-    fn lookup(&self, code: Word) -> u32 {
+    fn lookup(&mut self, code: Word) -> u32 {
         let Some(r) = self.raw else { return 0 };
-        if self.body_starts.is_empty() || code < self.body_starts[0] || code >= r.code_end {
+        if r.nbodies == 0 || code < self.body_first || code >= r.code_end {
             return 0;
         }
-        if let Ok(i) = self.rets.binary_search_by(|&(a, _)| a.cmp(&code)) {
-            return self.rets[i].1;
+        if r.nrets > 0 {
+            if let Some(ref sorted) = self.rets_sorted {
+                if let Ok(i) = sorted.binary_search_by(|&(a, _)| a.cmp(&code)) {
+                    return sorted[i].1;
+                }
+            } else {
+                if !self.ret_cache.contains_key(&code) {
+                    self.prefetch_rets(&[code]);
+                    if let Some(ref sorted) = self.rets_sorted {
+                        if let Ok(i) = sorted.binary_search_by(|&(a, _)| a.cmp(&code)) {
+                            return sorted[i].1;
+                        }
+                    }
+                }
+                if let Some(&Some(id)) = self.ret_cache.get(&code) {
+                    return id;
+                }
+            }
         }
-        let i = self.body_starts.partition_point(|&s| s <= code) - 1;
-        // SAFETY: one id per body.
-        unsafe { *r.body.add(i) }
+        self.lookup_body(code)
     }
 
     /// Starts a major collection.
@@ -213,15 +279,31 @@ impl Cafs {
         }
     }
 
-    /// The set id of a body entry address (`FUN`/`THUNK` word 1): skips the return-point table.
+    /// The set id of a body entry address (`FUN`/`THUNK` word 1): binary-searches `r.bodies`
+    /// directly in `.rodata` without copying `body_starts`.
     fn lookup_body(&self, code: Word) -> u32 {
         let Some(r) = self.raw else { return 0 };
-        if self.body_starts.is_empty() || code < self.body_starts[0] || code >= r.code_end {
+        if r.nbodies == 0 || code < self.body_first || code >= r.code_end {
             return 0;
         }
-        let i = self.body_starts.partition_point(|&s| s <= code) - 1;
+        let base = r.bodies as usize;
+        let mut lo = 0usize;
+        let mut hi = r.nbodies;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            // SAFETY: `mid < r.nbodies`, and `r.bodies` is sorted by code address.
+            let start = base.wrapping_add_signed(unsafe { (*r.bodies.add(mid))[0] } as i32 as isize) as Word;
+            if start <= code {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return 0;
+        }
         // SAFETY: one id per body.
-        unsafe { *r.body.add(i) }
+        unsafe { *r.body.add(lo - 1) }
     }
 
     /// Lock-free parallel reach: claims the set and its collectable globals atomically so
@@ -281,8 +363,8 @@ impl Cafs {
     }
 }
 
-/// Entries of the per-worker seen-code cache (a power of two, 16 KB: fits in L1).
-const NOTES_LEN: usize = 2048;
+/// Entries of the per-worker seen-code cache (a power of two, 64 KB: fits in L2).
+const NOTES_LEN: usize = 8192;
 
 /// The code words of the functions and thunks a copier scans: a small cache of those looked up
 /// lately (most repeat), so that few go to `Cafs::reach`.
@@ -304,7 +386,7 @@ impl Notes {
         if k == kind::FUN || k == kind::THUNK {
             // SAFETY: a function or thunk has its code in word 1.
             let code = unsafe { *obj.add(1) };
-            let i = ((code >> 3) ^ (code >> 14)) as usize & (NOTES_LEN - 1);
+            let i = (code.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - 13)) as usize;
             if self.seen[i] != code {
                 self.seen[i] = code;
                 return Some(code);

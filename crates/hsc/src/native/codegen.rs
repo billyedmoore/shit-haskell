@@ -338,8 +338,12 @@ pub struct Gen {
     deferred_rax_slot: Option<u32>,
     /// Whether the program references the static 0..255 ASCII `CHAR` table (`hsc_charlike`).
     uses_charlike: bool,
+    /// Whether the program references the static -128..=255 `INT` table (`hsc_intlike`).
+    uses_intlike: bool,
     /// PC-relative 32-bit `.rodata` lookup/jump tables `(label, entries)`.
     rodata_tables: Vec<(String, Vec<String>)>,
+    /// 8-byte zero-initialized pointer slots in `.bss` (lazy unit-mode constructor jump tables).
+    bss_ptrs: Vec<String>,
     /// Read-through shadow copies of raw `DOUBLE` slots held in `%xmm0` or `XMM_SHADOW_REGS`.
     /// Canonical values always live in `cache`/frame slots; cleared on labels, calls, and overwrites.
     xmm_shadow: Vec<(u32, &'static str)>,
@@ -827,7 +831,9 @@ impl Gen {
             rax_slot: None,
             deferred_rax_slot: None,
             uses_charlike: false,
+            uses_intlike: false,
             rodata_tables: Vec::new(),
+            bss_ptrs: Vec::new(),
             xmm_shadow: Vec::new(),
             cold_out: String::new(),
             unit_mode: false,
@@ -1464,6 +1470,13 @@ impl Gen {
             g.out.push_str("    .p2align 3\nhsc_charlike:\n");
             for code in 0..256u64 {
                 let _ = writeln!(g.out, "    .quad {char_hdr}, {code}");
+            }
+        }
+        if g.uses_intlike {
+            let int_hdr = header(INT, 1, 0);
+            g.out.push_str("    .p2align 3\nhsc_intlike:\n");
+            for val in INTLIKE_LO..=INTLIKE_HI {
+                let _ = writeln!(g.out, "    .quad {int_hdr}, {}", val as u64);
             }
         }
         for (tbl, entries) in std::mem::take(&mut g.rodata_tables) {
@@ -7522,6 +7535,27 @@ impl Gen {
                     self.emit("movq %rax, %r14");
                     self.put_label(&done);
                     self.ret(p);
+                } else if raw_slot_kind(*k) == INT {
+                    self.uses_intlike = true;
+                    let slow_alloc = self.label("ialloc");
+                    let done = self.label("idone");
+                    let src = self.cached(*k).map(str::to_owned).unwrap_or_else(|| p.slot(*k));
+                    let _ = writeln!(self.out, "    movq {src}, %rcx");
+                    self.emit(&format!("leaq {}(%rcx), %rdx", -INTLIKE_LO));
+                    self.emit(&format!("cmpq ${INTLIKE_LEN}, %rdx"));
+                    let _ = writeln!(self.out, "    jae {slow_alloc}");
+                    self.emit("shlq $4, %rdx");
+                    self.emit("leaq hsc_intlike(%rip), %r14");
+                    self.emit("addq %rdx, %r14");
+                    let _ = writeln!(self.out, "    jmp {done}");
+                    self.put_label(&slow_alloc);
+                    self.alloc(2, p);
+                    let _ = writeln!(self.out, "    movq ${}, (%rax)", header(INT, 1, 0));
+                    let _ = writeln!(self.out, "    movq {src}, %rcx");
+                    self.emit("movq %rcx, 8(%rax)");
+                    self.emit("movq %rax, %r14");
+                    self.put_label(&done);
+                    self.ret(p);
                 } else {
                     self.alloc(2, p);
                     let src = self.cached(*k).map(str::to_owned).unwrap_or_else(|| p.slot(*k));
@@ -8725,6 +8759,26 @@ impl Gen {
                                                         self.emit("shlq $4, %rcx");
                                                         self.emit("leaq hsc_charlike(%rip), %r14");
                                                         self.emit("addq %rcx, %r14");
+                                                    } else if op.val_kind == INT && op.width == 1 {
+                                                        // 1-byte Word8 (0..255) / Int8 (-128..127) always fits in static `hsc_intlike`: zero allocation.
+                                                        self.uses_intlike = true;
+                                                        let idx_str = if let Some(r) = idx_cached {
+                                                            r
+                                                        } else {
+                                                            self.operand(&args[1], p, "%rdx");
+                                                            "%rdx"
+                                                        };
+                                                        if !rax_has_arr {
+                                                            self.load(&args[0], p, "%rax");
+                                                        }
+                                                        if op.on_addr {
+                                                            self.emit_resolve_addr_rax();
+                                                        }
+                                                        op.emit_load(self, idx_str, "%rcx");
+                                                        self.emit(&format!("addq ${}, %rcx", -INTLIKE_LO));
+                                                        self.emit("shlq $4, %rcx");
+                                                        self.emit("leaq hsc_intlike(%rip), %r14");
+                                                        self.emit("addq %rcx, %r14");
                                                     } else {
                                                         // Boxed result: allocate only the 2-word INT/CHAR cell, skipping the 3-word pair.
                                                         self.alloc(2, p);
@@ -9611,6 +9665,7 @@ impl Gen {
         let end = alts.iter().position(|a| matches!(a, SAlt::Default(_))).unwrap_or(alts.len());
         let all_int = end >= 8 && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Int(_), _)));
         let all_char = !all_int && end >= 8 && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Char(_), _)));
+        let all_con = !all_int && !all_char && end >= 8 && alts[..end].iter().all(|a| matches!(a, SAlt::Con(..)));
         let mut fallthrough_idx: Option<usize> = None;
         let mut other_con_guard: Option<(usize, String, String, String)> = None;
         if all_int || all_char {
@@ -9724,6 +9779,141 @@ impl Gen {
                 let bsearch: Vec<(i64, &str)> =
                     entries.iter().map(|&(v, idx)| (v, labels[idx].as_str())).collect();
                 self.emit_lit_bsearch("%rax", &bsearch, &def_lbl);
+            }
+            if !has_def {
+                fail_lbl = Some(def_lbl);
+            }
+        } else if all_con {
+            let has_def = end < alts.len();
+            let def_lbl = if has_def { labels[end].clone() } else { self.label("fail") };
+            if self.unit_mode {
+                // Constructor IDs are linker-assigned symbols (`hs_c_*`) in unit mode: emit a
+                // compact `.rodata` descriptor and lazily build an O(1) dense jump table once via
+                // `hsc_con_switch_init` into a `.bss` pointer slot.
+                self.xmm_shadow.clear();
+                let sw_ptr = self.label("swptr");
+                let sw_desc = self.label("swdesc");
+                let sw_init = self.label("swinit");
+                let sw_go = self.label("swgo");
+                let jtb = self.label("jtb");
+                let mut desc = Vec::with_capacity(2 + end * 2);
+                desc.push(end.to_string());
+                desc.push(format!("{def_lbl} - {jtb}"));
+                for (idx, a) in alts[..end].iter().enumerate() {
+                    let SAlt::Con(name, _, _) = a else { unreachable!() };
+                    desc.push(self.con_id_imm(name));
+                    desc.push(format!("{} - {jtb}", labels[idx]));
+                }
+                self.rodata_tables.push((sw_desc.clone(), desc));
+                self.bss_ptrs.push(sw_ptr.clone());
+                let _ = writeln!(self.out, "    movq {sw_ptr}(%rip), %rdx");
+                self.emit("testq %rdx, %rdx");
+                let _ = writeln!(self.out, "    jz {sw_init}");
+                self.put_label(&sw_go);
+                self.emit("movl 4(%r14), %eax");
+                self.emit("subl 0(%rdx), %eax");
+                self.emit("cmpl 4(%rdx), %eax");
+                let _ = writeln!(self.out, "    jae {def_lbl}");
+                self.emit("movslq 8(%rdx,%rax,4), %rcx");
+                self.put_label(&jtb);
+                let _ = writeln!(self.out, "    leaq {jtb}(%rip), %rdx");
+                self.emit("addq %rcx, %rdx");
+                self.emit("jmp *%rdx");
+                self.emit_cold(|g| {
+                    g.put_label(&sw_init);
+                    g.emit("pushq %rsi");
+                    g.emit("pushq %rdi");
+                    g.emit("pushq %r8");
+                    g.emit("pushq %r9");
+                    g.emit("pushq %r10");
+                    g.emit("pushq %r11");
+                    g.emit("movq %rsp, %r15");
+                    g.emit("andq $-16, %rsp");
+                    let _ = writeln!(g.out, "    leaq {sw_desc}(%rip), %rdi");
+                    let _ = writeln!(g.out, "    leaq {sw_ptr}(%rip), %rsi");
+                    g.emit("call hsc_con_switch_init");
+                    g.emit("movq %r15, %rsp");
+                    g.emit("popq %r11");
+                    g.emit("popq %r10");
+                    g.emit("popq %r9");
+                    g.emit("popq %r8");
+                    g.emit("popq %rdi");
+                    g.emit("popq %rsi");
+                    g.emit("movq %rax, %rdx");
+                    let _ = writeln!(g.out, "    jmp {sw_go}");
+                });
+            } else {
+                let mut seen = crate::fx::set_with_capacity(end);
+                let mut entries: Vec<(u32, usize)> = Vec::with_capacity(end);
+                for (idx, a) in alts[..end].iter().enumerate() {
+                    let SAlt::Con(name, _, _) = a else { unreachable!() };
+                    let id = self.con_id(name);
+                    if seen.insert(id) {
+                        entries.push((id, idx));
+                    }
+                }
+                entries.sort_unstable_by_key(|&(id, _)| id);
+                let min_id = entries[0].0;
+                let max_id = entries.last().unwrap().0;
+                let span = (max_id - min_id) as usize + 1;
+                self.emit("movl 4(%r14), %eax");
+                if span <= 512 && span <= 4 * entries.len() {
+                    if min_id != 0 {
+                        let _ = writeln!(self.out, "    subl ${min_id}, %eax");
+                    }
+                    let _ = writeln!(self.out, "    cmpl ${span}, %eax");
+                    let _ = writeln!(self.out, "    jae {def_lbl}");
+                    let static_vals: Option<Vec<String>> = if fast_body.is_none()
+                        && p.mode == Mode::Tail
+                        && !self.ret_raw
+                        && self.ret_pair.is_none()
+                    {
+                        entries
+                            .iter()
+                            .map(|&(_, idx)| match &alts[idx] {
+                                SAlt::Con(_, slots, body) if slots.is_empty() => self.rodata_static_expr(body),
+                                _ => None,
+                            })
+                            .collect()
+                    } else {
+                        None
+                    };
+                    if let Some(vals) = static_vals {
+                        let lut = self.label("clut");
+                        let mut table = vec!["0".to_string(); span];
+                        for (&(id, idx), target) in entries.iter().zip(vals) {
+                            table[(id - min_id) as usize] = format!("{target} - {lut}");
+                            skipped_alts.insert(idx);
+                        }
+                        self.rodata_tables.push((lut.clone(), table));
+                        let _ = writeln!(self.out, "    leaq {lut}(%rip), %rdx");
+                        self.emit("movslq (%rdx,%rax,4), %rcx");
+                        if span > entries.len() {
+                            self.emit("testq %rcx, %rcx");
+                            let _ = writeln!(self.out, "    jz {def_lbl}");
+                        }
+                        self.emit("leaq (%rdx,%rcx), %r14");
+                        self.ret(p);
+                    } else {
+                        let jt = self.label("cjt");
+                        let jtb = self.label("cjtb");
+                        let mut table = vec![format!("{def_lbl} - {jtb}"); span];
+                        for &(id, idx) in &entries {
+                            table[(id - min_id) as usize] = format!("{} - {jtb}", labels[idx]);
+                        }
+                        self.rodata_tables.push((jt.clone(), table));
+                        self.put_label(&jtb);
+                        let _ = writeln!(self.out, "    leaq {jt}(%rip), %rdx");
+                        self.emit("movslq (%rdx,%rax,4), %rcx");
+                        let _ = writeln!(self.out, "    leaq {jtb}(%rip), %rdx");
+                        self.emit("addq %rcx, %rdx");
+                        self.emit("jmp *%rdx");
+                    }
+                } else {
+                    let bsearch: Vec<(i64, &str)> =
+                        entries.iter().map(|&(id, idx)| (id as i64, labels[idx].as_str())).collect();
+                    self.emit_lit_bsearch("%rax", &bsearch, &def_lbl);
+                }
             }
             if !has_def {
                 fail_lbl = Some(def_lbl);
@@ -10257,7 +10447,10 @@ impl Gen {
         match a {
             Atom::Lit(l) => is_static_slit(l),
             Atom::Global(g) => self.nullary_globals.contains_key(g),
-            Atom::Slot(s) => local_static.contains_key(s),
+            Atom::Slot(s) => {
+                local_static.contains_key(s)
+                    || matches!(self.known_kind.get(s), Some(KnownVal::StaticCon(_)))
+            }
             Atom::Free(_) => false,
         }
     }
@@ -10266,7 +10459,10 @@ impl Gen {
         match a {
             Atom::Lit(l) => self.static_literal_label(l),
             Atom::Global(g) => self.nullary_globals.get(g).cloned(),
-            Atom::Slot(s) => local_static.get(s).cloned(),
+            Atom::Slot(s) => local_static.get(s).cloned().or_else(|| match self.known_kind.get(s) {
+                Some(KnownVal::StaticCon(lbl)) => Some(lbl.clone()),
+                _ => None,
+            }),
             Atom::Free(_) => None,
         }
     }
@@ -11233,36 +11429,40 @@ impl Gen {
                     }
                 };
                 emit_bin_rcx(self, rax_holds_arg0, rax_holds_arg1, have_ops_lbl.as_deref());
-                let gc_lbl = self.label("gc");
-                let done_lbl = self.label("gc_done");
-                self.emit("movq %r12, %r14");
-                self.emit("addq $16, %r12");
-                self.emit("cmpq %r13, %r12");
-                let _ = writeln!(self.out, "    ja {gc_lbl}");
-                self.put_label(&done_lbl);
-                self.emit(&format!("movq ${}, (%r14)", header(out_kind, 1, 0)));
-                self.emit("movq %rcx, 8(%r14)");
-                let cached = self.cache.clone();
-                let base_top = if p.pushed == 0 { p.f.size_word() } else { 0 };
-                let saved_top = (frame::words(base_top) + 1) | ((frame::raw(base_top) + 1) << 32);
-                self.emit_cold(|g| {
-                    g.put_label(&gc_lbl);
-                    g.emit("subq $16, %r12");
-                    g.save_cache(&cached, p);
-                    g.zero_unsafe_slots(p, false);
-                    g.emit("subq $8, %rbp");
-                    g.emit("movq %rcx, (%rbp)");
-                    g.emit("movl $2, %esi");
-                    let _ = writeln!(g.out, "    movabsq ${saved_top}, %rax");
-                    g.emit("call hsc_gc_rt");
-                    g.caf_resume();
-                    g.emit("movq (%rbp), %rcx");
-                    g.emit("addq $8, %rbp");
-                    g.reload_cache(&cached, p);
-                    g.emit("movq %r12, %r14");
-                    g.emit("addq $16, %r12");
-                    let _ = writeln!(g.out, "    jmp {done_lbl}");
-                });
+                if out_kind == INT {
+                    self.box_int_rcx(p);
+                } else {
+                    let gc_lbl = self.label("gc");
+                    let done_lbl = self.label("gc_done");
+                    self.emit("movq %r12, %r14");
+                    self.emit("addq $16, %r12");
+                    self.emit("cmpq %r13, %r12");
+                    let _ = writeln!(self.out, "    ja {gc_lbl}");
+                    self.put_label(&done_lbl);
+                    self.emit(&format!("movq ${}, (%r14)", header(out_kind, 1, 0)));
+                    self.emit("movq %rcx, 8(%r14)");
+                    let cached = self.cache.clone();
+                    let base_top = if p.pushed == 0 { p.f.size_word() } else { 0 };
+                    let saved_top = (frame::words(base_top) + 1) | ((frame::raw(base_top) + 1) << 32);
+                    self.emit_cold(|g| {
+                        g.put_label(&gc_lbl);
+                        g.emit("subq $16, %r12");
+                        g.save_cache(&cached, p);
+                        g.zero_unsafe_slots(p, false);
+                        g.emit("subq $8, %rbp");
+                        g.emit("movq %rcx, (%rbp)");
+                        g.emit("movl $2, %esi");
+                        let _ = writeln!(g.out, "    movabsq ${saved_top}, %rax");
+                        g.emit("call hsc_gc_rt");
+                        g.caf_resume();
+                        g.emit("movq (%rbp), %rcx");
+                        g.emit("addq $8, %rbp");
+                        g.reload_cache(&cached, p);
+                        g.emit("movq %r12, %r14");
+                        g.emit("addq $16, %r12");
+                        let _ = writeln!(g.out, "    jmp {done_lbl}");
+                    });
+                }
                 self.fast_ret(p);
                 return true;
             }
@@ -11418,9 +11618,9 @@ impl Gen {
                 return true;
             }
         }
-        // A boxed result's cell is allocated first: a collection moves the boxed operands, so
-        // they are loaded after. Kept in %r14 so all `CACHE_REGS` survive intact.
-        if dest.is_none() {
+        // A boxed non-INT result's cell is allocated first (GC may move boxed operands);
+        // boxed INT results compute `%rcx` first and check static `hsc_intlike` via `box_int_rcx`.
+        if dest.is_none() && out_kind != INT {
             self.alloc(2, p);
             self.emit("movq %rax, %r14");
         }
@@ -11462,6 +11662,7 @@ impl Gen {
         }
         match dest {
             Some(d) => self.emit(&format!("movq %rcx, {}", p.slot(d))),
+            None if out_kind == INT => self.box_int_rcx(p),
             None => {
                 self.emit(&format!("movq ${}, (%r14)", header(out_kind, 1, 0)));
                 self.emit("movq %rcx, 8(%r14)");
@@ -11469,6 +11670,76 @@ impl Gen {
         }
         self.fast_ret(p);
         true
+    }
+
+    /// Boxes the signed 64-bit integer in `%rcx` into `%r14`, returning a static `hsc_intlike`
+    /// cell with zero allocation for values in `INTLIKE_LO..=INTLIKE_HI` (`-128..=255`).
+    fn box_int_rcx(&mut self, p: Pos) {
+        self.uses_intlike = true;
+        let ialloc_lbl = self.label("ialloc");
+        let gc_lbl = self.label("gc");
+        let done_lbl = self.label("gc_done");
+        let idone_lbl = self.label("idone");
+        self.emit(&format!("leaq {}(%rcx), %rdx", -INTLIKE_LO));
+        self.emit(&format!("cmpq ${INTLIKE_LEN}, %rdx"));
+        let _ = writeln!(self.out, "    jae {ialloc_lbl}");
+        self.emit("shlq $4, %rdx");
+        self.emit("leaq hsc_intlike(%rip), %r14");
+        self.emit("addq %rdx, %r14");
+        let _ = writeln!(self.out, "    jmp {idone_lbl}");
+        self.put_label(&ialloc_lbl);
+        self.emit("movq %r12, %r14");
+        self.emit("addq $16, %r12");
+        self.emit("cmpq %r13, %r12");
+        let _ = writeln!(self.out, "    ja {gc_lbl}");
+        self.put_label(&done_lbl);
+        self.emit(&format!("movq ${}, (%r14)", header(INT, 1, 0)));
+        self.emit("movq %rcx, 8(%r14)");
+        self.put_label(&idone_lbl);
+        let cached = self.cache.clone();
+        self.emit_cold(|g| {
+            g.put_label(&gc_lbl);
+            g.emit("subq $16, %r12");
+            let frameless_raw = p.f.r == 0
+                && p.pushed == 0
+                && !cached.is_empty()
+                && cached.iter().all(|c| c.slot & RAW != 0);
+            if frameless_raw {
+                let k = cached.len() + 1;
+                let _ = writeln!(g.out, "    subq ${}, %rbp", 8 * k);
+                g.emit("movq %rcx, 0(%rbp)");
+                for (i, c) in cached.iter().enumerate() {
+                    let _ = writeln!(g.out, "    movq {}, {}(%rbp)", c.reg, 8 * (i + 1));
+                }
+                let top: u64 = ((p.f.s as u64) + (k as u64)) | ((k as u64) << 32);
+                g.emit("movl $2, %esi");
+                let _ = writeln!(g.out, "    movabsq ${top}, %rax");
+                g.emit("call hsc_gc_rt");
+                g.caf_resume();
+                g.emit("movq 0(%rbp), %rcx");
+                for (i, c) in cached.iter().enumerate() {
+                    let _ = writeln!(g.out, "    movq {}(%rbp), {}", 8 * (i + 1), c.reg);
+                }
+                let _ = writeln!(g.out, "    addq ${}, %rbp", 8 * k);
+            } else {
+                let base_top = if p.pushed == 0 { p.f.size_word() } else { 0 };
+                let saved_top = (frame::words(base_top) + 1) | ((frame::raw(base_top) + 1) << 32);
+                g.save_cache(&cached, p);
+                g.zero_unsafe_slots(p, false);
+                g.emit("subq $8, %rbp");
+                g.emit("movq %rcx, (%rbp)");
+                g.emit("movl $2, %esi");
+                let _ = writeln!(g.out, "    movabsq ${saved_top}, %rax");
+                g.emit("call hsc_gc_rt");
+                g.caf_resume();
+                g.emit("movq (%rbp), %rcx");
+                g.emit("addq $8, %rbp");
+                g.reload_cache(&cached, p);
+            }
+            g.emit("movq %r12, %r14");
+            g.emit("addq $16, %r12");
+            let _ = writeln!(g.out, "    jmp {done_lbl}");
+        });
     }
 
     /// A call: the ordinary entry of `func`, or (an exact call) a global's worker, which takes its
@@ -12247,6 +12518,18 @@ impl Gen {
             op.emit_load(self, "%rdx", "%rcx");
             self.emit("shlq $4, %rcx");
             self.emit("leaq hsc_charlike(%rip), %r14");
+            self.emit("addq %rcx, %r14");
+            self.fast_ret(p);
+            return true;
+        }
+        if access == "index" && op.val_kind == INT && op.width == 1 {
+            // 1-byte Word8 (0..255) / Int8 (-128..127) always fits in static `hsc_intlike`: zero allocation.
+            self.uses_intlike = true;
+            element(self);
+            op.emit_load(self, "%rdx", "%rcx");
+            self.emit(&format!("addq ${}, %rcx", -INTLIKE_LO));
+            self.emit("shlq $4, %rcx");
+            self.emit("leaq hsc_intlike(%rip), %r14");
             self.emit("addq %rcx, %r14");
             self.fast_ret(p);
             return true;
@@ -13529,10 +13812,14 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
     }
 }
 
-/// Generates the standalone runtime assembly (`RUNTIME_ASM` + `main` + `hsc_charlike`),
+const INTLIKE_LO: i64 = -128;
+const INTLIKE_HI: i64 = 255;
+const INTLIKE_LEN: u64 = (INTLIKE_HI - INTLIKE_LO + 1) as u64;
+
+/// Generates the standalone runtime assembly (`RUNTIME_ASM` + `main` + `hsc_charlike` + `hsc_intlike`),
 /// cached once per compiler build and linked after `glue.o`.
 pub(crate) fn runtime_asm(debug: bool) -> String {
-    let mut out = String::with_capacity(RUNTIME_ASM.len() + 8192);
+    let mut out = String::with_capacity(RUNTIME_ASM.len() + 16384);
     out.push_str("    .text\n");
     if debug {
         let mut current: Option<&str> = None;
@@ -13560,6 +13847,11 @@ pub(crate) fn runtime_asm(debug: bool) -> String {
     out.push_str("    .section .rodata\n    .p2align 3\n    .globl hsc_charlike\nhsc_charlike:\n");
     for code in 0..256u64 {
         let _ = writeln!(out, "    .quad {char_hdr}, {code}");
+    }
+    let int_hdr = header(INT, 1, 0);
+    out.push_str("    .p2align 3\n    .globl hsc_intlike\nhsc_intlike:\n");
+    for val in INTLIKE_LO..=INTLIKE_HI {
+        let _ = writeln!(out, "    .quad {int_hdr}, {}", val as u64);
     }
     out.push_str("    .section .note.GNU-stack,\"\",@progbits\n");
     out
@@ -13698,6 +13990,13 @@ pub(crate) fn gen_unit(
                     }
                 }
             }
+        }
+    }
+    let bss_ptrs = std::mem::take(&mut g.bss_ptrs);
+    if !bss_ptrs.is_empty() {
+        g.out.push_str("    .section .bss\n    .p2align 3\n");
+        for lbl in bss_ptrs {
+            let _ = writeln!(g.out, "{lbl}:\n    .quad 0");
         }
     }
     for (sym, target) in std::mem::take(&mut g.unit_lit_aliases) {

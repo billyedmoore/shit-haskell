@@ -232,7 +232,9 @@ unsafe fn collect_major(
     let mut extra: Vec<*mut Word> = Vec::new();
     if let Some(c) = caf.as_mut() {
         c.cafs.begin();
-        for code in std::mem::take(&mut c.codes) {
+        let codes = std::mem::take(&mut c.codes);
+        c.cafs.prefetch_rets(&codes);
+        for code in codes {
             c.cafs.reach(code, c.globals, &mut extra);
         }
     }
