@@ -7,10 +7,12 @@ use super::Machine;
 use crate::interp::bigint::{limb64, limb64_count, BigInt};
 use crate::native::codegen::{CHAR, INT};
 
-// Immutable machine integers, matching GHC's small boxed-Int range. Like native literal
-// cells, these have no pointer fields and live outside the collector's semispaces.
-const SMALL_INT_MIN: i64 = -16;
-const SMALL_INT_MAX: i64 = 255;
+// Immutable machine integers. Static cells cover `-256..=4095` so hot table lookups (such as
+// GHC's Alex/Happy lexer/parser state and rule tables) return pre-allocated static INT cells
+// without touching the nursery. Like native literal cells, these have no pointer fields and live
+// outside the collector's semispaces.
+const SMALL_INT_MIN: i64 = -256;
+const SMALL_INT_MAX: i64 = 4095;
 const SMALL_INT_COUNT: usize = (SMALL_INT_MAX - SMALL_INT_MIN + 1) as usize;
 static SMALL_INTS: [[Word; 2]; SMALL_INT_COUNT] = {
     let mut cells = [[0; 2]; SMALL_INT_COUNT];
@@ -24,15 +26,20 @@ static SMALL_INTS: [[Word; 2]; SMALL_INT_COUNT] = {
 
 #[inline(always)]
 pub(super) fn cached_int(n: i64) -> Option<Word> {
-    if (SMALL_INT_MIN..=SMALL_INT_MAX).contains(&n) {
-        Some(SMALL_INTS[(n - SMALL_INT_MIN) as usize].as_ptr() as Word)
+    let idx = n.wrapping_sub(SMALL_INT_MIN) as u64;
+    if idx < SMALL_INT_COUNT as u64 {
+        Some(SMALL_INTS[idx as usize].as_ptr() as Word)
     } else {
         None
     }
 }
 
-/// Static immutable `IS` (`Integer`) cells for `-16..=255`, each pointing to the corresponding
+/// Static immutable `IS` (`Integer`) cells for `-16..=1023`, each pointing to the corresponding
 /// static `SMALL_INTS` cell (both outside the GC semispaces).
+const SMALL_IS_MIN: i64 = -16;
+const SMALL_IS_MAX: i64 = 1023;
+const SMALL_IS_COUNT: usize = (SMALL_IS_MAX - SMALL_IS_MIN + 1) as usize;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct StaticIS {
@@ -42,13 +49,14 @@ struct StaticIS {
 // SAFETY: `StaticIS` is immutable and only references process-lived `SMALL_INTS` cells.
 unsafe impl Sync for StaticIS {}
 
-static SMALL_IS: [StaticIS; SMALL_INT_COUNT] = {
-    let mut cells = [StaticIS { header: 0, field: std::ptr::null() }; SMALL_INT_COUNT];
+static SMALL_IS: [StaticIS; SMALL_IS_COUNT] = {
+    let mut cells = [StaticIS { header: 0, field: std::ptr::null() }; SMALL_IS_COUNT];
     let mut i = 0;
-    while i < SMALL_INT_COUNT {
+    while i < SMALL_IS_COUNT {
+        let int_idx = (SMALL_IS_MIN + i as i64 - SMALL_INT_MIN) as usize;
         cells[i] = StaticIS {
             header: heap::header(kind::CON, 1, CON_IS),
-            field: &SMALL_INTS[i] as *const [Word; 2],
+            field: &SMALL_INTS[int_idx] as *const [Word; 2],
         };
         i += 1;
     }
@@ -57,20 +65,27 @@ static SMALL_IS: [StaticIS; SMALL_INT_COUNT] = {
 
 #[inline(always)]
 pub(super) fn cached_is(n: i64) -> Option<Word> {
-    if (SMALL_INT_MIN..=SMALL_INT_MAX).contains(&n) {
-        Some((&SMALL_IS[(n - SMALL_INT_MIN) as usize] as *const StaticIS) as Word)
+    let idx = n.wrapping_sub(SMALL_IS_MIN) as u64;
+    if idx < SMALL_IS_COUNT as u64 {
+        Some((&SMALL_IS[idx as usize] as *const StaticIS) as Word)
     } else {
         None
     }
 }
 
 /// An immutable `Int#` object, reusing a static cell for a small value.
-#[inline]
+#[inline(always)]
 pub fn int_value(m: &mut Machine, n: i64) -> Word {
     if let Some(p) = cached_int(n) {
         return p;
     }
-    let p = m.alloc(2);
+    let p = if m.hp + 16 <= m.hplim {
+        let p = m.hp;
+        m.hp = p + 16;
+        p
+    } else {
+        m.alloc(2)
+    };
     m.heap_set(p, heap::header(INT_KIND, 1, 0));
     m.heap_set(p + 8, n as Word);
     p
@@ -79,14 +94,30 @@ pub fn int_value(m: &mut Machine, n: i64) -> Word {
 const INT_KIND: u8 = INT;
 
 /// The number in an `Int#` (or `Char#`, or `Word#`) object, after it is evaluated.
+#[inline(always)]
 pub fn int_of(m: &Machine, p: Word) -> i64 {
     m.heap_get(p, 1) as i64
 }
 
 /// Forces argument `i` (in the record's argument slots, which the collector updates) and returns
 /// its value. None when forcing raised.
+///
+/// Fast-paths direct WHNF values (single unsigned range check) and chases `IND` chains inline so
+/// already-evaluated CAFs/thunks never incur an out-of-line `Machine::force` call.
+#[inline(always)]
 pub fn force_arg(m: &mut Machine, i: usize) -> Option<Word> {
-    let v = m.force(m.args[i])?;
+    let mut v = m.args[i];
+    let mut k = heap::kind_of(m.heap_get(v, 0));
+    if k.wrapping_sub(kind::THUNK) > 1 {
+        return Some(v);
+    }
+    while k == kind::IND {
+        v = m.heap_get(v, 1);
+        k = heap::kind_of(m.heap_get(v, 0));
+    }
+    if k == kind::THUNK {
+        v = m.force(v)?;
+    }
     m.args[i] = v;
     Some(v)
 }
@@ -438,7 +469,13 @@ pub fn char_code_value(m: &mut Machine, c: u32) -> Word {
     if c < 256 {
         return CHARLIKE[c as usize].as_ptr() as Word;
     }
-    let p = m.alloc(2);
+    let p = if m.hp + 16 <= m.hplim {
+        let p = m.hp;
+        m.hp = p + 16;
+        p
+    } else {
+        m.alloc(2)
+    };
     m.heap_set(p, heap::header(CHAR, 1, 0));
     m.heap_set(p + 8, c as Word);
     p
@@ -456,6 +493,8 @@ static STATIC_RTS_NULLARY: [[Word; 2]; crate::native::RTS_CONS.len()] = {
 };
 
 /// Indices of runtime constructors in `native::RTS_CONS`.
+pub const CON_PAIR: u32 = 1;
+pub const CON_TRIPLE: u32 = 2;
 pub const CON_IN: u32 = 9;
 pub const CON_IP: u32 = 10;
 pub const CON_IS: u32 = 11;
@@ -477,9 +516,48 @@ pub fn bool_value(v: bool) -> Word {
 /// Allocates a 1-field constructor with a known constructor id.
 #[inline(always)]
 pub fn con1_id(m: &mut Machine, id: u32, field: Word) -> Word {
-    let p = m.alloc(2);
+    let p = if m.hp + 16 <= m.hplim {
+        let p = m.hp;
+        m.hp = p + 16;
+        p
+    } else {
+        m.alloc(2)
+    };
     m.heap_set(p, heap::header(kind::CON, 1, id));
     m.heap_set(p + 8, field);
+    p
+}
+
+/// Allocates a 2-field constructor with a known constructor id (caller must have reserved if fields are heap-allocated).
+#[inline(always)]
+pub fn con2_id(m: &mut Machine, id: u32, f0: Word, f1: Word) -> Word {
+    let p = if m.hp + 24 <= m.hplim {
+        let p = m.hp;
+        m.hp = p + 24;
+        p
+    } else {
+        m.alloc(3)
+    };
+    m.heap_set(p, heap::header(kind::CON, 2, id));
+    m.heap_set(p + 8, f0);
+    m.heap_set(p + 16, f1);
+    p
+}
+
+/// Allocates a 3-field constructor with a known constructor id (caller must have reserved if fields are heap-allocated).
+#[inline(always)]
+pub fn con3_id(m: &mut Machine, id: u32, f0: Word, f1: Word, f2: Word) -> Word {
+    let p = if m.hp + 32 <= m.hplim {
+        let p = m.hp;
+        m.hp = p + 32;
+        p
+    } else {
+        m.alloc(4)
+    };
+    m.heap_set(p, heap::header(kind::CON, 3, id));
+    m.heap_set(p + 8, f0);
+    m.heap_set(p + 16, f1);
+    m.heap_set(p + 24, f2);
     p
 }
 
@@ -517,6 +595,16 @@ pub fn integer_value(m: &mut Machine, b: BigInt) -> Word {
     match b.to_i64() {
         Some(i) => {
             if let Some(p) = cached_is(i) {
+                return p;
+            }
+            if m.hp + 32 <= m.hplim {
+                let iv = m.hp;
+                let p = iv + 16;
+                m.hp = p + 16;
+                m.heap_set(iv, heap::header(INT_KIND, 1, 0));
+                m.heap_set(iv + 8, i as Word);
+                m.heap_set(p, heap::header(kind::CON, 1, CON_IS));
+                m.heap_set(p + 8, iv);
                 return p;
             }
             m.reserve(4);
@@ -575,7 +663,9 @@ mod dispatch_tests {
 
 #[cfg(test)]
 mod small_int_tests {
-    use super::{cached_int, cached_is, CON_IS, SMALL_INTS, SMALL_INT_MAX, SMALL_INT_MIN};
+    use super::{
+        cached_int, cached_is, CON_IS, SMALL_INTS, SMALL_INT_MAX, SMALL_INT_MIN, SMALL_IS_MAX, SMALL_IS_MIN,
+    };
     use crate::machine::{gc, heap::{self, kind, Heap, Word}};
 
     #[test]
@@ -588,7 +678,9 @@ mod small_int_tests {
             let cell = unsafe { std::slice::from_raw_parts(p as *const Word, 2) };
             assert_eq!(cell[0], heap::header(kind::INT, 1, 0));
             assert_eq!(cell[1], n as Word);
-
+        }
+        for n in SMALL_IS_MIN..=SMALL_IS_MAX {
+            let p = cached_int(n).unwrap();
             let is_p = cached_is(n).unwrap();
             assert_eq!(Some(is_p), cached_is(n));
             assert_eq!(is_p % std::mem::align_of::<Word>() as Word, 0);
@@ -599,6 +691,8 @@ mod small_int_tests {
         }
         for n in [i64::MIN, SMALL_INT_MIN - 1, SMALL_INT_MAX + 1, i64::MAX] {
             assert_eq!(cached_int(n), None);
+        }
+        for n in [i64::MIN, SMALL_IS_MIN - 1, SMALL_IS_MAX + 1, i64::MAX] {
             assert_eq!(cached_is(n), None);
         }
     }

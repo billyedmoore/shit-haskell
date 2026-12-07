@@ -14,7 +14,7 @@ use super::prims::{
 };
 use super::Machine;
 use crate::interp::bigint::{
-    bit_length, bitwise, limb64, limb64_count, popcount, shift_left, shift_right, test_bit, BigInt,
+    bitwise, limb64, limb64_count, shift_left, shift_right, test_bit, BigInt,
 };
 
 /// Pre-classified hot `Integer` primitives dispatched directly from `hsc_prim`.
@@ -37,6 +37,20 @@ pub enum IntegerOp {
     Le,
     ToInt,
     FromInt,
+    And,
+    Or,
+    Xor,
+    ShiftL,
+    ShiftR,
+    TestBit,
+    PopCount,
+    Log2,
+    ToDouble,
+    Gcd,
+    DecodeDouble,
+    EncodeDouble,
+    BigNatSize,
+    BigNatIndex,
 }
 
 impl IntegerOp {
@@ -59,6 +73,20 @@ impl IntegerOp {
             "integerLe" => Self::Le,
             "integerToInt" => Self::ToInt,
             "intToInteger" => Self::FromInt,
+            "integerAnd" => Self::And,
+            "integerOr" => Self::Or,
+            "integerXor" => Self::Xor,
+            "integerShiftL" => Self::ShiftL,
+            "integerShiftR" => Self::ShiftR,
+            "integerTestBit" => Self::TestBit,
+            "integerPopCount" => Self::PopCount,
+            "integerLog2" => Self::Log2,
+            "integerToDouble" => Self::ToDouble,
+            "integerGcd" => Self::Gcd,
+            "integerDecodeDouble" => Self::DecodeDouble,
+            "integerEncodeDouble" => Self::EncodeDouble,
+            "bigNatSize" => Self::BigNatSize,
+            "bigNatIndex" => Self::BigNatIndex,
             _ => return None,
         })
     }
@@ -83,6 +111,20 @@ impl IntegerOp {
             Self::Le => op_cmp(m, CmpKind::Le),
             Self::ToInt => op_to_int(m),
             Self::FromInt => op_from_int(m),
+            Self::And => op_bitwise(m, 0),
+            Self::Or => op_bitwise(m, 1),
+            Self::Xor => op_bitwise(m, 2),
+            Self::ShiftL => op_shift_l(m),
+            Self::ShiftR => op_shift_r(m),
+            Self::TestBit => op_test_bit(m),
+            Self::PopCount => op_popcount(m),
+            Self::Log2 => op_log2(m),
+            Self::ToDouble => op_to_double(m),
+            Self::Gcd => op_gcd(m),
+            Self::DecodeDouble => op_decode_double(m),
+            Self::EncodeDouble => op_encode_double(m),
+            Self::BigNatSize => op_bignat_size(m),
+            Self::BigNatIndex => op_bignat_index(m),
         }
         .unwrap_or(0)
     }
@@ -1512,7 +1554,224 @@ fn op_from_int(m: &mut Machine) -> Option<Word> {
     Some(is_value(m, i))
 }
 
-// ----- General fallback (and less-hot bit/conversion primitives) --------------------------------
+#[inline(always)]
+fn view_to_bigint(v: IntView) -> BigInt {
+    match v {
+        IntView::Small(x) => BigInt::from_i64(x),
+        IntView::Big { neg, bp, len } => {
+            // SAFETY: caller holds `bp` forced with no intervening GC.
+            let limbs = unsafe { limbs_of(bp, len) };
+            BigInt::from_u64_limbs(neg, limbs)
+        }
+    }
+}
+
+#[inline]
+fn op_bitwise(m: &mut Machine, kind: u8) -> Option<Word> {
+    let (a, b) = force_two(m)?;
+    if let (IntView::Small(x), IntView::Small(y)) = (a, b) {
+        let r = match kind {
+            0 => x & y,
+            1 => x | y,
+            _ => x ^ y,
+        };
+        return Some(is_value(m, r));
+    }
+    let ba = view_to_bigint(a);
+    let bb = view_to_bigint(b);
+    let r = match kind {
+        0 => bitwise(&ba, &bb, |x, y| x & y),
+        1 => bitwise(&ba, &bb, |x, y| x | y),
+        _ => bitwise(&ba, &bb, |x, y| x ^ y),
+    };
+    Some(integer_value(m, r))
+}
+
+#[inline]
+fn op_shift_l(m: &mut Machine) -> Option<Word> {
+    let _ = force_integer_arg(m, 0)?;
+    let n = int_of_arg(m, 1)?.max(0) as usize;
+    let a = view_forced(m, m.args[0]);
+    if let IntView::Small(x) = a {
+        if x == 0 || n == 0 {
+            return Some(is_value(m, x));
+        }
+        if n < 64 {
+            let r = x.wrapping_shl(n as u32);
+            if (r >> (n as u32)) == x {
+                return Some(is_value(m, r));
+            }
+        }
+    }
+    let ba = view_to_bigint(a);
+    Some(integer_value(m, shift_left(&ba, n)))
+}
+
+#[inline]
+fn op_shift_r(m: &mut Machine) -> Option<Word> {
+    let _ = force_integer_arg(m, 0)?;
+    let n = int_of_arg(m, 1)?.max(0) as usize;
+    let a = view_forced(m, m.args[0]);
+    if let IntView::Small(x) = a {
+        let r = if n >= 63 {
+            if x < 0 { -1 } else { 0 }
+        } else {
+            x >> (n as u32)
+        };
+        return Some(is_value(m, r));
+    }
+    let ba = view_to_bigint(a);
+    Some(integer_value(m, shift_right(&ba, n)))
+}
+
+#[inline]
+fn op_test_bit(m: &mut Machine) -> Option<Word> {
+    let _ = force_integer_arg(m, 0)?;
+    let n = int_of_arg(m, 1)?.max(0) as usize;
+    let a = view_forced(m, m.args[0]);
+    if let IntView::Small(x) = a {
+        let b = if n >= 63 { x < 0 } else { ((x >> (n as u32)) & 1) != 0 };
+        return Some(bool_value(b));
+    }
+    let ba = view_to_bigint(a);
+    Some(bool_value(test_bit(&ba, n)))
+}
+
+#[inline]
+fn op_popcount(m: &mut Machine) -> Option<Word> {
+    let v = force_integer_arg(m, 0)?;
+    let r = match view_forced(m, v) {
+        IntView::Small(x) => {
+            let n = x.unsigned_abs().count_ones() as i64;
+            if x < 0 { -n } else { n }
+        }
+        IntView::Big { neg, bp, len } => {
+            // SAFETY: `bp` is forced and no GC happens in this loop.
+            let n: i64 = unsafe { limbs_of(bp, len) }.iter().map(|l| l.count_ones() as i64).sum();
+            if neg { -n } else { n }
+        }
+    };
+    Some(int_value(m, r))
+}
+
+#[inline]
+fn op_log2(m: &mut Machine) -> Option<Word> {
+    let v = force_integer_arg(m, 0)?;
+    let r = match view_forced(m, v) {
+        IntView::Small(x) => {
+            let mag = x.unsigned_abs();
+            if mag == 0 { -1 } else { (63 - mag.leading_zeros()) as i64 }
+        }
+        IntView::Big { bp, len, .. } => {
+            // SAFETY: `bp` is forced and `len >= 1` with non-zero top limb.
+            let top = unsafe { *limbs_of(bp, len).get_unchecked(len - 1) };
+            ((len - 1) * 64 + (63 - top.leading_zeros() as usize)) as i64
+        }
+    };
+    Some(int_value(m, r))
+}
+
+#[inline]
+fn op_to_double(m: &mut Machine) -> Option<Word> {
+    let v = force_integer_arg(m, 0)?;
+    let x = match view_forced(m, v) {
+        IntView::Small(n) => n as f64,
+        other => view_to_bigint(other).to_f64(),
+    };
+    Some(super::prims_num::double_value(m, x))
+}
+
+#[inline]
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        b -= a;
+        if b == 0 {
+            break;
+        }
+    }
+    a << shift
+}
+
+#[inline]
+fn op_gcd(m: &mut Machine) -> Option<Word> {
+    let (a, b) = force_two(m)?;
+    if let (IntView::Small(x), IntView::Small(y)) = (a, b) {
+        let g = gcd_u64(x.unsigned_abs(), y.unsigned_abs());
+        return Some(encode_u128(m, false, g as u128));
+    }
+    let ba = view_to_bigint(a);
+    let bb = view_to_bigint(b);
+    Some(integer_value(m, ba.gcd(&bb)))
+}
+
+#[inline]
+fn op_decode_double(m: &mut Machine) -> Option<Word> {
+    let v = force_arg(m, 0)?;
+    let x = f64::from_bits(m.heap_get(v, 1));
+    let (mant, exp) = if x == 0.0 {
+        (0i64, 0i64)
+    } else {
+        let bits = x.to_bits();
+        let sign = if bits >> 63 == 1 { -1 } else { 1 };
+        let e = ((bits >> 52) & 0x7ff) as i64;
+        let frac = (bits & ((1u64 << 52) - 1)) as i64;
+        let (mt, ex) = if e == 0 {
+            let z = (frac as u64).leading_zeros() as i64 - 11;
+            (frac << z, -1074 - z)
+        } else {
+            (frac | (1 << 52), e - 1075)
+        };
+        (sign * mt, ex)
+    };
+    if m.hp + 80 > m.hplim {
+        m.reserve(10);
+    }
+    let mv = is_value(m, mant);
+    let ev = int_value(m, exp);
+    Some(super::prims_num::con_pair(m, mv, ev))
+}
+
+#[inline]
+fn op_encode_double(m: &mut Machine) -> Option<Word> {
+    let _ = force_integer_arg(m, 0)?;
+    let e = int_of_arg(m, 1)?;
+    let x = match view_forced(m, m.args[0]) {
+        IntView::Small(n) => crate::interp::bigint::ldexp(n as f64, e),
+        other => crate::interp::bigint::ldexp(view_to_bigint(other).to_f64(), e),
+    };
+    Some(super::prims_num::double_value(m, x))
+}
+
+#[inline]
+fn op_bignat_size(m: &mut Machine) -> Option<Word> {
+    let bp = force_arg(m, 0)?;
+    let words = heap::size_of(m.heap_get(bp, 0)) as i64;
+    Some(int_value(m, words))
+}
+
+#[inline]
+fn op_bignat_index(m: &mut Machine) -> Option<Word> {
+    let _ = force_arg(m, 0)?;
+    let i = int_of_arg(m, 1)?;
+    let bp = m.args[0];
+    let words = heap::size_of(m.heap_get(bp, 0)) as i64;
+    let limb = if i >= 0 && i < words { m.heap_get(bp, 1 + i as usize) as i64 } else { 0 };
+    Some(int_value(m, limb))
+}
+
+// ----- General fallback (and less-hot conversion primitives) ------------------------------------
 
 /// An `Integer` argument, forced and decoded.
 fn big(m: &mut Machine, k: usize) -> Option<BigInt> {
@@ -1520,6 +1779,7 @@ fn big(m: &mut Machine, k: usize) -> Option<BigInt> {
     integer_of(m, v)
 }
 
+#[inline(always)]
 fn int_of_arg(m: &mut Machine, k: usize) -> Option<i64> {
     let v = force_arg(m, k)?;
     Some(m.heap_get(v, 1) as i64)
@@ -1531,21 +1791,6 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         return Some(op.run(m));
     }
     let r = match name {
-        "integerGcd" | "integerAnd" | "integerOr" | "integerXor" => {
-            let a = big(m, 0)?;
-            let b = big(m, 1)?;
-            let r = match name {
-                "integerGcd" => a.gcd(&b),
-                "integerAnd" => bitwise(&a, &b, |x, y| x & y),
-                "integerOr" => bitwise(&a, &b, |x, y| x | y),
-                _ => bitwise(&a, &b, |x, y| x ^ y),
-            };
-            integer_value(m, r)
-        }
-        "integerToDouble" => {
-            let a = big(m, 0)?;
-            super::prims_num::double_value(m, a.to_f64())
-        }
         // A BigNat# is the limbs object of an `IP`: an Integer's magnitude, least significant first.
         "integerBigNat" => {
             let a = big(m, 0)?.abs();
@@ -1563,70 +1808,6 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let words = heap::size_of(m.heap_get(bp, 0)) as usize;
             let limbs: Vec<u64> = (0..words).map(|i| m.heap_get(bp, 1 + i)).collect();
             encode_u64_limbs(m, false, &limbs)
-        }
-        "bigNatSize" => {
-            let bp = force_arg(m, 0)?;
-            let words = heap::size_of(m.heap_get(bp, 0)) as i64;
-            int_value(m, words)
-        }
-        "bigNatIndex" => {
-            let bp = force_arg(m, 0)?;
-            let i = int_of_arg(m, 1)?;
-            let words = heap::size_of(m.heap_get(bp, 0)) as i64;
-            let limb = if i >= 0 && i < words { m.heap_get(bp, 1 + i as usize) as i64 } else { 0 };
-            int_value(m, limb)
-        }
-        "integerLog2" => {
-            let a = big(m, 0)?;
-            int_value(m, bit_length(&a) as i64 - 1)
-        }
-        "integerPopCount" => {
-            let a = big(m, 0)?;
-            int_value(m, popcount(&a))
-        }
-        "integerTestBit" => {
-            let a = big(m, 0)?;
-            let n = int_of_arg(m, 1)?.max(0) as usize;
-            bool_value(test_bit(&a, n))
-        }
-        "integerShiftL" => {
-            let a = big(m, 0)?;
-            let n = int_of_arg(m, 1)?.max(0) as usize;
-            integer_value(m, shift_left(&a, n))
-        }
-        "integerShiftR" => {
-            let a = big(m, 0)?;
-            let n = int_of_arg(m, 1)?.max(0) as usize;
-            integer_value(m, shift_right(&a, n))
-        }
-        "integerDecodeDouble" => {
-            let v = force_arg(m, 0)?;
-            let x = f64::from_bits(m.heap_get(v, 1));
-            let (mant, exp) = if x == 0.0 {
-                (0i64, 0i64)
-            } else {
-                let bits = x.to_bits();
-                let sign = if bits >> 63 == 1 { -1 } else { 1 };
-                let e = ((bits >> 52) & 0x7ff) as i64;
-                let frac = (bits & ((1u64 << 52) - 1)) as i64;
-                let (mt, ex) = if e == 0 {
-                    let z = (frac as u64).leading_zeros() as i64 - 11;
-                    (frac << z, -1074 - z)
-                } else {
-                    (frac | (1 << 52), e - 1075)
-                };
-                (sign * mt, ex)
-            };
-            m.reserve(10);
-            let mv = is_value(m, mant);
-            let ev = int_value(m, exp);
-            super::prims_num::con_pair(m, mv, ev)
-        }
-        "integerEncodeDouble" => {
-            let a = big(m, 0)?;
-            let e = int_of_arg(m, 1)?;
-            let x = crate::interp::bigint::ldexp(a.to_f64(), e);
-            super::prims_num::double_value(m, x)
         }
         _ => return None,
     };
