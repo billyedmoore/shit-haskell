@@ -361,11 +361,44 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             pass(binds, 0, &rules, &strict_cons, Some(&clean2));
         }
     }
+    step("post_spec", binds, &mut t0);
     // Whole-program caller-strict product-result analysis: when every caller of a non-escaping
     // constructor-returning function strictly evaluates field `i` of the returned constructor,
     // evaluate field `i` before constructing the result (eliminating inner thunks such as
     // `State.Strict` computations returning `(a, s)` whose callers always force `a`).
     if whole_program {
+        if std::env::var_os("HSC_NO_ETA").is_none() {
+            let no_rules = Rules {
+                by_head: HashMap::default(),
+                protected: HashSet::default(),
+                inlines: rules.inlines.clone(),
+            };
+            // Post-phase-0 whole-program eta-expansion: surviving INLINE wrappers and
+            // small non-escaping over-applied functions (e.g. monadic IO/StateT/ReaderT/ParsecT/
+            // Builder helpers) can now take their extra parameters without interfering with
+            // source-arity inlining or rewrite rules.
+            let show_progress = std::env::var_os("HSC_PROGRESS").is_some();
+            let mut prev_changed: Option<HashSet<String>> = None;
+            for r in 0..2 {
+                let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), &rules, false);
+                eta_changed.extend(global_call_arity_eta_expand(binds));
+                if eta_changed.is_empty() {
+                    break;
+                }
+                if show_progress {
+                    eprintln!("    post_spec_eta round {r}: {} changed", eta_changed.len());
+                }
+                pass(binds, 0, &no_rules, &strict_cons, Some(&eta_changed));
+                prev_changed = Some(eta_changed);
+            }
+            if prev_changed.is_some() {
+                let cbv = call_by_value(binds);
+                if !cbv.is_empty() {
+                    pass(binds, 0, &no_rules, &strict_cons, Some(&cbv));
+                }
+            }
+            step("post_spec_eta", binds, &mut t0);
+        }
         if std::env::var_os("HSC_NO_FLOAT").is_none() {
             float_closed_con_trees(binds);
         }
@@ -3172,6 +3205,15 @@ const BOTTOM: usize = usize::MAX;
 /// nothing worth sharing. Globals and let-bound functions; one parameter per call (each pass
 /// starts with one, and phase 0 is followed by another).
 fn eta_expand(binds: &mut [TopBind], only: Option<&HashSet<String>>, rules: &Rules) -> HashSet<String> {
+    eta_expand_ex(binds, only, rules, false)
+}
+
+fn eta_expand_ex(
+    binds: &mut [TopBind],
+    only: Option<&HashSet<String>>,
+    rules: &Rules,
+    expand_inlines: bool,
+) -> HashSet<String> {
     let mut changed = HashSet::default();
     let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
     let bodies: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
@@ -3200,14 +3242,17 @@ fn eta_expand(binds: &mut [TopBind], only: Option<&HashSet<String>>, rules: &Rul
         if is_rule_binding(&b.name) || b.name == ONE_SHOT || only.is_some_and(|o| !o.contains(&b.name)) {
             continue;
         }
-        // An INLINE function keeps the parameters it is written with: it is inlined when
-        // applied to them (as GHC inlines at the left side's arity), `(.) f g` say.
-        let pragma = matches!(rules.inlines.get(&b.name), Some((true, _, _)));
+        // During phases 2/1/0, an INLINE function keeps the parameters it is written with so it
+        // inlines at its source arity (`(.) f g`). After phase 0 + post_spec in whole-program
+        // mode, surviving INLINE wrappers can safely eta-expand to eliminate partial applications.
+        let pragma = !expand_inlines && matches!(rules.inlines.get(&b.name), Some((true, _, _)));
         let before = fresh;
         let mut local = HashMap::default();
-        if let Some(n) = expand_by_one(&b.body, &b.name, &arity, &mut local).filter(|_| !pragma) {
-            arity.insert(b.name.clone(), n + 1);
-            add_param(&mut b.body, &mut fresh);
+        if let Some((n, k)) = expand_by_k(&b.body, &b.name, &arity, &mut local).filter(|_| !pragma) {
+            arity.insert(b.name.clone(), n + k);
+            for _ in 0..k {
+                add_param(&mut b.body, &mut fresh);
+            }
         }
         // The local arities are by name: only where every binder is bound once.
         if unique_binders(&b.body, &globals, &mut HashSet::default()) {
@@ -3222,22 +3267,272 @@ fn eta_expand(binds: &mut [TopBind], only: Option<&HashSet<String>>, rules: &Rul
     changed
 }
 
-/// The parameters of `f = rhs` when it can take one more (see `eta_expand`).
-fn expand_by_one(rhs: &Core, f: &str, globals: &HashMap<String, usize>, local: &mut HashMap<String, usize>) -> Option<usize> {
+/// The current parameter count and how many extra cheap parameters `f = rhs` can take at once
+/// (capped at 8 extra parameters and total arity 12).
+fn expand_by_k(
+    rhs: &Core,
+    f: &str,
+    globals: &HashMap<String, usize>,
+    local: &mut HashMap<String, usize>,
+) -> Option<(usize, usize)> {
     let (ps, body) = params(rhs);
     let n = ps.len();
-    if n == 0 {
+    if n == 0 || n >= 12 {
         return None;
     }
-    // Recursive calls are taken to have the new parameter.
-    let prev = local.insert(f.to_string(), n + 1);
+    let max_k = (12 - n).min(8);
+    // Probe with a finite upper bound `n + max_k` (NOT `BOTTOM`!) so that under-applied
+    // recursive calls (`eval e1`, `go_up u`) still pass `is_cheap_value`, while `cheap_arity`
+    // remains monotone and reports the full multi-step cheap arity in one pass.
+    let prev = local.insert(f.to_string(), n + max_k);
     let mut fuel = CHEAP_ARITY_FUEL;
-    let k = cheap_arity(body, globals, local, &mut fuel);
+    let k0 = cheap_arity(body, globals, local, &mut fuel);
+    let mut k = if k0 == 0 || k0 == BOTTOM { 0 } else { k0.min(max_k) };
+    // Detect ungrounded self-loops (`f x = f x`) where no non-self branch bounds arity:
+    // if raising the assumed arity by 1 raises the returned arity past `max_k`, do not expand.
+    if k == max_k {
+        local.insert(f.to_string(), n + max_k + 1);
+        let mut fuel = CHEAP_ARITY_FUEL;
+        let k1 = cheap_arity(body, globals, local, &mut fuel);
+        if k1 > max_k && k1 != BOTTOM {
+            k = 0;
+        }
+    }
+    // Verify the greatest fixed point `local[f] = n + k` in case a recursive call supplies
+    // more than `n` arguments.
+    while k > 0 {
+        local.insert(f.to_string(), n + k);
+        let mut fuel = CHEAP_ARITY_FUEL;
+        let kc = cheap_arity(body, globals, local, &mut fuel);
+        if kc >= k && kc != BOTTOM {
+            break;
+        }
+        k = kc.min(k - 1);
+    }
     match prev {
         Some(p) => local.insert(f.to_string(), p),
         None => local.remove(f),
     };
-    (k >= 1 && k != BOTTOM).then_some(n)
+    (k >= 1).then_some((n, k))
+}
+
+/// Whole-program call-arity eta-expansion: after phase 0 and post-specialization in whole-program
+/// mode, any non-escaping top-level function `f` (`1 <= arity < 12`, not an external entry) whose
+/// every call in the program passes at least `arity + d` arguments (accounting for mutual tail
+/// calls) is eta-expanded by `d` parameters. Because no partial application of `f` is ever
+/// created or shared, eta-expanding `f` never duplicates work even when `f` performs non-cheap
+/// work (e.g. monadic IO/State/Parsec binds) before returning its continuation lambda.
+fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
+    let mut arity: HashMap<String, usize> = HashMap::default();
+    for b in binds.iter() {
+        if is_rule_binding(&b.name) || is_external_entry(&b.name) || b.name == ONE_SHOT {
+            continue;
+        }
+        let n = params(&b.body).0.len();
+        if (1..12).contains(&n) {
+            arity.insert(b.name.clone(), n);
+        }
+    }
+    if arity.is_empty() {
+        return HashSet::default();
+    }
+
+    let mut escaping: HashSet<String> = HashSet::default();
+    let mut nontail_min: HashMap<String, usize> = HashMap::default();
+    let mut tail_edges: Vec<(String, String, usize)> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk<'a>(
+        e: &'a Core,
+        caller: Option<&str>,
+        in_tail: bool,
+        arity: &HashMap<String, usize>,
+        shadowed: &mut HashMap<&'a str, usize>,
+        escaping: &mut HashSet<String>,
+        nontail_min: &mut HashMap<String, usize>,
+        tail_edges: &mut Vec<(String, String, usize)>,
+    ) {
+        match e {
+            Core::Var(v) => {
+                if shadowed.get(v.as_str()).copied().unwrap_or(0) == 0 && arity.contains_key(v.as_str()) {
+                    escaping.insert(v.clone());
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(..) => {
+                let mut args = Vec::new();
+                let mut h = e;
+                while let Core::App(f, a) = h {
+                    args.push(&**a);
+                    h = f;
+                }
+                for a in &args {
+                    walk(a, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                }
+                if let Core::Var(g) = h {
+                    if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 && arity.contains_key(g.as_str()) {
+                        let m = args.len();
+                        if in_tail {
+                            if let Some(c) = caller {
+                                tail_edges.push((c.to_string(), g.clone(), m));
+                                return;
+                            }
+                        }
+                        nontail_min
+                            .entry(g.clone())
+                            .and_modify(|cur| *cur = (*cur).min(m))
+                            .or_insert(m);
+                        return;
+                    }
+                }
+                walk(h, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+            }
+            Core::Lam(x, b) => {
+                *shadowed.entry(x.as_str()).or_default() += 1;
+                walk(b, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                *shadowed.get_mut(x.as_str()).unwrap() -= 1;
+            }
+            Core::Let(bs, body) => {
+                for (x, _) in bs {
+                    *shadowed.entry(x.as_str()).or_default() += 1;
+                }
+                for (_, r) in bs {
+                    walk(r, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                }
+                walk(body, caller, in_tail, arity, shadowed, escaping, nontail_min, tail_edges);
+                for (x, _) in bs {
+                    *shadowed.get_mut(x.as_str()).unwrap() -= 1;
+                }
+            }
+            Core::Case(s, cb, alts) => {
+                walk(s, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                *shadowed.entry(cb.as_str()).or_default() += 1;
+                for alt in alts {
+                    match alt {
+                        Alt::Con(_, vars, b) => {
+                            for v in vars {
+                                *shadowed.entry(v.as_str()).or_default() += 1;
+                            }
+                            walk(b, caller, in_tail, arity, shadowed, escaping, nontail_min, tail_edges);
+                            for v in vars {
+                                *shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                            }
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => {
+                            walk(b, caller, in_tail, arity, shadowed, escaping, nontail_min, tail_edges);
+                        }
+                    }
+                }
+                *shadowed.get_mut(cb.as_str()).unwrap() -= 1;
+            }
+            Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                walk(&args[0], caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                walk(&args[1], caller, in_tail, arity, shadowed, escaping, nontail_min, tail_edges);
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    walk(a, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                }
+            }
+        }
+    }
+
+    for b in binds.iter() {
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
+        if arity.contains_key(&b.name) {
+            let (ps, inner) = params(&b.body);
+            for p in &ps {
+                *shadowed.entry(*p).or_default() += 1;
+            }
+            walk(
+                inner,
+                Some(b.name.as_str()),
+                true,
+                &arity,
+                &mut shadowed,
+                &mut escaping,
+                &mut nontail_min,
+                &mut tail_edges,
+            );
+        } else {
+            walk(
+                &b.body,
+                None,
+                false,
+                &arity,
+                &mut shadowed,
+                &mut escaping,
+                &mut nontail_min,
+                &mut tail_edges,
+            );
+        }
+    }
+
+    // Reachability from non-tail calls so dead self-recursive cycles are not expanded.
+    let mut reachable: HashSet<String> = nontail_min.keys().cloned().collect();
+    loop {
+        let mut added = false;
+        for (caller, callee, _) in &tail_edges {
+            if reachable.contains(caller) && reachable.insert(callee.clone()) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // Only expand small/medium helpers (<= 200 Core nodes) so pushing continuation parameters
+    // into giant parser/writer dispatch tables never causes code-size or compile-time blowup.
+    const MAX_CALL_ARITY_BODY_SIZE: usize = 200;
+    let small_enough: HashSet<&str> = binds
+        .iter()
+        .filter(|b| arity.contains_key(&b.name) && size(&b.body, MAX_CALL_ARITY_BODY_SIZE) <= MAX_CALL_ARITY_BODY_SIZE)
+        .map(|b| b.name.as_str())
+        .collect();
+
+    let mut delta: HashMap<String, usize> = HashMap::default();
+    for (name, &n) in &arity {
+        let d = if escaping.contains(name) || !reachable.contains(name) || !small_enough.contains(name.as_str()) {
+            0
+        } else {
+            let cap = (10usize.saturating_sub(n)).min(4);
+            match nontail_min.get(name) {
+                Some(&m) => m.saturating_sub(n).min(cap),
+                None => cap,
+            }
+        };
+        delta.insert(name.clone(), d);
+    }
+
+    // Greatest fixed point along tail-call edges: if `caller` tail-calls `callee` with `m` args,
+    // `callee` receives `m + delta[caller]` args after both are expanded.
+    loop {
+        let mut moved = false;
+        for (caller, callee, m) in &tail_edges {
+            let supply = (*m + delta[caller]).saturating_sub(arity[callee]);
+            if supply < delta[callee] {
+                delta.insert(callee.clone(), supply);
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+
+    let mut changed = HashSet::default();
+    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
+    for b in binds.iter_mut() {
+        if let Some(&d) = delta.get(&b.name).filter(|&&d| d > 0) {
+            for _ in 0..d {
+                add_param(&mut b.body, &mut fresh);
+            }
+            changed.insert(b.name.clone());
+        }
+    }
+    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
+    changed
 }
 
 /// Local call-arity analysis: when a single-binding local function `f` of arity `n >= 1` is called
@@ -3494,11 +3789,13 @@ fn eta_locals(c: &mut Core, globals: &HashMap<String, usize>, calls: &HashMap<St
             }
             let single = binds.len() == 1;
             for (x, r) in binds.iter_mut() {
-                if let Some(n) = expand_by_one(r, x, globals, local)
-                    .or_else(|| single.then(|| call_arity_expand_by_one(r, x, body)).flatten())
+                if let Some((n, k)) = expand_by_k(r, x, globals, local)
+                    .or_else(|| single.then(|| call_arity_expand_by_one(r, x, body).map(|n| (n, 1))).flatten())
                 {
-                    local.insert(x.clone(), n + 1);
-                    add_param(r, fresh);
+                    local.insert(x.clone(), n + k);
+                    for _ in 0..k {
+                        add_param(r, fresh);
+                    }
                 }
                 eta_locals(r, globals, calls, local, fresh);
             }
@@ -3721,7 +4018,7 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<S
                 return BOTTOM;
             }
             let arity_f = local.get(f.as_str()).or_else(|| globals.get(f.as_str())).copied().unwrap_or(0);
-            let k = arity_f.saturating_sub(n);
+            let k = if arity_f == BOTTOM { BOTTOM } else { arity_f.saturating_sub(n) };
             if k == 0 {
                 return 0;
             }
@@ -3782,7 +4079,20 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<S
             }
             min
         }
-        Core::Lit(_) | Core::Con(..) | Core::Prim(..) => 0,
+        Core::Prim(p, args) => {
+            if p == "raise#" && args.len() == 1 {
+                BOTTOM
+            } else if matches!(p.as_str(), "unsafeCoerce" | "unsafeCoerce#" | "oneShot" | "inline" | "noinline")
+                && args.len() == 1
+            {
+                cheap_arity(&args[0], globals, local, fuel)
+            } else if p == "seq" && args.len() == 2 && is_cheap_value(&args[0], globals, local, fuel) {
+                cheap_arity(&args[1], globals, local, fuel)
+            } else {
+                0
+            }
+        }
+        Core::Lit(_) | Core::Con(..) => 0,
     }
 }
 
@@ -9065,7 +9375,63 @@ fn is_cheap_arity_prim(p: &str, args: &[Core]) -> bool {
             | "sizeofMutableArray#"
             | "sizeofSmallMutableArray#"
             | "sizeofMutableByteArray#"
-    ) || (p.starts_with("index") && p.ends_with("Array#"));
+            | "plusAddr#"
+            | "minusAddr#"
+            | "remAddr#"
+            | "addr2Int#"
+            | "int2Addr#"
+            | "eqAddr#"
+            | "neAddr#"
+            | "ltAddr#"
+            | "leAddr#"
+            | "gtAddr#"
+            | "geAddr#"
+            | "chr#"
+            | "clz#"
+            | "clz8#"
+            | "clz16#"
+            | "clz32#"
+            | "clz64#"
+            | "ctz#"
+            | "ctz8#"
+            | "ctz16#"
+            | "ctz32#"
+            | "ctz64#"
+            | "popCnt#"
+            | "popCnt8#"
+            | "popCnt16#"
+            | "popCnt32#"
+            | "popCnt64#"
+            | "byteSwap#"
+            | "byteSwap16#"
+            | "byteSwap32#"
+            | "byteSwap64#"
+            | "narrow8Int#"
+            | "narrow16Int#"
+            | "narrow32Int#"
+            | "narrow8Word#"
+            | "narrow16Word#"
+            | "narrow32Word#"
+            | "word8ToWord#"
+            | "wordToWord8#"
+            | "word16ToWord#"
+            | "wordToWord16#"
+            | "word32ToWord#"
+            | "wordToWord32#"
+            | "int8ToInt#"
+            | "intToInt8#"
+            | "int16ToInt#"
+            | "intToInt16#"
+            | "int32ToInt#"
+            | "intToInt32#"
+            | "word8ToInt#"
+            | "intToWord8#"
+            | "word16ToInt#"
+            | "intToWord16#"
+            | "word32ToInt#"
+            | "intToWord32#"
+            | "reallyUnsafePtrEquality#"
+    ) || (p.starts_with("index") && (p.ends_with("Array#") || p.ends_with("OffAddr#")));
     (is_total_prim_op(p, args) || immutable_array) && args.iter().all(is_atom)
 }
 
@@ -17896,6 +18262,125 @@ mod rule_tests {
             !mentions(&bs[0].1, "comb") && !mentions(body, "comb"),
             "comb should be substituted and removed, got: {expr:?}"
         );
+    }
+
+    #[test]
+    fn expand_by_k_handles_multistep_underapplied_rec_and_ungrounded_loop() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let globals = HashMap::default();
+        let mut local = HashMap::default();
+
+        // Multi-step grounded recursion: `f x = case x of 0 -> \a b -> a +# b; _ -> f (x -# 1)`
+        let multi_rhs = Core::Lam(
+            "x".into(),
+            Box::new(Core::Case(
+                Box::new(v("x")),
+                "xb".into(),
+                vec![
+                    Alt::Lit(
+                        Lit::Int(0),
+                        Core::Lam(
+                            "a".into(),
+                            Box::new(Core::Lam("b".into(), Box::new(Core::Prim("+#".into(), vec![v("a"), v("b")])))),
+                        ),
+                    ),
+                    Alt::Default(Core::Case(
+                        Box::new(Core::Prim("-#".into(), vec![v("x"), Core::Lit(Lit::Int(1))])),
+                        "x'".into(),
+                        vec![Alt::Default(app(v("f"), v("x'")))],
+                    )),
+                ],
+            )),
+        );
+        assert_eq!(expand_by_k(&multi_rhs, "f", &globals, &mut local), Some((1, 2)));
+
+        // Under-applied non-tail recursive call inside Let (`interp`/`sieve` pattern):
+        // `eval e = case e of 0 -> \s -> s; _ -> let sub = eval e in \s -> sub s`
+        let eval_rhs = Core::Lam(
+            "e".into(),
+            Box::new(Core::Case(
+                Box::new(v("e")),
+                "eb".into(),
+                vec![
+                    Alt::Lit(Lit::Int(0), Core::Lam("s".into(), Box::new(v("s")))),
+                    Alt::Default(Core::Let(
+                        vec![("sub".into(), app(v("eval"), v("e")))],
+                        Box::new(Core::Lam("s".into(), Box::new(app(v("sub"), v("s"))))),
+                    )),
+                ],
+            )),
+        );
+        assert_eq!(expand_by_k(&eval_rhs, "eval", &globals, &mut local), Some((1, 1)));
+
+        // Ungrounded self-loop: `loop x = loop x` must NOT expand.
+        let loop_rhs = Core::Lam("x".into(), Box::new(app(v("loop"), v("x"))));
+        assert_eq!(expand_by_k(&loop_rhs, "loop", &globals, &mut local), None);
+    }
+
+    #[test]
+    fn global_call_arity_and_post_phase0_inline_eta_expand() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let mut binds = vec![
+            TopBind {
+                name: "M.monadic".into(),
+                body: Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Case(
+                        Box::new(app(v("M.effect"), v("x"))),
+                        "r".into(),
+                        vec![Alt::Default(Core::Lam("s".into(), Box::new(v("s"))))],
+                    )),
+                ),
+            },
+            TopBind {
+                name: "M.escaping".into(),
+                body: Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Case(
+                        Box::new(app(v("M.effect"), v("x"))),
+                        "r".into(),
+                        vec![Alt::Default(Core::Lam("s".into(), Box::new(v("s"))))],
+                    )),
+                ),
+            },
+            TopBind {
+                name: "Main.main".into(),
+                body: Core::Con(
+                    "Builtin.(,)".into(),
+                    vec![
+                        app(app(v("M.monadic"), Core::Lit(Lit::Int(1))), Core::Lit(Lit::Int(2))),
+                        v("M.escaping"),
+                    ],
+                ),
+            },
+        ];
+        let changed = global_call_arity_eta_expand(&mut binds);
+        assert!(changed.contains("M.monadic"), "non-escaping over-applied helper should eta-expand");
+        assert!(!changed.contains("M.escaping"), "escaping helper must not eta-expand");
+        assert_eq!(lambdas(&binds[0].body).0, 2);
+        assert_eq!(lambdas(&binds[1].body).0, 1);
+
+        let mut inl_binds = vec![TopBind {
+            name: "M.wrap".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(v("x")),
+                    "xb".into(),
+                    vec![Alt::Default(Core::Lam("s".into(), Box::new(Core::Prim("+#".into(), vec![v("xb"), v("s")]))))],
+                )),
+            ),
+        }];
+        let mut rules = Rules {
+            by_head: HashMap::default(),
+            protected: HashSet::default(),
+            inlines: HashMap::default(),
+        };
+        rules.inlines.insert("M.wrap".into(), (true, Act::Always, 1));
+        assert!(eta_expand_ex(&mut inl_binds, None, &rules, false).is_empty());
+        assert_eq!(lambdas(&inl_binds[0].body).0, 1);
+        assert!(eta_expand_ex(&mut inl_binds, None, &rules, true).contains("M.wrap"));
+        assert_eq!(lambdas(&inl_binds[0].body).0, 2);
     }
 }
 
