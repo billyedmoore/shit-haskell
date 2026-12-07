@@ -657,7 +657,7 @@ impl<'a> Copier<'a> {
         let bytes = (total as Word) * 8;
         let at = if !FORCE_OLD && r == R_SURV {
             let at = self.surv_free;
-            assert!(at + bytes <= self.surv_lim, "internal: collector out of room");
+            debug_assert!(at + bytes <= self.surv_lim, "internal: collector out of room");
             self.surv_free = at + bytes;
             at
         } else {
@@ -836,6 +836,36 @@ impl<'a> Copier<'a> {
             let raw = ((h >> 24) & 0x7f) as usize;
             let ptrs = size.saturating_sub(1 + raw);
             let total = (size + 1).max(2);
+            if ptrs == 0 {
+                return (total, false);
+            }
+            if ptrs == 1 {
+                let f1 = obj.add(2);
+                let o1 = *f1;
+                let n1 = self.evacuate::<MINOR, FORCE_OLD>(o1);
+                if n1 != o1 {
+                    *f1 = n1;
+                }
+                let keep = CHECK_YOUNG && n1.wrapping_sub(young.0) < young.1;
+                return (total, keep);
+            }
+            if ptrs == 2 {
+                let f1 = obj.add(2);
+                let f2 = obj.add(3);
+                let o1 = *f1;
+                let o2 = *f2;
+                let n1 = self.evacuate::<MINOR, FORCE_OLD>(o1);
+                if n1 != o1 {
+                    *f1 = n1;
+                }
+                let n2 = self.evacuate::<MINOR, FORCE_OLD>(o2);
+                if n2 != o2 {
+                    *f2 = n2;
+                }
+                let keep = CHECK_YOUNG
+                    && (n1.wrapping_sub(young.0) < young.1 || n2.wrapping_sub(young.0) < young.1);
+                return (total, keep);
+            }
             let mut keep = false;
             for i in 2..2 + ptrs {
                 let f = obj.add(i);

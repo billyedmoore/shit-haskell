@@ -31,8 +31,41 @@ pub const PAP: u8 = 7;
 pub const THUNK: u8 = 8;
 pub const IND: u8 = 9;
 pub const REF: u8 = 11;
+pub const ARRAY: u8 = 12;
 pub const BYTES: u8 = 13;
 pub const ADDR: u8 = 14;
+
+/// Number of 64-bit words tracked in [`SafeSlots`] (`16 * 64 = 1024` pointer slots).
+const SAFE_SLOTS_WORDS: usize = 16;
+const SAFE_SLOTS_MAX: u32 = (SAFE_SLOTS_WORDS * 64) as u32;
+
+/// Compact copyable bitset tracking local pointer slots known to hold 0 or a valid pointer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SafeSlots([u64; SAFE_SLOTS_WORDS]);
+
+impl SafeSlots {
+    const EMPTY: Self = Self([0; SAFE_SLOTS_WORDS]);
+    const ALL: Self = Self([u64::MAX; SAFE_SLOTS_WORDS]);
+
+    #[inline(always)]
+    fn get(&self, k: u32) -> bool {
+        k < SAFE_SLOTS_MAX && (self.0[(k / 64) as usize] & (1u64 << (k % 64))) != 0
+    }
+
+    #[inline(always)]
+    fn set(&mut self, k: u32) {
+        if k < SAFE_SLOTS_MAX {
+            self.0[(k / 64) as usize] |= 1u64 << (k % 64);
+        }
+    }
+
+    #[inline(always)]
+    fn union_assign(&mut self, other: Self) {
+        for i in 0..SAFE_SLOTS_WORDS {
+            self.0[i] |= other.0[i];
+        }
+    }
+}
 
 /// Whether `l` is lowered to a static label (`leaq ...(%rip)`) with zero allocation and no GC.
 fn is_static_slit(l: &SLit) -> bool {
@@ -315,8 +348,8 @@ pub struct Gen {
     selectors: Vec<(String, u32, u32)>,
     /// Pointer slot count (`c.nslots`) of the closure currently being generated.
     cur_nslots: u32,
-    /// Bitmask of local pointer slots (`< 64`) guaranteed to hold 0 or a valid pointer on this path.
-    safe_slots: u64,
+    /// Bitset of local pointer slots (`< SAFE_SLOTS_MAX`) guaranteed to hold 0 or a valid pointer on this path.
+    safe_slots: SafeSlots,
     /// Boxed frame slots whose heap object kind (`INT`, `CHAR`, `REF`) or static nullary
     /// constructor address is known on this path.
     known_kind: HashMap<u32, KnownVal>,
@@ -338,8 +371,10 @@ pub struct Gen {
     deferred_rax_slot: Option<u32>,
     /// Whether the program references the static 0..255 ASCII `CHAR` table (`hsc_charlike`).
     uses_charlike: bool,
-    /// Whether the program references the static -128..=255 `INT` table (`hsc_intlike`).
+    /// Whether the program references the static -128..=1023 `INT` table (`hsc_intlike`).
     uses_intlike: bool,
+    /// Cached label of static `nullAddr#` (`ADDR(0, 0)`) in `.data.rel.ro`.
+    static_null_addr: Option<String>,
     /// PC-relative 32-bit `.rodata` lookup/jump tables `(label, entries)`.
     rodata_tables: Vec<(String, Vec<String>)>,
     /// 8-byte zero-initialized pointer slots in `.bss` (lazy unit-mode constructor jump tables).
@@ -821,7 +856,7 @@ impl Gen {
             raw_uses: HashMap::default(),
             selectors: Vec::new(),
             cur_nslots: 0,
-            safe_slots: u64::MAX,
+            safe_slots: SafeSlots::ALL,
             known_kind: HashMap::default(),
             known_min: Vec::new(),
             skip_clear_dead: false,
@@ -832,6 +867,7 @@ impl Gen {
             deferred_rax_slot: None,
             uses_charlike: false,
             uses_intlike: false,
+            static_null_addr: None,
             rodata_tables: Vec::new(),
             bss_ptrs: Vec::new(),
             xmm_shadow: Vec::new(),
@@ -1024,7 +1060,7 @@ impl Gen {
         store_slot: Option<u32>,
         preserve_rcx: bool,
         cached: &[Cached],
-        safe_snap: u64,
+        safe_snap: SafeSlots,
         p: Pos,
     ) {
         debug_assert!(!preserve_rcx || reg != "%rcx");
@@ -1703,9 +1739,49 @@ impl Gen {
     /// Marks local pointer slot `k` as holding 0 or a valid heap pointer on the current path.
     #[inline]
     fn mark_slot_safe(&mut self, k: u32) {
-        if k != UNUSED_SLOT && k & RAW == 0 && k < 64 {
-            self.safe_slots |= 1u64 << k;
+        if k != UNUSED_SLOT && k & RAW == 0 && k < SAFE_SLOTS_MAX {
+            self.safe_slots.set(k);
         }
+    }
+
+    /// Emits a jump to `hsc_apply_1` / `hsc_apply_2` (specialized fast entries) or generic
+    /// `hsc_apply` with `%ecx = nargs`.
+    fn emit_apply(&mut self, nargs: i64) {
+        match nargs {
+            1 => self.emit("jmp hsc_apply_1"),
+            2 => self.emit("jmp hsc_apply_2"),
+            n => {
+                let _ = writeln!(self.out, "    movl ${n}, %ecx");
+                self.emit("jmp hsc_apply");
+            }
+        }
+    }
+
+    /// Zeroes `count` contiguous 8-byte stack slots starting at `start_off(%rbp)` without
+    /// clobbering any general-purpose register.
+    fn emit_zero_slot_range(&mut self, start_off: i64, count: u32) {
+        if count <= 8 {
+            for i in 0..count as i64 {
+                let _ = writeln!(self.out, "    movq $0, {}(%rbp)", start_off + 8 * i);
+            }
+            return;
+        }
+        let lbl = self.label("zlp");
+        self.emit("pushq %rax");
+        self.emit("pushq %rcx");
+        if start_off == 0 {
+            self.emit("movq %rbp, %rax");
+        } else {
+            let _ = writeln!(self.out, "    leaq {start_off}(%rbp), %rax");
+        }
+        let _ = writeln!(self.out, "    movl ${count}, %ecx");
+        self.put_label(&lbl);
+        self.emit("movq $0, (%rax)");
+        self.emit("addq $8, %rax");
+        self.emit("decl %ecx");
+        let _ = writeln!(self.out, "    jnz {lbl}");
+        self.emit("popq %rcx");
+        self.emit("popq %rax");
     }
 
     /// Zeroes any local pointer slots not yet guaranteed initialized on this path, right before
@@ -1726,7 +1802,7 @@ impl Gen {
         let mut mask: u64 = if words == 64 { u64::MAX } else { (1u64 << words) - 1 };
         mask &= !((1u64 << raw) - 1);
         for k in (p.f.a + 1)..self.cur_nslots {
-            if self.safe_slots & (1u64 << k) == 0 {
+            if !self.safe_slots.get(k) {
                 let w = p.f.off(k) / 8;
                 mask &= !(1u64 << w);
             }
@@ -1748,17 +1824,23 @@ impl Gen {
     }
 
     fn zero_unsafe_slots(&mut self, p: Pos, mark_safe: bool) {
-        if self.cur_nslots > 64 {
+        if self.cur_nslots > SAFE_SLOTS_MAX {
             return;
         }
-        for k in (p.f.a + 1)..self.cur_nslots {
-            let bit = 1u64 << k;
-            if self.safe_slots & bit == 0 {
-                let _ = writeln!(self.out, "    movq $0, {}(%rbp)", p.slot_off(k));
-                if mark_safe {
-                    self.safe_slots |= bit;
-                }
+        let mut k = p.f.a + 1;
+        while k < self.cur_nslots {
+            if self.safe_slots.get(k) {
+                k += 1;
+                continue;
             }
+            let start = k;
+            while k < self.cur_nslots && !self.safe_slots.get(k) {
+                if mark_safe {
+                    self.safe_slots.set(k);
+                }
+                k += 1;
+            }
+            self.emit_zero_slot_range(p.slot_off(start), k - start);
         }
     }
 
@@ -1796,21 +1878,21 @@ impl Gen {
     /// Computes `safe_slots` at a non-inlined join label: `base_safe`, plus `params`, plus any
     /// boxed pointer slot cached at the join definition that is live in the join body (flushed
     /// before every non-inlined `Jump`).
-    fn join_safe_slots(&self, base_safe: u64, cached: &[Cached], id: u32, params: &[u32]) -> u64 {
+    fn join_safe_slots(&self, base_safe: SafeSlots, cached: &[Cached], id: u32, params: &[u32]) -> SafeSlots {
         let mut safe = base_safe;
         for &s in params {
-            if s != UNUSED_SLOT && s & RAW == 0 && s < 64 {
-                safe |= 1u64 << s;
+            if s != UNUSED_SLOT && s & RAW == 0 && s < SAFE_SLOTS_MAX {
+                safe.set(s);
             }
         }
         if let Some(uses) = self.join_uses.get(&id) {
             for c in cached {
                 if c.slot != UNUSED_SLOT
                     && c.slot & RAW == 0
-                    && c.slot < 64
+                    && c.slot < SAFE_SLOTS_MAX
                     && (uses.contains(&c.slot) || uses.contains(&ALL_LIVE))
                 {
-                    safe |= 1u64 << c.slot;
+                    safe.set(c.slot);
                 }
             }
         }
@@ -1909,8 +1991,7 @@ impl Gen {
                         let _ = writeln!(self.out, "    jmp {entry}");
                     }
                     None => {
-                        let _ = writeln!(self.out, "    movl ${n}, %ecx");
-                        self.emit("jmp hsc_apply");
+                        self.emit_apply(n as i64);
                     }
                 }
                 true
@@ -4257,7 +4338,7 @@ impl Gen {
                 let _ = writeln!(self.out, "    movq %rcx, {}(%rbp)", f.off(raw));
             }
         }
-        let mut pre_safe = 0u64;
+        let mut pre_safe = SafeSlots::EMPTY;
         let hoisted = self.loop_known_kinds.clone();
         let loop_reg_ptrs = self.self_reg_ptr_args.clone();
         if let Some(ll) = &loop_lbl {
@@ -4271,7 +4352,7 @@ impl Gen {
                         && loop_reg_ptrs.iter().any(|&(s, r, inv)| s == k && r == reg && !inv);
                     if !stay_in_reg {
                         let _ = writeln!(self.out, "    movq {reg}, {}(%rbp)", f.off(k));
-                        pre_safe |= 1u64 << k;
+                        pre_safe.set(k);
                     }
                 }
             }
@@ -4282,7 +4363,7 @@ impl Gen {
                     let bit = 1u64 << k;
                     if loop_written & bit == 0 {
                         let _ = writeln!(self.out, "    movq $0, {}(%rbp)", f.off(k));
-                        pre_safe |= bit;
+                        pre_safe.set(k);
                     }
                 }
             }
@@ -4306,7 +4387,7 @@ impl Gen {
                         let _ = writeln!(g.out, "    movq {}, {}(%rbp)", CACHE_REGS[i], f.off(raw));
                     }
                     for k in (f.a + 1)..nslots {
-                        if pre_safe & (1u64 << k) == 0 {
+                        if !pre_safe.get(k) {
                             let _ = writeln!(g.out, "    movq $0, {}(%rbp)", f.off(k));
                         }
                     }
@@ -4341,15 +4422,16 @@ impl Gen {
                 self.known_kind.insert(slot, KnownVal::Kind(kind));
             }
         }
-        // For frames with <= 64 pointer slots, local pointer slots are zeroed lazily right before
-        // GC-capable points (and on cold slow paths) instead of eagerly on every function entry.
-        if self.cur_nslots <= 64 {
+        // For frames with <= SAFE_SLOTS_MAX pointer slots, local pointer slots are zeroed lazily
+        // right before GC-capable points (and on cold slow paths) instead of eagerly on entry.
+        if self.cur_nslots <= SAFE_SLOTS_MAX {
             self.safe_slots = pre_safe;
         } else {
-            for k in (f.a + 1)..self.cur_nslots {
-                let _ = writeln!(self.out, "    movq $0, {}(%rbp)", p.slot_off(k));
+            let count = self.cur_nslots.saturating_sub(f.a + 1);
+            if count > 0 {
+                self.emit_zero_slot_range(p.slot_off(f.a + 1), count);
             }
-            self.safe_slots = u64::MAX;
+            self.safe_slots = SafeSlots::ALL;
         }
         // A worker's first `MAX_REG_RAW_ARGS` raw parameters arrive directly in `CACHE_REGS[0..]`
         // (`arg == 0`); any further ones arrive in stack argument slots and move to raw slots.
@@ -4838,17 +4920,17 @@ impl Gen {
     /// scrutinee returns, keeping the cache entries intact for argument moves.
     fn flush_live_raws(&mut self, p: Pos) {
         let live = self.live.last();
-        let mut newly_safe = 0u64;
+        let mut newly_safe = SafeSlots::EMPTY;
         for c in &mut self.cache {
             if c.dirty && live.is_none_or(|l| l.contains(&c.slot) || l.contains(&ALL_LIVE)) {
                 let _ = writeln!(self.out, "    movq {}, {}(%rbp)", c.reg, p.slot_off(c.slot));
-                if c.slot != UNUSED_SLOT && c.slot & RAW == 0 && c.slot < 64 {
-                    newly_safe |= 1u64 << c.slot;
+                if c.slot != UNUSED_SLOT && c.slot & RAW == 0 && c.slot < SAFE_SLOTS_MAX {
+                    newly_safe.set(c.slot);
                 }
                 c.dirty = false;
             }
         }
-        self.safe_slots |= newly_safe;
+        self.safe_slots.union_assign(newly_safe);
     }
 
     /// A cache register for a new value, none of `avoid`: a free one, or an evicted entry (preferring
@@ -6461,7 +6543,7 @@ impl Gen {
                 join_defs.push((id, l, params, code));
             }
         }
-        let emit_joins = |g: &mut Self, safe_snap: u64| {
+        let emit_joins = |g: &mut Self, safe_snap: SafeSlots| {
             for (id, l, params, code) in join_defs.into_iter().rev() {
                 g.put_label(&l);
                 g.cache.clear();
@@ -9100,9 +9182,34 @@ impl Gen {
                         self.fast_done = None;
                         if fast {
                             let prim_out_kind = if !raw_binder {
-                                if is_ptr_eq_prim(name) {
+                                if is_ptr_eq_prim(name)
+                                    || matches!(
+                                        name.as_str(),
+                                        "eqAddr#"
+                                            | "neAddr#"
+                                            | "ltAddr#"
+                                            | "leAddr#"
+                                            | "gtAddr#"
+                                            | "geAddr#"
+                                            | "minusAddr#"
+                                            | "addr2Int#"
+                                            | "sizeofByteArray#"
+                                            | "sizeofMutableByteArray#"
+                                            | "sizeofArray#"
+                                            | "sizeofMutableArray#"
+                                            | "sizeofSmallArray#"
+                                            | "sizeofSmallMutableArray#"
+                                    )
+                                {
                                     Some(INT)
-                                } else if name == "plusAddr#" {
+                                } else if matches!(
+                                    name.as_str(),
+                                    "plusAddr#"
+                                        | "nullAddr#"
+                                        | "int2Addr#"
+                                        | "byteArrayContents#"
+                                        | "mutableByteArrayContents#"
+                                ) {
                                     Some(ADDR)
                                 } else if let Some(op) = name.strip_prefix("index").and_then(bytes_elem_ops) {
                                     Some(op.val_kind)
@@ -10686,8 +10793,7 @@ impl Gen {
         self.emit("movq %rdx, 8(%rbp)");
         self.emit("subq $8, %rbp");
         self.emit("movq %r8, (%rbp)");
-        self.emit("movl $1, %ecx");
-        self.emit("jmp hsc_apply");
+        self.emit_apply(1);
     }
 
     /// A primitive: its arguments are copied into the machine's argument buffer (which the collector
@@ -11063,7 +11169,7 @@ impl Gen {
         if self.raw_dest.is_none() && self.mutvar_fast_path(name, args, p, slow) {
             return true;
         }
-        if self.raw_dest.is_none() && self.addr_touch_fast_path(name, args, p, slow) {
+        if self.addr_touch_fast_path(name, args, p, slow) {
             return true;
         }
         if self.bytes_fast_path(name, args, p, slow) {
@@ -11882,8 +11988,7 @@ impl Gen {
                     let _ = writeln!(self.out, "    jmp {entry}");
                 }
                 None => {
-                    let _ = writeln!(self.out, "    movl ${stack_n}, %ecx");
-                    self.emit("jmp hsc_apply");
+                    self.emit_apply(stack_n);
                 }
             }
             return;
@@ -11989,8 +12094,7 @@ impl Gen {
                             let _ = writeln!(self.out, "    jmp {entry}");
                         }
                         None => {
-                            let _ = writeln!(self.out, "    movl ${stack_n}, %ecx");
-                            self.emit("jmp hsc_apply");
+                            self.emit_apply(stack_n);
                         }
                     }
                     return;
@@ -12091,8 +12195,7 @@ impl Gen {
         if let Some((entry, _, _)) = direct {
             let _ = writeln!(self.out, "    jmp {entry}");
         } else {
-            let _ = writeln!(self.out, "    movl ${stack_n}, %ecx");
-            self.emit("jmp hsc_apply");
+            self.emit_apply(stack_n);
         }
     }
 
@@ -12293,10 +12396,28 @@ impl Gen {
         }
     }
 
-    /// `readMutVar#` and `writeMutVar#` on an evaluated `MutVar#` (a REF cell), inline: the read
-    /// answers the state pair `(,) [state, contents]`, the write stores the contents and answers
-    /// `()`. Otherwise control goes to `slow`.
+    /// `newMutVar#`, `readMutVar#`, and `writeMutVar#` inline: `newMutVar#` fuses the REF cell and
+    /// state pair into one 5-word allocation; `readMutVar#` / `writeMutVar#` operate on an
+    /// evaluated `MutVar#` (a REF cell), otherwise falling back to `slow`.
     fn mutvar_fast_path(&mut self, name: &str, args: &[Atom], p: Pos, slow: &str) -> bool {
+        if name == "newMutVar#" && args.len() == 2 {
+            if is_raw(&args[0]) || matches!(&args[0], Atom::Lit(l) if !is_static_slit(l)) {
+                return false;
+            }
+            let pair = self.con_id("Builtin.(,)");
+            self.alloc(5, p);
+            self.emit("movq %rax, %r14");
+            self.load(&args[0], p, "%rcx");
+            self.emit(&format!("movq ${}, (%r14)", header(REF, 1, 0)));
+            self.emit("movq %rcx, 8(%r14)");
+            self.emit(&format!("movabsq ${}, %rcx", header(CON, 2, pair as u64)));
+            self.emit("movq %rcx, 16(%r14)");
+            self.emit("movq $0, 24(%r14)");
+            self.emit("movq %r14, 32(%r14)");
+            self.emit("addq $16, %r14");
+            self.fast_ret(p);
+            return true;
+        }
         let read = match (name, args.len()) {
             ("readMutVar#", 2) => true,
             ("writeMutVar#", 3) => false,
@@ -12333,13 +12454,195 @@ impl Gen {
         true
     }
 
-    /// Inline `touch#` (no-op returning static `Builtin.()`) and `plusAddr#` (allocating a
-    /// 3-word `ADDR` cell `(base, off + n)`).
+    /// Stores a raw `Int#` result in `%rcx` into `self.raw_dest` (or boxes it into `%r14` via
+    /// `box_int_rcx`) and returns via `fast_ret`.
+    fn finish_int_rcx(&mut self, p: Pos) {
+        if let Some(dest) = self.raw_dest {
+            if !self.fast_slow_used {
+                self.evict_slot(dest);
+                let reg = self.fresh_reg(p, &[]);
+                self.emit(&format!("movq %rcx, {reg}"));
+                self.fast_raw_reg = Some(reg);
+            } else {
+                let reg = CACHE_REGS
+                    .iter()
+                    .copied()
+                    .find(|r| !self.cache.iter().any(|c| c.reg == *r && !same_cache_slot(c.slot, dest)));
+                if let Some(reg) = reg {
+                    self.emit(&format!("movq %rcx, {reg}"));
+                    self.fast_raw_reg = Some(reg);
+                } else {
+                    let _ = writeln!(self.out, "    movq %rcx, {}", p.slot(dest));
+                }
+            }
+        } else {
+            self.box_int_rcx(p);
+        }
+        self.fast_ret(p);
+    }
+
+    /// Checks that boxed argument `a` has heap object kind `kind`, branching to `slow` otherwise.
+    fn emit_fast_kind_check(&mut self, a: &Atom, kind: u8, p: Pos, slow: &str) {
+        if is_raw(a)
+            || matches!(a, Atom::Lit(_))
+            || matches!(a, Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(kind)))
+        {
+            return;
+        }
+        self.load(a, p, "%rax");
+        self.emit(&format!("cmpb ${kind}, (%rax)"));
+        self.emit(&format!("jne {slow}"));
+        self.fast_slow_used = true;
+        if let Atom::Slot(s) = *a {
+            if s != 0
+                && s & RAW == 0
+                && !matches!(self.known_kind.get(&s), Some(KnownVal::StaticCon(_)))
+                && !self.fast_checked_slots.iter().any(|&(cs, _)| cs == s)
+            {
+                self.fast_checked_slots.push((s, kind));
+            }
+        }
+    }
+
+    /// Resolves an `Addr#` atom (static literal or checked `ADDR` cell) to its effective raw
+    /// address in `%rax`, clobbering `%rcx` (and preserving `%rdx`).
+    fn emit_load_resolved_addr_rax(&mut self, a: &Atom, p: Pos) {
+        if let Atom::Lit(SLit::Addr(s)) = a {
+            let mut bytes = addr_literal_bytes(s);
+            bytes.push(0);
+            let t = self.string_label(&bytes);
+            self.emit(&format!("leaq {t}(%rip), %rax"));
+        } else {
+            self.load(a, p, "%rax");
+            self.emit_resolve_addr_rax();
+        }
+    }
+
+    /// Static 3-word `nullAddr#` (`ADDR` cell with `base = 0, off = 0`) in `.data.rel.ro`.
+    fn static_null_addr(&mut self) -> String {
+        if let Some(lbl) = &self.static_null_addr {
+            return lbl.clone();
+        }
+        let lbl = self.label("nulladdr");
+        self.rel_cons.push((
+            lbl.clone(),
+            StaticConHdr::Raw(header(ADDR, 2, 0)),
+            vec!["0".into(), "0".into()],
+        ));
+        self.static_null_addr = Some(lbl.clone());
+        lbl
+    }
+
+    /// Inline `Addr#`, `ByteArray#`, `Array#`, `SmallArray#`, `touch#`, and `seq#` primops.
     fn addr_touch_fast_path(&mut self, name: &str, args: &[Atom], p: Pos, slow: &str) -> bool {
+        // Int#-returning primops (support both `raw_dest.is_some()` and boxed destinations).
+        let addr_cmp = match name {
+            "eqAddr#" => Some("e"),
+            "neAddr#" => Some("ne"),
+            "ltAddr#" => Some("b"),
+            "leAddr#" => Some("be"),
+            "gtAddr#" => Some("a"),
+            "geAddr#" => Some("ae"),
+            _ => None,
+        };
+        if let Some(cc) = addr_cmp {
+            if args.len() != 2
+                || args.iter().any(|a| is_raw(a) || matches!(a, Atom::Lit(l) if !matches!(l, SLit::Addr(_))))
+            {
+                return false;
+            }
+            for a in args {
+                if !matches!(a, Atom::Lit(SLit::Addr(_))) {
+                    self.emit_fast_kind_check(a, ADDR, p, slow);
+                }
+            }
+            self.emit_load_resolved_addr_rax(&args[0], p);
+            self.emit("movq %rax, %rdx");
+            self.emit_load_resolved_addr_rax(&args[1], p);
+            self.emit("cmpq %rax, %rdx");
+            if self.raw_dest.is_some() {
+                self.emit(&format!("set{cc} %cl"));
+                self.emit("movzbl %cl, %ecx");
+                self.finish_int_rcx(p);
+            } else {
+                let (zero, one) = self.bool_cells();
+                self.emit(&format!("leaq {zero}(%rip), %r14"));
+                self.emit(&format!("leaq {one}(%rip), %rax"));
+                self.emit(&format!("cmov{cc}q %rax, %r14"));
+                self.fast_ret(p);
+            }
+            return true;
+        }
+        if name == "minusAddr#" && args.len() == 2 {
+            if args.iter().any(|a| is_raw(a) || matches!(a, Atom::Lit(l) if !matches!(l, SLit::Addr(_)))) {
+                return false;
+            }
+            for a in args {
+                if !matches!(a, Atom::Lit(SLit::Addr(_))) {
+                    self.emit_fast_kind_check(a, ADDR, p, slow);
+                }
+            }
+            self.emit_load_resolved_addr_rax(&args[0], p);
+            self.emit("movq %rax, %rdx");
+            self.emit_load_resolved_addr_rax(&args[1], p);
+            self.emit("movq %rdx, %rcx");
+            self.emit("subq %rax, %rcx");
+            self.finish_int_rcx(p);
+            return true;
+        }
+        if name == "addr2Int#" && args.len() == 1 {
+            if is_raw(&args[0]) || matches!(&args[0], Atom::Lit(l) if !matches!(l, SLit::Addr(_))) {
+                return false;
+            }
+            if !matches!(args[0], Atom::Lit(SLit::Addr(_))) {
+                self.emit_fast_kind_check(&args[0], ADDR, p, slow);
+            }
+            self.emit_load_resolved_addr_rax(&args[0], p);
+            self.emit("movq %rax, %rcx");
+            self.finish_int_rcx(p);
+            return true;
+        }
+        if matches!(name, "sizeofByteArray#" | "sizeofMutableByteArray#") && args.len() == 1 {
+            if is_raw(&args[0]) || matches!(args[0], Atom::Lit(_)) {
+                return false;
+            }
+            self.emit_fast_kind_check(&args[0], BYTES, p, slow);
+            self.load(&args[0], p, "%rax");
+            self.emit("movq (%rax), %rcx");
+            self.emit("shrq $32, %rcx");
+            self.finish_int_rcx(p);
+            return true;
+        }
+        if matches!(
+            name,
+            "sizeofArray#" | "sizeofMutableArray#" | "sizeofSmallArray#" | "sizeofSmallMutableArray#"
+        ) && args.len() == 1
+        {
+            if is_raw(&args[0]) || matches!(args[0], Atom::Lit(_)) {
+                return false;
+            }
+            self.emit_fast_kind_check(&args[0], ARRAY, p, slow);
+            self.load(&args[0], p, "%rax");
+            self.emit("movl (%rax), %ecx");
+            self.emit("shrl $8, %ecx");
+            self.finish_int_rcx(p);
+            return true;
+        }
+
+        // Remaining primops return boxed pointers (`()`, `Addr#`, `(# s, v #)`, or WHNF element).
+        if self.raw_dest.is_some() {
+            return false;
+        }
         if name == "touch#" && args.len() == 2 {
             let unit = self.con_id("Builtin.()");
             let cell = self.nullary_con(unit);
             self.emit(&format!("leaq {cell}(%rip), %r14"));
+            self.fast_ret(p);
+            return true;
+        }
+        if name == "nullAddr#" && args.is_empty() {
+            let lbl = self.static_null_addr();
+            self.emit(&format!("leaq {lbl}(%rip), %r14"));
             self.fast_ret(p);
             return true;
         }
@@ -12351,34 +12654,10 @@ impl Gen {
             {
                 return false;
             }
-            if !base_lit_addr && !matches!(&args[0], Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(ADDR))) {
-                self.load(&args[0], p, "%rax");
-                self.emit(&format!("cmpb ${ADDR}, (%rax)"));
-                self.emit(&format!("jne {slow}"));
-                self.fast_slow_used = true;
-                if let Atom::Slot(s) = args[0] {
-                    if s != 0 && s & RAW == 0 && !matches!(self.known_kind.get(&s), Some(KnownVal::StaticCon(_))) {
-                        self.fast_checked_slots.push((s, ADDR));
-                    }
-                }
+            if !base_lit_addr {
+                self.emit_fast_kind_check(&args[0], ADDR, p, slow);
             }
-            if !is_raw(&args[1])
-                && !matches!(args[1], Atom::Lit(_))
-                && !matches!(&args[1], Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(INT)))
-            {
-                self.load(&args[1], p, "%rax");
-                self.emit(&format!("cmpb ${INT}, (%rax)"));
-                self.emit(&format!("jne {slow}"));
-                self.fast_slow_used = true;
-                if let Atom::Slot(s) = args[1] {
-                    if s != 0 && s & RAW == 0
-                        && !matches!(self.known_kind.get(&s), Some(KnownVal::StaticCon(_)))
-                        && !self.fast_checked_slots.iter().any(|&(cs, _)| cs == s)
-                    {
-                        self.fast_checked_slots.push((s, INT));
-                    }
-                }
-            }
+            self.emit_fast_kind_check(&args[1], INT, p, slow);
             // Allocate first: GC may move `args[0]` and its `base` pointer.
             self.alloc(3, p);
             self.emit("movq %rax, %r14");
@@ -12389,6 +12668,153 @@ impl Gen {
             self.emit(&format!("movq ${}, (%r14)", header(ADDR, 2, 0)));
             self.emit("movq %rcx, 8(%r14)");
             self.emit("movq %rdx, 16(%r14)");
+            self.fast_ret(p);
+            return true;
+        }
+        if name == "int2Addr#" && args.len() == 1 {
+            if matches!(&args[0], Atom::Lit(l) if !matches!(l, SLit::Int(_))) {
+                return false;
+            }
+            self.emit_fast_kind_check(&args[0], INT, p, slow);
+            self.alloc(3, p);
+            self.emit("movq %rax, %r14");
+            self.operand(&args[0], p, "%rcx");
+            self.emit(&format!("movq ${}, (%r14)", header(ADDR, 2, 0)));
+            self.emit("movq $0, 8(%r14)");
+            self.emit("movq %rcx, 16(%r14)");
+            self.fast_ret(p);
+            return true;
+        }
+        if matches!(name, "byteArrayContents#" | "mutableByteArrayContents#") && args.len() == 1 {
+            if is_raw(&args[0]) || matches!(args[0], Atom::Lit(_)) {
+                return false;
+            }
+            self.emit_fast_kind_check(&args[0], BYTES, p, slow);
+            self.alloc(3, p);
+            self.emit("movq %rax, %r14");
+            self.load(&args[0], p, "%rcx");
+            self.emit(&format!("movq ${}, (%r14)", header(ADDR, 2, 0)));
+            self.emit("movq %rcx, 8(%r14)");
+            self.emit("movq $0, 16(%r14)");
+            self.fast_ret(p);
+            return true;
+        }
+        if matches!(
+            name,
+            "unsafeFreezeByteArray#"
+                | "unsafeThawByteArray#"
+                | "unsafeFreezeArray#"
+                | "unsafeThawArray#"
+                | "unsafeFreezeSmallArray#"
+                | "unsafeThawSmallArray#"
+        ) && args.len() == 2
+        {
+            if is_raw(&args[0]) || matches!(args[0], Atom::Lit(_)) {
+                return false;
+            }
+            let kind = if name.contains("ByteArray") { BYTES } else { ARRAY };
+            self.emit_fast_kind_check(&args[0], kind, p, slow);
+            let pair = self.con_id("Builtin.(,)");
+            self.alloc(3, p);
+            self.emit("movq %rax, %r14");
+            self.emit(&format!("movabsq ${}, %rcx", header(CON, 2, pair as u64)));
+            self.emit("movq %rcx, (%r14)");
+            self.emit("movq $0, 8(%r14)");
+            self.load(&args[0], p, "%rcx");
+            self.emit("movq %rcx, 16(%r14)");
+            self.fast_ret(p);
+            return true;
+        }
+        if name == "seq#" && args.len() == 2 {
+            if is_raw(&args[0]) || matches!(&args[0], Atom::Lit(l) if !is_static_slit(l)) {
+                return false;
+            }
+            let already_whnf = matches!(args[0], Atom::Lit(_))
+                || matches!(&args[0], Atom::Slot(s) if self.known_kind.contains_key(s));
+            if !already_whnf {
+                self.load(&args[0], p, "%rax");
+                self.emit("testq %rax, %rax");
+                self.emit(&format!("jz {slow}"));
+                self.emit("movzbl (%rax), %ecx");
+                self.emit(&format!("subb ${THUNK}, %cl"));
+                self.emit("cmpb $1, %cl");
+                self.emit(&format!("jbe {slow}"));
+                self.fast_slow_used = true;
+            }
+            let pair = self.con_id("Builtin.(,)");
+            self.alloc(3, p);
+            self.emit("movq %rax, %r14");
+            self.emit(&format!("movabsq ${}, %rcx", header(CON, 2, pair as u64)));
+            self.emit("movq %rcx, (%r14)");
+            self.emit("movq $0, 8(%r14)");
+            self.load(&args[0], p, "%rcx");
+            self.emit("movq %rcx, 16(%r14)");
+            self.fast_ret(p);
+            return true;
+        }
+        if matches!(name, "indexArray#" | "indexSmallArray#") && args.len() == 2 {
+            if is_raw(&args[0])
+                || matches!(args[0], Atom::Lit(_))
+                || matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_)))
+            {
+                return false;
+            }
+            self.emit_fast_kind_check(&args[0], ARRAY, p, slow);
+            self.emit_fast_kind_check(&args[1], INT, p, slow);
+            self.operand(&args[1], p, "%rdx");
+            self.load(&args[0], p, "%rax");
+            self.emit("movq 8(%rax,%rdx,8), %r14");
+            self.emit("testq %r14, %r14");
+            self.emit(&format!("jz {slow}"));
+            self.emit("movzbl (%r14), %eax");
+            self.emit(&format!("subb ${THUNK}, %al"));
+            self.emit("cmpb $1, %al");
+            self.emit(&format!("jbe {slow}"));
+            self.fast_slow_used = true;
+            self.fast_ret(p);
+            return true;
+        }
+        if matches!(name, "readArray#" | "readSmallArray#") && args.len() == 3 {
+            if is_raw(&args[0])
+                || matches!(args[0], Atom::Lit(_))
+                || matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_)))
+            {
+                return false;
+            }
+            self.emit_fast_kind_check(&args[0], ARRAY, p, slow);
+            self.emit_fast_kind_check(&args[1], INT, p, slow);
+            let pair = self.con_id("Builtin.(,)");
+            self.alloc(3, p);
+            self.emit("movq %rax, %r14");
+            self.operand(&args[1], p, "%rdx");
+            self.load(&args[0], p, "%rax");
+            self.emit("movq 8(%rax,%rdx,8), %rcx");
+            self.emit(&format!("movabsq ${}, %rdx", header(CON, 2, pair as u64)));
+            self.emit("movq %rdx, (%r14)");
+            self.emit("movq $0, 8(%r14)");
+            self.emit("movq %rcx, 16(%r14)");
+            self.fast_ret(p);
+            return true;
+        }
+        if matches!(name, "writeArray#" | "writeSmallArray#") && args.len() == 4 {
+            if is_raw(&args[0])
+                || matches!(args[0], Atom::Lit(_))
+                || matches!(&args[1], Atom::Lit(l) if !matches!(l, SLit::Int(_)))
+                || is_raw(&args[2])
+                || matches!(&args[2], Atom::Lit(l) if !is_static_slit(l))
+            {
+                return false;
+            }
+            self.emit_fast_kind_check(&args[0], ARRAY, p, slow);
+            self.emit_fast_kind_check(&args[1], INT, p, slow);
+            self.operand(&args[1], p, "%rdx");
+            self.load(&args[0], p, "%rax");
+            self.load(&args[2], p, "%rcx");
+            self.emit("movq %rcx, 8(%rax,%rdx,8)");
+            self.write_barrier("%rax", "%rcx");
+            let unit = self.con_id("Builtin.()");
+            let cell = self.nullary_con(unit);
+            self.emit(&format!("leaq {cell}(%rip), %r14"));
             self.fast_ret(p);
             return true;
         }
@@ -12531,6 +12957,32 @@ impl Gen {
             self.emit("shlq $4, %rcx");
             self.emit("leaq hsc_intlike(%rip), %r14");
             self.emit("addq %rcx, %r14");
+            self.fast_ret(p);
+            return true;
+        }
+        if access == "read" && op.width == 1 && (op.val_kind == CHAR || op.val_kind == INT) {
+            // 1-byte read uses static `hsc_charlike`/`hsc_intlike`, allocating only the 3-word pair.
+            let pair = self.con_id("Builtin.(,)");
+            self.alloc(3, p);
+            self.emit("movq %rax, %r14");
+            element(self);
+            op.emit_load(self, "%rdx", "%rcx");
+            if op.val_kind == CHAR {
+                self.uses_charlike = true;
+                self.emit("shlq $4, %rcx");
+                self.emit("leaq hsc_charlike(%rip), %rax");
+                self.emit("addq %rcx, %rax");
+            } else {
+                self.uses_intlike = true;
+                self.emit(&format!("addq ${}, %rcx", -INTLIKE_LO));
+                self.emit("shlq $4, %rcx");
+                self.emit("leaq hsc_intlike(%rip), %rax");
+                self.emit("addq %rcx, %rax");
+            }
+            self.emit(&format!("movabsq ${}, %rcx", header(CON, 2, pair as u64)));
+            self.emit("movq %rcx, (%r14)");
+            self.emit("movq $0, 8(%r14)");
+            self.emit("movq %rax, 16(%r14)");
             self.fast_ret(p);
             return true;
         }
@@ -12848,7 +13300,7 @@ impl Gen {
         dead.sort_unstable();
         dead.dedup();
         for k in dead {
-            if self.cur_nslots <= 64 && k > p.f.a && (self.safe_slots & (1u64 << k)) == 0 {
+            if self.cur_nslots <= SAFE_SLOTS_MAX && k > p.f.a && !self.safe_slots.get(k) {
                 self.evict_slot(k);
                 self.known_kind.remove(&k);
                 continue;
@@ -13813,7 +14265,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
 }
 
 const INTLIKE_LO: i64 = -128;
-const INTLIKE_HI: i64 = 255;
+const INTLIKE_HI: i64 = 1023;
 const INTLIKE_LEN: u64 = (INTLIKE_HI - INTLIKE_LO + 1) as u64;
 
 /// Generates the standalone runtime assembly (`RUNTIME_ASM` + `main` + `hsc_charlike` + `hsc_intlike`),
@@ -14332,6 +14784,8 @@ const RUNTIME_ASM: &str = r#"
     .globl hsc_eval
     .globl hsc_enter_thunk
     .globl hsc_apply
+    .globl hsc_apply_1
+    .globl hsc_apply_2
     .globl hsc_raise_pending
     .globl hsc_mask_ret
     .globl hsc_upd_ret
@@ -14405,13 +14859,14 @@ hsc_eval:
 hsc_enter_thunk:
     cmpl $0, 4(%r14)
     jne .Leval_loop
+    movq 8(%r14), %rdx
     movl 192(%rbx), %eax
     movl %eax, 4(%r14)
     subq $16, %rbp
     leaq hsc_upd_ret(%rip), %rcx
     movq %rcx, (%rbp)
     movq %r14, 8(%rbp)
-    jmp *8(%r14)
+    jmp *%rdx
 .Leval_loop:
     movq %r14, 40(%rbx)
     movq %r12, 0(%rbx)
@@ -14435,6 +14890,7 @@ hsc_enter_thunk:
     .quad 2, 1
 hsc_upd_ret:
     movq 8(%rbp), %rcx
+    movq 16(%rbp), %rdx
     movb $9, (%rcx)
     movq %r14, 8(%rcx)
     movq %rcx, %rax
@@ -14442,7 +14898,7 @@ hsc_upd_ret:
     cmpq 208(%rbx), %rax
     jae .Lupd_old
     addq $16, %rbp
-    jmp *(%rbp)
+    jmp *%rdx
 .Lupd_old:
     movq %rcx, %rax
     movq %r14, %rcx
@@ -14450,10 +14906,119 @@ hsc_upd_ret:
     addq $16, %rbp
     jmp *(%rbp)
 
+    .p2align 4
+hsc_apply_1:
+    movq (%r14), %rax
+    cmpb $6, %al
+    jne .Lap1_not_fun
+    shrq $32, %rax
+    cmpq $1, %rax
+    jne .Lap1_under
+    jmp *8(%r14)
+.Lap1_under:
+    leaq 24(%r12), %r9
+    cmpq %r13, %r9
+    ja .Lap1_slow
+    movabsq $0x100000207, %rdx
+    movq %rdx, (%r12)
+    movq %r14, 8(%r12)
+    movq (%rbp), %rax
+    movq %rax, 16(%r12)
+    addq $8, %rbp
+    movq %r12, %r14
+    movq %r9, %r12
+    jmp *(%rbp)
+.Lap1_not_fun:
+    cmpb $7, %al
+    je .Lap1_pap
+    cmpb $8, %al
+    je .Lap1_eval
+    cmpb $9, %al
+    je .Lap1_ind
+.Lap1_slow:
+    movl $1, %ecx
+    jmp .Lap_slow
+.Lap1_ind:
+    movq 8(%r14), %r14
+    jmp hsc_apply_1
+.Lap1_eval:
+    subq $16, %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq $1, 8(%rbp)
+    jmp hsc_enter_thunk
+.Lap1_pap:
+    movl $1, %ecx
+    jmp .Lap_pap
+
+    .p2align 4
+hsc_apply_2:
+    movq (%r14), %rax
+    cmpb $6, %al
+    jne .Lap2_not_fun
+    shrq $32, %rax
+    cmpq $2, %rax
+    jne .Lap2_arity
+    jmp *8(%r14)
+.Lap2_arity:
+    ja .Lap2_under
+    movq 8(%r14), %rdx
+    subq $16, %rbp
+    movq 16(%rbp), %r9
+    movq %r9, (%rbp)
+    leaq hsc_apply_ret(%rip), %r9
+    movq %r9, 8(%rbp)
+    movq $1, 16(%rbp)
+    jmp *%rdx
+.Lap2_under:
+    leaq 32(%r12), %r9
+    cmpq %r13, %r9
+    ja .Lap2_slow
+    movabsq $0x200000307, %rdx
+    movq %rdx, (%r12)
+    movq %r14, 8(%r12)
+    movq (%rbp), %rax
+    movq 8(%rbp), %rdx
+    movq %rax, 16(%r12)
+    movq %rdx, 24(%r12)
+    addq $16, %rbp
+    movq %r12, %r14
+    movq %r9, %r12
+    jmp *(%rbp)
+.Lap2_not_fun:
+    cmpb $7, %al
+    je .Lap2_pap
+    cmpb $8, %al
+    je .Lap2_eval
+    cmpb $9, %al
+    je .Lap2_ind
+.Lap2_slow:
+    movl $2, %ecx
+    jmp .Lap_slow
+.Lap2_ind:
+    movq 8(%r14), %r14
+    jmp hsc_apply_2
+.Lap2_eval:
+    subq $16, %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq $2, 8(%rbp)
+    jmp hsc_enter_thunk
+.Lap2_pap:
+    movl $2, %ecx
+    jmp .Lap_pap
+
+    .p2align 4
 hsc_apply:
     movq (%r14), %rax
     cmpb $6, %al
     jne .Lap_not_fun
+    shrq $32, %rax
+    cmpq %rcx, %rax
+    jne .Lap_arity
+    jmp *8(%r14)
+.Lap_fun_after_pap:
+    movq (%r14), %rax
     shrq $32, %rax
     cmpq %rcx, %rax
     jne .Lap_arity
@@ -14472,14 +15037,28 @@ hsc_apply:
     # apply frame [hsc_apply_ret][count] holds the rest, which stay where they are.
     subq $16, %rbp
     cmpq $1, %rax
-    jne .Lap_over_multi
+    jne .Lap_over_not1
+    movq 8(%r14), %rdx
     movq 16(%rbp), %r9
     movq %r9, (%rbp)
     leaq hsc_apply_ret(%rip), %r9
     movq %r9, 8(%rbp)
     decq %rcx
     movq %rcx, 16(%rbp)
-    jmp *8(%r14)
+    jmp *%rdx
+.Lap_over_not1:
+    cmpq $2, %rax
+    jne .Lap_over_multi
+    movq 8(%r14), %rdx
+    movq 16(%rbp), %r8
+    movq 24(%rbp), %r9
+    movq %r8, (%rbp)
+    movq %r9, 8(%rbp)
+    leaq hsc_apply_ret(%rip), %r9
+    movq %r9, 16(%rbp)
+    subq $2, %rcx
+    movq %rcx, 24(%rbp)
+    jmp *%rdx
 .Lap_over_multi:
     xorl %r8d, %r8d
 .Lap_over_copy:
@@ -14499,7 +15078,7 @@ hsc_apply:
     # Under-application (arity rax > rcx): allocate a PAP object inline when heap room permits,
     # falling back to hsc_apply_slow on GC or extreme argument counts.
     cmpq $1, %rcx
-    jne .Lap_under_multi
+    jne .Lap_under_not1
     leaq 24(%r12), %r9
     cmpq %r13, %r9
     ja .Lap_slow
@@ -14509,6 +15088,23 @@ hsc_apply:
     movq (%rbp), %rax
     movq %rax, 16(%r12)
     addq $8, %rbp
+    movq %r12, %r14
+    movq %r9, %r12
+    jmp *(%rbp)
+.Lap_under_not1:
+    cmpq $2, %rcx
+    jne .Lap_under_multi
+    leaq 32(%r12), %r9
+    cmpq %r13, %r9
+    ja .Lap_slow
+    movabsq $0x200000307, %rdx
+    movq %rdx, (%r12)
+    movq %r14, 8(%r12)
+    movq (%rbp), %rax
+    movq 8(%rbp), %rdx
+    movq %rax, 16(%r12)
+    movq %rdx, 24(%r12)
+    addq $16, %rbp
     movq %r12, %r14
     movq %r9, %r12
     jmp *(%rbp)
@@ -14540,17 +15136,41 @@ hsc_apply:
     movq %r9, %r12
     jmp *(%rbp)
 .Lap_pap:
-    # A partial application: its held arguments go below the new ones, and its function is
-    # applied to all of them.
+    # A partial application: its held arguments go below the new ones, and its function (always a
+    # FUN) is applied to all of them directly via `.Lap_fun_after_pap`.
     shrq $32, %rax
     cmpq $1, %rax
-    jne .Lap_pap_multi
+    jne .Lap_pap_not1
     subq $8, %rbp
     movq 16(%r14), %r9
     movq %r9, (%rbp)
     incq %rcx
     movq 8(%r14), %r14
-    jmp hsc_apply
+    jmp .Lap_fun_after_pap
+.Lap_pap_not1:
+    cmpq $2, %rax
+    jne .Lap_pap_not2
+    subq $16, %rbp
+    movq 16(%r14), %r8
+    movq 24(%r14), %r9
+    movq %r8, (%rbp)
+    movq %r9, 8(%rbp)
+    addq $2, %rcx
+    movq 8(%r14), %r14
+    jmp .Lap_fun_after_pap
+.Lap_pap_not2:
+    cmpq $3, %rax
+    jne .Lap_pap_multi
+    subq $24, %rbp
+    movq 16(%r14), %r8
+    movq 24(%r14), %r9
+    movq 32(%r14), %rdx
+    movq %r8, (%rbp)
+    movq %r9, 8(%rbp)
+    movq %rdx, 16(%rbp)
+    addq $3, %rcx
+    movq 8(%r14), %r14
+    jmp .Lap_fun_after_pap
 .Lap_pap_multi:
     leaq (,%rax,8), %r8
     subq %r8, %rbp
@@ -14565,7 +15185,7 @@ hsc_apply:
 .Lap_pap_done:
     addq %rax, %rcx
     movq 8(%r14), %r14
-    jmp hsc_apply
+    jmp .Lap_fun_after_pap
 .Lap_ind:
     movq 8(%r14), %r14
     jmp hsc_apply
@@ -14949,7 +15569,12 @@ mod known_global_call_tests {
             gen.known_globals.push((arity, ".Lknown_entry".into(), true, None));
             let args = vec![Atom::Lit(SLit::Int(7)); nargs];
             gen.expr(&SExpr::App(func, args), position(Mode::Tail));
-            assert!(gen.out.ends_with("    jmp hsc_apply\n"));
+            let expected = match nargs {
+                1 => "    jmp hsc_apply_1\n",
+                2 => "    jmp hsc_apply_2\n",
+                _ => "    jmp hsc_apply\n",
+            };
+            assert!(gen.out.ends_with(expected), "nargs={nargs}, out={}", gen.out);
         }
     }
 
