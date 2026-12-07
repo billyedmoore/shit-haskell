@@ -59,7 +59,94 @@ const UNBOUND_PREFIX: &str = "%unbound";
 /// The class `Typeable`, whose instances the compiler builds.
 pub const TYPEABLE_CLASS: &str = "GHC.Internal.Data.Typeable.Internal.Typeable";
 
+/// The class `HasField` (`GHC.Records`), whose instances the compiler builds for record fields.
+pub const HAS_FIELD_CLASS: &str = "GHC.Internal.Records.HasField";
+
 impl Checker {
+    /// Automatic evidence for `HasField "field" (T args) a` when `T` is a data/newtype with a
+    /// record field labelled `field`. Returns `Ok(None)` if `r` is not yet known or does not have
+    /// such a field (allowing manual `HasField` instances or deferral).
+    fn has_field_evidence(&mut self, pred: &Pred) -> TR<Option<Core>> {
+        if pred.class != HAS_FIELD_CLASS || pred.args.len() != 3 {
+            return Ok(None);
+        }
+        let x = self.normalize(&self.metas.zonk(&pred.args[0]));
+        let label = match &x {
+            Ty::Con(c) if c.starts_with("#\"") => {
+                c[1..].trim_matches('"').replace("\\\"", "\"").replace("\\\\", "\\")
+            }
+            _ => return Ok(None),
+        };
+        let r = self.normalize(&self.metas.zonk(&pred.args[1]));
+        let tycon = match r.split_apps().0 {
+            Ty::Con(c) => c.clone(),
+            _ => return Ok(None),
+        };
+        let con_names: Vec<String> = match self.env.tycons.get(&tycon) {
+            Some(tc) => tc.cons.clone(),
+            None => return Ok(None),
+        };
+        let mut matching: Vec<(super::env::DataCon, usize)> = Vec::new();
+        for cname in &con_names {
+            if let Some(dc) = self.env.datacons.get(cname) {
+                if let Some(idx) = dc.fields.iter().position(|f| {
+                    let unqual = f.rsplit('.').next().unwrap_or(f);
+                    crate::rename::iface::field_label(unqual) == label
+                }) {
+                    matching.push((dc.clone(), idx));
+                }
+            }
+        }
+        if matching.is_empty() {
+            return Ok(None);
+        }
+        let dict_con = match self.class(HAS_FIELD_CLASS) {
+            Some(c) => c.dict_con.clone(),
+            None => return Ok(None),
+        };
+        // Unify the record type and field type using the first matching constructor's scheme.
+        let (first_dc, first_idx) = &matching[0];
+        if !first_dc.scheme.preds.is_empty() {
+            // Existential / GADT-constrained fields cannot be projected via automatic HasField.
+            return Ok(None);
+        }
+        let (inst_ty, _, _) = self.metas.instantiate(&first_dc.scheme, self.level);
+        let mut arg_tys = Vec::with_capacity(first_dc.arity);
+        let mut cur = inst_ty;
+        for _ in 0..first_dc.arity {
+            let Some((a, b)) = cur.as_fun() else {
+                return Ok(None);
+            };
+            arg_tys.push(a.clone());
+            cur = b.clone();
+        }
+        let Some(field_ty) = arg_tys.get(*first_idx).cloned() else {
+            return Ok(None);
+        };
+        self.unify_at(&cur, &r)?;
+        self.unify_at(&field_ty, &pred.args[2])?;
+        let x_var = self.fresh_name("hf");
+        let selector = if first_dc.newtype && matching.len() == 1 && con_names.len() == 1 {
+            // Newtype constructors are erased at runtime.
+            Core::Lam(x_var.clone(), Box::new(Core::Var(x_var)))
+        } else {
+            let scrut = self.fresh_name("hfs");
+            let mut alts = Vec::with_capacity(matching.len() + 1);
+            for (dc, idx) in &matching {
+                let vars: Vec<String> = (0..dc.arity).map(|_| self.fresh_name("hff")).collect();
+                let picked = vars[*idx].clone();
+                alts.push(crate::core::Alt::Con(dc.name.clone(), vars, Core::Var(picked)));
+            }
+            if matching.len() < con_names.len() {
+                alts.push(crate::core::Alt::Default(Core::Fail(format!(
+                    "No match in record selector {label}"
+                ))));
+            }
+            Core::Lam(x_var.clone(), Box::new(Core::Case(Box::new(Core::Var(x_var)), scrut, alts)))
+        };
+        Ok(Some(Core::Con(dict_con, vec![selector])))
+    }
+
     /// The evidence for `DataToTag t`: a function from a value to the position of its
     /// constructor (a newtype is erased, so its only constructor is position 0).
     fn data_to_tag_evidence(&mut self, pred: &Pred) -> Option<Core> {
@@ -985,12 +1072,27 @@ impl Checker {
         // met again (a cycle, `Eq (Fix p a)` needing `Eq (p (Fix p a) a)` needing itself through
         // `Eq2 p`) is the same dictionary, recursively, as GHC builds it.
         let mut solving: Vec<(Pred, String)> = Vec::new();
+        let mut depths: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut steps: usize = 0;
+        const MAX_REDUCTION_DEPTH: usize = 250;
+        const MAX_REDUCTION_STEPS: usize = 50_000;
         while let Some(w) = work.pop() {
+            let depth = depths.get(&w.ev).copied().unwrap_or(0);
+            steps += 1;
             self.improve(&w.pred)?;
             let mut pred = self.metas_zonk_pred(&w.pred);
             // An application a rigid variable equals (`Body b GhcPs` for `b`) is that variable.
             if !self.skol_apps.is_empty() {
                 pred.args = pred.args.iter().map(|a| self.contract_skol_apps(a)).collect();
+            }
+            if depth >= MAX_REDUCTION_DEPTH || steps > MAX_REDUCTION_STEPS {
+                return Err(super::TcError {
+                    loc: w.loc,
+                    msg: format!(
+                        "Reduction stack overflow; size = {depth}\nWhen simplifying the following type: {}",
+                        self.show_pred(&pred)
+                    ),
+                });
             }
             if let Some((_, ev)) = solving.iter().find(|(p, _)| *p == pred) {
                 binds.push((w.ev.clone(), Core::Var(ev.clone())));
@@ -1002,6 +1104,7 @@ impl Checker {
                 let mut evs = Vec::with_capacity(n);
                 for part in parts {
                     let ev = self.fresh_name("ctw");
+                    depths.insert(ev.clone(), depth + 1);
                     evs.push(Core::Var(ev.clone()));
                     work.push(Wanted { pred: part, ev, loc: w.loc, origin: w.origin.clone() });
                 }
@@ -1026,6 +1129,7 @@ impl Checker {
                     let mut evs = Vec::with_capacity(parts.len());
                     for p in parts {
                         let ev = self.fresh_name("cf");
+                        depths.insert(ev.clone(), depth + 1);
                         evs.push(Core::Var(ev.clone()));
                         work.push(Wanted { pred: p, ev, loc: w.loc, origin: w.origin.clone() });
                     }
@@ -1184,6 +1288,13 @@ impl Checker {
                 binds.push((w.ev.clone(), ev));
                 continue;
             }
+            // HasField "field" (T args) a for record types: the compiler builds the selector dictionary.
+            if pred.class == HAS_FIELD_CLASS && pred.args.len() == 3 {
+                if let Some(ev) = self.has_field_evidence(&pred)? {
+                    binds.push((w.ev.clone(), ev));
+                    continue;
+                }
+            }
             // A quantified given whose head (or a superclass of it) matches: a local instance.
             if let Some((ev, ctx)) = self.find_quantified_given(&pred) {
                 if !self.pred_has_metas(&pred) {
@@ -1193,6 +1304,7 @@ impl Checker {
                 let mut evs = Vec::new();
                 for p in ctx {
                     let e = self.fresh_name("qd");
+                    depths.insert(e.clone(), depth + 1);
                     evs.push(e.clone());
                     work.push(Wanted { pred: p, ev: e, loc: w.loc, origin: w.origin.clone() });
                 }
@@ -1210,6 +1322,7 @@ impl Checker {
                     let mut args = Vec::with_capacity(ctx.len());
                     for cp in ctx {
                         let ev = self.fresh_name("d");
+                        depths.insert(ev.clone(), depth + 1);
                         args.push(Core::Var(ev.clone()));
                         work.push(Wanted {
                             pred: cp,
@@ -1242,6 +1355,34 @@ impl Checker {
         Ok((binds, residual))
     }
 
+    /// Best-effort improvement unification for derived equalities: unifies family-free terms
+    /// directly and decomposes matching injective type constructors.
+    fn unify_derived(&mut self, a: &Ty, b: &Ty) {
+        let a = self.normalize(&self.metas.zonk(a));
+        let b = self.normalize(&self.metas.zonk(b));
+        if a == b {
+            return;
+        }
+        if !self.has_family(&a) && !self.has_family(&b) {
+            let _ = self.metas.unify(&a, &b);
+            return;
+        }
+        let (ha, aa) = a.split_apps();
+        let (hb, bb) = b.split_apps();
+        if let (Ty::Con(ca), Ty::Con(cb)) = (ha, hb) {
+            if ca == cb
+                && aa.len() == bb.len()
+                && !self.env.families.contains_key(ca)
+                && !self.env.synonyms.contains_key(ca)
+            {
+                let pairs: Vec<(Ty, Ty)> = aa.into_iter().cloned().zip(bb.into_iter().cloned()).collect();
+                for (x, y) in pairs {
+                    self.unify_derived(&x, &y);
+                }
+            }
+        }
+    }
+
     /// Functional-dependency improvement: when the determining arguments of a predicate match an
     /// instance, the determined arguments are unified with the instance's.
     pub fn improve(&mut self, p: &Pred) -> TR<()> {
@@ -1250,18 +1391,53 @@ impl Checker {
         // superclass `MonadParsec e s m` has `m -> e s`): their arguments are the predicate's.
         let mut supers = Vec::new();
         self.superclass_closure(p, &mut supers, 0);
+        let mut interacted_deferred = false;
         for q in supers.into_iter().skip(1) {
             if is_eq_class(&q.class) && q.args.len() == 2 {
                 let a = self.normalize(&self.metas.zonk(&q.args[0]));
                 let b = self.normalize(&self.metas.zonk(&q.args[1]));
                 if (self.has_metas(&a) || self.has_metas(&b)) && !self.has_family(&a) && !self.has_family(&b) {
                     let _ = self.metas.unify(&a, &b);
+                } else if !self.deferred_eqs.is_empty() && (self.has_family(&a) || self.has_family(&b)) {
+                    // Derived superclass family equality (e.g. `MLKEM ?p` has superclass
+                    // `DecapsulationKey ?p ~ MLKEMDecapsulationKey ?p`): interact with deferred
+                    // equalities mentioning the same stuck family application (e.g.
+                    // `DecapsulationKey ?p ~ MLKEMDecapsulationKey MLKEM512` => `?p := MLKEM512`).
+                    let mut rules: Vec<(&Ty, &Ty)> = Vec::new();
+                    if self.is_stuck_family_app(&a) && !ty_contains(&b, &a) {
+                        rules.push((&a, &b));
+                    }
+                    if self.is_stuck_family_app(&b) && !ty_contains(&a, &b) {
+                        rules.push((&b, &a));
+                    }
+                    if !rules.is_empty() {
+                        let deferred = self.deferred_eqs.clone();
+                        for (lhs, rhs, _) in deferred {
+                            let lhs = self.normalize(&self.metas.zonk(&lhs));
+                            let rhs = self.normalize(&self.metas.zonk(&rhs));
+                            for &(from, to) in &rules {
+                                let lhs2 = ty_replace(&lhs, from, to);
+                                let rhs2 = ty_replace(&rhs, from, to);
+                                if lhs2 != lhs || rhs2 != rhs {
+                                    self.unify_derived(&lhs2, &rhs2);
+                                    interacted_deferred = true;
+                                }
+                            }
+                        }
+                    }
                 }
             } else if self.class(&q.class).is_some_and(|i| !i.fundeps.is_empty()) {
                 self.improve_own(&q)?;
             }
         }
+        if interacted_deferred {
+            self.retry_deferred()?;
+        }
         Ok(())
+    }
+
+    fn is_stuck_family_app(&self, t: &Ty) -> bool {
+        matches!(t.split_apps().0, Ty::Con(c) if self.env.families.contains_key(c))
     }
 
     /// Improvement by the dependencies of the predicate's own class.
@@ -2352,6 +2528,60 @@ fn skol_occurs(id: u32, t: &Ty) -> bool {
         Ty::Qual(preds, body) | Ty::Forall(_, preds, body) =>
             skol_occurs(id, body) || preds.iter().flat_map(|p| &p.args).any(|arg| skol_occurs(id, arg)),
         _ => false,
+    }
+}
+
+fn ty_contains(haystack: &Ty, needle: &Ty) -> bool {
+    if haystack == needle {
+        return true;
+    }
+    match haystack {
+        Ty::App(f, a) => ty_contains(f, needle) || ty_contains(a, needle),
+        Ty::Forall(_, preds, body) | Ty::Qual(preds, body) => {
+            ty_contains(body, needle)
+                || preds.iter().flat_map(|p| &p.args).any(|arg| ty_contains(arg, needle))
+        }
+        _ => false,
+    }
+}
+
+fn ty_replace(t: &Ty, from: &Ty, to: &Ty) -> Ty {
+    if t == from {
+        return to.clone();
+    }
+    match t {
+        Ty::App(f, a) => {
+            let f2 = ty_replace(f, from, to);
+            let a2 = ty_replace(a, from, to);
+            if f2 == **f && a2 == **a {
+                t.clone()
+            } else {
+                Ty::App(std::rc::Rc::new(f2), std::rc::Rc::new(a2))
+            }
+        }
+        Ty::Qual(preds, body) => {
+            let preds2: Vec<Pred> = preds
+                .iter()
+                .map(|p| Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| ty_replace(a, from, to)).collect(),
+                })
+                .collect();
+            let body2 = ty_replace(body, from, to);
+            Ty::Qual(preds2, std::rc::Rc::new(body2))
+        }
+        Ty::Forall(ids, preds, body) => {
+            let preds2: Vec<Pred> = preds
+                .iter()
+                .map(|p| Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| ty_replace(a, from, to)).collect(),
+                })
+                .collect();
+            let body2 = ty_replace(body, from, to);
+            Ty::Forall(ids.clone(), preds2, std::rc::Rc::new(body2))
+        }
+        _ => t.clone(),
     }
 }
 

@@ -149,6 +149,15 @@ pub enum PatSynDir {
     Explicit(Vec<Decl>),
 }
 
+/// Role in a `type role` annotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Nominal,
+    Representational,
+    Phantom,
+    Infer,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decl {
     /// A Template Haskell declaration splice: `$(e)`, `$x` or a bare expression at top level,
@@ -226,7 +235,7 @@ pub enum Decl {
     },
     RoleAnnotation {
         name: QName,
-        roles: usize,
+        roles: Vec<Role>,
         loc: Loc,
     },
     /// An open or closed type family, or a data family (always open).

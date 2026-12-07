@@ -181,6 +181,14 @@ impl Checker {
                 let expanded = super::types::subst_gen(&syn.rhs, &args[..n]);
                 return Ok(Ty::apps(expanded, args[n..].to_vec()));
             }
+            if !self.liberal_type_synonyms {
+                let plural = if n == 1 { "" } else { "s" };
+                return self.err(format!(
+                    "The type synonym ‘{}’ should have {n} argument{plural}, but has been given {}",
+                    super::types::unqualify(name),
+                    args.len()
+                ));
+            }
         }
         Ok(Ty::apps(Ty::Con(name.to_string()), args.to_vec()))
     }
