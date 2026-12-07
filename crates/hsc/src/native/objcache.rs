@@ -9,7 +9,8 @@
 //! sets. Unchanged chunks are reused directly from `~/.cache/hsc/native-obj/<compiler_id>/`, and
 //! only the small per-program `glue.o` (and any uncached chunks, in parallel) are assembled.
 
-use std::collections::{BTreeMap, HashSet};
+use crate::fx::FxHashSet as HashSet;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::core::Lit;
@@ -638,8 +639,8 @@ pub(crate) fn unit_cache_key(
     h.bool(debug);
     h.u32(unit_globals.len() as u32);
 
-    let mut refs_globals: HashSet<u32> = HashSet::new();
-    let mut refs_cons: HashSet<String> = HashSet::new();
+    let mut refs_globals: HashSet<u32> = HashSet::default();
+    let mut refs_cons: HashSet<String> = HashSet::default();
     for &gi in unit_globals {
         refs_globals.insert(gi);
         hash_global(&mut h, &prog.globals[gi as usize], prog, &mut refs_globals, &mut refs_cons);
@@ -934,7 +935,7 @@ pub(crate) fn build_objects(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use crate::fx::FxHashMap as HashMap;
 
     use super::*;
 
@@ -1020,7 +1021,7 @@ mod tests {
                 SGlobal { name: "ModA.a".into(), closure: mk_closure(0, lit0), worker: None },
             ]
         };
-        let base_prog = mk_prog(mk_base(), HashMap::new());
+        let base_prog = mk_prog(mk_base(), HashMap::default());
         let units1: Vec<Vec<String>> = partition_units(&base_prog)
             .into_iter()
             .map(|u| u.into_iter().map(|gi| base_prog.globals[gi as usize].name.clone()).collect())
@@ -1032,7 +1033,7 @@ mod tests {
             closure: mk_closure(0, SExpr::Atom(Atom::Lit(SLit::Int(0)))),
             worker: None,
         });
-        let ext_prog = mk_prog(ext_globals, HashMap::new());
+        let ext_prog = mk_prog(ext_globals, HashMap::default());
         let units2: Vec<Vec<String>> = partition_units(&ext_prog)
             .into_iter()
             .map(|u| u.into_iter().map(|gi| ext_prog.globals[gi as usize].name.clone()).collect())
@@ -1063,7 +1064,7 @@ mod tests {
                         worker: None,
                     },
                 ],
-                HashMap::from([("Main.Box".into(), box_raw)]),
+                [("Main.Box".into(), box_raw)].into_iter().collect(),
             )
         };
 
@@ -1093,7 +1094,7 @@ mod tests {
                     worker: None,
                 },
             ],
-            HashMap::from([("Main.Box".into(), 0)]),
+            [("Main.Box".into(), 0)].into_iter().collect(),
         );
         let info2 = codegen::analyze_program_globals(&p2);
         let k2 = unit_cache_key(&p2, &info2, &[2], false);
@@ -1131,7 +1132,7 @@ mod tests {
                     worker: None,
                 },
             ],
-            HashMap::new(),
+            HashMap::default(),
         );
         let info = codegen::analyze_program_globals(&prog);
         let units = partition_units(&prog);

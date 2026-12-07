@@ -12,7 +12,7 @@
 //! case itself (`seq`): that case's return address then sits below the outer one's, and its info
 //! gives an empty frame (the collector reads the outer return address next).
 
-use std::collections::HashMap;
+use crate::fx::FxHashMap as HashMap;
 use std::fmt::Write;
 
 use super::stg::{
@@ -270,7 +270,7 @@ pub struct Gen {
     /// Deduplicated byte strings.
     string_pool: HashMap<Vec<u8>, String>,
     /// The frame slots still used after the scrutinee being generated returns (innermost last).
-    live: Vec<std::collections::HashSet<u32>>,
+    live: Vec<crate::fx::FxHashSet<u32>>,
     /// Static reference tables (`srt`): the collectable globals, by global index.
     caf_coll: Vec<bool>,
     /// The distinct sets, by id (id 0 is the empty set).
@@ -290,7 +290,7 @@ pub struct Gen {
     /// A global's entry label, to its worker's set (its entry's set includes it).
     caf_worker_sets: HashMap<String, super::srt::Set>,
     /// The slots each join point's code uses (a jump to it uses them).
-    join_uses: HashMap<u32, std::collections::HashSet<u32>>,
+    join_uses: HashMap<u32, crate::fx::FxHashSet<u32>>,
     /// The worker entries in program-global index order.
     workers: Vec<Option<WorkerInfo>>,
     /// The body being generated returns its result raw (see `stg::raw_returns`).
@@ -352,7 +352,7 @@ pub struct Gen {
     /// Program global names indexed by global index (used in unit mode for `hs_s_*` and SRT metadata).
     unit_global_names: Vec<String>,
     /// Nullary constructor names referenced via `hs_c0_*` in unit mode.
-    unit_nullary_cons: std::collections::HashSet<String>,
+    unit_nullary_cons: crate::fx::FxHashSet<String>,
     /// Single-capture selector thunks in unit mode: `(body_sym, con_name, field_word)`.
     unit_selectors: Vec<(String, String, u32)>,
     /// `.globl hs_k_*` aliases to local `.L...` return-point labels in unit mode.
@@ -766,10 +766,10 @@ impl Gen {
         Gen {
             out: String::new(),
             labels: 0,
-            con_ids: HashMap::new(),
+            con_ids: HashMap::default(),
             con_names: Vec::new(),
-            con_raw: HashMap::new(),
-            prim_ids: HashMap::new(),
+            con_raw: HashMap::default(),
+            prim_ids: HashMap::default(),
             prim_names: Vec::new(),
             known_globals: Vec::new(),
             global_error_arity: Vec::new(),
@@ -783,17 +783,17 @@ impl Gen {
             self_reg_ptr_args: Vec::new(),
             statics: Vec::new(),
             rel_cons: Vec::new(),
-            static_cons: HashMap::new(),
-            static_cells: HashMap::new(),
-            static_addrs: HashMap::new(),
-            nullary_cons: HashMap::new(),
-            nullary_globals: HashMap::new(),
-            static_lit_globals: HashMap::new(),
+            static_cons: HashMap::default(),
+            static_cells: HashMap::default(),
+            static_addrs: HashMap::default(),
+            nullary_cons: HashMap::default(),
+            nullary_globals: HashMap::default(),
+            static_lit_globals: HashMap::default(),
             fast_checked_slots: Vec::new(),
             cont_reused: false,
             strings: Vec::new(),
-            string_pool: HashMap::new(),
-            joins: HashMap::new(),
+            string_pool: HashMap::default(),
+            joins: HashMap::default(),
             bool_cells: None,
             fast_done: None,
             slow_only: false,
@@ -804,24 +804,24 @@ impl Gen {
             live: Vec::new(),
             caf_coll: Vec::new(),
             caf_sets: vec![super::srt::Set::from(Vec::new())],
-            caf_ids: HashMap::new(),
+            caf_ids: HashMap::default(),
             caf_body_ids: Vec::new(),
             caf_rets: Vec::new(),
             caf_body: None,
             caf_body_set: super::srt::Set::from(Vec::new()),
             caf_cont: Vec::new(),
             caf_here: None,
-            caf_worker_sets: HashMap::new(),
-            join_uses: HashMap::new(),
+            caf_worker_sets: HashMap::default(),
+            join_uses: HashMap::default(),
             cache: Vec::new(),
-            raw_uses: HashMap::new(),
+            raw_uses: HashMap::default(),
             selectors: Vec::new(),
             cur_nslots: 0,
             safe_slots: u64::MAX,
-            known_kind: HashMap::new(),
+            known_kind: HashMap::default(),
             known_min: Vec::new(),
             skip_clear_dead: false,
-            inline_joins: HashMap::new(),
+            inline_joins: HashMap::default(),
             fast_slow_used: false,
             fast_raw_reg: None,
             rax_slot: None,
@@ -833,7 +833,7 @@ impl Gen {
             unit_mode: false,
             unit_tag: String::new(),
             unit_global_names: Vec::new(),
-            unit_nullary_cons: std::collections::HashSet::new(),
+            unit_nullary_cons: crate::fx::FxHashSet::default(),
             unit_selectors: Vec::new(),
             unit_ret_aliases: Vec::new(),
             unit_lit_aliases: Vec::new(),
@@ -1701,7 +1701,7 @@ impl Gen {
     /// except the local slots not written yet (`safe_slots`) and, when `dead_ok_live` is `Some`
     /// (guaranteed no subsequent full-frame `BODY` GC point), any pointer slot dead in the
     /// continuation. Returns `None` for a nested position or a frame of more than 64 words.
-    fn frame_mask(&self, p: Pos, dead_ok_live: Option<&std::collections::HashSet<u32>>) -> Option<u64> {
+    fn frame_mask(&self, p: Pos, dead_ok_live: Option<&crate::fx::FxHashSet<u32>>) -> Option<u64> {
         if p.pushed != 0 || self.cur_nslots > 64 {
             return None;
         }
@@ -2451,7 +2451,7 @@ impl Gen {
             }
         }
         collect_varying(self, entry_label, c.arity, cap, &c.body, &mut varying);
-        let mut uses = std::collections::HashSet::new();
+        let mut uses = crate::fx::FxHashSet::default();
         self.slot_uses(&c.body, &mut uses);
         let mut out = Vec::new();
         for k in 1..=cap {
@@ -2964,11 +2964,11 @@ impl Gen {
         #[derive(Clone)]
         struct NatState {
             reg_of: HashMap<u32, &'static str>,
-            spilled: std::collections::HashSet<u32>,
+            spilled: crate::fx::FxHashSet<u32>,
         }
         let mut init_state = NatState {
-            reg_of: HashMap::new(),
-            spilled: std::collections::HashSet::new(),
+            reg_of: HashMap::default(),
+            spilled: crate::fx::FxHashSet::default(),
         };
         for (i, &(_, r)) in c.raw_args.iter().enumerate() {
             init_state.reg_of.insert(raw_idx(r), CACHE_REGS[i]);
@@ -3564,7 +3564,7 @@ impl Gen {
         let ret_raw = c.ret_raw;
         let arity = c.arity;
         let frameless_eval = c.arity == 1 && c.raw_args.is_empty() && *k == 1 && *bslot == UNUSED_SLOT && {
-            let mut uses = std::collections::HashSet::new();
+            let mut uses = crate::fx::FxHashSet::default();
             for a in alts {
                 match a {
                     SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => self.slot_uses(b, &mut uses),
@@ -3798,7 +3798,7 @@ impl Gen {
                 }
                 SExpr::Jump(id, _) => joins.get(id).copied().unwrap_or(false),
                 SExpr::Let(binds, body) => {
-                    let mut local_static: HashMap<u32, String> = HashMap::new();
+                    let mut local_static: HashMap<u32, String> = HashMap::default();
                     let mut allocs = false;
                     for (slot, b) in binds {
                         match b {
@@ -3850,7 +3850,7 @@ impl Gen {
                 _ => true,
             }
         }
-        let mut joins = HashMap::new();
+        let mut joins = HashMap::default();
         walk(self, entry_label, self_arity, body, &mut joins)
     }
 
@@ -3966,7 +3966,7 @@ impl Gen {
     /// through straight-line raw ops into a tail `CallWorker`'s register raw argument positions,
     /// eliminating register swaps (e.g. `build/worker/closure`).
     fn preferred_raw_free_regs(&self, raw_free: &[(u32, u32)], body: &SExpr) -> Vec<&'static str> {
-        let mut origin: HashMap<u32, usize> = HashMap::new();
+        let mut origin: HashMap<u32, usize> = HashMap::default();
         for (i, &(_, raw)) in raw_free.iter().enumerate() {
             origin.insert(raw_idx(raw), i);
         }
@@ -4142,7 +4142,7 @@ impl Gen {
             None
         };
         self.raw_uses.clear();
-        let mut joins = HashMap::new();
+        let mut joins = HashMap::default();
         self.find_raw_uses(&c.body, &mut joins);
         match &reg_mode {
             RegPtrMode::GlobalDual(fast_lbl) => {
@@ -4586,7 +4586,7 @@ impl Gen {
                 }
                 joins.insert(*id, uses.clone());
                 if !uses.is_empty() {
-                    let mut reaching = std::collections::HashSet::new();
+                    let mut reaching = crate::fx::FxHashSet::default();
                     reaching.insert(*id);
                     Self::propagate_join_uses(&mut self.raw_uses, code, &mut reaching, &uses);
                 }
@@ -4613,7 +4613,7 @@ impl Gen {
     fn propagate_join_uses(
         raw_uses: &mut HashMap<*const SExpr, Vec<u32>>,
         e: &SExpr,
-        reaching: &mut std::collections::HashSet<u32>,
+        reaching: &mut crate::fx::FxHashSet<u32>,
         extra: &[u32],
     ) -> bool {
         if extra.is_empty() {
@@ -5644,9 +5644,9 @@ impl Gen {
     /// jump (preserving cached raw registers across the jump), returning `None`; larger or
     /// parameterized joins receive an out-of-line label `Some(lbl)`.
     fn register_join(&mut self, id: u32, params: &[u32], code: &SExpr, jump_count: usize) -> Option<String> {
-        let mut uses = std::collections::HashSet::new();
-        let mut local = HashMap::new();
-        local.insert(id, std::collections::HashSet::new());
+        let mut uses = crate::fx::FxHashSet::default();
+        let mut local = HashMap::default();
+        local.insert(id, crate::fx::FxHashSet::default());
         self.slot_uses_in(code, &mut uses, &mut local);
         for &p in params {
             if p & RAW != 0 {
@@ -5659,7 +5659,7 @@ impl Gen {
         self.join_uses.insert(id, uses);
         if params.is_empty() && jump_count <= 2 && sexpr_size(code) <= 32 && !has_join_jump_or_closure(code) {
             let rc = std::rc::Rc::new(code.clone());
-            let mut dummy = HashMap::new();
+            let mut dummy = HashMap::default();
             self.find_raw_uses(&rc, &mut dummy);
             self.inline_joins.insert(id, rc);
             return None;
@@ -6009,7 +6009,7 @@ impl Gen {
                         self.known_kind.clear();
                         self.known_min.clear();
                         if !self.loop_known_kinds.is_empty() {
-                            let mut c_uses = std::collections::HashSet::new();
+                            let mut c_uses = crate::fx::FxHashSet::default();
                             self.slot_uses(code, &mut c_uses);
                             for &(s, k) in &self.loop_known_kinds {
                                 if c_uses.contains(&s) || c_uses.contains(&ALL_LIVE) {
@@ -6324,7 +6324,7 @@ impl Gen {
                     self.known_kind.clear();
                     self.known_min.clear();
                     if !self.loop_known_kinds.is_empty() {
-                        let mut c_uses = std::collections::HashSet::new();
+                        let mut c_uses = crate::fx::FxHashSet::default();
                         self.slot_uses(code, &mut c_uses);
                         for &(s, k) in &self.loop_known_kinds {
                             if c_uses.contains(&s) || c_uses.contains(&ALL_LIVE) {
@@ -6417,7 +6417,7 @@ impl Gen {
                                         self.known_kind.clear();
                                         self.known_min.clear();
                                         if !self.loop_known_kinds.is_empty() {
-                                            let mut c_uses = std::collections::HashSet::new();
+                                            let mut c_uses = crate::fx::FxHashSet::default();
                                             self.slot_uses(code, &mut c_uses);
                                             for &(s, k) in &self.loop_known_kinds {
                                                 if c_uses.contains(&s) || c_uses.contains(&ALL_LIVE) {
@@ -6456,7 +6456,7 @@ impl Gen {
                 g.known_kind.clear();
                 g.known_min.clear();
                 if !g.loop_known_kinds.is_empty() {
-                    let mut c_uses = std::collections::HashSet::new();
+                    let mut c_uses = crate::fx::FxHashSet::default();
                     g.slot_uses(code, &mut c_uses);
                     for &(s, k) in &g.loop_known_kinds {
                         if c_uses.contains(&s) || c_uses.contains(&ALL_LIVE) {
@@ -7403,7 +7403,7 @@ impl Gen {
         if !dead.iter().all(|&t| !self.raw_live(t, cont, p)) {
             return false;
         }
-        let mut cont_uses = std::collections::HashSet::new();
+        let mut cont_uses = crate::fx::FxHashSet::default();
         self.slot_uses(cont, &mut cont_uses);
         let outer_uses = |s: u32| -> bool {
             p.mode == Mode::Scrut
@@ -7594,7 +7594,7 @@ impl Gen {
                 let id = self.con_id(name);
                 let raw_count = self.con_raw_count(name);
                 let boxed_count = args.len().saturating_sub(raw_count);
-                let empty_static = HashMap::new();
+                let empty_static = HashMap::default();
                 if args.is_empty() {
                     let label = self.nullary_con(id);
                     self.emit(&format!("leaq {label}(%rip), %r14"));
@@ -7629,7 +7629,7 @@ impl Gen {
                 };
                 // Resolve acyclic constant constructors in this batch to static `.data.rel.ro`
                 // objects so constant lists/records allocate zero heap words.
-                let mut local_static: HashMap<u32, String> = HashMap::new();
+                let mut local_static: HashMap<u32, String> = HashMap::default();
                 let mut static_binds: Vec<Option<String>> = Vec::with_capacity(binds.len());
                 for (slot, b) in binds {
                     if let SBind::Con(name, args) = b {
@@ -7713,7 +7713,7 @@ impl Gen {
                 // be stored into the stack frame. When `fuse_con` is active, NO binding in this
                 // batch needs a stack-frame round-trip: every bound slot resolves directly via its
                 // byte offset from `%rax` or `local_static`.
-                let mut needed = std::collections::HashSet::new();
+                let mut needed = crate::fx::FxHashSet::default();
                 if static_body_con.is_none() && fuse_con.is_none() {
                     self.slot_uses(body, &mut needed);
                     for ((_, b), sb) in binds.iter().zip(&static_binds) {
@@ -7763,7 +7763,7 @@ impl Gen {
                         }
                     }
                 }
-                let empty_static: HashMap<u32, String> = HashMap::new();
+                let empty_static: HashMap<u32, String> = HashMap::default();
                 let static_map = if fuse_con.is_some() { &local_static } else { &empty_static };
                 for (((_, b), sb), base) in binds.iter().zip(&static_binds).zip(offs) {
                     if sb.is_some() {
@@ -7871,7 +7871,7 @@ impl Gen {
                 let labels: Vec<String> = alts.iter().map(|_| self.label("alt")).collect();
                 let lit_count = alts.iter().filter(|a| matches!(a, SAlt::Lit(..))).count();
                 if lit_count >= 8 {
-                    let mut seen = std::collections::HashSet::with_capacity(lit_count);
+                    let mut seen = crate::fx::set_with_capacity(lit_count);
                     let mut entries: Vec<(i64, &str)> = Vec::with_capacity(lit_count);
                     for (a, l) in alts.iter().zip(&labels) {
                         match a {
@@ -8004,7 +8004,7 @@ impl Gen {
                             if name == "readMutVar#" && args.len() == 2 {
                                 if let Some(SAlt::Con(c, slots, body)) = alts.first() {
                                     if c == "Builtin.(,)" && slots.len() == 2 {
-                                        let mut uses = std::collections::HashSet::new();
+                                        let mut uses = crate::fx::FxHashSet::default();
                                         self.slot_uses(body, &mut uses);
                                         if !uses.contains(bslot) {
                                             let skip_state = slots[0] == UNUSED_SLOT
@@ -8037,7 +8037,7 @@ impl Gen {
                                                                     && (is_raw(&pargs[1]) || matches!(self.atom_lit(&pargs[1]), Some(SLit::Int(_))))
                                                                     && (!inner_raw || CACHE_REGS.iter().any(|r| !self.cache.iter().any(|c| c.reg == *r)));
                                                                 if op_ok {
-                                                                    let mut inner_uses = std::collections::HashSet::new();
+                                                                    let mut inner_uses = crate::fx::FxHashSet::default();
                                                                     for a in inner_alts {
                                                                         match a {
                                                                             SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
@@ -8074,7 +8074,7 @@ impl Gen {
                             } else if name == "writeMutVar#" && args.len() == 3 && non_alloc(&args[1]) {
                                 if let [SAlt::Default(body)] = &alts[..] {
                                     if !matches!(body, SExpr::Fail(_)) {
-                                        let mut uses = std::collections::HashSet::new();
+                                        let mut uses = crate::fx::FxHashSet::default();
                                         self.slot_uses(body, &mut uses);
                                         let mv_reg = if let Some(r) = self.cached(mv_slot) {
                                             r
@@ -8269,7 +8269,7 @@ impl Gen {
                             if name == "readMutVar#" && args.len() == 2 {
                                 if let Some(SAlt::Con(c, slots, body)) = alts.first() {
                                     if c == "Builtin.(,)" && slots.len() == 2 {
-                                        let mut uses = std::collections::HashSet::new();
+                                        let mut uses = crate::fx::FxHashSet::default();
                                         self.slot_uses(body, &mut uses);
                                         if !uses.contains(bslot) {
                                             let body_lbl = self.label("mv_body");
@@ -8360,7 +8360,7 @@ impl Gen {
                             } else if name == "writeMutVar#" && args.len() == 3 && non_alloc(&args[1]) {
                                 if let [SAlt::Default(body)] = &alts[..] {
                                     if !matches!(body, SExpr::Fail(_)) {
-                                        let mut uses = std::collections::HashSet::new();
+                                        let mut uses = crate::fx::FxHashSet::default();
                                         self.slot_uses(body, &mut uses);
                                         let write_bslot = *bslot != UNUSED_SLOT && uses.contains(bslot);
                                         let defer_unit = write_bslot && p.mode == Mode::Tail && !expr_contains_jump(body);
@@ -8452,7 +8452,7 @@ impl Gen {
                                         && (slots[0] == UNUSED_SLOT || slots[0] & RAW == 0)
                                         && (slots[1] == UNUSED_SLOT || slots[1] & RAW == 0)
                                     {
-                                        let mut uses = std::collections::HashSet::new();
+                                        let mut uses = crate::fx::FxHashSet::default();
                                         self.slot_uses(body, &mut uses);
                                         if !uses.contains(bslot) {
                                             self.flush(p);
@@ -8486,7 +8486,7 @@ impl Gen {
                                 };
                                 if let Some(body) = body_opt {
                                     if !matches!(body, SExpr::Fail(_)) {
-                                        let mut uses = std::collections::HashSet::new();
+                                        let mut uses = crate::fx::FxHashSet::default();
                                         self.slot_uses(body, &mut uses);
                                         let write_bslot = *bslot != UNUSED_SLOT && uses.contains(bslot);
                                         let defer_unit = write_bslot && p.mode == Mode::Tail && !expr_contains_jump(body);
@@ -8521,7 +8521,7 @@ impl Gen {
                             } else if name == "touch#" && args.len() == 2 {
                                 if let [SAlt::Default(body)] = &alts[..] {
                                     if !matches!(body, SExpr::Fail(_)) {
-                                        let mut uses = std::collections::HashSet::new();
+                                        let mut uses = crate::fx::FxHashSet::default();
                                         self.slot_uses(body, &mut uses);
                                         let write_bslot = *bslot != UNUSED_SLOT && uses.contains(bslot);
                                         let defer_unit = write_bslot && p.mode == Mode::Tail && !expr_contains_jump(body);
@@ -8551,7 +8551,7 @@ impl Gen {
                                 {
                                     if let Some(SAlt::Con(c, slots, body)) = alts.first() {
                                         if c == "Builtin.(,)" && slots.len() == 2 {
-                                            let mut uses = std::collections::HashSet::new();
+                                            let mut uses = crate::fx::FxHashSet::default();
                                             self.slot_uses(body, &mut uses);
                                             if !uses.contains(bslot) {
                                                 let base_kind = op.base_kind();
@@ -8846,7 +8846,7 @@ impl Gen {
                                 {
                                     if let [SAlt::Default(body)] = &alts[..] {
                                         if !matches!(body, SExpr::Fail(_)) {
-                                            let mut uses = std::collections::HashSet::new();
+                                            let mut uses = crate::fx::FxHashSet::default();
                                             self.slot_uses(body, &mut uses);
                                             let write_bslot = *bslot != UNUSED_SLOT && uses.contains(bslot);
                                             let defer_unit =
@@ -9155,7 +9155,7 @@ impl Gen {
                                             && matches!(&wargs[0], Atom::Slot(mv) if self.known_kind.get(mv) == Some(&KnownVal::Kind(REF)))
                                             && matches!(&wargs[1], Atom::Slot(vs) if *vs == *bslot)
                                         {
-                                            let mut uses = std::collections::HashSet::new();
+                                            let mut uses = crate::fx::FxHashSet::default();
                                             self.slot_uses(wbody, &mut uses);
                                             let outer_uses_v = p.mode == Mode::Scrut
                                                 && self.live.last().is_none_or(|l| l.contains(bslot) || l.contains(&ALL_LIVE));
@@ -9514,7 +9514,7 @@ impl Gen {
                     self.known_kind.clear();
                     self.known_min.clear();
                     if !self.loop_known_kinds.is_empty() {
-                        let mut c_uses = std::collections::HashSet::new();
+                        let mut c_uses = crate::fx::FxHashSet::default();
                         self.slot_uses(code, &mut c_uses);
                         for &(s, k) in &self.loop_known_kinds {
                             if c_uses.contains(&s) || c_uses.contains(&ALL_LIVE) {
@@ -9606,7 +9606,7 @@ impl Gen {
             }
         }
         let labels: Vec<String> = alts.iter().map(|_| self.label("alt")).collect();
-        let mut skipped_alts = std::collections::HashSet::new();
+        let mut skipped_alts = crate::fx::FxHashSet::default();
         let mut fail_lbl: Option<String> = None;
         let end = alts.iter().position(|a| matches!(a, SAlt::Default(_))).unwrap_or(alts.len());
         let all_int = end >= 8 && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Int(_), _)));
@@ -9624,7 +9624,7 @@ impl Gen {
             } else {
                 self.emit("movq 8(%r14), %rax");
             }
-            let mut seen = std::collections::HashSet::with_capacity(end);
+            let mut seen = crate::fx::set_with_capacity(end);
             let mut entries: Vec<(i64, usize)> = Vec::with_capacity(end);
             for (idx, a) in alts[..end].iter().enumerate() {
                 let v = match a {
@@ -10440,7 +10440,7 @@ impl Gen {
 
     /// Fills the closure at word `base` of the block in %rax; its body is generated separately.
     fn fill_closure(&mut self, c: &SClosure, base: usize, p: Pos) {
-        let empty = HashMap::new();
+        let empty = HashMap::default();
         self.fill_closure_let(c, base, &[], &empty, p);
     }
 
@@ -12516,12 +12516,12 @@ impl Gen {
     /// The slots used after a case's scrutinee: by its alternatives (excluding `bslot` and any
     /// constructor pattern slots bound by each alternative) and, for a case in a scrutinee, by
     /// what follows the enclosing one.
-    fn case_live(&self, alts: &[SAlt], bslot: u32, p: Pos) -> std::collections::HashSet<u32> {
-        let mut live = std::collections::HashSet::new();
+    fn case_live(&self, alts: &[SAlt], bslot: u32, p: Pos) -> crate::fx::FxHashSet<u32> {
+        let mut live = crate::fx::FxHashSet::default();
         for a in alts {
             match a {
                 SAlt::Con(_, slots, b) => {
-                    let mut a_uses = std::collections::HashSet::new();
+                    let mut a_uses = crate::fx::FxHashSet::default();
                     self.slot_uses(b, &mut a_uses);
                     for &sl in slots {
                         if sl != UNUSED_SLOT {
@@ -12681,18 +12681,18 @@ impl Gen {
     }
 
     /// The frame slots an expression uses (including the code of the join points it jumps to).
-    fn slot_uses(&self, e: &SExpr, out: &mut std::collections::HashSet<u32>) {
-        self.slot_uses_in(e, out, &mut HashMap::new());
+    fn slot_uses(&self, e: &SExpr, out: &mut crate::fx::FxHashSet<u32>) {
+        self.slot_uses_in(e, out, &mut HashMap::default());
     }
 
     /// `slot_uses`, with the uses of the join points defined inside the expression in `local`.
     fn slot_uses_in(
         &self,
         e: &SExpr,
-        out: &mut std::collections::HashSet<u32>,
-        local: &mut HashMap<u32, std::collections::HashSet<u32>>,
+        out: &mut crate::fx::FxHashSet<u32>,
+        local: &mut HashMap<u32, crate::fx::FxHashSet<u32>>,
     ) {
-        let atom = |a: &Atom, out: &mut std::collections::HashSet<u32>| {
+        let atom = |a: &Atom, out: &mut crate::fx::FxHashSet<u32>| {
             match a {
                 Atom::Slot(k) => {
                     out.insert(*k);
@@ -12713,7 +12713,7 @@ impl Gen {
             SExpr::CallWorker(_, args) => args.iter().for_each(|a| atom(a, out)),
             SExpr::Con(_, args) | SExpr::Prim(_, args) => args.iter().for_each(|a| atom(a, out)),
             SExpr::Let(binds, body) => {
-                let mut let_uses = std::collections::HashSet::new();
+                let mut let_uses = crate::fx::FxHashSet::default();
                 for (_, b) in binds {
                     if let SBind::BoxRaw(r) = b {
                         let_uses.insert(*r);
@@ -12728,11 +12728,11 @@ impl Gen {
                 out.extend(let_uses);
             }
             SExpr::Case(s, bslot, alts) => {
-                let mut alt_uses = std::collections::HashSet::new();
+                let mut alt_uses = crate::fx::FxHashSet::default();
                 for a in alts {
                     match a {
                         SAlt::Con(_, slots, b) => {
-                            let mut a_uses = std::collections::HashSet::new();
+                            let mut a_uses = crate::fx::FxHashSet::default();
                             self.slot_uses_in(b, &mut a_uses, local);
                             for &sl in slots {
                                 if sl & RAW != 0 {
@@ -12762,8 +12762,8 @@ impl Gen {
             SExpr::Fail(_) => {}
             SExpr::Join(id, params, code, body) => {
                 // Pre-seed empty uses so self-jumps inside `code` don't poison `ALL_LIVE`.
-                local.insert(*id, std::collections::HashSet::new());
-                let mut uses = std::collections::HashSet::new();
+                local.insert(*id, crate::fx::FxHashSet::default());
+                let mut uses = crate::fx::FxHashSet::default();
                 self.slot_uses_in(code, &mut uses, local);
                 for &p in params {
                     if p & RAW != 0 {
@@ -13002,7 +13002,7 @@ impl Gen {
                 _ => (false, 0, false),
             }
         }
-        let mut joins = HashMap::new();
+        let mut joins = HashMap::default();
         walk(self, entry_label, self_arity, body, &mut joins)
     }
 
@@ -13045,7 +13045,7 @@ impl Gen {
             is_known_kind: &dyn Fn(&Gen, &Atom, Option<(u32, u8)>, u8) -> bool,
             is_known_int: &dyn Fn(&Gen, &Atom, Option<(u32, u8)>) -> bool,
         ) -> bool {
-            let mut uses = std::collections::HashSet::new();
+            let mut uses = crate::fx::FxHashSet::default();
             g.slot_uses(e, &mut uses);
             if !uses.contains(&s0) && !uses.contains(&ALL_LIVE) {
                 return true;
@@ -13114,7 +13114,7 @@ impl Gen {
                                     && !matches!(args[1], Atom::Slot(k) if k == s0)
                             });
                         if (is_read_mv || is_read_ba) && c == "Builtin.(,)" && slots.len() == 2 {
-                            let mut inner_uses = std::collections::HashSet::new();
+                            let mut inner_uses = crate::fx::FxHashSet::default();
                             g.slot_uses(inner, &mut inner_uses);
                             if !inner_uses.contains(bslot) {
                                 if *bslot == s0 || slots.contains(&s0) {
@@ -13129,7 +13129,7 @@ impl Gen {
                             }
                         }
                     }
-                    let mut s_uses = std::collections::HashSet::new();
+                    let mut s_uses = crate::fx::FxHashSet::default();
                     g.slot_uses(scrut, &mut s_uses);
                     if s_uses.contains(&s0) || s_uses.contains(&ALL_LIVE) {
                         return false;
@@ -13188,7 +13188,7 @@ impl Gen {
                     check(g, inner, s0, next_k, non_alloc, is_known_kind, is_known_int)
                 }
                 SExpr::Join(_, _, code, inner) => {
-                    let mut c_uses = std::collections::HashSet::new();
+                    let mut c_uses = crate::fx::FxHashSet::default();
                     g.slot_uses(code, &mut c_uses);
                     if c_uses.contains(&s0) || c_uses.contains(&ALL_LIVE) {
                         return false;
@@ -13275,8 +13275,8 @@ fn expr_contains_jump(e: &SExpr) -> bool {
 }
 
 /// Global indices whose worker is referenced by at least one `SExpr::CallWorker`.
-fn collect_called_workers(prog: &SProgram) -> std::collections::HashSet<u32> {
-    fn walk(e: &SExpr, out: &mut std::collections::HashSet<u32>) {
+fn collect_called_workers(prog: &SProgram) -> crate::fx::FxHashSet<u32> {
+    fn walk(e: &SExpr, out: &mut crate::fx::FxHashSet<u32>) {
         match e {
             SExpr::CallWorker(g, _) => {
                 out.insert(*g);
@@ -13305,7 +13305,7 @@ fn collect_called_workers(prog: &SProgram) -> std::collections::HashSet<u32> {
             }
         }
     }
-    let mut out = std::collections::HashSet::new();
+    let mut out = crate::fx::FxHashSet::default();
     for gl in &prog.globals {
         walk(&gl.closure.body, &mut out);
         if let Some((c, _)) = &gl.worker {
@@ -13406,10 +13406,10 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
     let n = prog.globals.len();
     let mut known_globals = Vec::with_capacity(n);
     let mut global_error_arity = Vec::with_capacity(n);
-    let mut nullary_globals: HashMap<u32, String> = HashMap::new();
-    let mut nullary_con_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut nullary_globals: HashMap<u32, String> = HashMap::default();
+    let mut nullary_con_set: crate::fx::FxHashSet<String> = crate::fx::FxHashSet::default();
     let mut nullary_cons: Vec<String> = Vec::new();
-    let mut static_lit_globals: HashMap<u32, SLit> = HashMap::new();
+    let mut static_lit_globals: HashMap<u32, SLit> = HashMap::default();
     let mut workers = Vec::with_capacity(n);
     let mut global_names = Vec::with_capacity(n);
     let mut entry_syms = Vec::with_capacity(n);
@@ -13706,7 +13706,7 @@ pub(crate) fn gen_unit(
     g.out.push_str("    .section .note.GNU-stack,\"\",@progbits\n");
 
     let mut meta_global_names: Vec<String> = Vec::new();
-    let mut gi_to_local: HashMap<u32, u32> = HashMap::new();
+    let mut gi_to_local: HashMap<u32, u32> = HashMap::default();
     let mut intern_srt = |gis: &[u32]| -> Vec<u32> {
         gis.iter()
             .map(|&gi| {
@@ -13767,7 +13767,7 @@ pub(crate) fn gen_glue(
     out.push_str("    .text\n    .globl hsc_code_end\nhsc_code_end:\n    nop\n");
 
     // Assign whole-program constructor IDs (with `RTS_CONS` fixed at `0..RTS_CONS.len()`).
-    let mut con_ids: HashMap<String, u32> = HashMap::new();
+    let mut con_ids: HashMap<String, u32> = HashMap::default();
     let mut cons: Vec<String> = Vec::new();
     let mut intern_con = |name: &str| -> u32 {
         if let Some(&id) = con_ids.get(name) {
@@ -13800,7 +13800,7 @@ pub(crate) fn gen_glue(
     }
 
     // Assign whole-program primitive IDs.
-    let mut prim_ids: HashMap<String, u32> = HashMap::new();
+    let mut prim_ids: HashMap<String, u32> = HashMap::default();
     let mut prims: Vec<String> = Vec::new();
     for meta in metas {
         for p in &meta.prims {
@@ -13904,7 +13904,7 @@ pub(crate) fn gen_glue(
     // Filter per-unit unfiltered SRTs against this program's `info.caf_coll`.
     let empty_set: super::srt::Set = Vec::new().into();
     let mut caf_sets: Vec<super::srt::Set> = vec![empty_set.clone()];
-    let mut caf_ids: HashMap<super::srt::Set, u32> = HashMap::from([(empty_set, 0)]);
+    let mut caf_ids: HashMap<super::srt::Set, u32> = [(empty_set, 0)].into_iter().collect();
     let mut caf_id = |set: super::srt::Set| -> u32 {
         if let Some(&id) = caf_ids.get(&set) {
             return id;
@@ -14661,7 +14661,7 @@ mod known_global_call_tests {
             SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_pair: None, uses_closure: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
         ];
         let index = [("Main.main".to_string(), 0), ("Test.other".to_string(), 1)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::new() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
         let table = asm.split_once("hsc_globals:\n").unwrap().1;
         for row in table.lines().take(2) {
             let label = row.rsplit_once(',').unwrap().1.split_whitespace().next().unwrap();
@@ -14710,7 +14710,7 @@ mod known_global_call_tests {
             worker: Some((worker_closure, vec![true, true])),
         }];
         let index = [("Test.swap".to_string(), 0)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::new() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
         // Swaps %rsi and %rdi via %rax and jumps directly to .Lloop without stack ops.
         assert!(asm.contains("movq %rdi, %rax\n    movq %rsi, %rdi\n    movq %rax, %rsi\n"), "{asm}");
         assert!(asm.contains("jmp .Lloop"), "{asm}");
@@ -14750,7 +14750,7 @@ mod known_global_call_tests {
             worker: Some((worker_closure, vec![true])),
         }];
         let index = [("Test.unused_worker".to_string(), 0)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::new() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
         assert!(!asm.contains("999"), "unreferenced worker body should not be emitted:\n{asm}");
     }
 
@@ -14972,7 +14972,7 @@ mod sprint6_codegen_tests {
     use super::*;
     use crate::core::Lit;
     use crate::native::stg::{Atom, SAlt, SBind, SClosure, SExpr, SGlobal, SLit, SProgram, RAW};
-    use std::collections::HashMap;
+    use crate::fx::FxHashMap as HashMap;
 
     fn simple_closure(arity: u32, nslots: u32, nraw: u32, body: SExpr) -> SClosure {
         SClosure {
@@ -14996,7 +14996,7 @@ mod sprint6_codegen_tests {
             .enumerate()
             .map(|(i, g)| (g.name.clone(), i as u32))
             .collect();
-        SProgram { globals, index, con_raw: HashMap::new() }
+        SProgram { globals, index, con_raw: HashMap::default() }
     }
 
     #[test]

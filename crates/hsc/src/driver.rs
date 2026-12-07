@@ -2069,7 +2069,7 @@ pub fn compile_program(main_file: &Path, flags: Vec<String>) -> Result<Vec<TopBi
     compile_with(&mut d, main_file, &flags)
 }
 
-pub(crate) fn check_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Result<(), String> {
+pub fn check_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Result<(), String> {
     compile_sources(d, main_file, flags, false)
 }
 
@@ -2172,6 +2172,37 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
         step("specialise_literals", &mut t0);
         crate::core::opt::resolve_known_methods(&mut binds);
         step("resolve_known_methods", &mut t0);
+        let entry_hsc = format!("{}.$hscEntry", d.entry_module);
+        let entry_fn = format!("{}.{}", d.entry_module, d.entry_name);
+        let has_entry = binds.iter().any(|b| {
+            b.name == "hsc$main"
+                || b.name == crate::core::MAIN_ENTRY
+                || b.name == "Main.main"
+                || b.name == entry_hsc
+                || b.name == entry_fn
+        });
+        if has_entry && std::env::var_os("HSC_NO_PRUNE").is_none() {
+            let mut roots: Vec<&str> = vec![
+                "hsc$main",
+                crate::core::MAIN_ENTRY,
+                "Main.main",
+                &entry_hsc,
+                &entry_fn,
+                "GHC.Internal.TopHandler.runMainIO",
+                "GHC.Internal.TopHandler.flushStdHandles",
+                "GHC.Internal.Base.thenIO",
+                "GHC.Internal.Exception.Type.displayException",
+                "GHC.Internal.Real.:%",
+                CBITS_BIND,
+                "GHC.Types.LT",
+                "GHC.Types.EQ",
+                "GHC.Types.GT",
+            ];
+            roots.extend_from_slice(crate::native::RTS_GLOBALS);
+            roots.extend_from_slice(crate::native::RTS_CONS);
+            binds = crate::core::simplify::prune_reachable(binds, &roots);
+            step("prune_reachable", &mut t0);
+        }
         if crate::core::opt_level() > 0 {
             crate::core::simplify::set_function_valued(function_valued(&d.checker.env));
             crate::core::simplify::simplify_whole_program(&mut binds);
@@ -2826,7 +2857,7 @@ pub fn write_native(out: &str, binds: &[crate::core::TopBind]) -> Result<(), Str
 /// which the dictionary specialiser may make even when its body is not written as a lambda
 /// (see `core::simplify::set_function_valued`); a copy of an overloaded data value would keep
 /// the data alive for the whole run, as constants are never collected.
-pub fn function_valued(env: &crate::tc::env::Env) -> std::collections::HashSet<String> {
+pub fn function_valued(env: &crate::tc::env::Env) -> crate::fx::FxHashSet<String> {
     use crate::tc::types::{subst_gen, Ty, ARROW};
     // A synonym application, expanded (with any arguments beyond its parameters reapplied).
     fn expand(env: &crate::tc::env::Env, t: &Ty) -> Option<Ty> {

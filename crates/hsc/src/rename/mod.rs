@@ -12,7 +12,8 @@ pub mod fixity;
 pub mod iface;
 mod quote;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::BTreeMap;
 
 use crate::diagnostic::one_edit_apart;
 use crate::syntax::ast::*;
@@ -233,7 +234,7 @@ pub(crate) fn rename_module_with_warnings(
     }
     // Global names are unique, so the fixities of every loaded module can be merged. This
     // matters for re-exports: `Prelude` exports operators whose fixities `Base` declares.
-    let mut fixities = HashMap::new();
+    let mut fixities = HashMap::default();
     for iface in ifaces.values() {
         for (g, f) in &iface.fixities {
             fixities.insert(g.clone(), *f);
@@ -250,13 +251,13 @@ pub(crate) fn rename_module_with_warnings(
         report_unticked_promotions: extensions.warnings.level(crate::diagnostic::Warning::UntickedPromotedConstructors).is_some(),
         warnings: Vec::new(),
         empty_data_decls: extensions.is_on("EmptyDataDecls"),
-        local_fixities: HashMap::new(),
-        vals: HashMap::new(),
-        types: HashMap::new(),
-        qvals: HashMap::new(),
-        qtypes: HashMap::new(),
+        local_fixities: HashMap::default(),
+        vals: HashMap::default(),
+        types: HashMap::default(),
+        qvals: HashMap::default(),
+        qtypes: HashMap::default(),
         own: Vec::new(),
-        family_subs: HashMap::new(),
+        family_subs: HashMap::default(),
         locals: Vec::new(),
         counter: 0,
         pat_seen: None,
@@ -487,7 +488,7 @@ impl<'a> Renamer<'a> {
         }
 
         // INLINE and NOINLINE pragmas on the module's globals, as marker bindings.
-        let mut inline_sites = HashMap::new();
+        let mut inline_sites = HashMap::default();
         for (i, p) in m.inlines.iter().enumerate() {
             let pragma = if p.inline { "INLINE" } else { "NOINLINE" };
             // A name the module defines wins even when an import makes it ambiguous
@@ -665,7 +666,7 @@ impl<'a> Renamer<'a> {
                 // so that hiding a method does not bring in its class's other methods. Hiding a
                 // type by its bare name hides the type only: its constructors stay in scope, as
                 // entities of their own (`hiding (T(..))` hides them too).
-                let mut hidden_globals: HashSet<GName> = HashSet::new();
+                let mut hidden_globals: HashSet<GName> = HashSet::default();
                 for h in &hidden {
                     hidden_globals.insert(h.global.clone());
                     for s in &h.subs {
@@ -730,8 +731,8 @@ impl<'a> Renamer<'a> {
 
 fn collect_own_for(decls: &[Decl], module: &str, boot: bool) -> RR<Vec<Entity>> {
         let module = module.to_string();
-        let mut seen_vals: HashSet<String> = HashSet::new();
-        let mut seen_types: HashSet<String> = HashSet::new();
+        let mut seen_vals: HashSet<String> = HashSet::default();
+        let mut seen_types: HashSet<String> = HashSet::default();
         let mut own = Vec::new();
 
         let add_val = |name: &str, loc: Loc, seen: &mut HashSet<String>| -> RR<()> {
@@ -785,7 +786,7 @@ fn collect_own_for(decls: &[Decl], module: &str, boot: bool) -> RR<Vec<Entity>> 
                                 .collect::<Vec<_>>(),
                             ConFields::Positional(_) => Vec::new(),
                         };
-                        let mut constructor_fields = HashSet::new();
+                        let mut constructor_fields = HashSet::default();
                         for f in &fields {
                             if !constructor_fields.insert(f) {
                                 let field = iface::field_label(f);
@@ -1196,7 +1197,7 @@ impl<'a> Renamer<'a> {
     // ----- scopes -----------------------------------------------------------
 
     fn push(&mut self) {
-        self.locals.push(HashMap::new());
+        self.locals.push(HashMap::default());
     }
 
     /// The definition of the pattern synonym a resolved constructor name refers to, if any.
@@ -1769,7 +1770,7 @@ impl<'a> Renamer<'a> {
     /// Binds and renames a local declaration group in the current (already pushed) scope.
     fn local_decls(&mut self, mut decls: Vec<Decl>) -> RR<Vec<Decl>> {
         check_group_signatures(&decls)?;
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         if self.locals.is_empty() {
             self.push();
         }
@@ -2234,7 +2235,7 @@ impl<'a> Renamer<'a> {
                 }
                 let entity = self.lookup_entity(&con, loc)?;
                 let mut out = Vec::new();
-                let mut given: HashSet<String> = HashSet::new();
+                let mut given: HashSet<String> = HashSet::default();
                 for (f, v) in fields {
                     given.insert(f.name.clone());
                     let fq = self.con_field_ref(&entity, &f, loc)?;
@@ -2361,7 +2362,7 @@ impl<'a> Renamer<'a> {
     /// Renames a group of patterns that bind variables together (arguments, one
     /// statement, one alternative). Duplicate binders within the group are errors.
     fn pat_group(&mut self, pats: Vec<Pat>, mode: BindMode) -> RR<Vec<Pat>> {
-        let saved = self.pat_seen.replace(HashSet::new());
+        let saved = self.pat_seen.replace(HashSet::default());
         let mut out = Vec::with_capacity(pats.len());
         let mut result = Ok(());
         for p in pats {
@@ -2449,7 +2450,7 @@ impl<'a> Renamer<'a> {
                 }
                 let entity = self.lookup_entity(&con, loc)?;
                 let mut out = Vec::new();
-                let mut given: HashSet<String> = HashSet::new();
+                let mut given: HashSet<String> = HashSet::default();
                 for (f, p) in fields {
                     given.insert(f.name.clone());
                     let fq = self.con_field_ref(&entity, &f, loc)?;
@@ -2776,11 +2777,11 @@ impl<'a> Renamer<'a> {
         }
         let mut out: Vec<Entity> = Vec::new();
         let mut errors = Vec::new();
-        let mut exported = HashMap::<(String, Namespace), (GName, Loc)>::new();
-        let mut conflicts = HashSet::new();
-        let mut exported_fields = HashSet::new();
-        let mut export_sites = HashMap::<(GName, bool), [Option<Loc>; 3]>::new();
-        let mut exported_modules = HashSet::new();
+        let mut exported = HashMap::<(String, Namespace), (GName, Loc)>::default();
+        let mut conflicts = HashSet::default();
+        let mut exported_fields = HashSet::default();
+        let mut export_sites = HashMap::<(GName, bool), [Option<Loc>; 3]>::default();
+        let mut exported_modules = HashSet::default();
         let warn_repeated_children = |wildcard: &[Entity], names: &[String], loc, warnings: &mut Vec<_>| {
             if !self.warn_duplicate_exports {
                 return;
@@ -2993,7 +2994,7 @@ impl<'a> Renamer<'a> {
 
 /// A binding group can give a name one signature of each kind.
 fn check_group_signatures(decls: &[Decl]) -> RR<()> {
-    let mut seen = HashMap::new();
+    let mut seen = HashMap::default();
     for decl in decls {
         let (kind, names, loc): (&str, &[String], &Loc) = match decl {
             Decl::Sig { names, loc, .. } => ("type signature", names, loc),
@@ -3017,7 +3018,7 @@ fn check_group_signatures(decls: &[Decl]) -> RR<()> {
 }
 
 fn check_record_fields<T>(fields: &[(QName, Option<T>)], loc: Loc) -> RR<()> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for (field, _) in fields {
         if !seen.insert(field.name.as_str()) {
             return Err(RnError { loc, msg: format!("Field ‘{}’ is specified more than once in this record", field.name) });
@@ -3083,7 +3084,7 @@ fn check_constructor_binders(constructor: &ConDecl, datatype_scope: &[String]) -
 }
 
 fn check_type_binders(binders: &[TyVarBind], loc: Loc) -> RR<()> {
-    let mut names = HashSet::new();
+    let mut names = HashSet::default();
     for binder in binders {
         if !names.insert(binder.name.as_str()) {
             return Err(RnError { loc, msg: format!("Type variable ‘{}’ is bound more than once", binder.name) });
@@ -3196,7 +3197,7 @@ fn name_duplicate_fields(decls: &mut [Decl]) {
             }
         }
     }
-    let mut counts = HashMap::new();
+    let mut counts = HashMap::default();
     count(decls, &mut counts);
     if counts.values().any(|&n| n > 1) {
         rename(decls, &counts);
@@ -3659,7 +3660,7 @@ pub fn splice_scope(
     let mut rn = Renamer {
         module: m.name.clone(),
         ifaces,
-        fixities: HashMap::new(),
+        fixities: HashMap::default(),
         rebindable: false,
         partial_type_signatures: false,
         named_wildcards: false,
@@ -3667,13 +3668,13 @@ pub fn splice_scope(
         report_unticked_promotions: false,
         warnings: Vec::new(),
         empty_data_decls: true,
-        local_fixities: HashMap::new(),
-        vals: HashMap::new(),
-        types: HashMap::new(),
-        qvals: HashMap::new(),
-        qtypes: HashMap::new(),
+        local_fixities: HashMap::default(),
+        vals: HashMap::default(),
+        types: HashMap::default(),
+        qvals: HashMap::default(),
+        qtypes: HashMap::default(),
         own: Vec::new(),
-        family_subs: HashMap::new(),
+        family_subs: HashMap::default(),
         locals: Vec::new(),
         counter: 0,
         pat_seen: None,
@@ -3681,7 +3682,7 @@ pub fn splice_scope(
         warn_duplicate_exports: false,
         boot: false,
         in_quote: 0,
-        patsyns: HashMap::new(),
+        patsyns: HashMap::default(),
     };
     let explicit_prelude = m.imports.iter().any(|i| i.module == PRELUDE);
     let mut imports = m.imports.clone();

@@ -7,6 +7,7 @@
 //! `Driver::load`). Entries live in `~/.cache/hsc/modules/<compiler>/`; the directories of other
 //! compiler builds are removed, so the cache holds the entries of the latest builds only.
 
+use crate::fx::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -26,7 +27,7 @@ pub struct W {
     pub out: Vec<u8>,
     pub ok: bool,
     shared_types: bool,
-    type_ids: HashMap<*const Ty, u32>,
+    type_ids: FxHashMap<*const Ty, u32>,
     // Keep registered allocations alive: a later value must not reuse an old address.
     types: Vec<Rc<Ty>>,
 }
@@ -39,7 +40,7 @@ pub struct R<'a> {
 
 impl W {
     fn new(out: Vec<u8>, shared_types: bool) -> Self {
-        Self { out, ok: true, shared_types, type_ids: HashMap::new(), types: Vec::new() }
+        Self { out, ok: true, shared_types, type_ids: FxHashMap::default(), types: Vec::new() }
     }
 
     fn u8(&mut self, b: u8) {
@@ -454,10 +455,10 @@ bin_struct!(TopBind { name, body });
 pub struct Snapshot {
     instances: usize,
     keys: [usize; 9],
-    family_eqns: HashMap<String, usize>,
+    family_eqns: FxHashMap<String, usize>,
     /// A boot interface already declared some of this module's names and instances.
     owner: Option<String>,
-    instance_dicts: Option<std::collections::HashSet<String>>,
+    instance_dicts: Option<FxHashSet<String>>,
 }
 
 /// The additions a module made to the environment.

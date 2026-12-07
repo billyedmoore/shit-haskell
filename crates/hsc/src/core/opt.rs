@@ -1,6 +1,6 @@
 //! Core-to-Core simplifications applied to whole programs.
 
-use std::collections::HashMap;
+use crate::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{Alt, Core, Lit, TopBind};
 
@@ -8,7 +8,7 @@ use super::{Alt, Core, Lit, TopBind};
 /// the built-in instances with direct literals. The dictionary's evidence variable is
 /// bound to the instance's global dictionary name, so the binding is found by name.
 pub fn specialise_literals(binds: &mut [TopBind]) {
-    let mut known: HashMap<String, String> = HashMap::new();
+    let mut known: HashMap<String, String> = HashMap::default();
     for b in binds.iter() {
         collect_aliases(&b.body, &mut known);
         if let Core::Var(g) = &b.body {
@@ -120,12 +120,12 @@ fn rewrite(c: &mut Core, known: &HashMap<String, String>) {
 /// instance dictionary becomes a direct reference to that instance's method.
 pub fn resolve_known_methods(binds: &mut [TopBind]) {
     // Method selectors: `\d -> case d of C .. x .. -> x` gives the field index.
-    let mut selectors: HashMap<String, (String, usize)> = HashMap::new();
+    let mut selectors: HashMap<String, (String, usize)> = HashMap::default();
     // A constant dictionary can mix global methods with lazy default applications.
     // Record each global field independently; selecting it does not force the other fields.
-    let mut dicts: HashMap<String, (String, Vec<Option<String>>)> = HashMap::new();
+    let mut dicts: HashMap<String, (String, Vec<Option<String>>)> = HashMap::default();
     // Aliases of globals (evidence bound to a dictionary, or a dictionary bound to another).
-    let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut aliases: HashMap<String, String> = HashMap::default();
     for b in binds.iter() {
         collect_aliases(&b.body, &mut aliases);
         if let Core::Var(g) = &b.body {
@@ -144,18 +144,8 @@ pub fn resolve_known_methods(binds: &mut [TopBind]) {
             }
         }
     }
-    let resolve = |name: &str| -> Option<String> {
-        let mut cur = name.to_string();
-        for _ in 0..16 {
-            match aliases.get(&cur) {
-                Some(next) => cur = next.clone(),
-                None => return Some(cur),
-            }
-        }
-        None
-    };
     for b in binds.iter_mut() {
-        rewrite_selection(&mut b.body, &selectors, &dicts, &resolve);
+        rewrite_selection(&mut b.body, &selectors, &dicts, &aliases);
     }
 }
 
@@ -201,45 +191,57 @@ fn collect_aliases(c: &Core, aliases: &mut HashMap<String, String>) {
     }
 }
 
+fn resolve_alias<'a>(mut cur: &'a str, aliases: &'a HashMap<String, String>) -> Option<&'a str> {
+    for _ in 0..16 {
+        match aliases.get(cur) {
+            Some(next) => cur = next.as_str(),
+            None => return Some(cur),
+        }
+    }
+    None
+}
+
 fn rewrite_selection(
     c: &mut Core,
     selectors: &HashMap<String, (String, usize)>,
     dicts: &HashMap<String, (String, Vec<Option<String>>)>,
-    resolve: &dyn Fn(&str) -> Option<String>,
+    aliases: &HashMap<String, String>,
 ) {
     match c {
         Core::App(f, a) => {
-            rewrite_selection(f, selectors, dicts, resolve);
-            rewrite_selection(a, selectors, dicts, resolve);
+            rewrite_selection(f, selectors, dicts, aliases);
+            rewrite_selection(a, selectors, dicts, aliases);
             if let (Core::Var(sel), Core::Var(d)) = (f.as_ref(), a.as_ref()) {
-                if let (Some((expected_con, index)), Some(dict)) = (selectors.get(sel), resolve(d)) {
-                    if let Some((actual_con, fields)) = dicts.get(&dict) {
-                        if expected_con == actual_con {
-                            if let Some(Some(method)) = fields.get(*index) {
-                                *c = Core::Var(method.clone());
+                if let Some((expected_con, index)) = selectors.get(sel.as_str()) {
+                    if let Some(dict) = resolve_alias(d.as_str(), aliases) {
+                        if let Some((actual_con, fields)) = dicts.get(dict) {
+                            if expected_con == actual_con {
+                                if let Some(Some(method)) = fields.get(*index) {
+                                    *c = Core::Var(method.clone());
+                                }
                             }
                         }
                     }
                 }
             }
         }
-        Core::Lam(_, b) => rewrite_selection(b, selectors, dicts, resolve),
+        Core::Lam(_, b) => rewrite_selection(b, selectors, dicts, aliases),
         Core::Let(binds, body) => {
             for (_, b) in binds.iter_mut() {
-                rewrite_selection(b, selectors, dicts, resolve);
+                rewrite_selection(b, selectors, dicts, aliases);
             }
-            rewrite_selection(body, selectors, dicts, resolve);
+            rewrite_selection(body, selectors, dicts, aliases);
         }
         Core::Case(s, _, alts) => {
-            rewrite_selection(s, selectors, dicts, resolve);
+            rewrite_selection(s, selectors, dicts, aliases);
             for a in alts.iter_mut() {
                 match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => rewrite_selection(b, selectors, dicts, resolve),
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => rewrite_selection(b, selectors, dicts, aliases),
                 }
             }
         }
         Core::Con(_, args) | Core::Prim(_, args) => {
-            args.iter_mut().for_each(|a| rewrite_selection(a, selectors, dicts, resolve))
+            args.iter_mut().for_each(|a| rewrite_selection(a, selectors, dicts, aliases))
         }
         _ => {}
     }
@@ -253,19 +255,18 @@ fn rewrite_selection(
 /// could capture. The rest of the binding is still cleaned: a kept alias would be a thunk of its
 /// own, a different object to `casArray#` and `reallyUnsafePtrEquality#`.
 pub fn eliminate_alias_thunks(binds: &mut [TopBind]) {
-    use std::collections::HashSet;
-    let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
+        let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
     for bind in binds {
-        let mut bound = HashSet::new();
-        let mut unsafe_names = HashSet::new();
-        let mut aliases = HashMap::new();
+        let mut bound = HashSet::default();
+        let mut unsafe_names = HashSet::default();
+        let mut aliases = HashMap::default();
         local_aliases(&bind.body, &mut bound, &mut unsafe_names, &mut aliases);
         unsafe_names.extend(bound.iter().filter(|n| globals.contains(*n)).cloned());
         aliases.retain(|name, target| !unsafe_names.contains(name) && !unsafe_names.contains(target));
         if aliases.is_empty() {
             continue;
         }
-        let mut resolved = HashMap::new();
+        let mut resolved = HashMap::default();
         for name in aliases.keys() {
             let mut target = name.as_str();
             for _ in 0..=16 {
@@ -285,11 +286,11 @@ pub fn eliminate_alias_thunks(binds: &mut [TopBind]) {
 /// Collects the binders of `c` (those bound twice into `twice`) and its `let x = y` aliases.
 fn local_aliases(
     c: &Core,
-    bound: &mut std::collections::HashSet<String>,
-    twice: &mut std::collections::HashSet<String>,
+    bound: &mut HashSet<String>,
+    twice: &mut HashSet<String>,
     aliases: &mut HashMap<String, String>,
 ) {
-    fn bind(name: &String, bound: &mut std::collections::HashSet<String>, twice: &mut std::collections::HashSet<String>) {
+    fn bind(name: &String, bound: &mut HashSet<String>, twice: &mut HashSet<String>) {
         if !bound.insert(name.clone()) {
             twice.insert(name.clone());
         }
@@ -422,7 +423,7 @@ pub fn base_sized_prims(binds: &mut [TopBind]) {
 /// becomes the primitive applied directly to its argument expressions, so that `seq a b`
 /// keeps `b` in tail position instead of returning it through a parameter variable.
 pub fn inline_prim_wrappers(binds: &mut [TopBind]) {
-    let mut wrappers: HashMap<String, (usize, String)> = HashMap::new();
+    let mut wrappers: HashMap<String, (usize, String)> = HashMap::default();
     for b in binds.iter() {
         let mut names = Vec::new();
         let mut body = &b.body;
