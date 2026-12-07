@@ -117,6 +117,8 @@ pub struct Renamer<'a> {
     in_quote: usize,
     patsyns: HashMap<GName, PatSynDef>,
     duplicate_record_fields: bool,
+    field_selectors: bool,
+    no_selector_fields: HashSet<GName>,
     warn_duplicate_exports: bool,
     /// Renaming a `.hs-boot` file: signatures declare values without bindings.
     boot: bool,
@@ -229,8 +231,9 @@ pub(crate) fn rename_module_with_warnings(
     boot: bool,
 ) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
     let duplicate_record_fields = extensions.is_on("DuplicateRecordFields");
-    if duplicate_record_fields {
-        name_duplicate_fields(&mut m.decls);
+    let field_selectors = extensions.is_on("FieldSelectors");
+    if duplicate_record_fields || !field_selectors {
+        name_record_fields(&mut m.decls, duplicate_record_fields, !field_selectors);
     }
     // Global names are unique, so the fixities of every loaded module can be merged. This
     // matters for re-exports: `Prelude` exports operators whose fixities `Base` declares.
@@ -262,6 +265,8 @@ pub(crate) fn rename_module_with_warnings(
         counter: 0,
         pat_seen: None,
         duplicate_record_fields,
+        field_selectors,
+        no_selector_fields: HashSet::default(),
         warn_duplicate_exports: extensions.warnings.level(crate::diagnostic::Warning::DuplicateExports).is_some(),
         boot,
         in_quote: 0,
@@ -332,6 +337,9 @@ impl<'a> Renamer<'a> {
         for e in &own {
             self.add_entity(e.clone(), true, Some(&self.module.clone()));
             for s in &e.subs {
+                if !self.field_selectors && s.kind == EntKind::Field {
+                    self.no_selector_fields.insert(s.global.clone());
+                }
                 self.add_entity(s.clone(), true, Some(&self.module.clone()));
             }
         }
@@ -881,7 +889,14 @@ impl<'a> Renamer<'a> {
     fn field_ref(&mut self, f: &QName, loc: Loc) -> RR<QName> {
         match self.lookup_global(f, Ns::Value) {
             Ok(e) => Ok(QName { qual: Some(e.global.module.clone()), name: e.global.name.clone() }),
-            Err(_) => self.value_ref(f, loc, false),
+            Err(cands) => {
+                let fields: Vec<Entity> = cands.into_iter().filter(|e| e.kind == EntKind::Field).collect();
+                match fields.as_slice() {
+                    [one] => Ok(QName { qual: Some(one.global.module.clone()), name: one.global.name.clone() }),
+                    [] => self.value_ref(f, loc, false),
+                    many => Err(self.ambiguous(f, many, loc)),
+                }
+            }
         }
     }
 
@@ -917,6 +932,25 @@ impl<'a> Renamer<'a> {
             None | Some([]) => Err(Vec::new()),
             Some([one]) => Ok(one.clone()),
             Some(many) => Err(many.to_vec()),
+        }
+    }
+
+    /// Like `lookup_global(q, Ns::Value)`, but ignores record fields declared under `NoFieldSelectors`.
+    fn lookup_global_val(&self, q: &QName) -> Result<Entity, Vec<Entity>> {
+        let list = match &q.qual {
+            None => self.vals.get(&q.name),
+            Some(m) => self.qvals.get(&(m.clone(), q.name.clone())),
+        };
+        let filtered: Vec<Entity> = list
+            .into_iter()
+            .flatten()
+            .filter(|e| !(e.kind == EntKind::Field && self.no_selector_fields.contains(&e.global)))
+            .cloned()
+            .collect();
+        match filtered.as_slice() {
+            [] => Err(Vec::new()),
+            [one] => Ok(one.clone()),
+            many => Err(many.to_vec()),
         }
     }
 
@@ -1032,7 +1066,7 @@ impl<'a> Renamer<'a> {
                 }
             }
         }
-        match self.lookup_global(q, Ns::Value) {
+        match self.lookup_global_val(q) {
             Ok(e) => Ok(QName {
                 qual: Some(e.global.module.clone()),
                 name: e.global.name.clone(),
@@ -2880,7 +2914,7 @@ impl<'a> Renamer<'a> {
             match item {
                 IEItem::Var(q) if q.qual.is_none() && is_builtin_tycon(&q.name) => {}
                 IEItem::Var(q) | IEItem::Pattern(q) => {
-                    let e = self.lookup_global(q, Ns::Value).map_err(|c| {
+                    let e = self.lookup_global_val(q).map_err(|c| {
                         if c.is_empty() {
                             self.unbound(q, loc, Ns::Value, matches!(item, IEItem::Pattern(_)))
                         } else {
@@ -3148,11 +3182,12 @@ fn check_arities(name: &str, clauses: &[Clause], loc: Loc) -> RR<()> {
     Ok(())
 }
 
-/// DuplicateRecordFields: a field name that several data types of the module declare is
-/// given an internal name per type (`f%T`), which programs still refer to as `f` (see
-/// `field_label`): through its constructor in record syntax, or as a selector where only one
-/// is in scope.
-fn name_duplicate_fields(decls: &mut [Decl]) {
+/// DuplicateRecordFields / NoFieldSelectors: give record fields an internal name per type
+/// (`f%T`) when either several datatypes declare `f` under `DuplicateRecordFields` or
+/// `NoFieldSelectors` is active (so the field does not collide with top-level value bindings
+/// of the same name while duplicate fields across types without `DuplicateRecordFields` still
+/// collide). Programs still refer to the field by label `f` (see `field_label`).
+fn name_record_fields(decls: &mut [Decl], duplicate_record_fields: bool, no_field_selectors: bool) {
     fn record_fields(dd: &DataDecl) -> HashSet<String> {
         dd.cons
             .iter()
@@ -3175,7 +3210,12 @@ fn name_duplicate_fields(decls: &mut [Decl]) {
             }
         }
     }
-    fn rename(decls: &mut [Decl], dup: &HashMap<String, usize>) {
+    fn rename(
+        decls: &mut [Decl],
+        dup: &HashMap<String, usize>,
+        duplicate_record_fields: bool,
+        no_field_selectors: bool,
+    ) {
         for d in decls {
             match d {
                 Decl::Data(dd) => {
@@ -3184,7 +3224,10 @@ fn name_duplicate_fields(decls: &mut [Decl]) {
                         if let ConFields::Record(groups) = &mut c.fields {
                             for (ns, _) in groups.iter_mut() {
                                 for n in ns.iter_mut() {
-                                    if dup.get(n.as_str()).is_some_and(|&k| k > 1) {
+                                    let k = dup.get(n.as_str()).copied().unwrap_or(0);
+                                    let mangle = (duplicate_record_fields && k > 1)
+                                        || (no_field_selectors && k == 1);
+                                    if mangle && !n.contains('%') {
                                         *n = format!("{n}%{ty}");
                                     }
                                 }
@@ -3192,15 +3235,15 @@ fn name_duplicate_fields(decls: &mut [Decl]) {
                         }
                     }
                 }
-                Decl::Many(ds) => rename(ds, dup),
+                Decl::Many(ds) => rename(ds, dup, duplicate_record_fields, no_field_selectors),
                 _ => {}
             }
         }
     }
     let mut counts = HashMap::default();
     count(decls, &mut counts);
-    if counts.values().any(|&n| n > 1) {
-        rename(decls, &counts);
+    if no_field_selectors || counts.values().any(|&n| n > 1) {
+        rename(decls, &counts, duplicate_record_fields, no_field_selectors);
     }
 }
 
@@ -3679,6 +3722,8 @@ pub fn splice_scope(
         counter: 0,
         pat_seen: None,
         duplicate_record_fields: extensions.is_on("DuplicateRecordFields"),
+        field_selectors: extensions.is_on("FieldSelectors"),
+        no_selector_fields: HashSet::default(),
         warn_duplicate_exports: false,
         boot: false,
         in_quote: 0,

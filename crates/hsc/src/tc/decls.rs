@@ -1851,8 +1851,16 @@ impl Checker {
             // DerivingVia: the instance is the class's dictionary at the via type (a type of the
             // same representation), for a data type as for a newtype.
             if let Some(via) = &d.via {
+                let mut via_inner = via;
+                while let Type::Sig(t, _) | Type::Forall { body: t, .. } = via_inner {
+                    via_inner = t;
+                }
                 for cls in &d.classes {
-                    let cls_name = match cls {
+                    let mut cls_inner = cls;
+                    while let Type::Sig(t, _) | Type::Forall { body: t, .. } = cls_inner {
+                        cls_inner = t;
+                    }
+                    let cls_name = match cls_inner {
                         Type::Con(q, _) => global_tycon_name(q),
                         _ => continue,
                     };
@@ -1863,7 +1871,7 @@ impl Checker {
                         let mut tvs = Vec::new();
                         let converted = self.convert_type(sd_arg, &mut tvs)?;
                         let head = self.normalize(&converted);
-                        let rep = self.convert_type(via, &mut tvs)?;
+                        let rep = self.convert_type(via_inner, &mut tvs)?;
                         let mut ctx = Vec::new();
                         for c in sd_ctx {
                             ctx.extend(self.convert_context_item(c, &mut tvs)?);
@@ -1874,7 +1882,7 @@ impl Checker {
                         let eta = self.constructor_class_arity(&cls_name);
                         let kept: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).take(dd.tyvars.len().saturating_sub(eta)).collect();
                         let mut tvs = kept.clone();
-                        let rep = self.convert_type(via, &mut tvs)?;
+                        let rep = self.convert_type(via_inner, &mut tvs)?;
                         let head_args: Vec<Ty> = (0..kept.len() as u32).map(Ty::Gen).collect();
                         let head = Ty::apps(Ty::Con(format!("{}.{}", self.module, dd.name)), head_args);
                         let ctx = vec![Pred { class: cls_name.clone(), args: vec![rep] }];
@@ -1886,17 +1894,31 @@ impl Checker {
                         None => self.fresh_derived_dict("Via", &cls_name, &dd.name),
                     };
                     declared.insert(dict.clone(), dd.loc);
+                    let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
                     self.env.instances.push(InstInfo {
                         class: cls_name.clone(),
                         nvars: tvs_len as u32,
                         ctx: ctx.clone(),
-                        head: vec![head],
+                        head: vec![head.clone()],
                         dict: dict.clone(),
                         kinds: Vec::new(),
                     });
                     if let Some(rep_pred) = deferred_rep {
                         pending.push(PendingNewtypeBody {
                             dict,
+                            class: cls_name,
+                            head: vec![head],
+                            nvars: tvs_len as u32,
+                            ctx,
+                            rep_pred,
+                            loc: dd.loc,
+                        });
+                    } else if has_supers {
+                        let rep_pred = ctx[0].clone();
+                        pending.push(PendingNewtypeBody {
+                            dict,
+                            class: cls_name,
+                            head: vec![head],
                             nvars: tvs_len as u32,
                             ctx,
                             rep_pred,
@@ -1912,7 +1934,7 @@ impl Checker {
             let Some(field_ty) = newtype_field.clone() else { continue };
             for cls in &d.classes {
                 let mut cls_con = cls;
-                while let Type::App(f, _) = cls_con {
+                while let Type::Sig(f, _) | Type::Forall { body: f, .. } | Type::App(f, _) = cls_con {
                     cls_con = f;
                 }
                 let (short, is_builtin_typeable) = match cls_con {
@@ -2027,17 +2049,31 @@ impl Checker {
                     None => self.fresh_derived_dict("GND", &cls_name, &dd.name),
                 };
                 declared.insert(dict.clone(), dd.loc);
+                let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
                 self.env.instances.push(InstInfo {
                     class: cls_name.clone(),
                     nvars: tvs_len as u32,
                     ctx: ctx.clone(),
-                    head: heads,
+                    head: heads.clone(),
                     dict: dict.clone(),
                     kinds: Vec::new(),
                 });
                 if let Some(rep_pred) = deferred_rep {
                     pending.push(PendingNewtypeBody {
                         dict,
+                        class: cls_name,
+                        head: heads,
+                        nvars: tvs_len as u32,
+                        ctx,
+                        rep_pred,
+                        loc: dd.loc,
+                    });
+                } else if has_supers {
+                    let rep_pred = ctx[0].clone();
+                    pending.push(PendingNewtypeBody {
+                        dict,
+                        class: cls_name,
+                        head: heads,
                         nvars: tvs_len as u32,
                         ctx,
                         rep_pred,
@@ -2052,8 +2088,10 @@ impl Checker {
         Ok(())
     }
 
-    /// Emits the dictionary body for a standalone `deriving newtype` / `deriving via` instance
-    /// by solving its representation constraint from the user-supplied instance context.
+    /// Emits the dictionary body for a `deriving newtype` / `deriving via` instance by solving
+    /// its representation constraint from the instance context and, when the class has
+    /// superclasses, assembling a fresh dictionary whose superclass slots use the derived
+    /// type's own superclass instances rather than the representation's.
     fn standalone_newtype_body(&mut self, pending: PendingNewtypeBody) -> TR<()> {
         self.loc = pending.loc;
         let skolems: Vec<Ty> = (0..pending.nvars)
@@ -2075,9 +2113,9 @@ impl Checker {
             origin: super::WantedOrigin::Other,
         }]);
         self.wanted = outer_wanted;
-        self.givens.truncate(givens_len);
         let (binds, residual) = solved?;
         if let Some(w) = residual.first() {
+            self.givens.truncate(givens_len);
             let p = self.metas_zonk_pred(&w.pred);
             return Err(TcError {
                 loc: w.loc,
@@ -2087,7 +2125,59 @@ impl Checker {
                 ),
             });
         }
-        let mut body = super::expr::wrap_let(binds, Core::Var(ev));
+
+        let cls_info = self.env.classes.get(&pending.class).cloned();
+        let mut dict_expr = Core::Var(ev.clone());
+        if let Some(info) = cls_info {
+            let nsupers = info.supers.len();
+            let nmethods = info.methods.len();
+            let total_fields = nsupers + nmethods;
+            if nsupers > 0 && info.nparams as usize == pending.head.len() {
+                let head_skolems: Vec<Ty> = pending.head.iter().map(|t| subst_gen(t, &skolems)).collect();
+                let mut fields: Vec<Core> = Vec::with_capacity(total_fields);
+                for (sup_idx, sup) in info.supers.iter().enumerate() {
+                    let sup_pred = super::types::subst_gen_pred(sup, &head_skolems);
+                    let sup_ev = self.fresh_name("nsup");
+                    let outer_w = std::mem::take(&mut self.wanted);
+                    let sup_res = self.solve(vec![Wanted {
+                        pred: sup_pred,
+                        ev: sup_ev.clone(),
+                        loc: pending.loc,
+                        origin: super::WantedOrigin::Other,
+                    }]);
+                    self.wanted = outer_w;
+                    match sup_res {
+                        Ok((sup_binds, sup_res_list)) if sup_res_list.is_empty() => {
+                            fields.push(super::expr::wrap_let(sup_binds, Core::Var(sup_ev)));
+                        }
+                        _ => {
+                            let mut fresh = || self.fresh_name("ns");
+                            fields.push(super::select_field(
+                                Core::Var(ev.clone()),
+                                &info.dict_con,
+                                total_fields,
+                                sup_idx,
+                                &mut fresh,
+                            ));
+                        }
+                    }
+                }
+                for m_idx in 0..nmethods {
+                    let mut fresh = || self.fresh_name("nm");
+                    fields.push(super::select_field(
+                        Core::Var(ev.clone()),
+                        &info.dict_con,
+                        total_fields,
+                        nsupers + m_idx,
+                        &mut fresh,
+                    ));
+                }
+                dict_expr = Core::Con(info.dict_con, fields);
+            }
+        }
+
+        self.givens.truncate(givens_len);
+        let mut body = super::expr::wrap_let(binds, dict_expr);
         for p in params.into_iter().rev() {
             body = Core::Lam(p, Box::new(body));
         }
@@ -2278,6 +2368,8 @@ impl Checker {
 
 struct PendingNewtypeBody {
     dict: String,
+    class: String,
+    head: Vec<Ty>,
     nvars: u32,
     ctx: Vec<Pred>,
     rep_pred: Pred,
