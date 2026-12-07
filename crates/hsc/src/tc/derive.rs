@@ -144,6 +144,22 @@ fn fresh_vars(checker: &mut Checker, base: &str, n: usize) -> Vec<String> {
 /// Instances for the `deriving` clauses of a data declaration.
 pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
     let mut out = Vec::new();
+    let data_key = format!("{}.{}", checker.module, dd.name);
+    let gadt_arity = dd
+        .cons
+        .iter()
+        .filter_map(|c| c.gadt_result.as_ref())
+        .map(|r| spine(r).1.len())
+        .max()
+        .unwrap_or(0);
+    let data_arity = checker
+        .kinds
+        .tycons
+        .get(&data_key)
+        .map(|dk| super::kinds::split_arrows(dk).0.len())
+        .unwrap_or(dd.tyvars.len())
+        .max(dd.tyvars.len())
+        .max(gadt_arity);
     for d in &dd.deriving {
         for cls in &d.classes {
             let mut inner_cls = cls;
@@ -162,9 +178,27 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
             extra_args.reverse();
             let class_qname = match head_cls {
                 Type::Con(q, _) => q.clone(),
-                _ => continue,
+                _ => {
+                    return Err(super::TcError {
+                        loc: dd.loc,
+                        msg: "Cannot derive instance for non-class type".into(),
+                    });
+                }
             };
             let name = class_qname.name.clone();
+            let cls_key = resolve_class_key(checker, &class_qname);
+            if checker.env.synonyms.contains_key(&cls_key) {
+                return Err(super::TcError {
+                    loc: dd.loc,
+                    msg: format!("Cannot derive instance for type synonym ‘{}’", name),
+                });
+            }
+            if matches!(name.as_str(), "~" | "~~" | "Coercible") {
+                return Err(super::TcError {
+                    loc: dd.loc,
+                    msg: format!("Cannot derive instance for ‘{}’", name),
+                });
+            }
             // Typeable instances are built directly by the constraint solver for every type
             // constructor; explicit stock/default `deriving Typeable` clauses are no-ops.
             if is_typeable_qname(&checker.module, &class_qname)
@@ -173,34 +207,96 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
             {
                 continue;
             }
+            // Determine class parameter arity and how many trailing type parameters of `dd`
+            // must be eta-dropped (e.g. 1 for Functor/Eq1/Monad, 2 for Bifunctor).
+            let mut kind_drop = None;
+            if let Some(ck) = checker.kinds.tycons.get(&cls_key) {
+                let (params, res) = super::kinds::split_arrows(ck);
+                if !matches!(
+                    res,
+                    super::kinds::Kind::Meta(_) | super::kinds::Kind::Gen(_) | super::kinds::Kind::Bound(_)
+                ) && extra_args.len() + 1 != params.len()
+                {
+                    return Err(super::TcError {
+                        loc: dd.loc,
+                        msg: format!("Cannot derive instance for ‘{}’: wrong number of class arguments", name),
+                    });
+                }
+                if let Some(target_param) = params.get(extra_args.len()) {
+                    kind_drop = Some(super::kinds::split_arrows(target_param).0.len());
+                }
+            }
+            let stock_drop = if matches!(name.as_str(), "Functor" | "Foldable" | "Traversable" | "Generic1") {
+                1
+            } else {
+                0
+            };
+            let drop_count = kind_drop.unwrap_or(stock_drop);
+            if drop_count > data_arity {
+                return Err(super::TcError {
+                    loc: dd.loc,
+                    msg: format!("Cannot derive ‘{}’ for ‘{}’: too few type parameters", name, dd.name),
+                });
+            }
             // Newtype deriving is handled by the dictionary alias in the checker.
             // Generic, Data and Lift are derived the stock way for newtypes too.
             let stock_for_newtype = stock_for_newtype(checker.newtype_deriving, &name, dd);
-            // Newtype and via deriving: the instance is another type's dictionary (registered by
-            // the checker), with no code.
-            if d.via.is_some() || d.strategy == Some(Strategy::Newtype) || (dd.newtype && !stock_for_newtype && d.strategy.is_none()) {
+            if d.via.is_some() {
                 continue;
+            }
+            let use_newtype = d.strategy == Some(Strategy::Newtype)
+                || (dd.newtype && !stock_for_newtype && d.strategy.is_none());
+            if use_newtype {
+                if !dd.newtype {
+                    return Err(super::TcError {
+                        loc: dd.loc,
+                        msg: format!("Cannot use ‘newtype’ deriving strategy for non-newtype ‘{}’", dd.name),
+                    });
+                }
+                if drop_count > 0 && !newtype_eta_reducible(checker, dd, drop_count) {
+                    return Err(super::TcError {
+                        loc: dd.loc,
+                        msg: format!(
+                            "Cannot make a derived instance of ‘{} {}’ via GeneralizedNewtypeDeriving: last type parameter cannot be eta-reduced",
+                            name, dd.name
+                        ),
+                    });
+                }
+                continue;
+            }
+            if d.strategy == Some(Strategy::Stock) && !is_stock_class(&name) {
+                return Err(super::TcError {
+                    loc: dd.loc,
+                    msg: format!("Cannot derive stock instance for ‘{}’", name),
+                });
             }
             let derived = match name.as_str() {
                 _ if d.strategy == Some(Strategy::Anyclass) => None,
                 "Eq" => Some(derive_eq(checker, dd)),
                 "Ord" => Some(derive_ord(checker, dd)),
                 "Show" => Some(derive_show(checker, dd)),
-                "Enum" => Some(derive_enum(checker, dd)),
-                "Bounded" => Some(derive_bounded(checker, dd)),
-                "Ix" => Some(derive_ix(checker, dd, &class_qname)),
+                "Enum" => Some(derive_enum(checker, dd)?),
+                "Bounded" => Some(derive_bounded(checker, dd)?),
+                "Ix" => Some(derive_ix(checker, dd, &class_qname)?),
                 "Read" => Some(derive_read(checker, dd)),
-                "Functor" => Some(derive_functor(checker, dd)),
-                "Foldable" => Some(derive_foldable(checker, dd)),
-                "Traversable" => Some(derive_traversable(checker, dd)),
+                "Functor" => Some(derive_functor(checker, dd)?),
+                "Foldable" => Some(derive_foldable(checker, dd)?),
+                "Traversable" => Some(derive_traversable(checker, dd)?),
                 "Lift" => Some(derive_lift(checker, dd)),
                 "Data" => Some(derive_data(checker, dd)),
                 "Generic" => Some(derive_generic(checker, dd, false)),
                 "Generic1" => Some(derive_generic(checker, dd, true)),
                 _ => None,
             };
-            // Constructor classes are derived for the type constructor without its last parameter.
-            let drop_last = matches!(name.as_str(), "Functor" | "Foldable" | "Traversable" | "Generic1");
+            if derived.is_none() && d.strategy.is_none() && !checker.derive_anyclass && checker.module != "Builtin" {
+                return Err(super::TcError {
+                    loc: dd.loc,
+                    msg: format!(
+                        "Can't make a derived instance of ‘{} {}’: ‘{}’ is not a stock derivable class",
+                        name, dd.name, name
+                    ),
+                });
+            }
             let inferred_anyclass = d.strategy.is_none() && checker.derive_anyclass
                 && derived.is_none()
                 && !matches!(
@@ -212,7 +308,7 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
             } else {
                 DERIVED_MARK
             };
-            let mut inst = instance(checker, dd, &class_qname, &extra_args, derived.unwrap_or_default(), drop_last);
+            let mut inst = instance(checker, dd, &class_qname, &extra_args, derived.unwrap_or_default(), drop_count);
             if let Decl::Instance(id) = &mut inst {
                 id.overlap = Some(origin.into());
             }
@@ -220,6 +316,22 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
         }
     }
     Ok(out)
+}
+
+/// Resolves a class QName to its qualified key in `checker.env` / `checker.kinds`.
+fn resolve_class_key(checker: &Checker, q: &QName) -> String {
+    let raw = match &q.qual {
+        Some(m) => format!("{m}.{}", q.name),
+        None => format!("{}.{}", checker.module, q.name),
+    };
+    let resolved = checker.resolve_type(&raw);
+    if checker.env.classes.contains_key(&resolved)
+        || checker.kinds.tycons.contains_key(&resolved)
+        || checker.env.synonyms.contains_key(&resolved)
+    {
+        return resolved;
+    }
+    raw
 }
 
 /// Whether `q` names the built-in `Typeable` class (`GHC.Internal.Data.Typeable.Internal.Typeable`),
@@ -242,18 +354,90 @@ pub fn is_derived(instance: &InstDecl) -> bool {
 /// Whether a newtype derives a class the stock way when no strategy is given. With
 /// GeneralizedNewtypeDeriving, GHC derives every class through the representation except those
 /// whose stock instance differs (Read, Show) or cannot be coerced (Traversable), and the
-/// generic-programming classes.
+/// generic-programming classes. When GeneralizedNewtypeDeriving is disabled, newtypes never
+/// implicitly use GND.
 pub fn stock_for_newtype(newtype_deriving: bool, name: &str, dd: &DataDecl) -> bool {
+    if !newtype_deriving {
+        return true;
+    }
     if matches!(name, "Generic" | "Generic1" | "Data" | "Lift") {
         return true;
     }
-    if newtype_deriving {
-        // A constructor class needs the representation to end in the last parameter (`g p`); a
-        // newtype of the parameter itself (`Par1 p = Par1 p`) is derived the stock way.
-        matches!(name, "Read" | "Show" | "Traversable") || (is_stock(name) && !eta_reducible(dd, name))
-    } else {
-        is_stock(name)
+    // A constructor class needs the representation to end in the last parameter (`g p`); a
+    // newtype of the parameter itself (`Par1 p = Par1 p`) is derived the stock way.
+    matches!(name, "Read" | "Show" | "Traversable") || (is_stock(name) && !eta_reducible(dd, name))
+}
+
+/// Desugars built-in syntactic type applications (`[a]`, `a -> b`, `(a, b)`) into explicit
+/// `Type::App` chains at the top level, peeling `Type::Sig`.
+fn desugar_top_app(t: &Type) -> Type {
+    match t {
+        Type::Sig(inner, _) => desugar_top_app(inner),
+        Type::List(e, l) => Type::App(
+            Box::new(Type::Con(QName { qual: Some("Builtin".into()), name: "[]".into() }, *l)),
+            e.clone(),
+        ),
+        Type::Fun(a, r) => {
+            let arrow = Type::Con(QName { qual: Some("Builtin".into()), name: "->".into() }, Loc::default());
+            Type::App(Box::new(Type::App(Box::new(arrow), a.clone())), r.clone())
+        }
+        Type::Tuple(ts, l) if ts.len() >= 2 => {
+            let con = Type::Con(
+                QName { qual: Some("Builtin".into()), name: format!("({})", ",".repeat(ts.len() - 1)) },
+                *l,
+            );
+            ts.iter().fold(con, |acc, x| Type::App(Box::new(acc), Box::new(x.clone())))
+        }
+        other => other.clone(),
     }
+}
+
+/// Whether a newtype's representation can be eta-reduced by `drop_count` trailing parameters.
+fn newtype_eta_reducible(checker: &Checker, dd: &DataDecl, drop_count: usize) -> bool {
+    let Some(c) = dd.cons.first() else { return false };
+    let trailing: Vec<String> = if let Some(res) = &c.gadt_result {
+        let (_, args) = spine(res);
+        if args.len() < drop_count {
+            return false;
+        }
+        let mut names = Vec::with_capacity(drop_count);
+        for a in args.iter().rev().take(drop_count) {
+            let mut cur = *a;
+            while let Type::Sig(inner, _) = cur {
+                cur = inner;
+            }
+            match cur {
+                Type::Var(v, _) => names.push(v.clone()),
+                _ => return false,
+            }
+        }
+        names
+    } else {
+        if dd.tyvars.len() < drop_count {
+            return false;
+        }
+        dd.tyvars.iter().rev().take(drop_count).map(|tv| tv.name.clone()).collect()
+    };
+    let Some(field) = field_types(c).into_iter().next() else { return false };
+    let mut rep = expand_synonyms(checker, &field, 0);
+    for tv_name in &trailing {
+        let cur = desugar_top_app(&rep);
+        match cur {
+            Type::App(g, a) => {
+                let mut arg = a.as_ref();
+                while let Type::Sig(inner, _) = arg {
+                    arg = inner;
+                }
+                if matches!(arg, Type::Var(v, _) if v == tv_name) && !mentions(&g, tv_name) {
+                    rep = *g;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Whether a newtype's representation can stand for it at a constructor class: its field is
@@ -270,12 +454,77 @@ fn eta_reducible(dd: &DataDecl, name: &str) -> bool {
     }
 }
 
-/// Classes with a stock derivation.
+/// Classes with a stock derivation (used by `stock_for_newtype` and standalone deriving).
 pub fn is_stock(name: &str) -> bool {
     matches!(
         name,
         "Eq" | "Ord" | "Show" | "Enum" | "Bounded" | "Ix" | "Read" | "Functor" | "Foldable" | "Traversable"
     )
+}
+
+/// All classes that support the `stock` deriving strategy (including generic/data/lift).
+fn is_stock_class(name: &str) -> bool {
+    is_stock(name) || matches!(name, "Generic" | "Generic1" | "Data" | "Lift")
+}
+
+/// Field types of constructor `c` with any GADT result type variables renamed to match
+/// `dd.tyvars` (e.g. `InjL :: sym1 a -> (sym1 :+: sym2) a` on `data (sym1 :+: sym2) sig`
+/// maps `a -> sig`).
+fn gadt_field_types(dd: &DataDecl, c: &ConDecl) -> Vec<Type> {
+    let raw = field_types(c);
+    let Some(res) = &c.gadt_result else {
+        return raw;
+    };
+    let (_, args) = spine(res);
+    if args.len() != dd.tyvars.len() {
+        return raw;
+    }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for a in &args {
+        let mut inner = *a;
+        while let Type::Sig(t, _) = inner {
+            inner = t;
+        }
+        if let Type::Var(v, _) = inner {
+            *counts.entry(v.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut pairs: Vec<(&str, Type)> = Vec::new();
+    for (a, tv) in args.iter().zip(dd.tyvars.iter()) {
+        let mut inner = *a;
+        while let Type::Sig(t, _) = inner {
+            inner = t;
+        }
+        if let Type::Var(v, _) = inner {
+            if v != &tv.name && counts.get(v.as_str()).copied() == Some(1) {
+                pairs.push((v.as_str(), Type::Var(tv.name.clone(), dd.loc)));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return raw;
+    }
+    let map: Vec<(&str, &Type)> = pairs.iter().map(|(k, v)| (*k, v)).collect();
+    raw.iter().map(|t| subst_ast_type(t, &map)).collect()
+}
+
+/// The type variable in the last parameter position for constructor `c`.
+/// For a GADT constructor (`C :: ... -> T ... arg`), returns `Some(v)` only if `arg` is a
+/// bare type variable `v`; if `arg` is a non-variable type (e.g. `Int` or `f a`), returns
+/// `None` so no fields are mapped/folded/traversed (matching GHC).
+fn con_last_param(dd: &DataDecl, c: &ConDecl) -> Option<String> {
+    if let Some(res) = &c.gadt_result {
+        let (_, args) = spine(res);
+        let mut last_arg = *args.last()?;
+        while let Type::Sig(inner, _) = last_arg {
+            last_arg = inner;
+        }
+        return match last_arg {
+            Type::Var(v, _) => Some(v.clone()),
+            _ => None,
+        };
+    }
+    dd.tyvars.last().map(|t| t.name.clone())
 }
 
 /// The context of a derived instance, as GHC infers it from the fields: a field whose type is
@@ -291,11 +540,11 @@ fn field_context(checker: &Checker, class: &QName, dd: &DataDecl, loc: Loc, last
     };
     let self_key = format!("{}.{}", checker.module, dd.name);
     for c in &dd.cons {
-        let fields: Vec<&Type> = match &c.fields {
-            ConFields::Positional(fs) => fs.iter().map(|f| &f.ty).collect(),
-            ConFields::Record(groups) => groups.iter().map(|(_, f)| &f.ty).collect(),
-        };
-        for t in fields {
+        if last.is_some() && con_last_param(dd, c).is_none() {
+            continue;
+        }
+        let fields = gadt_field_types(dd, c);
+        for t in &fields {
             let mut visited = std::collections::HashSet::new();
             visited.insert(self_key.clone());
             collect_needs(checker, t, last, &mut visited, &mut |need: &Type| {
@@ -351,7 +600,7 @@ fn generic1_context(checker: &Checker, dd: &DataDecl, loc: Loc, last: Option<&st
     }
     let mut out = Vec::new();
     for c in &dd.cons {
-        for t in field_types(c) {
+        for t in gadt_field_types(dd, c) {
             walk(&field_rep(checker, &t, last), loc, &mut out);
         }
     }
@@ -374,6 +623,7 @@ fn collect_needs(
     // Lists and tuples are instances of the class at their elements: a list needs what its
     // element needs (`[a]` needs `Show a`), a tuple what each component needs.
     match t {
+        Type::Sig(inner, _) => return collect_needs(checker, inner, last, visited, add),
         Type::List(e, _) => return collect_needs(checker, e, last, visited, add),
         // A function field (`s -> m (a, s)`): what its argument and result need.
         Type::Fun(a, b) => {
@@ -420,6 +670,11 @@ fn collect_needs(
                             }
                         }
                     }
+                } else if !visited.contains(&key) {
+                    // Forward-declared or opaque type constructor applied to the last parameter:
+                    // add the constraint on `T a1 .. a_{k-1}` (e.g. `Functor (P x)` in
+                    // `data C x a = C (V (P x a))` when `P` is declared later in the module).
+                    add(&strip_last(&expanded));
                 }
             }
             for a in args {
@@ -529,15 +784,11 @@ fn instance(
     class: &QName,
     extra_args: &[Type],
     decls: Vec<Decl>,
-    drop_last: bool,
+    drop_count: usize,
 ) -> Decl {
     let module = checker.module.as_str();
     let loc = dd.loc;
-    let kept: Vec<&crate::syntax::ast::TyVarBind> = if drop_last {
-        dd.tyvars[..dd.tyvars.len().saturating_sub(1)].iter().collect()
-    } else {
-        dd.tyvars.iter().collect()
-    };
+    let kept: Vec<&crate::syntax::ast::TyVarBind> = dd.tyvars[..dd.tyvars.len().saturating_sub(drop_count)].iter().collect();
     let head_ty = kept.iter().fold(
         Type::Con(
             QName {
@@ -553,12 +804,12 @@ fn instance(
         |acc, a| Type::App(Box::new(acc), Box::new(a.clone())),
     );
     let head = Type::App(Box::new(cls_app), Box::new(head_ty));
-    let last = if drop_last { dd.tyvars.last().map(|t| t.name.clone()) } else { None };
+    let last = if drop_count == 1 { dd.tyvars.last().map(|t| t.name.clone()) } else { None };
     // A Generic instance needs nothing of its fields' types.
     let mut context = match class.name.as_str() {
         "Generic" => Vec::new(),
         "Generic1" => generic1_context(checker, dd, loc, last.as_deref()),
-        _ if !extra_args.is_empty() => Vec::new(),
+        _ if !extra_args.is_empty() || drop_count > 1 => Vec::new(),
         _ => field_context(checker, class, dd, loc, last.as_deref()),
     };
     // `Data` has `Typeable` as its superclass: each type parameter must be Typeable, as GHC infers.
@@ -595,21 +846,10 @@ fn derive_eq(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
         let pa = con_pat(&module, &c.name, a.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
         let pb = con_pat(&module, &c.name, b.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc);
         let mut body: Option<Expr> = None;
-        let tys = field_types(c);
+        let tys = expanded_field_types(checker, c);
         for (k, (x, y)) in a.iter().zip(&b).enumerate().rev() {
             // Unboxed fields compare with the primitive operations, as GHC derives them.
-            let prim = tys.get(k).and_then(|t| match t {
-                Type::Con(q, _) => match q.name.as_str() {
-                    "Int#" => Some("==#"),
-                    "Word#" => Some("eqWord#"),
-                    "Char#" => Some("eqChar#"),
-                    "Addr#" => Some("eqAddr#"),
-                    "Double#" => Some("==##"),
-                    "Float#" => Some("eqFloat#"),
-                    _ => None,
-                },
-                _ => None,
-            });
+            let prim = tys.get(k).and_then(prim_ops).map(|(eq, _)| eq);
             let eq = match prim {
                 Some(p) => app(
                     Expr::Var(QName { qual: Some("GHC.Types".into()), name: "isTrue#".into() }, loc),
@@ -685,7 +925,7 @@ fn derive_ord(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
         let inner = if n == 0 {
             base_con("EQ", loc)
         } else {
-            let ftys = field_types(c);
+            let ftys = expanded_field_types(checker, c);
             let mut cmps: Vec<Expr> = a
                 .iter()
                 .zip(&b)
@@ -898,7 +1138,12 @@ fn derive_show(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
         clauses.push(clause(vec![Pat::Var(d, loc), pat], body, loc));
     }
     if dd.cons.is_empty() {
-        clauses.push(clause(vec![Pat::Wild(loc), Pat::Wild(loc)], base_var("undefined", loc), loc));
+        let z = checker.fresh_name("z");
+        clauses.push(clause(
+            vec![Pat::Wild(loc), Pat::Var(z.clone(), loc)],
+            Expr::Case(Box::new(local(&z, loc)), Vec::new(), loc),
+            loc,
+        ));
     }
     vec![fun("showsPrec", clauses, loc)]
 }
@@ -917,12 +1162,18 @@ fn display_name(name: &str) -> String {
 }
 
 /// `Enum` for enumerations: the constructor index is the enumeration index.
-fn derive_enum(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
+fn derive_enum(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
     let loc = dd.loc;
     let module = checker.module.clone();
     let n = dd.cons.len();
     if n == 0 || dd.cons.iter().any(|c| arity(c) > 0) {
-        return Vec::new();
+        return Err(super::TcError {
+            loc,
+            msg: format!(
+                "Can't make a derived instance of ‘Enum {}’: ‘{}’ must be an enumeration type",
+                dd.name, dd.name
+            ),
+        });
     }
     let first = con_expr(&module, &dd.cons[0].name, loc);
     let last = con_expr(&module, &dd.cons[n - 1].name, loc);
@@ -995,24 +1246,30 @@ fn derive_enum(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
         )],
         loc,
     );
-    vec![to_enum, from_enum, enum_from, enum_from_then]
+    Ok(vec![to_enum, from_enum, enum_from, enum_from_then])
 }
 
 /// `Bounded`: first and last constructor for enumerations; the single constructor's
 /// bounds for a product.
-fn derive_bounded(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
+fn derive_bounded(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
     let loc = dd.loc;
     let module = checker.module.clone();
     if dd.cons.is_empty() {
-        return Vec::new();
+        return Err(super::TcError {
+            loc,
+            msg: format!(
+                "Can't make a derived instance of ‘Bounded {}’: ‘{}’ has no constructors",
+                dd.name, dd.name
+            ),
+        });
     }
     if dd.cons.iter().all(|c| arity(c) == 0) {
         let first = con_expr(&module, &dd.cons[0].name, loc);
         let last = con_expr(&module, &dd.cons[dd.cons.len() - 1].name, loc);
-        return vec![
+        return Ok(vec![
             fun("minBound", vec![clause(vec![], first, loc)], loc),
             fun("maxBound", vec![clause(vec![], last, loc)], loc),
-        ];
+        ]);
     }
     if dd.cons.len() == 1 {
         let c = &dd.cons[0];
@@ -1023,16 +1280,22 @@ fn derive_bounded(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
                 (0..n).map(|_| base_var(bound, loc)).collect(),
             )
         };
-        return vec![
+        return Ok(vec![
             fun("minBound", vec![clause(vec![], mk("minBound"), loc)], loc),
             fun("maxBound", vec![clause(vec![], mk("maxBound"), loc)], loc),
-        ];
+        ]);
     }
-    Vec::new()
+    Err(super::TcError {
+        loc,
+        msg: format!(
+            "Can't make a derived instance of ‘Bounded {}’: ‘{}’ must be an enumeration type or have a single constructor",
+            dd.name, dd.name
+        ),
+    })
 }
 
 /// `Ix`: enumerations (via constructor tags) and single-constructor product types (lexicographic).
-fn derive_ix(checker: &mut Checker, dd: &DataDecl, class_qname: &QName) -> Vec<Decl> {
+fn derive_ix(checker: &mut Checker, dd: &DataDecl, class_qname: &QName) -> TR<Vec<Decl>> {
     use crate::syntax::ast::Stmt;
     let loc = dd.loc;
     let module = checker.module.clone();
@@ -1047,11 +1310,36 @@ fn derive_ix(checker: &mut Checker, dd: &DataDecl, class_qname: &QName) -> Vec<D
         )
     };
     if dd.cons.is_empty() {
-        return vec![
-            fun("range", vec![clause(vec![Pat::Wild(loc)], Expr::List(Vec::new(), loc), loc)], loc),
-            fun("unsafeIndex", vec![clause(vec![Pat::Wild(loc), Pat::Wild(loc)], base_var("undefined", loc), loc)], loc),
-            fun("inRange", vec![clause(vec![Pat::Wild(loc), Pat::Wild(loc)], base_con("False", loc), loc)], loc),
-        ];
+        return Err(super::TcError {
+            loc,
+            msg: format!(
+                "Can't make a derived instance of ‘Ix {}’: ‘{}’ has no constructors",
+                dd.name, dd.name
+            ),
+        });
+    }
+    // Single nullary constructor (including GADT constructors like `T :: T Int`):
+    // matching the constructor brings any GADT equality constraints into scope.
+    if dd.cons.len() == 1 && arity(&dd.cons[0]) == 0 {
+        let c = &dd.cons[0];
+        let cp = || con_pat(&module, &c.name, Vec::new(), loc);
+        let ce = con_expr(&module, &c.name, loc);
+        let range_fn = fun(
+            "range",
+            vec![clause(vec![Pat::Tuple(vec![cp(), cp()], loc)], Expr::List(vec![ce], loc), loc)],
+            loc,
+        );
+        let unsafe_index_fn = fun(
+            "unsafeIndex",
+            vec![clause(vec![Pat::Tuple(vec![cp(), cp()], loc), cp()], int(0, loc), loc)],
+            loc,
+        );
+        let in_range_fn = fun(
+            "inRange",
+            vec![clause(vec![Pat::Tuple(vec![cp(), cp()], loc), cp()], base_con("True", loc), loc)],
+            loc,
+        );
+        return Ok(vec![range_fn, unsafe_index_fn, in_range_fn]);
     }
     if dd.cons.iter().all(|c| arity(c) == 0) {
         let l = checker.fresh_name("l");
@@ -1157,7 +1445,7 @@ fn derive_ix(checker: &mut Checker, dd: &DataDecl, class_qname: &QName) -> Vec<D
             )],
             loc,
         );
-        return vec![range_fn, unsafe_index_fn, in_range_fn];
+        return Ok(vec![range_fn, unsafe_index_fn, in_range_fn]);
     }
     if dd.cons.len() == 1 {
         let c = &dd.cons[0];
@@ -1240,9 +1528,15 @@ fn derive_ix(checker: &mut Checker, dd: &DataDecl, class_qname: &QName) -> Vec<D
             )],
             loc,
         );
-        return vec![range_fn, unsafe_index_fn, in_range_fn];
+        return Ok(vec![range_fn, unsafe_index_fn, in_range_fn]);
     }
-    Vec::new()
+    Err(super::TcError {
+        loc,
+        msg: format!(
+            "Can't make a derived instance of ‘Ix {}’: ‘{}’ must be an enumeration type or have a single constructor",
+            dd.name, dd.name
+        ),
+    })
 }
 
 /// A balanced binary tree over items, as GHC builds the sums and products of a representation: the
@@ -1290,7 +1584,10 @@ enum FieldRep {
 
 fn field_rep(checker: &Checker, t: &Type, last: Option<&str>) -> FieldRep {
     let expanded = expand_synonyms(checker, t, 0);
-    let t = &expanded;
+    let mut t = &expanded;
+    while let Type::Sig(inner, _) = t {
+        t = inner;
+    }
     if let Type::Con(q, _) = t {
         let unlifted = match q.name.as_str() {
             "Addr#" => Some(("UAddr", "uAddr#")),
@@ -1378,7 +1675,7 @@ fn derive_generic(checker: &mut Checker, dd: &DataDecl, one: bool) -> Vec<Decl> 
     // Rep
     let con_rep = |c: &ConDecl| -> Type {
         let names = field_names(c);
-        let fields = field_types(c);
+        let fields = gadt_field_types(dd, c);
         let stricts: Vec<bool> = match &c.fields {
             ConFields::Positional(fs) => fs.iter().map(|f| f.strict).collect(),
             ConFields::Record(groups) => groups.iter().flat_map(|(ns, f)| ns.iter().map(move |_| f.strict)).collect(),
@@ -1503,7 +1800,7 @@ fn derive_generic(checker: &mut Checker, dd: &DataDecl, one: bool) -> Vec<Decl> 
     let mut from_alts = Vec::new();
     let mut to_alts = Vec::new();
     for (i, c) in dd.cons.iter().enumerate() {
-        let reps: Vec<FieldRep> = field_types(c).iter().map(|t| field_rep(checker, t, last.as_deref())).collect();
+        let reps: Vec<FieldRep> = gadt_field_types(dd, c).iter().map(|t| field_rep(checker, t, last.as_deref())).collect();
         let vars = fresh_vars(checker, "g", reps.len());
         let reprs = fresh_vars(checker, "gr", reps.len());
         let wrapped: Vec<Expr> = reps.iter().zip(&vars).map(|(r, v)| wrap(r, local(v, loc), checker, loc, &gcon, &fmap)).collect();
@@ -1815,9 +2112,18 @@ fn read_value(
 /// The equality and less-than primitives of an unboxed field type.
 fn prim_ops(t: &Type) -> Option<(&'static str, &'static str)> {
     match t {
+        Type::Sig(inner, _) => prim_ops(inner),
         Type::Con(q, _) => match q.name.as_str() {
             "Int#" => Some(("==#", "<#")),
+            "Int8#" => Some(("eqInt8#", "ltInt8#")),
+            "Int16#" => Some(("eqInt16#", "ltInt16#")),
+            "Int32#" => Some(("eqInt32#", "ltInt32#")),
+            "Int64#" => Some(("eqInt64#", "ltInt64#")),
             "Word#" => Some(("eqWord#", "ltWord#")),
+            "Word8#" => Some(("eqWord8#", "ltWord8#")),
+            "Word16#" => Some(("eqWord16#", "ltWord16#")),
+            "Word32#" => Some(("eqWord32#", "ltWord32#")),
+            "Word64#" => Some(("eqWord64#", "ltWord64#")),
             "Char#" => Some(("eqChar#", "ltChar#")),
             "Addr#" => Some(("eqAddr#", "ltAddr#")),
             "Double#" => Some(("==##", "<##")),
@@ -1876,6 +2182,7 @@ fn expand_synonyms(checker: &Checker, t: &Type, depth: usize) -> Type {
         Type::Fun(a, b) => Type::Fun(go(a), go(b)),
         Type::List(e, l) => Type::List(go(e), *l),
         Type::Tuple(ts, l) => Type::Tuple(ts.iter().map(|x| expand_synonyms(checker, x, depth + 1)).collect(), *l),
+        Type::Sig(x, k) => Type::Sig(go(x), k.clone()),
         _ => t.clone(),
     }
 }
@@ -1939,120 +2246,190 @@ fn pat_con(module: &str, c: &ConDecl, vars: Vec<String>, loc: Loc) -> Pat {
     con_pat(module, &c.name, vars.into_iter().map(|v| Pat::Var(v, loc)).collect(), loc)
 }
 
+/// Extracts element types from a fully-applied prefix tuple constructor (e.g. `(,) a b`).
+fn prefix_tuple_args(t: &Type) -> Option<Vec<Type>> {
+    let (head, args) = spine(t);
+    let Type::Con(q, _) = head else { return None };
+    let n = &q.name;
+    if n.starts_with('(')
+        && n.ends_with(')')
+        && n.len() >= 3
+        && n[1..n.len() - 1].bytes().all(|b| b == b',')
+        && args.len() == n.len() - 1
+    {
+        return Some(args.into_iter().cloned().collect());
+    }
+    None
+}
+
 /// The argument of `m` for a field of type `t`: a function mapping `t[a]` to `t[b]` through
-/// `f`, or `None` when the field does not mention the last parameter.
-fn map_fn(checker: &mut Checker, t: &Type, last: &str, f: &str, loc: Loc) -> Option<Expr> {
+/// `f`, or `Ok(None)` when the field does not mention the last parameter.
+fn map_fn(checker: &mut Checker, t: &Type, last: &str, f: &str, loc: Loc) -> TR<Option<Expr>> {
     if !mentions(t, last) {
-        return None;
+        return Ok(None);
+    }
+    if let Some(ts) = prefix_tuple_args(t) {
+        return map_fn(checker, &Type::Tuple(ts, loc), last, f, loc);
     }
     match t {
-        Type::Var(n, _) if n == last => Some(local(f, loc)),
+        Type::Sig(inner, _) => map_fn(checker, inner, last, f, loc),
+        Type::Var(n, _) if n == last => Ok(Some(local(f, loc))),
         // A polymorphic field (`forall m. Monad m => StateT s m a`): mapped at each instance;
         // the constructor's argument is checked at the polymorphic type again.
         Type::Forall { body, .. } | Type::Qual(_, body) => map_fn(checker, body, last, f, loc),
-        Type::App(g, arg) if !mentions(g, last) => {
-            let inner = map_fn(checker, arg, last, f, loc)?;
-            Some(app(base_var("fmap", loc), vec![inner]))
+        Type::App(g, arg) => {
+            if mentions(g, last) {
+                return Err(super::TcError {
+                    loc,
+                    msg: format!(
+                        "Can't make a derived instance of ‘Functor’: type parameter ‘{}’ cannot be used in this position",
+                        last
+                    ),
+                });
+            }
+            let Some(inner) = map_fn(checker, arg, last, f, loc)? else {
+                return Ok(None);
+            };
+            Ok(Some(app(base_var("fmap", loc), vec![inner])))
         }
         Type::List(e, _) => {
-            let inner = map_fn(checker, e, last, f, loc)?;
-            Some(app(base_var("fmap", loc), vec![inner]))
+            let Some(inner) = map_fn(checker, e, last, f, loc)? else {
+                return Ok(None);
+            };
+            Ok(Some(app(base_var("fmap", loc), vec![inner])))
         }
         Type::Tuple(ts, _) => {
             let names = fresh_vars(checker, "t", ts.len());
             let mut comps = Vec::new();
             for (ty, n) in ts.iter().zip(&names) {
-                comps.push(match map_fn(checker, ty, last, f, loc) {
+                comps.push(match map_fn(checker, ty, last, f, loc)? {
                     Some(m) => app(m, vec![local(n, loc)]),
                     None => local(n, loc),
                 });
             }
             let pat = Pat::Tuple(names.iter().map(|n| Pat::Var(n.clone(), loc)).collect(), loc);
-            Some(Expr::Lam(vec![pat], Box::new(Expr::Tuple(comps.into_iter().map(Some).collect(), loc)), loc))
+            Ok(Some(Expr::Lam(vec![pat], Box::new(Expr::Tuple(comps.into_iter().map(Some).collect(), loc)), loc)))
         }
         // A function: its argument mapped back (`co_map_fn`), its result forward. The parameter
         // in an argument's argument (`(a -> f b) -> f t`, profunctors' `Baz`) is covariant again.
         Type::Fun(a, b) => {
             let g = checker.fresh_name("g");
             let x = checker.fresh_name("x");
-            let arg = match co_map_fn(checker, a, last, f, loc) {
+            let arg = match co_map_fn(checker, a, last, f, loc)? {
                 Some(c) => app(c, vec![local(&x, loc)]),
                 None => local(&x, loc),
             };
             let call = app(local(&g, loc), vec![arg]);
-            let body = match map_fn(checker, b, last, f, loc) {
+            let body = match map_fn(checker, b, last, f, loc)? {
                 Some(m) => app(m, vec![call]),
                 None => call,
             };
-            Some(Expr::Lam(vec![Pat::Var(g, loc)], Box::new(Expr::Lam(vec![Pat::Var(x, loc)], Box::new(body), loc)), loc))
+            Ok(Some(Expr::Lam(vec![Pat::Var(g, loc)], Box::new(Expr::Lam(vec![Pat::Var(x, loc)], Box::new(body), loc)), loc)))
         }
-        _ => None,
+        _ => Err(super::TcError {
+            loc,
+            msg: format!(
+                "Can't make a derived instance of ‘Functor’: unsupported occurrence of type parameter ‘{}’",
+                last
+            ),
+        }),
     }
 }
 
 /// The contravariant counterpart of `map_fn`: for a type in which the last parameter occurs only
 /// contravariantly (an argument of a function), a function from `t[b]` back to `t[a]` through
-/// `f :: a -> b`; `None` when the type does not mention the parameter.
-fn co_map_fn(checker: &mut Checker, t: &Type, last: &str, f: &str, loc: Loc) -> Option<Expr> {
+/// `f :: a -> b`; `Ok(None)` when the type does not mention the parameter.
+fn co_map_fn(checker: &mut Checker, t: &Type, last: &str, f: &str, loc: Loc) -> TR<Option<Expr>> {
     if !mentions(t, last) {
-        return None;
+        return Ok(None);
+    }
+    if let Some(ts) = prefix_tuple_args(t) {
+        return co_map_fn(checker, &Type::Tuple(ts, loc), last, f, loc);
     }
     match t {
+        Type::Sig(inner, _) => co_map_fn(checker, inner, last, f, loc),
+        Type::Var(n, _) if n == last => Err(super::TcError {
+            loc,
+            msg: format!(
+                "Can't make a derived instance of ‘Functor’: type parameter ‘{}’ occurs contravariantly",
+                last
+            ),
+        }),
         Type::Forall { body, .. } | Type::Qual(_, body) => co_map_fn(checker, body, last, f, loc),
         // `h :: A[b] -> B[b]` becomes `\x -> co_B (h (map_A x)) :: A[a] -> B[a]`.
         Type::Fun(a, b) => {
             let h = checker.fresh_name("h");
             let x = checker.fresh_name("x");
-            let arg = match map_fn(checker, a, last, f, loc) {
+            let arg = match map_fn(checker, a, last, f, loc)? {
                 Some(m) => app(m, vec![local(&x, loc)]),
                 None => local(&x, loc),
             };
             let call = app(local(&h, loc), vec![arg]);
-            let body = match co_map_fn(checker, b, last, f, loc) {
+            let body = match co_map_fn(checker, b, last, f, loc)? {
                 Some(c) => app(c, vec![call]),
                 None => call,
             };
-            Some(Expr::Lam(vec![Pat::Var(h, loc)], Box::new(Expr::Lam(vec![Pat::Var(x, loc)], Box::new(body), loc)), loc))
+            Ok(Some(Expr::Lam(vec![Pat::Var(h, loc)], Box::new(Expr::Lam(vec![Pat::Var(x, loc)], Box::new(body), loc)), loc)))
         }
-        Type::App(g, arg) if !mentions(g, last) => {
-            let inner = co_map_fn(checker, arg, last, f, loc)?;
-            Some(app(base_var("fmap", loc), vec![inner]))
+        Type::App(g, arg) => {
+            if mentions(g, last) {
+                return Err(super::TcError {
+                    loc,
+                    msg: format!(
+                        "Can't make a derived instance of ‘Functor’: type parameter ‘{}’ cannot be used in this position",
+                        last
+                    ),
+                });
+            }
+            let Some(inner) = co_map_fn(checker, arg, last, f, loc)? else {
+                return Ok(None);
+            };
+            Ok(Some(app(base_var("fmap", loc), vec![inner])))
         }
         Type::List(e, _) => {
-            let inner = co_map_fn(checker, e, last, f, loc)?;
-            Some(app(base_var("fmap", loc), vec![inner]))
+            let Some(inner) = co_map_fn(checker, e, last, f, loc)? else {
+                return Ok(None);
+            };
+            Ok(Some(app(base_var("fmap", loc), vec![inner])))
         }
         Type::Tuple(ts, _) => {
             let names = fresh_vars(checker, "t", ts.len());
             let mut comps = Vec::new();
             for (ty, n) in ts.iter().zip(&names) {
-                comps.push(match co_map_fn(checker, ty, last, f, loc) {
+                comps.push(match co_map_fn(checker, ty, last, f, loc)? {
                     Some(m) => app(m, vec![local(n, loc)]),
                     None => local(n, loc),
                 });
             }
             let pat = Pat::Tuple(names.iter().map(|n| Pat::Var(n.clone(), loc)).collect(), loc);
-            Some(Expr::Lam(vec![pat], Box::new(Expr::Tuple(comps.into_iter().map(Some).collect(), loc)), loc))
+            Ok(Some(Expr::Lam(vec![pat], Box::new(Expr::Tuple(comps.into_iter().map(Some).collect(), loc)), loc)))
         }
-        _ => None,
+        _ => Err(super::TcError {
+            loc,
+            msg: format!(
+                "Can't make a derived instance of ‘Functor’: type parameter ‘{}’ occurs contravariantly",
+                last
+            ),
+        }),
     }
 }
 
-fn derive_functor(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
+fn derive_functor(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
     let loc = dd.loc;
     let module = checker.module.clone();
-    let Some(last) = dd.tyvars.last().map(|t| t.name.clone()) else {
-        return Vec::new();
-    };
     let mut clauses = Vec::new();
     for c in &dd.cons {
         let f = checker.fresh_name("f");
         let ftys = expanded_field_types(checker, c);
         let xs = fresh_vars(checker, "x", ftys.len());
+        let last = con_last_param(dd, c);
         let mut args = Vec::new();
         for (t, x) in ftys.iter().zip(&xs) {
-            args.push(match map_fn(checker, t, &last, &f, loc) {
-                Some(m) => app(m, vec![local(x, loc)]),
+            args.push(match last.as_deref() {
+                Some(l) => match map_fn(checker, t, l, &f, loc)? {
+                    Some(m) => app(m, vec![local(x, loc)]),
+                    None => local(x, loc),
+                },
                 None => local(x, loc),
             });
         }
@@ -2060,59 +2437,86 @@ fn derive_functor(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
         clauses.push(clause(vec![Pat::Var(f, loc), pat_con(&module, c, xs, loc)], body, loc));
     }
     if dd.cons.is_empty() {
-        clauses.push(clause(vec![Pat::Wild(loc), Pat::Var("z%".into(), loc)], base_var("undefined", loc), loc));
+        let z = checker.fresh_name("z");
+        clauses.push(clause(
+            vec![Pat::Wild(loc), Pat::Var(z.clone(), loc)],
+            Expr::Case(Box::new(local(&z, loc)), Vec::new(), loc),
+            loc,
+        ));
     }
-    vec![fun("fmap", clauses, loc)]
+    Ok(vec![fun("fmap", clauses, loc)])
 }
 
 /// `foldr`-style folding of a field of type `t` into an accumulator.
-fn fold_expr(checker: &mut Checker, t: &Type, last: &str, f: &str, x: Expr, acc: Expr, loc: Loc) -> Expr {
+fn fold_expr(checker: &mut Checker, t: &Type, last: &str, f: &str, x: Expr, acc: Expr, loc: Loc) -> TR<Expr> {
     if !mentions(t, last) {
-        return acc;
+        return Ok(acc);
+    }
+    if let Some(ts) = prefix_tuple_args(t) {
+        return fold_expr(checker, &Type::Tuple(ts, loc), last, f, x, acc, loc);
     }
     match t {
-        Type::Var(n, _) if n == last => app(local(f, loc), vec![x, acc]),
-        Type::App(g, arg) if !mentions(g, last) => fold_inner(checker, arg, last, f, x, acc, loc),
+        Type::Sig(inner, _) => fold_expr(checker, inner, last, f, x, acc, loc),
+        Type::Forall { body, .. } | Type::Qual(_, body) => fold_expr(checker, body, last, f, x, acc, loc),
+        Type::Var(n, _) if n == last => Ok(app(local(f, loc), vec![x, acc])),
+        Type::App(g, arg) => {
+            if mentions(g, last) {
+                return Err(super::TcError {
+                    loc,
+                    msg: format!(
+                        "Can't make a derived instance of ‘Foldable’: type parameter ‘{}’ cannot be used in this position",
+                        last
+                    ),
+                });
+            }
+            fold_inner(checker, arg, last, f, x, acc, loc)
+        }
         Type::List(e, _) => fold_inner(checker, e, last, f, x, acc, loc),
         // A tuple: its components folded right to left (`(\(t1, t2) -> f1 t1 (f2 t2 acc)) x`).
         Type::Tuple(ts, _) => {
             let names = fresh_vars(checker, "t", ts.len());
             let mut body = acc;
             for (ty, n) in ts.iter().zip(&names).rev() {
-                body = fold_expr(checker, ty, last, f, local(n, loc), body, loc);
+                body = fold_expr(checker, ty, last, f, local(n, loc), body, loc)?;
             }
             let pat = Pat::Tuple(names.iter().map(|n| Pat::Var(n.clone(), loc)).collect(), loc);
-            app(Expr::Lam(vec![pat], Box::new(body), loc), vec![x])
+            Ok(app(Expr::Lam(vec![pat], Box::new(body), loc), vec![x]))
         }
-        _ => acc,
+        _ => Err(super::TcError {
+            loc,
+            msg: format!(
+                "Can't make a derived instance of ‘Foldable’: type parameter ‘{}’ cannot be used in this position",
+                last
+            ),
+        }),
     }
 }
 
-fn fold_inner(checker: &mut Checker, arg: &Type, last: &str, f: &str, x: Expr, acc: Expr, loc: Loc) -> Expr {
+fn fold_inner(checker: &mut Checker, arg: &Type, last: &str, f: &str, x: Expr, acc: Expr, loc: Loc) -> TR<Expr> {
     let y = checker.fresh_name("y");
     let a2 = checker.fresh_name("acc");
-    let step = fold_expr(checker, arg, last, f, local(&y, loc), local(&a2, loc), loc);
+    let step = fold_expr(checker, arg, last, f, local(&y, loc), local(&a2, loc), loc)?;
     let lam = Expr::Lam(vec![Pat::Var(y, loc), Pat::Var(a2, loc)], Box::new(step), loc);
     // The class method (`Base.foldr` is the list function of GHC.Base).
     let foldr = Expr::Var(QName { qual: Some("GHC.Internal.Data.Foldable".into()), name: "foldr".into() }, loc);
-    app(foldr, vec![lam, acc, x])
+    Ok(app(foldr, vec![lam, acc, x]))
 }
 
-fn derive_foldable(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
+fn derive_foldable(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
     let loc = dd.loc;
     let module = checker.module.clone();
-    let Some(last) = dd.tyvars.last().map(|t| t.name.clone()) else {
-        return Vec::new();
-    };
     let mut clauses = Vec::new();
     for c in &dd.cons {
         let f = checker.fresh_name("f");
         let z = checker.fresh_name("z");
         let ftys = expanded_field_types(checker, c);
         let xs = fresh_vars(checker, "x", ftys.len());
+        let last = con_last_param(dd, c);
         let mut acc = local(&z, loc);
-        for (t, x) in ftys.iter().zip(&xs).rev() {
-            acc = fold_expr(checker, t, &last, &f, local(x, loc), acc, loc);
+        if let Some(l) = last.as_deref() {
+            for (t, x) in ftys.iter().zip(&xs).rev() {
+                acc = fold_expr(checker, t, l, &f, local(x, loc), acc, loc)?;
+            }
         }
         clauses.push(clause(
             vec![Pat::Var(f, loc), Pat::Var(z, loc), pat_con(&module, c, xs, loc)],
@@ -2123,17 +2527,33 @@ fn derive_foldable(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
     if dd.cons.is_empty() {
         clauses.push(clause(vec![Pat::Wild(loc), Pat::Var("z%".into(), loc), Pat::Wild(loc)], local("z%", loc), loc));
     }
-    vec![fun("foldr", clauses, loc)]
+    Ok(vec![fun("foldr", clauses, loc)])
 }
 
 /// `traverse` of a field of type `t`: an applicative action producing the new field.
-fn trav_expr(checker: &mut Checker, t: &Type, last: &str, f: &str, x: Expr, loc: Loc) -> Expr {
+fn trav_expr(checker: &mut Checker, t: &Type, last: &str, f: &str, x: Expr, loc: Loc) -> TR<Expr> {
     if !mentions(t, last) {
-        return app(base_var("pure", loc), vec![x]);
+        return Ok(app(base_var("pure", loc), vec![x]));
+    }
+    if let Some(ts) = prefix_tuple_args(t) {
+        return trav_expr(checker, &Type::Tuple(ts, loc), last, f, x, loc);
     }
     match t {
-        Type::Var(n, _) if n == last => app(local(f, loc), vec![x]),
-        Type::App(g, arg) if !mentions(g, last) => trav_inner(checker, arg, last, f, x, loc),
+        Type::Sig(inner, _) => trav_expr(checker, inner, last, f, x, loc),
+        Type::Forall { body, .. } | Type::Qual(_, body) => trav_expr(checker, body, last, f, x, loc),
+        Type::Var(n, _) if n == last => Ok(app(local(f, loc), vec![x])),
+        Type::App(g, arg) => {
+            if mentions(g, last) {
+                return Err(super::TcError {
+                    loc,
+                    msg: format!(
+                        "Can't make a derived instance of ‘Traversable’: type parameter ‘{}’ cannot be used in this position",
+                        last
+                    ),
+                });
+            }
+            trav_inner(checker, arg, last, f, x, loc)
+        }
         Type::List(e, _) => trav_inner(checker, e, last, f, x, loc),
         // A tuple: its components traversed in order, rebuilt as a tuple
         // (`(\(t1, t2) -> pure (\a1 a2 -> (a1, a2)) <*> .. <*> ..) x`).
@@ -2147,43 +2567,55 @@ fn trav_expr(checker: &mut Checker, t: &Type, last: &str, f: &str, x: Expr, loc:
             );
             let mut action = app(base_var("pure", loc), vec![rebuild]);
             for (ty, n) in ts.iter().zip(&names) {
-                let step = trav_expr(checker, ty, last, f, local(n, loc), loc);
+                let step = trav_expr(checker, ty, last, f, local(n, loc), loc)?;
                 action = app(base_var("<*>", loc), vec![action, step]);
             }
             let pat = Pat::Tuple(names.iter().map(|n| Pat::Var(n.clone(), loc)).collect(), loc);
-            app(Expr::Lam(vec![pat], Box::new(action), loc), vec![x])
+            Ok(app(Expr::Lam(vec![pat], Box::new(action), loc), vec![x]))
         }
-        _ => app(base_var("pure", loc), vec![x]),
+        _ => Err(super::TcError {
+            loc,
+            msg: format!(
+                "Can't make a derived instance of ‘Traversable’: type parameter ‘{}’ cannot be used in this position",
+                last
+            ),
+        }),
     }
 }
 
-fn trav_inner(checker: &mut Checker, arg: &Type, last: &str, f: &str, x: Expr, loc: Loc) -> Expr {
+fn trav_inner(checker: &mut Checker, arg: &Type, last: &str, f: &str, x: Expr, loc: Loc) -> TR<Expr> {
     let y = checker.fresh_name("y");
-    let step = trav_expr(checker, arg, last, f, local(&y, loc), loc);
+    let step = trav_expr(checker, arg, last, f, local(&y, loc), loc)?;
     let lam = Expr::Lam(vec![Pat::Var(y, loc)], Box::new(step), loc);
-    app(base_var("traverse", loc), vec![lam, x])
+    Ok(app(base_var("traverse", loc), vec![lam, x]))
 }
 
-fn derive_traversable(checker: &mut Checker, dd: &DataDecl) -> Vec<Decl> {
+fn derive_traversable(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
     let loc = dd.loc;
     let module = checker.module.clone();
-    let Some(last) = dd.tyvars.last().map(|t| t.name.clone()) else {
-        return Vec::new();
-    };
     let mut clauses = Vec::new();
     for c in &dd.cons {
         let f = checker.fresh_name("f");
         let ftys = expanded_field_types(checker, c);
         let xs = fresh_vars(checker, "x", ftys.len());
+        let last = con_last_param(dd, c);
         let mut action = app(base_var("pure", loc), vec![con_expr(&module, &c.name, loc)]);
         for (t, x) in ftys.iter().zip(&xs) {
-            let a = trav_expr(checker, t, &last, &f, local(x, loc), loc);
+            let a = match last.as_deref() {
+                Some(l) => trav_expr(checker, t, l, &f, local(x, loc), loc)?,
+                None => app(base_var("pure", loc), vec![local(x, loc)]),
+            };
             action = app(base_var("<*>", loc), vec![action, a]);
         }
         clauses.push(clause(vec![Pat::Var(f, loc), pat_con(&module, c, xs, loc)], action, loc));
     }
     if dd.cons.is_empty() {
-        clauses.push(clause(vec![Pat::Wild(loc), Pat::Wild(loc)], base_var("undefined", loc), loc));
+        let z = checker.fresh_name("z");
+        clauses.push(clause(
+            vec![Pat::Wild(loc), Pat::Var(z.clone(), loc)],
+            app(base_var("pure", loc), vec![Expr::Case(Box::new(local(&z, loc)), Vec::new(), loc)]),
+            loc,
+        ));
     }
-    vec![fun("traverse", clauses, loc)]
+    Ok(vec![fun("traverse", clauses, loc)])
 }

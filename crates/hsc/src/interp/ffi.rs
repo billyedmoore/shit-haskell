@@ -129,8 +129,10 @@ pub fn generic(rt: &Runtime, f: *mut std::ffi::c_void, sig: &str, ret: char, arg
 pub fn generic_call(rt: &Runtime, f: *mut std::ffi::c_void, sig: &str, ret: char, args: &[Cell], safe: bool, interruptible: bool) -> RR {
     let mut ints: Vec<u64> = Vec::new();
     let mut floats: Vec<f64> = Vec::new();
-    // The buffers passed (kept alive through the call), with their start addresses and lengths.
+    let mut stack: Vec<u64> = Vec::new();
+    // The buffers and boxed arrays passed (kept alive through the call).
     let mut bufs: Vec<(Rc<RefCell<Vec<u8>>>, usize, usize)> = Vec::new();
+    let mut vecs: Vec<Rc<RefCell<Vec<Cell>>>> = Vec::new();
     for (k, class) in sig.chars().enumerate() {
         let Some(c) = args.get(k) else { break };
         let mut v = rt.force(c)?;
@@ -149,44 +151,65 @@ pub fn generic_call(rt: &Runtime, f: *mut std::ffi::c_void, sig: &str, ret: char
                     Value::Int(i) => i as f64,
                     _ => 0.0,
                 };
-                floats.push(if class == 'f' { crate::ccall::float_arg(x) } else { x });
+                if floats.len() < 8 {
+                    floats.push(if class == 'f' { crate::ccall::float_arg(x) } else { x });
+                } else {
+                    stack.push(if class == 'f' { (x as f32).to_bits() as u64 } else { x.to_bits() });
+                }
             }
-            _ => ints.push(match v {
-                Value::Int(i) => i as u64,
-                Value::Char(ch) => ch as u64,
-                Value::Addr(b, off) => {
-                    let (start, len) = {
-                        // SAFETY: the buffer is not reallocated while the call runs.
-                        let vec = unsafe { &mut *b.as_ptr() };
-                        (vec.as_mut_ptr() as usize, vec.len())
-                    };
-                    let p = if len == 0 && off == 0 { 0 } else { start + off };
-                    bufs.push((b, start, len));
-                    p as u64
-                }
-                Value::Bytes(b) => {
-                    let (start, len) = {
-                        // SAFETY: as above.
-                        let vec = unsafe { &mut *b.data.as_ptr() };
-                        (vec.as_mut_ptr() as usize, vec.len())
-                    };
-                    bufs.push((b.data, start, len));
-                    start as u64
-                }
-                Value::Con(con) => match con.name {
-                    "GHC.Types.True" => 1,
+            _ => {
+                let w = match v {
+                    Value::Int(i) => i as u64,
+                    Value::Char(ch) => ch as u64,
+                    Value::Addr(b, off) => {
+                        let (start, len) = {
+                            // SAFETY: the buffer is not reallocated while the call runs.
+                            let vec = unsafe { &mut *b.as_ptr() };
+                            (vec.as_mut_ptr() as usize, vec.len())
+                        };
+                        let p = if len == 0 && off == 0 { 0 } else { start + off };
+                        bufs.push((b, start, len));
+                        p as u64
+                    }
+                    Value::Bytes(b) => {
+                        let (start, len) = {
+                            // SAFETY: as above.
+                            let vec = unsafe { &mut *b.data.as_ptr() };
+                            (vec.as_mut_ptr() as usize, vec.len())
+                        };
+                        bufs.push((b.data, start, len));
+                        start as u64
+                    }
+                    Value::Vec(arr) => {
+                        // A `Cell` is pointer-sized (`Rc<RefCell<Thunk>>`), so C functions receiving
+                        // `Array#`/`MutableArray#`/`SmallMutableArray#`/`ArrayArray#` as `void **`
+                        // see one pointer-sized slot per element.
+                        const _: () = assert!(std::mem::size_of::<Cell>() == std::mem::size_of::<*const ()>());
+                        // SAFETY: the array is kept alive in `vecs` and not reallocated during the call.
+                        let start = unsafe { (&mut *arr.as_ptr()).as_mut_ptr() as usize };
+                        vecs.push(arr);
+                        start as u64
+                    }
+                    Value::Con(con) => match con.name {
+                        "GHC.Types.True" | "GHC.Internal.Types.True" => 1,
+                        _ => 0,
+                    },
                     _ => 0,
-                },
-                _ => 0,
-            }),
+                };
+                if ints.len() < 6 {
+                    ints.push(w);
+                } else {
+                    stack.push(w);
+                }
+            }
         }
     }
-    // SAFETY: the foreign import declares the function's type; the buffers outlive the call.
+    // SAFETY: the foreign import declares the function's type; the buffers and arrays outlive the call.
     // A safe call lets the other threads run meanwhile.
     let answer = if safe && super::conc::with(|s| s.multi()) {
         // SAFETY: no reference into the scheduler is held across the call.
         let back = unsafe { super::conc::S::enter_foreign(super::conc::sched(), interruptible) };
-        let a = unsafe { crate::ccall::call(f, &ints, &floats, ret) };
+        let a = unsafe { crate::ccall::call_args(f, &ints, &floats, &stack, ret) };
         if let Some(back) = back {
             back.wait();
             // An exception thrown to the thread during the call is raised as it returns.
@@ -196,8 +219,9 @@ pub fn generic_call(rt: &Runtime, f: *mut std::ffi::c_void, sig: &str, ret: char
         }
         a
     } else {
-        unsafe { crate::ccall::call(f, &ints, &floats, ret) }
+        unsafe { crate::ccall::call_args(f, &ints, &floats, &stack, ret) }
     };
+    drop(vecs);
     let value = match (answer, ret) {
         (_, 'v') => unit_value(),
         (crate::ccall::Answer::Double(d), _) => Value::Double(d),
@@ -500,62 +524,110 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         })(),
         "__hscore_free_dirent" => Ok(io_result_of(unit_value())),
         "rtsSupportsBoundThreads" | "rts_isThreaded" => ret_int(0),
-        // The C library's memory functions, on addresses into byte buffers.
+        // The C library's memory functions, on addresses into byte buffers or raw C pointers.
         "memcpy" | "memmove" => (|| {
-            let (dst, doff) = addr_of(rt, &args[0])?;
-            let (src, soff) = addr_of(rt, &args[1])?;
             let n = int_of(rt, &args[2])?.max(0) as usize;
-            if Rc::ptr_eq(&dst, &src) {
-                let mut b = dst.borrow_mut();
-                let n = n.min(b.len().saturating_sub(soff)).min(b.len().saturating_sub(doff));
-                b.copy_within(soff..soff + n, doff);
+            if let (Ok((dst, doff)), Ok((src, soff))) = (addr_of(rt, &args[0]), addr_of(rt, &args[1])) {
+                if Rc::ptr_eq(&dst, &src) {
+                    let mut b = dst.borrow_mut();
+                    let n = n.min(b.len().saturating_sub(soff)).min(b.len().saturating_sub(doff));
+                    b.copy_within(soff..soff + n, doff);
+                } else {
+                    let s = src.borrow();
+                    let mut d = dst.borrow_mut();
+                    let n = n.min(s.len().saturating_sub(soff)).min(d.len().saturating_sub(doff));
+                    d[doff..doff + n].copy_from_slice(&s[soff..soff + n]);
+                }
+                Ok(io_result_of(Value::Addr(dst, doff)))
             } else {
-                let s = src.borrow();
-                let mut d = dst.borrow_mut();
-                let n = n.min(s.len().saturating_sub(soff)).min(d.len().saturating_sub(doff));
-                d[doff..doff + n].copy_from_slice(&s[soff..soff + n]);
+                let dst_addr = addr_of(rt, &args[0]).ok();
+                let src_addr = addr_of(rt, &args[1]).ok();
+                let dst = raw_word(rt, &args[0])? as *mut u8;
+                let src = raw_word(rt, &args[1])? as *const u8;
+                if n > 0 && !dst.is_null() && !src.is_null() {
+                    // SAFETY: caller ensures valid memory ranges; `copy` handles overlap.
+                    unsafe { std::ptr::copy(src, dst, n) };
+                }
+                drop(src_addr);
+                Ok(io_result_of(match dst_addr {
+                    Some((b, off)) => Value::Addr(b, off),
+                    None => Value::Int(dst as usize as i64),
+                }))
             }
-            Ok(io_result_of(Value::Addr(dst, doff)))
         })(),
         "memset" => (|| {
-            let (dst, doff) = addr_of(rt, &args[0])?;
             let c = int_of(rt, &args[1])? as u8;
             let n = int_of(rt, &args[2])?.max(0) as usize;
-            {
-                let mut d = dst.borrow_mut();
-                let end = (doff + n).min(d.len());
-                for b in d[doff.min(end)..end].iter_mut() {
-                    *b = c;
+            if let Ok((dst, doff)) = addr_of(rt, &args[0]) {
+                {
+                    let mut d = dst.borrow_mut();
+                    let end = (doff + n).min(d.len());
+                    for b in d[doff.min(end)..end].iter_mut() {
+                        *b = c;
+                    }
                 }
+                Ok(io_result_of(Value::Addr(dst, doff)))
+            } else {
+                let dst = raw_word(rt, &args[0])? as *mut u8;
+                if n > 0 && !dst.is_null() {
+                    // SAFETY: caller ensures valid writable memory range.
+                    unsafe { std::ptr::write_bytes(dst, c, n) };
+                }
+                Ok(io_result_of(Value::Int(dst as usize as i64)))
             }
-            Ok(io_result_of(Value::Addr(dst, doff)))
         })(),
         "memcmp" => (|| {
-            let (a, ao) = addr_of(rt, &args[0])?;
-            let (b, bo) = addr_of(rt, &args[1])?;
             let n = int_of(rt, &args[2])?.max(0) as usize;
-            let (x, y) = (a.borrow(), b.borrow());
-            let xs = &x[ao.min(x.len())..(ao + n).min(x.len())];
-            let ys = &y[bo.min(y.len())..(bo + n).min(y.len())];
-            ret_int(match xs.cmp(ys) {
+            let ord = if let (Ok((a, ao)), Ok((b, bo))) = (addr_of(rt, &args[0]), addr_of(rt, &args[1])) {
+                let (x, y) = (a.borrow(), b.borrow());
+                let xs = &x[ao.min(x.len())..(ao + n).min(x.len())];
+                let ys = &y[bo.min(y.len())..(bo + n).min(y.len())];
+                xs.cmp(ys)
+            } else if n == 0 {
+                std::cmp::Ordering::Equal
+            } else {
+                let a_addr = addr_of(rt, &args[0]).ok();
+                let b_addr = addr_of(rt, &args[1]).ok();
+                let a = raw_word(rt, &args[0])? as *const u8;
+                let b = raw_word(rt, &args[1])? as *const u8;
+                // SAFETY: caller ensures valid readable memory ranges of length `n`.
+                let (xs, ys) = unsafe { (std::slice::from_raw_parts(a, n), std::slice::from_raw_parts(b, n)) };
+                let o = xs.cmp(ys);
+                drop((a_addr, b_addr));
+                o
+            };
+            ret_int(match ord {
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
             })
         })(),
         "memchr" => (|| {
-            let (a, ao) = addr_of(rt, &args[0])?;
             let c = int_of(rt, &args[1])? as u8;
             let n = int_of(rt, &args[2])?.max(0) as usize;
-            let found = {
-                let x = a.borrow();
-                x[ao.min(x.len())..(ao + n).min(x.len())].iter().position(|&b| b == c)
-            };
-            Ok(io_result_of(match found {
-                Some(i) => Value::Addr(a, ao + i),
-                // The null pointer.
-                None => Value::Addr(Rc::new(RefCell::new(Vec::new())), 0),
-            }))
+            if let Ok((a, ao)) = addr_of(rt, &args[0]) {
+                let found = {
+                    let x = a.borrow();
+                    x[ao.min(x.len())..(ao + n).min(x.len())].iter().position(|&b| b == c)
+                };
+                Ok(io_result_of(match found {
+                    Some(i) => Value::Addr(a, ao + i),
+                    // The null pointer.
+                    None => Value::Addr(Rc::new(RefCell::new(Vec::new())), 0),
+                }))
+            } else {
+                let a = raw_word(rt, &args[0])? as *const u8;
+                let found = if n == 0 || a.is_null() {
+                    None
+                } else {
+                    // SAFETY: caller ensures valid readable memory range of length `n`.
+                    unsafe { std::slice::from_raw_parts(a, n) }.iter().position(|&b| b == c)
+                };
+                Ok(io_result_of(match found {
+                    Some(i) => Value::Int(a as usize as i64 + i as i64),
+                    None => Value::Addr(Rc::new(RefCell::new(Vec::new())), 0),
+                }))
+            }
         })(),
         "base_strerror_r" => (|| {
             let e = int_of(rt, &args[0])? as i32;
