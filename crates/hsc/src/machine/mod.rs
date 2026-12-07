@@ -574,12 +574,18 @@ impl Machine {
         // The buffer is kept between collections: a deep stack gives millions of roots.
         let mut locs = std::mem::take(&mut self.root_buf);
         locs.clear();
-        for i in 0..self.prog.nglobals {
-            if cafs && self.cafs.is_collectable(i) {
-                continue;
+        // Global closures are allocated directly in the old generation (at startup in `entry::run`
+        // and on CAF reset in `caf::reset_dead`), and updating a CAF thunk triggers the write
+        // barrier, so global slots never point to young objects and only major collections need
+        // to scan them.
+        if major {
+            for i in 0..self.prog.nglobals {
+                if cafs && self.cafs.is_collectable(i) {
+                    continue;
+                }
+                // SAFETY: the globals table has one slot per global, allocated with the machine.
+                locs.push(unsafe { self.globals.add(i) });
             }
-            // SAFETY: the globals table has one slot per global, allocated with the machine.
-            locs.push(unsafe { self.globals.add(i) });
         }
         if cafs {
             codes.push(self.resume);
