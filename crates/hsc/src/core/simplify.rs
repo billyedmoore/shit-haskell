@@ -264,9 +264,9 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // The passes are GHC's phases 2, 1 and 0: the second inlines the bodies the first
     // simplified; the last cleans up after the calls by value.
     step("setup", binds, &mut t0);
-    pass(binds, 2, &rules, &strict_cons, None);
+    pass_full(binds, 2, &rules, &strict_cons, whole_program);
     step("pass2", binds, &mut t0);
-    pass(binds, 1, &rules, &strict_cons, None);
+    pass_full(binds, 1, &rules, &strict_cons, whole_program);
     step("pass1", binds, &mut t0);
     float_closed_dicts(binds, 1, &mut float_budget);
     tie_dict_builder_knots(binds);
@@ -327,7 +327,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     step("specialise_static_args1", binds, &mut t0);
     call_by_value(binds);
     step("call_by_value1", binds, &mut t0);
-    pass(binds, 0, &rules, &strict_cons, None);
+    pass_full(binds, 0, &rules, &strict_cons, whole_program);
     step("pass0", binds, &mut t0);
     // Fusion in phase 0 makes local loops: their calls by value, and a clean-up of the
     // bindings that changed.
@@ -403,6 +403,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             Some(&to_clean),
             &global_whnf,
             &local_whnf,
+            false,
             false,
         );
     }
@@ -2986,6 +2987,8 @@ enum Trigger {
     KnownCon(usize),
     /// At least `min` of these a function (the body applies them).
     FunArg(Vec<usize>, usize),
+    /// Call supplies at least the template's arity (single-use whole-program global function).
+    Saturated,
 }
 
 /// A key of a closed dictionary expression for finding equal ones: its structure, with local
@@ -3306,17 +3309,41 @@ fn call_arity_expand_by_one(rhs: &Core, f: &str, let_body: &Core) -> Option<usiz
             }
         }
     }
-    fn is_exact_call(e: &Core, f: &str, n: usize, conts: &HashSet<&str>) -> bool {
-        let mut args = Vec::new();
-        let mut h = e;
-        while let Core::App(g, a) = h {
-            args.push(&**a);
-            h = g;
+    fn is_cont_rhs(e: &Core, f: &str, n: usize, conts: &HashSet<&str>) -> bool {
+        fn go(e: &Core, f: &str, n: usize, conts: &HashSet<&str>, found: &mut bool) -> bool {
+            let mut dummy = false;
+            match e {
+                Core::App(..) => {
+                    let mut args = Vec::new();
+                    let mut h = e;
+                    while let Core::App(g, a) = h {
+                        args.push(&**a);
+                        h = g;
+                    }
+                    if matches!(h, Core::Var(v) if v == f) && args.len() == n {
+                        *found = true;
+                        args.iter().all(|a| no_conts(a, conts) && all_calls_at_least(a, f, n + 1, &mut dummy))
+                    } else {
+                        no_conts(e, conts) && all_calls_at_least(e, f, n + 1, &mut dummy)
+                    }
+                }
+                Core::Case(s, _, alts) => {
+                    no_conts(s, conts)
+                        && all_calls_at_least(s, f, n + 1, &mut dummy)
+                        && alts.iter().all(|a| {
+                            let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                            go(b, f, n, conts, found)
+                        })
+                }
+                Core::Let(bs, body) => {
+                    bs.iter().all(|(_, r)| no_conts(r, conts) && all_calls_at_least(r, f, n + 1, &mut dummy))
+                        && go(body, f, n, conts, found)
+                }
+                _ => no_conts(e, conts) && all_calls_at_least(e, f, n + 1, &mut dummy),
+            }
         }
-        let mut dummy = false;
-        matches!(h, Core::Var(v) if v == f)
-            && args.len() == n
-            && args.iter().all(|a| no_conts(a, conts) && all_calls_at_least(a, f, n + 1, &mut dummy))
+        let mut found = false;
+        go(e, f, n, conts, &mut found) && found
     }
     fn check_rhs<'a>(e: &'a Core, f: &str, n: usize, conts: &mut HashSet<&'a str>, can_peel_lam: bool) -> bool {
         let mut dummy = false;
@@ -3339,7 +3366,7 @@ fn call_arity_expand_by_one(rhs: &Core, f: &str, let_body: &Core) -> Option<usiz
                     })
             }
             Core::Let(bs, body) => {
-                if can_peel_lam && bs.len() == 1 && is_exact_call(&bs[0].1, f, n, conts) {
+                if can_peel_lam && bs.len() == 1 && is_cont_rhs(&bs[0].1, f, n, conts) {
                     let k = bs[0].0.as_str();
                     let inserted = conts.insert(k);
                     let ok = check_rhs(body, f, n, conts, true);
@@ -4806,6 +4833,134 @@ fn strip_one_shot(c: &mut Core) {
     }
 }
 
+fn reachable_from_entries<'a>(binds: &'a [TopBind], globals: &HashSet<String>) -> HashSet<&'a str> {
+    let by_name: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+    for b in binds {
+        if is_external_entry(&b.name) && visited.insert(b.name.as_str()) {
+            queue.push_back(b.name.as_str());
+        }
+    }
+    if queue.is_empty() {
+        return binds.iter().map(|b| b.name.as_str()).collect();
+    }
+    fn collect_refs<'a>(
+        c: &'a Core,
+        globals: &HashSet<String>,
+        visited: &mut HashSet<&'a str>,
+        queue: &mut std::collections::VecDeque<&'a str>,
+        by_name: &HashMap<&'a str, &'a Core>,
+    ) {
+        match c {
+            Core::Var(v) => {
+                if globals.contains(v) {
+                    if let Some((&k, _)) = by_name.get_key_value(v.as_str()) {
+                        if visited.insert(k) {
+                            queue.push_back(k);
+                        }
+                    }
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                collect_refs(f, globals, visited, queue, by_name);
+                collect_refs(a, globals, visited, queue, by_name);
+            }
+            Core::Lam(_, b) => collect_refs(b, globals, visited, queue, by_name),
+            Core::Let(bs, body) => {
+                for (_, r) in bs {
+                    collect_refs(r, globals, visited, queue, by_name);
+                }
+                collect_refs(body, globals, visited, queue, by_name);
+            }
+            Core::Case(s, _, alts) => {
+                collect_refs(s, globals, visited, queue, by_name);
+                for a in alts {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    collect_refs(b, globals, visited, queue, by_name);
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    collect_refs(a, globals, visited, queue, by_name);
+                }
+            }
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        if let Some(body) = by_name.get(name) {
+            collect_refs(body, globals, &mut visited, &mut queue, &by_name);
+        }
+    }
+    visited
+}
+
+fn single_use_global_owners<'a>(
+    binds: &'a [TopBind],
+    globals: &HashSet<String>,
+    reachable: &HashSet<&'a str>,
+    aliases: &HashMap<String, String>,
+) -> HashMap<&'a str, Option<&'a str>> {
+    let mut owners: HashMap<&str, Option<&str>> = HashMap::new();
+    let by_name: HashSet<&str> = binds.iter().map(|b| b.name.as_str()).collect();
+    for target in aliases.values() {
+        if let Some(&k) = by_name.get(target.as_str()) {
+            owners.insert(k, None);
+        }
+    }
+    fn walk<'a>(
+        c: &'a Core,
+        owner: &'a str,
+        globals: &HashSet<String>,
+        by_name: &HashSet<&'a str>,
+        owners: &mut HashMap<&'a str, Option<&'a str>>,
+    ) {
+        match c {
+            Core::Var(v) => {
+                if globals.contains(v) {
+                    if let Some(&k) = by_name.get(v.as_str()) {
+                        owners
+                            .entry(k)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(owner));
+                    }
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                walk(f, owner, globals, by_name, owners);
+                walk(a, owner, globals, by_name, owners);
+            }
+            Core::Lam(_, b) => walk(b, owner, globals, by_name, owners),
+            Core::Let(bs, body) => {
+                for (_, r) in bs {
+                    walk(r, owner, globals, by_name, owners);
+                }
+                walk(body, owner, globals, by_name, owners);
+            }
+            Core::Case(s, _, alts) => {
+                walk(s, owner, globals, by_name, owners);
+                for a in alts {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    walk(b, owner, globals, by_name, owners);
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    walk(a, owner, globals, by_name, owners);
+                }
+            }
+        }
+    }
+    for b in binds {
+        if is_rule_binding(&b.name) || reachable.contains(b.name.as_str()) {
+            walk(&b.body, b.name.as_str(), globals, &by_name, &mut owners);
+        }
+    }
+    owners
+}
+
 /// One simplifier pass over the bindings (`only`: just those).
 fn pass(
     binds: &mut [TopBind],
@@ -4816,7 +4971,21 @@ fn pass(
 ) {
     let empty_global = HashMap::default();
     let empty_local = HashMap::default();
-    pass_with_whnf(binds, phase, rules, strict_cons, only, &empty_global, &empty_local, true);
+    pass_with_whnf(binds, phase, rules, strict_cons, only, &empty_global, &empty_local, true, false);
+}
+
+/// Full simplifier pass over all bindings, enabling whole-program single-use global inlining when
+/// `whole_program` is true.
+fn pass_full(
+    binds: &mut [TopBind],
+    phase: u32,
+    rules: &Rules,
+    strict_cons: &HashMap<String, Vec<bool>>,
+    whole_program: bool,
+) {
+    let empty_global = HashMap::default();
+    let empty_local = HashMap::default();
+    pass_with_whnf(binds, phase, rules, strict_cons, None, &empty_global, &empty_local, true, whole_program);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4829,6 +4998,7 @@ fn pass_with_whnf(
     global_whnf: &HashMap<String, Vec<bool>>,
     local_whnf_by_bind: &HashMap<String, HashMap<String, Vec<bool>>>,
     run_eta: bool,
+    single_use_globals: bool,
 ) {
     let prog = std::env::var_os("HSC_PROGRESS").is_some();
     let mut pt0 = std::time::Instant::now();
@@ -4984,15 +5154,31 @@ fn pass_with_whnf(
                     scrut = Some(Trigger::FunArg(applied, 2));
                 }
             }
-        } else if limit == tune.inline_size && arity > 0 && !recursive.contains(b.name.as_str()) && size(inner, limit + 1) > limit && size(inner, tune.inline_pragma_size + 1) <= tune.inline_pragma_size {
-            // An ordinary function up to the INLINE limit inlines where a parameter it applies
-            // is given a function (GHC's discount for an interesting argument): ShellCheck's
-            // `analyze f g i`, a loop over the tree, at `doAnalysis f = analyze f blank return`,
-            // where the known `blank` and `return` then reduce away.
+        } else if limit == tune.inline_size && arity > 0 && !recursive.contains(b.name.as_str()) && size(inner, limit + 1) > limit {
             let ps = params(&b.body).0;
-            let applied: Vec<usize> = ps.iter().take(arity).enumerate().filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i)).collect();
-            if !applied.is_empty() {
-                scrut = Some(Trigger::FunArg(applied, 1));
+            // An ordinary non-recursive function whose body immediately scrutinises a parameter
+            // inlines when that argument is a known constructor and every alternative fits the
+            // ordinary inline limit: the case immediately collapses to the single matching arm.
+            if let Core::Case(sc, _, alts) = inner {
+                let alt_size = |a: &Alt| {
+                    let (Alt::Con(_, _, x) | Alt::Lit(_, x) | Alt::Default(x)) = a;
+                    size(x, limit + 1)
+                };
+                if let Core::Var(v) = &**sc {
+                    if alts.len() > 1 && alts.iter().all(|a| alt_size(a) <= limit) && size(inner, 4 * limit + 1) <= 4 * limit {
+                        scrut = ps.iter().position(|p| p == v).filter(|&i| i < arity).map(Trigger::KnownCon);
+                    }
+                }
+            }
+            if scrut.is_none() && size(inner, tune.inline_pragma_size + 1) <= tune.inline_pragma_size {
+                // An ordinary function up to the INLINE limit inlines where a parameter it applies
+                // is given a function (GHC's discount for an interesting argument): ShellCheck's
+                // `analyze f g i`, a loop over the tree, at `doAnalysis f = analyze f blank return`,
+                // where the known `blank` and `return` then reduce away.
+                let applied: Vec<usize> = ps.iter().take(arity).enumerate().filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i)).collect();
+                if !applied.is_empty() {
+                    scrut = Some(Trigger::FunArg(applied, 1));
+                }
             }
         }
         if arity == 0 || (scrut.is_none() && size(inner, limit + 1) > limit) || mentions(&b.body, &b.name) {
@@ -5010,6 +5196,54 @@ fn pass_with_whnf(
             uniquify(&mut copy, &globals, &mut HashSet::default(), &mut HashMap::default(), &mut fresh);
             if unique_binders(&copy, &globals, &mut HashSet::default()) {
                 templates.insert(b.name.clone(), (arity, copy, scrut));
+            }
+        }
+    }
+    // Whole-program single-use global function inlining: a non-recursive function (`arity > 0`)
+    // referenced exactly once in reachable code, whose unique owner is not itself an inlining
+    // template, inlines at its saturated call site with zero code duplication (enabling
+    // cross-function foldr/build fusion such as `Main.wordsOf` into `Main.main`).
+    if single_use_globals && only.is_none() && std::env::var_os("HSC_NO_SINGLE_USE_INLINE").is_none() {
+        let reachable = reachable_from_entries(binds, &globals);
+        let single_owners = single_use_global_owners(binds, &globals, &reachable, &aliases);
+        let single_limit = 2 * tune.inline_pragma_size;
+        for b in binds.iter() {
+            if templates.contains_key(&b.name)
+                || is_rule_binding(&b.name)
+                || is_external_entry(&b.name)
+                || is_cold_error_fn(&b.name)
+                || b.name == ONE_SHOT
+                || (phase > 0 && rules.protected.contains(&b.name))
+                || recursive.contains(b.name.as_str())
+                || mentions(&b.body, &b.name)
+            {
+                continue;
+            }
+            let Some(Some(owner)) = single_owners.get(b.name.as_str()) else { continue };
+            if *owner == b.name || is_rule_binding(owner) || (!is_external_entry(owner) && templates.contains_key(*owner)) {
+                continue;
+            }
+            let limit = match rules.inlines.get(&b.name) {
+                Some((true, act, _)) if act.active(phase) => tune.inline_pragma_size,
+                Some((_, act, _)) if !act.active(phase) => 0,
+                _ => tune.inline_size,
+            };
+            if limit == 0 {
+                continue;
+            }
+            let (arity, inner) = lambdas(&b.body);
+            if arity == 0 || is_bottom_expr(inner) || size(inner, single_limit + 1) > single_limit {
+                continue;
+            }
+            let mut names = HashSet::new();
+            if unique_binders(&b.body, &globals, &mut names) {
+                templates.insert(b.name.clone(), (arity, b.body.clone(), Some(Trigger::Saturated)));
+            } else {
+                let mut copy = b.body.clone();
+                uniquify(&mut copy, &globals, &mut HashSet::new(), &mut HashMap::new(), &mut fresh);
+                if unique_binders(&copy, &globals, &mut HashSet::new()) {
+                    templates.insert(b.name.clone(), (arity, copy, Some(Trigger::Saturated)));
+                }
             }
         }
     }
@@ -7010,6 +7244,7 @@ impl Simp<'_> {
                     .count()
                     >= *min
             }
+            Some(Trigger::Saturated) => n >= *arity,
         };
         if !fire {
             return;
@@ -7600,21 +7835,70 @@ fn bang_lets(c: &mut Core) -> bool {
 /// parameters already replaced by globals: a use's argument named by one of those stands for the
 /// global. Walking each `let`'s body for its own calls took time quadratic in the nesting
 /// (cabal-install's Main, thousands of nested local functions).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 enum ConstArg {
     Var(String),
     Int(i64),
     Char(char),
     Double(u64),
+    ClosedLam(Core),
+}
+
+fn is_closed_over_globals(c: &Core, globals: &HashSet<String>) -> bool {
+    fn go(c: &Core, globals: &HashSet<String>, bound: &mut Vec<String>) -> bool {
+        match c {
+            Core::Var(v) => bound.iter().any(|b| b == v) || globals.contains(v),
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::App(f, a) => go(f, globals, bound) && go(a, globals, bound),
+            Core::Lam(x, b) => {
+                bound.push(x.clone());
+                let ok = go(b, globals, bound);
+                bound.pop();
+                ok
+            }
+            Core::Let(bs, body) => {
+                let n = bound.len();
+                for (x, _) in bs {
+                    bound.push(x.clone());
+                }
+                let ok = bs.iter().all(|(_, r)| go(r, globals, bound)) && go(body, globals, bound);
+                bound.truncate(n);
+                ok
+            }
+            Core::Case(s, b, alts) => {
+                if !go(s, globals, bound) {
+                    return false;
+                }
+                bound.push(b.clone());
+                let ok = alts.iter().all(|a| match a {
+                    Alt::Con(_, vs, e) => {
+                        let n = bound.len();
+                        bound.extend(vs.iter().cloned());
+                        let r = go(e, globals, bound);
+                        bound.truncate(n);
+                        r
+                    }
+                    Alt::Lit(_, e) | Alt::Default(e) => go(e, globals, bound),
+                });
+                bound.pop();
+                ok
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| go(a, globals, bound)),
+        }
+    }
+    go(c, globals, &mut Vec::new())
 }
 
 impl ConstArg {
-    fn from_core(e: &Core) -> Option<Self> {
+    fn from_core(e: &Core, globals: &HashSet<String>) -> Option<Self> {
         match e {
             Core::Var(x) => Some(ConstArg::Var(x.clone())),
             Core::Lit(Lit::Int(n)) => Some(ConstArg::Int(*n)),
             Core::Lit(Lit::Char(c)) => Some(ConstArg::Char(*c)),
             Core::Lit(Lit::Double(d)) if !d.is_nan() => Some(ConstArg::Double(d.to_bits())),
+            Core::Lam(..) if size(e, 17) <= 16 && is_closed_over_globals(e, globals) => {
+                Some(ConstArg::ClosedLam(e.clone()))
+            }
             _ => None,
         }
     }
@@ -7625,6 +7909,7 @@ impl ConstArg {
             ConstArg::Int(n) => Core::Lit(Lit::Int(*n)),
             ConstArg::Char(c) => Core::Lit(Lit::Char(*c)),
             ConstArg::Double(bits) => Core::Lit(Lit::Double(f64::from_bits(*bits))),
+            ConstArg::ClosedLam(lam) => lam.clone(),
         }
     }
 }
@@ -7641,7 +7926,7 @@ fn constant_args_in(c: &mut Core, globals: &HashSet<String>) {
         return;
     }
     let mut calls = HashMap::default();
-    uses_of(c, &candidates, &mut calls);
+    uses_of(c, &candidates, globals, &mut calls);
     let mut uses = Uses { calls, replaced: HashMap::default() };
     constant_args(c, globals, &mut uses);
 }
@@ -7676,7 +7961,12 @@ fn let_functions(c: &Core, out: &mut HashSet<String>) {
 
 /// Every use of the candidates in `e`: a call (its arguments' variable names or primitive
 /// literals, None for others) where the candidate heads an application, else None.
-fn uses_of(e: &Core, candidates: &HashSet<String>, out: &mut HashMap<String, Vec<Option<Vec<Option<ConstArg>>>>>) {
+fn uses_of(
+    e: &Core,
+    candidates: &HashSet<String>,
+    globals: &HashSet<String>,
+    out: &mut HashMap<String, Vec<Option<Vec<Option<ConstArg>>>>>,
+) {
     match e {
         Core::Var(v) => {
             if candidates.contains(v) {
@@ -7694,29 +7984,29 @@ fn uses_of(e: &Core, candidates: &HashSet<String>, out: &mut HashMap<String, Vec
             args.reverse();
             match head {
                 Core::Var(v) if candidates.contains(v) => {
-                    let call = args.iter().map(|a| ConstArg::from_core(a)).collect();
+                    let call = args.iter().map(|a| ConstArg::from_core(a, globals)).collect();
                     out.entry(v.clone()).or_default().push(Some(call));
                 }
-                other => uses_of(other, candidates, out),
+                other => uses_of(other, candidates, globals, out),
             }
             for a in args {
-                uses_of(a, candidates, out);
+                uses_of(a, candidates, globals, out);
             }
         }
-        Core::Lam(_, b) => uses_of(b, candidates, out),
+        Core::Lam(_, b) => uses_of(b, candidates, globals, out),
         Core::Let(binds, body) => {
-            binds.iter().for_each(|(_, r)| uses_of(r, candidates, out));
-            uses_of(body, candidates, out);
+            binds.iter().for_each(|(_, r)| uses_of(r, candidates, globals, out));
+            uses_of(body, candidates, globals, out);
         }
         Core::Case(s, _, alts) => {
-            uses_of(s, candidates, out);
+            uses_of(s, candidates, globals, out);
             for a in alts {
                 match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => uses_of(b, candidates, out),
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => uses_of(b, candidates, globals, out),
                 }
             }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().for_each(|a| uses_of(a, candidates, out)),
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().for_each(|a| uses_of(a, candidates, globals, out)),
     }
 }
 
@@ -7749,17 +8039,57 @@ fn constant_args(c: &mut Core, globals: &HashSet<String>, uses: &mut Uses) {
     }
 }
 
+fn count_non_self_param_uses(c: &Core, f: &str, p: &str, param_idx: usize) -> usize {
+    match c {
+        Core::Var(v) => usize::from(v == p),
+        Core::Lit(_) | Core::Fail(_) => 0,
+        Core::App(..) => {
+            let mut args = Vec::new();
+            let mut head = c;
+            while let Core::App(g, a) = head {
+                args.push(&**a);
+                head = g;
+            }
+            args.reverse();
+            let is_self = matches!(head, Core::Var(v) if v == f);
+            let mut count = if is_self { 0 } else { count_non_self_param_uses(head, f, p, param_idx) };
+            for (i, a) in args.iter().enumerate() {
+                if is_self && i == param_idx && matches!(a, Core::Var(v) if v == p) {
+                    continue;
+                }
+                count += count_non_self_param_uses(a, f, p, param_idx);
+            }
+            count
+        }
+        Core::Lam(_, b) => count_non_self_param_uses(b, f, p, param_idx),
+        Core::Let(bs, body) => {
+            bs.iter().map(|(_, r)| count_non_self_param_uses(r, f, p, param_idx)).sum::<usize>()
+                + count_non_self_param_uses(body, f, p, param_idx)
+        }
+        Core::Case(s, _, alts) => {
+            count_non_self_param_uses(s, f, p, param_idx)
+                + alts
+                    .iter()
+                    .map(|a| {
+                        let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                        count_non_self_param_uses(b, f, p, param_idx)
+                    })
+                    .sum::<usize>()
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            args.iter().map(|a| count_non_self_param_uses(a, f, p, param_idx)).sum()
+        }
+    }
+}
+
 fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashSet<String>, uses: &mut Uses) {
     let (f, rhs) = &binds[0];
-    let params: Vec<String> = {
-        let mut ps = Vec::new();
-        let mut cur = rhs;
-        while let Core::Lam(x, b) = cur {
-            ps.push(x.clone());
-            cur = b;
-        }
-        ps
-    };
+    let mut params = Vec::new();
+    let mut rhs_inner = rhs;
+    while let Core::Lam(x, b) = rhs_inner {
+        params.push(x.clone());
+        rhs_inner = b;
+    }
     if params.is_empty() {
         return;
     }
@@ -7800,6 +8130,9 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
                 {
                     val = Some(arg);
                 }
+                Some(Some(arg @ ConstArg::ClosedLam(_))) if val.is_none() => {
+                    val = Some(arg);
+                }
                 _ => {
                     ok = false;
                     break;
@@ -7807,7 +8140,15 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
             }
         }
         if ok {
-            constant[i] = val.cloned();
+            if let Some(ConstArg::ClosedLam(_)) = val {
+                // Only inline a closed lambda when `p` occurs at most once outside self-calls,
+                // preserving unique binders without freshening and avoiding code duplication.
+                if count_non_self_param_uses(rhs_inner, f, p, i) <= 1 {
+                    constant[i] = val.cloned();
+                }
+            } else {
+                constant[i] = val.cloned();
+            }
         }
     }
     // At least one parameter must remain: dropping them all would make `f` a shared thunk
@@ -7825,10 +8166,13 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
         cur = *b;
     }
     let mut inner = cur;
+    drop_args(&mut inner, &f, &constant);
     for (x, k) in lams.iter().zip(&constant) {
         if let Some(arg) = k {
             subst(&mut inner, x, &arg.to_core());
-            uses.replaced.insert(x.clone(), arg.clone());
+            if !matches!(arg, ConstArg::ClosedLam(_)) {
+                uses.replaced.insert(x.clone(), arg.clone());
+            }
         }
     }
     for (x, k) in lams.into_iter().zip(&constant).rev() {
@@ -7837,7 +8181,6 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
         }
     }
     *rhs = inner;
-    drop_args(rhs, &f, &constant);
     drop_args(body, &f, &constant);
 }
 
@@ -17285,5 +17628,178 @@ mod rule_tests {
         assert_eq!(calls.get("T.forward"), Some(&vec![2, 0]));
         assert!(!calls.contains_key("T.escape"));
     }
+
+    #[test]
+    fn ordinary_known_con_inlines_on_constructor_arg() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // Build a 3-way case whose total size exceeds O1::inline_size (40) and O2::inline_size
+        // (80) while each individual alternative stays under inline_size.
+        let make_arm = |seed: i64| {
+            let mut e = Core::Prim("+#".into(), vec![v("x"), Core::Lit(Lit::Int(seed))]);
+            for k in 1..=9 {
+                e = Core::Prim("+#".into(), vec![e, Core::Lit(Lit::Int(k))]);
+            }
+            e
+        };
+        let dispatch_body = Core::Lam(
+            "m".into(),
+            Box::new(Core::Case(
+                Box::new(v("m")),
+                "cb".into(),
+                vec![
+                    Alt::Con("T.A".into(), vec!["x".into()], make_arm(1)),
+                    Alt::Con("T.B".into(), vec!["x".into()], make_arm(2)),
+                    Alt::Con("T.C".into(), vec!["x".into()], make_arm(3)),
+                ],
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "T.dispatch".into(), body: dispatch_body },
+            TopBind {
+                name: "T.knownCaller".into(),
+                body: Core::Lam(
+                    "y".into(),
+                    Box::new(app(v("T.dispatch"), Core::Con("T.A".into(), vec![v("y")]))),
+                ),
+            },
+            TopBind {
+                name: "T.unknownCaller".into(),
+                body: Core::Lam("u".into(), Box::new(app(v("T.dispatch"), v("u")))),
+            },
+        ];
+        simplify(&mut binds);
+        let known = &binds.iter().find(|b| b.name == "T.knownCaller").unwrap().body;
+        let unknown = &binds.iter().find(|b| b.name == "T.unknownCaller").unwrap().body;
+        assert!(
+            !mentions(known, "T.dispatch"),
+            "T.dispatch should inline at known-constructor call site, got: {known:?}"
+        );
+        assert!(
+            mentions(unknown, "T.dispatch"),
+            "T.dispatch should not inline at unknown-argument call site, got: {unknown:?}"
+        );
+    }
+
+    #[test]
+    fn whole_program_single_use_global_inlines_at_saturated_call() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // Build a non-recursive body larger than O2::inline_size (80) but well under 2 * inline_pragma_size.
+        let make_large_fn = |param: &str| {
+            let mut e = v(param);
+            for k in 1..=35 {
+                e = Core::Prim("+#".into(), vec![e, Core::Lit(Lit::Int(k))]);
+            }
+            Core::Lam(param.into(), Box::new(e))
+        };
+        let mut binds = vec![
+            TopBind { name: "Main.onceHelper".into(), body: make_large_fn("a") },
+            TopBind { name: "Main.sharedHelper".into(), body: make_large_fn("b") },
+            TopBind {
+                name: "Main.main".into(),
+                body: Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Con(
+                        "Builtin.(,,)".into(),
+                        vec![
+                            app(v("Main.onceHelper"), v("n")),
+                            app(v("Main.sharedHelper"), v("n")),
+                            app(v("Main.sharedHelper"), Core::Lit(Lit::Int(7))),
+                        ],
+                    )),
+                ),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let main_body = &binds.iter().find(|b| b.name == "Main.main").unwrap().body;
+        assert!(
+            !mentions(main_body, "Main.onceHelper"),
+            "single-use Main.onceHelper should inline into Main.main, got: {main_body:?}"
+        );
+        assert!(
+            mentions(main_body, "Main.sharedHelper"),
+            "multi-use Main.sharedHelper must not inline into Main.main, got: {main_body:?}"
+        );
+    }
+
+    #[test]
+    fn call_arity_expands_fused_case_continuation() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let k_rhs = Core::Case(
+            Box::new(Core::Prim("==#".into(), vec![v("i"), Core::Lit(Lit::Int(10))])),
+            "u".into(),
+            vec![
+                Alt::Lit(Lit::Int(1), v("GHC.Internal.Base.id")),
+                Alt::Default(app(
+                    v("go"),
+                    Core::Prim("+#".into(), vec![v("i"), Core::Lit(Lit::Int(1))]),
+                )),
+            ],
+        );
+        let go_rhs = Core::Lam(
+            "i".into(),
+            Box::new(Core::Let(
+                vec![("k".into(), k_rhs)],
+                Box::new(Core::Lam(
+                    "acc".into(),
+                    Box::new(app(
+                        v("k"),
+                        Core::Prim("+#".into(), vec![v("acc"), v("i")]),
+                    )),
+                )),
+            )),
+        );
+        let let_body = app(app(v("go"), Core::Lit(Lit::Int(1))), Core::Lit(Lit::Int(0)));
+        assert_eq!(call_arity_expand_by_one(&go_rhs, "go", &let_body), Some(1));
+    }
+
+    #[test]
+    fn constant_args_inlines_single_call_closed_lambda() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let comb_lam = Core::Lam(
+            "a".into(),
+            Box::new(Core::Lam(
+                "b".into(),
+                Box::new(Core::Prim("+#".into(), vec![v("a"), v("b")])),
+            )),
+        );
+        let go_rhs = Core::Lam(
+            "comb".into(),
+            Box::new(Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(v("x")),
+                    "cb".into(),
+                    vec![
+                        Alt::Lit(
+                            Lit::Int(0),
+                            app(app(v("comb"), Core::Lit(Lit::Int(1))), Core::Lit(Lit::Int(2))),
+                        ),
+                        Alt::Default(app(
+                            app(v("go"), v("comb")),
+                            Core::Prim("-#".into(), vec![v("x"), Core::Lit(Lit::Int(1))]),
+                        )),
+                    ],
+                )),
+            )),
+        );
+        let mut expr = Core::Let(
+            vec![("go".into(), go_rhs)],
+            Box::new(app(app(v("go"), comb_lam), v("n"))),
+        );
+        constant_args_in(&mut expr, &HashSet::default());
+        let Core::Let(bs, body) = &expr else { panic!("expected Let") };
+        assert_eq!(
+            lambdas(&bs[0].1).0,
+            1,
+            "go should drop its constant closed-lambda parameter, got: {:?}",
+            bs[0].1
+        );
+        assert!(
+            !mentions(&bs[0].1, "comb") && !mentions(body, "comb"),
+            "comb should be substituted and removed, got: {expr:?}"
+        );
+    }
 }
+
+
 
