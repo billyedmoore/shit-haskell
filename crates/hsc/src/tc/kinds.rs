@@ -882,7 +882,19 @@ impl Checker {
             Type::App(f, a) => {
                 let kf = self.kind_of(f, vars, kvars, local_cons, loc)?;
                 let kf = self.kinds.instantiate_forall(&kf);
-                let ka = self.kind_of(a, vars, kvars, local_cons, loc)?;
+                let expects_constraint = matches!(
+                    self.kinds.prune(&kf),
+                    Kind::Arr(ref arg_k, _) if self.kinds.is_constraint_kind(arg_k)
+                );
+                let ka = if expects_constraint
+                    && (matches!(a.as_ref(), Type::Tuple(..))
+                        || matches!(a.as_ref(), Type::Con(q, _) if global_tycon_name(q) == "Builtin.()"))
+                {
+                    self.expect_constraint(a, vars, kvars, local_cons, loc)?;
+                    Kind::Con("GHC.Types.Constraint".into())
+                } else {
+                    self.kind_of(a, vars, kvars, local_cons, loc)?
+                };
                 let r = self.kinds.fresh();
                 let expected = arr(ka, r.clone());
                 if self.kinds.unify(&kf, &expected).is_err() {
@@ -980,15 +992,16 @@ impl Checker {
                 }
             }
             Type::Sig(t, k) => {
-                let kt = self.kind_of(t, vars, kvars, local_cons, loc)?;
                 let ks = self.kind_from_type_in_scope(k, kvars);
-                // Allow `() :: Constraint` (empty constraint tuple shares syntax with unit).
-                if (matches!(&**t, Type::Tuple(ts, _) if ts.is_empty())
-                    || matches!(&**t, Type::Con(q, _) if global_tycon_name(q) == "Builtin.()"))
-                    && self.kinds.is_constraint_kind(&ks)
+                // Allow `() :: Constraint` and `(a, b) :: Constraint` (constraint tuples share syntax with tuples).
+                if self.kinds.is_constraint_kind(&ks)
+                    && (matches!(&**t, Type::Tuple(..))
+                        || matches!(&**t, Type::Con(q, _) if global_tycon_name(q) == "Builtin.()"))
                 {
+                    self.expect_constraint(t, vars, kvars, local_cons, loc)?;
                     return Ok(ks);
                 }
+                let kt = self.kind_of(t, vars, kvars, local_cons, loc)?;
                 if self.kinds.unify(&kt, &ks).is_err() {
                     return self.kind_err(loc, "Kind mismatch in a kind signature".into());
                 }
@@ -1028,9 +1041,13 @@ impl Checker {
     }
 
     fn expect_constraint(&mut self, c: &Type, vars: &mut TyVars, kvars: &mut TyVars, local_cons: &LocalCons<'_>, loc: Loc) -> TR<()> {
-        if matches!(c, Type::Tuple(ts, _) if ts.is_empty())
-            || matches!(c, Type::Con(q, _) if global_tycon_name(q) == "Builtin.()")
-        {
+        if let Type::Tuple(ts, _) = c {
+            for x in ts {
+                self.expect_constraint(x, vars, kvars, local_cons, loc)?;
+            }
+            return Ok(());
+        }
+        if matches!(c, Type::Con(q, _) if global_tycon_name(q) == "Builtin.()") {
             return Ok(());
         }
         let k = self.kind_of(c, vars, kvars, local_cons, loc)?;
@@ -1173,153 +1190,88 @@ impl Checker {
     }
 
     /// Infers kinds for all type constructors, synonyms, classes, and type/data families
-    /// declared in a module (in two passes for mutual recursion), then checks value signatures.
+    /// declared in a module in dependency SCC order (generalising each SCC before checking
+    /// dependent declarations), then checks top-level value signatures.
     pub fn check_kinds(&mut self, decls: &[Decl]) -> TR<()> {
         // Pass 0: collect standalone kind signatures and local data constructors.
         let mut sigs: HashMap<String, &Type> = HashMap::new();
         let mut local_cons: LocalCons<'_> = HashMap::new();
-        for d in decls {
+        let mut type_decl_indices: Vec<usize> = Vec::new();
+        let mut name_to_node: HashMap<String, usize> = HashMap::new();
+        for (idx, d) in decls.iter().enumerate() {
             match d {
                 Decl::KindSig { name, kind, .. } => {
                     sigs.insert(name.clone(), kind);
                 }
                 Decl::Data(dd) => {
+                    let node = type_decl_indices.len();
+                    type_decl_indices.push(idx);
+                    name_to_node.insert(dd.name.clone(), node);
                     for c in &dd.cons {
                         local_cons.insert(format!("{}.{}", self.module, c.name), (dd, c));
+                        name_to_node.insert(format!("'{}", c.name), node);
+                    }
+                }
+                Decl::TypeSyn { name, .. } | Decl::TypeFamily { name, .. } => {
+                    let node = type_decl_indices.len();
+                    type_decl_indices.push(idx);
+                    name_to_node.insert(name.clone(), node);
+                }
+                Decl::Class(cd) => {
+                    let node = type_decl_indices.len();
+                    type_decl_indices.push(idx);
+                    name_to_node.insert(cd.name.clone(), node);
+                    for sub in &cd.decls {
+                        if let Decl::TypeFamily { name, .. } = sub {
+                            name_to_node.insert(name.clone(), node);
+                        }
                     }
                 }
                 _ => {}
             }
         }
 
-        // Pass 1: register initial kinds for every Data, TypeSyn, Class, and TypeFamily in this module.
-        let mut pending_data: Vec<PendingData<'_>> = Vec::new();
-        let mut pending_syns: Vec<PendingSyn<'_>> = Vec::new();
-        let mut pending_classes: Vec<PendingClass<'_>> = Vec::new();
-        let mut pending_families: Vec<PendingFamily<'_>> = Vec::new();
-        // (full_name, explicit_order) for declarations that still need generalisation/defaulting.
-        let mut to_generalise: Vec<(String, Vec<u32>)> = Vec::new();
+        // Build dependency graph among this module's type-level declarations and compute
+        // Tarjan SCCs in dependency-first topological order.
+        let mut edges: Vec<Vec<usize>> = vec![Vec::new(); type_decl_indices.len()];
+        for (node, &decl_idx) in type_decl_indices.iter().enumerate() {
+            let mut deps = Vec::new();
+            collect_decl_type_deps(&decls[decl_idx], &self.module, &sigs, &name_to_node, &mut deps);
+            deps.sort_unstable();
+            deps.dedup();
+            edges[node] = deps;
+        }
+        let sccs = tarjan_scc(&edges);
 
-        for d in decls {
-            match d {
-                Decl::Data(dd) => {
-                    let full = format!("{}.{}", self.module, dd.name);
-                    if is_wired_in_kind(&full) {
-                        continue;
-                    }
-                    let mut vars: TyVars = HashMap::new();
-                    let mut kvars: TyVars = HashMap::new();
-                    let mut explicit_order: Vec<u32> = Vec::new();
-                    let mut bound = Vec::new();
-                    if let Some(sig) = sigs.get(&dd.name) {
-                        let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
-                        let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
-                        self.kinds.tycons.insert(full, general);
-                        let mut rest = Some(sig_kind);
-                        for tv in &dd.tyvars {
-                            let from_sig = match rest.take() {
-                                Some(Kind::Arr(a, r)) => {
-                                    rest = Some((*r).clone());
-                                    Some((*a).clone())
-                                }
-                                _ => None,
-                            };
-                            let k = match (&tv.kind, from_sig) {
-                                (Some(tk), _) => self.kind_from_type_in_scope(tk, &mut kvars),
-                                (None, Some(k)) => k,
-                                (None, None) => self.kinds.fresh(),
-                            };
-                            vars.insert(tv.name.clone(), k);
+        // Process each SCC: Pass 1 (register initial kinds) -> Pass 2 (check bodies/equations)
+        // -> Pass 3 (generalise/default this SCC's kinds before dependent SCCs use them).
+        for scc in sccs {
+            let mut pending_data: Vec<PendingData<'_>> = Vec::new();
+            let mut pending_syns: Vec<PendingSyn<'_>> = Vec::new();
+            let mut pending_classes: Vec<PendingClass<'_>> = Vec::new();
+            let mut pending_families: Vec<PendingFamily<'_>> = Vec::new();
+            // (full_name, explicit_order) for declarations that still need generalisation/defaulting.
+            let mut to_generalise: Vec<(String, Vec<u32>)> = Vec::new();
+
+            for node in scc {
+                let d = &decls[type_decl_indices[node]];
+                match d {
+                    Decl::Data(dd) => {
+                        let full = format!("{}.{}", self.module, dd.name);
+                        if is_wired_in_kind(&full) {
+                            continue;
                         }
-                        pending_data.push(PendingData { dd, vars, kvars, has_sig: true });
-                    } else {
-                        let res_k = if let Some(ksig) = &dd.kind_sig {
-                            let (binders, _arrows, ret) = split_type_arrows(ksig);
-                            for b in binders {
-                                let m = self.kinds.fresh();
-                                kvars.insert(b.name.clone(), m.clone());
-                                if let Kind::Meta(id) = m {
-                                    explicit_order.push(id);
-                                }
-                            }
-                            self.kind_from_type_in_scope(ret, &mut kvars)
-                        } else {
-                            Kind::Star
-                        };
-                        let mut params = Vec::with_capacity(dd.tyvars.len());
-                        for tv in &dd.tyvars {
-                            let k = match &tv.kind {
-                                Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
-                                None => self.kinds.fresh(),
-                            };
-                            vars.insert(tv.name.clone(), k.clone());
-                            params.push(k);
-                        }
-                        let kind = params.into_iter().rev().fold(res_k, |acc, p| arr(p, acc));
-                        self.kinds.tycons.insert(full.clone(), kind);
-                        to_generalise.push((full, explicit_order));
-                        pending_data.push(PendingData { dd, vars, kvars, has_sig: false });
-                    }
-                }
-                Decl::TypeSyn { name, tyvars, rhs, loc, .. } => {
-                    let full = format!("{}.{name}", self.module);
-                    if is_wired_in_kind(&full) {
-                        continue;
-                    }
-                    let mut vars: TyVars = HashMap::new();
-                    let mut kvars: TyVars = HashMap::new();
-                    let mut explicit_order: Vec<u32> = Vec::new();
-                    let mut bound = Vec::new();
-                    if let Some(sig) = sigs.get(name) {
-                        let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
-                        let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
-                        self.kinds.tycons.insert(full, general);
-                        let mut rest = sig_kind;
-                        for tv in tyvars {
-                            let k = match rest {
-                                Kind::Arr(a, r) => {
-                                    rest = (*r).clone();
-                                    (*a).clone()
-                                }
-                                other => {
-                                    rest = other;
-                                    self.kinds.fresh()
-                                }
-                            };
-                            vars.insert(tv.name.clone(), k);
-                        }
-                        pending_syns.push(PendingSyn { rhs, loc: *loc, vars, kvars, res_k: rest, has_sig: true });
-                    } else {
-                        let mut params = Vec::with_capacity(tyvars.len());
-                        for tv in tyvars {
-                            let k = match &tv.kind {
-                                Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
-                                None => self.kinds.fresh(),
-                            };
-                            vars.insert(tv.name.clone(), k.clone());
-                            params.push(k);
-                        }
-                        let res_k = self.kinds.fresh();
-                        let kind = params.into_iter().rev().fold(res_k.clone(), |acc, p| arr(p, acc));
-                        self.kinds.tycons.insert(full.clone(), kind);
-                        to_generalise.push((full, explicit_order));
-                        pending_syns.push(PendingSyn { rhs, loc: *loc, vars, kvars, res_k, has_sig: false });
-                    }
-                }
-                Decl::Class(cd) => {
-                    let full = format!("{}.{}", self.module, cd.name);
-                    let mut vars: TyVars = HashMap::new();
-                    let mut kvars: TyVars = HashMap::new();
-                    let mut explicit_order: Vec<u32> = Vec::new();
-                    let mut bound = Vec::new();
-                    if !is_wired_in_kind(&full) {
-                        if let Some(sig) = sigs.get(&cd.name) {
+                        let mut vars: TyVars = HashMap::new();
+                        let mut kvars: TyVars = HashMap::new();
+                        let mut explicit_order: Vec<u32> = Vec::new();
+                        let mut bound = Vec::new();
+                        if let Some(sig) = sigs.get(&dd.name) {
                             let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
                             let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
                             self.kinds.tycons.insert(full, general);
                             let mut rest = Some(sig_kind);
-                            for tv in &cd.tyvars {
-                                let from_sig = match rest.take() {
+                            for tv in &dd.tyvars {
+                                let from_sig = match rest.take().map(|rk| self.kinds.instantiate_forall(&rk)) {
                                     Some(Kind::Arr(a, r)) => {
                                         rest = Some((*r).clone());
                                         Some((*a).clone())
@@ -1333,9 +1285,23 @@ impl Checker {
                                 };
                                 vars.insert(tv.name.clone(), k);
                             }
+                            pending_data.push(PendingData { dd, vars, kvars, has_sig: true });
                         } else {
-                            let mut params = Vec::with_capacity(cd.tyvars.len());
-                            for tv in &cd.tyvars {
+                            let res_k = if let Some(ksig) = &dd.kind_sig {
+                                let (binders, _arrows, ret) = split_type_arrows(ksig);
+                                for b in binders {
+                                    let m = self.kinds.fresh();
+                                    kvars.insert(b.name.clone(), m.clone());
+                                    if let Kind::Meta(id) = m {
+                                        explicit_order.push(id);
+                                    }
+                                }
+                                self.kind_from_type_in_scope(ret, &mut kvars)
+                            } else {
+                                Kind::Star
+                            };
+                            let mut params = Vec::with_capacity(dd.tyvars.len());
+                            for tv in &dd.tyvars {
                                 let k = match &tv.kind {
                                     Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
                                     None => self.kinds.fresh(),
@@ -1343,147 +1309,262 @@ impl Checker {
                                 vars.insert(tv.name.clone(), k.clone());
                                 params.push(k);
                             }
-                            let kind = params
-                                .into_iter()
-                                .rev()
-                                .fold(Kind::Con("GHC.Types.Constraint".into()), |acc, p| arr(p, acc));
+                            let kind = params.into_iter().rev().fold(res_k, |acc, p| arr(p, acc));
+                            let has_cusk = dd.kind_sig.is_some()
+                                && dd.tyvars.iter().all(|tv| tv.kind.is_some())
+                                && self.poly_kinds;
+                            if has_cusk {
+                                let general = self.kinds.generalise_with_order(&kind, &explicit_order);
+                                self.kinds.tycons.insert(full, general);
+                                pending_data.push(PendingData { dd, vars, kvars, has_sig: true });
+                            } else {
+                                self.kinds.tycons.insert(full.clone(), kind);
+                                to_generalise.push((full, explicit_order));
+                                pending_data.push(PendingData { dd, vars, kvars, has_sig: false });
+                            }
+                        }
+                    }
+                    Decl::TypeSyn { name, tyvars, rhs, loc, .. } => {
+                        let full = format!("{}.{name}", self.module);
+                        if is_wired_in_kind(&full) {
+                            continue;
+                        }
+                        let mut vars: TyVars = HashMap::new();
+                        let mut kvars: TyVars = HashMap::new();
+                        let mut explicit_order: Vec<u32> = Vec::new();
+                        let mut bound = Vec::new();
+                        if let Some(sig) = sigs.get(name) {
+                            let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
+                            let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
+                            self.kinds.tycons.insert(full, general);
+                            let mut rest = sig_kind;
+                            for tv in tyvars {
+                                let k = match self.kinds.instantiate_forall(&rest) {
+                                    Kind::Arr(a, r) => {
+                                        rest = (*r).clone();
+                                        (*a).clone()
+                                    }
+                                    other => {
+                                        rest = other;
+                                        self.kinds.fresh()
+                                    }
+                                };
+                                vars.insert(tv.name.clone(), k);
+                            }
+                            pending_syns.push(PendingSyn { rhs, loc: *loc, vars, kvars, res_k: rest, has_sig: true });
+                        } else {
+                            let mut params = Vec::with_capacity(tyvars.len());
+                            for tv in tyvars {
+                                let k = match &tv.kind {
+                                    Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                    None => self.kinds.fresh(),
+                                };
+                                vars.insert(tv.name.clone(), k.clone());
+                                params.push(k);
+                            }
+                            let res_k = self.kinds.fresh();
+                            let kind = params.into_iter().rev().fold(res_k.clone(), |acc, p| arr(p, acc));
                             self.kinds.tycons.insert(full.clone(), kind);
                             to_generalise.push((full, explicit_order));
-                        }
-                    } else {
-                        for tv in &cd.tyvars {
-                            let k = match &tv.kind {
-                                Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
-                                None => self.kinds.fresh(),
-                            };
-                            vars.insert(tv.name.clone(), k);
+                            pending_syns.push(PendingSyn { rhs, loc: *loc, vars, kvars, res_k, has_sig: false });
                         }
                     }
-                    // Associated type families inside the class share the class parameters' kinds.
-                    for sub in &cd.decls {
-                        if let Decl::TypeFamily { name, params, result_kind, equations, .. } = sub {
-                            let ffull = format!("{}.{name}", self.module);
-                            if is_wired_in_kind(&ffull) {
-                                continue;
-                            }
-                            let mut fkvars = kvars.clone();
-                            let mut forder = Vec::new();
-                            let mut fbound = Vec::new();
-                            if let Some(sig) = sigs.get(name) {
-                                let sk = self.kind_from_type_full(sig, &mut fkvars, &mut fbound, true, &mut forder);
-                                let general = self.kinds.generalise_with_order(&sk, &forder);
-                                self.kinds.tycons.insert(ffull, general);
-                            } else {
-                                let mut pks = Vec::with_capacity(params.len());
-                                for p in params {
-                                    let pk = match &p.kind {
-                                        Some(tk) => self.kind_from_type_in_scope(tk, &mut fkvars),
-                                        None => match vars.get(&p.name) {
-                                            Some(ck) => ck.clone(),
-                                            None => Kind::Star,
-                                        },
+                    Decl::Class(cd) => {
+                        let full = format!("{}.{}", self.module, cd.name);
+                        let mut vars: TyVars = HashMap::new();
+                        let mut kvars: TyVars = HashMap::new();
+                        let mut explicit_order: Vec<u32> = Vec::new();
+                        let mut bound = Vec::new();
+                        if !is_wired_in_kind(&full) {
+                            if let Some(sig) = sigs.get(&cd.name) {
+                                let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
+                                let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
+                                self.kinds.tycons.insert(full, general);
+                                let mut rest = Some(sig_kind);
+                                for tv in &cd.tyvars {
+                                    let from_sig = match rest.take().map(|rk| self.kinds.instantiate_forall(&rk)) {
+                                        Some(Kind::Arr(a, r)) => {
+                                            rest = Some((*r).clone());
+                                            Some((*a).clone())
+                                        }
+                                        _ => None,
                                     };
-                                    pks.push(pk);
+                                    let k = match (&tv.kind, from_sig) {
+                                        (Some(tk), _) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                        (None, Some(k)) => k,
+                                        (None, None) => self.kinds.fresh(),
+                                    };
+                                    vars.insert(tv.name.clone(), k);
                                 }
-                                let rk = match result_kind {
-                                    Some(rk) => self.kind_from_type_in_scope(rk, &mut fkvars),
+                            } else {
+                                let mut params = Vec::with_capacity(cd.tyvars.len());
+                                for tv in &cd.tyvars {
+                                    let k = match &tv.kind {
+                                        Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                        None => self.kinds.fresh(),
+                                    };
+                                    vars.insert(tv.name.clone(), k.clone());
+                                    params.push(k);
+                                }
+                                let kind = params
+                                    .into_iter()
+                                    .rev()
+                                    .fold(Kind::Con("GHC.Types.Constraint".into()), |acc, p| arr(p, acc));
+                                self.kinds.tycons.insert(full.clone(), kind);
+                                to_generalise.push((full, explicit_order));
+                            }
+                        } else {
+                            for tv in &cd.tyvars {
+                                let k = match &tv.kind {
+                                    Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                    None => self.kinds.fresh(),
+                                };
+                                vars.insert(tv.name.clone(), k);
+                            }
+                        }
+                        // Associated type families inside the class share the class parameters' kinds.
+                        for sub in &cd.decls {
+                            if let Decl::TypeFamily { name, params, result_kind, equations, .. } = sub {
+                                let ffull = format!("{}.{name}", self.module);
+                                if is_wired_in_kind(&ffull) {
+                                    continue;
+                                }
+                                let mut fkvars = kvars.clone();
+                                let mut forder = Vec::new();
+                                let mut fbound = Vec::new();
+                                if let Some(sig) = sigs.get(name) {
+                                    let sk = self.kind_from_type_full(sig, &mut fkvars, &mut fbound, true, &mut forder);
+                                    let general = self.kinds.generalise_with_order(&sk, &forder);
+                                    self.kinds.tycons.insert(ffull, general);
+                                } else {
+                                    let mut pks = Vec::with_capacity(params.len());
+                                    for p in params {
+                                        let pk = match &p.kind {
+                                            Some(tk) => self.kind_from_type_in_scope(tk, &mut fkvars),
+                                            None => match vars.get(&p.name) {
+                                                Some(ck) => ck.clone(),
+                                                None => Kind::Star,
+                                            },
+                                        };
+                                        pks.push(pk);
+                                    }
+                                    let rk = match result_kind {
+                                        Some(rk) => self.kind_from_type_in_scope(rk, &mut fkvars),
+                                        None => Kind::Star,
+                                    };
+                                    let fkind = pks.into_iter().rev().fold(rk, |acc, p| arr(p, acc));
+                                    self.kinds.tycons.insert(ffull.clone(), fkind);
+                                    to_generalise.push((ffull.clone(), forder));
+                                    if let Some(eqs) = equations {
+                                        pending_families.push(PendingFamily { full: ffull, equations: eqs, has_sig: false });
+                                    }
+                                }
+                            }
+                        }
+                        pending_classes.push(PendingClass { cd, vars, kvars });
+                    }
+                    Decl::TypeFamily { name, params, result_kind, equations, .. } => {
+                        let full = format!("{}.{name}", self.module);
+                        if is_wired_in_kind(&full) {
+                            continue;
+                        }
+                        let mut kvars: TyVars = HashMap::new();
+                        let mut explicit_order: Vec<u32> = Vec::new();
+                        let mut bound = Vec::new();
+                        if let Some(sig) = sigs.get(name) {
+                            let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
+                            let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
+                            self.kinds.tycons.insert(full.clone(), general);
+                            if let Some(eqs) = equations {
+                                pending_families.push(PendingFamily { full, equations: eqs, has_sig: true });
+                            }
+                        } else {
+                            let closed = equations.is_some();
+                            let mut pks = Vec::with_capacity(params.len());
+                            for p in params {
+                                let pk = match &p.kind {
+                                    Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                    // GHC rule: open type/data families default unannotated params & result to `*`;
+                                    // closed type families infer them from their equations.
+                                    None if closed => self.kinds.fresh(),
                                     None => Kind::Star,
                                 };
-                                let fkind = pks.into_iter().rev().fold(rk, |acc, p| arr(p, acc));
-                                self.kinds.tycons.insert(ffull.clone(), fkind);
-                                to_generalise.push((ffull.clone(), forder));
-                                if let Some(eqs) = equations {
-                                    pending_families.push(PendingFamily { full: ffull, equations: eqs, has_sig: false });
-                                }
+                                pks.push(pk);
                             }
-                        }
-                    }
-                    pending_classes.push(PendingClass { cd, vars, kvars });
-                }
-                Decl::TypeFamily { name, params, result_kind, equations, .. } => {
-                    let full = format!("{}.{name}", self.module);
-                    if is_wired_in_kind(&full) {
-                        continue;
-                    }
-                    let mut kvars: TyVars = HashMap::new();
-                    let mut explicit_order: Vec<u32> = Vec::new();
-                    let mut bound = Vec::new();
-                    if let Some(sig) = sigs.get(name) {
-                        let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
-                        let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
-                        self.kinds.tycons.insert(full.clone(), general);
-                        if let Some(eqs) = equations {
-                            pending_families.push(PendingFamily { full, equations: eqs, has_sig: true });
-                        }
-                    } else {
-                        let closed = equations.is_some();
-                        let mut pks = Vec::with_capacity(params.len());
-                        for p in params {
-                            let pk = match &p.kind {
-                                Some(tk) => self.kind_from_type_in_scope(tk, &mut kvars),
-                                // GHC rule: open type/data families default unannotated params & result to `*`;
-                                // closed type families infer them from their equations.
+                            let rk = match result_kind {
+                                Some(rk) => self.kind_from_type_in_scope(rk, &mut kvars),
                                 None if closed => self.kinds.fresh(),
                                 None => Kind::Star,
                             };
-                            pks.push(pk);
-                        }
-                        let rk = match result_kind {
-                            Some(rk) => self.kind_from_type_in_scope(rk, &mut kvars),
-                            None if closed => self.kinds.fresh(),
-                            None => Kind::Star,
-                        };
-                        let fkind = pks.into_iter().rev().fold(rk, |acc, p| arr(p, acc));
-                        self.kinds.tycons.insert(full.clone(), fkind);
-                        to_generalise.push((full.clone(), explicit_order));
-                        if let Some(eqs) = equations {
-                            pending_families.push(PendingFamily { full, equations: eqs, has_sig: false });
+                            let fkind = pks.into_iter().rev().fold(rk, |acc, p| arr(p, acc));
+                            // Open type/data families have no equations here, and closed families whose
+                            // header annotates every parameter and result kind have a complete kind
+                            // (CUSK), enabling polymorphic kind recursion (e.g. `Defined (f _) = Defined f`).
+                            let has_cusk = !closed
+                                || (params.iter().all(|p| p.kind.is_some()) && result_kind.is_some());
+                            if has_cusk {
+                                let final_kind = if self.poly_kinds {
+                                    self.kinds.generalise_with_order(&fkind, &explicit_order)
+                                } else {
+                                    self.kinds.resolve(&fkind)
+                                };
+                                self.kinds.tycons.insert(full.clone(), final_kind);
+                                if let Some(eqs) = equations {
+                                    pending_families.push(PendingFamily { full, equations: eqs, has_sig: true });
+                                }
+                            } else {
+                                self.kinds.tycons.insert(full.clone(), fkind);
+                                to_generalise.push((full.clone(), explicit_order));
+                                if let Some(eqs) = equations {
+                                    pending_families.push(PendingFamily { full, equations: eqs, has_sig: false });
+                                }
+                            }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
 
-        // Pass 2: check bodies of Data, TypeSyn, Class, and closed TypeFamily declarations.
-        for mut pd in pending_data {
-            for ctx in &pd.dd.context {
-                self.expect_constraint(ctx, &mut pd.vars, &mut pd.kvars, &local_cons, pd.dd.loc)?;
-            }
-            if pd.has_sig {
-                // For a datatype with a standalone kind signature, constructors see fresh copies
-                // of header parameters if H98; GADT constructors always bind their own variables.
-                let mut h98_vars = pd.vars.clone();
-                for tv in &pd.dd.tyvars {
-                    h98_vars.entry(tv.name.clone()).or_insert_with(|| self.kinds.fresh());
+            // Pass 2: check bodies of Data, TypeSyn, Class, and closed TypeFamily declarations in this SCC.
+            for mut pd in pending_data {
+                for ctx in &pd.dd.context {
+                    self.expect_constraint(ctx, &mut pd.vars, &mut pd.kvars, &local_cons, pd.dd.loc)?;
                 }
-                self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons)?;
-            } else {
-                self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons)?;
-            }
-        }
-        for mut ps in pending_syns {
-            let kr = self.kind_of(ps.rhs, &mut ps.vars, &mut ps.kvars, &local_cons, ps.loc)?;
-            if !ps.has_sig {
-                let _ = self.kinds.unify(&kr, &ps.res_k);
-            }
-        }
-        for mut pc in pending_classes {
-            self.check_class_kinds(pc.cd, &mut pc.vars, &mut pc.kvars, &local_cons)?;
-        }
-        for pf in pending_families {
-            self.check_family_equations(&pf.full, pf.equations, pf.has_sig, &local_cons)?;
-        }
-
-        // Pass 3: generalise (PolyKinds) or default to `*` (NoPolyKinds) this module's inferred kinds.
-        for (name, explicit_order) in to_generalise {
-            if let Some(k) = self.kinds.tycons.get(&name).cloned() {
-                let final_kind = if self.poly_kinds {
-                    self.kinds.generalise_with_order(&k, &explicit_order)
+                if pd.has_sig {
+                    // For a datatype with a standalone/complete kind signature, constructors see
+                    // fresh copies of header parameters if H98; GADT constructors bind their own.
+                    let mut h98_vars = pd.vars.clone();
+                    for tv in &pd.dd.tyvars {
+                        h98_vars.entry(tv.name.clone()).or_insert_with(|| self.kinds.fresh());
+                    }
+                    self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons)?;
                 } else {
-                    self.kinds.resolve(&k)
-                };
-                self.kinds.tycons.insert(name, final_kind);
+                    self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons)?;
+                }
+            }
+            for mut ps in pending_syns {
+                let kr = self.kind_of(ps.rhs, &mut ps.vars, &mut ps.kvars, &local_cons, ps.loc)?;
+                if !ps.has_sig {
+                    let _ = self.kinds.unify(&kr, &ps.res_k);
+                }
+            }
+            for mut pc in pending_classes {
+                self.check_class_kinds(pc.cd, &mut pc.vars, &mut pc.kvars, &local_cons)?;
+            }
+            for pf in pending_families {
+                self.check_family_equations(&pf.full, pf.equations, pf.has_sig, &local_cons)?;
+            }
+
+            // Pass 3: generalise (PolyKinds) or default to `*` (NoPolyKinds) this SCC's inferred kinds.
+            for (name, explicit_order) in to_generalise {
+                if let Some(k) = self.kinds.tycons.get(&name).cloned() {
+                    let final_kind = if self.poly_kinds {
+                        self.kinds.generalise_with_order(&k, &explicit_order)
+                    } else {
+                        self.kinds.resolve(&k)
+                    };
+                    self.kinds.tycons.insert(name, final_kind);
+                }
             }
         }
 
@@ -1706,3 +1787,234 @@ fn type_head_name(t: &Type) -> String {
         _ => "type".into(),
     }
 }
+
+fn collect_type_deps(
+    t: &Type,
+    module: &str,
+    name_to_node: &HashMap<String, usize>,
+    deps: &mut Vec<usize>,
+) {
+    use crate::syntax::ast::TypeOpItem;
+    match t {
+        Type::Con(q, _) => {
+            if q.qual.is_none() || q.qual.as_deref() == Some(module) {
+                if let Some(&n) = name_to_node.get(&q.name) {
+                    deps.push(n);
+                } else if !q.name.starts_with('\'') {
+                    if let Some(&n) = name_to_node.get(&format!("'{}", q.name)) {
+                        deps.push(n);
+                    }
+                }
+            }
+        }
+        Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+            collect_type_deps(a, module, name_to_node, deps);
+            collect_type_deps(b, module, name_to_node, deps);
+        }
+        Type::List(e, _) => collect_type_deps(e, module, name_to_node, deps),
+        Type::Tuple(ts, _) => {
+            for x in ts {
+                collect_type_deps(x, module, name_to_node, deps);
+            }
+        }
+        Type::Forall { binders, body, .. } => {
+            for b in binders {
+                if let Some(k) = &b.kind {
+                    collect_type_deps(k, module, name_to_node, deps);
+                }
+            }
+            collect_type_deps(body, module, name_to_node, deps);
+        }
+        Type::Qual(ctx, body) => {
+            for c in ctx {
+                collect_type_deps(c, module, name_to_node, deps);
+            }
+            collect_type_deps(body, module, name_to_node, deps);
+        }
+        Type::OpChain(items, _) => {
+            for item in items {
+                match item {
+                    TypeOpItem::Operand(x) => collect_type_deps(x, module, name_to_node, deps),
+                    TypeOpItem::Op(q, _) => {
+                        if q.qual.is_none() || q.qual.as_deref() == Some(module) {
+                            if let Some(&n) = name_to_node.get(&q.name) {
+                                deps.push(n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Type::Var(..) | Type::Lit(..) | Type::Wild(..) | Type::Splice(..) => {}
+    }
+}
+
+fn collect_decl_type_deps(
+    d: &Decl,
+    module: &str,
+    sigs: &HashMap<String, &Type>,
+    name_to_node: &HashMap<String, usize>,
+    deps: &mut Vec<usize>,
+) {
+    match d {
+        Decl::Data(dd) => {
+            if let Some(sig) = sigs.get(&dd.name) {
+                collect_type_deps(sig, module, name_to_node, deps);
+            }
+            for tv in &dd.tyvars {
+                if let Some(k) = &tv.kind {
+                    collect_type_deps(k, module, name_to_node, deps);
+                }
+            }
+            if let Some(ks) = &dd.kind_sig {
+                collect_type_deps(ks, module, name_to_node, deps);
+            }
+            for c in &dd.context {
+                collect_type_deps(c, module, name_to_node, deps);
+            }
+            for con in &dd.cons {
+                for e in &con.exist {
+                    if let Some(k) = &e.kind {
+                        collect_type_deps(k, module, name_to_node, deps);
+                    }
+                }
+                for c in &con.context {
+                    collect_type_deps(c, module, name_to_node, deps);
+                }
+                match &con.fields {
+                    ConFields::Positional(fs) => {
+                        for f in fs {
+                            collect_type_deps(&f.ty, module, name_to_node, deps);
+                        }
+                    }
+                    ConFields::Record(groups) => {
+                        for (_, f) in groups {
+                            collect_type_deps(&f.ty, module, name_to_node, deps);
+                        }
+                    }
+                }
+                if let Some(r) = &con.gadt_result {
+                    collect_type_deps(r, module, name_to_node, deps);
+                }
+            }
+        }
+        Decl::TypeSyn { name, tyvars, rhs, .. } => {
+            if let Some(sig) = sigs.get(name) {
+                collect_type_deps(sig, module, name_to_node, deps);
+            }
+            for tv in tyvars {
+                if let Some(k) = &tv.kind {
+                    collect_type_deps(k, module, name_to_node, deps);
+                }
+            }
+            collect_type_deps(rhs, module, name_to_node, deps);
+        }
+        Decl::Class(cd) => {
+            if let Some(sig) = sigs.get(&cd.name) {
+                collect_type_deps(sig, module, name_to_node, deps);
+            }
+            for tv in &cd.tyvars {
+                if let Some(k) = &tv.kind {
+                    collect_type_deps(k, module, name_to_node, deps);
+                }
+            }
+            for c in &cd.context {
+                collect_type_deps(c, module, name_to_node, deps);
+            }
+            for sub in &cd.decls {
+                match sub {
+                    Decl::Sig { ty, .. } | Decl::DefaultSig { ty, .. } => {
+                        collect_type_deps(ty, module, name_to_node, deps);
+                    }
+                    Decl::TypeFamily { .. } => {
+                        collect_decl_type_deps(sub, module, sigs, name_to_node, deps);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Decl::TypeFamily { name, params, result_kind, equations, .. } => {
+            if let Some(sig) = sigs.get(name) {
+                collect_type_deps(sig, module, name_to_node, deps);
+            }
+            for p in params {
+                if let Some(k) = &p.kind {
+                    collect_type_deps(k, module, name_to_node, deps);
+                }
+            }
+            if let Some(rk) = result_kind {
+                collect_type_deps(rk, module, name_to_node, deps);
+            }
+            if let Some(eqs) = equations {
+                for eq in eqs {
+                    for a in &eq.args {
+                        collect_type_deps(a, module, name_to_node, deps);
+                    }
+                    collect_type_deps(&eq.rhs, module, name_to_node, deps);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Computes strongly connected components of a dependency graph in dependency-first order:
+/// if `u` has an edge to `v` (`u` depends on `v`), then `v`'s SCC appears before `u`'s SCC.
+fn tarjan_scc(edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct State<'a> {
+        edges: &'a [Vec<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+    fn strongconnect(v: usize, st: &mut State<'_>) {
+        st.indices[v] = Some(st.index);
+        st.lowlink[v] = st.index;
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+
+        for &w in &st.edges[v] {
+            if st.indices[w].is_none() {
+                strongconnect(w, st);
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
+            }
+        }
+
+        if st.lowlink[v] == st.indices[v].unwrap() {
+            let mut scc = Vec::new();
+            loop {
+                let w = st.stack.pop().unwrap();
+                st.on_stack[w] = false;
+                scc.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            st.sccs.push(scc);
+        }
+    }
+
+    let n = edges.len();
+    let mut st = State {
+        edges,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            strongconnect(v, &mut st);
+        }
+    }
+    st.sccs
+}
+

@@ -428,6 +428,8 @@ impl Lexer {
             // A RULES body keeps its line breaks (its rules' positions count lines from here).
             let rest = if name == "RULES" {
                 after_name.to_string()
+            } else if name == "LANGUAGE" {
+                strip_language_comments(after_name)
             } else {
                 after_name.trim().to_string()
             };
@@ -585,8 +587,8 @@ impl Lexer {
                 Tok::QVarSym(q, sym)
             });
         }
-        // UnicodeSyntax: `∀` is `forall`, `★` is `*` (a kind), and the arrows and colons the
-        // reserved operators.
+        // UnicodeSyntax: `∀` is `forall`, `★` is `*` (a kind), `⊸` is the linear arrow, and
+        // the arrows and colons are the reserved operators.
         let sym = if self.unicode {
             match sym.as_str() {
                 "∀" => return Ok(Tok::VarId("forall".into())),
@@ -595,6 +597,7 @@ impl Lexer {
                 "←" => "<-".to_string(),
                 "→" => "->".to_string(),
                 "⇒" => "=>".to_string(),
+                "⊸" => return Ok(Tok::Res(ROp::Lolly)),
                 _ => sym,
             }
         } else {
@@ -1032,4 +1035,39 @@ pub fn to_decimal(digits: &str, radix: u32) -> String {
         }
     }
     out
+}
+
+/// Strips Haskell `--` line comments (and `{- ... -}` block comments) from a `LANGUAGE` pragma body.
+fn strip_language_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let chars: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '{' && chars.get(i + 1) == Some(&'-') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '{' && chars.get(i + 1) == Some(&'-') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '-' && chars.get(i + 1) == Some(&'}') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.trim().to_string()
 }
