@@ -25,7 +25,7 @@ use pubgrub::type_aliases::Map as PgMap;
 use pubgrub::version::Version as PgVersion;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -259,6 +259,8 @@ struct CabalProvider<'a> {
     tree_cache: RefCell<HashMap<(String, Version, CompKey), Option<CondTree<BuildInfo>>>>,
     /// Memoized `pkg-config --modversion <lib>` lookups (`None` = missing, `Some(ver)` = installed).
     pkgconfig_cache: RefCell<HashMap<String, Option<Option<Version>>>>,
+    /// Unsatisfied `pkgconfig-depends` observed during solve (for actionable error hints).
+    missing_pkgconfigs: RefCell<BTreeSet<String>>,
     /// Package-level version constraints from `cabal.project` / CLI.
     ver_constraints: HashMap<String, Range<SolverVer>>,
     /// Packages forced to `installed` or `source`.
@@ -334,6 +336,7 @@ impl<'a> CabalProvider<'a> {
             gpd_cache: RefCell::new(HashMap::new()),
             tree_cache: RefCell::new(HashMap::new()),
             pkgconfig_cache: RefCell::new(HashMap::new()),
+            missing_pkgconfigs: RefCell::new(BTreeSet::new()),
             ver_constraints,
             force_installed,
             force_source,
@@ -401,10 +404,19 @@ impl<'a> CabalProvider<'a> {
                 }
             };
             let Some(ver_opt) = entry else {
+                let label = if dep.range == VersionRange::Any {
+                    dep.name.clone()
+                } else {
+                    format!("{} {}", dep.name, dep.range)
+                };
+                self.missing_pkgconfigs.borrow_mut().insert(label);
                 return false;
             };
             if dep.range != VersionRange::Any {
                 if !ver_opt.as_ref().is_some_and(|v| dep.range.matches(v)) {
+                    self.missing_pkgconfigs
+                        .borrow_mut()
+                        .insert(format!("{} {}", dep.name, dep.range));
                     return false;
                 }
             }
@@ -988,9 +1000,31 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
 /// Runs the PubGrub CDCL solver and constructs a topologically sorted `InstallPlan` with
 /// deterministic Unit IDs (including isolated resolution of `build-tool-depends` when needed).
 pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String> {
+    solve_install_plan_with_depth(req, 0)
+}
+
+fn solve_install_plan_with_depth(
+    req: &SolveRequest<'_>,
+    tool_depth: u8,
+) -> Result<InstallPlan, String> {
     let provider = CabalProvider::new(req);
-    let solution = resolve(&provider, SolverPkg::Root, SolverVer::int(1))
-        .map_err(|e| format_solver_error(&e))?;
+    let solution = resolve(&provider, SolverPkg::Root, SolverVer::int(1)).map_err(|e| {
+        let mut msg = format_solver_error(&e);
+        let missing: Vec<String> = provider
+            .missing_pkgconfigs
+            .borrow()
+            .iter()
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            msg.push_str(&format!(
+                "\nHint: unsatisfied system pkg-config library(ies) encountered during solve: {}. \
+                 Install the corresponding system -dev package or pass e.g. `--constraint=\"<pkg> -pkgconfig\"`.\n",
+                missing.join(", ")
+            ));
+        }
+        msg
+    })?;
 
     // Extract resolved versions & flag assignments per package
     let mut pkg_versions: HashMap<String, Version> = HashMap::new();
@@ -1130,7 +1164,17 @@ pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String>
         }
     }
 
-    // Topological sort of active components (dependencies before dependents)
+    // Topological sort of active components (dependencies and in-plan build tools before dependents)
+    let mut topo_edges = comp_deps.clone();
+    for (key, tools) in &comp_tool_reqs {
+        let entry = topo_edges.entry(key.clone()).or_default();
+        for (tpkg, texe, _) in tools {
+            let target = (tpkg.clone(), CompKey::Exe(texe.clone()));
+            if target != *key && active_set.contains(&target) && !entry.contains(&target) {
+                entry.push(target);
+            }
+        }
+    }
     let mut topo: Vec<(String, CompKey)> = Vec::new();
     let mut visited: HashSet<(String, CompKey)> = HashSet::new();
     fn dfs(
@@ -1152,19 +1196,25 @@ pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String>
     let mut sorted_keys: Vec<(String, CompKey)> = active_set.iter().cloned().collect();
     sorted_keys.sort();
     for k in &sorted_keys {
-        dfs(k, &comp_deps, &mut visited, &mut topo);
+        dfs(k, &topo_edges, &mut visited, &mut topo);
     }
 
     // Solve any needed external `build-tool-depends` (like alex, happy, hspec-discover) that aren't
-    // already on PATH, in an isolated `SolveScope::Tool` pass!
+    // already in this plan or on PATH, in an isolated `SolveScope::Tool` pass (with bounded depth
+    // so transitive tools like `tool -> Cabal-syntax -> alex` are also resolved!).
     let mut extra_units: BTreeMap<String, PlanUnit> = BTreeMap::new();
     let mut extra_order: Vec<String> = Vec::new();
     let mut tool_unit_map: HashMap<(String, String), String> = HashMap::new();
 
-    if req.scope != SolveScope::Tool {
+    if tool_depth < 3 {
         for tools in comp_tool_reqs.values() {
             for (tpkg, texe, trange) in tools {
                 if tool_unit_map.contains_key(&(tpkg.clone(), texe.clone())) {
+                    continue;
+                }
+                // Reuse the executable directly if it is already part of the active plan
+                // (e.g. `fourmolu:test:tests` -> `build-tool-depends: fourmolu:fourmolu`).
+                if active_set.contains(&(tpkg.clone(), CompKey::Exe(texe.clone()))) {
                     continue;
                 }
                 // Skip if tool binary is already available on PATH (fast path!)
@@ -1190,7 +1240,7 @@ pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String>
                     extra_ghc_opts: &[],
                     scope: SolveScope::Tool,
                 };
-                if let Ok(tplan) = solve_install_plan(&tool_req) {
+                if let Ok(tplan) = solve_install_plan_with_depth(&tool_req, tool_depth + 1) {
                     if let Some(tid) = tplan.targets.first().cloned() {
                         tool_unit_map.insert((tpkg.clone(), texe.clone()), tid);
                     }
@@ -1233,7 +1283,15 @@ pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String>
             .cloned()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|(tp, te, _)| tool_unit_map.get(&(tp, te)).cloned())
+            .filter_map(|(tp, te, _)| {
+                let target = (tp.clone(), CompKey::Exe(te.clone()));
+                if target != key {
+                    if let Some(uid) = key_to_uid.get(&target) {
+                        return Some(uid.clone());
+                    }
+                }
+                tool_unit_map.get(&(tp, te)).cloned()
+            })
             .collect();
 
         let (style, unit_id, local_dir, gpd, bin_path) = if let Some(lp) =
@@ -1242,20 +1300,23 @@ pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String>
             let pkg_opts = req.project.settings_for(pkg);
             let mut all_opts = req.extra_ghc_opts.to_vec();
             all_opts.extend(pkg_opts.ghc_options);
-            let uid = compute_unit_id(&UnitHashInput {
-                pkg_name: pkg,
-                version: &ver.to_string(),
-                comp_kind: comp.kind_str(),
-                comp_name: comp.name_opt(),
-                source_digest: &lp.cabal_hash,
-                flags: &flags,
-                dep_unit_ids: &dep_uids,
-                tool_unit_ids: &tool_uids,
-                compiler: req.compiler,
-                backend: req.backend,
-                opt_level: req.opt_level,
-                extra_ghc_opts: &all_opts,
-            });
+            let uid = normalize_sublib_unit_id(
+                compute_unit_id(&UnitHashInput {
+                    pkg_name: pkg,
+                    version: &ver.to_string(),
+                    comp_kind: comp.kind_str(),
+                    comp_name: comp.name_opt(),
+                    source_digest: &lp.cabal_hash,
+                    flags: &flags,
+                    dep_unit_ids: &dep_uids,
+                    tool_unit_ids: &tool_uids,
+                    compiler: req.compiler,
+                    backend: req.backend,
+                    opt_level: req.opt_level,
+                    extra_ghc_opts: &all_opts,
+                }),
+                comp,
+            );
             let bpath = match comp {
                 CompKey::Exe(e) | CompKey::Test(e) | CompKey::Bench(e) => {
                     let bdir = InstallPlan::local_comp_build_dir(
@@ -1300,20 +1361,23 @@ pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String>
             let pkg_opts = req.project.settings_for(pkg);
             let mut all_opts = req.extra_ghc_opts.to_vec();
             all_opts.extend(pkg_opts.ghc_options);
-            let uid = compute_unit_id(&UnitHashInput {
-                pkg_name: pkg,
-                version: &ver.to_string(),
-                comp_kind: comp.kind_str(),
-                comp_name: comp.name_opt(),
-                source_digest: &src_digest,
-                flags: &flags,
-                dep_unit_ids: &dep_uids,
-                tool_unit_ids: &tool_uids,
-                compiler: req.compiler,
-                backend: req.backend,
-                opt_level: req.opt_level,
-                extra_ghc_opts: &all_opts,
-            });
+            let uid = normalize_sublib_unit_id(
+                compute_unit_id(&UnitHashInput {
+                    pkg_name: pkg,
+                    version: &ver.to_string(),
+                    comp_kind: comp.kind_str(),
+                    comp_name: comp.name_opt(),
+                    source_digest: &src_digest,
+                    flags: &flags,
+                    dep_unit_ids: &dep_uids,
+                    tool_unit_ids: &tool_uids,
+                    compiler: req.compiler,
+                    backend: req.backend,
+                    opt_level: req.opt_level,
+                    extra_ghc_opts: &all_opts,
+                }),
+                comp,
+            );
             (UnitStyle::Store, uid, None, Some(gpd), None)
         };
 
@@ -1352,3 +1416,21 @@ pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String>
         targets,
     })
 }
+
+/// Ensures named sublibrary unit IDs end with their 16-char hex hash (`<pkg>-<ver>-<sublib>-<hex16>`)
+/// rather than `-<sublib>`, so ABI hashes derived from the trailing 16 characters are always valid hex
+/// for Cabal `Custom` Setup `ghc-pkg dump` parsing (avoiding `[Cabal-9076]`).
+fn normalize_sublib_unit_id(uid: String, comp: &CompKey) -> String {
+    if let CompKey::Lib(Some(sub)) = comp {
+        let suffix = format!("-{sub}");
+        if let Some(prefix_and_hash) = uid.strip_suffix(&suffix) {
+            if let Some((prefix, hash)) = prefix_and_hash.rsplit_once('-') {
+                if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return format!("{prefix}-{sub}-{hash}");
+                }
+            }
+        }
+    }
+    uid
+}
+

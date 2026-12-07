@@ -265,24 +265,48 @@ pub fn fetch_git_package(
                 .current_dir(&mirror_dir)
                 .status();
         }
+        let tmp_checkout = dest_root.join(format!("git-{short}.tmp.{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_checkout);
         let st = Command::new("git")
             .arg("clone")
             .arg(&mirror_dir)
-            .arg(&checkout_dir)
+            .arg(&tmp_checkout)
             .status()
             .map_err(|e| format!("git clone local mirror: {e}"))?;
         if !st.success() {
+            let _ = std::fs::remove_dir_all(&tmp_checkout);
             return Err(format!("git clone into {} failed", checkout_dir.display()));
         }
         if let Some(ref tag) = srp.tag {
             let st = Command::new("git")
                 .args(["checkout", "--detach", tag])
-                .current_dir(&checkout_dir)
+                .current_dir(&tmp_checkout)
                 .status()
                 .map_err(|e| format!("git checkout {tag}: {e}"))?;
             if !st.success() {
-                return Err(format!("git checkout `{tag}` failed in {}", srp.location));
+                // Fallback: fetch specific commit/ref directly from upstream URL.
+                let fetched = Command::new("git")
+                    .args(["fetch", "--depth", "1", &srp.location, tag])
+                    .current_dir(&tmp_checkout)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                let checked = fetched
+                    && Command::new("git")
+                        .args(["checkout", "--detach", "FETCH_HEAD"])
+                        .current_dir(&tmp_checkout)
+                        .status()
+                        .is_ok_and(|s| s.success());
+                if !checked {
+                    let _ = std::fs::remove_dir_all(&tmp_checkout);
+                    return Err(format!("git checkout `{tag}` failed in {}", srp.location));
+                }
             }
+        }
+        if !checkout_dir.is_dir() {
+            std::fs::rename(&tmp_checkout, &checkout_dir)
+                .map_err(|e| format!("rename {}: {e}", checkout_dir.display()))?;
+        } else {
+            let _ = std::fs::remove_dir_all(&tmp_checkout);
         }
     }
 

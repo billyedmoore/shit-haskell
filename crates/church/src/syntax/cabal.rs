@@ -1062,8 +1062,9 @@ fn split_unquoted_semicolon(s: &str) -> Option<(&str, &str)> {
 // ---------------------------------------------------------------------------
 
 pub fn parse_cond(input: &str) -> Result<Cond, String> {
+    let stripped = strip_inline_cond_comment(input);
     let mut p = CondParser {
-        src: input.trim(),
+        src: stripped.trim(),
         pos: 0,
     };
     let c = p.parse_or()?;
@@ -1075,6 +1076,32 @@ pub fn parse_cond(input: &str) -> Result<Cond, String> {
         ));
     }
     Ok(c)
+}
+
+/// Strips a trailing `-- ...` comment from a Cabal `if`/`elif` condition line
+/// (only when `--` is at the start or preceded by whitespace, outside quotes).
+fn strip_inline_cond_comment(input: &str) -> &str {
+    let bytes = input.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quote = !in_quote;
+        } else if b == b'\\' && in_quote {
+            i += 2;
+            continue;
+        } else if !in_quote
+            && b == b'-'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'-'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            return &input[..i];
+        }
+        i += 1;
+    }
+    input
 }
 
 struct CondParser<'a> {
@@ -1225,8 +1252,13 @@ pub fn parse_cabal(input: &str) -> Result<GenericPackageDescription, String> {
     let raw = parse_raw_document(input)?;
     let mut gpd = GenericPackageDescription::default();
 
-    // Pass 1: collect top-level fields and `common` stanzas (raw) so any order works.
+    // Pass 1: collect top-level fields (including legacy Cabal 1.0 flat library/build-info fields)
+    // and `common` stanzas (raw) so any declaration order works.
     let mut common_raw: HashMap<String, Vec<RawItem>> = HashMap::new();
+    let mut top_lib = Library::default();
+    let mut has_top_library_field = false;
+    let mut has_top_buildinfo_field = false;
+
     for item in &raw {
         match item {
             RawItem::Field { name, value, .. } => match name.as_str() {
@@ -1240,7 +1272,7 @@ pub fn parse_cabal(input: &str) -> Result<GenericPackageDescription, String> {
                 }
                 "build-type" => {
                     gpd.build_type = match value.trim().to_ascii_lowercase().as_str() {
-                        "simple" | "" => BuildType::Simple,
+                        "simple" | "default" | "" => BuildType::Simple,
                         "configure" => BuildType::Configure,
                         "custom" => BuildType::Custom,
                         "hooks" => {
@@ -1258,6 +1290,14 @@ pub fn parse_cabal(input: &str) -> Result<GenericPackageDescription, String> {
                 "data-files" => gpd.data_files.extend(parse_path_list(value)),
                 "data-dir" => gpd.data_dir = unquote_token(value.trim()),
                 "extra-source-files" => gpd.extra_source_files.extend(parse_path_list(value)),
+                other if is_library_only_field(other) => {
+                    has_top_library_field = true;
+                    apply_library_field(&mut top_lib, other, value)?;
+                }
+                other if is_buildinfo_field(other) => {
+                    has_top_buildinfo_field = true;
+                    apply_buildinfo_field(&mut top_lib.build_info, other, value)?;
+                }
                 _ => {}
             },
             RawItem::Section {
@@ -1269,12 +1309,12 @@ pub fn parse_cabal(input: &str) -> Result<GenericPackageDescription, String> {
         }
     }
 
-    // Resolve `common` stanzas into `CondTree<BuildInfo>` (handling transitive `import:`).
-    let mut commons: HashMap<String, CondTree<BuildInfo>> = HashMap::new();
+    // Validate `common` stanza import graph has no cycles.
     let common_names: Vec<String> = common_raw.keys().cloned().collect();
-    for cname in common_names {
+    let mut validated_commons = HashSet::new();
+    for cname in &common_names {
         let mut visiting = HashSet::new();
-        resolve_common(&cname, &common_raw, &mut commons, &mut visiting)?;
+        validate_common_cycles(cname, &common_raw, &mut validated_commons, &mut visiting)?;
     }
 
     // Pass 2: parse flags, custom-setup, and components.
@@ -1317,7 +1357,13 @@ pub fn parse_cabal(input: &str) -> Result<GenericPackageDescription, String> {
                 gpd.custom_setup = Some(setup);
             }
             "library" => {
-                let tree = parse_cond_tree::<Library>(items, &commons, apply_library_field)?;
+                let mut visiting = HashSet::new();
+                let tree = parse_cond_tree::<Library>(
+                    items,
+                    &common_raw,
+                    apply_library_field,
+                    &mut visiting,
+                )?;
                 let subname = args.trim();
                 if subname.is_empty() {
                     gpd.library = Some(tree);
@@ -1326,22 +1372,71 @@ pub fn parse_cabal(input: &str) -> Result<GenericPackageDescription, String> {
                 }
             }
             "executable" => {
-                let tree = parse_cond_tree::<Executable>(items, &commons, apply_exe_field)?;
+                let mut visiting = HashSet::new();
+                let tree = parse_cond_tree::<Executable>(
+                    items,
+                    &common_raw,
+                    apply_exe_field,
+                    &mut visiting,
+                )?;
                 gpd.executables.push((args.trim().to_string(), tree));
             }
             "test-suite" => {
-                let tree = parse_cond_tree::<TestSuite>(items, &commons, apply_test_field)?;
+                let mut visiting = HashSet::new();
+                let tree = parse_cond_tree::<TestSuite>(
+                    items,
+                    &common_raw,
+                    apply_test_field,
+                    &mut visiting,
+                )?;
                 gpd.test_suites.push((args.trim().to_string(), tree));
             }
             "benchmark" => {
-                let tree = parse_cond_tree::<Benchmark>(items, &commons, apply_bench_field)?;
+                let mut visiting = HashSet::new();
+                let tree = parse_cond_tree::<Benchmark>(
+                    items,
+                    &common_raw,
+                    apply_bench_field,
+                    &mut visiting,
+                )?;
                 gpd.benchmarks.push((args.trim().to_string(), tree));
             }
             "foreign-library" => {
-                let tree = parse_cond_tree::<Library>(items, &commons, apply_library_field)?;
+                let mut visiting = HashSet::new();
+                let tree = parse_cond_tree::<Library>(
+                    items,
+                    &common_raw,
+                    apply_library_field,
+                    &mut visiting,
+                )?;
                 gpd.foreign_libraries.push((args.trim().to_string(), tree));
             }
             _ => {}
+        }
+    }
+
+    // Legacy Cabal 1.0 flat `.cabal` format (e.g. `erf-2.0.0.0.cabal`):
+    // Top-level library/build-info fields define an implicit default `library` component when
+    // no explicit `library` section exists, and top-level `build-depends` also apply to
+    // `executable` stanzas in the same flat file.
+    if gpd.library.is_none()
+        && (has_top_library_field
+            || (has_top_buildinfo_field
+                && gpd.executables.is_empty()
+                && gpd.sub_libraries.is_empty()))
+    {
+        gpd.library = Some(CondTree {
+            data: top_lib.clone(),
+            branches: Vec::new(),
+        });
+    }
+    if !top_lib.build_info.build_depends.is_empty() {
+        for (_, exe_tree) in &mut gpd.executables {
+            for dep in &top_lib.build_info.build_depends {
+                if !exe_tree.data.build_info.build_depends.contains(dep) {
+                    exe_tree.data.build_info.build_depends.push(dep.clone());
+                }
+            }
         }
     }
 
@@ -1351,31 +1446,70 @@ pub fn parse_cabal(input: &str) -> Result<GenericPackageDescription, String> {
     Ok(gpd)
 }
 
-fn resolve_common(
+fn is_library_only_field(name: &str) -> bool {
+    matches!(
+        name,
+        "exposed-modules" | "reexported-modules" | "visibility" | "exposed"
+    )
+}
+
+fn is_buildinfo_field(name: &str) -> bool {
+    matches!(
+        name,
+        "buildable"
+            | "build-depends"
+            | "build-tool-depends"
+            | "build-tools"
+            | "hs-source-dirs"
+            | "hs-source-dir"
+            | "other-modules"
+            | "autogen-modules"
+            | "default-language"
+            | "default-extensions"
+            | "extensions"
+            | "other-extensions"
+            | "ghc-options"
+            | "cpp-options"
+            | "cc-options"
+            | "cxx-options"
+            | "ld-options"
+            | "hsc2hs-options"
+            | "c-sources"
+            | "cxx-sources"
+            | "asm-sources"
+            | "cmm-sources"
+            | "js-sources"
+            | "include-dirs"
+            | "includes"
+            | "install-includes"
+            | "extra-libraries"
+            | "extra-lib-dirs"
+            | "pkgconfig-depends"
+            | "frameworks"
+            | "extra-framework-dirs"
+            | "mixins"
+    )
+}
+
+fn validate_common_cycles(
     name: &str,
     raw_map: &HashMap<String, Vec<RawItem>>,
-    resolved: &mut HashMap<String, CondTree<BuildInfo>>,
+    validated: &mut HashSet<String>,
     visiting: &mut HashSet<String>,
 ) -> Result<(), String> {
-    if resolved.contains_key(name) {
+    if validated.contains(name) {
         return Ok(());
     }
     if !visiting.insert(name.to_string()) {
         return Err(format!("cyclic common stanza import `{name}`"));
     }
-    let items = match raw_map.get(name) {
-        Some(it) => it.clone(),
-        None => return Ok(()),
-    };
-    // First ensure any transitively imported commons are resolved.
-    for dep in collect_imports(&items) {
-        if !resolved.contains_key(&dep) {
-            resolve_common(&dep, raw_map, resolved, visiting)?;
+    if let Some(items) = raw_map.get(name) {
+        for dep in collect_imports(items) {
+            validate_common_cycles(&dep, raw_map, validated, visiting)?;
         }
     }
-    let tree = parse_cond_tree::<BuildInfo>(&items, resolved, apply_buildinfo_field)?;
-    resolved.insert(name.to_string(), tree);
     visiting.remove(name);
+    validated.insert(name.to_string());
     Ok(())
 }
 
@@ -1397,8 +1531,9 @@ fn collect_imports(items: &[RawItem]) -> Vec<String> {
 
 fn parse_cond_tree<T: Mergeable>(
     items: &[RawItem],
-    commons: &HashMap<String, CondTree<BuildInfo>>,
+    common_raw: &HashMap<String, Vec<RawItem>>,
     apply_field: fn(&mut T, &str, &str) -> Result<(), String>,
+    visiting_commons: &mut HashSet<String>,
 ) -> Result<CondTree<T>, String> {
     let mut tree = CondTree::<T>::default();
     let mut i = 0;
@@ -1407,8 +1542,19 @@ fn parse_cond_tree<T: Mergeable>(
             RawItem::Field { name, value, .. } => {
                 if name == "import" {
                     for cname in parse_comma_or_space_list(value) {
-                        if let Some(common_tree) = commons.get(&cname) {
-                            merge_buildinfo_tree(&mut tree, common_tree);
+                        if let Some(c_items) = common_raw.get(&cname) {
+                            if !visiting_commons.insert(cname.clone()) {
+                                return Err(format!("cyclic common stanza import `{cname}`"));
+                            }
+                            let sub = parse_cond_tree::<T>(
+                                c_items,
+                                common_raw,
+                                apply_field,
+                                visiting_commons,
+                            )?;
+                            visiting_commons.remove(&cname);
+                            tree.data.merge_from(&sub.data);
+                            tree.branches.extend(sub.branches);
                         }
                     }
                 } else {
@@ -1423,7 +1569,7 @@ fn parse_cond_tree<T: Mergeable>(
                 ..
             } if kind == "if" => {
                 let cond = parse_cond(args)?;
-                let if_true = parse_cond_tree::<T>(body, commons, apply_field)?;
+                let if_true = parse_cond_tree::<T>(body, common_raw, apply_field, visiting_commons)?;
                 // Collect chained `elif` / `else` sections immediately following!
                 let mut chain: Vec<(Option<Cond>, CondTree<T>)> = Vec::new();
                 i += 1;
@@ -1437,12 +1583,22 @@ fn parse_cond_tree<T: Mergeable>(
                     {
                         if k2 == "elif" {
                             let c2 = parse_cond(a2)?;
-                            let t2 = parse_cond_tree::<T>(b2, commons, apply_field)?;
+                            let t2 = parse_cond_tree::<T>(
+                                b2,
+                                common_raw,
+                                apply_field,
+                                visiting_commons,
+                            )?;
                             chain.push((Some(c2), t2));
                             i += 1;
                             continue;
                         } else if k2 == "else" {
-                            let t2 = parse_cond_tree::<T>(b2, commons, apply_field)?;
+                            let t2 = parse_cond_tree::<T>(
+                                b2,
+                                common_raw,
+                                apply_field,
+                                visiting_commons,
+                            )?;
                             chain.push((None, t2));
                             i += 1;
                             break;
@@ -1479,28 +1635,6 @@ fn parse_cond_tree<T: Mergeable>(
         }
     }
     Ok(tree)
-}
-
-fn merge_buildinfo_tree<T: Mergeable>(target: &mut CondTree<T>, src: &CondTree<BuildInfo>) {
-    target.data.build_info_mut().merge_from(&src.data);
-    for br in &src.branches {
-        target.branches.push(convert_bi_branch::<T>(br));
-    }
-}
-
-fn convert_bi_tree<T: Mergeable>(src: &CondTree<BuildInfo>) -> CondTree<T> {
-    let mut data = T::default();
-    data.build_info_mut().merge_from(&src.data);
-    let branches = src.branches.iter().map(convert_bi_branch::<T>).collect();
-    CondTree { data, branches }
-}
-
-fn convert_bi_branch<T: Mergeable>(br: &CondBranch<BuildInfo>) -> CondBranch<T> {
-    CondBranch {
-        cond: br.cond.clone(),
-        if_true: convert_bi_tree::<T>(&br.if_true),
-        if_false: br.if_false.as_ref().map(convert_bi_tree::<T>),
-    }
 }
 
 fn apply_library_field(lib: &mut Library, name: &str, value: &str) -> Result<(), String> {
