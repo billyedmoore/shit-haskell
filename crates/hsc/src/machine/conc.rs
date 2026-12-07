@@ -809,8 +809,14 @@ impl Conc {
                 })
                 .collect();
         }
-        found.sort_by_key(|(id, _)| (*id == 1, *id));
-        for (id, why) in found {
+        // Resurrect one blocked thread at a time, preferring non-main and most-recently-spawned
+        // child threads first. Waking every blocked thread at once also injects a deadlock
+        // exception into a parent waiting on a child (e.g. `async`'s `withAsync`/`waitCatch`),
+        // even though waking the child alone lets it catch the exception and unblock the parent
+        // cleanly. If the remaining threads are still deadlocked after this thread runs,
+        // `next_slow` will call `resurrect` again for the next blocked thread.
+        found.sort_by_key(|(id, _)| (*id == 1, std::cmp::Reverse(*id)));
+        if let Some((id, why)) = found.into_iter().next() {
             self.unblock(id, why);
             if let Some(t) = self.thread_mut(id) {
                 t.marker = Some(why);

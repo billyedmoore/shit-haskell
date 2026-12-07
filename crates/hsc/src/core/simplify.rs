@@ -9302,6 +9302,11 @@ fn identity(p: &str, args: &[Core], evaluated: &HashSet<String>) -> Option<Core>
         Core::Lit(Lit::Int(i)) => Some(*i),
         _ => None,
     };
+    let is_eval = |c: &Core| match c {
+        Core::Lit(_) => true,
+        Core::Var(x) => evaluated.contains(x.as_str()),
+        _ => false,
+    };
     let same = matches!((a, b), (Core::Var(x), Core::Var(y)) if x == y);
     let same_eval = matches!((a, b), (Core::Var(x), Core::Var(y)) if x == y && evaluated.contains(x.as_str()));
     // `x op k`, either way round for the commutative ones.
@@ -9324,11 +9329,11 @@ fn identity(p: &str, args: &[Core], evaluated: &HashSet<String>) -> Option<Core>
             with(0, false).cloned()
         }
         "*#" | "timesWord#" if with(1, true).is_some() => with(1, true).cloned(),
-        "*#" | "timesWord#" | "andI#" | "and#" if with(0, true).is_some() => Some(zero),
+        "*#" | "timesWord#" | "andI#" | "and#" if with(0, true).is_some_and(is_eval) => Some(zero),
         "andI#" | "and#" if with(-1, true).is_some() => with(-1, true).cloned(),
-        "orI#" | "or#" if with(-1, true).is_some() => Some(Core::Lit(Lit::Int(-1))),
+        "orI#" | "or#" if with(-1, true).is_some_and(is_eval) => Some(Core::Lit(Lit::Int(-1))),
         "andI#" | "and#" | "orI#" | "or#" if same => Some(a.clone()),
-        "xorI#" | "xor#" | "-#" | "minusWord#" if same => Some(zero),
+        "xorI#" | "xor#" | "-#" | "minusWord#" if same_eval => Some(zero),
         "==#" | "<=#" | ">=#" | "eqWord#" | "leWord#" | "geWord#" | "eqChar#" | "leChar#" | "geChar#" if same_eval => Some(one),
         "/=#" | "<#" | ">#" | "neWord#" | "ltWord#" | "gtWord#" | "neChar#" | "ltChar#" | "gtChar#" if same_eval => Some(zero),
         _ => None,

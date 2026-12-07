@@ -609,14 +609,19 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         // (mantissa, exponent) with value mantissa * 2^exponent, the mantissa having 53 bits.
         "integerDecodeDouble" => {
             let d = double(rt, &args[0])?;
-            let (m, e) = if d == 0.0 || !d.is_finite() {
+            let (m, e) = if d == 0.0 {
                 (0i64, 0i64)
             } else {
                 let bits = d.to_bits();
                 let sign = if bits >> 63 == 1 { -1 } else { 1 };
                 let exp = ((bits >> 52) & 0x7ff) as i64;
                 let frac = (bits & ((1u64 << 52) - 1)) as i64;
-                let (mant, e) = if exp == 0 { { let z = (frac as u64).leading_zeros() as i64 - 11; ((frac << z), -1074 - z) } } else { (frac | (1 << 52), exp - 1075) };
+                let (mant, e) = if exp == 0 {
+                    let z = (frac as u64).leading_zeros() as i64 - 11;
+                    (frac << z, -1074 - z)
+                } else {
+                    (frac | (1 << 52), exp - 1075)
+                };
                 (sign * mant, e)
             };
             Ok(con_value("Builtin.(,)", vec![integer_con(BigInt::from_i64(m)), Value::Int(e)]))
@@ -678,7 +683,7 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         "uncheckedIShiftRL#" => int_v(((int(rt, &args[0])? as u64) >> (int(rt, &args[1])? as u32 & 63)) as i64),
         "int2Word#" | "word2Int#" => int_v(int(rt, &args[0])?),
         "int2Double#" => Ok(Value::Double(int(rt, &args[0])? as f64)),
-        "double2Int#" => int_v(double(rt, &args[0])? as i64),
+        "double2Int#" => int_v(super::prims_ghc::double_to_int(double(rt, &args[0])?)),
         "chr#" => Ok(Value::Char(int(rt, &args[0])? as u32)),
         "ord#" => int_v(match rt.force(&args[0])? {
             Value::Char(c) => c as i64,

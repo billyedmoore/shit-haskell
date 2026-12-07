@@ -1602,7 +1602,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "integerDecodeDouble" => {
             let v = force_arg(m, 0)?;
             let x = f64::from_bits(m.heap_get(v, 1));
-            let (mant, exp) = if x == 0.0 || !x.is_finite() {
+            let (mant, exp) = if x == 0.0 {
                 (0i64, 0i64)
             } else {
                 let bits = x.to_bits();

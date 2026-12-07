@@ -356,8 +356,12 @@ impl Checker {
                     eprintln!("monomorphism restriction keeps {} for {:?}", self.show_pred(&p), items.iter().map(|i| i.keys.clone()).collect::<Vec<_>>());
                 }
                 // The monomorphism restriction: constrained variables are not generalised.
+                // Only lower metas created inside this group — never promote an outer-scope
+                // meta upward, which would let an enclosing binding unsoundly generalise it.
                 for m in &ms {
-                    self.metas.levels[*m as usize] = outer_level;
+                    if self.metas.levels[*m as usize] > outer_level {
+                        self.metas.levels[*m as usize] = outer_level;
+                    }
                     qmetas.retain(|x| x != m);
                 }
                 floated.push(w);

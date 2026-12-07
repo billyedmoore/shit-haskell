@@ -475,7 +475,7 @@ impl NumOp {
             }
             Self::Double2Int => {
                 let Some(x) = d_fast(m, 0) else { return 0 };
-                int_value(m, x as i64)
+                int_value(m, crate::interp::prims_ghc::double_to_int(x))
             }
             Self::TagToEnum => {
                 let Some(n) = i_fast(m, 0) else { return 0 };
@@ -641,9 +641,13 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let x = if name == "int2Float#" { a as f32 as f64 } else { a as f64 };
             double_value(m, x)
         }
-        "double2Int#" | "float2Int#" => {
+        "double2Int#" => {
             let Some(x) = d(m, 0) else { return Some(0) };
-            int(m, x as i64)
+            int(m, crate::interp::prims_ghc::double_to_int(x))
+        }
+        "float2Int#" => {
+            let Some(x) = d(m, 0) else { return Some(0) };
+            int(m, crate::interp::prims_ghc::float_to_int(x as f32))
         }
         n if crate::interp::prims_ghc::bit_op(n, 0).is_some() => {
             let Some(a) = w(m, 0) else { return Some(0) };
@@ -681,9 +685,10 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 _ => bool_int(m, a >= b),
             }
         }
-        // ----- Float# (the named primops; each result is rounded to single precision) -----
+        // ----- Float# (the named primops; computed in f32 to preserve IEEE-754 single precision) -----
         "plusFloat#" | "minusFloat#" | "timesFloat#" | "divideFloat#" | "powerFloat#" => {
             let (Some(a), Some(b)) = (d(m, 0), d(m, 1)) else { return Some(0) };
+            let (a, b) = (a as f32, b as f32);
             let x = match name {
                 "plusFloat#" => a + b,
                 "minusFloat#" => a - b,
@@ -691,10 +696,11 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 "divideFloat#" => a / b,
                 _ => a.powf(b),
             };
-            double_value(m, x as f32 as f64)
+            double_value(m, x as f64)
         }
         "eqFloat#" | "neFloat#" | "ltFloat#" | "leFloat#" | "gtFloat#" | "geFloat#" => {
             let (Some(a), Some(b)) = (d(m, 0), d(m, 1)) else { return Some(0) };
+            let (a, b) = (a as f32, b as f32);
             let t = match name {
                 "eqFloat#" => a == b,
                 "neFloat#" => a != b,
@@ -716,66 +722,105 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let (Some(a), Some(b)) = (d(m, 0), d(m, 1)) else { return Some(0) };
             let single = name.ends_with("#f");
             let base = name.trim_end_matches("#f").trim_end_matches("##");
-            let r = match base {
-                "+" => Some(a + b),
-                "-" => Some(a - b),
-                "*" => Some(a * b),
-                "/" => Some(a / b),
-                "**" => Some(a.powf(b)),
-                _ => None,
-            };
-            match r {
-                Some(x) => {
-                    let x = if single { x as f32 as f64 } else { x };
-                    double_value(m, x)
+            if single {
+                let (a, b) = (a as f32, b as f32);
+                match base {
+                    "+" => double_value(m, (a + b) as f64),
+                    "-" => double_value(m, (a - b) as f64),
+                    "*" => double_value(m, (a * b) as f64),
+                    "/" => double_value(m, (a / b) as f64),
+                    "==" => bool_int(m, a == b),
+                    "/=" => bool_int(m, a != b),
+                    "<" => bool_int(m, a < b),
+                    "<=" => bool_int(m, a <= b),
+                    ">" => bool_int(m, a > b),
+                    _ => bool_int(m, a >= b),
                 }
-                None => {
-                    let t = match base {
-                        "==" => a == b,
-                        "/=" => a != b,
-                        "<" => a < b,
-                        "<=" => a <= b,
-                        ">" => a > b,
-                        _ => a >= b,
-                    };
-                    bool_int(m, t)
+            } else {
+                let r = match base {
+                    "+" => Some(a + b),
+                    "-" => Some(a - b),
+                    "*" => Some(a * b),
+                    "/" => Some(a / b),
+                    "**" => Some(a.powf(b)),
+                    _ => None,
+                };
+                match r {
+                    Some(x) => double_value(m, x),
+                    None => {
+                        let t = match base {
+                            "==" => a == b,
+                            "/=" => a != b,
+                            "<" => a < b,
+                            "<=" => a <= b,
+                            ">" => a > b,
+                            _ => a >= b,
+                        };
+                        bool_int(m, t)
+                    }
                 }
             }
         }
         "negateDouble#" | "negateFloat#" | "fabsDouble#" | "fabsFloat#" | "sqrtDouble#" | "sqrtFloat#"
-        | "expDouble#" | "expFloat#" | "logDouble#" | "logFloat#" | "sinDouble#" | "sinFloat#"
-        | "cosDouble#" | "cosFloat#" | "tanDouble#" | "tanFloat#" | "asinDouble#" | "asinFloat#"
-        | "acosDouble#" | "acosFloat#" | "atanDouble#" | "atanFloat#" | "sinhDouble#" | "sinhFloat#"
-        | "coshDouble#" | "coshFloat#" | "tanhDouble#" | "tanhFloat#" | "asinhDouble#" | "asinhFloat#"
-        | "acoshDouble#" | "acoshFloat#" | "atanhDouble#" | "atanhFloat#" | "float2Double#"
-        | "double2Float#" => {
+        | "expDouble#" | "expFloat#" | "expm1Double#" | "expm1Float#" | "logDouble#" | "logFloat#"
+        | "log1pDouble#" | "log1pFloat#" | "sinDouble#" | "sinFloat#" | "cosDouble#" | "cosFloat#"
+        | "tanDouble#" | "tanFloat#" | "asinDouble#" | "asinFloat#" | "acosDouble#" | "acosFloat#"
+        | "atanDouble#" | "atanFloat#" | "sinhDouble#" | "sinhFloat#" | "coshDouble#" | "coshFloat#"
+        | "tanhDouble#" | "tanhFloat#" | "asinhDouble#" | "asinhFloat#" | "acoshDouble#"
+        | "acoshFloat#" | "atanhDouble#" | "atanhFloat#" | "float2Double#" | "double2Float#" => {
             let Some(x) = d(m, 0) else { return Some(0) };
-            let op = match name {
-                "float2Double#" => "float2Double",
-                "double2Float#" => "double2Float",
-                _ => name.trim_end_matches("Double#").trim_end_matches("Float#").trim_end_matches('#'),
-            };
-            let r = match op {
-                "negate" => -x,
-                "fabs" => x.abs(),
-                "sqrt" => x.sqrt(),
-                "exp" => x.exp(),
-                "log" => x.ln(),
-                "sin" => x.sin(),
-                "cos" => x.cos(),
-                "tan" => x.tan(),
-                "asin" => x.asin(),
-                "acos" => x.acos(),
-                "atan" => x.atan(),
-                "sinh" => x.sinh(),
-                "cosh" => x.cosh(),
-                "tanh" => x.tanh(),
-                "asinh" => crate::interp::prims_ghc::libm("asinh", x),
-                "acosh" => crate::interp::prims_ghc::libm("acosh", x),
-                "atanh" => crate::interp::prims_ghc::libm("atanh", x),
-                "float2Double" => x,
-                "double2Float" => x as f32 as f64,
-                _ => x,
+            let r = if name == "float2Double#" || name == "double2Float#" {
+                (x as f32) as f64
+            } else if name.ends_with("Float#") {
+                let xf = x as f32;
+                let op = name.trim_end_matches("Float#");
+                let rf = match op {
+                    "negate" => -xf,
+                    "fabs" => xf.abs(),
+                    "sqrt" => xf.sqrt(),
+                    "exp" => xf.exp(),
+                    "expm1" => xf.exp_m1(),
+                    "log" => xf.ln(),
+                    "log1p" => xf.ln_1p(),
+                    "sin" => xf.sin(),
+                    "cos" => xf.cos(),
+                    "tan" => xf.tan(),
+                    "asin" => xf.asin(),
+                    "acos" => xf.acos(),
+                    "atan" => xf.atan(),
+                    "sinh" => xf.sinh(),
+                    "cosh" => xf.cosh(),
+                    "tanh" => xf.tanh(),
+                    "asinh" => crate::interp::prims_ghc::libmf("asinh", xf),
+                    "acosh" => crate::interp::prims_ghc::libmf("acosh", xf),
+                    "atanh" => crate::interp::prims_ghc::libmf("atanh", xf),
+                    _ => xf,
+                };
+                rf as f64
+            } else {
+                let op = name.trim_end_matches("Double#");
+                match op {
+                    "negate" => -x,
+                    "fabs" => x.abs(),
+                    "sqrt" => x.sqrt(),
+                    "exp" => x.exp(),
+                    "expm1" => x.exp_m1(),
+                    "log" => x.ln(),
+                    "log1p" => x.ln_1p(),
+                    "sin" => x.sin(),
+                    "cos" => x.cos(),
+                    "tan" => x.tan(),
+                    "asin" => x.asin(),
+                    "acos" => x.acos(),
+                    "atan" => x.atan(),
+                    "sinh" => x.sinh(),
+                    "cosh" => x.cosh(),
+                    "tanh" => x.tanh(),
+                    "asinh" => crate::interp::prims_ghc::libm("asinh", x),
+                    "acosh" => crate::interp::prims_ghc::libm("acosh", x),
+                    "atanh" => crate::interp::prims_ghc::libm("atanh", x),
+                    _ => x,
+                }
             };
             double_value(m, r)
         }
@@ -792,13 +837,18 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "decodeDouble_Int64#" => {
             let Some(x) = d(m, 0) else { return Some(0) };
             let bits = x.to_bits();
-            let (mant, exp) = if x == 0.0 || !x.is_finite() {
+            let (mant, exp) = if x == 0.0 {
                 (0i64, 0i64)
             } else {
                 let sign = if bits >> 63 == 1 { -1 } else { 1 };
                 let e = ((bits >> 52) & 0x7ff) as i64;
                 let frac = (bits & ((1u64 << 52) - 1)) as i64;
-                let (mt, ex) = if e == 0 { { let z = (frac as u64).leading_zeros() as i64 - 11; ((frac << z), -1074 - z) } } else { (frac | (1 << 52), e - 1075) };
+                let (mt, ex) = if e == 0 {
+                    let z = (frac as u64).leading_zeros() as i64 - 11;
+                    (frac << z, -1074 - z)
+                } else {
+                    (frac | (1 << 52), e - 1075)
+                };
                 (sign * mt, ex)
             };
             m.reserve(7);
@@ -809,14 +859,19 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "decodeFloat_Int#" => {
             let Some(x) = d(m, 0) else { return Some(0) };
             let x = x as f32;
-            let (mant, exp) = if x == 0.0 || !x.is_finite() {
+            let (mant, exp) = if x == 0.0 {
                 (0i64, 0i64)
             } else {
                 let bits = x.to_bits();
                 let sign: i64 = if bits >> 31 == 1 { -1 } else { 1 };
                 let e = ((bits >> 23) & 0xff) as i64;
                 let frac = (bits & ((1u32 << 23) - 1)) as i64;
-                let (mt, ex) = if e == 0 { { let z = (frac as u32).leading_zeros() as i64 - 8; (frac << z, -149 - z) } } else { (frac | (1 << 23), e - 150) };
+                let (mt, ex) = if e == 0 {
+                    let z = (frac as u32).leading_zeros() as i64 - 8;
+                    (frac << z, -149 - z)
+                } else {
+                    (frac | (1 << 23), e - 150)
+                };
                 (sign * mt, ex)
             };
             m.reserve(7);

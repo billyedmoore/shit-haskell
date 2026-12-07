@@ -77,22 +77,51 @@ fn f32v(x: f32) -> Value {
 }
 
 /// The exponent and mantissa of a double: `x = m * 2^e`, with the mantissa of 53 bits.
+/// Matches GHC's `decodeDouble_Int64#`, including IEEE-754 bit decoding for ±Inf and NaN.
 fn decode_double(x: f64) -> (i64, i64) {
-    if x == 0.0 || !x.is_finite() {
+    if x == 0.0 {
         return (0, 0);
     }
     let bits = x.to_bits();
     let sign = if bits >> 63 == 1 { -1i64 } else { 1 };
     let exp = ((bits >> 52) & 0x7ff) as i64;
     let frac = (bits & ((1u64 << 52) - 1)) as i64;
-    let (m, e) = if exp == 0 { { let z = (frac as u64).leading_zeros() as i64 - 11; ((frac << z), -1074 - z) } } else { (frac | (1 << 52), exp - 1075) };
+    let (m, e) = if exp == 0 {
+        let z = (frac as u64).leading_zeros() as i64 - 11;
+        (frac << z, -1074 - z)
+    } else {
+        (frac | (1 << 52), exp - 1075)
+    };
     (sign * m, e)
+}
+
+/// Truncating conversion from `f64` to `i64` matching x86-64 `cvttsd2siq` (and GHC's `double2Int#`):
+/// NaN, ±Inf, and out-of-range values yield `i64::MIN`.
+pub(crate) fn double_to_int(x: f64) -> i64 {
+    if !x.is_finite() || x < (i64::MIN as f64) || x >= 9223372036854775808.0 {
+        i64::MIN
+    } else {
+        x as i64
+    }
+}
+
+/// Truncating conversion from `f32` to `i64` matching x86-64 `cvttss2siq` (and GHC's `float2Int#`):
+/// NaN, ±Inf, and out-of-range values yield `i64::MIN`.
+pub(crate) fn float_to_int(x: f32) -> i64 {
+    if !x.is_finite() || x < (i64::MIN as f32) || x >= 9223372036854775808.0f32 {
+        i64::MIN
+    } else {
+        x as i64
+    }
 }
 
 extern "C" {
     fn asinh(x: f64) -> f64;
     fn acosh(x: f64) -> f64;
     fn atanh(x: f64) -> f64;
+    fn asinhf(x: f32) -> f32;
+    fn acoshf(x: f32) -> f32;
+    fn atanhf(x: f32) -> f32;
 }
 
 /// The C library's inverse hyperbolic functions, which GHC calls (Rust's own differ in the last bit).
@@ -103,6 +132,18 @@ pub(crate) fn libm(name: &str, x: f64) -> f64 {
             "asinh" => asinh(x),
             "acosh" => acosh(x),
             _ => atanh(x),
+        }
+    }
+}
+
+/// Single-precision C library inverse hyperbolic functions matching GHC's `asinhFloat#`/`acoshFloat#`/`atanhFloat#`.
+pub(crate) fn libmf(name: &str, x: f32) -> f32 {
+    // SAFETY: pure functions of a float.
+    unsafe {
+        match name {
+            "asinh" => asinhf(x),
+            "acosh" => acoshf(x),
+            _ => atanhf(x),
         }
     }
 }
@@ -380,7 +421,8 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "int2Float#" => int(rt, &args[0]).map(|a| f32v(a as f32)),
         "word2Double#" => word(rt, &args[0]).map(|a| Value::Double(a as f64)),
         "word2Float#" => word(rt, &args[0]).map(|a| f32v(a as f32)),
-        "double2Int#" | "float2Int#" => dbl(rt, &args[0]).map(|d| Value::Int(d as i64)),
+        "double2Int#" => dbl(rt, &args[0]).map(|d| Value::Int(double_to_int(d))),
+        "float2Int#" => flt(rt, &args[0]).map(|f| Value::Int(float_to_int(f))),
         "chr#" => int(rt, &args[0]).map(|a| Value::Char(a as u32)),
         "ord#" => chr_of(rt, &args[0]).map(|c| Value::Int(c as i64)),
 
@@ -497,14 +539,19 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         // decodeFloat_Int# x: the single-precision mantissa (24 bits with the implicit bit) and exponent.
         "decodeFloat_Int#" => dbl(rt, &args[0]).map(|x| {
             let x = x as f32;
-            let (m, e) = if x == 0.0 || !x.is_finite() {
+            let (m, e) = if x == 0.0 {
                 (0i64, 0i64)
             } else {
                 let bits = x.to_bits();
                 let sign: i64 = if bits >> 31 == 1 { -1 } else { 1 };
                 let exp = ((bits >> 23) & 0xff) as i64;
                 let frac = (bits & ((1u32 << 23) - 1)) as i64;
-                let (mant, e) = if exp == 0 { { let z = (frac as u32).leading_zeros() as i64 - 8; (frac << z, -149 - z) } } else { (frac | (1 << 23), exp - 150) };
+                let (mant, e) = if exp == 0 {
+                    let z = (frac as u32).leading_zeros() as i64 - 8;
+                    (frac << z, -149 - z)
+                } else {
+                    (frac | (1 << 23), exp - 150)
+                };
                 (sign * mant, e)
             };
             con_value("Builtin.(,)", vec![Value::Int(m), Value::Int(e)])
@@ -530,10 +577,21 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "fabsFloat#" => flt(rt, &args[0]).map(|a| f32v(a.abs())),
         "sqrtFloat#" => flt(rt, &args[0]).map(|a| f32v(a.sqrt())),
         "expFloat#" => flt(rt, &args[0]).map(|a| f32v(a.exp())),
+        "expm1Float#" => flt(rt, &args[0]).map(|a| f32v(a.exp_m1())),
         "logFloat#" => flt(rt, &args[0]).map(|a| f32v(a.ln())),
+        "log1pFloat#" => flt(rt, &args[0]).map(|a| f32v(a.ln_1p())),
         "sinFloat#" => flt(rt, &args[0]).map(|a| f32v(a.sin())),
         "cosFloat#" => flt(rt, &args[0]).map(|a| f32v(a.cos())),
         "tanFloat#" => flt(rt, &args[0]).map(|a| f32v(a.tan())),
+        "asinFloat#" => flt(rt, &args[0]).map(|a| f32v(a.asin())),
+        "acosFloat#" => flt(rt, &args[0]).map(|a| f32v(a.acos())),
+        "atanFloat#" => flt(rt, &args[0]).map(|a| f32v(a.atan())),
+        "sinhFloat#" => flt(rt, &args[0]).map(|a| f32v(a.sinh())),
+        "coshFloat#" => flt(rt, &args[0]).map(|a| f32v(a.cosh())),
+        "tanhFloat#" => flt(rt, &args[0]).map(|a| f32v(a.tanh())),
+        "asinhFloat#" => flt(rt, &args[0]).map(|a| f32v(libmf("asinh", a))),
+        "acoshFloat#" => flt(rt, &args[0]).map(|a| f32v(libmf("acosh", a))),
+        "atanhFloat#" => flt(rt, &args[0]).map(|a| f32v(libmf("atanh", a))),
 
         _ => return None,
     };

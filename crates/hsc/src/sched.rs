@@ -827,9 +827,10 @@ impl<V> Sched<V> {
         }
     }
 
-    /// Nothing can run and nothing sleeps: every thread blocked on an `MVar` or in a transaction is
-    /// made runnable with the notice that it is blocked for ever, in the order of creation with the
-    /// main thread last.
+    /// Nothing can run and nothing sleeps: resurrect one blocked thread at a time (preferring
+    /// non-main, most-recently-spawned children first, with the main thread last) so a child that
+    /// catches `BlockedIndefinitelyOnMVar`/`BlockedIndefinitelyOnSTM` can unblock a waiting parent
+    /// cleanly instead of killing the parent simultaneously.
     fn resurrect(&mut self) {
         let mut found: Vec<(Tid, Why)> = self
             .threads
@@ -852,8 +853,8 @@ impl<V> Sched<V> {
                 })
                 .collect();
         }
-        found.sort_by_key(|(id, _)| (*id == 1, *id));
-        for (id, why) in found {
+        found.sort_by_key(|(id, _)| (*id == 1, std::cmp::Reverse(*id)));
+        if let Some((id, why)) = found.into_iter().next() {
             self.unblock(id, why);
             if let Some(t) = self.thread_mut(id) {
                 t.marker = Some(why);
