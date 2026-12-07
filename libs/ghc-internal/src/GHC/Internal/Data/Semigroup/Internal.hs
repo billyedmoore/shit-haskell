@@ -205,11 +205,13 @@ newtype All = All { getAll :: Bool }
 
 -- | @since base-4.9.0.0
 instance Semigroup All where
+        {-# INLINE (<>) #-}
         (<>) = coerce (&&)
         stimes = stimesIdempotentMonoid
 
 -- | @since base-2.01
 instance Monoid All where
+        {-# INLINE mempty #-}
         mempty = All True
 
 -- | Boolean monoid under disjunction '(||)'.
@@ -237,11 +239,13 @@ newtype Any = Any { getAny :: Bool }
 
 -- | @since base-4.9.0.0
 instance Semigroup Any where
+        {-# INLINE (<>) #-}
         (<>) = coerce (||)
         stimes = stimesIdempotentMonoid
 
 -- | @since base-2.01
 instance Monoid Any where
+        {-# INLINE mempty #-}
         mempty = Any False
 
 -- | Monoid under addition.

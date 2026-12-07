@@ -489,11 +489,7 @@ findWithDefault def k = k `seq` go
       LT -> go l
       GT -> go r
       EQ -> x
-#if __GLASGOW_HASKELL__
-{-# INLINABLE findWithDefault #-}
-#else
 {-# INLINE findWithDefault #-}
-#endif
 
 {--------------------------------------------------------------------
   Construction
@@ -522,20 +518,15 @@ singleton k x = x `seq` Bin 1 k x Tip Tip
 
 -- See Map.Internal.Note: Type of local 'go' function
 insert :: Ord k => k -> a -> Map k a -> Map k a
-insert = go
+insert !kx !x = go
   where
-    go :: Ord k => k -> a -> Map k a -> Map k a
-    go !kx !x Tip = singleton kx x
-    go kx x (Bin sz ky y l r) =
+    go Tip = singleton kx x
+    go (Bin sz ky y l r) =
         case compare kx ky of
-            LT -> balanceL ky y (go kx x l) r
-            GT -> balanceR ky y l (go kx x r)
+            LT -> let !l' = go l in balanceL ky y l' r
+            GT -> let !r' = go r in balanceR ky y l r'
             EQ -> Bin sz kx x l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE insert #-}
-#else
 {-# INLINE insert #-}
-#endif
 
 -- | \(O(\log n)\). Insert with a function, combining new value and old value.
 -- @'insertWith' f key value mp@
@@ -550,36 +541,26 @@ insert = go
 -- Also see the performance note on 'fromListWith'.
 
 insertWith :: Ord k => (a -> a -> a) -> k -> a -> Map k a -> Map k a
-insertWith = go
+insertWith f !kx x = go
   where
-    go :: Ord k => (a -> a -> a) -> k -> a -> Map k a -> Map k a
-    go _ !kx x Tip = singleton kx x
-    go f !kx x (Bin sy ky y l r) =
+    go Tip = singleton kx x
+    go (Bin sy ky y l r) =
         case compare kx ky of
-            LT -> balanceL ky y (go f kx x l) r
-            GT -> balanceR ky y l (go f kx x r)
+            LT -> let !l' = go l in balanceL ky y l' r
+            GT -> let !r' = go r in balanceR ky y l r'
             EQ -> let !y' = f x y in Bin sy kx y' l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE insertWith #-}
-#else
 {-# INLINE insertWith #-}
-#endif
 
 insertWithR :: Ord k => (a -> a -> a) -> k -> a -> Map k a -> Map k a
-insertWithR = go
+insertWithR f !kx x = go
   where
-    go :: Ord k => (a -> a -> a) -> k -> a -> Map k a -> Map k a
-    go _ !kx x Tip = singleton kx x
-    go f !kx x (Bin sy ky y l r) =
+    go Tip = singleton kx x
+    go (Bin sy ky y l r) =
         case compare kx ky of
-            LT -> balanceL ky y (go f kx x l) r
-            GT -> balanceR ky y l (go f kx x r)
+            LT -> let !l' = go l in balanceL ky y l' r
+            GT -> let !r' = go r in balanceR ky y l r'
             EQ -> let !y' = f y x in Bin sy ky y' l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE insertWithR #-}
-#else
 {-# INLINE insertWithR #-}
-#endif
 
 -- | \(O(\log n)\). Insert with a function, combining key, new value and old value.
 -- @'insertWithKey' f key value mp@
@@ -597,42 +578,28 @@ insertWithR = go
 
 -- See Map.Internal.Note: Type of local 'go' function
 insertWithKey :: Ord k => (k -> a -> a -> a) -> k -> a -> Map k a -> Map k a
-insertWithKey = go
+insertWithKey f !kx x = go
   where
-    go :: Ord k => (k -> a -> a -> a) -> k -> a -> Map k a -> Map k a
-    -- Forcing `kx` may look redundant, but it's possible `compare` will
-    -- be lazy.
-    go _ !kx x Tip = singleton kx x
-    go f kx x (Bin sy ky y l r) =
+    go Tip = singleton kx x
+    go (Bin sy ky y l r) =
         case compare kx ky of
-            LT -> balanceL ky y (go f kx x l) r
-            GT -> balanceR ky y l (go f kx x r)
-            EQ -> let !x' = f kx x y
-                  in Bin sy kx x' l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE insertWithKey #-}
-#else
+            LT -> let !l' = go l in balanceL ky y l' r
+            GT -> let !r' = go r in balanceR ky y l r'
+            EQ -> let !x'' = f kx x y
+                  in Bin sy kx x'' l r
 {-# INLINE insertWithKey #-}
-#endif
 
 insertWithKeyR :: Ord k => (k -> a -> a -> a) -> k -> a -> Map k a -> Map k a
-insertWithKeyR = go
+insertWithKeyR f !kx x = go
   where
-    go :: Ord k => (k -> a -> a -> a) -> k -> a -> Map k a -> Map k a
-    -- Forcing `kx` may look redundant, but it's possible `compare` will
-    -- be lazy.
-    go _ !kx x Tip = singleton kx x
-    go f kx x (Bin sy ky y l r) =
+    go Tip = singleton kx x
+    go (Bin sy ky y l r) =
         case compare kx ky of
-            LT -> balanceL ky y (go f kx x l) r
-            GT -> balanceR ky y l (go f kx x r)
+            LT -> let !l' = go l in balanceL ky y l' r
+            GT -> let !r' = go r in balanceR ky y l r'
             EQ -> let !y' = f ky y x
                   in Bin sy ky y' l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE insertWithKeyR #-}
-#else
 {-# INLINE insertWithKeyR #-}
-#endif
 
 -- | \(O(\log n)\). Combines insert operation with old value retrieval.
 -- The expression (@'insertLookupWithKey' f k x map@)
@@ -687,11 +654,7 @@ insertLookupWithKey f0 kx0 x0 t0 = toPair $ go f0 kx0 x0 t0
 
 adjust :: Ord k => (a -> a) -> k -> Map k a -> Map k a
 adjust f = adjustWithKey (\_ x -> f x)
-#if __GLASGOW_HASKELL__
-{-# INLINABLE adjust #-}
-#else
 {-# INLINE adjust #-}
-#endif
 
 -- | \(O(\log n)\). Adjust a value at a specific key. When the key is not
 -- a member of the map, the original map is returned.
@@ -712,11 +675,7 @@ adjustWithKey = go
            GT -> Bin sx kx x l (go f k r)
            EQ -> Bin sx kx x' l r
              where !x' = f kx x
-#if __GLASGOW_HASKELL__
-{-# INLINABLE adjustWithKey #-}
-#else
 {-# INLINE adjustWithKey #-}
-#endif
 
 -- | \(O(\log n)\). The expression (@'update' f k map@) updates the value @x@
 -- at @k@ (if it is in the map). If (@f x@) is 'Nothing', the element is
@@ -729,11 +688,7 @@ adjustWithKey = go
 
 update :: Ord k => (a -> Maybe a) -> k -> Map k a -> Map k a
 update f = updateWithKey (\_ x -> f x)
-#if __GLASGOW_HASKELL__
-{-# INLINABLE update #-}
-#else
 {-# INLINE update #-}
-#endif
 
 -- | \(O(\log n)\). The expression (@'updateWithKey' f k map@) updates the
 -- value @x@ at @k@ (if it is in the map). If (@f k x@) is 'Nothing',
@@ -758,11 +713,7 @@ updateWithKey = go
            EQ -> case f kx x of
                    Just x' -> x' `seq` Bin sx kx x' l r
                    Nothing -> glue l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE updateWithKey #-}
-#else
 {-# INLINE updateWithKey #-}
-#endif
 
 -- | \(O(\log n)\). Lookup and update. See also 'updateWithKey'.
 -- The function returns changed value, if it is updated.
@@ -823,11 +774,7 @@ alter = go
                EQ -> case f (Just x) of
                        Just x' -> x' `seq` Bin sx kx x' l r
                        Nothing -> glue l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE alter #-}
-#else
 {-# INLINE alter #-}
-#endif
 
 -- | \(O(\log n)\). The expression (@'alterF' f k map@) alters the value @x@ at @k@, or absence thereof.
 -- 'alterF' can be used to inspect, insert, delete, or update a value in a 'Map'.
@@ -1592,10 +1539,10 @@ fromList ((kx0, x0) : xs0) | not_ordered kx0 xs0 = x0 `seq` fromList' (Bin 1 kx0
 
 fromListWith :: Ord k => (a -> a -> a) -> [(k,a)] -> Map k a
 fromListWith f xs
-  = fromListWithKey (\_ x y -> f x y) xs
-#if __GLASGOW_HASKELL__
-{-# INLINABLE fromListWith #-}
-#endif
+  = Foldable.foldl' ins empty xs
+  where
+    ins t (k,x) = insertWith f k x t
+{-# INLINE fromListWith #-}
 
 -- | \(O(n \log n)\). Build a map from a list of key\/value pairs with a combining function. See also 'fromAscListWithKey'.
 --
@@ -1610,9 +1557,7 @@ fromListWithKey f xs
   = Foldable.foldl' ins empty xs
   where
     ins t (k,x) = insertWithKey f k x t
-#if __GLASGOW_HASKELL__
-{-# INLINABLE fromListWithKey #-}
-#endif
+{-# INLINE fromListWithKey #-}
 
 {--------------------------------------------------------------------
   Building trees from ascending/descending lists can be done in linear time.

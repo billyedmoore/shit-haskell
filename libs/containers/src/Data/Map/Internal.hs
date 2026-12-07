@@ -577,11 +577,7 @@ lookup = go
       LT -> go k l
       GT -> go k r
       EQ -> Just x
-#if __GLASGOW_HASKELL__
-{-# INLINABLE lookup #-}
-#else
 {-# INLINE lookup #-}
-#endif
 
 -- | \(O(\log n)\). Is the key a member of the map? See also 'notMember'.
 --
@@ -595,11 +591,7 @@ member = go
       LT -> go k l
       GT -> go k r
       EQ -> True
-#if __GLASGOW_HASKELL__
-{-# INLINABLE member #-}
-#else
 {-# INLINE member #-}
-#endif
 
 -- | \(O(\log n)\). Is the key not a member of the map? See also 'member'.
 --
@@ -608,11 +600,7 @@ member = go
 
 notMember :: Ord k => k -> Map k a -> Bool
 notMember k m = not $ member k m
-#if __GLASGOW_HASKELL__
-{-# INLINABLE notMember #-}
-#else
 {-# INLINE notMember #-}
-#endif
 
 -- | \(O(\log n)\). Find the value at a key.
 -- Calls 'error' when the element can not be found.
@@ -624,11 +612,7 @@ find = go
       LT -> go k l
       GT -> go k r
       EQ -> x
-#if __GLASGOW_HASKELL__
-{-# INLINABLE find #-}
-#else
 {-# INLINE find #-}
-#endif
 
 -- | \(O(\log n)\). The expression @('findWithDefault' def k map)@ returns
 -- the value at key @k@ or returns default value @def@
@@ -644,11 +628,7 @@ findWithDefault = go
       LT -> go def k l
       GT -> go def k r
       EQ -> x
-#if __GLASGOW_HASKELL__
-{-# INLINABLE findWithDefault #-}
-#else
 {-# INLINE findWithDefault #-}
-#endif
 
 -- | \(O(\log n)\). Find largest key smaller than the given one and return the
 -- corresponding (key, value) pair.
@@ -1019,11 +999,7 @@ delete = go
                | otherwise -> balanceL kx x l r'
                where !r' = go k r
             EQ -> glue l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE delete #-}
-#else
 {-# INLINE delete #-}
-#endif
 
 -- | \(O(\log n)\). Update a value at a specific key with the result of the provided function.
 -- When the key is not
@@ -4086,7 +4062,9 @@ deleteFindMax t = case maxViewWithKey t of
 
 --------------------------------------------------------------------}
 delta,ratio :: Int
+{-# INLINE delta #-}
 delta = 3
+{-# INLINE ratio #-}
 ratio = 2
 
 -- The balance function is equivalent to the following:
@@ -4161,6 +4139,14 @@ balance k x l r = case l of
 -- right subtree might have been deleted from.
 balanceL :: k -> a -> Map k a -> Map k a -> Map k a
 balanceL k x l r = case r of
+  Bin rs _ _ _ _ -> case l of
+    Bin ls _ _ _ _ | ls <= delta * rs -> Bin (1 + ls + rs) k x l r
+    _ -> balanceLSlow k x l r
+  Tip -> balanceLSlow k x l r
+{-# INLINE balanceL #-}
+
+balanceLSlow :: k -> a -> Map k a -> Map k a -> Map k a
+balanceLSlow k x l r = case r of
   Tip -> case l of
            Tip -> Bin 1 k x Tip Tip
            (Bin _ _ _ Tip Tip) -> Bin 2 k x l Tip
@@ -4180,12 +4166,20 @@ balanceL k x l r = case r of
                      | otherwise -> Bin (1+ls+rs) lrk lrx (Bin (1+lls+size lrl) lk lx ll lrl) (Bin (1+rs+size lrr) k x lrr r)
                    (_, _) -> error "Failure in Data.Map.balanceL"
               | otherwise -> Bin (1+ls+rs) k x l r
-{-# NOINLINE balanceL #-}
+{-# NOINLINE balanceLSlow #-}
 
 -- balanceR is called when right subtree might have been inserted to or when
 -- left subtree might have been deleted from.
 balanceR :: k -> a -> Map k a -> Map k a -> Map k a
 balanceR k x l r = case l of
+  Bin ls _ _ _ _ -> case r of
+    Bin rs _ _ _ _ | rs <= delta * ls -> Bin (1 + ls + rs) k x l r
+    _ -> balanceRSlow k x l r
+  Tip -> balanceRSlow k x l r
+{-# INLINE balanceR #-}
+
+balanceRSlow :: k -> a -> Map k a -> Map k a -> Map k a
+balanceRSlow k x l r = case l of
   Tip -> case r of
            Tip -> Bin 1 k x Tip Tip
            (Bin _ _ _ Tip Tip) -> Bin 2 k x Tip r
@@ -4205,7 +4199,7 @@ balanceR k x l r = case l of
                      | otherwise -> Bin (1+ls+rs) rlk rlx (Bin (1+ls+size rll) k x l rll) (Bin (1+rrs+size rlr) rk rx rlr rr)
                    (_, _) -> error "Failure in Data.Map.balanceR"
               | otherwise -> Bin (1+ls+rs) k x l r
-{-# NOINLINE balanceR #-}
+{-# NOINLINE balanceRSlow #-}
 
 
 {--------------------------------------------------------------------

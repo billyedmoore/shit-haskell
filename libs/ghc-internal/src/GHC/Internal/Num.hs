@@ -106,7 +106,14 @@ instance Num Int where
     I# x - I# y = I# (x -# y)
     negate (I# x) = I# (negateInt# x)
     I# x * I# y = I# (x *# y)
-    abs n  = if n `geInt` 0 then n else negate n
+    {-# INLINE abs #-}
+    abs (I# x) = case x `uncheckedIShiftRA#`
+#if WORD_SIZE_IN_BITS == 64
+                     63#
+#else
+                     31#
+#endif
+                 of m -> I# ((x `xorI#` m) -# m)
 
     signum n | n `ltInt` 0 = negate 1
              | n `eqInt` 0 = 0

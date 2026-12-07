@@ -1846,8 +1846,10 @@ augment g xs = g (:) xs
 -- for short lists, I suppose.
 -- "foldr/cons" forall k z x xs. foldr k z (x:xs) = k x (foldr k z xs)
 
-"foldr/single"  forall k z x. foldr k z [x] = k x z
-"foldr/nil"     forall k z.   foldr k z []  = z
+"foldr/single"  forall k z x.     foldr k z [x]       = k x z
+"foldr/pair"    forall k z x y.   foldr k z [x, y]    = k x (k y z)
+"foldr/triple"  forall k z x y w. foldr k z [x, y, w] = k x (k y (k w z))
+"foldr/nil"     forall k z.       foldr k z []        = z
 
 "foldr/cons/build" forall k z x (g::forall b. (a->b->b) -> b -> b) .
                            foldr k z (x:build g) = k x (g k z)

@@ -87,6 +87,7 @@ class Monad m => MonadState s m | m -> s where
 --    with an @Int@ state.
 modify :: MonadState s m => (s -> s) -> m ()
 modify f = state (\s -> ((), f s))
+{-# INLINE modify #-}
 
 -- | A variant of 'modify' in which the computation is strict in the
 -- new state.
@@ -96,6 +97,7 @@ modify' :: MonadState s m => (s -> s) -> m ()
 modify' f = do
   s' <- get
   put $! f s'
+{-# INLINE modify' #-}
 
 -- | Gets specific component of the state, using a projection function
 -- supplied.
@@ -103,16 +105,23 @@ gets :: MonadState s m => (s -> a) -> m a
 gets f = do
     s <- get
     return (f s)
+{-# INLINE gets #-}
 
 instance Monad m => MonadState s (Lazy.StateT s m) where
     get = Lazy.get
+    {-# INLINE get #-}
     put = Lazy.put
+    {-# INLINE put #-}
     state = Lazy.state
+    {-# INLINE state #-}
 
 instance Monad m => MonadState s (Strict.StateT s m) where
     get = Strict.get
+    {-# INLINE get #-}
     put = Strict.put
+    {-# INLINE put #-}
     state = Strict.state
+    {-# INLINE state #-}
 
 -- | @since 2.3
 instance (Monad m, Monoid w) => MonadState s (CPSRWS.RWST r w s m) where
@@ -144,23 +153,35 @@ instance MonadState s m => MonadState s (ContT r m) where
 -- | @since 2.2
 instance MonadState s m => MonadState s (ExceptT e m) where
     get = lift get
+    {-# INLINE get #-}
     put = lift . put
+    {-# INLINE put #-}
     state = lift . state
+    {-# INLINE state #-}
 
 instance MonadState s m => MonadState s (IdentityT m) where
     get = lift get
+    {-# INLINE get #-}
     put = lift . put
+    {-# INLINE put #-}
     state = lift . state
+    {-# INLINE state #-}
 
 instance MonadState s m => MonadState s (MaybeT m) where
     get = lift get
+    {-# INLINE get #-}
     put = lift . put
+    {-# INLINE put #-}
     state = lift . state
+    {-# INLINE state #-}
 
 instance MonadState s m => MonadState s (ReaderT r m) where
     get = lift get
+    {-# INLINE get #-}
     put = lift . put
+    {-# INLINE put #-}
     state = lift . state
+    {-# INLINE state #-}
 
 -- | @since 2.3
 instance (Monoid w, MonadState s m) => MonadState s (CPS.WriterT w m) where

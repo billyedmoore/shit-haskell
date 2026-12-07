@@ -393,20 +393,12 @@ member = go
       LT -> go x l
       GT -> go x r
       EQ -> True
-#if __GLASGOW_HASKELL__
-{-# INLINABLE member #-}
-#else
 {-# INLINE member #-}
-#endif
 
 -- | \(O(\log n)\). Is the element not in the set?
 notMember :: Ord a => a -> Set a -> Bool
 notMember a t = not $ member a t
-#if __GLASGOW_HASKELL__
-{-# INLINABLE notMember #-}
-#else
 {-# INLINE notMember #-}
-#endif
 
 -- | \(O(\log n)\). Find largest element smaller than the given one.
 --
@@ -530,11 +522,7 @@ insert x0 = go x0 x0
            where !r' = go orig x r
         EQ | lazy orig `seq` (orig `ptrEq` y) -> t
            | otherwise -> Bin sz (lazy orig) l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE insert #-}
-#else
 {-# INLINE insert #-}
-#endif
 
 #ifndef __GLASGOW_HASKELL__
 lazy :: a -> a
@@ -581,11 +569,7 @@ delete = go
            | otherwise -> balanceL y l r'
            where !r' = go x r
         EQ -> glue l r
-#if __GLASGOW_HASKELL__
-{-# INLINABLE delete #-}
-#else
 {-# INLINE delete #-}
-#endif
 
 -- | \(O(\log n)\) @('alterF' f x s)@ can delete or insert @x@ in @s@ depending on
 -- whether an equal element is found in @s@.
@@ -1700,7 +1684,9 @@ maxView (Bin _ x l r) = Just $! toPair $ maxViewSure x l r
 
 --------------------------------------------------------------------}
 delta,ratio :: Int
+{-# INLINE delta #-}
 delta = 3
+{-# INLINE ratio #-}
 ratio = 2
 
 -- The balance function is equivalent to the following:
@@ -1744,6 +1730,14 @@ ratio = 2
 -- right subtree might have been deleted from.
 balanceL :: a -> Set a -> Set a -> Set a
 balanceL x l r = case r of
+  Bin rs _ _ _ -> case l of
+    Bin ls _ _ _ | ls <= delta * rs -> Bin (1 + ls + rs) x l r
+    _ -> balanceLSlow x l r
+  Tip -> balanceLSlow x l r
+{-# INLINE balanceL #-}
+
+balanceLSlow :: a -> Set a -> Set a -> Set a
+balanceLSlow x l r = case r of
   Tip -> case l of
            Tip -> Bin 1 x Tip Tip
            (Bin _ _ Tip Tip) -> Bin 2 x l Tip
@@ -1763,12 +1757,20 @@ balanceL x l r = case r of
                      | otherwise -> Bin (1+ls+rs) lrx (Bin (1+lls+size lrl) lx ll lrl) (Bin (1+rs+size lrr) x lrr r)
                    (_, _) -> error "Failure in Data.Set.balanceL"
               | otherwise -> Bin (1+ls+rs) x l r
-{-# NOINLINE balanceL #-}
+{-# NOINLINE balanceLSlow #-}
 
 -- balanceR is called when right subtree might have been inserted to or when
 -- left subtree might have been deleted from.
 balanceR :: a -> Set a -> Set a -> Set a
 balanceR x l r = case l of
+  Bin ls _ _ _ -> case r of
+    Bin rs _ _ _ | rs <= delta * ls -> Bin (1 + ls + rs) x l r
+    _ -> balanceRSlow x l r
+  Tip -> balanceRSlow x l r
+{-# INLINE balanceR #-}
+
+balanceRSlow :: a -> Set a -> Set a -> Set a
+balanceRSlow x l r = case l of
   Tip -> case r of
            Tip -> Bin 1 x Tip Tip
            (Bin _ _ Tip Tip) -> Bin 2 x Tip r
@@ -1788,7 +1790,7 @@ balanceR x l r = case l of
                      | otherwise -> Bin (1+ls+rs) rlx (Bin (1+ls+size rll) x l rll) (Bin (1+rrs+size rlr) rx rlr rr)
                    (_, _) -> error "Failure in Data.Set.balanceR"
               | otherwise -> Bin (1+ls+rs) x l r
-{-# NOINLINE balanceR #-}
+{-# NOINLINE balanceRSlow #-}
 
 {--------------------------------------------------------------------
   The bin constructor maintains the size of the tree

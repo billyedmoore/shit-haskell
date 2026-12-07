@@ -365,6 +365,7 @@ instance Eq Text where
 
 instance Ord Text where
     compare = compareText
+    {-# INLINE compare #-}
 
 instance Read Text where
     readsPrec p str = [(pack x,y) | (x,y) <- readsPrec p str]
@@ -372,6 +373,7 @@ instance Read Text where
 -- | @since 1.2.2.0
 instance Semigroup Text where
     (<>) = append
+    {-# INLINE (<>) #-}
 
 instance Monoid Text where
     mempty  = empty
@@ -482,7 +484,10 @@ textDataType = mkDataType "Data.Text.Text" [packConstr]
 -- | /O(n)/ Compare two 'Text' values lexicographically.
 compareText :: Text -> Text -> Ordering
 compareText (Text arrA offA lenA) (Text arrB offB lenB) =
-    A.compare arrA offA arrB offB (min lenA lenB) <> compare lenA lenB
+    case A.compare arrA offA arrB offB (min lenA lenB) of
+      EQ -> compare lenA lenB
+      r  -> r
+{-# INLINE compareText #-}
 -- This is not a mistake: on contrary to UTF-16 (https://github.com/haskell/text/pull/208),
 -- lexicographic ordering of UTF-8 encoded strings matches lexicographic ordering
 -- of underlying bytearrays, no decoding is needed.

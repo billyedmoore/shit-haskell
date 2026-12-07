@@ -100,11 +100,12 @@ safeRangeSize (l,u) = let r = rangeSize (l, u)
 
 {-# INLINE safeIndex #-}
 safeIndex :: Ix i => (i, i) -> Int -> i -> Int
-safeIndex (l,u) n i = let i' = index (l,u) i
-                      in if (0 <= i') && (i' < n)
-                         then i'
-                         else error ("Error in array index; " ++ show i' ++
-                                     " not in range [0.." ++ show n ++ ")")
+safeIndex (l,u) n@(I# n#) i =
+    case index (l,u) i of
+      i'@(I# i'#)
+        | isTrue# (int2Word# i'# `ltWord#` int2Word# n#) -> i'
+        | otherwise -> error ("Error in array index; " ++ show i' ++
+                              " not in range [0.." ++ show n ++ ")")
 
 {-# INLINE unsafeReplaceST #-}
 unsafeReplaceST :: (IArray a e, Ix i) => a i e -> [(Int, e)] -> ST s (STArray s i e)
@@ -1590,6 +1591,7 @@ safe_scale scale# n#
 {-# INLINE safe_scale #-}
 
 -- | The index of the word which the given @Bool@ array elements falls within.
+{-# INLINE bOOL_INDEX #-}
 bOOL_INDEX :: Int# -> Int#
 #if SIZEOF_HSWORD == 4
 bOOL_INDEX i# = i# `uncheckedIShiftRA#` 5#
@@ -1597,6 +1599,8 @@ bOOL_INDEX i# = i# `uncheckedIShiftRA#` 5#
 bOOL_INDEX i# = i# `uncheckedIShiftRA#` 6#
 #endif
 
+{-# INLINE bOOL_BIT #-}
+{-# INLINE bOOL_NOT_BIT #-}
 bOOL_BIT, bOOL_NOT_BIT :: Int# -> Word#
 bOOL_BIT     n# = int2Word# 1# `uncheckedShiftL#` (word2Int# (int2Word# n# `and#` mask#))
     where !(W# mask#) = SIZEOF_HSWORD * 8 - 1
