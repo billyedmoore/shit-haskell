@@ -1915,10 +1915,15 @@ impl Checker {
                 while let Type::App(f, _) = cls_con {
                     cls_con = f;
                 }
-                let short = match cls_con {
-                    Type::Con(q, _) => q.name.clone(),
+                let (short, is_builtin_typeable) = match cls_con {
+                    Type::Con(q, _) => (q.name.clone(), super::derive::is_typeable_qname(&self.module, q)),
                     _ => continue,
                 };
+                // Typeable is solved directly by the compiler; never route default `deriving Typeable`
+                // on a newtype through GeneralizedNewtypeDeriving.
+                if is_builtin_typeable && d.strategy.is_none() {
+                    continue;
+                }
                 // Generic, Generic1, Data and Lift are derived stock for a newtype too, as GHC does
                 // without a strategy.
                 let via_newtype = d.strategy == Some(Strategy::Newtype)
@@ -2117,11 +2122,20 @@ impl Checker {
         declared: &mut HashMap<String, Loc>,
         pending: &mut Vec<PendingNewtypeBody>,
     ) -> TR<Vec<Decl>> {
-        use crate::syntax::ast::{Deriving, Type};
+        use crate::syntax::ast::{Deriving, Strategy, Type};
         let (cls, arg) = match &sd.head {
             Type::App(c, a) => (c.as_ref().clone(), a.as_ref().clone()),
             _ => return self.err("Malformed standalone deriving declaration"),
         };
+        // Typeable instances are built directly by the constraint solver for every type
+        // constructor; explicit `deriving instance Typeable T` / `deriving stock instance Typeable T`
+        // declarations are accepted as no-ops (matching GHC).
+        if matches!(sd.strategy, None | Some(Strategy::Stock))
+            && sd.via.is_none()
+            && matches!(&cls, Type::Con(q, _) if super::derive::is_typeable_qname(&self.module, q))
+        {
+            return Ok(Vec::new());
+        }
         let mut head = &arg;
         while let Type::App(f, _) = head {
             head = f;

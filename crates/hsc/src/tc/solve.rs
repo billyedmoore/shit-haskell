@@ -536,14 +536,24 @@ impl Checker {
                 let n_kinds = super::kinds::count_gens(&con_kind);
                 if n_kinds == 0 {
                     // Monomorphic constructor: keep top-level sharing when applied to arguments.
-                    let param_count = super::kinds::split_arrows(&con_kind).0.len();
-                    let mut rep = if !args.is_empty() && param_count >= args.len() {
+                    let (param_kinds, _) = super::kinds::split_arrows(&con_kind);
+                    let mut rep = if !args.is_empty() && param_kinds.len() >= args.len() {
                         wanted_rep(self, Ty::Con(c.clone()), work)
                     } else {
                         self.build_typeable_con_core(c, &con_kind, Vec::new())
                     };
-                    for a in args {
-                        let ra = wanted_rep(self, a, work);
+                    for (i, a) in args.into_iter().enumerate() {
+                        let ev = self.fresh_name("tya");
+                        if let Some(pk) = param_kinds.get(i) {
+                            self.typeable_kind_hints.insert(ev.clone(), pk.clone());
+                        }
+                        work.push(Wanted {
+                            pred: Pred { class: TYPEABLE_CLASS.into(), args: vec![a] },
+                            ev: ev.clone(),
+                            loc,
+                            origin: super::WantedOrigin::Typeable,
+                        });
+                        let ra = self.typeable_rep_of(&ev, &class);
                         let app = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrApp".into());
                         rep = Core::App(Box::new(Core::App(Box::new(app), Box::new(rep))), Box::new(ra));
                     }
@@ -552,7 +562,6 @@ impl Checker {
                     // Poly-kinded constructor: infer kind arguments from applied type arguments
                     // (and any explicit kind signature hint), extracting runtime kinds from
                     // argument `TypeRep`s when a kind variable is polymorphic.
-                    let arg_reps: Vec<Core> = args.iter().map(|a| wanted_rep(self, a.clone(), work)).collect();
                     let mut k_metas = Vec::new();
                     let mut fk = self.kinds.instantiate(&con_kind, &mut k_metas);
                     while k_metas.len() < n_kinds {
@@ -570,6 +579,19 @@ impl Checker {
                     }
                     if let Some(hint) = self.typeable_kind_hints.get(ev_name).cloned() {
                         let _ = self.kinds.unify(&fk, &hint);
+                    }
+                    let mut arg_reps = Vec::with_capacity(args.len());
+                    for (a, ak) in args.iter().zip(&arg_kinds) {
+                        let ev = self.fresh_name("tya");
+                        let zak = self.kinds.zonk(ak);
+                        self.typeable_kind_hints.insert(ev.clone(), zak);
+                        work.push(Wanted {
+                            pred: Pred { class: TYPEABLE_CLASS.into(), args: vec![a.clone()] },
+                            ev: ev.clone(),
+                            loc,
+                            origin: super::WantedOrigin::Typeable,
+                        });
+                        arg_reps.push(self.typeable_rep_of(&ev, &class));
                     }
                     let mut kind_arg_cores = Vec::with_capacity(n_kinds);
                     for km in &k_metas {
