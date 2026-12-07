@@ -2,6 +2,8 @@
 //! `install`, `update`, `list-bin`, `clean`, `freeze`, `unpack`/`get`, `init`, `check`, `info`,
 //! `path`, `store gc`, `--install-shims`).
 
+pub mod repl;
+
 use crate::build::codegen::pkg_ident;
 use crate::build::graph::execute_plan;
 use crate::build::hsc_driver::write_ghc_environment_file;
@@ -22,7 +24,6 @@ use crate::syntax::cabal::parse_cabal;
 use crate::syntax::project::{parse_project_file, ConstraintKind, ProjectConfig};
 use crate::syntax::version::{Version, VersionRange};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -62,10 +63,19 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
             return Ok(0);
         }
         CommandKind::Clean => {
-            let bdir = cli
-                .builddir
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("dist-newstyle"));
+            let bdir = if let Ok(cwd) = std::env::current_dir() {
+                if let Ok((project_root, project)) = load_merged_project(&cwd, &dirs, cli) {
+                    resolve_dist_dir(&project_root, &project, cli)
+                } else {
+                    cli.builddir
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from("dist-newstyle"))
+                }
+            } else {
+                cli.builddir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("dist-newstyle"))
+            };
             if bdir.exists() {
                 std::fs::remove_dir_all(&bdir)
                     .map_err(|e| format!("failed to remove {}: {e}", bdir.display()))?;
@@ -332,17 +342,15 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
             ".ghc.environment.{}-{}-{}",
             compiler.eval_env.arch, compiler.eval_env.os, compiler.ghc_compat_version
         ));
-        let lib_uids: Vec<String> = plan
-            .units
-            .values()
-            .filter(|u| matches!(u.comp, CompKey::Lib(_)))
-            .map(|u| u.unit_id.clone())
-            .collect();
-        let _ = write_ghc_environment_file(
-            &env_path,
-            &[store.package_db.clone(), local_pkg_db.clone()],
-            &lib_uids,
-        );
+        let lib_uids = repl::main_library_closure(&plan);
+        let mut dbs = Vec::new();
+        if store.package_db.is_dir() {
+            dbs.push(store.package_db.clone());
+        }
+        if local_pkg_db.is_dir() {
+            dbs.push(local_pkg_db.clone());
+        }
+        let _ = write_ghc_environment_file(&env_path, &dbs, &lib_uids);
     }
 
     match cli.command {
@@ -446,13 +454,11 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
                 return Err("church exec: missing command to execute".into());
             };
             let env_file = dist_dir.join("cache").join("church.ghc.environment");
-            let lib_uids: Vec<String> = plan
-                .units
-                .values()
-                .filter(|u| matches!(u.comp, CompKey::Lib(_)))
-                .map(|u| u.unit_id.clone())
-                .collect();
-            let mut dbs = vec![store.package_db.clone()];
+            let lib_uids = repl::main_library_closure(&plan);
+            let mut dbs = Vec::new();
+            if store.package_db.is_dir() {
+                dbs.push(store.package_db.clone());
+            }
             if local_pkg_db.is_dir() {
                 dbs.push(local_pkg_db.clone());
             }
@@ -486,54 +492,16 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
                 .map_err(|e| format!("church exec `{prog}`: {e}"))?;
             Ok(st.code().unwrap_or(1))
         }
-        CommandKind::Repl => {
-            // Simple interactive evaluator loop backed by `hsc --runghc` with the project's
-            // package environment loaded!
-            let env_file = dist_dir.join("cache").join("church.repl.environment");
-            let lib_uids: Vec<String> = plan
-                .units
-                .values()
-                .filter(|u| matches!(u.comp, CompKey::Lib(_)))
-                .map(|u| u.unit_id.clone())
-                .collect();
-            write_ghc_environment_file(
-                &env_file,
-                &[store.package_db.clone(), local_pkg_db.clone()],
-                &lib_uids,
-            )?;
-            eprintln!(
-                "{CHURCH_TAGLINE} — interactive repl (hsc {}, type :q to quit)",
-                compiler.hsc_version
-            );
-            let stdin = std::io::stdin();
-            let mut stdout = std::io::stdout();
-            let mut line = String::new();
-            loop {
-                print!("church> ");
-                let _ = stdout.flush();
-                line.clear();
-                match stdin.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let expr = line.trim();
-                        if expr.is_empty() {
-                            continue;
-                        }
-                        if expr == ":q" || expr == ":quit" {
-                            break;
-                        }
-                        let _ = Command::new(&compiler.hsc_bin)
-                            .arg("--runghc")
-                            .arg("-e")
-                            .arg(expr)
-                            .env("GHC_ENVIRONMENT", &env_file)
-                            .status();
-                    }
-                    Err(_) => break,
-                }
-            }
-            Ok(0)
-        }
+        CommandKind::Repl => repl::run_repl(
+            &plan,
+            &project,
+            &compiler,
+            &store,
+            &boot_db,
+            &dist_dir,
+            &local_pkg_db,
+            &cli.ghc_options,
+        ),
         _ => Ok(0),
     }
 }
@@ -544,6 +512,18 @@ fn apply_plan_runtime_env(
     store: &Store,
     unit: &crate::solver::plan::PlanUnit,
 ) {
+    // Export `<pkg>_datadir` for every local package in the plan so executables and test suites
+    // can locate data-files from both their own package and local library dependencies.
+    for u in plan.units.values() {
+        if let (Some(ld), Some(gpd)) = (&u.local_dir, &u.gpd) {
+            let ddir = if gpd.data_dir.is_empty() {
+                ld.clone()
+            } else {
+                ld.join(&gpd.data_dir)
+            };
+            cmd.env(format!("{}_datadir", pkg_ident(&gpd.name)), ddir);
+        }
+    }
     if let (Some(ld), Some(gpd)) = (&unit.local_dir, &unit.gpd) {
         let ddir = if gpd.data_dir.is_empty() {
             ld.clone()
@@ -567,14 +547,6 @@ fn apply_plan_runtime_env(
                     path_dirs.push(pb);
                 }
             }
-        }
-        if let (Some(ld), Some(gpd)) = (&u.local_dir, &u.gpd) {
-            let ddir = if gpd.data_dir.is_empty() {
-                ld.clone()
-            } else {
-                ld.join(&gpd.data_dir)
-            };
-            cmd.env(format!("{}_datadir", pkg_ident(&gpd.name)), ddir);
         }
     };
 
@@ -987,14 +959,15 @@ fn load_merged_project(
         }
         root
     } else {
-        // Also check standalone cabal.project.freeze / cabal.project.local in CWD
-        if cwd.join("cabal.project.freeze").is_file() {
-            cfg.merge_from(&parse_project_file(&cwd.join("cabal.project.freeze"))?);
+        let root = find_upwards_cabal_dir(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        // Also check standalone cabal.project.freeze / cabal.project.local in package root
+        if root.join("cabal.project.freeze").is_file() {
+            cfg.merge_from(&parse_project_file(&root.join("cabal.project.freeze"))?);
         }
-        if cwd.join("cabal.project.local").is_file() {
-            cfg.merge_from(&parse_project_file(&cwd.join("cabal.project.local"))?);
+        if root.join("cabal.project.local").is_file() {
+            cfg.merge_from(&parse_project_file(&root.join("cabal.project.local"))?);
         }
-        cwd.to_path_buf()
+        root
     };
 
     // Merge CLI overrides
@@ -1046,6 +1019,17 @@ fn dir_has_cabal_file(d: &Path) -> bool {
                 .is_some_and(|e| e.path().is_file() && e.path().extension().is_some_and(|x| x == "cabal"))
         })
     })
+}
+
+fn find_upwards_cabal_dir(start: &Path) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(d) = cur {
+        if dir_has_cabal_file(d) {
+            return Some(d.to_path_buf());
+        }
+        cur = d.parent();
+    }
+    None
 }
 
 fn find_upwards(start: &Path, filename: &str) -> Option<PathBuf> {

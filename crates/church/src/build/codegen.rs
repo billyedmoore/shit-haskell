@@ -263,3 +263,70 @@ homepage = {homepage}
         homepage = hs_string_lit(&gpd.homepage),
     )
 }
+
+/// Renders a `Main.hs` test runner harness for `type: detailed-0.9` test suites whose entry point
+/// is `test-module: <Mod>` exporting `tests :: IO [Distribution.TestSuite.Test]`.
+pub fn render_detailed_test_main(test_module: &str) -> String {
+    format!(
+        r#"{{-# LANGUAGE NoRebindableSyntax #-}}
+{{-# OPTIONS_GHC -w #-}}
+module Main (main) where
+
+import qualified Distribution.TestSuite as DTS
+import qualified System.Exit as Exit
+import qualified {test_module} as TestMod
+import Prelude
+
+drive :: IO DTS.Progress -> IO DTS.Result
+drive action = do
+  prog <- action
+  case prog of
+    DTS.Finished r -> return r
+    DTS.Progress _ next -> drive next
+
+runOne :: String -> DTS.Test -> IO (Int, Int)
+runOne prefix (DTS.Test inst) = do
+  let full = if null prefix then DTS.name inst else prefix ++ "." ++ DTS.name inst
+  res <- drive (DTS.run inst)
+  case res of
+    DTS.Pass -> do
+      putStrLn ("PASS: " ++ full)
+      return (1, 0)
+    DTS.Fail msg -> do
+      putStrLn ("FAIL: " ++ full ++ (if null msg then "" else ": " ++ msg))
+      return (0, 1)
+    DTS.Error msg -> do
+      putStrLn ("ERROR: " ++ full ++ (if null msg then "" else ": " ++ msg))
+      return (0, 1)
+runOne prefix (DTS.Group gname _ ts) = do
+  let next = if null prefix then gname else prefix ++ "." ++ gname
+  runList next ts
+runOne prefix (DTS.ExtraOptions _ t) = runOne prefix t
+
+runList :: String -> [DTS.Test] -> IO (Int, Int)
+runList _ [] = return (0, 0)
+runList prefix (t:ts) = do
+  (p1, f1) <- runOne prefix t
+  (p2, f2) <- runList prefix ts
+  return (p1 + p2, f1 + f2)
+
+main :: IO ()
+main = do
+  ts <- TestMod.tests
+  (passed, failed) <- runList "" ts
+  putStrLn ("detailed-0.9: " ++ show passed ++ " passed, " ++ show failed ++ " failed")
+  if failed == 0 then Exit.exitSuccess else Exit.exitFailure
+"#
+    )
+}
+
+/// Writes `DetailedTestMain.hs` into `autogen_dir` and returns its path.
+pub fn write_detailed_test_main(autogen_dir: &Path, test_module: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(autogen_dir)
+        .map_err(|e| format!("{}: {e}", autogen_dir.display()))?;
+    let path = autogen_dir.join("DetailedTestMain.hs");
+    let src = render_detailed_test_main(test_module);
+    write_if_changed(&path, &src)?;
+    Ok(path)
+}
+

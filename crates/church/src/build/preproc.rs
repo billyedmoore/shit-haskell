@@ -139,31 +139,121 @@ pub fn run_preprocessors(
                     compiler,
                     extra_hsc2hs_opts,
                 )?;
+                copy_sibling_boot_files(hs_source_dirs, out_dir, stem)?;
                 break;
             }
             let x_file = src_dir.join(format!("{stem}.x"));
             if x_file.is_file() {
                 run_alex(&x_file, &out_hs, tool_path_env)?;
+                copy_sibling_boot_files(hs_source_dirs, out_dir, stem)?;
                 break;
             }
             let y_file = src_dir.join(format!("{stem}.y"));
             if y_file.is_file() {
                 run_happy(&y_file, &out_hs, tool_path_env)?;
+                copy_sibling_boot_files(hs_source_dirs, out_dir, stem)?;
                 break;
             }
             let ly_file = src_dir.join(format!("{stem}.ly"));
             if ly_file.is_file() {
                 run_happy(&ly_file, &out_hs, tool_path_env)?;
+                copy_sibling_boot_files(hs_source_dirs, out_dir, stem)?;
                 break;
             }
             let chs_file = src_dir.join(format!("{stem}.chs"));
             if chs_file.is_file() {
                 run_c2hs(&chs_file, &out_hs, autogen_dir, bi, dep_include_dirs, tool_path_env)?;
+                copy_sibling_boot_files(hs_source_dirs, out_dir, stem)?;
                 break;
             }
         }
     }
     Ok(())
+}
+
+/// Copies any sibling `.hs-boot` or `.lhs-boot` file found across `hs_source_dirs` next to the
+/// preprocessed `.hs` file in `out_dir` so `hsc` embeds the `.hs-boot` into `.hi` interfaces
+/// (e.g. `ghc-lib-parser`'s `GHC/Parser.y` + `GHC/Parser.hs-boot`, required by `ormolu`,
+/// `fourmolu`, `hlint`, `stylish-haskell`, and `hoogle`).
+pub fn copy_sibling_boot_files(
+    hs_source_dirs: &[PathBuf],
+    out_dir: &Path,
+    stem: &str,
+) -> Result<(), String> {
+    for ext in ["hs-boot", "lhs-boot"] {
+        for src_dir in hs_source_dirs {
+            let src = src_dir.join(format!("{stem}.{ext}"));
+            if src.is_file() {
+                let dst = out_dir.join(format!("{stem}.{ext}"));
+                if !is_fresh(&src, &dst) {
+                    if let Some(p) = dst.parent() {
+                        std::fs::create_dir_all(p)
+                            .map_err(|e| format!("{}: {e}", p.display()))?;
+                    }
+                    std::fs::copy(&src, &dst).map_err(|e| {
+                        format!("copy {} -> {}: {e}", src.display(), dst.display())
+                    })?;
+                }
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn headers_are_fresh(pkg_dir: &Path, input: &Path, bi: &BuildInfo, output: &Path) -> bool {
+    let Ok(out_m) = std::fs::metadata(output).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(p) = input.parent() {
+        dirs.push(p.to_path_buf());
+    }
+    for inc in &bi.include_dirs {
+        let abs = if Path::new(inc).is_absolute() {
+            PathBuf::from(inc)
+        } else {
+            pkg_dir.join(inc)
+        };
+        if !dirs.contains(&abs) {
+            dirs.push(abs);
+        }
+    }
+    for dir in dirs {
+        if dir_has_newer_header(&dir, out_m) {
+            return false;
+        }
+    }
+    true
+}
+
+fn dir_has_newer_header(dir: &Path, threshold: std::time::SystemTime) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = entry.file_name();
+            if name == "dist-newstyle" || name == ".git" || name == "target" {
+                continue;
+            }
+            if dir_has_newer_header(&p, threshold) {
+                return true;
+            }
+        } else if p.is_file() {
+            if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                if matches!(ext, "h" | "hpp" | "hh" | "hxx") {
+                    if let Ok(m) = std::fs::metadata(&p).and_then(|m| m.modified()) {
+                        if m > threshold {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,7 +268,10 @@ fn run_hsc2hs(
     extra_opts: &[String],
 ) -> Result<(), String> {
     let macros_h = autogen_dir.join("cabal_macros.h");
-    if is_fresh(input, output) && (!macros_h.is_file() || is_fresh(&macros_h, output)) {
+    if is_fresh(input, output)
+        && (!macros_h.is_file() || is_fresh(&macros_h, output))
+        && headers_are_fresh(pkg_dir, input, bi, output)
+    {
         return Ok(());
     }
     if let Some(p) = output.parent() {
