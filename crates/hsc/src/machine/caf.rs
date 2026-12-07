@@ -363,8 +363,9 @@ impl Cafs {
     }
 }
 
-/// Entries of the per-worker seen-code cache (a power of two, 64 KB: fits in L2).
-const NOTES_LEN: usize = 8192;
+/// Entries of the per-worker seen-code cache (a power of two, 256 KB: fits in L2).
+const NOTES_BITS: u32 = 15;
+const NOTES_LEN: usize = 1 << NOTES_BITS;
 
 /// The code words of the functions and thunks a copier scans: a small cache of those looked up
 /// lately (most repeat), so that few go to `Cafs::reach`.
@@ -386,7 +387,7 @@ impl Notes {
         if k == kind::FUN || k == kind::THUNK {
             // SAFETY: a function or thunk has its code in word 1.
             let code = unsafe { *obj.add(1) };
-            let i = (code.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - 13)) as usize;
+            let i = (code.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - NOTES_BITS)) as usize;
             if self.seen[i] != code {
                 self.seen[i] = code;
                 return Some(code);
