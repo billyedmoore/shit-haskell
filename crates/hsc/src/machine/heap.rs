@@ -96,20 +96,25 @@ pub fn total_words(h: Word) -> usize {
 /// Returns (first field word index, count of pointer words). Words outside are raw.
 #[inline(always)]
 pub fn pointer_fields(h: Word) -> (usize, usize) {
-    let n = size_of(h) as usize;
     match kind_of(h) {
-        // Boxed pointer fields come first, followed by `raw_captures_of(h)` trailing raw words.
-        kind::CON => (1, n.saturating_sub(raw_captures_of(h))),
-        kind::ARRAY | kind::REF => (1, n),
+        // Boxed pointer fields come first, followed by `raw_captures` trailing raw words.
+        // CON (1) stores a 16-bit size in bits 8..23 and a 7-bit raw-capture count in bits 24..30.
+        kind::CON => {
+            let n = ((h >> 8) & 0xffff) as usize;
+            let raw = ((h >> 24) & 0x7f) as usize;
+            (1, n.saturating_sub(raw))
+        }
         // word 1 is the code entry (raw); boxed pointer captures come first, followed by
-        // `raw_captures_of(h)` trailing raw words
-        kind::FUN | kind::THUNK => (2, n.saturating_sub(1 + raw_captures_of(h))),
-        // word 1 is the function object, the rest are its arguments
-        kind::PAP => (1, n),
-        kind::IND => (1, 1),
-        // a variable holds one pointer (null when empty)
-        kind::MVAR | kind::TVAR => (1, 1),
-        kind::ADDR => (1, 1),
+        // `raw_captures` trailing raw words. FUN (6) and THUNK (8) share CON's 16-bit/7-bit split.
+        kind::FUN | kind::THUNK => {
+            let n = ((h >> 8) & 0xffff) as usize;
+            let raw = ((h >> 24) & 0x7f) as usize;
+            (2, n.saturating_sub(1 + raw))
+        }
+        // ARRAY (12), REF (11), PAP (7) use the full 24-bit size with no trailing raw captures.
+        kind::ARRAY | kind::REF | kind::PAP => (1, ((h >> 8) & 0xff_ffff) as usize),
+        // IND, MVAR, TVAR, ADDR hold a single pointer in word 1.
+        kind::IND | kind::MVAR | kind::TVAR | kind::ADDR => (1, 1),
         _ => (0, 0),
     }
 }
@@ -217,6 +222,14 @@ fn advise(lo: Word, hi: Word, advice: i32) {
 const MADV_FREE: i32 = 8;
 const MADV_HUGEPAGE: i32 = 14;
 
+#[derive(Clone, Copy)]
+struct FlagsPtr(*const AtomicU8);
+
+// SAFETY: `FlagsPtr` always points into `Region::flags`, whose backing `Vec<AtomicU8>` is
+// fixed-size for the lifetime of `Region` and only accessed via atomic `Relaxed` operations.
+unsafe impl Send for FlagsPtr {}
+unsafe impl Sync for FlagsPtr {}
+
 /// The region: the blocks, their descriptors and the free ones.
 pub struct Region {
     /// The first block's address (aligned to a chunk) and the bytes reserved.
@@ -224,6 +237,8 @@ pub struct Region {
     pub bytes: Word,
     /// Each block's flag (`space`).
     pub(super) flags: Arc<Vec<AtomicU8>>,
+    /// Direct pointer to `flags.as_ptr()`, avoiding `Arc -> Vec` double indirection in `flag()`.
+    flags_ptr: FlagsPtr,
     /// Each block's count: the words in use of an old block, or the blocks of a group at the
     /// group's first block (a large object, the young generation).
     pub used: Vec<u32>,
@@ -281,10 +296,13 @@ impl Region {
                     std::mem::forget(raw_flags);
                     Vec::from_raw_parts(ptr, len, cap)
                 };
+                let flags = Arc::new(flags);
+                let flags_ptr = FlagsPtr(flags.as_ptr());
                 return Region {
                     base: base as Word,
                     bytes: want as Word,
-                    flags: Arc::new(flags),
+                    flags,
+                    flags_ptr,
                     used: Vec::new(),
                     pin: Vec::new(),
                     free: std::collections::BTreeMap::new(),
@@ -352,9 +370,19 @@ impl Region {
     /// The flag of the block holding `p` (`FREE` outside the region).
     #[inline(always)]
     pub fn flag(&self, p: Word) -> u8 {
-        self.block_of(p).map_or(space::FREE, |b| self.block_flag(b))
+        let off = p.wrapping_sub(self.base);
+        if off < self.bytes {
+            let b = (off >> BLOCK_SHIFT) as usize;
+            debug_assert!(b < self.flags.len());
+            // SAFETY: `self.flags_ptr` points to `self.flags`'s fixed-size buffer of
+            // `(self.bytes as usize) >> BLOCK_SHIFT` elements (invariant of `with_reserve`).
+            unsafe { (*self.flags_ptr.0.add(b)).load(Relaxed) }
+        } else {
+            space::FREE
+        }
     }
 
+    #[inline(always)]
     pub fn block_flag(&self, b: u32) -> u8 {
         self.flags[b as usize].load(Relaxed)
     }
@@ -697,6 +725,7 @@ impl Heap {
     }
 
     /// The base address of survivor space `k`.
+    #[inline(always)]
     pub fn surv_base(&self, k: usize) -> Word {
         self.nursery + ((self.nursery_max * (1 + k)) as Word) * 8
     }
@@ -710,6 +739,7 @@ impl Heap {
     }
 
     /// Whether `p` is an object address in the old generation (a large object included).
+    #[inline(always)]
     pub fn contains(&self, p: Word) -> bool {
         matches!(self.region.flag(p), space::OLD | space::LARGE)
     }
@@ -720,6 +750,7 @@ impl Heap {
     }
 
     /// The end of the objects in old block `i` of `old`.
+    #[inline(always)]
     pub fn old_end(&self, i: usize) -> Word {
         let b = self.old[i];
         if i + 1 == self.old.len() {
@@ -802,12 +833,14 @@ impl Heap {
     }
 
     /// Reads word `i` of an object at pointer `p`.
+    #[inline(always)]
     pub fn word(&self, p: Word, i: usize) -> Word {
         // SAFETY: callers pass pointers of live objects of this heap; the bounds are checked.
         unsafe { *((p as *const Word).add(i)) }
     }
 
     /// Writes word `i` of an object at pointer `p`.
+    #[inline(always)]
     pub fn set_word(&self, p: Word, i: usize, v: Word) {
         // SAFETY: as for `word`; the write is within the object.
         unsafe { *((p as *mut Word).add(i)) = v }
