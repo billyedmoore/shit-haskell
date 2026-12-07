@@ -812,11 +812,27 @@ impl Driver {
             }
             let rest = rest.trim_start();
             let Some(rest) = rest.strip_prefix("{-#") else { continue };
-            let Some(rest) = rest.trim_start().strip_prefix("SOURCE") else { continue };
+            let rest = rest.trim_start();
+            if rest.len() < 6 || !rest.is_char_boundary(6) || !rest[..6].eq_ignore_ascii_case("SOURCE") {
+                continue;
+            }
+            let rest = &rest[6..];
             let Some(rest) = rest.trim_start().strip_prefix("#-}") else { continue };
             let mut rest = rest.trim_start();
-            if let Some(r) = rest.strip_prefix("qualified") {
-                rest = r.trim_start();
+            loop {
+                if let Some(r) = rest.strip_prefix("safe").filter(|r| r.starts_with(char::is_whitespace)) {
+                    rest = r.trim_start();
+                } else if let Some(r) = rest.strip_prefix("qualified").filter(|r| r.starts_with(char::is_whitespace)) {
+                    rest = r.trim_start();
+                } else if let Some(r) = rest.strip_prefix('"') {
+                    if let Some(end) = r.find('"') {
+                        rest = r[end + 1..].trim_start();
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
             // The module name is what follows; an import list may come directly after it.
             let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_').collect();

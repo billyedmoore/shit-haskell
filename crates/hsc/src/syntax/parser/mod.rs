@@ -501,7 +501,8 @@ impl Parser {
     // ----- layout blocks ----------------------------------------------------
 
     /// Opens a block after `where`, `let`, `do` or `of`.
-    fn open_block(&mut self) -> PResult<BlockKind> {
+    /// Only `do` and `mdo` blocks honor `NondecreasingIndentation` (GHC `new_layout_context`).
+    fn open_block(&mut self, allow_nondecreasing: bool) -> PResult<BlockKind> {
         if self.at_special('{') {
             self.bump();
             self.ctx.push(Ctx::Explicit);
@@ -513,8 +514,8 @@ impl Parser {
             Some(Ctx::Implicit(m)) => *m,
             _ => 0,
         };
-        // NondecreasingIndentation lets a nested block start at the column of its enclosing one.
-        if n > m || (n == m && self.exts.is_on("NondecreasingIndentation")) {
+        // NondecreasingIndentation lets a nested `do` block start at the column of its enclosing one.
+        if n > m || (allow_nondecreasing && n == m && self.exts.is_on("NondecreasingIndentation")) {
             self.ctx.push(Ctx::Implicit(n));
             self.semi_done = Some((self.pos, self.ctx.len()));
             Ok(BlockKind::Implicit)
@@ -524,8 +525,19 @@ impl Parser {
     }
 
     /// Parses `{ item ; item ; ... }` with either explicit or layout braces.
-    fn block<T>(&mut self, mut item: impl FnMut(&mut Parser) -> PResult<T>) -> PResult<Vec<T>> {
-        let kind = self.open_block()?;
+    fn block<T>(&mut self, item: impl FnMut(&mut Parser) -> PResult<T>) -> PResult<Vec<T>> {
+        self.block_with(false, item)
+    }
+
+    /// Parses a `do`/`mdo` layout block, which honors `NondecreasingIndentation`.
+    fn do_block<T>(&mut self, item: impl FnMut(&mut Parser) -> PResult<T>) -> PResult<Vec<T>> {
+        self.block_with(true, item)
+    }
+
+    fn block_with<T>(
+        &mut self, allow_nondecreasing: bool, mut item: impl FnMut(&mut Parser) -> PResult<T>,
+    ) -> PResult<Vec<T>> {
+        let kind = self.open_block(allow_nondecreasing)?;
         if kind == BlockKind::Empty {
             return Ok(Vec::new());
         }

@@ -121,7 +121,7 @@ impl Parser {
         match self.tok().clone() {
             Tok::Kw(Kw::Do) if self.real() => {
                 self.bump();
-                let stmts = self.block(|p| p.cmd_stmt())?;
+                let stmts = self.do_block(|p| p.cmd_stmt())?;
                 if stmts.is_empty() {
                     return Err(ParseError {
                         line: loc.line,

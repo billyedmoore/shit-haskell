@@ -241,7 +241,7 @@ impl Parser {
             }
             Tok::Kw(Kw::Do) if self.real() => {
                 self.bump();
-                let stmts = self.block(|p| p.stmt())?;
+                let stmts = self.do_block(|p| p.stmt())?;
                 Ok(Expr::Do(stmts, loc))
             }
             _ if self.at_implicit_param().is_some() => {
@@ -277,7 +277,7 @@ impl Parser {
             }
             Tok::VarId(s) if s == "mdo" && self.real() && self.exts.is_on("RecursiveDo") => {
                 self.bump();
-                let mut stmts = self.block(|p| p.stmt())?;
+                let mut stmts = self.do_block(|p| p.stmt())?;
                 // `mdo { ss; e }` is `do { rec { ss }; e }`.
                 let last = stmts.pop();
                 let mut out = Vec::new();
