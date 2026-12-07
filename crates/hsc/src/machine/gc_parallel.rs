@@ -2,7 +2,7 @@
 //! current old block and survivor chunk. The queue shares unscanned ranges, with exactly one scanner per field.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::{heap, kind, pool, space, CafRef, Heap, MinorRoute, Notes, SelectorTable, Word};
@@ -59,6 +59,9 @@ struct Shared<'a> {
     minor: MinorRoute,
     selectors: &'a SelectorTable,
     work: Mutex<Work>,
+    /// Lock-free mirror of `Work::waiters` so active workers skip mutex acquisition when
+    /// no peer is idle.
+    waiters: AtomicUsize,
     ready: Condvar,
     workers: usize,
     surv_next: AtomicU64,
@@ -97,6 +100,7 @@ impl Range {
         Self { scan: start, free: start, limit }
     }
 
+    #[inline(always)]
     fn reserve(&mut self, bytes: Word) -> Option<Word> {
         let addr = self.free;
         if addr + bytes > self.limit {
@@ -110,6 +114,24 @@ impl Range {
         if self.scan < self.free {
             shared.offer(Scan::Objects { start: self.scan, end: self.free, old });
             self.scan = self.free;
+        }
+    }
+
+    /// Share roughly the first half of the pending range on an exact object boundary,
+    /// leaving the second half for the local worker so it continues scanning without
+    /// immediately reacquiring the work-queue mutex.
+    #[cold]
+    unsafe fn share_half(&mut self, shared: &Shared<'_>, old: bool) {
+        let pending = self.free - self.scan;
+        let target = self.scan + (pending >> 1);
+        let mut mid = self.scan;
+        while mid < target {
+            let h = *(mid as *const Word);
+            mid += 8 * heap::total_words(h) as Word;
+        }
+        if mid > self.scan && mid < self.free {
+            shared.offer(Scan::Objects { start: self.scan, end: mid, old });
+            self.scan = mid;
         }
     }
 }
@@ -141,7 +163,9 @@ impl Shared<'_> {
                 return None;
             }
             work.waiters += 1;
+            self.waiters.fetch_add(1, Relaxed);
             work = self.ready.wait(work).unwrap();
+            self.waiters.fetch_sub(1, Relaxed);
             work.waiters -= 1;
         }
     }
@@ -223,6 +247,7 @@ pub(super) unsafe fn copy<const MINOR: bool>(
         selectors,
         heap: Mutex::new(heap),
         work: Mutex::new(Work { queue: VecDeque::new(), active: workers, waiters: 0 }),
+        waiters: AtomicUsize::new(0),
         ready: Condvar::new(),
         workers,
         surv_next: AtomicU64::new(young.survivor.0),
@@ -300,15 +325,22 @@ impl Worker<'_, '_> {
                     let h = *(obj as *const Word);
                     self.survivor.scan += 8 * heap::total_words(h) as Word;
                     self.scan_object::<MINOR, false>(obj, h);
+                    if self.survivor.free - self.survivor.scan >= 8 * 1024
+                        && self.shared.waiters.load(Relaxed) > 0
+                    {
+                        self.survivor.share_half(self.shared, false);
+                    }
                 }
                 while self.old.scan < self.old.free {
                     let obj = self.old.scan;
                     let h = *(obj as *const Word);
                     self.old.scan += 8 * heap::total_words(h) as Word;
                     self.scan_object::<MINOR, true>(obj, h);
-                    // Share a wide frontier even when it hasn't filled a block yet.
-                    if self.old.free - self.old.scan >= 1024 * 8 {
-                        self.old.share_pending(self.shared, true);
+                    // Only lock and split our pending frontier when another worker is idle.
+                    if self.old.free - self.old.scan >= 8 * 1024
+                        && self.shared.waiters.load(Relaxed) > 0
+                    {
+                        self.old.share_half(self.shared, true);
                     }
                 }
             }
@@ -495,21 +527,16 @@ impl Worker<'_, '_> {
         let survivor = if old { None } else {
             self.survivor.reserve(bytes).or_else(|| self.next_survivor(bytes))
         };
-        let (to, large) = if let Some(to) = survivor {
+        let to = if let Some(to) = survivor {
             self.result.words += words;
-            (to, false)
+            to
         } else if words > heap::LARGE_WORDS {
-            let mut heap = self.shared.heap.lock().unwrap();
-            let (p, n) = heap.large_group(words, space::LARGE);
-            heap.large.push(p);
-            heap.large_blocks += n;
-            (p, true)
+            return self.copy_large(addr, header, h, words);
         } else {
-            let to = self.old.reserve(bytes).unwrap_or_else(|| {
+            self.old.reserve(bytes).unwrap_or_else(|| {
                 self.next_block();
                 self.old.reserve(bytes).expect("object fits into a fresh block")
-            });
-            (to, false)
+            })
         };
         let dst = to as *mut Word;
         *dst = h;
@@ -525,9 +552,24 @@ impl Worker<'_, '_> {
             _ => std::ptr::copy_nonoverlapping(src, dst.add(1), words - 1),
         }
         header.store(forwarding(to), Release);
-        if large {
-            self.share_large(to, h, false);
-        }
+        to
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn copy_large(&mut self, addr: Word, header: &AtomicU64, h: Word, words: usize) -> Word {
+        let to = {
+            let mut heap = self.shared.heap.lock().unwrap();
+            let (p, n) = heap.large_group(words, space::LARGE);
+            heap.large.push(p);
+            heap.large_blocks += n;
+            p
+        };
+        let dst = to as *mut Word;
+        *dst = h;
+        std::ptr::copy_nonoverlapping((addr as *const Word).add(1), dst.add(1), words - 1);
+        header.store(forwarding(to), Release);
+        self.share_large(to, h, false);
         to
     }
 
@@ -536,7 +578,7 @@ impl Worker<'_, '_> {
         self.survivor.share_pending(self.shared, false);
         // Chunks reduce contention. Any object too large for the space left is promoted.
         // Only initialized ranges are scanned, so an unused tail needs no filler object.
-        let chunk = bytes.max(8 * 1024);
+        let chunk = bytes.max(16 * 1024);
         let start = self.shared.surv_next.load(Relaxed);
         if start + bytes > self.shared.surv_end {
             return None;
@@ -643,6 +685,9 @@ impl Worker<'_, '_> {
             }
         }
         let (first, count) = heap::pointer_fields(h);
+        if count == 0 {
+            return;
+        }
         if MINOR && OLD {
             self.scan_fields::<true, true, false>(addr, addr + 8 * first as Word, count, true);
         } else {
@@ -684,6 +729,36 @@ impl Worker<'_, '_> {
         let young_lo = self.shared.young.0;
         let young_len = self.shared.young.1;
         let at = start as *mut Word;
+        if !DEFER && count == 1 {
+            let from = *at;
+            let to = self.evacuate::<MINOR>(from, old);
+            if to != from {
+                *at = to;
+            }
+            if CHECK_YOUNG && to.wrapping_sub(young_lo) < young_len {
+                self.result.remembered.push(object);
+            }
+            return;
+        }
+        if !DEFER && count == 2 {
+            let from0 = *at;
+            let to0 = self.evacuate::<MINOR>(from0, old);
+            if to0 != from0 {
+                *at = to0;
+            }
+            let from1 = *at.add(1);
+            let to1 = self.evacuate::<MINOR>(from1, old);
+            if to1 != from1 {
+                *at.add(1) = to1;
+            }
+            if CHECK_YOUNG
+                && (to0.wrapping_sub(young_lo) < young_len
+                    || to1.wrapping_sub(young_lo) < young_len)
+            {
+                self.result.remembered.push(object);
+            }
+            return;
+        }
         let mut keep = false;
         for i in 0..count {
             let slot = at.add(i);
