@@ -1,5 +1,5 @@
 //! Concurrency in the native runtime: Haskell threads, `MVar#`, masking, asynchronous exceptions
-//! and transactions over `TVar#`, on the shared scheduler (`crate::sched`).
+//! and transactions over `TVar#`, implemented as a single-OS-thread coroutine scheduler.
 //!
 //! Every Haskell thread is a coroutine on the one OS thread that runs Haskell code, with a C stack
 //! and a Haskell stack of its own; the heap, the globals and the machine record are shared. A
@@ -10,15 +10,24 @@
 //! that context. A safe foreign call runs on a worker OS thread while the caller is blocked, so
 //! that the other threads go on (as GHC's runtime does).
 //!
+//! Single-threaded programs allocate zero scheduler/coroutine heap state at startup. For
+//! multi-threaded `MVar#` workloads, each low MVar key stores its front waiter in a compact 16-byte
+//! slot and the runnable queue keeps its front thread in a 1-slot register (`next_ready`), avoiding
+//! `VecDeque` traffic and large struct copies on the common 2-thread handoff path.
+//!
 //! A transaction runs without giving way to other threads, writing its variables in place and
 //! keeping the old contents in a log: `retry#` and exceptions undo the writes.
+
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::time::{Duration, Instant};
 
 use super::heap::{self, kind, Word};
 use super::prims::{force_arg, int_of, int_value};
 use super::prims_mem::{state_pair, unit};
 use super::{Machine, ARG_SLOTS};
-use crate::sched::{Interrupt, Thrown, Tid, WaitKind, PREEMPT};
-use std::sync::atomic::Ordering;
+use crate::sched::{IntMap, Tid, PREEMPT};
 
 // The generated code takes the machine record by pointer and reads only its leading words (see
 // `Machine`); the heap inside it is never touched from assembly.
@@ -69,6 +78,7 @@ extern "C" {
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
     fn __errno_location() -> *mut i32;
     fn pthread_self() -> u64;
+    fn pthread_kill(thread: u64, sig: i32) -> i32;
 }
 
 /// A stack of a coroutine (its C stack, or its Haskell stack): reserved, committed by the kernel
@@ -104,57 +114,822 @@ impl Drop for CStack {
     }
 }
 
-/// A coroutine's saved stack pointer and suspended Haskell context (boxed for stable address).
-pub struct Coro {
+/// Number of low `MVar` keys kept in a direct-indexed 16-byte single-waiter table.
+const INLINE_WAITS: usize = 1024;
+
+const WAIT_NONE: u8 = 0;
+const WAIT_TAKER: u8 = 1;
+const WAIT_READER: u8 = 2;
+const WAIT_PUTTER: u8 = 3;
+
+/// Compact 16-byte front waiter slot for low `MVar` keys (`tid == 0` means empty).
+#[derive(Clone, Copy)]
+struct FastWaiter {
+    tid: u32,
+    kind: u8,
+    has_more: bool,
+    value: Word,
+}
+
+impl FastWaiter {
+    const EMPTY: Self = Self { tid: 0, kind: WAIT_NONE, has_more: false, value: 0 };
+}
+
+/// Overflow waiter entry for multi-waiter queues or high `MVar` keys.
+#[derive(Clone, Copy)]
+struct Waiter {
+    tid: Tid,
+    kind: u8,
+    value: Word,
+}
+
+/// What a blocked thread waits for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Why {
+    MVar(u64),
+    MVarRead(u64),
+    Stm,
+    Delay,
+    Throw(Tid),
+    Foreign,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Ready,
+    Blocked(Why),
+}
+
+enum Interrupt {
+    Exception(Word),
+    BlockedOnMVar,
+    BlockedOnSTM,
+}
+
+/// Unified thread + coroutine record (boxed for stable `sp` address across `hsc_coro_swap`).
+struct ThreadCoro {
     sp: usize,
     stack: Option<CStack>,
     ctx: Ctx,
     suspended: bool,
+    state: State,
+    /// 0 unmasked, 1 masked uninterruptibly, 2 masked interruptibly (as `getMaskingState#`).
+    mask: u8,
+    /// Fast flag: true whenever `marker.is_some() || interrupted || !pending.is_empty()`.
+    has_interrupt_state: bool,
+    interrupted: bool,
+    /// Value handed over by an `MVar` wakeup (GC root while `has_handoff` is true).
+    handoff: Word,
+    has_handoff: bool,
+    pending: VecDeque<(Word, Option<Tid>)>,
+    marker: Option<Why>,
+    os_thread: u64,
+    interruptible: bool,
 }
 
-/// The coroutines of the threads, indexed directly by `Tid`, and the stacks of finished ones
-/// (freed by the next thread to run: a stack cannot be freed while it is in use).
-pub struct Coros {
-    slots: Vec<Option<Box<Coro>>>,
+impl ThreadCoro {
+    fn new(sp: usize, stack: Option<CStack>, mask: u8) -> Self {
+        ThreadCoro {
+            sp,
+            stack,
+            ctx: Ctx::empty(),
+            suspended: false,
+            state: State::Ready,
+            mask,
+            has_interrupt_state: false,
+            interrupted: false,
+            handoff: 0,
+            has_handoff: false,
+            pending: VecDeque::new(),
+            marker: None,
+            os_thread: 0,
+            interruptible: false,
+        }
+    }
+}
+
+static TICKER: Once = Once::new();
+
+/// Unified coroutine + thread scheduler for the native runtime.
+/// Starts with zero heap allocations for single-threaded programs.
+pub struct Conc {
+    cur: Tid,
+    next_id: Tid,
+    live_threads: usize,
+    /// Thread 1's masking state before `threads` is lazily populated.
+    main_mask: u8,
+    /// Fast 1-slot front of the runnable queue (`0` = empty; invariant: if 0 then `runq` is empty).
+    next_ready: u32,
+    runq: VecDeque<Tid>,
+    threads: Vec<Option<Box<ThreadCoro>>>,
     dead: Vec<CStack>,
+    next_key: u64,
+    inline_waits: Vec<FastWaiter>,
+    extra_waits: IntMap<u64, VecDeque<Waiter>>,
+    sleepers: Vec<(Instant, Tid)>,
+    stm_waiters: VecDeque<Tid>,
+    in_foreign: usize,
+    returned: Option<Arc<(Mutex<Vec<Tid>>, Condvar)>>,
+    signal_wake: bool,
 }
 
-impl Default for Coros {
+impl Default for Conc {
     fn default() -> Self {
-        let main_coro = Box::new(Coro { sp: 0, stack: None, ctx: Ctx::empty(), suspended: false });
-        Coros { slots: vec![None, Some(main_coro)], dead: Vec::new() }
+        Self::new()
     }
 }
 
-impl Coros {
+impl Conc {
+    pub fn new() -> Self {
+        crate::signals::init();
+        Conc {
+            cur: 1,
+            next_id: 2,
+            live_threads: 1,
+            main_mask: 0,
+            next_ready: 0,
+            runq: VecDeque::new(),
+            threads: Vec::new(),
+            dead: Vec::new(),
+            next_key: 1,
+            inline_waits: Vec::new(),
+            extra_waits: IntMap::default(),
+            sleepers: Vec::new(),
+            stm_waiters: VecDeque::new(),
+            in_foreign: 0,
+            returned: None,
+            signal_wake: false,
+        }
+    }
+
     #[inline(always)]
-    fn get_mut(&mut self, id: Tid) -> &mut Coro {
-        let idx = id as usize;
-        if idx >= self.slots.len() {
-            self.slots.resize_with(idx + 1, || None);
+    fn ensure_main(&mut self) {
+        if self.threads.is_empty() {
+            self.threads = vec![None, Some(Box::new(ThreadCoro::new(0, None, self.main_mask)))];
         }
-        self.slots[idx]
-            .get_or_insert_with(|| Box::new(Coro { sp: 0, stack: None, ctx: Ctx::empty(), suspended: false }))
     }
 
-    fn insert(&mut self, id: Tid, coro: Box<Coro>) {
-        let idx = id as usize;
-        if idx >= self.slots.len() {
-            self.slots.resize_with(idx + 1, || None);
+    #[inline(always)]
+    fn thread_ref(&self, id: Tid) -> Option<&ThreadCoro> {
+        self.threads.get(id as usize).and_then(|o| o.as_deref())
+    }
+
+    #[inline(always)]
+    fn thread_mut(&mut self, id: Tid) -> Option<&mut ThreadCoro> {
+        self.threads.get_mut(id as usize).and_then(|o| o.as_deref_mut())
+    }
+
+    #[inline(always)]
+    fn me_mut(&mut self) -> &mut ThreadCoro {
+        self.ensure_main();
+        self.threads[self.cur as usize]
+            .as_deref_mut()
+            .expect("the running thread is in the table")
+    }
+
+    #[inline(always)]
+    fn multi(&self) -> bool {
+        self.live_threads > 1
+    }
+
+    #[inline(always)]
+    fn mask(&self) -> u8 {
+        if self.threads.is_empty() {
+            self.main_mask
+        } else {
+            self.thread_ref(self.cur).map_or(0, |t| t.mask)
         }
-        self.slots[idx] = Some(coro);
     }
 
-    fn remove(&mut self, id: Tid) -> Option<Box<Coro>> {
-        self.slots.get_mut(id as usize).and_then(Option::take)
+    #[inline(always)]
+    fn set_mask(&mut self, mask: u8) {
+        if self.threads.is_empty() {
+            self.main_mask = mask;
+        } else {
+            self.me_mut().mask = mask;
+        }
     }
 
-    /// Roots of every suspended thread's context, for the collector.
+    #[inline(always)]
+    fn key(&mut self) -> u64 {
+        let k = self.next_key;
+        self.next_key += 1;
+        k
+    }
+
+    #[inline(always)]
+    fn push_ready(&mut self, tid: Tid) {
+        if self.next_ready == 0 {
+            self.next_ready = tid as u32;
+        } else {
+            self.runq.push_back(tid);
+        }
+    }
+
+    #[inline(always)]
+    fn pop_ready(&mut self) -> Option<Tid> {
+        let first = self.next_ready;
+        if first == 0 {
+            return None;
+        }
+        if self.runq.is_empty() {
+            self.next_ready = 0;
+        } else {
+            self.next_ready = self.runq.pop_front().unwrap() as u32;
+        }
+        Some(first as Tid)
+    }
+
+    #[inline(always)]
+    fn has_ready(&self) -> bool {
+        self.next_ready != 0
+    }
+
+    fn spawn(&mut self, sp: usize, stack: CStack) -> Tid {
+        self.ensure_main();
+        TICKER.call_once(|| {
+            let slice = Duration::from_millis(SLICE_MS);
+            let builder = std::thread::Builder::new().name("hsc-ticker".into());
+            let _ = crate::signals::with_all_blocked(|| {
+                builder.spawn(move || loop {
+                    std::thread::sleep(slice);
+                    PREEMPT.store(true, Ordering::Relaxed);
+                })
+            });
+        });
+        let id = self.next_id;
+        assert!(id <= u32::MAX as Tid, "thread id overflow");
+        self.next_id += 1;
+        let mask = self.me_mut().mask;
+        let idx = id as usize;
+        if self.threads.len() <= idx {
+            self.threads.resize_with(idx + 1, || None);
+        }
+        self.threads[idx] = Some(Box::new(ThreadCoro::new(sp, Some(stack), mask)));
+        self.live_threads += 1;
+        self.push_ready(id);
+        id
+    }
+
+    fn only_current(&mut self) {
+        let me = self.cur as usize;
+        for (i, slot) in self.threads.iter_mut().enumerate() {
+            if i != me {
+                *slot = None;
+            }
+        }
+        self.live_threads = if self.threads.is_empty() {
+            1
+        } else {
+            usize::from(self.thread_ref(self.cur).is_some())
+        };
+        self.next_ready = 0;
+        self.runq.clear();
+        self.sleepers.clear();
+        self.inline_waits.clear();
+        self.extra_waits.clear();
+        self.stm_waiters.clear();
+        self.in_foreign = 0;
+        if let Some(r) = self.returned.as_ref() {
+            r.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    #[inline(always)]
+    fn may_block(&mut self) -> bool {
+        let t = self.me_mut();
+        if t.has_interrupt_state && !t.pending.is_empty() && t.mask != 1 {
+            t.interrupted = true;
+            return false;
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn front_kind(&self, key: u64) -> u8 {
+        let idx = key as usize;
+        if idx < INLINE_WAITS {
+            if idx < self.inline_waits.len() {
+                let w = &self.inline_waits[idx];
+                if w.tid != 0 { w.kind } else { WAIT_NONE }
+            } else {
+                WAIT_NONE
+            }
+        } else {
+            self.extra_waits
+                .get(&key)
+                .and_then(|q| q.front())
+                .map_or(WAIT_NONE, |w| w.kind)
+        }
+    }
+
+    #[inline(always)]
+    fn pop_waiter(&mut self, key: u64) -> Option<Waiter> {
+        let idx = key as usize;
+        if idx < INLINE_WAITS {
+            let w = self.inline_waits.get_mut(idx)?;
+            let tid = w.tid;
+            if tid == 0 {
+                return None;
+            }
+            let out = Waiter { tid: tid as Tid, kind: w.kind, value: w.value };
+            if !w.has_more {
+                w.tid = 0;
+                w.value = 0;
+                return Some(out);
+            }
+            self.promote_extra_waiter(key, idx);
+            Some(out)
+        } else {
+            self.pop_extra_waiter(key)
+        }
+    }
+
+    #[cold]
+    fn promote_extra_waiter(&mut self, key: u64, idx: usize) {
+        let next = if let Some(q) = self.extra_waits.get_mut(&key) {
+            let n = q.pop_front();
+            let empty = q.is_empty();
+            if empty {
+                self.extra_waits.remove(&key);
+            }
+            (n, !empty)
+        } else {
+            (None, false)
+        };
+        let w = &mut self.inline_waits[idx];
+        match next {
+            (Some(n), has_more) => {
+                *w = FastWaiter { tid: n.tid as u32, kind: n.kind, has_more, value: n.value };
+            }
+            (None, _) => {
+                *w = FastWaiter::EMPTY;
+            }
+        }
+    }
+
+    #[cold]
+    fn pop_extra_waiter(&mut self, key: u64) -> Option<Waiter> {
+        let q = self.extra_waits.get_mut(&key)?;
+        let w = q.pop_front();
+        if q.is_empty() {
+            self.extra_waits.remove(&key);
+        }
+        w
+    }
+
+    #[inline]
+    fn push_waiter(&mut self, key: u64, tid: Tid, kind: u8, value: Word, front: bool) {
+        let idx = key as usize;
+        if idx < INLINE_WAITS {
+            if self.inline_waits.len() <= idx {
+                self.inline_waits.resize(idx + 1, FastWaiter::EMPTY);
+            }
+            let w = &mut self.inline_waits[idx];
+            if w.tid == 0 {
+                *w = FastWaiter { tid: tid as u32, kind, has_more: false, value };
+            } else if front {
+                let old = Waiter { tid: w.tid as Tid, kind: w.kind, value: w.value };
+                *w = FastWaiter { tid: tid as u32, kind, has_more: true, value };
+                self.extra_waits.entry(key).or_default().push_front(old);
+            } else {
+                w.has_more = true;
+                self.extra_waits
+                    .entry(key)
+                    .or_default()
+                    .push_back(Waiter { tid, kind, value });
+            }
+        } else {
+            let q = self.extra_waits.entry(key).or_default();
+            let w = Waiter { tid, kind, value };
+            if front { q.push_front(w); } else { q.push_back(w); }
+        }
+    }
+
+    fn remove_waiter(&mut self, key: u64, tid: Tid) {
+        let idx = key as usize;
+        if idx < INLINE_WAITS {
+            if idx >= self.inline_waits.len() {
+                return;
+            }
+            let has_more = self.inline_waits[idx].has_more;
+            if has_more {
+                if let Some(q) = self.extra_waits.get_mut(&key) {
+                    q.retain(|w| w.tid != tid);
+                    if q.is_empty() {
+                        self.extra_waits.remove(&key);
+                        self.inline_waits[idx].has_more = false;
+                    }
+                } else {
+                    self.inline_waits[idx].has_more = false;
+                }
+            }
+            if self.inline_waits[idx].tid == tid as u32 {
+                if self.inline_waits[idx].has_more {
+                    self.promote_extra_waiter(key, idx);
+                } else {
+                    self.inline_waits[idx] = FastWaiter::EMPTY;
+                }
+            }
+        } else if let Some(q) = self.extra_waits.get_mut(&key) {
+            q.retain(|w| w.tid != tid);
+            if q.is_empty() {
+                self.extra_waits.remove(&key);
+            }
+        }
+    }
+
+    #[inline]
+    fn enqueue(&mut self, key: u64, kind: u8, value: Word, front: bool) -> bool {
+        if !self.may_block() {
+            return false;
+        }
+        let me = self.cur;
+        self.push_waiter(key, me, kind, value, front);
+        self.me_mut().state = State::Blocked(if kind == WAIT_READER {
+            Why::MVarRead(key)
+        } else {
+            Why::MVar(key)
+        });
+        true
+    }
+
+    #[inline(always)]
+    fn wake(&mut self, t: Tid, handoff: Option<Word>) {
+        if let Some(th) = self.thread_mut(t) {
+            th.state = State::Ready;
+            if let Some(v) = handoff {
+                th.handoff = v;
+                th.has_handoff = true;
+            } else {
+                th.handoff = 0;
+                th.has_handoff = false;
+            }
+            self.push_ready(t);
+        }
+    }
+
+    #[inline(always)]
+    fn take_handoff(&mut self) -> Word {
+        let t = self.me_mut();
+        let v = t.handoff;
+        t.handoff = 0;
+        t.has_handoff = false;
+        v
+    }
+
+    fn yield_cur(&mut self) {
+        self.ensure_main();
+        self.wake_due();
+        let me = self.cur;
+        self.push_ready(me);
+    }
+
+    fn preempt(&mut self) -> bool {
+        self.wake_due();
+        if !self.has_ready() {
+            return false;
+        }
+        let me = self.cur;
+        self.push_ready(me);
+        true
+    }
+
+    fn sleep_cur(&mut self, micros: u64) -> bool {
+        if !self.may_block() {
+            return false;
+        }
+        let me = self.cur;
+        self.sleepers.push((Instant::now() + Duration::from_micros(micros), me));
+        self.me_mut().state = State::Blocked(Why::Delay);
+        true
+    }
+
+    fn stm_block(&mut self) -> bool {
+        if !self.may_block() {
+            return false;
+        }
+        let me = self.cur;
+        self.stm_waiters.push_back(me);
+        self.me_mut().state = State::Blocked(Why::Stm);
+        true
+    }
+
+    fn stm_wake_all(&mut self) {
+        while let Some(t) = self.stm_waiters.pop_front() {
+            self.wake(t, None);
+        }
+    }
+
+    fn unblock(&mut self, t: Tid, why: Why) {
+        match why {
+            Why::Foreign => return,
+            Why::MVar(key) | Why::MVarRead(key) => self.remove_waiter(key, t),
+            Why::Stm => self.stm_waiters.retain(|w| *w != t),
+            Why::Delay => self.sleepers.retain(|(_, w)| *w != t),
+            Why::Throw(target) => {
+                if let Some(th) = self.thread_mut(target) {
+                    th.pending.retain(|(_, from)| *from != Some(t));
+                }
+            }
+        }
+        if let Some(th) = self.thread_mut(t) {
+            th.state = State::Ready;
+            self.push_ready(t);
+        }
+    }
+
+    fn throw_to(&mut self, target: Tid, exc: Word) -> bool {
+        self.ensure_main();
+        self.take_returned();
+        let me = self.cur;
+        let Some(t) = self.thread_mut(target) else { return false };
+        let blocked = match t.state {
+            State::Blocked(why) => Some(why),
+            State::Ready => None,
+        };
+        if t.mask == 0 || (t.mask == 2 && blocked.is_some()) {
+            t.pending.push_back((exc, None));
+            t.has_interrupt_state = true;
+            if blocked == Some(Why::Foreign) && t.interruptible && t.os_thread != 0 {
+                // SAFETY: the OS thread exists while its Haskell thread is in the call.
+                unsafe { pthread_kill(t.os_thread, crate::signals::SIGPIPE) };
+            }
+            if let Some(why) = blocked {
+                t.interrupted = true;
+                self.unblock(target, why);
+            }
+            return false;
+        }
+        if !self.may_block() {
+            return false;
+        }
+        if let Some(t) = self.thread_mut(target) {
+            t.pending.push_back((exc, Some(me)));
+            t.has_interrupt_state = true;
+        }
+        self.me_mut().state = State::Blocked(Why::Throw(target));
+        true
+    }
+
+    #[inline(always)]
+    fn interrupt(&mut self) -> Option<Interrupt> {
+        if self.threads.is_empty() {
+            return None;
+        }
+        let t = self.threads[self.cur as usize].as_deref_mut()?;
+        if !t.has_interrupt_state {
+            return None;
+        }
+        self.interrupt_slow()
+    }
+
+    #[cold]
+    fn interrupt_slow(&mut self) -> Option<Interrupt> {
+        let me = self.cur;
+        let t = self.me_mut();
+        if let Some(why) = t.marker.take() {
+            t.interrupted = false;
+            t.handoff = 0;
+            t.has_handoff = false;
+            t.has_interrupt_state = !t.pending.is_empty();
+            return Some(if why == Why::Stm {
+                Interrupt::BlockedOnSTM
+            } else {
+                Interrupt::BlockedOnMVar
+            });
+        }
+        let forced = std::mem::take(&mut t.interrupted);
+        if t.pending.is_empty() {
+            t.has_interrupt_state = false;
+            return None;
+        }
+        if !(t.mask == 0 || forced) {
+            return None;
+        }
+        let (exc, from) = t.pending.pop_front()?;
+        t.handoff = 0;
+        t.has_handoff = false;
+        t.has_interrupt_state = !t.pending.is_empty();
+        if let Some(s) = from {
+            self.wake_thrower(s, me);
+        }
+        Some(Interrupt::Exception(exc))
+    }
+
+    fn wake_thrower(&mut self, s: Tid, target: Tid) {
+        if self.thread_ref(s).is_some_and(|t| t.state == State::Blocked(Why::Throw(target))) {
+            self.wake(s, None);
+        }
+    }
+
+    fn status(&self, t: Tid) -> i64 {
+        if self.threads.is_empty() {
+            return if t == 1 { 0 } else { 16 };
+        }
+        match self.thread_ref(t).map(|t| t.state) {
+            None => 16,
+            Some(State::Ready) => 0,
+            Some(State::Blocked(Why::MVar(_))) => 1,
+            Some(State::Blocked(Why::MVarRead(_))) => 14,
+            Some(State::Blocked(Why::Stm)) => 6,
+            Some(State::Blocked(Why::Delay)) => 5,
+            Some(State::Blocked(Why::Throw(_))) => 12,
+            Some(State::Blocked(Why::Foreign)) => 10,
+        }
+    }
+
+    #[inline(always)]
+    fn take_returned(&mut self) {
+        if self.in_foreign == 0 {
+            return;
+        }
+        self.take_returned_slow();
+    }
+
+    #[cold]
+    fn take_returned_slow(&mut self) {
+        let Some(ret) = self.returned.as_ref() else { return };
+        let back: Vec<Tid> = std::mem::take(&mut *ret.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for t in back {
+            self.in_foreign = self.in_foreign.saturating_sub(1);
+            if let Some(th) = self.thread_mut(t) {
+                th.state = State::Ready;
+                self.push_ready(t);
+            }
+        }
+    }
+
+    #[inline]
+    fn wake_due(&mut self) {
+        self.take_returned();
+        if self.sleepers.is_empty() {
+            return;
+        }
+        self.wake_due_slow();
+    }
+
+    #[cold]
+    fn wake_due_slow(&mut self) {
+        let now = Instant::now();
+        let mut due: Vec<(Instant, Tid)> = Vec::new();
+        self.sleepers.retain(|s| {
+            if s.0 <= now {
+                due.push(*s);
+                false
+            } else {
+                true
+            }
+        });
+        due.sort_by_key(|s| s.0);
+        for (_, t) in due {
+            self.wake(t, None);
+        }
+    }
+
+    fn resurrect(&mut self) {
+        let mut found: Vec<(Tid, Why)> = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter_map(|(id, slot)| match slot.as_deref()?.state {
+                State::Blocked(why @ (Why::MVar(_) | Why::MVarRead(_) | Why::Stm)) => Some((id as Tid, why)),
+                _ => None,
+            })
+            .collect();
+        if found.is_empty() {
+            found = self
+                .threads
+                .iter()
+                .enumerate()
+                .filter_map(|(id, slot)| match slot.as_deref()?.state {
+                    State::Blocked(Why::Foreign) => None,
+                    State::Blocked(why) => Some((id as Tid, why)),
+                    State::Ready => None,
+                })
+                .collect();
+        }
+        found.sort_by_key(|(id, _)| (*id == 1, *id));
+        for (id, why) in found {
+            self.unblock(id, why);
+            if let Some(t) = self.thread_mut(id) {
+                t.marker = Some(why);
+                t.has_interrupt_state = true;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn pick_next(&mut self) -> Tid {
+        if self.in_foreign == 0 && self.sleepers.is_empty() {
+            if let Some(t) = self.pop_ready() {
+                self.cur = t;
+                return t;
+            }
+        }
+        let t = self.next_slow();
+        self.cur = t;
+        t
+    }
+
+    #[cold]
+    fn next_slow(&mut self) -> Tid {
+        loop {
+            self.wake_due();
+            if let Some(t) = self.pop_ready() {
+                return t;
+            }
+            if crate::signals::pending() && self.thread_ref(self.cur).is_some() {
+                self.signal_wake = true;
+                return self.cur;
+            }
+            let first = self.sleepers.iter().map(|s| s.0).min();
+            if self.in_foreign > 0 {
+                if let Some(ret) = self.returned.as_ref() {
+                    let (list, cv) = &**ret;
+                    let guard = list.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_empty() {
+                        match first {
+                            Some(t) => {
+                                let wait = t.saturating_duration_since(Instant::now());
+                                drop(cv.wait_timeout(guard, wait));
+                            }
+                            None => {
+                                drop(cv.wait_timeout(guard, Duration::from_millis(10)));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(first) = first {
+                let now = Instant::now();
+                if first > now {
+                    std::thread::sleep((first - now).min(Duration::from_millis(10)));
+                }
+                continue;
+            }
+            self.resurrect();
+            if !self.has_ready() {
+                std::process::exit(1);
+            }
+        }
+    }
+
+    fn finish_pick(&mut self) -> Tid {
+        let me = self.cur;
+        if let Some(mut t) = self.threads.get_mut(me as usize).and_then(Option::take) {
+            self.live_threads -= 1;
+            if let Some(st) = t.stack.take() {
+                self.dead.push(st);
+            }
+            for (_, from) in t.pending {
+                if let Some(f) = from {
+                    self.wake_thrower(f, me);
+                }
+            }
+        }
+        self.pick_next()
+    }
+
+    fn foreign_begin(&mut self, interruptible: bool, os_thread: u64) -> Arc<(Mutex<Vec<Tid>>, Condvar)> {
+        let t = self.me_mut();
+        t.state = State::Blocked(Why::Foreign);
+        t.interruptible = interruptible;
+        t.os_thread = os_thread;
+        self.in_foreign += 1;
+        self.returned
+            .get_or_insert_with(|| Arc::new((Mutex::new(Vec::new()), Condvar::new())))
+            .clone()
+    }
+
+    /// Roots of every suspended thread's context and scheduler-held values, for the collector.
     pub fn roots(&mut self, out: &mut Vec<*mut Word>, mut codes: Option<&mut Vec<Word>>) {
-        for slot in self.slots.iter_mut() {
+        if self.threads.is_empty() && self.inline_waits.is_empty() && self.extra_waits.is_empty() {
+            return;
+        }
+        for slot in self.threads.iter_mut() {
             if let Some(c) = slot.as_deref_mut() {
                 if c.suspended {
                     c.ctx.roots(out, codes.as_deref_mut());
+                }
+                for (v, _) in c.pending.iter_mut() {
+                    out.push(v as *mut Word);
+                }
+                if c.has_handoff {
+                    out.push(&mut c.handoff as *mut Word);
+                }
+            }
+        }
+        for w in self.inline_waits.iter_mut() {
+            if w.tid != 0 && w.kind == WAIT_PUTTER {
+                out.push(&mut w.value as *mut Word);
+            }
+        }
+        for q in self.extra_waits.values_mut() {
+            for w in q.iter_mut() {
+                if w.kind == WAIT_PUTTER {
+                    out.push(&mut w.value as *mut Word);
                 }
             }
         }
@@ -175,7 +950,7 @@ extern "C" fn coro_main(arg: usize) {
     // SAFETY: `fork` made the argument; this coroutine runs with the machine to itself.
     unsafe {
         let Start { mp, id, slot, stack } = *Box::from_raw(arg as *mut Start);
-        (*mp).coros.dead.clear();
+        (*mp).conc.dead.clear();
         {
             let m = &mut *mp;
             let action = std::mem::replace(&mut m.stable[slot], 0);
@@ -200,21 +975,15 @@ extern "C" fn coro_main(arg: usize) {
             m.sp = a - 8;
             m.nargs = 1;
             // A thread killed before it first runs does nothing.
-            if m.sched.interrupt().is_none() {
+            if m.conc.interrupt().is_none() {
                 // An exception the thread does not handle ends it (forkIO's handler reports it).
                 let _ = hsc_enter(mp, action);
             }
         }
         drop(stack);
-        let next = (*mp).sched.finish_pick();
-        // This coroutine is done: its stack goes once the next one runs.
-        let coros = &mut (*mp).coros;
-        if let Some(mut c) = coros.remove(id) {
-            if let Some(st) = c.stack.take() {
-                coros.dead.push(st);
-            }
-        }
-        let to = match coros.slots.get(next as usize).and_then(|o| o.as_deref()) {
+        let conc = &mut (*mp).conc;
+        let next = conc.finish_pick();
+        let to = match conc.thread_ref(next) {
             Some(c) => c.sp,
             None => panic!("internal: thread {next} has no coroutine"),
         };
@@ -232,7 +1001,7 @@ struct Job {
     tid: Tid,
     errno: *mut i32,
     interruptible: bool,
-    returned: std::sync::Arc<(std::sync::Mutex<Vec<Tid>>, std::sync::Condvar)>,
+    returned: Arc<(Mutex<Vec<Tid>>, Condvar)>,
 }
 
 // SAFETY: the words point into the stack of a coroutine blocked until the job is done.
@@ -245,7 +1014,7 @@ struct Worker {
     os_thread: u64,
 }
 
-static WORKERS: std::sync::Mutex<Vec<Worker>> = std::sync::Mutex::new(Vec::new());
+static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
 
 /// An idle worker, or a new one.
 fn worker() -> Option<Worker> {
@@ -281,7 +1050,7 @@ fn new_worker() -> Option<Worker> {
                     crate::signals::set_foreign_wakeup_blocked(true);
                 }
                 // Back in the pool only once the caller is told (an exception thrown to the caller
-                // until then may still signal this OS thread, see `Sched::throw_to`).
+                // until then may still signal this OS thread).
                 let (list, cv) = &*job.returned;
                 list.lock().unwrap_or_else(|e| e.into_inner()).push(job.tid);
                 cv.notify_all();
@@ -296,13 +1065,7 @@ fn new_worker() -> Option<Worker> {
 
 /// In the child of a `fork`: only the running thread exists, and no worker OS thread.
 pub fn after_fork(m: &mut Machine) {
-    m.sched.only_current();
-    let me = m.sched.current() as usize;
-    for (i, slot) in m.coros.slots.iter_mut().enumerate() {
-        if i != me {
-            *slot = None;
-        }
-    }
+    m.conc.only_current();
     WORKERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
@@ -320,7 +1083,7 @@ const FORK_C_STACK: usize = 512 << 20;
 pub const SLICE_MS: u64 = 20;
 
 /// The registers of a thread that waits for its turn.
-pub struct Ctx {
+struct Ctx {
     sp: Word,
     top: Word,
     r1: Word,
@@ -361,7 +1124,7 @@ impl Ctx {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn save_into(&mut self, m: &mut Machine) {
         // The barrier is the running thread's: other threads' stacks are walked whole.
         if m.clean_slot != 0 {
@@ -387,8 +1150,19 @@ impl Ctx {
         } else {
             let k = m.prim_nargs;
             self.args_len = k;
-            if k > 0 {
-                self.args[..k].copy_from_slice(&m.args[..k]);
+            match k {
+                0 => {}
+                1 => self.args[0] = m.args[0],
+                2 => {
+                    self.args[0] = m.args[0];
+                    self.args[1] = m.args[1];
+                }
+                3 => {
+                    self.args[0] = m.args[0];
+                    self.args[1] = m.args[1];
+                    self.args[2] = m.args[2];
+                }
+                _ => self.args[..k].copy_from_slice(&m.args[..k]),
             }
         }
         if !m.stm_log.is_empty() {
@@ -396,7 +1170,7 @@ impl Ctx {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn restore_from(&mut self, m: &mut Machine, tid: Tid) {
         m.sp = self.sp;
         m.top = self.top;
@@ -414,8 +1188,19 @@ impl Ctx {
         m.tid = tid;
         let k = self.args_len;
         m.prim_nargs = k;
-        if k > 0 {
-            m.args[..k].copy_from_slice(&self.args[..k]);
+        match k {
+            0 => {}
+            1 => m.args[0] = self.args[0],
+            2 => {
+                m.args[0] = self.args[0];
+                m.args[1] = self.args[1];
+            }
+            3 => {
+                m.args[0] = self.args[0];
+                m.args[1] = self.args[1];
+                m.args[2] = self.args[2];
+            }
+            _ => m.args[..k].copy_from_slice(&self.args[..k]),
         }
         if !self.saved_args.is_empty() {
             std::mem::swap(&mut m.saved_args, &mut self.saved_args);
@@ -427,7 +1212,7 @@ impl Ctx {
 
     /// The heap pointers of the context, for the collector (and, with `codes`, the code
     /// addresses it can resume at: its frames' return addresses and resume addresses).
-    pub fn roots(&mut self, out: &mut Vec<*mut Word>, codes: Option<&mut Vec<Word>>) {
+    fn roots(&mut self, out: &mut Vec<*mut Word>, codes: Option<&mut Vec<Word>>) {
         if let Some(c) = codes {
             c.push(self.resume);
             c.extend_from_slice(&self.resume_stack);
@@ -455,7 +1240,7 @@ impl Ctx {
 /// Runs a safe foreign call: when other threads exist, on a worker OS thread while this one is
 /// blocked and the others run (errno comes back with the result).
 pub fn foreign_call<R>(m: &mut Machine, interruptible: bool, call: impl FnOnce() -> R) -> R {
-    if !m.sched.multi() {
+    if !m.conc.multi() {
         return call();
     }
     let Some(w) = worker() else { return call() };
@@ -466,12 +1251,12 @@ pub fn foreign_call<R>(m: &mut Machine, interruptible: bool, call: impl FnOnce()
     // SAFETY: the job's words point at `call` and `result`, which live until this thread runs
     // again: it is blocked until the worker has finished with them.
     unsafe {
-        let returned = (*mp).sched.foreign_begin(interruptible, w.os_thread);
+        let returned = (*mp).conc.foreign_begin(interruptible, w.os_thread);
         let job = Job {
             run: run_call_of(&call, &result),
             a: &mut call as *mut _ as usize,
             b: &mut result as *mut _ as usize,
-            tid: (*mp).sched.current(),
+            tid: (*mp).conc.cur,
             errno: &mut errno,
             interruptible,
             returned,
@@ -490,6 +1275,32 @@ fn run_call_of<F: FnOnce() -> R, R>(_: &Option<F>, _: &Option<R>) -> unsafe fn(u
     run_call::<F, R>
 }
 
+/// Swaps from `me` to `next` directly (caller already updated `m.conc.cur = next` and verified
+/// `me != next` and both exist in `m.conc.threads`).
+#[inline(always)]
+unsafe fn swap_coro(mp: *mut Machine, me: Tid, next: Tid) {
+    let (me_coro, to) = {
+        let m = &mut *mp;
+        let to = match m.conc.threads.get(next as usize).and_then(|o| o.as_deref()) {
+            Some(c) => c.sp,
+            None => panic!("internal: thread {next} has no coroutine"),
+        };
+        let me_coro: *mut ThreadCoro = m.conc.threads[me as usize]
+            .as_deref_mut()
+            .expect("internal: current thread has no coroutine");
+        (*me_coro).ctx.save_into(m);
+        (*me_coro).suspended = true;
+        (me_coro, to)
+    };
+    hsc_coro_swap(std::ptr::addr_of_mut!((*me_coro).sp), to);
+    let m = &mut *mp;
+    if !m.conc.dead.is_empty() {
+        m.conc.dead.clear();
+    }
+    (*me_coro).suspended = false;
+    (*me_coro).ctx.restore_from(m, me);
+}
+
 /// Gives the turn to the next thread (the running one has been queued or blocked in the
 /// scheduler) and returns when this one has it again, with its registers back.
 ///
@@ -498,33 +1309,17 @@ fn run_call_of<F: FnOnce() -> R, R>(_: &Option<F>, _: &Option<R>) -> unsafe fn(u
 pub fn switch(mp: *mut Machine) {
     // SAFETY: the caller holds the baton; the machine outlives every thread.
     unsafe {
+        (*mp).conc.ensure_main();
         loop {
             if crate::signals::pending() {
                 start_signal_handlers(&mut *mp);
             }
-            let me = (*mp).sched.current();
-            let next = (*mp).sched.pick_next();
+            let me = (*mp).conc.cur;
+            let next = (*mp).conc.pick_next();
             if next != me {
-                let (me_coro, to) = {
-                    let m = &mut *mp;
-                    let me_coro: *mut Coro = m.coros.get_mut(me);
-                    (*me_coro).ctx.save_into(m);
-                    (*me_coro).suspended = true;
-                    let to = match m.coros.slots.get(next as usize).and_then(|o| o.as_deref()) {
-                        Some(c) => c.sp,
-                        None => panic!("internal: thread {next} has no coroutine"),
-                    };
-                    (me_coro, to)
-                };
-                hsc_coro_swap(std::ptr::addr_of_mut!((*me_coro).sp), to);
-                let m = &mut *mp;
-                if !m.coros.dead.is_empty() {
-                    m.coros.dead.clear();
-                }
-                (*me_coro).suspended = false;
-                (*me_coro).ctx.restore_from(m, me);
+                swap_coro(mp, me, next);
             }
-            if !(*mp).sched.take_signal_wake() {
+            if !std::mem::take(&mut (*mp).conc.signal_wake) {
                 break;
             }
         }
@@ -544,7 +1339,8 @@ pub fn start_signal_handlers(m: &mut Machine) {
 }
 
 /// The exception for what the scheduler tells this thread to raise.
-fn interrupt_value(m: &mut Machine, i: Interrupt<Word>) -> Word {
+#[cold]
+fn interrupt_value(m: &mut Machine, i: Interrupt) -> Word {
     let library = |m: &mut Machine, name: &str, text: &str| {
         if let Some(g) = m.rts_global(name) {
             if let Some(v) = m.force(g) {
@@ -570,8 +1366,9 @@ fn interrupt_value(m: &mut Machine, i: Interrupt<Word>) -> Word {
 }
 
 /// Raises in `exc` what waits for this thread, if anything; answers whether it did.
+#[inline(always)]
 pub fn check(m: &mut Machine) -> bool {
-    match m.sched.interrupt() {
+    match m.conc.interrupt() {
         Some(i) => {
             m.exc = interrupt_value(m, i);
             true
@@ -582,10 +1379,16 @@ pub fn check(m: &mut Machine) -> bool {
 
 /// The preemption point at the start of every primitive: at the end of a time slice another
 /// thread runs. Answers true when an exception for this thread is raised (in `exc`) instead.
+#[inline(always)]
 pub fn safe_point(mp: *mut Machine) -> bool {
     if !PREEMPT.load(Ordering::Relaxed) {
         return false;
     }
+    safe_point_slow(mp)
+}
+
+#[cold]
+fn safe_point_slow(mp: *mut Machine) -> bool {
     // SAFETY: the caller passes the machine; no reference to it is held across `switch`.
     unsafe {
         if (*mp).stm_depth > 0 {
@@ -593,7 +1396,7 @@ pub fn safe_point(mp: *mut Machine) -> bool {
         }
         PREEMPT.store(false, Ordering::Relaxed);
         start_signal_handlers(&mut *mp);
-        if (*mp).sched.preempt() {
+        if (*mp).conc.preempt() {
             switch(mp);
         }
         check(&mut *mp)
@@ -622,7 +1425,7 @@ pub extern "C" fn hsc_blackhole(mp: *mut Machine) -> i32 {
             return 1;
         }
         // SAFETY: as above.
-        unsafe { (*mp).sched.yield_cur() };
+        unsafe { (*mp).conc.yield_cur() };
         switch(mp);
         // SAFETY: as above.
         if check(unsafe { &mut *mp }) {
@@ -634,18 +1437,18 @@ pub extern "C" fn hsc_blackhole(mp: *mut Machine) -> i32 {
 /// Runs `f` on the state token with a masking state, and puts the state back afterwards (an
 /// exception that waited for the thread to unmask is raised at once).
 fn with_mask(m: &mut Machine, state: u8) -> Option<Word> {
-    let old = m.sched.mask();
+    let old = m.conc.mask();
     let f = m.args[0];
     if old == state {
         return m.apply_nested(f, &[0]);
     }
-    m.sched.set_mask(state);
+    m.conc.set_mask(state);
     if state == 0 && check(m) {
-        m.sched.set_mask(old);
+        m.conc.set_mask(old);
         return Some(0);
     }
     let r = m.apply_nested(f, &[0]);
-    m.sched.set_mask(old);
+    m.conc.set_mask(old);
     if old == 0 && r.is_some() && check(m) {
         return Some(0);
     }
@@ -662,7 +1465,7 @@ pub extern "C" fn hsc_mask_restore(mp: *mut Machine) -> i32 {
     let saved = m.stack_load(m.sp + 8) as u8;
     m.sp += 16;
     m.top = 0;
-    m.sched.set_mask(saved);
+    m.conc.set_mask(saved);
     (saved == 0 && check(m)) as i32
 }
 
@@ -670,10 +1473,10 @@ pub extern "C" fn hsc_mask_restore(mp: *mut Machine) -> i32 {
 /// frame takes the catch frame's place and puts the state back when the handler returns; answers
 /// whether it did (the handler's arguments then go below it).
 pub fn mask_for_handler(m: &mut Machine, frame_at: Word) -> bool {
-    if m.sched.mask() != 0 {
+    if m.conc.mask() != 0 {
         return false;
     }
-    m.sched.set_mask(2);
+    m.conc.set_mask(2);
     m.stack_store(frame_at, hsc_mask_ret as usize as Word);
     m.stack_store(frame_at + 8, 0);
     true
@@ -681,7 +1484,7 @@ pub fn mask_for_handler(m: &mut Machine, frame_at: Word) -> bool {
 
 /// The mask frame's saved state, when unwinding passes it.
 pub fn unwind_mask(m: &mut Machine, saved: Word) {
-    m.sched.set_mask(saved as u8);
+    m.conc.set_mask(saved as u8);
 }
 
 /// Starts a Haskell thread: a coroutine that runs when the scheduler gives it the turn.
@@ -690,7 +1493,7 @@ fn fork(m: &mut Machine, action: Word) -> Word {
         m.exc = m.error_value("cannot create a thread");
         return 0;
     };
-    let (id, _, _) = m.sched.spawn();
+    let id = m.conc.next_id;
     // The action waits in the stable table until the thread starts (it is a root there).
     m.stable.push(action);
     let slot = m.stable.len() - 1;
@@ -703,43 +1506,70 @@ fn fork(m: &mut Machine, action: Word) -> Word {
         // SAFETY: the top of the new stack, below its end.
         unsafe { *((sp + 8 * i) as *mut usize) = *w };
     }
-    m.coros.insert(id, Box::new(Coro { sp, stack: Some(stack), ctx: Ctx::empty(), suspended: false }));
+    let spawned = m.conc.spawn(sp, stack);
+    debug_assert_eq!(spawned, id);
     let t = int_value(m, id as i64);
     state_pair(m, t)
 }
 
 /// The key of an `MVar` object (its header's aux).
+#[inline(always)]
 fn key_of(m: &Machine, mv: Word) -> u64 {
     heap::aux_of(m.heap_get(mv, 0)) as u64
+}
+
+/// Takes the contents of a full `MVar` `mv`; the first thread waiting to put, if any, puts.
+#[inline(always)]
+fn take_full_mv(m: &mut Machine, mv: Word, key: u64) -> Word {
+    let v = m.heap_get(mv, 1);
+    m.heap_set(mv + 8, 0);
+    if m.conc.front_kind(key) == WAIT_PUTTER {
+        if let Some(w) = m.conc.pop_waiter(key) {
+            m.heap_write(mv, 1, w.value);
+            m.conc.wake(w.tid, None);
+        }
+    }
+    v
 }
 
 /// Takes the contents of a full `MVar` (argument 0); the first thread waiting to put, if any, puts.
 fn take_full(m: &mut Machine) -> Option<Word> {
     let mv = m.args[0];
-    let v = m.heap_get(mv, 1);
-    if v == 0 {
+    if m.heap_get(mv, 1) == 0 {
         return None;
     }
     let key = key_of(m, mv);
-    m.heap_set(mv + 8, 0);
-    if m.sched.front_kind(key) == Some(WaitKind::Putter) {
-        if let Some(w) = m.sched.pop_waiter(key) {
-            m.heap_write(mv, 1, w.value.unwrap_or(0));
-            m.sched.wake(w.thread, None);
-        }
-    }
-    Some(v)
+    Some(take_full_mv(m, mv, key))
 }
 
 /// Puts into an empty `MVar` `mv`: the waiting readers see the value, the first taker takes it.
-#[inline]
-fn put_empty_mv(m: &mut Machine, mv: Word, v: Word) {
-    let key = key_of(m, mv);
+#[inline(always)]
+fn put_empty_mv(m: &mut Machine, mv: Word, key: u64, v: Word) {
+    let idx = key as usize;
+    if idx < m.conc.inline_waits.len() {
+        let w = &mut m.conc.inline_waits[idx];
+        let tid = w.tid;
+        if tid == 0 {
+            m.heap_write(mv, 1, v);
+            return;
+        }
+        if !w.has_more && w.kind == WAIT_TAKER {
+            w.tid = 0;
+            w.value = 0;
+            m.conc.wake(tid as Tid, Some(v));
+            return;
+        }
+    }
+    put_empty_mv_slow(m, mv, key, v);
+}
+
+#[cold]
+fn put_empty_mv_slow(m: &mut Machine, mv: Word, key: u64, v: Word) {
     loop {
-        match m.sched.pop_waiter(key) {
-            Some(w) if w.kind == WaitKind::Reader => m.sched.wake(w.thread, Some(v)),
+        match m.conc.pop_waiter(key) {
+            Some(w) if w.kind == WAIT_READER => m.conc.wake(w.tid, Some(v)),
             Some(w) => {
-                m.sched.wake(w.thread, Some(v));
+                m.conc.wake(w.tid, Some(v));
                 return;
             }
             None => {
@@ -753,17 +1583,82 @@ fn put_empty_mv(m: &mut Machine, mv: Word, v: Word) {
 /// Puts into an empty `MVar` (argument 0): the waiting readers see the value, the first taker takes it.
 fn put_empty(m: &mut Machine, v: Word) {
     let mv = m.args[0];
-    put_empty_mv(m, mv, v);
+    let key = key_of(m, mv);
+    put_empty_mv(m, mv, key, v);
 }
 
 /// Waits in the queue of the `MVar` with queue key `key`. Answers the value handed over, or None
 /// with the exception raised in `exc`.
 #[inline]
-fn wait_key(mp: *mut Machine, key: u64, kind_: WaitKind, value: Option<Word>) -> Option<Word> {
+fn wait_key(mp: *mut Machine, key: u64, kind_: u8, value: Word) -> Option<Word> {
+    // Fast path for uncontended blocking when another thread is immediately ready (e.g. ping-pong).
+    // SAFETY: machine is owned by the running thread until `swap_coro`.
+    unsafe {
+        let m = &mut *mp;
+        let idx = key as usize;
+        if m.conc.next_ready != 0
+            && m.conc.in_foreign == 0
+            && m.conc.sleepers.is_empty()
+            && idx < INLINE_WAITS
+            && !crate::signals::pending()
+        {
+            let me = m.conc.cur;
+            let me_ok = m
+                .conc
+                .threads
+                .get(me as usize)
+                .and_then(|o| o.as_deref())
+                .is_some_and(|t| !t.has_interrupt_state);
+            if me_ok {
+                if m.conc.inline_waits.len() <= idx {
+                    m.conc.inline_waits.resize(idx + 1, FastWaiter::EMPTY);
+                }
+                let slot = &mut m.conc.inline_waits[idx];
+                if slot.tid == 0 {
+                    *slot = FastWaiter { tid: me as u32, kind: kind_, has_more: false, value };
+                    m.conc.threads[me as usize].as_deref_mut().unwrap().state =
+                        State::Blocked(if kind_ == WAIT_READER {
+                            Why::MVarRead(key)
+                        } else {
+                            Why::MVar(key)
+                        });
+                    let next = m.conc.pop_ready().unwrap();
+                    m.conc.cur = next;
+                    if next != me {
+                        swap_coro(mp, me, next);
+                    }
+                    let m = &mut *mp;
+                    if !m.conc.signal_wake {
+                        let me_ref = m.conc.threads[me as usize].as_deref_mut().unwrap();
+                        if !me_ref.has_interrupt_state {
+                            let v = me_ref.handoff;
+                            me_ref.handoff = 0;
+                            me_ref.has_handoff = false;
+                            return Some(v);
+                        }
+                    } else {
+                        m.conc.signal_wake = false;
+                        start_signal_handlers(m);
+                        switch(mp);
+                    }
+                    let m = &mut *mp;
+                    if check(m) {
+                        return None;
+                    }
+                    return Some(m.conc.take_handoff());
+                }
+            }
+        }
+    }
+    wait_key_slow(mp, key, kind_, value)
+}
+
+#[cold]
+fn wait_key_slow(mp: *mut Machine, key: u64, kind_: u8, value: Word) -> Option<Word> {
     // SAFETY: the reference ends before `switch`.
     let blocked = unsafe {
         let m = &mut *mp;
-        m.sched.enqueue(key, kind_, value, kind_ == WaitKind::Reader)
+        m.conc.enqueue(key, kind_, value, kind_ == WAIT_READER)
     };
     if blocked {
         switch(mp);
@@ -773,12 +1668,12 @@ fn wait_key(mp: *mut Machine, key: u64, kind_: WaitKind, value: Option<Word>) ->
     if check(m) {
         return None;
     }
-    Some(m.sched.take_handoff().unwrap_or(0))
+    Some(m.conc.take_handoff())
 }
 
 /// Waits in the queue of the `MVar` in argument 0. Answers the value handed over, or None with the
 /// exception raised in `exc`.
-fn wait(mp: *mut Machine, kind_: WaitKind, value: Option<Word>) -> Option<Word> {
+fn wait(mp: *mut Machine, kind_: u8, value: Word) -> Option<Word> {
     // SAFETY: reading the queue key before blocking.
     let key = unsafe {
         let m = &*mp;
@@ -796,22 +1691,23 @@ pub extern "C" fn hsc_take_mvar(mp: *mut Machine, mv: Word) -> Word {
     if !PREEMPT.load(Ordering::Relaxed) {
         // SAFETY: machine is owned by the running thread until `wait_key` switches.
         let m = unsafe { &mut *mp };
-        if mv != 0 && heap::kind_of(m.heap_get(mv, 0)) == kind::MVAR {
-            let v = m.heap_get(mv, 1);
-            let key = key_of(m, mv);
-            if v != 0 {
-                m.heap_set(mv + 8, 0);
-                if m.sched.front_kind(key) == Some(WaitKind::Putter) {
-                    if let Some(w) = m.sched.pop_waiter(key) {
-                        m.heap_write(mv, 1, w.value.unwrap_or(0));
-                        m.sched.wake(w.thread, None);
-                    }
+        if mv != 0 {
+            let h = m.heap_get(mv, 0);
+            if heap::kind_of(h) == kind::MVAR {
+                let v = m.heap_get(mv, 1);
+                let key = heap::aux_of(h) as u64;
+                if v != 0 {
+                    return take_full_mv(m, mv, key);
                 }
-                return v;
+                return wait_key(mp, key, WAIT_TAKER, 0).unwrap_or(0);
             }
-            return wait_key(mp, key, WaitKind::Taker, None).unwrap_or(0);
         }
     }
+    hsc_take_mvar_slow(mp, mv)
+}
+
+#[cold]
+fn hsc_take_mvar_slow(mp: *mut Machine, mv: Word) -> Word {
     // Preemption pending or `mv` is a thunk/indirection: root `mv` in `m.args[0]`.
     let (saved0, prev_nargs) = unsafe {
         let m = &mut *mp;
@@ -832,16 +1728,9 @@ pub extern "C" fn hsc_take_mvar(mp: *mut Machine, mv: Word) -> Word {
                 let v = m.heap_get(mv_now, 1);
                 let key = key_of(m, mv_now);
                 if v != 0 {
-                    m.heap_set(mv_now + 8, 0);
-                    if m.sched.front_kind(key) == Some(WaitKind::Putter) {
-                        if let Some(w) = m.sched.pop_waiter(key) {
-                            m.heap_write(mv_now, 1, w.value.unwrap_or(0));
-                            m.sched.wake(w.thread, None);
-                        }
-                    }
-                    v
+                    take_full_mv(m, mv_now, key)
                 } else {
-                    wait_key(mp, key, WaitKind::Taker, None).unwrap_or(0)
+                    wait_key(mp, key, WAIT_TAKER, 0).unwrap_or(0)
                 }
             }
         }
@@ -862,15 +1751,23 @@ pub extern "C" fn hsc_put_mvar(mp: *mut Machine, mv: Word, val: Word) -> Word {
     if !PREEMPT.load(Ordering::Relaxed) {
         // SAFETY: machine is owned by the running thread until `wait_key` switches.
         let m = unsafe { &mut *mp };
-        if mv != 0 && heap::kind_of(m.heap_get(mv, 0)) == kind::MVAR {
-            if m.heap_get(mv, 1) == 0 {
-                put_empty_mv(m, mv, val);
-                return 1;
+        if mv != 0 {
+            let h = m.heap_get(mv, 0);
+            if heap::kind_of(h) == kind::MVAR {
+                let key = heap::aux_of(h) as u64;
+                if m.heap_get(mv, 1) == 0 {
+                    put_empty_mv(m, mv, key, val);
+                    return 1;
+                }
+                return wait_key(mp, key, WAIT_PUTTER, val).is_some() as Word;
             }
-            let key = key_of(m, mv);
-            return wait_key(mp, key, WaitKind::Putter, Some(val)).is_some() as Word;
         }
     }
+    hsc_put_mvar_slow(mp, mv, val)
+}
+
+#[cold]
+fn hsc_put_mvar_slow(mp: *mut Machine, mv: Word, val: Word) -> Word {
     // Preemption pending or `mv` is a thunk/indirection: root `mv` and `val` in `m.args[0..2]`.
     let (saved0, saved1, prev_nargs) = unsafe {
         let m = &mut *mp;
@@ -891,12 +1788,12 @@ pub extern "C" fn hsc_put_mvar(mp: *mut Machine, mv: Word, val: Word) -> Word {
             None => false,
             Some(mv_now) => {
                 let v = m.args[1];
+                let key = key_of(m, mv_now);
                 if m.heap_get(mv_now, 1) == 0 {
-                    put_empty_mv(m, mv_now, v);
+                    put_empty_mv(m, mv_now, key, v);
                     true
                 } else {
-                    let key = key_of(m, mv_now);
-                    wait_key(mp, key, WaitKind::Putter, Some(v)).is_some()
+                    wait_key(mp, key, WAIT_PUTTER, v).is_some()
                 }
             }
         }
@@ -928,7 +1825,7 @@ fn throw_to(mp: *mut Machine) -> Word {
             m.exc = exc;
             return 0;
         }
-        m.sched.throw_to(target, exc) == Thrown::Blocked
+        m.conc.throw_to(target, exc)
     };
     if blocked {
         switch(mp);
@@ -977,7 +1874,7 @@ fn atomically(mp: *mut Machine) -> Option<Word> {
                     let wrote = m.stm_log.len() > mark;
                     m.stm_log.truncate(mark);
                     if wrote {
-                        m.sched.stm_wake_all();
+                        m.conc.stm_wake_all();
                     }
                     return Some(v);
                 }
@@ -989,7 +1886,7 @@ fn atomically(mp: *mut Machine) -> Option<Word> {
                         m.prim_failed = true;
                         return None;
                     }
-                    m.sched.stm_block()
+                    m.conc.stm_block()
                 }
                 None => {
                     rollback(m, mark);
@@ -1049,16 +1946,9 @@ impl ConcOp {
                 let v = m.heap_get(mv, 1);
                 let v = if v != 0 {
                     let key = key_of(m, mv);
-                    m.heap_set(mv + 8, 0);
-                    if m.sched.front_kind(key) == Some(WaitKind::Putter) {
-                        if let Some(w) = m.sched.pop_waiter(key) {
-                            m.heap_write(mv, 1, w.value.unwrap_or(0));
-                            m.sched.wake(w.thread, None);
-                        }
-                    }
-                    v
+                    take_full_mv(m, mv, key)
                 } else {
-                    match wait(mp, WaitKind::Taker, None) {
+                    match wait(mp, WAIT_TAKER, 0) {
                         Some(v) => v,
                         None => return 0,
                     }
@@ -1070,12 +1960,13 @@ impl ConcOp {
             Self::PutMVar => {
                 let Some(mv) = force_mvar(m) else { return 0 };
                 let v = m.args[1];
+                let key = key_of(m, mv);
                 if m.heap_get(mv, 1) != 0 {
-                    if wait(mp, WaitKind::Putter, Some(v)).is_none() {
+                    if wait_key(mp, key, WAIT_PUTTER, v).is_none() {
                         return 0;
                     }
                 } else {
-                    put_empty(m, v);
+                    put_empty_mv(m, mv, key, v);
                 }
                 // SAFETY: this thread has the turn.
                 let m = unsafe { &mut *mp };
@@ -1084,7 +1975,7 @@ impl ConcOp {
             Self::ReadMVar => {
                 let Some(mv) = force_mvar(m) else { return 0 };
                 let v = match m.heap_get(mv, 1) {
-                    0 => match wait(mp, WaitKind::Reader, None) {
+                    0 => match wait(mp, WAIT_READER, 0) {
                         Some(v) => v,
                         None => return 0,
                     },
@@ -1136,7 +2027,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             state_pair(m, t)
         }
         "yield#" => {
-            m.sched.yield_cur();
+            m.conc.yield_cur();
             switch(mp);
             // SAFETY: this thread has the turn again.
             let m = unsafe { &mut *mp };
@@ -1148,7 +2039,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "delay#" => {
             let t = force_arg(m, 0)?;
             let micros = int_of(m, t).max(0) as u64;
-            if m.sched.sleep_cur(micros) {
+            if m.conc.sleep_cur(micros) {
                 switch(mp);
             }
             // SAFETY: this thread has the turn again.
@@ -1169,7 +2060,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 if crate::sched::fd_ready(fd, write) {
                     break;
                 }
-                if m.sched.sleep_cur(1000) {
+                if m.conc.sleep_cur(1000) {
                     switch(mp);
                 }
                 // SAFETY: as above.
@@ -1182,7 +2073,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         }
         "threadStatus#" => {
             let t = force_arg(m, 0)?;
-            let status = m.sched.status(int_of(m, t) as Tid);
+            let status = m.conc.status(int_of(m, t) as Tid);
             m.reserve(16);
             let s = int_value(m, status);
             let z = int_value(m, 0);
@@ -1198,14 +2089,14 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "maskUninterruptible#" => with_mask(m, 1)?,
         "unmaskAsyncExceptions#" => with_mask(m, 0)?,
         "getMaskingState#" => {
-            let state = m.sched.mask() as i64;
+            let state = m.conc.mask() as i64;
             let v = int_value(m, state);
             state_pair(m, v)
         }
 
         // ----- MVar# (the header's aux is the key of its queue in the scheduler) -----
         "newMVar#" => {
-            let key = m.sched.key();
+            let key = m.conc.key();
             let r = m.alloc(2);
             m.heap_set(r, heap::header(kind::MVAR, 1, key as u32));
             m.heap_set(r + 8, 0);
@@ -1215,7 +2106,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             force_arg(m, 0)?;
             let v = match take_full(m) {
                 Some(v) => v,
-                None => match wait(mp, WaitKind::Taker, None) {
+                None => match wait(mp, WAIT_TAKER, 0) {
                     Some(v) => v,
                     None => return Some(0),
                 },
@@ -1228,7 +2119,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "readMVar#" => {
             let mv = force_arg(m, 0)?;
             let v = match m.heap_get(mv, 1) {
-                0 => match wait(mp, WaitKind::Reader, None) {
+                0 => match wait(mp, WAIT_READER, 0) {
                     Some(v) => v,
                     None => return Some(0),
                 },
@@ -1243,7 +2134,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let mv = force_arg(m, 0)?;
             let v = m.args[1];
             if m.heap_get(mv, 1) != 0 {
-                if wait(mp, WaitKind::Putter, Some(v)).is_none() {
+                if wait(mp, WAIT_PUTTER, v).is_none() {
                     return Some(0);
                 }
             } else {
@@ -1355,6 +2246,39 @@ mod tests {
     use crate::signals::{current_mask, with_all_blocked};
 
     #[test]
+    fn fast_waiter_fifo_reader_priority_and_removal() {
+        let mut c = Conc::new();
+        assert_eq!(c.front_kind(1), WAIT_NONE);
+        c.push_waiter(1, 2, WAIT_TAKER, 0, false);
+        c.push_waiter(1, 3, WAIT_TAKER, 0, false);
+        c.push_waiter(1, 4, WAIT_READER, 0, true);
+        assert_eq!(c.front_kind(1), WAIT_READER);
+        let w1 = c.pop_waiter(1).unwrap();
+        assert_eq!((w1.tid, w1.kind), (4, WAIT_READER));
+        c.remove_waiter(1, 2);
+        let w2 = c.pop_waiter(1).unwrap();
+        assert_eq!((w2.tid, w2.kind), (3, WAIT_TAKER));
+        assert!(c.pop_waiter(1).is_none());
+        assert_eq!(c.front_kind(1), WAIT_NONE);
+    }
+
+    #[test]
+    fn fast_runqueue_preserves_fifo() {
+        let mut c = Conc::new();
+        assert_eq!(c.pop_ready(), None);
+        c.push_ready(2);
+        assert_eq!(c.pop_ready(), Some(2));
+        assert_eq!(c.pop_ready(), None);
+        c.push_ready(2);
+        c.push_ready(3);
+        c.push_ready(4);
+        assert_eq!(c.pop_ready(), Some(2));
+        assert_eq!(c.pop_ready(), Some(3));
+        assert_eq!(c.pop_ready(), Some(4));
+        assert_eq!(c.pop_ready(), None);
+    }
+
+    #[test]
     fn foreign_worker_starts_with_blocked_signals() {
         let original = current_mask();
         let blocked = with_all_blocked(|| Ok(current_mask())).unwrap();
@@ -1364,7 +2288,7 @@ mod tests {
         let mut call = Some(current_mask);
         let mut result = None;
         let mut errno = 0;
-        let returned = std::sync::Arc::new((std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new()));
+        let returned = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
         // The job borrows the stack slots until it signals completion below.
         let job = Job {
             run: run_call_of(&call, &result),

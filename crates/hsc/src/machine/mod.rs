@@ -32,7 +32,7 @@ const NURSERY_MIN_WORDS: usize = 1 << 18;
 /// structure), so that it is not copied in small steps; it shrinks back when few survive.
 const NURSERY_MAX_WORDS: usize = 1 << 22;
 /// Entries of the remembered set's buffer at start (it grows when full).
-const REM_WORDS: usize = 1 << 12;
+const REM_WORDS: usize = 1 << 8;
 /// Argument slots of the record (primitive operations take their arguments here).
 pub const ARG_SLOTS: usize = 16;
 
@@ -96,15 +96,13 @@ pub struct Machine {
     /// The tables of the program.
     pub prog: Program,
     /// Constructor name -> id, lazily populated on first non-RTS lookup.
-    pub con_ids: std::collections::HashMap<&'static str, u32>,
+    pub con_ids: Option<std::collections::HashMap<&'static str, u32>>,
     /// Extra roots the runtime keeps (stable pointers and similar), by index.
     pub stable: Vec<Word>,
     /// The weak pointers' states, by the index in a weak object's header (see `prims_misc`).
     pub weaks: Vec<crate::ccall::WeakState>,
-    /// The scheduler of the Haskell threads; the values it holds are roots.
-    pub sched: crate::sched::Sched<Word>,
-    /// The coroutines of the threads that are not running.
-    pub coros: conc::Coros,
+    /// Unified coroutine + thread scheduler (zero heap allocations for single-threaded programs).
+    pub conc: conc::Conc,
     /// Number of active primitive arguments in `args` (saved across coroutine switches).
     pub prim_nargs: usize,
     /// The writes of the running transaction: each variable with its contents before.
@@ -113,25 +111,23 @@ pub struct Machine {
     pub stm_depth: u32,
     /// Set when a nested run failed because of `retry#` rather than an exception.
     pub stm_retry: bool,
-    /// The per-name pointer slots of the RTS (`getOrSet…`), by name.
-    pub named: std::collections::HashMap<String, Word>,
+    /// The per-name pointer slots of the RTS (`getOrSet…`), lazily allocated on first use.
+    pub named: Option<std::collections::HashMap<String, Word>>,
     /// The global closures (the GC roots `globals` points to).
     pub global_vec: Vec<Word>,
     /// The bindings the runtime uses (`NativeTable::rts`), scanned lazily on cold paths.
     pub rts_raw: (*const [u32; 3], usize),
-    /// The program's name, as the runtime reports errors.
-    pub prog_name: String,
+    /// The program's name, lazily computed when reporting errors.
+    pub prog_name: Option<String>,
     /// The bodies of the program in address order, with their names (for diagnostics).
     pub bodies: entry::DiagnosticBodies,
     /// The argument slots of the primitive operations that are waiting on a nested evaluation.
     pub saved_args: Vec<[Word; ARG_SLOTS]>,
     /// Set when a nested evaluation a primitive made raised: the primitive answers the exception.
     pub prim_failed: bool,
-    /// Lazily classified dispatch entry per program-local primitive ID.
+    /// Lazily classified dispatch entry per program-local primitive ID (2 bytes each).
     pub(super) prim_dispatch: Vec<PrimDispatch>,
-    /// The module that ran each ordinary primitive (0 not yet; see `prims::run_ordinary`).
-    pub ordinary_module: Vec<u8>,
-    /// How each C call primitive ran the first time (see `prims::run_ccall`).
+    /// How each C call primitive ran the first time (lazily sized on first C call).
     pub(super) ccall_plans: Vec<prims::CPlan>,
     /// Selector thunks (`code_addr -> (con_id, field_word)`) built lazily on first GC.
     pub selectors: gc::SelectorTable,
@@ -146,6 +142,10 @@ pub struct Machine {
     resv: Word,
     /// HSC_ALLOC_CENSUS: the large objects allocated since the last collection.
     new_large: Vec<Word>,
+    /// Large C stack lazily allocated for thread 1 only when nested runtime recursion gets deep.
+    pub(super) big_cstack: Option<conc::CStack>,
+    /// Whether thread 1 is currently executing on `big_cstack`.
+    pub(super) on_big_cstack: bool,
 }
 
 /// Cached dispatch target for one program-local primitive ID (classified on first call).
@@ -155,7 +155,9 @@ pub(super) enum PrimDispatch {
     Conc(conc::ConcOp),
     Int(prims_num::IntOp),
     Integer(prims_integer::IntegerOp),
-    Ordinary(&'static str),
+    Mem(prims_mem::MemOp),
+    Num(prims_num::NumOp, prims_num::Narrow),
+    Ordinary(u8),
     CCall,
 }
 
@@ -225,10 +227,10 @@ impl Machine {
         let rem_ptr = rem_buf.as_mut_ptr() as Word + 8;
         let rem_end = rem_buf.as_ptr() as Word + (REM_WORDS as Word) * 8;
         let nprims = prog.nprims;
-        let ccall_plans = vec![prims::CPlan::Unknown; nprims];
         // `prims::con_value` takes the runtime's constructors' ids from their position.
+        #[cfg(debug_assertions)]
         for (i, c) in crate::native::RTS_CONS.iter().enumerate() {
-            assert_eq!(
+            debug_assert_eq!(
                 (i < prog.ncons).then(|| prog.con_name(i)),
                 Some(*c),
                 "internal: runtime constructor {c} out of place"
@@ -259,25 +261,23 @@ impl Machine {
             stack: Vec::new(),
             exc: 0,
             prog,
-            con_ids: std::collections::HashMap::new(),
+            con_ids: None,
             stable: vec![0],
             weaks: Vec::new(),
             tid: 1,
-            sched: crate::sched::Sched::new(conc::SLICE_MS),
-            coros: conc::Coros::default(),
+            conc: conc::Conc::new(),
             prim_nargs: 0,
             stm_log: Vec::new(),
             stm_depth: 0,
             stm_retry: false,
-            named: std::collections::HashMap::new(),
+            named: None,
             global_vec: Vec::new(),
             rts_raw: (std::ptr::null(), 0),
-            prog_name: std::env::args().next().and_then(|a| std::path::Path::new(&a).file_name().map(|s| s.to_string_lossy().into_owned())).unwrap_or_else(|| "main".into()),
+            prog_name: None,
             saved_args: Vec::new(),
             prim_failed: false,
             prim_dispatch: vec![PrimDispatch::Unclassified; nprims],
-            ordinary_module: vec![0; nprims],
-            ccall_plans,
+            ccall_plans: Vec::new(),
             selectors: gc::SelectorTable::default(),
             selectors_raw: (std::ptr::null(), 0),
             selectors_loaded: false,
@@ -286,11 +286,23 @@ impl Machine {
             bodies: entry::DiagnosticBodies::default(),
             resv: 0,
             new_large: Vec::new(),
+            big_cstack: None,
+            on_big_cstack: false,
         });
         m.stack = stack;
         m.sp = m.stack.as_mut_ptr() as Word + (STACK_WORDS as Word) * 8;
         set_current(&mut *m);
         m
+    }
+
+    /// Lazily resolves the executable's basename for runtime error messages.
+    pub fn prog_name(&mut self) -> &str {
+        self.prog_name.get_or_insert_with(|| {
+            std::env::args()
+                .next()
+                .and_then(|a| std::path::Path::new(&a).file_name().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| "main".into())
+        })
     }
 
     /// Classifies primitive `id` on first use and caches its dispatch target.
@@ -303,10 +315,12 @@ impl Machine {
             PrimDispatch::Int(op)
         } else if let Some(op) = prims_integer::IntegerOp::classify(name) {
             PrimDispatch::Integer(op)
-        } else if let Some(ord) = prims::ordinary_name(name) {
-            PrimDispatch::Ordinary(ord)
-        } else if crate::ccall::parse(name).is_none() {
-            PrimDispatch::Ordinary(name)
+        } else if let Some(op) = prims_mem::MemOp::classify(name) {
+            PrimDispatch::Mem(op)
+        } else if let Some((op, narrow)) = prims_num::NumOp::classify(name) {
+            PrimDispatch::Num(op, narrow)
+        } else if prims::ordinary_name(name).is_some() || crate::ccall::parse(name).is_none() {
+            PrimDispatch::Ordinary(0)
         } else {
             PrimDispatch::CCall
         };
@@ -316,13 +330,15 @@ impl Machine {
 
     /// Lazily resolves a non-RTS constructor name to its program ID.
     pub fn lookup_con_id(&mut self, name: &str) -> Option<u32> {
-        if self.con_ids.is_empty() && self.prog.ncons > 0 {
-            self.con_ids.reserve(self.prog.ncons);
-            for i in 0..self.prog.ncons {
-                self.con_ids.insert(self.prog.con_name(i), i as u32);
+        let ncons = self.prog.ncons;
+        let map = self.con_ids.get_or_insert_with(|| {
+            let mut m = std::collections::HashMap::with_capacity(ncons);
+            for i in 0..ncons {
+                m.insert(self.prog.con_name(i), i as u32);
             }
-        }
-        self.con_ids.get(name).copied()
+            m
+        });
+        map.get(name).copied()
     }
 
     /// Allocates `words` words without collecting (the heap has room at start-up).
@@ -586,10 +602,11 @@ impl Machine {
             locs.push(t as *mut Word);
             locs.push(v as *mut Word);
         }
-        self.coros.roots(&mut locs, cafs.then_some(&mut codes));
-        self.sched.roots(&mut |v: &mut Word| locs.push(v as *mut Word));
-        for v in self.named.values_mut() {
-            locs.push(v as *mut Word);
+        self.conc.roots(&mut locs, cafs.then_some(&mut codes));
+        if let Some(named) = self.named.as_mut() {
+            for v in named.values_mut() {
+                locs.push(v as *mut Word);
+            }
         }
         // In a generational heap, the frames below the barrier (`clean_slot`) are not walked.
         // After the collection, the barrier moves up to the first of the places the walk found

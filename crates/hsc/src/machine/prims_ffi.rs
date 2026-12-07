@@ -88,11 +88,21 @@ pub(super) fn raw(bytes: Word, off: i64) -> *mut u8 {
     (bytes as i64 + 8 + off) as *mut u8
 }
 
+#[inline(always)]
+fn force_fast(m: &mut Machine, k: usize) -> Option<Word> {
+    let v = m.args[k];
+    if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+        force_arg(m, k)
+    } else {
+        Some(v)
+    }
+}
+
 /// An `Addr#` object for a position: in the byte array of one of the arguments when it points into
 /// it (so that it follows the array when the collector moves it), else a raw address.
-fn addr_result(m: &mut Machine, p: *mut u8, candidates: &[usize]) -> Word {
+fn addr_result(m: &mut Machine, p: *mut u8, candidates: std::ops::Range<usize>) -> Word {
     let mut base_off: (Word, i64) = (0, p as i64);
-    for &k in candidates {
+    for k in candidates {
         let Some((b, _)) = addr_arg(m, k) else { continue };
         if b == 0 {
             continue;
@@ -121,7 +131,7 @@ fn ret_int(m: &mut Machine, n: i64) -> Word {
 /// The answer of an address import: the symbol's address, as a C call would answer a pointer.
 pub fn address_value(m: &mut Machine, a: u64) -> Word {
     m.reserve(8);
-    let v = addr_result(m, a as *mut u8, &[]);
+    let v = addr_result(m, a as *mut u8, 0..0);
     state_pair(m, v)
 }
 
@@ -131,7 +141,7 @@ pub fn generic(m: &mut Machine, f: *mut std::ffi::c_void, sig: &str, ret: char, 
 
 /// A `foreign import ccall "dynamic"` call: argument 0 is the `FunPtr`, and the rest are C args.
 pub fn generic_dynamic(m: &mut Machine, sig: &str, ret: char, safe: bool, interruptible: bool) -> Option<Word> {
-    let v = force_arg(m, 0)?;
+    let v = force_fast(m, 0)?;
     let v = unbox(m, v)?;
     let f = match heap::kind_of(m.heap_get(v, 0)) {
         kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as *mut std::ffi::c_void,
@@ -160,14 +170,13 @@ fn generic_call_at(
     // integer and 8 floating arguments at most).
     let (mut ints, mut ni) = ([0u64; 20], 0usize);
     let (mut floats, mut nf) = ([0f64; 8], 0usize);
-    let mut nargs = 0;
-    for (k, class) in sig.chars().enumerate() {
-        nargs = k + 1;
-        let v = force_arg(m, arg_offset + k)?;
+    let nargs = sig.len();
+    for (k, class) in sig.bytes().enumerate() {
+        let v = force_fast(m, arg_offset + k)?;
         let v = unbox(m, v)?;
         let h = m.heap_get(v, 0);
         match class {
-            'd' | 'f' => {
+            b'd' | b'f' => {
                 let x = if heap::kind_of(h) == kind::DOUBLE
                     || (heap::kind_of(h) == kind::CON && heap::size_of(h) == 1 && heap::raw_captures_of(h) == 1)
                 {
@@ -176,19 +185,19 @@ fn generic_call_at(
                     m.heap_get(v, 1) as i64 as f64
                 };
                 if nf < floats.len() {
-                    floats[nf] = if class == 'f' { crate::ccall::float_arg(x) } else { x };
+                    floats[nf] = if class == b'f' { crate::ccall::float_arg(x) } else { x };
                     nf += 1;
                 }
             }
             _ => {
                 let w = match heap::kind_of(h) {
-                kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as u64,
-                kind::BYTES => v + 8,
-                kind::CON if heap::raw_captures_of(h) == 0 => {
-                    // Bool: True is the second constructor.
-                    (m.con_name(v) == "GHC.Types.True") as u64
-                }
-                _ => m.heap_get(v, 1),
+                    kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as u64,
+                    kind::BYTES => v + 8,
+                    kind::CON if heap::raw_captures_of(h) == 0 => {
+                        // Bool: True is `CON_TRUE` in `RTS_CONS`.
+                        (heap::aux_of(h) == super::prims::CON_TRUE) as u64
+                    }
+                    _ => m.heap_get(v, 1),
                 };
                 if ni < ints.len() {
                     ints[ni] = w;
@@ -217,10 +226,7 @@ fn generic_call_at(
         (crate::ccall::Answer::Double(d), _) => super::prims_num::double_value(m, d),
         // A pointer answered into one of the arrays passed keeps that array (it moves with the
         // collector).
-        (crate::ccall::Answer::Int(p), 'p') => {
-            let pointer_args: Vec<usize> = (arg_offset..arg_offset + nargs).collect();
-            addr_result(m, p as *mut u8, &pointer_args)
-        }
+        (crate::ccall::Answer::Int(p), 'p') => addr_result(m, p as *mut u8, arg_offset..arg_offset + nargs),
         (crate::ccall::Answer::Int(i), _) => int_value(m, i),
     };
     Some(state_pair(m, value))
@@ -444,7 +450,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             // SAFETY: the library passes valid buffers of at least `n` bytes; `copy` allows overlap.
             unsafe { std::ptr::copy(s, d, n) };
             m.reserve(8);
-            let r = addr_result(m, d, &[0]);
+            let r = addr_result(m, d, 0..1);
             state_pair(m, r)
         }
         "memset" => {
@@ -455,7 +461,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             // SAFETY: as above.
             unsafe { std::ptr::write_bytes(d, c, n) };
             m.reserve(8);
-            let r = addr_result(m, d, &[0]);
+            let r = addr_result(m, d, 0..1);
             state_pair(m, r)
         }
         "memcmp" => {
@@ -481,8 +487,8 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             m.reserve(8);
             let r = match found {
                 // SAFETY: the position is inside the buffer.
-                Some(i) => addr_result(m, unsafe { p.add(i) }, &[0]),
-                None => addr_result(m, std::ptr::null_mut(), &[]),
+                Some(i) => addr_result(m, unsafe { p.add(i) }, 0..1),
+                None => addr_result(m, std::ptr::null_mut(), 0..0),
             };
             state_pair(m, r)
         }
@@ -588,7 +594,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let (mb, mo) = addr_arg(m, 1)?;
             let fmt = c_string(raw(fb, fo));
             let msg = c_string(raw(mb, mo));
-            let prog = m.prog_name.clone();
+            let prog = m.prog_name().to_owned();
             eprintln!("{}: {}", prog, fmt.replacen("%s", &msg, 1));
             let u = unit(m);
             state_pair(m, u)
@@ -612,9 +618,10 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             // typechecker boxes again by the declared result type.
             let v = force_arg(m, 0)?;
             let given = unbox(m, v)?;
-            let stored = m.named.get(name).copied().unwrap_or(0);
+            let named = m.named.get_or_insert_with(std::collections::HashMap::new);
+            let stored = named.get(name).copied().unwrap_or(0);
             let result = if stored == 0 {
-                m.named.insert(name.to_string(), given);
+                named.insert(name.to_string(), given);
                 given
             } else {
                 stored
