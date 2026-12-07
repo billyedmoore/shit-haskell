@@ -304,8 +304,10 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         })(),
         "hs_free_stable_ptr" => {
             let i = int_of(rt, &args[0]).unwrap_or(0);
-            if let Some(slot) = rt.stable.borrow_mut().get_mut(i as usize) {
-                *slot = None;
+            if i > 0 {
+                if let Some(slot) = rt.stable.borrow_mut().get_mut(i as usize) {
+                    *slot = None;
+                }
             }
             Ok(io_result_of(unit_value()))
         }
@@ -568,6 +570,10 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         })(),
         // A ThreadId# is the thread's number.
         "rts_getThreadId" => int_of(rt, &args[0]).and_then(ret_int),
+        "eq_thread" => (|| {
+            let (a, b) = (int_of(rt, &args[0])?, int_of(rt, &args[1])?);
+            ret_int(i64::from(a == b))
+        })(),
         "cmp_thread" => (|| {
             let (a, b) = (int_of(rt, &args[0])?, int_of(rt, &args[1])?);
             ret_int(a.cmp(&b) as i64)
@@ -580,12 +586,18 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         | "isFloatDenormalized" | "isDoubleNegativeZero" | "isFloatNegativeZero" | "isDoubleFinite"
         | "isFloatFinite" => (|| {
             let d = super::prims::double_of(rt, &args[0])?;
+            let f = d as f32;
             let r = match name {
-                "isDoubleNaN" | "isFloatNaN" => d.is_nan(),
-                "isDoubleInfinite" | "isFloatInfinite" => d.is_infinite(),
-                "isDoubleDenormalized" | "isFloatDenormalized" => d.is_subnormal(),
-                "isDoubleNegativeZero" | "isFloatNegativeZero" => d == 0.0 && d.is_sign_negative(),
-                _ => d.is_finite(),
+                "isDoubleNaN" => d.is_nan(),
+                "isFloatNaN" => f.is_nan(),
+                "isDoubleInfinite" => d.is_infinite(),
+                "isFloatInfinite" => f.is_infinite(),
+                "isDoubleDenormalized" => d.is_subnormal(),
+                "isFloatDenormalized" => f.is_subnormal(),
+                "isDoubleNegativeZero" => d == 0.0 && d.is_sign_negative(),
+                "isFloatNegativeZero" => f == 0.0 && f.is_sign_negative(),
+                "isDoubleFinite" => d.is_finite(),
+                _ => f.is_finite(),
             };
             ret_int(i64::from(r))
         })(),
@@ -609,8 +621,8 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         }
         // forkProcess(stable): the child runs the IO action, flushes the standard handles and exits.
         "forkProcess" => (|| {
-            let idx = int_of(rt, &args[0])? as usize;
-            let action = rt.stable.borrow().get(idx).cloned().flatten();
+            let idx = int_of(rt, &args[0]).unwrap_or(0) as usize;
+            let action = if idx == 0 { None } else { rt.stable.borrow().get(idx).cloned().flatten() };
             // SAFETY: fork has no arguments; the child continues on this thread alone.
             let pid = unsafe { fork() };
             if pid == 0 {

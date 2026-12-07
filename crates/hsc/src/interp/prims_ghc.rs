@@ -33,13 +33,25 @@ fn run_io(rt: &Runtime, io: &Cell, state: &Cell) -> RR {
     rt.apply(f, state.clone())
 }
 
-/// The `ErrorCall` exception for a runtime error message, built by the library's own function.
+/// The exception value for a runtime failure, built by the library's own function.
 fn error_call(rt: &Runtime, msg: &str) -> Option<Value> {
     // A computation that depends on itself is NonTermination, as in GHC.
     if msg == "<<loop>>" {
         if let Some(c) = rt.global("GHC.Internal.Control.Exception.Base.nonTerminationException") {
             if let Ok(v) = rt.force(&c) {
                 return Some(v);
+            }
+        }
+    }
+    if let Some((fn_name, arg)) = crate::native::fail_exception_call(msg) {
+        if let Some(f) = rt.global(fn_name) {
+            if let Ok(f) = rt.force(&f) {
+                let mut bytes = arg.into_bytes();
+                bytes.push(0);
+                let addr = Value::Addr(std::rc::Rc::new(std::cell::RefCell::new(bytes)), 0);
+                if let Err(RtError::Thrown(v)) = rt.apply(f, cell_of(addr)) {
+                    return Some(v);
+                }
             }
         }
     }
@@ -667,6 +679,32 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             Ok(_) => Err(RtError::Fail("internal: writeMutVar# of a non-reference".into())),
             Err(e) => Err(e),
         },
+        "casMutVar#" => match rt.force(&args[0]) {
+            Ok(Value::Ref(r)) => {
+                let cur: Cell = r.borrow().clone();
+                let same = Rc::ptr_eq(&cur, &args[1])
+                    || match (&*cur.borrow(), &*args[1].borrow()) {
+                        (Thunk::Done(Value::Con(a)), Thunk::Done(Value::Con(b))) => Rc::ptr_eq(a, b),
+                        (Thunk::Done(Value::Fun(a)), Thunk::Done(Value::Fun(b))) => Rc::ptr_eq(a, b),
+                        (Thunk::Done(Value::Ref(a)), Thunk::Done(Value::Ref(b))) => Rc::ptr_eq(a, b),
+                        (Thunk::Done(Value::Vec(a)), Thunk::Done(Value::Vec(b))) => Rc::ptr_eq(a, b),
+                        (Thunk::Done(Value::Bytes(a)), Thunk::Done(Value::Bytes(b))) => Rc::ptr_eq(&a.data, &b.data),
+                        _ => false,
+                    };
+                let (flag, out) = if same {
+                    *r.borrow_mut() = args[2].clone();
+                    (0, args[2].clone())
+                } else {
+                    (1, cur)
+                };
+                Ok(Value::Con(Rc::new(ConVal {
+                    name: "Builtin.(,,)",
+                    args: vec![unit_cell(), new_cell(Thunk::Done(Value::Int(flag))), out],
+                })))
+            }
+            Ok(_) => Err(RtError::Fail("internal: casMutVar# of a non-reference".into())),
+            Err(e) => Err(e),
+        },
 
         // ----- Array# / MutableArray# -----
         "newArray#" => rt.force(&args[0]).and_then(|n| {
@@ -705,7 +743,55 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "keepAlive#" => rt.force(&args[2]).and_then(|k| rt.apply(k, args[1].clone())),
         "raise#" => rt.force(&args[0]).and_then(|e| Err(RtError::Thrown(e))),
         "raiseIO#" => rt.force(&args[0]).and_then(|e| Err(RtError::Thrown(e))),
+        "raiseUnderflow#" | "raiseOverflow#" | "raiseDivZero#" => {
+            let global = match name {
+                "raiseUnderflow#" => "GHC.Internal.Exception.Type.underflowException",
+                "raiseOverflow#" => "GHC.Internal.Exception.Type.overflowException",
+                _ => "GHC.Internal.Exception.Type.divZeroException",
+            };
+            match rt.global(global) {
+                Some(g) => rt.force(&g).and_then(|e| Err(RtError::Thrown(e))),
+                None => Err(RtError::Fail(name.into())),
+            }
+        }
         "catch#" => catch_prim(rt, args),
+        "par#" => Ok(Value::Int(1)),
+        "spark#" => Ok(pair_cells_value(unit_cell(), args[0].clone())),
+        "numSparks#" => state_result(Value::Int(0)),
+        "getSpark#" => Ok(con_value("Builtin.(,,)", vec![unit_value(), Value::Int(0), unit_value()])),
+        "uncheckedShiftRLInt8#" | "uncheckedShiftRLInt16#" | "uncheckedShiftRLInt32#" => (|| {
+            let a = int(rt, &args[0])?;
+            let s = int(rt, &args[1])? as u32;
+            let res = match name {
+                "uncheckedShiftRLInt8#" => {
+                    if s >= 8 { 0 } else { ((a as u8) >> s) as i8 as i64 }
+                }
+                "uncheckedShiftRLInt16#" => {
+                    if s >= 16 { 0 } else { ((a as u16) >> s) as i16 as i64 }
+                }
+                _ => {
+                    if s >= 32 { 0 } else { ((a as u32) >> s) as i32 as i64 }
+                }
+            };
+            Ok(Value::Int(res))
+        })(),
+        "fmaddFloat#" | "fmsubFloat#" | "fnmaddFloat#" | "fnmsubFloat#"
+        | "fmaddDouble#" | "fmsubDouble#" | "fnmaddDouble#" | "fnmsubDouble#" => (|| {
+            let a = super::prims::double_of(rt, &args[0])?;
+            let b = super::prims::double_of(rt, &args[1])?;
+            let c = super::prims::double_of(rt, &args[2])?;
+            let res = match name {
+                "fmaddFloat#" => (a as f32).mul_add(b as f32, c as f32) as f64,
+                "fmsubFloat#" => (a as f32).mul_add(b as f32, -(c as f32)) as f64,
+                "fnmaddFloat#" => (-(a as f32)).mul_add(b as f32, c as f32) as f64,
+                "fnmsubFloat#" => (-(a as f32)).mul_add(b as f32, -(c as f32)) as f64,
+                "fmaddDouble#" => a.mul_add(b, c),
+                "fmsubDouble#" => a.mul_add(b, -c),
+                "fnmaddDouble#" => (-a).mul_add(b, c),
+                _ => (-a).mul_add(b, -c),
+            };
+            Ok(Value::Double(res))
+        })(),
 
         // ----- byte arrays (the element accessors are in prims.rs) -----
         "newAlignedPinnedByteArray#" | "newByteArray#" | "newPinnedByteArray#" => match rt.force(&args[0]) {
@@ -875,21 +961,28 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             Ok(state_result_value(Value::Int(added)))
         })(),
 
-        // ----- stable pointers: an index into the runtime's table -----
+        // ----- stable pointers: an index into the runtime's table (slot 0 reserved for NULL) -----
         "makeStablePtr#" => {
             let mut table = rt.stable.borrow_mut();
+            if table.is_empty() {
+                table.push(None);
+            }
             table.push(Some(args[0].clone()));
             state_result(Value::Int(table.len() as i64 - 1))
         }
         "deRefStablePtr#" => (|| {
-            let i = int(rt, &args[0])?;
-            let cell = rt.stable.borrow().get(i as usize).cloned().flatten();
+            let i = stable_index(rt, &args[0])?;
+            let cell = if i <= 0 {
+                None
+            } else {
+                rt.stable.borrow().get(i as usize).cloned().flatten()
+            };
             match cell {
-                Some(c) => state_result(rt.force(&c)?),
+                Some(c) => Ok(pair_cells_value(unit_cell(), c)),
                 None => Err(RtError::Fail("internal: dereferenced a freed stable pointer".into())),
             }
         })(),
-        "eqStablePtr#" => match (int(rt, &args[0]), int(rt, &args[1])) {
+        "eqStablePtr#" => match (stable_index(rt, &args[0]), stable_index(rt, &args[1])) {
             (Ok(x), Ok(y)) => Ok(b(x == y)),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
@@ -912,6 +1005,14 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         _ => return None,
     };
     Some(r)
+}
+
+fn stable_index(rt: &Runtime, c: &Cell) -> Result<i64, RtError> {
+    match rt.force(c)? {
+        Value::Int(i) => Ok(i),
+        Value::Addr(b, o) if b.borrow().is_empty() => Ok(o as i64),
+        _ => Err(RtError::Fail("internal: expected a StablePtr#".into())),
+    }
 }
 
 /// The bytes of a byte array argument (or an address's buffer) as a shared buffer and an offset.

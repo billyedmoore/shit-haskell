@@ -171,6 +171,10 @@ fn generic_call_at(
     let (mut ints, mut ni) = ([0u64; 20], 0usize);
     let (mut floats, mut nf) = ([0f64; 8], 0usize);
     let nargs = sig.len();
+    if arg_offset + nargs > m.args.len() {
+        m.exc = m.error_value("FFI call exceeds maximum supported argument count");
+        return Some(0);
+    }
     for (k, class) in sig.bytes().enumerate() {
         let v = force_fast(m, arg_offset + k)?;
         let v = unbox(m, v)?;
@@ -334,8 +338,10 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         // forkProcess(stable): the child runs the IO action, flushes the standard handles and exits;
         // the parent answers the child's process id.
         "forkProcess" => {
-            let idx = int_arg(m, 0)? as usize;
-            let action = m.stable.get(idx).copied().unwrap_or(0);
+            let v = force_arg(m, 0)?;
+            let v = unbox(m, v)?;
+            let idx = super::prims_misc::stable_ptr_index(m, v);
+            let action = if idx == 0 { 0 } else { m.stable.get(idx).copied().unwrap_or(0) };
             // SAFETY: fork has no arguments; the child continues on this thread alone.
             let pid = unsafe { fork() };
             if pid == 0 {
@@ -511,12 +517,17 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let t = int_arg(m, 0)?;
             ret_int(m, t)
         }
+        "eq_thread" => {
+            let (a, b) = (int_arg(m, 0)?, int_arg(m, 1)?);
+            ret_int(m, i64::from(a == b))
+        }
         "cmp_thread" => {
             let (a, b) = (int_arg(m, 0)?, int_arg(m, 1)?);
             ret_int(m, a.cmp(&b) as i64)
         }
         "localeEncoding" => {
             // The locale's codeset name, as a C string.
+            m.reserve(16);
             let bytes = super::prims::bytes_object(m, b"UTF-8");
             let a = m.alloc(3);
             m.heap_set(a, heap::header(kind::ADDR, 2, 0));
@@ -580,12 +591,18 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         | "isFloatFinite" => {
             let v = force_arg(m, 0)?;
             let x = f64::from_bits(m.heap_get(v, 1));
+            let f = x as f32;
             let r = match name {
-                "isDoubleNaN" | "isFloatNaN" => x.is_nan(),
-                "isDoubleInfinite" | "isFloatInfinite" => x.is_infinite(),
-                "isDoubleDenormalized" | "isFloatDenormalized" => x.is_subnormal(),
-                "isDoubleNegativeZero" | "isFloatNegativeZero" => x == 0.0 && x.is_sign_negative(),
-                _ => x.is_finite(),
+                "isDoubleNaN" => x.is_nan(),
+                "isFloatNaN" => f.is_nan(),
+                "isDoubleInfinite" => x.is_infinite(),
+                "isFloatInfinite" => f.is_infinite(),
+                "isDoubleDenormalized" => x.is_subnormal(),
+                "isFloatDenormalized" => f.is_subnormal(),
+                "isDoubleNegativeZero" => x == 0.0 && x.is_sign_negative(),
+                "isFloatNegativeZero" => f == 0.0 && f.is_sign_negative(),
+                "isDoubleFinite" => x.is_finite(),
+                _ => f.is_finite(),
             };
             ret_int(m, r as i64)
         }
@@ -606,9 +623,13 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             std::process::exit(status);
         }
         "hs_free_stable_ptr" => {
-            let i = int_arg(m, 0)? as usize;
-            if let Some(s) = m.stable.get_mut(i) {
-                *s = 0;
+            let v = force_arg(m, 0)?;
+            let v = unbox(m, v)?;
+            let i = super::prims_misc::stable_ptr_index(m, v);
+            if i != 0 {
+                if let Some(s) = m.stable.get_mut(i) {
+                    *s = 0;
+                }
             }
             let u = unit(m);
             state_pair(m, u)
