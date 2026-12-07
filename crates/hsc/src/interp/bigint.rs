@@ -392,25 +392,54 @@ impl BigInt {
         r
     }
 
-    /// Nearest double, by way of the top 64 significant bits.
-    pub fn to_f64(&self) -> f64 {
+    /// Nearest IEEE-754 `f64` to `self * 2^exp`, rounded once (to nearest, ties to even).
+    pub fn encode_f64(&self, exp: i64) -> f64 {
         let bits = bit_len(&self.mag);
-        let v = if bits <= 64 {
-            let lo = *self.mag.first().unwrap_or(&0) as u64;
-            let hi = *self.mag.get(1).unwrap_or(&0) as u64;
-            (lo | (hi << 32)) as f64
-        } else {
-            let shift = bits - 64;
-            let top = shl_mag_right(&self.mag, shift);
-            let lo = *top.first().unwrap_or(&0) as u64;
-            let hi = *top.get(1).unwrap_or(&0) as u64;
-            ((lo | (hi << 32)) as f64) * 2f64.powi(shift as i32)
-        };
-        if self.neg {
-            -v
-        } else {
-            v
+        if bits == 0 {
+            return 0.0;
         }
+        let sign: u64 = if self.neg { 1u64 << 63 } else { 0 };
+        let msb_exp: i128 = (bits as i128 - 1) + (exp as i128);
+        if msb_exp > 1023 {
+            return f64::from_bits(sign | f64::INFINITY.to_bits());
+        }
+        if msb_exp < -1075 {
+            return f64::from_bits(sign);
+        }
+        let is_normal = msb_exp >= -1022;
+        let prec: usize = if is_normal { 53 } else { (msb_exp + 1075) as usize };
+        let keep_shift: i128 = (bits as i128) - (prec as i128);
+        let mut mant: u64 = if keep_shift <= 0 {
+            let lo = self.mag[0] as u64;
+            let hi = self.mag.get(1).copied().unwrap_or(0) as u64;
+            (lo | (hi << 32)) << ((-keep_shift) as u32)
+        } else {
+            let shift = keep_shift as usize;
+            let kept = extract_top_u64(&self.mag, shift);
+            let guard = bit_at(&self.mag, shift - 1);
+            let sticky = any_low_bits(&self.mag, shift - 1);
+            let round_up = guard && (sticky || (kept & 1) != 0);
+            kept + u64::from(round_up)
+        };
+        if is_normal {
+            let mut biased = (msb_exp + 1023) as u64;
+            if mant == (1u64 << 53) {
+                mant >>= 1;
+                biased += 1;
+            }
+            if biased >= 0x7ff {
+                return f64::from_bits(sign | f64::INFINITY.to_bits());
+            }
+            f64::from_bits(sign | (biased << 52) | (mant & ((1u64 << 52) - 1)))
+        } else {
+            // Subnormal (0..2^52 - 1), or carried up to 2^52 which is the smallest normal.
+            f64::from_bits(sign | mant)
+        }
+    }
+
+    /// Nearest IEEE-754 `f64`, rounded once (to nearest, ties to even).
+    pub fn to_f64(&self) -> f64 {
+        self.encode_f64(0)
     }
 
     pub fn cmp_value(&self, o: &BigInt) -> Ordering {
@@ -420,6 +449,45 @@ impl BigInt {
             (false, false) => cmp_mag(&self.mag, &o.mag),
             (true, true) => cmp_mag(&o.mag, &self.mag),
         }
+    }
+}
+
+/// Whether bit `k` (0-indexed from LSB) of magnitude `a` is set.
+#[inline]
+fn bit_at(a: &[u32], k: usize) -> bool {
+    let limb = k / 32;
+    let bit = k % 32;
+    (a.get(limb).copied().unwrap_or(0) >> bit) & 1 != 0
+}
+
+/// Whether any bit strictly below index `n` (i.e. bits `0..n`) of magnitude `a` is nonzero.
+fn any_low_bits(a: &[u32], n: usize) -> bool {
+    let full = n / 32;
+    let rem = n % 32;
+    if a.iter().take(full).any(|&l| l != 0) {
+        return true;
+    }
+    if rem > 0 {
+        if let Some(&limb) = a.get(full) {
+            if limb & ((1u32 << rem) - 1) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Extracts `a >> shift` as a `u64`, assuming `bit_len(a) - shift <= 64`.
+fn extract_top_u64(a: &[u32], shift: usize) -> u64 {
+    let limb = shift / 32;
+    let bit = shift % 32;
+    let l0 = a.get(limb).copied().unwrap_or(0) as u64;
+    let l1 = a.get(limb + 1).copied().unwrap_or(0) as u64;
+    if bit == 0 {
+        l0 | (l1 << 32)
+    } else {
+        let l2 = a.get(limb + 2).copied().unwrap_or(0) as u64;
+        (l0 >> bit) | (l1 << (32 - bit)) | (l2 << (64 - bit))
     }
 }
 
@@ -492,8 +560,18 @@ pub fn bitwise(a: &BigInt, b: &BigInt, op: fn(u32, u32) -> u32) -> BigInt {
 
 /// Arithmetic shift right: floor division by 2^n.
 pub fn shift_right(a: &BigInt, n: usize) -> BigInt {
-    let divisor = shift_left(&BigInt::from_i64(1), n);
-    a.div_mod(&divisor).0
+    if n == 0 || a.mag.is_empty() {
+        return a.clone();
+    }
+    let bits = bit_len(&a.mag);
+    if n >= bits {
+        return if a.neg { BigInt::from_i64(-1) } else { BigInt::zero() };
+    }
+    let mut q = shl_mag_right(&a.mag, n);
+    if a.neg && any_low_bits(&a.mag, n) {
+        q = add_mag(&q, &[1]);
+    }
+    BigInt::from_parts(a.neg, q)
 }
 
 /// The number of bits of the magnitude (0 for zero).
@@ -525,9 +603,18 @@ pub fn popcount(a: &BigInt) -> i64 {
 
 /// Whether bit `n` of the two's-complement value is set.
 pub fn test_bit(a: &BigInt, n: usize) -> bool {
-    let len = (n / 32 + 1).max(a.mag.len()) + 1;
-    let limbs = twos(a, len);
-    limbs[n / 32] & (1 << (n % 32)) != 0
+    let limb = n / 32;
+    if limb >= a.mag.len() {
+        return a.neg;
+    }
+    let b = (a.mag[limb] >> (n % 32)) & 1 != 0;
+    if !a.neg {
+        b
+    } else if any_low_bits(&a.mag, n) {
+        !b
+    } else {
+        b
+    }
 }
 
 #[cfg(test)]
@@ -634,6 +721,71 @@ mod bit_tests {
         assert!(test_bit(&BigInt::from_i64(-1), 100));
         assert!(!test_bit(&BigInt::from_i64(4), 0));
         assert!(test_bit(&BigInt::from_i64(4), 2));
+
+        // Huge shifts & bit indices must be O(1) and exact.
+        assert_eq!(shift_right(&BigInt::from_i64(42), 10_000_000), BigInt::zero());
+        assert_eq!(shift_right(&BigInt::from_i64(-42), 10_000_000), BigInt::from_i64(-1));
+        assert_eq!(shift_right(&BigInt::zero(), 10_000_000), BigInt::zero());
+        assert!(!test_bit(&BigInt::from_i64(42), 10_000_000));
+        assert!(test_bit(&BigInt::from_i64(-42), 10_000_000));
+
+        // Multi-limb negative shift_right & test_bit across 32-bit limb boundaries.
+        let p100 = shift_left(&BigInt::from_i64(1), 100);
+        let neg_p100 = p100.neg();
+        let neg_p100_minus_1 = neg_p100.sub(&BigInt::from_i64(1));
+        let neg_p100_plus_1 = neg_p100.add(&BigInt::from_i64(1));
+        assert_eq!(shift_right(&neg_p100, 100), BigInt::from_i64(-1));
+        assert_eq!(shift_right(&neg_p100_minus_1, 100), BigInt::from_i64(-2));
+        assert_eq!(shift_right(&neg_p100_plus_1, 100), BigInt::from_i64(-1));
+        assert_eq!(shift_right(&neg_p100, 64), shift_left(&BigInt::from_i64(-1), 36));
+        assert_eq!(shift_right(&neg_p100_minus_1, 64), shift_left(&BigInt::from_i64(-1), 36).sub(&BigInt::from_i64(1)));
+
+        for x in [&p100, &neg_p100, &neg_p100_minus_1, &neg_p100_plus_1] {
+            let limbs = twos(x, 6);
+            for bit in 0..160 {
+                let expected = (limbs[bit / 32] >> (bit % 32)) & 1 != 0;
+                assert_eq!(test_bit(x, bit), expected, "bit {bit} mismatch");
+            }
+        }
+    }
+
+    #[test]
+    fn to_f64_and_encode_f64_ieee_exact() {
+        let pow2 = |n: usize| shift_left(&BigInt::from_i64(1), n);
+
+        // Sticky-bit double-rounding test: 2^64 + 2^11 is exact tie (rounds to even = 2^64),
+        // while 2^64 + 2^11 + 1 is strictly above tie (must round UP to next f64).
+        let tie64 = pow2(64).add(&pow2(11));
+        let above64 = tie64.add(&BigInt::from_i64(1));
+        assert_eq!(tie64.to_f64().to_bits(), 0x43f0_0000_0000_0000);
+        assert_eq!(above64.to_f64().to_bits(), 0x43f0_0000_0000_0001);
+        assert_eq!(above64.neg().to_f64().to_bits(), 0xc3f0_0000_0000_0001);
+
+        // Max-finite boundary: 2^1024 - 2^971 - 1 and 2^1024 - 2^970 - 1 must be finite MAX;
+        // 2^1024 - 2^970 is exact tie to 2^1024 (odd mantissa -> rounds up to +Inf).
+        let max_finite_below = pow2(1024).sub(&pow2(971)).sub(&BigInt::from_i64(1));
+        let max_finite_top = pow2(1024).sub(&pow2(970)).sub(&BigInt::from_i64(1));
+        let min_inf = pow2(1024).sub(&pow2(970));
+        assert_eq!(max_finite_below.to_f64().to_bits(), f64::MAX.to_bits());
+        assert_eq!(max_finite_top.to_f64().to_bits(), f64::MAX.to_bits());
+        assert_eq!(min_inf.to_f64().to_bits(), f64::INFINITY.to_bits());
+        assert_eq!(min_inf.neg().to_f64().to_bits(), f64::NEG_INFINITY.to_bits());
+
+        // encode_f64 with huge mantissa + compensating negative exponent (no intermediate Inf!)
+        assert_eq!(pow2(1024).encode_f64(-1024).to_bits(), 1.0f64.to_bits());
+        assert_eq!(pow2(1088).add(&BigInt::from_i64(1)).encode_f64(-1088).to_bits(), 1.0f64.to_bits());
+        assert_eq!(
+            pow2(1088).add(&pow2(1035)).add(&BigInt::from_i64(1)).encode_f64(-1088).to_bits(),
+            0x3ff0_0000_0000_0001
+        );
+
+        // Subnormal boundaries.
+        assert_eq!(BigInt::from_i64(1).encode_f64(-1074).to_bits(), 1);
+        assert_eq!(BigInt::from_i64(1).encode_f64(-1075).to_bits(), 0);
+        assert_eq!(BigInt::from_i64(3).encode_f64(-1076).to_bits(), 1);
+        assert_eq!(BigInt::from_i64(-1).encode_f64(-2000).to_bits(), 1u64 << 63);
+        let half_min_normal = pow2(53).sub(&BigInt::from_i64(1));
+        assert_eq!(half_min_normal.encode_f64(-1075).to_bits(), f64::MIN_POSITIVE.to_bits());
     }
 }
 
