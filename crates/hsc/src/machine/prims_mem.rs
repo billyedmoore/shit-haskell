@@ -61,6 +61,7 @@ pub(crate) enum MemOp {
     ReadMutVar,
     WriteMutVar,
     AtomicSwapMutVar,
+    CasMutVar,
     NewArray,
     ReadArray,
     WriteArray,
@@ -177,6 +178,7 @@ impl MemOp {
             "readMutVar#" => Self::ReadMutVar,
             "writeMutVar#" => Self::WriteMutVar,
             "atomicSwapMutVar#" => Self::AtomicSwapMutVar,
+            "casMutVar#" => Self::CasMutVar,
             "newArray#" => Self::NewArray,
             "readArray#" => Self::ReadArray,
             "writeArray#" => Self::WriteArray,
@@ -299,6 +301,25 @@ impl MemOp {
                 let v = m.args[1];
                 m.heap_write(r, 1, v);
                 state_pair_rooted(m, old)
+            }
+            Self::CasMutVar => {
+                let Some(r) = force_fast(m, 0) else { return 0 };
+                let old = m.heap_get(r, 1);
+                let expected = m.args[1];
+                let (flag, out) = if old == expected {
+                    let new = m.args[2];
+                    m.heap_write(r, 1, new);
+                    (0i64, new)
+                } else {
+                    (1i64, old)
+                };
+                let slot = super::ARG_SLOTS - 1;
+                m.args[slot] = out;
+                m.reserve(8);
+                let out = m.args[slot];
+                m.args[slot] = 0;
+                let flag_v = int_value(m, flag);
+                con_value(m, "Builtin.(,,)", 3, &[0, flag_v, out])
             }
             Self::NewArray => {
                 let Some(n) = int_arg_fast(m, 0) else { return 0 };
@@ -1582,7 +1603,7 @@ fn element_access(m: &mut Machine, name: &str) -> Option<Word> {
         "double" => super::prims_num::double_value(m, f64::from_bits(bits)),
         _ => super::prims_num::double_value(m, f32::from_bits(bits as u32) as f64),
     };
-    Some(if access == "read" { state_pair(m, v) } else { v })
+    Some(if access == "read" { state_pair_rooted(m, v) } else { v })
 }
 
 /// A `Char#` object.

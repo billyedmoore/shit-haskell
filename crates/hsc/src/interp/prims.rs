@@ -812,6 +812,11 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         },
         "minusAddr#" => match (rt.force(&args[0])?, rt.force(&args[1])?) {
             (Value::Addr(a, x), Value::Addr(b, y)) if Rc::ptr_eq(&a, &b) => int_v(x as i64 - y as i64),
+            (Value::Addr(a, x), Value::Addr(b, y)) if a.borrow().is_empty() && b.borrow().is_empty() => {
+                int_v((x as i64).wrapping_sub(y as i64))
+            }
+            (Value::Addr(a, x), Value::Int(y)) if a.borrow().is_empty() => int_v((x as i64).wrapping_sub(y)),
+            (Value::Int(x), Value::Addr(b, y)) if b.borrow().is_empty() => int_v(x.wrapping_sub(y as i64)),
             (Value::Int(x), Value::Int(y)) => int_v(x.wrapping_sub(y)),
             _ => Err(RtError::Fail("internal: minusAddr# of non-addresses".into())),
         },
