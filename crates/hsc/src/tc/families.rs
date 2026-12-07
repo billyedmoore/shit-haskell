@@ -4,7 +4,7 @@
 use super::env::{FamEqn, FamilyInfo};
 use super::types::{subst_gen, Metas, Ty};
 use super::{Checker, TR};
-use crate::syntax::ast::{Loc, Type};
+use crate::syntax::ast::{Loc, TyVarBind, Type};
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Match {
@@ -358,9 +358,12 @@ impl Checker {
                 return None;
             }
             let FamEqn { nvars, args: pats, rhs, kinds, .. } = eqn;
+            if args.len() < pats.len() {
+                continue;
+            }
             let mut sub: Vec<Option<Ty>> = vec![None; *nvars as usize];
             let mut result = Match::Yes;
-            for (k, (p, a)) in pats.iter().zip(&args[..arity]).enumerate() {
+            for (k, (p, a)) in pats.iter().zip(&args[..pats.len()]).enumerate() {
                 // A pattern annotated with a kind matches arguments of that kind only.
                 if let Some(Some(want)) = kinds.get(k) {
                     match self.kind_name_of(a) {
@@ -391,7 +394,7 @@ impl Checker {
                     }
                     let vals: Vec<Ty> = sub.into_iter().map(|x| x.unwrap_or(Ty::con("Builtin.?"))).collect();
                     let body = subst_gen(rhs, &vals);
-                    let extra: Vec<Ty> = args[arity..].to_vec();
+                    let extra: Vec<Ty> = args[pats.len()..].to_vec();
                     return Some(Ty::apps(body, extra));
                 }
                 // An equation that might still match blocks the later ones of a closed family; an
@@ -605,8 +608,70 @@ impl Checker {
                 closed,
                 equations: Vec::new(),
                 injective: Vec::new(),
+                assoc_params: None,
             },
         );
+    }
+
+    /// Validates that an associated family instance matches its enclosing class instance head,
+    /// and rejects standalone top-level instances for associated families.
+    pub fn check_assoc_instance_head(
+        &mut self,
+        name: &str,
+        inst: Option<(&[TyVarBind], &[&Type])>,
+        eq_args: &[Type],
+        default: bool,
+        loc: Loc,
+    ) -> TR<()> {
+        self.loc = loc;
+        let Some(family) = self.env.families.get(name) else {
+            return Ok(());
+        };
+        let Some(assoc_params) = family.assoc_params.clone() else {
+            return Ok(());
+        };
+        let short_name = super::types::unqualify(name);
+        let Some((binders, inst_args)) = inst else {
+            if default {
+                return Ok(());
+            }
+            return self.err(format!(
+                "Associated family ‘{short_name}’ cannot have a standalone top-level instance\nDefine it inside an instance of its class instead."
+            ));
+        };
+        let mut tvs: Vec<String> = binders.iter().map(|b| b.name.clone()).collect();
+        let mut head_tys = Vec::with_capacity(inst_args.len());
+        for a in inst_args {
+            head_tys.push(self.convert_type(a, &mut tvs)?);
+        }
+        let mut wild = 0usize;
+        let named_eq_args: Vec<Type> = eq_args.iter().map(|a| name_wildcards(a, &mut wild)).collect();
+        let wild_start = tvs.len();
+        let mut eq_tys = Vec::with_capacity(named_eq_args.len());
+        for a in &named_eq_args {
+            eq_tys.push(self.convert_type(a, &mut tvs)?);
+        }
+        let wild_gens: std::collections::HashSet<u32> = tvs
+            .iter()
+            .enumerate()
+            .skip(wild_start)
+            .filter(|(_, n)| n.starts_with("_wild"))
+            .map(|(i, _)| i as u32)
+            .collect();
+        for (fam_pos, class_pos) in assoc_params.iter().enumerate() {
+            let Some(cpos) = *class_pos else { continue };
+            let (Some(inst_ty), Some(eq_ty)) = (head_tys.get(cpos), eq_tys.get(fam_pos)) else {
+                continue;
+            };
+            if !assoc_arg_matches(inst_ty, eq_ty, &wild_gens) {
+                return self.err(format!(
+                    "Type indexes of associated family ‘{short_name}’ do not match class instance head\nExpected ‘{}’, got ‘{}’.",
+                    self.show(inst_ty),
+                    self.show(eq_ty),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Adds an equation to a family, converting its patterns and right-hand side.
@@ -664,6 +729,12 @@ impl Checker {
                 pats.len()
             ));
         }
+        if data && pats.len() < arity {
+            return self.err(format!(
+                "Wrong number of arguments in the data instance for ‘{short_name}’\nThe declaration expects at least {arity}. This instance supplies {}.",
+                pats.len()
+            ));
+        }
         for (arg, pat) in args.iter().zip(&pats) {
             if let Some(application) = self.type_family_application(pat) {
                 self.loc = arg.loc();
@@ -687,6 +758,19 @@ impl Checker {
             kinds.pop();
             rhs_ty = (*f).clone();
         }
+        if data {
+            if let Some(info) = self.env.families.get(name) {
+                let new_rep = rhs_rep_head(&rhs_ty);
+                for existing in &info.equations {
+                    if new_rep.is_some() && new_rep == rhs_rep_head(&existing.rhs) {
+                        continue;
+                    }
+                    if data_patterns_overlap(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
+                        return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
+                    }
+                }
+            }
+        }
         let eqn = FamEqn {
             nvars: tvs.len() as u32,
             args: pats,
@@ -708,6 +792,118 @@ impl Checker {
         }
         args.into_iter().find_map(|arg| self.type_family_application(arg))
     }
+}
+
+fn rhs_rep_head(t: &Ty) -> Option<&str> {
+    match t.split_apps().0 {
+        Ty::Con(c) if super::types::unqualify(c).starts_with("R:") => Some(c.as_str()),
+        _ => None,
+    }
+}
+
+fn assoc_arg_matches(inst_ty: &Ty, eq_ty: &Ty, wild_gens: &std::collections::HashSet<u32>) -> bool {
+    if let Ty::Gen(g) = eq_ty {
+        if wild_gens.contains(g) {
+            return matches!(inst_ty, Ty::Gen(_));
+        }
+    }
+    match (inst_ty, eq_ty) {
+        (Ty::App(f1, a1), Ty::App(f2, a2)) => assoc_arg_matches(f1, f2, wild_gens) && assoc_arg_matches(a1, a2, wild_gens),
+        _ => inst_ty == eq_ty,
+    }
+}
+
+fn shift_gen(t: &Ty, shift: u32) -> Ty {
+    match t {
+        Ty::Gen(g) => Ty::Gen(g + shift),
+        Ty::App(f, a) => Ty::app(shift_gen(f, shift), shift_gen(a, shift)),
+        Ty::Qual(ps, b) => Ty::Qual(
+            ps.iter()
+                .map(|p| super::types::Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| shift_gen(a, shift)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(shift_gen(b, shift)),
+        ),
+        Ty::Forall(vs, ps, b) => Ty::Forall(
+            vs.clone(),
+            ps.iter()
+                .map(|p| super::types::Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| shift_gen(a, shift)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(shift_gen(b, shift)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn deref_pat(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
+    let mut cur = t.clone();
+    while let Ty::Gen(v) = cur {
+        let Some(next) = subst.get(&v) else { break };
+        cur = next.clone();
+    }
+    cur
+}
+
+fn occurs_pat(v: u32, t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> bool {
+    match deref_pat(t, subst) {
+        Ty::Gen(w) => w == v,
+        Ty::App(f, a) => occurs_pat(v, &f, subst) || occurs_pat(v, &a, subst),
+        _ => false,
+    }
+}
+
+fn unify_pat(a: &Ty, b: &Ty, subst: &mut std::collections::HashMap<u32, Ty>) -> bool {
+    let a = deref_pat(a, subst);
+    let b = deref_pat(b, subst);
+    if a == b {
+        return true;
+    }
+    match (&a, &b) {
+        (Ty::Gen(v), t) | (t, Ty::Gen(v)) => {
+            if occurs_pat(*v, t, subst) {
+                false
+            } else {
+                subst.insert(*v, t.clone());
+                true
+            }
+        }
+        (Ty::App(f1, a1), Ty::App(f2, a2)) => unify_pat(f1, f2, subst) && unify_pat(a1, a2, subst),
+        (Ty::Con(c1), Ty::Con(c2)) => c1 == c2,
+        _ => false,
+    }
+}
+
+fn data_patterns_overlap(
+    old_args: &[Ty],
+    old_kinds: &[Option<String>],
+    old_nvars: u32,
+    new_args: &[Ty],
+    new_kinds: &[Option<String>],
+) -> bool {
+    let n = old_args.len().min(new_args.len());
+    for i in 0..n {
+        if let (Some(k1), Some(k2)) = (
+            old_kinds.get(i).and_then(|k| k.as_deref()),
+            new_kinds.get(i).and_then(|k| k.as_deref()),
+        ) {
+            if !same_kind(k1, k2) {
+                return false;
+            }
+        }
+    }
+    let mut subst = std::collections::HashMap::new();
+    for i in 0..n {
+        let shifted = shift_gen(&new_args[i], old_nvars);
+        if !unify_pat(&old_args[i], &shifted, &mut subst) {
+            return false;
+        }
+    }
+    true
 }
 
 /// A structural kind tag from an explicit kind annotation `(p :: k)`: concrete constructors keep

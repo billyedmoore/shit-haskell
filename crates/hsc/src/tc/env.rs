@@ -286,6 +286,10 @@ pub struct FamilyInfo {
     pub equations: Vec<FamEqn>,
     /// The positions of the parameters the result determines (TypeFamilyDependencies).
     pub injective: Vec<usize>,
+    /// For an associated family of a class, `Some(map)` where each entry maps a family
+    /// parameter position to the corresponding class parameter index (`None` for extra
+    /// non-class parameters). `None` for standalone (non-associated) families.
+    pub assoc_params: Option<Vec<Option<usize>>>,
 }
 
 #[derive(Clone, Default)]

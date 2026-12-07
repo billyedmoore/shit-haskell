@@ -973,6 +973,12 @@ impl Parser {
                 let mut extra = Vec::new();
                 while self.at_special(',') {
                     self.bump();
+                    if self.at_kw(Kw::Type) {
+                        if !self.exts.is_on("ExplicitNamespaces") {
+                            return self.err("The ‘type’ namespace requires ExplicitNamespaces");
+                        }
+                        self.bump();
+                    }
                     if self.at_special('(') {
                         extra.push(self.paren_op()?.name);
                         continue;
@@ -1001,18 +1007,26 @@ impl Parser {
             if self.at_res(ROp::DotDot) {
                 self.bump();
                 all = true;
-            } else if self.at_special('(') {
-                names.push(self.paren_op()?.name);
-            } else if self.real() {
-                match self.tok().clone() {
-                    Tok::VarId(s) | Tok::ConId(s) => {
-                        self.bump();
-                        names.push(s);
-                    }
-                    _ => return self.unexpected(),
-                }
             } else {
-                return self.unexpected();
+                if self.at_kw(Kw::Type) {
+                    if !self.exts.is_on("ExplicitNamespaces") {
+                        return self.err("The ‘type’ namespace requires ExplicitNamespaces");
+                    }
+                    self.bump();
+                }
+                if self.at_special('(') {
+                    names.push(self.paren_op()?.name);
+                } else if self.real() {
+                    match self.tok().clone() {
+                        Tok::VarId(s) | Tok::ConId(s) => {
+                            self.bump();
+                            names.push(s);
+                        }
+                        _ => return self.unexpected(),
+                    }
+                } else {
+                    return self.unexpected();
+                }
             }
             if self.at_special(',') {
                 self.bump();
