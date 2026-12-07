@@ -190,22 +190,31 @@ impl Checker {
         check_type_synonym_cycles(&m.name, decls)?;
 
         // Type families: declared first, so that equations and uses can refer to them.
-        let mut family_decls: Vec<&Decl> = Vec::new();
+        let mut family_decls: Vec<(&Decl, Option<&ClassDecl>)> = Vec::new();
         for d in decls {
             match d {
-                Decl::TypeFamily { .. } => family_decls.push(d),
-                Decl::Class(cd) => family_decls.extend(cd.decls.iter().filter(|x| matches!(x, Decl::TypeFamily { .. }))),
+                Decl::TypeFamily { .. } => family_decls.push((d, None)),
+                Decl::Class(cd) => {
+                    family_decls.extend(cd.decls.iter().filter(|x| matches!(x, Decl::TypeFamily { .. })).map(|x| (x, Some(cd))))
+                }
                 _ => {}
             }
         }
-        for d in &family_decls {
+        for (d, owner) in &family_decls {
             if let Decl::TypeFamily { name, params, equations, data, injective, .. } = d {
                 let key = format!("{}.{name}", self.module);
                 self.register_family(&key, params.len(), equations.is_some(), *data);
                 let positions: Vec<usize> =
                     params.iter().enumerate().filter(|(_, p)| injective.contains(&p.name)).map(|(i, _)| i).collect();
+                let assoc_params = owner.map(|cd| {
+                    params
+                        .iter()
+                        .map(|p| cd.tyvars.iter().position(|cv| cv.name == p.name))
+                        .collect()
+                });
                 if let Some(f) = self.env.families.get_mut(&key) {
                     f.injective = positions;
+                    f.assoc_params = assoc_params;
                 }
             }
         }
@@ -250,7 +259,7 @@ impl Checker {
         }
 
         // Equations: closed families in order, then the instances of open families.
-        for d in &family_decls {
+        for (d, _) in &family_decls {
             if let Decl::TypeFamily { name, equations: Some(eqs), .. } = d {
                 let key = format!("{}.{name}", self.module);
                 for e in eqs {
@@ -261,16 +270,20 @@ impl Checker {
             }
         }
         // Instances' equations, and classes' defaults for their associated types (tried last).
-        let mut instance_eqs: Vec<(&Decl, bool)> = Vec::new();
+        let mut instance_eqs: Vec<(&Decl, bool, Option<&InstDecl>)> = Vec::new();
         for d in decls {
             match d {
-                Decl::TypeInstance { .. } => instance_eqs.push((d, false)),
-                Decl::Instance(id) => instance_eqs.extend(id.decls.iter().filter(|x| matches!(x, Decl::TypeInstance { .. })).map(|x| (x, false))),
-                Decl::Class(cd) => instance_eqs.extend(cd.decls.iter().filter(|x| matches!(x, Decl::TypeInstance { .. })).map(|x| (x, true))),
+                Decl::TypeInstance { .. } => instance_eqs.push((d, false, None)),
+                Decl::Instance(id) => {
+                    instance_eqs.extend(id.decls.iter().filter(|x| matches!(x, Decl::TypeInstance { .. })).map(|x| (x, false, Some(id))))
+                }
+                Decl::Class(cd) => {
+                    instance_eqs.extend(cd.decls.iter().filter(|x| matches!(x, Decl::TypeInstance { .. })).map(|x| (x, true, None)))
+                }
                 _ => {}
             }
         }
-        for (d, default) in instance_eqs {
+        for (d, default, inst) in instance_eqs {
             if let Decl::TypeInstance { name, equation, .. } = d {
                 let key = global_tycon_name(name);
                 if self.env.families.get(&key).is_some_and(|family| family.closed) {
@@ -282,6 +295,9 @@ impl Checker {
                         ),
                     });
                 }
+                let inst_parts = inst.and_then(|id| instance_head_parts(&id.head).map(|(_, args)| (id.binders.as_slice(), args)));
+                let inst_ref = inst_parts.as_ref().map(|(bs, args)| (*bs, args.as_slice()));
+                self.check_assoc_instance_head(&key, inst_ref, &equation.args, default, equation.loc)?;
                 self.add_family_equation_as(&key, &equation.args, &equation.rhs, equation.loc, default)?;
             }
         }

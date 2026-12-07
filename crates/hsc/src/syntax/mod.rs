@@ -188,6 +188,9 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
             .iter()
             .enumerate()
             .filter_map(|(i, d)| {
+                if matches!(d, ast::Decl::Data(dd) if dd.name.starts_with("R:")) {
+                    return None;
+                }
                 let line = d.loc().line;
                 (line > 0 && line <= p.line).then_some((line, i))
             })

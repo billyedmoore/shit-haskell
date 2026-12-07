@@ -27,7 +27,7 @@ impl Parser {
                 if self.at_kw(Kw::Instance) {
                     self.require_type_families()?;
                     self.bump();
-                    return self.data_instance(false, loc);
+                    return self.data_instance(false, &[], loc);
                 }
                 self.data_decl(false, loc)
             }
@@ -36,7 +36,7 @@ impl Parser {
                 if self.at_kw(Kw::Instance) {
                     self.require_type_families()?;
                     self.bump();
-                    return self.data_instance(true, loc);
+                    return self.data_instance(true, &[], loc);
                 }
                 self.data_decl(true, loc)
             }
@@ -511,10 +511,10 @@ impl Parser {
     /// `data instance F t1 .. tn = cons`, after `data instance` (or `newtype instance`). Each
     /// instance becomes a data type of its own, named after the family and the instance's place,
     /// over the variables of the instance head; and the family equation `F t1 .. tn = R vs`.
-    fn data_instance(&mut self, newtype: bool, loc: Loc) -> PResult<Decl> {
+    fn data_instance(&mut self, newtype: bool, outer: &[String], loc: Loc) -> PResult<Decl> {
         let binders = self.family_forall()?;
         let context = self.datatype_context()?;
-        let (head, mut erased_kind_variables) = self.family_head(binders.as_deref())?;
+        let (head, mut erased_kind_variables) = self.family_head_in(outer, binders.as_deref())?;
         let mut args = Vec::new();
         let mut t = head;
         while let Type::App(f, a) = t {
@@ -522,10 +522,17 @@ impl Parser {
             t = *f;
         }
         args.reverse();
-        let family = match t {
-            Type::Con(q, _) => q,
+        let (family, infix_args) = match t {
+            Type::Con(q, _) => (q, Vec::new()),
+            Type::OpChain(items, _) => match items.as_slice() {
+                [TypeOpItem::Operand(l), TypeOpItem::Op(q, _), TypeOpItem::Operand(r)] => {
+                    (q.clone(), vec![l.clone(), r.clone()])
+                }
+                _ => return self.err("malformed data instance head"),
+            },
             _ => return self.err("malformed data instance head"),
         };
+        let args: Vec<Type> = infix_args.into_iter().chain(args).collect();
         let mut vars: Vec<String> = Vec::new();
         for arg in &args {
             type_vars_of(arg, &mut vars);
@@ -534,11 +541,13 @@ impl Parser {
         erased_kind_variables.retain(|name| !vars.contains(name));
         let name = format!("R:{}{}_{}", family.name, loc.line, loc.col);
         let tyvars: Vec<TyVarBind> = vars.iter().map(|v| TyVarBind { name: v.clone(), kind: None, inferred: false }).collect();
-        if self.at_res(ROp::DColon) {
+        let result_kind = if self.at_res(ROp::DColon) {
             self.bump();
-            self.kind_type()?;
-        }
-        let data = self.data_body(newtype, context, name.clone(), tyvars, None, erased_kind_variables, loc)?;
+            Some(self.kind_type()?)
+        } else {
+            None
+        };
+        let data = self.data_body(newtype, context, name.clone(), tyvars, result_kind, erased_kind_variables, loc)?;
         let rhs = vars.iter().fold(Type::Con(QName::unqual(name), loc), |acc, v| {
             Type::App(Box::new(acc), Box::new(Type::Var(v.clone(), loc)))
         });
@@ -929,10 +938,14 @@ impl Parser {
     }
 
     fn family_head(&mut self, binders: Option<&[(TyVarBind, Loc)]>) -> PResult<(Type, Vec<String>)> {
+        self.family_head_in(&[], binders)
+    }
+
+    fn family_head_in(&mut self, outer: &[String], binders: Option<&[(TyVarBind, Loc)]>) -> PResult<(Type, Vec<String>)> {
         let (lhs, arguments) = self.head_with_kind_arguments()?;
         let mut erased_kind_variables = self.family_pattern_kind_variables(&arguments)?;
         if let Some(binders) = binders {
-            check_family_binders(binders, &lhs, &arguments)?;
+            check_family_binders(outer, binders, &lhs, &arguments)?;
             for (binder, _) in binders {
                 if let Some(kind) = &binder.kind {
                     kind.extend_variable_scope(&mut erased_kind_variables);
@@ -1594,7 +1607,7 @@ impl Parser {
                     p.bump();
                     Ok(None)
                 } else {
-                    p.class_body_decl(Some(class)).map(Some)
+                    p.class_body_decl(Some(class), &[]).map(Some)
                 }
             })?;
             group_binds(items.into_iter().flatten().collect())
@@ -1695,7 +1708,7 @@ impl Parser {
         Ok(names)
     }
 
-    fn class_body_decl(&mut self, class: Option<ClassHeader<'_>>) -> PResult<Decl> {
+    fn class_body_decl(&mut self, class: Option<ClassHeader<'_>>, outer: &[String]) -> PResult<Decl> {
         if self.at_kw(Kw::Type) {
             self.require_type_families()?;
             // An associated type: `type F a [:: k]` declares it; `type F T = t` is an equation
@@ -1704,7 +1717,16 @@ impl Parser {
             self.bump();
             if self.at_kw(Kw::Instance) {
                 self.bump();
-                return self.type_instance(loc, None);
+                let binders = self.family_forall()?;
+                let (lhs, erased) = self.family_head_in(outer, binders.as_deref())?;
+                let (name, equation) = self.equation_from(lhs, erased)?;
+                return Ok(Decl::TypeInstance { name, equation, loc });
+            }
+            if class.is_none() && self.at_varid("forall") {
+                let binders = self.family_forall()?;
+                let (lhs, erased) = self.family_head_in(outer, binders.as_deref())?;
+                let (name, equation) = self.equation_from(lhs, erased)?;
+                return Ok(Decl::TypeInstance { name, equation, loc });
             }
             if self.at_varid("family") {
                 self.bump();
@@ -1769,7 +1791,60 @@ impl Parser {
         }
         if self.at_kw(Kw::Data) {
             self.require_type_families()?;
-            return self.err("associated data families are not supported yet");
+            let loc = self.loc();
+            self.bump();
+            if let Some(class) = class {
+                if self.at_kw(Kw::Instance) {
+                    return self.err("An associated data family declaration inside a class cannot use ‘instance’");
+                }
+                if self.at_varid("family") {
+                    self.bump();
+                }
+                let (head, arguments) = self.head_with_kind_arguments()?;
+                let (name, params, invisible_binders) = self.decl_head(head, &arguments)?;
+                let result_kind = if self.at_res(ROp::DColon) {
+                    self.bump();
+                    Some(self.kind_type()?)
+                } else {
+                    None
+                };
+                if self.at_res(ROp::Eq) || self.at_kw(Kw::Where) {
+                    return self.err(format!(
+                        "Associated data family ‘{name}’ cannot have a default definition in class ‘{}’",
+                        class.name
+                    ));
+                }
+                self.note_invisible_binder_kind(&name, class.name, invisible_binders, class.complete_kind);
+                return Ok(Decl::TypeFamily {
+                    name,
+                    params,
+                    result_kind,
+                    equations: None,
+                    abstract_closed: None,
+                    data: true,
+                    injective: Vec::new(),
+                    loc,
+                });
+            }
+            if self.at_varid("family") {
+                return self.err("A ‘data family’ declaration is not allowed inside an instance");
+            }
+            if self.at_kw(Kw::Instance) {
+                self.bump();
+            }
+            return self.data_instance(false, outer, loc);
+        }
+        if self.at_kw(Kw::Newtype) {
+            self.require_type_families()?;
+            let loc = self.loc();
+            self.bump();
+            if class.is_some() {
+                return self.err("A ‘newtype’ declaration is not allowed inside a class\nDeclare an associated ‘data’ family instead, and use ‘newtype’ in instances.");
+            }
+            if self.at_kw(Kw::Instance) {
+                self.bump();
+            }
+            return self.data_instance(true, outer, loc);
         }
         let decl = self.value_decl()?;
         if let Decl::Sig { loc, .. } = &decl {
@@ -1798,13 +1873,40 @@ impl Parser {
     fn instance_decl(&mut self, loc: Loc) -> PResult<Decl> {
         self.expect_kw(Kw::Instance)?;
         let (binders, context, head, unboxed_head) = self.instance_signature(&[])?;
+        let mut outer = Vec::new();
+        for b in &binders {
+            if let Some(k) = &b.kind {
+                collect_type_vars(k, &mut outer, true);
+            }
+            if !outer.contains(&b.name) {
+                outer.push(b.name.clone());
+            }
+        }
+        collect_type_vars(&head, &mut outer, true);
+        let mut hoisted = Vec::new();
         let decls = if self.at_kw(Kw::Where) {
             self.bump();
-            group_binds(self.block(|p| p.class_body_decl(None))?)
+            let raw = self.block(|p| p.class_body_decl(None, &outer))?;
+            let mut flat = Vec::with_capacity(raw.len());
+            for d in raw {
+                match d {
+                    Decl::Many(ds) => {
+                        for inner in ds {
+                            if matches!(inner, Decl::Data(_)) {
+                                hoisted.push(inner);
+                            } else {
+                                flat.push(inner);
+                            }
+                        }
+                    }
+                    other => flat.push(other),
+                }
+            }
+            group_binds(flat)
         } else {
             Vec::new()
         };
-        Ok(Decl::Instance(InstDecl {
+        let inst = Decl::Instance(InstDecl {
             overlap: None,
             binders,
             context,
@@ -1813,7 +1915,13 @@ impl Parser {
             decls,
             inlines: Vec::new(),
             loc,
-        }))
+        });
+        if hoisted.is_empty() {
+            Ok(inst)
+        } else {
+            hoisted.push(inst);
+            Ok(Decl::Many(hoisted))
+        }
     }
 
     fn standalone_deriving(&mut self, loc: Loc) -> PResult<Decl> {
@@ -2182,14 +2290,14 @@ fn check_instance_binders(
 }
 
 fn check_family_binders(
-    binders: &[(TyVarBind, Loc)], head: &Type, arguments: &[KindArgument],
+    outer: &[String], binders: &[(TyVarBind, Loc)], head: &Type, arguments: &[KindArgument],
 ) -> PResult<()> {
     let unbound = |name: &str, loc: Loc| super::ParseError {
         line: loc.line,
         col: loc.col,
         msg: format!("Not in scope: type variable ‘{name}’\nBind it in the ‘forall’ for this family instance."),
     };
-    let mut scope = Vec::new();
+    let mut scope: Vec<&str> = outer.iter().map(String::as_str).collect();
     for (binder, _) in binders {
         if let Some(kind) = &binder.kind {
             if let Some((name, loc)) = kind.first_unbound_variable(|name, _| scope.contains(&name)) {

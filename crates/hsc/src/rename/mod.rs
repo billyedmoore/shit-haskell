@@ -543,9 +543,13 @@ impl<'a> Renamer<'a> {
         // for diagnostics without changing the declarations checked below.
         let kind_annotations = m.kind_annotations.into_iter().filter_map(|kind| self.ty(kind).ok()).collect();
 
-        // Constructors of local `data instance` declarations belong to their data family even
-        // when the family is imported from another module (e.g. `U.Vector(BitVec)`).
-        for d in &decls {
+        // Constructors of local `data instance` declarations (standalone or associated) belong to
+        // their data family even when the family is imported from another module (e.g. `U.Vector(BitVec)`).
+        for d in decls.iter().flat_map(|d| match d {
+            Decl::TypeInstance { .. } => std::slice::from_ref(d).iter(),
+            Decl::Instance(id) => id.decls.iter(),
+            _ => [].iter(),
+        }) {
             if let Decl::TypeInstance { name: family, equation, .. } = d {
                 let mut head = &equation.rhs;
                 while let Type::App(f, _) = head {
@@ -861,9 +865,13 @@ fn collect_own_for(decls: &[Decl], module: &str, boot: bool) -> RR<Vec<Entity>> 
                 _ => {}
             }
         }
-        // The constructors of a data instance (`R:` types) also belong to its family: `F(..)`
-        // names them, as in GHC.
-        for d in decls {
+        // The constructors of a data instance (`R:` types, standalone or associated) also belong
+        // to its family: `F(..)` names them, as in GHC.
+        for d in decls.iter().flat_map(|d| match d {
+            Decl::TypeInstance { .. } => std::slice::from_ref(d).iter(),
+            Decl::Instance(id) => id.decls.iter(),
+            _ => [].iter(),
+        }) {
             if let Decl::TypeInstance { name: family, equation, .. } = d {
                 let mut head = &equation.rhs;
                 while let Type::App(f, _) = head {
@@ -1847,11 +1855,15 @@ impl<'a> Renamer<'a> {
         let class = if module == self.module || module == LOCAL_IN_QUOTE {
             self.own.iter().rev().find(|e| e.kind == EntKind::Class && e.occ() == g.name)
         } else {
-            self.ifaces.values().find_map(|i| {
-                i.exports
-                    .iter()
-                    .find(|e| e.kind == EntKind::Class && e.global.module == module && e.occ() == g.name)
-            })
+            self.ifaces
+                .get(module)
+                .into_iter()
+                .chain(self.ifaces.values())
+                .find_map(|i| {
+                    i.exports
+                        .iter()
+                        .find(|e| e.kind == EntKind::Class && e.global.module == module && e.occ() == g.name)
+                })
         }?;
         let sub = class.subs.iter().find(|s| s.kind == EntKind::TyCon && s.occ() == occ)?;
         Some(QName { qual: Some(sub.global.module.clone()), name: sub.global.name.clone() })
