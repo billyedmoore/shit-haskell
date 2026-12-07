@@ -20,12 +20,62 @@ use crate::core::{Alt, Core, TopBind};
 /// them, and the program's table lists where they are.
 pub const RTS_GLOBALS: &[&str] = &[
     "GHC.Internal.Control.Exception.Base.nonTerminationException",
+    "GHC.Internal.Control.Exception.Base.patError",
+    "GHC.Internal.Control.Exception.Base.nonExhaustiveGuardsError",
+    "GHC.Internal.Control.Exception.Base.recSelError",
+    "GHC.Internal.Control.Exception.Base.recConError",
+    "GHC.Internal.Control.Exception.Base.noMethodBindingError",
     "GHC.Internal.Exception.errorCallException",
+    "GHC.Internal.Exception.Type.underflowException",
+    "GHC.Internal.Exception.Type.overflowException",
+    "GHC.Internal.Exception.Type.divZeroException",
     "GHC.Internal.IO.Exception.blockedIndefinitelyOnMVar",
     "GHC.Internal.IO.Exception.blockedIndefinitelyOnSTM",
     "GHC.Internal.TopHandler.flushStdHandles",
     "GHC.Internal.Conc.Signal.hscRunPendingSignals",
 ];
+
+/// Maps a compiler-generated `Core::Fail` message to the corresponding
+/// `GHC.Internal.Control.Exception.Base.*` error function and its UTF-8 `Addr#` argument.
+pub(crate) fn fail_exception_call(msg: &str) -> Option<(&'static str, String)> {
+    if let Some(rest) = msg.strip_prefix("Non-exhaustive guards in ") {
+        return Some((
+            "GHC.Internal.Control.Exception.Base.nonExhaustiveGuardsError",
+            format!("|{rest}"),
+        ));
+    }
+    if let Some(rest) = msg.strip_prefix("Non-exhaustive patterns in ") {
+        return Some((
+            "GHC.Internal.Control.Exception.Base.patError",
+            format!("|{rest}"),
+        ));
+    }
+    if msg == "Irrefutable pattern failed" {
+        return Some((
+            "GHC.Internal.Control.Exception.Base.patError",
+            "|irrefutable pattern".to_string(),
+        ));
+    }
+    if let Some(rest) = msg.strip_prefix("No match in record selector ") {
+        return Some((
+            "GHC.Internal.Control.Exception.Base.recSelError",
+            rest.to_string(),
+        ));
+    }
+    if let Some(rest) = msg.strip_prefix("Missing field in record construction ") {
+        return Some((
+            "GHC.Internal.Control.Exception.Base.recConError",
+            format!("|{rest}"),
+        ));
+    }
+    if let Some(rest) = msg.strip_prefix("No instance nor default method for class operation ") {
+        return Some((
+            "GHC.Internal.Control.Exception.Base.noMethodBindingError",
+            format!("|{rest}"),
+        ));
+    }
+    None
+}
 
 /// The constructors the runtime builds: each has an id in every program.
 pub const RTS_CONS: &[&str] = &[

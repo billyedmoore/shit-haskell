@@ -4781,7 +4781,14 @@ impl Lowering {
                     None => prim,
                 }
             }
-            Core::Fail(msg) => SExpr::Fail(msg.clone()),
+            Core::Fail(msg) => {
+                if let Some((fn_name, arg)) = super::fail_exception_call(msg) {
+                    if let Some(&g) = self.index.get(fn_name) {
+                        return SExpr::App(Atom::Global(g), vec![Atom::Lit(SLit::Addr(arg))]);
+                    }
+                }
+                SExpr::Fail(msg.clone())
+            }
         }
     }
 

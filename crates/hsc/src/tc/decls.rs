@@ -968,7 +968,9 @@ impl Checker {
     fn ffi_result_kind(&self, ty: &Ty) -> Option<FfiResult> {
         let mut t = ty.clone();
         for _ in 0..8 {
-            let Ty::Con(name) = t.split_apps().0.clone() else { return None };
+            let (head, raw_args) = t.split_apps();
+            let Ty::Con(name) = head.clone() else { return None };
+            let app_args: Vec<Ty> = raw_args.into_iter().cloned().collect();
             if name == "GHC.Types.Bool" {
                 return Some(FfiResult::Bool);
             }
@@ -978,10 +980,15 @@ impl Checker {
             }
             let dc = self.env.datacons.get(&info.cons[0])?;
             if dc.newtype {
-                if dc.scheme.nvars != 0 {
+                if dc.scheme.nvars as usize != app_args.len() {
                     return None;
                 }
-                t = dc.scheme.ty.as_fun()?.0.clone();
+                let field = dc.scheme.ty.as_fun()?.0;
+                t = if dc.scheme.nvars == 0 {
+                    field.clone()
+                } else {
+                    super::types::subst_gen(field, &app_args)
+                };
                 continue;
             }
             if dc.arity != 1 || !dc.scheme.preds.is_empty() || crate::tc::expr::is_boxing_con(&info.cons[0]) {
@@ -1014,7 +1021,9 @@ impl Checker {
     fn ffi_class(&self, ty: &Ty) -> char {
         let mut t = ty.clone();
         for _ in 0..12 {
-            let Ty::Con(name) = t.split_apps().0.clone() else { return 'i' };
+            let (head, raw_args) = t.split_apps();
+            let Ty::Con(name) = head.clone() else { return 'i' };
+            let app_args: Vec<Ty> = raw_args.into_iter().cloned().collect();
             let prim = match name.as_str() {
                 "GHC.Prim.Int8#" => Some('b'),
                 "GHC.Prim.Word8#" => Some('B'),
@@ -1041,7 +1050,13 @@ impl Checker {
                 return 'i';
             }
             match dc.scheme.ty.as_fun() {
-                Some((field, _)) => t = field.clone(),
+                Some((field, _)) => {
+                    t = if dc.scheme.nvars != 0 && dc.scheme.nvars as usize == app_args.len() {
+                        super::types::subst_gen(field, &app_args)
+                    } else {
+                        field.clone()
+                    };
+                }
                 None => return 'i',
             }
         }
