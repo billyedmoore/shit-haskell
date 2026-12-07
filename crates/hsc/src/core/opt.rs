@@ -1012,6 +1012,17 @@ impl<'a> IntEnv<'a> {
                         {
                             return true;
                         }
+                        // Constant-bound subtraction: `0 <= c <= x <= hi` and `hi - c <= rb`
+                        // => `x - c <= rb` (no signed-64 overflow/underflow).
+                        if let (IAtom::Lit(c), IAtom::Lit(rb)) = (y, &b) {
+                            if *c >= 0 && self.prove_le_d(&IAtom::Lit(*c), x, d1) {
+                                if let Some(hi) = self.const_upper_bound(x) {
+                                    if hi.checked_sub(*c).is_some_and(|u| u <= *rb) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
                         // `l < x` => `x - 1 < x <= b` (no underflow).
                         if *y == IAtom::Lit(1)
                             && self.has_strict_lower_bound(x, d1)
@@ -1153,8 +1164,11 @@ impl<'a> IntEnv<'a> {
         let mut best: Option<i64> = None;
         for (_, dst) in self.le.iter().chain(self.lt.iter()) {
             if let IAtom::Lit(k) = *dst {
-                if self.bfs_reach(&x, dst).is_some() {
-                    best = Some(best.map_or(k, |b| b.min(k)));
+                if let Some(strict) = self.bfs_reach(&x, dst) {
+                    let ub = if strict { k.checked_sub(1) } else { Some(k) };
+                    if let Some(u) = ub {
+                        best = Some(best.map_or(u, |b| b.min(u)));
+                    }
                 }
             }
         }
@@ -1200,9 +1214,19 @@ impl<'a> IntEnv<'a> {
                 }
             }
         }
-        // `a = Sub(x, Lit(1))`, `l < x`, `x <= b` => `a < b`.
+        // `a = Sub(x, y)`: constant-bound subtraction (`0 <= c <= x <= hi && hi - c < rb`)
+        // and unit decrement (`l < x && x <= b => x - 1 < b`).
         if let IAtom::Var(va) = &a {
             if let Some(IDef::Sub(x, y)) = self.defs.get(va) {
+                if let (IAtom::Lit(c), IAtom::Lit(rb)) = (y, &b) {
+                    if *c >= 0 && self.prove_le_d(&IAtom::Lit(*c), x, d1) {
+                        if let Some(hi) = self.const_upper_bound(x) {
+                            if hi.checked_sub(*c).is_some_and(|u| u < *rb) {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 if *y == IAtom::Lit(1)
                     && self.has_strict_lower_bound(x, d1)
                     && self.prove_le_d(x, &b, d1)
@@ -2659,5 +2683,50 @@ mod int_checks_tests {
         let (out4, _) = run_opt(wrap_loop);
         assert!(has_fail(&out4), "must not prove 0 <= i+1 when i has no strict upper bound");
     }
+
+    #[test]
+    fn elim_constant_range_size_sub_bound() {
+        // When `sieve 10000000` is inlined into `Main.main`, `safeRangeSize (2, 10000000)`
+        // constant-folds to `9999999#`. Given `2 <= i <= 10000000`, `idx = i -# 2#` must still
+        // prove `0 <= idx` and `idx < 9999999#`.
+        let expr = lam(
+            "i",
+            bind_case(
+                prim("<=#", vec![lit(2), var("i")]),
+                "c1",
+                branch_1(
+                    var("c1"),
+                    "b1",
+                    bind_case(
+                        prim("<=#", vec![var("i"), lit(10_000_000)]),
+                        "c2",
+                        branch_1(
+                            var("c2"),
+                            "b2",
+                            bind_case(
+                                prim("-#", vec![var("i"), lit(2)]),
+                                "idx",
+                                bind_case(
+                                    prim("<#", vec![var("idx"), lit(9_999_999)]),
+                                    "c3",
+                                    branch_1(var("c3"), "b3", var("idx"), Core::Fail("oob".into())),
+                                ),
+                            ),
+                            lit(0),
+                        ),
+                    ),
+                    lit(0),
+                ),
+            ),
+        );
+        let (out, changed) = run_opt(expr);
+        assert!(changed);
+        assert!(
+            !has_fail(&out),
+            "constant-folded range bound idx < 9999999 should fold away: {}",
+            crate::core::pretty::show(&out)
+        );
+    }
 }
+
 
