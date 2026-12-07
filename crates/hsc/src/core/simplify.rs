@@ -411,8 +411,8 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     step("elim_redundant_int_checks", binds, &mut t0);
     if !int_changed.is_empty() {
         let no_rules = Rules {
-            by_head: HashMap::new(),
-            protected: HashSet::new(),
+            by_head: HashMap::default(),
+            protected: HashSet::default(),
             inlines: rules.inlines.clone(),
         };
         pass(binds, 0, &no_rules, &strict_cons, Some(&int_changed));
@@ -2388,7 +2388,7 @@ fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
 fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
     const MAX_NODES: usize = 256;
     let direct: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    let mut whnf_globals: HashSet<String> = HashSet::new();
+    let mut whnf_globals: HashSet<String> = HashSet::default();
     for b in binds.iter() {
         if is_rule_binding(&b.name) {
             continue;
@@ -2534,7 +2534,7 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
         }
     }
 
-    let mut dedup: HashMap<String, String> = HashMap::new();
+    let mut dedup: HashMap<String, String> = HashMap::default();
     let mut out = Vec::new();
     for b in binds.iter_mut() {
         if is_rule_binding(&b.name) {
@@ -4835,7 +4835,7 @@ fn strip_one_shot(c: &mut Core) {
 
 fn reachable_from_entries<'a>(binds: &'a [TopBind], globals: &HashSet<String>) -> HashSet<&'a str> {
     let by_name: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    let mut visited: HashSet<&str> = HashSet::new();
+    let mut visited: HashSet<&str> = HashSet::default();
     let mut queue: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
     for b in binds {
         if is_external_entry(&b.name) && visited.insert(b.name.as_str()) {
@@ -4902,7 +4902,7 @@ fn single_use_global_owners<'a>(
     reachable: &HashSet<&'a str>,
     aliases: &HashMap<String, String>,
 ) -> HashMap<&'a str, Option<&'a str>> {
-    let mut owners: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut owners: HashMap<&str, Option<&str>> = HashMap::default();
     let by_name: HashSet<&str> = binds.iter().map(|b| b.name.as_str()).collect();
     for target in aliases.values() {
         if let Some(&k) = by_name.get(target.as_str()) {
@@ -5235,13 +5235,13 @@ fn pass_with_whnf(
             if arity == 0 || is_bottom_expr(inner) || size(inner, single_limit + 1) > single_limit {
                 continue;
             }
-            let mut names = HashSet::new();
+            let mut names = HashSet::default();
             if unique_binders(&b.body, &globals, &mut names) {
                 templates.insert(b.name.clone(), (arity, b.body.clone(), Some(Trigger::Saturated)));
             } else {
                 let mut copy = b.body.clone();
-                uniquify(&mut copy, &globals, &mut HashSet::new(), &mut HashMap::new(), &mut fresh);
-                if unique_binders(&copy, &globals, &mut HashSet::new()) {
+                uniquify(&mut copy, &globals, &mut HashSet::default(), &mut HashMap::default(), &mut fresh);
+                if unique_binders(&copy, &globals, &mut HashSet::default()) {
                     templates.insert(b.name.clone(), (arity, copy, Some(Trigger::Saturated)));
                 }
             }
@@ -10160,8 +10160,8 @@ fn hoist_double_operands(binds: &mut [TopBind], strict_cons: &HashMap<String, Ve
         let mut cx = HoistCx {
             fresh,
             strict: strict_cons,
-            evaluated: HashSet::new(),
-            eval_alias: HashMap::new(),
+            evaluated: HashSet::default(),
+            eval_alias: HashMap::default(),
         };
         cx.expr(&mut b.body);
         fresh = cx.fresh;
@@ -10965,7 +10965,7 @@ fn caller_strict_result_fields(
         local_strict: &HashMap<String, Vec<bool>>,
         pure_globals: &HashSet<String>,
     ) -> (HashSet<String>, bool) {
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         let mut fails = false;
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Lam(..) | Core::Con(..) => {}
@@ -11080,7 +11080,7 @@ fn caller_strict_result_fields(
                         Alt::Lit(_, body) | Alt::Default(body) => (&[], body),
                     };
                     let (mut f, alt_fails) = if vars.iter().any(|v| v == target_fn) {
-                        (HashSet::new(), false)
+                        (HashSet::default(), false)
                     } else {
                         let mut alt_local = next_local.clone();
                         for v in vars {
@@ -11172,12 +11172,12 @@ fn caller_strict_result_fields(
         (out, fails)
     }
 
-    let mut consumers_by_fn: HashMap<String, ConsumerEntry> = HashMap::new();
+    let mut consumers_by_fn: HashMap<String, ConsumerEntry> = HashMap::default();
     {
-        let empty_ret = HashMap::new();
-        let empty_sf = HashMap::new();
-        let empty_local = HashMap::new();
-        let empty_pure = HashSet::new();
+        let empty_ret = HashMap::default();
+        let empty_sf = HashMap::default();
+        let empty_local = HashMap::default();
+        let empty_pure = HashSet::default();
         for b in binds.iter() {
             if is_rule_binding(&b.name) || !pure_globals.contains(&b.name) {
                 continue;
@@ -11197,7 +11197,7 @@ fn caller_strict_result_fields(
             if params[param_idx + 1..].iter().any(|&p| p == scrut_v.as_str()) {
                 continue;
             }
-            let mut con_map: HashMap<(String, usize), (Vec<bool>, Vec<bool>)> = HashMap::new();
+            let mut con_map: HashMap<(String, usize), (Vec<bool>, Vec<bool>)> = HashMap::default();
             for alt in alts {
                 match alt {
                     Alt::Con(con, vars, rhs) => {
@@ -11226,7 +11226,7 @@ fn caller_strict_result_fields(
                         }
                         let (self_args, _) =
                             if binder == &b.name || vars.iter().any(|v| v == &b.name) {
-                                (HashSet::new(), false)
+                                (HashSet::default(), false)
                             } else {
                                 demanded_self_args(
                                     rhs,

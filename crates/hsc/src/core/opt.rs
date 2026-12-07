@@ -503,13 +503,13 @@ fn inline_calls(c: &mut Core, wrappers: &HashMap<String, (usize, String)>) {
 /// Returns the names of top-level bindings that were rewritten so the caller can run a targeted
 /// cleanup pass (dropping dead branches and alias `case`s).
 pub(crate) fn elim_redundant_int_checks(binds: &mut [TopBind]) -> HashSet<String> {
-    let mut changed_binds = HashSet::new();
+    let mut changed_binds = HashSet::default();
     for bind in binds.iter_mut() {
         if !has_prim(&bind.body) {
             continue;
         }
-        let mut bound = HashSet::new();
-        let mut shadowed = HashSet::new();
+        let mut bound = HashSet::default();
+        let mut shadowed = HashSet::default();
         collect_shadowed(&bind.body, &mut bound, &mut shadowed);
         let mut env = IntEnv::new(&shadowed);
         let mut changed = false;
@@ -760,11 +760,11 @@ impl<'a> IntEnv<'a> {
     fn new(shadowed: &'a HashSet<String>) -> Self {
         Self {
             shadowed,
-            evaluated: HashSet::new(),
-            aliases: HashMap::new(),
-            defs: HashMap::new(),
-            cmps: HashMap::new(),
-            cse: HashMap::new(),
+            evaluated: HashSet::default(),
+            aliases: HashMap::default(),
+            defs: HashMap::default(),
+            cmps: HashMap::default(),
+            cse: HashMap::default(),
             le: Vec::new(),
             lt: Vec::new(),
             ne: Vec::new(),
@@ -891,8 +891,8 @@ impl<'a> IntEnv<'a> {
             return if x < y { Some(true) } else if x == y { Some(false) } else { None };
         }
         let mut queue: VecDeque<(IAtom, bool)> = VecDeque::new();
-        let mut seen_le: HashSet<IAtom> = HashSet::new();
-        let mut seen_lt: HashSet<IAtom> = HashSet::new();
+        let mut seen_le: HashSet<IAtom> = HashSet::default();
+        let mut seen_lt: HashSet<IAtom> = HashSet::default();
         seen_le.insert(a.clone());
         queue.push_back((a, false));
         let mut found_le = false;
@@ -1454,7 +1454,7 @@ impl<'a> IntEnv<'a> {
 
     fn collect_atoms(&self) -> Vec<IAtom> {
         let mut out: Vec<IAtom> = vec![IAtom::Lit(0)];
-        let mut seen: HashSet<IAtom> = HashSet::new();
+        let mut seen: HashSet<IAtom> = HashSet::default();
         seen.insert(IAtom::Lit(0));
         let mut add = |a: &IAtom| {
             let a = self.resolve(a);
@@ -1927,7 +1927,7 @@ fn infer_loop_invariants<'a>(
     entry_calls: &[(Vec<Option<IAtom>>, IntEnv<'a>)],
     fn_env: &mut IntEnv<'a>,
 ) {
-    let mut non_outer = HashSet::new();
+    let mut non_outer = HashSet::default();
     non_outer.insert(f_name.to_string());
     collect_binders(rhs, &mut non_outer);
     collect_binders(let_body, &mut non_outer);
