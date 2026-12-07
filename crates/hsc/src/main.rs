@@ -128,11 +128,17 @@ fn install_shims(dir: &str) -> ExitCode {
         let me = std::fs::canonicalize(std::env::current_exe()?)?;
         let pkg = me.with_file_name("hsc-pkg");
         let hsc2hs = me.with_file_name("hsc-hsc2hs");
+        let church = me.with_file_name("church");
         std::fs::create_dir_all(dir)?;
         for (name, target) in [("ghc", &me), ("ghc-pkg", &pkg), ("hsc2hs", &hsc2hs), ("runghc", &me), ("runhaskell", &me)] {
             let link = Path::new(dir).join(name);
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(target, &link)?;
+        }
+        if church.is_file() {
+            let link = Path::new(dir).join("cabal");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&church, &link)?;
         }
         Ok(())
     })();

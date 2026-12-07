@@ -342,7 +342,10 @@ pub fn write_interface_with_splices(
     for f in flags {
         let cpp = f == "-cpp" || f == "-XCPP" || f.starts_with("-I") || f.starts_with("-D") || f.starts_with("-U")
             || f.starts_with("-include=") || f.starts_with("-optP") || f.starts_with("-hsc-pkgver=")
-            || f.starts_with("-hsc-archive=") || f.starts_with("-hsc-lib=") || f.starts_with(REEXPORT_FLAG)
+            || f.starts_with("-hsc-archive=") || f.starts_with("-hsc-lib=")
+            || f.starts_with("-hsc-libdir=") || f.starts_with("-hsc-ldopt=")
+            || f == "-F" || f.starts_with("-pgmF=") || f.starts_with("-optF=")
+            || f.starts_with(REEXPORT_FLAG)
             || f.starts_with(PKGDEP_FLAG) || f.starts_with(SPLICES_FLAG);
         if !cpp {
             out.push_str(&format!("flag: {f}\n"));
@@ -2299,7 +2302,11 @@ pub fn unlit(text: &str) -> String {
 /// Runs the C preprocessor on a source when its `CPP` extension is on. Includes are searched
 /// in the source's directory and then in the library's `include/` directory.
 pub fn preprocess_if_needed(src: String, path: &Path, flags: &[String]) -> Result<String, String> {
-    if flags.iter().any(|f| f == PREPROCESSED_FLAG) || !crate::syntax::cpp::wants_cpp(&src, flags) {
+    if flags.iter().any(|f| f == PREPROCESSED_FLAG) {
+        return Ok(src);
+    }
+    let src = run_custom_preprocessor(src, path, flags)?;
+    if !crate::syntax::cpp::wants_cpp(&src, flags) {
         return Ok(src);
     }
     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -2326,6 +2333,81 @@ pub fn preprocess_if_needed(src: String, path: &Path, flags: &[String]) -> Resul
     // The files of `-include` come first; their lines are not part of the output.
     pp.run(&prelude, &dir).map_err(|e| format!("{}: error: {e}", path.display()))?;
     pp.run(&src, &dir).map_err(|e| format!("{}: error: {e}", path.display()))
+}
+
+/// Extracts `-F`, `-pgmF`, and `-optF` options from both CLI flags and leading `{-# OPTIONS_GHC ... #-}`
+/// pragmas, and runs `<pgmF> <orig> <in> <out> <optF...>` when `-F` and `-pgmF` are enabled.
+fn run_custom_preprocessor(src: String, path: &Path, flags: &[String]) -> Result<String, String> {
+    let mut use_f = false;
+    let mut pgm_f: Option<String> = None;
+    let mut opt_f: Vec<String> = Vec::new();
+    for f in flags {
+        if f == "-F" {
+            use_f = true;
+        } else if let Some(p) = f.strip_prefix("-pgmF=") {
+            pgm_f = Some(p.to_string());
+        } else if let Some(o) = f.strip_prefix("-optF=") {
+            opt_f.push(o.to_string());
+        }
+    }
+    // Also inspect top-of-file `{-# OPTIONS_GHC ... #-}` pragmas (used by hspec-discover, tasty-discover).
+    let mut rest = src.as_str();
+    while let Some(start) = rest.find("{-#") {
+        let Some(end) = rest[start + 3..].find("#-}") else { break };
+        let body = rest[start + 3..start + 3 + end].trim();
+        let body_upper_prefix = body.split_whitespace().next().unwrap_or("");
+        if body_upper_prefix.eq_ignore_ascii_case("OPTIONS_GHC") || body_upper_prefix.eq_ignore_ascii_case("OPTIONS") {
+            let tokens: Vec<&str> = body.split_whitespace().skip(1).collect();
+            let mut idx = 0;
+            while idx < tokens.len() {
+                let tok = tokens[idx];
+                if tok == "-F" {
+                    use_f = true;
+                } else if tok == "-pgmF" && idx + 1 < tokens.len() {
+                    idx += 1;
+                    pgm_f = Some(tokens[idx].to_string());
+                } else if let Some(p) = tok.strip_prefix("-pgmF") {
+                    if !p.is_empty() {
+                        pgm_f = Some(p.to_string());
+                    }
+                } else if tok == "-optF" && idx + 1 < tokens.len() {
+                    idx += 1;
+                    opt_f.push(tokens[idx].to_string());
+                } else if let Some(o) = tok.strip_prefix("-optF") {
+                    if !o.is_empty() {
+                        opt_f.push(o.to_string());
+                    }
+                }
+                idx += 1;
+            }
+        }
+        rest = &rest[start + 3 + end + 3..];
+    }
+    if !use_f {
+        return Ok(src);
+    }
+    let Some(pgm) = pgm_f else {
+        return Ok(src);
+    };
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let in_file = tmp_dir.join(format!("hsc-pgmf-in-{pid}-{seq}.hs"));
+    let out_file = tmp_dir.join(format!("hsc-pgmf-out-{pid}-{seq}.hs"));
+    std::fs::write(&in_file, &src).map_err(|e| format!("{}: {e}", in_file.display()))?;
+    let mut cmd = std::process::Command::new(&pgm);
+    cmd.arg(path).arg(&in_file).arg(&out_file).args(&opt_f);
+    let status = cmd.status().map_err(|e| format!("failed to run preprocessor `{pgm}`: {e}"));
+    let _ = std::fs::remove_file(&in_file);
+    let status = status?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&out_file);
+        return Err(format!("preprocessor `{pgm}` failed on {}", path.display()));
+    }
+    let out = std::fs::read_to_string(&out_file).map_err(|e| format!("{}: {e}", out_file.display()));
+    let _ = std::fs::remove_file(&out_file);
+    out
 }
 
 /// Boot interfaces may describe class defaults. Their method bodies are checked
@@ -2674,8 +2756,8 @@ pub fn run_payload_bytes(payload: Vec<u8>) -> i32 {
 pub fn compile_c_sources(sources: &[(PathBuf, Vec<String>)], dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
     for (i, (src, flags)) in sources.iter().enumerate() {
-        // A C library to link (`-lm`) or a compiled object is passed on as it is.
-        if src.to_string_lossy().starts_with("-l") || src.extension().is_some_and(|e| e == "o") {
+        // A C library or linker option (`-lm`, `-L...`, `-Wl,...`) or compiled object is passed on as it is.
+        if src.to_string_lossy().starts_with('-') || src.extension().is_some_and(|e| e == "o") {
             out.push(src.clone());
             continue;
         }
@@ -2728,7 +2810,7 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
     }
     let mut key = String::new();
     for (src, flags) in sources {
-        let text = if src.to_string_lossy().starts_with("-l") {
+        let text = if src.to_string_lossy().starts_with('-') {
             Vec::new()
         } else {
             std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?

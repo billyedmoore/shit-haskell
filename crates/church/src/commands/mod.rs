@@ -1,0 +1,1293 @@
+//! Implementations of all CHURCH subcommands (`build`, `run`, `test`, `bench`, `exec`, `repl`,
+//! `install`, `update`, `list-bin`, `clean`, `freeze`, `unpack`/`get`, `init`, `check`, `info`,
+//! `path`, `store gc`, `--install-shims`).
+
+use crate::build::codegen::pkg_ident;
+use crate::build::graph::execute_plan;
+use crate::build::hsc_driver::write_ghc_environment_file;
+use crate::cli::{help_text, CliArgs, CommandKind};
+use crate::config::{
+    ChurchDirs, CompilerInfo, CABAL_COMPAT_VERSION, CHURCH_TAGLINE, CHURCH_VERSION,
+};
+use crate::hackage::fetch::{fetch_git_package, unpack_package};
+use crate::hackage::index::{update_hackage_index, HackageIndex};
+use crate::hackage::security::sha256_bytes;
+use crate::pkgdb::PackageStack;
+use crate::solver::plan::UnitStyle;
+use crate::solver::provider::{
+    solve_install_plan, CompKey, LocalPackage, SolveRequest, SolveScope,
+};
+use crate::store::Store;
+use crate::syntax::cabal::parse_cabal;
+use crate::syntax::project::{parse_project_file, ConstraintKind, ProjectConfig};
+use crate::syntax::version::{Version, VersionRange};
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
+    let dirs = ChurchDirs::resolve();
+
+    match cli.command {
+        CommandKind::Help => {
+            print!("{}", help_text());
+            return Ok(0);
+        }
+        CommandKind::Version => {
+            if cli.invoked_as_cabal {
+                println!("cabal-install version {CABAL_COMPAT_VERSION}");
+                println!("compiled using version {CABAL_COMPAT_VERSION} of the Cabal library ({CHURCH_TAGLINE}, church {CHURCH_VERSION})");
+            } else {
+                println!("{CHURCH_TAGLINE}");
+                println!("church {CHURCH_VERSION} (cabal-install {CABAL_COMPAT_VERSION} compatible)");
+            }
+            return Ok(0);
+        }
+        CommandKind::NumericVersion => {
+            if cli.invoked_as_cabal {
+                println!("{CABAL_COMPAT_VERSION}");
+            } else {
+                println!("{CHURCH_VERSION}");
+            }
+            return Ok(0);
+        }
+        CommandKind::InstallShims => {
+            let dir = cli.shims_dir.as_deref().unwrap_or(Path::new("."));
+            install_shims(dir)?;
+            return Ok(0);
+        }
+        CommandKind::Update => {
+            update_hackage_index(&dirs, cli.verbose)?;
+            return Ok(0);
+        }
+        CommandKind::Clean => {
+            let bdir = cli
+                .builddir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("dist-newstyle"));
+            if bdir.exists() {
+                std::fs::remove_dir_all(&bdir)
+                    .map_err(|e| format!("failed to remove {}: {e}", bdir.display()))?;
+            }
+            return Ok(0);
+        }
+        CommandKind::Path => {
+            let compiler = CompilerInfo::probe(cli.with_compiler.as_deref()).ok();
+            let store_dir = match (&cli.store_dir, &compiler) {
+                (Some(s), _) => s.clone(),
+                (None, Some(c)) => dirs.store_root.join(c.store_subdir_name()),
+                (None, None) => dirs.store_root.clone(),
+            };
+            println!("store-dir: {}", store_dir.display());
+            println!("cache-home: {}", dirs.packages_dir.display());
+            println!("config-file: {}", dirs.config_file.display());
+            println!("installdir: {}", dirs.install_dir.display());
+            if let Some(c) = compiler {
+                println!("compiler: {}", c.hsc_bin.display());
+                println!("global-package-db: {}", c.global_db.display());
+            }
+            return Ok(0);
+        }
+        CommandKind::StoreGc => {
+            let compiler = CompilerInfo::probe(cli.with_compiler.as_deref())?;
+            let store = Store::open(&dirs, &compiler, cli.store_dir.as_deref());
+            let removed = store.gc()?;
+            if cli.verbose > 0 {
+                eprintln!("Cleaned {removed} temporary store entries.");
+            }
+            return Ok(0);
+        }
+        CommandKind::Init => {
+            cmd_init(cli)?;
+            return Ok(0);
+        }
+        CommandKind::Check => {
+            return cmd_check();
+        }
+        CommandKind::Unpack => {
+            cmd_unpack(cli, &dirs)?;
+            return Ok(0);
+        }
+        CommandKind::Info => {
+            cmd_info(cli, &dirs)?;
+            return Ok(0);
+        }
+        _ => {}
+    }
+
+    // All remaining commands load project config, compiler, store, and solve an InstallPlan.
+    let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+    let (project_root, mut project) = load_merged_project(&cwd, &dirs, cli)?;
+
+    let compiler = CompilerInfo::probe(
+        cli.with_compiler
+            .as_deref()
+            .or(project.with_compiler.as_deref()),
+    )?;
+    let store = Store::open(
+        &dirs,
+        &compiler,
+        cli.store_dir.as_deref().or(project.store_dir.as_deref()),
+    );
+    let dist_dir = resolve_dist_dir(&project_root, &project, cli);
+    let local_pkg_db = dist_dir.join("packagedb").join(compiler.dist_compiler_dir());
+    let reuse_cabal = cli
+        .reuse_cabal_packages
+        .or(project.reuse_cabal_packages)
+        .unwrap_or(false);
+    let offline = cli.offline.or(project.offline).unwrap_or(false);
+    let backend = cli
+        .hsc_backend
+        .clone()
+        .or(project.hsc_backend.clone())
+        .or_else(|| std::env::var("HSC_BACKEND").ok())
+        .unwrap_or_else(|| "native".into());
+    let opt_level = cli.optimization.or(project.optimization).unwrap_or(1);
+    let jobs = cli.jobs.or(project.jobs).unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    });
+
+    // Discover local workspace packages + git source-repository-packages
+    let mut local_packages = discover_local_packages(&project_root, &project, &dirs, &dist_dir)?;
+
+    // Apply CLI `-f` flags to all local packages (or matching package)
+    if !cli.flags.is_empty() {
+        for lp in &local_packages {
+            let st = project
+                .package_settings
+                .entry(lp.gpd.name.clone())
+                .or_default();
+            for (fname, fval) in &cli.flags {
+                if lp.gpd.flags.iter().any(|f| f.name == *fname) {
+                    st.flags.insert(fname.clone(), *fval);
+                }
+            }
+        }
+    }
+
+    // Open Hackage index lazily (not required for offline local-only boot-package projects!)
+    let index = HackageIndex::open(&dirs, reuse_cabal, project.index_state.as_deref()).ok();
+
+    let mut db_paths = vec![compiler.global_db.clone()];
+    db_paths.extend(project.extra_package_dbs.iter().cloned());
+    let boot_db = PackageStack::load(&db_paths)?;
+
+    // Handle `install` of external Hackage packages (when outside a project or target isn't local)
+    if cli.command == CommandKind::Install {
+        return cmd_install(
+            cli,
+            &dirs,
+            &project,
+            &compiler,
+            &store,
+            &boot_db,
+            index.as_ref(),
+            &mut local_packages,
+            &dist_dir,
+            &local_pkg_db,
+            &backend,
+            opt_level,
+            reuse_cabal,
+            offline,
+            jobs,
+        );
+    }
+
+    // Resolve target selectors to concrete `(pkg, CompKey)` goals
+    let include_tests = cli.command == CommandKind::Test
+        || cli.enable_tests.or(project.tests).unwrap_or(false);
+    let include_benches = cli.command == CommandKind::Bench
+        || cli.enable_benchmarks.or(project.benchmarks).unwrap_or(false);
+    let targets = resolve_targets(
+        &local_packages,
+        &cli.targets,
+        &cli.command,
+        include_tests,
+        include_benches,
+    )?;
+
+    if targets.is_empty() && !matches!(cli.command, CommandKind::Exec | CommandKind::Repl) {
+        return Err("no buildable targets matched (check your .cabal file or target selector)".into());
+    }
+
+    let root_targets: Vec<(String, CompKey, VersionRange)> = targets
+        .iter()
+        .map(|(p, c)| (p.clone(), c.clone(), VersionRange::Any))
+        .collect();
+
+    let plan = solve_install_plan(&SolveRequest {
+        local_packages: &local_packages,
+        root_targets,
+        project: &project,
+        compiler: &compiler,
+        boot_db: &boot_db,
+        index: index.as_ref(),
+        dist_dir: &dist_dir,
+        backend: &backend,
+        opt_level,
+        extra_ghc_opts: &cli.ghc_options,
+        scope: SolveScope::Main,
+    })?;
+
+    if cli.command == CommandKind::Freeze {
+        let freeze_path = project_root.join("cabal.project.freeze");
+        let text = plan.render_freeze();
+        std::fs::write(&freeze_path, text)
+            .map_err(|e| format!("{}: {e}", freeze_path.display()))?;
+        let _ = plan.write_plan_json(&dist_dir);
+        if cli.verbose > 0 {
+            eprintln!("Wrote {}", freeze_path.display());
+        }
+        return Ok(0);
+    }
+
+    if cli.command == CommandKind::ListBin {
+        // Print absolute paths to matching executable / test / bench binaries (one per line, no noise)
+        let mut printed = false;
+        for uid in &plan.targets {
+            if let Some(u) = plan.units.get(uid) {
+                if let Some(ref bp) = u.bin_path {
+                    println!("{}", bp.display());
+                    printed = true;
+                }
+            }
+        }
+        if !printed {
+            // Fallback: print all local executables in the plan
+            for u in plan.units.values() {
+                if u.style == UnitStyle::Local {
+                    if let Some(ref bp) = u.bin_path {
+                        println!("{}", bp.display());
+                        printed = true;
+                    }
+                }
+            }
+        }
+        if !printed {
+            return Err("no executable targets found".into());
+        }
+        return Ok(0);
+    }
+
+    let _ = plan.write_plan_json(&dist_dir);
+
+    // Build all units in the plan
+    execute_plan(
+        &plan,
+        &dirs,
+        &project,
+        &compiler,
+        &store,
+        index.as_ref(),
+        &dist_dir,
+        &local_pkg_db,
+        &backend,
+        opt_level,
+        &cli.ghc_options,
+        reuse_cabal,
+        offline,
+        jobs,
+        cli.verbose,
+    )?;
+
+    // Optionally write `.ghc.environment.*` if requested
+    if matches!(
+        cli.write_ghc_env_files
+            .as_deref()
+            .or(project.write_ghc_env_files.as_deref()),
+        Some("always")
+    ) {
+        let env_path = project_root.join(format!(
+            ".ghc.environment.{}-{}-{}",
+            compiler.eval_env.arch, compiler.eval_env.os, compiler.ghc_compat_version
+        ));
+        let lib_uids: Vec<String> = plan
+            .units
+            .values()
+            .filter(|u| matches!(u.comp, CompKey::Lib(_)))
+            .map(|u| u.unit_id.clone())
+            .collect();
+        let _ = write_ghc_environment_file(
+            &env_path,
+            &[store.package_db.clone(), local_pkg_db.clone()],
+            &lib_uids,
+        );
+    }
+
+    match cli.command {
+        CommandKind::Build => Ok(0),
+        CommandKind::Run => {
+            let exe_unit = plan
+                .targets
+                .iter()
+                .filter_map(|uid| plan.units.get(uid))
+                .find(|u| matches!(u.comp, CompKey::Exe(_)) && u.bin_path.is_some())
+                .ok_or("no executable target to run")?;
+            let bin = exe_unit.bin_path.as_ref().unwrap();
+            let mut cmd = Command::new(bin);
+            cmd.args(&cli.passthrough);
+            if let (Some(ld), Some(gpd)) = (&exe_unit.local_dir, &exe_unit.gpd) {
+                let ddir = if gpd.data_dir.is_empty() {
+                    ld.clone()
+                } else {
+                    ld.join(&gpd.data_dir)
+                };
+                cmd.env(format!("{}_datadir", pkg_ident(&gpd.name)), ddir);
+            }
+            let status = cmd
+                .status()
+                .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
+            Ok(status.code().unwrap_or(1))
+        }
+        CommandKind::Test => {
+            let mut passed = 0usize;
+            let mut failed = 0usize;
+            let test_units: Vec<_> = plan
+                .targets
+                .iter()
+                .filter_map(|uid| plan.units.get(uid))
+                .filter(|u| matches!(u.comp, CompKey::Test(_)) && u.bin_path.is_some())
+                .collect();
+            if test_units.is_empty() {
+                return Err("no test-suite targets found".into());
+            }
+            for tu in test_units {
+                let name = tu.comp.name_opt().unwrap_or("test");
+                let bin = tu.bin_path.as_ref().unwrap();
+                if cli.verbose > 0 {
+                    eprintln!("Running 1 test suites...");
+                    eprintln!("Test suite {name}: RUNNING...");
+                }
+                let mut cmd = Command::new(bin);
+                cmd.args(&cli.test_options).args(&cli.passthrough);
+                if let (Some(ld), Some(gpd)) = (&tu.local_dir, &tu.gpd) {
+                    cmd.current_dir(ld);
+                    let ddir = if gpd.data_dir.is_empty() {
+                        ld.clone()
+                    } else {
+                        ld.join(&gpd.data_dir)
+                    };
+                    cmd.env(format!("{}_datadir", pkg_ident(&gpd.name)), ddir);
+                }
+                let st = cmd
+                    .status()
+                    .map_err(|e| format!("failed to run test `{name}`: {e}"))?;
+                if st.success() {
+                    passed += 1;
+                    if cli.verbose > 0 {
+                        eprintln!("Test suite {name}: PASS");
+                    }
+                } else {
+                    failed += 1;
+                    eprintln!("Test suite {name}: FAIL");
+                }
+            }
+            if cli.verbose > 0 {
+                eprintln!(
+                    "{passed} of {} test suites ({passed} of {} test cases) passed.",
+                    passed + failed,
+                    passed + failed
+                );
+            }
+            Ok(if failed == 0 { 0 } else { 1 })
+        }
+        CommandKind::Bench => {
+            let bench_units: Vec<_> = plan
+                .targets
+                .iter()
+                .filter_map(|uid| plan.units.get(uid))
+                .filter(|u| matches!(u.comp, CompKey::Bench(_)) && u.bin_path.is_some())
+                .collect();
+            if bench_units.is_empty() {
+                return Err("no benchmark targets found".into());
+            }
+            for bu in bench_units {
+                let name = bu.comp.name_opt().unwrap_or("bench");
+                let bin = bu.bin_path.as_ref().unwrap();
+                if cli.verbose > 0 {
+                    eprintln!("Running benchmark {name}...");
+                }
+                let st = Command::new(bin)
+                    .args(&cli.benchmark_options)
+                    .args(&cli.passthrough)
+                    .status()
+                    .map_err(|e| format!("failed to run benchmark `{name}`: {e}"))?;
+                if !st.success() {
+                    return Ok(st.code().unwrap_or(1));
+                }
+            }
+            Ok(0)
+        }
+        CommandKind::Exec => {
+            let Some((prog, prog_args)) = cli.passthrough.split_first() else {
+                return Err("church exec: missing command to execute".into());
+            };
+            let env_file = dist_dir.join("cache").join("church.ghc.environment");
+            let lib_uids: Vec<String> = plan
+                .units
+                .values()
+                .filter(|u| matches!(u.comp, CompKey::Lib(_)))
+                .map(|u| u.unit_id.clone())
+                .collect();
+            let mut dbs = vec![store.package_db.clone()];
+            if local_pkg_db.is_dir() {
+                dbs.push(local_pkg_db.clone());
+            }
+            write_ghc_environment_file(&env_file, &dbs, &lib_uids)?;
+
+            let mut path_dirs: Vec<PathBuf> = Vec::new();
+            for u in plan.units.values() {
+                if u.style == UnitStyle::Store && matches!(u.comp, CompKey::Exe(_)) {
+                    let b = store.unit_dir(&u.unit_id).join("bin");
+                    if b.is_dir() {
+                        path_dirs.push(b);
+                    }
+                } else if let Some(ref bp) = u.bin_path {
+                    if let Some(p) = bp.parent() {
+                        path_dirs.push(p.to_path_buf());
+                    }
+                }
+            }
+            if let Some(cur) = std::env::var_os("PATH") {
+                path_dirs.extend(std::env::split_paths(&cur));
+            }
+            let joined_path = std::env::join_paths(path_dirs)
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+
+            let st = Command::new(prog)
+                .args(prog_args)
+                .env("GHC_ENVIRONMENT", &env_file)
+                .env("PATH", &joined_path)
+                .status()
+                .map_err(|e| format!("church exec `{prog}`: {e}"))?;
+            Ok(st.code().unwrap_or(1))
+        }
+        CommandKind::Repl => {
+            // Simple interactive evaluator loop backed by `hsc --runghc` with the project's
+            // package environment loaded!
+            let env_file = dist_dir.join("cache").join("church.repl.environment");
+            let lib_uids: Vec<String> = plan
+                .units
+                .values()
+                .filter(|u| matches!(u.comp, CompKey::Lib(_)))
+                .map(|u| u.unit_id.clone())
+                .collect();
+            write_ghc_environment_file(
+                &env_file,
+                &[store.package_db.clone(), local_pkg_db.clone()],
+                &lib_uids,
+            )?;
+            eprintln!(
+                "{CHURCH_TAGLINE} — interactive repl (hsc {}, type :q to quit)",
+                compiler.hsc_version
+            );
+            let stdin = std::io::stdin();
+            let mut stdout = std::io::stdout();
+            let mut line = String::new();
+            loop {
+                print!("church> ");
+                let _ = stdout.flush();
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let expr = line.trim();
+                        if expr.is_empty() {
+                            continue;
+                        }
+                        if expr == ":q" || expr == ":quit" {
+                            break;
+                        }
+                        let _ = Command::new(&compiler.hsc_bin)
+                            .arg("--runghc")
+                            .arg("-e")
+                            .arg(expr)
+                            .env("GHC_ENVIRONMENT", &env_file)
+                            .status();
+                    }
+                    Err(_) => break,
+                }
+            }
+            Ok(0)
+        }
+        _ => Ok(0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_install(
+    cli: &CliArgs,
+    dirs: &ChurchDirs,
+    project: &ProjectConfig,
+    compiler: &CompilerInfo,
+    store: &Store,
+    boot_db: &PackageStack,
+    index: Option<&HackageIndex>,
+    local_packages: &mut [LocalPackage],
+    dist_dir: &Path,
+    local_pkg_db: &Path,
+    backend: &str,
+    opt_level: u8,
+    reuse_cabal: bool,
+    offline: bool,
+    jobs: usize,
+) -> Result<i32, String> {
+    let install_dir = cli
+        .installdir
+        .clone()
+        .unwrap_or_else(|| dirs.install_dir.clone());
+    std::fs::create_dir_all(&install_dir)
+        .map_err(|e| format!("{}: {e}", install_dir.display()))?;
+    let overwrite = cli.overwrite_policy.as_deref().unwrap_or("always") == "always";
+    let method = cli.install_method.as_deref().unwrap_or("symlink");
+
+    // Determine install targets: either local executables or Hackage package specs like `ShellCheck` / `ShellCheck-0.11.0`
+    let mut root_targets: Vec<(String, CompKey, VersionRange)> = Vec::new();
+    let specs = if cli.targets.is_empty() {
+        vec!["all".to_string()]
+    } else {
+        cli.targets.clone()
+    };
+
+    for spec in &specs {
+        // Check local packages first
+        if let Ok(local_t) = resolve_targets(local_packages, &[spec.clone()], &CommandKind::Install, false, false) {
+            if !local_t.is_empty() {
+                for (p, c) in local_t {
+                    if matches!(c, CompKey::Exe(_)) || cli.install_lib {
+                        root_targets.push((p, c, VersionRange::Any));
+                    }
+                }
+                continue;
+            }
+        }
+        // Otherwise look up in Hackage index (`pkg` or `pkg-ver`)
+        let idx = index.ok_or("Hackage index required to install external package; run `church update`")?;
+        let (pkg_name, ver_opt) = split_pkg_ver(spec, idx);
+        let ver = match ver_opt {
+            Some(v) => v,
+            None => idx
+                .versions_of(&pkg_name)
+                .last()
+                .map(|e| e.version.clone())
+                .ok_or_else(|| format!("package `{pkg_name}` not found on Hackage"))?,
+        };
+        let cabal_text = idx.read_cabal_string(&pkg_name, &ver)?;
+        let gpd = parse_cabal(&cabal_text)?;
+        let range = VersionRange::Eq(ver);
+        if cli.install_lib && gpd.library.is_some() {
+            root_targets.push((pkg_name.clone(), CompKey::Lib(None), range.clone()));
+        }
+        for (exe_name, _) in &gpd.executables {
+            root_targets.push((pkg_name.clone(), CompKey::Exe(exe_name.clone()), range.clone()));
+        }
+    }
+
+    if root_targets.is_empty() {
+        return Err("no installable targets found".into());
+    }
+
+    let plan = solve_install_plan(&SolveRequest {
+        local_packages,
+        root_targets,
+        project,
+        compiler,
+        boot_db,
+        index,
+        dist_dir,
+        backend,
+        opt_level,
+        extra_ghc_opts: &cli.ghc_options,
+        scope: SolveScope::Main,
+    })?;
+
+    execute_plan(
+        &plan,
+        dirs,
+        project,
+        compiler,
+        store,
+        index,
+        dist_dir,
+        local_pkg_db,
+        backend,
+        opt_level,
+        &cli.ghc_options,
+        reuse_cabal,
+        offline,
+        jobs,
+        cli.verbose,
+    )?;
+
+    for uid in &plan.targets {
+        let Some(u) = plan.units.get(uid) else {
+            continue;
+        };
+        if let CompKey::Exe(ref exe_name) = u.comp {
+            let src_bin = match u.style {
+                UnitStyle::Store => store.unit_dir(&u.unit_id).join("bin").join(exe_name),
+                UnitStyle::Local => u.bin_path.clone().unwrap_or_default(),
+                UnitStyle::PreExisting => continue,
+            };
+            if !src_bin.is_file() {
+                continue;
+            }
+            let dest = install_dir.join(exe_name);
+            if dest.exists() || dest.symlink_metadata().is_ok() {
+                if !overwrite {
+                    return Err(format!(
+                        "{} already exists (pass --overwrite-policy=always to overwrite)",
+                        dest.display()
+                    ));
+                }
+                let _ = std::fs::remove_file(&dest);
+            }
+            if method == "copy" {
+                std::fs::copy(&src_bin, &dest)
+                    .map_err(|e| format!("copy {} -> {}: {e}", src_bin.display(), dest.display()))?;
+            } else {
+                std::os::unix::fs::symlink(&src_bin, &dest)
+                    .map_err(|e| format!("symlink {} -> {}: {e}", dest.display(), src_bin.display()))?;
+            }
+            if cli.verbose > 0 {
+                eprintln!("Installed {exe_name} -> {}", dest.display());
+            }
+        }
+    }
+
+    Ok(0)
+}
+
+fn install_shims(dir: &Path) -> Result<(), String> {
+    let me = std::fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let link = dir.join("cabal");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&me, &link)
+        .map_err(|e| format!("symlink {}: {e}", link.display()))?;
+    eprintln!("Installed shim: {} -> {}", link.display(), me.display());
+    Ok(())
+}
+
+fn cmd_unpack(cli: &CliArgs, dirs: &ChurchDirs) -> Result<(), String> {
+    let reuse = cli
+        .reuse_cabal_packages
+        .or_else(|| dirs.load_global_config().reuse_cabal_packages)
+        .unwrap_or(false);
+    let offline = cli.offline.unwrap_or(false);
+    let idx = HackageIndex::open(dirs, reuse, cli.index_state.as_deref())?;
+    let dest = cli
+        .destdir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."));
+    if cli.targets.is_empty() {
+        return Err("church unpack/get requires a package name (e.g. `church get ShellCheck-0.11.0`)".into());
+    }
+    for spec in &cli.targets {
+        let (pkg, ver_opt) = split_pkg_ver(spec, &idx);
+        let ver = match ver_opt {
+            Some(v) => v,
+            None => idx
+                .versions_of(&pkg)
+                .last()
+                .map(|e| e.version.clone())
+                .ok_or_else(|| format!("package `{pkg}` not found in Hackage index"))?,
+        };
+        let root = unpack_package(dirs, &idx, &pkg, &ver, &dest, reuse, offline)?;
+        if cli.verbose > 0 {
+            eprintln!("Unpacking to {}", root.display());
+        }
+    }
+    Ok(())
+}
+
+fn cmd_info(cli: &CliArgs, dirs: &ChurchDirs) -> Result<(), String> {
+    let reuse = cli
+        .reuse_cabal_packages
+        .or_else(|| dirs.load_global_config().reuse_cabal_packages)
+        .unwrap_or(false);
+    let idx = HackageIndex::open(dirs, reuse, cli.index_state.as_deref())?;
+    if cli.targets.is_empty() {
+        return Err("church info requires a package name".into());
+    }
+    for spec in &cli.targets {
+        let (pkg, ver_opt) = split_pkg_ver(spec, &idx);
+        let versions = idx.versions_of(&pkg);
+        if versions.is_empty() {
+            return Err(format!("package `{pkg}` not found in Hackage index"));
+        }
+        let ver = ver_opt.unwrap_or_else(|| versions.last().unwrap().version.clone());
+        let text = idx.read_cabal_string(&pkg, &ver)?;
+        let gpd = parse_cabal(&text)?;
+        println!("* {} (library{})", gpd.name, if gpd.executables.is_empty() { "" } else { " + executable" });
+        println!("    Synopsis:      {}", gpd.synopsis);
+        println!("    Version:       {} (latest: {})", gpd.version, versions.last().unwrap().version);
+        println!("    Build-type:    {:?}", gpd.build_type);
+        println!("    License:       {}", gpd.license);
+        println!("    Homepage:      {}", gpd.homepage);
+        println!("    Versions ({}): {}", versions.len(), versions.iter().rev().take(8).map(|v| v.version.to_string()).collect::<Vec<_>>().join(", "));
+        if !gpd.flags.is_empty() {
+            let fs: Vec<String> = gpd
+                .flags
+                .iter()
+                .map(|f| format!("{}{} ({})", if f.default { "+" } else { "-" }, f.name, if f.manual { "manual" } else { "auto" }))
+                .collect();
+            println!("    Flags:         {}", fs.join(", "));
+        }
+        if let Some(ref lib) = gpd.library {
+            let env = crate::syntax::cabal::EvalEnv::default();
+            let ev = lib.evaluate(&env, &gpd.default_flags());
+            let deps: Vec<String> = ev
+                .build_info
+                .build_depends
+                .iter()
+                .map(|d| format!("{} {}", d.package, d.range))
+                .collect();
+            println!("    Dependencies:  {}", deps.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_check() -> Result<i32, String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let cabals: Vec<PathBuf> = std::fs::read_dir(&cwd)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "cabal"))
+        .collect();
+    if cabals.is_empty() {
+        return Err("No .cabal file found in current directory.".into());
+    }
+    let mut warnings = 0usize;
+    for path in cabals {
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let gpd = parse_cabal(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if gpd.cabal_version.is_empty() {
+            eprintln!("Warning: {}: missing `cabal-version` field", path.display());
+            warnings += 1;
+        }
+        if gpd.license.is_empty() {
+            eprintln!("Warning: {}: missing `license` field", path.display());
+            warnings += 1;
+        }
+        if gpd.synopsis.is_empty() {
+            eprintln!("Warning: {}: missing `synopsis` field", path.display());
+            warnings += 1;
+        }
+        if gpd.library.is_none() && gpd.executables.is_empty() && gpd.test_suites.is_empty() {
+            eprintln!("Warning: {}: package defines no components", path.display());
+            warnings += 1;
+        }
+        if warnings == 0 {
+            println!("No errors or warnings could be found in {}.", path.display());
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_init(cli: &CliArgs) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let pkg_name = cli
+        .targets
+        .first()
+        .cloned()
+        .or_else(|| {
+            cwd.file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "my-project".into());
+    let cabal_path = cwd.join(format!("{pkg_name}.cabal"));
+    if cabal_path.exists() {
+        return Err(format!("{} already exists", cabal_path.display()));
+    }
+    let cabal_body = format!(
+        r#"cabal-version:      3.0
+name:               {pkg_name}
+version:            0.1.0.0
+license:            BSD-3-Clause
+synopsis:           A Haskell project built with CHURCH
+build-type:         Simple
+
+executable {pkg_name}
+    main-is:          Main.hs
+    hs-source-dirs:   app
+    build-depends:    base >= 4.14 && < 5
+    default-language: Haskell2010
+"#
+    );
+    std::fs::write(&cabal_path, cabal_body)
+        .map_err(|e| format!("{}: {e}", cabal_path.display()))?;
+    let app_dir = cwd.join("app");
+    std::fs::create_dir_all(&app_dir).map_err(|e| format!("{}: {e}", app_dir.display()))?;
+    let main_hs = app_dir.join("Main.hs");
+    if !main_hs.exists() {
+        std::fs::write(
+            &main_hs,
+            "module Main where\n\nmain :: IO ()\nmain = putStrLn \"Hello from CHURCH!\"\n",
+        )
+        .map_err(|e| format!("{}: {e}", main_hs.display()))?;
+    }
+    eprintln!("Created {} and {}", cabal_path.display(), main_hs.display());
+    Ok(())
+}
+
+/// Splits `ShellCheck-0.11.0` -> `("ShellCheck", Some(0.11.0))` or `ShellCheck` -> `("ShellCheck", None)`.
+fn split_pkg_ver(spec: &str, idx: &HackageIndex) -> (String, Option<Version>) {
+    if idx.package(spec).is_some() {
+        return (spec.to_string(), None);
+    }
+    if let Some((lhs, rhs)) = spec.rsplit_once('-') {
+        if let Ok(v) = Version::parse(rhs) {
+            return (lhs.to_string(), Some(v));
+        }
+    }
+    (spec.to_string(), None)
+}
+
+/// Finds project root (walking upward for `cabal.project` unless `--project-file` is given),
+/// and merges defaults -> `~/.hsc/cabal/config` -> `cabal.project` -> `.freeze` -> `.local` -> CLI.
+fn load_merged_project(
+    cwd: &Path,
+    dirs: &ChurchDirs,
+    cli: &CliArgs,
+) -> Result<(PathBuf, ProjectConfig), String> {
+    let mut cfg = dirs.load_global_config();
+
+    let project_file = if let Some(ref pf) = cli.project_file {
+        if pf.is_file() {
+            Some(pf.clone())
+        } else {
+            return Err(format!("project file `{}` does not exist", pf.display()));
+        }
+    } else {
+        find_upwards(cwd, "cabal.project")
+    };
+
+    let project_root = if let Some(ref pf) = project_file {
+        let p = parse_project_file(pf)?;
+        cfg.merge_from(&p);
+        let root = pf.parent().unwrap_or(cwd).to_path_buf();
+        let freeze = root.join(format!(
+            "{}.freeze",
+            pf.file_name().unwrap().to_string_lossy()
+        ));
+        if freeze.is_file() {
+            cfg.merge_from(&parse_project_file(&freeze)?);
+        }
+        let local = root.join(format!(
+            "{}.local",
+            pf.file_name().unwrap().to_string_lossy()
+        ));
+        if local.is_file() {
+            cfg.merge_from(&parse_project_file(&local)?);
+        }
+        root
+    } else {
+        // Also check standalone cabal.project.freeze / cabal.project.local in CWD
+        if cwd.join("cabal.project.freeze").is_file() {
+            cfg.merge_from(&parse_project_file(&cwd.join("cabal.project.freeze"))?);
+        }
+        if cwd.join("cabal.project.local").is_file() {
+            cfg.merge_from(&parse_project_file(&cwd.join("cabal.project.local"))?);
+        }
+        cwd.to_path_buf()
+    };
+
+    // Merge CLI overrides
+    cfg.constraints.extend(cli.constraints.iter().cloned());
+    cfg.allow_newer.extend(cli.allow_newer.iter().cloned());
+    cfg.allow_older.extend(cli.allow_older.iter().cloned());
+    cfg.extra_package_dbs.extend(cli.package_dbs.iter().cloned());
+    if let Some(ref idx_st) = cli.index_state {
+        cfg.index_state = Some(idx_st.clone());
+    }
+
+    // Apply CLI constraints for flags too
+    for c in &cli.constraints {
+        if let ConstraintKind::Flags(ref fs) = c.kind {
+            let st = cfg.package_settings.entry(c.package.clone()).or_default();
+            for (k, v) in fs {
+                st.flags.insert(k.clone(), *v);
+            }
+        }
+    }
+
+    Ok((project_root, cfg))
+}
+
+fn find_upwards(start: &Path, filename: &str) -> Option<PathBuf> {
+    let mut cur = Some(start);
+    while let Some(d) = cur {
+        let cand = d.join(filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        // Stop walking up if this dir itself has a `.cabal` file (local single-package project)
+        if std::fs::read_dir(d).ok().is_some_and(|mut rd| {
+            rd.any(|e| e.ok().is_some_and(|e| e.path().extension().is_some_and(|x| x == "cabal")))
+        }) {
+            return None;
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+fn resolve_dist_dir(project_root: &Path, project: &ProjectConfig, cli: &CliArgs) -> PathBuf {
+    let raw = cli
+        .builddir
+        .clone()
+        .or_else(|| project.builddir.clone())
+        .unwrap_or_else(|| PathBuf::from("dist-newstyle"));
+    if raw.is_absolute() {
+        raw
+    } else {
+        project_root.join(raw)
+    }
+}
+
+fn discover_local_packages(
+    project_root: &Path,
+    project: &ProjectConfig,
+    dirs: &ChurchDirs,
+    dist_dir: &Path,
+) -> Result<Vec<LocalPackage>, String> {
+    let mut cabal_files: Vec<PathBuf> = Vec::new();
+    let patterns: Vec<String> = if project.packages.is_empty() {
+        vec![".".into()]
+    } else {
+        project.packages.clone()
+    };
+
+    for pat in &patterns {
+        collect_cabal_files_from_spec(project_root, pat, &mut cabal_files, false)?;
+    }
+    for pat in &project.optional_packages {
+        let _ = collect_cabal_files_from_spec(project_root, pat, &mut cabal_files, true);
+    }
+
+    // Fetch `source-repository-package` git dependencies
+    let git_root = dist_dir.join("src");
+    for srp in &project.source_repo_packages {
+        let pkg_dirs = fetch_git_package(dirs, srp, &git_root)?;
+        for pd in pkg_dirs {
+            let _ = collect_cabal_files_from_spec(&pd, ".", &mut cabal_files, false);
+        }
+    }
+
+    cabal_files.sort();
+    cabal_files.dedup();
+
+    let mut out = Vec::new();
+    for cf in cabal_files {
+        let bytes = std::fs::read(&cf).map_err(|e| format!("{}: {e}", cf.display()))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let gpd = parse_cabal(&text).map_err(|e| format!("{}: {e}", cf.display()))?;
+        let dir = cf.parent().unwrap_or(project_root).to_path_buf();
+        out.push(LocalPackage {
+            dir,
+            cabal_file: cf,
+            gpd,
+            cabal_hash: sha256_bytes(&bytes),
+        });
+    }
+    Ok(out)
+}
+
+fn collect_cabal_files_from_spec(
+    base: &Path,
+    spec: &str,
+    out: &mut Vec<PathBuf>,
+    optional: bool,
+) -> Result<(), String> {
+    let full = if Path::new(spec).is_absolute() {
+        PathBuf::from(spec)
+    } else {
+        base.join(spec)
+    };
+    if full.is_file() && full.extension().is_some_and(|x| x == "cabal") {
+        out.push(std::fs::canonicalize(&full).unwrap_or(full));
+        return Ok(());
+    }
+    if full.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&full) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file() && p.extension().is_some_and(|x| x == "cabal") {
+                    out.push(std::fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+        }
+        return Ok(());
+    }
+    // Try glob pattern
+    let pat_str = full.to_string_lossy();
+    let mut matched = false;
+    if let Ok(entries) = glob::glob(&pat_str) {
+        for p in entries.flatten() {
+            if p.is_file() && p.extension().is_some_and(|x| x == "cabal") {
+                out.push(std::fs::canonicalize(&p).unwrap_or(p));
+                matched = true;
+            } else if p.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&p) {
+                    for e in rd.flatten() {
+                        let cp = e.path();
+                        if cp.is_file() && cp.extension().is_some_and(|x| x == "cabal") {
+                            out.push(std::fs::canonicalize(&cp).unwrap_or(cp));
+                            matched = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !matched && !optional {
+        // Ignore gracefully if CWD has no .cabal (e.g. `church install ShellCheck`)
+    }
+    Ok(())
+}
+
+/// Resolves Cabal target selectors (`all`, `pkg`, `lib`, `exe:name`, `test:name`, `pkg:lib:sub`,
+/// `pkg:exes`, etc.) against the discovered local packages.
+pub fn resolve_targets(
+    locals: &[LocalPackage],
+    selectors: &[String],
+    cmd: &CommandKind,
+    include_tests: bool,
+    include_benches: bool,
+) -> Result<Vec<(String, CompKey)>, String> {
+    let mut out: BTreeSet<(String, CompKey)> = BTreeSet::new();
+
+    let effective_selectors: Vec<String> = if selectors.is_empty() {
+        match cmd {
+            CommandKind::Test => vec!["tests".into()],
+            CommandKind::Bench => vec!["benches".into()],
+            CommandKind::Run | CommandKind::ListBin => vec!["exes".into()],
+            _ => vec!["all".into()],
+        }
+    } else {
+        selectors.to_vec()
+    };
+
+    for sel in &effective_selectors {
+        let sel = sel.trim();
+        let before = out.len();
+
+        // 1. Global wildcards
+        match sel {
+            "all" | "." => {
+                for lp in locals {
+                    add_pkg_components(
+                        lp,
+                        true,
+                        true,
+                        include_tests,
+                        include_benches,
+                        &mut out,
+                    );
+                }
+                continue;
+            }
+            "lib" | "libs" => {
+                for lp in locals {
+                    add_pkg_components(lp, true, false, false, false, &mut out);
+                }
+                continue;
+            }
+            "exe" | "exes" => {
+                for lp in locals {
+                    add_pkg_components(lp, false, true, false, false, &mut out);
+                }
+                continue;
+            }
+            "test" | "tests" => {
+                for lp in locals {
+                    add_pkg_components(lp, false, false, true, false, &mut out);
+                }
+                continue;
+            }
+            "bench" | "benches" => {
+                for lp in locals {
+                    add_pkg_components(lp, false, false, false, true, &mut out);
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        // 2. Colon-qualified selectors: `kind:name`, `pkg:kind`, `pkg:kind:name`
+        let parts: Vec<&str> = sel.split(':').collect();
+        match parts.as_slice() {
+            [kind, name] if matches!(*kind, "lib" | "exe" | "test" | "bench") => {
+                for lp in locals {
+                    match_kind_name(lp, kind, name, &mut out);
+                }
+            }
+            [pkg, kind] => {
+                for lp in locals.iter().filter(|l| l.gpd.name == *pkg) {
+                    match *kind {
+                        "all" => add_pkg_components(
+                            lp,
+                            true,
+                            true,
+                            include_tests,
+                            include_benches,
+                            &mut out,
+                        ),
+                        "lib" => {
+                            if lp.gpd.library.is_some() {
+                                out.insert((lp.gpd.name.clone(), CompKey::Lib(None)));
+                            }
+                        }
+                        "libs" => add_pkg_components(lp, true, false, false, false, &mut out),
+                        "exes" => add_pkg_components(lp, false, true, false, false, &mut out),
+                        "tests" => add_pkg_components(lp, false, false, true, false, &mut out),
+                        "benches" => add_pkg_components(lp, false, false, false, true, &mut out),
+                        other => {
+                            // Could be `<pkg>:<component_name>`
+                            match_bare_component(lp, other, &mut out);
+                        }
+                    }
+                }
+            }
+            [pkg, kind, name] => {
+                for lp in locals.iter().filter(|l| l.gpd.name == *pkg) {
+                    match_kind_name(lp, kind, name, &mut out);
+                }
+            }
+            _ => {
+                // 3. Bare package name, component name, or path
+                let mut matched_pkg = false;
+                for lp in locals {
+                    if lp.gpd.name == sel {
+                        add_pkg_components(
+                            lp,
+                            true,
+                            true,
+                            include_tests,
+                            include_benches,
+                            &mut out,
+                        );
+                        matched_pkg = true;
+                    }
+                }
+                if !matched_pkg {
+                    for lp in locals {
+                        match_bare_component(lp, sel, &mut out);
+                    }
+                }
+                // Path-based selector (`./subdir` or `./subdir/foo.cabal`)
+                if out.len() == before {
+                    if let Ok(canon) = std::fs::canonicalize(sel) {
+                        for lp in locals {
+                            let ld = std::fs::canonicalize(&lp.dir).unwrap_or_else(|_| lp.dir.clone());
+                            if canon == ld || canon == lp.cabal_file {
+                                add_pkg_components(
+                                    lp,
+                                    true,
+                                    true,
+                                    include_tests,
+                                    include_benches,
+                                    &mut out,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out.into_iter().collect())
+}
+
+fn add_pkg_components(
+    lp: &LocalPackage,
+    libs: bool,
+    exes: bool,
+    tests: bool,
+    benches: bool,
+    out: &mut BTreeSet<(String, CompKey)>,
+) {
+    let p = &lp.gpd.name;
+    if libs {
+        if lp.gpd.library.is_some() {
+            out.insert((p.clone(), CompKey::Lib(None)));
+        }
+        for (sub, _) in &lp.gpd.sub_libraries {
+            out.insert((p.clone(), CompKey::Lib(Some(sub.clone()))));
+        }
+    }
+    if exes {
+        for (e, _) in &lp.gpd.executables {
+            out.insert((p.clone(), CompKey::Exe(e.clone())));
+        }
+    }
+    if tests {
+        for (t, _) in &lp.gpd.test_suites {
+            out.insert((p.clone(), CompKey::Test(t.clone())));
+        }
+    }
+    if benches {
+        for (b, _) in &lp.gpd.benchmarks {
+            out.insert((p.clone(), CompKey::Bench(b.clone())));
+        }
+    }
+}
+
+fn match_kind_name(
+    lp: &LocalPackage,
+    kind: &str,
+    name: &str,
+    out: &mut BTreeSet<(String, CompKey)>,
+) {
+    let p = &lp.gpd.name;
+    match kind {
+        "lib" => {
+            if name == p && lp.gpd.library.is_some() {
+                out.insert((p.clone(), CompKey::Lib(None)));
+            } else if lp.gpd.sub_library(name).is_some() {
+                out.insert((p.clone(), CompKey::Lib(Some(name.to_string()))));
+            }
+        }
+        "exe" => {
+            if lp.gpd.executable(name).is_some() {
+                out.insert((p.clone(), CompKey::Exe(name.to_string())));
+            }
+        }
+        "test" => {
+            if lp.gpd.test_suite(name).is_some() {
+                out.insert((p.clone(), CompKey::Test(name.to_string())));
+            }
+        }
+        "bench" => {
+            if lp.gpd.benchmark(name).is_some() {
+                out.insert((p.clone(), CompKey::Bench(name.to_string())));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn match_bare_component(lp: &LocalPackage, name: &str, out: &mut BTreeSet<(String, CompKey)>) {
+    let p = &lp.gpd.name;
+    if lp.gpd.executable(name).is_some() {
+        out.insert((p.clone(), CompKey::Exe(name.to_string())));
+    }
+    if lp.gpd.test_suite(name).is_some() {
+        out.insert((p.clone(), CompKey::Test(name.to_string())));
+    }
+    if lp.gpd.benchmark(name).is_some() {
+        out.insert((p.clone(), CompKey::Bench(name.to_string())));
+    }
+    if lp.gpd.sub_library(name).is_some() {
+        out.insert((p.clone(), CompKey::Lib(Some(name.to_string()))));
+    }
+}
