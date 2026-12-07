@@ -3,7 +3,7 @@
 use crate::build::cbits::{
     compile_native_sources, copy_data_files, copy_install_includes, create_static_archive,
 };
-use crate::build::codegen::generate_autogen_files;
+use crate::build::codegen::{generate_autogen_files, write_detailed_test_main};
 use crate::build::fingerprint::ComponentFingerprint;
 use crate::build::hsc_driver::{build_info_to_hsc_args, run_hsc};
 use crate::build::preproc::{resolve_pkgconfig, run_preprocessors};
@@ -50,7 +50,7 @@ pub fn build_simple_unit(
     let pkg_settings = ctx.project.settings_for(&unit.pkg_name);
 
     // Evaluate component stanza
-    let (mut bi, exposed_modules, reexports, main_is, visibility) =
+    let (mut bi, exposed_modules, reexports, main_is, detailed_test_module, visibility) =
         evaluate_component(gpd, &unit.comp, env, flags)?;
 
     // Merge any Configure-generated `.buildinfo`
@@ -199,7 +199,12 @@ pub fn build_simple_unit(
                     &final_share,
                 )?;
 
-                let all_mods = collect_all_modules(&exposed_modules, &bi);
+                let mut all_mods = collect_all_modules(&exposed_modules, &bi);
+                if let Some(ref tm) = detailed_test_module {
+                    if !all_mods.contains(tm) {
+                        all_mods.push(tm.clone());
+                    }
+                }
                 run_preprocessors(
                     pkg_dir,
                     &hs_source_dirs,
@@ -253,6 +258,7 @@ pub fn build_simple_unit(
                         &eff_ghc_opts,
                         &tool_path_env,
                     )?;
+                    install_library_boot_files(&hs_source_dirs, &preproc_dir, &all_mods, &lib_out)?;
                     let mut all_objs = c_objs;
                     all_objs.extend(hs_objs);
                     let archive_name = format!("HS{}", unit.unit_id);
@@ -287,6 +293,12 @@ pub fn build_simple_unit(
                         .map_err(|e| format!("{}: {e}", bin_out.display()))?;
                     let exe_name = unit.comp.name_opt().unwrap_or(&unit.pkg_name);
                     let exe_out = bin_out.join(exe_name);
+                    let effective_main: String = if let Some(ref tm) = detailed_test_module {
+                        write_detailed_test_main(&autogen_dir, tm)?;
+                        "DetailedTestMain.hs".to_string()
+                    } else {
+                        main_is.clone().unwrap_or_else(|| "Main.hs".to_string())
+                    };
                     compile_and_link_exe(
                         ctx,
                         unit,
@@ -295,7 +307,7 @@ pub fn build_simple_unit(
                         &preproc_dir,
                         &autogen_dir,
                         &work_dir,
-                        main_is.as_deref().unwrap_or("Main.hs"),
+                        &effective_main,
                         &exe_out,
                         &c_objs,
                         &bi,
@@ -413,7 +425,12 @@ pub fn build_simple_unit(
                 &data_dir_abs,
             )?;
 
-            let all_mods = collect_all_modules(&exposed_modules, &bi);
+            let mut all_mods = collect_all_modules(&exposed_modules, &bi);
+            if let Some(ref tm) = detailed_test_module {
+                if !all_mods.contains(tm) {
+                    all_mods.push(tm.clone());
+                }
+            }
             run_preprocessors(
                 pkg_dir,
                 &hs_source_dirs,
@@ -457,6 +474,7 @@ pub fn build_simple_unit(
                     &eff_ghc_opts,
                     &tool_path_env,
                 )?;
+                install_library_boot_files(&hs_source_dirs, &preproc_dir, &all_mods, &build_out)?;
                 let mut all_objs = c_objs;
                 all_objs.extend(hs_objs);
                 let archive_name = format!("HS{}", unit.unit_id);
@@ -503,6 +521,12 @@ pub fn build_simple_unit(
                 );
                 PackageDb::register_atomic(ctx.local_pkg_db, &conf)?;
             } else {
+                let effective_main: String = if let Some(ref tm) = detailed_test_module {
+                    write_detailed_test_main(&autogen_dir, tm)?;
+                    "DetailedTestMain.hs".to_string()
+                } else {
+                    main_is.clone().unwrap_or_else(|| "Main.hs".to_string())
+                };
                 compile_and_link_exe(
                     ctx,
                     unit,
@@ -511,7 +535,7 @@ pub fn build_simple_unit(
                     &preproc_dir,
                     &autogen_dir,
                     &bdir,
-                    main_is.as_deref().unwrap_or("Main.hs"),
+                    &effective_main,
                     &exe_path,
                     &c_objs,
                     &bi,
@@ -528,12 +552,23 @@ pub fn build_simple_unit(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn evaluate_component(
     gpd: &GenericPackageDescription,
     comp: &CompKey,
     env: &crate::syntax::cabal::EvalEnv,
     flags: &BTreeMap<String, bool>,
-) -> Result<(BuildInfo, Vec<String>, Vec<ModuleReexport>, Option<String>, String), String> {
+) -> Result<
+    (
+        BuildInfo,
+        Vec<String>,
+        Vec<ModuleReexport>,
+        Option<String>,
+        Option<String>,
+        String,
+    ),
+    String,
+> {
     match comp {
         CompKey::Lib(None) => {
             let tree = gpd
@@ -545,6 +580,7 @@ fn evaluate_component(
                 lib.build_info,
                 lib.exposed_modules,
                 lib.reexported_modules,
+                None,
                 None,
                 if lib.visibility.is_empty() {
                     "public".into()
@@ -563,6 +599,7 @@ fn evaluate_component(
                 lib.exposed_modules,
                 lib.reexported_modules,
                 None,
+                None,
                 if lib.visibility.is_empty() {
                     "private".into()
                 } else {
@@ -575,21 +612,55 @@ fn evaluate_component(
                 .executable(e)
                 .ok_or_else(|| format!("package {} has no executable `{e}`", gpd.name))?;
             let exe = tree.evaluate(env, flags);
-            Ok((exe.build_info, Vec::new(), Vec::new(), Some(exe.main_is), String::new()))
+            Ok((
+                exe.build_info,
+                Vec::new(),
+                Vec::new(),
+                Some(exe.main_is),
+                None,
+                String::new(),
+            ))
         }
         CompKey::Test(t) => {
             let tree = gpd
                 .test_suite(t)
                 .ok_or_else(|| format!("package {} has no test-suite `{t}`", gpd.name))?;
             let ts = tree.evaluate(env, flags);
-            Ok((ts.build_info, Vec::new(), Vec::new(), Some(ts.main_is), String::new()))
+            let is_detailed = ts.test_type.eq_ignore_ascii_case("detailed-0.9")
+                || (ts.main_is.is_empty() && !ts.test_module.is_empty());
+            if is_detailed {
+                Ok((
+                    ts.build_info,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    Some(ts.test_module),
+                    String::new(),
+                ))
+            } else {
+                Ok((
+                    ts.build_info,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(ts.main_is),
+                    None,
+                    String::new(),
+                ))
+            }
         }
         CompKey::Bench(b) => {
             let tree = gpd
                 .benchmark(b)
                 .ok_or_else(|| format!("package {} has no benchmark `{b}`", gpd.name))?;
             let bm = tree.evaluate(env, flags);
-            Ok((bm.build_info, Vec::new(), Vec::new(), Some(bm.main_is), String::new()))
+            Ok((
+                bm.build_info,
+                Vec::new(),
+                Vec::new(),
+                Some(bm.main_is),
+                None,
+                String::new(),
+            ))
         }
     }
 }
@@ -606,6 +677,39 @@ fn collect_all_modules(exposed: &[String], bi: &BuildInfo) -> Vec<String> {
         }
     }
     mods
+}
+
+/// Copies any `.hs-boot` / `.lhs-boot` files belonging to `modules` into the installed library's
+/// `import-dirs` (`lib_out`) so downstream `{-# SOURCE #-}` imports always resolve both via
+/// embedded `.hi` boot sections and direct `pkg_dirs` fallback (e.g. `ghc-lib-parser`'s
+/// `GHC/Parser.hs-boot`, needed by `ormolu`, `fourmolu`, `hlint`, `stylish-haskell`, and `hoogle`).
+pub fn install_library_boot_files(
+    hs_source_dirs: &[PathBuf],
+    preproc_dir: &Path,
+    modules: &[String],
+    lib_out: &Path,
+) -> Result<usize, String> {
+    let mut copied = 0usize;
+    for m in modules {
+        let rel_stem = m.replace('.', "/");
+        for ext in ["hs-boot", "lhs-boot"] {
+            let rel = format!("{rel_stem}.{ext}");
+            let found = std::iter::once(preproc_dir.join(&rel))
+                .chain(hs_source_dirs.iter().map(|d| d.join(&rel)))
+                .find(|p| p.is_file());
+            if let Some(src) = found {
+                let dst = lib_out.join(&rel);
+                if let Some(p) = dst.parent() {
+                    std::fs::create_dir_all(p)
+                        .map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+                std::fs::copy(&src, &dst)
+                    .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
 }
 
 fn build_tool_path(ctx: &BuildContext<'_>, unit: &PlanUnit) -> String {
@@ -763,7 +867,7 @@ fn compile_and_link_exe(
     if let Some(p) = exe_out.parent() {
         std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
-    let main_path = locate_main_file(pkg_dir, hs_source_dirs, preproc_dir, main_is)?;
+    let main_path = locate_main_file(pkg_dir, hs_source_dirs, preproc_dir, autogen_dir, main_is)?;
     let obj_dir = work_dir.join("build-tmp");
     std::fs::create_dir_all(&obj_dir).map_err(|e| format!("{}: {e}", obj_dir.display()))?;
 
@@ -824,8 +928,13 @@ fn locate_main_file(
     pkg_dir: &Path,
     hs_source_dirs: &[PathBuf],
     preproc_dir: &Path,
+    autogen_dir: &Path,
     main_is: &str,
 ) -> Result<PathBuf, String> {
+    let auto = autogen_dir.join(main_is);
+    if auto.is_file() {
+        return Ok(auto);
+    }
     let stem = Path::new(main_is).with_extension("hs");
     let pre = preproc_dir.join(&stem);
     if pre.is_file() {

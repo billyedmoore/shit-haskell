@@ -274,15 +274,26 @@ pub fn build_custom_unit(
             .join("build")
             .join(comp_name)
             .join(comp_name);
+        if !built_bin.is_file() {
+            return Err(format!(
+                "Setup build did not produce expected binary {}",
+                built_bin.display()
+            ));
+        }
         match unit.style {
             UnitStyle::Store => {
                 let bin_out = staging.join("bin");
                 std::fs::create_dir_all(&bin_out)
                     .map_err(|e| format!("{}: {e}", bin_out.display()))?;
-                if built_bin.is_file() {
-                    std::fs::copy(&built_bin, bin_out.join(comp_name))
-                        .map_err(|e| format!("copy custom exe {}: {e}", built_bin.display()))?;
-                }
+                std::fs::copy(&built_bin, bin_out.join(comp_name))
+                    .map_err(|e| format!("copy custom exe {}: {e}", built_bin.display()))?;
+                let share_out = staging.join("share");
+                let _ = crate::build::cbits::copy_data_files(
+                    pkg_dir,
+                    &gpd.data_dir,
+                    &gpd.data_files,
+                    &share_out,
+                )?;
                 let _ = std::fs::remove_dir_all(&work_dir);
                 ctx.store.commit_exe_unit(&unit.unit_id, &staging)?;
             }
@@ -292,10 +303,8 @@ pub fn build_custom_unit(
                         std::fs::create_dir_all(p)
                             .map_err(|e| format!("{}: {e}", p.display()))?;
                     }
-                    if built_bin.is_file() {
-                        std::fs::copy(&built_bin, dest)
-                            .map_err(|e| format!("copy custom exe {}: {e}", built_bin.display()))?;
-                    }
+                    std::fs::copy(&built_bin, dest)
+                        .map_err(|e| format!("copy custom exe {}: {e}", built_bin.display()))?;
                 }
             }
             UnitStyle::PreExisting => {}
