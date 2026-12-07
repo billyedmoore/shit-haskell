@@ -1,0 +1,113 @@
+name: GHC
+
+# GHC 9.12.2 parser (ghc-lib-parser) built with hsc against GHC 9.12.2, parsing and
+# pretty-printing real GHC compiler modules: runtime and byte-for-byte identical output. Too slow
+# for every PR, so it runs on PRs labelled `ghc` and on request. GHC and hsc dependency stores are
+# cached separately; hsc optimises the whole program when it links, so every run relinks the hsc
+# executable with the PR's hsc.
+
+on:
+  pull_request:
+    types: [labeled, synchronize, opened, reopened]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to measure'
+        required: false
+        default: 'main'
+      runs:
+        description: 'Timed runs per case'
+        required: false
+        default: '5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghc-${{ github.event.pull_request.number || github.event.inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: '1.92.0'
+
+jobs:
+  ghc:
+    name: GHC parser against GHC
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'ghc')
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.event.inputs.ref }}
+          persist-credentials: false
+      # The measuring tool comes from the workflow's own commit, so older commits can be measured.
+      - uses: actions/checkout@v4
+        with:
+          path: tooling
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: GHC
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12.2'
+          # Pinned: older hsc commits do not take the -pgmcxx flag newer cabal passes.
+          cabal-version: '3.16.0.0'
+      - uses: Swatinem/rust-cache@v2
+      - name: Build hsc
+        run: cargo build --release -p hsc
+      - name: Restore GHC parser GHC build
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/ghc/ghc
+            ~/.cabal/packages
+          key: ghc-ghc-v1-${{ github.run_id }}
+          restore-keys: ghc-ghc-v1-
+      - name: Restore GHC parser hsc build
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-hsc
+            rw/ghc/hsc
+          key: ghc-hsc-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}
+          restore-keys: ghc-hsc-v1-${{ hashFiles('libs/**') }}-
+      - name: Build and time GHC parser (hsc against GHC)
+        env:
+          HSC_LIBDIR: ${{ github.workspace }}/libs
+        run: >-
+          python3 tooling/tools/realworld.py --program ghc --hsc target/release/hsc --work rw
+          --runs "${{ github.event.inputs.runs || '5' }}" --build-timeout 15000
+          --summary "$GITHUB_STEP_SUMMARY"
+      - name: Save GHC parser GHC build
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/ghc/ghc
+            ~/.cabal/packages
+          key: ghc-ghc-v1-${{ github.run_id }}
+      - name: Save GHC parser hsc build
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-hsc
+            rw/ghc/hsc
+          key: ghc-hsc-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}
+      - name: Save measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghc
+          retention-days: 30
+          path: |
+            rw/times.json
+            rw/report.md
+            rw/*.log
+            rw/*.out
+          if-no-files-found: ignore

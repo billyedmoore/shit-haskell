@@ -1,0 +1,115 @@
+name: Pandoc
+
+# Pandoc 3.9 built with hsc against Pandoc 3.9 built with GHC, converting Pandoc's MANUAL.txt to
+# HTML5, LaTeX, RST, and JSON: runtime and byte-for-byte identical output. Too slow for every PR,
+# so it runs on PRs labelled `pandoc` and on request. GHC and hsc dependency stores are cached
+# separately; hsc optimises the whole program when it links, so every run relinks the hsc
+# executable with the PR's hsc.
+
+on:
+  pull_request:
+    types: [labeled, synchronize, opened, reopened]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to measure'
+        required: false
+        default: 'main'
+      runs:
+        description: 'Timed runs per case'
+        required: false
+        default: '5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pandoc-${{ github.event.pull_request.number || github.event.inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: '1.92.0'
+
+jobs:
+  pandoc:
+    name: Pandoc against GHC
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'pandoc')
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.event.inputs.ref }}
+          persist-credentials: false
+      # The measuring tool comes from the workflow's own commit, so older commits can be measured.
+      - uses: actions/checkout@v4
+        with:
+          path: tooling
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: GHC
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12.2'
+          # Pinned: older hsc commits do not take the -pgmcxx flag newer cabal passes.
+          cabal-version: '3.16.0.0'
+      - uses: Swatinem/rust-cache@v2
+      - name: Build hsc
+        run: cargo build --release -p hsc
+      - name: Restore Pandoc GHC build
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/pandoc/ghc
+            ~/.cabal/packages
+          key: pandoc-ghc-v1-${{ github.run_id }}
+          restore-keys: pandoc-ghc-v1-
+      - name: Restore Pandoc hsc build
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-hsc
+            rw/pandoc/hsc
+          key: pandoc-hsc-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}
+          restore-keys: pandoc-hsc-v1-${{ hashFiles('libs/**') }}-
+      - name: Build and time Pandoc (hsc against GHC)
+        env:
+          HSC_LIBDIR: ${{ github.workspace }}/libs
+        run: >-
+          python3 tooling/tools/realworld.py --program pandoc --hsc target/release/hsc --work rw
+          --runs "${{ github.event.inputs.runs || '5' }}" --build-timeout 15000
+          --summary "$GITHUB_STEP_SUMMARY"
+      - name: Save Pandoc GHC build
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/pandoc/ghc
+            ~/.cabal/packages
+          key: pandoc-ghc-v1-${{ github.run_id }}
+      - name: Save Pandoc hsc build
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-hsc
+            rw/pandoc/hsc
+          key: pandoc-hsc-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}
+      - name: Save measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pandoc
+          retention-days: 30
+          path: |
+            rw/times.json
+            rw/report.md
+            rw/*.log
+            rw/*.out
+          if-no-files-found: ignore
