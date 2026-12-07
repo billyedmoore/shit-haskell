@@ -684,11 +684,17 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
                 let cur: Cell = r.borrow().clone();
                 let same = Rc::ptr_eq(&cur, &args[1])
                     || match (&*cur.borrow(), &*args[1].borrow()) {
-                        (Thunk::Done(Value::Con(a)), Thunk::Done(Value::Con(b))) => Rc::ptr_eq(a, b),
+                        (Thunk::Done(Value::Con(a)), Thunk::Done(Value::Con(b))) => {
+                            Rc::ptr_eq(a, b) || (a.args.is_empty() && b.args.is_empty() && a.name == b.name)
+                        }
                         (Thunk::Done(Value::Fun(a)), Thunk::Done(Value::Fun(b))) => Rc::ptr_eq(a, b),
                         (Thunk::Done(Value::Ref(a)), Thunk::Done(Value::Ref(b))) => Rc::ptr_eq(a, b),
                         (Thunk::Done(Value::Vec(a)), Thunk::Done(Value::Vec(b))) => Rc::ptr_eq(a, b),
                         (Thunk::Done(Value::Bytes(a)), Thunk::Done(Value::Bytes(b))) => Rc::ptr_eq(&a.data, &b.data),
+                        (Thunk::Done(Value::MVar(a)), Thunk::Done(Value::MVar(b))) => Rc::ptr_eq(a, b),
+                        (Thunk::Done(Value::Addr(a, ao)), Thunk::Done(Value::Addr(b, bo))) => {
+                            Rc::ptr_eq(a, b) && ao == bo
+                        }
                         _ => false,
                     };
                 let (flag, out) = if same {

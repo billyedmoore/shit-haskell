@@ -101,12 +101,32 @@ struct Scope {
     capture_accs: Vec<Acc>,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum StaticArg {
+    Int(i64),
+    Char(char),
+    Double(u64),
+    Integer(String),
+    Global(u32),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StaticConKey {
+    name: String,
+    args: Vec<StaticArg>,
+}
+
 struct Compiler<'g> {
     globals: &'g HashMap<String, u32>,
     scopes: Vec<Scope>,
     /// Every name the top-level binding being compiled mentions (locals are unique, so this
     /// tells whether a case or pattern binder is used without searching its alternatives each time).
     mentioned: std::collections::HashSet<String>,
+    /// Deduplicated static constant constructors (matching native codegen's `static_cons`),
+    /// allocated as extra global cells after `binds`.
+    static_cons: &'g mut HashMap<StaticConKey, u32>,
+    static_bodies: &'g mut Vec<ThunkInfo>,
+    base_gid: u32,
 }
 
 impl Compiler<'_> {
@@ -187,10 +207,60 @@ impl Compiler<'_> {
         Code::Thunk(Box::leak(Box::new(info)))
     }
 
+    /// Interns a closed constant `Core::Con` (all arguments are constant literals or recursively
+    /// static constructors) into a shared top-level cell so identical constant constructors share
+    /// pointer identity, matching native codegen's `static_cons`.
+    fn try_static_con(&mut self, c: &Core) -> Option<u32> {
+        let Core::Con(name, args) = c else { return None };
+        let mut static_args = Vec::with_capacity(args.len());
+        for a in args {
+            let sa = match a {
+                Core::Lit(Lit::Int(i)) => StaticArg::Int(*i),
+                Core::Lit(Lit::Char(ch)) => StaticArg::Char(*ch),
+                Core::Lit(Lit::Double(d)) => StaticArg::Double(d.to_bits()),
+                Core::Lit(Lit::Integer(s)) => StaticArg::Integer(s.clone()),
+                Core::Con(_, _) => StaticArg::Global(self.try_static_con(a)?),
+                _ => return None,
+            };
+            static_args.push(sa);
+        }
+        let key = StaticConKey {
+            name: name.clone(),
+            args: static_args,
+        };
+        if let Some(&gid) = self.static_cons.get(&key) {
+            return Some(gid);
+        }
+        let code_args: Vec<Code> = key
+            .args
+            .iter()
+            .map(|sa| match sa {
+                StaticArg::Int(i) => Code::Int(*i),
+                StaticArg::Char(ch) => Code::Char(*ch),
+                StaticArg::Double(bits) => Code::Double(f64::from_bits(*bits)),
+                StaticArg::Integer(s) => Code::Integer(std::rc::Rc::new(
+                    BigInt::parse(s).expect("integer literal"),
+                )),
+                StaticArg::Global(g) => Code::Var(Acc::Global(*g)),
+            })
+            .collect();
+        let gid = self.base_gid + self.static_bodies.len() as u32;
+        self.static_bodies.push(ThunkInfo {
+            captures: Vec::new(),
+            nslots: 0,
+            body: Code::Con(leak(name), code_args),
+        });
+        self.static_cons.insert(key, gid);
+        Some(gid)
+    }
+
     /// Compiles an expression in a delayed (argument) position: variables, simple literals,
     /// and lambdas are built directly without creating an extra thunk indirection; all other
     /// expressions become flat `Code::Thunk` closures capturing only their free variables.
     fn delay_expr(&mut self, c: &Core) -> Code {
+        if let Some(gid) = self.try_static_con(c) {
+            return Code::Var(Acc::Global(gid));
+        }
         match c {
             Core::Var(v) => Code::Var(self.var(v)),
             Core::Lit(l @ (Lit::Char(_) | Lit::Int(_) | Lit::Integer(_) | Lit::Double(_))) => {
@@ -295,6 +365,9 @@ impl Compiler<'_> {
                 }
             }
             Core::Con(name, args) => {
+                if let Some(gid) = self.try_static_con(c) {
+                    return Code::Var(Acc::Global(gid));
+                }
                 Code::Con(leak(name), args.iter().map(|a| self.delay_expr(a)).collect())
             }
             Core::Prim(name, args) => {
@@ -455,6 +528,9 @@ pub fn compile_program(binds: Vec<TopBind>) -> Program {
         names.push(b.name.clone());
     }
     let mut bodies = Vec::with_capacity(binds.len());
+    let mut static_cons = HashMap::new();
+    let mut static_bodies = Vec::new();
+    let base_gid = binds.len() as u32;
     let timing = std::env::var_os("HSC_TIME_CODE").is_some();
     let mut slow: Vec<(std::time::Duration, String)> = Vec::new();
     for b in &binds {
@@ -465,6 +541,9 @@ pub fn compile_program(binds: Vec<TopBind>) -> Program {
             globals: &index,
             scopes: Vec::new(),
             mentioned,
+            static_cons: &mut static_cons,
+            static_bodies: &mut static_bodies,
+            base_gid,
         };
         comp.new_scope();
         let code = comp.expr(&b.body);
@@ -479,6 +558,7 @@ pub fn compile_program(binds: Vec<TopBind>) -> Program {
             slow.push((t0.elapsed(), b.name.clone()));
         }
     }
+    bodies.extend(static_bodies);
     if timing {
         slow.sort();
         for (t, n) in slow.iter().rev().take(8) {
