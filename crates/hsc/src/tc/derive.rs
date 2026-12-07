@@ -155,6 +155,14 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
                 _ => continue,
             };
             let name = class_qname.name.clone();
+            // Typeable instances are built directly by the constraint solver for every type
+            // constructor; explicit stock/default `deriving Typeable` clauses are no-ops.
+            if is_typeable_qname(&checker.module, &class_qname)
+                && matches!(d.strategy, None | Some(Strategy::Stock))
+                && d.via.is_none()
+            {
+                continue;
+            }
             // Newtype deriving is handled by the dictionary alias in the checker.
             // Generic, Data and Lift are derived the stock way for newtypes too.
             let stock_for_newtype = stock_for_newtype(checker.newtype_deriving, &name, dd);
@@ -202,6 +210,15 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
         }
     }
     Ok(out)
+}
+
+/// Whether `q` names the built-in `Typeable` class (`GHC.Internal.Data.Typeable.Internal.Typeable`),
+/// whose instances are solved directly by the compiler rather than generated via deriving.
+pub(super) fn is_typeable_qname(module: &str, q: &QName) -> bool {
+    match &q.qual {
+        Some(m) => m == "GHC.Internal.Data.Typeable.Internal" && q.name == "Typeable",
+        None => module == "GHC.Internal.Data.Typeable.Internal" && q.name == "Typeable",
+    }
 }
 
 /// Marks generated instances, so that a missing class is not an error for them.
