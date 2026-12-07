@@ -818,22 +818,42 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         // Addresses compare within a buffer by offset, different buffers by their place, and raw
         // machine addresses (and the null address, however it was made) by value.
         "ltAddr#" | "leAddr#" | "gtAddr#" | "geAddr#" | "neAddr#" | "eqAddr#" => {
-            let key = |v: Value| -> (usize, i64) {
-                match v {
-                    Value::Addr(b, o) if b.borrow().is_empty() => (0, o as i64),
-                    Value::Addr(b, o) => (Rc::as_ptr(&b) as *const u8 as usize, o as i64),
-                    Value::Int(x) => (0, x),
-                    _ => (usize::MAX, 0),
+            let va = rt.force(&args[0])?;
+            let vb = rt.force(&args[1])?;
+            let r = match (&va, &vb) {
+                (Value::Addr(ab, ao), Value::Addr(bb, bo))
+                    if !ab.borrow().is_empty() && !bb.borrow().is_empty() =>
+                {
+                    let a = (Rc::as_ptr(ab) as usize, *ao as i64);
+                    let b = (Rc::as_ptr(bb) as usize, *bo as i64);
+                    match name {
+                        "eqAddr#" => a == b,
+                        "neAddr#" => a != b,
+                        "ltAddr#" => a < b,
+                        "leAddr#" => a <= b,
+                        "gtAddr#" => a > b,
+                        _ => a >= b,
+                    }
                 }
-            };
-            let (a, b) = (key(rt.force(&args[0])?), key(rt.force(&args[1])?));
-            let r = match name {
-                "eqAddr#" => a == b,
-                "neAddr#" => a != b,
-                "ltAddr#" => a < b,
-                "leAddr#" => a <= b,
-                "gtAddr#" => a > b,
-                _ => a >= b,
+                _ => {
+                    let to_u64 = |v: &Value| -> u64 {
+                        match v {
+                            Value::Addr(b, o) if b.borrow().is_empty() => *o as u64,
+                            Value::Addr(b, o) => (Rc::as_ptr(b) as usize).wrapping_add(*o) as u64,
+                            Value::Int(x) => *x as u64,
+                            _ => u64::MAX,
+                        }
+                    };
+                    let (a, b) = (to_u64(&va), to_u64(&vb));
+                    match name {
+                        "eqAddr#" => a == b,
+                        "neAddr#" => a != b,
+                        "ltAddr#" => a < b,
+                        "leAddr#" => a <= b,
+                        "gtAddr#" => a > b,
+                        _ => a >= b,
+                    }
+                }
             };
             int_v(r as i64)
         }

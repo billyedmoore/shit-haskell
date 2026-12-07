@@ -902,10 +902,13 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         },
         "nullAddr#" => Ok(Value::Addr(Rc::new(RefCell::new(Vec::new())), 0)),
         "addr2Int#" => match rt.force(&args[0]) {
-            Ok(Value::Addr(b, o)) => Ok(Value::Int(Rc::as_ptr(&b) as i64 + o as i64)),
+            Ok(Value::Addr(b, o)) if b.borrow().is_empty() => Ok(Value::Int(o as i64)),
+            Ok(Value::Addr(b, o)) => Ok(Value::Int((Rc::as_ptr(&b) as usize).wrapping_add(o) as i64)),
+            Ok(Value::Int(x)) => Ok(Value::Int(x)),
             Ok(_) => Err(RtError::Fail("internal: addr2Int# of a non-address".into())),
             Err(e) => Err(e),
         },
+        "int2Addr#" => int(rt, &args[0]).map(Value::Int),
         _ => return None,
     };
     Some(r)
