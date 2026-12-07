@@ -58,6 +58,8 @@ import Data.ByteString.Utils.ByteOrder
 import Data.ByteString.Utils.UnalignedAccess
 
 import Foreign
+import GHC.Exts (writeWord8OffAddr#)
+import GHC.Word (Word8(..))
 
 ------------------------------------------------------------------------------
 -- Binary encoding
@@ -70,7 +72,7 @@ import Foreign
 --
 {-# INLINE word8 #-}
 word8 :: FixedPrim Word8
-word8 = fixedPrim 1 (flip poke) -- Word8 is always aligned
+word8 = fixedPrim# 1 (\(W8# w#) base# off# s -> writeWord8OffAddr# base# off# w# s)
 
 --
 -- We rely on the fromIntegral to do the right masking for us.

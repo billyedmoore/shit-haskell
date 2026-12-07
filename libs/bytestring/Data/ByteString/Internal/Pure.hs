@@ -23,6 +23,10 @@ module Data.ByteString.Internal.Pure
   , encodeUnsignedDec
   , encodeUnsignedDecPadded
   , encodeUnsignedHex
+  , encodeSignedDecInt#
+  , encodeUnsignedDecWord#
+  , encodeUnsignedDecPaddedWord#
+  , encodeUnsignedHexWord#
   -- * static tables (unaligned!)
   , lower_hex_table
   , digit_pairs_table
@@ -31,9 +35,10 @@ where
 
 import Prelude
 
-import GHC.Exts                 (Ptr(..), ByteArray#, indexWord8Array#, Word8#, Int#, indexWord8OffAddr#)
+import GHC.Exts
+import GHC.IO                   (IO(..))
 import GHC.Types                (Int (..))
-import GHC.Word                 (Word8(..))
+import GHC.Word                 (Word8(..), Word(..))
 import GHC.Int                  (Int8(..))
 
 import Data.Bits                (Bits(..), shiftR, (.&.))
@@ -51,49 +56,35 @@ import Data.ByteString.Utils.UnalignedAccess
 ----------------------------------------------------------------
 
 strlen :: Ptr Word8 -> IO Int
-strlen = go 0 where
-  go :: Int -> Ptr Word8 -> IO Int
-  go !acc !p = do
-    c <- peek p
-    if | c == 0 -> pure acc
-       | nextAcc <- acc + 1
-       , nextAcc >= 0 -> go nextAcc (p `plusPtr` 1)
-       | otherwise -> errorWithoutStackTrace
-           "bytestring: strlen: String length does not fit in a Haskell Int"
+strlen (Ptr base#) = IO $ \s0 ->
+  let go i#
+        | isTrue# (word8ToWord# (indexWord8OffAddr# base# i#) `eqWord#` 0##) = i#
+        | isTrue# (next# >=# 0#) = go next#
+        | otherwise = errorWithoutStackTrace
+            "bytestring: strlen: String length does not fit in a Haskell Int"
+        where next# = i# +# 1#
+  in case go 0# of r# -> (# s0, I# r# #)
 
 memchr :: Ptr Word8 -> Word8 -> Int -> IO (Ptr Word8)
-memchr !p !target !len
-  | len == 0 = pure nullPtr
-  | otherwise = assert (len > 0) $ do
-      c <- peek p
-      if c == target
-        then pure p
-        else memchr (p `plusPtr` 1) target (len - 1)
+memchr (Ptr base#) (W8# target#) (I# len#) = IO $ \s0 ->
+  let t# = word8ToWord# target#
+      go i#
+        | isTrue# (i# >=# len#) = nullAddr#
+        | isTrue# (word8ToWord# (indexWord8OffAddr# base# i#) `eqWord#` t#) = plusAddr# base# i#
+        | otherwise = go (i# +# 1#)
+  in case go 0# of r# -> (# s0, Ptr r# #)
 
 memcmp :: Ptr Word8 -> Ptr Word8 -> Int -> IO Int
-memcmp !p1 !p2 !len
-  | len >= 8 = do
-      w1 <- unalignedReadU64 p1
-      w2 <- unalignedReadU64 p2
-      let toBigEndian = whenLittleEndian byteSwap64
-      if | w1 == w2
-           -> memcmp (p1 `plusPtr` 8) (p2 `plusPtr` 8) (len - 8)
-         | toBigEndian w1 < toBigEndian w2
-           -> pure (0-1)
-         | otherwise -> pure 1
-  | otherwise = memcmp1 p1 p2 len
-
--- | Like 'memcmp', but definitely scans one byte at a time
-memcmp1 :: Ptr Word8 -> Ptr Word8 -> Int -> IO Int
-memcmp1 !p1 !p2 !len
-  | len == 0 = pure 0
-  | otherwise = assert (len > 0) $ do
-      c1 <- peek p1
-      c2 <- peek p2
-      if | c1 == c2 -> memcmp1 (p1 `plusPtr` 1) (p2 `plusPtr` 1) (len - 1)
-         | c1 < c2   -> pure (0-1)
-         | otherwise -> pure 1
-
+memcmp (Ptr p1#) (Ptr p2#) (I# len#) = IO $ \s0 ->
+  let go i#
+        | isTrue# (i# >=# len#) = 0#
+        | isTrue# (b1# `eqWord#` b2#) = go (i# +# 1#)
+        | isTrue# (b1# `ltWord#` b2#) = -1#
+        | otherwise = 1#
+        where
+          b1# = word8ToWord# (indexWord8OffAddr# p1# i#)
+          b2# = word8ToWord# (indexWord8OffAddr# p2# i#)
+  in case go 0# of r# -> (# s0, I# r# #)
 
 ----------------------------------------------------------------
 -- Haskell versions of functions in fpstring.c
@@ -102,85 +93,81 @@ memcmp1 !p1 !p2 !len
 -- | duplicate a string, interspersing the character through the elements of the
 -- duplicated string
 intersperse :: Ptr Word8 -> Ptr Word8 -> Int -> Word8 -> IO ()
-intersperse !dst !src !len !w = case len of
-  0 -> pure ()
-  1 -> do
-    -- copy last char
-    c <- peekByteOff src 0
-    pokeByteOff dst 0 (c :: Word8)
-  _ -> do
-    c <- peekByteOff src 0
-    pokeByteOff dst 0 (c :: Word8)
-    pokeByteOff dst 1 w
-    intersperse (plusPtr dst 2) (plusPtr src 1) (len-1) w
+intersperse (Ptr dst#) (Ptr src#) (I# len#) (W8# w#) = IO $ \s0 ->
+  if isTrue# (len# <=# 0#)
+    then (# s0, () #)
+    else
+      let last# = len# -# 1#
+          go si# di# s
+            | isTrue# (si# ==# last#) =
+                case readWord8OffAddr# src# si# s of
+                  (# s1, c# #) -> case writeWord8OffAddr# dst# di# c# s1 of
+                    s2 -> (# s2, () #)
+            | otherwise =
+                case readWord8OffAddr# src# si# s of
+                  (# s1, c# #) -> case writeWord8OffAddr# dst# di# c# s1 of
+                    s2 -> case writeWord8OffAddr# dst# (di# +# 1#) w# s2 of
+                      s3 -> go (si# +# 1#) (di# +# 2#) s3
+      in go 0# 0# s0
 
 countOccBA :: ByteArray# -> Int -> Word8 -> IO Int
-countOccBA ba len w = pure (go 0 0)
-  where
-    go !n !i@(I# i#)
-      | i == len = n
-      | W8# (indexWord8Array# ba i#) == w = go (n+1) (i+1)
-      | otherwise = go n (i+1)
+countOccBA ba# (I# len#) (W8# w#) = IO $ \s0 ->
+  let t# = word8ToWord# w#
+      go n# i#
+        | isTrue# (i# >=# len#) = n#
+        | isTrue# (word8ToWord# (indexWord8Array# ba# i#) `eqWord#` t#) = go (n# +# 1#) (i# +# 1#)
+        | otherwise = go n# (i# +# 1#)
+  in case go 0# 0# of r# -> (# s0, I# r# #)
 
 countOcc :: Ptr Word8 -> Int -> Word8 -> IO Int
-countOcc p len w = go 0 0
-  where
-    go !n !i
-      | i == len  = pure n
-      | otherwise = do
-          c <- peekByteOff p i
-          if c == w
-            then go (n+1) (i+1)
-            else go n     (i+1)
+countOcc (Ptr p#) (I# len#) (W8# w#) = IO $ \s0 ->
+  let t# = word8ToWord# w#
+      go n# i#
+        | isTrue# (i# >=# len#) = n#
+        | isTrue# (word8ToWord# (indexWord8OffAddr# p# i#) `eqWord#` t#) = go (n# +# 1#) (i# +# 1#)
+        | otherwise = go n# (i# +# 1#)
+  in case go 0# 0# of r# -> (# s0, I# r# #)
 
 -- | Haskell equivalent of C `sbs_elem_index`
 elemIndex :: ByteArray# -> Word8 -> Int -> IO Int
-elemIndex !ba !w !len = pure (go 0)
-  where
-    go !i@(I# i#)
-      | i == len  = -1
-      | W8# (indexWord8Array# ba i#) == w = i
-      | otherwise = go (i+1)
+elemIndex ba# (W8# w#) (I# len#) = IO $ \s0 ->
+  let t# = word8ToWord# w#
+      go i#
+        | isTrue# (i# >=# len#) = -1#
+        | isTrue# (word8ToWord# (indexWord8Array# ba# i#) `eqWord#` t#) = i#
+        | otherwise = go (i# +# 1#)
+  in case go 0# of r# -> (# s0, I# r# #)
 
 -- | Reverse n-bytes from the second pointer into the first
 reverseBytes :: Ptr Word8 -> Ptr Word8 -> Int -> IO ()
-reverseBytes !dst !src !n
-  | n == 0    = pure ()
-  | otherwise = reverse_bytes dst (plusPtr dst (n - 1)) src
-
--- | Note that reverse_bytes reverses at least one byte.
--- Then it loops if necessary until the destination buffer is full
-reverse_bytes :: Ptr Word8 -> Ptr Word8 -> Ptr Word8 -> IO ()
-reverse_bytes orig_dst dst src = do
-  c <- peekByteOff src 0
-  pokeByteOff dst 0 (c :: Word8)
-  if orig_dst == dst
-    then pure ()
-    else reverse_bytes orig_dst (plusPtr dst (-1)) (plusPtr src 1)
-
+reverseBytes (Ptr dst#) (Ptr src#) (I# n#) = IO $ \s0 ->
+  let go si# di# s
+        | isTrue# (di# <# 0#) = (# s, () #)
+        | otherwise =
+            case readWord8OffAddr# src# si# s of
+              (# s1, c# #) -> case writeWord8OffAddr# dst# di# c# s1 of
+                s2 -> go (si# +# 1#) (di# -# 1#) s2
+  in go 0# (n# -# 1#) s0
 
 findMaximum :: Ptr Word8 -> Int -> IO Word8
-findMaximum !p !n = assert (n > 0) $ find_maximum minBound p (plusPtr p (n - 1))
-
-find_maximum :: Word8 -> Ptr Word8 -> Ptr Word8 -> IO Word8
-find_maximum !m !p !plast = do
-  c <- peekByteOff p 0
-  let !c' = if c > m then c else m
-  if p == plast
-    then pure c'
-    else find_maximum c' (plusPtr p 1) plast
+findMaximum (Ptr p#) (I# n#) = assert (I# n# > 0) $ IO $ \s0 ->
+  let go m# i#
+        | isTrue# (i# >=# n#) = m#
+        | isTrue# (c# `gtWord#` m#) = go c# (i# +# 1#)
+        | otherwise = go m# (i# +# 1#)
+        where c# = word8ToWord# (indexWord8OffAddr# p# i#)
+  in case go (word8ToWord# (indexWord8OffAddr# p# 0#)) 1# of
+       r# -> (# s0, W8# (wordToWord8# r#) #)
 
 findMinimum :: Ptr Word8 -> Int -> IO Word8
-findMinimum !p !n = assert (n > 0) $ find_minimum maxBound p (plusPtr p (n - 1))
-
-find_minimum :: Word8 -> Ptr Word8 -> Ptr Word8 -> IO Word8
-find_minimum !m !p !plast = do
-  c <- peekByteOff p 0
-  let !c' = if c < m then c else m
-  if p == plast
-    then pure c'
-    else find_minimum c' (plusPtr p 1) plast
-
+findMinimum (Ptr p#) (I# n#) = assert (I# n# > 0) $ IO $ \s0 ->
+  let go m# i#
+        | isTrue# (i# >=# n#) = m#
+        | isTrue# (c# `ltWord#` m#) = go c# (i# +# 1#)
+        | otherwise = go m# (i# +# 1#)
+        where c# = word8ToWord# (indexWord8OffAddr# p# i#)
+  in case go (word8ToWord# (indexWord8OffAddr# p# 0#)) 1# of
+       r# -> (# s0, W8# (wordToWord8# r#) #)
 
 quickSort :: Ptr Word8 -> Int -> IO ()
 quickSort !p !n
@@ -195,14 +182,9 @@ quick_sort !p !low !high
     quick_sort p low (pivot_index-1)
     quick_sort p (pivot_index+1) high
 
-
 partition :: Ptr Word8 -> Int -> Int -> IO Int
 partition !p !low !high = do
-  -- choose the rightmost element as the pivot
   pivot <- peekByteOff p high :: IO Word8
-  -- traverse through all elements.
-  -- swap element smaller than pivot at index j with leftmost element at
-  -- index i greater than pivot (can be itself if no greater element read yet)
   let go !i !j
         | j > high  = pure (i-1)
         | otherwise = do
@@ -210,7 +192,6 @@ partition !p !low !high = do
           if (jv <= pivot)
             then do
               when (i /= j) $ do
-                -- swap values
                 iv <- peekByteOff p i :: IO Word8
                 pokeByteOff p j iv
                 pokeByteOff p i jv
@@ -219,170 +200,191 @@ partition !p !low !high = do
               go i (j+1)
   go low low
 
+isCont# :: Word# -> Int#
+isCont# b# = (b# `and#` 0xC0##) `eqWord#` 0x80##
+{-# INLINE isCont# #-}
+
 isValidUtf8BA :: ByteArray# -> Int -> IO Bool
-isValidUtf8BA !ba !len' = isValidUtf8' (indexWord8Array# ba) len'
+isValidUtf8BA ba# (I# len#) = IO $ \s0 ->
+  let go i#
+        | isTrue# (i# >=# len#) = True
+        | isTrue# (b0# `ltWord#` 0x80##) = go (i# +# 1#)
+        | isTrue# (b0# `geWord#` 0xC2##) && isTrue# (b0# `leWord#` 0xDF##) =
+            if isTrue# (i# +# 1# <# len#) && isTrue# (isCont# (word8ToWord# (indexWord8Array# ba# (i# +# 1#))))
+              then go (i# +# 2#)
+              else False
+        | isTrue# (b0# `geWord#` 0xE0##) && isTrue# (b0# `leWord#` 0xEF##) =
+            if isTrue# (i# +# 2# <# len#)
+              then let b1# = word8ToWord# (indexWord8Array# ba# (i# +# 1#))
+                       b2# = word8ToWord# (indexWord8Array# ba# (i# +# 2#))
+                   in if isTrue# (isCont# b1#) && isTrue# (isCont# b2#) &&
+                         ( (isTrue# (b0# `eqWord#` 0xE0##) && isTrue# (b1# `geWord#` 0xA0##))
+                        || (isTrue# (b0# `geWord#` 0xE1##) && isTrue# (b0# `leWord#` 0xEC##))
+                        || (isTrue# (b0# `eqWord#` 0xED##) && isTrue# (b1# `leWord#` 0x9F##))
+                        || (isTrue# (b0# `geWord#` 0xEE##)) )
+                        then go (i# +# 3#)
+                        else False
+              else False
+        | isTrue# (b0# `geWord#` 0xF0##) && isTrue# (b0# `leWord#` 0xF4##) =
+            if isTrue# (i# +# 3# <# len#)
+              then let b1# = word8ToWord# (indexWord8Array# ba# (i# +# 1#))
+                       b2# = word8ToWord# (indexWord8Array# ba# (i# +# 2#))
+                       b3# = word8ToWord# (indexWord8Array# ba# (i# +# 3#))
+                   in if isTrue# (isCont# b1#) && isTrue# (isCont# b2#) && isTrue# (isCont# b3#) &&
+                         ( (isTrue# (b0# `eqWord#` 0xF0##) && isTrue# (b1# `geWord#` 0x90##))
+                        || (isTrue# (b0# `geWord#` 0xF1##) && isTrue# (b0# `leWord#` 0xF3##))
+                        || (isTrue# (b0# `eqWord#` 0xF4##) && isTrue# (b1# `leWord#` 0x8F##)) )
+                        then go (i# +# 4#)
+                        else False
+              else False
+        | otherwise = False
+        where b0# = word8ToWord# (indexWord8Array# ba# i#)
+  in case go 0# of !r -> (# s0, r #)
 
 isValidUtf8 :: Ptr Word8 -> Int -> IO Bool
-isValidUtf8 !(Ptr a) !len' = isValidUtf8' (indexWord8OffAddr# a) len'
-
-isValidUtf8' :: (Int# -> Word8#) -> Int -> IO Bool
-isValidUtf8' idx !len = go 0
-  where
-    indexWord8 (I# i) = W8# (idx i)
-
-    indexIsCont :: Int -> Bool
-    indexIsCont i =
-        -- We use a signed comparison to avoid an extra comparison with 0x80,
-        -- since _signed_ 0x80 is -128.
-        let
-           v :: Int8
-           v = fromIntegral (indexWord8 i)
-        in v <= (fromIntegral (0xBF :: Word8))
-
-    go !i
-      | i >= len  = pure True -- done
-      | otherwise = do
-            let !b0 = indexWord8 i
-            if | b0 <= 0x7F -> go (i+1) -- ASCII
-               | b0 >= 0xC2 && b0 <= 0xDF -> go2 (i+1)
-               | b0 >= 0xE0 && b0 <= 0xEF -> go3 (i+1) b0
-               | otherwise                -> go4 (i+1) b0
-
-    go2 !i
-      | i >= len  = pure False
-      | indexIsCont i
-      = go (i+1)
-      | otherwise
-      = pure False
-
-    go3 !i !b0
-      | i >= len - 1  = pure False -- Be careful: i+1 might overflow!
-      | indexIsCont i
-      , indexIsCont (i+1)
-      , b1 <- indexWord8 i
-      ,    (b0 == 0xE0 && b1 >= 0xA0)  -- E0, A0..BF, 80..BF
-        || (b0 >= 0xE1 && b0 <= 0xEC)  -- E1..EC, 80..BF, 80..BF
-        || (b0 == 0xED && b1 <= 0x9F)  -- ED, 80..9F, 80..BF
-        || (b0 >= 0xEE && b0 <= 0xEF)  -- EE..EF, 80..BF, 80..BF
-      = go (i+2)
-      | otherwise
-      = pure False
-
-    go4 !i !b0
-      | i >= len - 2  = pure False -- Be careful: i+2 might overflow!
-      | indexIsCont i
-      , indexIsCont (i+1)
-      , indexIsCont (i+2)
-      , b1 <- indexWord8 i
-      ,    (b0 == 0xF0 && b1 >= 0x90) -- F0, 90..BF, 80..BF, 80..BF
-        || (b0 >= 0xF1 && b0 <= 0xF3) -- F1..F3, 80..BF, 80..BF, 80..BF
-        || (b0 == 0xF4 && b1 <= 0x8F) -- F4, 80..8F, 80..BF, 80..BF
-      = go (i+3)
-
-      | otherwise
-      = pure False
-
+isValidUtf8 (Ptr p#) (I# len#) = IO $ \s0 ->
+  let go i#
+        | isTrue# (i# >=# len#) = True
+        | isTrue# (b0# `ltWord#` 0x80##) = go (i# +# 1#)
+        | isTrue# (b0# `geWord#` 0xC2##) && isTrue# (b0# `leWord#` 0xDF##) =
+            if isTrue# (i# +# 1# <# len#) && isTrue# (isCont# (word8ToWord# (indexWord8OffAddr# p# (i# +# 1#))))
+              then go (i# +# 2#)
+              else False
+        | isTrue# (b0# `geWord#` 0xE0##) && isTrue# (b0# `leWord#` 0xEF##) =
+            if isTrue# (i# +# 2# <# len#)
+              then let b1# = word8ToWord# (indexWord8OffAddr# p# (i# +# 1#))
+                       b2# = word8ToWord# (indexWord8OffAddr# p# (i# +# 2#))
+                   in if isTrue# (isCont# b1#) && isTrue# (isCont# b2#) &&
+                         ( (isTrue# (b0# `eqWord#` 0xE0##) && isTrue# (b1# `geWord#` 0xA0##))
+                        || (isTrue# (b0# `geWord#` 0xE1##) && isTrue# (b0# `leWord#` 0xEC##))
+                        || (isTrue# (b0# `eqWord#` 0xED##) && isTrue# (b1# `leWord#` 0x9F##))
+                        || (isTrue# (b0# `geWord#` 0xEE##)) )
+                        then go (i# +# 3#)
+                        else False
+              else False
+        | isTrue# (b0# `geWord#` 0xF0##) && isTrue# (b0# `leWord#` 0xF4##) =
+            if isTrue# (i# +# 3# <# len#)
+              then let b1# = word8ToWord# (indexWord8OffAddr# p# (i# +# 1#))
+                       b2# = word8ToWord# (indexWord8OffAddr# p# (i# +# 2#))
+                       b3# = word8ToWord# (indexWord8OffAddr# p# (i# +# 3#))
+                   in if isTrue# (isCont# b1#) && isTrue# (isCont# b2#) && isTrue# (isCont# b3#) &&
+                         ( (isTrue# (b0# `eqWord#` 0xF0##) && isTrue# (b1# `geWord#` 0x90##))
+                        || (isTrue# (b0# `geWord#` 0xF1##) && isTrue# (b0# `leWord#` 0xF3##))
+                        || (isTrue# (b0# `eqWord#` 0xF4##) && isTrue# (b1# `leWord#` 0x8F##)) )
+                        then go (i# +# 4#)
+                        else False
+              else False
+        | otherwise = False
+        where b0# = word8ToWord# (indexWord8OffAddr# p# i#)
+  in case go 0# of !r -> (# s0, r #)
 
 ----------------------------------------------------------------
 -- Haskell versions of functions in itoa.c
 ----------------------------------------------------------------
 
+reverseRange# :: Addr# -> Int# -> Int# -> State# RealWorld -> State# RealWorld
+reverseRange# base# lo# hi# s
+  | isTrue# (lo# <# hi#) =
+      case readWord8OffAddr# base# lo# s of
+        (# s1, c1# #) -> case readWord8OffAddr# base# hi# s1 of
+          (# s2, c2# #) -> case writeWord8OffAddr# base# lo# c2# s2 of
+            s3 -> case writeWord8OffAddr# base# hi# c1# s3 of
+              s4 -> reverseRange# base# (lo# +# 1#) (hi# -# 1#) s4
+  | otherwise = s
 
-getDigit :: Int -> Word8
-getDigit (I# i) = W8# (indexWord8OffAddr# digits i)
+encodeUnsignedDecWord# :: Word# -> Addr# -> Int# -> State# RealWorld -> (# State# RealWorld, Int# #)
+encodeUnsignedDecWord# v# base# off# s0
+  | isTrue# (v# `ltWord#` 10##) =
+      case writeWord8OffAddr# base# off# (wordToWord8# (plusWord# 48## v#)) s0 of
+        s1 -> (# s1, off# +# 1# #)
+  | isTrue# (v# `ltWord#` 100##) =
+      let q# = v# `quotWord#` 10##
+          r# = v# `minusWord#` (q# `timesWord#` 10##)
+      in case writeWord8OffAddr# base# off# (wordToWord8# (plusWord# 48## q#)) s0 of
+           s1 -> case writeWord8OffAddr# base# (off# +# 1#) (wordToWord8# (plusWord# 48## r#)) s1 of
+             s2 -> (# s2, off# +# 2# #)
+  | otherwise = go v# off# s0
   where
-    !digits = "0123456789abcdef"#
+    go w# i# s =
+      let q# = w# `quotWord#` 10##
+          r# = w# `minusWord#` (q# `timesWord#` 10##)
+      in case writeWord8OffAddr# base# i# (wordToWord8# (plusWord# 48## r#)) s of
+           s1 -> case q# of
+                   0## -> case reverseRange# base# off# i# s1 of
+                            s2 -> (# s2, i# +# 1# #)
+                   _   -> go q# (i# +# 1#) s1
 
-putDigit :: Ptr a -> Int -> Int -> IO ()
-putDigit !addr !off !i = pokeByteOff addr off (getDigit i)
+encodeSignedDecInt# :: Int# -> Addr# -> Int# -> State# RealWorld -> (# State# RealWorld, Int# #)
+encodeSignedDecInt# x# base# off# s0
+  | isTrue# (x# >=# 0#) = encodeUnsignedDecWord# (int2Word# x#) base# off# s0
+  | otherwise =
+      case writeWord8OffAddr# base# off# (wordToWord8# 45##) s0 of
+        s1 -> encodeUnsignedDecWord# (int2Word# (negateInt# x#)) base# (off# +# 1#) s1
 
--- | Reverse bytes in the given memory range (inclusive)
-reverseBytesInplace :: Ptr Word8 -> Ptr Word8 -> IO ()
-reverseBytesInplace !p1 !p2
-  | p1 < p2 = do
-    c1 <- peekByteOff p1 0
-    c2 <- peekByteOff p2 0
-    pokeByteOff p1 0 (c2 :: Word8)
-    pokeByteOff p2 0 (c1 :: Word8)
-    reverseBytesInplace (plusPtr p1 1) (plusPtr p2 (-1))
-  | otherwise = pure ()
+encodeUnsignedDecPaddedWord# :: Int# -> Word# -> Addr# -> Int# -> State# RealWorld -> State# RealWorld
+encodeUnsignedDecPaddedWord# width# v0# base# off# s0 = go (width# -# 1#) v0# s0
+  where
+    go i# w# s
+      | isTrue# (i# <# 0#) = s
+      | otherwise =
+          let q# = w# `quotWord#` 10##
+              r# = w# `minusWord#` (q# `timesWord#` 10##)
+          in case writeWord8OffAddr# base# (off# +# i#) (wordToWord8# (plusWord# 48## r#)) s of
+               s1 -> case q# of
+                       0## -> pad (i# -# 1#) s1
+                       _   -> go (i# -# 1#) q# s1
+    pad j# s
+      | isTrue# (j# <# 0#) = s
+      | otherwise =
+          case writeWord8OffAddr# base# (off# +# j#) (wordToWord8# 48##) s of
+            s1 -> pad (j# -# 1#) s1
+
+encodeUnsignedHexWord# :: Word# -> Addr# -> Int# -> State# RealWorld -> (# State# RealWorld, Int# #)
+encodeUnsignedHexWord# v# base# off# s0
+  | isTrue# (v# `ltWord#` 16##) =
+      case writeWord8OffAddr# base# off# (indexWord8OffAddr# "0123456789abcdef"# (word2Int# v#)) s0 of
+        s1 -> (# s1, off# +# 1# #)
+  | otherwise = go v# off# s0
+  where
+    go w# i# s =
+      let q# = uncheckedShiftRL# w# 4#
+          r# = w# `and#` 15##
+      in case writeWord8OffAddr# base# i# (indexWord8OffAddr# "0123456789abcdef"# (word2Int# r#)) s of
+           s1 -> case q# of
+                   0## -> case reverseRange# base# off# i# s1 of
+                            s2 -> (# s2, i# +# 1# #)
+                   _   -> go q# (i# +# 1#) s1
 
 -- | Encode signed number as decimal
 encodeSignedDec :: (Eq a, Num a, Integral a) => a -> Ptr Word8 -> IO (Ptr Word8)
-{-# INLINABLE encodeSignedDec #-} -- for specialization
-encodeSignedDec !x !buf
-  | x >= 0    = encodeUnsignedDec x buf
-  | otherwise = do
-    -- we cannot negate directly as  0 - (minBound :: Int) = minBound
-    -- So we write the sign and the first digit.
-    pokeByteOff buf 0 '-'
-    let !(q,r) = quotRem x (-10)
-    putDigit buf 1 (fromIntegral (abs r))
-    case q of
-      0 -> pure (plusPtr buf 2)
-      _ -> encodeUnsignedDec' q (plusPtr buf 1) (plusPtr buf 2)
-
+{-# INLINE encodeSignedDec #-}
+encodeSignedDec !x (Ptr base#) = IO $ \s0 ->
+  case fromIntegral x of
+    I# x# -> case encodeSignedDecInt# x# base# 0# s0 of
+      (# s1, n# #) -> (# s1, Ptr (plusAddr# base# n#) #)
 
 -- | Encode positive number as decimal
 encodeUnsignedDec :: (Eq a, Num a, Integral a) => a -> Ptr Word8 -> IO (Ptr Word8)
-{-# INLINABLE encodeUnsignedDec #-} -- for specialization
-encodeUnsignedDec !v !next_ptr = encodeUnsignedDec' v next_ptr next_ptr
-
--- | Encode positive number as little-endian decimal, then reverse it.
---
--- Take two pointers (orig_ptr, next_ptr) to support already encoded digits
--- (e.g. used by encodeSignedDec to avoid overflows)
---
-encodeUnsignedDec' :: (Eq a, Num a, Integral a) => a -> Ptr Word8 -> Ptr Word8 -> IO (Ptr Word8)
-{-# INLINABLE encodeUnsignedDec' #-} -- for specialization
-encodeUnsignedDec' !v !orig_ptr !next_ptr = do
-  let !(q,r) = divMod v 10
-  putDigit next_ptr 0 (fromIntegral r)
-  case q of
-    0 -> do
-      -- reverse written digits
-      reverseBytesInplace orig_ptr next_ptr
-      -- return pointer after our digits
-      pure (plusPtr next_ptr 1)
-    _ -> encodeUnsignedDec' q orig_ptr (plusPtr next_ptr 1)
+{-# INLINE encodeUnsignedDec #-}
+encodeUnsignedDec !v (Ptr base#) = IO $ \s0 ->
+  case fromIntegral v of
+    W# v# -> case encodeUnsignedDecWord# v# base# 0# s0 of
+      (# s1, n# #) -> (# s1, Ptr (plusAddr# base# n#) #)
 
 encodeUnsignedDecPadded :: (Eq a, Num a, Integral a) => Int -> a -> Ptr Word8 -> IO ()
-{-# INLINABLE encodeUnsignedDecPadded #-} -- for specialization
-encodeUnsignedDecPadded !max_width !v !buf = assert (max_width > 0) $ do
-  let !(q,r) = divMod v 10
-  putDigit buf (max_width - 1) (fromIntegral r)
-  case q of
-    0 -> do
-        -- pad beginning
-        let pad 0 = pure ()
-            pad n = putDigit buf (n - 1) 0 >> pad (n - 1)
-        pad (max_width - 1)
-    _ -> encodeUnsignedDecPadded (max_width - 1) q buf
-
-
+{-# INLINE encodeUnsignedDecPadded #-}
+encodeUnsignedDecPadded (I# w#) !v (Ptr base#) = IO $ \s0 ->
+  case fromIntegral v of
+    W# v# -> case encodeUnsignedDecPaddedWord# w# v# base# 0# s0 of
+      s1 -> (# s1, () #)
 
 -- | Encode positive number as hexadecimal
 encodeUnsignedHex :: (Eq a, Num a, Integral a, Bits a) => a -> Ptr Word8 -> IO (Ptr Word8)
-{-# INLINABLE encodeUnsignedHex #-} -- for specialization
-encodeUnsignedHex !v !next_ptr = encodeUnsignedHex' v next_ptr next_ptr
-
--- | Encode positive number as little-endian hexdecimal, then reverse it.
---
--- Take two pointers (orig_ptr, next_ptr) to support already encoded digits
-encodeUnsignedHex' :: (Eq a, Num a, Integral a, Bits a) => a -> Ptr Word8 -> Ptr Word8 -> IO (Ptr Word8)
-{-# INLINABLE encodeUnsignedHex' #-} -- for specialization
-encodeUnsignedHex' !v !orig_ptr !next_ptr = do
-  -- (q,r) = divMod v 16, but faster
-  let !q = v `shiftR` 4
-  let !r = v .&. 0x0F
-  putDigit next_ptr 0 (fromIntegral r)
-  case q of
-    0 -> do
-      -- reverse written digits
-      reverseBytesInplace orig_ptr next_ptr
-      -- return pointer after our digits
-      pure (plusPtr next_ptr 1)
-    _ -> encodeUnsignedHex' q orig_ptr (plusPtr next_ptr 1)
+{-# INLINE encodeUnsignedHex #-}
+encodeUnsignedHex !v (Ptr base#) = IO $ \s0 ->
+  case fromIntegral v of
+    W# v# -> case encodeUnsignedHexWord# v# base# 0# s0 of
+      (# s1, n# #) -> (# s1, Ptr (plusAddr# base# n#) #)
 
 
 lower_hex_table :: Ptr Word16

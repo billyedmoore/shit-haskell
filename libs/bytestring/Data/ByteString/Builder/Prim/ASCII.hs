@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 -- | Copyright   : (c) 2010 Jasper Van der Jeugt
 --                 (c) 2010 - 2011 Simon Meier
 -- License       : BSD3-style (see LICENSE)
@@ -81,15 +82,21 @@ import Data.ByteString.Builder.Prim.Internal
 import Data.ByteString.Builder.Prim.Internal.Floating
 import Data.ByteString.Builder.Prim.Internal.Base16
 import Data.ByteString.Utils.UnalignedAccess
+#if PURE_HASKELL
+import qualified Data.ByteString.Internal.Pure as Pure
+#endif
 
 import Data.Char (ord)
 
 import Foreign
+import GHC.Exts
+import GHC.Word (Word8(..), Word(..))
 
 -- | Encode the least 7-bits of a 'Char' using the ASCII encoding.
 {-# INLINE char7 #-}
 char7 :: FixedPrim Char
-char7 = (\c -> fromIntegral $ ord c .&. 0x7f) >$< word8
+char7 = fixedPrim# 1 $ \(C# c#) base# off# s ->
+  writeWord8OffAddr# base# off# (wordToWord8# (int2Word# (ord# c#) `and#` 0x7f##)) s
 
 
 ------------------------------------------------------------------------------
@@ -101,7 +108,13 @@ char7 = (\c -> fromIntegral $ ord c .&. 0x7f) >$< word8
 
 {-# INLINE encodeIntDecimal #-}
 encodeIntDecimal :: Integral a => Int -> BoundedPrim a
+#if PURE_HASKELL
+encodeIntDecimal bound = boundedPrim# bound $ \x base# off# s ->
+  case fromIntegral x of
+    I# x# -> Pure.encodeSignedDecInt# x# base# off# s
+#else
 encodeIntDecimal bound = boundedPrim bound $ c_int_dec . fromIntegral
+#endif
 
 -- | Decimal encoding of an 'Int8'.
 {-# INLINE int8Dec #-}
@@ -122,14 +135,25 @@ int32Dec = encodeIntDecimal 11
 -- | Decimal encoding of an 'Int64'.
 {-# INLINE int64Dec #-}
 int64Dec :: BoundedPrim Int64
+#if PURE_HASKELL
+int64Dec = boundedPrim# 20 $ \x base# off# s ->
+  case fromIntegral x of
+    I# x# -> Pure.encodeSignedDecInt# x# base# off# s
+#else
 int64Dec = boundedPrim 20 $ c_long_long_int_dec . fromIntegral
+#endif
 
 -- | Decimal encoding of an 'Int'.
 {-# INLINE intDec #-}
 intDec :: BoundedPrim Int
+#if PURE_HASKELL
+intDec = boundedPrim# 20 $ \(I# x#) base# off# s ->
+  Pure.encodeSignedDecInt# x# base# off# s
+#else
 intDec = caseWordSize_32_64
     (fromIntegral >$< int32Dec)
     (fromIntegral >$< int64Dec)
+#endif
 
 
 -- Unsigned integers
@@ -137,7 +161,13 @@ intDec = caseWordSize_32_64
 
 {-# INLINE encodeWordDecimal #-}
 encodeWordDecimal :: Integral a => Int -> BoundedPrim a
+#if PURE_HASKELL
+encodeWordDecimal bound = boundedPrim# bound $ \x base# off# s ->
+  case fromIntegral x of
+    W# x# -> Pure.encodeUnsignedDecWord# x# base# off# s
+#else
 encodeWordDecimal bound = boundedPrim bound $ c_uint_dec . fromIntegral
+#endif
 
 -- | Decimal encoding of a 'Word8'.
 {-# INLINE word8Dec #-}
@@ -157,14 +187,25 @@ word32Dec = encodeWordDecimal 10
 -- | Decimal encoding of a 'Word64'.
 {-# INLINE word64Dec #-}
 word64Dec :: BoundedPrim Word64
+#if PURE_HASKELL
+word64Dec = boundedPrim# 20 $ \x base# off# s ->
+  case fromIntegral x of
+    W# x# -> Pure.encodeUnsignedDecWord# x# base# off# s
+#else
 word64Dec = boundedPrim 20 $ c_long_long_uint_dec . fromIntegral
+#endif
 
 -- | Decimal encoding of a 'Word'.
 {-# INLINE wordDec #-}
 wordDec :: BoundedPrim Word
+#if PURE_HASKELL
+wordDec = boundedPrim# 20 $ \(W# x#) base# off# s ->
+  Pure.encodeUnsignedDecWord# x# base# off# s
+#else
 wordDec = caseWordSize_32_64
     (fromIntegral >$< word32Dec)
     (fromIntegral >$< word64Dec)
+#endif
 
 ------------------------------------------------------------------------------
 -- Hexadecimal Encoding
@@ -175,8 +216,14 @@ wordDec = caseWordSize_32_64
 
 {-# INLINE encodeWordHex #-}
 encodeWordHex :: forall a. (Storable a, Integral a) => BoundedPrim a
+#if PURE_HASKELL
+encodeWordHex = boundedPrim# (2 * sizeOf (undefined :: a)) $ \x base# off# s ->
+  case fromIntegral x of
+    W# x# -> Pure.encodeUnsignedHexWord# x# base# off# s
+#else
 encodeWordHex =
     boundedPrim (2 * sizeOf (undefined :: a)) $ c_uint_hex  . fromIntegral
+#endif
 
 -- | Hexadecimal encoding of a 'Word8'.
 {-# INLINE word8Hex #-}
@@ -196,14 +243,25 @@ word32Hex = encodeWordHex
 -- | Hexadecimal encoding of a 'Word64'.
 {-# INLINE word64Hex #-}
 word64Hex :: BoundedPrim Word64
+#if PURE_HASKELL
+word64Hex = boundedPrim# 16 $ \x base# off# s ->
+  case fromIntegral x of
+    W# x# -> Pure.encodeUnsignedHexWord# x# base# off# s
+#else
 word64Hex = boundedPrim 16 $ c_long_long_uint_hex . fromIntegral
+#endif
 
 -- | Hexadecimal encoding of a 'Word'.
 {-# INLINE wordHex #-}
 wordHex :: BoundedPrim Word
+#if PURE_HASKELL
+wordHex = boundedPrim# 16 $ \(W# x#) base# off# s ->
+  Pure.encodeUnsignedHexWord# x# base# off# s
+#else
 wordHex = caseWordSize_32_64
     (fromIntegral >$< word32Hex)
     (fromIntegral >$< word64Hex)
+#endif
 
 
 -- fixed width; leading zeroes
@@ -212,9 +270,12 @@ wordHex = caseWordSize_32_64
 -- | Encode a 'Word8' using 2 nibbles (hexadecimal digits).
 {-# INLINE word8HexFixed #-}
 word8HexFixed :: FixedPrim Word8
-word8HexFixed = fixedPrim 2 $ \x op -> do
-  enc <- encode8_as_16h lowerTable x
-  unalignedWriteU16 enc op
+word8HexFixed = fixedPrim# 2 $ \(W8# x#) base# off# s0 ->
+  let !w#  = word8ToWord# x#
+      !hi# = indexWord8OffAddr# "0123456789abcdef"# (word2Int# (uncheckedShiftRL# w# 4#))
+      !lo# = indexWord8OffAddr# "0123456789abcdef"# (word2Int# (w# `and#` 15##))
+  in case writeWord8OffAddr# base# off# hi# s0 of
+       s1 -> writeWord8OffAddr# base# (off# +# 1#) lo# s1
 
 -- | Encode a 'Word16' using 4 nibbles.
 {-# INLINE word16HexFixed #-}

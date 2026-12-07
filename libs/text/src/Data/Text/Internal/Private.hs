@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns, CPP, RankNTypes, UnboxedTuples #-}
+{-# LANGUAGE BangPatterns, CPP, MagicHash, RankNTypes, UnboxedTuples #-}
 
 -- |
 -- Module      : Data.Text.Internal.Private
@@ -18,22 +18,28 @@ module Data.Text.Internal.Private
 
 import Control.Monad.ST (ST, runST)
 import Data.Text.Internal (Text(..), text)
-import Data.Text.Unsafe (Iter(..), iter)
+import Data.Text.Unsafe (iterArray#)
 import qualified Data.Text.Array as A
 import Data.Word (Word8)
+import GHC.Exts (Char(..), Int(..), (+#), (-#), (<#), isTrue#, indexWord8Array#)
+import GHC.Word (Word8(..))
 
 #if defined(ASSERTS)
 import GHC.Stack (HasCallStack)
 #endif
 
 span_ :: (Char -> Bool) -> Text -> (# Text, Text #)
-span_ p t@(Text arr off len) = (# hd,tl #)
-  where hd = text arr off k
-        tl = text arr (off+k) (len-k)
-        !k = loop 0
-        loop !i | i < len && p c = loop (i+d)
-                | otherwise      = i
-            where Iter c d       = iter t i
+span_ p (Text arr (I# off#) (I# len#)) = (# hd, tl #)
+  where !end# = off# +# len#
+        !k# = loop off#
+        !k  = I# (k# -# off#)
+        hd = text arr (I# off#) k
+        tl = text arr (I# k#) (I# (end# -# k#))
+        loop i#
+          | isTrue# (i# <# end#) =
+              case iterArray# arr i# of
+                (# c#, d# #) -> if p (C# c#) then loop (i# +# d#) else i#
+          | otherwise = i#
 {-# INLINE span_ #-}
 
 -- | For the sake of performance this function does not check
@@ -41,12 +47,15 @@ span_ p t@(Text arr off len) = (# hd,tl #)
 --
 -- @since 2.0
 spanAscii_ :: (Word8 -> Bool) -> Text -> (# Text, Text #)
-spanAscii_ p (Text arr off len) = (# hd, tl #)
-  where hd = text arr off k
-        tl = text arr (off + k) (len - k)
-        !k = loop 0
-        loop !i | i < len && p (A.unsafeIndex arr (off + i)) = loop (i + 1)
-                | otherwise = i
+spanAscii_ p (Text arr@(A.ByteArray ba#) (I# off#) (I# len#)) = (# hd, tl #)
+  where !end# = off# +# len#
+        !k# = loop off#
+        !k  = I# (k# -# off#)
+        hd = text arr (I# off#) k
+        tl = text arr (I# k#) (I# (end# -# k#))
+        loop i#
+          | isTrue# (i# <# end#) && p (W8# (indexWord8Array# ba# i#)) = loop (i# +# 1#)
+          | otherwise = i#
 {-# INLINE spanAscii_ #-}
 
 runText ::

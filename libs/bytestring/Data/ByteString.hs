@@ -285,7 +285,10 @@ import GHC.Stack.Types          (HasCallStack)
 import Data.Char                (ord)
 
 import GHC.Base                 (build)
-import GHC.Word hiding (Word8)
+import GHC.Exts                 (Int(..), Int#, (+#), (-#), (<#), (<=#), (>=#), isTrue#, indexWord8OffAddr#, writeWord8OffAddr#, touch#)
+import GHC.ForeignPtr           (ForeignPtr(..))
+import GHC.IO                   (IO(..))
+import GHC.Word                 (Word8(..), Word32, eqWord8, neWord8)
 
 -- -----------------------------------------------------------------------------
 -- Introducing and eliminating 'ByteString's
@@ -474,17 +477,19 @@ append = mappend
 -- | /O(n)/ 'map' @f xs@ is the ByteString obtained by applying @f@ to each
 -- element of @xs@.
 map :: (Word8 -> Word8) -> ByteString -> ByteString
-map f (BS srcPtr len) = unsafeCreateFp len $ \dstPtr -> m srcPtr dstPtr
-  where
-    m !p1 !p2 = map_ 0
-      where
-      map_ :: Int -> IO ()
-      map_ !n
-         | n >= len = return ()
-         | otherwise = do
-              x <- peekFpByteOff p1 n
-              pokeFpByteOff p2 n (f x)
-              map_ (n+1)
+map f (BS (ForeignPtr src# srcGuts) len@(I# len#))
+  | isTrue# (len# <=# 0#) = empty
+  | otherwise = unsafeCreateFp len $ \(ForeignPtr dst# dstGuts) -> IO $ \s0 ->
+      let go i# s
+            | isTrue# (i# >=# len#) =
+                case touch# srcGuts s of
+                  s1 -> case touch# dstGuts s1 of
+                    s2 -> (# s2, () #)
+            | otherwise =
+                case f (W8# (indexWord8OffAddr# src# i#)) of
+                  W8# w# -> case writeWord8OffAddr# dst# i# w# s of
+                    s' -> go (i# +# 1#) s'
+      in go 0# s0
 {-# INLINE map #-}
 
 -- | /O(n)/ 'reverse' @xs@ efficiently returns the elements of @xs@ in reverse order.
@@ -546,18 +551,13 @@ equal to the number of lhs arguments).
 -- | 'foldl'' is like 'foldl', but strict in the accumulator.
 --
 foldl' :: (a -> Word8 -> a) -> a -> ByteString -> a
-foldl' f v = \(BS fp len) ->
+foldl' f v = \(BS (ForeignPtr base# guts) (I# len#)) ->
           -- see fold inlining
-  let
-    g ptr = go v ptr
-      where
-        end  = ptr `plusForeignPtr` len
-        -- tail recursive; traverses array left to right
-        go !z !p | p == end  = return z
-                 | otherwise = do x <- peekFp p
-                                  go (f z x) (p `plusForeignPtr` 1)
-  in
-    accursedUnutterablePerformIO $ g fp
+  accursedUnutterablePerformIO $ IO $ \s0 ->
+    let go !z i#
+          | isTrue# (i# >=# len#) = case touch# guts s0 of s1 -> (# s1, z #)
+          | otherwise = go (f z (W8# (indexWord8OffAddr# base# i#))) (i# +# 1#)
+    in go v 0#
 {-# INLINE foldl' #-}
 
 -- | 'foldr', applied to a binary operator, a starting value
@@ -582,19 +582,13 @@ foldr k z = \(BS fp len) ->
 
 -- | 'foldr'' is like 'foldr', but strict in the accumulator.
 foldr' :: (Word8 -> a -> a) -> a -> ByteString -> a
-foldr' k v = \(BS fp len) ->
+foldr' k v = \(BS (ForeignPtr base# guts) (I# len#)) ->
           -- see fold inlining
-  let
-    g ptr = go v (end `plusForeignPtr` len)
-      where
-        end = ptr `plusForeignPtr` (-1)
-        -- tail recursive; traverses array right to left
-        go !z !p | p == end  = return z
-                 | otherwise = do x <- peekFp p
-                                  go (k x z) (p `plusForeignPtr` (-1))
-  in
-    accursedUnutterablePerformIO $ g fp
-
+  accursedUnutterablePerformIO $ IO $ \s0 ->
+    let go !z i#
+          | isTrue# (i# <# 0#) = case touch# guts s0 of s1 -> (# s1, z #)
+          | otherwise = go (k (W8# (indexWord8OffAddr# base# i#)) z) (i# -# 1#)
+    in go v (len# -# 1#)
 {-# INLINE foldr' #-}
 
 -- | 'foldl1' is a variant of 'foldl' that has no starting value
@@ -648,15 +642,12 @@ concatMap f = concat . foldr ((:) . f) []
 -- any element of the 'ByteString' satisfies the predicate.
 any :: (Word8 -> Bool) -> ByteString -> Bool
 any _ (BS _ 0)   = False
-any f (BS x len) = accursedUnutterablePerformIO $ g x
-  where
-    g ptr = go ptr
-      where
-        end = ptr `plusForeignPtr` len
-        go !p | p == end  = return False
-              | otherwise = do c <- peekFp p
-                               if f c then return True
-                                      else go (p `plusForeignPtr` 1)
+any f (BS (ForeignPtr base# guts) (I# len#)) = accursedUnutterablePerformIO $ IO $ \s0 ->
+    let go i#
+          | isTrue# (i# >=# len#) = case touch# guts s0 of s1 -> (# s1, False #)
+          | f (W8# (indexWord8OffAddr# base# i#)) = case touch# guts s0 of s1 -> (# s1, True #)
+          | otherwise = go (i# +# 1#)
+    in go 0#
 {-# INLINE [1] any #-}
 
 {-# RULES
@@ -677,16 +668,12 @@ anyByte c (BS x l) = accursedUnutterablePerformIO $ unsafeWithForeignPtr x $ \p 
 -- if all elements of the 'ByteString' satisfy the predicate.
 all :: (Word8 -> Bool) -> ByteString -> Bool
 all _ (BS _ 0)   = True
-all f (BS x len) = accursedUnutterablePerformIO $ g x
-  where
-    g ptr = go ptr
-      where
-        end = ptr `plusForeignPtr` len
-        go !p | p == end  = return True  -- end of list
-              | otherwise = do c <- peekFp p
-                               if f c
-                                  then go (p `plusForeignPtr` 1)
-                                  else return False
+all f (BS (ForeignPtr base# guts) (I# len#)) = accursedUnutterablePerformIO $ IO $ \s0 ->
+    let go i#
+          | isTrue# (i# >=# len#) = case touch# guts s0 of s1 -> (# s1, True #)
+          | f (W8# (indexWord8OffAddr# base# i#)) = go (i# +# 1#)
+          | otherwise = case touch# guts s0 of s1 -> (# s1, False #)
+    in go 0#
 {-# INLINE [1] all #-}
 
 {-# RULES
@@ -1094,16 +1081,14 @@ span p = break (not . p)
 -- > span  (==99) "abcd" == spanByte 99 "abcd" -- fromEnum 'c' == 99
 --
 spanByte :: Word8 -> ByteString -> (ByteString, ByteString)
-spanByte c ps@(BS x l) =
-    accursedUnutterablePerformIO $  unsafeWithForeignPtr x g
-  where
-    g p = go 0
-      where
-        go !i | i >= l    = return (ps, empty)
-              | otherwise = do c' <- peekByteOff p i
-                               if c /= c'
-                                   then return (unsafeTake i ps, unsafeDrop i ps)
-                                   else go (i+1)
+spanByte c ps@(BS (ForeignPtr base# guts) (I# len#)) =
+    accursedUnutterablePerformIO $ IO $ \s0 ->
+      let go i#
+            | isTrue# (i# >=# len#) = case touch# guts s0 of s1 -> (# s1, (ps, empty) #)
+            | c /= W8# (indexWord8OffAddr# base# i#) =
+                case touch# guts s0 of s1 -> (# s1, (unsafeTake (I# i#) ps, unsafeDrop (I# i#) ps) #)
+            | otherwise = go (i# +# 1#)
+      in go 0#
 {-# INLINE spanByte #-}
 
 -- See bytestring #70
@@ -1328,15 +1313,12 @@ count w (BS x m) = accursedUnutterablePerformIO $ unsafeWithForeignPtr x $ \p ->
 -- returns the index of the first element in the ByteString
 -- satisfying the predicate.
 findIndex :: (Word8 -> Bool) -> ByteString -> Maybe Int
-findIndex k (BS x l) = accursedUnutterablePerformIO $ g x
-  where
-    g !ptr = go 0
-      where
-        go !n | n >= l    = return Nothing
-              | otherwise = do w <- peekFp $ ptr `plusForeignPtr` n
-                               if k w
-                                 then return (Just n)
-                                 else go (n+1)
+findIndex k (BS (ForeignPtr base# guts) (I# len#)) = accursedUnutterablePerformIO $ IO $ \s0 ->
+    let go i#
+          | isTrue# (i# >=# len#) = case touch# guts s0 of s1 -> (# s1, Nothing #)
+          | k (W8# (indexWord8OffAddr# base# i#)) = case touch# guts s0 of s1 -> (# s1, Just (I# i#) #)
+          | otherwise = go (i# +# 1#)
+    in go 0#
 {-# INLINE [1] findIndex #-}
 
 -- | /O(n)/ The 'findIndexEnd' function takes a predicate and a 'ByteString' and
@@ -1345,15 +1327,12 @@ findIndex k (BS x l) = accursedUnutterablePerformIO $ g x
 --
 -- @since 0.10.12.0
 findIndexEnd :: (Word8 -> Bool) -> ByteString -> Maybe Int
-findIndexEnd k (BS x l) = accursedUnutterablePerformIO $ g x
-  where
-    g !ptr = go (l-1)
-      where
-        go !n | n < 0     = return Nothing
-              | otherwise = do w <- peekFpByteOff ptr n
-                               if k w
-                                 then return (Just n)
-                                 else go (n-1)
+findIndexEnd k (BS (ForeignPtr base# guts) (I# len#)) = accursedUnutterablePerformIO $ IO $ \s0 ->
+    let go i#
+          | isTrue# (i# <# 0#) = case touch# guts s0 of s1 -> (# s1, Nothing #)
+          | k (W8# (indexWord8OffAddr# base# i#)) = case touch# guts s0 of s1 -> (# s1, Just (I# i#) #)
+          | otherwise = go (i# -# 1#)
+    in go (len# -# 1#)
 {-# INLINE findIndexEnd #-}
 
 -- | /O(n)/ The 'findIndices' function extends 'findIndex', by returning the
@@ -1393,25 +1372,24 @@ notElem c ps = not (c `elem` ps)
 -- returns a ByteString containing those characters that satisfy the
 -- predicate.
 filter :: (Word8 -> Bool) -> ByteString -> ByteString
-filter k = \ps@(BS pIn l) ->
+filter k = \ps@(BS (ForeignPtr src# srcGuts) l@(I# len#)) ->
         -- see fold inlining.
-  if null ps
+  if isTrue# (len# <=# 0#)
     then ps
     else
-      unsafeDupablePerformIO $ createFpAndTrim l $ \pOut -> do
-        let
-          go' pf pt = go pf pt
-            where
-              end = pf `plusForeignPtr` l
-              go !f !t | f == end  = return t
-                       | otherwise = do
-                           w <- peekFp f
-                           if k w
-                             then pokeFp t w
-                               >> go (f `plusForeignPtr` 1) (t `plusForeignPtr` 1)
-                             else go (f `plusForeignPtr` 1) t
-        t <- go' pIn pOut
-        return $! t `minusForeignPtr` pOut -- actual length
+      unsafeDupablePerformIO $ createFpAndTrim l $ \(ForeignPtr dst# dstGuts) -> IO $ \s0 ->
+        let go i# j# s
+              | isTrue# (i# >=# len#) =
+                  case touch# srcGuts s of
+                    s1 -> case touch# dstGuts s1 of
+                      s2 -> (# s2, I# j# #)
+              | otherwise =
+                  let !w# = indexWord8OffAddr# src# i#
+                  in if k (W8# w#)
+                       then case writeWord8OffAddr# dst# j# w# s of
+                              s' -> go (i# +# 1#) (j# +# 1#) s'
+                       else go (i# +# 1#) j# s
+        in go 0# 0# s0
 {-# INLINE filter #-}
 
 {-
@@ -2082,9 +2060,12 @@ moduleErrorMsg fun msg = "Data.ByteString." ++ fun ++ ':':' ':msg
 
 -- Find from the end of the string using predicate
 findFromEndUntil :: (Word8 -> Bool) -> ByteString -> Int
-findFromEndUntil f ps@(BS _ l) = case unsnoc ps of
-  Nothing     -> 0
-  Just (b, c) ->
-    if f c
-      then l
-      else findFromEndUntil f b
+findFromEndUntil f (BS (ForeignPtr base# guts) (I# len#)) =
+  accursedUnutterablePerformIO $ IO $ \s0 ->
+    let go i#
+          | isTrue# (i# <=# 0#) = case touch# guts s0 of s1 -> (# s1, 0 #)
+          | f (W8# (indexWord8OffAddr# base# (i# -# 1#))) =
+              case touch# guts s0 of s1 -> (# s1, I# i# #)
+          | otherwise = go (i# -# 1#)
+    in go len#
+{-# INLINE findFromEndUntil #-}

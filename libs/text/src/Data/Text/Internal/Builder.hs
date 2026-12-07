@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns, CPP, RankNTypes #-}
+{-# LANGUAGE BangPatterns, CPP, MagicHash, RankNTypes, UnboxedTuples #-}
 {-# OPTIONS_HADDOCK not-home #-}
 
 -----------------------------------------------------------------------------
@@ -58,7 +58,9 @@ module Data.Text.Internal.Builder
    , writeN
    ) where
 
-import Control.Monad.ST (ST, runST)
+import Control.Monad.ST (runST)
+import GHC.ST (ST(..))
+import GHC.Exts (Char(..), Int(..), (+#), (-#), (<=#), isTrue#)
 import Data.Monoid (Monoid(..))
 #if !MIN_VERSION_base(4,11,0)
 import Data.Semigroup (Semigroup(..))
@@ -66,7 +68,7 @@ import Data.Semigroup (Semigroup(..))
 import Data.Text.Internal (Text(..), safe)
 import Data.Text.Internal.Lazy (smallChunkSize)
 import Data.Text.Unsafe (inlineInterleaveST)
-import Data.Text.Internal.Unsafe.Char (unsafeWrite)
+import Data.Text.Internal.Unsafe.Char (unsafeWrite, unsafeWrite#)
 import Prelude hiding (map, putChar)
 
 import qualified Data.String as String
@@ -159,7 +161,7 @@ singleton c = writeAtMost 4 $ \ marr o -> unsafeWrite marr o (safe c)
 --  * @'toLazyText' ('append' x y) = 'L.append' ('toLazyText' x) ('toLazyText' y)@
 --
 append :: Builder -> Builder -> Builder
-append (Builder f) (Builder g) = Builder (f . g)
+append (Builder f) (Builder g) = Builder (\k buf -> f (g k) buf)
 {-# INLINE [0] append #-}
 
 -- TODO: Experiment to find the right threshold.
@@ -197,18 +199,24 @@ fromText t@(Text arr off l)
 -- @since 1.2.0.0
 fromString :: String -> Builder
 fromString str = Builder $ \k (Buffer p0 o0 u0 l0) ->
-    let loop !marr !o !u !l [] = k (Buffer marr o u l)
-        loop marr o u l s@(c:cs)
-            | l <= 3 = do
-                A.shrinkM marr (o + u)
-                arr <- A.unsafeFreeze marr
-                let !t = Text arr o u
-                marr' <- A.new chunkSize
-                ts <- inlineInterleaveST (loop marr' 0 0 chunkSize s)
-                return $ t : ts
-            | otherwise = do
-                n <- unsafeWrite marr (o+u) (safe c)
-                loop marr o (u+n) (l-n) cs
+    let loop !marr@(A.MutableByteArray mba#) (I# o#) (I# u0#) (I# l0#) cs0 = ST $ \st0 ->
+          let go u# l# [] st =
+                case k (Buffer marr (I# o#) (I# u#) (I# l#)) of ST fn -> fn st
+              go u# l# s@(c:cs) st
+                | isTrue# (l# <=# 3#) =
+                    case flushAndContinue marr (I# o#) (I# u#) s of ST fn -> fn st
+                | otherwise =
+                    case safe c of
+                      C# c# -> case unsafeWrite# mba# (o# +# u#) c# st of
+                        (# st', n# #) -> go (u# +# n#) (l# -# n#) cs st'
+          in go u0# l0# cs0 st0
+        flushAndContinue !marr !o !u s = do
+          A.shrinkM marr (o + u)
+          arr <- A.unsafeFreeze marr
+          let !t = Text arr o u
+          marr' <- A.new chunkSize
+          ts <- inlineInterleaveST (loop marr' 0 0 chunkSize s)
+          return $ t : ts
     in loop p0 o0 u0 l0 str
   where
     chunkSize = smallChunkSize
