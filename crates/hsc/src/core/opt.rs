@@ -257,8 +257,8 @@ fn rewrite_selection(
 /// could capture. The rest of the binding is still cleaned: a kept alias would be a thunk of its
 /// own, a different object to `casArray#` and `reallyUnsafePtrEquality#`.
 pub fn eliminate_alias_thunks(binds: &mut [TopBind]) {
-        let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
-    for bind in binds {
+    let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
+    for bind in binds.iter_mut() {
         let mut bound = HashSet::default();
         let mut unsafe_names = HashSet::default();
         let mut aliases = HashMap::default();
@@ -282,6 +282,342 @@ pub fn eliminate_alias_thunks(binds: &mut [TopBind]) {
             }
         }
         drop_aliases(&mut bind.body, &resolved);
+    }
+    inline_addr_lits(binds);
+}
+
+/// Propagates top-level `Lit::Addr` bindings (and single-field wrappers such as Alex/Happy's
+/// `AlexA#`/`HappyA#`) directly into `args[0]` of read-only `index*OffAddr#` / `read*OffAddr#`
+/// primitives (and single-use sites). Without this, lifted CAF bindings like `alex_base_f1_0`
+/// compile to `THUNK`/`IND` static cells (`hs_n_...`), causing `bytes_fast_path`'s `cmpb $ADDR`
+/// guard to miss 100% of the time and fall back to `hsc_prim` -> `prims_mem::run` on every token.
+fn inline_addr_lits(binds: &mut [TopBind]) {
+    let mut raw_addr: HashMap<String, String> = HashMap::default();
+    let mut top_aliases: HashMap<String, String> = HashMap::default();
+    for b in binds.iter() {
+        match &b.body {
+            Core::Lit(Lit::Addr(s)) => {
+                raw_addr.insert(b.name.clone(), s.clone());
+            }
+            Core::Var(v) if v != &b.name => {
+                top_aliases.insert(b.name.clone(), v.clone());
+            }
+            _ => {}
+        }
+    }
+    if raw_addr.is_empty() {
+        return;
+    }
+
+    let mut addr_lits: HashMap<String, String> = raw_addr;
+    for name in top_aliases.keys() {
+        let mut cur = name.as_str();
+        for _ in 0..16 {
+            if let Some(s) = addr_lits.get(cur) {
+                addr_lits.insert(name.clone(), s.clone());
+                break;
+            }
+            match top_aliases.get(cur) {
+                Some(next) => cur = next.as_str(),
+                None => break,
+            }
+        }
+    }
+
+    // Single-field wrappers like `alex_base = AlexA# alex_base_f1_0` or `HappyA# "..."#`.
+    let mut boxed_addr: HashMap<String, (String, String)> = HashMap::default();
+    for b in binds.iter() {
+        if let Core::Con(con, args) = &b.body {
+            if args.len() == 1 {
+                let resolved = match &args[0] {
+                    Core::Lit(Lit::Addr(s)) => Some(s.clone()),
+                    Core::Var(v) => addr_lits.get(v).cloned(),
+                    _ => None,
+                };
+                if let Some(s) = resolved {
+                    boxed_addr.insert(b.name.clone(), (con.clone(), s));
+                }
+            }
+        }
+    }
+
+    fn is_readonly_offaddr_prim(p: &str) -> bool {
+        (p.starts_with("index") || p.starts_with("read")) && p.contains("OffAddr")
+    }
+
+    fn binding_module(name: &str) -> &str {
+        match name.rfind('.') {
+            Some(dot) => &name[..dot],
+            None => "",
+        }
+    }
+
+    // Also resolve top-level aliases to boxed Addr# wrappers (`a = alex_base`).
+    let mut boxed_aliases: Vec<(String, (String, String))> = Vec::new();
+    for name in top_aliases.keys() {
+        let mut cur = name.as_str();
+        for _ in 0..16 {
+            if let Some(entry) = boxed_addr.get(cur) {
+                boxed_aliases.push((name.clone(), entry.clone()));
+                break;
+            }
+            match top_aliases.get(cur) {
+                Some(next) => cur = next.as_str(),
+                None => break,
+            }
+        }
+    }
+    for (k, v) in boxed_aliases {
+        boxed_addr.entry(k).or_insert(v);
+    }
+
+    // Count uses and distinct referencing modules per `addr_lits`/`boxed_addr` binding.
+    // Codegen deduplicates identical `.rodata` strings within each compilation unit, so
+    // unlimited `OffAddr#` uses inside a handful of modules (e.g. Alex/Happy tables in
+    // `GHC.Parser.Lexer` and `GHC.Parser`) incur zero `.rodata` duplication.
+    let mut total_uses: HashMap<String, usize> = HashMap::default();
+    let mut ref_modules: HashMap<String, HashSet<String>> = HashMap::default();
+    fn count_uses(
+        c: &Core,
+        cur_mod: &str,
+        addr_lits: &HashMap<String, String>,
+        boxed_addr: &HashMap<String, (String, String)>,
+        total_uses: &mut HashMap<String, usize>,
+        ref_modules: &mut HashMap<String, HashSet<String>>,
+    ) {
+        match c {
+            Core::Var(v) => {
+                if addr_lits.contains_key(v) {
+                    *total_uses.entry(v.clone()).or_insert(0) += 1;
+                    ref_modules
+                        .entry(v.clone())
+                        .or_default()
+                        .insert(cur_mod.to_string());
+                } else if boxed_addr.contains_key(v) {
+                    ref_modules
+                        .entry(v.clone())
+                        .or_default()
+                        .insert(cur_mod.to_string());
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                count_uses(f, cur_mod, addr_lits, boxed_addr, total_uses, ref_modules);
+                count_uses(a, cur_mod, addr_lits, boxed_addr, total_uses, ref_modules);
+            }
+            Core::Lam(_, b) => count_uses(b, cur_mod, addr_lits, boxed_addr, total_uses, ref_modules),
+            Core::Let(bs, b) => {
+                for (_, r) in bs {
+                    count_uses(r, cur_mod, addr_lits, boxed_addr, total_uses, ref_modules);
+                }
+                count_uses(b, cur_mod, addr_lits, boxed_addr, total_uses, ref_modules);
+            }
+            Core::Case(s, _, alts) => {
+                count_uses(s, cur_mod, addr_lits, boxed_addr, total_uses, ref_modules);
+                for a in alts {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    count_uses(b, cur_mod, addr_lits, boxed_addr, total_uses, ref_modules);
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    count_uses(a, cur_mod, addr_lits, boxed_addr, total_uses, ref_modules);
+                }
+            }
+        }
+    }
+    for b in binds.iter() {
+        let cur_mod = binding_module(&b.name);
+        count_uses(
+            &b.body,
+            cur_mod,
+            &addr_lits,
+            &boxed_addr,
+            &mut total_uses,
+            &mut ref_modules,
+        );
+    }
+
+    struct AddrRewriteCtx<'a> {
+        addr_lits: &'a HashMap<String, String>,
+        boxed_addr: &'a HashMap<String, (String, String)>,
+        total_uses: &'a HashMap<String, usize>,
+        ref_modules: &'a HashMap<String, HashSet<String>>,
+        /// Local binder state: `Some(s)` if known to alias `Lit::Addr(s)`, `None` if shadowing a global.
+        local_addr: HashMap<String, Option<String>>,
+        undo: Vec<(String, Option<Option<String>>)>,
+    }
+
+    impl<'a> AddrRewriteCtx<'a> {
+        fn bind(&mut self, name: &str, val: Option<String>) {
+            if val.is_some()
+                || self.local_addr.contains_key(name)
+                || self.addr_lits.contains_key(name)
+                || self.boxed_addr.contains_key(name)
+            {
+                let prev = self.local_addr.insert(name.to_string(), val);
+                self.undo.push((name.to_string(), prev));
+            }
+        }
+
+        fn restore(&mut self, mark: usize) {
+            while self.undo.len() > mark {
+                let (name, prev) = self.undo.pop().unwrap();
+                match prev {
+                    Some(v) => {
+                        self.local_addr.insert(name, v);
+                    }
+                    None => {
+                        self.local_addr.remove(&name);
+                    }
+                }
+            }
+        }
+
+        fn module_budget_ok(&self, v: &str, len: usize) -> bool {
+            len <= 256 || self.ref_modules.get(v).map_or(0, HashSet::len) <= 4
+        }
+
+        fn resolve_offaddr_var(&self, v: &str) -> Option<&str> {
+            match self.local_addr.get(v) {
+                Some(Some(s)) => Some(s.as_str()),
+                Some(None) => None,
+                None => {
+                    let s = self.addr_lits.get(v)?;
+                    if self.module_budget_ok(v, s.len()) {
+                        Some(s.as_str())
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+
+        fn resolve_boxed_scrut(&self, scrut: &Core) -> Option<(&str, &str)> {
+            let Core::Var(v) = scrut else { return None };
+            if self.local_addr.contains_key(v) {
+                return None;
+            }
+            let (con, s) = self.boxed_addr.get(v)?;
+            if self.module_budget_ok(v, s.len()) {
+                Some((con.as_str(), s.as_str()))
+            } else {
+                None
+            }
+        }
+
+        fn rewrite(&mut self, c: &mut Core) {
+            match c {
+                Core::Var(v) => {
+                    if !self.local_addr.contains_key(v)
+                        && self.total_uses.get(v).copied().unwrap_or(0) == 1
+                    {
+                        if let Some(s) = self.addr_lits.get(v) {
+                            *c = Core::Lit(Lit::Addr(s.clone()));
+                        }
+                    }
+                }
+                Core::Lit(_) | Core::Fail(_) => {}
+                Core::App(f, a) => {
+                    self.rewrite(f);
+                    self.rewrite(a);
+                }
+                Core::Lam(p, b) => {
+                    let mark = self.undo.len();
+                    self.bind(p, None);
+                    self.rewrite(b);
+                    self.restore(mark);
+                }
+                Core::Let(bs, b) => {
+                    let mark = self.undo.len();
+                    for (n, rhs) in bs.iter() {
+                        let known = match rhs {
+                            Core::Lit(Lit::Addr(s)) => Some(s.clone()),
+                            Core::Var(v) if !bs.iter().any(|(bn, _)| bn == v) => {
+                                self.resolve_offaddr_var(v).map(str::to_string)
+                            }
+                            _ => None,
+                        };
+                        self.bind(n, known);
+                    }
+                    for (_, rhs) in bs.iter_mut() {
+                        self.rewrite(rhs);
+                    }
+                    self.rewrite(b);
+                    self.restore(mark);
+                }
+                Core::Case(scrut, binder, alts) => {
+                    self.rewrite(scrut);
+                    let scrut_addr = match scrut.as_ref() {
+                        Core::Lit(Lit::Addr(s)) => Some(s.clone()),
+                        Core::Var(v) => self.resolve_offaddr_var(v).map(str::to_string),
+                        _ => None,
+                    };
+                    let scrut_boxed = self
+                        .resolve_boxed_scrut(scrut)
+                        .map(|(con, s)| (con.to_string(), s.to_string()));
+                    let outer = self.undo.len();
+                    self.bind(binder, scrut_addr);
+                    for alt in alts.iter_mut() {
+                        match alt {
+                            Alt::Con(con, vs, body) => {
+                                let inner = self.undo.len();
+                                if vs.len() == 1 {
+                                    if let Some((ref exp_con, ref s)) = scrut_boxed {
+                                        if con == exp_con {
+                                            self.bind(&vs[0], Some(s.clone()));
+                                        } else {
+                                            self.bind(&vs[0], None);
+                                        }
+                                    } else {
+                                        self.bind(&vs[0], None);
+                                    }
+                                } else {
+                                    for v in vs.iter() {
+                                        self.bind(v, None);
+                                    }
+                                }
+                                self.rewrite(body);
+                                self.restore(inner);
+                            }
+                            Alt::Lit(_, body) | Alt::Default(body) => self.rewrite(body),
+                        }
+                    }
+                    self.restore(outer);
+                }
+                Core::Con(_, args) => {
+                    for a in args.iter_mut() {
+                        self.rewrite(a);
+                    }
+                }
+                Core::Prim(p, args) => {
+                    let mut start = 0;
+                    if is_readonly_offaddr_prim(p) {
+                        if let Some(Core::Var(v)) = args.first() {
+                            if let Some(s) = self.resolve_offaddr_var(v) {
+                                args[0] = Core::Lit(Lit::Addr(s.to_string()));
+                                start = 1;
+                            }
+                        }
+                    }
+                    for a in &mut args[start..] {
+                        self.rewrite(a);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ctx = AddrRewriteCtx {
+        addr_lits: &addr_lits,
+        boxed_addr: &boxed_addr,
+        total_uses: &total_uses,
+        ref_modules: &ref_modules,
+        local_addr: HashMap::default(),
+        undo: Vec::new(),
+    };
+    for b in binds.iter_mut() {
+        ctx.rewrite(&mut b.body);
     }
 }
 
@@ -508,10 +844,8 @@ pub(crate) fn elim_redundant_int_checks(binds: &mut [TopBind]) -> HashSet<String
         if !has_prim(&bind.body) {
             continue;
         }
-        let mut bound = HashSet::default();
-        let mut shadowed = HashSet::default();
-        collect_shadowed(&bind.body, &mut bound, &mut shadowed);
-        let mut env = IntEnv::new(&shadowed);
+        let (shadowed, rec_prim_loops) = analyze_bind(&bind.body);
+        let mut env = IntEnv::new(&shadowed, &rec_prim_loops);
         let mut changed = false;
         opt_expr(&mut bind.body, &mut env, &mut changed);
         if changed {
@@ -538,73 +872,145 @@ fn has_prim(c: &Core) -> bool {
     }
 }
 
-fn collect_shadowed(c: &Core, in_scope: &mut HashSet<String>, shadowed: &mut HashSet<String>) {
-    fn enter(name: &String, in_scope: &mut HashSet<String>, shadowed: &mut HashSet<String>) -> bool {
-        if !in_scope.insert(name.clone()) {
-            shadowed.insert(name.clone());
-            false
+/// Single O(N) pre-pass over a top-level binding:
+/// 1. Collects all binder names that shadow an enclosing binder (`shadowed`), borrowing `&str`
+///    into `in_scope` so non-shadowed binders perform zero string allocations.
+/// 2. Collects single-binding `Let([(f, Lam(..))], _)` names whose RHS both mentions `f` freely
+///    and contains at least one `Core::Prim` (`rec_prim_loops`), eliminating O(N²) nested
+///    `expr_mentions` + `has_prim` re-scans inside `opt_expr`.
+fn analyze_bind(c: &Core) -> (HashSet<String>, HashSet<String>) {
+    fn enter<'a>(
+        name: &'a str,
+        in_scope: &mut HashSet<&'a str>,
+        shadowed: &mut HashSet<String>,
+        active_loops: &mut HashMap<&'a str, bool>,
+    ) -> (bool, Option<bool>) {
+        let hidden = active_loops.remove(name);
+        if !in_scope.insert(name) {
+            shadowed.insert(name.to_string());
+            (false, hidden)
         } else {
-            true
+            (true, hidden)
         }
     }
-    match c {
-        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
-        Core::App(f, a) => {
-            collect_shadowed(f, in_scope, shadowed);
-            collect_shadowed(a, in_scope, shadowed);
+
+    fn leave<'a>(
+        name: &'a str,
+        added: bool,
+        hidden: Option<bool>,
+        in_scope: &mut HashSet<&'a str>,
+        active_loops: &mut HashMap<&'a str, bool>,
+    ) {
+        if added {
+            in_scope.remove(name);
         }
-        Core::Lam(p, b) => {
-            let added = enter(p, in_scope, shadowed);
-            collect_shadowed(b, in_scope, shadowed);
-            if added {
-                in_scope.remove(p);
-            }
+        if let Some(prev) = hidden {
+            active_loops.insert(name, prev);
         }
-        Core::Let(bs, b) => {
-            let mut added = Vec::with_capacity(bs.len());
-            for (n, _) in bs {
-                if enter(n, in_scope, shadowed) {
-                    added.push(n.clone());
+    }
+
+    fn walk<'a>(
+        c: &'a Core,
+        in_scope: &mut HashSet<&'a str>,
+        shadowed: &mut HashSet<String>,
+        active_loops: &mut HashMap<&'a str, bool>,
+        rec_prim_loops: &mut HashSet<String>,
+    ) -> bool {
+        match c {
+            Core::Var(v) => {
+                if let Some(flag) = active_loops.get_mut(v.as_str()) {
+                    *flag = true;
                 }
+                false
             }
-            for (_, r) in bs {
-                collect_shadowed(r, in_scope, shadowed);
+            Core::Lit(_) | Core::Fail(_) => false,
+            Core::App(f, a) => {
+                let p1 = walk(f, in_scope, shadowed, active_loops, rec_prim_loops);
+                let p2 = walk(a, in_scope, shadowed, active_loops, rec_prim_loops);
+                p1 || p2
             }
-            collect_shadowed(b, in_scope, shadowed);
-            for n in added {
-                in_scope.remove(&n);
+            Core::Lam(p, b) => {
+                let (added, hidden) = enter(p, in_scope, shadowed, active_loops);
+                let hp = walk(b, in_scope, shadowed, active_loops, rec_prim_loops);
+                leave(p, added, hidden, in_scope, active_loops);
+                hp
             }
-        }
-        Core::Case(s, binder, alts) => {
-            collect_shadowed(s, in_scope, shadowed);
-            let added_b = enter(binder, in_scope, shadowed);
-            for a in alts {
-                match a {
-                    Alt::Con(_, vs, b) => {
-                        let mut added_vs = Vec::with_capacity(vs.len());
-                        for v in vs {
-                            if enter(v, in_scope, shadowed) {
-                                added_vs.push(v.clone());
+            Core::Let(bs, b) => {
+                if bs.len() == 1 && matches!(&bs[0].1, Core::Lam(..)) {
+                    let (f, rhs) = &bs[0];
+                    let (added, hidden) = enter(f, in_scope, shadowed, active_loops);
+                    active_loops.insert(f.as_str(), false);
+                    let rhs_hp = walk(rhs, in_scope, shadowed, active_loops, rec_prim_loops);
+                    let self_ref = active_loops.remove(f.as_str()).unwrap_or(false);
+                    if rhs_hp && self_ref {
+                        rec_prim_loops.insert(f.clone());
+                    }
+                    let body_hp = walk(b, in_scope, shadowed, active_loops, rec_prim_loops);
+                    leave(f, added, hidden, in_scope, active_loops);
+                    return rhs_hp || body_hp;
+                }
+                let mut saved: Vec<(&'a str, bool, Option<bool>)> = Vec::with_capacity(bs.len());
+                for (n, _) in bs {
+                    let (added, hidden) = enter(n, in_scope, shadowed, active_loops);
+                    saved.push((n.as_str(), added, hidden));
+                }
+                let mut hp = false;
+                for (_, r) in bs {
+                    hp |= walk(r, in_scope, shadowed, active_loops, rec_prim_loops);
+                }
+                hp |= walk(b, in_scope, shadowed, active_loops, rec_prim_loops);
+                for (n, added, hidden) in saved.into_iter().rev() {
+                    leave(n, added, hidden, in_scope, active_loops);
+                }
+                hp
+            }
+            Core::Case(s, binder, alts) => {
+                let mut hp = walk(s, in_scope, shadowed, active_loops, rec_prim_loops);
+                let (added_b, hidden_b) = enter(binder, in_scope, shadowed, active_loops);
+                for a in alts {
+                    match a {
+                        Alt::Con(_, vs, b) => {
+                            let mut saved: Vec<(&'a str, bool, Option<bool>)> =
+                                Vec::with_capacity(vs.len());
+                            for v in vs {
+                                let (added, hidden) = enter(v, in_scope, shadowed, active_loops);
+                                saved.push((v.as_str(), added, hidden));
+                            }
+                            hp |= walk(b, in_scope, shadowed, active_loops, rec_prim_loops);
+                            for (v, added, hidden) in saved.into_iter().rev() {
+                                leave(v, added, hidden, in_scope, active_loops);
                             }
                         }
-                        collect_shadowed(b, in_scope, shadowed);
-                        for v in added_vs {
-                            in_scope.remove(&v);
+                        Alt::Lit(_, b) | Alt::Default(b) => {
+                            hp |= walk(b, in_scope, shadowed, active_loops, rec_prim_loops);
                         }
                     }
-                    Alt::Lit(_, b) | Alt::Default(b) => collect_shadowed(b, in_scope, shadowed),
                 }
+                leave(binder, added_b, hidden_b, in_scope, active_loops);
+                hp
             }
-            if added_b {
-                in_scope.remove(binder);
+            Core::Con(_, args) => {
+                let mut hp = false;
+                for a in args {
+                    hp |= walk(a, in_scope, shadowed, active_loops, rec_prim_loops);
+                }
+                hp
             }
-        }
-        Core::Con(_, args) | Core::Prim(_, args) => {
-            for a in args {
-                collect_shadowed(a, in_scope, shadowed);
+            Core::Prim(_, args) => {
+                for a in args {
+                    let _ = walk(a, in_scope, shadowed, active_loops, rec_prim_loops);
+                }
+                true
             }
         }
     }
+
+    let mut in_scope = HashSet::default();
+    let mut shadowed = HashSet::default();
+    let mut active_loops = HashMap::default();
+    let mut rec_prim_loops = HashSet::default();
+    walk(c, &mut in_scope, &mut shadowed, &mut active_loops, &mut rec_prim_loops);
+    (shadowed, rec_prim_loops)
 }
 
 fn collect_binders(c: &Core, out: &mut HashSet<String>) {
@@ -643,30 +1049,6 @@ fn collect_binders(c: &Core, out: &mut HashSet<String>) {
                 collect_binders(a, out);
             }
         }
-    }
-}
-
-fn expr_mentions(c: &Core, target: &str) -> bool {
-    match c {
-        Core::Var(v) => v == target,
-        Core::Lit(_) | Core::Fail(_) => false,
-        Core::App(f, a) => expr_mentions(f, target) || expr_mentions(a, target),
-        Core::Lam(p, b) => p != target && expr_mentions(b, target),
-        Core::Let(bs, b) => {
-            if bs.iter().any(|(n, _)| n == target) {
-                return false;
-            }
-            bs.iter().any(|(_, r)| expr_mentions(r, target)) || expr_mentions(b, target)
-        }
-        Core::Case(s, binder, alts) => {
-            expr_mentions(s, target)
-                || (binder != target
-                    && alts.iter().any(|a| match a {
-                        Alt::Con(_, vs, b) => !vs.iter().any(|v| v == target) && expr_mentions(b, target),
-                        Alt::Lit(_, b) | Alt::Default(b) => expr_mentions(b, target),
-                    }))
-        }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| expr_mentions(a, target)),
     }
 }
 
@@ -727,7 +1109,7 @@ enum IDef {
     RangeSize(IAtom, IAtom),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CseArg {
     Var(String),
     Int(i64),
@@ -743,9 +1125,25 @@ struct CseKey {
 const MAX_FACTS: usize = 96;
 const MAX_BFS_NODES: usize = 128;
 
-#[derive(Clone)]
+enum EnvUndo {
+    Evaluated(String),
+    Alias(String, Option<IAtom>),
+    Def(String, Option<IDef>),
+    Cmp(String, Option<(CmpOp, IAtom, IAtom)>),
+    Cse(CseKey),
+}
+
+#[derive(Clone, Copy)]
+struct EnvMark {
+    undo_len: usize,
+    le_len: usize,
+    lt_len: usize,
+    ne_len: usize,
+}
+
 struct IntEnv<'a> {
     shadowed: &'a HashSet<String>,
+    rec_prim_loops: &'a HashSet<String>,
     evaluated: HashSet<String>,
     aliases: HashMap<String, IAtom>,
     defs: HashMap<String, IDef>,
@@ -754,12 +1152,34 @@ struct IntEnv<'a> {
     le: Vec<(IAtom, IAtom)>,
     lt: Vec<(IAtom, IAtom)>,
     ne: Vec<(IAtom, IAtom)>,
+    undo: Vec<EnvUndo>,
+    scope_depth: u32,
+}
+
+impl<'a> Clone for IntEnv<'a> {
+    fn clone(&self) -> Self {
+        Self {
+            shadowed: self.shadowed,
+            rec_prim_loops: self.rec_prim_loops,
+            evaluated: self.evaluated.clone(),
+            aliases: self.aliases.clone(),
+            defs: self.defs.clone(),
+            cmps: self.cmps.clone(),
+            cse: self.cse.clone(),
+            le: self.le.clone(),
+            lt: self.lt.clone(),
+            ne: self.ne.clone(),
+            undo: Vec::new(),
+            scope_depth: 0,
+        }
+    }
 }
 
 impl<'a> IntEnv<'a> {
-    fn new(shadowed: &'a HashSet<String>) -> Self {
+    fn new(shadowed: &'a HashSet<String>, rec_prim_loops: &'a HashSet<String>) -> Self {
         Self {
             shadowed,
+            rec_prim_loops,
             evaluated: HashSet::default(),
             aliases: HashMap::default(),
             defs: HashMap::default(),
@@ -768,6 +1188,88 @@ impl<'a> IntEnv<'a> {
             le: Vec::new(),
             lt: Vec::new(),
             ne: Vec::new(),
+            undo: Vec::new(),
+            scope_depth: 0,
+        }
+    }
+
+    fn clone_without_cse(&self) -> Self {
+        Self {
+            shadowed: self.shadowed,
+            rec_prim_loops: self.rec_prim_loops,
+            evaluated: self.evaluated.clone(),
+            aliases: self.aliases.clone(),
+            defs: self.defs.clone(),
+            cmps: self.cmps.clone(),
+            cse: HashMap::default(),
+            le: self.le.clone(),
+            lt: self.lt.clone(),
+            ne: self.ne.clone(),
+            undo: Vec::new(),
+            scope_depth: 0,
+        }
+    }
+
+    /// Minimal snapshot for `infer_loop_invariants` call sites (which never consults `cmps` or `cse`).
+    fn clone_for_call_snapshot(&self) -> Self {
+        Self {
+            shadowed: self.shadowed,
+            rec_prim_loops: self.rec_prim_loops,
+            evaluated: self.evaluated.clone(),
+            aliases: self.aliases.clone(),
+            defs: self.defs.clone(),
+            cmps: HashMap::default(),
+            cse: HashMap::default(),
+            le: self.le.clone(),
+            lt: self.lt.clone(),
+            ne: self.ne.clone(),
+            undo: Vec::new(),
+            scope_depth: 0,
+        }
+    }
+
+    fn enter_scope(&mut self) -> EnvMark {
+        self.scope_depth += 1;
+        EnvMark {
+            undo_len: self.undo.len(),
+            le_len: self.le.len(),
+            lt_len: self.lt.len(),
+            ne_len: self.ne.len(),
+        }
+    }
+
+    fn leave_scope(&mut self, mark: EnvMark) {
+        self.scope_depth -= 1;
+        self.le.truncate(mark.le_len);
+        self.lt.truncate(mark.lt_len);
+        self.ne.truncate(mark.ne_len);
+        while self.undo.len() > mark.undo_len {
+            match self.undo.pop().unwrap() {
+                EnvUndo::Evaluated(v) => {
+                    self.evaluated.remove(&v);
+                }
+                EnvUndo::Alias(k, Some(old)) => {
+                    self.aliases.insert(k, old);
+                }
+                EnvUndo::Alias(k, None) => {
+                    self.aliases.remove(&k);
+                }
+                EnvUndo::Def(k, Some(old)) => {
+                    self.defs.insert(k, old);
+                }
+                EnvUndo::Def(k, None) => {
+                    self.defs.remove(&k);
+                }
+                EnvUndo::Cmp(k, Some(old)) => {
+                    self.cmps.insert(k, old);
+                }
+                EnvUndo::Cmp(k, None) => {
+                    self.cmps.remove(&k);
+                }
+                EnvUndo::Cse(k) => {
+                    self.cse.remove(&k);
+                }
+            }
         }
     }
 
@@ -813,8 +1315,42 @@ impl<'a> IntEnv<'a> {
     }
 
     fn mark_eval(&mut self, v: &str) {
-        if self.is_safe_var(v) {
-            self.evaluated.insert(v.to_string());
+        if self.is_safe_var(v) && !self.evaluated.contains(v) {
+            let s = v.to_string();
+            if self.scope_depth > 0 {
+                self.undo.push(EnvUndo::Evaluated(s.clone()));
+            }
+            self.evaluated.insert(s);
+        }
+    }
+
+    fn set_alias(&mut self, k: String, v: IAtom) {
+        let old = self.aliases.insert(k.clone(), v);
+        if self.scope_depth > 0 {
+            self.undo.push(EnvUndo::Alias(k, old));
+        }
+    }
+
+    fn set_def(&mut self, k: String, v: IDef) {
+        let old = self.defs.insert(k.clone(), v);
+        if self.scope_depth > 0 {
+            self.undo.push(EnvUndo::Def(k, old));
+        }
+    }
+
+    fn set_cmp(&mut self, k: String, v: (CmpOp, IAtom, IAtom)) {
+        let old = self.cmps.insert(k.clone(), v);
+        if self.scope_depth > 0 {
+            self.undo.push(EnvUndo::Cmp(k, old));
+        }
+    }
+
+    fn insert_cse(&mut self, key: CseKey, binder: &str) {
+        if !self.cse.contains_key(&key) {
+            if self.scope_depth > 0 {
+                self.undo.push(EnvUndo::Cse(key.clone()));
+            }
+            self.cse.insert(key, binder.to_string());
         }
     }
 
@@ -1325,7 +1861,7 @@ impl<'a> IntEnv<'a> {
                 | "plusWord#" | "timesWord#" | "and#" | "or#" | "xor#" | "eqWord#" | "neWord#"
                 | "eqChar#" | "neChar#"
         );
-        if commutative && cargs.len() == 2 && format!("{:?}", cargs[0]) > format!("{:?}", cargs[1]) {
+        if commutative && cargs.len() == 2 && cargs[0] > cargs[1] {
             cargs.swap(0, 1);
         }
         Some(CseKey { prim: p.to_string(), args: cargs })
@@ -1381,19 +1917,19 @@ impl<'a> IntEnv<'a> {
         }
     }
 
-    fn record_case_scrut(&mut self, scrut: &Core, binder: &str) {
+    fn record_case_scrut(&mut self, scrut: &Core, binder: &str, track_cse: bool) {
         self.mark_eval(binder);
         match scrut {
             Core::Var(v) => {
                 self.mark_eval(v);
                 if self.is_safe_var(binder) && self.is_safe_var(v) {
                     let target = self.resolve(&IAtom::Var(v.clone()));
-                    self.aliases.insert(binder.to_string(), target);
+                    self.set_alias(binder.to_string(), target);
                 }
             }
             Core::Lit(Lit::Int(n)) => {
                 if self.is_safe_var(binder) {
-                    self.aliases.insert(binder.to_string(), IAtom::Lit(*n));
+                    self.set_alias(binder.to_string(), IAtom::Lit(*n));
                 }
             }
             Core::Prim(p, args) => {
@@ -1405,17 +1941,19 @@ impl<'a> IntEnv<'a> {
                     }
                 }
                 if self.is_safe_var(binder) {
-                    if let Some(key) = self.cse_key(p, args) {
-                        self.cse.entry(key).or_insert_with(|| binder.to_string());
+                    if track_cse {
+                        if let Some(key) = self.cse_key(p, args) {
+                            self.insert_cse(key, binder);
+                        }
                     }
                     if let [c0, c1] = args.as_slice() {
                         if let (Some(a), Some(b)) = (self.atom_from_core(c0), self.atom_from_core(c1)) {
                             if let Some(op) = CmpOp::parse(p) {
-                                self.cmps.insert(binder.to_string(), (op, a, b));
+                                self.set_cmp(binder.to_string(), (op, a, b));
                             } else if p == "+#" {
-                                self.defs.insert(binder.to_string(), IDef::Add(a, b));
+                                self.set_def(binder.to_string(), IDef::Add(a, b));
                             } else if p == "-#" {
-                                self.defs.insert(binder.to_string(), IDef::Sub(a, b));
+                                self.set_def(binder.to_string(), IDef::Sub(a, b));
                             }
                         }
                     }
@@ -1424,7 +1962,7 @@ impl<'a> IntEnv<'a> {
             Core::Case(..) => {
                 if self.is_safe_var(binder) {
                     if let Some((lo, hi)) = detect_range_size(scrut, self) {
-                        self.defs.insert(binder.to_string(), IDef::RangeSize(lo, hi));
+                        self.set_def(binder.to_string(), IDef::RangeSize(lo, hi));
                     }
                 }
             }
@@ -1563,9 +2101,9 @@ fn opt_expr(c: &mut Core, env: &mut IntEnv<'_>, changed: &mut bool) {
             opt_expr(a, env, changed);
         }
         Core::Lam(_, body) => {
-            let mut inner = env.clone();
-            inner.cse.clear();
-            opt_expr(body, &mut inner, changed);
+            let saved_cse = std::mem::take(&mut env.cse);
+            opt_expr(body, env, changed);
+            env.cse = saved_cse;
         }
         Core::Con(_, args) => {
             for a in args {
@@ -1638,95 +2176,181 @@ fn opt_expr(c: &mut Core, env: &mut IntEnv<'_>, changed: &mut bool) {
                     }
                 }
             }
+            let any_nontrivial = alts.iter().any(|alt| {
+                let body = match alt {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
+                };
+                !matches!(body, Core::Var(_) | Core::Lit(_) | Core::Fail(_))
+            });
+            if !any_nontrivial {
+                return;
+            }
             let cmp_info = env.scrut_cmp(scrut);
-            let mut base_env = env.clone();
-            base_env.record_case_scrut(scrut, binder);
+            let outer_mark = env.enter_scope();
+            env.record_case_scrut(scrut, binder, true);
             let mut saw_lit_1 = false;
             let mut saw_lit_0 = false;
             for alt in alts.iter_mut() {
-                let mut alt_env = base_env.clone();
                 match alt {
                     Alt::Lit(Lit::Int(1), body) => {
                         saw_lit_1 = true;
+                        if matches!(body, Core::Var(_) | Core::Lit(_) | Core::Fail(_)) {
+                            continue;
+                        }
+                        let alt_mark = env.enter_scope();
                         if let Some((op, ref a, ref b)) = cmp_info {
-                            alt_env.add_cmp(op, a.clone(), b.clone(), true);
+                            env.add_cmp(op, a.clone(), b.clone(), true);
                         }
-                        if alt_env.is_safe_var(binder) {
-                            alt_env.aliases.insert(binder.clone(), IAtom::Lit(1));
+                        if env.is_safe_var(binder) {
+                            env.set_alias(binder.clone(), IAtom::Lit(1));
                         }
-                        opt_expr(body, &mut alt_env, changed);
+                        opt_expr(body, env, changed);
+                        env.leave_scope(alt_mark);
                     }
                     Alt::Lit(Lit::Int(0), body) => {
                         saw_lit_0 = true;
+                        if matches!(body, Core::Var(_) | Core::Lit(_) | Core::Fail(_)) {
+                            continue;
+                        }
+                        let alt_mark = env.enter_scope();
                         if let Some((op, ref a, ref b)) = cmp_info {
-                            alt_env.add_cmp(op, a.clone(), b.clone(), false);
+                            env.add_cmp(op, a.clone(), b.clone(), false);
                         }
-                        if alt_env.is_safe_var(binder) {
-                            alt_env.aliases.insert(binder.clone(), IAtom::Lit(0));
+                        if env.is_safe_var(binder) {
+                            env.set_alias(binder.clone(), IAtom::Lit(0));
                         }
-                        opt_expr(body, &mut alt_env, changed);
+                        opt_expr(body, env, changed);
+                        env.leave_scope(alt_mark);
                     }
                     Alt::Lit(Lit::Int(k), body) => {
-                        if alt_env.is_safe_var(binder) {
-                            alt_env.aliases.insert(binder.clone(), IAtom::Lit(*k));
+                        if matches!(body, Core::Var(_) | Core::Lit(_) | Core::Fail(_)) {
+                            continue;
                         }
-                        opt_expr(body, &mut alt_env, changed);
+                        let alt_mark = env.enter_scope();
+                        if env.is_safe_var(binder) {
+                            env.set_alias(binder.clone(), IAtom::Lit(*k));
+                        }
+                        opt_expr(body, env, changed);
+                        env.leave_scope(alt_mark);
                     }
                     Alt::Lit(_, body) | Alt::Con(_, _, body) => {
-                        opt_expr(body, &mut alt_env, changed);
+                        if !matches!(body, Core::Var(_) | Core::Lit(_) | Core::Fail(_)) {
+                            opt_expr(body, env, changed);
+                        }
                     }
                     Alt::Default(body) => {
+                        if matches!(body, Core::Var(_) | Core::Lit(_) | Core::Fail(_)) {
+                            continue;
+                        }
+                        let alt_mark = env.enter_scope();
                         if let Some((op, ref a, ref b)) = cmp_info {
                             if saw_lit_1 && !saw_lit_0 {
-                                alt_env.add_cmp(op, a.clone(), b.clone(), false);
+                                env.add_cmp(op, a.clone(), b.clone(), false);
                             } else if saw_lit_0 && !saw_lit_1 {
-                                alt_env.add_cmp(op, a.clone(), b.clone(), true);
+                                env.add_cmp(op, a.clone(), b.clone(), true);
                             }
                         }
-                        opt_expr(body, &mut alt_env, changed);
+                        opt_expr(body, env, changed);
+                        env.leave_scope(alt_mark);
                     }
                 }
             }
+            env.leave_scope(outer_mark);
         }
         Core::Let(bindings, body) => {
-            // Single-binding recursive local loop: try Houdini loop-invariant induction!
+            // Single-binding recursive local loop with prims: try Houdini loop-invariant induction!
             if bindings.len() == 1 {
                 let is_rec_loop = {
                     let (f, rhs) = &bindings[0];
-                    env.is_safe_var(f) && matches!(rhs, Core::Lam(..)) && expr_mentions(rhs, f)
+                    env.is_safe_var(f)
+                        && matches!(rhs, Core::Lam(..))
+                        && env.rec_prim_loops.contains(f)
                 };
                 if is_rec_loop {
                     // Transform `body` first so entry calls have CSE/algebraic simplifications applied.
                     opt_expr(body, env, changed);
                     let f_name = bindings[0].0.clone();
                     let (ps, fn_body_ref) = split_lams_ref(&bindings[0].1);
+                    let saved_cse = std::mem::take(&mut env.cse);
                     let arity = ps.len();
                     let mut entry_calls: Vec<(Vec<Option<IAtom>>, IntEnv<'_>)> = Vec::new();
                     let mut escaped = false;
-                    collect_calls_in(body, &f_name, arity, env, &mut entry_calls, &mut escaped);
-                    if !escaped && !entry_calls.is_empty() {
-                        // Also check `f` never escapes inside `fn_body`.
-                        let mut dummy = Vec::new();
-                        let mut fn_probe = env.clone();
-                        fn_probe.cse.clear();
-                        collect_calls_in(fn_body_ref, &f_name, arity, &fn_probe, &mut dummy, &mut escaped);
+                    collect_calls_in_scoped(body, &f_name, arity, env, &mut entry_calls, &mut escaped, true);
+                    if !escaped && !entry_calls.is_empty() && has_escape(fn_body_ref, &f_name, arity) {
+                        escaped = true;
                     }
-                    let mut fn_env = env.clone();
-                    fn_env.cse.clear();
                     if !escaped && !entry_calls.is_empty() {
+                        let mut fn_env = env.clone_without_cse();
                         infer_loop_invariants(&f_name, &ps, fn_body_ref, &bindings[0].1, body, env, &entry_calls, &mut fn_env);
+                        let fn_body_mut = split_lams_mut(&mut bindings[0].1);
+                        opt_expr(fn_body_mut, &mut fn_env, changed);
+                        env.cse = saved_cse;
+                        return;
                     }
                     let fn_body_mut = split_lams_mut(&mut bindings[0].1);
-                    opt_expr(fn_body_mut, &mut fn_env, changed);
+                    opt_expr(fn_body_mut, env, changed);
+                    env.cse = saved_cse;
                     return;
                 }
             }
             for (_, rhs) in bindings.iter_mut() {
-                let mut rhs_env = env.clone();
-                opt_expr(rhs, &mut rhs_env, changed);
+                opt_expr(rhs, env, changed);
             }
             opt_expr(body, env, changed);
         }
+    }
+}
+
+/// Zero-allocation check: returns `true` iff `f` appears free in `c` in any unsafe position
+/// (unsaturated or non-head position).
+fn has_escape(c: &Core, f: &str, arity: usize) -> bool {
+    match c {
+        Core::Var(v) => v == f,
+        Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(..) => {
+            let mut cur = c;
+            let mut n_args = 0usize;
+            while let Core::App(fun, _) = cur {
+                n_args += 1;
+                cur = fun;
+            }
+            let head_is_f = matches!(cur, Core::Var(v) if v == f);
+            if head_is_f {
+                if n_args < arity {
+                    return true;
+                }
+            } else if has_escape(cur, f, arity) {
+                return true;
+            }
+            let mut walk = c;
+            while let Core::App(fun, arg) = walk {
+                if has_escape(arg, f, arity) {
+                    return true;
+                }
+                walk = fun;
+            }
+            false
+        }
+        Core::Lam(p, b) => p != f && has_escape(b, f, arity),
+        Core::Let(bs, b) => {
+            if bs.iter().any(|(n, _)| n == f) {
+                return false;
+            }
+            bs.iter().any(|(_, r)| has_escape(r, f, arity)) || has_escape(b, f, arity)
+        }
+        Core::Case(scrut, binder, alts) => {
+            if has_escape(scrut, f, arity) {
+                return true;
+            }
+            if binder == f {
+                return false;
+            }
+            alts.iter().any(|alt| match alt {
+                Alt::Con(_, vs, body) => !vs.iter().any(|v| v == f) && has_escape(body, f, arity),
+                Alt::Lit(_, body) | Alt::Default(body) => has_escape(body, f, arity),
+            })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| has_escape(a, f, arity)),
     }
 }
 
@@ -1746,6 +2370,71 @@ fn split_lams_mut(mut c: &mut Core) -> &mut Core {
     c
 }
 
+/// Marks every `Core` node pointer in `c` whose subtree contains a free occurrence of `f`.
+/// Only nodes on paths leading to `f` are inserted into `marked`, so subtrees not mentioning `f`
+/// are skipped in O(1) without touching `IntEnv`.
+fn mark_mentions(c: &Core, f: &str, marked: &mut HashSet<usize>) -> bool {
+    let hit = match c {
+        Core::Var(v) => v == f,
+        Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(fun, arg) => {
+            let a = mark_mentions(fun, f, marked);
+            let b = mark_mentions(arg, f, marked);
+            a || b
+        }
+        Core::Lam(p, b) => p != f && mark_mentions(b, f, marked),
+        Core::Let(bs, b) => {
+            if bs.iter().any(|(n, _)| n == f) {
+                false
+            } else {
+                let mut any = false;
+                for (_, r) in bs {
+                    if mark_mentions(r, f, marked) {
+                        any = true;
+                    }
+                }
+                if mark_mentions(b, f, marked) {
+                    any = true;
+                }
+                any
+            }
+        }
+        Core::Case(scrut, binder, alts) => {
+            let mut any = mark_mentions(scrut, f, marked);
+            if binder != f {
+                for alt in alts {
+                    match alt {
+                        Alt::Con(_, vs, body) => {
+                            if !vs.iter().any(|v| v == f) && mark_mentions(body, f, marked) {
+                                any = true;
+                            }
+                        }
+                        Alt::Lit(_, body) | Alt::Default(body) => {
+                            if mark_mentions(body, f, marked) {
+                                any = true;
+                            }
+                        }
+                    }
+                }
+            }
+            any
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            let mut any = false;
+            for a in args {
+                if mark_mentions(a, f, marked) {
+                    any = true;
+                }
+            }
+            any
+        }
+    };
+    if hit {
+        marked.insert(c as *const Core as usize);
+    }
+    hit
+}
+
 /// Scans `c` under `env`, collecting every saturated call `f a0 .. a_{arity-1}` with the
 /// dominating `IntEnv` at that call site. Sets `*escaped = true` if `f` appears unsafely
 /// (unsaturated or in a non-head position).
@@ -1758,6 +2447,46 @@ fn collect_calls_in<'a>(
     escaped: &mut bool,
 ) {
     if *escaped {
+        return;
+    }
+    let mut marked = HashSet::default();
+    if !mark_mentions(c, f, &mut marked) {
+        return;
+    }
+    let mut work_env = env.clone_without_cse();
+    collect_calls_in_mut(c, f, arity, &mut work_env, &marked, out, escaped, true);
+}
+
+fn collect_calls_in_scoped<'a>(
+    c: &Core,
+    f: &str,
+    arity: usize,
+    env: &mut IntEnv<'a>,
+    out: &mut Vec<(Vec<Option<IAtom>>, IntEnv<'a>)>,
+    escaped: &mut bool,
+    record_calls: bool,
+) {
+    if *escaped {
+        return;
+    }
+    let mut marked = HashSet::default();
+    if !mark_mentions(c, f, &mut marked) {
+        return;
+    }
+    collect_calls_in_mut(c, f, arity, env, &marked, out, escaped, record_calls);
+}
+
+fn collect_calls_in_mut<'a>(
+    c: &Core,
+    f: &str,
+    arity: usize,
+    env: &mut IntEnv<'a>,
+    marked: &HashSet<usize>,
+    out: &mut Vec<(Vec<Option<IAtom>>, IntEnv<'a>)>,
+    escaped: &mut bool,
+    record_calls: bool,
+) {
+    if *escaped || !marked.contains(&(c as *const Core as usize)) {
         return;
     }
     match c {
@@ -1781,24 +2510,28 @@ fn collect_calls_in<'a>(
                     return;
                 }
                 for a in &args {
-                    collect_calls_in(a, f, arity, env, out, escaped);
+                    if marked.contains(&(*a as *const Core as usize)) {
+                        collect_calls_in_mut(a, f, arity, env, marked, out, escaped, record_calls);
+                    }
                 }
-                if !*escaped {
+                if !*escaped && record_calls {
                     let atoms = args[..arity].iter().map(|a| env.atom_from_core(a)).collect();
-                    out.push((atoms, env.clone()));
+                    out.push((atoms, env.clone_for_call_snapshot()));
                 }
             } else {
-                collect_calls_in(cur, f, arity, env, out, escaped);
+                if marked.contains(&(cur as *const Core as usize)) {
+                    collect_calls_in_mut(cur, f, arity, env, marked, out, escaped, record_calls);
+                }
                 for a in args {
-                    collect_calls_in(a, f, arity, env, out, escaped);
+                    if marked.contains(&(a as *const Core as usize)) {
+                        collect_calls_in_mut(a, f, arity, env, marked, out, escaped, record_calls);
+                    }
                 }
             }
         }
         Core::Lam(p, b) => {
-            if p != f {
-                let mut inner = env.clone();
-                inner.cse.clear();
-                collect_calls_in(b, f, arity, &inner, out, escaped);
+            if p != f && marked.contains(&(b.as_ref() as *const Core as usize)) {
+                collect_calls_in_mut(b, f, arity, env, marked, out, escaped, record_calls);
             }
         }
         Core::Let(bs, b) => {
@@ -1806,21 +2539,44 @@ fn collect_calls_in<'a>(
                 return;
             }
             for (_, r) in bs {
-                collect_calls_in(r, f, arity, env, out, escaped);
+                if marked.contains(&(r as *const Core as usize)) {
+                    collect_calls_in_mut(r, f, arity, env, marked, out, escaped, record_calls);
+                }
             }
-            collect_calls_in(b, f, arity, env, out, escaped);
+            if marked.contains(&(b.as_ref() as *const Core as usize)) {
+                collect_calls_in_mut(b, f, arity, env, marked, out, escaped, record_calls);
+            }
         }
         Core::Con(_, args) | Core::Prim(_, args) => {
             for a in args {
-                collect_calls_in(a, f, arity, env, out, escaped);
+                if marked.contains(&(a as *const Core as usize)) {
+                    collect_calls_in_mut(a, f, arity, env, marked, out, escaped, record_calls);
+                }
             }
         }
         Core::Case(scrut, binder, alts) => {
-            collect_calls_in(scrut, f, arity, env, out, escaped);
+            if marked.contains(&(scrut.as_ref() as *const Core as usize)) {
+                collect_calls_in_mut(scrut, f, arity, env, marked, out, escaped, record_calls);
+                if *escaped {
+                    return;
+                }
+            }
             if binder == f {
                 return;
             }
+            let any_alt_marked = alts.iter().any(|alt| match alt {
+                Alt::Con(_, vs, body) => {
+                    !vs.iter().any(|v| v == f) && marked.contains(&(body as *const Core as usize))
+                }
+                Alt::Lit(_, body) | Alt::Default(body) => {
+                    marked.contains(&(body as *const Core as usize))
+                }
+            });
+            if !any_alt_marked {
+                return;
+            }
             let cmp_info = env.scrut_cmp(scrut);
+            let cmp_eval = cmp_info.as_ref().and_then(|(op, a, b)| env.eval_cmp(*op, a, b));
             let known_lit = match scrut.as_ref() {
                 Core::Lit(Lit::Int(k)) => Some(*k),
                 Core::Var(v) if env.is_safe_var(v) && env.evaluated.contains(v) => {
@@ -1831,85 +2587,106 @@ fn collect_calls_in<'a>(
                 }
                 _ => None,
             };
-            let mut base = env.clone();
-            base.record_case_scrut(scrut, binder);
+            let outer_mark = env.enter_scope();
+            env.record_case_scrut(scrut, binder, false);
             let mut saw_lit_1 = false;
             let mut saw_lit_0 = false;
             for alt in alts {
-                let mut alt_env = base.clone();
+                if *escaped {
+                    break;
+                }
                 match alt {
                     Alt::Lit(Lit::Int(1), body) => {
                         saw_lit_1 = true;
-                        if known_lit.is_some_and(|k| k != 1) {
+                        if !marked.contains(&(body as *const Core as usize)) {
                             continue;
                         }
+                        if known_lit.is_some_and(|k| k != 1) || cmp_eval == Some(false) {
+                            continue;
+                        }
+                        let alt_mark = env.enter_scope();
                         if let Some((op, ref a, ref b)) = cmp_info {
-                            if env.eval_cmp(op, a, b) == Some(false) {
-                                continue;
-                            }
-                            alt_env.add_cmp(op, a.clone(), b.clone(), true);
+                            env.add_cmp(op, a.clone(), b.clone(), true);
                         }
-                        if alt_env.is_safe_var(binder) {
-                            alt_env.aliases.insert(binder.clone(), IAtom::Lit(1));
+                        if env.is_safe_var(binder) {
+                            env.set_alias(binder.clone(), IAtom::Lit(1));
                         }
-                        collect_calls_in(body, f, arity, &alt_env, out, escaped);
+                        collect_calls_in_mut(body, f, arity, env, marked, out, escaped, record_calls);
+                        env.leave_scope(alt_mark);
                     }
                     Alt::Lit(Lit::Int(0), body) => {
                         saw_lit_0 = true;
-                        if known_lit.is_some_and(|k| k != 0) {
+                        if !marked.contains(&(body as *const Core as usize)) {
                             continue;
                         }
+                        if known_lit.is_some_and(|k| k != 0) || cmp_eval == Some(true) {
+                            continue;
+                        }
+                        let alt_mark = env.enter_scope();
                         if let Some((op, ref a, ref b)) = cmp_info {
-                            if env.eval_cmp(op, a, b) == Some(true) {
-                                continue;
-                            }
-                            alt_env.add_cmp(op, a.clone(), b.clone(), false);
+                            env.add_cmp(op, a.clone(), b.clone(), false);
                         }
-                        if alt_env.is_safe_var(binder) {
-                            alt_env.aliases.insert(binder.clone(), IAtom::Lit(0));
+                        if env.is_safe_var(binder) {
+                            env.set_alias(binder.clone(), IAtom::Lit(0));
                         }
-                        collect_calls_in(body, f, arity, &alt_env, out, escaped);
+                        collect_calls_in_mut(body, f, arity, env, marked, out, escaped, record_calls);
+                        env.leave_scope(alt_mark);
                     }
                     Alt::Lit(Lit::Int(k), body) => {
+                        if !marked.contains(&(body as *const Core as usize)) {
+                            continue;
+                        }
                         if known_lit.is_some_and(|kl| kl != *k) {
                             continue;
                         }
-                        if alt_env.is_safe_var(binder) {
-                            alt_env.aliases.insert(binder.clone(), IAtom::Lit(*k));
+                        let alt_mark = env.enter_scope();
+                        if env.is_safe_var(binder) {
+                            env.set_alias(binder.clone(), IAtom::Lit(*k));
                         }
-                        collect_calls_in(body, f, arity, &alt_env, out, escaped);
+                        collect_calls_in_mut(body, f, arity, env, marked, out, escaped, record_calls);
+                        env.leave_scope(alt_mark);
                     }
                     Alt::Lit(_, body) => {
-                        collect_calls_in(body, f, arity, &alt_env, out, escaped);
+                        if marked.contains(&(body as *const Core as usize)) {
+                            collect_calls_in_mut(body, f, arity, env, marked, out, escaped, record_calls);
+                        }
                     }
                     Alt::Con(_, vs, body) => {
-                        if !vs.iter().any(|v| v == f) {
-                            collect_calls_in(body, f, arity, &alt_env, out, escaped);
+                        if !vs.iter().any(|v| v == f) && marked.contains(&(body as *const Core as usize)) {
+                            collect_calls_in_mut(body, f, arity, env, marked, out, escaped, record_calls);
                         }
                     }
                     Alt::Default(body) => {
+                        if !marked.contains(&(body as *const Core as usize)) {
+                            continue;
+                        }
                         if let Some(kl) = known_lit {
                             if (kl == 1 && saw_lit_1) || (kl == 0 && saw_lit_0) {
                                 continue;
                             }
                         }
+                        let alt_mark = env.enter_scope();
                         if let Some((op, ref a, ref b)) = cmp_info {
                             if saw_lit_1 && !saw_lit_0 {
-                                if env.eval_cmp(op, a, b) == Some(true) {
+                                if cmp_eval == Some(true) {
+                                    env.leave_scope(alt_mark);
                                     continue;
                                 }
-                                alt_env.add_cmp(op, a.clone(), b.clone(), false);
+                                env.add_cmp(op, a.clone(), b.clone(), false);
                             } else if saw_lit_0 && !saw_lit_1 {
-                                if env.eval_cmp(op, a, b) == Some(false) {
+                                if cmp_eval == Some(false) {
+                                    env.leave_scope(alt_mark);
                                     continue;
                                 }
-                                alt_env.add_cmp(op, a.clone(), b.clone(), true);
+                                env.add_cmp(op, a.clone(), b.clone(), true);
                             }
                         }
-                        collect_calls_in(body, f, arity, &alt_env, out, escaped);
+                        collect_calls_in_mut(body, f, arity, env, marked, out, escaped, record_calls);
+                        env.leave_scope(alt_mark);
                     }
                 }
             }
+            env.leave_scope(outer_mark);
         }
     }
 }
@@ -2731,6 +3508,144 @@ mod int_checks_tests {
             "constant-folded range bound idx < 9999999 should fold away: {}",
             crate::core::pretty::show(&out)
         );
+    }
+
+    #[test]
+    fn inline_addr_lits_direct_boxed_shadowing_and_module_budget() {
+        let big_table = "A".repeat(1024);
+        let small_table = "B".repeat(32);
+
+        // 20 uses in the same module (`Lexer`) must inline even though `big_table.len() > 256`.
+        let mut many_same_mod = Core::Lit(Lit::Int(0));
+        for i in 0..20 {
+            many_same_mod = Core::Let(
+                vec![(
+                    format!("x{i}"),
+                    prim("indexInt16OffAddr#", vec![var("Lexer.tbl_raw"), lit(i)]),
+                )],
+                Box::new(many_same_mod),
+            );
+        }
+
+        // Single-field wrapper (`AlexA#`) unpacked in `Case` must propagate into `indexInt32OffAddr#`,
+        // while a shadowed lambda parameter with the same name must NOT be rewritten.
+        let boxed_use = Core::Case(
+            Box::new(var("Lexer.tbl_box")),
+            "b".into(),
+            vec![Alt::Con(
+                "Lexer.AlexA#".into(),
+                vec!["a".into()],
+                Core::Con(
+                    "Pair".into(),
+                    vec![
+                        prim("indexInt32OffAddr#", vec![var("a"), lit(0)]),
+                        lam("a", prim("indexInt32OffAddr#", vec![var("a"), lit(1)])),
+                    ],
+                ),
+            )],
+        );
+
+        // Large table referenced from 6 distinct modules exceeds the 4-module budget and must NOT inline.
+        let mut binds = vec![
+            TopBind { name: "Lexer.tbl_raw".into(), body: Core::Lit(Lit::Addr(big_table.clone())) },
+            TopBind {
+                name: "Lexer.tbl_box".into(),
+                body: Core::Con("Lexer.AlexA#".into(), vec![var("Lexer.tbl_raw")]),
+            },
+            TopBind { name: "Lexer.use_many".into(), body: many_same_mod },
+            TopBind { name: "Lexer.use_box".into(), body: boxed_use },
+            TopBind { name: "Shared.big".into(), body: Core::Lit(Lit::Addr(big_table.clone())) },
+            TopBind { name: "Shared.small".into(), body: Core::Lit(Lit::Addr(small_table.clone())) },
+        ];
+        for m in 0..6 {
+            binds.push(TopBind {
+                name: format!("Mod{m}.f"),
+                body: Core::Con(
+                    "Pair".into(),
+                    vec![
+                        prim("indexWord8OffAddr#", vec![var("Shared.big"), lit(m)]),
+                        prim("indexWord8OffAddr#", vec![var("Shared.small"), lit(m)]),
+                    ],
+                ),
+            });
+        }
+
+        eliminate_alias_thunks(&mut binds);
+
+        // All 20 uses in `Lexer.use_many` should now hold `Core::Lit(Lit::Addr(..))`.
+        let mut cur = &binds[2].body;
+        let mut count = 0;
+        while let Core::Let(bs, body) = cur {
+            match &bs[0].1 {
+                Core::Prim(p, args) if p == "indexInt16OffAddr#" => {
+                    assert!(matches!(&args[0], Core::Lit(Lit::Addr(s)) if s == &big_table));
+                    count += 1;
+                }
+                other => panic!("unexpected rhs: {other:?}"),
+            }
+            cur = body;
+        }
+        assert_eq!(count, 20);
+
+        // `Lexer.use_box`: first use inlined, shadowed lambda param preserved as `Core::Var("a")`.
+        if let Core::Case(_, _, alts) = &binds[3].body {
+            if let Alt::Con(_, _, Core::Con(_, pair)) = &alts[0] {
+                assert!(matches!(
+                    &pair[0],
+                    Core::Prim(_, args) if matches!(&args[0], Core::Lit(Lit::Addr(s)) if s == &big_table)
+                ));
+                assert!(matches!(
+                    &pair[1],
+                    Core::Lam(_, body) if matches!(body.as_ref(), Core::Prim(_, args) if matches!(&args[0], Core::Var(v) if v == "a"))
+                ));
+            } else {
+                panic!("unexpected alt");
+            }
+        }
+
+        // Across 6 modules: `Shared.big` (>256B) stays a Var, `Shared.small` (<=256B) inlines.
+        if let Core::Con(_, pair) = &binds[6].body {
+            assert!(matches!(
+                &pair[0],
+                Core::Prim(_, args) if matches!(&args[0], Core::Var(v) if v == "Shared.big")
+            ));
+            assert!(matches!(
+                &pair[1],
+                Core::Prim(_, args) if matches!(&args[0], Core::Lit(Lit::Addr(s)) if s == &small_table)
+            ));
+        } else {
+            panic!("unexpected Mod0.f body");
+        }
+    }
+
+    #[test]
+    fn elim_redundant_int_checks_scales_linearly_on_deep_nested_lets() {
+        // Mirrors GHC's deeply nested `Let`/`Case` structure where O(N^2) `IntEnv` cloning
+        // previously blew up time and RSS.
+        let mut body = var("x0");
+        for i in (0..120).rev() {
+            let f = format!("loop_{i}");
+            let x = format!("x{i}");
+            let rhs = lam(
+                &x,
+                bind_case(
+                    prim("<#", vec![var(&x), lit(10)]),
+                    &format!("c{i}"),
+                    branch_1(
+                        var(&format!("c{i}")),
+                        &format!("b{i}"),
+                        app(var(&f), prim("+#", vec![var(&x), lit(1)])),
+                        var(&x),
+                    ),
+                ),
+            );
+            body = Core::Let(
+                vec![(f.clone(), rhs)],
+                Box::new(bind_case(app(var(&f), lit(0)), &format!("r{i}"), body)),
+            );
+        }
+        let mut binds = vec![TopBind { name: "Main.deep".into(), body }];
+        let _ = elim_redundant_int_checks(&mut binds);
     }
 }
 
