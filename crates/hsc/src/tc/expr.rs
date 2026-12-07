@@ -1664,8 +1664,69 @@ impl Checker {
         Ok(CPat::Test(test))
     }
 
+    /// Returns the argument positions of the scrutinee's type constructor that a top-level GADT
+    /// constructor pattern refines (non-variable index or repeated type variable), or `None` if
+    /// the pattern does not perform GADT index refinement.
+    fn gadt_refined_positions(&self, pat: &Pat) -> Option<Vec<usize>> {
+        fn head_con(p: &Pat) -> Option<&QName> {
+            match p {
+                Pat::Con(q, _, _) | Pat::Rec { con: q, .. } => Some(q),
+                Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) => head_con(s),
+                _ => None,
+            }
+        }
+        let q = head_con(pat)?;
+        let key = self.resolve_key(&qkey(q));
+        let con = self.env.datacons.get(&key)?;
+        let mut cur = &con.scheme.ty;
+        for _ in 0..con.arity {
+            let (_, r) = cur.as_fun()?;
+            cur = r;
+        }
+        let (_, args) = cur.split_apps();
+        let mut seen_gen = Vec::new();
+        let mut refined = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            match arg {
+                Ty::Gen(g) if !seen_gen.contains(g) => seen_gen.push(*g),
+                _ => refined.push(i),
+            }
+        }
+        if refined.is_empty() { None } else { Some(refined) }
+    }
+
     /// Checks the alternatives of a `case`, returning one row per alternative.
     fn alt_rows(&mut self, alts: &[AstAlt], scrut_ty: &Ty, res: &Ty) -> TR<Vec<Row>> {
+        fn unskolemize_ty(t: &Ty, map: &[(u32, u32)]) -> Ty {
+            match t {
+                Ty::Skol(id, _) => map
+                    .iter()
+                    .find(|&&(_, sk)| sk == *id)
+                    .map(|&(m, _)| Ty::Meta(m))
+                    .unwrap_or_else(|| t.clone()),
+                Ty::App(f, a) => Ty::app(unskolemize_ty(f, map), unskolemize_ty(a, map)),
+                Ty::Qual(ps, b) => Ty::Qual(
+                    ps.iter()
+                        .map(|p| Pred {
+                            class: p.class.clone(),
+                            args: p.args.iter().map(|a| unskolemize_ty(a, map)).collect(),
+                        })
+                        .collect(),
+                    std::rc::Rc::new(unskolemize_ty(b, map)),
+                ),
+                Ty::Forall(ids, ps, b) => Ty::Forall(
+                    ids.clone(),
+                    ps.iter()
+                        .map(|p| Pred {
+                            class: p.class.clone(),
+                            args: p.args.iter().map(|a| unskolemize_ty(a, map)).collect(),
+                        })
+                        .collect(),
+                    std::rc::Rc::new(unskolemize_ty(b, map)),
+                ),
+                _ => t.clone(),
+            }
+        }
         // Functional dependencies from the scrutinee (`case evidence d of Dict -> r` where
         // `HasDict c e | e -> c`) may determine the scrutinee's type before matching opens a
         // local solver scope for an existential/GADT pattern.
@@ -1673,19 +1734,72 @@ impl Checker {
         for p in &pending {
             self.improve(p)?;
         }
-        let mut rows = Vec::with_capacity(alts.len());
-        for a in alts {
+        // When a `case`/`\case` mixes GADT-refining and non-refining alternatives (e.g.
+        // `GNil`, `GUnit`, `GMany` in GHC's `detRenameGraph`), check non-refining branches
+        // first so they establish the polymorphic scrutinee and result types, and temporarily
+        // skolemize unbound metas at GADT-refined index positions so refinement stays local.
+        let refined: Vec<Option<Vec<usize>>> =
+            alts.iter().map(|a| self.gadt_refined_positions(&a.pat)).collect();
+        let has_refined = refined.iter().any(|r| r.is_some());
+        let has_plain = refined.iter().any(|r| r.is_none());
+        let order: Vec<usize> = if has_refined && has_plain {
+            (0..alts.len())
+                .filter(|&i| refined[i].is_none())
+                .chain((0..alts.len()).filter(|&i| refined[i].is_some()))
+                .collect()
+        } else {
+            (0..alts.len()).collect()
+        };
+        let mut rows: Vec<Option<Row>> = vec![None; alts.len()];
+        for idx in order {
+            let a = &alts[idx];
             self.loc = a.loc;
-            let mark = self.alt_begin();
-            let pat = self.check_pat(&a.pat, scrut_ty)?;
-            let body = self.rhs_body(&a.rhs, res)?;
-            let body = self.alt_end(mark, body)?;
-            rows.push(Row {
-                pats: vec![pat],
-                body,
-            });
+            let mut temp_skols: Vec<(u32, u32)> = Vec::new();
+            let subst_before = self.metas.subst.len();
+            let wanted_before = self.wanted.len();
+            if let Some(ref positions) = refined[idx] {
+                let zscrut = self.metas.zonk(scrut_ty);
+                let (_, s_args) = zscrut.split_apps();
+                for &pos in positions {
+                    if let Some(Ty::Meta(m)) = s_args.get(pos) {
+                        if !temp_skols.iter().any(|&(k, _)| k == *m) {
+                            let sk_ty = self.metas.fresh_skolem("g");
+                            if let Ty::Skol(sk_id, _) = sk_ty {
+                                self.metas.subst[*m as usize] = Some(sk_ty);
+                                temp_skols.push((*m, sk_id));
+                            }
+                        }
+                    }
+                }
+            }
+            let row_res = (|| -> TR<Row> {
+                let mark = self.alt_begin();
+                let pat = self.check_pat(&a.pat, scrut_ty)?;
+                let body = self.rhs_body(&a.rhs, res)?;
+                let body = self.alt_end(mark, body)?;
+                Ok(Row {
+                    pats: vec![pat],
+                    body,
+                })
+            })();
+            if !temp_skols.is_empty() {
+                for &(m, _) in &temp_skols {
+                    self.metas.subst[m as usize] = None;
+                }
+                for slot in &mut self.metas.subst[subst_before..] {
+                    if let Some(t) = slot {
+                        *t = unskolemize_ty(t, &temp_skols);
+                    }
+                }
+                for w in &mut self.wanted[wanted_before..] {
+                    for arg in &mut w.pred.args {
+                        *arg = unskolemize_ty(arg, &temp_skols);
+                    }
+                }
+            }
+            rows[idx] = Some(row_res?);
         }
-        Ok(rows)
+        Ok(rows.into_iter().map(|r| r.expect("every alt checked")).collect())
     }
 
     /// Checks a right-hand side. `where` bindings scope over guards and bodies.

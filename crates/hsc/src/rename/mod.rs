@@ -2745,11 +2745,17 @@ impl<'a> Renamer<'a> {
             .filter(|entity| entity.kind == EntKind::PatSyn)
             .collect();
         let is_pattern_field = |child: &Entity| {
-            available.iter().chain(&patterns).any(|pattern| {
-                pattern.kind == EntKind::PatSyn
-                    && pattern.global.module == child.global.module
-                    && pattern.fields.contains(&child.global.name)
-            })
+            available
+                .iter()
+                .chain(&patterns)
+                .chain(self.own.iter())
+                .chain(self.vals.values().flatten())
+                .chain(self.qvals.values().flatten())
+                .any(|pattern| {
+                    pattern.kind == EntKind::PatSyn
+                        && pattern.global.module == child.global.module
+                        && pattern.fields.contains(&child.global.name)
+                })
         };
         for name in names {
             let mut children = available.iter().filter(|child| child.occ() == name).peekable();

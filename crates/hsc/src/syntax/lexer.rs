@@ -238,10 +238,8 @@ impl Lexer {
                 continue;
             }
             let (line, mut col) = (self.line, self.col);
-            if let Some((scc_line, scc_col)) = scc_pos {
-                if scc_line == line {
-                    col = scc_col;
-                }
+            if let Some((_scc_line, scc_col)) = scc_pos {
+                col = scc_col;
             }
             if self.pos >= self.chars.len() {
                 self.toks.push(Token {
@@ -290,7 +288,6 @@ impl Lexer {
                 Some(c) if c.is_whitespace() => {
                     if c == '\n' {
                         nl = true;
-                        scc_pos = None;
                     }
                     sp = true;
                     if c == '\t' {
@@ -323,17 +320,15 @@ impl Lexer {
                             };
                             return Ok((nl, sp, Some(pragma), scc_pos));
                         }
-                        if is_scc && !newline && scc_pos.is_none() {
+                        if is_scc && scc_pos.is_none() {
                             scc_pos = Some((line, col));
                         }
                         if newline {
                             nl = true;
-                            scc_pos = None;
                         }
                     } else {
                         if self.block_comment()? {
                             nl = true;
-                            scc_pos = None;
                         }
                     }
                     sp = true;
