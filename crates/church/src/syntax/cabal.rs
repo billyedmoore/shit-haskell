@@ -18,6 +18,8 @@ pub struct GenericPackageDescription {
     pub name: String,
     pub version: Version,
     pub build_type: BuildType,
+    /// True when `.cabal` specifies Cabal 3.14+ `build-type: Hooks`.
+    pub is_hooks_build_type: bool,
     pub license: String,
     pub synopsis: String,
     pub copyright: String,
@@ -363,8 +365,25 @@ impl Cond {
     pub fn simplify(&self, env: &EvalEnv, fixed_flags: &BTreeMap<String, bool>) -> Cond {
         match self {
             Cond::Bool(b) => Cond::Bool(*b),
-            Cond::Os(o) => Cond::Bool(o.eq_ignore_ascii_case(&env.os)),
-            Cond::Arch(a) => Cond::Bool(a.eq_ignore_ascii_case(&env.arch)),
+            Cond::Os(o) => {
+                let norm = match o.to_ascii_lowercase().as_str() {
+                    "darwin" => "osx",
+                    "mingw32" => "windows",
+                    other => {
+                        return Cond::Bool(other.eq_ignore_ascii_case(&env.os));
+                    }
+                };
+                Cond::Bool(norm.eq_ignore_ascii_case(&env.os))
+            }
+            Cond::Arch(a) => {
+                let norm = match a.to_ascii_lowercase().as_str() {
+                    "arm64" => "aarch64",
+                    other => {
+                        return Cond::Bool(other.eq_ignore_ascii_case(&env.arch));
+                    }
+                };
+                Cond::Bool(norm.eq_ignore_ascii_case(&env.arch))
+            }
             Cond::Impl { compiler, range } => {
                 let matched = if compiler.eq_ignore_ascii_case("ghc") {
                     range.matches(&env.ghc_compat_version)
@@ -664,6 +683,52 @@ fn parse_layout_block(
         if let Some((field_name, rest_after_colon)) = split_field_line(&text) {
             let mut value_lines = Vec::new();
             let mut val_part = rest_after_colon.trim().to_string();
+
+            // Handle brace-delimited multi-line free-text field values such as `Description: { ... }`
+            if val_part == "{" {
+                let mut depth = 1usize;
+                while let Some((_, _, ct)) = cur.next() {
+                    let ctrim = ct.trim();
+                    if ctrim == "}" && depth == 1 {
+                        break;
+                    }
+                    let mut line_buf = String::new();
+                    let mut closed = false;
+                    for ch in ct.chars() {
+                        match ch {
+                            '{' => {
+                                depth += 1;
+                                line_buf.push(ch);
+                            }
+                            '}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    closed = true;
+                                    break;
+                                }
+                                line_buf.push(ch);
+                            }
+                            _ => line_buf.push(ch),
+                        }
+                    }
+                    let lt = line_buf.trim();
+                    if lt == "." {
+                        value_lines.push(String::new());
+                    } else if !lt.is_empty() || !closed {
+                        value_lines.push(lt.to_string());
+                    }
+                    if closed {
+                        break;
+                    }
+                }
+                items.push(RawItem::Field {
+                    name: field_name.to_ascii_lowercase(),
+                    value: value_lines.join("\n"),
+                    line: lineno,
+                });
+                continue;
+            }
+
             // Handle brace/semicolon termination if inside a `{ ... }` block
             let mut hit_rbrace = false;
             if stop_on_rbrace {
@@ -757,14 +822,38 @@ fn parse_layout_block(
         } else {
             // Section header! E.g. `library`, `library foo`, `if flag(x) {`, `else`, `elif flag(y)`
             // Check for inline `{` on header line
-            let (header_str, inline_brace, inline_after_brace) = split_section_open_brace(&text);
+            let (header_str, mut inline_brace, mut inline_after_brace) =
+                split_section_open_brace(&text);
             let header_str = header_str.trim();
             if header_str.is_empty() {
                 continue;
             }
             let (kind_raw, args_raw) = split_first_word(header_str);
             let kind = kind_raw.to_ascii_lowercase();
-            let args = args_raw.trim().to_string();
+            let mut args = args_raw.trim().to_string();
+
+            // Support multi-line `if` / `elif` condition expressions (e.g. wrapped across lines with
+            // unclosed `(`, trailing `&&`/`||`/`!`, or indented continuation starting with `&&`/`||`/`)`).
+            if (kind == "if" || kind == "elif") && !inline_brace {
+                while cond_needs_continuation(&args, cur.peek(), indent) {
+                    let Some((_, _, nt)) = cur.next() else {
+                        break;
+                    };
+                    let (h2, br2, after2) = split_section_open_brace(&nt);
+                    let h2 = h2.trim();
+                    if !h2.is_empty() {
+                        if !args.is_empty() {
+                            args.push(' ');
+                        }
+                        args.push_str(h2);
+                    }
+                    if br2 {
+                        inline_brace = true;
+                        inline_after_brace = after2;
+                        break;
+                    }
+                }
+            }
 
             // Check if body is brace-delimited
             let body = if inline_brace {
@@ -816,6 +905,37 @@ fn parse_layout_block(
         }
     }
     Ok(items)
+}
+
+fn cond_needs_continuation(
+    args: &str,
+    next_line: Option<&(usize, usize, String)>,
+    header_indent: usize,
+) -> bool {
+    let Some((_, ci, nt)) = next_line else {
+        return false;
+    };
+    let ntrim = nt.trim();
+    if ntrim.is_empty() || ntrim.starts_with('{') || ntrim.starts_with('}') {
+        return false;
+    }
+    let mut paren_depth: isize = 0;
+    for ch in args.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth -= 1,
+            _ => {}
+        }
+    }
+    if paren_depth > 0 {
+        return true;
+    }
+    let atrim = args.trim_end();
+    if atrim.is_empty() || atrim.ends_with("&&") || atrim.ends_with("||") || atrim.ends_with('!') {
+        return true;
+    }
+    *ci > header_indent
+        && (ntrim.starts_with("&&") || ntrim.starts_with("||") || ntrim.starts_with(')'))
 }
 
 fn looks_like_section_start(s: &str) -> bool {
@@ -1123,6 +1243,10 @@ pub fn parse_cabal(input: &str) -> Result<GenericPackageDescription, String> {
                         "simple" | "" => BuildType::Simple,
                         "configure" => BuildType::Configure,
                         "custom" => BuildType::Custom,
+                        "hooks" => {
+                            gpd.is_hooks_build_type = true;
+                            BuildType::Custom
+                        }
                         "make" => BuildType::Make,
                         other => return Err(format!("unknown build-type `{other}`")),
                     };

@@ -13,7 +13,7 @@ use crate::solver::plan::{InstallPlan, PlanUnit, UnitStyle};
 use crate::store::{compute_unit_id, UnitHashInput};
 use crate::syntax::cabal::{
     parse_cabal, BuildInfo, Cond, CondTree, Dependency, EvalEnv, GenericPackageDescription,
-    Mergeable,
+    Mergeable, PkgConfigDep,
 };
 use crate::syntax::project::{
     bound_allowed, ConstraintKind, ConstraintScope, ProjectConfig,
@@ -253,10 +253,12 @@ struct CabalProvider<'a> {
     env: &'a EvalEnv,
     root_targets: Vec<(String, CompKey, VersionRange)>,
     scope: SolveScope,
-    /// Memoized parsed Hackage GPDs (`(pkg, ver) -> GPD`).
-    gpd_cache: RefCell<HashMap<(String, Version), GenericPackageDescription>>,
+    /// Memoized parsed Hackage GPDs (`(pkg, ver) -> Option<GPD>`; `None` if unparseable).
+    gpd_cache: RefCell<HashMap<(String, Version), Option<GenericPackageDescription>>>,
     /// Memoized simplified component `CondTree<BuildInfo>` (`(pkg, ver, comp) -> CondTree<BuildInfo>`).
     tree_cache: RefCell<HashMap<(String, Version, CompKey), Option<CondTree<BuildInfo>>>>,
+    /// Memoized `pkg-config --modversion <lib>` lookups (`None` = missing, `Some(ver)` = installed).
+    pkgconfig_cache: RefCell<HashMap<String, Option<Option<Version>>>>,
     /// Package-level version constraints from `cabal.project` / CLI.
     ver_constraints: HashMap<String, Range<SolverVer>>,
     /// Packages forced to `installed` or `source`.
@@ -331,6 +333,7 @@ impl<'a> CabalProvider<'a> {
             scope: req.scope,
             gpd_cache: RefCell::new(HashMap::new()),
             tree_cache: RefCell::new(HashMap::new()),
+            pkgconfig_cache: RefCell::new(HashMap::new()),
             ver_constraints,
             force_installed,
             force_source,
@@ -364,7 +367,7 @@ impl<'a> CabalProvider<'a> {
         }
         let key = (pkg.to_string(), ver.clone());
         if let Some(cached) = self.gpd_cache.borrow().get(&key) {
-            return Ok(Some(cached.clone()));
+            return Ok(cached.clone());
         }
         let Some(index) = self.index else {
             return Ok(None);
@@ -373,9 +376,40 @@ impl<'a> CabalProvider<'a> {
             Ok(t) => t,
             Err(_) => return Ok(None),
         };
-        let gpd = parse_cabal(&text).map_err(|e| format!("{pkg}-{ver}.cabal: {e}"))?;
-        self.gpd_cache.borrow_mut().insert(key, gpd.clone());
-        Ok(Some(gpd))
+        // If an external Hackage `.cabal` fails to parse (e.g. corrupt or unsupported future spec),
+        // treat that single version as unavailable (`Ok(None)`) so PubGrub can backtrack to another
+        // version instead of aborting the whole solve.
+        let parsed = parse_cabal(&text).ok();
+        self.gpd_cache.borrow_mut().insert(key, parsed.clone());
+        Ok(parsed)
+    }
+
+    /// Checks whether all `pkgconfig-depends` constraints are satisfied on the host via `pkg-config`.
+    fn check_pkgconfig_deps(&self, deps: &[PkgConfigDep]) -> bool {
+        if deps.is_empty() {
+            return true;
+        }
+        for dep in deps {
+            let entry = {
+                let mut cache = self.pkgconfig_cache.borrow_mut();
+                if let Some(v) = cache.get(&dep.name) {
+                    v.clone()
+                } else {
+                    let queried = query_pkgconfig_version(&dep.name);
+                    cache.insert(dep.name.clone(), queried.clone());
+                    queried
+                }
+            };
+            let Some(ver_opt) = entry else {
+                return false;
+            };
+            if dep.range != VersionRange::Any {
+                if !ver_opt.as_ref().is_some_and(|v| dep.range.matches(v)) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Returns the fixed flags for `pkg@ver`: manual flags (at default) overridden by user constraints.
@@ -601,12 +635,35 @@ fn insert_intersect(
         .or_insert(range);
 }
 
-fn eval_cond_mask(cond: &Cond, flags: &[String], mask: u64, defaults: &BTreeMap<String, bool>) -> bool {
+fn eval_cond_mask(
+    env: &EvalEnv,
+    cond: &Cond,
+    flags: &[String],
+    mask: u64,
+    defaults: &BTreeMap<String, bool>,
+) -> bool {
     let mut assign = defaults.clone();
     for (bit, name) in flags.iter().enumerate() {
         assign.insert(name.clone(), ((mask >> bit) & 1) != 0);
     }
-    cond.eval(&EvalEnv::default(), &assign)
+    cond.eval(env, &assign)
+}
+
+/// Queries `pkg-config --modversion <lib>`.
+/// Returns `None` if the library (or `pkg-config`) is not available,
+/// `Some(Some(ver))` if available with a parseable version, or `Some(None)` if available
+/// with an unparseable version string.
+fn query_pkgconfig_version(lib: &str) -> Option<Option<Version>> {
+    let out = std::process::Command::new("pkg-config")
+        .arg("--modversion")
+        .arg(lib)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    Some(Version::parse_loose(s.trim()))
 }
 
 impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
@@ -800,6 +857,16 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                     }
                 }
 
+                // Skip external Hackage `build-type: Hooks` packages (Cabal 3.14 `SetupHooks.hs`)
+                // so PubGrub selects a compatible non-Hooks version (e.g. `ghc-paths-0.1.0.12`).
+                if !self.local_map.contains_key(name) {
+                    if let Some(gpd) = self.get_gpd(name, &version.ver).map_err(SolverErr)? {
+                        if gpd.is_hooks_build_type {
+                            return Ok(Dependencies::Unknown);
+                        }
+                    }
+                }
+
                 let tree = match self
                     .simplified_comp_tree(name, &version.ver, comp)
                     .map_err(SolverErr)?
@@ -812,7 +879,17 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                     return Ok(Dependencies::Unknown);
                 }
 
+                if !self.check_pkgconfig_deps(&tree.data.pkgconfig_depends) {
+                    return Ok(Dependencies::Unknown);
+                }
+
                 self.add_build_depends(name, &version.ver, comp, &tree.data.build_depends, &mut deps);
+
+                // Empty version range (e.g. Hackage trustee deprecation `base < 0` or contradictory
+                // constraints within a component): mark unavailable so PubGrub backtracks cleanly.
+                if deps.values().any(|r| r == &Range::none()) {
+                    return Ok(Dependencies::Unknown);
+                }
 
                 for (idx, _) in tree.branches.iter().enumerate() {
                     deps.insert(
@@ -868,7 +945,7 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                     .flatten()
                     .map(|g| g.default_flags())
                     .unwrap_or_default();
-                let taken = eval_cond_mask(&br.cond, &flag_names, mask, &defaults);
+                let taken = eval_cond_mask(self.env, &br.cond, &flag_names, mask, &defaults);
                 let chosen_subtree = if taken {
                     Some((1u16, &br.if_true))
                 } else {
@@ -879,7 +956,13 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                     if !sub.data.is_buildable() {
                         return Ok(Dependencies::Unknown);
                     }
+                    if !self.check_pkgconfig_deps(&sub.data.pkgconfig_depends) {
+                        return Ok(Dependencies::Unknown);
+                    }
                     self.add_build_depends(pkg, ver, comp, &sub.data.build_depends, &mut deps);
+                    if deps.values().any(|r| r == &Range::none()) {
+                        return Ok(Dependencies::Unknown);
+                    }
                     for (cidx, _) in sub.branches.iter().enumerate() {
                         let mut cpath = path.clone();
                         cpath.push(side);
