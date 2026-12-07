@@ -692,11 +692,13 @@ impl Parser {
                 return self.err("Expected a datatype or class name after ‘type role’");
             };
             const ROLES: &[&str] = &["nominal", "representational", "phantom"];
-            let mut roles = 0;
+            let mut roles = Vec::new();
             while self.real() && !self.at_eof() && !self.at_semi() && !self.at_special('}') {
-                match self.tok() {
-                    Tok::Kw(Kw::Underscore) => {}
-                    Tok::VarId(role) if ROLES.contains(&role.as_str()) => {}
+                let role = match self.tok() {
+                    Tok::Kw(Kw::Underscore) => Role::Infer,
+                    Tok::VarId(role) if role == "nominal" => Role::Nominal,
+                    Tok::VarId(role) if role == "representational" => Role::Representational,
+                    Tok::VarId(role) if role == "phantom" => Role::Phantom,
                     Tok::VarId(role) => {
                         let hint = match ROLES.iter().find(|candidate| crate::diagnostic::one_edit_apart(role, candidate)) {
                             Some(candidate) => format!("Did you mean ‘{candidate}’?"),
@@ -705,8 +707,8 @@ impl Parser {
                         return self.err(format!("Unknown role ‘{role}’\n{hint}"));
                     }
                     _ => return self.unexpected(),
-                }
-                roles += 1;
+                };
+                roles.push(role);
                 self.bump();
             }
             return Ok(Decl::RoleAnnotation { name, roles, loc });

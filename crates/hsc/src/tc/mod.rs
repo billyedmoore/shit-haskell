@@ -151,6 +151,7 @@ pub struct Checker {
     pub overloaded_strings: bool,
     pub flexible_instances: bool,
     pub type_synonym_instances: bool,
+    pub liberal_type_synonyms: bool,
     pub undecidable_superclasses: bool,
     pub extended_default_rules: bool,
     /// The current module's explicit default types, including an empty list.
@@ -241,6 +242,7 @@ impl Checker {
             overloaded_strings: false,
             flexible_instances: true,
             type_synonym_instances: true,
+            liberal_type_synonyms: false,
             undecidable_superclasses: false,
             extended_default_rules: false,
             numeric_defaults: None,
@@ -827,7 +829,7 @@ Expected: {e}
             }
             self.kinds.tycons.insert(format!("Builtin.(#{}#)", ",".repeat(n - 1)), k);
         }
-        for n in 2..=6usize {
+        for n in 2..=16usize {
             let mut reps = con("Builtin.'[]");
             for i in (0..n).rev() {
                 reps = app(app(con("Builtin.':"), Kind::Gen(i as u32)), reps);
@@ -976,7 +978,7 @@ Expected: {e}
             );
         }
         // Unboxed sums `(# a | b #)`: one constructor per alternative, each holding one value.
-        for n in 2..=6usize {
+        for n in 2..=16usize {
             let name = format!("Builtin.(#|{n}#)");
             let vars: Vec<Ty> = (0..n as u32).map(Ty::Gen).collect();
             let res = Ty::apps(Ty::Con(name.clone()), vars.clone());
