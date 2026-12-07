@@ -437,7 +437,7 @@ impl Checker {
         // A data family application against an application of an unknown (`MV s (a, a)` and
         // `v s (a, a)` from a class method): data families are generative, so the unknown is the
         // family partly applied, as GHC solves it, rather than the instance's representation.
-        if self.env.families.values().any(|f| !f.equations.is_empty()) {
+        if self.env.families.values().any(|f| f.data || !f.equations.is_empty()) {
             let (a0, e0) = (self.metas.zonk(actual), self.metas.zonk(expected));
             if self.align_data_families(&a0, &e0, 0, true)? {
                 return Ok(());
@@ -659,17 +659,18 @@ impl Checker {
         for (fam, info) in &self.env.families {
             for q in &info.equations {
                 let (rh, rargs) = q.rhs.split_apps();
-                if !matches!(rh, Ty::Con(c) if c == rep) || rargs.len() != args.len() {
+                if !matches!(rh, Ty::Con(c) if c == rep) || args.len() < rargs.len() {
                     continue;
                 }
                 let mut sub: Vec<Ty> = (0..q.nvars).map(Ty::Gen).collect();
-                for (ra, a) in rargs.iter().zip(&args) {
+                for (ra, a) in rargs.iter().zip(&args[..rargs.len()]) {
                     match ra {
                         Ty::Gen(i) if (*i as usize) < sub.len() => sub[*i as usize] = (*a).clone(),
                         _ => return None,
                     }
                 }
-                let pats: Vec<Ty> = q.args.iter().map(|p| types::subst_gen(p, &sub)).collect();
+                let mut pats: Vec<Ty> = q.args.iter().map(|p| types::subst_gen(p, &sub)).collect();
+                pats.extend(args[rargs.len()..].iter().map(|a| (*a).clone()));
                 return Some(Ty::apps(Ty::Con(fam.clone()), pats));
             }
         }
@@ -678,7 +679,9 @@ impl Checker {
 
     fn is_data_family(&self, name: &str) -> bool {
         self.env.families.get(name).is_some_and(|f| {
-            !f.equations.is_empty() && f.equations.iter().all(|q| matches!(q.rhs.split_apps().0, Ty::Con(c) if c.contains("R:")))
+            f.data
+                || (!f.equations.is_empty()
+                    && f.equations.iter().all(|q| matches!(q.rhs.split_apps().0, Ty::Con(c) if c.contains("R:"))))
         })
     }
 
@@ -730,22 +733,34 @@ impl Checker {
 
     fn data_family_injection(&mut self, fam: &Ty, rep: &Ty) -> Option<TR<()>> {
         let (name, args) = self.family_app(fam)?;
-        let Ty::Con(rep_head) = self.metas.prune(rep).split_apps().0.clone() else { return None };
+        let rep_pruned = self.metas.prune(rep);
+        let (rep_head, rep_args) = rep_pruned.split_apps();
+        let Ty::Con(rep_head) = rep_head.clone() else { return None };
         if !rep_head.contains("R:") {
             return None;
         }
         let info = self.env.families.get(&name)?;
-        if args.len() != info.arity {
+        let eqn = info.equations.iter().find(|q| matches!(q.rhs.split_apps().0, Ty::Con(c) if *c == rep_head))?.clone();
+        if args.len() < eqn.args.len() {
             return None;
         }
-        let eqn = info.equations.iter().find(|q| matches!(q.rhs.split_apps().0, Ty::Con(c) if *c == rep_head))?.clone();
+        let extra = args.len() - eqn.args.len();
+        let rhs_arity = eqn.rhs.split_apps().1.len();
+        if rep_args.len() != rhs_arity + extra {
+            return None;
+        }
         let fresh: Vec<Ty> = (0..eqn.nvars).map(|_| self.meta()).collect();
         let rhs = types::subst_gen(&eqn.rhs, &fresh);
         let pats: Vec<Ty> = eqn.args.iter().map(|p| types::subst_gen(p, &fresh)).collect();
+        let rep_base = Ty::apps(Ty::Con(rep_head), rep_args[..rhs_arity].iter().map(|t| (*t).clone()).collect());
+        let rep_extra: Vec<Ty> = rep_args[rhs_arity..].iter().map(|t| (*t).clone()).collect();
         Some((|| {
-            self.unify_at_raw(&rhs, rep)?;
-            for (p, a) in pats.iter().zip(&args) {
+            self.unify_at_raw(&rhs, &rep_base)?;
+            for (p, a) in pats.iter().zip(&args[..eqn.args.len()]) {
                 self.unify_fam(a, p)?;
+            }
+            for (r, a) in rep_extra.iter().zip(&args[eqn.args.len()..]) {
+                self.unify_fam(a, r)?;
             }
             Ok(())
         })())
