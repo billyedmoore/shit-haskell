@@ -493,7 +493,7 @@ impl Parser {
                         }
                         self.bump();
                         self.expect_special(')')?;
-                        let name = format!("({})", ",".repeat(n - 1));
+                        let name = format!("(#{}#)", ",".repeat(n - 1));
                         return Ok(Type::Con(QName::unqual(name), loc));
                     }
                     let mut first = self.sigtype()?;

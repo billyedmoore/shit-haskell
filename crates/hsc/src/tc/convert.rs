@@ -170,6 +170,11 @@ impl Checker {
         if name == "GHC.Types.->" {
             return Ok(Ty::apps(Ty::con(super::types::ARROW), args.to_vec()));
         }
+        if let Some(commas) = name.strip_prefix("Builtin.(#").and_then(|s| s.strip_suffix("#)")) {
+            if !commas.is_empty() && commas.bytes().all(|b| b == b',') {
+                return Ok(Ty::apps(Ty::Con(Ty::tuple_con(commas.len() + 1)), args.to_vec()));
+            }
+        }
         if let Some(syn) = self.env.synonyms.get(name).cloned() {
             let n = syn.nparams as usize;
             if args.len() >= n {

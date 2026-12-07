@@ -65,7 +65,7 @@ pub fn is_builtin_con(name: &str) -> bool {
 }
 
 pub fn is_builtin_tycon(name: &str) -> bool {
-    name == "()" || name == "[]" || name == "->" || name == "~" || name == "~~" || name.starts_with("(,") || name.starts_with("(#|")
+    name == "()" || name == "[]" || name == "->" || name == "~" || name == "~~" || name.starts_with("(,") || name.starts_with("(#,") || name.starts_with("(#|")
 }
 
 /// Constructor-like names (constructors, `:`, built-in syntax).
