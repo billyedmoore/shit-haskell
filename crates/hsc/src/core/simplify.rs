@@ -406,6 +406,17 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             false,
         );
     }
+    let int_changed = super::opt::elim_redundant_int_checks(binds);
+    step("elim_redundant_int_checks", binds, &mut t0);
+    if !int_changed.is_empty() {
+        let no_rules = Rules {
+            by_head: HashMap::new(),
+            protected: HashSet::new(),
+            inlines: rules.inlines.clone(),
+        };
+        pass(binds, 0, &no_rules, &strict_cons, Some(&int_changed));
+        step("post_int_checks_clean", binds, &mut t0);
+    }
     // `oneShot` was kept as a marker (see `into_one_shot`); it is the identity.
     for b in binds.iter_mut() {
         strip_one_shot(&mut b.body);
@@ -5818,7 +5829,7 @@ impl Simp<'_> {
                     *c = Core::Lit(Lit::Int(v));
                     self.changed = true;
                     return;
-                } else if let Some(a) = identity(p, args) {
+                } else if let Some(a) = identity(p, args, &self.evaluated) {
                     *c = a;
                     self.changed = true;
                     return;
@@ -8434,6 +8445,7 @@ fn is_list_identity_loop(name: &str, rhs: &Core) -> Option<String> {
         match alt {
             Alt::Con(c, fs, b) if c == "Builtin.[]" && fs.is_empty() => {
                 let nil_body = matches!(b, Core::Con(k, args) if k == "Builtin.[]" && args.is_empty())
+                    || matches!(b, Core::Var(k) if k == "Builtin.[]")
                     || matches!(b, Core::Lit(Lit::Str(s)) if s.is_empty());
                 if !nil_body {
                     return None;
@@ -8518,6 +8530,7 @@ fn literal_list(mut e: &Core, max: usize) -> Option<Vec<&Core>> {
     loop {
         match e {
             Core::Con(c, fs) if c == "Builtin.[]" && fs.is_empty() => return Some(out),
+            Core::Var(c) if c == "Builtin.[]" => return Some(out),
             Core::Con(c, fs) if c == "Builtin.:" && fs.len() == 2 && out.len() < max => {
                 out.push(&fs[0]);
                 e = &fs[1];
@@ -8926,15 +8939,17 @@ fn forces_var_first(e: &Core, v: &str, b: &str, evaluated: &HashSet<String>) -> 
     }
 }
 
-/// An `Int#` or `Word#` primitive on atoms that answers one of them, or a literal, whatever
-/// the other is: `x +# 0#` is `x`, `andI# x 0#` is `0#`, `orI# x x` is `x`.
-fn identity(p: &str, args: &[Core]) -> Option<Core> {
+/// An `Int#`, `Word#`, or `Char#` primitive on atoms that answers one of them, or a literal,
+/// whatever the other is: `x +# 0#` is `x`, `andI# x 0#` is `0#`, `orI# x x` is `x`, and
+/// `x <=# x` is `1#` when `x` is already evaluated.
+fn identity(p: &str, args: &[Core], evaluated: &HashSet<String>) -> Option<Core> {
     let [a, b] = args else { return None };
     let lit = |c: &Core| match c {
         Core::Lit(Lit::Int(i)) => Some(*i),
         _ => None,
     };
     let same = matches!((a, b), (Core::Var(x), Core::Var(y)) if x == y);
+    let same_eval = matches!((a, b), (Core::Var(x), Core::Var(y)) if x == y && evaluated.contains(x.as_str()));
     // `x op k`, either way round for the commutative ones.
     let with = |k: i64, commutes: bool| -> Option<&Core> {
         if lit(b) == Some(k) {
@@ -8946,6 +8961,7 @@ fn identity(p: &str, args: &[Core]) -> Option<Core> {
         }
     };
     let zero = Core::Lit(Lit::Int(0));
+    let one = Core::Lit(Lit::Int(1));
     match p {
         "+#" | "plusWord#" | "orI#" | "or#" | "xorI#" | "xor#" if with(0, true).is_some() => with(0, true).cloned(),
         "-#" | "minusWord#" | "uncheckedIShiftL#" | "uncheckedIShiftRA#" | "uncheckedIShiftRL#" | "uncheckedShiftL#" | "uncheckedShiftRL#"
@@ -8959,6 +8975,8 @@ fn identity(p: &str, args: &[Core]) -> Option<Core> {
         "orI#" | "or#" if with(-1, true).is_some() => Some(Core::Lit(Lit::Int(-1))),
         "andI#" | "and#" | "orI#" | "or#" if same => Some(a.clone()),
         "xorI#" | "xor#" | "-#" | "minusWord#" if same => Some(zero),
+        "==#" | "<=#" | ">=#" | "eqWord#" | "leWord#" | "geWord#" | "eqChar#" | "leChar#" | "geChar#" if same_eval => Some(one),
+        "/=#" | "<#" | ">#" | "neWord#" | "ltWord#" | "gtWord#" | "neChar#" | "ltChar#" | "gtChar#" if same_eval => Some(zero),
         _ => None,
     }
 }
