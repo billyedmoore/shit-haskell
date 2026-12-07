@@ -614,7 +614,7 @@ impl Parser {
             Tok::Kw(Kw::Where | Kw::In | Kw::Then | Kw::Else | Kw::Of)
                 | Tok::Special(')' | ']' | '}' | ',')
                 | Tok::QuoteClose(_)
-                | Tok::Res(ROp::RArrow | ROp::DArrow | ROp::Eq | ROp::Bar)
+                | Tok::Res(ROp::RArrow | ROp::Lolly | ROp::DArrow | ROp::Eq | ROp::Bar)
                 | Tok::Eof
         )
     }
@@ -920,7 +920,12 @@ impl Parser {
             }
             self.bump();
             if self.at_special('(') {
-                let name = self.paren_op()?;
+                let mut name = self.paren_op()?;
+                // Built-in equality type operators (`~`, `~~`) have no defining module entity
+                // regardless of qualifier (e.g. `rio`'s `type (Data.Type.Equality.~)`).
+                if matches!(name.name.as_str(), "~" | "~~") {
+                    name.qual = None;
+                }
                 // `type (-.->)(..)`: a type operator with its constructors (sop-core).
                 let subs = self.subs()?;
                 return Ok(IEItem::Thing { name, subs });
