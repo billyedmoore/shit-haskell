@@ -174,15 +174,8 @@ unsafe fn limbs_of<'a>(bp: Word, len: usize) -> &'a [u64] {
 
 #[inline(always)]
 fn is_value(m: &mut Machine, n: i64) -> Word {
-    if let Some(iv) = super::prims::cached_int(n) {
-        if m.hp + 16 <= m.hplim {
-            let p = m.hp;
-            m.hp += 16;
-            m.heap_set(p, heap::header(kind::CON, 1, CON_IS));
-            m.heap_set(p + 8, iv);
-            return p;
-        }
-        return con1_id(m, CON_IS, iv);
+    if let Some(p) = super::prims::cached_is(n) {
+        return p;
     }
     if m.hp + 32 <= m.hplim {
         let iv = m.hp;

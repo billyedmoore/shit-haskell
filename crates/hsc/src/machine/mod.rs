@@ -24,10 +24,10 @@ use heap::{kind, Heap, Word};
 const STACK_WORDS: usize = 1 << 26;
 /// Words of the old generation at start (the first major collection comes when it is full).
 const HEAP_WORDS: usize = 1 << 22;
-/// Words of the starting nursery (1 MB); grows up to `NURSERY_MAX_WORDS` under survival and
-/// stays at least `NURSERY_MIN_WORDS` (1 MB, cache-resident) when survival is very low.
-const NURSERY_WORDS: usize = 1 << 17;
-const NURSERY_MIN_WORDS: usize = 1 << 17;
+/// Words of the starting nursery (8 MB); grows up to `NURSERY_MAX_WORDS` under survival and
+/// shrinks down to `NURSERY_MIN_WORDS` (2 MB, cache-resident) when survival is very low.
+const NURSERY_WORDS: usize = 1 << 20;
+const NURSERY_MIN_WORDS: usize = 1 << 18;
 /// The nursery grows up to this while many of its objects survive (a program building a large
 /// structure), so that it is not copied in small steps; it shrinks back when few survive.
 const NURSERY_MAX_WORDS: usize = 1 << 22;
@@ -156,6 +156,7 @@ pub(super) enum PrimDispatch {
     Int(prims_num::IntOp),
     Integer(prims_integer::IntegerOp),
     Mem(prims_mem::MemOp),
+    Num(prims_num::NumOp, prims_num::Narrow),
     Ordinary(u8),
     CCall,
 }
@@ -316,6 +317,8 @@ impl Machine {
             PrimDispatch::Integer(op)
         } else if let Some(op) = prims_mem::MemOp::classify(name) {
             PrimDispatch::Mem(op)
+        } else if let Some((op, narrow)) = prims_num::NumOp::classify(name) {
+            PrimDispatch::Num(op, narrow)
         } else if prims::ordinary_name(name).is_some() || crate::ccall::parse(name).is_none() {
             PrimDispatch::Ordinary(0)
         } else {

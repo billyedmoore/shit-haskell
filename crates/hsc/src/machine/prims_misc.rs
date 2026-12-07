@@ -44,13 +44,11 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         "tagToEnum#" => {
             // Bool, as the library uses it: the answer is the constructor for the number.
             let Some(n) = force_arg(m, 0).map(|v| m.heap_get(v, 1) as i64) else { return Some(0) };
-            let name = if n != 0 { "GHC.Types.True" } else { "GHC.Types.False" };
-            con_value(m, name, 0, &[])
+            super::prims::bool_value(n != 0)
         }
         "dataToTag#" => {
             let Some(v) = force_arg(m, 0) else { return Some(0) };
-            let name = m.con_name(v).to_string();
-            let tag = crate::interp::prims::con_tag(&name);
+            let tag = crate::interp::prims::con_tag(m.con_name(v));
             int_value(m, tag)
         }
         "makeStablePtr#" => {

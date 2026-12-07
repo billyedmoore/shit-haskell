@@ -31,6 +31,39 @@ pub(super) fn cached_int(n: i64) -> Option<Word> {
     }
 }
 
+/// Static immutable `IS` (`Integer`) cells for `-16..=255`, each pointing to the corresponding
+/// static `SMALL_INTS` cell (both outside the GC semispaces).
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct StaticIS {
+    header: Word,
+    field: *const [Word; 2],
+}
+// SAFETY: `StaticIS` is immutable and only references process-lived `SMALL_INTS` cells.
+unsafe impl Sync for StaticIS {}
+
+static SMALL_IS: [StaticIS; SMALL_INT_COUNT] = {
+    let mut cells = [StaticIS { header: 0, field: std::ptr::null() }; SMALL_INT_COUNT];
+    let mut i = 0;
+    while i < SMALL_INT_COUNT {
+        cells[i] = StaticIS {
+            header: heap::header(kind::CON, 1, CON_IS),
+            field: &SMALL_INTS[i] as *const [Word; 2],
+        };
+        i += 1;
+    }
+    cells
+};
+
+#[inline(always)]
+pub(super) fn cached_is(n: i64) -> Option<Word> {
+    if (SMALL_INT_MIN..=SMALL_INT_MAX).contains(&n) {
+        Some((&SMALL_IS[(n - SMALL_INT_MIN) as usize] as *const StaticIS) as Word)
+    } else {
+        None
+    }
+}
+
 /// An immutable `Int#` object, reusing a static cell for a small value.
 #[inline]
 pub fn int_value(m: &mut Machine, n: i64) -> Word {
@@ -128,25 +161,26 @@ fn run_module(m: &mut Machine, module: u8, name: &str, nargs: usize) -> Option<W
 
 /// How a C call primitive runs, found by its first call: the name is parsed and the C function
 /// looked up (dlsym) once, not at each call.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub enum CPlan {
     Unknown,
     /// A safe call of this C function (other threads run meanwhile).
-    Safe(std::rc::Rc<CCall>, usize),
+    Safe(CCall, usize),
     /// The runtime's own version of the function.
-    Own(std::rc::Rc<CCall>),
+    Own(CCall),
     /// An address import's address.
     Addr(u64),
     /// An unsafe call of this C function.
-    Generic(std::rc::Rc<CCall>, usize),
+    Generic(CCall, usize),
     /// A `foreign import ccall "dynamic"` call through a `FunPtr` in argument 0.
-    Dynamic(std::rc::Rc<CCall>),
+    Dynamic(CCall),
 }
 
+#[derive(Clone, Copy)]
 pub struct CCall {
-    sig: String,
+    sig: &'static str,
     ret: char,
-    sym: String,
+    sym: &'static str,
     safe: bool,
     interruptible: bool,
 }
@@ -157,17 +191,17 @@ pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
     if m.ccall_plans.is_empty() {
         m.ccall_plans.resize(m.prog.nprims, CPlan::Unknown);
     }
-    match m.ccall_plans[id].clone() {
+    match m.ccall_plans[id] {
         CPlan::Dynamic(c) => {
-            return super::prims_ffi::generic_dynamic(m, &c.sig, c.ret, c.safe, c.interruptible).unwrap_or(0);
+            return super::prims_ffi::generic_dynamic(m, c.sig, c.ret, c.safe, c.interruptible).unwrap_or(0);
         }
         CPlan::Safe(c, f) => {
-            return super::prims_ffi::generic_call(m, f as *mut std::ffi::c_void, &c.sig, c.ret, true, c.interruptible).unwrap_or(0);
+            return super::prims_ffi::generic_call(m, f as *mut std::ffi::c_void, c.sig, c.ret, true, c.interruptible).unwrap_or(0);
         }
-        CPlan::Generic(c, f) => return super::prims_ffi::generic(m, f as *mut std::ffi::c_void, &c.sig, c.ret, c.safe).unwrap_or(0),
+        CPlan::Generic(c, f) => return super::prims_ffi::generic(m, f as *mut std::ffi::c_void, c.sig, c.ret, c.safe).unwrap_or(0),
         CPlan::Addr(a) => return super::prims_ffi::address_value(m, a),
         CPlan::Own(c) => {
-            if let Some(r) = super::prims_ffi::run(m, &c.sym, nargs) {
+            if let Some(r) = super::prims_ffi::run(m, c.sym, nargs) {
                 return r;
             }
             if std::mem::take(&mut m.prim_failed) {
@@ -179,39 +213,39 @@ pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
     // The first call (or an own version that declined): as `run`, recording what ran.
     let name = m.prog.prim_name(id);
     let Some((sig, ret, sym)) = crate::ccall::parse(name) else { return run(m, name, nargs) };
-    let c = std::rc::Rc::new(CCall {
-        sig: sig.to_string(),
+    let c = CCall {
+        sig,
         ret,
-        sym: sym.to_string(),
-        safe: crate::ccall::is_safe(&name),
-        interruptible: crate::ccall::is_interruptible(&name),
-    });
+        sym,
+        safe: crate::ccall::is_safe(name),
+        interruptible: crate::ccall::is_interruptible(name),
+    };
     if c.sym == "dynamic" {
-        m.ccall_plans[id] = CPlan::Dynamic(c.clone());
-        return super::prims_ffi::generic_dynamic(m, &c.sig, c.ret, c.safe, c.interruptible).unwrap_or(0);
+        m.ccall_plans[id] = CPlan::Dynamic(c);
+        return super::prims_ffi::generic_dynamic(m, c.sig, c.ret, c.safe, c.interruptible).unwrap_or(0);
     }
     if c.safe {
-        if let Some(f) = crate::ccall::resolve(&name) {
-            m.ccall_plans[id] = CPlan::Safe(c.clone(), f as usize);
-            return super::prims_ffi::generic_call(m, f, &c.sig, c.ret, true, c.interruptible).unwrap_or(0);
+        if let Some(f) = crate::ccall::resolve(name) {
+            m.ccall_plans[id] = CPlan::Safe(c, f as usize);
+            return super::prims_ffi::generic_call(m, f, c.sig, c.ret, true, c.interruptible).unwrap_or(0);
         }
     }
-    if let Some(r) = super::prims_ffi::run(m, &c.sym, nargs) {
+    if let Some(r) = super::prims_ffi::run(m, c.sym, nargs) {
         m.ccall_plans[id] = CPlan::Own(c);
         return r;
     }
     if std::mem::take(&mut m.prim_failed) {
         return 0;
     }
-    if let Some(a) = crate::ccall::address_import(&name) {
+    if let Some(a) = crate::ccall::address_import(name) {
         m.ccall_plans[id] = CPlan::Addr(a);
         return super::prims_ffi::address_value(m, a);
     }
-    if let Some(f) = crate::ccall::resolve(&name) {
-        m.ccall_plans[id] = CPlan::Generic(c.clone(), f as usize);
-        return super::prims_ffi::generic(m, f, &c.sig, c.ret, c.safe).unwrap_or(0);
+    if let Some(f) = crate::ccall::resolve(name) {
+        m.ccall_plans[id] = CPlan::Generic(c, f as usize);
+        return super::prims_ffi::generic(m, f, c.sig, c.ret, c.safe).unwrap_or(0);
     }
-    run(m, &c.sym, nargs)
+    run(m, c.sym, nargs)
 }
 
 /// Runs a primitive operation on the arguments in the record. Answers the result object, or 0 with
@@ -286,6 +320,9 @@ fn finish_ordinary(m: &mut Machine, name: &str, nargs: usize) -> Word {
             // Int64#, Word64# and the sized Int/Word operations: the base operation, narrowed.
             Some((base, narrow)) => {
                 let r = run(m, base, nargs);
+                if r == 0 {
+                    return 0;
+                }
                 match narrow {
                     None => r,
                     Some(n) => {
@@ -467,10 +504,21 @@ pub fn con_value(m: &mut Machine, name: &str, arity: usize, fields: &[Word]) -> 
     p
 }
 
+/// Static immutable null `Addr#` cell (base = 0, offset = 0).
+static STATIC_NULL_ADDR: [Word; 3] = [heap::header(kind::ADDR, 2, 0), 0, 0];
+
+#[inline(always)]
+pub(super) fn static_null_addr() -> Word {
+    STATIC_NULL_ADDR.as_ptr() as Word
+}
+
 /// An `Integer` object: `IS` for a machine word, else `IP`/`IN` with a byte array of its magnitude.
 pub fn integer_value(m: &mut Machine, b: BigInt) -> Word {
     match b.to_i64() {
         Some(i) => {
+            if let Some(p) = cached_is(i) {
+                return p;
+            }
             m.reserve(4);
             let iv = int_value(m, i);
             con1_id(m, CON_IS, iv)
@@ -527,7 +575,7 @@ mod dispatch_tests {
 
 #[cfg(test)]
 mod small_int_tests {
-    use super::{cached_int, SMALL_INTS, SMALL_INT_MAX, SMALL_INT_MIN};
+    use super::{cached_int, cached_is, CON_IS, SMALL_INTS, SMALL_INT_MAX, SMALL_INT_MIN};
     use crate::machine::{gc, heap::{self, kind, Heap, Word}};
 
     #[test]
@@ -540,9 +588,18 @@ mod small_int_tests {
             let cell = unsafe { std::slice::from_raw_parts(p as *const Word, 2) };
             assert_eq!(cell[0], heap::header(kind::INT, 1, 0));
             assert_eq!(cell[1], n as Word);
+
+            let is_p = cached_is(n).unwrap();
+            assert_eq!(Some(is_p), cached_is(n));
+            assert_eq!(is_p % std::mem::align_of::<Word>() as Word, 0);
+            // SAFETY: cached_is returns a process-lived static cell of two aligned words.
+            let is_cell = unsafe { std::slice::from_raw_parts(is_p as *const Word, 2) };
+            assert_eq!(is_cell[0], heap::header(kind::CON, 1, CON_IS));
+            assert_eq!(is_cell[1], p);
         }
         for n in [i64::MIN, SMALL_INT_MIN - 1, SMALL_INT_MAX + 1, i64::MAX] {
             assert_eq!(cached_int(n), None);
+            assert_eq!(cached_is(n), None);
         }
     }
 
@@ -550,15 +607,22 @@ mod small_int_tests {
     fn cached_cells_survive_direct_and_indirect_gc_roots() {
         let mut heap = Heap::new(64);
         let cached = cached_int(7).unwrap();
+        let cached_integer = cached_is(7).unwrap();
         let before = SMALL_INTS[(7 - SMALL_INT_MIN) as usize];
         let object = heap.try_alloc(2, heap::header(kind::CON, 1, 0)).unwrap();
         heap.set_word(object, 1, cached);
-        let mut roots = [cached, object];
+        let obj2 = heap.try_alloc(2, heap::header(kind::CON, 1, 0)).unwrap();
+        heap.set_word(obj2, 1, cached_integer);
+        let mut roots = [cached, cached_integer, object, obj2];
         gc::collect(&mut heap, &mut roots, 0);
         assert_eq!(roots[0], cached);
-        assert_ne!(roots[1], object);
-        assert_eq!(heap.word(roots[1], 1), cached);
+        assert_eq!(roots[1], cached_integer);
+        assert_ne!(roots[2], object);
+        assert_ne!(roots[3], obj2);
+        assert_eq!(heap.word(roots[2], 1), cached);
+        assert_eq!(heap.word(roots[3], 1), cached_integer);
         assert!(!heap.contains(cached));
+        assert!(!heap.contains(cached_integer));
         assert_eq!(SMALL_INTS[(7 - SMALL_INT_MIN) as usize], before);
     }
 }

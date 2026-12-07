@@ -1150,8 +1150,19 @@ impl Ctx {
         } else {
             let k = m.prim_nargs;
             self.args_len = k;
-            if k > 0 {
-                self.args[..k].copy_from_slice(&m.args[..k]);
+            match k {
+                0 => {}
+                1 => self.args[0] = m.args[0],
+                2 => {
+                    self.args[0] = m.args[0];
+                    self.args[1] = m.args[1];
+                }
+                3 => {
+                    self.args[0] = m.args[0];
+                    self.args[1] = m.args[1];
+                    self.args[2] = m.args[2];
+                }
+                _ => self.args[..k].copy_from_slice(&m.args[..k]),
             }
         }
         if !m.stm_log.is_empty() {
@@ -1177,8 +1188,19 @@ impl Ctx {
         m.tid = tid;
         let k = self.args_len;
         m.prim_nargs = k;
-        if k > 0 {
-            m.args[..k].copy_from_slice(&self.args[..k]);
+        match k {
+            0 => {}
+            1 => m.args[0] = self.args[0],
+            2 => {
+                m.args[0] = self.args[0];
+                m.args[1] = self.args[1];
+            }
+            3 => {
+                m.args[0] = self.args[0];
+                m.args[1] = self.args[1];
+                m.args[2] = self.args[2];
+            }
+            _ => m.args[..k].copy_from_slice(&self.args[..k]),
         }
         if !self.saved_args.is_empty() {
             std::mem::swap(&mut m.saved_args, &mut self.saved_args);

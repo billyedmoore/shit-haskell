@@ -345,6 +345,25 @@ pub extern "C" fn hsc_yield(mp: *mut Machine) -> u64 {
     super::conc::safe_point(mp) as u64
 }
 
+/// Clears the active primitive argument slots without emitting a `memset` call for small arities.
+#[inline(always)]
+fn clear_args(args: &mut [Word; ARG_SLOTS], nargs: usize) {
+    match nargs {
+        0 => {}
+        1 => args[0] = 0,
+        2 => {
+            args[0] = 0;
+            args[1] = 0;
+        }
+        3 => {
+            args[0] = 0;
+            args[1] = 0;
+            args[2] = 0;
+        }
+        _ => args[..nargs].fill(0),
+    }
+}
+
 /// A primitive operation: `id` names it in the program's table; its arguments are in the record.
 /// Returns the result, or 0 with the exception raised in `exc`.
 #[no_mangle]
@@ -363,7 +382,7 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
         // SAFETY: machine is valid for the running thread.
         unsafe {
             let m = &mut *mp;
-            m.args[..nargs].fill(0);
+            clear_args(&mut m.args, nargs);
             m.prim_nargs = prev_nargs;
         }
         return 0;
@@ -376,22 +395,22 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
         d => d,
     };
     let r = match dispatch {
+        // Fast-path ops manage their own exact allocation/reservation and always return WHNF (or 0).
         super::PrimDispatch::Conc(op) => {
             let r = op.run_fast(mp);
             // SAFETY: re-derive after possible coroutine switch.
             unsafe {
                 let m = &mut *mp;
-                m.args[..nargs].fill(0);
+                clear_args(&mut m.args, nargs);
                 m.prim_nargs = prev_nargs;
             }
             return r;
         }
-        // Fast-path ops manage their own exact allocation/reservation and always return WHNF (or 0).
         super::PrimDispatch::Int(op) => {
             let r = op.run(m);
             unsafe {
                 let m = &mut *mp;
-                m.args[..nargs].fill(0);
+                clear_args(&mut m.args, nargs);
                 m.prim_nargs = prev_nargs;
             }
             return r;
@@ -400,7 +419,7 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
             let r = op.run(m);
             unsafe {
                 let m = &mut *mp;
-                m.args[..nargs].fill(0);
+                clear_args(&mut m.args, nargs);
                 m.prim_nargs = prev_nargs;
             }
             return r;
@@ -409,7 +428,16 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
             let r = op.run(m);
             unsafe {
                 let m = &mut *mp;
-                m.args[..nargs].fill(0);
+                clear_args(&mut m.args, nargs);
+                m.prim_nargs = prev_nargs;
+            }
+            return r;
+        }
+        super::PrimDispatch::Num(op, narrow) => {
+            let r = op.run(narrow, m);
+            unsafe {
+                let m = &mut *mp;
+                clear_args(&mut m.args, nargs);
                 m.prim_nargs = prev_nargs;
             }
             return r;
@@ -429,7 +457,7 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
     };
     // SAFETY: re-derive in case the primitive switched coroutines.
     let m = unsafe { &mut *mp };
-    m.args[..nargs].fill(0);
+    clear_args(&mut m.args, nargs);
     m.prim_nargs = prev_nargs;
     // Generated code takes a primitive's result as a value: a thunk (a result that is a variable of
     // the program, not yet evaluated) is evaluated here first.
@@ -439,8 +467,8 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
     r
 }
 
-/// The words a primitive may allocate without a collection (see `hsc_prim`).
-const PRIM_SLACK: usize = 16384;
+/// The words an ordinary or C-call primitive may allocate without its own `reserve` (see `hsc_prim`).
+const PRIM_SLACK: usize = 1024;
 
 /// Application to a value that is not a function of the right arity: the slow path. Returns the
 /// action for the caller: 1 enter `m.code`, 2 return `m.r1`, 3 apply again to `m.nargs`, 4 raise.
@@ -574,7 +602,7 @@ pub extern "C" fn hsc_fail(m: *mut Machine, ptr: *const u8, len: u64) {
     // SAFETY: generated code passes the machine record and the message's bytes.
     let m = unsafe { &mut *m };
     let text = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    let msg = String::from_utf8_lossy(text).into_owned();
+    let msg = String::from_utf8_lossy(text);
     m.exc = m.error_value(&msg);
 }
 
@@ -583,7 +611,7 @@ pub extern "C" fn hsc_fail(m: *mut Machine, ptr: *const u8, len: u64) {
 pub extern "C" fn hsc_lit_matches(m: *mut Machine, scrut: Word, ptr: *const u8, len: u64, kind_: u64) -> i32 {
     // SAFETY: generated code passes the machine record and the pattern's text.
     let m = unsafe { &mut *m };
-    let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len as usize) }).into_owned();
+    let text = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(ptr, len as usize) });
     m.literal_matches(scrut, &text, kind_) as i32
 }
 
@@ -605,7 +633,7 @@ pub extern "C" fn hsc_mk_literal(m: *mut Machine, ptr: *const u8, len: u64, kind
     if kind_ == 3 {
         return super::prims::addr_literal(m, bytes);
     }
-    let text = String::from_utf8_lossy(bytes).into_owned();
+    let text = String::from_utf8_lossy(bytes);
     super::prims::literal(m, &text, kind_)
 }
 

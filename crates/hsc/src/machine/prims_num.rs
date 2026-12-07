@@ -46,6 +46,25 @@ fn bool_int(m: &mut Machine, b: bool) -> Word {
     int_value(m, b as i64)
 }
 
+/// Fast `Int#` argument with inline WHNF check.
+#[inline(always)]
+fn i_fast(m: &mut Machine, k: usize) -> Option<i64> {
+    let mut v = m.args[k];
+    if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+        v = force_arg(m, k)?;
+    }
+    Some(m.heap_get(v, 1) as i64)
+}
+
+#[inline(always)]
+fn d_fast(m: &mut Machine, k: usize) -> Option<f64> {
+    let mut v = m.args[k];
+    if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+        v = force_arg(m, k)?;
+    }
+    Some(f64::from_bits(m.heap_get(v, 1)))
+}
+
 /// Common binary Int operations, classified once under program-local primitive IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntOp { Add, Sub, Mul, Eq, Ne, Lt, Le, Gt, Ge }
@@ -60,6 +79,7 @@ impl IntOp {
         })
     }
 
+    #[inline(always)]
     fn eval(self, a: i64, b: i64) -> i64 {
         match self {
             Self::Add => a.wrapping_add(b), Self::Sub => a.wrapping_sub(b),
@@ -70,11 +90,417 @@ impl IntOp {
         }
     }
 
+    #[inline]
     pub(super) fn run(self, m: &mut Machine) -> Word {
         m.prim_failed = false;
         // Preserve the ordinary path's evaluation order, including forcing both arguments.
-        let (Some(a), Some(b)) = (i(m, 0), i(m, 1)) else { return 0 };
+        let (Some(a), Some(b)) = (i_fast(m, 0), i_fast(m, 1)) else { return 0 };
         int_value(m, self.eval(a, b))
+    }
+}
+
+/// Optional width narrowing applied to a `NumOp` result (for sized `Int8#`..`Word32#` primops).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Narrow {
+    None,
+    I8,
+    I16,
+    I32,
+    U8,
+    U16,
+    U32,
+}
+
+impl Narrow {
+    pub(crate) fn from_name(n: Option<&str>) -> Self {
+        match n {
+            None => Self::None,
+            Some("narrow8Int#") => Self::I8,
+            Some("narrow16Int#") => Self::I16,
+            Some("narrow32Int#") => Self::I32,
+            Some("narrow8Word#") => Self::U8,
+            Some("narrow16Word#") => Self::U16,
+            Some(_) => Self::U32,
+        }
+    }
+
+    #[inline(always)]
+    fn apply(self, v: i64) -> i64 {
+        match self {
+            Self::None => v,
+            Self::I8 => v as i8 as i64,
+            Self::I16 => v as i16 as i64,
+            Self::I32 => v as i32 as i64,
+            Self::U8 => v as u8 as i64,
+            Self::U16 => v as u16 as i64,
+            Self::U32 => v as u32 as i64,
+        }
+    }
+}
+
+/// Pre-classified hot scalar/numeric/control primitives dispatched directly from `hsc_prim`
+/// without `PRIM_SLACK`, string matching, or recursive alias resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NumOp {
+    // Int# (used directly or as the base of sized Int8/16/32/64 aliases)
+    AddInt,
+    SubInt,
+    MulInt,
+    QuotInt,
+    RemInt,
+    AndInt,
+    OrInt,
+    XorInt,
+    EqInt,
+    NeInt,
+    LtInt,
+    LeInt,
+    GtInt,
+    GeInt,
+    ShiftLInt,
+    ShiftRAInt,
+    ShiftRLInt,
+    NegateInt,
+    NotInt,
+    Identity,
+    Chr,
+    // Word#
+    AddWord,
+    SubWord,
+    MulWord,
+    QuotWord,
+    RemWord,
+    AndWord,
+    OrWord,
+    XorWord,
+    EqWord,
+    NeWord,
+    LtWord,
+    LeWord,
+    GtWord,
+    GeWord,
+    ShiftLWord,
+    ShiftRLWord,
+    NotWord,
+    PopCnt,
+    Clz,
+    Ctz,
+    ByteSwap,
+    // Char#
+    EqChar,
+    NeChar,
+    LtChar,
+    LeChar,
+    GtChar,
+    GeChar,
+    // Double#
+    AddD,
+    SubD,
+    MulD,
+    DivD,
+    EqD,
+    NeD,
+    LtD,
+    LeD,
+    GtD,
+    GeD,
+    NegD,
+    AbsD,
+    SqrtD,
+    Int2Double,
+    Word2Double,
+    Double2Int,
+    // Hot zero-alloc misc ops
+    TagToEnum,
+    DataToTag,
+    PtrEq,
+    NoOpUnit,
+    UnsafeCoerce,
+}
+
+impl NumOp {
+    /// Classifies a base primitive name (including `sized_alias` targets and narrowing conversions).
+    pub(super) fn classify(name: &str) -> Option<(Self, Narrow)> {
+        if let Some(op) = Self::classify_base(name) {
+            return Some((op, Narrow::None));
+        }
+        // Narrowing and identity conversions directly in `NumOp`.
+        let narrow = match name {
+            "intToInt8#" | "word8ToInt8#" | "int8ToInt8#" | "narrow8Int#" => Some(Narrow::I8),
+            "intToInt16#" | "word16ToInt16#" | "int16ToInt16#" | "narrow16Int#" => Some(Narrow::I16),
+            "intToInt32#" | "word32ToInt32#" | "int32ToInt32#" | "narrow32Int#" => Some(Narrow::I32),
+            "wordToWord8#" | "int8ToWord8#" | "word8ToWord8#" | "narrow8Word#" => Some(Narrow::U8),
+            "wordToWord16#" | "int16ToWord16#" | "word16ToWord16#" | "narrow16Word#" => Some(Narrow::U16),
+            "wordToWord32#" | "int32ToWord32#" | "word32ToWord32#" | "narrow32Word#" => Some(Narrow::U32),
+            "wordToWord64#" | "word64ToWord#" | "int64ToWord64#" | "word64ToInt64#" | "intToInt64#"
+            | "int64ToInt#" | "word8ToWord#" | "word16ToWord#" | "word32ToWord#" | "int8ToInt#"
+            | "int16ToInt#" | "int32ToInt#" | "word8ToInt#" | "word16ToInt#" | "word32ToInt#"
+            | "word64ToInt#" | "int64ToWord#" | "word64ToWord64#" | "int64ToInt64#" => Some(Narrow::None),
+            _ => None,
+        };
+        if let Some(n) = narrow {
+            return Some((Self::Identity, n));
+        }
+        // Sized `Int8/16/32/64` and `Word8/16/32/64` aliases.
+        if let Some((base, n)) = crate::interp::prims_ghc::sized_alias(name) {
+            if let Some(op) = Self::classify_base(base) {
+                return Some((op, Narrow::from_name(n)));
+            }
+        }
+        None
+    }
+
+    fn classify_base(name: &str) -> Option<Self> {
+        Some(match name {
+            "+#" => Self::AddInt,
+            "-#" => Self::SubInt,
+            "*#" => Self::MulInt,
+            "quotInt#" => Self::QuotInt,
+            "remInt#" => Self::RemInt,
+            "andI#" => Self::AndInt,
+            "orI#" => Self::OrInt,
+            "xorI#" => Self::XorInt,
+            "==#" => Self::EqInt,
+            "/=#" => Self::NeInt,
+            "<#" => Self::LtInt,
+            "<=#" => Self::LeInt,
+            ">#" => Self::GtInt,
+            ">=#" => Self::GeInt,
+            "uncheckedIShiftL#" => Self::ShiftLInt,
+            "uncheckedIShiftRA#" => Self::ShiftRAInt,
+            "uncheckedIShiftRL#" => Self::ShiftRLInt,
+            "negateInt#" => Self::NegateInt,
+            "notI#" | "not#" => Self::NotInt,
+            "int2Word#" | "word2Int#" | "ord#" => Self::Identity,
+            "chr#" => Self::Chr,
+            "plusWord#" => Self::AddWord,
+            "minusWord#" => Self::SubWord,
+            "timesWord#" => Self::MulWord,
+            "quotWord#" => Self::QuotWord,
+            "remWord#" => Self::RemWord,
+            "and#" => Self::AndWord,
+            "or#" => Self::OrWord,
+            "xor#" => Self::XorWord,
+            "eqWord#" => Self::EqWord,
+            "neWord#" => Self::NeWord,
+            "ltWord#" => Self::LtWord,
+            "leWord#" => Self::LeWord,
+            "gtWord#" => Self::GtWord,
+            "geWord#" => Self::GeWord,
+            "uncheckedShiftL#" => Self::ShiftLWord,
+            "uncheckedShiftRL#" => Self::ShiftRLWord,
+            "not#w" => Self::NotWord,
+            "popCnt#" | "popCnt64#" => Self::PopCnt,
+            "clz#" | "clz64#" => Self::Clz,
+            "ctz#" | "ctz64#" => Self::Ctz,
+            "byteSwap#" | "byteSwap64#" => Self::ByteSwap,
+            "eqChar#" => Self::EqChar,
+            "neChar#" => Self::NeChar,
+            "ltChar#" => Self::LtChar,
+            "leChar#" => Self::LeChar,
+            "gtChar#" => Self::GtChar,
+            "geChar#" => Self::GeChar,
+            "+##" => Self::AddD,
+            "-##" => Self::SubD,
+            "*##" => Self::MulD,
+            "/##" => Self::DivD,
+            "==##" => Self::EqD,
+            "/=##" => Self::NeD,
+            "<##" => Self::LtD,
+            "<=##" => Self::LeD,
+            ">##" => Self::GtD,
+            ">=##" => Self::GeD,
+            "negateDouble#" => Self::NegD,
+            "fabsDouble#" => Self::AbsD,
+            "sqrtDouble#" => Self::SqrtD,
+            "int2Double#" => Self::Int2Double,
+            "word2Double#" => Self::Word2Double,
+            "double2Int#" => Self::Double2Int,
+            "tagToEnum#" => Self::TagToEnum,
+            "dataToTag#" => Self::DataToTag,
+            "reallyUnsafePtrEquality#" | "reallyUnsafePtrEquality" | "unsafePtrEquality#" => Self::PtrEq,
+            "noDuplicate#" | "touch#" | "realWorld#" | "proxy#" | "void#" | "labelThread#" => Self::NoOpUnit,
+            "unsafeCoerce" | "unsafeCoerce#" | "coerce" | "lazy" | "oneShot" | "inline" | "noinline" => {
+                Self::UnsafeCoerce
+            }
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    pub(super) fn run(self, narrow: Narrow, m: &mut Machine) -> Word {
+        m.prim_failed = false;
+        match self {
+            Self::AddInt | Self::SubInt | Self::MulInt | Self::QuotInt | Self::RemInt
+            | Self::AndInt | Self::OrInt | Self::XorInt
+            | Self::EqInt | Self::NeInt | Self::LtInt | Self::LeInt | Self::GtInt | Self::GeInt
+            | Self::ShiftLInt | Self::ShiftRAInt | Self::ShiftRLInt => {
+                let (Some(a), Some(b)) = (i_fast(m, 0), i_fast(m, 1)) else { return 0 };
+                let r = match self {
+                    Self::AddInt => a.wrapping_add(b),
+                    Self::SubInt => a.wrapping_sub(b),
+                    Self::MulInt => a.wrapping_mul(b),
+                    Self::QuotInt => {
+                        if b == 0 {
+                            return 0;
+                        }
+                        a.wrapping_div(b)
+                    }
+                    Self::RemInt => {
+                        if b == 0 {
+                            return 0;
+                        }
+                        a.wrapping_rem(b)
+                    }
+                    Self::AndInt => a & b,
+                    Self::OrInt => a | b,
+                    Self::XorInt => a ^ b,
+                    Self::EqInt => (a == b) as i64,
+                    Self::NeInt => (a != b) as i64,
+                    Self::LtInt => (a < b) as i64,
+                    Self::LeInt => (a <= b) as i64,
+                    Self::GtInt => (a > b) as i64,
+                    Self::GeInt => (a >= b) as i64,
+                    Self::ShiftLInt => a.wrapping_shl(b as u32),
+                    Self::ShiftRAInt => a.wrapping_shr(b as u32),
+                    _ => ((a as u64).wrapping_shr(b as u32)) as i64,
+                };
+                int_value(m, narrow.apply(r))
+            }
+            Self::AddWord | Self::SubWord | Self::MulWord | Self::QuotWord | Self::RemWord
+            | Self::AndWord | Self::OrWord | Self::XorWord
+            | Self::EqWord | Self::NeWord | Self::LtWord | Self::LeWord | Self::GtWord | Self::GeWord
+            | Self::ShiftLWord | Self::ShiftRLWord => {
+                let (Some(a), Some(b)) = (i_fast(m, 0), i_fast(m, 1)) else { return 0 };
+                let (a, b) = (a as u64, b as u64);
+                let r = match self {
+                    Self::AddWord => a.wrapping_add(b) as i64,
+                    Self::SubWord => a.wrapping_sub(b) as i64,
+                    Self::MulWord => a.wrapping_mul(b) as i64,
+                    Self::QuotWord => {
+                        if b == 0 {
+                            return 0;
+                        }
+                        (a / b) as i64
+                    }
+                    Self::RemWord => {
+                        if b == 0 {
+                            return 0;
+                        }
+                        (a % b) as i64
+                    }
+                    Self::AndWord => (a & b) as i64,
+                    Self::OrWord => (a | b) as i64,
+                    Self::XorWord => (a ^ b) as i64,
+                    Self::EqWord => (a == b) as i64,
+                    Self::NeWord => (a != b) as i64,
+                    Self::LtWord => (a < b) as i64,
+                    Self::LeWord => (a <= b) as i64,
+                    Self::GtWord => (a > b) as i64,
+                    Self::GeWord => (a >= b) as i64,
+                    Self::ShiftLWord => a.wrapping_shl(b as u32) as i64,
+                    _ => a.wrapping_shr(b as u32) as i64,
+                };
+                int_value(m, narrow.apply(r))
+            }
+            Self::NegateInt | Self::NotInt | Self::Identity | Self::NotWord
+            | Self::PopCnt | Self::Clz | Self::Ctz | Self::ByteSwap => {
+                let Some(a) = i_fast(m, 0) else { return 0 };
+                let r = match self {
+                    Self::NegateInt => a.wrapping_neg(),
+                    Self::NotInt | Self::NotWord => !a,
+                    Self::Identity => a,
+                    Self::PopCnt => (a as u64).count_ones() as i64,
+                    Self::Clz => (a as u64).leading_zeros() as i64,
+                    Self::Ctz => (a as u64).trailing_zeros() as i64,
+                    _ => (a as u64).swap_bytes() as i64,
+                };
+                int_value(m, narrow.apply(r))
+            }
+            Self::Chr => {
+                let Some(a) = i_fast(m, 0) else { return 0 };
+                super::prims::char_code_value(m, a as u32)
+            }
+            Self::EqChar | Self::NeChar | Self::LtChar | Self::LeChar | Self::GtChar | Self::GeChar => {
+                let (Some(a), Some(b)) = (i_fast(m, 0), i_fast(m, 1)) else { return 0 };
+                let (a, b) = (a as u32, b as u32);
+                let t = match self {
+                    Self::EqChar => a == b,
+                    Self::NeChar => a != b,
+                    Self::LtChar => a < b,
+                    Self::LeChar => a <= b,
+                    Self::GtChar => a > b,
+                    _ => a >= b,
+                };
+                int_value(m, t as i64)
+            }
+            Self::AddD | Self::SubD | Self::MulD | Self::DivD => {
+                let (Some(a), Some(b)) = (d_fast(m, 0), d_fast(m, 1)) else { return 0 };
+                let x = match self {
+                    Self::AddD => a + b,
+                    Self::SubD => a - b,
+                    Self::MulD => a * b,
+                    _ => a / b,
+                };
+                double_value(m, x)
+            }
+            Self::EqD | Self::NeD | Self::LtD | Self::LeD | Self::GtD | Self::GeD => {
+                let (Some(a), Some(b)) = (d_fast(m, 0), d_fast(m, 1)) else { return 0 };
+                let t = match self {
+                    Self::EqD => a == b,
+                    Self::NeD => a != b,
+                    Self::LtD => a < b,
+                    Self::LeD => a <= b,
+                    Self::GtD => a > b,
+                    _ => a >= b,
+                };
+                int_value(m, t as i64)
+            }
+            Self::NegD | Self::AbsD | Self::SqrtD => {
+                let Some(x) = d_fast(m, 0) else { return 0 };
+                let r = match self {
+                    Self::NegD => -x,
+                    Self::AbsD => x.abs(),
+                    _ => x.sqrt(),
+                };
+                double_value(m, r)
+            }
+            Self::Int2Double => {
+                let Some(a) = i_fast(m, 0) else { return 0 };
+                double_value(m, a as f64)
+            }
+            Self::Word2Double => {
+                let Some(a) = i_fast(m, 0) else { return 0 };
+                double_value(m, (a as u64) as f64)
+            }
+            Self::Double2Int => {
+                let Some(x) = d_fast(m, 0) else { return 0 };
+                int_value(m, x as i64)
+            }
+            Self::TagToEnum => {
+                let Some(n) = i_fast(m, 0) else { return 0 };
+                super::prims::bool_value(n != 0)
+            }
+            Self::DataToTag => {
+                let mut v = m.args[0];
+                if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+                    let Some(fv) = force_arg(m, 0) else { return 0 };
+                    v = fv;
+                }
+                let tag = crate::interp::prims::con_tag(m.con_name(v));
+                int_value(m, tag)
+            }
+            Self::PtrEq => int_value(m, (m.args[0] == m.args[1]) as i64),
+            Self::NoOpUnit => super::prims_mem::unit(m),
+            Self::UnsafeCoerce => {
+                let v = m.args[0];
+                if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+                    force_arg(m, 0).unwrap_or(0)
+                } else {
+                    v
+                }
+            }
+        }
     }
 }
 

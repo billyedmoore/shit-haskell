@@ -60,23 +60,88 @@ pub(crate) enum MemOp {
     NewMutVar,
     ReadMutVar,
     WriteMutVar,
+    AtomicSwapMutVar,
     NewArray,
     ReadArray,
     WriteArray,
     IndexArray,
+    CopyArray,
+    CloneArray,
+    CloneMutableArray,
+    ShrinkSmallMutableArray,
     NewByteArray,
+    NewPinnedByteArray,
+    ResizeMutableByteArray,
+    ShrinkMutableByteArray,
+    SetByteArray,
+    CopyByteArray,
+    CopyByteArrayToAddr,
+    CopyAddrToByteArray,
+    CopyAddrToAddr,
+    CompareByteArrays,
+    ByteArrayContents,
+    NullAddr,
+    PlusAddr,
+    EqAddr,
+    NeAddr,
+    LtAddr,
+    LeAddr,
+    GtAddr,
+    GeAddr,
+    MinusAddr,
+    Addr2Int,
+    Int2Addr,
     IndexWord8Array,
     ReadWord8Array,
     WriteWord8Array,
+    IndexWord16Array,
+    ReadWord16Array,
+    WriteWord16Array,
+    IndexWord32Array,
+    ReadWord32Array,
+    WriteWord32Array,
+    IndexWordArray,
+    ReadWordArray,
+    WriteWordArray,
     IndexCharArray,
     ReadCharArray,
     WriteCharArray,
+    IndexWideCharArray,
+    ReadWideCharArray,
+    WriteWideCharArray,
     IndexIntArray,
     ReadIntArray,
     WriteIntArray,
+    IndexDoubleArray,
+    ReadDoubleArray,
+    WriteDoubleArray,
+    IndexWord8OffAddr,
+    ReadWord8OffAddr,
+    WriteWord8OffAddr,
+    IndexCharOffAddr,
+    ReadCharOffAddr,
+    WriteCharOffAddr,
+    IndexWord16OffAddr,
+    ReadWord16OffAddr,
+    WriteWord16OffAddr,
+    IndexIntOffAddr,
+    ReadIntOffAddr,
+    WriteIntOffAddr,
+    IndexWordOffAddr,
+    ReadWordOffAddr,
+    WriteWordOffAddr,
+    IndexWideCharOffAddr,
+    ReadWideCharOffAddr,
+    WriteWideCharOffAddr,
+    IndexAddrOffAddr,
+    ReadAddrOffAddr,
+    WriteAddrOffAddr,
     SizeofArray,
+    GetSizeofSmallMutableArray,
     SizeofByteArray,
+    GetSizeofMutableByteArray,
     UnsafeFreezeThaw,
+    Seq,
 }
 
 #[inline(always)]
@@ -95,31 +160,106 @@ fn int_arg_fast(m: &mut Machine, k: usize) -> Option<i64> {
     Some(m.heap_get(v, 1) as i64)
 }
 
+#[inline(always)]
+fn raw_addr_forced(m: &Machine, a: Word) -> *mut u8 {
+    if heap::kind_of(m.heap_get(a, 0)) != kind::ADDR {
+        return std::ptr::null_mut();
+    }
+    let (base, off) = (m.heap_get(a, 1), m.heap_get(a, 2) as i64);
+    if base == 0 { off as *mut u8 } else { (base as i64 + 8 + off) as *mut u8 }
+}
+
 impl MemOp {
     pub(super) fn classify(name: &str) -> Option<Self> {
+        let name = crate::interp::prims_ghc::small_alias(name).unwrap_or(name);
         Some(match name {
             "newMutVar#" => Self::NewMutVar,
             "readMutVar#" => Self::ReadMutVar,
             "writeMutVar#" => Self::WriteMutVar,
+            "atomicSwapMutVar#" => Self::AtomicSwapMutVar,
             "newArray#" => Self::NewArray,
             "readArray#" => Self::ReadArray,
             "writeArray#" => Self::WriteArray,
             "indexArray#" => Self::IndexArray,
+            "copyArray#" | "copyMutableArray#" => Self::CopyArray,
+            "cloneArray#" => Self::CloneArray,
+            "cloneMutableArray#" | "freezeArray#" | "thawArray#" => Self::CloneMutableArray,
+            "shrinkSmallMutableArray#" => Self::ShrinkSmallMutableArray,
             "newByteArray#" => Self::NewByteArray,
+            "newPinnedByteArray#" => Self::NewPinnedByteArray,
+            "resizeMutableByteArray#" => Self::ResizeMutableByteArray,
+            "shrinkMutableByteArray#" => Self::ShrinkMutableByteArray,
+            "setByteArray#" => Self::SetByteArray,
+            "copyByteArray#" | "copyMutableByteArray#" | "copyMutableByteArrayNonOverlapping#" => Self::CopyByteArray,
+            "copyByteArrayToAddr#" | "copyMutableByteArrayToAddr#" => Self::CopyByteArrayToAddr,
+            "copyAddrToByteArray#" => Self::CopyAddrToByteArray,
+            "copyAddrToAddr#" | "copyAddrToAddrNonOverlapping#" => Self::CopyAddrToAddr,
+            "compareByteArrays#" => Self::CompareByteArrays,
+            "byteArrayContents#" | "mutableByteArrayContents#" => Self::ByteArrayContents,
+            "nullAddr#" => Self::NullAddr,
+            "plusAddr#" => Self::PlusAddr,
+            "eqAddr#" => Self::EqAddr,
+            "neAddr#" => Self::NeAddr,
+            "ltAddr#" => Self::LtAddr,
+            "leAddr#" => Self::LeAddr,
+            "gtAddr#" => Self::GtAddr,
+            "geAddr#" => Self::GeAddr,
+            "minusAddr#" => Self::MinusAddr,
+            "addr2Int#" => Self::Addr2Int,
+            "int2Addr#" => Self::Int2Addr,
             "indexWord8Array#" => Self::IndexWord8Array,
             "readWord8Array#" => Self::ReadWord8Array,
             "writeWord8Array#" => Self::WriteWord8Array,
+            "indexWord16Array#" => Self::IndexWord16Array,
+            "readWord16Array#" => Self::ReadWord16Array,
+            "writeWord16Array#" => Self::WriteWord16Array,
+            "indexWord32Array#" => Self::IndexWord32Array,
+            "readWord32Array#" => Self::ReadWord32Array,
+            "writeWord32Array#" => Self::WriteWord32Array,
+            "indexWordArray#" | "indexWord64Array#" => Self::IndexWordArray,
+            "readWordArray#" | "readWord64Array#" => Self::ReadWordArray,
+            "writeWordArray#" | "writeWord64Array#" => Self::WriteWordArray,
             "indexCharArray#" => Self::IndexCharArray,
             "readCharArray#" => Self::ReadCharArray,
             "writeCharArray#" => Self::WriteCharArray,
-            "indexIntArray#" => Self::IndexIntArray,
-            "readIntArray#" => Self::ReadIntArray,
-            "writeIntArray#" => Self::WriteIntArray,
+            "indexWideCharArray#" => Self::IndexWideCharArray,
+            "readWideCharArray#" => Self::ReadWideCharArray,
+            "writeWideCharArray#" => Self::WriteWideCharArray,
+            "indexIntArray#" | "indexInt64Array#" => Self::IndexIntArray,
+            "readIntArray#" | "readInt64Array#" => Self::ReadIntArray,
+            "writeIntArray#" | "writeInt64Array#" => Self::WriteIntArray,
+            "indexDoubleArray#" => Self::IndexDoubleArray,
+            "readDoubleArray#" => Self::ReadDoubleArray,
+            "writeDoubleArray#" => Self::WriteDoubleArray,
+            "indexWord8OffAddr#" => Self::IndexWord8OffAddr,
+            "readWord8OffAddr#" => Self::ReadWord8OffAddr,
+            "writeWord8OffAddr#" => Self::WriteWord8OffAddr,
+            "indexCharOffAddr#" => Self::IndexCharOffAddr,
+            "readCharOffAddr#" => Self::ReadCharOffAddr,
+            "writeCharOffAddr#" => Self::WriteCharOffAddr,
+            "indexWord16OffAddr#" => Self::IndexWord16OffAddr,
+            "readWord16OffAddr#" => Self::ReadWord16OffAddr,
+            "writeWord16OffAddr#" => Self::WriteWord16OffAddr,
+            "indexIntOffAddr#" | "indexInt64OffAddr#" => Self::IndexIntOffAddr,
+            "readIntOffAddr#" | "readInt64OffAddr#" => Self::ReadIntOffAddr,
+            "writeIntOffAddr#" | "writeInt64OffAddr#" => Self::WriteIntOffAddr,
+            "indexWordOffAddr#" | "indexWord64OffAddr#" => Self::IndexWordOffAddr,
+            "readWordOffAddr#" | "readWord64OffAddr#" => Self::ReadWordOffAddr,
+            "writeWordOffAddr#" | "writeWord64OffAddr#" => Self::WriteWordOffAddr,
+            "indexWideCharOffAddr#" => Self::IndexWideCharOffAddr,
+            "readWideCharOffAddr#" => Self::ReadWideCharOffAddr,
+            "writeWideCharOffAddr#" => Self::WriteWideCharOffAddr,
+            "indexAddrOffAddr#" | "indexStablePtrOffAddr#" => Self::IndexAddrOffAddr,
+            "readAddrOffAddr#" | "readStablePtrOffAddr#" => Self::ReadAddrOffAddr,
+            "writeAddrOffAddr#" | "writeStablePtrOffAddr#" => Self::WriteAddrOffAddr,
             "sizeofArray#" | "sizeofMutableArray#" => Self::SizeofArray,
+            "getSizeofSmallMutableArray#" => Self::GetSizeofSmallMutableArray,
             "sizeofByteArray#" | "sizeofMutableByteArray#" => Self::SizeofByteArray,
+            "getSizeofMutableByteArray#" => Self::GetSizeofMutableByteArray,
             "unsafeFreezeArray#" | "unsafeThawArray#" | "unsafeFreezeByteArray#" | "unsafeThawByteArray#" => {
                 Self::UnsafeFreezeThaw
             }
+            "seq#" => Self::Seq,
             _ => return None,
         })
     }
@@ -152,6 +292,13 @@ impl MemOp {
                 let v = m.args[1];
                 m.heap_write(r, 1, v);
                 unit(m)
+            }
+            Self::AtomicSwapMutVar => {
+                let Some(r) = force_fast(m, 0) else { return 0 };
+                let old = m.heap_get(r, 1);
+                let v = m.args[1];
+                m.heap_write(r, 1, v);
+                state_pair_rooted(m, old)
             }
             Self::NewArray => {
                 let Some(n) = int_arg_fast(m, 0) else { return 0 };
@@ -191,6 +338,90 @@ impl MemOp {
                     v
                 }
             }
+            Self::CopyArray => {
+                let (Some(_), Some(so), Some(_), Some(dof), Some(n)) = (
+                    force_fast(m, 0),
+                    int_arg_fast(m, 1),
+                    force_fast(m, 2),
+                    int_arg_fast(m, 3),
+                    int_arg_fast(m, 4),
+                ) else {
+                    return 0;
+                };
+                let (src, dst) = (m.args[0], m.args[2]);
+                let count = n.max(0) as usize;
+                let so = so as usize;
+                let dof = dof as usize;
+                if count > 0 {
+                    let dst_old = dst.wrapping_sub(m.nursery_lo) >= m.nursery_len;
+                    let mut saw_young = false;
+                    if src == dst && dof > so {
+                        for i in (0..count).rev() {
+                            let v = m.heap_get(src, 1 + so + i);
+                            // SAFETY: caller ensures indices lie within `dst`.
+                            unsafe { *((dst as *mut Word).add(1 + dof + i)) = v };
+                            if dst_old && v.wrapping_sub(m.nursery_lo) < m.nursery_len {
+                                saw_young = true;
+                            }
+                        }
+                    } else {
+                        for i in 0..count {
+                            let v = m.heap_get(src, 1 + so + i);
+                            // SAFETY: caller ensures indices lie within `dst`.
+                            unsafe { *((dst as *mut Word).add(1 + dof + i)) = v };
+                            if dst_old && v.wrapping_sub(m.nursery_lo) < m.nursery_len {
+                                saw_young = true;
+                            }
+                        }
+                    }
+                    if saw_young {
+                        m.remember(dst);
+                    }
+                }
+                unit(m)
+            }
+            Self::CloneArray | Self::CloneMutableArray => {
+                let (Some(_), Some(off), Some(n)) = (force_fast(m, 0), int_arg_fast(m, 1), int_arg_fast(m, 2))
+                else {
+                    return 0;
+                };
+                let n = n.max(0) as usize;
+                let off = off as usize;
+                m.reserve_object(1 + n, 4);
+                let a = m.alloc_object(1 + n);
+                m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
+                let src = m.args[0];
+                if n > 0 {
+                    // SAFETY: `a` is freshly allocated (`alloc_object` already remembers large arrays).
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (src as *const Word).add(1 + off),
+                            (a as *mut Word).add(1),
+                            n,
+                        );
+                    }
+                }
+                if matches!(self, Self::CloneArray) { a } else { state_pair(m, a) }
+            }
+            Self::ShrinkSmallMutableArray => {
+                let (Some(_), Some(n)) = (force_fast(m, 0), int_arg_fast(m, 1)) else { return 0 };
+                let a = m.args[0];
+                let h = m.heap_get(a, 0);
+                let n = (n.max(0) as u32).min(heap::size_of(h));
+                let shrunk = heap::header(heap::kind_of(h), n, heap::aux_of(h));
+                m.heap_set(a, shrunk);
+                let (old, new) = (heap::total_words(h), heap::total_words(shrunk));
+                if old > new {
+                    let tail = old - new;
+                    let filler = if tail >= 2 {
+                        heap::header(kind::BYTES, (tail - 1) as u32, ((tail - 1) * 8) as u32)
+                    } else {
+                        0
+                    };
+                    m.heap_set(a + (new as Word) * 8, filler);
+                }
+                unit(m)
+            }
             Self::NewByteArray => {
                 let Some(n) = int_arg_fast(m, 0) else { return 0 };
                 let n = n.max(0) as usize;
@@ -205,6 +436,185 @@ impl MemOp {
                 // SAFETY: `b` has `words` payload words after the header.
                 unsafe { std::ptr::write_bytes((b + 8) as *mut u8, 0, words * 8) };
                 state_pair(m, b)
+            }
+            Self::NewPinnedByteArray => {
+                let Some(n) = int_arg_fast(m, 0) else { return 0 };
+                let b = m.alloc_pinned_bytes(n.max(0) as usize, 16, true);
+                state_pair_rooted(m, b)
+            }
+            Self::ResizeMutableByteArray => {
+                let (Some(_), Some(n)) = (force_fast(m, 0), int_arg_fast(m, 1)) else { return 0 };
+                let n = n.max(0) as usize;
+                let b = m.args[0];
+                if n <= bytes_len(m, b) {
+                    let h = m.heap_get(b, 0);
+                    m.heap_set(b, heap::header(kind::BYTES, heap::size_of(h), n as u32));
+                    return state_pair_rooted(m, b);
+                }
+                m.reserve(if n as i64 >= LARGE_BYTES { 4 } else { 1 + n.div_ceil(8) + 4 });
+                let nb = new_byte_array(m, n);
+                let old = m.args[0];
+                let k = n.min(bytes_len(m, old));
+                // SAFETY: both ranges are inside their arrays.
+                unsafe { std::ptr::copy_nonoverlapping((old + 8) as *const u8, (nb + 8) as *mut u8, k) };
+                state_pair(m, nb)
+            }
+            Self::ShrinkMutableByteArray => {
+                let (Some(_), Some(n)) = (force_fast(m, 0), int_arg_fast(m, 1)) else { return 0 };
+                let b = m.args[0];
+                let h = m.heap_get(b, 0);
+                let n = (n.max(0) as usize).min(bytes_len(m, b));
+                m.heap_set(b, heap::header(kind::BYTES, heap::size_of(h), n as u32));
+                unit(m)
+            }
+            Self::SetByteArray => {
+                let (Some(_), Some(off), Some(n), Some(c)) =
+                    (force_fast(m, 0), int_arg_fast(m, 1), int_arg_fast(m, 2), int_arg_fast(m, 3))
+                else {
+                    return 0;
+                };
+                let b = m.args[0];
+                let len = bytes_len(m, b);
+                let (off, n) = clamp(off, n, len);
+                // SAFETY: the range lies inside the array's bytes.
+                unsafe { std::ptr::write_bytes(((b + 8) as *mut u8).add(off), c as u8, n) };
+                unit(m)
+            }
+            Self::CopyByteArray => {
+                let (Some(_), Some(so), Some(_), Some(dof), Some(n)) = (
+                    force_fast(m, 0),
+                    int_arg_fast(m, 1),
+                    force_fast(m, 2),
+                    int_arg_fast(m, 3),
+                    int_arg_fast(m, 4),
+                ) else {
+                    return 0;
+                };
+                let (src, dst) = (m.args[0], m.args[2]);
+                let n = n.max(0) as usize;
+                if (so as usize) + n <= bytes_len(m, src) && (dof as usize) + n <= bytes_len(m, dst) {
+                    // SAFETY: both ranges were checked against the arrays' lengths; `copy` allows overlap.
+                    unsafe {
+                        std::ptr::copy(
+                            ((src + 8) as *const u8).add(so as usize),
+                            ((dst + 8) as *mut u8).add(dof as usize),
+                            n,
+                        );
+                    }
+                }
+                unit(m)
+            }
+            Self::CopyByteArrayToAddr => {
+                let (Some(_), Some(so), Some(_), Some(n)) =
+                    (force_fast(m, 0), int_arg_fast(m, 1), force_fast(m, 2), int_arg_fast(m, 3))
+                else {
+                    return 0;
+                };
+                let src = m.args[0];
+                let dst = raw_addr_forced(m, m.args[2]);
+                let n = n.max(0) as usize;
+                // SAFETY: the source range is inside the array; the address names writable memory.
+                unsafe { std::ptr::copy(((src + 8) as *const u8).add(so as usize), dst, n) };
+                unit(m)
+            }
+            Self::CopyAddrToByteArray => {
+                let (Some(_), Some(_), Some(dof), Some(n)) =
+                    (force_fast(m, 0), force_fast(m, 1), int_arg_fast(m, 2), int_arg_fast(m, 3))
+                else {
+                    return 0;
+                };
+                let src = raw_addr_forced(m, m.args[0]);
+                let dst = m.args[1];
+                let n = n.max(0) as usize;
+                // SAFETY: caller ensures valid source address and destination range.
+                unsafe { std::ptr::copy(src, ((dst + 8) as *mut u8).add(dof as usize), n) };
+                unit(m)
+            }
+            Self::CopyAddrToAddr => {
+                let (Some(_), Some(_), Some(n)) = (force_fast(m, 0), force_fast(m, 1), int_arg_fast(m, 2)) else {
+                    return 0;
+                };
+                let src = raw_addr_forced(m, m.args[0]);
+                let dst = raw_addr_forced(m, m.args[1]);
+                // SAFETY: addresses name live memory of the program; `copy` allows overlap.
+                unsafe { std::ptr::copy(src, dst, n.max(0) as usize) };
+                unit(m)
+            }
+            Self::CompareByteArrays => {
+                let (Some(_), Some(ao), Some(_), Some(bo), Some(n)) = (
+                    force_fast(m, 0),
+                    int_arg_fast(m, 1),
+                    force_fast(m, 2),
+                    int_arg_fast(m, 3),
+                    int_arg_fast(m, 4),
+                ) else {
+                    return 0;
+                };
+                let (a, b) = (m.args[0], m.args[2]);
+                let n = n.max(0) as usize;
+                // SAFETY: the ranges lie in the arrays (the library checks them).
+                let (x, y) = unsafe {
+                    (
+                        std::slice::from_raw_parts(((a + 8) as *const u8).add(ao as usize), n),
+                        std::slice::from_raw_parts(((b + 8) as *const u8).add(bo as usize), n),
+                    )
+                };
+                let ord = match x.cmp(y) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                int_value(m, ord)
+            }
+            Self::ByteArrayContents => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let p = m.alloc(3);
+                // Re-read after `m.alloc` in case a GC moved the array.
+                let b = m.args[0];
+                m.heap_set(p, heap::header(kind::ADDR, 2, 0));
+                m.heap_set(p + 8, b);
+                m.heap_set(p + 16, 0);
+                p
+            }
+            Self::NullAddr => super::prims::static_null_addr(),
+            Self::PlusAddr => {
+                let (Some(_), Some(n)) = (force_fast(m, 0), int_arg_fast(m, 1)) else { return 0 };
+                let p = m.alloc(3);
+                // Re-read after `m.alloc` in case a GC moved `m.args[0]` or its base array.
+                let a = m.args[0];
+                let base = m.heap_get(a, 1);
+                let off = m.heap_get(a, 2) as i64 + n;
+                m.heap_set(p, heap::header(kind::ADDR, 2, 0));
+                m.heap_set(p + 8, base);
+                m.heap_set(p + 16, off as Word);
+                p
+            }
+            Self::EqAddr | Self::NeAddr | Self::LtAddr | Self::LeAddr | Self::GtAddr | Self::GeAddr | Self::MinusAddr => {
+                let (Some(_), Some(_)) = (force_fast(m, 0), force_fast(m, 1)) else { return 0 };
+                let x = raw_addr_forced(m, m.args[0]) as usize;
+                let y = raw_addr_forced(m, m.args[1]) as usize;
+                let r = match self {
+                    Self::EqAddr => (x == y) as i64,
+                    Self::NeAddr => (x != y) as i64,
+                    Self::LtAddr => (x < y) as i64,
+                    Self::LeAddr => (x <= y) as i64,
+                    Self::GtAddr => (x > y) as i64,
+                    Self::GeAddr => (x >= y) as i64,
+                    _ => (x as i64).wrapping_sub(y as i64),
+                };
+                int_value(m, r)
+            }
+            Self::Addr2Int => {
+                let Some(a) = force_fast(m, 0) else { return 0 };
+                int_value(m, raw_addr_forced(m, a) as i64)
+            }
+            Self::Int2Addr => {
+                let Some(n) = int_arg_fast(m, 0) else { return 0 };
+                let p = m.alloc(3);
+                m.heap_set(p, heap::header(kind::ADDR, 2, 0));
+                m.heap_set(p + 8, 0);
+                m.heap_set(p + 16, n as Word);
+                p
             }
             Self::IndexWord8Array | Self::ReadWord8Array => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
@@ -223,6 +633,75 @@ impl MemOp {
                 let b = m.args[0];
                 // SAFETY: index lies within the byte array.
                 unsafe { *((b + 8) as *mut u8).offset(i as isize) = v as u8 };
+                unit(m)
+            }
+            Self::IndexWord16Array | Self::ReadWord16Array => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                let val = unsafe { (((b + 8) as *const u8).offset((i * 2) as isize) as *const u16).read_unaligned() } as i64;
+                if matches!(self, Self::ReadWord16Array) {
+                    m.reserve(5);
+                    let v = int_value(m, val);
+                    state_pair(m, v)
+                } else {
+                    int_value(m, val)
+                }
+            }
+            Self::WriteWord16Array => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                unsafe { (((b + 8) as *mut u8).offset((i * 2) as isize) as *mut u16).write_unaligned(v as u16) };
+                unit(m)
+            }
+            Self::IndexWord32Array | Self::ReadWord32Array => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                let val = unsafe { (((b + 8) as *const u8).offset((i * 4) as isize) as *const u32).read_unaligned() } as i64;
+                if matches!(self, Self::ReadWord32Array) {
+                    m.reserve(5);
+                    let v = int_value(m, val);
+                    state_pair(m, v)
+                } else {
+                    int_value(m, val)
+                }
+            }
+            Self::WriteWord32Array => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                unsafe { (((b + 8) as *mut u8).offset((i * 4) as isize) as *mut u32).write_unaligned(v as u32) };
+                unit(m)
+            }
+            Self::IndexWordArray | Self::ReadWordArray | Self::IndexIntArray | Self::ReadIntArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                let val = unsafe { (((b + 8) as *const u8).offset((i * 8) as isize) as *const i64).read_unaligned() };
+                if matches!(self, Self::ReadWordArray | Self::ReadIntArray) {
+                    m.reserve(5);
+                    let v = int_value(m, val);
+                    state_pair(m, v)
+                } else {
+                    int_value(m, val)
+                }
+            }
+            Self::WriteWordArray | Self::WriteIntArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                unsafe { (((b + 8) as *mut u8).offset((i * 8) as isize) as *mut i64).write_unaligned(v) };
                 unit(m)
             }
             Self::IndexCharArray | Self::ReadCharArray => {
@@ -244,13 +723,96 @@ impl MemOp {
                 unsafe { *((b + 8) as *mut u8).offset(i as isize) = v as u8 };
                 unit(m)
             }
-            Self::IndexIntArray | Self::ReadIntArray => {
+            Self::IndexWideCharArray | Self::ReadWideCharArray => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let b = m.args[0];
                 // SAFETY: index lies within the byte array.
-                let val = unsafe { (((b + 8) as *const u8).offset((i * 8) as isize) as *const i64).read_unaligned() };
-                if matches!(self, Self::ReadIntArray) {
+                let ch = unsafe { (((b + 8) as *const u8).offset((i * 4) as isize) as *const u32).read_unaligned() };
+                if matches!(self, Self::ReadWideCharArray) {
+                    m.reserve(5);
+                    let v = super::prims::char_code_value(m, ch);
+                    state_pair(m, v)
+                } else {
+                    super::prims::char_code_value(m, ch)
+                }
+            }
+            Self::WriteWideCharArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                unsafe { (((b + 8) as *mut u8).offset((i * 4) as isize) as *mut u32).write_unaligned(v as u32) };
+                unit(m)
+            }
+            Self::IndexDoubleArray | Self::ReadDoubleArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let b = m.args[0];
+                // SAFETY: index lies within the byte array.
+                let bits = unsafe { (((b + 8) as *const u8).offset((i * 8) as isize) as *const u64).read_unaligned() };
+                if matches!(self, Self::ReadDoubleArray) {
+                    m.reserve(5);
+                    let v = super::prims_num::double_value(m, f64::from_bits(bits));
+                    state_pair(m, v)
+                } else {
+                    super::prims_num::double_value(m, f64::from_bits(bits))
+                }
+            }
+            Self::WriteDoubleArray => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = force_fast(m, 2) else { return 0 };
+                let b = m.args[0];
+                let bits = m.heap_get(v, 1);
+                // SAFETY: index lies within the byte array.
+                unsafe { (((b + 8) as *mut u8).offset((i * 8) as isize) as *mut u64).write_unaligned(bits) };
+                unit(m)
+            }
+            Self::IndexWord8OffAddr | Self::ReadWord8OffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at offset `i`.
+                let byte = unsafe { *p.offset(i as isize) };
+                let v = int_value(m, byte as i64);
+                if matches!(self, Self::ReadWord8OffAddr) { state_pair(m, v) } else { v }
+            }
+            Self::WriteWord8OffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at offset `i`.
+                unsafe { *p.offset(i as isize) = v as u8 };
+                unit(m)
+            }
+            Self::IndexCharOffAddr | Self::ReadCharOffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at offset `i`.
+                let byte = unsafe { *p.offset(i as isize) };
+                let v = super::prims::char_code_value(m, byte as u32);
+                if matches!(self, Self::ReadCharOffAddr) { state_pair(m, v) } else { v }
+            }
+            Self::WriteCharOffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at offset `i`.
+                unsafe { *p.offset(i as isize) = v as u8 };
+                unit(m)
+            }
+            Self::IndexWord16OffAddr | Self::ReadWord16OffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at element offset `i`.
+                let val = unsafe { (p.offset((i * 2) as isize) as *const u16).read_unaligned() } as i64;
+                if matches!(self, Self::ReadWord16OffAddr) {
                     m.reserve(5);
                     let v = int_value(m, val);
                     state_pair(m, v)
@@ -258,13 +820,94 @@ impl MemOp {
                     int_value(m, val)
                 }
             }
-            Self::WriteIntArray => {
+            Self::WriteWord16OffAddr => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let Some(v) = int_arg_fast(m, 2) else { return 0 };
-                let b = m.args[0];
-                // SAFETY: index lies within the byte array.
-                unsafe { (((b + 8) as *mut u8).offset((i * 8) as isize) as *mut i64).write_unaligned(v) };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at element offset `i`.
+                unsafe { (p.offset((i * 2) as isize) as *mut u16).write_unaligned(v as u16) };
+                unit(m)
+            }
+            Self::IndexIntOffAddr | Self::ReadIntOffAddr | Self::IndexWordOffAddr | Self::ReadWordOffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at element offset `i`.
+                let val = unsafe { (p.offset((i * 8) as isize) as *const i64).read_unaligned() };
+                if matches!(self, Self::ReadIntOffAddr | Self::ReadWordOffAddr) {
+                    m.reserve(5);
+                    let v = int_value(m, val);
+                    state_pair(m, v)
+                } else {
+                    int_value(m, val)
+                }
+            }
+            Self::WriteIntOffAddr | Self::WriteWordOffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at element offset `i`.
+                unsafe { (p.offset((i * 8) as isize) as *mut i64).write_unaligned(v) };
+                unit(m)
+            }
+            Self::IndexWideCharOffAddr | Self::ReadWideCharOffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at element offset `i`.
+                let ch = unsafe { (p.offset((i * 4) as isize) as *const u32).read_unaligned() };
+                if matches!(self, Self::ReadWideCharOffAddr) {
+                    m.reserve(5);
+                    let v = super::prims::char_code_value(m, ch);
+                    state_pair(m, v)
+                } else {
+                    super::prims::char_code_value(m, ch)
+                }
+            }
+            Self::WriteWideCharOffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = int_arg_fast(m, 2) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at element offset `i`.
+                unsafe { (p.offset((i * 4) as isize) as *mut u32).write_unaligned(v as u32) };
+                unit(m)
+            }
+            Self::IndexAddrOffAddr | Self::ReadAddrOffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                // SAFETY: caller ensures valid memory at element offset `i`.
+                let bits = unsafe { (p.offset((i * 8) as isize) as *const Word).read_unaligned() };
+                if matches!(self, Self::ReadAddrOffAddr) {
+                    m.reserve(6);
+                    let a = m.alloc(3);
+                    m.heap_set(a, heap::header(kind::ADDR, 2, 0));
+                    m.heap_set(a + 8, 0);
+                    m.heap_set(a + 16, bits);
+                    state_pair(m, a)
+                } else {
+                    let a = m.alloc(3);
+                    m.heap_set(a, heap::header(kind::ADDR, 2, 0));
+                    m.heap_set(a + 8, 0);
+                    m.heap_set(a + 16, bits);
+                    a
+                }
+            }
+            Self::WriteAddrOffAddr => {
+                let Some(_) = force_fast(m, 0) else { return 0 };
+                let Some(i) = int_arg_fast(m, 1) else { return 0 };
+                let Some(v) = force_fast(m, 2) else { return 0 };
+                let p = raw_addr_forced(m, m.args[0]);
+                let bits = if heap::kind_of(m.heap_get(v, 0)) == kind::ADDR {
+                    raw_addr_forced(m, v) as Word
+                } else {
+                    m.heap_get(v, 1)
+                };
+                // SAFETY: caller ensures valid memory at element offset `i`.
+                unsafe { (p.offset((i * 8) as isize) as *mut Word).write_unaligned(bits) };
                 unit(m)
             }
             Self::SizeofArray => {
@@ -272,14 +915,32 @@ impl MemOp {
                 let n = heap::size_of(m.heap_get(a, 0)) as i64;
                 int_value(m, n)
             }
+            Self::GetSizeofSmallMutableArray => {
+                let Some(a) = force_fast(m, 0) else { return 0 };
+                let n = heap::size_of(m.heap_get(a, 0)) as i64;
+                m.reserve(5);
+                let v = int_value(m, n);
+                state_pair(m, v)
+            }
             Self::SizeofByteArray => {
                 let Some(b) = force_fast(m, 0) else { return 0 };
                 let n = (m.heap_get(b, 0) >> 32) as i64;
                 int_value(m, n)
             }
+            Self::GetSizeofMutableByteArray => {
+                let Some(b) = force_fast(m, 0) else { return 0 };
+                let n = (m.heap_get(b, 0) >> 32) as i64;
+                m.reserve(5);
+                let v = int_value(m, n);
+                state_pair(m, v)
+            }
             Self::UnsafeFreezeThaw => {
                 let Some(a) = force_fast(m, 0) else { return 0 };
                 state_pair_rooted(m, a)
+            }
+            Self::Seq => {
+                let Some(v) = force_fast(m, 0) else { return 0 };
+                state_pair_rooted(m, v)
             }
         }
     }
