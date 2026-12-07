@@ -293,6 +293,9 @@ impl Parser {
 
     /// DoAndIfThenElse: a virtual or explicit semicolon may precede `then` or `else`.
     pub(super) fn skip_semi_before(&mut self, kw: Kw) {
+        if !self.exts.is_on("DoAndIfThenElse") {
+            return;
+        }
         let next = if self.cur() == super::Cur::VSemi {
             self.peek_raw(0).clone()
         } else if self.at_special(';') {
@@ -386,12 +389,23 @@ impl Parser {
                     _ => return self.unexpected(),
                 };
                 self.bump();
-                e = Expr::App(Box::new(Expr::Var(QName::unqual(field), loc)), Box::new(e));
+                e = Expr::App(Box::new(self.mk_get_field(field, loc)), Box::new(e));
             } else {
                 break;
             }
         }
         Ok(e)
+    }
+
+    /// `OverloadedRecordDot`: `GHC.Internal.Records.getField @"field"` (or unqualified
+    /// `getField @"field"` under `RebindableSyntax`).
+    fn mk_get_field(&self, field: String, loc: Loc) -> Expr {
+        let get_field = if self.exts.is_on("RebindableSyntax") {
+            QName::unqual("getField")
+        } else {
+            QName { qual: Some("%G:GHC.Internal.Records".into()), name: "getField".into() }
+        };
+        Expr::TyApp(Box::new(Expr::Var(get_field, loc)), Type::Lit(Lit::Str(field), loc), loc)
     }
 
     /// `C { f = e, g, .. }` construction, or `e { f = e }` update.
@@ -772,21 +786,52 @@ impl Parser {
             }
             return self.unboxed_tuple_rest(vec![Some(first)], loc);
         }
-        // OverloadedRecordDot: `(.field)` is the field selector.
+        // OverloadedRecordDot: `(.field)` or `(.f.g)` is the field projection function.
         if self.exts.is_on("OverloadedRecordDot")
             && self.at_varsym(".")
             && !self.raw().space_after
             && matches!(self.peek_raw(1), Tok::VarId(_))
-            && *self.peek_raw(2) == Tok::Special(')')
         {
-            self.bump();
-            let field = match self.tok().clone() {
-                Tok::VarId(f) => f,
-                _ => return self.unexpected(),
-            };
-            self.bump();
-            self.bump();
-            return Ok(Expr::Var(QName::unqual(field), loc));
+            // Look ahead to ensure this is a pure dot-projection chain `(.f1.f2...)` ending at `)`.
+            let mut k = 0usize;
+            let mut ok = false;
+            loop {
+                if *self.peek_raw(k) == Tok::VarSym(".".into())
+                    && matches!(self.peek_raw(k + 1), Tok::VarId(_))
+                {
+                    k += 2;
+                    if *self.peek_raw(k) == Tok::Special(')') {
+                        ok = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if ok {
+                let mut fields = Vec::new();
+                while self.at_varsym(".") {
+                    let floc = self.loc();
+                    self.bump();
+                    let field = match self.tok().clone() {
+                        Tok::VarId(f) => f,
+                        _ => return self.unexpected(),
+                    };
+                    self.bump();
+                    fields.push((field, floc));
+                }
+                self.expect_special(')')?;
+                if fields.len() == 1 {
+                    let (field, floc) = fields.pop().unwrap();
+                    return Ok(self.mk_get_field(field, floc));
+                }
+                let param = "ord%x".to_string();
+                let mut body = Expr::Var(QName::unqual(param.clone()), loc);
+                for (field, floc) in fields {
+                    body = Expr::App(Box::new(self.mk_get_field(field, floc)), Box::new(body));
+                }
+                return Ok(Expr::Lam(vec![Pat::Var(param, loc)], Box::new(body), loc));
+            }
         }
         if self.at_special(')') {
             self.bump();

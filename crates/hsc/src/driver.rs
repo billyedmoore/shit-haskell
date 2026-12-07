@@ -943,6 +943,39 @@ impl Driver {
         if exts.is_on("OverloadedLists") && module != "GHC.Internal.IsList" && !path_text.contains("/libs/ghc-prim/") {
             deps.push("GHC.Internal.IsList".into());
         }
+        let is_core_lib = path_text.contains("libs/ghc-internal/")
+            || path_text.contains("libs/ghc-prim/")
+            || path_text.contains("libs/ghc-bignum/");
+        if exts.is_on("OverloadedRecordDot") && !is_core_lib {
+            if module != "GHC.Internal.Records"
+                && !self.loading.iter().any(|m| m == "GHC.Internal.Records")
+                && self.find_module("GHC.Internal.Records").is_some()
+                && !deps.iter().any(|d| d == "GHC.Internal.Records")
+            {
+                deps.push("GHC.Internal.Records".into());
+            }
+        }
+        if (exts.is_on("TemplateHaskellQuotes") || exts.is_on("TemplateHaskell")) && !is_core_lib {
+            for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.TH.Lib", "GHC.Internal.TH.Lift"] {
+                if module != lib
+                    && !self.loading.iter().any(|m| m == lib)
+                    && self.find_module(lib).is_some()
+                    && !deps.iter().any(|d| d == lib)
+                {
+                    deps.push(lib.into());
+                }
+            }
+        }
+        if exts.is_on("QuasiQuotes") && !is_core_lib {
+            let lib = "GHC.Internal.TH.Quote";
+            if module != lib
+                && !self.loading.iter().any(|m| m == lib)
+                && self.find_module(lib).is_some()
+                && !deps.iter().any(|d| d == lib)
+            {
+                deps.push(lib.into());
+            }
+        }
         if exts.is_on("ImplicitPrelude") && module != "Prelude" && !deps.iter().any(|d| d == "Prelude") {
             deps.insert(0, "Prelude".into());
         }
@@ -974,7 +1007,14 @@ impl Driver {
         if replayed {
             // Replayed splices may emit `%G:` references to TH/IO runtime modules that were
             // loaded during the original splice run. Ensure they are loaded and tracked as deps.
-            for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.TH.Quote", "GHC.Internal.IO.Unsafe", "GHC.Internal.TopHandler"] {
+            for lib in [
+                "GHC.Internal.TH.Syntax",
+                "GHC.Internal.TH.Lib",
+                "GHC.Internal.TH.Lift",
+                "GHC.Internal.TH.Quote",
+                "GHC.Internal.IO.Unsafe",
+                "GHC.Internal.TopHandler",
+            ] {
                 if module != lib && !self.loading.iter().any(|m| m == lib) {
                     if self.find_module(lib).is_some() {
                         self.load(lib)?;
@@ -1290,8 +1330,17 @@ impl Driver {
                 continue;
             }
             // (The top handler too, for a native run of the splices.)
-            for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.IO.Unsafe", "GHC.Internal.TopHandler"] {
-                self.load(lib)?;
+            for lib in [
+                "GHC.Internal.TH.Syntax",
+                "GHC.Internal.TH.Lib",
+                "GHC.Internal.TH.Lift",
+                "GHC.Internal.TH.Quote",
+                "GHC.Internal.IO.Unsafe",
+                "GHC.Internal.TopHandler",
+            ] {
+                if self.find_module(lib).is_some() {
+                    self.load(lib)?;
+                }
             }
             self.load_booted()?;
             // A contiguous run of declaration splices (like generics-sop's 196 `deriveGeneric`
@@ -1787,8 +1836,17 @@ impl Driver {
             crate::th::fill_splices(m, &results);
             return Ok(());
         }
-        for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.TH.Quote", "GHC.Internal.IO.Unsafe", "GHC.Internal.TopHandler"] {
-            self.load(lib)?;
+        for lib in [
+            "GHC.Internal.TH.Syntax",
+            "GHC.Internal.TH.Lib",
+            "GHC.Internal.TH.Lift",
+            "GHC.Internal.TH.Quote",
+            "GHC.Internal.IO.Unsafe",
+            "GHC.Internal.TopHandler",
+        ] {
+            if self.find_module(lib).is_some() {
+                self.load(lib)?;
+            }
         }
         // The splices run with everything loaded so far, so the modules known only by their
         // boot files are compiled first.
@@ -1900,6 +1958,7 @@ impl Driver {
         self.checker.overloaded_strings = exts.is_on("OverloadedStrings");
         self.checker.flexible_instances = exts.is_on("FlexibleInstances");
         self.checker.type_synonym_instances = exts.is_on("TypeSynonymInstances");
+        self.checker.liberal_type_synonyms = exts.is_on("LiberalTypeSynonyms");
         self.checker.undecidable_superclasses = exts.is_on("UndecidableSuperClasses");
         self.checker.extended_default_rules = exts.is_on("ExtendedDefaultRules");
         self.checker.overloaded_lists = exts.is_on("OverloadedLists");
@@ -2115,6 +2174,27 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
         deps.push("GHC.Internal.Control.Arrow".into());
         deps.push("GHC.Internal.Control.Category".into());
         deps.push("GHC.Internal.Data.Either".into());
+    }
+    if exts.is_on("OverloadedRecordDot")
+        && parsed.name != "GHC.Internal.Records"
+        && d.find_module("GHC.Internal.Records").is_some()
+        && !deps.iter().any(|x| x == "GHC.Internal.Records")
+    {
+        deps.push("GHC.Internal.Records".into());
+    }
+    if exts.is_on("TemplateHaskellQuotes") || exts.is_on("TemplateHaskell") {
+        for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.TH.Lib", "GHC.Internal.TH.Lift"] {
+            if parsed.name != lib && d.find_module(lib).is_some() && !deps.iter().any(|x| x == lib) {
+                deps.push(lib.into());
+            }
+        }
+    }
+    if exts.is_on("QuasiQuotes")
+        && parsed.name != "GHC.Internal.TH.Quote"
+        && d.find_module("GHC.Internal.TH.Quote").is_some()
+        && !deps.iter().any(|x| x == "GHC.Internal.TH.Quote")
+    {
+        deps.push("GHC.Internal.TH.Quote".into());
     }
     let source = Driver::source_imports(&src);
     for dep in &deps {

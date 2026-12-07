@@ -14,7 +14,16 @@ impl Parser {
             }
             Expr::Wild(loc) => Pat::Wild(loc),
             Expr::Con(q, loc) => Pat::Con(q, Vec::new(), loc),
-            Expr::Lit(l, loc) => Pat::Lit(l, loc),
+            Expr::Lit(l, loc) => {
+                if matches!(l, Lit::Prim(crate::syntax::token::PrimLit::Str(_))) {
+                    return Err(ParseError {
+                        line: loc.line,
+                        col: loc.col,
+                        msg: "Illegal unboxed string literal in pattern".into(),
+                    });
+                }
+                Pat::Lit(l, loc)
+            }
             Expr::App(..) => {
                 let mut args = Vec::new();
                 let mut head = e;
@@ -75,7 +84,16 @@ impl Parser {
             }
             Expr::AsPat(name, inner, loc) => Pat::As(name, Box::new(self.expr_to_pat(*inner)?), loc),
             Expr::LazyPat(inner, loc) => Pat::Lazy(Box::new(self.expr_to_pat(*inner)?), loc),
-            Expr::ViewPat(f, inner, loc) => Pat::View(f, Box::new(self.expr_to_pat(*inner)?), loc),
+            Expr::ViewPat(f, inner, loc) => {
+                if !self.exts.is_on("ViewPatterns") {
+                    return Err(ParseError {
+                        line: loc.line,
+                        col: loc.col,
+                        msg: "Illegal view pattern\nUse ViewPatterns to enable view patterns.".into(),
+                    });
+                }
+                Pat::View(f, Box::new(self.expr_to_pat(*inner)?), loc)
+            }
             Expr::BangPat(inner, loc) => {
                 if !self.exts.is_on("BangPatterns") {
                     return Err(ParseError {
@@ -119,6 +137,59 @@ impl Parser {
                 }
             }
             Expr::OpChain(items, loc) => {
+                // NPlusKPatterns: `n + k` desugars to a lazy tuple view pattern
+                // `(\x -> (x >= k, x - k)) -> (True, n)` using in-scope `(>=)` and `(-)`
+                // under RebindableSyntax or Prelude ones otherwise.
+                if self.exts.is_on("NPlusKPatterns") && items.len() == 3 {
+                    if let (
+                        OpItem::Operand(Expr::Var(q, vloc)),
+                        OpItem::Op(op, _),
+                        OpItem::Operand(Expr::Lit(Lit::Int(k), kloc)),
+                    ) = (&items[0], &items[1], &items[2])
+                    {
+                        if q.qual.is_none() && op.qual.is_none() && op.name == "+" {
+                            let x = "npk%x".to_string();
+                            let ge = if self.exts.is_on("RebindableSyntax") {
+                                QName::unqual(">=")
+                            } else {
+                                QName { qual: Some("%G:GHC.Classes".into()), name: ">=".into() }
+                            };
+                            let sub = if self.exts.is_on("RebindableSyntax") {
+                                QName::unqual("-")
+                            } else {
+                                QName { qual: Some("%Base".into()), name: "-".into() }
+                            };
+                            let cmp = Expr::App(
+                                Box::new(Expr::App(
+                                    Box::new(Expr::Var(ge, loc)),
+                                    Box::new(Expr::Var(QName::unqual(x.clone()), loc)),
+                                )),
+                                Box::new(Expr::Lit(Lit::Int(k.clone()), *kloc)),
+                            );
+                            let diff = Expr::App(
+                                Box::new(Expr::App(
+                                    Box::new(Expr::Var(sub, loc)),
+                                    Box::new(Expr::Var(QName::unqual(x.clone()), loc)),
+                                )),
+                                Box::new(Expr::Lit(Lit::Int(k.clone()), *kloc)),
+                            );
+                            let test = Expr::Lam(
+                                vec![Pat::Var(x, loc)],
+                                Box::new(Expr::Tuple(vec![Some(cmp), Some(diff)], loc)),
+                                loc,
+                            );
+                            let true_con = QName { qual: Some("%G:GHC.Types".into()), name: "True".into() };
+                            return Ok(Pat::View(
+                                Box::new(test),
+                                Box::new(Pat::Tuple(
+                                    vec![Pat::Con(true_con, Vec::new(), loc), Pat::Var(q.name.clone(), *vloc)],
+                                    loc,
+                                )),
+                                loc,
+                            ));
+                        }
+                    }
+                }
                 let mut out: Vec<PatOpItem> = Vec::with_capacity(items.len());
                 let mut iter = items.into_iter();
                 while let Some(item) = iter.next() {

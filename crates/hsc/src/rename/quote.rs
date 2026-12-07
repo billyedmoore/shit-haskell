@@ -432,6 +432,23 @@ impl Q<'_, '_> {
             Decl::KindSig { name, kind, .. } if top => {
                 out.push(app(app(self.lib("kiSigD"), self.source_name(name)), self.ty(kind)?));
             }
+            Decl::RoleAnnotation { name, roles, .. } if top => {
+                let n = if name.qual.is_none() {
+                    self.source_name(&name.name)
+                } else {
+                    self.name(name, "mkNameG_tc")
+                };
+                let rs: Vec<Expr> = roles
+                    .iter()
+                    .map(|r| match r {
+                        Role::Nominal => self.lib("nominalR"),
+                        Role::Representational => self.lib("representationalR"),
+                        Role::Phantom => self.lib("phantomR"),
+                        Role::Infer => self.lib("inferR"),
+                    })
+                    .collect();
+                out.push(app(app(self.lib("roleAnnotD"), n), self.list(rs)));
+            }
             Decl::IPBind { name, expr, .. } => {
                 out.push(app(app(self.lib("implicitParamBindD"), self.str(name)), self.exp(expr)?));
             }
@@ -610,9 +627,9 @@ impl Q<'_, '_> {
                 (_, "[]") => self.lib("listT"),
                 (_, "()") => app(self.lib("tupleT"), Expr::Lit(Lit::Int("0".into()), self.loc)),
                 (_, "~") => self.lib("equalityT"),
-                (_, "*") => self.lib("starT"),
-                (Some("GHC.Types" | "Builtin"), "Type") => self.lib("starT"),
-                (Some("GHC.Types" | "Builtin"), "Constraint") => self.lib("constraintT"),
+                (_, "*") => self.lib("starK"),
+                (Some("GHC.Types" | "Builtin"), "Type") => self.lib("starK"),
+                (Some("GHC.Types" | "Builtin"), "Constraint") => self.lib("constraintK"),
                 (_, "'[]") => self.lib("promotedNilT"),
                 (_, "':") => self.lib("promotedConsT"),
                 (_, n) if n.starts_with('\'') => {

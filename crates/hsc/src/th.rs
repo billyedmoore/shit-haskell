@@ -1067,11 +1067,17 @@ impl Conv<'_> {
         match self.force(c)? {
             Value::Int(i) => Ok(i.to_string()),
             Value::Integer(b) => Ok(b.to_decimal()),
-            // `IS i`/`IP`/`IN` boxes of the real bignum.
-            Value::Con(cv) => match cv.args.first() {
-                Some(a) => self.integer(a),
-                None => Err("internal: expected an Integer".into()),
-            },
+            // `IS i`/`IP BigNat#`/`IN BigNat#` boxes of the real bignum.
+            Value::Con(cv) => {
+                let neg = cv.name == "GHC.Num.Integer.IN" || cv.name == "IN";
+                match cv.args.first() {
+                    Some(a) => match self.force(a)? {
+                        Value::Bytes(b) => Ok(crate::interp::prims::bignat_value(&b.data.borrow(), neg).to_decimal()),
+                        _ => self.integer(a),
+                    },
+                    None => Err("internal: expected an Integer".into()),
+                }
+            }
             _ => Err("internal: expected an Integer".into()),
         }
     }
@@ -1217,6 +1223,40 @@ impl Conv<'_> {
             "RecConE" => Expr::RecCon { con: self.name(&a[0])?, fields: self.field_exps(&a[1])?, dotdot: false, loc },
             "RecUpdE" => Expr::RecUpd(Box::new(self.exp(&a[0])?), self.field_exps(&a[1])?, loc),
             "ImplicitParamVarE" => Expr::IPVar(self.string(&a[0])?, loc),
+            "GetFieldE" => {
+                let target = self.exp(&a[0])?;
+                let field = self.string(&a[1])?;
+                let get_field = Expr::TyApp(
+                    Box::new(Expr::Var(QName { qual: Some("%G:GHC.Internal.Records".into()), name: "getField".into() }, loc)),
+                    Type::Lit(Lit::Str(field), loc),
+                    loc,
+                );
+                Expr::App(Box::new(get_field), Box::new(target))
+            }
+            "ProjectionE" => {
+                let fields: Vec<String> = self
+                    .list(&a[0])?
+                    .iter()
+                    .map(|f| self.string(f))
+                    .collect::<CR<_>>()?;
+                let mk_gf = |field: String| {
+                    Expr::TyApp(
+                        Box::new(Expr::Var(QName { qual: Some("%G:GHC.Internal.Records".into()), name: "getField".into() }, loc)),
+                        Type::Lit(Lit::Str(field), loc),
+                        loc,
+                    )
+                };
+                if fields.len() == 1 {
+                    mk_gf(fields.into_iter().next().unwrap())
+                } else {
+                    let param = "ord%x".to_string();
+                    let mut body = Expr::Var(QName::unqual(param.clone()), loc);
+                    for f in fields {
+                        body = Expr::App(Box::new(mk_gf(f)), Box::new(body));
+                    }
+                    Expr::Lam(vec![Pat::Var(param, loc)], Box::new(body), loc)
+                }
+            }
             other => return Err(format!("Template Haskell expression {other} is not supported yet")),
         })
     }
@@ -1589,6 +1629,23 @@ impl Conv<'_> {
                     });
                 }
                 "DefaultD" => out.push(Decl::Default { types: self.cxt(&a[0])?, loc }),
+                "RoleAnnotD" => {
+                    let mut roles = Vec::new();
+                    for item in self.list(&a[1])? {
+                        let (rcon, _) = self.con(&item)?;
+                        roles.push(match rcon.as_str() {
+                            "NominalR" => Role::Nominal,
+                            "RepresentationalR" => Role::Representational,
+                            "PhantomR" => Role::Phantom,
+                            _ => Role::Infer,
+                        });
+                    }
+                    out.push(Decl::RoleAnnotation {
+                        name: self.name(&a[0])?,
+                        roles,
+                        loc,
+                    });
+                }
                 // Pragmas and kind signatures change nothing here.
                 "PragmaD" | "KiSigD" => {}
                 other => return Err(format!("Template Haskell declaration {other} is not supported yet")),
@@ -1779,6 +1836,8 @@ impl Conv<'_> {
             if k == "AppT" {
                 args.push(a[1].clone());
                 head = a[0].clone();
+            } else if k == "AppKindT" {
+                head = a[0].clone();
             } else {
                 break;
             }
@@ -1837,6 +1896,19 @@ impl Conv<'_> {
                 let n: usize = self.integer(&a[0])?.parse().unwrap_or(0);
                 Type::Con(QName::unqual(if n == 0 { "()".to_string() } else { format!("({})", ",".repeat(n - 1)) }), loc)
             }
+            "UnboxedTupleT" => {
+                let n: usize = self.integer(&a[0])?.parse().unwrap_or(0);
+                Type::Con(QName::unqual(if n == 0 { "(##)".to_string() } else { format!("(#{}#)", ",".repeat(n - 1)) }), loc)
+            }
+            "UnboxedSumT" => {
+                let n: usize = self.integer(&a[0])?.parse().unwrap_or(2);
+                Type::Con(QName::unqual(format!("(#|{}#)", n)), loc)
+            }
+            "PromotedTupleT" => {
+                let n: usize = self.integer(&a[0])?.parse().unwrap_or(0);
+                Type::Con(QName::unqual(if n == 0 { "'()".to_string() } else { format!("'({})", ",".repeat(n - 1)) }), loc)
+            }
+            "AppKindT" => self.ty(&a[0])?,
             "ArrowT" => Type::Con(QName::unqual("->"), loc),
             "ListT" => Type::Con(QName::unqual("[]"), loc),
             "EqualityT" => Type::Con(QName::unqual("~"), loc),

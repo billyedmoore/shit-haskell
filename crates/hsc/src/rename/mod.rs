@@ -345,7 +345,14 @@ impl<'a> Renamer<'a> {
         }
         for decl in &m.decls {
             let Decl::RoleAnnotation { name, roles, loc } = decl else { continue };
-            let local = self.lookup_global(name, Ns::Type).ok().filter(|entity| entity.global.module == self.module);
+            let local = if name.qual.is_none() || name.qual.as_deref() == Some(self.module.as_str()) {
+                self.own
+                    .iter()
+                    .find(|entity| !entity.kind.is_value() && entity.global.name == name.name)
+                    .cloned()
+            } else {
+                None
+            };
             let Some(entity) = local else {
                 return Err(RnError {
                     loc: *loc,
@@ -376,12 +383,13 @@ impl<'a> Renamer<'a> {
                     !data.cons.is_empty() && data.cons.iter().all(|con| con.gadt_result.is_none())
                 }).map(|data| data.tyvars.len())
             };
-            if let Some(arity) = arity.filter(|arity| arity != roles) {
+            if let Some(arity) = arity.filter(|arity| *arity != roles.len()) {
                 return Err(RnError {
                     loc: *loc,
                     msg: format!(
-                        "Wrong number of roles in the annotation for ‘{}’\nThe declaration expects {arity}. This annotation supplies {roles}.",
-                        name.name
+                        "Wrong number of roles in the annotation for ‘{}’\nThe declaration expects {arity}. This annotation supplies {}.",
+                        name.name,
+                        roles.len()
                     ),
                 }.into());
             }
@@ -900,6 +908,66 @@ impl<'a> Renamer<'a> {
         }
     }
 
+    /// Disambiguates a record update `e { f1 = v1, f2 = v2, ... }` when DuplicateRecordFields
+    /// makes one or more field names ambiguous in isolation: if a unique data type owns a visible
+    /// candidate for every updated field, resolve all fields to that type's selectors.
+    fn disambiguate_rec_upd(&self, fields: &[(QName, Option<Expr>)]) -> Option<Vec<QName>> {
+        let mut cands: Vec<Vec<Entity>> = Vec::with_capacity(fields.len());
+        let mut any_ambiguous = false;
+        for (f, _) in fields {
+            let list: Vec<Entity> = match self.lookup_global(f, Ns::Value) {
+                Ok(e) if e.kind == EntKind::Field => vec![e],
+                Err(many) => many.into_iter().filter(|e| e.kind == EntKind::Field).collect(),
+                _ => return None,
+            };
+            if list.is_empty() {
+                return None;
+            }
+            if list.len() > 1 {
+                any_ambiguous = true;
+            }
+            cands.push(list);
+        }
+        if !any_ambiguous {
+            return None;
+        }
+        let mut matched: Option<Vec<QName>> = None;
+        let mut seen_tycons: HashSet<GName> = HashSet::default();
+        let all_tycons = self
+            .own
+            .iter()
+            .chain(self.ifaces.values().flat_map(|i| i.exports.iter()))
+            .filter(|e| e.kind == EntKind::TyCon);
+        for tc in all_tycons {
+            if !seen_tycons.insert(tc.global.clone()) {
+                continue;
+            }
+            let mut resolved = Vec::with_capacity(cands.len());
+            let mut ok = true;
+            for list in &cands {
+                if let Some(chosen) = list.iter().find(|c| {
+                    tc.subs.iter().any(|s| s.kind == EntKind::Field && s.global == c.global)
+                }) {
+                    resolved.push(QName {
+                        qual: Some(chosen.global.module.clone()),
+                        name: chosen.global.name.clone(),
+                    });
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                if matched.is_some() {
+                    // Still ambiguous across multiple data types.
+                    return None;
+                }
+                matched = Some(resolved);
+            }
+        }
+        matched
+    }
+
     /// A field of a record construction or pattern: an unqualified name the constructor has is
     /// its field, in scope or not (DisambiguateRecordFields; `M.C { f = x }` with `M` qualified).
     fn con_field_ref(&mut self, con: &Entity, f: &QName, loc: Loc) -> RR<QName> {
@@ -1215,6 +1283,73 @@ impl<'a> Renamer<'a> {
         };
         let f = self.value_ref(&QName::unqual(fun), loc, false)?;
         Ok(Expr::App(Box::new(Expr::Var(f, loc)), Box::new(Expr::Sig(Box::new(Expr::Lit(l, loc)), ty, loc))))
+    }
+
+    /// RebindableSyntax: desugar `do` blocks directly to the in-scope `(>>=)`, `(>>)`, and `fail`
+    /// so arbitrary indexed/restricted monads work without requiring `GHC.Base.Monad`.
+    fn rebindable_do(&mut self, stmts: Vec<Stmt>, loc: Loc) -> RR<Expr> {
+        let depth = self.locals.len();
+        let res = self.rebindable_do_iter(stmts.into_iter(), loc);
+        self.locals.truncate(depth);
+        res
+    }
+
+    fn rebindable_do_iter(&mut self, mut it: std::vec::IntoIter<Stmt>, loc: Loc) -> RR<Expr> {
+        let Some(first) = it.next() else {
+            return Err(RnError { loc, msg: "Empty 'do' block".into() });
+        };
+        if it.len() == 0 {
+            return match first {
+                Stmt::Expr { expr, .. } => self.expr(expr),
+                Stmt::Bind { loc: sloc, .. } | Stmt::Let { loc: sloc, .. } => {
+                    Err(RnError { loc: sloc, msg: "The last statement in a 'do' block must be an expression".into() })
+                }
+            };
+        }
+        match first {
+            Stmt::Expr { expr, loc: sloc } => {
+                let seq = Expr::Var(self.value_ref(&QName::unqual(">>"), sloc, false)?, sloc);
+                let e1 = self.expr(expr)?;
+                let e2 = self.rebindable_do_iter(it, loc)?;
+                Ok(Expr::App(Box::new(Expr::App(Box::new(seq), Box::new(e1))), Box::new(e2)))
+            }
+            Stmt::Let { decls, loc: sloc } => {
+                self.push();
+                let decls = self.local_decls(decls)?;
+                let body = self.rebindable_do_iter(it, loc)?;
+                Ok(Expr::Let(decls, Box::new(body), sloc))
+            }
+            Stmt::Bind { pat, expr, loc: sloc } => {
+                let bind = Expr::Var(self.value_ref(&QName::unqual(">>="), sloc, false)?, sloc);
+                let e1 = self.expr(expr)?;
+                self.push();
+                let pat = self.pat(pat, BindMode::Fresh)?;
+                let body = self.rebindable_do_iter(it, loc)?;
+                let lam = if is_irrefutable_pat(&pat) {
+                    Expr::Lam(vec![pat], Box::new(body), sloc)
+                } else {
+                    let fail_fn = Expr::Var(self.value_ref(&QName::unqual("fail"), sloc, false)?, sloc);
+                    let fail_call = Expr::App(
+                        Box::new(fail_fn),
+                        Box::new(Expr::Lit(Lit::Str("Pattern match failure in do expression".into()), sloc)),
+                    );
+                    let tmp = self.fresh("do");
+                    Expr::Lam(
+                        vec![Pat::Var(tmp.clone(), sloc)],
+                        Box::new(Expr::Case(
+                            Box::new(Expr::Var(QName::unqual(tmp), sloc)),
+                            vec![
+                                Alt { pat, rhs: Rhs { body: Body::Plain(body), wheres: Vec::new() }, loc: sloc },
+                                Alt { pat: Pat::Wild(sloc), rhs: Rhs { body: Body::Plain(fail_call), wheres: Vec::new() }, loc: sloc },
+                            ],
+                            sloc,
+                        )),
+                        sloc,
+                    )
+                };
+                Ok(Expr::App(Box::new(Expr::App(Box::new(bind), Box::new(e1))), Box::new(lam)))
+            }
+        }
     }
 
     fn fixity_of(&self, q: &QName) -> (Assoc, u8) {
@@ -1542,9 +1677,16 @@ impl<'a> Renamer<'a> {
                 let class = instance_class(&id.head);
                 let methods = class.as_ref().and_then(|g| self.class_methods(g));
                 let mut decls = Vec::new();
+                let mut seen_methods: HashSet<String> = HashSet::default();
                 for d in std::mem::take(&mut id.decls) {
                     match &d {
                         Decl::Fun { name, loc, .. } => {
+                            if !seen_methods.insert(name.clone()) {
+                                return Err(RnError {
+                                    loc: *loc,
+                                    msg: format!("Multiple declarations of ‘{name}’"),
+                                });
+                            }
                             if let Some(ms) = &methods {
                                 if !ms.contains(name) {
                                     return Err(RnError {
@@ -1553,6 +1695,12 @@ impl<'a> Renamer<'a> {
                                     });
                                 }
                             }
+                        }
+                        Decl::PatBind { loc, .. } => {
+                            return Err(RnError {
+                                loc: *loc,
+                                msg: "Pattern bindings are not allowed in instance declarations".into(),
+                            });
                         }
                         _ => {}
                     }
@@ -2188,6 +2336,9 @@ impl<'a> Renamer<'a> {
                 let alts = alts.into_iter().map(|a| self.alt(a)).collect::<RR<Vec<_>>>()?;
                 Expr::LamCase(alts, loc)
             }
+            Expr::Do(stmts, loc) if self.rebindable && self.in_quote == 0 => {
+                self.rebindable_do(stmts, loc)?
+            }
             Expr::Do(stmts, loc) => Expr::Do(self.stmts_scoped(stmts)?, loc),
             Expr::Tuple(elems, loc) => {
                 let mut out = Vec::with_capacity(elems.len());
@@ -2304,11 +2455,15 @@ impl<'a> Renamer<'a> {
                 if let Some(upd) = self.patsyn_update(&e, &fields, loc)? {
                     return Ok(upd);
                 }
+                let disambiguated = self.disambiguate_rec_upd(&fields);
                 let mut out = Vec::with_capacity(fields.len());
-                for (f, v) in fields {
+                for (idx, (f, v)) in fields.into_iter().enumerate() {
                     // A field name in an update is the field itself, even where a local variable of
                     // the same name (a record wildcard's, say) is in scope.
-                    let fq = self.field_ref(&f, loc)?;
+                    let fq = match disambiguated.as_ref().and_then(|ds| ds.get(idx)) {
+                        Some(q) => q.clone(),
+                        None => self.field_ref(&f, loc)?,
+                    };
                     let v = match v {
                         Some(x) => Some(self.expr(x)?),
                         None => Some(self.expr(Expr::Var(QName::unqual(f.name.clone()), loc))?),
@@ -3630,20 +3785,48 @@ fn closed_arg_types(sig: &Type) -> Vec<Option<Type>> {
             _ => break,
         }
     }
-    fn has_var(t: &Type) -> bool {
+    fn has_free_var<'a>(t: &'a Type, bound: &mut Vec<&'a str>) -> bool {
         match t {
-            Type::Var(..) => true,
-            Type::App(f, a) | Type::Fun(f, a) => has_var(f) || has_var(a),
-            Type::List(e, _) => has_var(e),
-            Type::Tuple(ts, _) => ts.iter().any(has_var),
-            Type::Sig(t, _) => has_var(t),
-            Type::OpChain(items, _) => items.iter().any(|i| matches!(i, TypeOpItem::Operand(x) if has_var(x))),
-            _ => false,
+            Type::Var(v, _) => !bound.contains(&v.as_str()),
+            Type::Con(..) | Type::Lit(..) => false,
+            Type::App(f, a) | Type::Fun(f, a) | Type::Sig(f, a) => {
+                has_free_var(f, bound) || has_free_var(a, bound)
+            }
+            Type::List(e, _) => has_free_var(e, bound),
+            Type::Tuple(ts, _) => ts.iter().any(|x| has_free_var(x, bound)),
+            Type::Forall { binders, body, .. } => {
+                let saved = bound.len();
+                let mut free = false;
+                for b in binders {
+                    if let Some(k) = &b.kind {
+                        if has_free_var(k, bound) {
+                            free = true;
+                            break;
+                        }
+                    }
+                    bound.push(b.name.as_str());
+                }
+                if !free {
+                    free = has_free_var(body, bound);
+                }
+                bound.truncate(saved);
+                free
+            }
+            Type::Qual(ctx, b) => {
+                ctx.iter().any(|c| has_free_var(c, bound)) || has_free_var(b, bound)
+            }
+            Type::OpChain(items, _) => items.iter().any(|i| match i {
+                TypeOpItem::Operand(x) => has_free_var(x, bound),
+                TypeOpItem::Op(..) => false,
+            }),
+            Type::Wild(_) | Type::Splice(..) => true,
         }
     }
     let mut out = Vec::new();
+    let mut bound = Vec::new();
     while let Type::Fun(a, r) = t {
-        out.push(if has_var(a) { None } else { Some((**a).clone()) });
+        bound.clear();
+        out.push(if has_free_var(a, &mut bound) { None } else { Some((**a).clone()) });
         t = r;
     }
     out
@@ -3696,6 +3879,15 @@ fn rebound_literal_pat(lit: Expr, loc: Loc) -> Pat {
     let test = Expr::Lam(vec![Pat::Var(x, loc)], Box::new(eq), loc);
     let true_con = QName { qual: Some("%G:GHC.Types".into()), name: "True".into() };
     Pat::View(Box::new(test), Box::new(Pat::Con(true_con, Vec::new(), loc)), loc)
+}
+
+fn is_irrefutable_pat(p: &Pat) -> bool {
+    match p {
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) => true,
+        Pat::As(_, inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => is_irrefutable_pat(inner),
+        Pat::Tuple(ps, _) => ps.iter().all(is_irrefutable_pat),
+        _ => false,
+    }
 }
 
 /// Encodes every unambiguous global name in scope (from `m`'s imports and `decls`) as
