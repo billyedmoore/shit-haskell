@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 /// A Cabal version: a non-empty sequence of non-negative integers (`1.2.3.0`).
-#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Version {
     pub numbers: Vec<u64>,
 }
@@ -32,6 +32,29 @@ impl Version {
             numbers.push(n);
         }
         Ok(Self { numbers })
+    }
+
+    /// Loosely parses a numeric version prefix from external tool output such as
+    /// `pkg-config --modversion` (e.g. `1.2.13`, `2.38.1-ubuntu1`, `1.0.2k`).
+    pub fn parse_loose(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let mut numbers = Vec::new();
+        for part in s.split('.') {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() {
+                break;
+            }
+            let n: u64 = digits.parse().ok()?;
+            numbers.push(n);
+            if digits.len() < part.len() {
+                break;
+            }
+        }
+        if numbers.is_empty() {
+            None
+        } else {
+            Some(Self { numbers })
+        }
     }
 
     /// Cabal's PVP `^>= A.B.C...` upper bound: `< A.(B+1)` (or `< (A+1)` if single component).
@@ -61,18 +84,28 @@ impl Version {
         )
     }
 
-    /// Minimal immediate successor in Cabal's lexicographic version order: appends a `.0` or
-    /// wait — in Cabal `[1, 0]` < `[1, 0, 0]`? NO! In Cabal `Data.Version` / Cabal `mkVersion`:
-    /// trailing zeros are significant in `Ord` on `[Int]` (`[1, 0] < [1, 0, 0]` in Haskell `[Int]`!),
-    /// wait: in Cabal's `Distribution.Types.Version`, trailing zeros ARE stripped during canonicalization!
-    /// Let's normalize comparisons by stripping trailing zeros when comparing, OR keep exact numbers
-    /// for Display while comparing normalized.
+    /// Canonical version slice with trailing zeros stripped (matching Cabal's
+    /// `Distribution.Types.Version` semantics: `1.0 == 1.0.0`).
     pub fn canonical_slice(&self) -> &[u64] {
         let mut end = self.numbers.len();
         while end > 1 && self.numbers[end - 1] == 0 {
             end -= 1;
         }
         &self.numbers[..end]
+    }
+}
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical_slice() == other.canonical_slice()
+    }
+}
+
+impl Eq for Version {}
+
+impl std::hash::Hash for Version {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.canonical_slice().hash(state);
     }
 }
 

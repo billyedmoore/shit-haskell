@@ -21,7 +21,7 @@ use crate::store::Store;
 use crate::syntax::cabal::parse_cabal;
 use crate::syntax::project::{parse_project_file, ConstraintKind, ProjectConfig};
 use crate::syntax::version::{Version, VersionRange};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -207,6 +207,8 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
         &cli.command,
         include_tests,
         include_benches,
+        &compiler.eval_env,
+        &project,
     )?;
 
     if targets.is_empty() && !matches!(cli.command, CommandKind::Exec | CommandKind::Repl) {
@@ -329,14 +331,7 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
             let bin = exe_unit.bin_path.as_ref().unwrap();
             let mut cmd = Command::new(bin);
             cmd.args(&cli.passthrough);
-            if let (Some(ld), Some(gpd)) = (&exe_unit.local_dir, &exe_unit.gpd) {
-                let ddir = if gpd.data_dir.is_empty() {
-                    ld.clone()
-                } else {
-                    ld.join(&gpd.data_dir)
-                };
-                cmd.env(format!("{}_datadir", pkg_ident(&gpd.name)), ddir);
-            }
+            apply_plan_runtime_env(&mut cmd, &plan, &store, exe_unit);
             let status = cmd
                 .status()
                 .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
@@ -363,15 +358,10 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
                 }
                 let mut cmd = Command::new(bin);
                 cmd.args(&cli.test_options).args(&cli.passthrough);
-                if let (Some(ld), Some(gpd)) = (&tu.local_dir, &tu.gpd) {
+                if let Some(ld) = &tu.local_dir {
                     cmd.current_dir(ld);
-                    let ddir = if gpd.data_dir.is_empty() {
-                        ld.clone()
-                    } else {
-                        ld.join(&gpd.data_dir)
-                    };
-                    cmd.env(format!("{}_datadir", pkg_ident(&gpd.name)), ddir);
                 }
+                apply_plan_runtime_env(&mut cmd, &plan, &store, tu);
                 let st = cmd
                     .status()
                     .map_err(|e| format!("failed to run test `{name}`: {e}"))?;
@@ -410,9 +400,13 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
                 if cli.verbose > 0 {
                     eprintln!("Running benchmark {name}...");
                 }
-                let st = Command::new(bin)
-                    .args(&cli.benchmark_options)
-                    .args(&cli.passthrough)
+                let mut cmd = Command::new(bin);
+                cmd.args(&cli.benchmark_options).args(&cli.passthrough);
+                if let Some(ld) = &bu.local_dir {
+                    cmd.current_dir(ld);
+                }
+                apply_plan_runtime_env(&mut cmd, &plan, &store, bu);
+                let st = cmd
                     .status()
                     .map_err(|e| format!("failed to run benchmark `{name}`: {e}"))?;
                 if !st.success() {
@@ -518,6 +512,68 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
     }
 }
 
+fn apply_plan_runtime_env(
+    cmd: &mut Command,
+    plan: &crate::solver::plan::InstallPlan,
+    store: &Store,
+    unit: &crate::solver::plan::PlanUnit,
+) {
+    if let (Some(ld), Some(gpd)) = (&unit.local_dir, &unit.gpd) {
+        let ddir = if gpd.data_dir.is_empty() {
+            ld.clone()
+        } else {
+            ld.join(&gpd.data_dir)
+        };
+        cmd.env(format!("{}_datadir", pkg_ident(&gpd.name)), ddir);
+    }
+
+    let mut path_dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unit_bin = |u: &crate::solver::plan::PlanUnit| {
+        if u.style == UnitStyle::Store && matches!(u.comp, CompKey::Exe(_)) {
+            let b = store.unit_dir(&u.unit_id).join("bin");
+            if b.is_dir() && !path_dirs.contains(&b) {
+                path_dirs.push(b);
+            }
+        } else if let Some(ref bp) = u.bin_path {
+            if let Some(p) = bp.parent() {
+                let pb = p.to_path_buf();
+                if pb.is_dir() && !path_dirs.contains(&pb) {
+                    path_dirs.push(pb);
+                }
+            }
+        }
+        if let (Some(ld), Some(gpd)) = (&u.local_dir, &u.gpd) {
+            let ddir = if gpd.data_dir.is_empty() {
+                ld.clone()
+            } else {
+                ld.join(&gpd.data_dir)
+            };
+            cmd.env(format!("{}_datadir", pkg_ident(&gpd.name)), ddir);
+        }
+    };
+
+    // Prioritize explicit `build-tool-depends` / `build-tools` units first, then any built exes in plan.
+    for tid in &unit.tool_depends {
+        if let Some(tu) = plan.units.get(tid) {
+            push_unit_bin(tu);
+        }
+    }
+    for u in plan.units.values() {
+        if matches!(u.comp, CompKey::Exe(_)) {
+            push_unit_bin(u);
+        }
+    }
+
+    if !path_dirs.is_empty() {
+        if let Some(cur) = std::env::var_os("PATH") {
+            path_dirs.extend(std::env::split_paths(&cur));
+        }
+        if let Ok(joined) = std::env::join_paths(path_dirs) {
+            cmd.env("PATH", joined);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_install(
     cli: &CliArgs,
@@ -555,7 +611,15 @@ fn cmd_install(
 
     for spec in &specs {
         // Check local packages first
-        if let Ok(local_t) = resolve_targets(local_packages, &[spec.clone()], &CommandKind::Install, false, false) {
+        if let Ok(local_t) = resolve_targets(
+            local_packages,
+            &[spec.clone()],
+            &CommandKind::Install,
+            false,
+            false,
+            &compiler.eval_env,
+            project,
+        ) {
             if !local_t.is_empty() {
                 for (p, c) in local_t {
                     if matches!(c, CompKey::Exe(_)) || cli.install_lib {
@@ -571,19 +635,23 @@ fn cmd_install(
         let ver = match ver_opt {
             Some(v) => v,
             None => idx
-                .versions_of(&pkg_name)
-                .last()
-                .map(|e| e.version.clone())
+                .latest_preferred_version(&pkg_name)
                 .ok_or_else(|| format!("package `{pkg_name}` not found on Hackage"))?,
         };
         let cabal_text = idx.read_cabal_string(&pkg_name, &ver)?;
         let gpd = parse_cabal(&cabal_text)?;
         let range = VersionRange::Eq(ver);
-        if cli.install_lib && gpd.library.is_some() {
-            root_targets.push((pkg_name.clone(), CompKey::Lib(None), range.clone()));
+        if cli.install_lib {
+            if let Some(ref lib_tree) = gpd.library {
+                if is_component_buildable(&gpd, lib_tree, &compiler.eval_env, project, true) {
+                    root_targets.push((pkg_name.clone(), CompKey::Lib(None), range.clone()));
+                }
+            }
         }
-        for (exe_name, _) in &gpd.executables {
-            root_targets.push((pkg_name.clone(), CompKey::Exe(exe_name.clone()), range.clone()));
+        for (exe_name, exe_tree) in &gpd.executables {
+            if is_component_buildable(&gpd, exe_tree, &compiler.eval_env, project, false) {
+                root_targets.push((pkg_name.clone(), CompKey::Exe(exe_name.clone()), range.clone()));
+            }
         }
     }
 
@@ -693,9 +761,7 @@ fn cmd_unpack(cli: &CliArgs, dirs: &ChurchDirs) -> Result<(), String> {
         let ver = match ver_opt {
             Some(v) => v,
             None => idx
-                .versions_of(&pkg)
-                .last()
-                .map(|e| e.version.clone())
+                .latest_preferred_version(&pkg)
                 .ok_or_else(|| format!("package `{pkg}` not found in Hackage index"))?,
         };
         let root = unpack_package(dirs, &idx, &pkg, &ver, &dest, reuse, offline)?;
@@ -721,7 +787,10 @@ fn cmd_info(cli: &CliArgs, dirs: &ChurchDirs) -> Result<(), String> {
         if versions.is_empty() {
             return Err(format!("package `{pkg}` not found in Hackage index"));
         }
-        let ver = ver_opt.unwrap_or_else(|| versions.last().unwrap().version.clone());
+        let ver = ver_opt.unwrap_or_else(|| {
+            idx.latest_preferred_version(&pkg)
+                .unwrap_or_else(|| versions.last().unwrap().version.clone())
+        });
         let text = idx.read_cabal_string(&pkg, &ver)?;
         let gpd = parse_cabal(&text)?;
         println!("* {} (library{})", gpd.name, if gpd.executables.is_empty() { "" } else { " + executable" });
@@ -1062,6 +1131,8 @@ pub fn resolve_targets(
     cmd: &CommandKind,
     include_tests: bool,
     include_benches: bool,
+    env: &crate::syntax::cabal::EvalEnv,
+    project: &ProjectConfig,
 ) -> Result<Vec<(String, CompKey)>, String> {
     let mut out: BTreeSet<(String, CompKey)> = BTreeSet::new();
 
@@ -1090,6 +1161,8 @@ pub fn resolve_targets(
                         true,
                         include_tests,
                         include_benches,
+                        env,
+                        project,
                         &mut out,
                     );
                 }
@@ -1097,25 +1170,25 @@ pub fn resolve_targets(
             }
             "lib" | "libs" => {
                 for lp in locals {
-                    add_pkg_components(lp, true, false, false, false, &mut out);
+                    add_pkg_components(lp, true, false, false, false, env, project, &mut out);
                 }
                 continue;
             }
             "exe" | "exes" => {
                 for lp in locals {
-                    add_pkg_components(lp, false, true, false, false, &mut out);
+                    add_pkg_components(lp, false, true, false, false, env, project, &mut out);
                 }
                 continue;
             }
             "test" | "tests" => {
                 for lp in locals {
-                    add_pkg_components(lp, false, false, true, false, &mut out);
+                    add_pkg_components(lp, false, false, true, false, env, project, &mut out);
                 }
                 continue;
             }
             "bench" | "benches" => {
                 for lp in locals {
-                    add_pkg_components(lp, false, false, false, true, &mut out);
+                    add_pkg_components(lp, false, false, false, true, env, project, &mut out);
                 }
                 continue;
             }
@@ -1139,17 +1212,29 @@ pub fn resolve_targets(
                             true,
                             include_tests,
                             include_benches,
+                            env,
+                            project,
                             &mut out,
                         ),
                         "lib" => {
-                            if lp.gpd.library.is_some() {
-                                out.insert((lp.gpd.name.clone(), CompKey::Lib(None)));
+                            if let Some(ref lib_tree) = lp.gpd.library {
+                                if is_component_buildable(&lp.gpd, lib_tree, env, project, true) {
+                                    out.insert((lp.gpd.name.clone(), CompKey::Lib(None)));
+                                }
                             }
                         }
-                        "libs" => add_pkg_components(lp, true, false, false, false, &mut out),
-                        "exes" => add_pkg_components(lp, false, true, false, false, &mut out),
-                        "tests" => add_pkg_components(lp, false, false, true, false, &mut out),
-                        "benches" => add_pkg_components(lp, false, false, false, true, &mut out),
+                        "libs" => {
+                            add_pkg_components(lp, true, false, false, false, env, project, &mut out)
+                        }
+                        "exes" => {
+                            add_pkg_components(lp, false, true, false, false, env, project, &mut out)
+                        }
+                        "tests" => {
+                            add_pkg_components(lp, false, false, true, false, env, project, &mut out)
+                        }
+                        "benches" => {
+                            add_pkg_components(lp, false, false, false, true, env, project, &mut out)
+                        }
                         other => {
                             // Could be `<pkg>:<component_name>`
                             match_bare_component(lp, other, &mut out);
@@ -1173,6 +1258,8 @@ pub fn resolve_targets(
                             true,
                             include_tests,
                             include_benches,
+                            env,
+                            project,
                             &mut out,
                         );
                         matched_pkg = true;
@@ -1195,6 +1282,8 @@ pub fn resolve_targets(
                                     true,
                                     include_tests,
                                     include_benches,
+                                    env,
+                                    project,
                                     &mut out,
                                 );
                             }
@@ -1208,36 +1297,103 @@ pub fn resolve_targets(
     Ok(out.into_iter().collect())
 }
 
+fn tree_can_be_buildable<T: crate::syntax::cabal::Mergeable>(
+    tree: &crate::syntax::cabal::CondTree<T>,
+) -> bool {
+    if !tree.data.build_info().is_buildable() {
+        return false;
+    }
+    for br in &tree.branches {
+        let true_ok = tree_can_be_buildable(&br.if_true);
+        let false_ok = match &br.if_false {
+            Some(f) => tree_can_be_buildable(f),
+            None => true,
+        };
+        if !true_ok && !false_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_component_buildable<T: crate::syntax::cabal::Mergeable>(
+    gpd: &crate::syntax::cabal::GenericPackageDescription,
+    tree: &crate::syntax::cabal::CondTree<T>,
+    env: &crate::syntax::cabal::EvalEnv,
+    project: &ProjectConfig,
+    is_main_lib: bool,
+) -> bool {
+    let mut fixed = BTreeMap::new();
+    for f in &gpd.flags {
+        if f.manual {
+            fixed.insert(f.name.clone(), f.default);
+        }
+    }
+    for (name, val) in project.flag_constraints_for(&gpd.name) {
+        fixed.insert(name, val);
+    }
+    let simplified = tree.simplify(env, &fixed);
+    if !tree_can_be_buildable(&simplified) {
+        return false;
+    }
+    if !is_main_lib {
+        let mut defaults = BTreeMap::new();
+        for f in &gpd.flags {
+            defaults.insert(f.name.clone(), f.default);
+        }
+        for (name, val) in project.flag_constraints_for(&gpd.name) {
+            defaults.insert(name, val);
+        }
+        if !tree.evaluate(env, &defaults).build_info().is_buildable() {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn add_pkg_components(
     lp: &LocalPackage,
     libs: bool,
     exes: bool,
     tests: bool,
     benches: bool,
+    env: &crate::syntax::cabal::EvalEnv,
+    project: &ProjectConfig,
     out: &mut BTreeSet<(String, CompKey)>,
 ) {
     let p = &lp.gpd.name;
     if libs {
-        if lp.gpd.library.is_some() {
-            out.insert((p.clone(), CompKey::Lib(None)));
+        if let Some(ref lib_tree) = lp.gpd.library {
+            if is_component_buildable(&lp.gpd, lib_tree, env, project, true) {
+                out.insert((p.clone(), CompKey::Lib(None)));
+            }
         }
-        for (sub, _) in &lp.gpd.sub_libraries {
-            out.insert((p.clone(), CompKey::Lib(Some(sub.clone()))));
+        for (sub, sub_tree) in &lp.gpd.sub_libraries {
+            if is_component_buildable(&lp.gpd, sub_tree, env, project, false) {
+                out.insert((p.clone(), CompKey::Lib(Some(sub.clone()))));
+            }
         }
     }
     if exes {
-        for (e, _) in &lp.gpd.executables {
-            out.insert((p.clone(), CompKey::Exe(e.clone())));
+        for (e, exe_tree) in &lp.gpd.executables {
+            if is_component_buildable(&lp.gpd, exe_tree, env, project, false) {
+                out.insert((p.clone(), CompKey::Exe(e.clone())));
+            }
         }
     }
     if tests {
-        for (t, _) in &lp.gpd.test_suites {
-            out.insert((p.clone(), CompKey::Test(t.clone())));
+        for (t, test_tree) in &lp.gpd.test_suites {
+            if is_component_buildable(&lp.gpd, test_tree, env, project, false) {
+                out.insert((p.clone(), CompKey::Test(t.clone())));
+            }
         }
     }
     if benches {
-        for (b, _) in &lp.gpd.benchmarks {
-            out.insert((p.clone(), CompKey::Bench(b.clone())));
+        for (b, bench_tree) in &lp.gpd.benchmarks {
+            if is_component_buildable(&lp.gpd, bench_tree, env, project, false) {
+                out.insert((p.clone(), CompKey::Bench(b.clone())));
+            }
         }
     }
 }

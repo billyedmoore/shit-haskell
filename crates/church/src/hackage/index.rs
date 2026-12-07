@@ -166,10 +166,17 @@ impl HackageIndex {
             if line.is_empty() || line.starts_with("--") {
                 continue;
             }
-            let rest = line
-                .strip_prefix(name)
-                .map(str::trim)
-                .unwrap_or(line);
+            let rest = if line.len() >= name.len()
+                && line[..name.len()].eq_ignore_ascii_case(name)
+                && line[name.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-')
+            {
+                line[name.len()..].trim()
+            } else {
+                line
+            };
             if rest.is_empty() {
                 continue;
             }
@@ -181,6 +188,21 @@ impl HackageIndex {
             }
         }
         combined
+    }
+
+    /// Returns the latest version matching `preferred-versions` (or the latest version overall
+    /// if no `preferred-versions` constraint exists or matches).
+    pub fn latest_preferred_version(&self, name: &str) -> Option<Version> {
+        let versions = self.versions_of(name);
+        if versions.is_empty() {
+            return None;
+        }
+        if let Some(pref) = self.preferred_range(name) {
+            if let Some(ve) = versions.iter().rev().find(|v| pref.matches(&v.version)) {
+                return Some(ve.version.clone());
+            }
+        }
+        versions.last().map(|v| v.version.clone())
     }
 }
 
