@@ -269,11 +269,7 @@ fn build_one_unit(
     };
 
     if ctx.verbose > 0 {
-        let progress = if ctx.verbose > 1 {
-            format!(" [{unit_idx}/{total_units}]")
-        } else {
-            String::new()
-        };
+        let progress = format!("[{unit_idx}/{total_units}] ");
         if unit.style == UnitStyle::Local {
             // cabal's wording for in-place packages: "Building library for foo-1.0.."
             let what = match &unit.comp {
@@ -283,10 +279,10 @@ fn build_one_unit(
                 CompKey::Test(n) => format!("test suite '{n}'"),
                 CompKey::Bench(n) => format!("benchmark '{n}'"),
             };
-            eprintln!("Building {what} for {}-{}..{progress}", unit.pkg_name, unit.version);
+            eprintln!("{progress}Building {what} for {}-{}..", unit.pkg_name, unit.version);
         } else {
             eprintln!(
-                "Building     {}-{} ({}){progress}",
+                "{progress}Building     {}-{} ({})",
                 unit.pkg_name,
                 unit.version,
                 unit.comp.cabal_name()

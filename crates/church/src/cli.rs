@@ -233,6 +233,27 @@ pub fn parse_cli(argv0: &str, raw_args: Vec<String>) -> Result<CliArgs, String> 
         i += 1;
     }
 
+    // Like cabal, only commands that can plan without acting accept `--dry-run`; elsewhere it
+    // would be silently ignored while the command does real work (e.g. `clean` deleting files).
+    if cli.dry_run
+        && !matches!(
+            cli.command,
+            CommandKind::Help
+                | CommandKind::Build
+                | CommandKind::Run
+                | CommandKind::Test
+                | CommandKind::Bench
+                | CommandKind::Install
+                | CommandKind::Freeze
+                | CommandKind::ListBin
+        )
+    {
+        return Err(format!(
+            "unrecognised '{cmd_word}' option `--dry-run' (supported by build, run, test, bench, \
+             install, freeze and list-bin)"
+        ));
+    }
+
     Ok(cli)
 }
 

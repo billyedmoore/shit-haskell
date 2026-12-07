@@ -153,3 +153,121 @@ fn binary_help_errors_and_cabal_symlink_mode() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn help_help_and_prefixed_help_errors() {
+    let dir = temp_dir("helphelp");
+    let exe = church();
+    let out = run_in(&dir, &exe, &["help", "help"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("Help about commands.\n\nUsage: church help [COMMAND]"));
+
+    let out = run_in(&dir, &exe, &["help", "biuld"]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("church: unrecognised command: biuld"), "{stderr}");
+
+    let link = dir.join("cabal");
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    let out = run_in(&dir, &link, &["help", "biuld"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.starts_with("Error: cabal: unrecognised command: biuld"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dry_run_rejected_by_commands_that_would_act() {
+    for cmd in ["clean", "update", "init", "get", "unpack", "exec", "repl", "check", "info", "path"] {
+        let e = parse_cli("church", args(&[cmd, "--dry-run"])).unwrap_err();
+        assert!(e.contains(&format!("unrecognised '{cmd}' option `--dry-run'")), "{cmd}: {e}");
+    }
+    for cmd in ["build", "run", "test", "bench", "install", "freeze", "list-bin", "v2-build"] {
+        assert!(parse_cli("church", args(&[cmd, "--dry-run"])).unwrap().dry_run, "{cmd}");
+    }
+
+    // `clean --dry-run` must not delete anything.
+    let dir = temp_dir("cleandry");
+    std::fs::create_dir_all(dir.join("dist-newstyle")).unwrap();
+    let out = run_in(&dir, &church(), &["clean", "--dry-run"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("church: unrecognised 'clean' option `--dry-run'"));
+    assert!(dir.join("dist-newstyle").is_dir());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A one-executable, one-test-suite project whose program prints its arguments.
+fn echo_project(name: &str) -> PathBuf {
+    let dir = temp_dir(name);
+    std::fs::write(
+        dir.join("echo.cabal"),
+        "cabal-version: 2.4\nname: echo\nversion: 0.1.0.0\n\n\
+         executable echo\n  main-is: Main.hs\n  hs-source-dirs: app\n  build-depends: base\n  default-language: Haskell2010\n\n\
+         test-suite spec\n  type: exitcode-stdio-1.0\n  main-is: Main.hs\n  hs-source-dirs: app\n  build-depends: base\n  default-language: Haskell2010\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("app")).unwrap();
+    std::fs::write(
+        dir.join("app/Main.hs"),
+        "import System.Environment (getArgs)\nmain :: IO ()\nmain = getArgs >>= print\n",
+    )
+    .unwrap();
+    dir
+}
+
+/// These need a built `hsc` next to `church` (as in `cargo build --release --workspace`).
+fn have_hsc() -> bool {
+    let ok = church().with_file_name("hsc").is_file();
+    if !ok {
+        eprintln!("skipping: no hsc next to {}", church().display());
+    }
+    ok
+}
+
+#[test]
+fn dry_run_plans_without_building_or_writing() {
+    if !have_hsc() {
+        return;
+    }
+    let dir = echo_project("dryrun");
+    let exe = church();
+    for cmd in [&["build", "--dry-run"][..], &["run", "--dry-run"], &["test", "--dry-run"], &["install", "--dry-run", "--installdir=inst"]] {
+        let out = run_in(&dir, &exe, cmd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cmd:?}: {stderr}");
+        assert!(stderr.contains("In order, the following would be built:"), "{cmd:?}: {stderr}");
+        let unit = if cmd[0] == "test" { "test:spec" } else { "exe:echo" };
+        assert!(stderr.contains(&format!(" - echo-0.1.0.0 ({unit}) (local package)")), "{cmd:?}: {stderr}");
+        assert!(!stderr.contains("Building"), "{cmd:?} built something: {stderr}");
+        assert!(!dir.join("dist-newstyle").exists(), "{cmd:?} left dist-newstyle/ behind");
+        assert!(!dir.join("inst").exists(), "{cmd:?} created the installdir");
+    }
+
+    let out = run_in(&dir, &exe, &["freeze", "--dry-run"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("constraints:"));
+    assert!(!dir.join("cabal.project.freeze").exists(), "freeze --dry-run wrote the file");
+    assert!(!dir.join("dist-newstyle").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_passthrough_progress_counter_and_v0_silence() {
+    if !have_hsc() {
+        return;
+    }
+    let dir = echo_project("runpass");
+    let exe = church();
+    let out = run_in(&dir, &exe, &["run", "echo", "--frob", "--", "--help", "x"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"["--help","x"]"#);
+    assert!(stderr.contains("Warning: unrecognised flag `--frob` (ignored)"), "{stderr}");
+    assert!(stderr.contains("Resolving dependencies..."), "{stderr}");
+    assert!(stderr.contains("] Building executable 'echo' for echo-0.1.0.0.."), "{stderr}");
+
+    let out = run_in(&dir, &exe, &["run", "echo", "-v0", "--frob", "--enable-profiling", "--", "y"]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"["y"]"#);
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "", "-v0 should be silent");
+    let _ = std::fs::remove_dir_all(&dir);
+}

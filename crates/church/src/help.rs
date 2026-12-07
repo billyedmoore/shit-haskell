@@ -524,6 +524,15 @@ pub const IGNORED_VALUE_FLAGS: &[&str] = &[
     "--remote-build-reporting",
 ];
 
+/// Prefix for fatal errors: `church: ` or, in `cabal` symlink mode, cabal's `Error: cabal: `.
+pub fn error_prefix(as_cabal: bool) -> &'static str {
+    if as_cabal {
+        "Error: cabal: "
+    } else {
+        "church: "
+    }
+}
+
 /// Name of the program as the user invoked it.
 fn prog(as_cabal: bool) -> &'static str {
     if as_cabal {

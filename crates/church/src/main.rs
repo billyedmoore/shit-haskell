@@ -13,11 +13,7 @@ fn main() -> ExitCode {
     let parsed = match church::cli::parse_cli(&argv0, args) {
         Ok(c) => c,
         Err(e) => {
-            if as_cabal {
-                eprintln!("Error: cabal: {e}");
-            } else {
-                eprintln!("church: {e}");
-            }
+            eprintln!("{}{e}", church::help::error_prefix(as_cabal));
             return ExitCode::from(1);
         }
     };

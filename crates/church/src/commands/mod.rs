@@ -37,7 +37,13 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
                 None => print!("{}", crate::help::global_help(as_cabal)),
                 Some(t) => match crate::help::find(t) {
                     Some(c) => print!("{}", crate::help::command_help(c, as_cabal)),
-                    None => return Err(crate::help::unknown_command(t, as_cabal)),
+                    None => {
+                        return Err(format!(
+                            "{}{}",
+                            crate::help::error_prefix(as_cabal),
+                            crate::help::unknown_command(t, as_cabal)
+                        ))
+                    }
                 },
             }
             return Ok(0);
@@ -291,6 +297,11 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
     if cli.command == CommandKind::Freeze {
         let freeze_path = project_root.join("cabal.project.freeze");
         let text = plan.render_freeze();
+        if cli.dry_run {
+            // cabal prints the would-be freeze file and leaves the project untouched.
+            print!("{text}");
+            return Ok(0);
+        }
         std::fs::write(&freeze_path, text)
             .map_err(|e| format!("{}: {e}", freeze_path.display()))?;
         let _ = plan.write_plan_json(&dist_dir);
