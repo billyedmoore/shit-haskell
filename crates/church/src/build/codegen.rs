@@ -46,6 +46,10 @@ pub fn generate_autogen_files(
     let macros = render_cabal_macros(gpd, unit_id, direct_dep_versions, compiler);
     write_if_changed(&macros_path, &macros)?;
 
+    let hsc2hs_macros_path = autogen_dir.join("cabal_macros_hsc2hs.h");
+    let hsc2hs_macros = render_cabal_macros_hsc2hs(gpd, unit_id, direct_dep_versions, compiler);
+    write_if_changed(&hsc2hs_macros_path, &hsc2hs_macros)?;
+
     let ident = pkg_ident(&gpd.name);
     let paths_path = autogen_dir.join(format!("Paths_{ident}.hs"));
     let paths_src = render_paths_module(gpd, &ident, prefix_dir, data_dir_abs);
@@ -130,6 +134,25 @@ pub fn render_cabal_macros(
         ));
         out.push_str("#endif\n");
     }
+    out
+}
+
+/// Renders an hsc2hs-specific variant of `cabal_macros.h` that `#undef`s any hardcoded boot
+/// `MIN_VERSION_<pkg>` / `VERSION_<pkg>` macros emitted by `hsc-hsc2hs` before defining the
+/// exact solved dependency versions.
+pub fn render_cabal_macros_hsc2hs(
+    gpd: &GenericPackageDescription,
+    unit_id: &str,
+    direct_dep_versions: &BTreeMap<String, Version>,
+    compiler: &CompilerInfo,
+) -> String {
+    let mut out = String::new();
+    for pkg in direct_dep_versions.keys() {
+        let id = pkg_ident(pkg);
+        out.push_str(&format!("#undef VERSION_{id}\n"));
+        out.push_str(&format!("#undef MIN_VERSION_{id}\n"));
+    }
+    out.push_str(&render_cabal_macros(gpd, unit_id, direct_dep_versions, compiler));
     out
 }
 

@@ -12,6 +12,7 @@ use std::process::Command;
 pub struct PkgConfigFlags {
     pub include_dirs: Vec<String>,
     pub cc_options: Vec<String>,
+    pub cxx_options: Vec<String>,
     pub cpp_options: Vec<String>,
     pub extra_lib_dirs: Vec<String>,
     pub extra_libraries: Vec<String>,
@@ -54,9 +55,11 @@ pub fn resolve_pkgconfig(deps: &[PkgConfigDep]) -> Result<PkgConfigFlags, String
                         out.include_dirs.push(dir.to_string());
                     } else if tok.starts_with("-D") || tok.starts_with("-U") {
                         out.cc_options.push(tok.to_string());
+                        out.cxx_options.push(tok.to_string());
                         out.cpp_options.push(tok.to_string());
                     } else {
                         out.cc_options.push(tok.to_string());
+                        out.cxx_options.push(tok.to_string());
                     }
                 }
             }
@@ -174,7 +177,8 @@ fn run_hsc2hs(
     compiler: &CompilerInfo,
     extra_opts: &[String],
 ) -> Result<(), String> {
-    if is_fresh(input, output) {
+    let macros_h = autogen_dir.join("cabal_macros.h");
+    if is_fresh(input, output) && (!macros_h.is_file() || is_fresh(&macros_h, output)) {
         return Ok(());
     }
     if let Some(p) = output.parent() {
@@ -184,9 +188,44 @@ fn run_hsc2hs(
         .hsc2hs_bin
         .as_ref()
         .ok_or("sibling `hsc-hsc2hs` binary not found alongside `hsc`")?;
+
+    // `hsc-hsc2hs` emits hardcoded boot `MIN_VERSION_*` macros at the top of its generated C
+    // program without `#ifndef` guards, which would overwrite `-include cabal_macros.h` when a
+    // package depends on a reinstalled boot package version (e.g. `filepath-1.4.301.0` vs boot
+    // `1.5.4.0`). If the `.hsc` file uses `MIN_VERSION_` or `VERSION_`, inject an `#include` of
+    // `cabal_macros_hsc2hs.h` (which `#undef`s and redefines each solved dep version) so it runs
+    // AFTER `hsc-hsc2hs`'s preamble without altering any emitted Haskell line numbers.
+    let hsc2hs_macros_h = autogen_dir.join("cabal_macros_hsc2hs.h");
+    let mut wrapped_input: Option<PathBuf> = None;
+    let effective_input: PathBuf = if hsc2hs_macros_h.is_file() {
+        if let Ok(src) = std::fs::read_to_string(input) {
+            if src.contains("MIN_VERSION_") || src.contains("VERSION_") {
+                let tmp_hsc = output.with_extension("hsc.tmp");
+                let wrapped = format!(
+                    "#include \"{}\"\n{}",
+                    hsc2hs_macros_h.display(),
+                    src
+                );
+                std::fs::write(&tmp_hsc, wrapped)
+                    .map_err(|e| format!("{}: {e}", tmp_hsc.display()))?;
+                wrapped_input = Some(tmp_hsc.clone());
+                tmp_hsc
+            } else {
+                input.to_path_buf()
+            }
+        } else {
+            input.to_path_buf()
+        }
+    } else {
+        input.to_path_buf()
+    };
+
     let mut cmd = Command::new(hsc2hs);
     cmd.arg("-o").arg(output);
     cmd.arg(format!("-I{}", autogen_dir.display()));
+    if let Some(in_dir) = input.parent() {
+        cmd.arg(format!("-I{}", in_dir.display()));
+    }
     cmd.arg(format!("-I{}", compiler.libdir.join("include").display()));
     for inc in &bi.include_dirs {
         let abs = if Path::new(inc).is_absolute() {
@@ -199,7 +238,6 @@ fn run_hsc2hs(
     for inc in dep_include_dirs {
         cmd.arg(format!("-I{}", inc.display()));
     }
-    let macros_h = autogen_dir.join("cabal_macros.h");
     if macros_h.is_file() {
         cmd.arg("--cflag=-include");
         cmd.arg(format!("--cflag={}", macros_h.display()));
@@ -221,12 +259,15 @@ fn run_hsc2hs(
     for opt in extra_opts {
         cmd.arg(opt);
     }
-    cmd.arg(input);
+    cmd.arg(&effective_input);
     cmd.current_dir(pkg_dir);
 
     let out = cmd
         .output()
         .map_err(|e| format!("failed to run hsc-hsc2hs on {}: {e}", input.display()))?;
+    if let Some(tmp) = wrapped_input {
+        let _ = std::fs::remove_file(&tmp);
+    }
     if !out.status.success() {
         return Err(format!(
             "hsc-hsc2hs failed on {}:\n{}{}",

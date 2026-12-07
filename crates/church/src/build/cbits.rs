@@ -15,6 +15,7 @@ pub fn compile_native_sources(
     bi: &BuildInfo,
     dep_include_dirs: &[PathBuf],
     extra_include_dirs: &[PathBuf],
+    extra_ghc_opts: &[String],
     compiler: &CompilerInfo,
     opt_level: u8,
 ) -> Result<Vec<PathBuf>, String> {
@@ -57,6 +58,15 @@ pub fn compile_native_sources(
         _ => "-O2",
     };
 
+    let mut optc_flags: Vec<&str> = Vec::new();
+    for opt in bi.ghc_options.iter().chain(extra_ghc_opts.iter()) {
+        if let Some(copt) = opt.strip_prefix("-optc") {
+            if !copt.is_empty() {
+                optc_flags.push(copt);
+            }
+        }
+    }
+
     let mut objects = Vec::with_capacity(sources.len());
     for (idx, (rel, is_cxx)) in sources.into_iter().enumerate() {
         let src_abs = if rel.is_absolute() {
@@ -88,11 +98,7 @@ pub fn compile_native_sources(
         } else {
             cmd.args(&bi.cc_options);
         }
-        for opt in &bi.cpp_options {
-            if opt.starts_with("-D") || opt.starts_with("-U") || opt.starts_with("-I") {
-                cmd.arg(opt);
-            }
-        }
+        cmd.args(&optc_flags);
         cmd.current_dir(pkg_dir);
 
         let out = cmd
