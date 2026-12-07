@@ -56,42 +56,45 @@ pub const fn closure_header(kind: u8, size: u32, raw_captures: u32, aux: u32) ->
     kind as u64 | ((size as u64) << 8) | ((raw_captures as u64) << 24) | ((aux as u64) << 32)
 }
 
+#[inline(always)]
 pub fn kind_of(h: Word) -> u8 {
     (h & 0xff) as u8
 }
 
 /// The number of words after the header.
+#[inline(always)]
 pub fn size_of(h: Word) -> u32 {
-    let k = kind_of(h);
-    if matches!(k, kind::CON | kind::FUN | kind::THUNK | kind::IND) {
-        ((h >> 8) & 0xffff) as u32
-    } else {
-        ((h >> 8) & 0xff_ffff) as u32
-    }
+    let k = kind_of(h) as u32;
+    // CON (1), FUN (6), THUNK (8), IND (9) store a 16-bit size in bits 8..23.
+    let narrow = k <= 9 && ((0x342u32 >> k) & 1) != 0;
+    let mask = if narrow { 0xffff } else { 0xff_ffff };
+    ((h >> 8) as u32) & mask
 }
 
 /// The number of trailing raw (non-pointer) words in a `CON`, `FUN`, or `THUNK` object.
+#[inline(always)]
 pub fn raw_captures_of(h: Word) -> usize {
-    let k = kind_of(h);
-    if matches!(k, kind::CON | kind::FUN | kind::THUNK) {
-        ((h >> 24) & 0x7f) as usize
-    } else {
-        0
-    }
+    let k = kind_of(h) as u32;
+    // CON (1), FUN (6), THUNK (8) store a 7-bit raw-capture count in bits 24..30.
+    let mask = if k <= 8 && ((0x142u32 >> k) & 1) != 0 { 0x7f } else { 0 };
+    ((h >> 24) as usize) & mask
 }
 
+#[inline(always)]
 pub fn aux_of(h: Word) -> u32 {
     (h >> 32) as u32
 }
 
 /// The total number of words of an object, header included. Every object has at least two words,
 /// so that a forwarding pointer or an indirection fits in place.
+#[inline(always)]
 pub fn total_words(h: Word) -> usize {
     (size_of(h) as usize + 1).max(2)
 }
 
 /// Pointer-field layout of an object: the word range of its pointer fields, given its header.
 /// Returns (first field word index, count of pointer words). Words outside are raw.
+#[inline(always)]
 pub fn pointer_fields(h: Word) -> (usize, usize) {
     let n = size_of(h) as usize;
     match kind_of(h) {
@@ -282,8 +285,8 @@ impl Region {
                     base: base as Word,
                     bytes: want as Word,
                     flags: Arc::new(flags),
-                    used: vec![0; blocks],
-                    pin: vec![0; blocks],
+                    used: Vec::new(),
+                    pin: Vec::new(),
                     free: std::collections::BTreeMap::new(),
                     free_blocks: 0,
                     top: 0,
@@ -400,21 +403,15 @@ impl Region {
         }
         let b = self.top;
         self.top += take;
+        self.used.resize(self.top as usize, 0);
+        self.pin.resize(self.top as usize, 0);
         let (lo, hi) = (self.addr(b), self.addr(b + take));
         Self::commit(lo, hi);
-        // Huge pages: allocation and copying stream through blocks, and with 4 KB pages the first
-        // pass is mostly page faults. The first 2 MB of a large group and the first single chunk
-        // stay on small pages, so a small program touching only a few KB does not pay a 2 MB
-        // zero-fault.
+        // Huge pages: allocation, copying, and large arrays stream through chunks; with 4 KB
+        // pages the first pass is mostly page faults and large arrays thrash L1 dTLB.
         if thp {
-            if take > CHUNK_BLOCKS {
-                if take >= 3 * CHUNK_BLOCKS {
-                    advise(lo + CHUNK_BYTES as Word, hi, MADV_HUGEPAGE);
-                }
-            } else {
-                if self.chunks > 0 {
-                    advise(lo, hi, MADV_HUGEPAGE);
-                }
+            advise(lo, hi, MADV_HUGEPAGE);
+            if take <= CHUNK_BLOCKS {
                 self.chunks += 1;
             }
         }
@@ -686,14 +683,10 @@ impl Heap {
         self.region.set_flags(b + 2 * per, per, space::SURV1);
         let base = self.region.addr(b);
         let sub_bytes = (max as Word) * 8;
-        if sub_bytes >= 3 * CHUNK_BYTES as Word {
-            // Keep the first 2 MB of nursery, surv0, and surv1 on 4 KB pages so small programs
-            // and small minor GCs never pay a 2 MB THP zero-fault.
-            for k in 0..3u64 {
-                let lo = base + k * sub_bytes + CHUNK_BYTES as Word;
-                let hi = base + (k + 1) * sub_bytes;
-                advise(lo, hi, MADV_HUGEPAGE);
-            }
+        if sub_bytes >= CHUNK_BYTES as Word {
+            // Huge pages across nursery, surv0, and surv1 eliminate 4 KB page-fault storms and
+            // keep a 2 MB nursery resident in a single L1 dTLB entry.
+            advise(base, base + 3 * sub_bytes, MADV_HUGEPAGE);
         }
         self.nursery = base;
         self.young_words = 3 * max;
