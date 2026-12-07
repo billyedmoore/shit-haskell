@@ -177,8 +177,36 @@ impl Parser {
 
     fn sigtype_with_head(&mut self, declaration_head: bool) -> PResult<Type> {
         if self.at_varid("forall") {
-            let binders = self.forall_binders()?;
+            let (binders, visible) = self.sig_forall_binders()?;
             let body = self.sigtype()?;
+            if visible {
+                // Visible dependent quantification `forall (a :: k) -> body`: keep binders in
+                // scope for `body` (marked inferred so they are not counted as invisible
+                // specified parameters) and add a required function arrow per binder.
+                let mut fun_body = body;
+                let mut extra_binders = Vec::new();
+                for (binder, loc) in binders.iter().rev() {
+                    let arg_kind = match &binder.kind {
+                        Some(k) => k.clone(),
+                        None => {
+                            let kv = format!("kv%{}", binder.name);
+                            extra_binders.push(TyVarBind { name: kv.clone(), kind: None, inferred: true });
+                            Type::Var(kv, *loc)
+                        }
+                    };
+                    fun_body = Type::Fun(Box::new(arg_kind), Box::new(fun_body));
+                }
+                let mut all_binders: Vec<TyVarBind> = binders
+                    .into_iter()
+                    .map(|(mut b, _)| {
+                        b.inferred = true;
+                        b
+                    })
+                    .collect();
+                all_binders.extend(extra_binders.into_iter().rev());
+                return Ok(Type::Forall { binders: all_binders, body: Box::new(fun_body), parenthesized: false });
+            }
+            let binders = binders.into_iter().map(|(b, _)| b).collect();
             return Ok(Type::Forall { binders, body: Box::new(body), parenthesized: false });
         }
         let t = self.type_expr_with_head(declaration_head)?;
@@ -191,6 +219,33 @@ impl Parser {
         Ok(t)
     }
 
+    /// Parses `forall binders .` (`visible = false`) or `forall binders ->` (`visible = true`).
+    fn sig_forall_binders(&mut self) -> PResult<(Vec<(TyVarBind, Loc)>, bool)> {
+        if !self.exts.is_on("ExplicitForAll") {
+            return self.err("Explicit ‘forall’ in a type requires ExplicitForAll");
+        }
+        self.bump();
+        let mut binders = Vec::new();
+        let mut locations = HashMap::new();
+        while !self.at_varsym(".") && !self.at_res(ROp::RArrow) {
+            let (binder, loc) = self.tyvar_binder()?;
+            if let Some(first) = locations.insert(binder.name.clone(), loc) {
+                return Err(super::ParseError {
+                    line: loc.line,
+                    col: loc.col,
+                    msg: format!(
+                        "Duplicate binder ‘{}’ in this ‘forall’\nThe first binder is at line {}, column {}.",
+                        binder.name, first.line, first.col,
+                    ),
+                });
+            }
+            binders.push((binder, loc));
+        }
+        let visible = self.at_res(ROp::RArrow);
+        self.bump();
+        Ok((binders, visible))
+    }
+
     /// `btype [-> type]`
     pub(super) fn type_expr(&mut self) -> PResult<Type> {
         self.type_expr_with_head(false)
@@ -198,22 +253,32 @@ impl Parser {
 
     fn type_expr_with_head(&mut self, declaration_head: bool) -> PResult<Type> {
         let t = self.btype_with_head(declaration_head)?;
-        // LinearTypes: a multiplicity arrow `%1 ->` or `%m ->` is an ordinary arrow here.
+        // LinearTypes: a multiplicity arrow `%1 ->`, `%m ->`, or Unicode `⊸` is treated as a
+        // function arrow (`Type::Fun`) at runtime. `%1` does not require `DataKinds`.
         if self.real() && self.at_varsym("%") && !self.raw().space_after {
             let saved = self.pos_state();
             self.bump();
-            self.atype()?;
-            if !self.at_res(ROp::RArrow) {
+            let mult_ok = if self.real() && matches!(self.tok(), Tok::Int(s) if s == "1") {
+                self.bump();
+                true
+            } else {
+                self.atype().is_ok()
+            };
+            if mult_ok && self.at_res(ROp::RArrow) {
+                if !self.exts.is_on("LinearTypes") {
+                    self.restore_pos_state(saved);
+                    return self.err("Linear function arrows require LinearTypes");
+                }
+            } else {
                 self.restore_pos_state(saved);
             }
         }
-        if self.at_res(ROp::RArrow) {
+        if self.at_res(ROp::RArrow) || self.at_res(ROp::Lolly) {
+            if self.at_res(ROp::Lolly) && !self.exts.is_on("LinearTypes") {
+                return self.err("Linear function arrows require LinearTypes");
+            }
             self.bump();
-            let r = if self.at_varid("forall") {
-                self.sigtype()?
-            } else {
-                self.type_expr()?
-            };
+            let r = self.sigtype()?;
             return Ok(Type::Fun(Box::new(t), Box::new(r)));
         }
         Ok(t)
@@ -318,7 +383,7 @@ impl Parser {
             Tok::VarSym(s)
                 if ((s != "!" && s != ".") || self.exts.is_on("TypeOperators"))
                     && s != "#"
-                    && s != "%"
+                    && (s != "%" || self.raw().space_after)
                     && (s != "*" || !self.exts.is_on("StarIsType"))
                     && !self.at_splice() =>
             {
