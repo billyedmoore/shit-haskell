@@ -131,23 +131,45 @@ impl InstallPlan {
         Ok(path)
     }
 
-    /// Generates `cabal.project.freeze` content pinning all solved package versions and flags.
+    /// Generates `cabal.project.freeze` content pinning all solved main-plan package versions and flags.
     pub fn render_freeze(&self) -> String {
-        let mut by_pkg: BTreeMap<String, (Version, BTreeMap<String, bool>, bool)> = BTreeMap::new();
-        for u in self.units.values() {
-            let is_local = u.style == UnitStyle::Local;
+        // Walk only the main dependency closure reachable from `self.targets` (excluding isolated
+        // `SolveScope::Tool` build-tool subgraphs, which may legitimately use different versions of
+        // reinstallable boot packages such as `unix` or `time`!).
+        let mut reachable: Vec<&PlanUnit> = Vec::new();
+        if self.targets.is_empty() {
+            reachable.extend(self.units.values());
+        } else {
+            let mut visited: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let mut stack: Vec<&str> = self.targets.iter().map(String::as_str).collect();
+            while let Some(uid) = stack.pop() {
+                if !visited.insert(uid) {
+                    continue;
+                }
+                if let Some(u) = self.units.get(uid) {
+                    reachable.push(u);
+                    for dep in &u.depends {
+                        stack.push(dep.as_str());
+                    }
+                }
+            }
+        }
+
+        let mut by_pkg: BTreeMap<String, (Version, BTreeMap<String, bool>, UnitStyle)> =
+            BTreeMap::new();
+        for u in reachable {
             by_pkg
                 .entry(u.pkg_name.clone())
-                .or_insert_with(|| (u.version.clone(), u.flags.clone(), is_local));
+                .or_insert_with(|| (u.version.clone(), u.flags.clone(), u.style.clone()));
         }
         let mut lines = Vec::new();
         lines.push("active-repositories: hackage.haskell.org:merge".to_string());
         let mut constraints = Vec::new();
-        for (pkg, (ver, flags, is_local)) in &by_pkg {
-            if !is_local {
+        for (pkg, (ver, flags, style)) in &by_pkg {
+            if *style != UnitStyle::Local {
                 constraints.push(format!("any.{pkg} =={ver}"));
             }
-            if !flags.is_empty() {
+            if *style != UnitStyle::PreExisting && !flags.is_empty() {
                 let fl: Vec<String> = flags
                     .iter()
                     .map(|(k, &v)| format!("{}{k}", if v { "+" } else { "-" }))

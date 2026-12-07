@@ -259,7 +259,7 @@ fn parse_flag(cli: &mut CliArgs, args: &[String], i: usize) -> Result<Option<usi
             }
             "--allow-newer" => cli.allow_newer.extend(parse_allow_bounds(v)),
             "--allow-older" => cli.allow_older.extend(parse_allow_bounds(v)),
-            "--flags" => cli.flags.extend(parse_flag_assignments(v)),
+            "--flags" | "--flag" => cli.flags.extend(parse_flag_assignments(v)),
             "--index-state" => cli.index_state = Some(v.to_string()),
             "--package-db" => cli.package_dbs.push(PathBuf::from(v)),
             "--write-ghc-environment-files" => {
@@ -319,6 +319,13 @@ fn parse_flag(cli: &mut CliArgs, args: &[String], i: usize) -> Result<Option<usi
             return Ok(Some(1));
         }
         "-v" | "--verbose" => {
+            if let Some(next) = args.get(i + 1) {
+                if next.len() == 1 && next.chars().all(|c| ('0'..='3').contains(&c)) {
+                    cli.verbose = next.parse().unwrap_or(2);
+                    cli.verbose_set = true;
+                    return Ok(Some(2));
+                }
+            }
             cli.verbose = 2;
             cli.verbose_set = true;
             return Ok(Some(1));
@@ -365,9 +372,20 @@ fn parse_flag(cli: &mut CliArgs, args: &[String], i: usize) -> Result<Option<usi
             cli.allow_older.extend(parse_allow_bounds("all"));
             return Ok(Some(1));
         }
-        "-f" | "--flags" => {
+        "-f" | "--flags" | "--flag" => {
             let v = next_val(args, i, a)?;
             cli.flags.extend(parse_flag_assignments(&v));
+            return Ok(Some(2));
+        }
+        "--with-ghc-pkg"
+        | "--with-hsc2hs"
+        | "--with-alex"
+        | "--with-happy"
+        | "--config-file"
+        | "--http-transport"
+        | "--haddock-options"
+        | "--cabal-file" => {
+            let _ = next_val(args, i, a)?;
             return Ok(Some(2));
         }
         "--index-state" => {
