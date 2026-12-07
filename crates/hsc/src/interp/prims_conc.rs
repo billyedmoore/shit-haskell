@@ -219,11 +219,11 @@ pub fn fork(rt: &Runtime, action: &Cell) -> RR {
 /// `throwTo`: raises an exception in another thread, waiting for it when the target is masked.
 fn throw_to(rt: &Runtime, args: &[Cell]) -> RR {
     let target = int_of(rt, &args[0])?;
-    let exc = rt.force(&args[1])?;
     if target == conc::current_thread_id() {
+        let exc = rt.force(&args[1])?;
         return Err(RtError::Async(exc));
     }
-    if conc::with(|s| s.throw_to(target as u64, cell_of(exc))) == Thrown::Blocked {
+    if conc::with(|s| s.throw_to(target as u64, args[1].clone())) == Thrown::Blocked {
         conc::switch();
     }
     check(rt)?;

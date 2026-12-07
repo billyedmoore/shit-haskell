@@ -226,18 +226,34 @@ fn match_one(s: &str, p: &CPat, success: Core, fail: &Core, fresh: Fresh) -> Cor
             Core::Case(Box::new(Core::Var(s.to_string())), b, vec![Alt::Default(inner)])
         }
         CPat::Lazy(sub) => {
-            // Each variable of the pattern is bound to a thunk that performs the match.
+            // Evaluate the pattern once into a shared thunk and project each bound variable
+            // from it, avoiding duplicated match / view-pattern work and exponential blowup
+            // on nested irrefutable patterns.
             let mut vars = Vec::new();
             cpat_vars(sub, &mut vars);
             let irrefutable = Core::Fail("Irrefutable pattern failed".into());
-            let binds = vars
-                .into_iter()
-                .map(|v| {
+            match vars.as_slice() {
+                [] => success,
+                [v] => {
+                    let irref = fresh("irref");
                     let extract = match_one(s, sub, Core::Var(v.clone()), &irrefutable, fresh);
-                    (v, extract)
-                })
-                .collect();
-            Core::Let(binds, Box::new(success))
+                    Core::Let(
+                        vec![(irref.clone(), extract)],
+                        Box::new(Core::Let(vec![(v.clone(), Core::Var(irref))], Box::new(success))),
+                    )
+                }
+                _ => {
+                    let irref = fresh("irref");
+                    let matched = match_one(s, sub, pack_vars(&vars), &irrefutable, fresh);
+                    let len = vars.len();
+                    let proj_binds = vars
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| (v, project_var(Core::Var(irref.clone()), len, i, fresh)))
+                        .collect();
+                    Core::Let(vec![(irref, matched)], Box::new(Core::Let(proj_binds, Box::new(success))))
+                }
+            }
         }
         CPat::View(f, sub) => {
             let t = fresh("view");
@@ -248,6 +264,34 @@ fn match_one(s: &str, p: &CPat, success: Core, fail: &Core, fresh: Fresh) -> Cor
             )
         }
     }
+}
+
+/// Packs one or more variables into a balanced binary tree of `Builtin.(,)` pairs.
+fn pack_vars(vars: &[String]) -> Core {
+    match vars {
+        [v] => Core::Var(v.clone()),
+        _ => {
+            let mid = vars.len() / 2;
+            Core::Con("Builtin.(,)".into(), vec![pack_vars(&vars[..mid]), pack_vars(&vars[mid..])])
+        }
+    }
+}
+
+/// Projects the `idx`-th leaf from a balanced `Builtin.(,)` tree of `len` leaves.
+fn project_var(scrut: Core, len: usize, idx: usize, fresh: Fresh) -> Core {
+    if len == 1 {
+        return scrut;
+    }
+    let mid = len / 2;
+    let l = fresh("il");
+    let r = fresh("ir");
+    let b = fresh("ib");
+    let body = if idx < mid {
+        project_var(Core::Var(l.clone()), mid, idx, fresh)
+    } else {
+        project_var(Core::Var(r.clone()), len - mid, idx - mid, fresh)
+    };
+    Core::Case(Box::new(scrut), b, vec![Alt::Con("Builtin.(,)".into(), vec![l, r], body)])
 }
 
 /// Variables bound by a pattern.
@@ -267,6 +311,29 @@ pub fn cpat_vars(p: &CPat, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{TopBind, lint::lint_program};
+
+    fn count_var_refs(c: &Core, target: &str) -> usize {
+        match c {
+            Core::Var(v) => usize::from(v == target),
+            Core::Lit(_) | Core::Fail(_) => 0,
+            Core::App(f, a) => count_var_refs(f, target) + count_var_refs(a, target),
+            Core::Lam(_, body) => count_var_refs(body, target),
+            Core::Let(binds, body) => {
+                binds.iter().map(|(_, e)| count_var_refs(e, target)).sum::<usize>() + count_var_refs(body, target)
+            }
+            Core::Case(s, _, alts) => {
+                count_var_refs(s, target)
+                    + alts
+                        .iter()
+                        .map(|a| match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => count_var_refs(b, target),
+                        })
+                        .sum::<usize>()
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().map(|a| count_var_refs(a, target)).sum(),
+        }
+    }
 
     #[test]
     fn contiguous_literal_rows_compile_to_single_multiway_case_deduped() {
@@ -289,6 +356,50 @@ mod tests {
         assert!(matches!(&alts[0], Alt::Lit(Lit::Char('a'), Core::Lit(Lit::Char('A')))));
         assert!(matches!(&alts[1], Alt::Lit(Lit::Char('b'), Core::Lit(Lit::Char('B')))));
         assert!(matches!(&alts[2], Alt::Default(Core::Var(v)) if v == "c"));
+    }
+
+    #[test]
+    fn lazy_pattern_shares_single_match_across_multiple_vars() {
+        let mut n = 0usize;
+        let mut fresh = |prefix: &str| {
+            n += 1;
+            format!("{prefix}{n}")
+        };
+        let pat = CPat::Lazy(Box::new(CPat::View(
+            Core::Var("Main.view".into()),
+            Box::new(CPat::Con(
+                "Builtin.(,,)".into(),
+                vec![CPat::Var("a".into()), CPat::Var("b".into()), CPat::Var("c".into())],
+            )),
+        )));
+        let body = Core::Con(
+            "Builtin.(,,)".into(),
+            vec![Core::Var("a".into()), Core::Var("b".into()), Core::Var("c".into())],
+        );
+        let rows = vec![Row { pats: vec![pat], body: CBody::Expr(body) }];
+        let core = compile_rows(&["x".into()], &rows, Core::Fail("no".into()), &mut fresh);
+        // The view function must appear once (shared thunk), not once per bound variable.
+        assert_eq!(count_var_refs(&core, "Main.view"), 1, "compiled core duplicated view pattern: {core:?}");
+        // Compiled core must pass Core Lint cleanly.
+        let prog = vec![
+            TopBind { name: "Main.view".into(), body: Core::Lam("v".into(), Box::new(Core::Var("v".into()))) },
+            TopBind { name: "Main.f".into(), body: Core::Lam("x".into(), Box::new(core)) },
+        ];
+        lint_program(&prog).expect("compiled lazy pattern failed Core Lint");
+    }
+
+    #[test]
+    fn lazy_pattern_with_no_vars_drops_unused_match() {
+        let mut n = 0usize;
+        let mut fresh = |prefix: &str| {
+            n += 1;
+            format!("{prefix}{n}")
+        };
+        let pat = CPat::Lazy(Box::new(CPat::View(Core::Var("Main.view".into()), Box::new(CPat::Wild))));
+        let rows = vec![Row { pats: vec![pat], body: CBody::Expr(Core::Lit(Lit::Int(42))) }];
+        let core = compile_rows(&["x".into()], &rows, Core::Fail("no".into()), &mut fresh);
+        assert_eq!(count_var_refs(&core, "Main.view"), 0);
+        assert!(matches!(core, Core::Lit(Lit::Int(42))));
     }
 }
 
