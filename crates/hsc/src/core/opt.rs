@@ -1995,6 +1995,7 @@ fn infer_loop_invariants<'a>(
         return;
     }
 
+    let mut converged = false;
     for _ in 0..16 {
         let mut trial = outer_env.clone();
         trial.cse.clear();
@@ -2046,8 +2047,12 @@ fn infer_loop_invariants<'a>(
             }
         }
         if !dropped {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return;
     }
 
     for (k, p) in ps.iter().enumerate() {
