@@ -400,7 +400,7 @@ empty = Builder (\k br -> k br)
 -- rules. Use 'mappend' otherwise.
 {-# INLINE[1] append #-}
 append :: Builder -> Builder -> Builder
-append (Builder b1) (Builder b2) = Builder $ b1 . b2
+append (Builder b1) (Builder b2) = Builder (\k br -> b1 (b2 k) br)
 
 stimesBuilder :: Integral t => t -> Builder -> Builder
 {-# INLINABLE stimesBuilder #-}
@@ -928,6 +928,7 @@ But:
 byteStringCopyStep :: S.StrictByteString -> BuildStep a -> BuildStep a
 -- See Note [byteStringCopyStep and wrappedBytesCopyStep]
 byteStringCopyStep bs@(S.BS ifp isize) k br@(BufferRange op ope)
+    | isize == 0     = k br
     | isize <= osize = do
         S.unsafeWithForeignPtr ifp $ \ip -> copyBytes op ip isize
         k (BufferRange op' ope)
@@ -963,7 +964,9 @@ shortByteString = \sbs -> builder $ shortByteStringCopyStep sbs
 shortByteStringCopyStep :: Sh.ShortByteString  -- ^ Input 'SH.ShortByteString'.
                         -> BuildStep a -> BuildStep a
 shortByteStringCopyStep !sbs k =
-    go 0 (Sh.length sbs)
+    case Sh.length sbs of
+      0   -> \br -> k br
+      len -> go 0 len
   where
     go !ip !ipe (BufferRange op ope)
       | inpRemaining <= outRemaining = do

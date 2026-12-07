@@ -549,12 +549,15 @@ withForeignPtr fo@(ForeignPtr _ r) f = IO $ \s ->
 --
 -- See GHC issue #17760 for more information about the unsoundness behavior
 -- that this function can result in.
+{-# INLINE unsafeWithForeignPtr #-}
 unsafeWithForeignPtr :: ForeignPtr a -> (Ptr a -> IO b) -> IO b
-unsafeWithForeignPtr fo f = do
-  r <- f (unsafeForeignPtrToPtr fo)
-  touchForeignPtr fo
-  return r
+unsafeWithForeignPtr (ForeignPtr addr# r) f = IO $ \s0 ->
+  case f (Ptr addr#) of
+    IO action# -> case action# s0 of
+      (# s1, res #) -> case touch# r s1 of
+        s2 -> (# s2, res #)
 
+{-# INLINE touchForeignPtr #-}
 touchForeignPtr :: ForeignPtr a -> IO ()
 -- ^This function ensures that the foreign object in
 -- question is alive at the given place in the sequence of IO
@@ -583,9 +586,11 @@ touchForeignPtr :: ForeignPtr a -> IO ()
 --
 touchForeignPtr (ForeignPtr _ r) = touch r
 
+{-# INLINE touch #-}
 touch :: ForeignPtrContents -> IO ()
 touch r = IO $ \s -> case touch# r s of s' -> (# s', () #)
 
+{-# INLINE unsafeForeignPtrToPtr #-}
 unsafeForeignPtrToPtr :: ForeignPtr a -> Ptr a
 -- ^This function extracts the pointer component of a foreign
 -- pointer.  This is a potentially dangerous operations, as if the
@@ -603,11 +608,13 @@ unsafeForeignPtrToPtr :: ForeignPtr a -> Ptr a
 -- are occasionally preferred in tool generated marshalling code.
 unsafeForeignPtrToPtr (ForeignPtr fo _) = Ptr fo
 
+{-# INLINE castForeignPtr #-}
 castForeignPtr :: ForeignPtr a -> ForeignPtr b
 -- ^This function casts a 'ForeignPtr'
 -- parameterised by one type into another type.
 castForeignPtr = coerce
 
+{-# INLINE plusForeignPtr #-}
 plusForeignPtr :: ForeignPtr a -> Int -> ForeignPtr b
 -- ^Advances the given address by the given offset in bytes.
 --

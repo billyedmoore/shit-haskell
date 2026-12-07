@@ -464,6 +464,7 @@ import           Data.ByteString.Builder.Prim.ASCII
 
 import           Foreign
 import           Foreign.ForeignPtr.Unsafe (unsafeForeignPtrToPtr)
+import           GHC.ForeignPtr (ForeignPtr(..))
 import           GHC.Word (Word8 (..))
 import           GHC.Exts
 import           GHC.IO
@@ -540,10 +541,12 @@ primBounded w x =
     -- 'step' to assume that at least 'sizeBound w' free space is available.
     ensureFree (I.sizeBound w) `mappend` builder step
   where
-    step k (BufferRange op ope) = do
-        op' <- runB w x op
-        let !br' = BufferRange op' ope
-        k br'
+    step k br@(BufferRange (Ptr op#) ope) = IO $ \s0 ->
+      case runB# w x op# 0# s0 of
+        (# s1, n# #) -> case n# of
+          0# -> case k br of IO fn -> fn s1
+          _  -> let !br' = BufferRange (Ptr (plusAddr# op# n#)) ope
+                in case k br' of IO fn -> fn s1
 
 {-# RULES
 
@@ -577,16 +580,21 @@ primMapListBounded :: BoundedPrim a -> [a] -> Builder
 primMapListBounded w xs0 =
     builder $ step xs0
   where
-    step xs1 k (BufferRange op0 ope0) =
-        go xs1 op0
-      where
-        go []          !op             = k (BufferRange op ope0)
-        go xs@(x':xs') !op
-          | op `plusPtr` bound <= ope0 = runB w x' op >>= go xs'
-          | otherwise                  =
-             return $ bufferFull bound op (step xs k)
-
-    bound = I.sizeBound w
+    !(I# bound#) = I.sizeBound w
+    step xs1 k br@(BufferRange (Ptr base#) ope@(Ptr ope#)) = IO $ \s0 ->
+        let !limit# = minusAddr# ope# base#
+            go []          off# s =
+              let !br' = case off# of
+                           0# -> br
+                           _  -> BufferRange (Ptr (plusAddr# base# off#)) ope
+              in case k br' of IO fn -> fn s
+            go xs@(x':xs') off# s
+              | isTrue# ((limit# -# off#) >=# bound#) =
+                  case runB# w x' base# off# s of
+                    (# s', off'# #) -> go xs' off'# s'
+              | otherwise =
+                  (# s, bufferFull (I# bound#) (Ptr (plusAddr# base# off#)) (step xs k) #)
+        in go xs1 0# s0
 
 -- TODO: Add 'foldMap/encodeWith' its variants
 -- TODO: Ensure rewriting 'primBounded w . f = primBounded (w #. f)'
@@ -598,17 +606,26 @@ primUnfoldrBounded :: BoundedPrim b -> (a -> Maybe (b, a)) -> a -> Builder
 primUnfoldrBounded w f x0 =
     builder $ fillWith x0
   where
-    fillWith x k (BufferRange op0 ope0) =
-        go (f x) op0
-      where
-        go Nothing        !op         = k (BufferRange op ope0)
-        go (Just (y, x')) !op
-          | op `plusPtr` bound <= ope0 = runB w y op >>= go (f x')
-          | otherwise                  = return $ bufferFull bound op $
-              \(BufferRange opNew opeNew) -> do
-                  !opNew' <- runB w y opNew
-                  fillWith x' k (BufferRange opNew' opeNew)
-    bound = I.sizeBound w
+    !(I# bound#) = I.sizeBound w
+    fillWith x k br@(BufferRange (Ptr base#) ope@(Ptr ope#)) = IO $ \s0 ->
+        let !limit# = minusAddr# ope# base#
+            go Nothing        off# s =
+              let !br' = case off# of
+                           0# -> br
+                           _  -> BufferRange (Ptr (plusAddr# base# off#)) ope
+              in case k br' of IO fn -> fn s
+            go (Just (y, x')) off# s
+              | isTrue# ((limit# -# off#) >=# bound#) =
+                  case runB# w y base# off# s of
+                    (# s', off'# #) -> go (f x') off'# s'
+              | otherwise =
+                  (# s, bufferFull (I# bound#) (Ptr (plusAddr# base# off#)) $
+                      \(BufferRange (Ptr opNew#) opeNew) -> IO $ \s1 ->
+                        case runB# w y opNew# 0# s1 of
+                          (# s2, n# #) ->
+                            let !brNew = BufferRange (Ptr (plusAddr# opNew# n#)) opeNew
+                            in case fillWith x' k brNew of IO fn -> fn s2 #)
+        in go (f x) 0# s0
 
 -- | Create a 'Builder' that encodes each 'Word8' of a 'S.StrictByteString'
 -- using a 'BoundedPrim'. For example, we can write a 'Builder' that filters
@@ -623,33 +640,41 @@ primMapByteStringBounded :: BoundedPrim Word8 -> S.StrictByteString -> Builder
 primMapByteStringBounded w =
     \bs -> builder $ step bs
   where
-    bound = I.sizeBound w
-    step (S.BS ifp isize) !k =
-        goBS (unsafeForeignPtrToPtr ifp)
+    !(I# bound#) = I.sizeBound w
+    step (S.BS (ForeignPtr ipBase# guts) (I# isize#)) !k
+      | isTrue# (isize# <=# 0#) = \br -> k br
+      | otherwise = goBS 0#
       where
-        !ipe = unsafeForeignPtrToPtr ifp `plusPtr` isize
-        goBS !ip0 br@(BufferRange op0 ope)
-          | ip0 >= ipe = do
-              touchForeignPtr ifp -- input buffer consumed
-              k br
-
-          | op0 `plusPtr` bound <= ope =
-              goPartial (ip0 `plusPtr` min outRemaining inpRemaining)
-
-          | otherwise  = return $ bufferFull bound op0 (goBS ip0)
+        goBS i0# br@(BufferRange (Ptr opBase#) ope@(Ptr ope#))
+          | isTrue# (i0# >=# isize#) = IO $ \s0 ->
+              case touch# guts s0 of
+                s1 -> case k br of IO fn -> fn s1
+          | isTrue# (outFree# >=# bound#) = IO $ \s0 ->
+              let inpRem# = isize# -# i0#
+                  maxChunk#
+                    | isTrue# (bound# <=# 0#) = inpRem#
+                    | otherwise =
+                        let outCap# = quotInt# outFree# bound#
+                        in if isTrue# (outCap# <# inpRem#) then outCap# else inpRem#
+                  !iEnd# = i0# +# maxChunk#
+                  go i# off# s
+                    | isTrue# (i# <# iEnd#) =
+                        case runB# w (W8# (indexWord8OffAddr# ipBase# i#)) opBase# off# s of
+                          (# s', off'# #) -> go (i# +# 1#) off'# s'
+                    | isTrue# (i# >=# isize#) =
+                        case touch# guts s of
+                          s1 ->
+                            let !br' = case off# of
+                                         0# -> br
+                                         _  -> BufferRange (Ptr (plusAddr# opBase# off#)) ope
+                            in case k br' of IO fn -> fn s1
+                    | otherwise =
+                        let !br' = BufferRange (Ptr (plusAddr# opBase# off#)) ope
+                        in case goBS i# br' of IO fn -> fn s
+              in go i0# 0# s0
+          | otherwise = return $ bufferFull (I# bound#) (Ptr opBase#) (goBS i0#)
           where
-            outRemaining = (ope `minusPtr` op0) `div` bound
-            inpRemaining = ipe `minusPtr` ip0
-
-            goPartial !ipeTmp = go ip0 op0
-              where
-                go !ip !op
-                  | ip < ipeTmp = do
-                      x   <- peek ip
-                      op' <- runB w x op
-                      go (ip `plusPtr` 1) op'
-                  | otherwise =
-                      goBS ip (BufferRange op ope)
+            outFree# = minusAddr# ope# opBase#
 
 -- | Chunk-wise application of 'primMapByteStringBounded'.
 {-# INLINE primMapLazyByteStringBounded #-}
@@ -667,50 +692,51 @@ primMapLazyByteStringBounded w =
 --
 -- @since 0.11.0.0
 cstring :: Addr# -> Builder
-cstring =
-    \addr0 -> builder $ step addr0
+cstring addr0 = builder $ step 0#
   where
-    step :: Addr# -> BuildStep r -> BuildStep r
-    step !addr !k br@(BufferRange op0@(Ptr op0#) ope)
-      | W8# ch == 0 = k br
-      | op0 == ope =
-          return $ bufferFull 1 op0 (step addr k)
-      | otherwise = do
-          IO $ \s -> case writeWord8OffAddr# op0# 0# ch s of
-                       s' -> (# s', () #)
-          let br' = BufferRange (op0 `plusPtr` 1) ope
-          step (addr `plusAddr#` 1#) k br'
-      where
-        !ch = indexWord8OffAddr# addr 0#
+    step :: Int# -> BuildStep r -> BuildStep r
+    step i0# !k br@(BufferRange (Ptr opBase#) ope@(Ptr ope#)) = IO $ \s0 ->
+      let !limit# = minusAddr# ope# opBase#
+          go i# off# s =
+            let !ch# = indexWord8OffAddr# addr0 i#
+            in if isTrue# (word8ToWord# ch# `eqWord#` 0##)
+                 then let !br' = case off# of
+                                   0# -> br
+                                   _  -> BufferRange (Ptr (plusAddr# opBase# off#)) ope
+                      in case k br' of IO fn -> fn s
+                 else if isTrue# (off# >=# limit#)
+                   then (# s, bufferFull 1 (Ptr (plusAddr# opBase# off#)) (step i# k) #)
+                   else case writeWord8OffAddr# opBase# off# ch# s of
+                          s' -> go (i# +# 1#) (off# +# 1#) s'
+      in go i0# 0# s0
 
 -- | A null-terminated UTF-8 encoded 'Foreign.C.String.CString'.
 -- Null characters can be encoded as @0xc0 0x80@.
 --
 -- @since 0.11.0.0
 cstringUtf8 :: Addr# -> Builder
-cstringUtf8 =
-    \addr0 -> builder $ step addr0
+cstringUtf8 addr0 = builder $ step 0#
   where
-    step :: Addr# -> BuildStep r -> BuildStep r
-    step !addr !k br@(BufferRange op0@(Ptr op0#) ope)
-      | W8# ch == 0 = k br
-      | op0 == ope =
-          return $ bufferFull 1 op0 (step addr k)
-        -- NULL is encoded as 0xc0 0x80
-      | W8# ch == 0xc0
-      , W8# (indexWord8OffAddr# addr 1#) == 0x80 = do
-          let !(W8# nullByte#) = 0
-          IO $ \s -> case writeWord8OffAddr# op0# 0# nullByte# s of
-                       s' -> (# s', () #)
-          let br' = BufferRange (op0 `plusPtr` 1) ope
-          step (addr `plusAddr#` 2#) k br'
-      | otherwise = do
-          IO $ \s -> case writeWord8OffAddr# op0# 0# ch s of
-                       s' -> (# s', () #)
-          let br' = BufferRange (op0 `plusPtr` 1) ope
-          step (addr `plusAddr#` 1#) k br'
-      where
-        !ch = indexWord8OffAddr# addr 0#
+    step :: Int# -> BuildStep r -> BuildStep r
+    step i0# !k br@(BufferRange (Ptr opBase#) ope@(Ptr ope#)) = IO $ \s0 ->
+      let !limit# = minusAddr# ope# opBase#
+          go i# off# s =
+            let !ch# = indexWord8OffAddr# addr0 i#
+                !cw# = word8ToWord# ch#
+            in if isTrue# (cw# `eqWord#` 0##)
+                 then let !br' = case off# of
+                                   0# -> br
+                                   _  -> BufferRange (Ptr (plusAddr# opBase# off#)) ope
+                      in case k br' of IO fn -> fn s
+                 else if isTrue# (off# >=# limit#)
+                   then (# s, bufferFull 1 (Ptr (plusAddr# opBase# off#)) (step i# k) #)
+                   else if isTrue# (cw# `eqWord#` 0xc0##)
+                        && isTrue# (word8ToWord# (indexWord8OffAddr# addr0 (i# +# 1#)) `eqWord#` 0x80##)
+                     then case writeWord8OffAddr# opBase# off# (wordToWord8# 0##) s of
+                            s' -> go (i# +# 2#) (off# +# 1#) s'
+                     else case writeWord8OffAddr# opBase# off# ch# s of
+                            s' -> go (i# +# 1#) (off# +# 1#) s'
+      in go i0# 0# s0
 
 ------------------------------------------------------------------------------
 -- Char8 encoding
@@ -719,7 +745,8 @@ cstringUtf8 =
 -- | Char8 encode a 'Char'.
 {-# INLINE char8 #-}
 char8 :: FixedPrim Char
-char8 = (fromIntegral . ord) >$< word8
+char8 = fixedPrim# 1 $ \(C# c#) base# off# s ->
+  writeWord8OffAddr# base# off# (wordToWord8# (int2Word# (ord# c#))) s
 
 
 ------------------------------------------------------------------------------
@@ -729,23 +756,37 @@ char8 = (fromIntegral . ord) >$< word8
 -- | UTF-8 encode a 'Char'.
 {-# INLINE charUtf8 #-}
 charUtf8 :: BoundedPrim Char
-charUtf8 = boundedPrim 4 (encodeCharUtf8 f1 f2 f3 f4)
-  where
-    pokeN n io op  = io op >> return (op `plusPtr` n)
-
-    f1 x1          = pokeN 1 $ \op ->    pokeByteOff op 0 x1
-
-    f2 x1 x2       = pokeN 2 $ \op -> do pokeByteOff op 0 x1
-                                         pokeByteOff op 1 x2
-
-    f3 x1 x2 x3    = pokeN 3 $ \op -> do pokeByteOff op 0 x1
-                                         pokeByteOff op 1 x2
-                                         pokeByteOff op 2 x3
-
-    f4 x1 x2 x3 x4 = pokeN 4 $ \op -> do pokeByteOff op 0 x1
-                                         pokeByteOff op 1 x2
-                                         pokeByteOff op 2 x3
-                                         pokeByteOff op 3 x4
+charUtf8 = boundedPrim# 4 $ \(C# c#) base# off# s0 ->
+  let !x# = ord# c#
+  in if isTrue# (x# <=# 0x7F#)
+       then case writeWord8OffAddr# base# off# (wordToWord8# (int2Word# x#)) s0 of
+              s1 -> (# s1, off# +# 1# #)
+       else if isTrue# (x# <=# 0x07FF#)
+         then let !w# = int2Word# x#
+                  !b1# = wordToWord8# (uncheckedShiftRL# w# 6# `plusWord#` 0xC0##)
+                  !b2# = wordToWord8# ((w# `and#` 0x3F##) `plusWord#` 0x80##)
+              in case writeWord8OffAddr# base# off# b1# s0 of
+                   s1 -> case writeWord8OffAddr# base# (off# +# 1#) b2# s1 of
+                     s2 -> (# s2, off# +# 2# #)
+       else if isTrue# (x# <=# 0xFFFF#)
+         then let !w# = int2Word# x#
+                  !b1# = wordToWord8# (uncheckedShiftRL# w# 12# `plusWord#` 0xE0##)
+                  !b2# = wordToWord8# ((uncheckedShiftRL# w# 6# `and#` 0x3F##) `plusWord#` 0x80##)
+                  !b3# = wordToWord8# ((w# `and#` 0x3F##) `plusWord#` 0x80##)
+              in case writeWord8OffAddr# base# off# b1# s0 of
+                   s1 -> case writeWord8OffAddr# base# (off# +# 1#) b2# s1 of
+                     s2 -> case writeWord8OffAddr# base# (off# +# 2#) b3# s2 of
+                       s3 -> (# s3, off# +# 3# #)
+       else let !w# = int2Word# x#
+                !b1# = wordToWord8# (uncheckedShiftRL# w# 18# `plusWord#` 0xF0##)
+                !b2# = wordToWord8# ((uncheckedShiftRL# w# 12# `and#` 0x3F##) `plusWord#` 0x80##)
+                !b3# = wordToWord8# ((uncheckedShiftRL# w# 6# `and#` 0x3F##) `plusWord#` 0x80##)
+                !b4# = wordToWord8# ((w# `and#` 0x3F##) `plusWord#` 0x80##)
+            in case writeWord8OffAddr# base# off# b1# s0 of
+                 s1 -> case writeWord8OffAddr# base# (off# +# 1#) b2# s1 of
+                   s2 -> case writeWord8OffAddr# base# (off# +# 2#) b3# s2 of
+                     s3 -> case writeWord8OffAddr# base# (off# +# 3#) b4# s3 of
+                       s4 -> (# s4, off# +# 4# #)
 
 -- | Encode a Unicode character to another datatype, using UTF-8. This function
 -- acts as an abstract way of encoding characters, as it is unaware of what

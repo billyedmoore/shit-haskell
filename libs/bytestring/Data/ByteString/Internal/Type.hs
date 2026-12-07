@@ -161,7 +161,14 @@ import Data.Word
 import Data.Data                (Data(..), mkConstr, mkNoRepType, Constr, DataType, Fixity(Prefix), constrIndex)
 
 import GHC.Base                 (nullAddr#,realWorld#,unsafeChr,unpackCString#)
-import GHC.Exts                 (IsList(..), Addr#, minusAddr#, ByteArray#, runRW#, lazy)
+import GHC.Exts                 (IsList(..), Addr#, Int#, State#, RealWorld,
+                                 Char(..), ByteArray#, runRW#, lazy,
+                                 plusAddr#, minusAddr#,
+                                 indexWord8OffAddr#, writeWord8OffAddr#, touch#,
+                                 ord#, chr#, int2Word#, word2Int#,
+                                 wordToWord8#, word8ToWord#,
+                                 (+#), (-#), (<#), (<=#), (>=#), isTrue#)
+import GHC.Word                 (Word8(..))
 
 #if HS_timesInt2_PRIMOP_AVAILABLE
 import GHC.Exts                (timesInt2#)
@@ -187,9 +194,8 @@ import GHC.ForeignPtr           (plusForeignPtr)
 #if HS_cstringLength_AND_FinalPtr_AVAILABLE
 import GHC.Exts                 (cstringLength#)
 import GHC.ForeignPtr           (ForeignPtrContents(FinalPtr))
-#else
-import GHC.Ptr                  (Ptr(..))
 #endif
+import GHC.Ptr                  (Ptr(..))
 
 import GHC.Int                  (Int (..))
 
@@ -211,20 +217,25 @@ unsafeWithForeignPtr = withForeignPtr
 minusForeignPtr :: ForeignPtr a -> ForeignPtr b -> Int
 minusForeignPtr (ForeignPtr addr1 _) (ForeignPtr addr2 _)
   = I# (minusAddr# addr1 addr2)
+{-# INLINE minusForeignPtr #-}
 
 peekFp :: Storable a => ForeignPtr a -> IO a
 peekFp fp = unsafeWithForeignPtr fp peek
+{-# INLINE peekFp #-}
 
 pokeFp :: Storable a => ForeignPtr a -> a -> IO ()
 pokeFp fp val = unsafeWithForeignPtr fp $ \p -> poke p val
+{-# INLINE pokeFp #-}
 
 peekFpByteOff :: Storable a => ForeignPtr a -> Int -> IO a
 peekFpByteOff fp off = unsafeWithForeignPtr fp $ \p ->
   peekByteOff p off
+{-# INLINE peekFpByteOff #-}
 
 pokeFpByteOff :: Storable a => ForeignPtr b -> Int -> a -> IO ()
 pokeFpByteOff fp off val = unsafeWithForeignPtr fp $ \p ->
   pokeByteOff p off val
+{-# INLINE pokeFpByteOff #-}
 
 -- | Most operations on a 'ByteString' need to read from the buffer
 -- given by its @ForeignPtr Word8@ field.  But since most operations
@@ -245,17 +256,15 @@ pokeFpByteOff fp off val = unsafeWithForeignPtr fp $ \p ->
 --
 -- @since 0.11.5.0
 deferForeignPtrAvailability :: ForeignPtr a -> IO (ForeignPtr a)
-deferForeignPtrAvailability (ForeignPtr addr0# guts) = IO $ \s0 ->
-  case lazy runRW# (\_ -> (# s0, addr0# #)) of
-    (# s1, addr1# #) -> (# s1, ForeignPtr addr1# guts #)
+deferForeignPtrAvailability !fp = IO $ \s0 -> (# s0, fp #)
+{-# INLINE deferForeignPtrAvailability #-}
 
 -- | Variant of 'fromForeignPtr0' that calls 'deferForeignPtrAvailability'
 --
 -- @since 0.11.5.0
 mkDeferredByteString :: ForeignPtr Word8 -> Int -> IO ByteString
-mkDeferredByteString fp len = do
-  deferredFp <- deferForeignPtrAvailability fp
-  pure $! BS deferredFp len
+mkDeferredByteString !fp !len = IO $ \s0 -> (# s0, BS fp len #)
+{-# INLINE mkDeferredByteString #-}
 
 unsafeDupablePerformIO :: IO a -> a
 -- Why does this exist? In base-4.15.1.0 until at least base-4.18.0.0,
@@ -386,25 +395,26 @@ instance TH.Lift ByteString where
 -- | 'findIndexOrLength' is a variant of findIndex, that returns the length
 -- of the string if no element is found, rather than Nothing.
 findIndexOrLength :: (Word8 -> Bool) -> ByteString -> Int
-findIndexOrLength k (BS x l) =
-    accursedUnutterablePerformIO $ g x
-  where
-    g ptr = go 0
-      where
-        go !n | n >= l    = return l
-              | otherwise = do w <- peekFp $ ptr `plusForeignPtr` n
-                               if k w
-                                 then return n
-                                 else go (n+1)
+findIndexOrLength k (BS (ForeignPtr addr# guts) (I# l#)) =
+    accursedUnutterablePerformIO $ IO $ \s0 ->
+      let go i#
+            | isTrue# (i# >=# l#) = l#
+            | k (W8# (indexWord8OffAddr# addr# i#)) = i#
+            | otherwise = go (i# +# 1#)
+      in case go 0# of
+           r# -> case touch# guts s0 of
+                   s1 -> (# s1, I# r# #)
 {-# INLINE findIndexOrLength #-}
 
 ------------------------------------------------------------------------
 -- Packing and unpacking from lists
 
 packBytes :: [Word8] -> ByteString
+packBytes [] = empty
 packBytes ws = unsafePackLenBytes (List.length ws) ws
 
 packChars :: [Char] -> ByteString
+packChars [] = empty
 packChars cs = unsafePackLenChars (List.length cs) cs
 
 {-# INLINE [0] packChars #-}
@@ -416,17 +426,21 @@ packChars cs = unsafePackLenChars (List.length cs) cs
 
 unsafePackLenBytes :: Int -> [Word8] -> ByteString
 unsafePackLenBytes len xs0 =
-    unsafeCreateFp len $ \p -> go p xs0
-  where
-    go !_ []     = return ()
-    go !p (x:xs) = pokeFp p x >> go (p `plusForeignPtr` 1) xs
+    unsafeCreateFp len $ \(ForeignPtr addr# guts) -> IO $ \s0 ->
+      let go i# []            s = case touch# guts s of s' -> (# s', () #)
+          go i# (W8# x# : xs) s =
+            case writeWord8OffAddr# addr# i# x# s of
+              s' -> go (i# +# 1#) xs s'
+      in go 0# xs0 s0
 
 unsafePackLenChars :: Int -> [Char] -> ByteString
 unsafePackLenChars len cs0 =
-    unsafeCreateFp len $ \p -> go p cs0
-  where
-    go !_ []     = return ()
-    go !p (c:cs) = pokeFp p (c2w c) >> go (p `plusForeignPtr` 1) cs
+    unsafeCreateFp len $ \(ForeignPtr addr# guts) -> IO $ \s0 ->
+      let go i# []           s = case touch# guts s of s' -> (# s', () #)
+          go i# (C# c# : cs) s =
+            case writeWord8OffAddr# addr# i# (wordToWord8# (int2Word# (ord# c#))) s of
+              s' -> go (i# +# 1#) cs s'
+      in go 0# cs0 s0
 
 
 -- | /O(n)/ Pack a null-terminated sequence of bytes, pointed to by an
@@ -514,22 +528,26 @@ unsafePackLenLiteral len addr# =
 {-# INLINE unsafePackLenLiteral #-}
 
 packUptoLenBytes :: Int -> [Word8] -> (ByteString, [Word8])
-packUptoLenBytes len xs0 =
-    unsafeCreateFpUptoN' len $ \p0 ->
-      let p_end = plusForeignPtr p0 len
-          go !p []              = return (p `minusForeignPtr` p0, [])
-          go !p xs | p == p_end = return (len, xs)
-          go !p (x:xs)          = pokeFp p x >> go (p `plusForeignPtr` 1) xs
-      in go p0 xs0
+packUptoLenBytes len@(I# len#) xs0 =
+    unsafeCreateFpUptoN' len $ \(ForeignPtr addr# guts) -> IO $ \s0 ->
+      let go i# [] s = case touch# guts s of s' -> (# s', (I# i#, []) #)
+          go i# xs s
+            | isTrue# (i# >=# len#) = case touch# guts s of s' -> (# s', (len, xs) #)
+          go i# (W8# x# : xs) s =
+            case writeWord8OffAddr# addr# i# x# s of
+              s' -> go (i# +# 1#) xs s'
+      in go 0# xs0 s0
 
 packUptoLenChars :: Int -> [Char] -> (ByteString, [Char])
-packUptoLenChars len cs0 =
-    unsafeCreateFpUptoN' len $ \p0 ->
-      let p_end = plusForeignPtr p0 len
-          go !p []              = return (p `minusForeignPtr` p0, [])
-          go !p cs | p == p_end = return (len, cs)
-          go !p (c:cs)          = pokeFp p (c2w c) >> go (p `plusForeignPtr` 1) cs
-      in go p0 cs0
+packUptoLenChars len@(I# len#) cs0 =
+    unsafeCreateFpUptoN' len $ \(ForeignPtr addr# guts) -> IO $ \s0 ->
+      let go i# [] s = case touch# guts s of s' -> (# s', (I# i#, []) #)
+          go i# cs s
+            | isTrue# (i# >=# len#) = case touch# guts s of s' -> (# s', (len, cs) #)
+          go i# (C# c# : cs) s =
+            case writeWord8OffAddr# addr# i# (wordToWord8# (int2Word# (ord# c#))) s of
+              s' -> go (i# +# 1#) cs s'
+      in go 0# cs0 s0
 
 -- Unpacking bytestrings into lists efficiently is a tradeoff: on the one hand
 -- we would like to write a tight loop that just blasts the list into memory, on
@@ -572,24 +590,30 @@ unpackAppendCharsLazy (BS fp len) cs
 -- buffer and loops down until we hit the sentinal:
 
 unpackAppendBytesStrict :: ByteString -> [Word8] -> [Word8]
-unpackAppendBytesStrict (BS fp len) xs =
-    accursedUnutterablePerformIO $ unsafeWithForeignPtr fp $ \base ->
-      loop (base `plusPtr` (-1)) (base `plusPtr` (-1+len)) xs
-  where
-    loop !sentinal !p acc
-      | p == sentinal = return acc
-      | otherwise     = do x <- peek p
-                           loop sentinal (p `plusPtr` (-1)) (x:acc)
+unpackAppendBytesStrict (BS (ForeignPtr addr# guts) (I# len#)) xs
+  | isTrue# (len# <=# 0#) = xs
+  | otherwise =
+      accursedUnutterablePerformIO $ IO $ \s0 ->
+        let loop i# acc
+              | isTrue# (i# <# 0#) = acc
+              | otherwise = loop (i# -# 1#) (W8# (indexWord8OffAddr# addr# i#) : acc)
+        in case loop (len# -# 1#) xs of
+             r -> case touch# guts s0 of
+                    s1 -> (# s1, r #)
 
 unpackAppendCharsStrict :: ByteString -> [Char] -> [Char]
-unpackAppendCharsStrict (BS fp len) xs =
-    accursedUnutterablePerformIO $ unsafeWithForeignPtr fp $ \base ->
-      loop (base `plusPtr` (-1)) (base `plusPtr` (-1+len)) xs
-  where
-    loop !sentinal !p acc
-      | p == sentinal = return acc
-      | otherwise     = do x <- peek p
-                           loop sentinal (p `plusPtr` (-1)) (w2c x:acc)
+unpackAppendCharsStrict (BS (ForeignPtr addr# guts) (I# len#)) xs
+  | isTrue# (len# <=# 0#) = xs
+  | otherwise =
+      accursedUnutterablePerformIO $ IO $ \s0 ->
+        let loop i# acc
+              | isTrue# (i# <# 0#) = acc
+              | otherwise =
+                  loop (i# -# 1#)
+                       (C# (chr# (word2Int# (word8ToWord# (indexWord8OffAddr# addr# i#)))) : acc)
+        in case loop (len# -# 1#) xs of
+             r -> case touch# guts s0 of
+                    s1 -> (# s1, r #)
 
 ------------------------------------------------------------------------
 
@@ -786,15 +810,22 @@ mallocByteString = mallocPlainForeignPtrBytes
 -- Implementations for Eq, Ord and Monoid instances
 
 eq :: ByteString -> ByteString -> Bool
-eq a@(BS fp len) b@(BS fp' len')
-  | len /= len' = False    -- short cut on length
-  | fp == fp'   = True     -- short cut for the same string
-  | otherwise   = compareBytes a b == EQ
+eq (BS fp1 len1) (BS fp2 len2)
+  | len1 /= len2 = False    -- short cut on length
+  | len1 == 0    = True     -- short cut for empty strings
+  | fp1 == fp2   = True     -- short cut for the same string
+  | otherwise    = accursedUnutterablePerformIO $
+      unsafeWithForeignPtr fp1 $ \p1 ->
+      unsafeWithForeignPtr fp2 $ \p2 -> do
+        i <- memcmp p1 p2 len1
+        return $! i == 0
 {-# INLINE eq #-}
 -- ^ still needed
 
 compareBytes :: ByteString -> ByteString -> Ordering
 compareBytes (BS _   0)    (BS _   0)    = EQ  -- short cut for empty strings
+compareBytes (BS _   0)    (BS _   _)    = LT
+compareBytes (BS _   _)    (BS _   0)    = GT
 compareBytes (BS fp1 len1) (BS fp2 len2) =
     accursedUnutterablePerformIO $
       unsafeWithForeignPtr fp1 $ \p1 ->
@@ -854,14 +885,15 @@ concat = \bss0 -> goLen0 bss0 bss0
     goLen bss0 !total (BS _ len:bss) = goLen bss0 total' bss
       where total' = checkedAdd "concat" total len
     goLen bss0 total [] =
-      unsafeCreateFp total $ \ptr -> goCopy bss0 ptr
-
-    -- Copy the data
-    goCopy []                  !_   = return ()
-    goCopy (BS _  0  :bss) !ptr = goCopy bss ptr
-    goCopy (BS fp len:bss) !ptr = do
-      memcpyFp ptr fp len
-      goCopy bss (ptr `plusForeignPtr` len)
+      unsafeCreateFp total $ \(ForeignPtr dst# dstGuts) -> IO $ \s0 ->
+        let goCopy [] _ s = case touch# dstGuts s of s' -> (# s', () #)
+            goCopy (BS _ 0 : bss) off# s = goCopy bss off# s
+            goCopy (BS (ForeignPtr src# srcGuts) len@(I# len#) : bss) off# s =
+              case copyBytes (Ptr (plusAddr# dst# off#)) (Ptr src#) len of
+                IO f -> case f s of
+                  (# s1, _ #) -> case touch# srcGuts s1 of
+                    s2 -> goCopy bss (off# +# len#) s2
+        in goCopy bss0 0# s0
 {-# NOINLINE concat #-}
 
 {-# RULES
@@ -1085,44 +1117,34 @@ memcmp :: Ptr Word8 -> Ptr Word8 -> Int -> IO CInt
 -- | deprecated since @bytestring-0.11.5.0@
 memset :: Ptr Word8 -> Word8 -> CSize -> IO (Ptr Word8)
 
-#if !PURE_HASKELL
-
 foreign import ccall unsafe "string.h strlen" c_strlen
     :: CString -> IO CSize
 
 foreign import ccall unsafe "string.h memchr" c_memchr
     :: Ptr Word8 -> CInt -> CSize -> IO (Ptr Word8)
 memchr p w sz = c_memchr p (fromIntegral w) sz
+{-# INLINE memchr #-}
 
 foreign import ccall unsafe "string.h memcmp" c_memcmp
     :: Ptr Word8 -> Ptr Word8 -> CSize -> IO CInt
 memcmp p q s = c_memcmp p q (fromIntegral s)
+{-# INLINE memcmp #-}
 
 foreign import ccall unsafe "string.h memset" c_memset
     :: Ptr Word8 -> CInt -> CSize -> IO (Ptr Word8)
 memset p w sz = c_memset p (fromIntegral w) sz
-
-#else
-
-c_strlen :: CString -> IO CSize
-c_strlen p = checkedCast <$!> Pure.strlen (castPtr p)
-
-memchr p w len = Pure.memchr p w (checkedCast len)
-
-memcmp p q s = checkedCast <$!> Pure.memcmp p q s
-
-memset p w len = p <$ fillBytes p w (checkedCast len)
-
-#endif
+{-# INLINE memset #-}
 
 {-# DEPRECATED memcpy "Use Foreign.Marshal.Utils.copyBytes instead" #-}
 -- | deprecated since @bytestring-0.11.5.0@
 memcpy :: Ptr Word8 -> Ptr Word8 -> Int -> IO ()
 memcpy = copyBytes
+{-# INLINE memcpy #-}
 
 memcpyFp :: ForeignPtr Word8 -> ForeignPtr Word8 -> Int -> IO ()
 memcpyFp fp fq s = unsafeWithForeignPtr fp $ \p ->
                      unsafeWithForeignPtr fq $ \q -> copyBytes p q s
+{-# INLINE memcpyFp #-}
 
 c_free_finalizer :: FunPtr (Ptr Word8 -> IO ())
 c_free_finalizer = finalizerFree

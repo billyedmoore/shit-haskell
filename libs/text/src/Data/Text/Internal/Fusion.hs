@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns, CPP, MagicHash #-}
+{-# LANGUAGE BangPatterns, CPP, MagicHash, UnboxedTuples #-}
 
 -- |
 -- Module      : Data.Text.Internal.Fusion
@@ -56,13 +56,15 @@ import Prelude (Bool(..), Char, Eq(..), Maybe(..), Monad(..), Int,
 import Data.Bits (shiftL, shiftR)
 import Data.Text.Internal (Text(..))
 import Data.Text.Internal.Private (runText)
-import Data.Text.Internal.Unsafe.Char (unsafeChr8, unsafeWrite)
+import Data.Text.Internal.Unsafe.Char (unsafeChr8, unsafeWrite, unsafeWrite#)
 import qualified Data.Text.Array as A
 import qualified Data.Text.Internal.Fusion.Common as S
 import Data.Text.Internal.Fusion.Types
 import Data.Text.Internal.Fusion.Size
 import qualified Data.Text.Internal as I
 import qualified Data.Text.Internal.Encoding.Utf8 as U8
+import GHC.Exts (Char(..), Int(..), (+#), (<#), isTrue#)
+import GHC.ST (ST(..))
 import GHC.Stack (HasCallStack)
 
 default(Int)
@@ -154,28 +156,28 @@ unstream (Stream next0 s0 len) = runText $ \done -> do
   -- all the chars are encoded as single unit.
   let mlen = upperBound 4 len + 3
   arr0 <- A.new mlen
-  let outer !arr !maxi = encode
-       where
-        -- keep the common case loop as small as possible
-        encode !si !di =
-            case next0 si of
-                Done        -> done arr di
-                Skip si'    -> encode si' di
-                Yield c si'
+  let outer !arr@(A.MutableByteArray mba#) (I# maxi#) si0 di0# = ST $ \st0 ->
+        let go !si di# st =
+              case next0 si of
+                Done        -> case done arr (I# di#) of ST fn -> fn st
+                Skip si'    -> go si' di# st
+                Yield (C# c#) si'
                     -- simply check for the worst case
-                    | maxi < di + 3 -> realloc si di
-                    | otherwise -> do
-                            n <- unsafeWrite arr di c
-                            encode si' (di + n)
+                    | isTrue# (maxi# <# (di# +# 3#)) ->
+                        case realloc arr (I# maxi#) si (I# di#) of ST fn -> fn st
+                    | otherwise ->
+                        case unsafeWrite# mba# di# c# st of
+                          (# st', n# #) -> go si' (di# +# n#) st'
+        in go si0 di0# st0
 
-        -- keep uncommon case separate from the common case code
-        {-# NOINLINE realloc #-}
-        realloc !si !di = do
-            let newlen = (maxi + 1) * 2
-            arr' <- A.resizeM arr newlen
-            outer arr' (newlen - 1) si di
+      -- keep uncommon case separate from the common case code
+      {-# NOINLINE realloc #-}
+      realloc !arr !maxi !si (I# di#) = do
+          let newlen = (maxi + 1) * 2
+          arr' <- A.resizeM arr newlen
+          outer arr' (newlen - 1) si di#
 
-  outer arr0 (mlen - 1) s0 0
+  outer arr0 (mlen - 1) s0 0#
 {-# INLINE [0] unstream #-}
 {-# RULES "STREAM stream/unstream fusion" forall s. stream (unstream s) = s #-}
 

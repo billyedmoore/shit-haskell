@@ -1,5 +1,5 @@
 {-# LANGUAGE BangPatterns, CPP, GeneralizedNewtypeDeriving, MagicHash,
-    UnliftedFFITypes #-}
+    UnboxedTuples, UnliftedFFITypes #-}
 {-# LANGUAGE Trustworthy #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -87,7 +87,15 @@ module Data.Text.Encoding
 
 import Control.Exception (evaluate, try)
 import Data.Word (Word8)
-import GHC.Exts (byteArrayContents#, unsafeCoerce#)
+import GHC.Exts
+  ( Int(..), Ptr(..), byteArrayContents#, unsafeCoerce#
+  , (+#), (-#), (<#), (<=#), (>=#), quotInt#, isTrue#
+  , plusAddr#, minusAddr#, indexWord8Array#, writeWord8OffAddr#
+  , ltWord#
+  )
+import Data.Text.Internal.PrimCompat (word8ToWord#)
+import GHC.IO (IO(..))
+import GHC.Word (Word8(..))
 import GHC.ForeignPtr (ForeignPtr(..), ForeignPtrContents(PlainPtr))
 import Data.ByteString (ByteString)
 #if defined(PURE_HASKELL)
@@ -409,6 +417,7 @@ encodeUtf8Builder =
     step txt@(Text arr off len) !k br@(B.BufferRange op ope)
       -- Ensure that the common case is not recursive and therefore yields
       -- better code.
+      | len == 0   = k br
       | op' <= ope = do
           unsafeSTToIO $ A.copyToPointer arr off op len
           k (B.BufferRange op' ope)
@@ -449,32 +458,40 @@ encodeUtf8BuilderEscaped be =
     -- manual eta-expansion to ensure inlining works as expected
     \txt -> B.builder (mkBuildstep txt)
   where
-    bound = max 4 $ BP.sizeBound be
+    !(I# bound#) = max 4 (BP.sizeBound be)
 
-    mkBuildstep (Text arr off len) !k =
-        outerLoop off
+    mkBuildstep (Text (A.ByteArray ba#) (I# off#) (I# len#)) !k
+      | isTrue# (len# <=# 0#) = \br -> k br
+      | otherwise = outerLoop off#
       where
-        iend = off + len
+        !iend# = off# +# len#
 
-        outerLoop !i0 !br@(B.BufferRange op0 ope)
-          | i0 >= iend       = k br
-          | outRemaining > 0 = goPartial (i0 + min outRemaining inpRemaining)
-          -- TODO: Use a loop with an integrated bound's check if outRemaining
-          -- is smaller than 8, as this will save on divisions.
-          | otherwise        = return $ B.bufferFull bound op0 (outerLoop i0)
+        outerLoop i0# br@(B.BufferRange (Ptr opBase#) ope@(Ptr ope#))
+          | isTrue# (i0# >=# iend#) = k br
+          | isTrue# (outFree# >=# bound#) = IO $ \s0 ->
+              let inpRem# = iend# -# i0#
+                  outCap# = quotInt# outFree# bound#
+                  !iendTmp# = i0# +# (if isTrue# (outCap# <# inpRem#) then outCap# else inpRem#)
+                  go i# offOut# s
+                    | isTrue# (i# <# iendTmp#) =
+                        let !w# = indexWord8Array# ba# i#
+                        in if isTrue# (word8ToWord# w# `ltWord#` 0x80##)
+                             then case BP.runB# be (W8# w#) opBase# offOut# s of
+                                    (# s', offOut'# #) -> go (i# +# 1#) offOut'# s'
+                             else case writeWord8OffAddr# opBase# offOut# w# s of
+                                    s' -> go (i# +# 1#) (offOut# +# 1#) s'
+                    | isTrue# (i# >=# iend#) =
+                        let !br' = case offOut# of
+                                     0# -> br
+                                     _  -> B.BufferRange (Ptr (plusAddr# opBase# offOut#)) ope
+                        in case k br' of IO fn -> fn s
+                    | otherwise =
+                        let !br' = B.BufferRange (Ptr (plusAddr# opBase# offOut#)) ope
+                        in case outerLoop i# br' of IO fn -> fn s
+              in go i0# 0# s0
+          | otherwise = return $ B.bufferFull (I# bound#) (Ptr opBase#) (outerLoop i0#)
           where
-            outRemaining = (ope `minusPtr` op0) `quot` bound
-            inpRemaining = iend - i0
-
-            goPartial !iendTmp = go i0 op0
-              where
-                go !i !op
-                  | i < iendTmp = do
-                    let w = A.unsafeIndex arr i
-                    if w < 0x80
-                      then BP.runB be w op >>= go (i + 1)
-                      else poke op w >> go (i + 1) (op `plusPtr` 1)
-                  | otherwise = outerLoop i (B.BufferRange op ope)
+            outFree# = minusAddr# ope# opBase#
 
 -- | Encode text using UTF-8 encoding.
 encodeUtf8 :: Text -> ByteString

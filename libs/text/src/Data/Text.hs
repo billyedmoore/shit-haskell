@@ -261,7 +261,7 @@ import Data.Text.Internal.Unsafe.Char (unsafeWrite)
 import Data.Text.Show (singleton, unpack, unpackCString#, unpackCStringAscii#)
 import qualified Prelude as P
 import Data.Text.Unsafe (Iter(..), iter, iter_, lengthWord8, reverseIter,
-                         reverseIter_, unsafeHead, unsafeTail, iterArray, reverseIterArray)
+                         reverseIter_, unsafeHead, unsafeTail, iterArray, iterArray#, reverseIterArray, reverseIterArray#)
 import Data.Text.Internal.Search (indices)
 import Data.Text.Internal.Transformation (mapNonEmpty, toCaseFoldNonEmpty, toLowerNonEmpty, toUpperNonEmpty, toTitleNonEmpty, filter_)
 #if defined(__HADDOCK__)
@@ -521,18 +521,19 @@ head t = S.head (stream t)
 -- | /O(1)/ Returns the first character and rest of a 'Text', or
 -- 'Nothing' if empty.
 uncons :: Text -> Maybe (Char, Text)
-uncons t@(Text arr off len)
-    | len <= 0  = Nothing
-    | otherwise = Just $ let !(Iter c d) = iter t 0
-                         in (c, text arr (off+d) (len-d))
+uncons (Text arr (Exts.I# off#) (Exts.I# len#))
+    | Exts.isTrue# (len# Exts.<=# 0#) = Nothing
+    | otherwise = case iterArray# arr off# of
+        (# c#, d# #) -> Just (Exts.C# c#, text arr (Exts.I# (off# Exts.+# d#)) (Exts.I# (len# Exts.-# d#)))
 {-# INLINE [1] uncons #-}
 
 -- | /O(1)/ Returns the last character of a 'Text', which must be
 -- non-empty. This is a partial function, consider using 'unsnoc' instead.
 last :: HasCallStack => Text -> Char
-last t@(Text _ _ len)
+last t@(Text arr (Exts.I# off#) (Exts.I# len#))
     | null t = emptyError "last"
-    | otherwise = let Iter c _ = reverseIter t (len - 1) in c
+    | otherwise = case reverseIterArray# arr (off# Exts.+# len# Exts.-# 1#) of
+        (# c#, _ #) -> Exts.C# c#
 {-# INLINE [1] last #-}
 
 -- | /O(1)/ Returns all characters after the head of a 'Text', which
@@ -557,11 +558,10 @@ init t@(Text arr off len)
 --
 -- @since 1.2.3.0
 unsnoc :: Text -> Maybe (Text, Char)
-unsnoc t@(Text arr off len)
-    | null t = Nothing
-    | otherwise = Just (text arr off (len + d), c)
-        where
-            Iter c d = reverseIter t (len - 1)
+unsnoc (Text arr (Exts.I# off#) (Exts.I# len#))
+    | Exts.isTrue# (len# Exts.<=# 0#) = Nothing
+    | otherwise = case reverseIterArray# arr (off# Exts.+# len# Exts.-# 1#) of
+        (# c#, d# #) -> Just (text arr (Exts.I# off#) (Exts.I# (len# Exts.+# d#)), Exts.C# c#)
 {-# INLINE [1] unsnoc #-}
 
 -- | /O(1)/ Tests whether a 'Text' is empty or not.
@@ -1397,11 +1397,14 @@ dropEnd n t@(Text arr off len)
 -- returns the longest prefix (possibly empty) of elements that
 -- satisfy @p@.
 takeWhile :: (Char -> Bool) -> Text -> Text
-takeWhile p t@(Text arr off len) = loop 0
-  where loop !i | i >= len    = t
-                | p c         = loop (i+d)
-                | otherwise   = text arr off i
-            where Iter c d    = iter t i
+takeWhile p t@(Text arr (Exts.I# off#) (Exts.I# len#)) = loop 0#
+  where
+    loop i#
+      | Exts.isTrue# (i# Exts.>=# len#) = t
+      | otherwise = case iterArray# arr (off# Exts.+# i#) of
+          (# c#, d# #)
+            | p (Exts.C# c#) -> loop (i# Exts.+# d#)
+            | otherwise      -> text arr (Exts.I# off#) (Exts.I# i#)
 {-# INLINE [1] takeWhile #-}
 
 -- | /O(n)/ 'takeWhileEnd', applied to a predicate @p@ and a 'Text',
@@ -1414,21 +1417,27 @@ takeWhile p t@(Text arr off len) = loop 0
 --
 -- @since 1.2.2.0
 takeWhileEnd :: (Char -> Bool) -> Text -> Text
-takeWhileEnd p t@(Text arr off len) = loop (len-1) len
-  where loop !i !l | l <= 0    = t
-                   | p c       = loop (i+d) (l+d)
-                   | otherwise = text arr (off+l) (len-l)
-            where Iter c d     = reverseIter t i
+takeWhileEnd p t@(Text arr (Exts.I# off#) (Exts.I# len#)) = loop (len# Exts.-# 1#) len#
+  where
+    loop i# l#
+      | Exts.isTrue# (l# Exts.<=# 0#) = t
+      | otherwise = case reverseIterArray# arr (off# Exts.+# i#) of
+          (# c#, d# #)
+            | p (Exts.C# c#) -> loop (i# Exts.+# d#) (l# Exts.+# d#)
+            | otherwise      -> text arr (Exts.I# (off# Exts.+# l#)) (Exts.I# (len# Exts.-# l#))
 {-# INLINE [1] takeWhileEnd #-}
 
 -- | /O(n)/ 'dropWhile' @p@ @t@ returns the suffix remaining after
 -- 'takeWhile' @p@ @t@.
 dropWhile :: (Char -> Bool) -> Text -> Text
-dropWhile p t@(Text arr off len) = loop 0 0
-  where loop !i !l | l >= len  = empty
-                   | p c       = loop (i+d) (l+d)
-                   | otherwise = Text arr (off+i) (len-l)
-            where Iter c d     = iter t i
+dropWhile p (Text arr (Exts.I# off#) (Exts.I# len#)) = loop 0#
+  where
+    loop i#
+      | Exts.isTrue# (i# Exts.>=# len#) = empty
+      | otherwise = case iterArray# arr (off# Exts.+# i#) of
+          (# c#, d# #)
+            | p (Exts.C# c#) -> loop (i# Exts.+# d#)
+            | otherwise      -> Text arr (Exts.I# (off# Exts.+# i#)) (Exts.I# (len# Exts.-# i#))
 {-# INLINE [1] dropWhile #-}
 
 -- | /O(n)/ 'dropWhileEnd' @p@ @t@ returns the prefix remaining after
@@ -1440,11 +1449,14 @@ dropWhile p t@(Text arr off len) = loop 0 0
 -- >>> dropWhileEnd (=='.') "foo..."
 -- "foo"
 dropWhileEnd :: (Char -> Bool) -> Text -> Text
-dropWhileEnd p t@(Text arr off len) = loop (len-1) len
-  where loop !i !l | l <= 0    = empty
-                   | p c       = loop (i+d) (l+d)
-                   | otherwise = Text arr off l
-            where Iter c d     = reverseIter t i
+dropWhileEnd p (Text arr (Exts.I# off#) (Exts.I# len#)) = loop (len# Exts.-# 1#) len#
+  where
+    loop i# l#
+      | Exts.isTrue# (l# Exts.<=# 0#) = empty
+      | otherwise = case reverseIterArray# arr (off# Exts.+# i#) of
+          (# c#, d# #)
+            | p (Exts.C# c#) -> loop (i# Exts.+# d#) (l# Exts.+# d#)
+            | otherwise      -> Text arr (Exts.I# off#) (Exts.I# l#)
 {-# INLINE [1] dropWhileEnd #-}
 
 -- | /O(n)/ 'dropAround' @p@ @t@ returns the substring remaining after
@@ -1524,14 +1536,15 @@ break p = span (not . p)
 --
 -- @since 2.0.1
 spanM :: Monad m => (Char -> m Bool) -> Text -> m (Text, Text)
-spanM p t@(Text arr off len) = go 0
+spanM p t@(Text arr (Exts.I# off#) (Exts.I# len#)) = go 0#
   where
-    go !i | i < len = case iterArray arr (off+i) of
-        Iter c l -> do
-            continue <- p c
-            if continue then go (i+l)
-            else pure (text arr off i, text arr (off+i) (len-i))
-    go _ = pure (t, empty)
+    go i#
+      | Exts.isTrue# (i# Exts.<# len#) = case iterArray# arr (off# Exts.+# i#) of
+          (# c#, l# #) -> do
+              continue <- p (Exts.C# c#)
+              if continue then go (i# Exts.+# l#)
+              else pure (text arr (Exts.I# off#) (Exts.I# i#), text arr (Exts.I# (off# Exts.+# i#)) (Exts.I# (len# Exts.-# i#)))
+      | otherwise = pure (t, empty)
 {-# INLINE spanM #-}
 
 -- | /O(length of suffix)/ 'spanEndM', applied to a monadic predicate @p@,
@@ -1547,34 +1560,40 @@ spanM p t@(Text arr off len) = go 0
 --
 -- @since 2.0.1
 spanEndM :: Monad m => (Char -> m Bool) -> Text -> m (Text, Text)
-spanEndM p t@(Text arr off len) = go (len-1)
+spanEndM p t@(Text arr (Exts.I# off#) (Exts.I# len#)) = go (len# Exts.-# 1#)
   where
-    go !i | 0 <= i = case reverseIterArray arr (off+i) of
-        Iter c l -> do
-            continue <- p c
-            if continue then go (i+l)
-            else pure (text arr off (i+1), text arr (off+i+1) (len-i-1))
-    go _ = pure (empty, t)
+    go i#
+      | Exts.isTrue# (0# Exts.<=# i#) = case reverseIterArray# arr (off# Exts.+# i#) of
+          (# c#, l# #) -> do
+              continue <- p (Exts.C# c#)
+              if continue then go (i# Exts.+# l#)
+              else pure (text arr (Exts.I# off#) (Exts.I# (i# Exts.+# 1#)), text arr (Exts.I# (off# Exts.+# i# Exts.+# 1#)) (Exts.I# (len# Exts.-# i# Exts.-# 1#)))
+      | otherwise = pure (empty, t)
 {-# INLINE spanEndM #-}
 
 -- | /O(n)/ Group characters in a string according to a predicate.
 groupBy :: (Char -> Char -> Bool) -> Text -> [Text]
 groupBy p = loop
   where
-    loop t@(Text arr off len)
-        | null t    = []
-        | otherwise = text arr off n : loop (text arr (off+n) (len-n))
-        where Iter c d = iter t 0
-              n     = d + findAIndexOrEnd (not . p c) (Text arr (off+d) (len-d))
+    loop (Text arr (Exts.I# off#) (Exts.I# len#))
+        | Exts.isTrue# (len# Exts.<=# 0#) = []
+        | otherwise = case iterArray# arr off# of
+            (# c#, d# #) ->
+              let !n = Exts.I# d# + findAIndexOrEnd (not . p (Exts.C# c#)) (Text arr (Exts.I# (off# Exts.+# d#)) (Exts.I# (len# Exts.-# d#)))
+              in text arr (Exts.I# off#) n : loop (text arr (Exts.I# off# + n) (Exts.I# len# - n))
 
 -- | Returns the /array/ index (in units of 'Word8') at which a
 -- character may be found.  This is /not/ the same as the logical
 -- index returned by e.g. 'findIndex'.
 findAIndexOrEnd :: (Char -> Bool) -> Text -> Int
-findAIndexOrEnd q t@(Text _arr _off len) = go 0
-    where go !i | i >= len || q c       = i
-                | otherwise             = go (i+d)
-                where Iter c d          = iter t i
+findAIndexOrEnd q (Text arr (Exts.I# off#) (Exts.I# len#)) = go 0#
+  where
+    go i#
+      | Exts.isTrue# (i# Exts.>=# len#) = Exts.I# i#
+      | otherwise = case iterArray# arr (off# Exts.+# i#) of
+          (# c#, d# #)
+            | q (Exts.C# c#) -> Exts.I# i#
+            | otherwise      -> go (i# Exts.+# d#)
 
 -- | /O(n)/ Group characters in a string by equality.
 group :: Text -> [Text]

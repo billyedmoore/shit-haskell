@@ -290,6 +290,9 @@ import qualified Data.List as List
 
 import System.IO    (Handle,stdout)
 import Foreign
+import GHC.Exts     (Int(..), Ptr(..), (+#), (>=#), isTrue#, indexWord8OffAddr#)
+import GHC.IO       (IO(..))
+import GHC.Word     (Word8(..))
 
 
 ------------------------------------------------------------------------
@@ -885,10 +888,12 @@ breakSpace (BS x l) = accursedUnutterablePerformIO $ unsafeWithForeignPtr x $ \p
 {-# INLINE breakSpace #-}
 
 firstspace :: Ptr Word8 -> Int -> Int -> IO Int
-firstspace !ptr !n !m
-    | n >= m    = return n
-    | otherwise = do w <- peekByteOff ptr n
-                     if (not . isSpaceWord8) w then firstspace ptr (n+1) m else return n
+firstspace (Ptr base#) (I# n0#) (I# m#) = IO $ \s0 ->
+    let go i#
+          | isTrue# (i# >=# m#) = i#
+          | isSpaceWord8 (W8# (indexWord8OffAddr# base# i#)) = i#
+          | otherwise = go (i# +# 1#)
+    in case go n0# of r# -> (# s0, I# r# #)
 
 -- | 'dropSpace' efficiently returns the 'ByteString' argument with
 -- white space Chars removed from the front. It is more efficient than
@@ -904,10 +909,12 @@ dropSpace (BS x l) = accursedUnutterablePerformIO $ unsafeWithForeignPtr x $ \p 
 {-# INLINE dropSpace #-}
 
 firstnonspace :: Ptr Word8 -> Int -> Int -> IO Int
-firstnonspace !ptr !n !m
-    | n >= m    = return n
-    | otherwise = do w <- peekElemOff ptr n
-                     if isSpaceWord8 w then firstnonspace ptr (n+1) m else return n
+firstnonspace (Ptr base#) (I# n0#) (I# m#) = IO $ \s0 ->
+    let go i#
+          | isTrue# (i# >=# m#) = i#
+          | isSpaceWord8 (W8# (indexWord8OffAddr# base# i#)) = go (i# +# 1#)
+          | otherwise = i#
+    in case go n0# of r# -> (# s0, I# r# #)
 
 -- | Remove leading and trailing white space from a 'ByteString'.
 --
