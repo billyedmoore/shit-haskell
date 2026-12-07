@@ -189,18 +189,22 @@ deriving instance Show Ordering
 
 -- | @since base-2.01
 instance  Show Char  where
-    showsPrec _ '\'' = showString "'\\''"
-    showsPrec _ c    = showChar '\'' . showLitChar c . showChar '\''
+    showsPrec _ '\'' s = '\'':'\\':'\'':'\'':s
+    showsPrec _ c    s = '\'' : showLitChar c ('\'' : s)
+    {-# INLINE showsPrec #-}
 
-    showList cs = showChar '"' . showLitString cs . showChar '"'
+    showList cs s = '"' : showLitString cs ('"' : s)
+    {-# INLINE showList #-}
 
 -- | @since base-2.01
 instance Show Int where
-    showsPrec = showSignedInt
+    showsPrec p n s = showSignedInt p n s
+    {-# INLINE showsPrec #-}
 
 -- | @since base-2.01
 instance Show Word where
-    showsPrec _ (W# w) = showWord w
+    showsPrec _ (W# w) s = showWord w s
+    {-# INLINE showsPrec #-}
 
 showWord :: Word# -> ShowS
 showWord w# cs
@@ -343,28 +347,34 @@ show_tuple ss = showChar '('
 
 -- | equivalent to 'showsPrec' with a precedence of 0.
 shows           :: (Show a) => a -> ShowS
-shows           =  showsPrec 0
+{-# INLINE shows #-}
+shows x s       =  showsPrec 0 x s
 
 -- | utility function converting a 'Char' to a show function that
 -- simply prepends the character unchanged.
 showChar        :: Char -> ShowS
-showChar        =  (:)
+{-# INLINE showChar #-}
+showChar c s    =  c : s
 
 -- | utility function converting a 'String' to a show function that
 -- simply prepends the string unchanged.
 showString      :: String -> ShowS
-showString      =  (++)
+{-# INLINE showString #-}
+showString s r  =  s ++ r
 
 -- | utility function that surrounds the inner show function with
 -- parentheses when the 'Bool' parameter is 'True'.
 showParen       :: Bool -> ShowS -> ShowS
-showParen b p   =  if b then showChar '(' . p . showChar ')' else p
+{-# INLINE showParen #-}
+showParen b p s =  if b then '(' : p (')' : s) else p s
 
 showSpace :: ShowS
-showSpace = {-showChar ' '-} \ xs -> ' ' : xs
+{-# INLINE showSpace #-}
+showSpace xs = ' ' : xs
 
 showCommaSpace :: ShowS
-showCommaSpace = showString ", "
+{-# INLINE showCommaSpace #-}
+showCommaSpace s = ',' : ' ' : s
 -- Code specific for characters
 
 -- | Convert a character to a string using only printable characters,
@@ -441,12 +451,14 @@ asciiTab = -- Using an array drags in the array module.  listArray ('\NUL', ' ')
 -- | Convert an 'Int' in the range @0@..@15@ to the corresponding single
 -- digit 'Char'.  This function fails on other inputs, and generates
 -- lower-case hexadecimal digits.
+{-# INLINE intToDigit #-}
 intToDigit :: Int -> Char
 intToDigit (I# i)
     | isTrue# (i >=# 0#)  && isTrue# (i <=#  9#) = unsafeChr (ord '0' + I# i)
     | isTrue# (i >=# 10#) && isTrue# (i <=# 15#) = unsafeChr (ord 'a' + I# i - 10)
     | otherwise =  errorWithoutStackTrace ("Char.intToDigit: not a digit " ++ show (I# i))
 
+{-# INLINE showSignedInt #-}
 showSignedInt :: Int -> Int -> ShowS
 showSignedInt (I# p) (I# n) r
     | isTrue# (n <# 0#) && isTrue# (p ># 6#) = '(' : itos n (')' : r)

@@ -92,7 +92,7 @@ instance (Read1 f, Read a) => Read (IdentityT f a) where readsPrec = readsPrec1
 instance (Show1 f, Show a) => Show (IdentityT f a) where showsPrec = showsPrec1
 
 instance (Functor m) => Functor (IdentityT m) where
-    fmap f = mapIdentityT (fmap f)
+    fmap f (IdentityT m) = IdentityT (fmap f m)
     {-# INLINE fmap #-}
 
 instance (Foldable f) => Foldable (IdentityT f) where
@@ -108,7 +108,9 @@ instance (Foldable f) => Foldable (IdentityT f) where
     {-# INLINE foldl1 #-}
 #if MIN_VERSION_base(4,8,0)
     null (IdentityT t) = null t
+    {-# INLINE null #-}
     length (IdentityT t) = length t
+    {-# INLINE length #-}
 #endif
 
 #if MIN_VERSION_base(4,18,0)
@@ -124,26 +126,28 @@ instance (Traversable f) => Traversable (IdentityT f) where
 instance (Applicative m) => Applicative (IdentityT m) where
     pure x = IdentityT (pure x)
     {-# INLINE pure #-}
-    (<*>) = lift2IdentityT (<*>)
+    IdentityT f <*> IdentityT x = IdentityT (f <*> x)
     {-# INLINE (<*>) #-}
-    (*>) = lift2IdentityT (*>)
+    liftA2 f (IdentityT x) (IdentityT y) = IdentityT (liftA2 f x y)
+    {-# INLINE liftA2 #-}
+    IdentityT x *> IdentityT y = IdentityT (x *> y)
     {-# INLINE (*>) #-}
-    (<*) = lift2IdentityT (<*)
+    IdentityT x <* IdentityT y = IdentityT (x <* y)
     {-# INLINE (<*) #-}
 
 instance (Alternative m) => Alternative (IdentityT m) where
     empty = IdentityT empty
     {-# INLINE empty #-}
-    (<|>) = lift2IdentityT (<|>)
+    IdentityT x <|> IdentityT y = IdentityT (x <|> y)
     {-# INLINE (<|>) #-}
 
 instance (Monad m) => Monad (IdentityT m) where
-#if !(MIN_VERSION_base(4,8,0))
-    return = IdentityT . return
+    return x = IdentityT (return x)
     {-# INLINE return #-}
-#endif
-    m >>= k = IdentityT $ runIdentityT . k =<< runIdentityT m
+    IdentityT m >>= k = IdentityT (m >>= \a -> runIdentityT (k a))
     {-# INLINE (>>=) #-}
+    IdentityT m >> IdentityT k = IdentityT (m >> k)
+    {-# INLINE (>>) #-}
 #if !(MIN_VERSION_base(4,13,0))
     fail msg = IdentityT $ fail msg
     {-# INLINE fail #-}
@@ -158,7 +162,7 @@ instance (Fail.MonadFail m) => Fail.MonadFail (IdentityT m) where
 instance (MonadPlus m) => MonadPlus (IdentityT m) where
     mzero = IdentityT mzero
     {-# INLINE mzero #-}
-    mplus = lift2IdentityT mplus
+    IdentityT x `mplus` IdentityT y = IdentityT (x `mplus` y)
     {-# INLINE mplus #-}
 
 instance (MonadFix m) => MonadFix (IdentityT m) where
@@ -166,17 +170,17 @@ instance (MonadFix m) => MonadFix (IdentityT m) where
     {-# INLINE mfix #-}
 
 instance (MonadIO m) => MonadIO (IdentityT m) where
-    liftIO = IdentityT . liftIO
+    liftIO m = IdentityT (liftIO m)
     {-# INLINE liftIO #-}
 
 #if MIN_VERSION_base(4,4,0)
 instance (MonadZip m) => MonadZip (IdentityT m) where
-    mzipWith f = lift2IdentityT (mzipWith f)
+    mzipWith f (IdentityT x) (IdentityT y) = IdentityT (mzipWith f x y)
     {-# INLINE mzipWith #-}
 #endif
 
 instance MonadTrans IdentityT where
-    lift = IdentityT
+    lift m = IdentityT m
     {-# INLINE lift #-}
 
 #if MIN_VERSION_base(4,12,0)
@@ -187,7 +191,7 @@ instance (Contravariant f) => Contravariant (IdentityT f) where
 
 -- | Lift a unary operation to the new monad.
 mapIdentityT :: (m a -> n b) -> IdentityT m a -> IdentityT n b
-mapIdentityT f = IdentityT . f . runIdentityT
+mapIdentityT f (IdentityT m) = IdentityT (f m)
 {-# INLINE mapIdentityT #-}
 
 -- | Lift a binary operation to the new monad.

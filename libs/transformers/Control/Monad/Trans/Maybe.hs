@@ -115,12 +115,13 @@ instance (Show1 m, Show a) => Show (MaybeT m a) where showsPrec = showsPrec1
 --
 -- * @'runMaybeT' ('mapMaybeT' f m) = f ('runMaybeT' m)@
 mapMaybeT :: (m (Maybe a) -> n (Maybe b)) -> MaybeT m a -> MaybeT n b
-mapMaybeT f = MaybeT . f . runMaybeT
+mapMaybeT f (MaybeT m) = MaybeT (f m)
 {-# INLINE mapMaybeT #-}
 
 -- | Convert a 'Maybe' computation to 'MaybeT'.
 hoistMaybe :: (Applicative m) => Maybe b -> MaybeT m b
-hoistMaybe = MaybeT . pure
+hoistMaybe m = MaybeT (pure m)
+{-# INLINE hoistMaybe #-}
 
 -- | Convert a 'MaybeT' computation to 'ExceptT', with a default
 -- exception value.
@@ -135,7 +136,7 @@ exceptToMaybeT (ExceptT m) = MaybeT $ fmap (either (const Nothing) Just) m
 {-# INLINE exceptToMaybeT #-}
 
 instance (Functor m) => Functor (MaybeT m) where
-    fmap f = mapMaybeT (fmap (fmap f))
+    fmap f (MaybeT m) = MaybeT (fmap (fmap f) m)
     {-# INLINE fmap #-}
 
 instance (Foldable f) => Foldable (MaybeT f) where
@@ -147,7 +148,7 @@ instance (Traversable f) => Traversable (MaybeT f) where
     {-# INLINE traverse #-}
 
 instance (Functor m, Monad m) => Applicative (MaybeT m) where
-    pure = MaybeT . return . Just
+    pure x = MaybeT (return (Just x))
     {-# INLINE pure #-}
     mf <*> mx = MaybeT $ do
         mb_f <- runMaybeT mf
@@ -159,7 +160,11 @@ instance (Functor m, Monad m) => Applicative (MaybeT m) where
                     Nothing -> return Nothing
                     Just x  -> return (Just (f x))
     {-# INLINE (<*>) #-}
-    m *> k = m >>= \_ -> k
+    MaybeT ma *> MaybeT mb = MaybeT $ do
+        v <- ma
+        case v of
+            Nothing -> return Nothing
+            Just _  -> mb
     {-# INLINE (*>) #-}
 
 instance (Functor m, Monad m) => Alternative (MaybeT m) where
@@ -173,16 +178,20 @@ instance (Functor m, Monad m) => Alternative (MaybeT m) where
     {-# INLINE (<|>) #-}
 
 instance (Monad m) => Monad (MaybeT m) where
-#if !(MIN_VERSION_base(4,8,0))
-    return = MaybeT . return . Just
+    return x = MaybeT (return (Just x))
     {-# INLINE return #-}
-#endif
     x >>= f = MaybeT $ do
         v <- runMaybeT x
         case v of
             Nothing -> return Nothing
             Just y  -> runMaybeT (f y)
     {-# INLINE (>>=) #-}
+    x >> y = MaybeT $ do
+        v <- runMaybeT x
+        case v of
+            Nothing -> return Nothing
+            Just _  -> runMaybeT y
+    {-# INLINE (>>) #-}
 #if !(MIN_VERSION_base(4,13,0))
     fail _ = MaybeT (return Nothing)
     {-# INLINE fail #-}
@@ -210,11 +219,11 @@ instance (MonadFix m) => MonadFix (MaybeT m) where
     {-# INLINE mfix #-}
 
 instance MonadTrans MaybeT where
-    lift = MaybeT . liftM Just
+    lift m = MaybeT (liftM Just m)
     {-# INLINE lift #-}
 
 instance (MonadIO m) => MonadIO (MaybeT m) where
-    liftIO = lift . liftIO
+    liftIO m = MaybeT (liftM Just (liftIO m))
     {-# INLINE liftIO #-}
 
 #if MIN_VERSION_base(4,4,0)

@@ -135,11 +135,13 @@ data  Either a b  =  Left a | Right b
 instance Functor (Either a) where
     fmap _ (Left x) = Left x
     fmap f (Right y) = Right (f y)
+    {-# INLINE fmap #-}
 
 -- | @since base-4.9.0.0
 instance Semigroup (Either a b) where
     Left _ <> b = b
     a      <> _ = a
+    {-# INLINE (<>) #-}
 #if !defined(__HADDOCK_VERSION__)
     -- workaround https://github.com/haskell/haddock/issues/680
     stimes n x
@@ -149,14 +151,29 @@ instance Semigroup (Either a b) where
 
 -- | @since base-3.0
 instance Applicative (Either e) where
-    pure          = Right
+    pure x        = Right x
+    {-# INLINE pure #-}
     Left  e <*> _ = Left e
     Right f <*> r = fmap f r
+    {-# INLINE (<*>) #-}
+    Left  e *> _  = Left e
+    Right _ *> r  = r
+    {-# INLINE (*>) #-}
+    Left  e <* _  = Left e
+    Right x <* Left e  = Left e
+    Right x <* Right _ = Right x
+    {-# INLINE (<*) #-}
 
 -- | @since base-4.4.0.0
 instance Monad (Either e) where
+    return x      = Right x
+    {-# INLINE return #-}
     Left  l >>= _ = Left l
     Right r >>= k = k r
+    {-# INLINE (>>=) #-}
+    Left  l >> _  = Left l
+    Right _ >> r  = r
+    {-# INLINE (>>) #-}
 
 -- | Case analysis for the 'Either' type.
 -- If the value is @'Left' a@, apply the first function to @a@;
@@ -176,6 +193,7 @@ instance Monad (Either e) where
 -- >>> either length (*2) n
 -- 6
 --
+{-# INLINE either #-}
 either                  :: (a -> c) -> (b -> c) -> Either a b -> c
 either f _ (Left x)     =  f x
 either _ g (Right y)    =  g y
@@ -194,7 +212,7 @@ either _ g (Right y)    =  g y
 --
 lefts   :: [Either a b] -> [a]
 lefts x = [a | Left a <- x]
-{-# INLINEABLE lefts #-} -- otherwise doesn't get an unfolding, see #13689
+{-# INLINE lefts #-} -- otherwise doesn't get an unfolding, see #13689
 
 -- | Extracts from a list of 'Either' all the 'Right' elements.
 -- All the 'Right' elements are extracted in order.
@@ -209,7 +227,7 @@ lefts x = [a | Left a <- x]
 --
 rights   :: [Either a b] -> [b]
 rights x = [a | Right a <- x]
-{-# INLINEABLE rights #-} -- otherwise doesn't get an unfolding, see #13689
+{-# INLINE rights #-} -- otherwise doesn't get an unfolding, see #13689
 
 -- | Partitions a list of 'Either' into two lists.
 -- All the 'Left' elements are extracted, in order, to the first

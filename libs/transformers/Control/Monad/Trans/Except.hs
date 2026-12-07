@@ -108,13 +108,13 @@ runExcept (ExceptT m) = runIdentity m
 mapExcept :: (Either e a -> Either e' b)
         -> Except e a
         -> Except e' b
-mapExcept f = mapExceptT (Identity . f . runIdentity)
+mapExcept f m = mapExceptT (\x -> Identity (f (runIdentity x))) m
 {-# INLINE mapExcept #-}
 
 -- | Transform any exceptions thrown by the computation using the given
 -- function (a specialization of 'withExceptT').
 withExcept :: (e -> e') -> Except e a -> Except e' a
-withExcept = withExceptT
+withExcept f m = withExceptT f m
 {-# INLINE withExcept #-}
 
 -- | A monad transformer that adds exceptions to other monads.
@@ -187,11 +187,11 @@ mapExceptT f m = ExceptT $ f (runExceptT m)
 -- | Transform any exceptions thrown by the computation using the
 -- given function.
 withExceptT :: (Functor m) => (e -> e') -> ExceptT e m a -> ExceptT e' m a
-withExceptT f = mapExceptT $ fmap $ either (Left . f) Right
+withExceptT f m = ExceptT $ fmap (either (Left . f) Right) (runExceptT m)
 {-# INLINE withExceptT #-}
 
 instance (Functor m) => Functor (ExceptT e m) where
-    fmap f = ExceptT . fmap (fmap f) . runExceptT
+    fmap f (ExceptT m) = ExceptT (fmap (fmap f) m)
     {-# INLINE fmap #-}
 
 instance (Foldable f) => Foldable (ExceptT e f) where
@@ -215,8 +215,32 @@ instance (Functor m, Monad m) => Applicative (ExceptT e m) where
                 case mv of
                     Left e -> return (Left e)
                     Right x -> return (Right (k x))
-    {-# INLINEABLE (<*>) #-}
-    m *> k = m >>= \_ -> k
+    {-# INLINE (<*>) #-}
+    liftA2 f (ExceptT ma) (ExceptT mb) = ExceptT $ do
+        ea <- ma
+        case ea of
+            Left e -> return (Left e)
+            Right a -> do
+                eb <- mb
+                case eb of
+                    Left e -> return (Left e)
+                    Right b -> return (Right (f a b))
+    {-# INLINE liftA2 #-}
+    ExceptT ma <* ExceptT mb = ExceptT $ do
+        ea <- ma
+        case ea of
+            Left e -> return (Left e)
+            Right a -> do
+                eb <- mb
+                case eb of
+                    Left e -> return (Left e)
+                    Right _ -> return (Right a)
+    {-# INLINE (<*) #-}
+    ExceptT ma *> ExceptT mb = ExceptT $ do
+        ea <- ma
+        case ea of
+            Left e -> return (Left e)
+            Right _ -> mb
     {-# INLINE (*>) #-}
 
 instance (Functor m, Monad m, Monoid e) => Alternative (ExceptT e m) where
@@ -227,27 +251,31 @@ instance (Functor m, Monad m, Monoid e) => Alternative (ExceptT e m) where
         case ex of
             Left e -> liftM (either (Left . mappend e) Right) my
             Right x -> return (Right x)
-    {-# INLINEABLE (<|>) #-}
+    {-# INLINE (<|>) #-}
 
 instance (Monad m) => Monad (ExceptT e m) where
-#if !(MIN_VERSION_base(4,8,0))
     return a = ExceptT $ return (Right a)
     {-# INLINE return #-}
-#endif
     m >>= k = ExceptT $ do
         a <- runExceptT m
         case a of
             Left e -> return (Left e)
             Right x -> runExceptT (k x)
     {-# INLINE (>>=) #-}
+    m >> k = ExceptT $ do
+        a <- runExceptT m
+        case a of
+            Left e -> return (Left e)
+            Right _ -> runExceptT k
+    {-# INLINE (>>) #-}
 #if !(MIN_VERSION_base(4,13,0))
-    fail = ExceptT . fail
+    fail msg = ExceptT (fail msg)
     {-# INLINE fail #-}
 #endif
 
 #if MIN_VERSION_base(4,9,0)
 instance (Fail.MonadFail m) => Fail.MonadFail (ExceptT e m) where
-    fail = ExceptT . Fail.fail
+    fail msg = ExceptT (Fail.fail msg)
     {-# INLINE fail #-}
 #endif
 
@@ -259,7 +287,7 @@ instance (Monad m, Monoid e) => MonadPlus (ExceptT e m) where
         case ex of
             Left e -> liftM (either (Left . mappend e) Right) my
             Right x -> return (Right x)
-    {-# INLINEABLE mplus #-}
+    {-# INLINE mplus #-}
 
 instance (MonadFix m) => MonadFix (ExceptT e m) where
     mfix f = ExceptT (mfix (runExceptT . f . either (const bomb) id))
@@ -267,11 +295,11 @@ instance (MonadFix m) => MonadFix (ExceptT e m) where
     {-# INLINE mfix #-}
 
 instance MonadTrans (ExceptT e) where
-    lift = ExceptT . liftM Right
+    lift m = ExceptT (liftM Right m)
     {-# INLINE lift #-}
 
 instance (MonadIO m) => MonadIO (ExceptT e m) where
-    liftIO = lift . liftIO
+    liftIO m = ExceptT (liftM Right (liftIO m))
     {-# INLINE liftIO #-}
 
 #if MIN_VERSION_base(4,4,0)
@@ -292,7 +320,7 @@ instance Contravariant m => Contravariant (ExceptT e m) where
 --
 -- * @'throwE' e >>= m = 'throwE' e@
 throwE :: (Monad m) => e -> ExceptT e m a
-throwE = ExceptT . return . Left
+throwE e = ExceptT (return (Left e))
 {-# INLINE throwE #-}
 
 -- | Handle an exception.

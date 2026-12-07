@@ -88,6 +88,7 @@ instance Ord Message where
 
 -- | Extract the message string from an error message
 
+{-# INLINE messageString #-}
 messageString :: Message -> String
 messageString (SysUnExpect s) = s
 messageString (UnExpect    s) = s
@@ -105,6 +106,7 @@ data ParseError = ParseError !SourcePos [Message]
 
 -- | Extracts the source position from the parse error
 
+{-# INLINE errorPos #-}
 errorPos :: ParseError -> SourcePos
 errorPos (ParseError pos _msgs)
     = pos
@@ -115,48 +117,63 @@ errorMessages :: ParseError -> [Message]
 errorMessages (ParseError _pos msgs)
     = sort msgs
 
+{-# INLINE errorIsUnknown #-}
 errorIsUnknown :: ParseError -> Bool
 errorIsUnknown (ParseError _pos msgs)
-    = null msgs
+    = case msgs of
+        [] -> True
+        _  -> False
 
 -- < Create parse errors
 
+{-# INLINE newErrorUnknown #-}
 newErrorUnknown :: SourcePos -> ParseError
 newErrorUnknown pos
     = ParseError pos []
 
+{-# INLINE newErrorMessage #-}
 newErrorMessage :: Message -> SourcePos -> ParseError
 newErrorMessage msg pos
     = ParseError pos [msg]
 
+{-# INLINE addErrorMessage #-}
 addErrorMessage :: Message -> ParseError -> ParseError
 addErrorMessage msg (ParseError pos msgs)
     = ParseError pos (msg:msgs)
 
+{-# INLINE setErrorPos #-}
 setErrorPos :: SourcePos -> ParseError -> ParseError
 setErrorPos pos (ParseError _ msgs)
     = ParseError pos msgs
 
+{-# INLINE setErrorMessage #-}
 setErrorMessage :: Message -> ParseError -> ParseError
 setErrorMessage msg (ParseError pos msgs)
-    = ParseError pos (msg : filter (msg /=) msgs)
+    = case msgs of
+        [] -> ParseError pos [msg]
+        _  -> ParseError pos (msg : filter (msg /=) msgs)
 
 mergeError :: ParseError -> ParseError -> ParseError
-mergeError e1@(ParseError pos1 msgs1) e2@(ParseError pos2 msgs2)
-    -- prefer meaningful errors
-    | null msgs2 && not (null msgs1) = e1
-    | null msgs1 && not (null msgs2) = e2
-    | otherwise
-      -- perfectly we'd compare the consumed token count
-      -- https://github.com/haskell/parsec/issues/175
-    = case compareErrorPos pos1 pos2 of
-        -- select the longest match
-        EQ -> ParseError pos1 (msgs1 ++ msgs2)
-        GT -> e1
-        LT -> e2
+mergeError e1@(ParseError pos1 msgs1) e2@(ParseError pos2 msgs2) =
+    case msgs1 of
+      [] -> case msgs2 of
+              [] -> case compareErrorPos pos1 pos2 of
+                      LT -> e2
+                      _  -> e1
+              _  -> e2
+      _  -> case msgs2 of
+              [] -> e1
+              _  -> case compareErrorPos pos1 pos2 of
+                      EQ -> ParseError pos1 (msgs1 ++ msgs2)
+                      GT -> e1
+                      LT -> e2
 
+{-# INLINE compareErrorPos #-}
 compareErrorPos :: SourcePos -> SourcePos -> Ordering
-compareErrorPos x y = Mon.mappend (compare (sourceLine x) (sourceLine y)) (compare (sourceColumn x) (sourceColumn y))
+compareErrorPos x y =
+    case compare (sourceLine x) (sourceLine y) of
+      EQ -> compare (sourceColumn x) (sourceColumn y)
+      o  -> o
 
 instance Show ParseError where
     show err

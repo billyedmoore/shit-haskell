@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DeriveDataTypeable #-}
 {-# LANGUAGE Safe #-}
 
@@ -46,6 +47,7 @@ data SourcePos  = SourcePos SourceName !Line !Column
 -- | Create a new 'SourcePos' with the given source name,
 -- line number and column number.
 
+{-# INLINE newPos #-}
 newPos :: SourceName -> Line -> Column -> SourcePos
 newPos name line column
     = SourcePos name line column
@@ -53,47 +55,56 @@ newPos name line column
 -- | Create a new 'SourcePos' with the given source name,
 -- and line number and column number set to 1, the upper left.
 
+{-# INLINE initialPos #-}
 initialPos :: SourceName -> SourcePos
 initialPos name
     = newPos name 1 1
 
 -- | Extracts the name of the source from a source position.
 
+{-# INLINE sourceName #-}
 sourceName :: SourcePos -> SourceName
 sourceName (SourcePos name _line _column) = name
 
 -- | Extracts the line number from a source position.
 
+{-# INLINE sourceLine #-}
 sourceLine :: SourcePos -> Line
 sourceLine (SourcePos _name line _column) = line
 
 -- | Extracts the column number from a source position.
 
+{-# INLINE sourceColumn #-}
 sourceColumn :: SourcePos -> Column
 sourceColumn (SourcePos _name _line column) = column
 
 -- | Increments the line number of a source position.
 
+{-# INLINE incSourceLine #-}
 incSourceLine :: SourcePos -> Line -> SourcePos
 incSourceLine (SourcePos name line column) n = SourcePos name (line+n) column
 
 -- | Increments the column number of a source position.
 
+{-# INLINE incSourceColumn #-}
 incSourceColumn :: SourcePos -> Column -> SourcePos
 incSourceColumn (SourcePos name line column) n = SourcePos name line (column+n)
 
 -- | Set the name of the source.
 
+{-# INLINE setSourceName #-}
 setSourceName :: SourcePos -> SourceName -> SourcePos
 setSourceName (SourcePos _name line column) n = SourcePos n line column
 
 -- | Set the line number of a source position.
 
+{-# INLINE setSourceLine #-}
 setSourceLine :: SourcePos -> Line -> SourcePos
 setSourceLine (SourcePos name _line column) n = SourcePos name n column
 
 -- | Set the column number of a source position.
 
+{-# INLINE setSourceColumn #-}
 setSourceColumn :: SourcePos -> Column -> SourcePos
 setSourceColumn (SourcePos name line _column) n = SourcePos name line n
 
@@ -102,8 +113,13 @@ setSourceColumn (SourcePos name line _column) n = SourcePos name line n
 -- @foldl updatePosChar pos string@.
 
 updatePosString :: SourcePos -> String -> SourcePos
-updatePosString pos string
-    = foldl updatePosChar pos string
+updatePosString (SourcePos name line0 col0) str = go line0 col0 str
+    where
+      go !line !col []     = SourcePos name line col
+      go !line !col (c:cs) = case c of
+        '\n' -> go (line + 1) 1 cs
+        '\t' -> go line (col + 8 - ((col - 1) `mod` 8)) cs
+        _    -> go line (col + 1) cs
 
 -- | Update a source position given a character. If the character is a
 -- newline (\'\\n\') or carriage return (\'\\r\') the line number is
@@ -112,6 +128,7 @@ updatePosString pos string
 -- ((column-1) \`mod\` 8)@. In all other cases, the column is
 -- incremented by 1.
 
+{-# INLINE updatePosChar #-}
 updatePosChar   :: SourcePos -> Char -> SourcePos
 updatePosChar (SourcePos name line column) c
     = case c of

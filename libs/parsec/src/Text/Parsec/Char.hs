@@ -1,4 +1,4 @@
-{-# LANGUAGE FlexibleContexts, Safe #-}
+{-# LANGUAGE BangPatterns, FlexibleContexts, Safe #-}
 
 -----------------------------------------------------------------------------
 -- |
@@ -29,7 +29,10 @@ import Text.Parsec.Prim
 
 oneOf :: (Stream s m Char) => [Char] -> ParsecT s u m Char
 {-# INLINE oneOf #-}
-oneOf cs            = satisfy (\c -> elem c cs)
+oneOf cs            = satisfy (\c -> go c cs)
+    where
+      go !_ []     = False
+      go c  (x:xs) = c == x || go c xs
 
 -- | As the dual of 'oneOf', @noneOf cs@ succeeds if the current
 -- character /not/ in the supplied list of characters @cs@. Returns the
@@ -39,7 +42,10 @@ oneOf cs            = satisfy (\c -> elem c cs)
 
 noneOf :: (Stream s m Char) => [Char] -> ParsecT s u m Char
 {-# INLINE noneOf #-}
-noneOf cs           = satisfy (\c -> not (elem c cs))
+noneOf cs           = satisfy (\c -> go c cs)
+    where
+      go !_ []     = True
+      go c  (x:xs) = c /= x && go c xs
 
 -- | Skips /zero/ or more white space characters. See also 'skipMany'.
 

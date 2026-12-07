@@ -110,34 +110,43 @@ gets f = do
 instance Monad m => MonadState s (Lazy.StateT s m) where
     get = Lazy.get
     {-# INLINE get #-}
-    put = Lazy.put
+    put s = Lazy.put s
     {-# INLINE put #-}
-    state = Lazy.state
+    state f = Lazy.state f
     {-# INLINE state #-}
 
 instance Monad m => MonadState s (Strict.StateT s m) where
     get = Strict.get
     {-# INLINE get #-}
-    put = Strict.put
+    put s = Strict.put s
     {-# INLINE put #-}
-    state = Strict.state
+    state f = Strict.state f
     {-# INLINE state #-}
 
 -- | @since 2.3
 instance (Monad m, Monoid w) => MonadState s (CPSRWS.RWST r w s m) where
     get = CPSRWS.get
-    put = CPSRWS.put
-    state = CPSRWS.state
+    {-# INLINE get #-}
+    put s = CPSRWS.put s
+    {-# INLINE put #-}
+    state f = CPSRWS.state f
+    {-# INLINE state #-}
 
 instance (Monad m, Monoid w) => MonadState s (LazyRWS.RWST r w s m) where
     get = LazyRWS.get
-    put = LazyRWS.put
-    state = LazyRWS.state
+    {-# INLINE get #-}
+    put s = LazyRWS.put s
+    {-# INLINE put #-}
+    state f = LazyRWS.state f
+    {-# INLINE state #-}
 
 instance (Monad m, Monoid w) => MonadState s (StrictRWS.RWST r w s m) where
     get = StrictRWS.get
-    put = StrictRWS.put
-    state = StrictRWS.state
+    {-# INLINE get #-}
+    put s = StrictRWS.put s
+    {-# INLINE put #-}
+    state f = StrictRWS.state f
+    {-# INLINE state #-}
 
 -- ---------------------------------------------------------------------------
 -- Instances for other mtl transformers
@@ -147,57 +156,69 @@ instance (Monad m, Monoid w) => MonadState s (StrictRWS.RWST r w s m) where
 
 instance MonadState s m => MonadState s (ContT r m) where
     get = lift get
-    put = lift . put
-    state = lift . state
+    {-# INLINE get #-}
+    put s = lift (put s)
+    {-# INLINE put #-}
+    state f = lift (state f)
+    {-# INLINE state #-}
 
 -- | @since 2.2
 instance MonadState s m => MonadState s (ExceptT e m) where
     get = lift get
     {-# INLINE get #-}
-    put = lift . put
+    put s = lift (put s)
     {-# INLINE put #-}
-    state = lift . state
+    state f = lift (state f)
     {-# INLINE state #-}
 
 instance MonadState s m => MonadState s (IdentityT m) where
     get = lift get
     {-# INLINE get #-}
-    put = lift . put
+    put s = lift (put s)
     {-# INLINE put #-}
-    state = lift . state
+    state f = lift (state f)
     {-# INLINE state #-}
 
 instance MonadState s m => MonadState s (MaybeT m) where
     get = lift get
     {-# INLINE get #-}
-    put = lift . put
+    put s = lift (put s)
     {-# INLINE put #-}
-    state = lift . state
+    state f = lift (state f)
     {-# INLINE state #-}
 
 instance MonadState s m => MonadState s (ReaderT r m) where
     get = lift get
     {-# INLINE get #-}
-    put = lift . put
+    put s = lift (put s)
     {-# INLINE put #-}
-    state = lift . state
+    state f = lift (state f)
     {-# INLINE state #-}
 
 -- | @since 2.3
 instance (Monoid w, MonadState s m) => MonadState s (CPS.WriterT w m) where
     get = lift get
-    put = lift . put
-    state = lift . state
+    {-# INLINE get #-}
+    put s = lift (put s)
+    {-# INLINE put #-}
+    state f = lift (state f)
+    {-# INLINE state #-}
 
 instance (Monoid w, MonadState s m) => MonadState s (Lazy.WriterT w m) where
     get = lift get
-    put = lift . put
-    state = lift . state
+    {-# INLINE get #-}
+    put s = lift (put s)
+    {-# INLINE put #-}
+    state f = lift (state f)
+    {-# INLINE state #-}
 
 instance (Monoid w, MonadState s m) => MonadState s (Strict.WriterT w m) where
     get = lift get
-    put = lift . put
-    state = lift . state
+    {-# INLINE get #-}
+    put s = lift (put s)
+    {-# INLINE put #-}
+    state f = lift (state f)
+    {-# INLINE state #-}
 
 -- | @since 2.3
 instance
@@ -205,11 +226,17 @@ instance
   , MonadState s m
   ) => MonadState s (AccumT w m) where
     get = lift get
-    put = lift . put
-    state = lift . state
+    {-# INLINE get #-}
+    put s = lift (put s)
+    {-# INLINE put #-}
+    state f = lift (state f)
+    {-# INLINE state #-}
 
 -- | @since 2.3
 instance MonadState s m => MonadState s (SelectT r m) where
     get = lift get
-    put = lift . put
-    state = lift . state
+    {-# INLINE get #-}
+    put s = lift (put s)
+    {-# INLINE put #-}
+    state f = lift (state f)
+    {-# INLINE state #-}
