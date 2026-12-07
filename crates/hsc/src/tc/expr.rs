@@ -1323,11 +1323,25 @@ impl Checker {
                     return Ok(CPat::Bang(Box::new(inner)));
                 }
                 let (arg_tys, dict_pats) = self.con_pattern_types(&key, args.len(), ty)?;
+                let has_dicts = !dict_pats.is_empty();
                 let newtype = self.env.datacons.get(&key).is_some_and(|d| d.newtype);
-                let mut subs = dict_pats;
+                let w_start = self.wanted.len();
+                let mut arg_pats = Vec::with_capacity(args.len());
                 for (a, t) in args.iter().zip(&arg_tys) {
-                    subs.push(self.check_pat(a, t)?);
+                    arg_pats.push(self.check_pat(a, t)?);
                 }
+                if has_dicts && self.wanted.len() > w_start {
+                    let pat_wanted = self.wanted.split_off(w_start);
+                    let (binds, residual) = self.solve(pat_wanted)?;
+                    self.wanted.extend(residual);
+                    if !binds.is_empty() {
+                        for p in &mut arg_pats {
+                            wrap_cpat_binds(p, &binds);
+                        }
+                    }
+                }
+                let mut subs = dict_pats;
+                subs.extend(arg_pats);
                 if newtype {
                     // Newtypes are erased: matching the constructor matches its field.
                     return Ok(subs.pop().expect("newtype has one field"));
@@ -1575,21 +1589,37 @@ impl Checker {
         let (lit_core, eq_ty, num_needed) = match l {
             Lit::Prim(_) => unreachable!("handled above"),
             Lit::Int(s) => {
-                let s = if negative { format!("-{s}") } else { s.clone() };
-                let (fi, fty) = self.lookup_inst_with_origin("Base.fromInteger", super::WantedOrigin::Literal(s.clone()))?;
+                let origin = if negative { format!("-{s}") } else { s.clone() };
+                let (fi, fty) = self.lookup_inst_with_origin("Base.fromInteger", super::WantedOrigin::Literal(origin))?;
                 let (arg, res) = split_fun_ty(&fty);
                 self.unify_at(&arg, &Ty::con("GHC.Num.Integer.Integer"))?;
                 self.unify_at(&res, ty)?;
-                (Core::App(Box::new(fi), Box::new(Core::Lit(CLit::Integer(s)))), ty.clone(), true)
+                let mut lit = Core::App(Box::new(fi), Box::new(Core::Lit(CLit::Integer(s.clone()))));
+                if negative {
+                    let (neg, nty) = self.lookup_inst("Base.negate")?;
+                    let (narg, nres) = split_fun_ty(&nty);
+                    self.unify_at(&narg, ty)?;
+                    self.unify_at(&nres, ty)?;
+                    lit = Core::App(Box::new(neg), Box::new(lit));
+                }
+                (lit, ty.clone(), true)
             }
             Lit::Frac(s) => {
-                let s = if negative { format!("-{s}") } else { s.clone() };
-                let (fr, fty) = self.lookup_inst_with_origin("Base.fromRational", super::WantedOrigin::Literal(s.clone()))?;
+                let origin = if negative { format!("-{s}") } else { s.clone() };
+                let (fr, fty) = self.lookup_inst_with_origin("Base.fromRational", super::WantedOrigin::Literal(origin))?;
                 let (arg, res) = split_fun_ty(&fty);
                 self.unify_at(&arg, &Ty::apps(Ty::Con(self.resolve_type("Base.Ratio")), vec![Ty::con("GHC.Num.Integer.Integer")]))?;
                 self.unify_at(&res, ty)?;
-                let lit = Core::Prim("ratioLit".into(), vec![Core::Lit(CLit::Frac(s))]);
-                (Core::App(Box::new(fr), Box::new(lit)), ty.clone(), true)
+                let raw = Core::Prim("ratioLit".into(), vec![Core::Lit(CLit::Frac(s.clone()))]);
+                let mut lit = Core::App(Box::new(fr), Box::new(raw));
+                if negative {
+                    let (neg, nty) = self.lookup_inst("Base.negate")?;
+                    let (narg, nres) = split_fun_ty(&nty);
+                    self.unify_at(&narg, ty)?;
+                    self.unify_at(&nres, ty)?;
+                    lit = Core::App(Box::new(neg), Box::new(lit));
+                }
+                (lit, ty.clone(), true)
             }
             Lit::Char(c) => {
                 self.unify_at(&Ty::con("GHC.Types.Char"), ty)?;
@@ -2509,4 +2539,27 @@ fn returned(e: &Expr) -> Option<Expr> {
 /// (a tuple) is matched with `>>=`, as in GHC, which would otherwise make the program lazier.
 fn irrefutable_simple(p: &Pat) -> bool {
     matches!(p, Pat::Var(..) | Pat::Wild(..) | Pat::Lazy(..))
+}
+
+/// Wraps pattern-scoped evidence bindings (e.g. from an existential constructor's dictionaries)
+/// around every `Core` expression embedded in nested literal tests or view patterns.
+fn wrap_cpat_binds(pat: &mut CPat, binds: &[(String, Core)]) {
+    match pat {
+        CPat::Test(e) => {
+            let inner = std::mem::replace(e, Core::Var(String::new()));
+            *e = wrap_let(binds.to_vec(), inner);
+        }
+        CPat::View(e, inner) => {
+            let view = std::mem::replace(e, Core::Var(String::new()));
+            *e = wrap_let(binds.to_vec(), view);
+            wrap_cpat_binds(inner, binds);
+        }
+        CPat::As(_, p) | CPat::Bang(p) | CPat::Lazy(p) => wrap_cpat_binds(p, binds),
+        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) => {
+            for p in ps {
+                wrap_cpat_binds(p, binds);
+            }
+        }
+        CPat::Wild | CPat::Var(_) | CPat::Lit(_) => {}
+    }
 }

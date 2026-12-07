@@ -146,12 +146,22 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
     let mut out = Vec::new();
     for d in &dd.deriving {
         for cls in &d.classes {
-            let class_qname = match cls {
+            let mut inner_cls = cls;
+            loop {
+                match inner_cls {
+                    Type::Sig(t, _) | Type::Forall { body: t, .. } => inner_cls = t,
+                    _ => break,
+                }
+            }
+            let mut extra_args = Vec::new();
+            let mut head_cls = inner_cls;
+            while let Type::App(f, a) = head_cls {
+                extra_args.push(a.as_ref().clone());
+                head_cls = f;
+            }
+            extra_args.reverse();
+            let class_qname = match head_cls {
                 Type::Con(q, _) => q.clone(),
-                Type::App(f, _) => match f.as_ref() {
-                    Type::Con(q, _) => q.clone(),
-                    _ => continue,
-                },
                 _ => continue,
             };
             let name = class_qname.name.clone();
@@ -202,7 +212,7 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
             } else {
                 DERIVED_MARK
             };
-            let mut inst = instance(checker, dd, &class_qname, derived.unwrap_or_default(), drop_last);
+            let mut inst = instance(checker, dd, &class_qname, &extra_args, derived.unwrap_or_default(), drop_last);
             if let Decl::Instance(id) = &mut inst {
                 id.overlap = Some(origin.into());
             }
@@ -513,7 +523,14 @@ pub fn type_vars(t: &Type, out: &mut Vec<String>) {
 }
 
 /// Builds the instance declaration: the context has the class at every type parameter.
-fn instance(checker: &Checker, dd: &DataDecl, class: &QName, decls: Vec<Decl>, drop_last: bool) -> Decl {
+fn instance(
+    checker: &Checker,
+    dd: &DataDecl,
+    class: &QName,
+    extra_args: &[Type],
+    decls: Vec<Decl>,
+    drop_last: bool,
+) -> Decl {
     let module = checker.module.as_str();
     let loc = dd.loc;
     let kept: Vec<&crate::syntax::ast::TyVarBind> = if drop_last {
@@ -531,12 +548,17 @@ fn instance(checker: &Checker, dd: &DataDecl, class: &QName, decls: Vec<Decl>, d
         ),
         |acc, tv| Type::App(Box::new(acc), Box::new(Type::Var(tv.name.clone(), loc))),
     );
-    let head = Type::App(Box::new(Type::Con(class.clone(), loc)), Box::new(head_ty));
+    let cls_app = extra_args.iter().fold(
+        Type::Con(class.clone(), loc),
+        |acc, a| Type::App(Box::new(acc), Box::new(a.clone())),
+    );
+    let head = Type::App(Box::new(cls_app), Box::new(head_ty));
     let last = if drop_last { dd.tyvars.last().map(|t| t.name.clone()) } else { None };
     // A Generic instance needs nothing of its fields' types.
     let mut context = match class.name.as_str() {
         "Generic" => Vec::new(),
         "Generic1" => generic1_context(checker, dd, loc, last.as_deref()),
+        _ if !extra_args.is_empty() => Vec::new(),
         _ => field_context(checker, class, dd, loc, last.as_deref()),
     };
     // `Data` has `Typeable` as its superclass: each type parameter must be Typeable, as GHC infers.
@@ -1735,7 +1757,9 @@ fn read_token(checker: &mut Checker, quals: &mut Vec<crate::syntax::ast::Stmt>, 
     *cur = next;
 }
 
-/// Consumes a constructor or field name as written by `show`: operators are parenthesised.
+/// Consumes a constructor or field name as written by `show`: operators are parenthesised,
+/// and MagicHash identifiers (`T1#`, `MkT#`, `runT#`) are split at their trailing `#` run
+/// because `Prelude.lex` lexes `#` as a separate symbol token.
 fn read_con_name(
     checker: &mut Checker,
     quals: &mut Vec<crate::syntax::ast::Stmt>,
@@ -1748,7 +1772,13 @@ fn read_con_name(
         read_token(checker, quals, cur, name, loc);
         read_token(checker, quals, cur, ")", loc);
     } else {
-        read_token(checker, quals, cur, name, loc);
+        let base = name.trim_end_matches('#');
+        if !base.is_empty() && base.len() < name.len() {
+            read_token(checker, quals, cur, base, loc);
+            read_token(checker, quals, cur, &name[base.len()..], loc);
+        } else {
+            read_token(checker, quals, cur, name, loc);
+        }
     }
 }
 

@@ -1461,7 +1461,7 @@ impl Parser {
                 self.bump();
                 let mut cls = Vec::new();
                 while !self.at_special(')') {
-                    cls.push(self.sigtype()?);
+                    cls.push(self.kinded_sigtype()?);
                     if self.at_special(',') {
                         self.bump();
                     } else {
@@ -1477,7 +1477,7 @@ impl Parser {
                 return self.err("Use one deriving strategy per clause");
             }
             let via = if self.take_deriving_via()? {
-                Some(self.sigtype()?)
+                Some(self.kinded_sigtype()?)
             } else {
                 None
             };
@@ -1782,20 +1782,20 @@ impl Parser {
         Ok(decl)
     }
 
-    fn instance_signature(&mut self) -> PResult<(Vec<TyVarBind>, Vec<Type>, Type, bool)> {
+    fn instance_signature(&mut self, outer: &[&str]) -> PResult<(Vec<TyVarBind>, Vec<Type>, Type, bool)> {
         let binders = if self.at_varid("forall") { Some(self.forall_binders()?) } else { None };
         let ((context, (head, unboxed_head)), arguments) = self.with_kind_arguments(|p| {
             Ok((p.try_context(), p.instance_head()?))
         })?;
         if let Some(binders) = &binders {
-            check_instance_binders(binders, &context, &head, &arguments)?;
+            check_instance_binders(outer, binders, &context, &head, &arguments)?;
         }
         Ok((binders.unwrap_or_default(), context, head, unboxed_head))
     }
 
     fn instance_decl(&mut self, loc: Loc) -> PResult<Decl> {
         self.expect_kw(Kw::Instance)?;
-        let (binders, context, head, unboxed_head) = self.instance_signature()?;
+        let (binders, context, head, unboxed_head) = self.instance_signature(&[])?;
         let decls = if self.at_kw(Kw::Where) {
             self.bump();
             group_binds(self.block(|p| p.class_body_decl(None))?)
@@ -1819,16 +1819,20 @@ impl Parser {
             return self.err("A standalone deriving declaration requires StandaloneDeriving");
         }
         self.expect_kw(Kw::Deriving)?;
-        // DerivingVia: `deriving via (V) instance C T`, or `deriving via Maybe a instance ..`.
+        // DerivingVia: `deriving via (V) instance C T`, `deriving via forall a. T a instance ..`.
         let via = if self.take_deriving_via()? {
-            Some(self.btype()?)
+            Some(self.kinded_sigtype()?)
         } else {
             None
         };
         let strategy_loc = self.loc();
         let strategy = if via.is_some() { None } else { self.deriving_strategy()? };
         self.expect_kw(Kw::Instance)?;
-        let (_, context, head, unboxed_head) = self.instance_signature()?;
+        let mut outer = Vec::new();
+        if let Some(v) = &via {
+            collect_via_scope(v, &mut outer);
+        }
+        let (_, context, head, unboxed_head) = self.instance_signature(&outer)?;
         self.check_deriving_strategy(strategy, strategy_loc)?;
         Ok(Decl::Deriving(StandaloneDeriving {
             strategy,
@@ -2092,15 +2096,71 @@ impl Parser {
     }
 }
 
+fn collect_via_scope<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
+    fn free_vars<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
+        match ty {
+            Type::Var(v, _) => {
+                if !out.contains(&v.as_str()) {
+                    out.push(v.as_str());
+                }
+            }
+            Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+                free_vars(a, out);
+                free_vars(b, out);
+            }
+            Type::List(t, _) => free_vars(t, out),
+            Type::Tuple(ts, _) => {
+                ts.iter().for_each(|t| free_vars(t, out));
+            }
+            Type::Qual(ctx, body) => {
+                ctx.iter().for_each(|t| free_vars(t, out));
+                free_vars(body, out);
+            }
+            Type::Forall { binders, body, .. } => {
+                for b in binders {
+                    if let Some(k) = &b.kind {
+                        free_vars(k, out);
+                    }
+                    if !out.contains(&b.name.as_str()) {
+                        out.push(b.name.as_str());
+                    }
+                }
+                free_vars(body, out);
+            }
+            Type::OpChain(items, _) => {
+                for it in items {
+                    if let crate::syntax::ast::TypeOpItem::Operand(t) = it {
+                        free_vars(t, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    match ty {
+        Type::Forall { binders, body, .. } => {
+            for b in binders {
+                if !out.contains(&b.name.as_str()) {
+                    out.push(b.name.as_str());
+                }
+            }
+            if matches!(body.as_ref(), Type::Forall { .. }) {
+                collect_via_scope(body, out);
+            }
+        }
+        other => free_vars(other, out),
+    }
+}
+
 fn check_instance_binders(
-    binders: &[TyVarBind], context: &[Type], head: &Type, arguments: &[KindArgument],
+    outer: &[&str], binders: &[TyVarBind], context: &[Type], head: &Type, arguments: &[KindArgument],
 ) -> PResult<()> {
     let unbound = |name: &str, loc: Loc| super::ParseError {
         line: loc.line,
         col: loc.col,
         msg: format!("Not in scope: type variable ‘{name}’\nBind it before using it in this instance header."),
     };
-    let mut scope = Vec::new();
+    let mut scope: Vec<&str> = outer.to_vec();
     for binder in binders {
         if let Some(kind) = &binder.kind {
             if let Some((name, loc)) = kind.first_unbound_variable(|name, _| scope.contains(&name)) {

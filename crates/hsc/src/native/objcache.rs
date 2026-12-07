@@ -849,56 +849,61 @@ pub(crate) fn build_objects(
         let seq = next_tmp_seq();
         let cache_ref = cache_dir.as_deref();
 
-        std::thread::scope(|scope| {
-            for _ in 0..nthreads {
-                scope.spawn(|| loop {
-                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&idx) = misses.get(pos) else { break };
-                    let key = &keys[idx];
-                    let tag = &key[..16];
-                    let res = (|| -> Result<(usize, PathBuf, UnitMeta), String> {
-                        let (asm_text, meta) =
-                            codegen::gen_unit(prog, &info, &units[idx], tag, debug);
-                        let asm_path = build_dir.join(format!("u-{idx}-{tag}.s"));
-                        std::fs::write(&asm_path, &asm_text).map_err(|e| e.to_string())?;
-                        drop(asm_text);
-                        let final_obj = if let Some(cd) = cache_ref {
-                            let o_final = cd.join(format!("u-{key}.o"));
-                            let m_final = cd.join(format!("u-{key}.meta"));
-                            let o_tmp = cd.join(format!("u-{key}.o.tmp.{pid}.{seq}.{idx}"));
-                            let m_tmp = cd.join(format!("u-{key}.meta.tmp.{pid}.{seq}.{idx}"));
-                            assemble_file(&asm_path, &o_tmp)?;
-                            if !debug {
-                                let _ = std::fs::remove_file(&asm_path);
-                            }
-                            let encoded = meta.encode();
-                            std::fs::write(&m_tmp, &encoded).map_err(|e| e.to_string())?;
-                            // Rename `.o` first, then `.meta` (probes verify both exist and `.meta` decodes cleanly).
-                            if std::fs::rename(&o_tmp, &o_final).is_err() {
-                                let _ = std::fs::remove_file(&o_tmp);
-                            }
-                            if std::fs::rename(&m_tmp, &m_final).is_err() {
-                                let _ = std::fs::remove_file(&m_tmp);
-                            }
-                            if o_final.is_file() {
-                                o_final
+        std::thread::scope(|scope| -> Result<(), String> {
+            for worker in 0..nthreads {
+                std::thread::Builder::new()
+                    .name(format!("hsc-objcache-{worker}"))
+                    .stack_size(256 << 20)
+                    .spawn_scoped(scope, || loop {
+                        let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&idx) = misses.get(pos) else { break };
+                        let key = &keys[idx];
+                        let tag = &key[..16];
+                        let res = (|| -> Result<(usize, PathBuf, UnitMeta), String> {
+                            let (asm_text, meta) =
+                                codegen::gen_unit(prog, &info, &units[idx], tag, debug);
+                            let asm_path = build_dir.join(format!("u-{idx}-{tag}.s"));
+                            std::fs::write(&asm_path, &asm_text).map_err(|e| e.to_string())?;
+                            drop(asm_text);
+                            let final_obj = if let Some(cd) = cache_ref {
+                                let o_final = cd.join(format!("u-{key}.o"));
+                                let m_final = cd.join(format!("u-{key}.meta"));
+                                let o_tmp = cd.join(format!("u-{key}.o.tmp.{pid}.{seq}.{idx}"));
+                                let m_tmp = cd.join(format!("u-{key}.meta.tmp.{pid}.{seq}.{idx}"));
+                                assemble_file(&asm_path, &o_tmp)?;
+                                if !debug {
+                                    let _ = std::fs::remove_file(&asm_path);
+                                }
+                                let encoded = meta.encode();
+                                std::fs::write(&m_tmp, &encoded).map_err(|e| e.to_string())?;
+                                // Rename `.o` first, then `.meta` (probes verify both exist and `.meta` decodes cleanly).
+                                if std::fs::rename(&o_tmp, &o_final).is_err() {
+                                    let _ = std::fs::remove_file(&o_tmp);
+                                }
+                                if std::fs::rename(&m_tmp, &m_final).is_err() {
+                                    let _ = std::fs::remove_file(&m_tmp);
+                                }
+                                if o_final.is_file() {
+                                    o_final
+                                } else {
+                                    return Err(format!("failed to install cached unit {}", o_final.display()));
+                                }
                             } else {
-                                return Err(format!("failed to install cached unit {}", o_final.display()));
-                            }
-                        } else {
-                            let o_local = build_dir.join(format!("u-{idx}-{tag}.o"));
-                            assemble_file(&asm_path, &o_local)?;
-                            if !debug {
-                                let _ = std::fs::remove_file(&asm_path);
-                            }
-                            o_local
-                        };
-                        Ok((idx, final_obj, meta))
-                    })();
-                    results.lock().unwrap().push(res);
-                });
+                                let o_local = build_dir.join(format!("u-{idx}-{tag}.o"));
+                                assemble_file(&asm_path, &o_local)?;
+                                if !debug {
+                                    let _ = std::fs::remove_file(&asm_path);
+                                }
+                                o_local
+                            };
+                            Ok((idx, final_obj, meta))
+                        })();
+                        results.lock().unwrap().push(res);
+                    })
+                    .map_err(|e| format!("failed to spawn objcache worker thread: {e}"))?;
             }
-        });
+            Ok(())
+        })?;
 
         for r in results.into_inner().unwrap() {
             let (idx, path, meta) = r?;

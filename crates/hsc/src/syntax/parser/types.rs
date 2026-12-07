@@ -165,6 +165,16 @@ impl Parser {
         self.sigtype_with_head(false)
     }
 
+    /// `sigtype [:: kind]`
+    pub(super) fn kinded_sigtype(&mut self) -> PResult<Type> {
+        let mut t = self.sigtype()?;
+        if self.at_res(ROp::DColon) {
+            let kind = self.kind_signature()?;
+            t = Type::Sig(Box::new(t), Box::new(kind));
+        }
+        Ok(t)
+    }
+
     fn sigtype_with_head(&mut self, declaration_head: bool) -> PResult<Type> {
         if self.at_varid("forall") {
             let binders = self.forall_binders()?;
@@ -306,7 +316,11 @@ impl Parser {
                 name: s,
             },
             Tok::VarSym(s)
-                if s != "!" && s != "." && s != "#" && s != "%" && (s != "*" || !self.exts.is_on("StarIsType")) && !self.at_splice() =>
+                if ((s != "!" && s != ".") || self.exts.is_on("TypeOperators"))
+                    && s != "#"
+                    && s != "%"
+                    && (s != "*" || !self.exts.is_on("StarIsType"))
+                    && !self.at_splice() =>
             {
                 QName::unqual(s)
             }
@@ -418,10 +432,10 @@ impl Parser {
                         self.bump();
                         let mut elems = Vec::new();
                         if !self.at_special(']') {
-                            elems.push(self.sigtype()?);
+                            elems.push(self.kinded_sigtype()?);
                             while self.at_special(',') {
                                 self.bump();
-                                elems.push(self.sigtype()?);
+                                elems.push(self.kinded_sigtype()?);
                             }
                         }
                         self.expect_special(']')?;
@@ -614,14 +628,14 @@ impl Parser {
                     self.bump();
                     return Ok(Type::Con(QName::unqual("[]"), loc));
                 }
-                let t = self.sigtype()?;
+                let t = self.kinded_sigtype()?;
                 if self.at_special(',') {
                     // DataKinds: a promoted list literal `[t1, t2, ...]` is `t1 ': t2 ': ... '[]`.
                     self.require_data_kinds(loc, "A promoted list")?;
                     let mut elems = vec![t];
                     while self.at_special(',') {
                         self.bump();
-                        elems.push(self.sigtype()?);
+                        elems.push(self.kinded_sigtype()?);
                     }
                     self.expect_special(']')?;
                     let flag = crate::diagnostic::Warning::UntickedPromotedConstructors;
