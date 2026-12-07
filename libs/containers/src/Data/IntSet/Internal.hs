@@ -332,7 +332,7 @@ null _   = False
 
 -- | \(O(n)\). Cardinality of the set.
 size :: IntSet -> Int
-size = go 0
+size t = go 0 t
   where
     go !acc (Bin _ _ l r) = go (go acc l) r
     go acc (Tip _ bm) = acc + bitcount 0 bm
@@ -342,7 +342,7 @@ size = go 0
 
 -- See Note: Local 'go' functions and capturing.
 member :: Key -> IntSet -> Bool
-member !x = go
+member !x t = go t
   where
     go (Bin p m l r)
       | nomatch x p m = False
@@ -353,7 +353,8 @@ member !x = go
 
 -- | \(O(\min(n,W))\). Is the element not in the set?
 notMember :: Key -> IntSet -> Bool
-notMember k = not . member k
+notMember k t = not (member k t)
+{-# INLINE notMember #-}
 
 -- | \(O(\min(n,W))\). Find largest element smaller than the given one.
 --
@@ -477,7 +478,7 @@ singleton x
 -- | \(O(\min(n,W))\). Add a value to the set. There is no left- or right bias for
 -- IntSets.
 insert :: Key -> IntSet -> IntSet
-insert !x = insertBM (prefixOf x) (bitmapOf x)
+insert !x t = insertBM (prefixOf x) (bitmapOf x) t
 
 -- Helper function for insert and union.
 insertBM :: Prefix -> BitMap -> IntSet -> IntSet
@@ -493,7 +494,7 @@ insertBM kx bm Nil = Tip kx bm
 -- | \(O(\min(n,W))\). Delete a value in the set. Returns the
 -- original set when the value was not present.
 delete :: Key -> IntSet -> IntSet
-delete !x = deleteBM (prefixOf x) (bitmapOf x)
+delete !x t = deleteBM (prefixOf x) (bitmapOf x) t
 
 -- Deletes all values mentioned in the BitMap from the set.
 -- Helper function for delete and difference.

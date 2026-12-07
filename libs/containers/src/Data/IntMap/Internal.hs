@@ -560,7 +560,7 @@ size = go 0
 
 -- See Note: Local 'go' functions and capturing]
 member :: Key -> IntMap a -> Bool
-member !k = go
+member !k t = go t
   where
     go (Bin p m l r) | nomatch k p m = False
                      | zero k m  = go l
@@ -575,12 +575,13 @@ member !k = go
 
 notMember :: Key -> IntMap a -> Bool
 notMember k m = not $ member k m
+{-# INLINE notMember #-}
 
 -- | \(O(\min(n,W))\). Lookup the value at a key in the map. See also 'Data.Map.lookup'.
 
 -- See Note: Local 'go' functions and capturing
 lookup :: Key -> IntMap a -> Maybe a
-lookup !k = go
+lookup !k t = go t
   where
     go (Bin _p m l r) | zero k m  = go l
                       | otherwise = go r
@@ -590,7 +591,7 @@ lookup !k = go
 
 -- See Note: Local 'go' functions and capturing]
 find :: Key -> IntMap a -> a
-find !k = go
+find !k t = go t
   where
     go (Bin _p m l r) | zero k m  = go l
                       | otherwise = go r
@@ -609,7 +610,7 @@ find !k = go
 
 -- See Note: Local 'go' functions and capturing]
 findWithDefault :: a -> Key -> IntMap a -> a
-findWithDefault def !k = go
+findWithDefault def !k t = go t
   where
     go (Bin p m l r) | nomatch k p m = def
                      | zero k m  = go l

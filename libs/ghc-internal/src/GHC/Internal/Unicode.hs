@@ -497,8 +497,25 @@ isHexDigit (C# c#)      =
 -- >>> isPunctuation '—'
 -- True
 --
+{-# INLINE isPunctuation #-}
 isPunctuation :: Char -> Bool
-isPunctuation c = case generalCategory c of
+isPunctuation (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then if isTrue# (n# <# 64#)
+          then let k# = n# -# 33#
+               in isTrue# (int2Word# k# `leWord#` 30##)
+                  && isTrue# ((0x46007BF7## `and#` (1## `uncheckedShiftL#` k#)) `neWord#` 0##)
+          else isTrue# (n# ==# 64#)
+               || isTrue# (int2Word# (n# -# 91#) `leWord#` 2##)
+               || isTrue# (n# ==# 95#)
+               || isTrue# (n# ==# 123#)
+               || isTrue# (n# ==# 125#)
+     else isPunctuationSlow (C# c#)
+
+{-# NOINLINE isPunctuationSlow #-}
+isPunctuationSlow :: Char -> Bool
+isPunctuationSlow c = case generalCategory c of
         ConnectorPunctuation    -> True
         DashPunctuation         -> True
         OpenPunctuation         -> True
@@ -543,8 +560,24 @@ isPunctuation c = case generalCategory c of
 -- >>> isSymbol '-'
 -- False
 --
+{-# INLINE isSymbol #-}
 isSymbol :: Char -> Bool
-isSymbol c = case generalCategory c of
+isSymbol (C# c#) =
+  let n# = ord# c#
+  in if isTrue# (n# <# 128#)
+     then if isTrue# (n# <# 64#)
+          then isTrue# (int2Word# (n# -# 60#) `leWord#` 2##)
+               || isTrue# (n# ==# 43#)
+               || isTrue# (n# ==# 36#)
+          else isTrue# (n# ==# 94#)
+               || isTrue# (n# ==# 96#)
+               || isTrue# (n# ==# 124#)
+               || isTrue# (n# ==# 126#)
+     else isSymbolSlow (C# c#)
+
+{-# NOINLINE isSymbolSlow #-}
+isSymbolSlow :: Char -> Bool
+isSymbolSlow c = case generalCategory c of
         MathSymbol              -> True
         CurrencySymbol          -> True
         ModifierSymbol          -> True

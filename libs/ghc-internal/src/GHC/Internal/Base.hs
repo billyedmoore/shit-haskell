@@ -1411,7 +1411,7 @@ f =<< x         = x >>= f
 -- >>> putStr "pi:" >> when False (print 3.14159)
 -- pi:
 when      :: (Applicative f) => Bool -> f () -> f ()
-{-# INLINABLE when #-}
+{-# INLINE when #-}
 {-# SPECIALISE when :: Bool -> IO () -> IO () #-}
 {-# SPECIALISE when :: Bool -> Maybe () -> Maybe () #-}
 when p s  = if p then s else pure ()
@@ -1485,19 +1485,19 @@ liftM4 f m1 m2 m3 m4    = do { x1 <- m1; x2 <- m2; x3 <- m3; x4 <- m4; return (f
 liftM5  :: (Monad m) => (a1 -> a2 -> a3 -> a4 -> a5 -> r) -> m a1 -> m a2 -> m a3 -> m a4 -> m a5 -> m r
 liftM5 f m1 m2 m3 m4 m5 = do { x1 <- m1; x2 <- m2; x3 <- m3; x4 <- m4; x5 <- m5; return (f x1 x2 x3 x4 x5) }
 
-{-# INLINABLE liftM #-}
+{-# INLINE liftM #-}
 {-# SPECIALISE liftM :: (a1->r) -> IO a1 -> IO r #-}
 {-# SPECIALISE liftM :: (a1->r) -> Maybe a1 -> Maybe r #-}
-{-# INLINABLE liftM2 #-}
+{-# INLINE liftM2 #-}
 {-# SPECIALISE liftM2 :: (a1->a2->r) -> IO a1 -> IO a2 -> IO r #-}
 {-# SPECIALISE liftM2 :: (a1->a2->r) -> Maybe a1 -> Maybe a2 -> Maybe r #-}
-{-# INLINABLE liftM3 #-}
+{-# INLINE liftM3 #-}
 {-# SPECIALISE liftM3 :: (a1->a2->a3->r) -> IO a1 -> IO a2 -> IO a3 -> IO r #-}
 {-# SPECIALISE liftM3 :: (a1->a2->a3->r) -> Maybe a1 -> Maybe a2 -> Maybe a3 -> Maybe r #-}
-{-# INLINABLE liftM4 #-}
+{-# INLINE liftM4 #-}
 {-# SPECIALISE liftM4 :: (a1->a2->a3->a4->r) -> IO a1 -> IO a2 -> IO a3 -> IO a4 -> IO r #-}
 {-# SPECIALISE liftM4 :: (a1->a2->a3->a4->r) -> Maybe a1 -> Maybe a2 -> Maybe a3 -> Maybe a4 -> Maybe r #-}
-{-# INLINABLE liftM5 #-}
+{-# INLINE liftM5 #-}
 {-# SPECIALISE liftM5 :: (a1->a2->a3->a4->a5->r) -> IO a1 -> IO a2 -> IO a3 -> IO a4 -> IO a5 -> IO r #-}
 {-# SPECIALISE liftM5 :: (a1->a2->a3->a4->a5->r) -> Maybe a1 -> Maybe a2 -> Maybe a3 -> Maybe a4 -> Maybe a5 -> Maybe r #-}
 
@@ -1519,7 +1519,7 @@ ap                :: (Monad m) => m (a -> b) -> m a -> m b
 ap m1 m2          = do { x1 <- m1; x2 <- m2; return (x1 x2) }
 -- Since many Applicative instances define (<*>) = ap, we
 -- cannot define ap = (<*>)
-{-# INLINABLE ap #-}
+{-# INLINE ap #-}
 {-# SPECIALISE ap :: IO (a -> b) -> IO a -> IO b #-}
 {-# SPECIALISE ap :: Maybe (a -> b) -> Maybe a -> Maybe b #-}
 
@@ -1527,54 +1527,69 @@ ap m1 m2          = do { x1 <- m1; x2 <- m2; return (x1 x2) }
 
 -- | @since base-2.01
 instance Functor ((->) r) where
-    fmap = (.)
+    {-# INLINE fmap #-}
+    fmap f g x = f (g x)
 
 -- | @since base-2.01
 instance Applicative ((->) r) where
-    pure = const
+    {-# INLINE pure #-}
+    pure x _ = x
+    {-# INLINE (<*>) #-}
     (<*>) f g x = f x (g x)
+    {-# INLINE liftA2 #-}
     liftA2 q f g x = q (f x) (g x)
 
 -- | @since base-2.01
 instance Monad ((->) r) where
-    f >>= k = \ r -> k (f r) r
+    {-# INLINE (>>=) #-}
+    (f >>= k) r = k (f r) r
 
 -- | @since base-4.15
 instance Functor Solo where
+  {-# INLINE fmap #-}
   fmap f (MkSolo a) = MkSolo (f a)
 
   -- Being strict in the `Solo` argument here seems most consistent
   -- with the concept behind `Solo`: always strict in the wrapper and lazy
   -- in the contents.
+  {-# INLINE (<$) #-}
   x <$ MkSolo _ = MkSolo x
 
 -- | @since base-2.01
 instance Functor ((,) a) where
+    {-# INLINE fmap #-}
     fmap f (x,y) = (x, f y)
 
 -- | @since base-2.01
 instance  Functor Maybe  where
+    {-# INLINE fmap #-}
     fmap _ Nothing       = Nothing
     fmap f (Just a)      = Just (f a)
 
 -- | @since base-2.01
 instance Applicative Maybe where
+    {-# INLINE pure #-}
     pure = Just
 
+    {-# INLINE (<*>) #-}
     Just f  <*> m       = fmap f m
     Nothing <*> _m      = Nothing
 
+    {-# INLINE liftA2 #-}
     liftA2 f (Just x) (Just y) = Just (f x y)
     liftA2 _ _ _ = Nothing
 
+    {-# INLINE (*>) #-}
     Just _m1 *> m2      = m2
     Nothing  *> _m2     = Nothing
 
 -- | @since base-2.01
 instance  Monad Maybe  where
+    {-# INLINE (>>=) #-}
     (Just x) >>= k      = k x
     Nothing  >>= _      = Nothing
 
+    {-# INLINE (>>) #-}
     (>>) = (*>)
 
 -- -----------------------------------------------------------------------------
@@ -2295,12 +2310,14 @@ asTypeOf                =  const
 
 -- | @since base-2.01
 instance  Functor IO where
-   fmap f x = x >>= (pure . f)
+   {-# INLINE fmap #-}
+   fmap f (IO m) = IO (\ s -> case m s of (# new_s, a #) -> (# new_s, f a #))
 
 -- | @since base-2.01
 instance Applicative IO where
     {-# INLINE pure #-}
     {-# INLINE (*>) #-}
+    {-# INLINE (<*>) #-}
     {-# INLINE liftA2 #-}
     pure  = returnIO
     (*>)  = thenIO
@@ -2328,12 +2345,15 @@ instance Alternative IO where
 -- @since base-4.9.0.0
 instance MonadPlus IO
 
+{-# INLINE returnIO #-}
 returnIO :: a -> IO a
 returnIO x = IO (\ s -> (# s, x #))
 
+{-# INLINE bindIO #-}
 bindIO :: IO a -> (a -> IO b) -> IO b
 bindIO (IO m) k = IO (\ s -> case m s of (# new_s, a #) -> unIO (k a) new_s)
 
+{-# INLINE thenIO #-}
 thenIO :: IO a -> IO b -> IO b
 thenIO (IO m) k = IO (\ s -> case m s of (# new_s, _ #) -> unIO k new_s)
 
@@ -2344,6 +2364,7 @@ thenIO (IO m) k = IO (\ s -> case m s of (# new_s, _ #) -> unIO k new_s)
 failIO :: String -> IO a
 failIO s = IO (raiseIO# (mkUserError s))
 
+{-# INLINE unIO #-}
 unIO :: IO a -> (State# RealWorld -> (# State# RealWorld, a #))
 unIO (IO a) = a
 

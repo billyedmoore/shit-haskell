@@ -84,7 +84,7 @@ type Reader r = ReaderT r Identity
 
 -- | Constructor for computations in the reader monad (equivalent to 'asks').
 reader :: (Monad m) => (r -> a) -> ReaderT r m a
-reader f = ReaderT (return . f)
+reader f = ReaderT $ \ r -> return (f r)
 {-# INLINE reader #-}
 
 -- | Runs a @Reader@ and extracts the final value from it.
@@ -93,14 +93,14 @@ runReader
     :: Reader r a       -- ^ A @Reader@ to run.
     -> r                -- ^ An initial environment.
     -> a
-runReader m = runIdentity . runReaderT m
+runReader m r = runIdentity (runReaderT m r)
 {-# INLINE runReader #-}
 
 -- | Transform the value returned by a @Reader@.
 --
 -- * @'runReader' ('mapReader' f m) = f . 'runReader' m@
 mapReader :: (a -> b) -> Reader r a -> Reader r b
-mapReader f = mapReaderT (Identity . f . runIdentity)
+mapReader f m = mapReaderT (\x -> Identity (f (runIdentity x))) m
 {-# INLINE mapReader #-}
 
 -- | Execute a computation in a modified environment
@@ -111,7 +111,7 @@ withReader
     :: (r' -> r)        -- ^ The function to modify the environment.
     -> Reader r a       -- ^ Computation to run in the modified environment.
     -> Reader r' a
-withReader = withReaderT
+withReader f m = withReaderT f m
 {-# INLINE withReader #-}
 
 -- | The reader monad transformer,
@@ -133,7 +133,7 @@ newtype ReaderT r m a = ReaderT { runReaderT :: r -> m a }
 --
 -- * @'runReaderT' ('mapReaderT' f m) = f . 'runReaderT' m@
 mapReaderT :: (m a -> n b) -> ReaderT r m a -> ReaderT r n b
-mapReaderT f m = ReaderT $ f . runReaderT m
+mapReaderT f m = ReaderT $ \ r -> f (runReaderT m r)
 {-# INLINE mapReaderT #-}
 
 -- | Execute a computation in a modified environment
@@ -144,19 +144,19 @@ withReaderT
     :: (r' -> r)        -- ^ The function to modify the environment.
     -> ReaderT r m a    -- ^ Computation to run in the modified environment.
     -> ReaderT r' m a
-withReaderT f m = ReaderT $ runReaderT m . f
+withReaderT f m = ReaderT $ \ r -> runReaderT m (f r)
 {-# INLINE withReaderT #-}
 
 instance (Functor m) => Functor (ReaderT r m) where
-    fmap f  = mapReaderT (fmap f)
+    fmap f m = ReaderT $ \ r -> fmap f (runReaderT m r)
     {-# INLINE fmap #-}
 #if MIN_VERSION_base(4,2,0)
-    x <$ v = mapReaderT (x <$) v
+    x <$ v = ReaderT $ \ r -> x <$ runReaderT v r
     {-# INLINE (<$) #-}
 #endif
 
 instance (Applicative m) => Applicative (ReaderT r m) where
-    pure    = liftReaderT . pure
+    pure a  = ReaderT $ \ _ -> pure a
     {-# INLINE pure #-}
     f <*> v = ReaderT $ \ r -> runReaderT f r <*> runReaderT v r
     {-# INLINE (<*>) #-}
@@ -172,39 +172,33 @@ instance (Applicative m) => Applicative (ReaderT r m) where
 #endif
 
 instance (Alternative m) => Alternative (ReaderT r m) where
-    empty   = liftReaderT empty
+    empty   = ReaderT $ \ _ -> empty
     {-# INLINE empty #-}
     m <|> n = ReaderT $ \ r -> runReaderT m r <|> runReaderT n r
     {-# INLINE (<|>) #-}
 
 instance (Monad m) => Monad (ReaderT r m) where
-#if !(MIN_VERSION_base(4,8,0))
-    return   = lift . return
+    return a = ReaderT $ \ _ -> return a
     {-# INLINE return #-}
-#endif
     m >>= k  = ReaderT $ \ r -> do
         a <- runReaderT m r
         runReaderT (k a) r
     {-# INLINE (>>=) #-}
-#if MIN_VERSION_base(4,8,0)
-    (>>) = (*>)
-#else
     m >> k = ReaderT $ \ r -> runReaderT m r >> runReaderT k r
-#endif
     {-# INLINE (>>) #-}
 #if !(MIN_VERSION_base(4,13,0))
-    fail msg = lift (fail msg)
+    fail msg = ReaderT $ \ _ -> fail msg
     {-# INLINE fail #-}
 #endif
 
 #if MIN_VERSION_base(4,9,0)
 instance (Fail.MonadFail m) => Fail.MonadFail (ReaderT r m) where
-    fail msg = lift (Fail.fail msg)
+    fail msg = ReaderT $ \ _ -> Fail.fail msg
     {-# INLINE fail #-}
 #endif
 
 instance (MonadPlus m) => MonadPlus (ReaderT r m) where
-    mzero       = lift mzero
+    mzero       = ReaderT $ \ _ -> mzero
     {-# INLINE mzero #-}
     m `mplus` n = ReaderT $ \ r -> runReaderT m r `mplus` runReaderT n r
     {-# INLINE mplus #-}
@@ -214,11 +208,11 @@ instance (MonadFix m) => MonadFix (ReaderT r m) where
     {-# INLINE mfix #-}
 
 instance MonadTrans (ReaderT r) where
-    lift   = liftReaderT
+    lift m = ReaderT $ \ _ -> m
     {-# INLINE lift #-}
 
 instance (MonadIO m) => MonadIO (ReaderT r m) where
-    liftIO = lift . liftIO
+    liftIO m = ReaderT $ \ _ -> liftIO m
     {-# INLINE liftIO #-}
 
 #if MIN_VERSION_base(4,4,0)
@@ -235,12 +229,12 @@ instance Contravariant m => Contravariant (ReaderT r m) where
 #endif
 
 liftReaderT :: m a -> ReaderT r m a
-liftReaderT m = ReaderT (const m)
+liftReaderT m = ReaderT $ \ _ -> m
 {-# INLINE liftReaderT #-}
 
 -- | Fetch the value of the environment.
 ask :: (Monad m) => ReaderT r m r
-ask = ReaderT return
+ask = ReaderT $ \ r -> return r
 {-# INLINE ask #-}
 
 -- | Execute a computation in a modified environment
@@ -251,7 +245,7 @@ local
     :: (r -> r)         -- ^ The function to modify the environment.
     -> ReaderT r m a    -- ^ Computation to run in the modified environment.
     -> ReaderT r m a
-local = withReaderT
+local f m = ReaderT $ \ r -> runReaderT m (f r)
 {-# INLINE local #-}
 
 -- | Retrieve a function of the current environment.
@@ -260,7 +254,7 @@ local = withReaderT
 asks :: (Monad m)
     => (r -> a)         -- ^ The selector function to apply to the environment.
     -> ReaderT r m a
-asks f = ReaderT (return . f)
+asks f = ReaderT $ \ r -> return (f r)
 {-# INLINE asks #-}
 
 -- | Lift a @callCC@ operation to the new monad.

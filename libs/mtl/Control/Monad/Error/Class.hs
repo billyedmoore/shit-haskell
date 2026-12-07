@@ -120,24 +120,28 @@ where @action1@ returns an 'Either' to represent errors.
 @since 2.2.2
 -}
 liftEither :: MonadError e m => Either e a -> m a
-liftEither = either throwError pure
+liftEither e = either throwError pure e
 {-# INLINE liftEither #-}
 
 instance MonadError IOException IO where
-    throwError = ioError
-    catchError = catch
+    throwError e = ioError e
+    {-# INLINE throwError #-}
+    catchError m h = catch m h
+    {-# INLINE catchError #-}
 
 {- | @since 2.2.2 -}
 instance MonadError () Maybe where
     throwError ()        = Nothing
+    {-# INLINE throwError #-}
     catchError Nothing f = f ()
     catchError x       _ = x
+    {-# INLINE catchError #-}
 
 -- ---------------------------------------------------------------------------
 -- Our parameterizable error monad
 
 instance MonadError e (Either e) where
-    throwError             = Left
+    throwError e           = Left e
     {-# INLINE throwError #-}
     Left  l `catchError` h = h l
     Right r `catchError` _ = Right r
@@ -145,9 +149,9 @@ instance MonadError e (Either e) where
 
 {- | @since 2.2 -}
 instance Monad m => MonadError e (ExceptT e m) where
-    throwError = ExceptT.throwE
+    throwError e = ExceptT.throwE e
     {-# INLINE throwError #-}
-    catchError = ExceptT.catchE
+    catchError m h = ExceptT.catchE m h
     {-# INLINE catchError #-}
 
 -- ---------------------------------------------------------------------------
@@ -157,72 +161,87 @@ instance Monad m => MonadError e (ExceptT e m) where
 -- because they do not satisfy the coverage condition.
 
 instance MonadError e m => MonadError e (IdentityT m) where
-    throwError = lift . throwError
+    throwError e = lift (throwError e)
     {-# INLINE throwError #-}
-    catchError = Identity.liftCatch catchError
+    catchError m h = Identity.liftCatch catchError m h
     {-# INLINE catchError #-}
 
 instance MonadError e m => MonadError e (MaybeT m) where
-    throwError = lift . throwError
+    throwError e = lift (throwError e)
     {-# INLINE throwError #-}
-    catchError = Maybe.liftCatch catchError
+    catchError m h = Maybe.liftCatch catchError m h
     {-# INLINE catchError #-}
 
 instance MonadError e m => MonadError e (ReaderT r m) where
-    throwError = lift . throwError
+    throwError e = lift (throwError e)
     {-# INLINE throwError #-}
-    catchError = Reader.liftCatch catchError
+    catchError m h = Reader.liftCatch catchError m h
     {-# INLINE catchError #-}
 
 instance (Monoid w, MonadError e m) => MonadError e (LazyRWS.RWST r w s m) where
-    throwError = lift . throwError
-    catchError = LazyRWS.liftCatch catchError
+    throwError e = lift (throwError e)
+    {-# INLINE throwError #-}
+    catchError m h = LazyRWS.liftCatch catchError m h
+    {-# INLINE catchError #-}
 
 instance (Monoid w, MonadError e m) => MonadError e (StrictRWS.RWST r w s m) where
-    throwError = lift . throwError
-    catchError = StrictRWS.liftCatch catchError
+    throwError e = lift (throwError e)
+    {-# INLINE throwError #-}
+    catchError m h = StrictRWS.liftCatch catchError m h
+    {-# INLINE catchError #-}
 
 instance MonadError e m => MonadError e (LazyState.StateT s m) where
-    throwError = lift . throwError
+    throwError e = lift (throwError e)
     {-# INLINE throwError #-}
-    catchError = LazyState.liftCatch catchError
+    catchError m h = LazyState.liftCatch catchError m h
     {-# INLINE catchError #-}
 
 instance MonadError e m => MonadError e (StrictState.StateT s m) where
-    throwError = lift . throwError
+    throwError e = lift (throwError e)
     {-# INLINE throwError #-}
-    catchError = StrictState.liftCatch catchError
+    catchError m h = StrictState.liftCatch catchError m h
     {-# INLINE catchError #-}
 
 instance (Monoid w, MonadError e m) => MonadError e (LazyWriter.WriterT w m) where
-    throwError = lift . throwError
-    catchError = LazyWriter.liftCatch catchError
+    throwError e = lift (throwError e)
+    {-# INLINE throwError #-}
+    catchError m h = LazyWriter.liftCatch catchError m h
+    {-# INLINE catchError #-}
 
 instance (Monoid w, MonadError e m) => MonadError e (StrictWriter.WriterT w m) where
-    throwError = lift . throwError
-    catchError = StrictWriter.liftCatch catchError
+    throwError e = lift (throwError e)
+    {-# INLINE throwError #-}
+    catchError m h = StrictWriter.liftCatch catchError m h
+    {-# INLINE catchError #-}
 
 -- | @since 2.3
 instance (Monoid w, MonadError e m) => MonadError e (CPSRWS.RWST r w s m) where
-    throwError = lift . throwError
-    catchError = CPSRWS.liftCatch catchError
+    throwError e = lift (throwError e)
+    {-# INLINE throwError #-}
+    catchError m h = CPSRWS.liftCatch catchError m h
+    {-# INLINE catchError #-}
 
 -- | @since 2.3
 instance (Monoid w, MonadError e m) => MonadError e (CPSWriter.WriterT w m) where
-    throwError = lift . throwError
-    catchError = CPSWriter.liftCatch catchError
+    throwError e = lift (throwError e)
+    {-# INLINE throwError #-}
+    catchError m h = CPSWriter.liftCatch catchError m h
+    {-# INLINE catchError #-}
 
 -- | @since 2.3
 instance
   ( Monoid w
   , MonadError e m
   ) => MonadError e (AccumT w m) where
-    throwError = lift . throwError
-    catchError = Accum.liftCatch catchError
+    throwError e = lift (throwError e)
+    {-# INLINE throwError #-}
+    catchError m h = Accum.liftCatch catchError m h
+    {-# INLINE catchError #-}
 
 -- | 'MonadError' analogue to the 'Control.Exception.try' function.
 tryError :: MonadError e m => m a -> m (Either e a)
 tryError action = (Right <$> action) `catchError` (pure . Left)
+{-# INLINE tryError #-}
 
 -- | 'MonadError' analogue to the 'withExceptT' function.
 -- Modify the value (but not the type) of an error.  The type is
@@ -230,17 +249,20 @@ tryError action = (Right <$> action) `catchError` (pure . Left)
 -- to change the type of @e@ use 'mapError' or 'modifyError'.
 withError :: MonadError e m => (e -> e) -> m a -> m a
 withError f action = tryError action >>= either (throwError . f) pure
+{-# INLINE withError #-}
 
 -- | As 'handle' is flipped 'Control.Exception.catch', 'handleError'
 -- is flipped 'catchError'.
 handleError :: MonadError e m => (e -> m a) -> m a -> m a
-handleError = flip catchError
+handleError h m = catchError m h
+{-# INLINE handleError #-}
 
 -- | 'MonadError' analogue of the 'mapExceptT' function.  The
 -- computation is unwrapped, a function is applied to the @Either@, and
 -- the result is lifted into the second 'MonadError' instance.
 mapError :: (MonadError e m, MonadError e' n) => (m (Either e a) -> n (Either e' b)) -> m a -> n b
 mapError f action = f (tryError action) >>= liftEither
+{-# INLINE mapError #-}
 
 {- |
 A different 'MonadError' analogue to the 'withExceptT' function.

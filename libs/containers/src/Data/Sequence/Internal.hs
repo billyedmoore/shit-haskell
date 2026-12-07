@@ -959,11 +959,14 @@ instance Read1 Seq where
 
 instance Monoid (Seq a) where
     mempty = empty
+    {-# INLINE mempty #-}
     mappend = (Semigroup.<>)
+    {-# INLINE mappend #-}
 
 -- | @since 0.5.7
 instance Semigroup.Semigroup (Seq a) where
     (<>)    = (><)
+    {-# INLINE (<>) #-}
     stimes = cycleNTimes . fromIntegral
 
 #if __GLASGOW_HASKELL__
@@ -1020,6 +1023,7 @@ instance Sized a => Sized (FingerTree a) where
     size EmptyT             = 0
     size (Single x)         = size x
     size (Deep v _ _ _)     = v
+    {-# INLINE size #-}
 
 instance Foldable FingerTree where
     foldMap _ EmptyT = mempty
@@ -1048,9 +1052,7 @@ instance Foldable FingerTree where
 
         foldMapNodeN :: Monoid m => (Node a -> m) -> Node (Node a) -> m
         foldMapNodeN f t = foldNode (<>) f t
-#if __GLASGOW_HASKELL__
-    {-# INLINABLE foldMap #-}
-#endif
+    {-# INLINE foldMap #-}
 
     foldr _ z' EmptyT = z'
     foldr f' z' (Single x') = x' `f'` z'
@@ -1686,10 +1688,12 @@ data TwoOrThree = TOT2 | TOT3
 -- | \( O(1) \). The empty sequence.
 empty           :: Seq a
 empty           =  Seq EmptyT
+{-# INLINE empty #-}
 
 -- | \( O(1) \). A singleton sequence.
 singleton       :: a -> Seq a
 singleton x     =  Seq (Single (Elem x))
+{-# INLINE singleton #-}
 
 -- | \( O(\log n) \). @replicate n x@ is a sequence consisting of @n@ copies of @x@.
 replicate       :: Int -> a -> Seq a
@@ -1798,7 +1802,21 @@ cycleNMiddle n
 -- | \( O(1) \). Add an element to the left end of a sequence.
 -- Mnemonic: a triangle with the single element at the pointy end.
 (<|)            :: a -> Seq a -> Seq a
-x <| Seq xs     =  Seq (Elem x `consTree` xs)
+x <| Seq xs     =  Seq (Elem x `consTreeElem` xs)
+{-# INLINE (<|) #-}
+
+consTreeElem :: Elem a -> FingerTree (Elem a) -> FingerTree (Elem a)
+consTreeElem a EmptyT       = Single a
+consTreeElem a (Single b)   = Deep 2 (One a) EmptyT (One b)
+consTreeElem a (Deep s (Four b c d e) m sf) = m `seq`
+    Deep (1 + s) (Two a b) (node3 c d e `consTree` m) sf
+consTreeElem a (Deep s (Three b c d) m sf) =
+    Deep (1 + s) (Four a b c d) m sf
+consTreeElem a (Deep s (Two b c) m sf) =
+    Deep (1 + s) (Three a b c) m sf
+consTreeElem a (Deep s (One b) m sf) =
+    Deep (1 + s) (Two a b) m sf
+{-# INLINE consTreeElem #-}
 
 {-# SPECIALIZE consTree :: Elem a -> FingerTree (Elem a) -> FingerTree (Elem a) #-}
 {-# SPECIALIZE consTree :: Node a -> FingerTree (Node a) -> FingerTree (Node a) #-}
@@ -1847,7 +1865,21 @@ consTree' a (Deep s (One b) m sf) =
 -- | \( O(1) \). Add an element to the right end of a sequence.
 -- Mnemonic: a triangle with the single element at the pointy end.
 (|>)            :: Seq a -> a -> Seq a
-Seq xs |> x     =  Seq (xs `snocTree` Elem x)
+Seq xs |> x     =  Seq (xs `snocTreeElem` Elem x)
+{-# INLINE (|>) #-}
+
+snocTreeElem :: FingerTree (Elem a) -> Elem a -> FingerTree (Elem a)
+snocTreeElem EmptyT a       = Single a
+snocTreeElem (Single a) b   = Deep 2 (One a) EmptyT (One b)
+snocTreeElem (Deep s pr m (Four a b c d)) e = m `seq`
+    Deep (s + 1) pr (m `snocTree` node3 a b c) (Two d e)
+snocTreeElem (Deep s pr m (Three a b c)) d =
+    Deep (s + 1) pr m (Four a b c d)
+snocTreeElem (Deep s pr m (Two a b)) c =
+    Deep (s + 1) pr m (Three a b c)
+snocTreeElem (Deep s pr m (One a)) b =
+    Deep (s + 1) pr m (Two a b)
+{-# INLINE snocTreeElem #-}
 
 {-# SPECIALIZE snocTree :: FingerTree (Elem a) -> Elem a -> FingerTree (Elem a) #-}
 {-# SPECIALIZE snocTree :: FingerTree (Node a) -> Node a -> FingerTree (Node a) #-}
@@ -1884,6 +1916,7 @@ snocTree' (Deep s pr m (One a)) b =
 -- | \( O(\log(\min(n_1,n_2))) \). Concatenate two sequences.
 (><)            :: Seq a -> Seq a -> Seq a
 Seq xs >< Seq ys = Seq (appendTree0 xs ys)
+{-# INLINE (><) #-}
 
 -- The appendTree/addDigits gunk below was originally machine generated via mkappend.hs,
 -- but has since been manually edited to include strictness annotations.
@@ -1894,9 +1927,9 @@ appendTree0 EmptyT xs =
 appendTree0 xs EmptyT =
     xs
 appendTree0 (Single x) xs =
-    x `consTree` xs
+    x `consTreeElem` xs
 appendTree0 xs (Single x) =
-    xs `snocTree` x
+    xs `snocTreeElem` x
 appendTree0 (Deep s1 pr1 m1 sf1) (Deep s2 pr2 m2 sf2) =
     Deep (s1 + s2) pr1 m sf2
   where !m = addDigits0 m1 sf1 pr2 m2
@@ -2153,10 +2186,14 @@ iterateN n f x
 null            :: Seq a -> Bool
 null (Seq EmptyT) = True
 null _            =  False
+{-# INLINE null #-}
 
 -- | \( O(1) \). The number of elements in the sequence.
 length          :: Seq a -> Int
-length (Seq xs) =  size xs
+length (Seq EmptyT) = 0
+length (Seq (Single _)) = 1
+length (Seq (Deep s _ _ _)) = s
+{-# INLINE length #-}
 
 -- Views
 
@@ -2212,9 +2249,16 @@ instance Traversable ViewL where
 
 -- | \( O(1) \). Analyse the left end of a sequence.
 viewl           ::  Seq a -> ViewL a
-viewl (Seq xs)  =  case viewLTree xs of
-    EmptyLTree -> EmptyL
-    ConsLTree (Elem x) xs' -> x :< Seq xs'
+viewl (Seq EmptyT)                      = EmptyL
+viewl (Seq (Single (Elem x)))           = x :< Seq EmptyT
+viewl (Seq (Deep s (One (Elem a)) m sf)) = a :< Seq (pullL (s - 1) m sf)
+viewl (Seq (Deep s (Two (Elem a) b) m sf)) =
+    a :< Seq (Deep (s - 1) (One b) m sf)
+viewl (Seq (Deep s (Three (Elem a) b c) m sf)) =
+    a :< Seq (Deep (s - 1) (Two b c) m sf)
+viewl (Seq (Deep s (Four (Elem a) b c d) m sf)) =
+    a :< Seq (Deep (s - 1) (Three b c d) m sf)
+{-# INLINE viewl #-}
 
 {-# SPECIALIZE viewLTree :: FingerTree (Elem a) -> ViewLTree (Elem a) #-}
 {-# SPECIALIZE viewLTree :: FingerTree (Node a) -> ViewLTree (Node a) #-}
@@ -2279,9 +2323,16 @@ instance Traversable ViewR where
 
 -- | \( O(1) \). Analyse the right end of a sequence.
 viewr           ::  Seq a -> ViewR a
-viewr (Seq xs)  =  case viewRTree xs of
-    EmptyRTree -> EmptyR
-    SnocRTree xs' (Elem x) -> Seq xs' :> x
+viewr (Seq EmptyT)                      = EmptyR
+viewr (Seq (Single (Elem z)))           = Seq EmptyT :> z
+viewr (Seq (Deep s pr m (One (Elem z)))) = Seq (pullR (s - 1) pr m) :> z
+viewr (Seq (Deep s pr m (Two y (Elem z)))) =
+    Seq (Deep (s - 1) pr m (One y)) :> z
+viewr (Seq (Deep s pr m (Three x y (Elem z)))) =
+    Seq (Deep (s - 1) pr m (Two x y)) :> z
+viewr (Seq (Deep s pr m (Four w x y (Elem z)))) =
+    Seq (Deep (s - 1) pr m (Three w x y)) :> z
+{-# INLINE viewr #-}
 
 {-# SPECIALIZE viewRTree :: FingerTree (Elem a) -> ViewRTree (Elem a) #-}
 {-# SPECIALIZE viewRTree :: FingerTree (Node a) -> ViewRTree (Node a) #-}

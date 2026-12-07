@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE DeriveDataTypeable #-}
 {-# LANGUAGE ExistentialQuantification #-}
@@ -114,9 +115,11 @@ import Control.Monad.Error.Class (MonadError (..))
 import Text.Parsec.Pos
 import Text.Parsec.Error
 
+{-# INLINE unknownError #-}
 unknownError :: State s u -> ParseError
 unknownError state        = newErrorUnknown (statePos state)
 
+{-# INLINE sysUnExpectError #-}
 sysUnExpectError :: String -> SourcePos -> Reply s u a
 sysUnExpectError msg pos  = Error (newErrorMessage (SysUnExpect msg) pos)
 
@@ -128,6 +131,7 @@ sysUnExpectError msg pos  = Error (newErrorMessage (SysUnExpect msg) pos)
 -- used. For an example of the use of @unexpected@, see the definition
 -- of 'Text.Parsec.Combinator.notFollowedBy'.
 
+{-# INLINE unexpected #-}
 unexpected :: (Stream s m t) => String -> ParsecT s u m a
 unexpected msg
     = ParsecT $ \s _ _ _ eerr ->
@@ -154,7 +158,7 @@ newtype ParsecT s u m a
 -- | Low-level unpacking of the ParsecT type. To run your parser, please look to
 -- runPT, runP, runParserT, runParser and other such functions.
 runParsecT :: Monad m => ParsecT s u m a -> State s u -> m (Consumed (m (Reply s u a)))
-{-# INLINABLE runParsecT #-}
+{-# INLINE runParsecT #-}
 runParsecT p s = unParser p s cok cerr eok eerr
     where cok a s' err = return . Consumed . return $ Ok a s' err
           cerr err = return . Consumed . return $ Error err
@@ -163,7 +167,7 @@ runParsecT p s = unParser p s cok cerr eok eerr
 
 -- | Low-level creation of the ParsecT type. You really shouldn't have to do this.
 mkPT :: Monad m => (State s u -> m (Consumed (m (Reply s u a)))) -> ParsecT s u m a
-{-# INLINABLE mkPT #-}
+{-# INLINE mkPT #-}
 mkPT k = ParsecT $ \s cok cerr eok eerr -> do
            cons <- k s
            case cons of
@@ -217,6 +221,7 @@ instance Semigroup.Semigroup a => Semigroup.Semigroup (ParsecT s u m a) where
     --  /but/ also combines their results with (<>) instead of
     --  discarding the first.
     (<>)     = Applicative.liftA2 (Semigroup.<>)
+    {-# INLINE (<>) #-}
 
     sconcat  = fmap Semigroup.sconcat . sequence
     stimes b = Semigroup.sconcat . NE.fromList . genericReplicate b
@@ -231,9 +236,11 @@ instance ( Monoid.Monoid a
     -- | A parser that always succeeds, consumes no input, and
     --  returns the underlying 'Monoid''s 'mempty' value
     mempty = Applicative.pure Monoid.mempty
+    {-# INLINE mempty #-}
 
     -- | See 'ParsecT''s 'Semigroup.<>' implementation
     mappend = (Semigroup.<>)
+    {-# INLINE mappend #-}
 
     mconcat = Functor.fmap Monoid.mconcat . sequence
 
@@ -253,16 +260,18 @@ parsecMap :: (a -> b) -> ParsecT s u m a -> ParsecT s u m b
 {-# INLINE parsecMap #-}
 parsecMap f p
     = ParsecT $ \s cok cerr eok eerr ->
-      unParser p s (cok . f) cerr (eok . f) eerr
+      unParser p s (\x s' err -> cok (f x) s' err) cerr (\x s' err -> eok (f x) s' err) eerr
 
 instance Applicative.Applicative (ParsecT s u m) where
     pure = parserReturn
     {-# INLINE pure #-}
-    (<*>) = ap -- TODO: Can this be optimized?
+    pf <*> px = pf `parserBind` (\f -> parsecMap f px)
     {-# INLINE (<*>) #-}
-    p1 *> p2 = p1 `parserBind` const p2
+    liftA2 f p1 p2 = p1 `parserBind` (\x -> parsecMap (f x) p2)
+    {-# INLINE liftA2 #-}
+    p1 *> p2 = p1 `parserBind` (\_ -> p2)
     {-# INLINE (*>) #-}
-    p1 <* p2 = do { x1 <- p1 ; void p2 ; return x1 }
+    p1 <* p2 = p1 `parserBind` (\x1 -> parsecMap (\_ -> x1) p2)
     {-# INLINE (<*) #-}
 
 instance Applicative.Alternative (ParsecT s u m) where
@@ -291,19 +300,25 @@ instance Monad (ParsecT s u m) where
 -- | @since 3.1.12.0
 instance Fail.MonadFail (ParsecT s u m) where
     fail = parserFail
+    {-# INLINE fail #-}
 
 instance (MonadIO m) => MonadIO (ParsecT s u m) where
-    liftIO = lift . liftIO
+    liftIO m = lift (liftIO m)
+    {-# INLINE liftIO #-}
 
 instance (MonadReader r m) => MonadReader r (ParsecT s u m) where
     ask = lift ask
+    {-# INLINE ask #-}
     local f p = mkPT $ \s -> local f (runParsecT p s)
+    {-# INLINE local #-}
 
 -- I'm presuming the user might want a separate, non-backtracking
 -- state aside from the Parsec user state.
 instance (MonadState s m) => MonadState s (ParsecT s' u m) where
     get = lift get
-    put = lift . put
+    {-# INLINE get #-}
+    put s = lift (put s)
+    {-# INLINE put #-}
 
 instance (MonadCont m) => MonadCont (ParsecT s u m) where
     callCC f = mkPT $ \s ->
@@ -313,10 +328,12 @@ instance (MonadCont m) => MonadCont (ParsecT s u m) where
      where pack s a= Empty $ return (Ok a s (unknownError s))
 
 instance (MonadError e m) => MonadError e (ParsecT s u m) where
-    throwError = lift . throwError
+    throwError e = lift (throwError e)
+    {-# INLINE throwError #-}
     p `catchError` h = mkPT $ \s ->
         runParsecT p s `catchError` \e ->
             runParsecT (h e) s
+    {-# INLINE catchError #-}
 
 parserReturn :: a -> ParsecT s u m a
 {-# INLINE parserReturn #-}
@@ -368,12 +385,14 @@ parserBind m k
     in unParser m s mcok mcerr meok meerr
 
 
+{-# INLINE mergeErrorReply #-}
 mergeErrorReply :: ParseError -> Reply s u a -> Reply s u a
 mergeErrorReply err1 reply -- XXX where to put it?
     = case reply of
         Ok x state err2 -> Ok x state (mergeError err1 err2)
         Error err2      -> Error (mergeError err1 err2)
 
+{-# INLINE parserFail #-}
 parserFail :: String -> ParsecT s u m a
 parserFail msg
     = ParsecT $ \s _ _ _ eerr ->
@@ -450,9 +469,14 @@ p1 <|> p2 = mplus p1 p2
 
 -- | A synonym for @\<?>@, but as a function instead of an operator.
 label :: ParsecT s u m a -> String -> ParsecT s u m a
-label p msg
-  = labels p [msg]
 {-# INLINE label #-}
+label p msg =
+    ParsecT $ \s cok cerr eok eerr ->
+    let eok' x s' err = eok x s' $ if errorIsUnknown err
+                  then err
+                  else setErrorMessage (Expect msg) err
+        eerr' err = eerr $ setErrorMessage (Expect msg) err
+    in unParser p s cok cerr eok' eerr'
 
 labels :: ParsecT s u m a -> [String] -> ParsecT s u m a
 labels p msgs =
@@ -491,17 +515,19 @@ instance (Monad m) => Stream [tok] m tok where
 
 
 instance (Monad m) => Stream CL.ByteString m Char where
-    uncons = return . CL.uncons
+    uncons s = return (CL.uncons s)
+    {-# INLINE uncons #-}
 
 instance (Monad m) => Stream C.ByteString m Char where
-    uncons = return . C.uncons
+    uncons s = return (C.uncons s)
+    {-# INLINE uncons #-}
 
 instance (Monad m) => Stream Text.Text m Char where
-    uncons = return . Text.uncons
+    uncons s = return (Text.uncons s)
     {-# INLINE uncons #-}
 
 instance (Monad m) => Stream TextL.Text m Char where
-    uncons = return . TextL.uncons
+    uncons s = return (TextL.uncons s)
     {-# INLINE uncons #-}
 
 
@@ -717,6 +743,7 @@ tokenPrimEx showToken nextpos (Just nextState) test
                            cok x newstate $ newErrorUnknown newpos
               Nothing -> eerr $ unexpectError (showToken c) pos
 
+{-# INLINE unexpectError #-}
 unexpectError :: String -> SourcePos -> ParseError
 unexpectError msg pos = newErrorMessage (SysUnExpect msg) pos
 
@@ -730,9 +757,16 @@ unexpectError msg pos = newErrorMessage (SysUnExpect msg) pos
 -- >                  }
 
 many :: ParsecT s u m a -> ParsecT s u m [a]
-many p
-  = do xs <- manyAccum (:) p
-       return (reverse xs)
+many p =
+    ParsecT $ \s cok cerr eok _eerr ->
+    let walk xs x s' _err =
+            let xs' = x : xs
+            in unParser p s'
+                 (walk xs')
+                 cerr
+                 manyErr
+                 (\e -> cok (reverse xs') s' e)
+    in unParser p s (walk []) cerr manyErr (\e -> eok [] s e)
 
 -- | @many1 p@ applies the parser @p@ /one/ or more times. Returns a
 -- list of the returned values of @p@.
@@ -749,9 +783,15 @@ many1 p = do{ x <- p; xs <- many p; return (x:xs) }
 -- >  spaces  = skipMany space
 
 skipMany :: ParsecT s u m a -> ParsecT s u m ()
-skipMany p
-  = do _ <- manyAccum (\_ _ -> []) p
-       return ()
+skipMany p =
+    ParsecT $ \s cok cerr eok _eerr ->
+    let walk _ s' _err =
+            unParser p s'
+              walk
+              cerr
+              manyErr
+              (\e -> cok () s' e)
+    in unParser p s walk cerr manyErr (\e -> eok () s e)
 
 manyAccum :: (a -> [a] -> [a])
           -> ParsecT s u m a
@@ -787,6 +827,7 @@ runPT p u name s
                 Consumed r -> r
                 Empty    r -> r
 
+{-# INLINE runP #-}
 runP :: (Stream s Identity t)
      => Parsec s u a -> u -> SourceName -> s -> Either ParseError a
 runP p u name s = runIdentity $ runPT p u name s
@@ -798,9 +839,10 @@ runP p u name s = runIdentity $ runPT p u name s
 -- string. Returns a computation in the underlying monad @m@ that return either a 'ParseError' ('Left') or a
 -- value of type @a@ ('Right').
 
+{-# INLINE runParserT #-}
 runParserT :: (Stream s m t)
            => ParsecT s u m a -> u -> SourceName -> s -> m (Either ParseError a)
-runParserT = runPT
+runParserT p u name s = runPT p u name s
 
 -- | The most general way to run a parser over the Identity monad. @runParser p state filePath
 -- input@ runs parser @p@ on the input list of tokens @input@,
@@ -814,14 +856,15 @@ runParserT = runPT
 -- >        ; return (runParser p () fname input)
 -- >        }
 
+{-# INLINE runParser #-}
 runParser :: (Stream s Identity t)
           => Parsec s u a -> u -> SourceName -> s -> Either ParseError a
-runParser = runP
+runParser p u name s = runP p u name s
 
 -- | @parse p filePath input@ runs a parser @p@ over Identity without user
--- state. The @filePath@ is only used in error messages and may be the
--- empty string. Returns either a 'ParseError' ('Left')
--- or a value of type @a@ ('Right').
+-- state. The @filePath@ is only used in error messages and may be the empty
+-- string. Returns either a 'ParseError' ('Left') or a
+-- value of type @a@ ('Right').
 --
 -- >  main    = case (parse numbers "" "11, 2, 43") of
 -- >             Left err  -> print err
@@ -829,9 +872,10 @@ runParser = runP
 -- >
 -- >  numbers = commaSep integer
 
+{-# INLINE parse #-}
 parse :: (Stream s Identity t)
       => Parsec s () a -> SourceName -> s -> Either ParseError a
-parse p = runP p ()
+parse p name s = runP p () name s
 
 -- | The expression @parseTest p input@ applies a parser @p@ against
 -- input @input@ and prints the result to stdout. Used for testing
@@ -849,44 +893,51 @@ parseTest p input
 
 -- | Returns the current source position. See also 'SourcePos'.
 
+{-# INLINE getPosition #-}
 getPosition :: (Monad m) => ParsecT s u m SourcePos
-getPosition = do state <- getParserState
-                 return (statePos state)
+getPosition = ParsecT $ \s _ _ eok _ -> eok (statePos s) s (unknownError s)
 
 -- | Returns the current input
 
+{-# INLINE getInput #-}
 getInput :: (Monad m) => ParsecT s u m s
-getInput = do state <- getParserState
-              return (stateInput state)
+getInput = ParsecT $ \s _ _ eok _ -> eok (stateInput s) s (unknownError s)
 
 -- | @setPosition pos@ sets the current source position to @pos@.
 
+{-# INLINE setPosition #-}
 setPosition :: (Monad m) => SourcePos -> ParsecT s u m ()
 setPosition pos
-    = do _ <- updateParserState (\(State input _ user) -> State input pos user)
-         return ()
+    = ParsecT $ \(State input _ user) _ _ eok _ ->
+        let s' = State input pos user
+        in eok () s' (unknownError s')
 
 -- | @setInput input@ continues parsing with @input@. The 'getInput' and
 -- @setInput@ functions can for example be used to deal with #include
 -- files.
 
+{-# INLINE setInput #-}
 setInput :: (Monad m) => s -> ParsecT s u m ()
 setInput input
-    = do _ <- updateParserState (\(State _ pos user) -> State input pos user)
-         return ()
+    = ParsecT $ \(State _ pos user) _ _ eok _ ->
+        let s' = State input pos user
+        in eok () s' (unknownError s')
 
 -- | Returns the full parser state as a 'State' record.
 
+{-# INLINE getParserState #-}
 getParserState :: (Monad m) => ParsecT s u m (State s u)
-getParserState = updateParserState id
+getParserState = ParsecT $ \s _ _ eok _ -> eok s s (unknownError s)
 
 -- | @setParserState st@ set the full parser state to @st@.
 
+{-# INLINE setParserState #-}
 setParserState :: (Monad m) => State s u -> ParsecT s u m (State s u)
-setParserState st = updateParserState (const st)
+setParserState st = ParsecT $ \_ _ _ eok _ -> eok st st (unknownError st)
 
 -- | @updateParserState f@ applies function @f@ to the parser state.
 
+{-# INLINE updateParserState #-}
 updateParserState :: (State s u -> State s u) -> ParsecT s u m (State s u)
 updateParserState f =
     ParsecT $ \s _ _ eok _ ->
@@ -897,14 +948,18 @@ updateParserState f =
 
 -- | Returns the current user state.
 
+{-# INLINE getState #-}
 getState :: (Monad m) => ParsecT s u m u
-getState = stateUser `liftM` getParserState
+getState = ParsecT $ \s _ _ eok _ -> eok (stateUser s) s (unknownError s)
 
 -- | @putState st@ set the user state to @st@.
 
+{-# INLINE putState #-}
 putState :: (Monad m) => u -> ParsecT s u m ()
-putState u = do _ <- updateParserState $ \s -> s { stateUser = u }
-                return ()
+putState u
+    = ParsecT $ \(State input pos _) _ _ eok _ ->
+        let s' = State input pos u
+        in eok () s' (unknownError s')
 
 -- | @modifyState f@ applies function @f@ to the user state. Suppose
 -- that we want to count identifiers in a source, we could use the user
@@ -915,18 +970,23 @@ putState u = do _ <- updateParserState $ \s -> s { stateUser = u }
 -- >            ; return (Id x)
 -- >            }
 
+{-# INLINE modifyState #-}
 modifyState :: (Monad m) => (u -> u) -> ParsecT s u m ()
-modifyState f = do _ <- updateParserState $ \s -> s { stateUser = f (stateUser s) }
-                   return ()
+modifyState f
+    = ParsecT $ \(State input pos u) _ _ eok _ ->
+        let s' = State input pos (f u)
+        in eok () s' (unknownError s')
 
 -- XXX Compat
 
 -- | An alias for putState for backwards compatibility.
 
+{-# INLINE setState #-}
 setState :: (Monad m) => u -> ParsecT s u m ()
-setState = putState
+setState u = putState u
 
 -- | An alias for modifyState for backwards compatibility.
 
+{-# INLINE updateState #-}
 updateState :: (Monad m) => (u -> u) -> ParsecT s u m ()
-updateState = modifyState
+updateState f = modifyState f

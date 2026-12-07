@@ -279,8 +279,8 @@ length                  :: [a] -> Int
 length xs               = lenAcc xs 0
 
 lenAcc          :: [a] -> Int -> Int
-lenAcc []     n = n
-lenAcc (_:ys) n = lenAcc ys (n+1)
+lenAcc []     !n = n
+lenAcc (_:ys) !n = lenAcc ys (n+1)
 
 {-# RULES
 "length" [~1] forall xs . length xs = foldr lengthFB idLength xs 0
@@ -1726,13 +1726,13 @@ xs !! n
 -- >>> ['a', 'b', 'c'] !? (-1)
 -- Nothing
 (!?) :: [a] -> Int -> Maybe a
-
-{-# INLINABLE (!?) #-}
+{-# INLINE (!?) #-}
 xs !? n
   | n < 0     = Nothing
-  | otherwise = foldr (\x r k -> case k of
-                                   0 -> Just x
-                                   _ -> r (k-1)) (const Nothing) xs n
+  | otherwise = go xs n
+  where
+    go []     !_ = Nothing
+    go (x:ys) !k = if k == 0 then Just x else go ys (k - 1)
 
 --------------------------------------------------------------
 -- The zip family

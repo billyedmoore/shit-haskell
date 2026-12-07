@@ -690,21 +690,37 @@ instance Foldable Maybe where
 
 -- | @since base-2.01
 instance Foldable [] where
+    {-# INLINE elem #-}
     elem    = List.elem
+    {-# INLINE foldl #-}
     foldl   = List.foldl
+    {-# INLINE foldl' #-}
     foldl'  = List.foldl'
+    {-# INLINE foldl1 #-}
     foldl1  = List.foldl1
+    {-# INLINE foldr #-}
     foldr   = List.foldr
+    {-# INLINE foldr' #-}
     foldr'  = List.foldr'
+    {-# INLINE foldr1 #-}
     foldr1  = List.foldr1
-    foldMap = (mconcat .) . map -- See Note [Monoidal list folds]
+    {-# INLINE foldMap #-}
+    foldMap f xs = mconcat (map f xs) -- See Note [Monoidal list folds]
+    {-# INLINE fold #-}
     fold    = mconcat           -- See Note [Monoidal list folds]
+    {-# INLINE length #-}
     length  = List.length
+    {-# INLINE maximum #-}
     maximum = List.maximum
+    {-# INLINE minimum #-}
     minimum = List.minimum
+    {-# INLINE null #-}
     null    = List.null
+    {-# INLINE product #-}
     product = List.product
+    {-# INLINE sum #-}
     sum     = List.sum
+    {-# INLINE toList #-}
     toList  = id
 
 -- | @since base-4.9.0.0
@@ -1053,6 +1069,7 @@ foldlM f z0 xs = foldr c return xs z0
 -- "world"
 -- "!"
 traverse_ :: (Foldable t, Applicative f) => (a -> f b) -> t a -> f ()
+{-# INLINE traverse_ #-}
 traverse_ f = foldr c (pure ())
   -- See Note [List fusion and continuations in 'c']
   where c x k = f x *> k
@@ -1085,6 +1102,7 @@ for_ = flip traverse_
 -- 'mapM_' is just like 'traverse_', but specialised to monadic actions.
 --
 mapM_ :: (Foldable t, Monad m) => (a -> m b) -> t a -> m ()
+{-# INLINE mapM_ #-}
 mapM_ f = foldr c (return ())
   -- See Note [List fusion and continuations in 'c']
   where c x k = f x >> k
@@ -1115,6 +1133,7 @@ forM_ = flip mapM_
 -- "world"
 -- "!"
 sequenceA_ :: (Foldable t, Applicative f) => t (f a) -> f ()
+{-# INLINE sequenceA_ #-}
 sequenceA_ = foldr c (pure ())
   -- See Note [List fusion and continuations in 'c']
   where c m k = m *> k
@@ -1128,6 +1147,7 @@ sequenceA_ = foldr c (pure ())
 -- actions.
 --
 sequence_ :: (Foldable t, Monad m) => t (m a) -> m ()
+{-# INLINE sequence_ #-}
 sequence_ = foldr c (return ())
   -- See Note [List fusion and continuations in 'c']
   where c m k = m >> k

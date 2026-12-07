@@ -182,6 +182,7 @@ infixr 1 <=<, >=>
 -- or in terms of @'(>>=)'@ as
 --
 -- > bs a >>= cs
+{-# INLINE (>=>) #-}
 (>=>)       :: Monad m => (a -> m b) -> (b -> m c) -> (a -> m c)
 f >=> g     = \x -> f x >>= g
 
@@ -192,8 +193,9 @@ f >=> g     = \x -> f x >>= g
 --
 -- > (.)   ::            (b ->   c) -> (a ->   b) -> a ->   c
 -- > (<=<) :: Monad m => (b -> m c) -> (a -> m b) -> a -> m c
+{-# INLINE (<=<) #-}
 (<=<)       :: Monad m => (b -> m c) -> (a -> m b) -> (a -> m c)
-(<=<)       = flip (>=>)
+g <=< f     = \x -> f x >>= g
 
 -- | Repeat an action indefinitely.
 --
@@ -277,14 +279,14 @@ Note: 'foldM' is the same as 'foldlM'
 -}
 
 foldM          :: (Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m b
-{-# INLINABLE foldM #-}
+{-# INLINE foldM #-}
 {-# SPECIALISE foldM :: (a -> b -> IO a) -> a -> [b] -> IO a #-}
 {-# SPECIALISE foldM :: (a -> b -> Maybe a) -> a -> [b] -> Maybe a #-}
-foldM          = foldlM
+foldM f a xs   = foldlM f a xs
 
 -- | Like 'foldM', but discards the result.
 foldM_         :: (Foldable t, Monad m) => (b -> a -> m b) -> b -> t a -> m ()
-{-# INLINABLE foldM_ #-}
+{-# INLINE foldM_ #-}
 {-# SPECIALISE foldM_ :: (a -> b -> IO a) -> a -> [b] -> IO () #-}
 {-# SPECIALISE foldM_ :: (a -> b -> Maybe a) -> a -> [b] -> Maybe () #-}
 foldM_ f a xs  = foldlM f a xs >> return ()
