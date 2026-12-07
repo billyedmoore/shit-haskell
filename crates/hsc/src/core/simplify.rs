@@ -4912,6 +4912,7 @@ fn single_use_global_owners<'a>(
     fn walk<'a>(
         c: &'a Core,
         owner: &'a str,
+        in_rec_let: bool,
         globals: &HashSet<String>,
         by_name: &HashSet<&'a str>,
         owners: &mut HashMap<&'a str, Option<&'a str>>,
@@ -4920,42 +4921,48 @@ fn single_use_global_owners<'a>(
             Core::Var(v) => {
                 if globals.contains(v) {
                     if let Some(&k) = by_name.get(v.as_str()) {
-                        owners
-                            .entry(k)
-                            .and_modify(|slot| *slot = None)
-                            .or_insert(Some(owner));
+                        if in_rec_let {
+                            owners.insert(k, None);
+                        } else {
+                            owners
+                                .entry(k)
+                                .and_modify(|slot| *slot = None)
+                                .or_insert(Some(owner));
+                        }
                     }
                 }
             }
             Core::Lit(_) | Core::Fail(_) => {}
             Core::App(f, a) => {
-                walk(f, owner, globals, by_name, owners);
-                walk(a, owner, globals, by_name, owners);
+                walk(f, owner, in_rec_let, globals, by_name, owners);
+                walk(a, owner, in_rec_let, globals, by_name, owners);
             }
-            Core::Lam(_, b) => walk(b, owner, globals, by_name, owners),
+            Core::Lam(_, b) => walk(b, owner, in_rec_let, globals, by_name, owners),
             Core::Let(bs, body) => {
+                let is_rec = !in_rec_let
+                    && bs.iter().any(|(_, r)| bs.iter().any(|(n, _)| mentions(r, n)));
                 for (_, r) in bs {
-                    walk(r, owner, globals, by_name, owners);
+                    walk(r, owner, in_rec_let || is_rec, globals, by_name, owners);
                 }
-                walk(body, owner, globals, by_name, owners);
+                walk(body, owner, in_rec_let, globals, by_name, owners);
             }
             Core::Case(s, _, alts) => {
-                walk(s, owner, globals, by_name, owners);
+                walk(s, owner, in_rec_let, globals, by_name, owners);
                 for a in alts {
                     let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
-                    walk(b, owner, globals, by_name, owners);
+                    walk(b, owner, in_rec_let, globals, by_name, owners);
                 }
             }
             Core::Con(_, args) | Core::Prim(_, args) => {
                 for a in args {
-                    walk(a, owner, globals, by_name, owners);
+                    walk(a, owner, in_rec_let, globals, by_name, owners);
                 }
             }
         }
     }
     for b in binds {
         if is_rule_binding(&b.name) || reachable.contains(b.name.as_str()) {
-            walk(&b.body, b.name.as_str(), globals, &by_name, &mut owners);
+            walk(&b.body, b.name.as_str(), false, globals, &by_name, &mut owners);
         }
     }
     owners
@@ -5220,7 +5227,11 @@ fn pass_with_whnf(
                 continue;
             }
             let Some(Some(owner)) = single_owners.get(b.name.as_str()) else { continue };
-            if *owner == b.name || is_rule_binding(owner) || (!is_external_entry(owner) && templates.contains_key(*owner)) {
+            if *owner == b.name
+                || is_rule_binding(owner)
+                || recursive.contains(*owner)
+                || (!is_external_entry(owner) && templates.contains_key(*owner))
+            {
                 continue;
             }
             let limit = match rules.inlines.get(&b.name) {
@@ -17718,6 +17729,88 @@ mod rule_tests {
         assert!(
             mentions(main_body, "Main.sharedHelper"),
             "multi-use Main.sharedHelper must not inline into Main.main, got: {main_body:?}"
+        );
+    }
+
+    #[test]
+    fn whole_program_single_use_global_does_not_inline_into_recursive_loops() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let make_large_fn = |param: &str| {
+            let mut e = v(param);
+            for k in 1..=35 {
+                e = Core::Prim("+#".into(), vec![e, Core::Lit(Lit::Int(k))]);
+            }
+            Core::Lam(param.into(), Box::new(e))
+        };
+        let top_rec = Core::Lam(
+            "x".into(),
+            Box::new(Core::Case(
+                Box::new(v("x")),
+                "bx".into(),
+                vec![
+                    Alt::Lit(Lit::Int(0), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Prim(
+                        "+#".into(),
+                        vec![
+                            app(v("Main.inTopRec"), v("bx")),
+                            app(v("Main.topRec"), Core::Prim("-#".into(), vec![v("bx"), Core::Lit(Lit::Int(1))])),
+                        ],
+                    )),
+                ],
+            )),
+        );
+        let local_rec = Core::Lam(
+            "y".into(),
+            Box::new(Core::Let(
+                vec![(
+                    "go".into(),
+                    Core::Lam(
+                        "k".into(),
+                        Box::new(Core::Case(
+                            Box::new(v("k")),
+                            "bk".into(),
+                            vec![
+                                Alt::Lit(Lit::Int(0), Core::Lit(Lit::Int(0))),
+                                Alt::Default(Core::Prim(
+                                    "+#".into(),
+                                    vec![
+                                        app(v("Main.inLocalRec"), v("bk")),
+                                        app(v("go"), Core::Prim("-#".into(), vec![v("bk"), Core::Lit(Lit::Int(1))])),
+                                    ],
+                                )),
+                            ],
+                        )),
+                    ),
+                )],
+                Box::new(app(v("go"), v("y"))),
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "Main.inTopRec".into(), body: make_large_fn("a") },
+            TopBind { name: "Main.inLocalRec".into(), body: make_large_fn("b") },
+            TopBind { name: "Main.topRec".into(), body: top_rec },
+            TopBind { name: "Main.localRec".into(), body: local_rec },
+            TopBind {
+                name: "Main.main".into(),
+                body: Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Con(
+                        "Builtin.(,)".into(),
+                        vec![app(v("Main.topRec"), v("n")), app(v("Main.localRec"), v("n"))],
+                    )),
+                ),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let top_rec_body = &binds.iter().find(|b| b.name == "Main.topRec").unwrap().body;
+        let local_rec_body = &binds.iter().find(|b| b.name == "Main.localRec").unwrap().body;
+        assert!(
+            mentions(top_rec_body, "Main.inTopRec"),
+            "large single-use global must not inline into top-level recursive owner, got: {top_rec_body:?}"
+        );
+        assert!(
+            mentions(local_rec_body, "Main.inLocalRec"),
+            "large single-use global must not inline into local recursive let, got: {local_rec_body:?}"
         );
     }
 
