@@ -1611,6 +1611,7 @@ fn pair_returns(
     strict_map: &Workers,
     raw_rets: &HashMap<String, u8>,
     numeric: &NumericParams,
+    unboxed: &UnboxedCons,
 ) -> HashMap<String, PairRet> {
     let mut w_all = w.clone();
     let mut arities: HashMap<&str, usize> = HashMap::new();
@@ -1638,11 +1639,13 @@ fn pair_returns(
         Call(String),
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_pair_exits(
         e: &Core,
         arities: &HashMap<&str, usize>,
         w_all: &Workers,
         strict_map: &Workers,
+        unboxed: &UnboxedCons,
         whnf: &mut std::collections::HashSet<String>,
         shadowed: &mut HashMap<String, usize>,
         out: &mut Vec<PairExit>,
@@ -1677,13 +1680,13 @@ fn pair_returns(
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
                 if let Core::Var(v) = &args[0] {
                     let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
-                    let ok = collect_pair_exits(&args[1], arities, w_all, strict_map, whnf, shadowed, out);
+                    let ok = collect_pair_exits(&args[1], arities, w_all, strict_map, unboxed, whnf, shadowed, out);
                     if inserted {
                         whnf.remove(v.as_str());
                     }
                     ok
                 } else {
-                    collect_pair_exits(&args[1], arities, w_all, strict_map, whnf, shadowed, out)
+                    collect_pair_exits(&args[1], arities, w_all, strict_map, unboxed, whnf, shadowed, out)
                 }
             }
             Core::Let(bs, body) => {
@@ -1696,7 +1699,7 @@ fn pair_returns(
                         cur = inner;
                     }
                     let removed = push_shadow_whnf(params.iter().copied(), whnf);
-                    let ok = collect_pair_exits(cur, arities, w_all, strict_map, whnf, shadowed, out);
+                    let ok = collect_pair_exits(cur, arities, w_all, strict_map, unboxed, whnf, shadowed, out);
                     pop_removed_whnf(removed, whnf);
                     for p in params {
                         *shadowed.get_mut(p).unwrap() -= 1;
@@ -1712,7 +1715,7 @@ fn pair_returns(
                     *shadowed.entry(n.clone()).or_default() += 1;
                 }
                 let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
-                let ok = collect_pair_exits(body, arities, w_all, strict_map, whnf, shadowed, out);
+                let ok = collect_pair_exits(body, arities, w_all, strict_map, unboxed, whnf, shadowed, out);
                 pop_removed_whnf(removed, whnf);
                 for (n, _) in bs {
                     *shadowed.get_mut(n.as_str()).unwrap() -= 1;
@@ -1723,20 +1726,20 @@ fn pair_returns(
                 let added = push_case_whnf(s, b, whnf);
                 *shadowed.entry(b.clone()).or_default() += 1;
                 let ok = alts.iter().all(|a| match a {
-                    Alt::Con(_, vars, rhs) => {
+                    Alt::Con(con, vars, rhs) => {
                         for v in vars {
                             *shadowed.entry(v.clone()).or_default() += 1;
                         }
-                        let removed = push_shadow_whnf(vars.iter().map(|v| v.as_str()), whnf);
-                        let ok = collect_pair_exits(rhs, arities, w_all, strict_map, whnf, shadowed, out);
-                        pop_removed_whnf(removed, whnf);
+                        let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                        let ok = collect_pair_exits(rhs, arities, w_all, strict_map, unboxed, whnf, shadowed, out);
+                        pop_con_alt_whnf(saved, whnf);
                         for v in vars {
                             *shadowed.get_mut(v.as_str()).unwrap() -= 1;
                         }
                         ok
                     }
                     Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                        collect_pair_exits(rhs, arities, w_all, strict_map, whnf, shadowed, out)
+                        collect_pair_exits(rhs, arities, w_all, strict_map, unboxed, whnf, shadowed, out)
                     }
                 });
                 *shadowed.get_mut(b.as_str()).unwrap() -= 1;
@@ -1763,7 +1766,7 @@ fn pair_returns(
             }
         }
         let mut exits = Vec::new();
-        if !collect_pair_exits(body, &arities, &w_all, strict_map, &mut whnf, &mut shadowed, &mut exits) {
+        if !collect_pair_exits(body, &arities, &w_all, strict_map, unboxed, &mut whnf, &mut shadowed, &mut exits) {
             continue;
         }
         let mut con: Option<String> = None;
@@ -1846,6 +1849,7 @@ fn pair_returns(
         pair_con: &HashMap<String, String>,
         w_all: &Workers,
         strict_map: &Workers,
+        unboxed: &UnboxedCons,
         whnf: &mut std::collections::HashSet<String>,
         shadowed: &mut HashMap<String, usize>,
         unpack_callers: &mut std::collections::HashSet<String>,
@@ -1855,6 +1859,8 @@ fn pair_returns(
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
             Core::Case(scrut, binder, alts) => {
+                let flat_alts = flatten_case_alts(scrut, binder, alts);
+                let eff_alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
                 let mut handled = false;
                 if let Core::App(..) = &**scrut {
                     let (f, args) = spine(scrut);
@@ -1862,15 +1868,15 @@ fn pair_returns(
                         if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 {
                             if let Some(con) = pair_con.get(g.as_str()) {
                                 if can_call_worker(g.as_str(), &args, w_all, strict_map, whnf)
-                                    && !alts_free_mention(alts, binder)
+                                    && !alts_free_mention(eff_alts, binder)
                                 {
-                                    let matching = alts.iter().find_map(|a| match a {
+                                    let matching = eff_alts.iter().find_map(|a| match a {
                                         Alt::Con(c, vars, rhs) if c == con && vars.len() == 2 => {
                                             Some((vars, rhs))
                                         }
                                         _ => None,
                                     });
-                                    let others_ok = alts.iter().all(|a| match a {
+                                    let others_ok = eff_alts.iter().all(|a| match a {
                                         Alt::Con(c, vars, _) if c == con && vars.len() == 2 => true,
                                         Alt::Con(c, _, _) if c != con => true,
                                         Alt::Default(_) => true,
@@ -1880,11 +1886,10 @@ fn pair_returns(
                                         handled = true;
                                         unpack_callers.insert(g.clone());
                                         let entry = field_numeric_use.entry(g.clone()).or_insert([false, false]);
-                                        let no_unboxed = UnboxedCons::new();
-                                        if vars[0] != vars[1] && numeric_use(rhs, &vars[0], &no_unboxed) {
+                                        if vars[0] != vars[1] && numeric_use(rhs, &vars[0], unboxed) {
                                             entry[0] = true;
                                         }
-                                        if numeric_use(rhs, &vars[1], &no_unboxed) {
+                                        if numeric_use(rhs, &vars[1], unboxed) {
                                             entry[1] = true;
                                         }
                                         for a in args {
@@ -1894,6 +1899,7 @@ fn pair_returns(
                                                 pair_con,
                                                 w_all,
                                                 strict_map,
+                                                unboxed,
                                                 whnf,
                                                 shadowed,
                                                 unpack_callers,
@@ -1914,6 +1920,7 @@ fn pair_returns(
                         pair_con,
                         w_all,
                         strict_map,
+                        unboxed,
                         whnf,
                         shadowed,
                         unpack_callers,
@@ -1923,26 +1930,27 @@ fn pair_returns(
                 }
                 let added = push_case_whnf(scrut, binder, whnf);
                 *shadowed.entry(binder.clone()).or_default() += 1;
-                for alt in alts {
+                for alt in eff_alts {
                     match alt {
-                        Alt::Con(_, vars, rhs) => {
+                        Alt::Con(con, vars, rhs) => {
                             for v in vars {
                                 *shadowed.entry(v.clone()).or_default() += 1;
                             }
-                            let removed = push_shadow_whnf(vars.iter().map(|v| v.as_str()), whnf);
+                            let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
                             scan_pair_calls(
                                 rhs,
                                 tail_fn,
                                 pair_con,
                                 w_all,
                                 strict_map,
+                                unboxed,
                                 whnf,
                                 shadowed,
                                 unpack_callers,
                                 non_unpack_callers,
                                 field_numeric_use,
                             );
-                            pop_removed_whnf(removed, whnf);
+                            pop_con_alt_whnf(saved, whnf);
                             for v in vars {
                                 *shadowed.get_mut(v.as_str()).unwrap() -= 1;
                             }
@@ -1954,6 +1962,7 @@ fn pair_returns(
                                 pair_con,
                                 w_all,
                                 strict_map,
+                                unboxed,
                                 whnf,
                                 shadowed,
                                 unpack_callers,
@@ -1987,6 +1996,7 @@ fn pair_returns(
                         pair_con,
                         w_all,
                         strict_map,
+                        unboxed,
                         whnf,
                         shadowed,
                         unpack_callers,
@@ -2001,6 +2011,7 @@ fn pair_returns(
                         pair_con,
                         w_all,
                         strict_map,
+                        unboxed,
                         whnf,
                         shadowed,
                         unpack_callers,
@@ -2018,6 +2029,7 @@ fn pair_returns(
                     pair_con,
                     w_all,
                     strict_map,
+                    unboxed,
                     whnf,
                     shadowed,
                     unpack_callers,
@@ -2049,6 +2061,7 @@ fn pair_returns(
                             pair_con,
                             w_all,
                             strict_map,
+                            unboxed,
                             whnf,
                             shadowed,
                             unpack_callers,
@@ -2066,6 +2079,7 @@ fn pair_returns(
                             pair_con,
                             w_all,
                             strict_map,
+                            unboxed,
                             whnf,
                             shadowed,
                             unpack_callers,
@@ -2080,6 +2094,7 @@ fn pair_returns(
                     pair_con,
                     w_all,
                     strict_map,
+                    unboxed,
                     whnf,
                     shadowed,
                     unpack_callers,
@@ -2098,6 +2113,7 @@ fn pair_returns(
                     pair_con,
                     w_all,
                     strict_map,
+                    unboxed,
                     whnf,
                     shadowed,
                     unpack_callers,
@@ -2111,6 +2127,7 @@ fn pair_returns(
                     pair_con,
                     w_all,
                     strict_map,
+                    unboxed,
                     whnf,
                     shadowed,
                     unpack_callers,
@@ -2130,6 +2147,7 @@ fn pair_returns(
                     pair_con,
                     w_all,
                     strict_map,
+                    unboxed,
                     whnf,
                     shadowed,
                     unpack_callers,
@@ -2145,6 +2163,7 @@ fn pair_returns(
                         pair_con,
                         w_all,
                         strict_map,
+                        unboxed,
                         whnf,
                         shadowed,
                         unpack_callers,
@@ -2180,6 +2199,7 @@ fn pair_returns(
             &pair_con,
             &w_all,
             strict_map,
+            unboxed,
             &mut whnf,
             &mut shadowed,
             &mut unpack_callers,
@@ -2256,13 +2276,22 @@ fn pair_returns(
         }
     }
 
-    // Infer raw field kinds for monomorphic `Builtin.(,)` pair workers.
+    // Infer raw field kinds for `Builtin.(,)` pair workers (both monomorphic top-level functions
+    // and lambda-lifted workers whose every non-recursive exit produces a consistent raw kind).
     fn infer_field_kind(
         e: &Core,
+        field_idx: usize,
+        monomorphic: bool,
         whnf: &std::collections::HashSet<String>,
         var_kind: &HashMap<String, u8>,
+        self_pair_vars: &HashMap<String, usize>,
         raw_rets: &HashMap<String, u8>,
     ) -> Option<u8> {
+        if let Core::Var(v) = e {
+            if self_pair_vars.get(v.as_str()) == Some(&field_idx) {
+                return Some(0);
+            }
+        }
         if !is_whnf_expr(e, whnf) {
             return None;
         }
@@ -2271,11 +2300,27 @@ fn pair_returns(
             Core::Lit(Lit::Char(_)) => Some(NUM_CHAR),
             Core::Lit(Lit::Double(_)) => Some(NUM_DOUBLE),
             Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-                infer_field_kind(&args[0], whnf, var_kind, raw_rets)
+                infer_field_kind(&args[0], field_idx, monomorphic, whnf, var_kind, self_pair_vars, raw_rets)
             }
             Core::Prim(p, _) => raw_prim_result_kind(p),
-            Core::Var(v) => Some(var_kind.get(v.as_str()).copied().unwrap_or(0)),
+            Core::Var(v) => match var_kind.get(v.as_str()).copied().unwrap_or(0) {
+                0 if !monomorphic => None,
+                k => Some(k),
+            },
             _ => None,
+        }
+    }
+
+    fn let_rhs_kind(e: &Core) -> u8 {
+        match e {
+            Core::Lit(Lit::Int(_)) => NUM_INT,
+            Core::Lit(Lit::Char(_)) => NUM_CHAR,
+            Core::Lit(Lit::Double(_)) => NUM_DOUBLE,
+            Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
+                let_rhs_kind(&args[0])
+            }
+            Core::Prim(p, _) => raw_prim_result_kind(p).unwrap_or(0),
+            _ => 0,
         }
     }
 
@@ -2322,22 +2367,56 @@ fn pair_returns(
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_field_kinds(
         e: &Core,
         target_con: &str,
+        self_fn: Option<(&str, usize)>,
+        monomorphic: bool,
+        numeric: &NumericParams,
+        unboxed: &UnboxedCons,
         whnf: &mut std::collections::HashSet<String>,
         var_kind: &mut HashMap<String, u8>,
+        self_pair_vars: &mut HashMap<String, usize>,
         raw_rets: &HashMap<String, u8>,
         acc: &mut [FieldAcc; 2],
     ) {
         match e {
             Core::Con(con, args) if con == target_con && args.len() == 2 => {
-                acc[0].merge(infer_field_kind(&args[0], whnf, var_kind, raw_rets));
-                acc[1].merge(infer_field_kind(&args[1], whnf, var_kind, raw_rets));
+                acc[0].merge(infer_field_kind(
+                    &args[0],
+                    0,
+                    monomorphic,
+                    whnf,
+                    var_kind,
+                    self_pair_vars,
+                    raw_rets,
+                ));
+                acc[1].merge(infer_field_kind(
+                    &args[1],
+                    1,
+                    monomorphic,
+                    whnf,
+                    var_kind,
+                    self_pair_vars,
+                    raw_rets,
+                ));
             }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
                 let inserted = matches!(&args[0], Core::Var(v) if !whnf.contains(v.as_str()) && whnf.insert(v.clone()));
-                scan_field_kinds(&args[1], target_con, whnf, var_kind, raw_rets, acc);
+                scan_field_kinds(
+                    &args[1],
+                    target_con,
+                    self_fn,
+                    monomorphic,
+                    numeric,
+                    unboxed,
+                    whnf,
+                    var_kind,
+                    self_pair_vars,
+                    raw_rets,
+                    acc,
+                );
                 if inserted {
                     if let Core::Var(v) = &args[0] {
                         whnf.remove(v.as_str());
@@ -2345,66 +2424,219 @@ fn pair_returns(
                 }
             }
             Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-                scan_field_kinds(&args[0], target_con, whnf, var_kind, raw_rets, acc);
+                scan_field_kinds(
+                    &args[0],
+                    target_con,
+                    self_fn,
+                    monomorphic,
+                    numeric,
+                    unboxed,
+                    whnf,
+                    var_kind,
+                    self_pair_vars,
+                    raw_rets,
+                    acc,
+                );
             }
             Core::Let(bs, body) => {
                 if is_join(bs, body) {
                     let mut cur = &bs[0].1;
                     let mut params = Vec::new();
                     let mut saved_k = Vec::new();
+                    let mut saved_sp = Vec::new();
                     while let Core::Lam(p, inner) = cur {
                         params.push(p.as_str());
                         saved_k.push((p.clone(), var_kind.remove(p.as_str())));
+                        saved_sp.push((p.clone(), self_pair_vars.remove(p.as_str())));
                         cur = inner;
                     }
+                    let join_self_fn = self_fn.filter(|(sf, _)| !params.contains(sf));
                     let removed = push_shadow_whnf(params, whnf);
-                    scan_field_kinds(cur, target_con, whnf, var_kind, raw_rets, acc);
+                    scan_field_kinds(
+                        cur,
+                        target_con,
+                        join_self_fn,
+                        monomorphic,
+                        numeric,
+                        unboxed,
+                        whnf,
+                        var_kind,
+                        self_pair_vars,
+                        raw_rets,
+                        acc,
+                    );
                     pop_removed_whnf(removed, whnf);
-                    for (p, old) in saved_k {
-                        if let Some(k) = old {
-                            var_kind.insert(p, k);
+                    for (p, old) in saved_k.into_iter().rev() {
+                        match old {
+                            Some(k) => {
+                                var_kind.insert(p, k);
+                            }
+                            None => {
+                                var_kind.remove(p.as_str());
+                            }
+                        }
+                    }
+                    for (p, old) in saved_sp.into_iter().rev() {
+                        match old {
+                            Some(idx) => {
+                                self_pair_vars.insert(p, idx);
+                            }
+                            None => {
+                                self_pair_vars.remove(p.as_str());
+                            }
                         }
                     }
                 }
                 let mut saved_k = Vec::new();
-                for (n, _) in bs {
-                    saved_k.push((n.clone(), var_kind.remove(n.as_str())));
+                let mut saved_sp = Vec::new();
+                for (n, rhs) in bs {
+                    saved_sp.push((n.clone(), self_pair_vars.remove(n.as_str())));
+                    let k = if !free_mentions(rhs, n) { let_rhs_kind(rhs) } else { 0 };
+                    let old = if k != 0 {
+                        var_kind.insert(n.clone(), k)
+                    } else {
+                        var_kind.remove(n.as_str())
+                    };
+                    saved_k.push((n.clone(), old));
                 }
+                let body_self_fn = self_fn.filter(|(sf, _)| !bs.iter().any(|(n, _)| n == sf));
                 let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
-                scan_field_kinds(body, target_con, whnf, var_kind, raw_rets, acc);
+                scan_field_kinds(
+                    body,
+                    target_con,
+                    body_self_fn,
+                    monomorphic,
+                    numeric,
+                    unboxed,
+                    whnf,
+                    var_kind,
+                    self_pair_vars,
+                    raw_rets,
+                    acc,
+                );
                 pop_removed_whnf(removed, whnf);
-                for (n, old) in saved_k {
-                    if let Some(k) = old {
-                        var_kind.insert(n, k);
+                for (n, old) in saved_k.into_iter().rev() {
+                    match old {
+                        Some(k) => {
+                            var_kind.insert(n, k);
+                        }
+                        None => {
+                            var_kind.remove(n.as_str());
+                        }
+                    }
+                }
+                for (n, old) in saved_sp.into_iter().rev() {
+                    match old {
+                        Some(idx) => {
+                            self_pair_vars.insert(n, idx);
+                        }
+                        None => {
+                            self_pair_vars.remove(n.as_str());
+                        }
                     }
                 }
             }
             Core::Case(s, b, alts) => {
                 let sk = scrut_kind(s, var_kind, raw_rets);
+                let s_self_pair = match s.as_ref() {
+                    Core::Var(v) => self_pair_vars.get(v.as_str()).copied(),
+                    _ => None,
+                };
+                let is_self_call = if let Some((sf, arity)) = self_fn {
+                    let (head, args) = spine(s);
+                    matches!(head, Core::Var(g) if g == sf) && args.len() == arity
+                } else {
+                    false
+                };
                 let added = push_case_whnf(s, b, whnf);
                 let prev_b = if sk != 0 {
                     var_kind.insert(b.clone(), sk)
                 } else {
                     var_kind.remove(b.as_str())
                 };
-                for a in alts {
+                let prev_sp_b = if let Some(idx) = s_self_pair {
+                    self_pair_vars.insert(b.clone(), idx)
+                } else {
+                    self_pair_vars.remove(b.as_str())
+                };
+                let alt_self_fn = self_fn.filter(|(sf, _)| b != sf);
+                let flat_alts = flatten_case_alts(s, b, alts);
+                let eff_alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
+                for a in eff_alts {
                     match a {
-                        Alt::Con(_, vars, rhs) => {
+                        Alt::Con(con, vars, rhs) => {
+                            let con_params =
+                                numeric.params.get(con.as_str()).filter(|np| np.len() == vars.len());
+                            let bind_self_pair = is_self_call && con == target_con && vars.len() == 2;
                             let mut saved_k = Vec::new();
-                            for v in vars {
-                                saved_k.push((v.clone(), var_kind.remove(v.as_str())));
+                            let mut saved_sp = Vec::new();
+                            for (i, v) in vars.iter().enumerate() {
+                                let k = con_params.and_then(|np| np.get(i).copied()).unwrap_or(0);
+                                let old_k = if k != 0 {
+                                    var_kind.insert(v.clone(), k)
+                                } else {
+                                    var_kind.remove(v.as_str())
+                                };
+                                saved_k.push((v.clone(), old_k));
+                                let old_sp = if bind_self_pair {
+                                    self_pair_vars.insert(v.clone(), i)
+                                } else {
+                                    self_pair_vars.remove(v.as_str())
+                                };
+                                saved_sp.push((v.clone(), old_sp));
                             }
-                            let removed = push_shadow_whnf(vars.iter().map(|v| v.as_str()), whnf);
-                            scan_field_kinds(rhs, target_con, whnf, var_kind, raw_rets, acc);
-                            pop_removed_whnf(removed, whnf);
-                            for (v, old) in saved_k {
-                                if let Some(k) = old {
-                                    var_kind.insert(v, k);
+                            let con_self_fn =
+                                alt_self_fn.filter(|(sf, _)| !vars.iter().any(|v| v == sf));
+                            let saved_whnf = push_con_alt_whnf(con, vars, unboxed, whnf);
+                            scan_field_kinds(
+                                rhs,
+                                target_con,
+                                con_self_fn,
+                                monomorphic,
+                                numeric,
+                                unboxed,
+                                whnf,
+                                var_kind,
+                                self_pair_vars,
+                                raw_rets,
+                                acc,
+                            );
+                            pop_con_alt_whnf(saved_whnf, whnf);
+                            for (v, old) in saved_k.into_iter().rev() {
+                                match old {
+                                    Some(k) => {
+                                        var_kind.insert(v, k);
+                                    }
+                                    None => {
+                                        var_kind.remove(v.as_str());
+                                    }
+                                }
+                            }
+                            for (v, old) in saved_sp.into_iter().rev() {
+                                match old {
+                                    Some(idx) => {
+                                        self_pair_vars.insert(v, idx);
+                                    }
+                                    None => {
+                                        self_pair_vars.remove(v.as_str());
+                                    }
                                 }
                             }
                         }
                         Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                            scan_field_kinds(rhs, target_con, whnf, var_kind, raw_rets, acc);
+                            scan_field_kinds(
+                                rhs,
+                                target_con,
+                                alt_self_fn,
+                                monomorphic,
+                                numeric,
+                                unboxed,
+                                whnf,
+                                var_kind,
+                                self_pair_vars,
+                                raw_rets,
+                                acc,
+                            );
                         }
                     }
                 }
@@ -2416,6 +2648,14 @@ fn pair_returns(
                         var_kind.remove(b.as_str());
                     }
                 }
+                match prev_sp_b {
+                    Some(idx) => {
+                        self_pair_vars.insert(b.clone(), idx);
+                    }
+                    None => {
+                        self_pair_vars.remove(b.as_str());
+                    }
+                }
                 pop_added_whnf(added, whnf);
             }
             _ => {}
@@ -2425,10 +2665,12 @@ fn pair_returns(
     let mut raw_fields: HashMap<String, [u8; 2]> = HashMap::new();
     for (f, con) in &pair_con {
         let mut r = [0u8; 2];
-        if con == "Builtin.(,)" && numeric.monomorphic_ret.contains(f) {
+        if con == "Builtin.(,)" {
+            let monomorphic = numeric.monomorphic_ret.contains(f);
             let (body, params) = &bodies[f.as_str()];
             let mut whnf = std::collections::HashSet::new();
             let mut var_kind = HashMap::new();
+            let mut self_pair_vars = HashMap::new();
             if let Some(raw) = w.get(f) {
                 let pkinds = numeric.params.get(f);
                 for (i, (p, &is_r)) in params.iter().zip(raw).enumerate() {
@@ -2440,8 +2682,21 @@ fn pair_returns(
                     }
                 }
             }
+            let self_fn = (!params.contains(&f.as_str())).then_some((f.as_str(), params.len()));
             let mut acc = [FieldAcc::Unknown, FieldAcc::Unknown];
-            scan_field_kinds(body, con, &mut whnf, &mut var_kind, raw_rets, &mut acc);
+            scan_field_kinds(
+                body,
+                con,
+                self_fn,
+                monomorphic,
+                numeric,
+                unboxed,
+                &mut whnf,
+                &mut var_kind,
+                &mut self_pair_vars,
+                raw_rets,
+                &mut acc,
+            );
             let used_num = field_numeric_use.get(f).copied().unwrap_or([false, false]);
             for i in 0..2 {
                 if used_num[i] {
@@ -2953,7 +3208,7 @@ impl Lowering {
                     lw.worker_strict.insert(name.clone(), vec![false; n]);
                 }
             }
-            lw.pair_returns = pair_returns(binds, &lw.workers, &lw.worker_strict, &lw.raw_returns, numeric);
+            lw.pair_returns = pair_returns(binds, &lw.workers, &lw.worker_strict, &lw.raw_returns, numeric, &lw.unboxed_cons);
             if !lw.pair_returns.is_empty() {
                 let arities: HashMap<&str, usize> = binds
                     .iter()
@@ -3365,12 +3620,14 @@ impl Lowering {
                 }
                 let scrut_core = scrut;
                 if let Some(pr) = self.pair_call(scrut_core) {
-                    if !alts_free_mention(alts, binder) {
-                        let matching = alts.iter().find_map(|a| match a {
+                    let flat_pair_alts = flatten_case_alts(scrut_core, binder, alts);
+                    let pair_alts: &[Alt] = flat_pair_alts.as_deref().unwrap_or(alts);
+                    if !alts_free_mention(pair_alts, binder) {
+                        let matching = pair_alts.iter().find_map(|a| match a {
                             Alt::Con(c, vars, body) if c == &pr.con && vars.len() == 2 => Some((vars, body)),
                             _ => None,
                         });
-                        let others_ok = alts.iter().all(|a| match a {
+                        let others_ok = pair_alts.iter().all(|a| match a {
                             Alt::Con(c, vars, _) if c == &pr.con && vars.len() == 2 => true,
                             Alt::Con(c, _, _) if c != &pr.con => true,
                             Alt::Default(_) => true,
@@ -6484,6 +6741,77 @@ mod raw_slot_tests {
             matches!(&prog.globals[2].closure.body, SExpr::App(Atom::Global(0), _)),
             "boxed closure of escape must call boxed App, got {:?}",
             prog.globals[2].closure.body
+        );
+    }
+
+    #[test]
+    fn pair_returns_unboxes_recursive_double_pair_through_default_case_shell_and_strict_con() {
+        // go xs = case xs of
+        //   [] -> (0.0##, 0.0##)
+        //   x:rest -> case go rest as pb of
+        //     _ -> case pb of
+        //       (ax, ay) -> case x of
+        //         P px py -> case ax +## px of ax' -> case ay +## py of ay' -> (ax', ay')
+        let go_body = Core::Lam(
+            "xs".into(),
+            Box::new(Core::Case(
+                Box::new(var("xs")),
+                "xsb".into(),
+                vec![
+                    Alt::Con(
+                        "Builtin.[]".into(),
+                        vec![],
+                        Core::Con("Builtin.(,)".into(), vec![Core::Lit(Lit::Double(0.0)), Core::Lit(Lit::Double(0.0))]),
+                    ),
+                    Alt::Con(
+                        "Builtin.:".into(),
+                        vec!["x".into(), "rest".into()],
+                        Core::Case(
+                            Box::new(app(var("Test.go"), var("rest"))),
+                            "pb".into(),
+                            vec![Alt::Default(Core::Case(
+                                Box::new(var("pb")),
+                                "pb2".into(),
+                                vec![Alt::Con(
+                                    "Builtin.(,)".into(),
+                                    vec!["ax".into(), "ay".into()],
+                                    Core::Case(
+                                        Box::new(var("x")),
+                                        "xb".into(),
+                                        vec![Alt::Con(
+                                            "Test.P".into(),
+                                            vec!["px".into(), "py".into()],
+                                            case(
+                                                prim("+##", vec![var("ax"), var("px")]),
+                                                "ax'",
+                                                case(
+                                                    prim("+##", vec![var("ay"), var("py")]),
+                                                    "ay'",
+                                                    Core::Con("Builtin.(,)".into(), vec![var("ax'"), var("ay'")]),
+                                                ),
+                                            ),
+                                        )],
+                                    ),
+                                )],
+                            ))],
+                        ),
+                    ),
+                ],
+            )),
+        );
+        let binds = vec![TopBind { name: "Test.go".into(), body: go_body }];
+        let numeric = NumericParams {
+            params: [("Test.P".to_string(), vec![NUM_DOUBLE, NUM_DOUBLE])].into_iter().collect(),
+            results: HashMap::new(),
+            monomorphic_ret: std::collections::HashSet::new(),
+            strict_cons: [("Test.P".to_string(), vec![true, true])].into_iter().collect(),
+        };
+        let prog = Lowering::program(&binds, &numeric);
+        let (worker, _raw) = prog.globals[0].worker.as_ref().expect("Test.go should get raw Double PairRet worker");
+        assert_eq!(
+            worker.ret_pair,
+            Some((true, true)),
+            "both Double pair fields should be returned raw even without monomorphic_ret and through 1-alt default shell"
         );
     }
 }

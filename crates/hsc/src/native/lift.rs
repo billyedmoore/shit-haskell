@@ -116,11 +116,9 @@ impl<'a> Lifter<'a> {
                 }
                 for alt in alts {
                     match alt {
-                        Alt::Con(_, fields, b) => {
+                        Alt::Con(con, fields, b) => {
                             let mut aenv = base_env.clone();
-                            for f in fields {
-                                aenv.remove(f);
-                            }
+                            bind_con_field_kinds(&mut aenv, con, fields, self.numeric);
                             self.lift_expr(b, &aenv);
                         }
                         Alt::Lit(lit, b) => {
@@ -131,6 +129,9 @@ impl<'a> Lifter<'a> {
                                 }
                                 Lit::Char(_) => {
                                     aenv.insert(binder.clone(), NUM_CHAR);
+                                }
+                                Lit::Double(_) => {
+                                    aenv.insert(binder.clone(), NUM_DOUBLE);
                                 }
                                 _ => {}
                             }
@@ -709,6 +710,24 @@ fn subst_lifted(e: &mut Core, from: &str, to: &str, fvs: &[String]) {
 
 /// Soundly determines whether `e` is guaranteed to evaluate to an `INT`/`WORD` (`NUM_INT`),
 /// `CHAR` (`NUM_CHAR`), or `DOUBLE` (`NUM_DOUBLE`) value, or `0` if unknown.
+/// Updates `env` with monomorphic numeric field kinds from `numeric.params` for a constructor
+/// pattern `Alt::Con(con, fields, _)` (removing shadowed bindings for non-numeric fields).
+fn bind_con_field_kinds(
+    env: &mut HashMap<String, u8>,
+    con: &str,
+    fields: &[String],
+    numeric: &NumericParams,
+) {
+    let con_params = numeric.params.get(con).filter(|np| np.len() == fields.len());
+    for (i, f) in fields.iter().enumerate() {
+        if let Some(k) = con_params.and_then(|np| np.get(i).copied()).filter(|&k| k != 0) {
+            env.insert(f.clone(), k);
+        } else {
+            env.remove(f);
+        }
+    }
+}
+
 fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericParams) -> u8 {
     match e {
         Core::Lit(Lit::Int(_)) => NUM_INT,
@@ -764,11 +783,9 @@ fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericParams) -> u8
             let mut merged: Option<u8> = None;
             for alt in alts {
                 let (b, aenv) = match alt {
-                    Alt::Con(_, fs, b) => {
+                    Alt::Con(con, fs, b) => {
                         let mut e = base_env.clone();
-                        for f in fs {
-                            e.remove(f);
-                        }
+                        bind_con_field_kinds(&mut e, con, fs, numeric);
                         (b, e)
                     }
                     Alt::Lit(lit, b) => {
@@ -779,6 +796,9 @@ fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericParams) -> u8
                             }
                             Lit::Char(_) => {
                                 e.insert(binder.clone(), NUM_CHAR);
+                            }
+                            Lit::Double(_) => {
+                                e.insert(binder.clone(), NUM_DOUBLE);
                             }
                             _ => {}
                         }
@@ -877,14 +897,12 @@ fn collect_call_arg_kinds(
             }
             for alt in alts {
                 match alt {
-                    Alt::Con(_, fs, b) => {
+                    Alt::Con(con, fs, b) => {
                         if fs.iter().any(|f| f == target) {
                             continue;
                         }
                         let mut aenv = base_env.clone();
-                        for f in fs {
-                            aenv.remove(f);
-                        }
+                        bind_con_field_kinds(&mut aenv, con, fs, numeric);
                         collect_call_arg_kinds(b, target, &aenv, numeric, arity, kinds, saw_call);
                     }
                     Alt::Lit(lit, b) => {
@@ -895,6 +913,9 @@ fn collect_call_arg_kinds(
                             }
                             Lit::Char(_) => {
                                 aenv.insert(binder.clone(), NUM_CHAR);
+                            }
+                            Lit::Double(_) => {
+                                aenv.insert(binder.clone(), NUM_DOUBLE);
                             }
                             _ => {}
                         }
@@ -971,11 +992,9 @@ fn infer_return_kind(
                 let mut merged: Option<u8> = None;
                 for alt in alts {
                     let (b, aenv) = match alt {
-                        Alt::Con(_, fs, b) => {
+                        Alt::Con(con, fs, b) => {
                             let mut e = base_env.clone();
-                            for f in fs {
-                                e.remove(f);
-                            }
+                            bind_con_field_kinds(&mut e, con, fs, numeric);
                             (b, e)
                         }
                         Alt::Lit(lit, b) => {
@@ -986,6 +1005,9 @@ fn infer_return_kind(
                                 }
                                 Lit::Char(_) => {
                                     e.insert(binder.clone(), NUM_CHAR);
+                                }
+                                Lit::Double(_) => {
+                                    e.insert(binder.clone(), NUM_DOUBLE);
                                 }
                                 _ => {}
                             }
@@ -1140,5 +1162,56 @@ mod tests {
         let mut numeric = NumericParams::default();
         lambda_lift(&mut binds, &mut numeric);
         assert_eq!(binds.len(), 1);
+    }
+
+    #[test]
+    fn lifted_loop_infers_double_params_from_monomorphic_con_fields() {
+        // Test.f p = case p of P px py -> let go = \acc -> case acc <## px of 1# -> go (acc +## py); _ -> acc in go 0.0##
+        let go_body = Core::Case(
+            Box::new(Core::Prim("<##".into(), vec![Core::Var("acc%4".into()), Core::Var("px%1".into())])),
+            "c%5".into(),
+            vec![
+                Alt::Lit(
+                    Lit::Int(1),
+                    app(
+                        Core::Var("go%3".into()),
+                        vec![Core::Prim("+##".into(), vec![Core::Var("acc%4".into()), Core::Var("py%2".into())])],
+                    ),
+                ),
+                Alt::Default(Core::Var("acc%4".into())),
+            ],
+        );
+        let top = TopBind {
+            name: "Test.f".into(),
+            body: Core::Lam(
+                "p%0".into(),
+                Box::new(Core::Case(
+                    Box::new(Core::Var("p%0".into())),
+                    "pb%6".into(),
+                    vec![Alt::Con(
+                        "Test.P".into(),
+                        vec!["px%1".into(), "py%2".into()],
+                        Core::Let(
+                            vec![("go%3".into(), Core::Lam("acc%4".into(), Box::new(go_body)))],
+                            Box::new(app(Core::Var("go%3".into()), vec![Core::Lit(Lit::Double(0.0))])),
+                        ),
+                    )],
+                )),
+            ),
+        };
+        let mut binds = vec![top];
+        let mut numeric = NumericParams::default();
+        numeric.params.insert("Test.P".into(), vec![NUM_DOUBLE, NUM_DOUBLE]);
+
+        lambda_lift(&mut binds, &mut numeric);
+
+        assert_eq!(binds.len(), 2);
+        let lifted = &binds[1];
+        assert_eq!(
+            numeric.params.get(&lifted.name),
+            Some(&vec![NUM_DOUBLE, NUM_DOUBLE, NUM_DOUBLE]),
+            "lifted loop should infer NUM_DOUBLE for captured constructor fields and accumulator"
+        );
+        assert_eq!(numeric.results.get(&lifted.name), Some(&(3, NUM_DOUBLE)));
     }
 }
