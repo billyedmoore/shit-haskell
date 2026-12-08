@@ -2311,7 +2311,7 @@ asTypeOf                =  const
 -- | @since base-2.01
 instance  Functor IO where
    {-# INLINE fmap #-}
-   fmap f (IO m) = IO (\ s -> case m s of (# new_s, a #) -> (# new_s, f a #))
+   fmap f (IO m) = IO (oneShot (\ s -> case m s of (# new_s, a #) -> (# new_s, f a #)))
 
 -- | @since base-2.01
 instance Applicative IO where
@@ -2351,11 +2351,11 @@ returnIO x = IO (\ s -> (# s, x #))
 
 {-# INLINE bindIO #-}
 bindIO :: IO a -> (a -> IO b) -> IO b
-bindIO (IO m) k = IO (\ s -> case m s of (# new_s, a #) -> unIO (k a) new_s)
+bindIO (IO m) k = IO (oneShot (\ s -> case m s of (# new_s, a #) -> unIO (k a) new_s))
 
 {-# INLINE thenIO #-}
 thenIO :: IO a -> IO b -> IO b
-thenIO (IO m) k = IO (\ s -> case m s of (# new_s, _ #) -> unIO k new_s)
+thenIO (IO m) k = IO (oneShot (\ s -> case m s of (# new_s, _ #) -> unIO k new_s))
 
 -- Note that it is import that we do not SOURCE import this as
 -- its demand signature encodes knowledge of its bottoming
