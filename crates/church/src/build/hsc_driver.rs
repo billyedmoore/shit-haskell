@@ -44,9 +44,10 @@ pub fn build_info_to_hsc_args(
     extra_ghc_opts: &[String],
 ) -> Vec<String> {
     let mut args = Vec::new();
-    if let Some(ref lang) = bi.default_language {
-        args.push(format!("-X{lang}"));
-    }
+    // Cabal passes `-XHaskell98` when a component names no `default-language`
+    // (`ghcOptLanguage = fromMaybe Haskell98 (defaultLanguage bi)`), so old packages get
+    // Haskell98's extensions (NondecreasingIndentation, NPlusKPatterns), not GHC2021.
+    args.push(format!("-X{}", bi.default_language.as_deref().unwrap_or("Haskell98")));
     for ext in &bi.default_extensions {
         if !ext.is_empty() {
             args.push(format!("-X{ext}"));
@@ -162,4 +163,24 @@ pub fn write_ghc_environment_file(
         std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
     }
     std::fs::write(path, out).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::cabal::BuildInfo;
+
+    fn lang_args(lang: Option<&str>) -> Vec<String> {
+        let bi = BuildInfo { default_language: lang.map(str::to_string), ..Default::default() };
+        build_info_to_hsc_args(&bi, Path::new("/p"), Path::new("/p/autogen"), &[], &[], &[])
+            .into_iter()
+            .filter(|a| a.starts_with("-X"))
+            .collect()
+    }
+
+    #[test]
+    fn missing_default_language_is_haskell98_like_cabal() {
+        assert_eq!(lang_args(None), vec!["-XHaskell98"]);
+        assert_eq!(lang_args(Some("GHC2021")), vec!["-XGHC2021"]);
+    }
 }

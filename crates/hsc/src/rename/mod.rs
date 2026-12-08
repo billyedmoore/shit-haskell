@@ -655,7 +655,12 @@ impl<'a> Renamer<'a> {
                 let mut out = Vec::new();
                 for item in items {
                     // Built-in type operators (`type (~)`) are always in scope; nothing to import.
+                    // A module may still define a value operator of the same spelling (`(~~)` in
+                    // filemanip), which is imported as usual.
                     if is_builtin_tycon(&item_name(item)) {
+                        if let Some(list) = select_item(&iface.exports, item) {
+                            out.extend(list);
+                        }
                         continue;
                     }
                     let found = select_item(&iface.exports, item);
@@ -3085,7 +3090,8 @@ impl<'a> Renamer<'a> {
         for (index, item) in items.iter().enumerate() {
             let loc = export_locs.get(index).copied().unwrap_or(module_loc);
             match item {
-                IEItem::Var(q) if q.qual.is_none() && is_builtin_tycon(&q.name) => {}
+                IEItem::Var(q)
+                    if q.qual.is_none() && is_builtin_tycon(&q.name) && self.lookup_global_val(q).is_err() => {}
                 IEItem::Var(q) | IEItem::Pattern(q) => {
                     let e = self.lookup_global_val(q).map_err(|c| {
                         if c.is_empty() {

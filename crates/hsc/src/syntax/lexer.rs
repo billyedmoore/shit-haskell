@@ -466,6 +466,10 @@ impl Lexer {
                 // as `'_Wrapped'`).
                 let promoted = self.peek(1).is_some_and(|c| c.is_alphabetic() || c == '_' || c == '[' || c == '(' || c == ':')
                     && self.peek(2) != Some('\'');
+                // GHC allows space between the tick and a promoted operator
+                // (`' :$$: 'Text "..."`, co-log-core); `' '` is still the space character.
+                let promoted = promoted
+                    || (self.peek(1).is_some_and(char::is_whitespace) && self.peek(2) != Some('\''));
                 if promoted {
                     self.bump();
                     return Ok(Tok::Special('\''));
@@ -523,12 +527,13 @@ impl Lexer {
         let mut quals: Vec<String> = Vec::new();
         loop {
             let mut word = self.take_while(is_ident_char);
-            // MagicHash: names may end in one or more '#', unless a symbol follows the run.
+            // MagicHash: names end in their run of '#' by maximal munch, as GHC lexes them, so
+            // `Int#->` is `Int#` and `->` (fast-tags).
             let mut run = 0;
             while self.peek(run) == Some('#') {
                 run += 1;
             }
-            if run > 0 && self.magic_hash && !self.peek(run).is_some_and(|c| is_symbol(c) && c != '#') {
+            if run > 0 && self.magic_hash {
                 for _ in 0..run {
                     word.push(self.bump());
                 }
