@@ -536,3 +536,136 @@ fn autogen_and_store_hashing_and_cli_and_buildinfo() {
     let parsed_conf = parse_conf("name: x\nversion: 1.0\nid: x-1.0\n").unwrap();
     assert_eq!(parsed_conf[0].id(), "x-1.0");
 }
+
+fn ghc_api_fixture(tmp: &Path, test_deps: &str, extra: &[(&str, u64, &[u8])]) -> (HackageIndex, LocalPackage) {
+    // A Hackage `ghc` upload that would *look* solvable against our fake boot DB.
+    let ghc_cabal = "cabal-version: 2.4\nname: ghc\nversion: 9.12.2\nlibrary\n  build-depends: base >= 4.18\n";
+    let doctest_cabal =
+        "cabal-version: 2.4\nname: doctest\nversion: 0.24.0\nlibrary\n  build-depends: base >= 4.18, ghc >= 9.0\n";
+    let mylib_cabal = format!(
+        "cabal-version: 3.0\nname: mylib\nversion: 1.0.0\nlibrary\n  build-depends: base >= 4.18\n\
+         test-suite doctests\n  type: exitcode-stdio-1.0\n  main-is: Doctests.hs\n  build-depends: {test_deps}\n\
+         test-suite unit\n  type: exitcode-stdio-1.0\n  main-is: Unit.hs\n  build-depends: base, mylib\n"
+    );
+    let mut entries: Vec<(&str, u64, &[u8])> = vec![
+        ("ghc/9.12.2/ghc.cabal", 1000, ghc_cabal.as_bytes()),
+        ("doctest/0.24.0/doctest.cabal", 1000, doctest_cabal.as_bytes()),
+    ];
+    entries.extend_from_slice(extra);
+    let idx = open_synthetic_index(tmp, &entries, None);
+    let lp = LocalPackage {
+        dir: tmp.join("mylib"),
+        cabal_file: tmp.join("mylib/mylib.cabal"),
+        gpd: parse_cabal(&mylib_cabal).unwrap(),
+        cabal_hash: "0123456789abcdef".into(),
+    };
+    (idx, lp)
+}
+
+fn solve_ghc_api(
+    tmp: &Path,
+    idx: &HackageIndex,
+    lp: &LocalPackage,
+    roots: Vec<(String, CompKey, VersionRange)>,
+) -> Result<church::solver::plan::InstallPlan, church::solver::provider::SolveFailure> {
+    let compiler = fake_compiler(false);
+    let boot = boot_stack_with_base();
+    let project = parse_project_str("packages: .\ntests: True\n", None).unwrap();
+    church::solver::provider::solve_install_plan_detailed(&SolveRequest {
+        local_packages: std::slice::from_ref(lp),
+        root_targets: roots,
+        project: &project,
+        compiler: &compiler,
+        boot_db: &boot,
+        index: Some(idx),
+        dist_dir: &tmp.join("dist"),
+        backend: "native",
+        opt_level: 1,
+        extra_ghc_opts: &[],
+        scope: SolveScope::Main,
+    })
+}
+
+fn ghc_api_roots() -> Vec<(String, CompKey, VersionRange)> {
+    vec![
+        ("mylib".into(), CompKey::Lib(None), VersionRange::Any),
+        ("mylib".into(), CompKey::Test("doctests".into()), VersionRange::Any),
+        ("mylib".into(), CompKey::Test("unit".into()), VersionRange::Any),
+    ]
+}
+
+/// `ghc` / `ghci` (the GHC API) are never rebuilt from Hackage, as in cabal-install. hsc ships no
+/// GHC API, so a test suite that reaches it through `doctest` must fail with a short, plain note
+/// (naming `doctest`), and the failure must point at exactly the offending root component.
+#[test]
+fn solver_ghc_api_is_not_reinstallable() {
+    use church::commands::{ghc_api_stanzas_to_skip, project_stanzas_to_drop};
+
+    let tmp = std::env::temp_dir().join(format!("church-test-ghc-api-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (idx, lp) = ghc_api_fixture(&tmp, "base, mylib, doctest", &[]);
+
+    let lib_only = vec![("mylib".into(), CompKey::Lib(None), VersionRange::Any)];
+    assert!(solve_ghc_api(&tmp, &idx, &lp, lib_only).is_ok());
+
+    let f = solve_ghc_api(&tmp, &idx, &lp, ghc_api_roots()).unwrap_err();
+    let g = f.ghc_api.clone().expect("GHC API cause not detected");
+    assert_eq!(g.users, vec!["doctest".to_string()]);
+    let second_line = f.message.lines().nth(1).unwrap();
+    assert!(second_line.contains("GHC API") && second_line.contains("doctest"), "{}", f.message);
+
+    // Only the doctest suite is skipped, never the library or the unrelated `unit` suite.
+    let skip = ghc_api_stanzas_to_skip(&f, true, false, &[]);
+    assert_eq!(skip, vec![("mylib".to_string(), CompKey::Test("doctests".into()))]);
+    let roots: Vec<_> = ghc_api_roots().into_iter().filter(|(p, c, _)| !skip.contains(&(p.clone(), c.clone()))).collect();
+    let plan = solve_ghc_api(&tmp, &idx, &lp, roots).unwrap();
+    assert!(plan.units.values().all(|u| u.pkg_name != "ghc" && u.pkg_name != "doctest"));
+
+    // Only stanzas enabled by cabal.project may be dropped, never ones asked for explicitly.
+    let project = parse_project_str("packages: .\ntests: True\n", None).unwrap();
+    let cli = |args: &[&str]| parse_cli("church", args.iter().map(|s| s.to_string()).collect()).unwrap();
+    assert_eq!(project_stanzas_to_drop(&cli(&["build"]), &project, true, false), (true, false));
+    assert_eq!(project_stanzas_to_drop(&cli(&["build", "mylib"]), &project, true, false), (true, false));
+    assert_eq!(project_stanzas_to_drop(&cli(&["build", "--enable-tests"]), &project, true, false), (false, false));
+    assert_eq!(project_stanzas_to_drop(&cli(&["build", "test:doctests"]), &project, true, false), (false, false));
+    assert_eq!(project_stanzas_to_drop(&cli(&["test"]), &project, true, false), (false, false));
+    assert_eq!(project_stanzas_to_drop(&cli(&["build"]), &ProjectConfig::default(), true, false), (false, false));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A bare `build-depends: ghc` (any version) makes pubgrub word the report differently
+/// ("no available version for ghc"); detection walks the derivation tree, so it still works.
+#[test]
+fn solver_ghc_api_detected_for_unbounded_dependency() {
+    let tmp = std::env::temp_dir().join(format!("church-test-ghc-bare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (idx, lp) = ghc_api_fixture(&tmp, "base, mylib, ghc", &[]);
+    let f = solve_ghc_api(&tmp, &idx, &lp, ghc_api_roots()).unwrap_err();
+    let g = f.ghc_api.clone().expect("GHC API cause not detected for bare `ghc`");
+    assert_eq!(g.users, vec!["mylib".to_string()]);
+    assert!(g.root_components.contains(&("mylib".to_string(), CompKey::Test("doctests".into()))));
+    assert!(!g.root_components.contains(&("mylib".to_string(), CompKey::Test("unit".into()))));
+    assert!(f.message.lines().nth(1).unwrap().contains("GHC API"), "{}", f.message);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A `ghc` dependency behind an automatic flag: the solver flips the flag off and solves.
+#[test]
+fn solver_flips_automatic_flag_away_from_ghc_api() {
+    let tmp = std::env::temp_dir().join(format!("church-test-ghc-flag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let plugin_cabal = "cabal-version: 2.4\nname: maybe-plugin\nversion: 1.0.0\n\
+        flag ghc-plugin\n  default: True\n  manual: False\n\
+        library\n  build-depends: base >= 4.18\n  if flag(ghc-plugin)\n    build-depends: ghc >= 9.0\n";
+    let (idx, lp) = ghc_api_fixture(
+        &tmp,
+        "base, mylib, maybe-plugin",
+        &[("maybe-plugin/1.0.0/maybe-plugin.cabal", 1000, plugin_cabal.as_bytes())],
+    );
+    let plan = solve_ghc_api(&tmp, &idx, &lp, ghc_api_roots()).unwrap();
+    let u = plan.units.values().find(|u| u.pkg_name == "maybe-plugin").unwrap();
+    assert_eq!(u.flags.get("ghc-plugin"), Some(&false));
+    assert!(plan.units.values().all(|u| u.pkg_name != "ghc"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
