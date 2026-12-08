@@ -36,6 +36,7 @@ module GHC.Num.Integer (
 import GHC.Prim
 import GHC.Types
 import GHC.Classes
+import GHC.Prim.Exception (raiseUnderflow)
 
 -- | A magnitude, as GHC's: a byte array of 64-bit limbs, least significant first (the
 -- runtime's integer primitives read and write it).
@@ -294,7 +295,7 @@ integerToNaturalClamp :: Integer -> Natural
 integerToNaturalClamp n = if integerLt n integerZero then naturalZero else naturalFromInteger n
 
 integerToNaturalThrow :: Integer -> Natural
-integerToNaturalThrow n = naturalFromInteger n
+integerToNaturalThrow n = if integerLt n integerZero then raiseUnderflow else naturalFromInteger n
 
 naturalCheck :: Natural -> Bool
 naturalCheck (NS _) = True
@@ -375,7 +376,9 @@ naturalSub a b =
   in if integerLt d integerZero then (# (# #) | #) else (# | naturalFromInteger d #)
 
 naturalSubThrow :: Natural -> Natural -> Natural
-naturalSubThrow a b = naturalFromInteger (integerSub (naturalToInteger a) (naturalToInteger b))
+naturalSubThrow a b =
+  let d = integerSub (naturalToInteger a) (naturalToInteger b)
+  in if integerLt d integerZero then raiseUnderflow else naturalFromInteger d
 
 naturalSubUnsafe :: Natural -> Natural -> Natural
 naturalSubUnsafe = naturalSubThrow
@@ -384,7 +387,7 @@ naturalSignum :: Natural -> Natural
 naturalSignum n = if naturalIsZero n then naturalZero else naturalOne
 
 naturalNegate :: Natural -> Natural
-naturalNegate n = if naturalIsZero n then n else naturalFromInteger (integerNegate (naturalToInteger n))
+naturalNegate n = if naturalIsZero n then n else raiseUnderflow
 
 naturalShiftL, naturalShiftR :: Natural -> Word -> Natural
 naturalShiftL n (W# k) = naturalFromInteger (integerShiftL# (naturalToInteger n) k)
