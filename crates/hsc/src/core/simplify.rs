@@ -7116,6 +7116,8 @@ impl Simp<'_> {
     fn is_value(&self, e: &Core) -> bool {
         match e {
             Core::Lam(..) | Core::Con(..) => true,
+            // `oneShot (\x -> e)` is the lambda (the marker only says it runs once).
+            Core::App(..) if one_shot_lambda(e).is_some() => true,
             Core::Var(v) => self.arity(v) > 0,
             Core::App(..) => {
                 let mut n = 0;
