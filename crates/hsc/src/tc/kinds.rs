@@ -233,7 +233,17 @@ impl KindEnv {
     pub fn resolve(&self, k: &Kind) -> Kind {
         match self.normalize_head(k) {
             Kind::Arr(a, b) => Kind::Arr(Rc::new(self.resolve(&a)), Rc::new(self.resolve(&b))),
-            Kind::App(f, a) => kapp(self.resolve(&f), self.resolve(&a)),
+            Kind::App(f, a) => {
+                let f = self.resolve(&f);
+                // An unsolved representation defaults as GHC does: `TYPE r` and `CONSTRAINT r`
+                // to `LiftedRep`, `BoxedRep l` to `Lifted` (not to `Type`, which is ill-kinded there).
+                let a = match (&f, self.prune(&a)) {
+                    (Kind::Con(n), Kind::Meta(_)) if n == "GHC.Prim.TYPE" || n == "GHC.Prim.CONSTRAINT" => lifted_rep(),
+                    (Kind::Con(n), Kind::Meta(_)) if n == "GHC.Types.'BoxedRep" => Kind::Con("GHC.Types.'Lifted".into()),
+                    _ => self.resolve(&a),
+                };
+                kapp(f, a)
+            }
             Kind::Forall(vs, body) => Kind::Forall(vs, Rc::new(self.resolve(&body))),
             Kind::Meta(_) => Kind::Star,
             other => other,
@@ -427,6 +437,37 @@ impl KindEnv {
     /// Replaces unsolved metas by generic kind variables, in order of appearance.
     /// Callers can pre-seed `map` with explicit `forall` binder metas (filtered to
     /// unsolved metas that actually appear) to fix their order.
+    /// GHC never generalises an inferred kind over a representation: unsolved `r` in
+    /// `TYPE r`/`CONSTRAINT r` becomes `LiftedRep` and `l` in `BoxedRep l` becomes `Lifted`.
+    /// Metas in `keep` (user-written kind variables) are left polymorphic.
+    fn default_reps(&mut self, k: &Kind, keep: &[u32]) {
+        match k {
+            Kind::App(f, a) => {
+                if let (Kind::Con(n), Kind::Meta(m)) = (self.prune(f), self.prune(a)) {
+                    if !keep.contains(&m) {
+                        let v = match n.as_str() {
+                            "GHC.Prim.TYPE" | "GHC.Prim.CONSTRAINT" => Some(lifted_rep()),
+                            "GHC.Types.'BoxedRep" => Some(Kind::Con("GHC.Types.'Lifted".into())),
+                            _ => None,
+                        };
+                        if let Some(v) = v {
+                            self.metas[m as usize] = Some(v);
+                            return;
+                        }
+                    }
+                }
+                self.default_reps(f, keep);
+                self.default_reps(a, keep);
+            }
+            Kind::Arr(a, b) => {
+                self.default_reps(a, keep);
+                self.default_reps(b, keep);
+            }
+            Kind::Forall(_, body) => self.default_reps(body, keep),
+            _ => {}
+        }
+    }
+
     pub fn generalise(&mut self, k: &Kind, map: &mut Vec<u32>) -> Kind {
         match self.normalize_head(k) {
             Kind::Meta(m) => {
@@ -456,6 +497,14 @@ impl KindEnv {
     /// Generalises `k`, placing any unsolved metas from `explicit_order` that appear in `k`
     /// first, followed by any remaining unsolved metas in left-to-right order of appearance.
     fn generalise_with_order(&mut self, k: &Kind, explicit_order: &[u32]) -> Kind {
+        let keep: Vec<u32> = explicit_order
+            .iter()
+            .filter_map(|&m| match self.prune(&Kind::Meta(m)) {
+                Kind::Meta(pm) => Some(pm),
+                _ => None,
+            })
+            .collect();
+        self.default_reps(&self.zonk(k), &keep);
         let zonked = self.zonk(k);
         let mut map = Vec::new();
         for &m in explicit_order {
@@ -1020,6 +1069,15 @@ impl Checker {
     fn check_is_type_kind(&mut self, t: &Type, k: &Kind, loc: Loc) -> TR<()> {
         if self.kinds.is_type_kind(k) {
             return Ok(());
+        }
+        // A still-unknown kind only has to be *some* `TYPE r` (e.g. an unlifted `a` in
+        // `a -> State# s -> ...`); `r` defaults to `LiftedRep` if nothing else fixes it.
+        if matches!(self.kinds.prune(k), Kind::Meta(_)) {
+            let r = self.kinds.fresh();
+            let type_r = Kind::App(Rc::new(Kind::Con("GHC.Prim.TYPE".into())), Rc::new(r));
+            if self.kinds.unify(k, &type_r).is_ok() {
+                return Ok(());
+            }
         }
         if self.kinds.unify(k, &Kind::Star).is_err() {
             let shown = show(&self.kinds.zonk(k));

@@ -2152,7 +2152,7 @@ fn expanded_field_types(checker: &Checker, c: &ConDecl) -> Vec<Type> {
     field_types(c).iter().map(|t| expand_synonyms(checker, t, 0)).collect()
 }
 
-fn expand_synonyms(checker: &Checker, t: &Type, depth: usize) -> Type {
+pub(super) fn expand_synonyms(checker: &Checker, t: &Type, depth: usize) -> Type {
     if depth > 50 {
         return t.clone();
     }

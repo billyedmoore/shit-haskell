@@ -549,7 +549,9 @@ impl Checker {
             .enumerate()
             .map(|(i, n)| {
                 let used = has_gen(&scheme.ty, i as u32) || scheme.preds.iter().any(|p| p.args.iter().any(|a| has_gen(a, i as u32)));
-                let in_kind = self.sig_kind_vars.get(key).is_none_or(|kv| kv.contains(n));
+                // Without a recorded signature, a variable the type uses is a type variable: a class
+                // default's or an instance method's `k` (hashtables' `mutate :: h s k v -> k -> ..`).
+                let in_kind = self.sig_kind_vars.get(key).is_some_and(|kv| kv.contains(n));
                 if is_kind_var_name(n) && (!used || in_kind) {
                     let m = self.metas.fresh_named(self.level, n);
                     if let Ty::Meta(i) = m {
@@ -1092,7 +1094,7 @@ fn collect_expr(e: &Expr, out: &mut HashSet<String>) {
 /// Names conventionally given to kind and representation variables in the libraries.
 /// The type variables a source type uses in kinds: in `(t :: k)`, in the kinds of `forall`
 /// binders, and as arguments of `TYPE`.
-fn kind_vars_of(t: &crate::syntax::ast::Type, in_kind: bool, out: &mut Vec<String>) {
+pub(super) fn kind_vars_of(t: &crate::syntax::ast::Type, in_kind: bool, out: &mut Vec<String>) {
     use crate::syntax::ast::{Type, TypeOpItem};
     match t {
         Type::Var(v, _) => {
