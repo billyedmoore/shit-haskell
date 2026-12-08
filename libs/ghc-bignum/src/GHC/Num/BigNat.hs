@@ -5,6 +5,7 @@ module GHC.Num.BigNat
   , bigNatZero, bigNatOne, bigNatZero#, bigNatOne#, bigNatIsZero, bigNatIsZero#
   , bigNatFromWord#, bigNatFromWord, bigNatToWord#, bigNatToWord
   , bigNatAnd, bigNatOr, bigNatXor, bigNatAdd, bigNatMul, bigNatEq, bigNatEq#, bigNatCompare
+  , bigNatNe, bigNatNe#, bigNatLt, bigNatLt#, bigNatLe, bigNatLe#, bigNatGt, bigNatGt#, bigNatGe, bigNatGe#
   -- GHC's API beyond these (cborg, integer-gmp), through the integer primitives
   , WordArray#, bigNatAddWord#, bigNatBit#, bigNatCheck#, bigNatClearBit#, bigNatCompareWord#
   , bigNatComplementBit#, bigNatEqWord#, bigNatGtWord#, bigNatFromAddr#, bigNatFromByteArray#
@@ -34,8 +35,8 @@ foreign import prim "bigNatIndex" bigNatIndex# :: BigNat# -> Int# -> Word#
 -- | The number of 64-bit words of a bignum.
 foreign import prim "bigNatSize" bigNatSize# :: BigNat# -> Int#
 
-bigNatSize :: BigNat# -> Int
-bigNatSize b = I# (bigNatSize# b)
+bigNatSize :: BigNat# -> Word
+bigNatSize b = W# (int2Word# (bigNatSize# b))
 
 gcdInt :: Int# -> Int# -> Int#
 gcdInt a b = integerToInt# (integerGcd (integerFromInt# a) (integerFromInt# b))
@@ -94,6 +95,20 @@ bigNatEq# a b = if bigNatEq a b then 1# else 0#
 
 bigNatCompare :: BigNat# -> BigNat# -> Ordering
 bigNatCompare a b = integerCompare (integerFromBigNat# a) (integerFromBigNat# b)
+
+bigNatNe, bigNatLt, bigNatLe, bigNatGt, bigNatGe :: BigNat# -> BigNat# -> Bool
+bigNatNe a b = if bigNatEq a b then False else True
+bigNatLt a b = case bigNatCompare a b of { LT -> True; _ -> False }
+bigNatLe a b = case bigNatCompare a b of { GT -> False; _ -> True }
+bigNatGt a b = case bigNatCompare a b of { GT -> True; _ -> False }
+bigNatGe a b = case bigNatCompare a b of { LT -> False; _ -> True }
+
+bigNatNe#, bigNatLt#, bigNatLe#, bigNatGt#, bigNatGe# :: BigNat# -> BigNat# -> Int#
+bigNatNe# a b = if bigNatNe a b then 1# else 0#
+bigNatLt# a b = if bigNatLt a b then 1# else 0#
+bigNatLe# a b = if bigNatLe a b then 1# else 0#
+bigNatGt# a b = if bigNatGt a b then 1# else 0#
+bigNatGe# a b = if bigNatGe a b then 1# else 0#
 
 
 -- ----- GHC's API beyond the above (cborg, integer-gmp): each through the integer primitives -----

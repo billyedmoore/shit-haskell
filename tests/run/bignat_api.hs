@@ -18,3 +18,6 @@ main = do
   print (big b, big (bigNatXor b a), big (bigNatAnd b a), big (bigNatOr a (bigNatFromWord# 255##)))
   print (bigNatIsZero (unBigNat bigNatZero), bigNatIsZero a, bigNatEq a a, bigNatCompare a b)
   print (W# (bigNatToWord# b), I# (bigNatSize# b), big (bigNatAdd b b))
+  print (bigNatLt a b, bigNatLt b a, bigNatLe a a, bigNatGt b a, bigNatGe a b, bigNatNe a b)
+  print (I# (bigNatLt# a b), I# (bigNatLe# b a), I# (bigNatGt# b a), I# (bigNatGe# a a), I# (bigNatNe# a a))
+  print (bigNatSize b)
