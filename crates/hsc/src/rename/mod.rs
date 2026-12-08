@@ -657,9 +657,12 @@ impl<'a> Renamer<'a> {
                     // Built-in type operators (`type (~)`) are always in scope; nothing to import.
                     // A module may still define a value operator of the same spelling (`(~~)` in
                     // filemanip), which is imported as usual.
-                    if is_builtin_tycon(&item_name(item)) {
-                        if let Some(list) = select_item(&iface.exports, item) {
-                            out.extend(list);
+                    let name = item_name(item);
+                    if is_builtin_tycon(&name) {
+                        if matches!(name.as_str(), "~" | "~~") {
+                            if let Some(list) = select_item(&iface.exports, item) {
+                                out.extend(list);
+                            }
                         }
                         continue;
                     }

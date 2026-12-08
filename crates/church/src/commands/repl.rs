@@ -289,8 +289,9 @@ pub fn run_repl(
         pkg_args.push("-package-id".into());
         pkg_args.push(uid.clone());
     }
-    // As cabal: no `default-language` means Haskell98.
-    pkg_args.push(format!("-X{}", session.default_language.as_deref().unwrap_or("Haskell98")));
+    if let Some(ref lang) = session.default_language {
+        pkg_args.push(format!("-X{lang}"));
+    }
     for opt in extra_ghc_opts {
         pkg_args.push(opt.clone());
     }
