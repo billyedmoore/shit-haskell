@@ -17,7 +17,7 @@ use crate::hackage::security::sha256_bytes;
 use crate::pkgdb::PackageStack;
 use crate::solver::plan::UnitStyle;
 use crate::solver::provider::{
-    solve_install_plan, CompKey, LocalPackage, SolveRequest, SolveScope,
+    solve_install_plan, solve_install_plan_detailed, SolveFailure, CompKey, LocalPackage, SolveRequest, SolveScope,
 };
 use crate::store::Store;
 use crate::syntax::cabal::parse_cabal;
@@ -272,27 +272,56 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
         return Err("no buildable targets matched (check your .cabal file or target selector)".into());
     }
 
-    let root_targets: Vec<(String, CompKey, VersionRange)> = targets
-        .iter()
-        .map(|(p, c)| (p.clone(), c.clone(), VersionRange::Any))
-        .collect();
+    let solve_without = |skipped: &[(String, CompKey)]| {
+        let root_targets: Vec<(String, CompKey, VersionRange)> = targets
+            .iter()
+            .filter(|t| !skipped.contains(t))
+            .map(|(p, c)| (p.clone(), c.clone(), VersionRange::Any))
+            .collect();
+        solve_install_plan_detailed(&SolveRequest {
+            local_packages: &local_packages,
+            root_targets,
+            project: &project,
+            compiler: &compiler,
+            boot_db: &boot_db,
+            index: index.as_ref(),
+            dist_dir: &dist_dir,
+            backend: &backend,
+            opt_level,
+            extra_ghc_opts: &cli.ghc_options,
+            scope: SolveScope::Main,
+        })
+    };
 
     if cli.verbose > 0 && cli.command != CommandKind::ListBin {
         eprintln!("Resolving dependencies...");
     }
-    let plan = solve_install_plan(&SolveRequest {
-        local_packages: &local_packages,
-        root_targets,
-        project: &project,
-        compiler: &compiler,
-        boot_db: &boot_db,
-        index: index.as_ref(),
-        dist_dir: &dist_dir,
-        backend: &backend,
-        opt_level,
-        extra_ghc_opts: &cli.ghc_options,
-        scope: SolveScope::Main,
-    })?;
+    // `tests: True` / `benchmarks: True` in cabal.project (not asked for on the command line)
+    // often pulls in `doctest` / `inspection-testing`, which need the GHC API that hsc cannot
+    // provide. Skip just the test suites / benchmarks whose solve needs it, and build the rest.
+    let (drop_tests, drop_benches) =
+        project_stanzas_to_drop(&cli, &project, include_tests, include_benches);
+    let mut skipped: Vec<(String, CompKey)> = Vec::new();
+    let plan = loop {
+        let failure = match solve_without(&skipped) {
+            Ok(plan) => break plan,
+            Err(f) => f,
+        };
+        let culprits = ghc_api_stanzas_to_skip(&failure, drop_tests, drop_benches, &skipped);
+        if culprits.is_empty() || skipped.len() + culprits.len() >= targets.len() {
+            return Err(failure.message.into());
+        }
+        let users = failure.ghc_api.map(|g| g.users.join(", ")).unwrap_or_default();
+        for (p, c) in &culprits {
+            eprintln!(
+                "Warning: skipping {p}:{} (enabled by cabal.project): it needs the GHC API \
+                 (`ghc` library) via {users}, which hsc does not provide. \
+                 Pass --enable-tests / --enable-benchmarks to make this an error.",
+                c.cabal_name()
+            );
+        }
+        skipped.extend(culprits);
+    };
 
     if cli.command == CommandKind::Freeze {
         let freeze_path = project_root.join("cabal.project.freeze");
@@ -1276,6 +1305,56 @@ fn collect_cabal_files_from_spec(
         // Ignore gracefully if CWD has no .cabal (e.g. `church install ShellCheck`)
     }
     Ok(())
+}
+
+/// The project-enabled test suites / benchmarks that a GHC-API solve failure points at: root
+/// components in the failing derivation that are droppable stanzas and not skipped yet.
+pub fn ghc_api_stanzas_to_skip(
+    failure: &SolveFailure,
+    drop_tests: bool,
+    drop_benches: bool,
+    already: &[(String, CompKey)],
+) -> Vec<(String, CompKey)> {
+    let Some(g) = &failure.ghc_api else {
+        return Vec::new();
+    };
+    g.root_components
+        .iter()
+        .filter(|(_, c)| match c {
+            CompKey::Test(_) => drop_tests,
+            CompKey::Bench(_) => drop_benches,
+            _ => false,
+        })
+        .filter(|t| !already.contains(t))
+        .cloned()
+        .collect()
+}
+
+/// Which optional stanzas a failed solve may drop: only those switched on by `tests: True` /
+/// `benchmarks: True` in cabal.project, never ones the user asked for on the command line
+/// (`--enable-tests`, `church test`, `church bench`).
+pub fn project_stanzas_to_drop(
+    cli: &CliArgs,
+    project: &ProjectConfig,
+    include_tests: bool,
+    include_benches: bool,
+) -> (bool, bool) {
+    // A selector naming a component or `tests` / `benches` is an explicit request: keep it.
+    let implicit = cli.targets.iter().all(|t| {
+        let t = t.trim();
+        !t.contains(':') && !matches!(t, "test" | "tests" | "bench" | "benches" | "benchmarks")
+    });
+    let tests = implicit
+        && include_tests
+        && cli.command != CommandKind::Test
+        && cli.enable_tests.is_none()
+        && project.tests == Some(true);
+    let benches = implicit
+        && include_benches
+        && cli.command != CommandKind::Bench
+        && cli.enable_benchmarks.is_none()
+        && project.benchmarks == Some(true);
+    (tests, benches)
 }
 
 /// Resolves Cabal target selectors (`all`, `pkg`, `lib`, `exe:name`, `test:name`, `pkg:lib:sub`,

@@ -8,7 +8,7 @@ use crate::config::CompilerInfo;
 use crate::hackage::index::HackageIndex;
 use crate::hackage::security::sha256_bytes;
 use crate::pkgdb::{InstalledPackage, PackageStack};
-use crate::solver::error::format_solver_error;
+use crate::solver::error::{format_solver_error, ghc_api_failure, with_ghc_api_note, GhcApiFailure};
 use crate::solver::plan::{InstallPlan, PlanUnit, UnitStyle};
 use crate::store::{compute_unit_id, UnitHashInput};
 use crate::syntax::cabal::{
@@ -42,6 +42,12 @@ const PINNED_BOOT_PACKAGES: &[&str] = &[
     "template-haskell",
     "system-cxx-std-lib",
 ];
+
+/// The GHC API packages. Like cabal-install, church never rebuilds these from Hackage (the Hackage
+/// uploads only build inside a matching GHC tree), so they resolve only to an installed copy.
+/// `hsc` does not ship one, so anything that needs them (`hint`, `doctest`, `inspection-testing`,
+/// GHC plugins, ...) is unsolvable, and the solver should say that plainly.
+pub const GHC_API_PACKAGES: &[&str] = &["ghc", "ghci"];
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum CompKey {
@@ -557,8 +563,8 @@ impl<'a> CabalProvider<'a> {
         if let Some(lp) = self.local_map.get(pkg) {
             return vec![lp.gpd.version.clone()];
         }
-        // 2. Pinned boot package -> ONLY installed boot version
-        if self.is_pinned_boot(pkg) {
+        // 2. Pinned boot package / GHC API package -> ONLY the installed version (if any)
+        if self.is_pinned_boot(pkg) || GHC_API_PACKAGES.contains(&pkg) {
             return self
                 .boot_by_name
                 .get(pkg)
@@ -1000,22 +1006,49 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
 /// Runs the PubGrub CDCL solver and constructs a topologically sorted `InstallPlan` with
 /// deterministic Unit IDs (including isolated resolution of `build-tool-depends` when needed).
 pub fn solve_install_plan(req: &SolveRequest<'_>) -> Result<InstallPlan, String> {
+    solve_install_plan_detailed(req).map_err(|f| f.message)
+}
+
+/// A failed solve: the formatted message, plus what the derivation says about the GHC API.
+#[derive(Clone, Debug)]
+pub struct SolveFailure {
+    pub message: String,
+    /// Set when the failure comes from a dependency on `ghc` / `ghci`, which hsc cannot provide.
+    pub ghc_api: Option<GhcApiFailure>,
+}
+
+impl From<String> for SolveFailure {
+    fn from(message: String) -> Self {
+        Self { message, ghc_api: None }
+    }
+}
+
+/// Like [`solve_install_plan`], but keeps the structured cause of a failure so callers can react
+/// to it (e.g. `church build` dropping project-enabled test suites that need the GHC API).
+pub fn solve_install_plan_detailed(req: &SolveRequest<'_>) -> Result<InstallPlan, SolveFailure> {
     solve_install_plan_with_depth(req, 0)
 }
 
 fn solve_install_plan_with_depth(
     req: &SolveRequest<'_>,
     tool_depth: u8,
-) -> Result<InstallPlan, String> {
+) -> Result<InstallPlan, SolveFailure> {
     let provider = CabalProvider::new(req);
     let solution = resolve(&provider, SolverPkg::Root, SolverVer::int(1)).map_err(|e| {
         let mut msg = format_solver_error(&e);
+        let ghc_api = match &e {
+            pubgrub::error::PubGrubError::NoSolution(tree) => ghc_api_failure(tree),
+            _ => None,
+        };
         let missing: Vec<String> = provider
             .missing_pkgconfigs
             .borrow()
             .iter()
             .cloned()
             .collect();
+        if let Some(g) = &ghc_api {
+            msg = with_ghc_api_note(&msg, &g.users);
+        }
         if !missing.is_empty() {
             msg.push_str(&format!(
                 "\nHint: unsatisfied system pkg-config library(ies) encountered during solve: {}. \
@@ -1023,7 +1056,7 @@ fn solve_install_plan_with_depth(
                 missing.join(", ")
             ));
         }
-        msg
+        SolveFailure { message: msg, ghc_api }
     })?;
 
     // Extract resolved versions & flag assignments per package
