@@ -286,7 +286,7 @@ impl Checker {
                 rest = Some(t);
             }
         }
-        let cpats = self.check_pats(pats, &arg_tys)?;
+        let mut cpats = self.check_pats(pats, &arg_tys)?;
         let givens_len = self.givens.len();
         for (p, d) in &given_dicts {
             self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
@@ -306,7 +306,7 @@ impl Checker {
             None => cbody,
         };
         self.givens.truncate(givens_len);
-        let cbody = match self.alt_end(mark, CBody::Expr(cbody))? {
+        let cbody = match self.alt_end_pats(mark, &mut cpats, CBody::Expr(cbody))? {
             CBody::Expr(c) => c,
             other => {
                 let mut fresh = |b: &str| self.fresh_name(b);
@@ -1776,9 +1776,9 @@ impl Checker {
             }
             let row_res = (|| -> TR<Row> {
                 let mark = self.alt_begin();
-                let pat = self.check_pat(&a.pat, scrut_ty)?;
+                let mut pat = self.check_pat(&a.pat, scrut_ty)?;
                 let body = self.rhs_body(&a.rhs, res)?;
-                let body = self.alt_end(mark, body)?;
+                let body = self.alt_end_pats(mark, std::slice::from_mut(&mut pat), body)?;
                 Ok(Row {
                     pats: vec![pat],
                     body,
@@ -1871,6 +1871,9 @@ impl Checker {
             while let Some((mark, pos)) = scopes.pop() {
                 let binds = self.alt_end_binds(mark)?;
                 if !binds.is_empty() {
+                    if let CGuard::Pat(cp, _) = &mut gs[pos - 1] {
+                        wrap_cpat_needed_binds(cp, &binds);
+                    }
                     gs.insert(pos, CGuard::Let(binds));
                 }
             }
@@ -2678,4 +2681,80 @@ fn wrap_cpat_binds(pat: &mut CPat, binds: &[(String, Core)]) {
         }
         CPat::Wild | CPat::Var(_) | CPat::Lit(_) => {}
     }
+}
+
+/// Wraps around each expression embedded in a pattern (view functions, literal tests) the
+/// evidence bindings it refers to, directly or through other bindings. An alternative's
+/// constraints are solved at its end, with the givens of all its patterns; a view instantiating a
+/// constrained argument (`run Ctx{..} (Flight f)`, `Flight` at `forall b. Monoid b => ..`) may
+/// need a dictionary that only an earlier pattern's given provides, bound there rather than in
+/// the body only.
+pub(super) fn wrap_cpat_needed_binds(pat: &mut CPat, binds: &[(String, Core)]) {
+    let wrap = |e: &mut Core| {
+        let needed = needed_binds(e, binds);
+        if !needed.is_empty() {
+            let inner = std::mem::replace(e, Core::Var(String::new()));
+            *e = wrap_let(needed, inner);
+        }
+    };
+    match pat {
+        CPat::Test(e) => wrap(e),
+        CPat::View(e, inner) => {
+            wrap(e);
+            wrap_cpat_needed_binds(inner, binds);
+        }
+        CPat::As(_, p) | CPat::Bang(p) | CPat::Lazy(p) => wrap_cpat_needed_binds(p, binds),
+        CPat::Con(_, ps) | CPat::Ordered(_, ps, _) => {
+            for p in ps {
+                wrap_cpat_needed_binds(p, binds);
+            }
+        }
+        CPat::Wild | CPat::Var(_) | CPat::Lit(_) => {}
+    }
+}
+
+/// The bindings of `binds` that `e` refers to, transitively, in their original order.
+fn needed_binds(e: &Core, binds: &[(String, Core)]) -> Vec<(String, Core)> {
+    fn names<'a>(c: &'a Core, out: &mut Vec<&'a str>) {
+        match c {
+            Core::Var(v) => out.push(v),
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                names(f, out);
+                names(a, out);
+            }
+            Core::Lam(_, b) => names(b, out),
+            Core::Let(bs, b) => {
+                for (_, r) in bs {
+                    names(r, out);
+                }
+                names(b, out);
+            }
+            Core::Case(s, _, alts) => {
+                names(s, out);
+                for a in alts {
+                    match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => names(b, out),
+                    }
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    names(a, out);
+                }
+            }
+        }
+    }
+    let mut keep = vec![false; binds.len()];
+    let mut todo: Vec<&str> = Vec::new();
+    names(e, &mut todo);
+    while let Some(v) = todo.pop() {
+        if let Some(i) = binds.iter().position(|(n, _)| n == v) {
+            if !keep[i] {
+                keep[i] = true;
+                names(&binds[i].1, &mut todo);
+            }
+        }
+    }
+    binds.iter().zip(keep).filter(|(_, k)| *k).map(|(b, _)| b.clone()).collect()
 }

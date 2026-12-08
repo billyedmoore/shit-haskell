@@ -1141,6 +1141,21 @@ impl Checker {
         Ok(if binds.is_empty() { body } else { crate::core::matcher::CBody::Where(binds, Box::new(body)) })
     }
 
+    /// Ends an alternative whose patterns are `pats`: as `alt_end`, and the expressions inside
+    /// the patterns also get the evidence bindings they refer to (see `wrap_cpat_needed_binds`).
+    pub fn alt_end_pats(
+        &mut self, mark: AltMark, pats: &mut [crate::core::matcher::CPat], body: crate::core::matcher::CBody,
+    ) -> TR<crate::core::matcher::CBody> {
+        let binds = self.alt_end_binds(mark)?;
+        if binds.is_empty() {
+            return Ok(body);
+        }
+        for p in pats {
+            expr::wrap_cpat_needed_binds(p, &binds);
+        }
+        Ok(crate::core::matcher::CBody::Where(binds, Box::new(body)))
+    }
+
     /// Ends a scope that introduced nothing: its constraints rejoin the enclosing ones, and type
     /// variables its pattern signatures bound stay in scope (a pattern guard's, for the body).
     pub fn alt_merge(&mut self, mark: AltMark) {
