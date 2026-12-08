@@ -57,6 +57,15 @@ pub struct CliArgs {
     pub install_lib: bool,
     pub non_interactive: bool,
     pub shims_dir: Option<PathBuf>,
+
+    /// `help CMD` / `CMD --help`: the command to show help for (`None` = global help).
+    pub help_topic: Option<String>,
+    /// `--dry-run`: solve and print the plan, build nothing.
+    pub dry_run: bool,
+    /// Messages about unknown flags, printed by `main` unless `-v0`.
+    pub warnings: Vec<String>,
+    /// Messages about cabal flags church accepts but ignores, printed at `-v2` and up.
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -102,6 +111,7 @@ pub fn parse_cli(argv0: &str, raw_args: Vec<String>) -> Result<CliArgs, String> 
     }
 
     let mut cmd_set = false;
+    let mut cmd_word = String::new();
     let mut i = 0usize;
     while i < raw_args.len() {
         let a = raw_args[i].as_str();
@@ -121,8 +131,16 @@ pub fn parse_cli(argv0: &str, raw_args: Vec<String>) -> Result<CliArgs, String> 
         // Handle top-level meta flags
         if !cmd_set {
             match a {
-                "--help" | "-h" | "help" => {
+                "--help" | "-h" => {
                     cli.command = CommandKind::Help;
+                    return Ok(cli);
+                }
+                "help" => {
+                    cli.command = CommandKind::Help;
+                    cli.help_topic = raw_args[i + 1..]
+                        .iter()
+                        .find(|a| !a.starts_with('-'))
+                        .cloned();
                     return Ok(cli);
                 }
                 "--version" | "-V" => {
@@ -146,6 +164,7 @@ pub fn parse_cli(argv0: &str, raw_args: Vec<String>) -> Result<CliArgs, String> 
             }
         } else if a == "--help" || a == "-h" {
             cli.command = CommandKind::Help;
+            cli.help_topic = Some(cmd_word);
             return Ok(cli);
         }
 
@@ -190,12 +209,21 @@ pub fn parse_cli(argv0: &str, raw_args: Vec<String>) -> Result<CliArgs, String> 
                     CommandKind::StoreGc
                 }
                 other => {
-                    return Err(format!(
-                        "unrecognized command `{other}`. Run `church --help` for usage."
-                    ));
+                    // `--help` anywhere after an unknown command still shows help.
+                    let wants_help = raw_args[i + 1..].iter().any(|a| a == "--help" || a == "-h");
+                    return match crate::help::find(other) {
+                        Some(_) if wants_help => {
+                            cli.command = CommandKind::Help;
+                            cli.help_topic = Some(other.to_string());
+                            Ok(cli)
+                        }
+                        Some(c) => Err(crate::help::unsupported_command(c, cli.invoked_as_cabal)),
+                        None => Err(crate::help::unknown_command(a, cli.invoked_as_cabal)),
+                    };
                 }
             };
             cmd_set = true;
+            cmd_word = a.to_string();
             i += 1;
             continue;
         }
@@ -203,6 +231,27 @@ pub fn parse_cli(argv0: &str, raw_args: Vec<String>) -> Result<CliArgs, String> 
         // Positional target argument
         cli.targets.push(a.to_string());
         i += 1;
+    }
+
+    // Like cabal, only commands that can plan without acting accept `--dry-run`; elsewhere it
+    // would be silently ignored while the command does real work (e.g. `clean` deleting files).
+    if cli.dry_run
+        && !matches!(
+            cli.command,
+            CommandKind::Help
+                | CommandKind::Build
+                | CommandKind::Run
+                | CommandKind::Test
+                | CommandKind::Bench
+                | CommandKind::Install
+                | CommandKind::Freeze
+                | CommandKind::ListBin
+        )
+    {
+        return Err(format!(
+            "unrecognised '{cmd_word}' option `--dry-run' (supported by build, run, test, bench, \
+             install, freeze and list-bin)"
+        ));
     }
 
     Ok(cli)
@@ -277,7 +326,8 @@ fn parse_flag(cli: &mut CliArgs, args: &[String], i: usize) -> Result<Option<usi
             "--reuse-cabal-packages" => {
                 cli.reuse_cabal_packages = Some(v.eq_ignore_ascii_case("true") || v == "1");
             }
-            _ => {}
+            "--dry-run" => cli.dry_run = !v.eq_ignore_ascii_case("false"),
+            _ => note_unhandled(cli, a, k),
         }
         return Ok(Some(1));
     }
@@ -377,17 +427,6 @@ fn parse_flag(cli: &mut CliArgs, args: &[String], i: usize) -> Result<Option<usi
             cli.flags.extend(parse_flag_assignments(&v));
             return Ok(Some(2));
         }
-        "--with-ghc-pkg"
-        | "--with-hsc2hs"
-        | "--with-alex"
-        | "--with-happy"
-        | "--config-file"
-        | "--http-transport"
-        | "--haddock-options"
-        | "--cabal-file" => {
-            let _ = next_val(args, i, a)?;
-            return Ok(Some(2));
-        }
         "--index-state" => {
             cli.index_state = Some(next_val(args, i, a)?);
             return Ok(Some(2));
@@ -458,7 +497,8 @@ fn parse_flag(cli: &mut CliArgs, args: &[String], i: usize) -> Result<Option<usi
             cli.reuse_cabal_packages = Some(true);
             return Ok(Some(1));
         }
-        "--minimize-conflict-set" | "--only-dependencies" | "--dependencies-only" => {
+        "--dry-run" => {
+            cli.dry_run = true;
             return Ok(Some(1));
         }
         _ => {}
@@ -485,56 +525,30 @@ fn parse_flag(cli: &mut CliArgs, args: &[String], i: usize) -> Result<Option<usi
         }
     }
 
-    // Unknown flag: ignore gracefully if `--...` so drop-in scripts with niche cabal flags don't break
+    // Unknown or ignored flag: never fatal, so drop-in scripts with niche cabal flags keep
+    // working, but say so (cabal itself would reject an unknown flag).
+    note_unhandled(cli, a, a);
+    if crate::help::IGNORED_VALUE_FLAGS.contains(&a) {
+        let _ = next_val(args, i, a)?;
+        return Ok(Some(2));
+    }
     Ok(Some(1))
 }
 
+/// Records a warning (unknown flag) or note (known cabal flag church ignores).
+fn note_unhandled(cli: &mut CliArgs, arg: &str, key: &str) {
+    use crate::help::{unknown_flag, NO_EFFECT_FLAGS, QUIET_FLAGS};
+    if NO_EFFECT_FLAGS.contains(&key) {
+        cli.warnings
+            .push(format!("Warning: `{key}` is not supported by church yet (ignored)"));
+    } else if QUIET_FLAGS.contains(&key) {
+        cli.notes.push(format!("Note: `{key}` has no effect with church (ignored)"));
+    } else {
+        cli.warnings.push(unknown_flag(arg));
+    }
+}
+
+/// Top-level help text (`church --help`).
 pub fn help_text() -> String {
-    format!(
-        r#"{tagline}
-church {ver} (drop-in cabal-install {cabal_ver} replacement for hsc — zero GHC required)
-
-USAGE:
-  church [GLOBAL-FLAGS] <COMMAND> [TARGETS] [-- ARGS...]
-  cabal  [GLOBAL-FLAGS] <COMMAND> [TARGETS] [-- ARGS...]
-
-COMMANDS (all v2-* and new-* aliases supported):
-  build [TARGETS]         Solve & build local targets and Hackage dependencies
-  run [TARGET] [-- ARGS]  Build and execute a single executable target
-  test [TARGETS]          Build and run test-suite targets
-  bench [TARGETS]         Build and run benchmark targets
-  list-bin [TARGETS]      Print absolute path(s) to built executable(s)
-  exec [--] CMD [ARGS]    Run CMD with solved GHC_ENVIRONMENT and store bin PATH
-  repl [TARGET]           Launch interactive hsc session with target packages loaded
-  install [TARGETS]       Build & install executables into --installdir (~/.hsc/bin)
-  update                  Fetch/update Hackage 01-index.tar & rebuild binary cache
-  unpack / get PKG[-VER]  Download & unpack Hackage package with revised .cabal
-  freeze                  Solve project and write cabal.project.freeze
-  info PKG[-VER]          Show Hackage versions, flags, and dependency details
-  check                   Lint .cabal file(s) in current directory
-  init                    Scaffold a minimal Haskell project (.cabal + app/Main.hs)
-  clean                   Remove dist-newstyle/ build directory
-  path                    Print resolved CHURCH store, cache, config, and bin paths
-  store gc                Clean temporary store staging files
-  --install-shims DIR     Create cabal -> church symlink in DIR
-
-KEY FLAGS:
-  -w, --with-compiler=PATH       Select hsc compiler binary (or hsc ghc shim)
-  -O0 / -O1 / -O2                Optimization level (default: -O1)
-  --hsc-backend=native|interp    hsc backend mode (default: native)
-  -j[N], --jobs[=N]              Parallel component build jobs
-  -f, --flags="FLAGS"            Package flag assignments (e.g. "+foo -bar")
-  --constraint="SPEC"            Solver version/flag constraint
-  --allow-newer[=SPEC]           Ignore upper version bounds (e.g. "base,ghc-prim")
-  --store-dir=DIR                Override content-addressed store directory
-  --builddir=DIR                 Override build directory (default: dist-newstyle)
-  --project-file=FILE            Use alternate cabal.project file
-  --reuse-cabal-packages         Read-only fallback to ~/.cabal/packages/
-  --offline                      Disable network access
-  -v[0-3]                        Verbosity level
-"#,
-        tagline = crate::config::CHURCH_TAGLINE,
-        ver = crate::config::CHURCH_VERSION,
-        cabal_ver = crate::config::CABAL_COMPAT_VERSION,
-    )
+    crate::help::global_help(false)
 }

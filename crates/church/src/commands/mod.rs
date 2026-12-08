@@ -7,7 +7,7 @@ pub mod repl;
 use crate::build::codegen::pkg_ident;
 use crate::build::graph::execute_plan;
 use crate::build::hsc_driver::write_ghc_environment_file;
-use crate::cli::{help_text, CliArgs, CommandKind};
+use crate::cli::{CliArgs, CommandKind};
 use crate::config::{
     ChurchDirs, CompilerInfo, CABAL_COMPAT_VERSION, CHURCH_TAGLINE, CHURCH_VERSION,
 };
@@ -32,7 +32,20 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
 
     match cli.command {
         CommandKind::Help => {
-            print!("{}", help_text());
+            let as_cabal = cli.invoked_as_cabal;
+            match cli.help_topic.as_deref() {
+                None => print!("{}", crate::help::global_help(as_cabal)),
+                Some(t) => match crate::help::find(t) {
+                    Some(c) => print!("{}", crate::help::command_help(c, as_cabal)),
+                    None => {
+                        return Err(format!(
+                            "{}{}",
+                            crate::help::error_prefix(as_cabal),
+                            crate::help::unknown_command(t, as_cabal)
+                        ))
+                    }
+                },
+            }
             return Ok(0);
         }
         CommandKind::Version => {
@@ -248,6 +261,14 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
     )?;
 
     if targets.is_empty() && !matches!(cli.command, CommandKind::Exec | CommandKind::Repl) {
+        if local_packages.is_empty() {
+            let p = if cli.invoked_as_cabal { "cabal" } else { "church" };
+            return Err(format!(
+                "There is no <pkgname>.cabal package file or cabal.project file. To build \
+                 packages locally you need at minimum a <pkgname>.cabal file. You can use \
+                 '{p} init' to create one."
+            ));
+        }
         return Err("no buildable targets matched (check your .cabal file or target selector)".into());
     }
 
@@ -256,6 +277,9 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
         .map(|(p, c)| (p.clone(), c.clone(), VersionRange::Any))
         .collect();
 
+    if cli.verbose > 0 && cli.command != CommandKind::ListBin {
+        eprintln!("Resolving dependencies...");
+    }
     let plan = solve_install_plan(&SolveRequest {
         local_packages: &local_packages,
         root_targets,
@@ -273,6 +297,11 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
     if cli.command == CommandKind::Freeze {
         let freeze_path = project_root.join("cabal.project.freeze");
         let text = plan.render_freeze();
+        if cli.dry_run {
+            // cabal prints the would-be freeze file and leaves the project untouched.
+            print!("{text}");
+            return Ok(0);
+        }
         std::fs::write(&freeze_path, text)
             .map_err(|e| format!("{}: {e}", freeze_path.display()))?;
         let _ = plan.write_plan_json(&dist_dir);
@@ -307,6 +336,13 @@ pub fn dispatch(cli: &CliArgs) -> Result<i32, String> {
         if !printed {
             return Err("no executable targets found".into());
         }
+        return Ok(0);
+    }
+
+    if cli.dry_run || cli.verbose > 1 {
+        print_plan_summary(&plan, &store, opt_level, cli.dry_run);
+    }
+    if cli.dry_run {
         return Ok(0);
     }
 
@@ -595,8 +631,10 @@ fn cmd_install(
         .installdir
         .clone()
         .unwrap_or_else(|| dirs.install_dir.clone());
-    std::fs::create_dir_all(&install_dir)
-        .map_err(|e| format!("{}: {e}", install_dir.display()))?;
+    if !cli.dry_run {
+        std::fs::create_dir_all(&install_dir)
+            .map_err(|e| format!("{}: {e}", install_dir.display()))?;
+    }
     let overwrite = cli.overwrite_policy.as_deref().unwrap_or("always") == "always";
     let method = cli.install_method.as_deref().unwrap_or("symlink");
 
@@ -659,6 +697,9 @@ fn cmd_install(
         return Err("no installable targets found".into());
     }
 
+    if cli.verbose > 0 {
+        eprintln!("Resolving dependencies...");
+    }
     let plan = solve_install_plan(&SolveRequest {
         local_packages,
         root_targets,
@@ -672,6 +713,13 @@ fn cmd_install(
         extra_ghc_opts: &cli.ghc_options,
         scope: SolveScope::Main,
     })?;
+
+    if cli.dry_run || cli.verbose > 1 {
+        print_plan_summary(&plan, store, opt_level, cli.dry_run);
+    }
+    if cli.dry_run {
+        return Ok(0);
+    }
 
     execute_plan(
         &plan,
@@ -728,6 +776,44 @@ fn cmd_install(
     }
 
     Ok(0)
+}
+
+/// cabal-style plan summary ("In order, the following would be built:"), on stderr.
+///
+/// Store units already in the store are skipped. Local units are always listed: whether one is
+/// up to date is only known once the build runs.
+fn print_plan_summary(plan: &crate::solver::plan::InstallPlan, store: &Store, opt_level: u8, dry_run: bool) {
+    eprintln!(
+        "Build profile: -w hsc-{}, -O{opt_level}",
+        plan.compiler.hsc_version
+    );
+    let mut lines = Vec::new();
+    for uid in &plan.order {
+        let Some(u) = plan.units.get(uid) else { continue };
+        let why = match u.style {
+            UnitStyle::PreExisting => continue,
+            UnitStyle::Store => {
+                let is_lib = matches!(u.comp, CompKey::Lib(_));
+                if (is_lib && store.has_lib_unit(&u.unit_id))
+                    || (!is_lib && store.has_exe_unit(&u.unit_id))
+                {
+                    continue;
+                }
+                "requires download & build"
+            }
+            UnitStyle::Local => "local package",
+        };
+        lines.push(format!(" - {}-{} ({}) ({why})", u.pkg_name, u.version, u.comp.cabal_name()));
+    }
+    if lines.is_empty() {
+        eprintln!("Up to date");
+        return;
+    }
+    let verb = if dry_run { "would be" } else { "will be" };
+    eprintln!("In order, the following {verb} built:");
+    for l in lines {
+        eprintln!("{l}");
+    }
 }
 
 fn install_shims(dir: &Path) -> Result<(), String> {

@@ -7,6 +7,7 @@ pub mod cli;
 pub mod commands;
 pub mod config;
 pub mod hackage;
+pub mod help;
 pub mod pkgdb;
 pub mod solver;
 pub mod store;

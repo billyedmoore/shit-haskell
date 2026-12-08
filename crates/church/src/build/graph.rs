@@ -269,12 +269,25 @@ fn build_one_unit(
     };
 
     if ctx.verbose > 0 {
-        eprintln!(
-            "Building {}-{} ({}) [{unit_idx}/{total_units}]",
-            unit.pkg_name,
-            unit.version,
-            unit.comp.cabal_name()
-        );
+        let progress = format!("[{unit_idx}/{total_units}] ");
+        if unit.style == UnitStyle::Local {
+            // cabal's wording for in-place packages: "Building library for foo-1.0.."
+            let what = match &unit.comp {
+                CompKey::Lib(None) => "library".to_string(),
+                CompKey::Lib(Some(n)) => format!("library '{n}'"),
+                CompKey::Exe(n) => format!("executable '{n}'"),
+                CompKey::Test(n) => format!("test suite '{n}'"),
+                CompKey::Bench(n) => format!("benchmark '{n}'"),
+            };
+            eprintln!("{progress}Building {what} for {}-{}..", unit.pkg_name, unit.version);
+        } else {
+            eprintln!(
+                "{progress}Building     {}-{} ({})",
+                unit.pkg_name,
+                unit.version,
+                unit.comp.cabal_name()
+            );
+        }
     }
 
     let build_type = unit

@@ -46,7 +46,18 @@ target/release/church test
 target/release/church freeze
 target/release/church install ShellCheck
 target/release/church --install-shims DIR   # symlinks DIR/cabal -> church
+target/release/church help build            # or: church build --help
+target/release/church build --dry-run       # print the plan, build nothing
 ```
+
+The command line follows cabal-install 3.16: the same command names, flags and target syntax
+(`all`, `pkg`, `./dir`, `pkg:exe:name`, `tests`, ...), with `church --help`, `church help CMD`
+and `church CMD --help` laid out like cabal's. A mistyped command gets a "Maybe you meant"
+suggestion. cabal commands church doesn't implement yet (`sdist`, `outdated`, `haddock`,
+`configure`, `list`, `fetch`, `upload`, `gen-bounds`, `target`, `user-config`) fail with a
+clear message instead of being guessed at. Unknown flags, and cabal flags church accepts but
+ignores (e.g. `--enable-profiling`, `--only-dependencies`), print a warning instead of failing,
+so existing scripts keep working; `-v0` silences them and `-v2` also lists harmless no-op flags.
 
 When invoked via a `cabal` symlink (`argv[0] == "cabal"`), `church` acts as a drop-in
 `cabal-install` replacement (`v2-*` / `new-*` aliases, `cabal.project`, `.local`, `.freeze`,
