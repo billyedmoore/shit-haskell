@@ -10234,6 +10234,11 @@ impl Gen {
                         let boxed_count = slots.len().saturating_sub(con_raw_count);
                         for &s in slots {
                             g.evict_slot(s);
+                            // The field is a new value: a bound proved for an earlier value of the
+                            // same raw slot (an enclosing case on another constructor) is stale.
+                            if s != UNUSED_SLOT {
+                                g.set_known_min(s, None);
+                            }
                         }
                         g.drop_dead(body, p);
                         for (i, s) in slots.iter().enumerate() {
