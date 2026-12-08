@@ -4960,6 +4960,9 @@ impl Gen {
         if dirty && k & RAW != 0 {
             let idx = raw_idx(k);
             self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != idx);
+            // A new value: a lower bound proved for the slot's previous value no longer holds.
+            // Producers that know a bound for the new value set it after this.
+            self.known_min.retain(|&(s, _)| s != idx);
         }
         self.cache.retain(|c| !same_cache_slot(c.slot, k) && c.reg != reg);
         self.cache.push(Cached { slot: k, reg, dirty });
@@ -5615,8 +5618,8 @@ impl Gen {
             ("ord#", _, _) => Some(0),
             _ => None,
         };
-        self.set_known_min(dest, new_min);
         self.cache_put(dest, d, true);
+        self.set_known_min(dest, new_min);
     }
 
     /// Sign- or zero-extends the low `bits` (8, 16, or 32) of `reg` in place.
