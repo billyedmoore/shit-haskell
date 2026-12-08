@@ -19,6 +19,9 @@ struct Q<'r, 'a> {
     loc: Loc,
     /// Binders are named by their source name (the renamed `x%12` is `x`).
     source_binders: bool,
+    /// The representation types of the data instances a declaration quotation declares (the
+    /// parser's `R:` data types): quoted as `DataInstD`/`NewtypeInstD` with their equations.
+    data_reps: Vec<DataDecl>,
 }
 
 fn app(f: Expr, a: Expr) -> Expr {
@@ -30,26 +33,33 @@ impl<'a> Renamer<'a> {
     pub(super) fn quote_exp(&self, e: &Expr, loc: Loc) -> RR<Expr> {
         let mut bound = HashSet::new();
         bound_in_expr(e, &mut bound);
-        let q = Q { rn: self, bound, loc, source_binders: false };
+        let q = Q { rn: self, bound, loc, source_binders: false, data_reps: Vec::new() };
         q.exp(e)
     }
 
     /// The code building a quoted type (`[t| .. |]`), of type `Quote m => m Type`.
     pub(super) fn quote_type(&self, t: &Type, loc: Loc) -> RR<Expr> {
-        Q { rn: self, bound: HashSet::new(), loc, source_binders: false }.ty(t)
+        Q { rn: self, bound: HashSet::new(), loc, source_binders: false, data_reps: Vec::new() }.ty(t)
     }
 
     /// The code building a quoted pattern (`[p| .. |]`): its variables are named as written, so
     /// that the code a splice puts around it can use them (as GHC's are).
     pub(super) fn quote_pat(&self, p: &Pat, loc: Loc) -> RR<Expr> {
-        Q { rn: self, bound: HashSet::new(), loc, source_binders: true }.pat(p)
+        Q { rn: self, bound: HashSet::new(), loc, source_binders: true, data_reps: Vec::new() }.pat(p)
     }
 
     /// The code building a quoted declaration list (`[d| .. |]`), of type `Quote m => m [Dec]`.
     pub(super) fn quote_decls(&self, ds: &[Decl], loc: Loc) -> RR<Expr> {
         let mut bound = HashSet::new();
         bound_in_decls(ds, &mut bound);
-        let q = Q { rn: self, bound, loc, source_binders: false };
+        let data_reps = ds
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Data(dd) if is_data_rep(&dd.name) => Some(dd.clone()),
+                _ => None,
+            })
+            .collect();
+        let q = Q { rn: self, bound, loc, source_binders: false, data_reps };
         let built = q.top_decs(ds)?;
         let seq = Expr::Var(QName { qual: Some("GHC.Internal.Base".into()), name: "sequence".into() }, loc);
         Ok(app(seq, q.list(built)))
@@ -350,6 +360,8 @@ impl Q<'_, '_> {
                     }
                 }
             }
+            // A data instance is quoted with its family equation (below).
+            Decl::Data(dd) if top && is_data_rep(&dd.name) && self.data_reps.iter().any(|r| r.name == dd.name) => {}
             Decl::Data(dd) if top => {
                 let cxt = self.cxt(&dd.context)?;
                 let name = self.source_name(&dd.name);
@@ -421,6 +433,22 @@ impl Q<'_, '_> {
                     out.push(app(app(app(app(self.lib("openTypeFamilyD"), self.source_name(name)), self.list(tvs)), self.lib("noSig")), self.nothing()));
                 }
             }
+            Decl::TypeInstance { name, equation, .. } if self.data_rep_of(&equation.rhs).is_some() => {
+                let dd = self.data_rep_of(&equation.rhs).unwrap();
+                let mut head = app(self.lib("conT"), self.name(name, "mkNameG_tc"));
+                for a in &equation.args {
+                    head = app(app(self.lib("appT"), head), self.ty(a)?);
+                }
+                let cxt = self.cxt(&dd.context)?;
+                let derivs = self.deriv_clauses(&dd.deriving)?;
+                if dd.newtype && dd.cons.len() == 1 {
+                    let con = self.con_decl(&dd.cons[0])?;
+                    out.push(app(app(app(app(app(app(self.lib("newtypeInstD"), cxt), self.nothing()), head), self.nothing()), con), self.list(derivs)));
+                } else {
+                    let cons = dd.cons.iter().map(|c| self.con_decl(c)).collect::<RR<Vec<_>>>()?;
+                    out.push(app(app(app(app(app(app(self.lib("dataInstD"), cxt), self.nothing()), head), self.nothing()), self.list(cons)), self.list(derivs)));
+                }
+            }
             Decl::TypeInstance { name, equation, .. } => {
                 let eqn = self.ty_syn_eqn(name, equation)?;
                 out.push(app(self.lib("tySynInstD"), eqn));
@@ -460,6 +488,17 @@ impl Q<'_, '_> {
             _ => return self.err("this declaration"),
         }
         Ok(())
+    }
+
+    /// The data instance representation type `rhs` (an `R:` type applied to its variables)
+    /// names, when the quotation declares it.
+    fn data_rep_of(&self, rhs: &Type) -> Option<&DataDecl> {
+        let mut head = rhs;
+        while let Type::App(f, _) = head {
+            head = f;
+        }
+        let Type::Con(q, _) = head else { return None };
+        self.data_reps.iter().find(|r| r.name == q.name)
     }
 
     fn cxt(&self, preds: &[Type]) -> RR<Expr> {
@@ -843,4 +882,10 @@ fn pat_binders(p: &Pat, out: &mut Vec<String>) {
         Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => pat_binders(x, out),
         _ => {}
     }
+}
+
+/// Whether a data type is a data instance's representation type (see the parser's
+/// `data_instance`).
+fn is_data_rep(name: &str) -> bool {
+    name.starts_with("R:")
 }

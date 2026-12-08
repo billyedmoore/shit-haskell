@@ -80,13 +80,25 @@ fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>) -> bool
     match e {
         // A quotation's splices are part of it.
         Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..) => true,
+        // A typed splice already taken (below).
+        Expr::App(f, code) if matches!(code.as_ref(), Expr::Splice(true, ..)) && is_typed_splice_marker(f) => true,
         Expr::Splice(typed, body, loc) => {
             let loc = *loc;
             let inner = std::mem::replace(body.as_mut(), Expr::Wild(loc));
+            let typed = *typed;
             // `$$e` with `e :: Code Q t`: its expression is `unTypeCode e`.
-            let inner = if *typed { app(th_var("GHC.Internal.TH.Syntax", "unTypeCode", loc), inner) } else { inner };
-            out.push(Splice { kind: SpliceKind::Exp, body: inner, loc, locals: locals.to_vec() });
-            *e = Expr::Var(QName::unqual(placeholder(out.len() - 1)), loc);
+            let run = if typed { app(th_var("GHC.Internal.TH.Syntax", "unTypeCode", loc), inner.clone()) } else { inner.clone() };
+            out.push(Splice { kind: SpliceKind::Exp, body: run, loc, locals: locals.to_vec() });
+            let result = Expr::Var(QName::unqual(placeholder(out.len() - 1)), loc);
+            // The result of `$$e` has the type `t` of `e :: Code Q t`, as in GHC, rather than the
+            // most general type of the expression it produced (`\x -> x * 3` for a `Code Q (Int ->
+            // Int)` must not leave its literal's type open): `asTypeOf result $$e`, where the type
+            // checker types `$$e` from `e` and gives it no code.
+            *e = if typed {
+                app(app(th_var("GHC.Internal.Base", "asTypeOf", loc), result), Expr::Splice(true, Box::new(inner), loc))
+            } else {
+                result
+            };
             true
         }
         // A quasi-quotation, as the parser leaves it: `hsc'quasiquote quoter "text"`.
@@ -116,6 +128,12 @@ fn take_one_pat(p: &mut Pat, locals: &[String], out: &mut Vec<Splice>) -> bool {
         return true;
     }
     false
+}
+
+/// Whether `f` is the `asTypeOf result` a taken typed splice leaves (see `take_one_expr`).
+fn is_typed_splice_marker(f: &Expr) -> bool {
+    let Expr::App(g, _) = f else { return false };
+    matches!(g.as_ref(), Expr::Var(q, _) if q.name == "asTypeOf" && q.qual.as_deref() == Some("%G:GHC.Internal.Base"))
 }
 
 /// The function a quasi-quotation `[q|text|]` is parsed as an application of.
@@ -1490,6 +1508,10 @@ impl Conv<'_> {
                         loc,
                     });
                 }
+                "DataInstD" | "NewtypeInstD" => {
+                    let (data, equation) = self.data_inst(k == "NewtypeInstD", &a, out.len())?;
+                    out.push(Decl::Many(vec![data, equation]));
+                }
                 "ImplicitParamBindD" => {
                     out.push(Decl::IPBind { name: self.string(&a[0])?, expr: self.exp(&a[1])?, loc });
                 }
@@ -1553,6 +1575,11 @@ impl Conv<'_> {
                 "FunD" | "ValD" | "SigD" | "DefaultSigD" | "InfixD" | "TySynInstD" | "OpenTypeFamilyD" | "DataFamilyD" | "ImplicitParamBindD" => {
                     out.extend(self.decs_of(&[d.clone()])?);
                 }
+                "DataInstD" | "NewtypeInstD" => {
+                    let (data, equation) = self.data_inst(k == "NewtypeInstD", &a, out.len())?;
+                    out.push(data);
+                    out.push(equation);
+                }
                 "DataD" | "NewtypeD" => {
                     let newtype = k == "NewtypeD";
                     let context = self.cxt(&a[0])?;
@@ -1598,7 +1625,23 @@ impl Conv<'_> {
                         Some(o) => Some(self.con(&o)?.0.to_uppercase()),
                         None => None,
                     };
-                    let decls = self.decs(&a[3])?;
+                    // Associated data instances become data types of their own beside the
+                    // instance, as the parser does; their family equations stay inside.
+                    let mut decls = Vec::new();
+                    for d in self.decs(&a[3])? {
+                        match d {
+                            Decl::Many(ds) => {
+                                for inner in ds {
+                                    if matches!(inner, Decl::Data(_)) {
+                                        out.push(inner);
+                                    } else {
+                                        decls.push(inner);
+                                    }
+                                }
+                            }
+                            other => decls.push(other),
+                        }
+                    }
                     out.push(Decl::Instance(InstDecl {
                         overlap, binders: Vec::new(), context: self.cxt(&a[1])?, head: self.ty(&a[2])?,
                         unboxed_head: false, decls, inlines: Vec::new(), loc,
@@ -1652,6 +1695,58 @@ impl Conv<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Converts `DataInstD`/`NewtypeInstD cxt bndrs head kind cons derivs` the way the parser
+    /// reads `data instance`: a data type of its own over the variables of the instance head,
+    /// plus the family equation `F t1 .. tn = R vs`. The representation type is named after
+    /// the family, the splice's place, the instance's index in its list and its first
+    /// constructor, so names stay apart and replays give the same ones.
+    fn data_inst(&self, newtype: bool, a: &[crate::interp::Cell], index: usize) -> CR<(Decl, Decl)> {
+        let loc = self.loc;
+        let context = self.cxt(&a[0])?;
+        let head = self.ty(&a[2])?;
+        let mut args = Vec::new();
+        let mut cur = head;
+        loop {
+            match cur {
+                Type::App(f, x) => {
+                    args.push(*x);
+                    cur = *f;
+                }
+                Type::Sig(inner, _) => cur = *inner,
+                _ => break,
+            }
+        }
+        args.reverse();
+        let family = match cur {
+            Type::Con(q, _) => q,
+            _ => return Err("malformed Template Haskell data instance head".into()),
+        };
+        let mut cons = Vec::new();
+        if newtype {
+            cons.extend(self.con_decls(&a[4])?);
+        } else {
+            for x in self.list(&a[4])? {
+                cons.extend(self.con_decls(&x)?);
+            }
+        }
+        let deriving = self.deriv_clauses(&a[5])?;
+        let mut vars = Vec::new();
+        for arg in &args {
+            crate::syntax::parser::type_vars_of(arg, &mut vars);
+        }
+        let tag: String = cons
+            .first()
+            .map(|c| c.name.chars().map(|ch| if ch.is_alphanumeric() { ch.to_string() } else { format!("{:x}", ch as u32) }).collect())
+            .unwrap_or_default();
+        let name = format!("R:{}{}_{}_{index}{tag}", family.name, loc.line, loc.col);
+        let tyvars = vars.iter().map(|v| TyVarBind { name: v.clone(), kind: None, inferred: false }).collect();
+        let rhs = vars.iter().fold(Type::Con(QName::unqual(name.clone()), loc), |acc, v| {
+            Type::App(Box::new(acc), Box::new(Type::Var(v.clone(), loc)))
+        });
+        let data = Decl::Data(DataDecl { newtype, context, name, tyvars, kind_sig: None, erased_kind_variables: Vec::new(), cons, deriving, loc });
+        Ok((data, Decl::TypeInstance { name: family, equation: TypeEquation { args, erased_kind_variables: Vec::new(), rhs, loc }, loc }))
     }
 
     fn cxt(&self, c: &crate::interp::Cell) -> CR<Vec<Type>> {

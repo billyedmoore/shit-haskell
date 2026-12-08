@@ -2344,7 +2344,7 @@ fn check_family_binders(
 }
 
 /// The type variables of a type, in order of first occurrence.
-fn type_vars_of(t: &Type, out: &mut Vec<String>) {
+pub(crate) fn type_vars_of(t: &Type, out: &mut Vec<String>) {
     collect_type_vars(t, out, false);
 }
 
