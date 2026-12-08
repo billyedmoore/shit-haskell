@@ -438,7 +438,7 @@ bin_struct!(DataCon { name, tycon, tag, arity, scheme, fields, newtype, strict }
 bin_struct!(Synonym { nparams, rhs });
 bin_enum!(Minimal { 0 => Method(a, b), 1 => All(a), 2 => Any(a) });
 bin_struct!(ClassInfo { name, nparams, supers, methods, defaults, default_schemes, dict_con, fundeps, minimal });
-bin_struct!(InstInfo { class, nvars, ctx, head, dict, kinds });
+bin_struct!(InstInfo { class, nvars, ctx, head, dict, kinds, var_kinds });
 bin_struct!(FamEqn { nvars, args, rhs, kinds, default });
 bin_struct!(FamilyInfo { arity, data, closed, equations, injective, assoc_params });
 
@@ -892,7 +892,7 @@ mod tests {
             let mut env = Env::default();
             env.instances.push(InstInfo {
                 class: "M.C".into(), nvars: 0, ctx: Vec::new(), head: vec![head],
-                dict: "M.dict".into(), kinds: Vec::new(),
+                dict: "M.dict".into(), kinds: Vec::new(), var_kinds: Vec::new(),
             });
             env
         };
@@ -921,7 +921,7 @@ mod tests {
         kinds.insert("M.T".into(), Kind::Star);
         env.instances.push(InstInfo {
             class: "M.C".into(), nvars: 0, ctx: Vec::new(), head: vec![Ty::con("M.T")],
-            dict: "M.dict".into(), kinds: Vec::new(),
+            dict: "M.dict".into(), kinds: Vec::new(), var_kinds: Vec::new(),
         });
 
         let d = delta(&env, &kinds, &before, Clone::clone);
@@ -985,7 +985,7 @@ mod tests {
         for dict in ["Other.a", "M.dict", "Other.b"] {
             env.instances.push(InstInfo {
                 class: "C".into(), nvars: 0, ctx: Vec::new(),
-                head: vec![Ty::con(dict)], dict: dict.into(), kinds: Vec::new(),
+                head: vec![Ty::con(dict)], dict: dict.into(), kinds: Vec::new(), var_kinds: Vec::new(),
             });
         }
         (env, kinds)
@@ -1007,7 +1007,7 @@ mod tests {
         env.instances.push(actual);
         env.instances.push(InstInfo {
             class: "C".into(), nvars: 0, ctx: Vec::new(), head: vec![Ty::con("New")],
-            dict: "Shared.new".into(), kinds: Vec::new(),
+            dict: "Shared.new".into(), kinds: Vec::new(), var_kinds: Vec::new(),
         });
         let d = delta(&env, &kinds, &s, Clone::clone);
         assert_eq!(d.values.len(), 1);

@@ -1491,7 +1491,7 @@ impl Checker {
                 }
                 let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
                 let ok = from.iter().all(|&i| self.match_ty(&inst.head[i], &zonked[i], &mut sub));
-                if ok && self.inst_ctx_kind_ok(&inst, &sub) {
+                if ok && self.inst_ctx_kind_ok(&inst, &sub) && self.inst_var_kinds_ok(&inst, &sub) {
                     matches.push((inst, sub));
                 }
             }
@@ -1499,6 +1499,7 @@ impl Checker {
             let more_general_from = |a: &InstInfo, b: &InstInfo| -> bool {
                 let mut sub: Vec<Option<Ty>> = vec![None; a.nvars as usize];
                 from.iter().all(|&i| self.match_ty(&a.head[i], &rigid(&b.head[i]), &mut sub))
+                    && self.var_kinds_at_least_as_general(a, &sub, b)
             };
             // Only improve when there is a single most-specific matching instance: if two
             // incomparable instances match (e.g. `KnownNat n => Reifies n Integer` and
@@ -1947,6 +1948,36 @@ impl Checker {
         }
     }
 
+    /// Whether the types matched to an instance's variables have the kinds it fixes for them
+    /// (`InstInfo::var_kinds`).
+    fn inst_var_kinds_ok(&self, inst: &InstInfo, sub: &[Option<Ty>]) -> bool {
+        inst.var_kinds.iter().zip(sub).all(|(k, t)| match (k, t) {
+            (Some(k), Some(t)) => self.kind_name_of(t).is_none_or(|have| super::families::same_kind(&have, k)),
+            _ => true,
+        })
+    }
+
+    /// After `a`'s head matched `b`'s (with `b`'s variables rigid as `%rigid{j}`, giving
+    /// `sub`), whether `a`'s variable kinds are no more specific than `b`'s: `ty :> sub` for
+    /// any kind is more general than `(sym :: Symbol) :> sub`, not the other way round.
+    fn var_kinds_at_least_as_general(&self, a: &InstInfo, sub: &[Option<Ty>], b: &InstInfo) -> bool {
+        a.var_kinds.iter().zip(sub).all(|(k, t)| match (k, t) {
+            (Some(k), Some(t)) => match t {
+                Ty::Con(c) if c.starts_with("%rigid") => {
+                    let j: Option<usize> = c["%rigid".len()..].parse().ok();
+                    match j.and_then(|j| b.var_kinds.get(j)) {
+                        Some(Some(kb)) => super::families::same_kind(kb, k),
+                        // b's variable has no fixed kind: a is more specific, unless b has no kinds at all.
+                        Some(None) => false,
+                        None => true,
+                    }
+                }
+                t => self.kind_name_of(t).is_none_or(|have| super::families::same_kind(&have, k)),
+            },
+            _ => true,
+        })
+    }
+
     /// Whether an instance's `KnownNat`/`KnownSymbol`/`KnownChar` context constraints are kind-
     /// compatible with the types matched to its head variables.
     fn inst_ctx_kind_ok(&self, inst: &InstInfo, sub: &[Option<Ty>]) -> bool {
@@ -2069,7 +2100,7 @@ impl Checker {
                 .iter()
                 .zip(&zonked)
                 .all(|(pat, t)| self.match_ty(pat, t, &mut sub));
-            if ok && self.inst_ctx_kind_ok(inst, &sub) {
+            if ok && self.inst_ctx_kind_ok(inst, &sub) && self.inst_var_kinds_ok(inst, &sub) {
                 matches.push((inst, sub));
             }
         }
@@ -2086,6 +2117,7 @@ impl Checker {
             // a's head matches b's (with b's variables rigid): a is at least as general as b.
             let mut sub: Vec<Option<Ty>> = vec![None; a.nvars as usize];
             a.head.iter().zip(&b.head).all(|(pa, pb)| self.match_ty(pa, &rigid(pb), &mut sub))
+                && self.var_kinds_at_least_as_general(a, &sub, b)
         };
         let best = (0..matches.len()).find(|&i| (0..matches.len()).all(|j| j == i || !more_general(matches[i].0, matches[j].0) || more_general(matches[j].0, matches[i].0)));
         if let Some(i) = best.or(if matches.is_empty() { None } else { Some(0) }) {

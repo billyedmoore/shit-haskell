@@ -144,6 +144,11 @@ pub struct InstInfo {
     /// The runtime representation each head argument's kind annotation names (`(a :: TYPE
     /// 'IntRep)` is "IntRep"): instances can differ only in these (ghc-heap's `HasHeapRep`).
     pub kinds: Vec<Option<String>>,
+    /// The kind of each variable `Gen(i)` as far as the head and context fix it (in the
+    /// `kind_name_of` notation): instances can differ only in these (generic-lens's
+    /// `HasPosition i s => HasAny i s` and `HasField f s => HasAny f s`, `i :: Nat`,
+    /// `f :: Symbol`). `None` for a variable of unknown or polymorphic kind.
+    pub var_kinds: Vec<Option<String>>,
 }
 
 /// Instances in registration order, indexed by class. Keeping the index here ensures that
@@ -242,6 +247,7 @@ mod tests {
             head: vec![Ty::con(dict)],
             dict: dict.into(),
             kinds: Vec::new(),
+            var_kinds: Vec::new(),
         }
     }
 
