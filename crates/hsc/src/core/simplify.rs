@@ -7135,11 +7135,16 @@ impl Simp<'_> {
         }
     }
 
-    /// `let bs in oneShot (\x -> e)` as `\x -> let bs in e`: the lambda runs at most once, so
-    /// the bindings' work is not repeated, and the function it is the body of takes `x` too.
+    /// `let bs in oneShot (\x -> e)` as `\x -> let bs in e` when every binding is cheap (a value,
+    /// an atom, or ok for speculation), so the function it is the body of takes `x` too. An
+    /// expensive or unknown binding stays outside: the value the `let` builds may be run more than
+    /// once (a shared IO action, an IO CAF), and moving the work inside would redo it each run.
     fn into_one_shot(&mut self, c: &mut Core) -> bool {
-        let Core::Let(_, body) = c else { return false };
+        let Core::Let(bs, body) = c else { return false };
         if one_shot_lambda(body).is_none() {
+            return false;
+        }
+        if !bs.iter().all(|(_, r)| self.is_value(r) || matches!(r, Core::Var(_) | Core::Lit(_)) || self.ok_for_spec(r)) {
             return false;
         }
         let Core::Let(bs, body) = take(c) else { unreachable!() };
