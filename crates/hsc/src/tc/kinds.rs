@@ -215,6 +215,9 @@ pub struct KindEnv {
     pub tycons: super::env::EnvMap<Kind>,
     metas: Vec<Option<Kind>>,
     bound_counter: u32,
+    /// Metas standing for user-written kind variables (`r` in `(a :: TYPE r)`): generalised,
+    /// never defaulted by `default_reps`.
+    user_metas: Vec<u32>,
 }
 
 impl KindEnv {
@@ -499,6 +502,7 @@ impl KindEnv {
     fn generalise_with_order(&mut self, k: &Kind, explicit_order: &[u32]) -> Kind {
         let keep: Vec<u32> = explicit_order
             .iter()
+            .chain(self.user_metas.iter())
             .filter_map(|&m| match self.prune(&Kind::Meta(m)) {
                 Kind::Meta(pm) => Some(pm),
                 _ => None,
@@ -1150,6 +1154,9 @@ impl Checker {
                             None => {
                                 let m = self.kinds.fresh();
                                 kvars.insert(b.name.clone(), m.clone());
+                                if let Kind::Meta(id) = m {
+                                    self.kinds.user_metas.push(id);
+                                }
                                 m
                             }
                         };
@@ -1187,6 +1194,9 @@ impl Checker {
                 }
                 let k = self.kinds.fresh();
                 kvars.insert(n.clone(), k.clone());
+                if let Kind::Meta(id) = k {
+                    self.kinds.user_metas.push(id);
+                }
                 k
             }
             Type::Con(q, _) => {

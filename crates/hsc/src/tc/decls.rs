@@ -1678,6 +1678,8 @@ impl Checker {
                         let adapt = self.instance_signature_adapter(&occ, &inst_sch, &sch, &tvs, sig_ty.loc())?;
                         adapt(self.check_method(clauses, &inst_sch, &method_key, loc, explicit_binders(sig_ty))?)
                     } else {
+                        // The key is shared by every instance of the method in this module.
+                        self.sig_kind_vars.remove(&method_key);
                         self.check_method(clauses, &sch, &method_key, loc, 0)?
                     };
                     let name = self.fresh_name("mi");
