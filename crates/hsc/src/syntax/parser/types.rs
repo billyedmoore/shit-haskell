@@ -405,6 +405,8 @@ impl Parser {
                     Tok::ConId(s) | Tok::VarId(s) if *self.peek_raw(2) == Tok::Special('`') => {
                         QName::unqual(s)
                     }
+                    // ``a `VU.As` b``: a qualified type constructor used infix.
+                    Tok::QConId(m, s) if *self.peek_raw(2) == Tok::Special('`') => QName { qual: Some(m), name: s },
                     _ => return None,
                 };
                 self.bump();

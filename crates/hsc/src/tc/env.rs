@@ -296,6 +296,8 @@ pub struct FamilyInfo {
     /// parameter position to the corresponding class parameter index (`None` for extra
     /// non-class parameters). `None` for standalone (non-associated) families.
     pub assoc_params: Option<Vec<Option<usize>>>,
+    /// For an associated family, the class it belongs to.
+    pub assoc_class: Option<String>,
 }
 
 #[derive(Clone, Default)]
