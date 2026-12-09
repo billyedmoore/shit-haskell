@@ -1061,7 +1061,27 @@ impl Checker {
         let (inner, deferred) = self.defer_under(inner, preds, &dparams);
         let (mut binds, residual) = self.solve(inner)?;
         binds.extend(deferred);
-        self.wanted.extend(residual);
+        // A wanted whose type is not known yet that one of these givens about a rigid variable
+        // might solve (`Read t0` under `Read (f a)`, `t0` fixed by a later use of the result:
+        // dependent-sum's `has'`) waits as the implication `preds => wanted`: once its type is
+        // known, the given solves it, not an instance outside (where `a` is not in scope).
+        for w in residual {
+            let local_given = w.pred.class != super::solve::QUANTIFIED_CLASS
+                && self.pred_has_metas(&w.pred)
+                && preds.iter().any(|g| {
+                    g.args.iter().any(|t| super::bind::mentions_skolem(&self.metas.zonk(t))) && self.pred_could_unify(g, &w.pred)
+                });
+            if !local_given {
+                self.wanted.push(w);
+                continue;
+            }
+            let head = Ty::apps(Ty::con(&w.pred.class), w.pred.args.clone());
+            let ev = self.fresh_name("qd");
+            let pred = Pred { class: super::solve::QUANTIFIED_CLASS.into(), args: vec![Ty::Forall(Vec::new(), preds.to_vec(), std::rc::Rc::new(head))] };
+            self.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc, origin: w.origin });
+            let applied = dparams.iter().fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
+            binds.push((w.ev, applied));
+        }
         self.givens.truncate(givens_len);
         let mut core = wrap_let(binds, ca);
         for d in dparams.into_iter().rev() {

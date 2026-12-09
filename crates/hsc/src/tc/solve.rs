@@ -1591,11 +1591,29 @@ impl Checker {
     /// the head solved with fresh rigid variables and the context as givens.
     /// Whether a wanted implication (no variables of its own) has a context with types not known
     /// yet: it is solved once they are.
+    /// So does one whose head's type is not known yet while its context might solve it (see
+    /// `check_qual_arg_body`).
     pub(super) fn quantified_waits(&self, pred: &Pred) -> bool {
         match self.metas.zonk(&pred.args[0]) {
-            Ty::Forall(ids, ctx, _) => ids.is_empty() && ctx.iter().any(|p| p.args.iter().any(|a| self.has_metas(a))),
+            Ty::Forall(ids, ctx, head) if ids.is_empty() => {
+                if ctx.iter().any(|p| p.args.iter().any(|a| self.has_metas(a))) {
+                    return true;
+                }
+                // Until the head's type is known: a given that no longer matches it may still
+                // solve part of it (`Read [t1]` needs `Read t1`).
+                let (Ty::Con(class), args) = head.split_apps() else { return false };
+                let want = Pred { class: class.clone(), args: args.into_iter().cloned().collect() };
+                self.pred_has_metas(&want) && ctx.iter().any(|g| g.class == want.class)
+            }
             _ => false,
         }
+    }
+
+    /// Whether a given might solve a wanted once the wanted's unknowns are known.
+    pub(super) fn pred_could_unify(&self, given: &Pred, want: &Pred) -> bool {
+        given.class == want.class
+            && given.args.len() == want.args.len()
+            && given.args.iter().zip(&want.args).all(|(a, b)| self.could_unify(&self.metas.zonk(a), &self.metas.zonk(b)))
     }
 
     fn solve_quantified(&mut self, pred: &Pred, loc: crate::syntax::ast::Loc) -> TR<Core> {
@@ -2229,11 +2247,7 @@ impl Checker {
     /// Whether a given of the wanted's class could become equal to it once the unknowns of
     /// both are known.
     fn given_could_match(&self, want: &Pred) -> bool {
-        self.givens.iter().any(|g| {
-            g.pred.class == want.class
-                && g.pred.args.len() == want.args.len()
-                && g.pred.args.iter().zip(&want.args).all(|(a, b)| self.could_unify(&self.metas.zonk(a), &self.metas.zonk(b)))
-        })
+        self.givens.iter().any(|g| self.pred_could_unify(&g.pred, want))
     }
 
     fn could_unify(&self, a: &Ty, b: &Ty) -> bool {
@@ -2295,6 +2309,20 @@ impl Checker {
     /// Defaulting for residual constraints on unconstrained type variables. Only applies
     /// when at least one class is numeric and a candidate type satisfies every constraint.
     /// Every defaultable variable is fixed in one pass; the rest is re-solved until stable.
+    /// The predicate defaulting sees for a wanted: an implication waiting for its head's type
+    /// (see `quantified_waits`) is seen as its head.
+    fn defaulting_view(&self, p: &Pred) -> Pred {
+        let p = self.metas_zonk_pred(p);
+        if p.class == QUANTIFIED_CLASS {
+            if let Some(Ty::Forall(ids, _, head)) = p.args.first() {
+                if let (true, (Ty::Con(class), args)) = (ids.is_empty(), head.split_apps()) {
+                    return Pred { class: class.clone(), args: args.into_iter().cloned().collect() };
+                }
+            }
+        }
+        p
+    }
+
     pub fn default_residual(&mut self, residual: Vec<Wanted>) -> TR<Vec<Wanted>> {
         let mut residual = residual;
         loop {
@@ -2303,7 +2331,7 @@ impl Checker {
             }
             let mut candidates: Vec<u32> = Vec::new();
             for w in &residual {
-                let p = self.metas_zonk_pred(&w.pred);
+                let p = self.defaulting_view(&w.pred);
                 for a in &p.args {
                     if let Ty::Meta(m) = self.metas.prune(a) {
                         if !candidates.contains(&m) {
@@ -2320,7 +2348,7 @@ impl Checker {
                 }
                 let preds_on_m: Vec<Pred> = residual
                     .iter()
-                    .map(|w| self.metas_zonk_pred(&w.pred))
+                    .map(|w| self.defaulting_view(&w.pred))
                     .filter(|p| p.args.iter().any(|a| matches!(self.metas.prune(a), Ty::Meta(x) if x == m)))
                     .collect();
                 // A variable that a coercion relates to a type is that type, as the nominal
