@@ -3656,6 +3656,8 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
             } else if let Some(ref flag) = dyn_list_flag {
                 args.push(flag.as_str());
             }
+            // Foreign exports' C stubs (maybe in a C library loaded at run time) call into the runtime.
+            args.extend_from_slice(&["-Wl,-u,hsc_fexport_call", "-Wl,--export-dynamic-symbol=hsc_fexport_call"]);
             args.extend_from_slice(&[
                 "-Wl,--gc-sections",
                 "-Wl,--as-needed",
