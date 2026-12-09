@@ -894,6 +894,13 @@ Expected: {e}
         ] {
             self.kinds.tycons.insert(prim.into(), app(type_con.clone(), con(rep)));
         }
+        // Boxed unlifted primitive types (`TVar# s a :: UnliftedType`), so they can instantiate
+        // an `UnliftedType` parameter (primitive-unlifted's `UnliftedArray_ (TVar# s a) ...`).
+        let unlifted_type = app(type_con.clone(), app(con("GHC.Types.'BoxedRep"), con("GHC.Types.'Unlifted")));
+        for (prim, arity) in UNLIFTED_PRIM_TYCONS {
+            let k = (0..*arity).rev().fold(unlifted_type.clone(), |acc, i| arr(Kind::Gen(i), acc));
+            self.kinds.tycons.insert(format!("GHC.Prim.{prim}"), k);
+        }
         // Equality, coercion, Typeable and type-level literal classes.
         let eq_kind = arr(Kind::Gen(0), arr(Kind::Gen(0), constraint.clone()));
         let heq_kind = arr(Kind::Gen(0), arr(Kind::Gen(1), constraint.clone()));
@@ -1285,3 +1292,23 @@ mod application_scope_tests {
         assert!(tc.givens.is_empty());
     }
 }
+
+/// GHC.Prim's boxed unlifted types and their arities: each has kind `.. -> UnliftedType`.
+pub(super) const UNLIFTED_PRIM_TYCONS: &[(&str, u32)] = &[
+    ("Array#", 1),
+    ("MutableArray#", 2),
+    ("SmallArray#", 1),
+    ("SmallMutableArray#", 2),
+    ("ByteArray#", 0),
+    ("MutableByteArray#", 1),
+    ("MutVar#", 2),
+    ("TVar#", 2),
+    ("MVar#", 2),
+    ("IOPort#", 2),
+    ("ThreadId#", 0),
+    ("Weak#", 1),
+    ("StableName#", 1),
+    ("Compact#", 0),
+    ("PromptTag#", 1),
+    ("StackSnapshot#", 0),
+];
