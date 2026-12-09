@@ -1130,7 +1130,7 @@ impl Checker {
     }
 
     /// Converts a kind annotation in an existing `kvars` scope (not at top-level signature).
-    fn kind_from_type_in_scope(&mut self, t: &Type, kvars: &mut HashMap<String, Kind>) -> Kind {
+    pub(super) fn kind_from_type_in_scope(&mut self, t: &Type, kvars: &mut HashMap<String, Kind>) -> Kind {
         let mut bound = Vec::new();
         let mut order = Vec::new();
         self.kind_from_type_full(t, kvars, &mut bound, false, &mut order)

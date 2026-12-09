@@ -71,14 +71,13 @@ impl Checker {
                 _ => None,
             }
         }
-        let mut out: Vec<Option<String>> = metas.iter().map(|k| name(&self.kinds.zonk(k))).collect();
         // Explicit annotations: `(arr :: a -> b) :> sub`, `forall (s :: Symbol).`.
-        fn annotated(t: &Type, tvs: &[String], out: &mut Vec<Option<String>>) {
+        fn annotated<'t>(t: &'t Type, tvs: &[String], out: &mut Vec<(usize, &'t Type)>) {
             match t {
-                Type::Sig(inner, _) => {
+                Type::Sig(inner, k) => {
                     if let Type::Var(v, _) = inner.as_ref() {
-                        if let (Some(i), Some(k)) = (tvs.iter().position(|x| x == v), super::families::annotated_kind_name(t)) {
-                            out[i] = Some(k);
+                        if let Some(i) = tvs.iter().position(|x| x == v) {
+                            out.push((i, k));
                         }
                     }
                     annotated(inner, tvs, out);
@@ -97,16 +96,45 @@ impl Checker {
                 _ => {}
             }
         }
+        let mut sigs = Vec::new();
         for b in binders {
-            if let Some(k) = &b.kind {
-                let sig = Type::Sig(Box::new(Type::Var(b.name.clone(), Loc::default())), Box::new(k.clone()));
-                annotated(&sig, tvs, &mut out);
+            if let (Some(k), Some(i)) = (&b.kind, tvs.iter().position(|x| *x == b.name)) {
+                sigs.push((i, k));
             }
         }
         for a in args {
-            annotated(a, tvs, &mut out);
+            annotated(a, tvs, &mut sigs);
         }
-        out
+        for (i, k) in sigs {
+            if i < nvars {
+                let k = self.kind_from_type_in_scope(k, &mut HashMap::new());
+                let _ = self.kinds.unify(&metas[i], &k);
+            }
+        }
+        // The arguments of a function type are types (`C (a -> b)`).
+        fn arrow_args(t: &Ty, out: &mut Vec<u32>) {
+            if let Some((x, y)) = t.as_fun() {
+                for v in [x, y] {
+                    if let Ty::Gen(i) = v {
+                        out.push(*i);
+                    }
+                }
+            }
+            if let Ty::App(f, x) = t {
+                arrow_args(f, out);
+                arrow_args(x, out);
+            }
+        }
+        let mut lifted = Vec::new();
+        head.iter().chain(ctx.iter().flat_map(|p| p.args.iter())).for_each(|t| arrow_args(t, &mut lifted));
+        for i in lifted {
+            if let Some(m) = metas.get(i as usize) {
+                if name(&self.kinds.zonk(m)).is_none() {
+                    let _ = self.kinds.unify(m, &Kind::Star);
+                }
+            }
+        }
+        metas.iter().map(|k| name(&self.kinds.zonk(k))).collect()
     }
 
     fn instance_reps(&self, head: &[Ty], kinds: &[Option<String>]) -> Vec<Option<String>> {
@@ -1372,7 +1400,7 @@ impl Checker {
         }
         // A module can be registered twice (first as a boot file, then for real): the same instance
         // keeps its dictionary name, so that what was compiled against the first still refers to it.
-        let kinds: Vec<Option<String>> = args.iter().map(|a| annotated_rep(a)).collect();
+        let kinds = head_arg_kinds(&args);
         let var_kinds = self.instance_var_kinds(&class, &head, &ctx, tvs.len(), &args, &id.binders, &tvs);
         // Unboxed tuples share the internal representation of boxed tuples. Their
         // erased types do not establish that two source instance heads are equal.
@@ -1624,7 +1652,7 @@ impl Checker {
         // instances share an erased head).
         let mut tvs: Vec<_> = id.binders.iter().map(|binder| binder.name.clone()).collect();
         let mut head_check = Vec::new();
-        let kinds: Vec<Option<String>> = args.iter().map(|a| annotated_rep(a)).collect();
+        let kinds = head_arg_kinds(&args);
         for a in &args {
             let converted = self.convert_type(a, &mut tvs)?;
             head_check.push(self.normalize(&converted));
@@ -2770,6 +2798,22 @@ enum FfiResult {
 
 /// The runtime representation or structural kind a kind annotation names (`(a :: TYPE 'IntRep)`,
 /// `(a :: Type)`, `(p :: Constraint)`, `(p :: k -> Constraint)`).
+/// `annotated_rep` of each instance head argument, except kinds annotated on a bare
+/// variable (`(s :: Name)`): `InstInfo::var_kinds` holds those, with synonyms expanded.
+fn head_arg_kinds(args: &[&Type]) -> Vec<Option<String>> {
+    args.iter()
+        .map(|a| {
+            let rep = annotated_rep(a)?;
+            let bare_var = matches!(a, Type::Sig(v, _) if matches!(v.as_ref(), Type::Var(..)));
+            if bare_var && rep.starts_with("kind:") {
+                None
+            } else {
+                Some(rep)
+            }
+        })
+        .collect()
+}
+
 fn annotated_rep(t: &Type) -> Option<String> {
     let Type::Sig(_, k) = t else { return None };
     fn last(q: &QName) -> String {

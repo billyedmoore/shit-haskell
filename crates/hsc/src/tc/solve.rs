@@ -1952,9 +1952,58 @@ impl Checker {
     /// (`InstInfo::var_kinds`).
     fn inst_var_kinds_ok(&self, inst: &InstInfo, sub: &[Option<Ty>]) -> bool {
         inst.var_kinds.iter().zip(sub).all(|(k, t)| match (k, t) {
-            (Some(k), Some(t)) => self.kind_name_of(t).is_none_or(|have| super::families::same_kind(&have, k)),
+            (Some(k), Some(t)) => self.var_kind_name(t).is_none_or(|have| super::families::same_kind(&have, k)),
             _ => true,
         })
+    }
+
+    /// The kind of a type matched to an instance variable, in `InstInfo::var_kinds` notation,
+    /// when it is certain: literals, rigid variables of known kind, and constructors whose
+    /// declared kind is known (applied to some of their arguments). `None` otherwise.
+    fn var_kind_name(&self, t: &Ty) -> Option<String> {
+        use super::kinds::Kind;
+        let t = self.metas.zonk(t);
+        let (head, args) = t.split_apps();
+        match head {
+            Ty::Skol(..) => self.kind_name_of(&t),
+            Ty::Con(c) if c.starts_with('#') => self.kind_name_of(&t),
+            Ty::Con(c) if c == super::types::ARROW => (args.len() == 2).then(|| "Type".into()),
+            // A promoted constructor of a type without parameters (`'True :: Bool`).
+            Ty::Con(c) if c.rsplit_once('.').is_some_and(|(_, occ)| occ.starts_with('\'')) => {
+                let (m, occ) = c.rsplit_once('.')?;
+                let dc = self.env.datacons.get(&format!("{m}.{}", &occ[1..]))?;
+                if self.env.tycons.get(&dc.tycon)?.arity != 0 || args.len() > dc.arity {
+                    return None;
+                }
+                Some(format!("{}{}", "->:".repeat(dc.arity - args.len()), dc.tycon))
+            }
+            Ty::Con(c) if c == super::types::LIST => match args.len() {
+                0 => Some("->:Type".into()),
+                1 => Some("Type".into()),
+                _ => None,
+            },
+            // Tuples are also constraint tuples.
+            Ty::Con(c) if c.starts_with("Builtin.(") => None,
+            Ty::Con(c) if !self.env.families.contains_key(c) && !self.env.synonyms.contains_key(c) => {
+                let mut k = self.kinds.tycons.get(c)?.clone();
+                for _ in 0..args.len() {
+                    k = match k {
+                        Kind::Arr(_, r) => (*r).clone(),
+                        _ => return None,
+                    };
+                }
+                fn name(k: &Kind) -> Option<String> {
+                    match k {
+                        Kind::Star => Some("Type".into()),
+                        Kind::Con(c) => Some(c.clone()),
+                        Kind::Arr(_, b) => Some(format!("->:{}", name(b).unwrap_or_else(|| "_".into()))),
+                        _ => None,
+                    }
+                }
+                name(&k)
+            }
+            _ => None,
+        }
     }
 
     /// After `a`'s head matched `b`'s (with `b`'s variables rigid as `%rigid{j}`, giving
@@ -1972,7 +2021,7 @@ impl Checker {
                         None => true,
                     }
                 }
-                t => self.kind_name_of(t).is_none_or(|have| super::families::same_kind(&have, k)),
+                t => self.var_kind_name(t).is_none_or(|have| super::families::same_kind(&have, k)),
             },
             _ => true,
         })
