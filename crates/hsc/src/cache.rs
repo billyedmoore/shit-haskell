@@ -747,8 +747,26 @@ pub fn zonk_delta(d: &mut EnvDelta, z: &dyn Fn(&Ty) -> Ty) -> bool {
         i.ctx.iter_mut().for_each(|p| pred(p, &mut ty));
         i.head.iter_mut().for_each(|t| ty(t));
     }
-    for (_, s) in d.values.iter_mut() {
+    // A rewrite rule's binding is never named by another module: a type left open in it (the
+    // type of a rule's variable no side fixes) does not keep the module from being saved.
+    d.values.retain_mut(|(name, s)| {
+        let mut open = false;
+        let mut rule_ty = |t: &mut Ty| {
+            *t = z(t);
+            open |= has_meta(t);
+        };
+        if name.contains(".$rule%") {
+            scheme(s, &mut rule_ty);
+            return !open;
+        }
+        true
+    });
+    let debug = std::env::var_os("HSC_DEBUG_CACHE").is_some();
+    for (name, s) in d.values.iter_mut() {
         scheme(s, &mut ty);
+        if debug && (s.preds.iter().any(|p| p.args.iter().any(has_meta)) || has_meta(&s.ty)) {
+            eprintln!("cache: {name} has an unsolved type: {s:?}");
+        }
     }
     ok
 }

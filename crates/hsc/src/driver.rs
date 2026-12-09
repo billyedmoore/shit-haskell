@@ -55,9 +55,6 @@ pub struct Driver {
     pub(crate) bind_module: HashMap<String, String>,
     /// The modules each loaded module imports (`{boot}M` for a SOURCE import).
     pub(crate) module_deps: HashMap<String, Vec<String>>,
-    /// The modules whose Core a later compilation loads again as it is now (from the module
-    /// cache): names the passes made in them (`%N` numbers) are the same then.
-    pub(crate) stable_core: HashSet<String>,
 }
 
 /// Where a module was found: its source, the flags it is compiled with, and whether it is one of
@@ -447,7 +444,6 @@ impl Driver {
             recorded_splices: HashMap::new(),
             bind_module: HashMap::new(),
             module_deps: HashMap::new(),
-            stable_core: HashSet::new(),
         }
     }
 
@@ -1203,7 +1199,6 @@ impl Driver {
                         }
                     }
                     if complete && crate::cache::save(cf, &entry) {
-                        self.stable_core.insert(module.to_string());
                     } else if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
                         eprintln!("cache: {module} not saved: unsolved type variables");
                     }
@@ -1279,7 +1274,6 @@ impl Driver {
             self.bind_module.insert(b.name.clone(), module.to_string());
         }
         self.module_deps.insert(module.to_string(), entry.deps.iter().map(|(d, _)| d.clone()).collect());
-        self.stable_core.insert(module.to_string());
         self.binds.extend(entry.binds);
         self.loaded.insert(module.to_string());
         self.sources.push((module.to_string(), path.to_path_buf(), home));
@@ -2467,12 +2461,33 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
     // are seen by every unit and kept as they are.
     let mut by_module: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut shared: Vec<usize> = Vec::new();
+    // A name bound twice (template-haskell's `Lift` instances) stands for its last binding, as
+    // it does where bindings are looked up by name.
+    let mut last: FxHashMap<&str, usize> = FxHashMap::default();
     for (i, b) in binds.iter().enumerate() {
+        last.insert(b.name.as_str(), i);
+    }
+    for (i, b) in binds.iter().enumerate() {
+        if last[b.name.as_str()] != i {
+            continue;
+        }
         match d.bind_module.get(&b.name).and_then(|m| index.get(m.as_str())) {
             Some(&m) => by_module[m].push(i),
             None => shared.push(i),
         }
     }
+    let names_digest: Vec<String> = by_module
+        .iter()
+        .map(|is| {
+            let mut ctx = [0u8; 88];
+            crate::interp::md5::init(&mut ctx);
+            for &i in is {
+                crate::interp::md5::update(&mut ctx, binds[i].name.as_bytes());
+                crate::interp::md5::update(&mut ctx, b"\0");
+            }
+            crate::interp::md5::finish(&mut ctx).iter().map(|b| format!("{b:02x}")).collect()
+        })
+        .collect();
     let mut out: Vec<TopBind> = shared.iter().map(|&i| binds[i].clone()).collect();
     let mut taken: FxHashSet<String> = out.iter().map(|b| b.name.clone()).collect();
     for (u, ms) in units.iter().enumerate() {
@@ -2491,17 +2506,22 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
         let cache_file = if is_home {
             None
         } else {
-            // Only when the Core of the unit and of what it imports is loaded again as it is
-            // now: a module compiled anew makes other local names.
-            let stable = ms.iter().chain(below[u].iter()).all(|&m| d.stable_core.contains(modules[m].0));
-            let keys: Option<Vec<&String>> =
-                if stable { ms.iter().map(|&m| d.keys.get(modules[m].0)).collect() } else { None };
+            let keys: Option<Vec<&String>> = ms.iter().map(|&m| d.keys.get(modules[m].0)).collect();
             keys.and_then(|keys| {
                 let level = if crate::core::opt_level() >= 2 { 2 } else { 1 };
                 let mut text = format!("optimised\0{level}\0{}", crate::cli::exe_env_key(std::env::vars_os()));
                 for k in keys {
                     text.push('\0');
                     text.push_str(k);
+                }
+                // And by the names of the globals of the unit and of what it imports: a module
+                // checked anew (not from the module cache, or by another compilation at the same
+                // time) makes other names, which the saved code would not find.
+                let mut below: Vec<usize> = below[u].iter().copied().collect();
+                below.sort_unstable();
+                for &m in ms.iter().chain(below.iter()) {
+                    text.push('\0');
+                    text.push_str(&names_digest[m]);
                 }
                 crate::cache::dir().map(|dir| dir.join(format!("{}.opt", md5_hex(text.as_bytes()))))
             })
@@ -2537,7 +2557,10 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
             }
         }
         let viewed = view.len();
-        crate::core::simplify::simplify_module(&mut view, external);
+        if is_home {
+            crate::core::simplify::set_function_valued(function_valued(&d.checker.env));
+        }
+        crate::core::simplify::simplify_module(&mut view, external, is_home);
         // The globals the passes made are named after the unit's first module, so that units
         // optimised apart cannot make the same name.
         let own_set: FxHashSet<&str> = own_names.iter().copied().collect();

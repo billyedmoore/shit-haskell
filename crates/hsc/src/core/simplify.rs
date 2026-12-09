@@ -242,7 +242,11 @@ pub(crate) fn is_external(name: &str) -> bool {
 /// Only the module's own bindings are rewritten; on return `binds` holds them and the globals
 /// the passes made for them, and no external binding. Every pass keeps the meaning of each
 /// global, so the code of the other modules, optimised on its own, still agrees with these.
-pub fn simplify_module(binds: &mut Vec<TopBind>, external: HashSet<String>) {
+///
+/// `whole_program`: the own bindings are all of a program's (no other code calls them), so the
+/// passes that change a function by what all its callers do run too; they leave the external
+/// bindings alone (taken as called from elsewhere).
+pub fn simplify_module(binds: &mut Vec<TopBind>, external: HashSet<String>, whole_program: bool) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -255,7 +259,7 @@ pub fn simplify_module(binds: &mut Vec<TopBind>, external: HashSet<String>) {
     super::opt::base_sized_prims(binds);
     super::opt::specialise_literals(binds);
     super::opt::resolve_known_methods(binds);
-    simplify_with_mode(binds, false);
+    simplify_with_mode(binds, whole_program);
     binds.retain(|b| !is_external(&b.name));
 }
 
@@ -1575,7 +1579,7 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
         let mut local = 0usize;
         let mut local_changed = HashSet::default();
         for (idx, b) in binds.iter_mut().enumerate() {
-            if r > run && idx < prev_len && !last_changed.contains(&b.name) {
+            if (r > run && idx < prev_len && !last_changed.contains(&b.name)) || is_external(&b.name) {
                 continue;
             }
             let n = specialise_local_dict_funs(&mut b.body, &globals, &arity);
@@ -2199,7 +2203,7 @@ fn specialise_dict_args(
     };
     let mut visited = HashSet::default();
     while let Some(i) = work.pop() {
-        if is_rule_binding(&binds[i].name) || !visited.insert(i) {
+        if is_rule_binding(&binds[i].name) || is_external(&binds[i].name) || !visited.insert(i) {
             continue;
         }
         let name = binds[i].name.clone();
@@ -2448,7 +2452,7 @@ fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
     let env = Env { globals: &globals, bottoms: &bottoms, arity: &arity };
     let mut out = Vec::new();
     for b in binds.iter_mut() {
-        if is_rule_binding(&b.name) {
+        if is_rule_binding(&b.name) || is_external(&b.name) {
             continue;
         }
         let mut n = 0;
@@ -2613,7 +2617,7 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
     let mut dedup: HashMap<String, String> = HashMap::default();
     let mut out = Vec::new();
     for b in binds.iter_mut() {
-        if is_rule_binding(&b.name) {
+        if is_rule_binding(&b.name) || is_external(&b.name) {
             continue;
         }
         let mut n = 0usize;
@@ -10614,6 +10618,8 @@ fn is_external_entry(name: &str) -> bool {
         || name == "GHC.Internal.Base.thenIO"
         || name == "GHC.Internal.Exception.Type.displayException"
         || crate::native::RTS_GLOBALS.contains(&name)
+        // Another module's binding is called from code not seen here (`simplify_module`).
+        || is_external(name)
 }
 
 /// Whole-program caller-strict product-result analysis.
@@ -14132,14 +14138,14 @@ mod rule_tests {
             fun("Main.go", &["n"], app(v("Lib.twice"), vec![v("Lib.inc"), v("n")])),
         ];
         let external: HashSet<String> = ["Lib.inc", "Lib.twice"].into_iter().map(String::from).collect();
-        simplify_module(&mut binds, external);
+        simplify_module(&mut binds, external, false);
         assert!(binds.iter().all(|b| !b.name.starts_with("Lib.")), "external bindings are dropped: {binds:?}");
         let go = binds.iter().find(|b| b.name == "Main.go").expect("own binding kept");
         let (_, body) = params(&go.body);
         assert!(!mentions(body, "Lib.twice") && !mentions(body, "Lib.inc"), "external templates inline: {body:?}");
         // The external binding itself is never rewritten (it is optimised in its own module).
         let mut alone = vec![external_inc.clone(), fun("Main.k", &["z"], app(v("Lib.inc"), vec![v("z")]))];
-        simplify_module(&mut alone, ["Lib.inc".to_string()].into_iter().collect());
+        simplify_module(&mut alone, ["Lib.inc".to_string()].into_iter().collect(), true);
         assert!(!is_external("Lib.inc"), "the scope ends with the call");
         assert_eq!(alone.len(), 1);
     }
