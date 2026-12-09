@@ -81,9 +81,18 @@ impl Checker {
                     head = f;
                 }
                 args.reverse();
+                // A variable head is met first: quantified variables are ordered left to right
+                // (`requiringDict :: (c a => r) -> ..` takes `@c` first, barbies' `bpureC`).
+                let var_head = match head {
+                    Type::Var(..) => Some(self.convert_type(head, tvs)?),
+                    _ => None,
+                };
                 let mut arg_tys = Vec::with_capacity(args.len());
                 for a in args {
                     arg_tys.push(self.convert_type(a, tvs)?);
+                }
+                if let Some(h) = var_head {
+                    return Ok(Ty::apps(h, arg_tys));
                 }
                 match head {
                     // GHC's arrow `FUN m a b` is the built-in arrow: its multiplicity is dropped.

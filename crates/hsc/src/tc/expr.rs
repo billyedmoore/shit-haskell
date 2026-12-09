@@ -597,7 +597,9 @@ impl Checker {
                     msg: format!("Variable not in scope: {}", display_qname_tc(q)),
                 })?;
                 let explicit = tys.iter().map(|t| self.visible_type_argument(t)).collect::<TR<Vec<_>>>()?;
-                let available = scheme.visible.len();
+                // A rank-N variable (a lambda-bound `k :: forall s. ...`) takes the rest at its
+                // inner `forall`s, instantiated at the use.
+                let available = scheme.visible.len() + self.inner_forall_arity(&scheme.ty);
                 if let Some(extra) = tys.get(available) {
                     let occ = super::types::unqualify(&key);
                     let binders: Vec<_> = (0..scheme.nvars).map(|i| {
@@ -1117,6 +1119,23 @@ impl Checker {
         (now, binds)
     }
 
+    /// The number of variables of the `forall`s a (rank-N) type has after its outer
+    /// quantifiers and contexts, which visible type application may instantiate.
+    fn inner_forall_arity(&self, ty: &Ty) -> usize {
+        let mut n = 0;
+        let mut cur = self.metas.prune(ty);
+        loop {
+            match cur {
+                Ty::Qual(_, body) => cur = self.metas.prune(&body),
+                Ty::Forall(ids, _, body) => {
+                    n += ids.len();
+                    cur = self.metas.prune(&body);
+                }
+                _ => return n,
+            }
+        }
+    }
+
     pub fn inst_var_explicit(&mut self, name: &str, scheme: &Scheme, loc: Loc, explicit: &[Ty]) -> (Core, Ty) {
         self.inst_var_with_origin(name, scheme, loc, explicit, super::WantedOrigin::UseOf(name.to_string()))
     }
@@ -1133,6 +1152,7 @@ impl Checker {
         for (&index, ty) in scheme.visible.iter().zip(explicit) {
             args[index as usize] = ty.clone();
         }
+        let mut inner_explicit = explicit.get(scheme.visible.len()..).unwrap_or(&[]);
         let ty = subst_gen(&scheme.ty, &args);
         // `coerce :: a -> b` (a primitive, its `Coercible a b` not checked): the two types are
         // kept to resolve a variable otherwise ambiguous (see `coercible_partner`).
@@ -1167,7 +1187,10 @@ impl Checker {
                 }
                 Ty::Forall(ids, ps, body) => {
                     // A polymorphic variable: instantiated at every use.
-                    let args = self.metas.instantiate_bound(&ids, self.level);
+                    let mut args = self.metas.instantiate_bound(&ids, self.level);
+                    let n = inner_explicit.len().min(args.len());
+                    args[..n].clone_from_slice(&inner_explicit[..n]);
+                    inner_explicit = &inner_explicit[n..];
                     let ps: Vec<Pred> = ps.iter().map(|p| super::types::subst_bound_pred(p, &ids, &args)).collect();
                     core = self.apply_dicts_with_origin(core, ps, loc, &origin);
                     ty = super::types::subst_bound(&body, &ids, &args);
