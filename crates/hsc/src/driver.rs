@@ -2892,7 +2892,8 @@ pub fn compile_c_sources(sources: &[(PathBuf, Vec<String>)], dir: &Path) -> Resu
         }
         let deps = dir.join(format!("c{i}.d"));
         let mut cmd = std::process::Command::new("gcc");
-        cmd.args(&args).arg(src).arg("-o").arg(&obj);
+        // The options as before: the source and output after the first four, then the rest.
+        cmd.args(&args[..4]).arg(src).arg("-o").arg(&obj).args(&args[4..]);
         if cache.is_some() {
             cmd.arg("-MD").arg("-MF").arg(&deps);
         }
