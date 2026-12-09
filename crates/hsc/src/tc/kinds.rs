@@ -633,6 +633,11 @@ type TyVars = HashMap<String, Kind>;
 type LocalCons<'a> = HashMap<String, (&'a DataDecl, &'a ConDecl)>;
 
 fn is_wired_in_kind(full: &str) -> bool {
+    if let Some(prim) = full.strip_prefix("GHC.Prim.") {
+        if super::UNLIFTED_PRIM_TYCONS.iter().any(|(n, _)| *n == prim) {
+            return true;
+        }
+    }
     matches!(
         full,
         "Builtin.()"
