@@ -123,6 +123,9 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
         m.global_vec = gvec;
     }
     m.rts_raw = (t.rts, t.nrts as usize);
+    // C code may call back in (`hsc_fexport_call`) while this thread runs a C function.
+    PROGRAM_MACHINE.store(&mut *m as *mut Machine, std::sync::atomic::Ordering::Relaxed);
+    ON_MACHINE_THREAD.with(|c| c.set(true));
     m.cafs = super::caf::Cafs::new(super::caf::Raw {
         pool: t.caf_pool,
         sets: t.caf_sets,
@@ -224,6 +227,74 @@ pub extern "C" fn hsc_native_main(table: *const NativeTable) -> i32 {
             }
         }
     }
+}
+
+/// The program's machine, for C code calling a foreign export.
+static PROGRAM_MACHINE: std::sync::atomic::AtomicPtr<Machine> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+thread_local! {
+    /// Whether this OS thread runs the program's Haskell threads (its green threads all do).
+    static ON_MACHINE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A foreign export called from C (the stubs of `crate::ccall::export_stubs`): runs the export's
+/// binding `name` on the C arguments, the integer and pointer ones in `ints` and the floating-point
+/// ones in `floats` (in order), and answers the C result's bits (a `double`'s for d and f).
+///
+/// # Safety
+/// `name` is a NUL-terminated export binding name, and `ints`/`floats` hold its arguments.
+#[no_mangle]
+pub unsafe extern "C" fn hsc_fexport_call(name: *const std::ffi::c_char, ints: *const u64, floats: *const f64) -> u64 {
+    let name = std::ffi::CStr::from_ptr(name).to_str().unwrap_or("");
+    let fail = |why: &str| -> ! {
+        eprintln!("hsc runtime: foreign export {}: {why}", crate::core::foreign_export(name).map_or(name, |e| e.3));
+        std::process::exit(1)
+    };
+    let mp = PROGRAM_MACHINE.load(std::sync::atomic::Ordering::Relaxed);
+    if mp.is_null() || !ON_MACHINE_THREAD.with(|c| c.get()) {
+        fail("called from a thread the runtime does not run (not supported)");
+    }
+    let m = &mut *mp;
+    let Some((args, ret, io, _)) = crate::core::foreign_export(name) else { fail("not an export") };
+    let Some(f) = m.rts_global(name) else { fail("not in the program") };
+    // The argument boxes are made without a collection between them (none holds the others).
+    m.reserve(4 * args.len() + 8);
+    let mut vals: Vec<Word> = Vec::with_capacity(args.len() + 1);
+    let (mut ni, mut nf) = (0usize, 0usize);
+    for a in args.chars() {
+        let v = match a {
+            'd' | 'f' => {
+                nf += 1;
+                super::prims_num::double_value(m, *floats.add(nf - 1))
+            }
+            'p' => {
+                ni += 1;
+                super::prims_ffi::address_value(m, *ints.add(ni - 1))
+            }
+            _ => {
+                ni += 1;
+                super::prims::int_value(m, *ints.add(ni - 1) as i64)
+            }
+        };
+        vals.push(v);
+    }
+    if io {
+        // The state token.
+        vals.push(0);
+    }
+    let result = if vals.is_empty() { m.force(f) } else { m.apply_nested(f, &vals).and_then(|r| m.force(r)) };
+    let Some(mut r) = result else { fail("uncaught exception") };
+    if io {
+        let v = m.heap_get(r, 2);
+        r = match m.force(v) {
+            Some(v) => v,
+            None => fail("uncaught exception"),
+        };
+    }
+    if ret == 'v' {
+        return 0;
+    }
+    super::prims_ffi::c_word(m, r, ret).unwrap_or_else(|| fail("uncaught exception"))
 }
 
 impl Machine {
@@ -711,7 +782,8 @@ impl Machine {
         self.stack_store(a + 16, outer_top);
         let n = args.len();
         let base = a - 8 * n as Word;
-        for (i, v) in args.iter().enumerate() {
+        // The first argument highest (NATIVE.md).
+        for (i, v) in args.iter().rev().enumerate() {
             self.stack_store(base + 8 * i as Word, *v);
         }
         self.sp = base;

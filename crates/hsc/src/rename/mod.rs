@@ -1773,14 +1773,26 @@ impl<'a> Renamer<'a> {
                 name,
                 ty,
                 loc,
-            } => Decl::Foreign {
-                import,
-                prim,
-                entity,
-                name,
-                ty: self.ty(ty)?,
-                loc,
-            },
+            } => {
+                // A foreign export names a variable in scope: it becomes its global name.
+                let name = if import {
+                    name
+                } else {
+                    let q = self.value_ref(&QName::unqual(name), loc, false)?;
+                    match q.qual {
+                        Some(m) => format!("{m}.{}", q.name),
+                        None => q.name,
+                    }
+                };
+                Decl::Foreign {
+                    import,
+                    prim,
+                    entity,
+                    name,
+                    ty: self.ty(ty)?,
+                    loc,
+                }
+            }
             Decl::KindSig { name, kind, loc } => {
                 if self.in_quote == 0 && !self.own.iter().any(|e| !e.kind.is_value() && e.occ() == name) {
                     return Err(RnError {

@@ -2150,6 +2150,7 @@ fn specialise_dict_args(
     let entry = [super::MAIN_ENTRY, "Main.main"].into_iter().find_map(|name| index.get(name).copied());
     let mut work: Vec<usize> = if let Some(entry) = entry {
         crate::native::RTS_GLOBALS.iter().filter_map(|name| index.get(*name).copied())
+            .chain(binds.iter().enumerate().filter(|(_, b)| super::foreign_export(&b.name).is_some()).map(|(i, _)| i))
             .chain(std::iter::once(entry)).collect()
     } else {
         (0..binds.len()).collect()
@@ -10568,6 +10569,7 @@ fn is_external_entry(name: &str) -> bool {
         || name == "GHC.Internal.Base.thenIO"
         || name == "GHC.Internal.Exception.Type.displayException"
         || crate::native::RTS_GLOBALS.contains(&name)
+        || crate::core::foreign_export(name).is_some()
 }
 
 /// Whole-program caller-strict product-result analysis.

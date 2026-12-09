@@ -209,6 +209,58 @@ pub fn capi_stubs(prims: &[String]) -> Option<String> {
     Some(out)
 }
 
+/// The C functions of a program's foreign exports (their bindings' names, see
+/// `crate::core::foreign_export`): each packs its arguments and calls the runtime's
+/// `hsc_fexport_call`, which runs the binding. None when there are none.
+pub fn export_stubs(names: &[&str]) -> Option<String> {
+    let mut out = String::from(
+        "#include <stdint.h>\n#include <string.h>\n\
+         extern uint64_t hsc_fexport_call(const char *name, const uint64_t *ints, const double *floats);\n",
+    );
+    let mut seen: Vec<&str> = Vec::new();
+    for name in names {
+        let Some((args, ret, _, sym)) = crate::core::foreign_export(name) else { continue };
+        if seen.contains(&sym) {
+            continue;
+        }
+        seen.push(sym);
+        let params: Vec<String> = args.chars().enumerate().map(|(i, a)| format!("{} a{i}", c_type(a))).collect();
+        let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+        let (mut body, mut ni, mut nf) = (String::new(), 0usize, 0usize);
+        for (i, a) in args.chars().enumerate() {
+            match a {
+                'd' | 'f' => {
+                    body.push_str(&format!(" fl[{nf}] = (double)a{i};"));
+                    nf += 1;
+                }
+                'p' => {
+                    body.push_str(&format!(" in[{ni}] = (uint64_t)(uintptr_t)a{i};"));
+                    ni += 1;
+                }
+                // Signed values are sign-extended, unsigned ones zero-extended.
+                _ => {
+                    body.push_str(&format!(" in[{ni}] = (uint64_t)(int64_t)a{i};"));
+                    ni += 1;
+                }
+            }
+        }
+        let call = format!("hsc_fexport_call(\"{}\", in, fl)", name.replace('\\', "\\\\").replace('"', "\\\""));
+        let tail = match ret {
+            'v' => format!(" (void){call};"),
+            'd' | 'f' => format!(" uint64_t r = {call}; double d; memcpy(&d, &r, 8); return ({})d;", c_type(ret)),
+            'p' => format!(" return (void *)(uintptr_t){call};"),
+            _ => format!(" return ({}){call};", c_type(ret)),
+        };
+        out.push_str(&format!(
+            "{} {sym}({params}) {{ uint64_t in[{}]; double fl[{}];{body}{tail} }}\n",
+            c_type(ret),
+            ni.max(1),
+            nf.max(1)
+        ));
+    }
+    (!seen.is_empty()).then_some(out)
+}
+
 /// The address of a C symbol in the running program, if it has one.
 pub fn lookup(sym: &str) -> Option<*mut c_void> {
     // The RTS's own C functions, defined here.
