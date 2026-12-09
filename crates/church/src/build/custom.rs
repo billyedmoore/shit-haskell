@@ -179,67 +179,82 @@ pub fn build_custom_unit(
     let is_lib = matches!(unit.comp, CompKey::Lib(_));
 
     // 4. Run `./Setup configure`
-    let mut cfg_cmd = Command::new(&setup_bin);
-    cfg_cmd
-        .arg("configure")
-        .arg(format!("--builddir={}", dist_setup.display()))
-        .arg(format!("--prefix={}", prefix.display()))
-        .arg(format!("--libdir={}", prefix.join("lib").display()))
-        .arg("--libsubdir=")
-        .arg(format!("--datadir={}", prefix.join("share").display()))
-        .arg("--datasubdir=")
-        .arg(format!("--with-ghc={}", shims_dir.join("ghc").display()))
-        .arg(format!(
-            "--with-ghc-pkg={}",
-            shims_dir.join("ghc-pkg").display()
-        ))
-        .arg(format!(
-            "--with-hsc2hs={}",
-            shims_dir.join("hsc2hs").display()
-        ))
-        .arg("--package-db=clear")
-        .arg("--package-db=global")
-        .env("PATH", &setup_path_env)
-        .current_dir(pkg_dir);
+    let configure_cmd = |enable_tests: bool, enable_benches: bool| -> Command {
+        let mut cfg_cmd = Command::new(&setup_bin);
+        cfg_cmd
+            .arg("configure")
+            .arg(format!("--builddir={}", dist_setup.display()))
+            .arg(format!("--prefix={}", prefix.display()))
+            .arg(format!("--libdir={}", prefix.join("lib").display()))
+            .arg("--libsubdir=")
+            .arg(format!("--datadir={}", prefix.join("share").display()))
+            .arg("--datasubdir=")
+            .arg(format!("--with-ghc={}", shims_dir.join("ghc").display()))
+            .arg(format!(
+                "--with-ghc-pkg={}",
+                shims_dir.join("ghc-pkg").display()
+            ))
+            .arg(format!(
+                "--with-hsc2hs={}",
+                shims_dir.join("hsc2hs").display()
+            ))
+            .arg("--package-db=clear")
+            .arg("--package-db=global")
+            .env("PATH", &setup_path_env)
+            .current_dir(pkg_dir);
 
-    for db in &ctx.project.extra_package_dbs {
-        if db.exists() {
-            cfg_cmd.arg(format!("--package-db={}", db.display()));
+        for db in &ctx.project.extra_package_dbs {
+            if db.exists() {
+                cfg_cmd.arg(format!("--package-db={}", db.display()));
+            }
         }
-    }
-    cfg_cmd.arg(format!("--package-db={}", ctx.store.package_db.display()));
-    if ctx.local_pkg_db.is_dir() {
-        cfg_cmd.arg(format!("--package-db={}", ctx.local_pkg_db.display()));
-    }
-    cfg_cmd.arg(format!("--ipid={}", unit.unit_id));
-    if matches!(unit.comp, CompKey::Test(_)) {
-        cfg_cmd.arg("--enable-tests");
-    }
-    if matches!(unit.comp, CompKey::Bench(_)) {
-        cfg_cmd.arg("--enable-benchmarks");
-    }
-    if !unit.flags.is_empty() {
-        let fl: Vec<String> = unit
-            .flags
-            .iter()
-            .map(|(k, &v)| format!("{}{k}", if v { "" } else { "-" }))
-            .collect();
-        cfg_cmd.arg(format!("--flags={}", fl.join(" ")));
-    }
-    for dep_uid in &unit.depends {
-        if let Some(du) = ctx.plan.units.get(dep_uid) {
-            match &du.comp {
-                CompKey::Lib(Some(sub)) => {
-                    cfg_cmd.arg(format!("--dependency={}:{sub}={dep_uid}", du.pkg_name));
-                }
-                _ => {
-                    cfg_cmd.arg(format!("--dependency={}={dep_uid}", du.pkg_name));
+        cfg_cmd.arg(format!("--package-db={}", ctx.store.package_db.display()));
+        if ctx.local_pkg_db.is_dir() {
+            cfg_cmd.arg(format!("--package-db={}", ctx.local_pkg_db.display()));
+        }
+        cfg_cmd.arg(format!("--ipid={}", unit.unit_id));
+        if enable_tests {
+            cfg_cmd.arg("--enable-tests");
+        }
+        if enable_benches {
+            cfg_cmd.arg("--enable-benchmarks");
+        }
+        if !unit.flags.is_empty() {
+            let fl: Vec<String> = unit
+                .flags
+                .iter()
+                .map(|(k, &v)| format!("{}{k}", if v { "" } else { "-" }))
+                .collect();
+            cfg_cmd.arg(format!("--flags={}", fl.join(" ")));
+        }
+        for dep_uid in &unit.depends {
+            if let Some(du) = ctx.plan.units.get(dep_uid) {
+                match &du.comp {
+                    CompKey::Lib(Some(sub)) => {
+                        cfg_cmd.arg(format!("--dependency={}:{sub}={dep_uid}", du.pkg_name));
+                    }
+                    _ => {
+                        cfg_cmd.arg(format!("--dependency={}={dep_uid}", du.pkg_name));
+                    }
                 }
             }
         }
+        cfg_cmd
+    };
+    let attempts = configure_attempts(
+        unit.style == UnitStyle::Local,
+        &unit.comp,
+        !gpd.test_suites.is_empty(),
+        !gpd.benchmarks.is_empty(),
+    );
+    let mut configured = Err(String::new());
+    for (tests, benches) in attempts {
+        configured = run_setup_step(&mut configure_cmd(tests, benches), "configure", &unit.pkg_name);
+        if configured.is_ok() {
+            break;
+        }
     }
-
-    run_setup_step(&mut cfg_cmd, "configure", &unit.pkg_name)?;
+    configured?;
 
     // 5. Run `./Setup build` (targeting the specific component)
     let mut bld_cmd = Command::new(&setup_bin);
@@ -368,6 +383,21 @@ pub fn build_custom_unit(
     Ok(true)
 }
 
+/// The `(--enable-tests, --enable-benchmarks)` choices to configure a Custom package with, in
+/// order. A Custom package is configured once for all its components, and cabal-install enables a
+/// local package's test suites and benchmarks whenever the solver can, so its Setup sees them
+/// enabled even when building another component (process-tests' build hook only builds inside
+/// `withTestLBI`). Try that first, then only the stanza being built.
+pub fn configure_attempts(local: bool, comp: &CompKey, has_tests: bool, has_benches: bool) -> Vec<(bool, bool)> {
+    let wanted = (matches!(comp, CompKey::Test(_)), matches!(comp, CompKey::Bench(_)));
+    let all = (wanted.0 || (local && has_tests), wanted.1 || (local && has_benches));
+    if all == wanted {
+        vec![wanted]
+    } else {
+        vec![all, wanted]
+    }
+}
+
 fn run_setup_step(cmd: &mut Command, step: &str, pkg: &str) -> Result<(), String> {
     let out = cmd
         .output()
@@ -396,4 +426,19 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::configure_attempts;
+    use crate::solver::provider::CompKey;
+
+    #[test]
+    fn custom_local_packages_configure_with_their_stanzas_first() {
+        let exe = CompKey::Exe("cli-child".into());
+        assert_eq!(configure_attempts(true, &exe, true, false), vec![(true, false), (false, false)]);
+        assert_eq!(configure_attempts(false, &exe, true, true), vec![(false, false)]);
+        assert_eq!(configure_attempts(true, &CompKey::Test("t".into()), true, false), vec![(true, false)]);
+        assert_eq!(configure_attempts(true, &CompKey::Lib(None), false, false), vec![(false, false)]);
+    }
 }
