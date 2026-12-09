@@ -1,4 +1,4 @@
-{-# LANGUAGE MagicHash, UnboxedTuples, NoImplicitPrelude #-}
+{-# LANGUAGE MagicHash, UnboxedTuples, UnboxedSums, BangPatterns, NoImplicitPrelude #-}
 -- A boxed view of the native bignum behind Integer and Natural, and its word access.
 module GHC.Num.BigNat
   ( BigNat(..), BigNat#, bigNatIndex#, bigNatSize#, bigNatSize, gcdInt, gcdWord
@@ -14,12 +14,28 @@ module GHC.Num.BigNat
   , bigNatQuotWord#, bigNatRemWord#, bigNatSetBit#, bigNatTestBit#, bigNatShiftL#, bigNatShiftR#
   , bigNatSizeInBase#, bigNatSizeInBase, bigNatSqr, bigNatSub, bigNatSubWord#, bigNatToAddr#
   , bigNatToInt#, bigNatToMutableByteArray#
+  , bigNatAddWord, bigNatAndInt#, bigNatAndNot, bigNatAndNotWord#, bigNatAndWord#, bigNatBit
+  , bigNatCheck, bigNatCompareWord, bigNatCtz, bigNatCtz#, bigNatCtzWord, bigNatCtzWord#
+  , bigNatEncodeDouble#, bigNatFromAbsInt#, bigNatFromAddrBE#, bigNatFromAddrLE#
+  , bigNatFromByteArrayBE#, bigNatFromByteArrayLE#, bigNatFromWord64#, bigNatFromWordList
+  , bigNatFromWordList#, bigNatFromWordListUnsafe
+  , bigNatGtWord, bigNatIndex, bigNatIsOne, bigNatIsOne#, bigNatIsPowerOf2#, bigNatIsTwo
+  , bigNatIsTwo#, bigNatLcm, bigNatLcmWord#, bigNatLcmWordWord#
+  , bigNatLeWord, bigNatLeWord#, bigNatLog2, bigNatLog2#, bigNatLogBase, bigNatLogBase#
+  , bigNatLogBaseWord, bigNatLogBaseWord#, bigNatMulWord, bigNatOrWord#, bigNatPopCount, bigNatPowMod, bigNatPowModWord#, bigNatQuotWord
+  , bigNatRemWord, bigNatShiftL, bigNatShiftR, bigNatShiftRNeg#, bigNatSubUnsafe
+  , bigNatSubWordUnsafe, bigNatSubWordUnsafe#, bigNatTestBit, bigNatToAddr, bigNatToAddrBE#
+  , bigNatToAddrLE#, bigNatToInt, bigNatToMutableByteArrayBE#, bigNatToMutableByteArrayLE#
+  , bigNatToWord64#, bigNatToWordList, bigNatToWordMaybe#, bigNatXorWord#, gcdInt#, gcdWord#
+  , powModWord#, raiseDivZero_BigNat
   ) where
 
 import GHC.Prim
 import GHC.Types
 import GHC.Classes
 import GHC.Num.Integer
+import GHC.Num.Primitives (wordFromAbsInt#, raiseDivZero_Word#, unexpectedValue_Word#)
+import GHC.Prim.Exception (raiseDivZero)
 
 data BigNat = BN# { unBigNat :: BigNat# }
 
@@ -38,11 +54,17 @@ foreign import prim "bigNatSize" bigNatSize# :: BigNat# -> Int#
 bigNatSize :: BigNat# -> Word
 bigNatSize b = W# (int2Word# (bigNatSize# b))
 
-gcdInt :: Int# -> Int# -> Int#
-gcdInt a b = integerToInt# (integerGcd (integerFromInt# a) (integerFromInt# b))
+gcdInt# :: Int# -> Int# -> Int#
+gcdInt# a b = integerToInt# (integerGcd (integerFromInt# a) (integerFromInt# b))
 
-gcdWord :: Word# -> Word# -> Word#
-gcdWord a b = integerToWord# (integerGcd (integerFromWord# a) (integerFromWord# b))
+gcdInt :: Int -> Int -> Int
+gcdInt (I# a) (I# b) = I# (gcdInt# a b)
+
+gcdWord# :: Word# -> Word# -> Word#
+gcdWord# a b = integerToWord# (integerGcd (integerFromWord# a) (integerFromWord# b))
+
+gcdWord :: Word -> Word -> Word
+gcdWord (W# a) (W# b) = W# (gcdWord# a b)
 
 -- ----- GHC's BigNat API, through the integer primitives (a BigNat# is a magnitude's limbs) -----
 
@@ -236,3 +258,249 @@ bigNatToInt# a = integerToInt# (toI a)
 
 bigNatToMutableByteArray# :: BigNat# -> MutableByteArray# s -> Word# -> Int# -> State# s -> (# State# s, Word# #)
 bigNatToMutableByteArray# a = integerToMutableByteArray# (toI a)
+
+
+-- ----- the rest of GHC 9.12's GHC.Num.BigNat exports -----
+
+bigNatAddWord :: BigNat# -> Word -> BigNat#
+bigNatAddWord a (W# w) = bigNatAddWord# a w
+
+bigNatMulWord :: BigNat# -> Word -> BigNat#
+bigNatMulWord a (W# w) = bigNatMulWord# a w
+
+bigNatQuotWord :: BigNat# -> Word -> BigNat#
+bigNatQuotWord a (W# w) = bigNatQuotWord# a w
+
+bigNatRemWord :: BigNat# -> Word -> Word
+bigNatRemWord a (W# w) = W# (bigNatRemWord# a w)
+
+-- | Bitwise AND with an Int# (sign-extended, so a negative one keeps the higher limbs).
+bigNatAndInt# :: BigNat# -> Int# -> BigNat#
+bigNatAndInt# a i = fromI (integerAnd (toI a) (integerFromInt# i))
+
+bigNatAndNot :: BigNat# -> BigNat# -> BigNat#
+bigNatAndNot a b = fromI (integerAnd (toI a) (integerComplement (toI b)))
+
+bigNatAndNotWord# :: BigNat# -> Word# -> BigNat#
+bigNatAndNotWord# a w = fromI (integerAnd (toI a) (integerComplement (integerFromWord# w)))
+
+bigNatAndWord# :: BigNat# -> Word# -> BigNat#
+bigNatAndWord# a w = fromI (integerAnd (toI a) (integerFromWord# w))
+
+bigNatOrWord# :: BigNat# -> Word# -> BigNat#
+bigNatOrWord# a w = fromI (integerOr (toI a) (integerFromWord# w))
+
+bigNatXorWord# :: BigNat# -> Word# -> BigNat#
+bigNatXorWord# a w = fromI (integerXor (toI a) (integerFromWord# w))
+
+bigNatBit :: Word -> BigNat#
+bigNatBit (W# i) = bigNatBit# i
+
+bigNatCheck :: BigNat# -> Bool
+bigNatCheck _ = True
+
+bigNatCompareWord :: BigNat# -> Word -> Ordering
+bigNatCompareWord a (W# w) = bigNatCompareWord# a w
+
+-- | The number of trailing zero bits (0 for zero).
+bigNatCtz# :: BigNat# -> Word#
+bigNatCtz# a = case bigNatIsZero# a of
+  1# -> 0##
+  _ -> go 0# 0##
+  where
+    go i c = case bigNatIndex# a i of
+      0## -> go (i +# 1#) (plusWord# c 64##)
+      w -> plusWord# (ctz# w) c
+
+bigNatCtz :: BigNat# -> Word
+bigNatCtz a = W# (bigNatCtz# a)
+
+-- | The number of trailing zero words (0 for zero).
+bigNatCtzWord# :: BigNat# -> Word#
+bigNatCtzWord# a = case bigNatIsZero# a of
+  1# -> 0##
+  _ -> go 0# 0##
+  where
+    go i c = case bigNatIndex# a i of
+      0## -> go (i +# 1#) (plusWord# c 1##)
+      _ -> c
+
+bigNatCtzWord :: BigNat# -> Word
+bigNatCtzWord a = W# (bigNatCtzWord# a)
+
+bigNatEncodeDouble# :: BigNat# -> Int# -> Double#
+bigNatEncodeDouble# a e = integerEncodeDouble# (toI a) e
+
+bigNatFromAbsInt# :: Int# -> BigNat#
+bigNatFromAbsInt# i = bigNatFromWord# (wordFromAbsInt# i)
+
+bigNatFromAddrBE# :: Word# -> Addr# -> State# s -> (# State# s, BigNat# #)
+bigNatFromAddrBE# sz addr = bigNatFromAddr# sz addr 1#
+
+bigNatFromAddrLE# :: Word# -> Addr# -> State# s -> (# State# s, BigNat# #)
+bigNatFromAddrLE# sz addr = bigNatFromAddr# sz addr 0#
+
+bigNatFromByteArrayBE# :: Word# -> ByteArray# -> Word# -> State# s -> (# State# s, BigNat# #)
+bigNatFromByteArrayBE# sz ba off = bigNatFromByteArray# sz ba off 1#
+
+bigNatFromByteArrayLE# :: Word# -> ByteArray# -> Word# -> State# s -> (# State# s, BigNat# #)
+bigNatFromByteArrayLE# sz ba off = bigNatFromByteArray# sz ba off 0#
+
+bigNatFromWord64# :: Word64# -> BigNat#
+bigNatFromWord64# w = bigNatFromWord# (word64ToWord# w)
+
+bigNatToWord64# :: BigNat# -> Word64#
+bigNatToWord64# a = wordToWord64# (bigNatToWord# a)
+
+-- | The bignum of a list of words, most significant first.
+bigNatFromWordList :: [Word] -> BigNat#
+bigNatFromWordList ws = fromI (go integerZero ws)
+  where
+    go acc [] = acc
+    go acc (W# w : rest) = go (integerOr (integerShiftL# acc 64##) (integerFromWord# w)) rest
+
+bigNatFromWordList# :: [Word] -> WordArray#
+bigNatFromWordList# = bigNatFromWordList
+
+bigNatFromWordListUnsafe :: [Word] -> BigNat#
+bigNatFromWordListUnsafe = bigNatFromWordList
+
+-- | The words of a bignum, most significant first.
+bigNatToWordList :: BigNat# -> [Word]
+bigNatToWordList a = go (bigNatSize# a)
+  where
+    go 0# = []
+    go n = W# (bigNatIndex# a (n -# 1#)) : go (n -# 1#)
+
+bigNatToWordMaybe# :: BigNat# -> (# (# #) | Word# #)
+bigNatToWordMaybe# a = case bigNatSize# a of
+  0# -> (# | 0## #)
+  1# -> (# | bigNatIndex# a 0# #)
+  _ -> (# (# #) | #)
+
+bigNatIndex :: BigNat# -> Int# -> Word
+bigNatIndex a i = W# (bigNatIndex# a i)
+
+bigNatToInt :: BigNat# -> Int
+bigNatToInt a = I# (bigNatToInt# a)
+
+bigNatGtWord :: BigNat# -> Word -> Bool
+bigNatGtWord a (W# w) = isTrue# (bigNatGtWord# a w)
+
+bigNatLeWord# :: BigNat# -> Word# -> Int#
+bigNatLeWord# a w = integerLe# (toI a) (integerFromWord# w)
+
+bigNatLeWord :: BigNat# -> Word -> Bool
+bigNatLeWord a (W# w) = isTrue# (bigNatLeWord# a w)
+
+bigNatIsOne# :: BigNat# -> Int#
+bigNatIsOne# a = bigNatEqWord# a 1##
+
+bigNatIsOne :: BigNat# -> Bool
+bigNatIsOne a = isTrue# (bigNatIsOne# a)
+
+bigNatIsTwo# :: BigNat# -> Int#
+bigNatIsTwo# a = bigNatEqWord# a 2##
+
+bigNatIsTwo :: BigNat# -> Bool
+bigNatIsTwo a = isTrue# (bigNatIsTwo# a)
+
+bigNatIsPowerOf2# :: BigNat# -> (# (# #) | Word# #)
+bigNatIsPowerOf2# a = integerIsPowerOf2# (toI a)
+
+bigNatLcm :: BigNat# -> BigNat# -> BigNat#
+bigNatLcm a b = fromI (integerLcm (toI a) (toI b))
+
+bigNatLcmWord# :: BigNat# -> Word# -> BigNat#
+bigNatLcmWord# a w = fromI (integerLcm (toI a) (integerFromWord# w))
+
+bigNatLcmWordWord# :: Word# -> Word# -> BigNat#
+bigNatLcmWordWord# a b = fromI (integerLcm (integerFromWord# a) (integerFromWord# b))
+
+-- | The floor of the base-2 logarithm (0 for zero).
+bigNatLog2# :: BigNat# -> Word#
+bigNatLog2# a = case bigNatIsZero# a of
+  1# -> 0##
+  _ -> integerLog2# (toI a)
+
+bigNatLog2 :: BigNat# -> Word
+bigNatLog2 a = W# (bigNatLog2# a)
+
+bigNatLogBase# :: BigNat# -> BigNat# -> Word#
+bigNatLogBase# base a = case bigNatLeWord# base 1## of
+  1# -> unexpectedValue_Word# (# #)
+  _ -> case bigNatEqWord# base 2## of
+    1# -> bigNatLog2# a
+    _ -> case bigNatIsZero# a of
+      1# -> 0##
+      _ -> integerLogBase# (toI base) (toI a)
+
+bigNatLogBase :: BigNat# -> BigNat# -> Word
+bigNatLogBase base a = W# (bigNatLogBase# base a)
+
+bigNatLogBaseWord# :: Word# -> BigNat# -> Word#
+bigNatLogBaseWord# base a = bigNatLogBase# (bigNatFromWord# base) a
+
+bigNatLogBaseWord :: Word -> BigNat# -> Word
+bigNatLogBaseWord (W# base) a = W# (bigNatLogBaseWord# base a)
+
+bigNatPopCount :: BigNat# -> Word
+bigNatPopCount a = W# (bigNatPopCount# a)
+
+-- | `b ^ e mod m`.
+bigNatPowMod :: BigNat# -> BigNat# -> BigNat# -> BigNat#
+bigNatPowMod b e m = case bigNatIsZero# m of
+  1# -> raiseDivZero_BigNat (# #)
+  _ -> fromI (integerPowMod (toI b) (toI e) (toI m))
+
+bigNatPowModWord# :: BigNat# -> BigNat# -> Word# -> Word#
+bigNatPowModWord# b e m = case m of
+  0## -> raiseDivZero_Word# (# #)
+  _ -> integerToWord# (integerPowMod (toI b) (toI e) (integerFromWord# m))
+
+powModWord# :: Word# -> Word# -> Word# -> Word#
+powModWord# b e m = case m of
+  0## -> raiseDivZero_Word# (# #)
+  _ -> integerToWord# (integerPowMod (integerFromWord# b) (integerFromWord# e) (integerFromWord# m))
+
+raiseDivZero_BigNat :: (# #) -> BigNat#
+raiseDivZero_BigNat _ = case raiseDivZero of
+  !_ -> bigNatZero# (# #)
+
+bigNatShiftL :: BigNat# -> Word -> BigNat#
+bigNatShiftL a (W# n) = bigNatShiftL# a n
+
+bigNatShiftR :: BigNat# -> Word -> BigNat#
+bigNatShiftR a (W# n) = bigNatShiftR# a n
+
+-- | The magnitude of `(-a) >> n` (an arithmetic shift of the negated number).
+bigNatShiftRNeg# :: BigNat# -> Word# -> BigNat#
+bigNatShiftRNeg# a n = fromI (integerNegate (integerShiftR# (integerNegate (toI a)) n))
+
+-- | `a - b`, for `a >= b`.
+bigNatSubUnsafe :: BigNat# -> BigNat# -> BigNat#
+bigNatSubUnsafe a b = fromI (integerSub (toI a) (toI b))
+
+bigNatSubWordUnsafe# :: BigNat# -> Word# -> BigNat#
+bigNatSubWordUnsafe# a w = fromI (integerSub (toI a) (integerFromWord# w))
+
+bigNatSubWordUnsafe :: BigNat# -> Word -> BigNat#
+bigNatSubWordUnsafe a (W# w) = bigNatSubWordUnsafe# a w
+
+bigNatTestBit :: BigNat# -> Word -> Bool
+bigNatTestBit a (W# n) = isTrue# (bigNatTestBit# a n)
+
+bigNatToAddr :: BigNat# -> Addr# -> Int# -> IO Word
+bigNatToAddr a addr e = IO (\s -> case bigNatToAddr# a addr e s of (# s', w #) -> (# s', W# w #))
+
+bigNatToAddrBE# :: BigNat# -> Addr# -> State# s -> (# State# s, Word# #)
+bigNatToAddrBE# a addr = bigNatToAddr# a addr 1#
+
+bigNatToAddrLE# :: BigNat# -> Addr# -> State# s -> (# State# s, Word# #)
+bigNatToAddrLE# a addr = bigNatToAddr# a addr 0#
+
+bigNatToMutableByteArrayBE# :: BigNat# -> MutableByteArray# s -> Word# -> State# s -> (# State# s, Word# #)
+bigNatToMutableByteArrayBE# a mba off = bigNatToMutableByteArray# a mba off 1#
+
+bigNatToMutableByteArrayLE# :: BigNat# -> MutableByteArray# s -> Word# -> State# s -> (# State# s, Word# #)
+bigNatToMutableByteArrayLE# a mba off = bigNatToMutableByteArray# a mba off 0#
