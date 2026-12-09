@@ -86,6 +86,7 @@ pub struct Preprocessor {
 /// before the first other token, skipping comments and CPP lines. A pragma inside a comment (a
 /// Haddock example) or after `module` is not one.
 pub fn header_pragmas(src: &str) -> Vec<&str> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let mut out = Vec::new();
     let b = src.as_bytes();
     let mut i = 0;
@@ -1039,5 +1040,6 @@ mod tests {
         assert!(!wants_cpp(src, &[]));
         assert!(wants_cpp("{-# OPTIONS_GHC -cpp #-}\nmodule M where\n", &[]));
         assert!(wants_cpp("-- c\n{-# LANGUAGE GADTs, CPP #-}\n", &[]));
+        assert!(wants_cpp("\u{feff}{-# LANGUAGE CPP #-}\n", &[]));
     }
 }
