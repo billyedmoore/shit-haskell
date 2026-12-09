@@ -309,6 +309,24 @@ pub fn quoted_types(splices: &[&Expr]) -> Vec<QName> {
     out
 }
 
+/// The value names splices quote (`'f`, `'Con`).
+pub fn quoted_values(splices: &[&Expr]) -> Vec<QName> {
+    let mut out = Vec::new();
+    let mut locals = Vec::new();
+    for e in splices {
+        let mut e = (*e).clone();
+        walk_expr(&mut e, &mut locals, &mut |node, _| {
+            if let WalkNode::Expr(Expr::NameQuote(false, q, _)) = node {
+                if !out.contains(q) {
+                    out.push(q.clone());
+                }
+            }
+            false
+        });
+    }
+    out
+}
+
 /// String literals appearing in splice bodies, used to seed `reify` tables for types/constructors
 /// looked up via `lookupTypeName` / `lookupValueName`.
 pub fn splice_string_lits(splices: &[&Expr]) -> Vec<String> {
@@ -2186,8 +2204,22 @@ pub fn reify_table(local: &[Decl], module: &str, imported: &[(String, DataDecl)]
         r_local.type_syn_entry(name, tyvars, rhs, module, &mut entries);
     }
     for (fam_name, fam_params) in &data_fams {
-        let insts: Vec<&(String, Vec<Type>, DataDecl)> = data_insts.iter().filter(|(n, _, _)| n == fam_name).collect();
-        r_local.data_family_entries(fam_name, fam_params, &insts, module, &mut entries);
+        let tvs: Vec<Expr> = fam_params
+            .iter()
+            .map(|tv| {
+                let k = match &tv.kind {
+                    Some(k) => r_local.kind_ty(k),
+                    None => r_local.syn("StarT"),
+                };
+                app(app(app(r_local.syn("KindedTV"), r_local.mk_name(&tv.name)), r_local.syn("BndrReq")), k)
+            })
+            .collect();
+        let insts: Vec<(String, Vec<Expr>, &DataDecl)> = data_insts
+            .iter()
+            .filter(|(n, _, _)| n == fam_name)
+            .map(|(_, args, dd)| (module.to_string(), args.iter().map(|a| r_local.ty(a)).collect(), dd))
+            .collect();
+        r_local.data_family_entries(fam_name, tvs, &insts, module, &mut entries);
     }
     for (m, dd) in imported {
         Reify { loc, global: Some(m.clone()) }.entries(dd, m, &mut entries);
@@ -2291,7 +2323,7 @@ impl Reify {
         }
     }
 
-    fn con_data_con_info(&self, c: &ConDecl, parent: &str, default_result: &Expr, default_tyvars: &[TyVarBind]) -> Expr {
+    fn con_data_con_info(&self, c: &ConDecl, parent: &Expr, default_result: &Expr, default_tyvars: &[TyVarBind]) -> Expr {
         let loc = self.loc;
         let kinded = |name: &str, flag: &str| {
             let arity = Self::con_var_arity(c, name);
@@ -2336,7 +2368,7 @@ impl Reify {
             let cxt: Vec<Expr> = c.context.iter().map(|p| self.ty(p)).collect();
             ty = app(app(app(self.syn("ForallT"), Expr::List(binders, loc)), Expr::List(cxt, loc)), ty);
         }
-        app(app(app(self.syn("DataConI"), self.own(false, &c.name)), ty), self.own(true, parent))
+        app(app(app(self.syn("DataConI"), self.own(false, &c.name)), ty), parent.clone())
     }
 
     fn entries(&self, dd: &DataDecl, module: &str, out: &mut Vec<Expr>) {
@@ -2377,7 +2409,7 @@ impl Reify {
             app(app(self.syn("AppT"), acc), app(self.syn("VarT"), self.mk_name(&tv.name)))
         });
         for c in &dd.cons {
-            let info = self.con_data_con_info(c, &dd.name, &result, &dd.tyvars);
+            let info = self.con_data_con_info(c, &self.own(true, &dd.name), &result, &dd.tyvars);
             out.push(entry(&c.name, info));
         }
     }
@@ -2399,28 +2431,21 @@ impl Reify {
         out.push(entry);
     }
 
-    fn data_family_entries(&self, fam_name: &str, fam_params: &[TyVarBind], insts: &[&(String, Vec<Type>, DataDecl)], module: &str, out: &mut Vec<Expr>) {
+    /// The `reify` entries of a data family: `FamilyI` with its instances, and `DataConI` for
+    /// each instance's constructors (whose parent is the family). Each instance comes with the
+    /// module that declares it, its arguments (as TH types) and its representation declaration.
+    fn data_family_entries(&self, fam_name: &str, tvs: Vec<Expr>, insts: &[(String, Vec<Expr>, &DataDecl)], module: &str, out: &mut Vec<Expr>) {
         let loc = self.loc;
-        let entry = |occ: &str, info: Expr| Expr::Tuple(vec![Some(self.str(module)), Some(self.str(occ)), Some(info)], loc);
         let nothing = Expr::Con(QName { qual: Some("%G:GHC.Internal.Maybe".into()), name: "Nothing".into() }, loc);
         let empty = Expr::List(Vec::new(), loc);
-        let tvs: Vec<Expr> = fam_params
-            .iter()
-            .map(|tv| {
-                let k = match &tv.kind {
-                    Some(k) => self.kind_ty(k),
-                    None => self.syn("StarT"),
-                };
-                app(app(app(self.syn("KindedTV"), self.mk_name(&tv.name)), self.syn("BndrReq")), k)
-            })
-            .collect();
         let fam_dec = app(app(app(self.syn("DataFamilyD"), self.own(true, fam_name)), Expr::List(tvs, loc)), nothing.clone());
         let mut inst_decs = Vec::new();
-        for (_, args, dd) in insts {
-            let inst_ty = args.iter().fold(app(self.syn("ConT"), self.own(true, fam_name)), |acc, a| {
-                app(app(self.syn("AppT"), acc), self.ty(a))
-            });
-            let cons: Vec<Expr> = dd.cons.iter().map(|c| self.con(c)).collect();
+        for (inst_module, args, dd) in insts {
+            // The instance's constructors are named in its own module.
+            let r = Reify { loc, global: self.global.as_ref().map(|_| inst_module.clone()) };
+            let entry = |occ: &str, info: Expr| Expr::Tuple(vec![Some(r.str(inst_module)), Some(r.str(occ)), Some(info)], loc);
+            let inst_ty = args.iter().fold(app(self.syn("ConT"), self.own(true, fam_name)), |acc, a| app(app(self.syn("AppT"), acc), a.clone()));
+            let cons: Vec<Expr> = dd.cons.iter().map(|c| r.con(c)).collect();
             let idec = if dd.newtype && cons.len() == 1 {
                 app(
                     app(
@@ -2440,12 +2465,12 @@ impl Reify {
             };
             inst_decs.push(idec);
             for c in &dd.cons {
-                let info = self.con_data_con_info(c, fam_name, &inst_ty, &dd.tyvars);
+                let info = r.con_data_con_info(c, &self.own(true, fam_name), &inst_ty, &dd.tyvars);
                 out.push(entry(&c.name, info));
             }
         }
         let info = app(app(self.syn("FamilyI"), fam_dec), Expr::List(inst_decs, loc));
-        out.push(entry(fam_name, info));
+        out.push(Expr::Tuple(vec![Some(self.str(module)), Some(self.str(fam_name)), Some(info)], loc));
     }
 
     fn ast_var_arity(t: &Type, v: &str) -> usize {
@@ -2659,6 +2684,35 @@ pub fn synonym_entry(module: &str, occ: &str, syn: &crate::tc::env::Synonym, loc
         .collect();
     let dec = app(app(app(r.syn("TySynD"), r.own(true, occ)), Expr::List(tvs, loc)), r.tc_ty(&syn.rhs, &params));
     Expr::Tuple(vec![Some(r.str(module)), Some(r.str(occ)), Some(app(r.syn("TyConI"), dec))], loc)
+}
+
+/// The `reify` entries of another module's data family: `FamilyI` with its instances, and
+/// `DataConI` for their constructors. Each instance is given by the module declaring it, its
+/// equation (`Fam args = R:rep vars`) and its representation type's declaration.
+pub fn imported_data_family_entries(module: &str, occ: &str, arity: usize, insts: &[(String, &crate::tc::env::FamEqn, &DataDecl)], loc: Loc) -> Vec<Expr> {
+    use crate::tc::types::Ty;
+    let r = Reify { loc, global: Some(module.to_string()) };
+    let tvs: Vec<Expr> = (0..arity)
+        .map(|i| app(app(app(r.syn("KindedTV"), r.mk_name(&format!("a{i}"))), r.syn("BndrReq")), r.syn("StarT")))
+        .collect();
+    let mut prepared = Vec::new();
+    for (m, q, dd) in insts {
+        // The equation's variables by the names of the representation type's parameters.
+        let mut names: Vec<String> = (0..q.nvars).map(|i| format!("t{i}")).collect();
+        let (_, rargs) = q.rhs.split_apps();
+        for (ra, tv) in rargs.iter().zip(&dd.tyvars) {
+            if let Ty::Gen(i) = ra {
+                if let Some(n) = names.get_mut(*i as usize) {
+                    *n = tv.name.clone();
+                }
+            }
+        }
+        let args: Vec<Expr> = q.args.iter().map(|a| r.tc_ty(a, &names)).collect();
+        prepared.push((m.clone(), args, *dd));
+    }
+    let mut out = Vec::new();
+    r.data_family_entries(occ, tvs, &prepared, module, &mut out);
+    out
 }
 
 /// The `reify` entry of a primitive type (`Int#`): `PrimTyConI name 0 True`.
