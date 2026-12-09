@@ -194,6 +194,11 @@ thread_local! {
     static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Whether this OS thread runs Haskell code (it recorded its stack base).
+pub fn on_runtime_thread() -> bool {
+    STACK_BASE.with(|b| b.get()) != 0
+}
+
 /// Records the current stack position as the top of this thread's stack. Must be called
 /// first thing on a thread that runs Haskell code.
 pub fn set_stack_base() {

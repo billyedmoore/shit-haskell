@@ -123,6 +123,9 @@ fn stat_field(rt: &Runtime, c: &Cell, at: usize, width: usize) -> RR {
 /// `ints` and `floats` hold the export's arguments, as its C stub packs them.
 pub unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Result<u64, String> {
     let rt = super::conc::runtime().ok_or("no program runs")?;
+    if !super::conc::on_runtime_thread() {
+        return Err("called from a thread the runtime does not run (not supported)".into());
+    }
     let (args, ret, io, _) = crate::core::foreign_export(name).ok_or("not an export")?;
     let cell = rt.global(name).ok_or("not in the program")?;
     let uncaught = |e: RtError| match e {
@@ -168,8 +171,11 @@ pub unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> R
         Value::Int(i) if matches!(ret, 'd' | 'f') => (i as f64).to_bits(),
         Value::Int(i) => i as u64,
         Value::Char(c) => c as u64,
-        // SAFETY: the buffer stays alive in the program's heap after the call.
-        Value::Addr(b, off) => unsafe { (&mut *b.as_ptr()).as_mut_ptr() as u64 + off as u64 },
+        // An address without a buffer (`nullPtr`, a C pointer) is its offset.
+        Value::Addr(b, off) => {
+            let vec = b.borrow();
+            if vec.is_empty() { off as u64 } else { vec.as_ptr() as u64 + off as u64 }
+        }
         Value::Con(con) => matches!(con.name, "GHC.Types.True" | "GHC.Internal.Types.True") as u64,
         _ => 0,
     })

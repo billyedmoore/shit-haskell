@@ -113,6 +113,12 @@ allocate in the generated code (called with the machine record), thread switchin
 unwinding, the FFI call stubs, and `hsc_native_main`. Primitive operations are implemented in Rust
 over the raw object model (ported from the interpreter's `prims*.rs`, `ffi.rs`, `conc.rs`).
 
+`foreign export ccall`: each export gets a C stub (`ccall::export_stubs`) that calls
+`hsc_fexport_call`, which runs the export's binding on the runtime's own OS thread (native or
+interpreted). Limit: a program with exports runs its safe C calls on that thread while holding
+it, so a safe call that waits for another Haskell thread blocks; calls from other OS threads
+are refused.
+
 ## Stages
 
 1. Heap, objects, copying collector, machine record, with unit tests (crate `rts`, or the `interp::heap`
