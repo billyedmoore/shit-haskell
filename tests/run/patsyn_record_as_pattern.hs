@@ -22,6 +22,14 @@ pattern Iface
     , iPublic = Public { pExports = mi_exports, pFix = mi_fix }
     }
 
+pattern J :: Maybe Int -> Maybe Int
+pattern J x <- x@(Just _)
+
+lazyArg :: Maybe Int -> String
+lazyArg m = case m of
+  J ~(Just y) -> "just " ++ show y
+  _ -> "nothing"
+
 main :: IO ()
 main = do
   let i = PrivateIface (Info "M" Nothing) 7 (Public ["f"] 3)
@@ -33,3 +41,5 @@ main = do
         Iface { mi_info = Info m (Just s), mi_sig = Just t } -> m ++ s ++ t
         _ -> "other"
   mapM_ (putStrLn . which) [i, PrivateIface (Info "X" Nothing) 1 (Public [] 0), PrivateIface (Info "N" (Just "s")) 1 (Public [] 0)]
+  putStrLn (lazyArg Nothing)
+  putStrLn (lazyArg (Just 4))

@@ -3753,7 +3753,8 @@ fn pat_to_expr(p: &Pat) -> Option<Expr> {
 }
 
 /// A pattern matching what both `arg` (a pattern synonym's argument) and `q` match: `x@q` for a
-/// variable, `q` for a wildcard; an as-pattern or bang keeps its binder around the rest.
+/// variable, `q` for a wildcard; an as-pattern, bang or signature stays around the rest (a lazy
+/// pattern does not: `q` must still be matched).
 /// Any other argument pattern `p` is matched beside `q` through a view pattern:
 /// `(\v -> (v, v)) -> (p, q)`.
 fn conjoin(arg: &Pat, q: Pat, loc: Loc) -> Pat {
@@ -3762,13 +3763,13 @@ fn conjoin(arg: &Pat, q: Pat, loc: Loc) -> Pat {
         Pat::Wild(_) => q,
         Pat::As(x, inner, _) => Pat::As(x.clone(), Box::new(conjoin(inner, q, loc)), loc),
         Pat::Bang(inner, l) => Pat::Bang(Box::new(conjoin(inner, q, loc)), *l),
-        Pat::Lazy(inner, l) => Pat::Lazy(Box::new(conjoin(inner, q, loc)), *l),
-        Pat::Sig(inner, _, _) => conjoin(inner, q, loc),
+        Pat::Sig(inner, t, l) => Pat::Sig(Box::new(conjoin(inner, q, loc)), t.clone(), *l),
         _ => {
             let v = "patsyn%dup".to_string();
             let var = || Expr::Var(QName::unqual(v.clone()), loc);
             let dup = Expr::Lam(vec![Pat::Var(v.clone(), loc)], Box::new(Expr::Tuple(vec![Some(var()), Some(var())], loc)), loc);
-            Pat::View(Box::new(dup), Box::new(Pat::Tuple(vec![arg.clone(), q], loc)), loc)
+            // The synonym's own pattern first, as GHC matches it before the argument's.
+            Pat::View(Box::new(dup), Box::new(Pat::Tuple(vec![q, arg.clone()], loc)), loc)
         }
     }
 }
