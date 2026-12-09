@@ -12,11 +12,14 @@ Two optimisers run at the link:
   optimised together (`core::simplify::simplify_whole_program`).
 - **Separate** (`HSC_SEPARATE=1`, `driver::optimise_separately`): each package module is optimised
   on its own, as GHC compiles a module (`core::simplify::simplify_module`): its bindings are
-  rewritten, while the bindings of the modules it imports, as written, are read-only inlining
-  templates, rules and facts. Modules that import each other through SOURCE imports form one unit.
-  A unit's optimised bindings are saved in the module cache (`<key>.opt`), keyed by its modules'
-  keys, the optimisation level, the `HSC_NO_*` switches and the names of the globals of the unit
-  and everything below it. Then the program's own modules are optimised together, with the
+  rewritten, while the bindings of the modules it imports are read-only inlining templates, rules
+  and facts. Those are the imports as they were optimised (GHC's unfoldings), except INLINE
+  functions, which keep their Core as written with atom bindings substituted (GHC's stable
+  unfoldings after its simple optimiser), so rules and fusion still see their calls. Modules that
+  import each other through SOURCE imports form one unit. A unit's optimised bindings are saved in
+  the module cache (`<key>.opt`), keyed by its modules' keys, the optimisation level, the
+  `HSC_NO_*` switches and the names of the globals of the unit and of the optimised units below
+  it. Then the program's own modules are optimised together, with the
   whole-program passes (which change a function by what all its callers do) applied to them only;
   package bindings count as called from elsewhere. Globals a pass makes are named after their
   unit's first module.
@@ -33,8 +36,10 @@ optimisation optimises every package unit (157 s for hasktags' closure); later l
 
 - The optimiser takes inlining templates from the bindings in front of it. Feeding the
   whole-program optimiser already-optimised library Core was 4x slower (it re-simplifies
-  already-inlined bodies). Separate optimisation instead never rewrites another module's
-  bindings: it reads their original Core.
+  already-inlined bodies). Separate optimisation never rewrites another unit's bindings.
+- Imports seen as written hide facts the whole-program optimiser finds: `mod` on `Int` was
+  neither inlined nor known strict (`strictness_through_let` overflowed the stack). Hence the
+  optimised unfoldings above.
 - Module cache entries must reproduce the same Core (the same `%N` names): base's
   `GHC.Internal.Real`, `Arr`, `Foreign.C.Types`, `Data.Map.Internal`, `Data.Complex` and
   `TH.Lift` were never saved (a rule binding's type had an open type variable), so every link
