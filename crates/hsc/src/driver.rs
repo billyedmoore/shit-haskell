@@ -2876,26 +2876,208 @@ pub fn compile_c_sources(sources: &[(PathBuf, Vec<String>)], dir: &Path) -> Resu
             continue;
         }
         let obj = dir.join(format!("c{i}-{}.o", src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
-        let mut cmd = std::process::Command::new("gcc");
-        cmd.args(["-c", "-O2", "-fPIC", "-w"]).arg(src).arg("-o").arg(&obj);
-        cmd.arg(format!("-I{}", default_lib_dir().join("include").display()));
+        let mut args: Vec<String> = vec!["-c".into(), "-O2".into(), "-fPIC".into(), "-w".into()];
+        args.push(format!("-I{}", default_lib_dir().join("include").display()));
         for f in flags {
-            match f.strip_prefix("-cc-option=") {
-                Some(o) => {
-                    cmd.arg(o);
-                }
-                None => {
-                    cmd.arg(f);
-                }
+            args.push(f.strip_prefix("-cc-option=").unwrap_or(f).to_string());
+        }
+        // The packages' C sources are the same from one link to the next: their objects are
+        // cached (see `c_object_cache`).
+        let cache = c_object_cache::Cache::new(src, &args);
+        if let Some(cache) = &cache {
+            if cache.fetch(&obj) {
+                out.push(obj);
+                continue;
             }
+        }
+        let deps = dir.join(format!("c{i}.d"));
+        let mut cmd = std::process::Command::new("gcc");
+        // The options as before: the source and output after the first four, then the rest.
+        cmd.args(&args[..4]).arg(src).arg("-o").arg(&obj).args(&args[4..]);
+        if cache.is_some() {
+            cmd.arg("-MD").arg("-MF").arg(&deps);
         }
         let st = cmd.status().map_err(|e| format!("gcc: {e}"))?;
         if !st.success() {
             return Err(format!("gcc failed on {}", src.display()));
         }
+        if let Some(cache) = &cache {
+            cache.store(&obj, &deps);
+        }
         out.push(obj);
     }
     Ok(out)
+}
+
+/// A cache of the objects of C sources compiled at a program's link (the packages' `c-sources`),
+/// in `~/.cache/hsc/c-objects/`, as ccache's direct mode keeps them. An entry is found by the
+/// source's text, the compiler's arguments and identity and the environment variables that move
+/// its include path; it lists every file the compilation read (gcc's `-MD` output) with a hash
+/// of its contents, and is used only when all of them still have those contents. `HSC_NO_CACHE`
+/// turns it off.
+mod c_object_cache {
+    use std::path::{Path, PathBuf};
+
+    pub struct Cache {
+        dir: PathBuf,
+        record: PathBuf,
+    }
+
+    /// gcc's version and target, and the variables that add include directories: part of every key.
+    fn compiler_identity() -> Option<&'static str> {
+        static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        ID.get_or_init(|| {
+            let out = std::process::Command::new("gcc").args(["-dumpfullversion", "-dumpmachine"]).output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let mut id = String::from_utf8_lossy(&out.stdout).into_owned();
+            for v in ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH"] {
+                id.push_str(&format!("{v}={:?}\n", std::env::var_os(v)));
+            }
+            Some(id)
+        })
+        .as_deref()
+    }
+
+    fn hash_file(path: &Path) -> Option<String> {
+        std::fs::read(path).ok().map(|bytes| super::md5_hex(&bytes))
+    }
+
+    /// The files a make-style dependency file (`gcc -MD`) names after its target.
+    pub(super) fn parse_deps(text: &str) -> Vec<String> {
+        let text = text.replace("\\\r\n", " ").replace("\\\n", " ");
+        // Only the first rule (`-MP` would add empty ones for headers).
+        let first = text.lines().next().unwrap_or("");
+        let Some(colon) = first.find(": ") else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut chars = first[colon + 2..].chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if chars.peek() == Some(&' ') || chars.peek() == Some(&'#') => cur.push(chars.next().unwrap()),
+                '$' if chars.peek() == Some(&'$') => cur.push(chars.next().unwrap()),
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
+
+    impl Cache {
+        /// The entry for compiling `src` with `args`; `None` when there is no cache.
+        pub fn new(src: &Path, args: &[String]) -> Option<Cache> {
+            if std::env::var_os("HSC_NO_CACHE").is_some() {
+                return None;
+            }
+            let text = std::fs::read(src).ok()?;
+            let mut key = format!("hsc c-object 1\n{}\n{}\n", compiler_identity()?, src.display());
+            if src.is_relative() {
+                key.push_str(&format!("cwd {}\n", std::env::current_dir().ok()?.display()));
+            }
+            for a in args {
+                key.push_str(a);
+                key.push('\0');
+            }
+            key.push_str(&super::md5_hex(&text));
+            let digest = super::md5_hex(key.as_bytes());
+            let dir = super::cache_dir("c-objects");
+            std::fs::create_dir_all(&dir).ok()?;
+            Some(Cache { record: dir.join(format!("{digest}.deps")), dir })
+        }
+
+        /// Copies the cached object to `obj` when every file its compilation read is unchanged.
+        pub fn fetch(&self, obj: &Path) -> bool {
+            let Ok(record) = std::fs::read_to_string(&self.record) else { return false };
+            let mut lines = record.lines();
+            // The first line names the object by the hash of its contents.
+            let Some(object) = lines.next().and_then(|l| l.strip_prefix("object\t")) else { return false };
+            let mut any = false;
+            for line in lines {
+                let Some((hash, path)) = line.split_once('\t') else { return false };
+                if hash_file(Path::new(path)).as_deref() != Some(hash) {
+                    return false;
+                }
+                any = true;
+            }
+            let cached = self.dir.join(format!("{object}.o"));
+            any && hash_file(&cached).as_deref() == Some(object) && std::fs::copy(&cached, obj).is_ok()
+        }
+
+        /// Saves a fresh compilation's object, with the files gcc says it read (`deps`).
+        pub fn store(&self, obj: &Path, deps: &Path) {
+            let Ok(text) = std::fs::read_to_string(deps) else { return };
+            let files = parse_deps(&text);
+            let Some(object) = hash_file(obj) else { return };
+            if files.is_empty() {
+                return;
+            }
+            let mut record = format!("object\t{object}\n");
+            for f in &files {
+                // A relative name is gcc's, against the current directory.
+                let path = std::fs::canonicalize(f).unwrap_or_else(|_| PathBuf::from(f));
+                let Some(hash) = hash_file(&path) else { return };
+                record.push_str(&format!("{hash}\t{}\n", path.display()));
+            }
+            let pid = std::process::id();
+            let cached = self.dir.join(format!("{object}.o"));
+            let tmp_obj = self.dir.join(format!("{object}.o.tmp{pid}"));
+            let tmp_rec = self.record.with_extension(format!("deps.tmp{pid}"));
+            // The object goes in first, so that a record always finds its object.
+            if (cached.is_file() || (std::fs::copy(obj, &tmp_obj).is_ok() && std::fs::rename(&tmp_obj, &cached).is_ok()))
+                && std::fs::write(&tmp_rec, record).is_ok()
+            {
+                let _ = std::fs::rename(&tmp_rec, &self.record);
+            }
+            let _ = std::fs::remove_file(&tmp_obj);
+            let _ = std::fs::remove_file(&tmp_rec);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn dependency_files_name_their_inputs() {
+            let text = "out/c0.o: cbits/a\\ b.c /usr/include/stdio.h \\\n  include/x$$y.h\n\ninclude/x$$y.h:\n";
+            assert_eq!(parse_deps(text), ["cbits/a b.c", "/usr/include/stdio.h", "include/x$y.h"]);
+            assert!(parse_deps("").is_empty());
+        }
+
+        #[test]
+        fn an_entry_is_used_only_while_every_input_is_unchanged() {
+            let dir = std::env::temp_dir().join(format!("hsc-c-object-cache-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (src, header, obj, deps) = (dir.join("a.c"), dir.join("a.h"), dir.join("built.o"), dir.join("a.d"));
+            std::fs::write(&src, "#include \"a.h\"\n").unwrap();
+            std::fs::write(&header, "int x;\n").unwrap();
+            std::fs::write(&obj, "object one").unwrap();
+            std::fs::write(&deps, format!("built.o: {} {}\n", src.display(), header.display())).unwrap();
+            let cache = Cache { record: dir.join("key.deps"), dir: dir.clone() };
+            let fetched = dir.join("fetched.o");
+            assert!(!cache.fetch(&fetched));
+            cache.store(&obj, &deps);
+            assert!(cache.fetch(&fetched));
+            assert_eq!(std::fs::read(&fetched).unwrap(), b"object one");
+            std::fs::write(&header, "int y;\n").unwrap();
+            assert!(!cache.fetch(&dir.join("stale.o")));
+            // A recompilation replaces the entry.
+            std::fs::write(&obj, "object two").unwrap();
+            cache.store(&obj, &deps);
+            assert!(cache.fetch(&dir.join("again.o")));
+            assert_eq!(std::fs::read(dir.join("again.o")).unwrap(), b"object two");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }
 
 /// The shared library of a program's C sources, for the interpreter (cached by their contents and
@@ -3273,7 +3455,9 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     let result = prog_objs.and_then(|objs| {
         let t_link = std::time::Instant::now();
         let r = (|| {
+            let t_c = std::time::Instant::now();
             let c_objs = compile_c_sources(c_sources, &dir)?;
+            timing::add("link: C sources", t_c);
             let c_objs: Vec<String> = c_objs.iter().map(|p| p.display().to_string()).collect();
             let obj_strs: Vec<String> = objs.iter().map(|p| p.display().to_string()).collect();
             let r = runtime.display().to_string();
