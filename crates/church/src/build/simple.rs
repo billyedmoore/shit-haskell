@@ -1023,10 +1023,20 @@ pub fn make_package_conf(
     if let Some(hs_lib) = hs_library {
         p.set("hs-libraries", hs_lib);
     }
-    if !inc_dir_exprs.is_empty() {
+    // Cabal registers `absinc ++ adjustRelIncDirs relinc`: absolute include dirs (from a
+    // `configure`-written `.buildinfo` or pkg-config) stay, so dependents' C and hsc2hs see them
+    // (postgresql-libpq-configure's `/usr/include/postgresql`).
+    let abs_inc = bi.include_dirs.iter().filter(|d| Path::new(d.as_str()).is_absolute());
+    let mut all_inc: Vec<&str> = Vec::new();
+    for d in abs_inc.chain(inc_dir_exprs) {
+        if !all_inc.contains(&d.as_str()) {
+            all_inc.push(d);
+        }
+    }
+    if !all_inc.is_empty() {
         p.set(
             "include-dirs",
-            inc_dir_exprs
+            all_inc
                 .iter()
                 .map(|s| quote_conf_item(s))
                 .collect::<Vec<_>>()

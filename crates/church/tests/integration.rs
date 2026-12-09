@@ -1,5 +1,5 @@
 use church::build::codegen::{
-    render_cabal_macros, render_package_info_module, render_paths_module,
+    generate_autogen_files, render_cabal_macros, render_package_info_module, render_paths_module,
 };
 use church::cli::{parse_cli, CommandKind};
 use church::config::CompilerInfo;
@@ -434,6 +434,16 @@ fn autogen_and_store_hashing_and_cli_and_buildinfo() {
     assert!(macros.contains("MIN_VERSION_base"));
     assert!(macros.contains("MIN_VERSION_text_short"));
     assert!(macros.contains("CURRENT_PACKAGE_VERSION \"1.4.2\""));
+
+    // Like Cabal, the generated header also covers the package itself: an executable that does not
+    // depend on its own library still sees `VERSION_<pkg>` (hjsmin).
+    assert!(!macros.contains("VERSION_my_app"));
+    let autogen = std::env::temp_dir().join(format!("church-autogen-{}", std::process::id()));
+    let h = generate_autogen_files(&autogen, &gpd, "my-app-1.4.2-abc", &deps, &compiler_wp, Path::new("/p"), Path::new("/p/share")).unwrap();
+    let written = std::fs::read_to_string(h).unwrap();
+    assert!(written.contains("#define VERSION_my_app \"1.4.2\""));
+    assert!(written.contains("#define MIN_VERSION_my_app(major1,major2,minor)"));
+    let _ = std::fs::remove_dir_all(&autogen);
 
     let paths = render_paths_module(&gpd, "my_app", Path::new("/store/u"), Path::new("/store/u/share"));
     assert!(paths.contains("module Paths_my_app"));

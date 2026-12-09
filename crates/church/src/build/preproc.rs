@@ -162,7 +162,7 @@ pub fn run_preprocessors(
             }
             let chs_file = src_dir.join(format!("{stem}.chs"));
             if chs_file.is_file() {
-                run_c2hs(&chs_file, &out_hs, autogen_dir, bi, dep_include_dirs, tool_path_env)?;
+                run_c2hs(pkg_dir, &chs_file, &out_hs, out_dir, autogen_dir, bi, dep_include_dirs, tool_path_env)?;
                 copy_sibling_boot_files(hs_source_dirs, out_dir, stem)?;
                 break;
             }
@@ -424,9 +424,12 @@ fn run_happy(input: &Path, output: &Path, path_env: &str) -> Result<(), String> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_c2hs(
+    pkg_dir: &Path,
     input: &Path,
     output: &Path,
+    out_dir: &Path,
     autogen_dir: &Path,
     bi: &BuildInfo,
     dep_include_dirs: &[PathBuf],
@@ -440,18 +443,8 @@ fn run_c2hs(
     }
     let mut cmd = Command::new("c2hs");
     cmd.env("PATH", path_env);
-    cmd.arg("-o").arg(output);
-    cmd.arg(format!("--cppopts=-I{}", autogen_dir.display()));
-    for inc in &bi.include_dirs {
-        cmd.arg(format!("--cppopts=-I{inc}"));
-    }
-    for inc in dep_include_dirs {
-        cmd.arg(format!("--cppopts=-I{}", inc.display()));
-    }
-    let macros_h = autogen_dir.join("cabal_macros.h");
-    if macros_h.is_file() {
-        cmd.arg(format!("--cppopts=-include {}", macros_h.display()));
-    }
+    cmd.current_dir(pkg_dir);
+    cmd.args(c2hs_args(pkg_dir, output, out_dir, autogen_dir, bi, dep_include_dirs));
     cmd.arg(input);
     let out = cmd
         .output()
@@ -467,6 +460,38 @@ fn run_c2hs(
     Ok(())
 }
 
+/// c2hs's options, as Cabal's `ppC2hs` gives them: the C preprocessor options (one per
+/// `--cppopts`, so `-include<file>` stays one word), and `--include=<out_dir>` so a `{#import#}`
+/// finds the `.chi` files of the modules processed before it.
+pub fn c2hs_args(
+    pkg_dir: &Path,
+    output: &Path,
+    out_dir: &Path,
+    autogen_dir: &Path,
+    bi: &BuildInfo,
+    dep_include_dirs: &[PathBuf],
+) -> Vec<String> {
+    let mut args = vec![format!("--output={}", output.display())];
+    args.push(format!("--include={}", out_dir.display()));
+    args.push(format!("--cppopts=-I{}", autogen_dir.display()));
+    for inc in &bi.include_dirs {
+        let p = Path::new(inc);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { pkg_dir.join(p) };
+        args.push(format!("--cppopts=-I{}", abs.display()));
+    }
+    for inc in dep_include_dirs {
+        args.push(format!("--cppopts=-I{}", inc.display()));
+    }
+    for opt in &bi.cpp_options {
+        args.push(format!("--cppopts={opt}"));
+    }
+    let macros_h = autogen_dir.join("cabal_macros.h");
+    if macros_h.is_file() {
+        args.push(format!("--cppopts=-include{}", macros_h.display()));
+    }
+    args
+}
+
 fn is_fresh(input: &Path, output: &Path) -> bool {
     let Ok(in_m) = std::fs::metadata(input).and_then(|m| m.modified()) else {
         return false;
@@ -475,4 +500,32 @@ fn is_fresh(input: &Path, output: &Path) -> bool {
         return false;
     };
     out_m >= in_m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c2hs_args_keep_include_one_word_and_find_chi_files() {
+        let dir = std::env::temp_dir().join(format!("church-c2hs-{}", std::process::id()));
+        let autogen = dir.join("autogen");
+        std::fs::create_dir_all(&autogen).unwrap();
+        std::fs::write(autogen.join("cabal_macros.h"), "").unwrap();
+        let bi = BuildInfo {
+            include_dirs: vec!["cbits".into()],
+            cpp_options: vec!["-DFOO".into()],
+            ..Default::default()
+        };
+        let pkg = Path::new("/pkg");
+        let out_dir = dir.join("preproc");
+        let args = c2hs_args(pkg, &out_dir.join("A/B.hs"), &out_dir, &autogen, &bi, &[]);
+        // bz2: `--cppopts=-include <file>` made gcc look for " <file>".
+        let include = format!("--cppopts=-include{}", autogen.join("cabal_macros.h").display());
+        assert!(args.contains(&include), "{args:?}");
+        assert!(args.contains(&format!("--include={}", out_dir.display())));
+        assert!(args.contains(&"--cppopts=-I/pkg/cbits".to_string()));
+        assert!(args.contains(&"--cppopts=-DFOO".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

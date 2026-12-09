@@ -110,6 +110,14 @@ library internal
     );
     let parsed_incs = parsed.list("include-dirs");
     assert_eq!(parsed_incs.len(), 2);
+
+    // 5. Absolute include dirs (a `configure`-written `.buildinfo`, pkg-config) are registered
+    //    too, as Cabal does, so dependents find e.g. `libpq-fe.h` (postgresql-libpq-configure).
+    bi.include_dirs = vec!["/usr/include/postgresql".into(), "cbits".into()];
+    let conf = make_package_conf(&unit, &gpd, &bi, &[], &[], "public", &stack, "${pkgroot}/l", &inc_dirs, None);
+    let incs = conf.list("include-dirs");
+    assert_eq!(incs[0], "/usr/include/postgresql");
+    assert_eq!(incs.len(), 3, "{incs:?}");
 }
 
 #[test]

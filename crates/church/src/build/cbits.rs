@@ -58,14 +58,9 @@ pub fn compile_native_sources(
         _ => "-O2",
     };
 
-    let mut optc_flags: Vec<&str> = Vec::new();
-    for opt in bi.ghc_options.iter().chain(extra_ghc_opts.iter()) {
-        if let Some(copt) = opt.strip_prefix("-optc") {
-            if !copt.is_empty() {
-                optc_flags.push(copt);
-            }
-        }
-    }
+    let all_ghc_opts: Vec<&String> = bi.ghc_options.iter().chain(extra_ghc_opts.iter()).collect();
+    let optc_flags = ghc_c_opts(&all_ghc_opts, false);
+    let optcxx_flags = ghc_c_opts(&all_ghc_opts, true);
 
     let mut objects = Vec::with_capacity(sources.len());
     for (idx, (rel, is_cxx)) in sources.into_iter().enumerate() {
@@ -98,7 +93,7 @@ pub fn compile_native_sources(
         } else {
             cmd.args(&bi.cc_options);
         }
-        cmd.args(&optc_flags);
+        cmd.args(if is_cxx { &optcxx_flags } else { &optc_flags });
         cmd.current_dir(pkg_dir);
 
         let out = cmd
@@ -116,6 +111,30 @@ pub fn compile_native_sources(
     }
 
     Ok(objects)
+}
+
+/// The C (or, with `cxx`, C++) compiler options among GHC options: `-optc<opt>` (`-optcxx<opt>`),
+/// with one `=` after the prefix dropped as GHC's flag parser does (`-optc=-Wall` is `-Wall`).
+/// GHC 9.4 and later give C++ sources `-optcxx` options only.
+pub fn ghc_c_opts<S: AsRef<str>>(ghc_opts: &[S], cxx: bool) -> Vec<&str> {
+    let mut out = Vec::new();
+    for opt in ghc_opts {
+        let opt = opt.as_ref();
+        let arg = match opt.strip_prefix("-optcxx") {
+            Some(rest) if cxx => rest,
+            Some(_) => continue,
+            None if cxx => continue,
+            None => match opt.strip_prefix("-optc") {
+                Some(rest) => rest,
+                None => continue,
+            },
+        };
+        let arg = arg.strip_prefix('=').unwrap_or(arg);
+        if !arg.is_empty() {
+            out.push(arg);
+        }
+    }
+    out
 }
 
 /// Archives `.o` files into `archive_path` (`libHS<unit>.a`) via `ar rcs`.
@@ -223,4 +242,17 @@ pub fn copy_data_files(
         }
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ghc_c_opts;
+
+    #[test]
+    fn optc_drops_one_equals_and_splits_c_from_cxx() {
+        // HsOpenSSL: `ghc-options: -optc=-Wno-discarded-qualifiers`.
+        let opts = ["-optc=-Wno-pointer-sign", "-optc-DX=1", "-optcxx=-std=c++17", "-optc", "-O2", "-optl-lfoo"];
+        assert_eq!(ghc_c_opts(&opts, false), vec!["-Wno-pointer-sign", "-DX=1"]);
+        assert_eq!(ghc_c_opts(&opts, true), vec!["-std=c++17"]);
+    }
 }
