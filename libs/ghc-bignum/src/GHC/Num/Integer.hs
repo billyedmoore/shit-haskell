@@ -30,7 +30,9 @@ module GHC.Num.Integer (
     integerFromBigNatNeg#, integerFromBigNatSign#, integerFromWordNeg#, integerFromWordSign#,
     integerToBigNatClamp#, integerToBigNatSign#, integerGcde#, integerPowMod#, integerRecipMod#,
     integerSignum#, integerLog2, integerLogBaseWord#, integerBit, integerEncodeDouble,
-    naturalAdd, naturalAnd, naturalAndNot, naturalBit, naturalBit#, naturalCheck, naturalCheck#, naturalClearBit, naturalClearBit#, naturalCompare, naturalComplementBit, naturalComplementBit#, naturalEncodeDouble#, naturalEncodeFloat#, naturalEq, naturalEq#, naturalFromBigNat#, naturalFromWord, naturalFromWord#, naturalFromWord2#, naturalFromWordList, naturalGcd, naturalGe, naturalGe#, naturalGt, naturalGt#, naturalIsOne, naturalIsPowerOf2#, naturalIsZero, naturalLcm, naturalLe, naturalLe#, naturalLog2, naturalLog2#, naturalLogBase, naturalLogBase#, naturalLogBaseWord, naturalLogBaseWord#, naturalLt, naturalLt#, naturalMul, naturalNe, naturalNe#, naturalNegate, naturalOne, naturalOr, naturalPopCount, naturalPopCount#, naturalPowMod, naturalQuot, naturalQuotRem, naturalQuotRem#, naturalRem, naturalSetBit, naturalSetBit#, naturalShiftL, naturalShiftL#, naturalShiftR, naturalShiftR#, naturalSignum, naturalSizeInBase#, naturalSqr, naturalSub, naturalSubThrow, naturalSubUnsafe, naturalTestBit, naturalTestBit#, naturalToBigNat#, naturalToWord, naturalToWord#, naturalToWordClamp, naturalToWordClamp#, naturalToWordMaybe#, naturalXor, naturalZero
+    naturalAdd, naturalAnd, naturalAndNot, naturalBit, naturalBit#, naturalCheck, naturalCheck#, naturalClearBit, naturalClearBit#, naturalCompare, naturalComplementBit, naturalComplementBit#, naturalEncodeDouble#, naturalEncodeFloat#, naturalEq, naturalEq#, naturalFromBigNat#, naturalFromWord, naturalFromWord#, naturalFromWord2#, naturalFromWordList, naturalGcd, naturalGe, naturalGe#, naturalGt, naturalGt#, naturalIsOne, naturalIsPowerOf2#, naturalIsZero, naturalLcm, naturalLe, naturalLe#, naturalLog2, naturalLog2#, naturalLogBase, naturalLogBase#, naturalLogBaseWord, naturalLogBaseWord#, naturalLt, naturalLt#, naturalMul, naturalNe, naturalNe#, naturalNegate, naturalOne, naturalOr, naturalPopCount, naturalPopCount#, naturalPowMod, naturalQuot, naturalQuotRem, naturalQuotRem#, naturalRem, naturalSetBit, naturalSetBit#, naturalShiftL, naturalShiftL#, naturalShiftR, naturalShiftR#, naturalSignum, naturalSizeInBase#, naturalSqr, naturalSub, naturalSubThrow, naturalSubUnsafe, naturalTestBit, naturalTestBit#, naturalToBigNat#, naturalToWord, naturalToWord#, naturalToWordClamp, naturalToWordClamp#, naturalToWordMaybe#, naturalXor, naturalZero,
+    naturalFromAddr#, naturalFromAddr, naturalFromByteArray#, naturalToAddr#, naturalToAddr,
+    naturalToMutableByteArray#
 ) where
 
 import GHC.Prim
@@ -665,3 +667,24 @@ integerToMutableByteArray# n mba off e s0 = go 0# s0
 
 integerToMutableByteArray :: Integer -> MutableByteArray# RealWorld -> Word# -> Int# -> IO Word
 integerToMutableByteArray n mba off e = IO (\s -> case integerToMutableByteArray# n mba off e s of (# s', w #) -> (# s', W# w #))
+
+-- | The natural of `sz` bytes at an address, most significant first when `e` is 1#.
+naturalFromAddr# :: Word# -> Addr# -> Int# -> State# s -> (# State# s, Natural #)
+naturalFromAddr# sz addr e s = case integerFromAddr# sz addr e s of
+  (# s', i #) -> case integerToNatural i of n -> (# s', n #)
+
+naturalFromAddr :: Word# -> Addr# -> Int# -> IO Natural
+naturalFromAddr sz addr e = IO (naturalFromAddr# sz addr e)
+
+naturalFromByteArray# :: Word# -> ByteArray# -> Word# -> Int# -> State# s -> (# State# s, Natural #)
+naturalFromByteArray# sz ba off e s = case integerToNatural (integerFromByteArray sz ba off e) of
+  n -> (# s, n #)
+
+naturalToAddr# :: Natural -> Addr# -> Int# -> State# s -> (# State# s, Word# #)
+naturalToAddr# n = integerToAddr# (integerFromNatural n)
+
+naturalToAddr :: Natural -> Addr# -> Int# -> IO Word
+naturalToAddr n = integerToAddr (integerFromNatural n)
+
+naturalToMutableByteArray# :: Natural -> MutableByteArray# s -> Word# -> Int# -> State# s -> (# State# s, Word# #)
+naturalToMutableByteArray# n = integerToMutableByteArray# (integerFromNatural n)
