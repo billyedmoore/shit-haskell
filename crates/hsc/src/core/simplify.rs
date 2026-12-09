@@ -8945,6 +8945,52 @@ fn inline_marker_parts(name: &str) -> Option<(&str, &str, &str)> {
     Some((target.split_once('%')?.1, kind, act))
 }
 
+/// The globals with an INLINE pragma (their marker bindings name them).
+pub(crate) fn inline_targets<'a>(binds: impl IntoIterator<Item = &'a TopBind>) -> HashSet<String> {
+    binds
+        .into_iter()
+        .filter_map(|b| {
+            let (target, kind, _) = inline_marker_parts(&b.name)?;
+            kind.starts_with('I').then(|| target.to_string())
+        })
+        .collect()
+}
+
+/// An INLINE function's template as GHC's simple optimiser leaves its right-hand side: the
+/// bindings of atoms (the dictionaries a method's instance context names, `d2 = d1`) are
+/// substituted, so that the template is a lambda of its arity.
+pub(crate) fn simple_template(c: &mut Core) {
+    match c {
+        Core::Let(binds, body) => {
+            loop {
+                let Some(i) = binds.iter().position(|(x, r)| is_atom(r) && !mentions(r, x)) else { break };
+                let (x, r) = binds.remove(i);
+                binds.iter_mut().for_each(|(_, rhs)| subst(rhs, &x, &r));
+                subst(body, &x, &r);
+            }
+            binds.iter_mut().for_each(|(_, r)| simple_template(r));
+            simple_template(body);
+            if binds.is_empty() {
+                *c = take(body);
+            }
+        }
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            simple_template(f);
+            simple_template(a);
+        }
+        Core::Lam(_, b) => simple_template(b),
+        Core::Case(s, _, alts) => {
+            simple_template(s);
+            for a in alts {
+                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                simple_template(b);
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(simple_template),
+    }
+}
+
 /// A source INLINE arity counts value arguments. Add the leading evidence arguments
 /// present in Core so the saturation check counts the same arguments as the call.
 fn extract_inlines(binds: &[TopBind]) -> HashMap<String, (bool, Act, usize)> {

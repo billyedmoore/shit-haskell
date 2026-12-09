@@ -2476,18 +2476,22 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
             None => shared.push(i),
         }
     }
-    let names_digest: Vec<String> = by_module
-        .iter()
-        .map(|is| {
-            let mut ctx = [0u8; 88];
-            crate::interp::md5::init(&mut ctx);
-            for &i in is {
-                crate::interp::md5::update(&mut ctx, binds[i].name.as_bytes());
-                crate::interp::md5::update(&mut ctx, b"\0");
-            }
-            crate::interp::md5::finish(&mut ctx).iter().map(|b| format!("{b:02x}")).collect()
-        })
-        .collect();
+    let digest = |names: &mut dyn Iterator<Item = &str>| -> String {
+        let mut ctx = [0u8; 88];
+        crate::interp::md5::init(&mut ctx);
+        for name in names {
+            crate::interp::md5::update(&mut ctx, name.as_bytes());
+            crate::interp::md5::update(&mut ctx, b"\0");
+        }
+        crate::interp::md5::finish(&mut ctx).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    // A unit sees the units below it as they were optimised (GHC's unfoldings are the optimised
+    // code too), except the INLINE functions, whose template is their Core as written (GHC's
+    // stable unfoldings): rules and fusion see their calls.
+    let inline_targets = crate::core::simplify::inline_targets(binds.iter());
+    // Each unit's optimised bindings (a range of `out`) and a digest of their names.
+    let mut unit_out: Vec<std::ops::Range<usize>> = vec![0..0; units.len()];
+    let mut unit_digest: Vec<String> = vec![String::new(); units.len()];
     let mut out: Vec<TopBind> = shared.iter().map(|&i| binds[i].clone()).collect();
     let mut taken: FxHashSet<String> = out.iter().map(|b| b.name.clone()).collect();
     for (u, ms) in units.iter().enumerate() {
@@ -2501,59 +2505,76 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
             out.extend(own.iter().map(|&i| binds[i].clone()));
             continue;
         }
+        let mut below_units: Vec<usize> = below[u].iter().map(|&m| unit_of[m]).collect();
+        below_units.sort_unstable();
+        below_units.dedup();
         // A package unit's optimised bindings are saved, by the keys of its modules (which
-        // cover the modules they import), the optimisation level and the switches.
+        // cover the modules they import), the optimisation level, the switches, and the names of
+        // the globals of the unit and of the units below as optimised: a module checked anew (not
+        // from the module cache, or by another compilation at the same time) makes other names,
+        // which saved code would not find.
         let cache_file = if is_home {
             None
         } else {
             let keys: Option<Vec<&String>> = ms.iter().map(|&m| d.keys.get(modules[m].0)).collect();
             keys.and_then(|keys| {
                 let level = if crate::core::opt_level() >= 2 { 2 } else { 1 };
-                let mut text = format!("optimised\0{level}\0{}", crate::cli::exe_env_key(std::env::vars_os()));
+                let mut text = format!("optimised 2\0{level}\0{}", crate::cli::exe_env_key(std::env::vars_os()));
                 for k in keys {
                     text.push('\0');
                     text.push_str(k);
                 }
-                // And by the names of the globals of the unit and of what it imports: a module
-                // checked anew (not from the module cache, or by another compilation at the same
-                // time) makes other names, which the saved code would not find.
-                let mut below: Vec<usize> = below[u].iter().copied().collect();
-                below.sort_unstable();
-                for &m in ms.iter().chain(below.iter()) {
+                text.push('\0');
+                text.push_str(&digest(&mut own.iter().map(|&i| binds[i].name.as_str())));
+                for &bu in &below_units {
                     text.push('\0');
-                    text.push_str(&names_digest[m]);
+                    text.push_str(&unit_digest[bu]);
                 }
                 crate::cache::dir().map(|dir| dir.join(format!("{}.opt", md5_hex(text.as_bytes()))))
             })
         };
         if let Some(saved) = cache_file.as_deref().and_then(crate::cache::load_binds) {
             timing::add("optimised cache load", t);
+            let start = out.len();
             for b in saved {
                 if taken.insert(b.name.clone()) {
                     out.push(b);
                 }
             }
+            unit_out[u] = start..out.len();
+            unit_digest[u] = digest(&mut out[start..].iter().map(|b| b.name.as_str()));
             continue;
         }
-        let mut deps: Vec<usize> = below[u].iter().copied().collect();
-        deps.sort_unstable();
-        let candidates: Vec<&TopBind> = shared
-            .iter()
-            .chain(deps.iter().flat_map(|&m| by_module[m].iter()))
-            .chain(own.iter())
-            .map(|&i| &binds[i])
-            .collect();
         let own_names: Vec<&str> = own.iter().map(|&i| binds[i].name.as_str()).collect();
-        let keep = crate::core::simplify::prune_reachable_mask(&candidates, &own_names);
-        let first_own = candidates.len() - own.len();
-        let mut view: Vec<TopBind> = Vec::with_capacity(keep.iter().filter(|k| **k).count());
-        let mut external: crate::fx::FxHashSet<String> = crate::fx::FxHashSet::default();
-        for (j, b) in candidates.iter().enumerate() {
-            if j >= first_own {
-                view.push((*b).clone());
-            } else if keep[j] {
-                external.insert(b.name.clone());
-                view.push((*b).clone());
+        let (mut view, external) = {
+            let candidates: Vec<&TopBind> = shared
+                .iter()
+                .map(|&i| &binds[i])
+                .chain(below_units.iter().flat_map(|&bu| out[unit_out[bu].clone()].iter()).map(|b| {
+                    match last.get(b.name.as_str()).filter(|_| inline_targets.contains(&b.name)) {
+                        Some(&i) => &binds[i],
+                        None => b,
+                    }
+                }))
+                .chain(own.iter().map(|&i| &binds[i]))
+                .collect();
+            let keep = crate::core::simplify::prune_reachable_mask(&candidates, &own_names);
+            let first_own = candidates.len() - own.len();
+            let mut view: Vec<TopBind> = Vec::with_capacity(keep.iter().filter(|k| **k).count());
+            let mut external: crate::fx::FxHashSet<String> = crate::fx::FxHashSet::default();
+            for (j, b) in candidates.iter().enumerate() {
+                if j >= first_own {
+                    view.push((*b).clone());
+                } else if keep[j] {
+                    external.insert(b.name.clone());
+                    view.push((*b).clone());
+                }
+            }
+            (view, external)
+        };
+        for b in view.iter_mut() {
+            if inline_targets.contains(&b.name) && external.contains(&b.name) {
+                crate::core::simplify::simple_template(&mut b.body);
             }
         }
         let viewed = view.len();
@@ -2601,6 +2622,7 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
                 t.elapsed().as_secs_f64()
             );
         }
+        let start = out.len();
         for b in view {
             if taken.insert(b.name.clone()) {
                 out.push(b);
@@ -2608,6 +2630,8 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
                 eprintln!("hsc: separate compilation made {} twice", b.name);
             }
         }
+        unit_out[u] = start..out.len();
+        unit_digest[u] = digest(&mut out[start..].iter().map(|b| b.name.as_str()));
     }
     out
 }
