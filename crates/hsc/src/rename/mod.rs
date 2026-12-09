@@ -3770,7 +3770,20 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
         },
         Pat::Tuple(ps, loc) => Pat::Tuple(ps.iter().map(s).collect(), *loc),
         Pat::List(ps, loc) => Pat::List(ps.iter().map(s).collect(), *loc),
-        Pat::As(v, q, loc) => Pat::As(v.clone(), Box::new(s(q)), *loc),
+        // `x@p` where `x` is a parameter (`pattern P {x} <- x@Con {..}`): the argument and `p` both
+        // match the value.
+        Pat::As(v, q, loc) => match params.iter().position(|x| x == v).map(|i| &args[i]) {
+            None => Pat::As(v.clone(), Box::new(s(q)), *loc),
+            Some(Pat::Var(w, _)) => Pat::As(w.clone(), Box::new(s(q)), *loc),
+            Some(Pat::Wild(_)) => s(q),
+            Some(arg) => {
+                // `(\y -> (y, y)) -> (arg, p)`
+                let y = format!("{v}%both");
+                let var = || Some(Expr::Var(QName::unqual(y.clone()), *loc));
+                let dup = Expr::Lam(vec![Pat::Var(y.clone(), *loc)], Box::new(Expr::Tuple(vec![var(), var()], *loc)), *loc);
+                Pat::View(Box::new(dup), Box::new(Pat::Tuple(vec![arg.clone(), s(q)], *loc)), *loc)
+            }
+        },
         Pat::Lazy(q, loc) => Pat::Lazy(Box::new(s(q)), *loc),
         Pat::Bang(q, loc) => Pat::Bang(Box::new(s(q)), *loc),
         Pat::Sig(q, t, loc) => Pat::Sig(Box::new(s(q)), t.clone(), *loc),
