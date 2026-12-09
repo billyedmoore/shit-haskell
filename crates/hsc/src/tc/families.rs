@@ -361,11 +361,12 @@ impl Checker {
             matches!(t.split_apps().0, Ty::Con(c) if self.env.families.get(c).is_some_and(|f| !f.data) && !self.is_data_family(c))
         };
         // A class's defaults come after the instances' own equations, and only when none of
-        // those might still match: an argument not known yet, or a family application not
-        // reduced yet (it may still become one an instance's equation matches). A data family
+        // those might still match: an argument not known yet, a type variable (its instance may
+        // define the type: `SumEncoding a` stays as it is), or a family application not reduced
+        // yet (it may still become one an instance's equation matches). A data family
         // application is generative, as decided as a constructor's (vector's `EqTest (Vector a)`).
         let mut undecided = args[..arity.min(args.len())].iter().any(|a| match a.split_apps().0 {
-            Ty::Meta(_) => true,
+            Ty::Meta(_) | Ty::Skol(..) | Ty::Gen(_) | Ty::Bound(_) => true,
             Ty::Con(c) => self.env.families.contains_key(c) && !self.is_data_family(c),
             _ => false,
         });
