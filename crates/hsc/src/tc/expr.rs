@@ -881,7 +881,9 @@ impl Checker {
                     let (list_ty, res) = split_fun_ty(&rest);
                     self.unify_at(&len_ty, &Ty::con("GHC.Types.Int"))?;
                     self.unify_at(&list_ty, &Ty::list(elem))?;
-                    let len = Core::Con("GHC.Types.I#".into(), vec![Core::Lit(CLit::Int(n as i64))]);
+                    // A boxed `Int` is its raw value in Core (`I#` is erased), so the length is a
+                    // plain literal: an `I#` constructor here would be a real box.
+                    let len = Core::Lit(CLit::Int(n as i64));
                     return Ok((Core::App(Box::new(Core::App(Box::new(f), Box::new(len))), Box::new(core)), res));
                 }
                 Ok((core, Ty::list(elem)))
