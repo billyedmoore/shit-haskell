@@ -87,6 +87,11 @@ pub struct Parser {
     kind_signature_requirements: Vec<KindSignatureRequirement>,
     /// The `static` forms parsed so far (each one's number keys its pointer).
     static_count: usize,
+    /// Inside a TransformListComp qualifier (`then f by e`, `then group by e using f`): `by` and
+    /// `using` end an expression instead of being applied as variables.
+    tlc_stop: bool,
+    /// How many unboxed-tuple parentheses enclose the current point (for `#)` without the extension).
+    in_unboxed: usize,
 }
 
 pub fn parse_module(toks: Vec<Token>, exts: Extensions) -> PResult<Module> {
@@ -105,7 +110,7 @@ pub(super) fn parse_module_with_warnings(
         kind_annotations: Vec::new(),
         captured_kind_arguments: None,
         kind_signature_requirements: Vec::new(),
-        static_count: 0,
+        static_count: 0, tlc_stop: false, in_unboxed: 0,
     };
     let mut m = p.module()?;
     mark_gadt_infix(&mut m);
@@ -269,7 +274,7 @@ fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax:
                         ty_toks.push(eof_after(&bs[close]));
                         let mut tp = Parser {
                             toks: ty_toks, pos: 0, ctx: Vec::new(), semi_done: None, exts: exts.clone(),
-                            kind_annotations: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0,
+                            kind_annotations: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
                         };
                         let t = tp.sigtype()?;
                         if !tp.at_eof() {
@@ -294,7 +299,7 @@ fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax:
         ts.push(eof_after(&last));
         let mut ep = Parser {
             toks: ts, pos: 0, ctx: Vec::new(), semi_done: None, exts: exts.clone(),
-            kind_annotations: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0,
+            kind_annotations: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
         };
         let e = ep.expr()?;
         if !ep.at_eof() {
@@ -986,7 +991,8 @@ impl Parser {
                         continue;
                     }
                     match self.tok().clone() {
-                        Tok::ConId(s) | Tok::VarId(s) => {
+                        // A sub-item may be qualified (`T (M.C)`); it names a child of `T` either way.
+                        Tok::ConId(s) | Tok::VarId(s) | Tok::QConId(_, s) | Tok::QVarId(_, s) => {
                             self.bump();
                             extra.push(s);
                         }
@@ -1020,7 +1026,8 @@ impl Parser {
                     names.push(self.paren_op()?.name);
                 } else if self.real() {
                     match self.tok().clone() {
-                        Tok::VarId(s) | Tok::ConId(s) => {
+                        // A sub-item may be qualified (pqueue: `MinPQueue (Data.PQueue.Prio.Min.Empty)`).
+                        Tok::VarId(s) | Tok::ConId(s) | Tok::QVarId(_, s) | Tok::QConId(_, s) => {
                             self.bump();
                             names.push(s);
                         }

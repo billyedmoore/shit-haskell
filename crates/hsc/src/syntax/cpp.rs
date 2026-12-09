@@ -11,17 +11,15 @@ enum Macro {
     Function(Vec<String>, String),
 }
 
-/// Predefined macros, as GHC 9.12 on x86-64 Linux defines them.
+/// Predefined macros, as GHC 9.12 on x86-64 Linux defines them. Word sizes
+/// (`WORD_SIZE_IN_BITS`, `SIZEOF_HSWORD`, ...) are not among them: they come from `MachDeps.h`,
+/// and code that tests them without including it (bytestring-strict-builder) takes the
+/// `< 64` branch under GHC.
 const PREDEFINED: &[(&str, &str)] = &[
     ("linux_HOST_OS", "1"),
     ("x86_64_HOST_ARCH", "1"),
     ("linux_BUILD_OS", "1"),
     ("x86_64_BUILD_ARCH", "1"),
-    ("WORD_SIZE_IN_BITS", "64"),
-    ("SIZEOF_HSWORD", "8"),
-    ("SIZEOF_HSINT", "8"),
-    ("ALIGNMENT_HSWORD", "8"),
-    ("TABLES_NEXT_TO_CODE", "1"),
     ("__LINE__", "0"),
 ];
 
@@ -182,7 +180,14 @@ impl Preprocessor {
             // Only a backslash that ends a physical line splices (once): the backslash before it
             // in `\\` stays, followed by the next line.
             let mut spliced = lines[i].ends_with('\\');
-            while i + extra + 1 < lines.len() && (spliced || (!is_directive && self.open_macro_call(&line))) {
+            // A directive's `/* .. */` comment may also run over the following lines
+            // (`#define EVENT_HEAP_INFO_GHC 52 /* (heap_capset,\n max_heap_size, ..) */`).
+            while i + extra + 1 < lines.len()
+                && (spliced
+                    || (is_directive && has_open_block_comment(&line))
+                    || (!is_directive && self.open_macro_call(&line)))
+            {
+                let in_comment = !spliced && is_directive;
                 if spliced {
                     line.pop();
                 } else {
@@ -190,8 +195,12 @@ impl Preprocessor {
                 }
                 extra += 1;
                 spliced = lines[i + extra].ends_with('\\');
-                // A line comment would swallow the rest of the joined line.
-                line.push_str(strip_line_comment(lines[i + extra]));
+                if in_comment {
+                    line.push_str(lines[i + extra]);
+                } else {
+                    // A line comment would swallow the rest of the joined line.
+                    line.push_str(strip_line_comment(lines[i + extra]));
+                }
             }
             let active = conds.last().map_or(true, |c| c.0);
             let trimmed = line.trim_start();
@@ -894,22 +903,84 @@ pub fn c_macro_definitions() -> String {
     out
 }
 
-/// A directive's text without its `/* .. */` comments (each one is a space, as in C).
-fn strip_block_comments(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(start) = rest.find("/*") {
-        out.push_str(&rest[..start]);
-        match rest[start + 2..].find("*/") {
-            Some(end) => {
-                out.push(' ');
-                rest = &rest[start + 2 + end + 2..];
+/// Whether a directive line opens a `/* .. */` comment that it does not close (string
+/// literals do not count: `#define GLOB "src/*.hs"`).
+fn has_open_block_comment(s: &str) -> bool {
+    let mut in_comment = false;
+    strip_c_comments_quoted(s, &mut in_comment);
+    in_comment
+}
+
+/// Tracks whether a directive line leaves a `/* .. */` comment open, skipping string literals.
+fn strip_c_comments_quoted(line: &str, in_comment: &mut bool) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if *in_comment {
+            if c == '*' && chars.get(i + 1) == Some(&'/') {
+                *in_comment = false;
+                i += 2;
+            } else {
+                i += 1;
             }
-            None => {
-                rest = "";
+        } else if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
             }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+        } else if c == '"' {
+            quote = Some(c);
+            i += 1;
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            *in_comment = true;
+            i += 2;
+        } else {
+            i += 1;
         }
     }
-    out.push_str(rest);
+}
+
+/// A directive's text without its `/* .. */` comments (each one is a space, as in C); string
+/// literals are kept whole (not character literals: a Haskell macro body may use primes) (`#define GLOB "src/*.hs"`).
+fn strip_block_comments(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+        } else if c == '"' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            out.push(' ');
+            let rest: String = chars[i + 2..].iter().collect();
+            match rest.find("*/") {
+                Some(end) => i += 2 + rest[..end].chars().count() + 2,
+                None => break,
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
     out
 }
