@@ -318,10 +318,10 @@ impl Parser {
                 let a = self.aexp_postfix()?;
                 e = Expr::App(Box::new(e), Box::new(a));
             } else if self.real() && self.exts.is_on("BlockArguments") && self.starts_block_argument() {
-                // BlockArguments: a do block, lambda, case, if or let can be an argument.
+                // BlockArguments: a do block, lambda, case, if or let can be an argument. More
+                // arguments can follow a block that layout closed (`f\n  do a\n  do b`).
                 let a = self.lexp()?;
                 e = Expr::App(Box::new(e), Box::new(a));
-                break;
             } else if self.at_res(ROp::At) && self.raw().space_before && !self.raw().space_after {
                 let loc = self.loc();
                 self.require_ext("TypeApplications")?;
