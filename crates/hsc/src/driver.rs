@@ -2757,6 +2757,7 @@ mod cache_tests {
             head: vec![crate::tc::types::Ty::con("A.T")],
             dict: "A.$fOrphan".into(),
             kinds: Vec::new(),
+            var_kinds: Vec::new(),
         });
         assert_ne!(d.boot_key("A"), before);
         let entry = crate::cache::Entry {
