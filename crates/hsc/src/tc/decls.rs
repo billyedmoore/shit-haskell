@@ -323,6 +323,7 @@ impl Checker {
                 if let Some(f) = self.env.families.get_mut(&key) {
                     f.injective = positions;
                     f.assoc_params = assoc_params;
+                    f.assoc_class = owner.map(|cd| format!("{}.{}", self.module, cd.name));
                 }
             }
         }
@@ -2022,6 +2023,13 @@ impl Checker {
                     while let Type::Sig(t, _) | Type::Forall { body: t, .. } = cls_inner {
                         cls_inner = t;
                     }
+                    // A class applied to its leading arguments (`MVector MVector`): the
+                    // instance is at those, with the derived type last.
+                    let mut pre_args: Vec<&Type> = Vec::new();
+                    while let Type::App(f, x) = cls_inner {
+                        pre_args.insert(0, x);
+                        cls_inner = f;
+                    }
                     let cls_name = match cls_inner {
                         Type::Con(q, _) => global_tycon_name(q),
                         _ => continue,
@@ -2033,25 +2041,41 @@ impl Checker {
                         let mut tvs = Vec::new();
                         let converted = self.convert_type(sd_arg, &mut tvs)?;
                         let head = self.normalize(&converted);
+                        let mut args = Vec::new();
+                        for t in &pre_args {
+                            let t = self.convert_type(t, &mut tvs)?;
+                            args.push(self.normalize(&t));
+                        }
                         let rep = self.convert_type(via_inner, &mut tvs)?;
                         let mut ctx = Vec::new();
                         for c in sd_ctx {
                             ctx.extend(self.convert_context_item(c, &mut tvs)?);
                         }
-                        let rep_pred = Pred { class: cls_name.clone(), args: vec![rep] };
-                        (tvs.len(), head, ctx, Some(rep_pred))
+                        let mut rep_args = args.clone();
+                        rep_args.push(rep);
+                        args.push(head);
+                        let rep_pred = Pred { class: cls_name.clone(), args: rep_args };
+                        (tvs.len(), args, ctx, Some(rep_pred))
                     } else {
                         let eta = self.constructor_class_arity(&cls_name);
                         let kept: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).take(dd.tyvars.len().saturating_sub(eta)).collect();
                         let mut tvs = kept.clone();
+                        let mut args = Vec::new();
+                        for t in &pre_args {
+                            let t = self.convert_type(t, &mut tvs)?;
+                            args.push(self.normalize(&t));
+                        }
                         let rep = self.convert_type(via_inner, &mut tvs)?;
                         let head_args: Vec<Ty> = (0..kept.len() as u32).map(Ty::Gen).collect();
                         let head = Ty::apps(Ty::Con(format!("{}.{}", self.module, dd.name)), head_args);
-                        let ctx = vec![Pred { class: cls_name.clone(), args: vec![rep] }];
-                        (tvs.len(), head, ctx, None)
+                        let mut rep_args = args.clone();
+                        rep_args.push(rep);
+                        args.push(head);
+                        let ctx = vec![Pred { class: cls_name.clone(), args: rep_args }];
+                        (tvs.len(), args, ctx, None)
                     };
-                    self.check_duplicate_instance(&cls_name, std::slice::from_ref(&head), &[], &[], declared)?;
-                    let dict = match self.prior_instance(&cls_name, std::slice::from_ref(&head), &[], &[], &ctx) {
+                    self.check_duplicate_instance(&cls_name, &head, &[], &[], declared)?;
+                    let dict = match self.prior_instance(&cls_name, &head, &[], &[], &ctx) {
                         Some(i) => { self.dict_counter += 1; self.env.instances.remove(i).dict },
                         None => self.fresh_derived_dict("Via", &cls_name, &dd.name),
                     };
@@ -2061,16 +2085,18 @@ impl Checker {
                         class: cls_name.clone(),
                         nvars: tvs_len as u32,
                         ctx: ctx.clone(),
-                        head: vec![head.clone()],
+                        head: head.clone(),
                         dict: dict.clone(),
                         kinds: Vec::new(),
                         var_kinds: Vec::new(),
                     });
+                    let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
+                    self.derive_assoc_types(&cls_name, &head, &rep_args, tvs_len as u32);
                     if let Some(rep_pred) = deferred_rep {
                         pending.push(PendingNewtypeBody {
                             dict,
                             class: cls_name,
-                            head: vec![head],
+                            head,
                             nvars: tvs_len as u32,
                             ctx,
                             rep_pred,
@@ -2081,7 +2107,7 @@ impl Checker {
                         pending.push(PendingNewtypeBody {
                             dict,
                             class: cls_name,
-                            head: vec![head],
+                            head,
                             nvars: tvs_len as u32,
                             ctx,
                             rep_pred,
@@ -2234,6 +2260,8 @@ impl Checker {
                     kinds: Vec::new(),
                     var_kinds: Vec::new(),
                 });
+                let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
+                self.derive_assoc_types(&cls_name, &heads, &rep_args, tvs_len as u32);
                 if let Some(rep_pred) = deferred_rep {
                     pending.push(PendingNewtypeBody {
                         dict,
@@ -2262,6 +2290,57 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    /// The associated type instances of a newtype-derived or via-derived instance: each of the
+    /// class's associated type families at the instance head is that family at the
+    /// representation (`Model Int = Model (SelfModel Int)`, vector's tests), as GHC derives them.
+    fn derive_assoc_types(&mut self, class: &str, head: &[Ty], rep: &[Ty], nvars: u32) {
+        let families: Vec<(String, Vec<Option<usize>>)> = self
+            .env
+            .families
+            .iter()
+            .filter(|(_, f)| !f.data && f.assoc_class.as_deref() == Some(class))
+            .filter_map(|(name, f)| Some((name.clone(), f.assoc_params.clone()?)))
+            .collect();
+        for (name, params) in families {
+            // A parameter the instance does not supply leaves the equation unknown.
+            if params.iter().flatten().any(|&i| i >= head.len() || i >= rep.len()) {
+                continue;
+            }
+            let mut extra = nvars;
+            let mut lhs = Vec::with_capacity(params.len());
+            let mut rhs = Vec::with_capacity(params.len());
+            for p in &params {
+                match p.and_then(|i| Some((head.get(i)?, rep.get(i)?))) {
+                    Some((h, r)) => {
+                        lhs.push(h.clone());
+                        rhs.push(r.clone());
+                    }
+                    None => {
+                        lhs.push(Ty::Gen(extra));
+                        rhs.push(Ty::Gen(extra));
+                        extra += 1;
+                    }
+                }
+            }
+            // The family not at the derived type (`F x` of `deriving (C Bool)`) is no equation.
+            if lhs == rhs {
+                continue;
+            }
+            let eqn = super::env::FamEqn {
+                nvars: extra,
+                kinds: vec![None; lhs.len()],
+                args: lhs,
+                rhs: Ty::apps(Ty::Con(name.clone()), rhs),
+                default: false,
+            };
+            if let Some(info) = self.env.families.get_mut(&name) {
+                if !info.equations.iter().any(|q| q.args == eqn.args && q.rhs == eqn.rhs) {
+                    info.equations.push(eqn);
+                }
+            }
+        }
     }
 
     /// Emits the dictionary body for a `deriving newtype` / `deriving via` instance by solving

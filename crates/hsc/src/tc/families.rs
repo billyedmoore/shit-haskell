@@ -347,10 +347,11 @@ impl Checker {
         let args: Vec<Ty> = args.iter().map(|a| self.metas.zonk(a)).collect();
         // A class's defaults come after the instances' own equations, and only when none of
         // those might still match: an argument not known yet, or a family application not
-        // reduced yet (it may still become one an instance's equation matches).
+        // reduced yet (it may still become one an instance's equation matches). A data family
+        // application is generative, as decided as a constructor's (vector's `EqTest (Vector a)`).
         let mut undecided = args[..arity.min(args.len())].iter().any(|a| match a.split_apps().0 {
             Ty::Meta(_) => true,
-            Ty::Con(c) => self.env.families.contains_key(c),
+            Ty::Con(c) => self.env.families.contains_key(c) && !self.is_data_family(c),
             _ => false,
         });
         for eqn in info.equations.iter().filter(|e| !e.default).chain(info.equations.iter().filter(|e| e.default)) {
@@ -608,7 +609,7 @@ impl Checker {
                 closed,
                 equations: Vec::new(),
                 injective: Vec::new(),
-                assoc_params: None,
+                assoc_params: None, assoc_class: None,
             },
         );
     }

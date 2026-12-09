@@ -612,11 +612,12 @@ impl Checker {
                 Ty::Skol(..) => true,
                 _ => false,
             };
-            let compatible = n1 == n2
-                && ((h1 == h2 && non_fam(&h1))
-                    || (full
-                        && ((matches!(self.metas.prune(&h1), Ty::Meta(_)) && non_fam(&h2))
-                            || (matches!(self.metas.prune(&h2), Ty::Meta(_)) && non_fam(&h1)))));
+            // An unknown head may stand for a constructor partly applied (`?t (?v ?a)` against
+            // `StateT s Identity R:Vector`), so its argument count need not match.
+            let compatible = (n1 == n2 && h1 == h2 && non_fam(&h1))
+                || (full
+                    && ((matches!(self.metas.prune(&h1), Ty::Meta(_)) && non_fam(&h2))
+                        || (matches!(self.metas.prune(&h2), Ty::Meta(_)) && non_fam(&h1))));
             if compatible {
                 let (f1, x1, f2, x2) = (f1.clone(), x1.clone(), f2.clone(), x2.clone());
                 let done_f = self.align_data_families(&f1, &f2, depth + 1, full)?;

@@ -88,6 +88,7 @@ fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>) -> bool
             let typed = *typed;
             // `$$e` with `e :: Code Q t`: its expression is `unTypeCode e`.
             let run = if typed { app(th_var("GHC.Internal.TH.Syntax", "unTypeCode", loc), inner.clone()) } else { inner.clone() };
+            let run = localise_name_quotes(run, locals);
             out.push(Splice { kind: SpliceKind::Exp, body: run, loc, locals: locals.to_vec() });
             let result = Expr::Var(QName::unqual(placeholder(out.len() - 1)), loc);
             // The result of `$$e` has the type `t` of `e :: Code Q t`, as in GHC, rather than the
@@ -119,10 +120,30 @@ fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>) -> bool
     }
 }
 
+/// A splice body runs in a module of its own, where the local variables of the splice's site
+/// are not bound: a quote of one (`'prop_eq` naming a `where` binding, vector's tests) is the
+/// `mkName` of its occurrence, as the renamer makes a quote of any local variable.
+fn localise_name_quotes(mut body: Expr, site: &[String]) -> Expr {
+    let mut locals = site.to_vec();
+    walk_expr(&mut body, &mut locals, &mut |node, ls| match node {
+        WalkNode::Expr(Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..)) => true,
+        WalkNode::Expr(e @ Expr::NameQuote(false, QName { qual: None, .. }, _)) => {
+            let Expr::NameQuote(_, q, loc) = &*e else { unreachable!() };
+            if ls.contains(&q.name) {
+                let (name, loc) = (q.name.clone(), *loc);
+                *e = app(th_var("GHC.Internal.TH.Syntax", "mkName", loc), Expr::Lit(Lit::Str(name), loc));
+            }
+            true
+        }
+        _ => false,
+    });
+    body
+}
+
 fn take_one_pat(p: &mut Pat, locals: &[String], out: &mut Vec<Splice>) -> bool {
     if let Pat::Splice(body, loc) = p {
         let loc = *loc;
-        let inner = std::mem::replace(body.as_mut(), Expr::Wild(loc));
+        let inner = localise_name_quotes(std::mem::replace(body.as_mut(), Expr::Wild(loc)), locals);
         out.push(Splice { kind: SpliceKind::Pat, body: inner, loc, locals: locals.to_vec() });
         *p = Pat::Var(placeholder(out.len() - 1), loc);
         return true;
