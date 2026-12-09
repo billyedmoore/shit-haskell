@@ -9,15 +9,18 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Bumped when the translation changes, so that cached translations are made again.
-const TRANSLATOR_VERSION: &str = "hsc2hs-6";
+const TRANSLATOR_VERSION: &str = "hsc2hs-7";
 
 const KEYWORDS: &[&str] = &[
     "const", "const_str", "type", "peek", "poke", "ptr", "offset", "size", "alignment", "enum", "let", "def", "comment",
-    "documentation", "include", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "warning",
+    "documentation", "include", "include_next", "pragma", "line", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "warning",
 ];
 
 /// Directives that are C preprocessor lines in the generated program.
-const CPP: &[&str] = &["include", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "warning"];
+const CPP: &[&str] = &[
+    "include", "include_next", "define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "warning",
+    "pragma", "line",
+];
 
 /// The parts of a `.hsc` file: Haskell text and constructs.
 enum Part {
@@ -37,6 +40,7 @@ fn split(src: &str) -> Vec<Part> {
     let chars: Vec<char> = src.chars().collect();
     let mut parts = Vec::new();
     let mut text = String::new();
+    let mut let_names: Vec<String> = Vec::new();
     let mut i = 0;
     let symbol = |c: char| "!#$%&*+./<=>?@\\^|-~:".contains(c);
     while i < chars.len() {
@@ -106,7 +110,10 @@ fn split(src: &str) -> Vec<Part> {
         // C preprocessor directives count only at the start of a line.
         let line_start = chars[..i].iter().rev().take_while(|&&ch| ch != '\n').all(|ch| ch.is_whitespace());
         let cpp_mid_line = CPP.contains(&kw.as_str()) && !braced && !line_start;
-        if kw.is_empty() || prev_ident || cpp_mid_line || !KEYWORDS.contains(&kw.as_str()) && !braced {
+        // Other keywords are constructs too (hsc2hs runs them as the C macro `hsc_kw`, which a
+        // `#let` or a header defines), when they start a line.
+        let other_kw = (line_start && kw.starts_with(|c: char| c.is_ascii_lowercase())) || let_names.contains(&kw);
+        if kw.is_empty() || prev_ident || cpp_mid_line || !KEYWORDS.contains(&kw.as_str()) && !braced && !other_kw {
             text.push(c);
             i += 1;
             continue;
@@ -147,6 +154,10 @@ fn split(src: &str) -> Vec<Part> {
         }
         if !text.is_empty() {
             parts.push(Part::Text(std::mem::take(&mut text)));
+        }
+        if kw == "let" {
+            let name: String = arg.trim().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            let_names.push(name);
         }
         parts.push(Part::Construct(kw, arg.trim().to_string()));
         i = k;
@@ -229,6 +240,59 @@ fn enum_name(c: &str) -> String {
     out
 }
 
+/// GHC hsc2hs's `template-hsc.h`: the `hsc_*` macros that `#let` constructs and headers
+/// (bindings-DSL) build on.
+const TEMPLATE: &str = r#"
+int printf(const char *, ...);
+int putchar(int);
+int toupper(int);
+int tolower(int);
+#define hsc_printf printf
+#define hsc_putchar putchar
+#define hsc_toupper toupper
+#define hsc_tolower tolower
+#define hsc_fputs(s, f) printf("%s", s)
+#define hsc_stdout() ((void *)0)
+#define hsc_line(line, file) hsc_printf ("{-# LINE %d \"%s\" #-}\n", line, file);
+#define hsc_column(column) hsc_printf ("{-# COLUMN %d #-}", column);
+#define hsc_const(x...) \
+    if ((x) < 0) hsc_printf ("%lld", (long long)(x)); \
+    else hsc_printf ("%llu", (unsigned long long)(x));
+#define hsc_const_str(x...) \
+    { const char *s = (x); hsc_printf ("\""); \
+      while (*s != '\0') { \
+        if (*s == '"' || *s == '\\') hsc_printf ("\\%c", *s); \
+        else if (*s >= 0x20 && *s <= 0x7E) hsc_printf ("%c", *s); \
+        else hsc_printf ("\\%d%s", (unsigned char) *s, s[1] >= '0' && s[1] <= '9' ? "\\&" : ""); \
+        ++s; } \
+      hsc_printf ("\""); }
+#define hsc_type(t...) \
+    if ((t)(int)(t)1.4 == (t)1.4) \
+        hsc_printf ("%s%lu", (t)(-1) < (t)0 ? "Int" : "Word", (unsigned long)sizeof (t) * 8); \
+    else \
+        hsc_printf ("%s", sizeof (t) > sizeof (double) ? "LDouble" : sizeof (t) == sizeof (double) ? "Double" : "Float");
+#define hsc_peek(t, f) hsc_printf ("(\\hsc_ptr -> peekByteOff hsc_ptr %ld)", (long) offsetof (t, f));
+#define hsc_poke(t, f) hsc_printf ("(\\hsc_ptr -> pokeByteOff hsc_ptr %ld)", (long) offsetof (t, f));
+#define hsc_ptr(t, f) hsc_printf ("(\\hsc_ptr -> hsc_ptr `plusPtr` %ld)", (long) offsetof (t, f));
+#define hsc_offset(t, f) hsc_printf("(%ld)", (long) offsetof (t, f));
+#define hsc_size(t...) hsc_printf("(%ld)", (long) sizeof(t));
+#define hsc_alignment(x...) \
+  do { struct __anon_x__ { char a; x b; }; \
+    hsc_printf("%lu", (unsigned long)offsetof(struct __anon_x__, b)); } while (0)
+#define hsc_enum(t, f, print_name, x) \
+    print_name; hsc_printf (" :: %s\n", #t); \
+    print_name; hsc_printf (" = %s ", #f); \
+    if ((x) < 0) hsc_printf ("(%lld)\n", (long long)(x)); \
+    else hsc_printf ("%llu\n", (unsigned long long)(x));
+#define hsc_haskellize(x...) \
+    { const char *s = (x); int upper = 0; \
+      if (*s != '\0') { hsc_putchar (hsc_tolower (*s)); ++s; \
+        while (*s != '\0') { \
+          if (*s == '_') upper = 1; \
+          else { hsc_putchar (upper ? hsc_toupper (*s) : hsc_tolower (*s)); upper = 0; } \
+          ++s; } } }
+"#;
+
 /// The C program that prints the Haskell source.
 fn program(parts: &[Part]) -> Result<String, String> {
     // `<stddef.h>` (wchar_t, size_t, offsetof) comes first, as in GHC's `template-hsc.h`; it does
@@ -236,8 +300,8 @@ fn program(parts: &[Part]) -> Result<String, String> {
     // before the other system headers below.
     let mut head = crate::syntax::cpp::c_macro_definitions();
     head.push_str("#include <stddef.h>\n");
+    head.push_str(TEMPLATE);
     let mut body = String::new();
-    let mut lets: Vec<String> = Vec::new();
     for p in parts {
         match p {
             Part::Text(t) => {
@@ -299,24 +363,34 @@ fn program(parts: &[Part]) -> Result<String, String> {
                         };
                         let _ = writeln!(
                             body,
-                            "fputs({}, stdout); if ((long long)({value}) < 0) printf(\"%lld\", (long long)({value})); else printf(\"%llu\", (unsigned long long)({value})); fputs(\"\\n\", stdout);",
+                            // A negative value is parenthesised, as hsc2hs's `hsc_enum` prints it
+                            // (`retNoMatch = ReturnCode (-1)`, regex-pcre-builtin).
+                            "fputs({}, stdout); if ((long long)({value}) < 0) printf(\"(%lld)\", (long long)({value})); else printf(\"%llu\", (unsigned long long)({value})); fputs(\"\\n\", stdout);",
                             c_string(&format!("{name} :: {ty}\n{name} = {con} "))
                         );
                     }
                 }
                 "let" => {
-                    // `#let name args = "format", expressions`: a construct of its own, used as `#name args`.
-                    lets.push(arg.clone());
+                    // `#let name args = "format", expressions` defines the construct `#name args`,
+                    // as the C macro `hsc_name(args)` that prints the format.
+                    let name_end = arg.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(arg.len());
+                    let (name, rest) = arg.split_at(name_end);
+                    let (params, fmt) = rest.split_once('=').unwrap_or((rest, ""));
+                    let _ = writeln!(head, "#define hsc_{name}({}) hsc_printf ({});", params.trim(), fmt.trim());
                 }
                 "def" => {
                     head.push_str(arg);
                     head.push('\n');
                 }
-                _ => {}
+                "comment" | "documentation" => {}
+                // Any other construct is the C macro `hsc_kw` (from `#let` or a header such as
+                // bindings-DSL's `bindings.dsl.h`: `#strict_import`, `#starttype` ...).
+                _ => {
+                    let _ = writeln!(body, "hsc_{kw}({arg});");
+                }
             },
         }
     }
-    let _ = lets;
     Ok(format!("{head}\n#include <stddef.h>\n#include <stdio.h>\n#include <string.h>\n#include <stdint.h>\nint main(void) {{\n{body}return 0;\n}}\n"))
 }
 
@@ -342,6 +416,11 @@ pub fn translate(path: &Path, flags: &[String]) -> Result<PathBuf, String> {
         .unwrap_or_else(std::env::temp_dir)
         .join("hsc")
         .join("hsc2hs");
+    translate_in(path, flags, &src, &digest, &base)
+}
+
+/// `translate`, with the translations cached under `base`.
+fn translate_in(path: &Path, flags: &[String], src: &str, digest: &str, base: &Path) -> Result<PathBuf, String> {
     // The generated module keeps its file name, so that messages and module lookups name it.
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let out = base.join(&digest).join(format!("{stem}.hs"));
@@ -352,7 +431,7 @@ pub fn translate(path: &Path, flags: &[String]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let c = dir.join("prog.c");
     let exe = dir.join("prog");
-    std::fs::write(&c, program(&split(&src))?).map_err(|e| e.to_string())?;
+    std::fs::write(&c, program(&split(src))?).map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new("gcc");
     cmd.arg(&c).arg("-o").arg(&exe).arg("-w");
     if let Some(d) = path.parent() {
@@ -403,6 +482,42 @@ mod tests {
         assert_eq!(text_of("(## s', 1## ##) -> I## (addr2Int## a)\n"), "(# s', 1# #) -> I# (addr2Int# a)\n");
         assert_eq!(text_of("##if defined(PROFILING)\n"), "#if defined(PROFILING)\n");
         assert_eq!(text_of("f :: Int# -> Int#\n"), "f :: Int# -> Int#\n");
+    }
+
+    /// `#enum` parenthesises negative values (`c = C (-1)`), as hsc2hs does.
+    #[test]
+    fn enum_negative_values_parenthesised() {
+        let dir = std::env::temp_dir().join(format!("hsc2hs-enum-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("E.hsc");
+        std::fs::write(&src, "newtype R = R Int\n#{enum R, R, rNeg = -1, rPos = 2}\n").unwrap();
+        let text = std::fs::read_to_string(&src).unwrap();
+        let out = translate_in(&src, &[], &text, "test", &dir.join("cache")).unwrap();
+        let out = std::fs::read_to_string(out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.contains("rNeg = R (-1)"), "{out}");
+        assert!(out.contains("rPos = R 2"), "{out}");
+    }
+
+    /// `#let` constructs and other `hsc_*` C macros (bindings-DSL's `#strict_import`).
+    #[test]
+    fn let_and_macro_constructs() {
+        let dir = std::env::temp_dir().join(format!("hsc2hs-let-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("L.hsc");
+        std::fs::write(
+            &src,
+            "#define hsc_strict_import(x) hsc_printf(\"import Foreign.Ptr\\n\");\n#strict_import\n\
+             #let twice x = \"%d\", 2 * (x)\nv = #twice 21\nw = #{twice 5} + #{size int} + #{alignment long}\n",
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&src).unwrap();
+        let out = translate_in(&src, &[], &text, "test", &dir.join("cache")).unwrap();
+        let out = std::fs::read_to_string(out).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.contains("import Foreign.Ptr\n"), "{out}");
+        assert!(out.contains("v = 42\n"), "{out}");
+        assert!(out.contains("w = 10 + 4 + 8\n"), "{out}");
     }
 
     #[test]
