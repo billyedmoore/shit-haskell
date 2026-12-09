@@ -54,7 +54,7 @@ the header; aux is a kind-specific id).
 
 ## Calling convention
 
-- Arguments of a call are pushed on the Haskell stack by the caller, the first argument highest.
+- Arguments of a call are pushed on the Haskell stack by the caller, the first argument lowest (nearest the stack pointer).
   The callee pops them. A tail call reuses the caller's frame.
 - Return: a value in R1 and a jump to the continuation at the top of the stack. A continuation
   frame is `[return code address][saved live pointers...]`. Each return address has an info word

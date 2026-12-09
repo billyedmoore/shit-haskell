@@ -59,6 +59,22 @@ static RUNTIME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 pub fn set_runtime(rt: &super::Runtime) {
     RUNTIME.store(rt as *const super::Runtime as usize, Ordering::Relaxed);
+    let exports = rt.index.keys().any(|n| crate::core::foreign_export(n).is_some());
+    HAS_FOREIGN_EXPORTS.store(exports, Ordering::Relaxed);
+}
+
+/// Whether the program has foreign exports (C may call back into it).
+static HAS_FOREIGN_EXPORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn has_foreign_exports() -> bool {
+    HAS_FOREIGN_EXPORTS.load(Ordering::Relaxed)
+}
+
+/// The program's runtime, if one runs.
+pub fn runtime() -> Option<&'static super::Runtime> {
+    let p = RUNTIME.load(Ordering::Relaxed) as *const super::Runtime;
+    // SAFETY: the runtime lives until `clear_runtime`.
+    (!p.is_null()).then(|| unsafe { &*p })
 }
 
 /// Forgets the runtime `set_runtime` recorded (before it is dropped).

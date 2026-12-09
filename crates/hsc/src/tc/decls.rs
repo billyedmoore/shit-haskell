@@ -594,7 +594,9 @@ impl Checker {
         }
 
         // Foreign exports: C-callable entries into this module's code (see `foreign_export`).
-        if !self.boot {
+        // ghc-internal's exports are entries of GHC's RTS (`forkOS_entry`), which hsc's runtime
+        // does not call.
+        if !self.boot && !self.module.starts_with("GHC.Internal.") {
             for d in decls {
                 if let Decl::Foreign { import: false, entity, name, ty, loc, .. } = d {
                     self.loc = *loc;
