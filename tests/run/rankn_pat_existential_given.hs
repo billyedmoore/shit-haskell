@@ -48,6 +48,21 @@ runGuard (Job c k)
       readIORef ref >>= print
       pure r
 
+runGuard1 :: Job r -> IO r
+runGuard1 j
+  | Job (Ctx _ s) (Flight f) <- j = do
+      ref <- newIORef s
+      r <- f ref
+      readIORef ref >>= print
+      pure r
+
+-- A record pattern whose field pattern needs the constructor's own dictionaries.
+data T = forall a. (Eq a, Num a, Show a) => T { v :: a, w :: a }
+
+isZero :: T -> String
+isZero T{v = 0, w = x} = "zero " ++ show x
+isZero T{w = x} = "nonzero " ++ show x
+
 main :: IO ()
 main = do
   n <- run (Ctx concat "ab") (Flight (\_ -> pure (3 :: Int)))
@@ -57,3 +72,6 @@ main = do
   print m
   runCase (Job (Ctx concat "pq") (push mempty))
   runGuard (Job (Ctx mconcat [7 :: Int]) (push mempty))
+  runGuard1 (Job (Ctx concat "g1") (push mempty))
+  putStrLn (isZero (T (0 :: Int) 5))
+  putStrLn (isZero (T (1.5 :: Double) 2))

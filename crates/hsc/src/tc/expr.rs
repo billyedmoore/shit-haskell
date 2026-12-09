@@ -1369,7 +1369,9 @@ impl Checker {
                 // The sub-patterns start with the context dictionaries, so a field's position among
                 // them is offset by their number.
                 let ndicts = self.env.datacons.get(&key).map(|d| d.scheme.preds.len()).unwrap_or(0);
-                let mut order = Vec::new();
+                // The context dictionaries are bound first: a field's pattern may need them
+                // (`T{v = 0}` at `forall a. (Eq a, Num a) => T { v :: a }`).
+                let mut order: Vec<usize> = (0..ndicts).collect();
                 for (f, sub) in fields {
                     let pos = occs.iter().position(|o| *o == f.name).ok_or_else(|| super::TcError {
                         loc: *loc,
