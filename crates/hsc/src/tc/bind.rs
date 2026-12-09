@@ -268,7 +268,11 @@ impl Checker {
         // Solved at the group's own level: types the solver makes (a functional dependency's
         // improvement) belong to the group and can be generalised (Cabal's `tmpDir = targetDir
         // </> makeRelativePathEx ..`).
+        // A wanted a given might match once its unknowns are known waits for the enclosing
+        // scope, where the unknowns may be fixed (see `given_could_match`).
+        let saved_wait = self.given_wait.replace(self.givens.len());
         let solved = self.solve(wanteds);
+        self.given_wait = saved_wait;
         self.level = outer_level;
         let (ev_binds, residual) = solved?;
 

@@ -170,6 +170,11 @@ pub struct Checker {
     pub flex_kinds: Vec<u32>,
     /// Equalities involving type families that cannot be decided yet.
     pub deferred_eqs: Vec<(Ty, Ty, Loc)>,
+    /// While an unsigned binding group's wanteds are solved: the number of givens in scope then.
+    /// A wanted with unknowns that one of them might match waits for the enclosing scope rather
+    /// than take an instance (see `given_could_match`); nested scopes with givens of their own do
+    /// not wait.
+    pub given_wait: Option<usize>,
     /// Annotated kinds of skolem variables in scope (e.g. from kind-annotated instance heads).
     pub skol_kinds: HashMap<u32, String>,
     /// PolyKinds is on in the module being checked: unsolved declaration kind metas are generalised.
@@ -253,6 +258,7 @@ impl Checker {
             quote_monads: Vec::new(),
             flex_kinds: Vec::new(),
             deferred_eqs: Vec::new(),
+            given_wait: None,
             skol_kinds: HashMap::new(),
             poly_kinds: true,
         };
