@@ -962,6 +962,11 @@ impl Checker {
                 });
                 // The class parameters and the chosen signature's explicit binders are in scope.
                 let scoped_binders = info.nparams as usize + signature.map_or(0, explicit_binders);
+                if let Some(sig) = signature {
+                    let mut kvs = Vec::new();
+                    super::bind::kind_vars_of(sig, false, &mut kvs);
+                    self.sig_kind_vars.insert(dm.clone(), kvs);
+                }
                 let core = self.check_method(clauses, &scheme, &dm, *loc, scoped_binders)?;
                 self.out.push(TopBind { name: dm, body: core });
             }
@@ -1667,9 +1672,14 @@ impl Checker {
                     let method_key = format!("{}.{occ}@inst", self.module);
                     let core = if let Some(sig_ty) = inst_sig {
                         let inst_sch = self.sig_scheme(sig_ty, &[])?;
+                        let mut kvs = Vec::new();
+                        super::bind::kind_vars_of(sig_ty, false, &mut kvs);
+                        self.sig_kind_vars.insert(method_key.clone(), kvs);
                         let adapt = self.instance_signature_adapter(&occ, &inst_sch, &sch, &tvs, sig_ty.loc())?;
                         adapt(self.check_method(clauses, &inst_sch, &method_key, loc, explicit_binders(sig_ty))?)
                     } else {
+                        // The key is shared by every instance of the method in this module.
+                        self.sig_kind_vars.remove(&method_key);
                         self.check_method(clauses, &sch, &method_key, loc, 0)?
                     };
                     let name = self.fresh_name("mi");
@@ -2008,20 +2018,32 @@ impl Checker {
                 let kept: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).take(dd.tyvars.len() - eta).collect();
                 // The representation without the dropped parameters (`bi a b` is `bi` for a
                 // Bifunctor), which it must end in.
-                let mut rep_ast = field_ty.clone();
-                let mut ok = true;
-                for tv in dd.tyvars.iter().rev().take(eta) {
-                    match rep_ast {
-                        Type::App(g, arg) if matches!(arg.as_ref(), Type::Var(v, _) if *v == tv.name) => rep_ast = *g,
-                        _ => {
-                            ok = false;
-                            break;
+                // A type synonym is expanded first when it hides the parameters
+                // (config-ini's `StParser s a = ExceptT String ((->) s) a`).
+                let eta_reduce = |mut rep_ast: Type| -> Option<Type> {
+                    for tv in dd.tyvars.iter().rev().take(eta) {
+                        match rep_ast {
+                            Type::App(g, arg) if matches!(arg.as_ref(), Type::Var(v, _) if *v == tv.name) => rep_ast = *g,
+                            _ => return None,
                         }
                     }
-                }
-                if !ok {
+                    Some(rep_ast)
+                };
+                // A synonym left partially applied by the reduction (`StParser Int`) is expanded.
+                let partial_synonym = |t: &Type| {
+                    let (mut head, mut nargs) = (t, 0);
+                    while let Type::App(f, _) = head {
+                        head = f;
+                        nargs += 1;
+                    }
+                    matches!(head, Type::Con(q, _) if self.env.synonyms.get(&self.resolve_type(&super::expr::qkey(q))).is_some_and(|s| (s.nparams as usize) > nargs))
+                };
+                let Some(rep_ast) = eta_reduce(field_ty.clone())
+                    .filter(|t| !partial_synonym(t))
+                    .or_else(|| eta_reduce(super::derive::expand_synonyms(self, &field_ty, 0)))
+                else {
                     continue;
-                }
+                };
                 let (tvs_len, heads, ctx, deferred_rep) = if let Some((sd_arg, sd_ctx, defining)) = standalone {
                     let saved_mod = std::mem::replace(&mut self.module, defining.to_string());
                     let mut rep_tvs = kept.clone();
