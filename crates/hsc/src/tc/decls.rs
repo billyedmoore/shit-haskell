@@ -481,7 +481,7 @@ impl Checker {
 
         // 5. Instance headers, visible before any body is checked.
         let mut all_insts: Vec<InstDecl> = Vec::new();
-        let mut derived_insts: Vec<(usize, DataDecl)> = Vec::new();
+        let mut derived_insts: Vec<(usize, DataDecl, bool)> = Vec::new();
         for d in decls {
             if let Decl::Instance(id) = d {
                 self.instance_header(id, &mut instance_locs)?;
@@ -494,7 +494,8 @@ impl Checker {
                 self.instance_header(id, &mut instance_locs)?;
                 all_insts.push(id.clone());
                 if let Some(dd) = derived_from.get(i).filter(|_| self.env.instances.len() > before) {
-                    derived_insts.push((self.env.instances.len() - 1, dd.clone()));
+                    let anyclass = id.overlap.as_deref() == Some(super::derive::DERIVED_ANYCLASS_MARK);
+                    derived_insts.push((self.env.instances.len() - 1, dd.clone(), anyclass));
                 }
             }
         }
@@ -1442,16 +1443,20 @@ impl Checker {
     /// (`deriving Eq` of a newtype of `[Range v]` needs what `Eq (Range v)` needs). The derived
     /// instances of a module may need each other's, so this repeats until nothing changes. An
     /// instance whose fields do not reduce keeps the context the deriving pass guessed.
-    fn reduce_derived_contexts(&mut self, insts: &[(usize, DataDecl)]) {
+    fn reduce_derived_contexts(&mut self, insts: &[(usize, DataDecl, bool)]) {
         for _round in 0..8 {
             let mut changed = false;
-            for (idx, dd) in insts {
+            for (idx, dd, anyclass) in insts {
                 let inst = self.env.instances[*idx].clone();
                 let short = super::types::unqualify(&inst.class);
-                if !matches!(short, "Eq" | "Ord" | "Show" | "Read" | "Data") || inst.head.len() != 1 {
-                    continue;
-                }
-                let Some(ctx) = self.derived_context(&inst, dd) else { continue };
+                let ctx = if *anyclass {
+                    self.anyclass_context(&inst)
+                } else if matches!(short, "Eq" | "Ord" | "Show" | "Read" | "Data") && inst.head.len() == 1 {
+                    self.derived_context(&inst, dd)
+                } else {
+                    None
+                };
+                let Some(ctx) = ctx else { continue };
                 if ctx != inst.ctx {
                     self.env.instances.set_context(*idx, ctx);
                     changed = true;
@@ -1461,6 +1466,81 @@ impl Checker {
                 return;
             }
         }
+    }
+
+    /// The context GHC infers for a DeriveAnyClass instance: the class's superclasses and the
+    /// extra constraints of its default signatures, at the instance head, reduced to constraints
+    /// on the type's variables (`NFData1 (Validation e)` needs `NFData e`). `None` keeps the
+    /// field-based guess: for a class without default signatures, or when the constraints do not
+    /// reduce.
+    fn anyclass_context(&mut self, inst: &InstInfo) -> Option<Vec<Pred>> {
+        let info = self.env.classes.get(&inst.class)?.clone();
+        let np = info.nparams as usize;
+        if info.default_schemes.is_empty() || inst.head.len() != np {
+            return None;
+        }
+        fn gens_below(t: &Ty, n: usize) -> bool {
+            match t {
+                Ty::Gen(i) => (*i as usize) < n,
+                Ty::App(f, a) => gens_below(f, n) && gens_below(a, n),
+                Ty::Qual(..) | Ty::Forall(..) => false,
+                _ => true,
+            }
+        }
+        let mut methods: Vec<&String> = info.default_schemes.keys().collect();
+        methods.sort();
+        let mut wanted: Vec<Pred> = Vec::new();
+        for p in &info.supers {
+            let p = super::types::subst_gen_pred(p, &inst.head);
+            if p.class != super::solve::QUANTIFIED_CLASS {
+                wanted.push(p);
+                continue;
+            }
+            // A quantified superclass (`forall a. NFData a => NFData (f a)`): its head, with the
+            // bound variables as fresh ones, needs what its context gives plus what the type needs.
+            let Some(Ty::Forall(ids, ctx, head)) = p.args.first() else { return None };
+            let fresh: Vec<Ty> = (0..ids.len()).map(|k| Ty::Gen(inst.nvars + k as u32)).collect();
+            let head = self.normalize(&super::types::subst_bound(head, ids, &fresh));
+            let (Ty::Con(class), args) = head.split_apps() else { return None };
+            let args: Vec<Ty> = args.into_iter().cloned().collect();
+            let class = class.clone();
+            let ctx: Vec<Pred> = ctx.iter().map(|c| self.normalize_pred(&super::types::subst_bound_pred(c, ids, &fresh))).collect();
+            let need = self.reduce_wanted_context(inst, vec![Pred { class, args }])?;
+            for n in need {
+                if ctx.contains(&n) {
+                    continue;
+                }
+                if n.args.iter().any(|t| !gens_below(t, inst.nvars as usize)) {
+                    return None;
+                }
+                wanted.push(n);
+            }
+        }
+        // A default signature's constraints, with the method's own variables as fresh ones
+        // (`(Generic a, GWalk m (Rep a), Monad m)`): what they need of the type's variables. A
+        // constraint left on the method's own variables is one the method itself asks for.
+        for m in methods {
+            let scheme = &info.default_schemes[m];
+            let fresh = (np..scheme.nvars as usize).map(|k| Ty::Gen(inst.nvars + (k - np) as u32));
+            let args: Vec<Ty> = inst.head.iter().cloned().chain(fresh).collect();
+            let own: Vec<Pred> = scheme.preds.iter().skip(1).map(|p| self.normalize_pred(&super::types::subst_gen_pred(p, &args))).collect();
+            if own.iter().any(|p| p.class == super::solve::QUANTIFIED_CLASS || !p.args.iter().all(|t| gens_below(t, usize::MAX))) {
+                return None;
+            }
+            for n in self.reduce_wanted_context(inst, own.clone())? {
+                if n.args.iter().all(|t| gens_below(t, inst.nvars as usize)) {
+                    wanted.push(n);
+                } else if !own.contains(&n) {
+                    return None;
+                }
+            }
+        }
+        let wanted = wanted.iter().map(|p| self.normalize_pred(p)).collect();
+        self.reduce_wanted_context(inst, wanted)
+    }
+
+    fn normalize_pred(&mut self, p: &Pred) -> Pred {
+        Pred { class: p.class.clone(), args: p.args.iter().map(|t| self.normalize(t)).collect() }
     }
 
     fn derived_context(&mut self, inst: &InstInfo, dd: &DataDecl) -> Option<Vec<Pred>> {
@@ -1485,6 +1565,12 @@ impl Checker {
                 wanted.push(Pred { class: "GHC.Internal.Data.Typeable.Internal.Typeable".into(), args: vec![Ty::Gen(i)] });
             }
         }
+        self.reduce_wanted_context(inst, wanted)
+    }
+
+    /// The context of a derived instance: what `wanted` reduces to, over the instance's own
+    /// variables, leaving out what another constraint implies through its superclasses.
+    fn reduce_wanted_context(&mut self, inst: &InstInfo, wanted: Vec<Pred>) -> Option<Vec<Pred>> {
         let this = Pred { class: inst.class.clone(), args: inst.head.clone() };
         let mut out: Vec<Pred> = Vec::new();
         let mut stack = vec![this];
