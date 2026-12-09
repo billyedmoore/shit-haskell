@@ -127,6 +127,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
     PROGRAM_MACHINE.store(&mut *m as *mut Machine, std::sync::atomic::Ordering::Relaxed);
     HAS_FOREIGN_EXPORTS.store(m.has_foreign_exports(), std::sync::atomic::Ordering::Relaxed);
     ON_MACHINE_THREAD.with(|c| c.set(true));
+    crate::ccall::set_native_export_call(export_call);
     m.cafs = super::caf::Cafs::new(super::caf::Raw {
         pool: t.caf_pool,
         sets: t.caf_sets,
@@ -242,31 +243,20 @@ thread_local! {
     static ON_MACHINE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A foreign export called from C (the stubs of `crate::ccall::export_stubs`): runs the export's
-/// binding `name` on the C arguments, the integer and pointer ones in `ints` and the floating-point
-/// ones in `floats` (in order), and answers the C result's bits (a `double`'s for d and f).
+/// The native runtime's foreign export call (see `crate::ccall::hsc_fexport_call`), for the
+/// program machine of this OS thread.
 ///
 /// # Safety
-/// `name` is a NUL-terminated export binding name, and `ints`/`floats` hold its arguments.
-#[no_mangle]
-pub unsafe extern "C" fn hsc_fexport_call(name: *const std::ffi::c_char, ints: *const u64, floats: *const f64) -> u64 {
-    let name = std::ffi::CStr::from_ptr(name).to_str().unwrap_or("");
-    let fail = |why: &str| -> ! {
-        eprintln!("hsc runtime: foreign export {}: {why}", crate::core::foreign_export(name).map_or(name, |e| e.3));
-        std::process::exit(1)
-    };
+/// `ints`/`floats` hold the export's arguments, as its C stub packs them.
+unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Result<u64, String> {
     let mp = PROGRAM_MACHINE.load(std::sync::atomic::Ordering::Relaxed);
-    if mp.is_null() {
-        // An interpreted program.
-        return crate::interp::ffi::export_call(name, ints, floats).unwrap_or_else(|why| fail(&why));
-    }
-    if !ON_MACHINE_THREAD.with(|c| c.get()) {
-        fail("called from a thread the runtime does not run (not supported)");
+    if mp.is_null() || !ON_MACHINE_THREAD.with(|c| c.get()) {
+        return Err("called from a thread the runtime does not run (not supported)".into());
     }
     let m = &mut *mp;
-    let Some((args, ret, io, _)) = crate::core::foreign_export(name) else { fail("not an export") };
+    let (args, ret, io, _) = crate::core::foreign_export(name).ok_or("not an export")?;
     if m.rts_global(name).is_none() {
-        fail("not in the program");
+        return Err("not in the program".into());
     }
     // The argument boxes are made without a collection between them (none holds the others).
     m.reserve(4 * args.len() + 8);
@@ -280,7 +270,7 @@ pub unsafe extern "C" fn hsc_fexport_call(name: *const std::ffi::c_char, ints: *
             }
             'p' => {
                 ni += 1;
-                super::prims_ffi::address_value(m, *ints.add(ni - 1))
+                super::prims_ffi::addr_value(m, *ints.add(ni - 1))
             }
             _ => {
                 ni += 1;
@@ -296,19 +286,17 @@ pub unsafe extern "C" fn hsc_fexport_call(name: *const std::ffi::c_char, ints: *
     // Looked up after the boxes: making them may have moved it.
     let f = m.rts_global(name).unwrap_or(0);
     let result = if vals.is_empty() { m.force(f) } else { m.apply_nested(f, &vals).and_then(|r| m.force(r)) };
-    let Some(mut r) = result else { fail("uncaught exception") };
+    let mut r = result.ok_or("uncaught exception")?;
     if io {
         let v = m.heap_get(r, 2);
-        r = match m.force(v) {
-            Some(v) => v,
-            None => fail("uncaught exception"),
-        };
+        r = m.force(v).ok_or("uncaught exception")?;
     }
     if ret == 'v' {
-        return 0;
+        return Ok(0);
     }
-    super::prims_ffi::c_word(m, r, ret).unwrap_or_else(|| fail("uncaught exception"))
+    super::prims_ffi::c_word(m, r, ret).ok_or_else(|| "uncaught exception".into())
 }
+
 
 impl Machine {
     /// Runs `entry(self, arg)`, lazily switching thread 1 onto `big_cstack` if nested runtime

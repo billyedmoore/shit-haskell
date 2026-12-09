@@ -557,3 +557,35 @@ pub fn run_c_finalizers(fins: Vec<(u64, u64, bool, u64)>) {
         }
     }
 }
+
+/// How a native program answers a foreign export call (set as it starts; interpreted programs
+/// leave it unset). The pointer keeps the native runtime out of the `hsc` binary.
+static NATIVE_EXPORT_CALL: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+type ExportCall = unsafe fn(&str, *const u64, *const f64) -> Result<u64, String>;
+
+pub fn set_native_export_call(f: ExportCall) {
+    NATIVE_EXPORT_CALL.store(f as *mut (), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A foreign export called from C (the stubs of `export_stubs`): runs the export's binding `name`
+/// on the C arguments, the integer and pointer ones in `ints` and the floating-point ones in
+/// `floats` (in order), and answers the C result's bits (a `double`'s for d and f).
+///
+/// # Safety
+/// `name` is a NUL-terminated export binding name, and `ints`/`floats` hold its arguments.
+#[no_mangle]
+pub unsafe extern "C" fn hsc_fexport_call(name: *const std::ffi::c_char, ints: *const u64, floats: *const f64) -> u64 {
+    let name = std::ffi::CStr::from_ptr(name).to_str().unwrap_or("");
+    let native = NATIVE_EXPORT_CALL.load(std::sync::atomic::Ordering::Relaxed);
+    let answer = if native.is_null() {
+        crate::interp::ffi::export_call(name, ints, floats)
+    } else {
+        // SAFETY: only `set_native_export_call` stores it.
+        std::mem::transmute::<*mut (), ExportCall>(native)(name, ints, floats)
+    };
+    answer.unwrap_or_else(|why| {
+        eprintln!("hsc runtime: foreign export {}: {why}", crate::core::foreign_export(name).map_or(name, |e| e.3));
+        std::process::exit(1)
+    })
+}

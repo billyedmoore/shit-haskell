@@ -129,6 +129,12 @@ fn ret_int(m: &mut Machine, n: i64) -> Word {
 /// A C function called by its address with the arguments of a foreign import (see `crate::ccall`).
 /// None when forcing an argument raised.
 /// The answer of an address import: the symbol's address, as a C call would answer a pointer.
+/// An `Addr#` value for the raw address `a`.
+pub(super) fn addr_value(m: &mut Machine, a: u64) -> Word {
+    m.reserve(8);
+    addr_result(m, a as *mut u8, 0..0)
+}
+
 pub fn address_value(m: &mut Machine, a: u64) -> Word {
     m.reserve(8);
     let v = addr_result(m, a as *mut u8, 0..0);
