@@ -94,6 +94,12 @@ const FALSE: &str = "GHC.Types.False";
 /// reachable (along with their RHS dependencies), INLINE/NOINLINE markers for reachable targets,
 /// and constructor wrappers for constructors constructed or matched in reachable bindings.
 pub(crate) fn prune_reachable(binds: Vec<TopBind>, roots: &[&str]) -> Vec<TopBind> {
+    let keep = prune_reachable_mask(&binds.iter().collect::<Vec<_>>(), roots);
+    binds.into_iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, b)| b).collect()
+}
+
+/// Which of `binds` `prune_reachable` keeps.
+pub(crate) fn prune_reachable_mask(binds: &[&TopBind], roots: &[&str]) -> Vec<bool> {
     use crate::fx::FxHashMap;
 
     fn collect_refs<'a>(e: &'a Core, out: &mut Vec<&'a str>) {
@@ -147,7 +153,7 @@ pub(crate) fn prune_reachable(binds: Vec<TopBind>, roots: &[&str]) -> Vec<TopBin
         }
     }
     let mut rules_by_head: FxHashMap<String, Vec<usize>> = FxHashMap::default();
-    for r in extract_rules(&binds) {
+    for r in extract_rules(binds.iter().copied()) {
         if let Some(&ri) = index.get(r.name.as_str()) {
             rules_by_head.entry(r.head).or_default().push(ri);
         }
@@ -209,11 +215,48 @@ pub(crate) fn prune_reachable(binds: Vec<TopBind>, roots: &[&str]) -> Vec<TopBin
             }
         }
     }
-    binds.into_iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, b)| b).collect()
+    keep
 }
 
 pub fn simplify(binds: &mut Vec<TopBind>) {
     simplify_with_mode(binds, false);
+}
+
+thread_local! {
+    /// The bindings of other modules while one module is optimised (see `simplify_module`).
+    static EXTERNAL: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::default());
+}
+
+/// Whether a binding belongs to another module than the one being optimised (`simplify_module`):
+/// it is read (inlined, analysed), never rewritten, and dropped from the result.
+pub(crate) fn is_external(name: &str) -> bool {
+    EXTERNAL.with(|e| {
+        let e = e.borrow();
+        !e.is_empty() && e.contains(name)
+    })
+}
+
+/// Optimises one module (separate compilation, as GHC compiles a module): `binds` holds the
+/// module's bindings and, named in `external`, the bindings of the modules it depends on, as
+/// written (their unfoldings: inlining templates, rewrite rules, strictness and arity facts).
+/// Only the module's own bindings are rewritten; on return `binds` holds them and the globals
+/// the passes made for them, and no external binding. Every pass keeps the meaning of each
+/// global, so the code of the other modules, optimised on its own, still agrees with these.
+pub fn simplify_module(binds: &mut Vec<TopBind>, external: HashSet<String>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXTERNAL.with(|e| e.borrow_mut().clear());
+        }
+    }
+    let _reset = Reset;
+    EXTERNAL.with(|e| *e.borrow_mut() = external);
+    super::opt::inline_prim_wrappers(binds);
+    super::opt::base_sized_prims(binds);
+    super::opt::specialise_literals(binds);
+    super::opt::resolve_known_methods(binds);
+    simplify_with_mode(binds, false);
+    binds.retain(|b| !is_external(&b.name));
 }
 
 pub fn simplify_whole_program(binds: &mut Vec<TopBind>) {
@@ -251,7 +294,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // mention, which are not inlined while rules may still need to see them (phases 2 and 1).
     // HSC_NO_RULES: without them (to compare, or to rule them out).
     let enabled = std::env::var_os("HSC_NO_RULES").is_none();
-    let mut rules = if enabled { Rules::new(extract_rules(binds)) } else { Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() } };
+    let mut rules = if enabled { Rules::new(extract_rules(binds.iter())) } else { Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() } };
     let pragmas = std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none();
     if pragmas {
         rules.inlines = extract_inlines(binds);
@@ -452,7 +495,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
         step("post_int_checks_clean", binds, &mut t0);
     }
     // `oneShot` was kept as a marker (see `into_one_shot`); it is the identity.
-    for b in binds.iter_mut() {
+    for b in binds.iter_mut().filter(|b| !is_external(&b.name)) {
         strip_one_shot(&mut b.body);
     }
 }
@@ -1287,7 +1330,7 @@ fn specialise_static_args(
         fresh: FRESH.load(std::sync::atomic::Ordering::Relaxed),
     };
     for b in binds.iter_mut().rev() {
-        if is_rule_binding(&b.name) {
+        if is_rule_binding(&b.name) || is_external(&b.name) {
             continue;
         }
         let name = b.name.clone();
@@ -3239,7 +3282,7 @@ fn eta_expand_ex(
     let calls = param_call_arities(binds);
     let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
     for b in binds.iter_mut() {
-        if is_rule_binding(&b.name) || b.name == ONE_SHOT || only.is_some_and(|o| !o.contains(&b.name)) {
+        if is_rule_binding(&b.name) || is_external(&b.name) || b.name == ONE_SHOT || only.is_some_and(|o| !o.contains(&b.name)) {
             continue;
         }
         // During phases 2/1/0, an INLINE function keeps the parameters it is written with so it
@@ -4222,7 +4265,7 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
     let mut next_seq: Vec<usize> = vec![0; initial_len];
     let mut idx = 0;
     while idx < binds.len() && *budget > 0 {
-        if is_rule_binding(&binds[idx].name) {
+        if is_rule_binding(&binds[idx].name) || is_external(&binds[idx].name) {
             idx += 1;
             continue;
         }
@@ -4305,7 +4348,7 @@ fn float_closed_dicts_filtered(
 ) {
     let mut extra = Vec::new();
     for (idx, b) in binds.iter_mut().enumerate() {
-        if is_rule_binding(&b.name) {
+        if is_rule_binding(&b.name) || is_external(&b.name) {
             continue;
         }
         if let Some((first_new, changed)) = only {
@@ -4428,7 +4471,7 @@ fn replace_exact_self_call(c: &mut Core, fn_name: &str, params: &[String], repla
 /// builder is expanded at known dictionaries: `expand_closed_dict_apps`.)
 fn tie_dict_builder_knots(binds: &mut [TopBind]) {
     for b in binds.iter_mut() {
-        if is_rule_binding(&b.name) {
+        if is_rule_binding(&b.name) || is_external(&b.name) {
             continue;
         }
         let mut params = Vec::new();
@@ -4480,7 +4523,7 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
     // it, the argument's free variables are globals).
     let mut floated = Vec::new();
     for b in binds.iter_mut() {
-        if is_rule_binding(&b.name) || !is_dict_rhs(&b.body) || !matches!(&b.body, Core::App(..)) {
+        if is_rule_binding(&b.name) || is_external(&b.name) || !is_dict_rhs(&b.body) || !matches!(&b.body, Core::App(..)) {
             continue;
         }
         let mut i = 0;
@@ -4584,7 +4627,7 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
         let mut changed = false;
         let (older, newer) = binds.split_at_mut(first_new);
         for b in newer.iter_mut().chain(older) {
-            if is_rule_binding(&b.name) || !matches!(&b.body, Core::App(..)) {
+            if is_rule_binding(&b.name) || is_external(&b.name) || !matches!(&b.body, Core::App(..)) {
                 continue;
             }
             let mut args = Vec::new();
@@ -5577,7 +5620,7 @@ fn pass_with_whnf(
     // HSC_TRACE_SIMPLIFY=<global>: that binding before simplification and after each round.
     let trace_name = std::env::var("HSC_TRACE_SIMPLIFY").ok();
     for bind in binds.iter_mut() {
-        if is_rule_binding(&bind.name) || only.is_some_and(|o| !o.contains(&bind.name)) {
+        if is_rule_binding(&bind.name) || is_external(&bind.name) || only.is_some_and(|o| !o.contains(&bind.name)) {
             continue;
         }
         let mut names = HashSet::default();
@@ -8996,7 +9039,7 @@ fn globals_in(e: &Core, locals: &[String], out: &mut HashSet<String>) {
 
 /// The rules among the bindings: `\vars -> [lhs, rhs]` (the parameters' alias lets resolved),
 /// with a left side that applies a global.
-fn extract_rules(binds: &[TopBind]) -> Vec<RuleDef> {
+fn extract_rules<'a>(binds: impl IntoIterator<Item = &'a TopBind>) -> Vec<RuleDef> {
     let mut out = Vec::new();
     for b in binds {
         if !is_rule_binding(&b.name) {
@@ -10106,6 +10149,9 @@ fn call_by_value(binds: &mut [TopBind]) -> HashSet<String> {
     let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
     let mut changed = HashSet::default();
     for b in binds.iter_mut() {
+        if is_external(&b.name) {
+            continue;
+        }
         // The body's local functions (this relies on its binders being unique, as `uniquify`
         // makes them; a function name bound twice, or named like a global, is left out): their strictness, with the globals', to a fixpoint.
         let mut locals = Vec::new();
@@ -13600,7 +13646,7 @@ fn caller_whnf_speculate(
     let mut changed_binds = HashSet::default();
     let mut local_whnf_by_name: HashMap<String, HashMap<String, Vec<bool>>> = HashMap::default();
     for (idx, b) in binds.iter_mut().enumerate() {
-        if is_rule_binding(&b.name) {
+        if is_rule_binding(&b.name) || is_external(&b.name) {
             continue;
         }
         let before = fresh;
@@ -14070,6 +14116,32 @@ mod rule_tests {
         let Core::Case(scrut, binder, alts) = body else { panic!("expected strict callback argument: {body:?}") };
         let [Alt::Default(call)] = &alts[..] else { panic!("expected a default case") };
         assert_eq!(*call, app(v("callback"), vec![v(binder), (**scrut).clone()]));
+    }
+
+    #[test]
+    fn module_optimised_against_external_templates_keeps_them_apart() {
+        let fun = |name: &str, ps: &[&str], body| TopBind {
+            name: name.into(),
+            body: ps.iter().rev().fold(body, |body, p| Core::Lam((*p).into(), Box::new(body))),
+        };
+        let inc = Core::Prim("+#".into(), vec![v("x"), Core::Lit(Lit::Int(1))]);
+        let external_inc = fun("Lib.inc", &["x"], inc);
+        let mut binds = vec![
+            external_inc.clone(),
+            fun("Lib.twice", &["f", "y"], app(v("f"), vec![app(v("f"), vec![v("y")])])),
+            fun("Main.go", &["n"], app(v("Lib.twice"), vec![v("Lib.inc"), v("n")])),
+        ];
+        let external: HashSet<String> = ["Lib.inc", "Lib.twice"].into_iter().map(String::from).collect();
+        simplify_module(&mut binds, external);
+        assert!(binds.iter().all(|b| !b.name.starts_with("Lib.")), "external bindings are dropped: {binds:?}");
+        let go = binds.iter().find(|b| b.name == "Main.go").expect("own binding kept");
+        let (_, body) = params(&go.body);
+        assert!(!mentions(body, "Lib.twice") && !mentions(body, "Lib.inc"), "external templates inline: {body:?}");
+        // The external binding itself is never rewritten (it is optimised in its own module).
+        let mut alone = vec![external_inc.clone(), fun("Main.k", &["z"], app(v("Lib.inc"), vec![v("z")]))];
+        simplify_module(&mut alone, ["Lib.inc".to_string()].into_iter().collect());
+        assert!(!is_external("Lib.inc"), "the scope ends with the call");
+        assert_eq!(alone.len(), 1);
     }
 
     fn rule(vars: &[&str], head: &str, args: Vec<Core>, rhs: Core, act: Act) -> RuleDef {

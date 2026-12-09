@@ -841,7 +841,7 @@ fn inline_calls(c: &mut Core, wrappers: &HashMap<String, (usize, String)>) {
 pub(crate) fn elim_redundant_int_checks(binds: &mut [TopBind]) -> HashSet<String> {
     let mut changed_binds = HashSet::default();
     for bind in binds.iter_mut() {
-        if !has_prim(&bind.body) {
+        if !has_prim(&bind.body) || super::simplify::is_external(&bind.name) {
             continue;
         }
         let (shadowed, rec_prim_loops) = analyze_bind(&bind.body);

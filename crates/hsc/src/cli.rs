@@ -1066,7 +1066,7 @@ fn build_program(
 /// built without it. Every `HSC_NO_*` switch counts (new ones need no listing here) except
 /// `HSC_NO_CACHE`, which changes only where interfaces come from; so does `HSC_ALLOC_SITES`.
 /// Sorted by name, so the record does not depend on the environment's order.
-fn exe_env_key(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> String {
+pub(crate) fn exe_env_key(vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> String {
     let mut lines: Vec<String> = vars
         .filter_map(|(k, v)| {
             let k = k.into_string().ok()?;

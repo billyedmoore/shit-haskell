@@ -50,6 +50,14 @@ pub struct Driver {
     /// `write_interface` can store them in `.hi` and downstream builds can replay them without
     /// re-running compile-time IO.
     pub recorded_splices: HashMap<String, Vec<(char, String)>>,
+    /// The module that added each top-level binding (its compilation or cache entry); the
+    /// built-in constructors' wrappers have none.
+    pub(crate) bind_module: HashMap<String, String>,
+    /// The modules each loaded module imports (`{boot}M` for a SOURCE import).
+    pub(crate) module_deps: HashMap<String, Vec<String>>,
+    /// The modules whose Core a later compilation loads again as it is now (from the module
+    /// cache): names the passes made in them (`%N` numbers) are the same then.
+    pub(crate) stable_core: HashSet<String>,
 }
 
 /// Where a module was found: its source, the flags it is compiled with, and whether it is one of
@@ -437,6 +445,9 @@ impl Driver {
             keys: HashMap::new(),
             boot_deps: HashMap::new(),
             recorded_splices: HashMap::new(),
+            bind_module: HashMap::new(),
+            module_deps: HashMap::new(),
+            stable_core: HashSet::new(),
         }
     }
 
@@ -1163,6 +1174,10 @@ impl Driver {
         }
         let binds_before = self.binds.len();
         self.binds.extend(new_binds);
+        self.module_deps.insert(
+            module.to_string(),
+            deps.iter().map(|d| if source.contains(d) { format!("{{boot}}{d}") } else { d.clone() }).collect(),
+        );
         if let Some(dep_keys) = dep_keys.filter(|_| !completing_boot || boot_key.is_some()) {
             self.keys.insert(module.to_string(), self.completed_key(module, &own_hash, &dep_keys, &boot_key));
             if let Some(snap) = snapshot {
@@ -1187,8 +1202,8 @@ impl Driver {
                             eprintln!("cache: {module} saves others' bindings {foreign:?}");
                         }
                     }
-                    if complete {
-                        crate::cache::save(cf, &entry);
+                    if complete && crate::cache::save(cf, &entry) {
+                        self.stable_core.insert(module.to_string());
                     } else if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
                         eprintln!("cache: {module} not saved: unsolved type variables");
                     }
@@ -1260,6 +1275,11 @@ impl Driver {
             let names: HashSet<&str> = entry.binds.iter().map(|b| b.name.as_str()).collect();
             self.binds.retain(|b| !names.contains(b.name.as_str()));
         }
+        for b in &entry.binds {
+            self.bind_module.insert(b.name.clone(), module.to_string());
+        }
+        self.module_deps.insert(module.to_string(), entry.deps.iter().map(|(d, _)| d.clone()).collect());
+        self.stable_core.insert(module.to_string());
         self.binds.extend(entry.binds);
         self.loaded.insert(module.to_string());
         self.sources.push((module.to_string(), path.to_path_buf(), home));
@@ -2024,6 +2044,9 @@ impl Driver {
             }
             warnings.extend(module_warnings);
         }
+        for b in &binds {
+            self.bind_module.insert(b.name.clone(), name.clone());
+        }
         self.binds.extend(binds);
         self.ifaces.insert(name, iface);
         Ok(warnings)
@@ -2210,6 +2233,10 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     d.expand_splices(&mut parsed, &exts, main_file, None)?;
     let entry = (name == d.entry_module).then(|| d.entry_name.clone());
     d.compile_module(parsed, exts, main_file, Some(&src), entry.as_deref())?;
+    d.module_deps.insert(
+        name.clone(),
+        deps.iter().map(|m| if source.contains(m) { format!("{{boot}}{m}") } else { m.clone() }).collect(),
+    );
     d.sources.push((name.clone(), main_file.to_path_buf(), true));
     d.loaded.insert(name.clone());
     // Explicit targets participate in the build even when the entry module does not import them.
@@ -2263,6 +2290,12 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
         };
         let mut t0 = std::time::Instant::now();
         if prog { eprintln!("optimise start: {} binds, opt_level={}", binds.len(), crate::core::opt_level()); }
+        let separate = std::env::var_os("HSC_SEPARATE").is_some();
+        if separate {
+            binds = optimise_separately(d, binds);
+            step("optimise_separately", &mut t0);
+        }
+        if !separate {
         crate::core::opt::inline_prim_wrappers(&mut binds);
         step("inline_prim_wrappers", &mut t0);
         crate::core::opt::base_sized_prims(&mut binds);
@@ -2302,7 +2335,8 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
             binds = crate::core::simplify::prune_reachable(binds, &roots);
             step("prune_reachable", &mut t0);
         }
-        if crate::core::opt_level() > 0 {
+        if separate {
+        } else if crate::core::opt_level() > 0 {
             crate::core::simplify::set_function_valued(function_valued(&d.checker.env));
             crate::core::simplify::simplify_whole_program(&mut binds);
             step("simplify_whole_program", &mut t0);
@@ -2319,6 +2353,7 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
             packages.append(&mut own);
             binds = packages;
         }
+        }
         // An alias left as a thunk would change pointer identity (`casArray#`).
         crate::core::opt::eliminate_alias_thunks(&mut binds);
         step("eliminate_alias_thunks", &mut t0);
@@ -2327,6 +2362,231 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
         crate::core::lint::lint_program(&binds).map_err(|e| format!("Core lint after optimization: {e}"))?;
     }
     Ok(binds)
+}
+
+/// Separate compilation: each package module is optimised on its own (`simplify_module`), after
+/// the modules it imports, against their bindings as written (inlining templates, rules, facts);
+/// modules that import each other through SOURCE imports are optimised together. Then the
+/// program's own modules, together, against the packages' bindings. Answers every binding,
+/// optimised (the program's modules as written at -O0).
+fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
+    use crate::fx::{FxHashMap, FxHashSet};
+    let prog = std::env::var_os("HSC_PROGRESS").is_some();
+    let modules: Vec<(&str, bool)> = d.sources.iter().map(|(m, _, home)| (m.as_str(), *home)).collect();
+    let index: FxHashMap<&str, usize> = modules.iter().enumerate().map(|(i, (m, _))| (*m, i)).collect();
+    let n = modules.len();
+    let edges: Vec<Vec<usize>> = modules
+        .iter()
+        .map(|(m, _)| {
+            let mut out: Vec<usize> = d
+                .module_deps
+                .get(*m)
+                .into_iter()
+                .flatten()
+                .filter_map(|dep| index.get(dep.strip_prefix("{boot}").unwrap_or(dep)).copied())
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        })
+        .collect();
+    // The units: strongly connected modules (Tarjan's algorithm answers each after the units it
+    // imports); the program's modules are one unit, last.
+    struct Tarjan<'e> {
+        edges: &'e [Vec<usize>],
+        num: Vec<usize>,
+        low: Vec<usize>,
+        on: Vec<bool>,
+        stack: Vec<usize>,
+        next: usize,
+        out: Vec<Vec<usize>>,
+    }
+    impl Tarjan<'_> {
+        fn connect(&mut self, v: usize) {
+            self.num[v] = self.next;
+            self.low[v] = self.next;
+            self.next += 1;
+            self.stack.push(v);
+            self.on[v] = true;
+            for &w in &self.edges[v] {
+                if self.num[w] == usize::MAX {
+                    self.connect(w);
+                    self.low[v] = self.low[v].min(self.low[w]);
+                } else if self.on[w] {
+                    self.low[v] = self.low[v].min(self.num[w]);
+                }
+            }
+            if self.low[v] == self.num[v] {
+                let mut unit = Vec::new();
+                loop {
+                    let w = self.stack.pop().unwrap();
+                    self.on[w] = false;
+                    unit.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                unit.sort_unstable();
+                self.out.push(unit);
+            }
+        }
+    }
+    let mut st = Tarjan { edges: &edges, num: vec![usize::MAX; n], low: vec![0; n], on: vec![false; n], stack: Vec::new(), next: 0, out: Vec::new() };
+    for v in 0..n {
+        if !modules[v].1 && st.num[v] == usize::MAX {
+            st.connect(v);
+        }
+    }
+    let mut units: Vec<Vec<usize>> = st.out.into_iter().filter(|u| u.iter().all(|&m| !modules[m].1)).collect();
+    let home: Vec<usize> = (0..n).filter(|&m| modules[m].1).collect();
+    if !home.is_empty() {
+        units.push(home);
+    }
+    let mut unit_of = vec![usize::MAX; n];
+    for (u, ms) in units.iter().enumerate() {
+        for &m in ms {
+            unit_of[m] = u;
+        }
+    }
+    // Each unit's imports, transitively (as modules).
+    let mut below: Vec<FxHashSet<usize>> = Vec::with_capacity(units.len());
+    for (u, ms) in units.iter().enumerate() {
+        let mut set: FxHashSet<usize> = FxHashSet::default();
+        for &m in ms {
+            for &dep in &edges[m] {
+                let du = unit_of[dep];
+                if du != u && du != usize::MAX && du < u {
+                    set.extend(units[du].iter().copied());
+                    set.extend(below[du].iter().copied());
+                }
+            }
+        }
+        below.push(set);
+    }
+    // The bindings of each module; those of no module (the built-in constructors' wrappers)
+    // are seen by every unit and kept as they are.
+    let mut by_module: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut shared: Vec<usize> = Vec::new();
+    for (i, b) in binds.iter().enumerate() {
+        match d.bind_module.get(&b.name).and_then(|m| index.get(m.as_str())) {
+            Some(&m) => by_module[m].push(i),
+            None => shared.push(i),
+        }
+    }
+    let mut out: Vec<TopBind> = shared.iter().map(|&i| binds[i].clone()).collect();
+    let mut taken: FxHashSet<String> = out.iter().map(|b| b.name.clone()).collect();
+    for (u, ms) in units.iter().enumerate() {
+        let t = std::time::Instant::now();
+        let own: Vec<usize> = ms.iter().flat_map(|&m| by_module[m].iter().copied()).collect();
+        if own.is_empty() {
+            continue;
+        }
+        let is_home = modules[ms[0]].1;
+        if is_home && crate::core::opt_level() == 0 {
+            out.extend(own.iter().map(|&i| binds[i].clone()));
+            continue;
+        }
+        // A package unit's optimised bindings are saved, by the keys of its modules (which
+        // cover the modules they import), the optimisation level and the switches.
+        let cache_file = if is_home {
+            None
+        } else {
+            // Only when the Core of the unit and of what it imports is loaded again as it is
+            // now: a module compiled anew makes other local names.
+            let stable = ms.iter().chain(below[u].iter()).all(|&m| d.stable_core.contains(modules[m].0));
+            let keys: Option<Vec<&String>> =
+                if stable { ms.iter().map(|&m| d.keys.get(modules[m].0)).collect() } else { None };
+            keys.and_then(|keys| {
+                let level = if crate::core::opt_level() >= 2 { 2 } else { 1 };
+                let mut text = format!("optimised\0{level}\0{}", crate::cli::exe_env_key(std::env::vars_os()));
+                for k in keys {
+                    text.push('\0');
+                    text.push_str(k);
+                }
+                crate::cache::dir().map(|dir| dir.join(format!("{}.opt", md5_hex(text.as_bytes()))))
+            })
+        };
+        if let Some(saved) = cache_file.as_deref().and_then(crate::cache::load_binds) {
+            timing::add("optimised cache load", t);
+            for b in saved {
+                if taken.insert(b.name.clone()) {
+                    out.push(b);
+                }
+            }
+            continue;
+        }
+        let mut deps: Vec<usize> = below[u].iter().copied().collect();
+        deps.sort_unstable();
+        let candidates: Vec<&TopBind> = shared
+            .iter()
+            .chain(deps.iter().flat_map(|&m| by_module[m].iter()))
+            .chain(own.iter())
+            .map(|&i| &binds[i])
+            .collect();
+        let own_names: Vec<&str> = own.iter().map(|&i| binds[i].name.as_str()).collect();
+        let keep = crate::core::simplify::prune_reachable_mask(&candidates, &own_names);
+        let first_own = candidates.len() - own.len();
+        let mut view: Vec<TopBind> = Vec::with_capacity(keep.iter().filter(|k| **k).count());
+        let mut external: crate::fx::FxHashSet<String> = crate::fx::FxHashSet::default();
+        for (j, b) in candidates.iter().enumerate() {
+            if j >= first_own {
+                view.push((*b).clone());
+            } else if keep[j] {
+                external.insert(b.name.clone());
+                view.push((*b).clone());
+            }
+        }
+        let viewed = view.len();
+        crate::core::simplify::simplify_module(&mut view, external);
+        // The globals the passes made are named after the unit's first module, so that units
+        // optimised apart cannot make the same name.
+        let own_set: FxHashSet<&str> = own_names.iter().copied().collect();
+        let prefix = modules[ms[0]].0;
+        let owns = |name: &str| ms.iter().any(|&m| name.strip_prefix(modules[m].0).is_some_and(|r| r.starts_with('.')));
+        let mut rename: HashMap<String, String> = HashMap::new();
+        for b in &view {
+            let name = b.name.as_str();
+            if own_set.contains(name) || owns(name) || name.contains(".$rule%") {
+                continue;
+            }
+            rename.insert(b.name.clone(), format!("{prefix}.{name}"));
+        }
+        for b in view.iter_mut() {
+            if let Some(new) = rename.get(&b.name) {
+                b.name = new.clone();
+            } else if let Some(target) = b.name.strip_prefix("hsc.$rule%inlc%").and_then(|r| r.rsplitn(3, '%').nth(2)) {
+                if let Some(new) = rename.get(target) {
+                    let suffix = b.name["hsc.$rule%inlc%".len() + target.len()..].to_string();
+                    b.name = format!("hsc.$rule%inlc%{new}{suffix}");
+                }
+            }
+            if !rename.is_empty() {
+                crate::core::rename_vars(&mut b.body, &rename);
+            }
+        }
+        if let Some(f) = &cache_file {
+            crate::cache::save_binds(f, &view);
+        }
+        if prog {
+            eprintln!(
+                "  unit {} ({} modules): {} own + {} seen -> {} binds, {:.3}s",
+                prefix,
+                ms.len(),
+                own.len(),
+                viewed - own.len(),
+                view.len(),
+                t.elapsed().as_secs_f64()
+            );
+        }
+        for b in view {
+            if taken.insert(b.name.clone()) {
+                out.push(b);
+            } else if !b.name.contains(".$rule%") {
+                eprintln!("hsc: separate compilation made {} twice", b.name);
+            }
+        }
+    }
+    out
 }
 
 /// Whether a top-level binding belongs to one of the program's own modules: its name is

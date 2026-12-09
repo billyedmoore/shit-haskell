@@ -668,9 +668,31 @@ pub fn load(path: &std::path::Path) -> Option<Entry> {
     (r.pos == rest.len()).then_some(e)
 }
 
-pub fn save(path: &std::path::Path, e: &Entry) {
+/// Saves an entry; answers whether it was saved.
+pub fn save(path: &std::path::Path, e: &Entry) -> bool {
     let mut w = W::new(MAGIC.as_bytes().to_vec(), true);
     e.put(&mut w);
+    if !w.ok {
+        return false;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, &w.out).is_ok() && std::fs::rename(&tmp, path).is_ok()
+}
+
+const OPT_MAGIC: &str = "hsc-optimised 1";
+
+/// The optimised bindings of a unit of modules (see `driver::optimise_separately`).
+pub fn load_binds(path: &std::path::Path) -> Option<Vec<TopBind>> {
+    let bytes = std::fs::read(path).ok()?;
+    let rest = bytes.strip_prefix(OPT_MAGIC.as_bytes())?;
+    let mut r = R::new(rest);
+    let binds = Vec::<TopBind>::get(&mut r)?;
+    (r.pos == rest.len()).then_some(binds)
+}
+
+pub fn save_binds(path: &std::path::Path, binds: &Vec<TopBind>) {
+    let mut w = W::new(OPT_MAGIC.as_bytes().to_vec(), false);
+    binds.put(&mut w);
     if !w.ok {
         return;
     }
