@@ -1313,6 +1313,14 @@ impl Checker {
                 binds.push((w.ev.clone(), core));
                 continue;
             }
+            // In an unsigned binding, a given that could match once the wanted's unknowns are
+            // known: no instance is chosen yet, as in GHC (random-fu's `res = resolutionOf2 x`,
+            // its `HasResolution r0` with `HasResolution r` given, must not take
+            // `KnownNat n => HasResolution n` before `x` fixes `r0`).
+            if self.given_wait == Some(self.givens.len()) && self.pred_has_metas(&pred) && self.given_could_match(&pred) {
+                residual.push(Wanted { pred, ..w });
+                continue;
+            }
             match self.find_instance(&pred) {
                 Some((inst_dict, ctx)) => {
                     let ctx = self.instantiate_unbound(ctx);
@@ -1495,7 +1503,8 @@ impl Checker {
                     matches.push((inst, sub));
                 }
             }
-            let rigid = |t: &Ty| super::types::subst_gen(t, &(0..64).map(|i| Ty::Con(format!("%rigid{i}"))).collect::<Vec<_>>());
+            let rigid_vars: std::cell::OnceCell<Vec<Ty>> = std::cell::OnceCell::new();
+        let rigid = |t: &Ty| super::types::subst_gen(t, rigid_vars.get_or_init(|| (0..64).map(|i| Ty::Con(format!("%rigid{i}"))).collect()));
             let more_general_from = |a: &InstInfo, b: &InstInfo| -> bool {
                 let mut sub: Vec<Option<Ty>> = vec![None; a.nvars as usize];
                 from.iter().all(|&i| self.match_ty(&a.head[i], &rigid(&b.head[i]), &mut sub))
@@ -2161,7 +2170,8 @@ impl Checker {
                 return self.find_instance(&Pred { class: want.class.clone(), args });
             }
         }
-        let rigid = |t: &Ty| super::types::subst_gen(t, &(0..64).map(|i| Ty::Con(format!("%rigid{i}"))).collect::<Vec<_>>());
+        let rigid_vars: std::cell::OnceCell<Vec<Ty>> = std::cell::OnceCell::new();
+        let rigid = |t: &Ty| super::types::subst_gen(t, rigid_vars.get_or_init(|| (0..64).map(|i| Ty::Con(format!("%rigid{i}"))).collect()));
         let more_general = |a: &InstInfo, b: &InstInfo| -> bool {
             // a's head matches b's (with b's variables rigid): a is at least as general as b.
             let mut sub: Vec<Option<Ty>> = vec![None; a.nvars as usize];
@@ -2169,6 +2179,29 @@ impl Checker {
                 && self.var_kinds_at_least_as_general(a, &sub, b)
         };
         let best = (0..matches.len()).find(|&i| (0..matches.len()).all(|j| j == i || !more_general(matches[i].0, matches[j].0) || more_general(matches[j].0, matches[i].0)));
+        // An instance more specific than the chosen one that does not match yet but could once
+        // the wanted's unknowns are known: the choice waits, as GHC's does (language-c99-util's
+        // `Wrap t0 UnaryExpr` would otherwise take the general instance forever).
+        if let Some(i) = best {
+            let chosen = matches[i].0;
+            if zonked.iter().any(|t| self.has_metas(t)) {
+                let blocked = self.env.instances.for_class(&want.class).any(|inst| {
+                    inst.head.len() == zonked.len()
+                        && !std::ptr::eq(inst, chosen)
+                        && {
+                            let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
+                            inst.head.iter().zip(&zonked).all(|(pat, t)| self.could_match(pat, t, &mut sub))
+                        }
+                        && !matches.iter().any(|(m, _)| std::ptr::eq(*m, inst))
+                        && inst.kinds.iter().zip(&zonked).all(|(k, t)| k.as_ref().is_none_or(|k| self.inst_kind_ok(k, t)))
+                        && more_general(chosen, inst)
+                        && !more_general(inst, chosen)
+                });
+                if blocked {
+                    return None;
+                }
+            }
+        }
         if let Some(i) = best.or(if matches.is_empty() { None } else { Some(0) }) {
             let (inst, sub) = matches.swap_remove(i);
             {
@@ -2191,6 +2224,51 @@ impl Checker {
             }
         }
         None
+    }
+
+    /// Whether a given of the wanted's class could become equal to it once the unknowns of
+    /// both are known.
+    fn given_could_match(&self, want: &Pred) -> bool {
+        self.givens.iter().any(|g| {
+            g.pred.class == want.class
+                && g.pred.args.len() == want.args.len()
+                && g.pred.args.iter().zip(&want.args).all(|(a, b)| self.could_unify(&self.metas.zonk(a), &self.metas.zonk(b)))
+        })
+    }
+
+    fn could_unify(&self, a: &Ty, b: &Ty) -> bool {
+        if matches!(a, Ty::Meta(_)) || matches!(b, Ty::Meta(_)) || self.family_app(a).is_some() || self.family_app(b).is_some() {
+            return true;
+        }
+        match (a, b) {
+            (Ty::Con(x), Ty::Con(y)) => x == y,
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => self.could_unify(f1, f2) && self.could_unify(a1, a2),
+            _ => a == b,
+        }
+    }
+
+    /// Whether an instance head pattern could match a zonked type once its unknowns are known
+    /// (they, and family applications, may become anything).
+    fn could_match(&self, pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>) -> bool {
+        if matches!(t, Ty::Meta(_)) || self.family_app(t).is_some() {
+            return true;
+        }
+        match (pat, t) {
+            (Ty::Gen(i), _) => {
+                let i = *i as usize;
+                match &sub[i] {
+                    Some(prev) => *prev == *t || self.has_metas(prev) || self.has_metas(t),
+                    None => {
+                        sub[i] = Some(t.clone());
+                        true
+                    }
+                }
+            }
+            (Ty::Con(a), Ty::Con(b)) => a == b,
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => self.could_match(f1, f2, sub) && self.could_match(a1, a2, sub),
+            (Ty::Skol(..), _) => pat == t,
+            _ => false,
+        }
     }
 
     /// One-way matching of an instance head pattern against a zonked type.

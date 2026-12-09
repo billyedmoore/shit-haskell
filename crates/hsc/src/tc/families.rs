@@ -16,6 +16,15 @@ pub(super) enum Match {
 
 /// One-way matching of an equation pattern against a zonked type.
 pub(super) fn match_pat(pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>) -> Match {
+    match_pat_with(pat, t, sub, &|_| false)
+}
+
+/// `match_pat`, with the parts of `t` that `stuck` says may still reduce (type family
+/// applications) neither matching nor apart from a pattern other than a variable.
+pub(super) fn match_pat_with(pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>, stuck: &dyn Fn(&Ty) -> bool) -> Match {
+    if !matches!(pat, Ty::Gen(_)) && stuck(t) {
+        return Match::Stuck;
+    }
     match (pat, t) {
         (Ty::Gen(i), _) => {
             let i = *i as usize;
@@ -46,11 +55,11 @@ pub(super) fn match_pat(pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>) -> Match {
             }
         }
         (Ty::App(f1, a1), Ty::App(f2, a2)) => {
-            let r1 = match_pat(f1, f2, sub);
+            let r1 = match_pat_with(f1, f2, sub, stuck);
             if r1 == Match::No {
                 return Match::No;
             }
-            let r2 = match_pat(a1, a2, sub);
+            let r2 = match_pat_with(a1, a2, sub, stuck);
             match (r1, r2) {
                 (_, Match::No) => Match::No,
                 (Match::Yes, Match::Yes) => Match::Yes,
@@ -344,7 +353,13 @@ impl Checker {
         }
         let info: &FamilyInfo = self.env.families.get(&name)?;
         let arity = info.arity;
+        // A closed family's equations are tried in order: an argument's unreduced type family
+        // application (`Alt (HasFieldPred n l) r` against `Alt ('Just a) _`) may still match, so
+        // it is stuck there rather than apart (a later equation would be chosen wrongly).
         let args: Vec<Ty> = args.iter().map(|a| self.metas.zonk(a)).collect();
+        let type_family_app = |t: &Ty| {
+            matches!(t.split_apps().0, Ty::Con(c) if self.env.families.get(c).is_some_and(|f| !f.data) && !self.is_data_family(c))
+        };
         // A class's defaults come after the instances' own equations, and only when none of
         // those might still match: an argument not known yet, or a family application not
         // reduced yet (it may still become one an instance's equation matches).
@@ -375,7 +390,8 @@ impl Checker {
                         None => result = Match::Stuck,
                     }
                 }
-                match match_pat(p, a, &mut sub) {
+                let r = if info.closed { match_pat_with(p, a, &mut sub, &type_family_app) } else { match_pat(p, a, &mut sub) };
+                match r {
                     Match::Yes => {}
                     Match::No => {
                         result = Match::No;
