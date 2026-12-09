@@ -2447,10 +2447,7 @@ fn run_custom_preprocessor(src: String, path: &Path, flags: &[String]) -> Result
         }
     }
     // Also inspect top-of-file `{-# OPTIONS_GHC ... #-}` pragmas (used by hspec-discover, tasty-discover).
-    let mut rest = src.as_str();
-    while let Some(start) = rest.find("{-#") {
-        let Some(end) = rest[start + 3..].find("#-}") else { break };
-        let body = rest[start + 3..start + 3 + end].trim();
+    for body in crate::syntax::cpp::header_pragmas(&src) {
         let body_upper_prefix = body.split_whitespace().next().unwrap_or("");
         if body_upper_prefix.eq_ignore_ascii_case("OPTIONS_GHC") || body_upper_prefix.eq_ignore_ascii_case("OPTIONS") {
             let tokens: Vec<&str> = body.split_whitespace().skip(1).collect();
@@ -2477,7 +2474,6 @@ fn run_custom_preprocessor(src: String, path: &Path, flags: &[String]) -> Result
                 idx += 1;
             }
         }
-        rest = &rest[start + 3 + end + 3..];
     }
     if !use_f {
         return Ok(src);

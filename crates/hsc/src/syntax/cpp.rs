@@ -82,30 +82,71 @@ pub struct Preprocessor {
     versions: Option<HashMap<String, [u32; 3]>>,
 }
 
+/// The bodies of the file-header pragmas (`{-# NAME ... #-}`), as GHC reads options: the pragmas
+/// before the first other token, skipping comments and CPP lines. A pragma inside a comment (a
+/// Haddock example) or after `module` is not one.
+pub fn header_pragmas(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let b = src.as_bytes();
+    let mut i = 0;
+    let is_symbol = |c: u8| b"!#$%&*+./<=>?@\\^|-~:".contains(&c);
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if b[i..].starts_with(b"{-#") {
+            let Some(end) = src[i + 3..].find("#-}") else { break };
+            out.push(src[i + 3..i + 3 + end].trim());
+            i += 3 + end + 3;
+        } else if b[i..].starts_with(b"{-") {
+            // A block comment; they nest.
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i..].starts_with(b"{-") {
+                    depth += 1;
+                    i += 2;
+                } else if b[i..].starts_with(b"-}") {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b[i..].starts_with(b"--") {
+            let dashes = b[i..].iter().take_while(|&&c| c == b'-').count();
+            if b.get(i + dashes).is_some_and(|&c| is_symbol(c)) {
+                break; // an operator
+            }
+            i = src[i..].find('\n').map_or(b.len(), |n| i + n + 1);
+        } else if c == b'#' && (i == 0 || b[i - 1] == b'\n') {
+            // A CPP directive or `#!` line.
+            i = src[i..].find('\n').map_or(b.len(), |n| i + n + 1);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Whether a source needs the preprocessor: the `CPP` extension is on by flag or pragma.
 pub fn wants_cpp(src: &str, flags: &[String]) -> bool {
     if flags.iter().any(|f| f == "-cpp" || f == "-XCPP") {
         return true;
     }
-    let mut rest = src;
-    while let Some(i) = rest.find("{-#") {
-        let after = &rest[i + 3..];
-        let Some(end) = after.find("#-}") else { break };
-        let body = after[..end].trim();
+    header_pragmas(src).into_iter().any(|body| {
         let mut words = body.split(|c: char| c.is_whitespace() || c == ',');
         match words.next() {
-            Some(w) if w.eq_ignore_ascii_case("LANGUAGE") && words.any(|w| w == "CPP") => return true,
+            Some(w) if w.eq_ignore_ascii_case("LANGUAGE") => words.any(|w| w == "CPP"),
             // `{-# OPTIONS_GHC -cpp #-}` (or `-XCPP`) turns it on too.
-            Some(w) if (w.eq_ignore_ascii_case("OPTIONS_GHC") || w.eq_ignore_ascii_case("OPTIONS"))
-                && words.any(|w| w == "-cpp" || w == "-XCPP") =>
-            {
-                return true
+            Some(w) if w.eq_ignore_ascii_case("OPTIONS_GHC") || w.eq_ignore_ascii_case("OPTIONS") => {
+                words.any(|w| w == "-cpp" || w == "-XCPP")
             }
-            _ => {}
+            _ => false,
         }
-        rest = &after[end..];
-    }
-    false
+    })
 }
 
 impl Preprocessor {
@@ -983,4 +1024,20 @@ fn strip_block_comments(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_pragmas_skip_comments_and_stop_at_the_module() {
+        let src = "#!/usr/bin/env runghc\n-- | Docs: café\n{- a {- nested -} comment {-# LANGUAGE CPP #-} -}\n\
+                   {-# LANGUAGE GADTs #-}\n{-# OPTIONS_GHC -Wall #-}\n\
+                   -- > {-# OPTIONS_GHC -F -pgmF she #-}\nmodule M where\n{-# LANGUAGE CPP #-}\n";
+        assert_eq!(header_pragmas(src), vec!["LANGUAGE GADTs", "OPTIONS_GHC -Wall"]);
+        assert!(!wants_cpp(src, &[]));
+        assert!(wants_cpp("{-# OPTIONS_GHC -cpp #-}\nmodule M where\n", &[]));
+        assert!(wants_cpp("-- c\n{-# LANGUAGE GADTs, CPP #-}\n", &[]));
+    }
 }
