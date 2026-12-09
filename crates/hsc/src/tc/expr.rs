@@ -643,10 +643,11 @@ impl Checker {
             }
             Expr::Lam(pats, body, loc) => self.lambda(pats, body, *loc, None),
             Expr::Splice(true, e, loc) => {
-                // `$$(e)` in a typed quotation: `e :: Code m t` stands for a `t`.
+                // `$$(e)` in a typed quotation: `e :: Code m t` stands for a `t`. Outside one, it
+                // is a typed splice that has run (the type of its result): `e :: Code Q t`.
                 self.loc = *loc;
                 let (_, te) = self.infer(e)?;
-                let m = self.quote_monads.last().cloned().unwrap_or_else(|| self.meta());
+                let m = self.quote_monads.last().cloned().unwrap_or_else(|| Ty::con("GHC.Internal.TH.Syntax.Q"));
                 let t = self.meta();
                 self.unify_at(&te, &Ty::apps(Ty::con("GHC.Internal.TH.Syntax.Code"), vec![m, t.clone()]))?;
                 Ok((Core::Fail("hsc: Template Haskell splices cannot be run yet".into()), t))

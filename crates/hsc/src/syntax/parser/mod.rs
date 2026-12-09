@@ -11,6 +11,8 @@ mod expr;
 mod pat;
 mod types;
 
+pub(crate) use decl::type_vars_of;
+
 use super::ast::*;
 use super::extensions::Extensions;
 use super::token::{Kw, ROp, Tok, Token};
