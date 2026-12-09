@@ -48,6 +48,15 @@ renderVia _ = encode @(Encoding a) @f
 instance (Opts a, Shape a ~ f, Encode (Encoding a) f) => Render (Generically a) where
   render = coerce (renderVia @a)
 
+-- A default over a parameter that is not the class's still applies at a variable there.
+class Conv a where
+  type Out a b
+  type Out a b = b
+  conv :: a -> b -> Out a b
+instance Conv Int where conv _ b = b
+passOn :: forall x. x -> Out Int x
+passOn = conv (0 :: Int)
+
 data X = X
 data Y = Y
 instance Opts X
@@ -63,3 +72,4 @@ main = do
   putStrLn (viaGiven @Y)
   putStrLn (render (Generically X))
   putStrLn (render (Generically Y))
+  putStrLn (passOn "out")
