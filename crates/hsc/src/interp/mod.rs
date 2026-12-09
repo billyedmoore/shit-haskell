@@ -182,6 +182,39 @@ pub fn free_tracked() {
     BUDGET.with(|b| b.set(usize::MAX));
 }
 
+thread_local! {
+    /// The C code a program of this thread may call that this process has not loaded (a
+    /// splice's packages' C sources and capi wrappers): built and loaded at the first call of a C
+    /// function the process lacks (`load_pending_c_code`).
+    static PENDING_C: RefCell<Option<Vec<(std::path::PathBuf, Vec<String>)>>> = const { RefCell::new(None) };
+}
+
+/// Sets the C code this thread's program may call (see `PENDING_C`); `None` forgets it.
+pub fn set_pending_c_code(sources: Option<Vec<(std::path::PathBuf, Vec<String>)>>) {
+    PENDING_C.with(|p| *p.borrow_mut() = sources);
+}
+
+/// Builds the pending C code into a shared library and loads it into the process, once:
+/// answers whether something was loaded (the caller then looks its symbol up again).
+pub(crate) fn load_pending_c_code() -> bool {
+    let Some(sources) = PENDING_C.with(|p| p.borrow_mut().take()) else { return false };
+    let lib = match crate::driver::c_sources_library(&sources) {
+        Ok(Some(lib)) => lib,
+        Ok(None) => return false,
+        Err(e) => {
+            eprintln!("hsc: cannot build the C code the splices call: {e}");
+            return false;
+        }
+    };
+    match crate::ccall::load(&lib.display().to_string()) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("hsc: cannot load {}: {e}", lib.display());
+            false
+        }
+    }
+}
+
 impl Runtime {
     /// Empties the top-level cells (and the stable pointers and RTS slots), so that the
     /// reference cycles through them (recursive bindings, the closures that mention them) are

@@ -731,6 +731,7 @@ pub fn has_splices(m: &Module) -> bool {
 /// expression splices without `addTopDecls`.
 pub fn run_splices(
     binds: &[crate::core::TopBind],
+    c_code: &CCode,
     module: &str,
     kinds: Vec<SpliceKind>,
     locs: Vec<Loc>,
@@ -744,7 +745,7 @@ pub fn run_splices(
     roots.push(fin_name.clone());
     roots.push(top_name.clone());
     roots.extend(pre.clone());
-    with_runtime(binds, roots, move |rt| {
+    with_runtime(binds, roots, c_code, move |rt| {
         let first_loc = locs.first().copied().unwrap_or_default();
         run_pre(rt, pre.as_deref(), first_loc)?;
         let mut out = Vec::with_capacity(count);
@@ -785,7 +786,7 @@ pub fn run_splices(
 /// any module finalizers registered by them, and concatenates the declarations they produced
 /// together with any declarations added via `addTopDecls`, also returning serialised forms for
 /// interface recording when all values are serialisable and no `addTopDecls` were emitted.
-pub fn run_decl_splices(binds: &[crate::core::TopBind], module: &str, locs: Vec<Loc>, pre: Option<String>) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
+pub fn run_decl_splices(binds: &[crate::core::TopBind], c_code: &CCode, module: &str, locs: Vec<Loc>, pre: Option<String>) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
     let names: Vec<String> = (0..locs.len()).map(|i| format!("{module}.{}", placeholder(i))).collect();
     let fin_name = format!("{module}.{RUN_FINALIZERS}");
     let top_name = format!("{module}.{TOP_DECLS}");
@@ -793,7 +794,7 @@ pub fn run_decl_splices(binds: &[crate::core::TopBind], module: &str, locs: Vec<
     roots.push(fin_name.clone());
     roots.push(top_name.clone());
     roots.extend(pre.clone());
-    with_runtime(binds, roots, move |rt| {
+    with_runtime(binds, roots, c_code, move |rt| {
         let first_loc = locs.first().copied().unwrap_or_default();
         run_pre(rt, pre.as_deref(), first_loc)?;
         let mut out = Vec::new();
@@ -969,11 +970,17 @@ fn run_pre(rt: &Runtime, pre: Option<&str>, loc: Loc) -> Result<(), String> {
     Ok(())
 }
 
+/// The C code a program of the given bindings links with (the packages' C sources, its capi
+/// wrappers, the C libraries), for the C functions the splices call.
+pub type CCode<'a> = dyn Fn(&[crate::core::TopBind]) -> Result<Vec<(std::path::PathBuf, Vec<String>)>, String> + 'a;
+
 /// Runs `f` with an interpreter of the bindings that `roots` reach, on a thread of its own with a
-/// large stack, as the interpreter needs.
+/// large stack, as the interpreter needs. The C code of those bindings (`c_code`) is loaded into
+/// the process when they first call a C function it lacks.
 fn with_runtime<T: Send + 'static>(
     binds: &[crate::core::TopBind],
     roots: Vec<String>,
+    c_code: &CCode,
     f: impl FnOnce(&Runtime) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     // Only what the splices reach is compiled for the interpreter, with the bindings the runtime
@@ -990,6 +997,7 @@ fn with_runtime<T: Send + 'static>(
     if progress {
         eprintln!("  splice runtime: {} bindings reachable, rss {} MB", binds.len(), rss());
     }
+    let c_sources = c_code(&binds)?;
     // The program's own optimisations (literal patterns compare directly, known methods are
     // called directly): without them the interpreter's code for the large tables is very slow
     // to build.
@@ -1001,6 +1009,7 @@ fn with_runtime<T: Send + 'static>(
         .stack_size(4 << 30)
         .spawn(move || -> Result<T, String> {
             crate::interp::conc::set_stack_base();
+            crate::interp::set_pending_c_code(Some(c_sources));
             // The interpreter's reference counts leak cycles: a splice allocating more than this
             // many cells is run natively instead (`SPLICE_BUDGET`).
             let budget = std::env::var("HSC_SPLICE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(4_000_000);
@@ -1019,6 +1028,7 @@ fn with_runtime<T: Send + 'static>(
             }));
             crate::interp::conc::clear_runtime();
             crate::interp::free_tracked();
+            crate::interp::set_pending_c_code(None);
             if std::env::var_os("HSC_TIME_SPLICES").is_some() {
                 eprintln!("splice runtime of {n} bindings built in {t1:?}, splices ran in {:?}", t0.elapsed() - t1);
             }
