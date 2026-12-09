@@ -786,3 +786,4 @@ foreign import prim "prefetchValue0#" prefetchValue0# :: a -> State# s -> State#
 infixl 6 +#, -#, +##, -##
 infixl 7 *#, *##, /##
 infix 4 ==#, /=#, <#, <=#, >#, >=#, ==##, /=##, <##, <=##, >##, >=##
+infixr 0 `seq`
