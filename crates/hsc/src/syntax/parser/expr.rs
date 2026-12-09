@@ -82,7 +82,10 @@ impl Parser {
                     return None;
                 }
                 // `#)` closes an unboxed tuple.
-                if s == "#" && *self.peek_raw(1) == Tok::Special(')') {
+                if s == "#"
+                    && *self.peek_raw(1) == Tok::Special(')')
+                    && (self.in_unboxed > 0 || self.exts.is_on("UnboxedTuples") || self.exts.is_on("UnboxedSums"))
+                {
                     return None;
                 }
                 // Arrows: `-<`, `-<<`, `>-`, `>>-` are reserved arrow command operators.
@@ -345,6 +348,7 @@ impl Parser {
         }
         match self.tok() {
             Tok::VarId(s) if s == "proc" && self.exts.is_on("Arrows") => false,
+            Tok::VarId(s) if self.tlc_stop && (s == "by" || s == "using") => false,
             Tok::VarId(_)
             | Tok::ConId(_)
             | Tok::QVarId(..)
@@ -690,6 +694,102 @@ impl Parser {
         }
     }
 
+    /// The rest of an unboxed tuple or sum after its `(#` (and `lead` bars).
+    fn unboxed_paren(&mut self, mut lead: usize, loc: Loc) -> PResult<Expr> {
+        self.bump();
+        if lead == 0 && self.at_varsym("#") {
+            self.bump();
+            self.expect_special(')')?;
+            return Ok(Expr::Con(QName::unqual("()"), loc));
+        }
+        if lead == 0 && self.at_special(',') {
+            return self.unboxed_tuple_rest(vec![None], loc);
+        }
+        // UnboxedSums: `(# | e | #)` is alternative 1 of 3, built as a constructor.
+        loop {
+            if self.at_res(ROp::Bar) {
+                self.bump();
+                lead += 1;
+            } else if let Tok::VarSym(s) = self.tok().clone() {
+                if !s.is_empty() && s.bytes().all(|b| b == b'|') {
+                    lead += s.len();
+                    self.bump();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let first = self.expr()?;
+        let mut trail = 0usize;
+        let mut closed_hash = false;
+        loop {
+            if self.at_res(ROp::Bar) {
+                self.bump();
+                trail += 1;
+            } else if let Tok::VarSym(s) = self.tok().clone() {
+                if !s.is_empty() && s.bytes().all(|b| b == b'|') {
+                    trail += s.len();
+                    self.bump();
+                } else if s.len() > 1
+                    && s.ends_with('#')
+                    && s[..s.len() - 1].bytes().all(|b| b == b'|')
+                    && *self.peek_raw(1) == Tok::Special(')')
+                {
+                    trail += s.len() - 1;
+                    self.bump();
+                    closed_hash = true;
+                    break;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if lead + trail > 0 {
+            if !closed_hash {
+                if !self.at_varsym("#") {
+                    return self.unexpected();
+                }
+                self.bump();
+            }
+            self.expect_special(')')?;
+            let con = QName::unqual(format!("(#_{lead}|{}#)", lead + trail + 1));
+            return Ok(Expr::App(Box::new(Expr::Con(con, loc)), Box::new(first)));
+        }
+        if self.at_varsym("#") {
+            self.bump();
+            self.expect_special(')')?;
+            return Ok(first);
+        }
+        return self.unboxed_tuple_rest(vec![Some(first)], loc);
+    }
+
+    /// Without UnboxedTuples, whether the parenthesis just opened (at its `#`) ends in `#)`, as
+    /// an unboxed tuple written without the extension does; otherwise `(# e)` is a section of the
+    /// operator `#` (tidal-core: `(# crush 3)`).
+    fn paren_closes_with_hash(&self) -> bool {
+        let mut depth = 0usize;
+        let mut k = 1;
+        while self.pos + k < self.toks.len() {
+            match self.peek_raw(k) {
+                Tok::Special('(' | '[' | '{') => depth += 1,
+                Tok::Special(')' | ']' | '}') => {
+                    if depth == 0 {
+                        return matches!(self.peek_raw(k - 1), Tok::VarSym(s) if s.ends_with('#'));
+                    }
+                    depth -= 1;
+                }
+                Tok::Eof => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+        false
+    }
+
     /// Parenthesised expressions: unit, operators, sections, tuples, plain parens.
     fn paren_expr(&mut self, loc: Loc) -> PResult<Expr> {
         self.bump();
@@ -711,80 +811,23 @@ impl Parser {
         // opens one even with no space after it (`(#q, r#)`). With UnboxedSums, `(#|a #)` lexes
         // `#|` as one symbol.
         let unboxed_open = match self.tok() {
-            Tok::VarSym(s) if s == "#" && (self.raw().space_after || self.exts.is_on("UnboxedTuples") || self.exts.is_on("UnboxedSums")) => Some(0usize),
+            Tok::VarSym(s)
+                if s == "#"
+                    && (self.exts.is_on("UnboxedTuples")
+                        || self.exts.is_on("UnboxedSums")
+                        || (self.raw().space_after && self.paren_closes_with_hash())) =>
+            {
+                Some(0usize)
+            }
             Tok::VarSym(s) if self.exts.is_on("UnboxedSums") && s.starts_with('#') && s.len() > 1 && s[1..].bytes().all(|b| b == b'|') => Some(s.len() - 1),
             _ => None,
         };
-        if let Some(mut lead) = unboxed_open {
-            self.bump();
-            if lead == 0 && self.at_varsym("#") {
-                self.bump();
-                self.expect_special(')')?;
-                return Ok(Expr::Con(QName::unqual("()"), loc));
-            }
-            if lead == 0 && self.at_special(',') {
-                return self.unboxed_tuple_rest(vec![None], loc);
-            }
-            // UnboxedSums: `(# | e | #)` is alternative 1 of 3, built as a constructor.
-            loop {
-                if self.at_res(ROp::Bar) {
-                    self.bump();
-                    lead += 1;
-                } else if let Tok::VarSym(s) = self.tok().clone() {
-                    if !s.is_empty() && s.bytes().all(|b| b == b'|') {
-                        lead += s.len();
-                        self.bump();
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            let first = self.expr()?;
-            let mut trail = 0usize;
-            let mut closed_hash = false;
-            loop {
-                if self.at_res(ROp::Bar) {
-                    self.bump();
-                    trail += 1;
-                } else if let Tok::VarSym(s) = self.tok().clone() {
-                    if !s.is_empty() && s.bytes().all(|b| b == b'|') {
-                        trail += s.len();
-                        self.bump();
-                    } else if s.len() > 1
-                        && s.ends_with('#')
-                        && s[..s.len() - 1].bytes().all(|b| b == b'|')
-                        && *self.peek_raw(1) == Tok::Special(')')
-                    {
-                        trail += s.len() - 1;
-                        self.bump();
-                        closed_hash = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if lead + trail > 0 {
-                if !closed_hash {
-                    if !self.at_varsym("#") {
-                        return self.unexpected();
-                    }
-                    self.bump();
-                }
-                self.expect_special(')')?;
-                let con = QName::unqual(format!("(#_{lead}|{}#)", lead + trail + 1));
-                return Ok(Expr::App(Box::new(Expr::Con(con, loc)), Box::new(first)));
-            }
-            if self.at_varsym("#") {
-                self.bump();
-                self.expect_special(')')?;
-                return Ok(first);
-            }
-            return self.unboxed_tuple_rest(vec![Some(first)], loc);
+        if let Some(lead) = unboxed_open {
+            // Inside it, `#)` closes it (elsewhere, without UnboxedTuples, `(e #)` is a section).
+            self.in_unboxed += 1;
+            let r = self.unboxed_paren(lead, loc);
+            self.in_unboxed -= 1;
+            return r;
         }
         // OverloadedRecordDot: `(.field)` or `(.f.g)` is the field projection function.
         if self.exts.is_on("OverloadedRecordDot")
@@ -1017,10 +1060,18 @@ impl Parser {
             let mut branches = Vec::new();
             while self.at_res(ROp::Bar) {
                 self.bump();
-                let mut quals = vec![self.stmt()?];
-                while self.at_special(',') {
+                let mut quals = Vec::new();
+                loop {
+                    if self.exts.is_on("TransformListComp") && self.at_kw(Kw::Then) {
+                        let q = self.transform_qual(std::mem::take(&mut quals))?;
+                        quals.push(q);
+                    } else {
+                        quals.push(self.stmt()?);
+                    }
+                    if !self.at_special(',') {
+                        break;
+                    }
                     self.bump();
-                    quals.push(self.stmt()?);
                 }
                 branches.push(quals);
             }
@@ -1058,6 +1109,94 @@ impl Parser {
         }
         self.expect_special(']')?;
         Ok(Expr::List(elems, loc))
+    }
+
+    /// A TransformListComp qualifier `then f`, `then f by e`, `then group using f` or
+    /// `then group by e using f`, applied to the qualifiers `prev` before it. It becomes one
+    /// generator over the transformed list of the tuples of their variables `vs`:
+    /// `vs <- f (\vs -> e) [vs | prev]`; a group form rebinds each variable to the list of its
+    /// values in the group: `vs <- map (\g -> (map (\vs -> v1) g, ..)) (f (\vs -> e) [vs | prev])`.
+    fn transform_qual(&mut self, prev: Vec<Stmt>) -> PResult<Stmt> {
+        let loc = self.loc();
+        self.expect_kw(Kw::Then)?;
+        let saved = self.tlc_stop;
+        self.tlc_stop = true;
+        let parsed = (|| -> PResult<(Expr, Option<Expr>, bool)> {
+            if self.at_varid("group") {
+                self.bump();
+                let by = if self.at_varid("by") {
+                    self.bump();
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
+                if !self.at_varid("using") {
+                    return self.err("expected `using` in a `then group` qualifier");
+                }
+                self.bump();
+                Ok((self.expr()?, by, true))
+            } else {
+                let f = self.expr()?;
+                let by = if self.at_varid("by") {
+                    self.bump();
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
+                Ok((f, by, false))
+            }
+        })();
+        self.tlc_stop = saved;
+        let (f, by, group) = parsed?;
+        let mut vars: Vec<String> = Vec::new();
+        for st in &prev {
+            match st {
+                Stmt::Bind { pat, .. } => vars.extend(crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v)),
+                Stmt::Let { decls, .. } => {
+                    for d in decls {
+                        match d {
+                            Decl::Fun { name, .. } => vars.push(name.clone()),
+                            Decl::PatBind { pat, .. } => {
+                                vars.extend(crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Stmt::Expr { .. } => {}
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        vars.retain(|v| seen.insert(v.clone()));
+        let var_e = |v: &str| Expr::Var(QName::unqual(v.to_string()), loc);
+        let tup_p = |vars: &[String]| match vars {
+            [] => Pat::Con(QName::unqual("()"), vec![], loc),
+            [v] => Pat::Var(v.clone(), loc),
+            _ => Pat::Tuple(vars.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), loc),
+        };
+        let tup_e = |items: Vec<Expr>| match items.len() {
+            0 => Expr::Con(QName::unqual("()"), loc),
+            1 => items.into_iter().next().unwrap(),
+            _ => Expr::Tuple(items.into_iter().map(Some).collect(), loc),
+        };
+        let app = |a: Expr, b: Expr| Expr::App(Box::new(a), Box::new(b));
+        let map_e = || Expr::Var(QName { qual: Some("%G:GHC.Internal.Base".into()), name: "map".into() }, loc);
+        let list = Expr::ListComp(Box::new(tup_e(vars.iter().map(|v| var_e(v)).collect())), vec![prev], loc);
+        let mut fe = f;
+        if let Some(b) = by {
+            fe = app(fe, Expr::Lam(vec![tup_p(&vars)], Box::new(b), loc));
+        }
+        let mut expr = app(fe, list);
+        if group {
+            let g = "tlc'group".to_string();
+            let cols = vars
+                .iter()
+                .map(|v| app(app(map_e(), Expr::Lam(vec![tup_p(&vars)], Box::new(var_e(v)), loc)), var_e(&g)))
+                .collect();
+            let regroup = Expr::Lam(vec![Pat::Var(g, loc)], Box::new(tup_e(cols)), loc);
+            expr = app(app(map_e(), regroup), expr);
+        }
+        Ok(Stmt::Bind { pat: tup_p(&vars), expr, loc })
     }
 
     /// A statement in `do`, a guard, or a comprehension qualifier.

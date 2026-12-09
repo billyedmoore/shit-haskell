@@ -1644,7 +1644,7 @@ impl Parser {
         }
         let mut p = Parser {
             toks, pos: 0, ctx: Vec::new(), semi_done: None, exts: self.exts.clone(),
-            kind_annotations: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0,
+            kind_annotations: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
         };
         if p.at_eof() {
             return Ok(Minimal::All(Vec::new()));
