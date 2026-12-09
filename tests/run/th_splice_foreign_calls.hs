@@ -1,8 +1,10 @@
 {-# LANGUAGE TemplateHaskell #-}
--- Splices that call C functions the interpreter does not know (text's cbits, a CApi constant,
--- process's cbits) run as a native program instead.
+-- Splices that call the packages' C code (text's cbits, a CApi constant, process's cbits): it is
+-- loaded into the compiler when a splice first calls a C function the compiler lacks.
 module Main where
 
+import Control.Concurrent (forkIO)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar)
 import qualified Data.Text as T
 import Language.Haskell.TH.Syntax (lift, runIO)
 import System.IO
@@ -10,6 +12,11 @@ import System.Process (readProcess)
 
 main :: IO ()
 main = do
+  -- The first C call made by a thread the splice forks.
+  print $(runIO (do
+    v <- newEmptyMVar
+    _ <- forkIO (putMVar v $! T.length (T.pack "\233t\233"))
+    takeMVar v) >>= lift)
   print $(lift (T.length (T.pack "h\233llo w\246rld"), T.unpack (T.take 3 (T.drop 2 (T.pack "abcdefg")))))
   print $(runIO (do
     let path = "/tmp/hsc-th-splice-foreign-calls.txt"

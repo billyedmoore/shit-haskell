@@ -3141,7 +3141,9 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
     }
     let dir = base.join(format!("build-{digest}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let objs = compile_c_sources(sources, &dir)?;
+    let objs = compile_c_sources(sources, &dir).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&dir);
+    })?;
     let tmp = dir.join("lib.so");
     let st = std::process::Command::new("gcc")
         .arg("-shared")
@@ -3151,6 +3153,7 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
         .status()
         .map_err(|e| format!("gcc: {e}"))?;
     if !st.success() {
+        let _ = std::fs::remove_dir_all(&dir);
         return Err("gcc failed to link the C sources".into());
     }
     std::fs::rename(&tmp, &lib).map_err(|e| format!("{}: {e}", lib.display()))?;

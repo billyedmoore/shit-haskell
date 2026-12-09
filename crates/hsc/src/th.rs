@@ -997,7 +997,17 @@ fn with_runtime<T: Send + 'static>(
     if progress {
         eprintln!("  splice runtime: {} bindings reachable, rss {} MB", binds.len(), rss());
     }
-    let c_sources = c_code(&binds)?;
+    // Without them (their capi wrappers could not be written) the splices run as before: a call
+    // of a C function the process lacks fails.
+    let c_sources = match c_code(&binds) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            if progress {
+                eprintln!("  splice runtime: no C code: {e}");
+            }
+            None
+        }
+    };
     // The program's own optimisations (literal patterns compare directly, known methods are
     // called directly): without them the interpreter's code for the large tables is very slow
     // to build.
@@ -1009,7 +1019,7 @@ fn with_runtime<T: Send + 'static>(
         .stack_size(4 << 30)
         .spawn(move || -> Result<T, String> {
             crate::interp::conc::set_stack_base();
-            crate::interp::set_pending_c_code(Some(c_sources));
+            crate::interp::set_pending_c_code(c_sources);
             // The interpreter's reference counts leak cycles: a splice allocating more than this
             // many cells is run natively instead (`SPLICE_BUDGET`).
             let budget = std::env::var("HSC_SPLICE_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(4_000_000);

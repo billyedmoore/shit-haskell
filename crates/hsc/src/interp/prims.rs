@@ -164,7 +164,7 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
             retried = true;
         };
         if let Some(f) = found {
-            let r = super::ffi::generic(rt, f, sig, ret, args, crate::ccall::is_safe(name));
+            let r = super::ffi::generic_call(rt, f, sig, ret, args, crate::ccall::is_safe(name), crate::ccall::is_interruptible(name));
             // HSC_TRACE_CCALL: each C call made by name, with its answer.
             if std::env::var_os("HSC_TRACE_CCALL").is_some() {
                 let shown = match &r {

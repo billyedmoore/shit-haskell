@@ -182,27 +182,30 @@ pub fn free_tracked() {
     BUDGET.with(|b| b.set(usize::MAX));
 }
 
-thread_local! {
-    /// The C code a program of this thread may call that this process has not loaded (a
-    /// splice's packages' C sources and capi wrappers): built and loaded at the first call of a C
-    /// function the process lacks (`load_pending_c_code`).
-    static PENDING_C: RefCell<Option<Vec<(std::path::PathBuf, Vec<String>)>>> = const { RefCell::new(None) };
-}
+/// The C code the running program may call that this process has not loaded (a splice's
+/// packages' C sources and capi wrappers): built and loaded at the first call of a C function the
+/// process lacks (`load_pending_c_code`). Process-wide: threads the program forks call C too.
+static PENDING_C: std::sync::Mutex<Option<Vec<(std::path::PathBuf, Vec<String>)>>> = std::sync::Mutex::new(None);
 
-/// Sets the C code this thread's program may call (see `PENDING_C`); `None` forgets it.
+/// The C code whose library failed to build, by its sources: not tried again for each splice.
+static FAILED_C: std::sync::Mutex<Vec<Vec<(std::path::PathBuf, Vec<String>)>>> = std::sync::Mutex::new(Vec::new());
+
+/// Sets the C code the running program may call (see `PENDING_C`); `None` forgets it.
 pub fn set_pending_c_code(sources: Option<Vec<(std::path::PathBuf, Vec<String>)>>) {
-    PENDING_C.with(|p| *p.borrow_mut() = sources);
+    let sources = sources.filter(|s| !FAILED_C.lock().unwrap_or_else(|e| e.into_inner()).contains(s));
+    *PENDING_C.lock().unwrap_or_else(|e| e.into_inner()) = sources;
 }
 
 /// Builds the pending C code into a shared library and loads it into the process, once:
 /// answers whether something was loaded (the caller then looks its symbol up again).
 pub(crate) fn load_pending_c_code() -> bool {
-    let Some(sources) = PENDING_C.with(|p| p.borrow_mut().take()) else { return false };
+    let Some(sources) = PENDING_C.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
     let lib = match crate::driver::c_sources_library(&sources) {
         Ok(Some(lib)) => lib,
         Ok(None) => return false,
         Err(e) => {
             eprintln!("hsc: cannot build the C code the splices call: {e}");
+            FAILED_C.lock().unwrap_or_else(|e| e.into_inner()).push(sources);
             return false;
         }
     };
