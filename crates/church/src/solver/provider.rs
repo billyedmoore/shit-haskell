@@ -49,6 +49,19 @@ const PINNED_BOOT_PACKAGES: &[&str] = &[
 /// GHC plugins, ...) is unsolvable, and the solver should say that plainly.
 pub const GHC_API_PACKAGES: &[&str] = &["ghc", "ghci"];
 
+/// Packages GHC 9.12.2 installs that hsc builds from source, with GHC's versions. cabal-install
+/// prefers installed versions of non-target packages, so with GHC it picks these; church prefers
+/// the same versions (stylish-haskell needs GHC's Cabal-3.14, not the newest).
+pub const GHC_BUNDLED: &[(&str, &[u64])] = &[
+    ("Cabal", &[3, 14, 1, 0]),
+    ("Cabal-syntax", &[3, 14, 1, 0]),
+    ("haddock-library", &[1, 11, 0]),
+    ("haskeline", &[0, 8, 2, 1]),
+    ("semaphore-compat", &[1, 0, 0]),
+    ("terminfo", &[0, 4, 1, 7]),
+    ("xhtml", &[3000, 2, 2, 1]),
+];
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum CompKey {
     Lib(Option<String>),
@@ -605,6 +618,10 @@ impl<'a> CabalProvider<'a> {
         if let Some(ref bv) = boot_ver {
             out.push(SolverVer::installed(bv.clone()));
         }
+        // The version GHC would have installed is tried first, as cabal-install would.
+        let bundled = boot_ver.clone().or_else(|| {
+            GHC_BUNDLED.iter().find(|(n, _)| *n == pkg).map(|(_, v)| Version::new(v.to_vec()))
+        });
         if self.force_installed.contains(pkg) {
             return out;
         }
@@ -614,7 +631,7 @@ impl<'a> CabalProvider<'a> {
             let mut unpreferred = Vec::new();
             for ve in index.versions_of(pkg).into_iter().rev() {
                 let cand = SolverVer::real(ve.version.clone());
-                if boot_ver.as_ref() == Some(&ve.version) {
+                if bundled.as_ref() == Some(&ve.version) {
                     out.push(cand);
                 } else if pref.as_ref().is_none_or(|r| r.matches(&ve.version)) {
                     preferred.push(cand);

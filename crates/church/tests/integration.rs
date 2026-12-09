@@ -351,6 +351,53 @@ fn solver_rebuilds_installed_version_from_source_when_its_deps_conflict() {
 }
 
 #[test]
+fn solver_prefers_the_cabal_version_ghc_bundles() {
+    // stylish-haskell: cabal-install with GHC 9.12.2 uses the installed Cabal-3.14.1.0, not the
+    // newest Cabal on Hackage; hsc builds Cabal from source, so church prefers GHC's version.
+    let tmp = std::env::temp_dir().join(format!("church-test-solver-bundled-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let lib = |name: &str, ver: &str, deps: &str| {
+        format!("cabal-version: 2.4\nname: {name}\nversion: {ver}\nlibrary\n  build-depends: {deps}\n")
+    };
+    let (c314, c318) = (lib("Cabal", "3.14.1.0", "base"), lib("Cabal", "3.18.2.0", "base"));
+    let (app, newer) = (lib("app", "1.0", "base, Cabal >= 3.10"), lib("newer", "1.0", "base, Cabal >= 3.16"));
+    let idx = open_synthetic_index(
+        &tmp,
+        &[
+            ("Cabal/3.14.1.0/Cabal.cabal", 1000, c314.as_bytes()),
+            ("Cabal/3.18.2.0/Cabal.cabal", 1000, c318.as_bytes()),
+            ("app/1.0/app.cabal", 1000, app.as_bytes()),
+            ("newer/1.0/newer.cabal", 1000, newer.as_bytes()),
+        ],
+        None,
+    );
+    let boot = boot_stack_with_base();
+    let compiler = fake_compiler(false);
+    let project = ProjectConfig::default();
+    let cabal_of = |root: &str| {
+        let plan = solve_install_plan(&SolveRequest {
+            local_packages: &[],
+            root_targets: vec![(root.into(), CompKey::Lib(None), VersionRange::Any)],
+            project: &project,
+            compiler: &compiler,
+            boot_db: &boot,
+            index: Some(&idx),
+            dist_dir: &tmp.join("dist"),
+            backend: "native",
+            opt_level: 1,
+            extra_ghc_opts: &[],
+            scope: SolveScope::Main,
+        })
+        .unwrap();
+        plan.units.values().find(|u| u.pkg_name == "Cabal").unwrap().version.clone()
+    };
+    assert_eq!(cabal_of("app"), Version::new(vec![3, 14, 1, 0]));
+    // A package that needs a newer Cabal still gets one.
+    assert_eq!(cabal_of("newer"), Version::new(vec![3, 18, 2, 0]));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn solver_test_suite_cycle_avoidance_and_sublib_pinning() {
     let tmp = std::env::temp_dir().join(format!("church-test-cycle-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
