@@ -616,7 +616,7 @@ impl Parser {
             return !self.at_splice();
         }
         match self.tok() {
-            Tok::VarSym(s) if !matches!(s.as_str(), "-" | "!" | "~" | "$" | "$$" | "?" | "#") && !s.starts_with('?') => return true,
+            Tok::VarSym(s) if !matches!(s.as_str(), "-" | "!" | "~" | "?" | "#") && !s.starts_with('?') => return true,
             Tok::ConSym(_) | Tok::QVarSym(..) | Tok::QConSym(..) | Tok::Special('`') => return true,
             _ => {}
         }
