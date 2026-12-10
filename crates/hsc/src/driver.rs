@@ -1462,20 +1462,25 @@ impl Driver {
             c_sources.push(stub);
         }
         c_sources.extend(objects.iter().map(|o| (o.clone(), Vec::new())));
+        // The C libraries come after all the code (as GHC links): the linker (with --as-needed)
+        // only keeps a library some earlier object uses, so zlib's `-lz` before
+        // streaming-commons' archive, which calls `deflate`, was dropped.
+        let mut libs = Vec::new();
         for f in &self.flags {
             if let Some(a) = f.strip_prefix("-hsc-archive=") {
                 c_sources.push((PathBuf::from(a), Vec::new()));
             } else if let Some(l) = f.strip_prefix("-hsc-lib=") {
-                c_sources.push((PathBuf::from(format!("-l{l}")), Vec::new()));
+                libs.push((PathBuf::from(format!("-l{l}")), Vec::new()));
             } else if let Some(d) = f.strip_prefix("-hsc-libdir=") {
-                c_sources.push((PathBuf::from(format!("-L{d}")), Vec::new()));
+                libs.push((PathBuf::from(format!("-L{d}")), Vec::new()));
             } else if let Some(opt) = f.strip_prefix("-hsc-ldopt=") {
-                c_sources.push((PathBuf::from(opt), Vec::new()));
+                libs.push((PathBuf::from(opt), Vec::new()));
             }
         }
-        c_sources.extend(link_opts.iter().map(|o| (PathBuf::from(o), Vec::new())));
         // Their (weak) definitions, in every program.
         c_sources.push((default_lib_dir().join("rts").join("hsc-rts-shim.c"), Vec::new()));
+        c_sources.extend(libs);
+        c_sources.extend(link_opts.iter().map(|o| (PathBuf::from(o), Vec::new())));
         Ok(c_sources)
     }
 
