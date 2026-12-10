@@ -67,6 +67,9 @@ PACKAGES = [
      ["-XHaskell2010"], ["base", "bytestring", "deepseq", "filepath", "os-string", "unix"]),
     ("directory", "1.3.9.0", "hackage/directory-1.3.9.0", ["System", "LICENSE"], ["directory"],
      ["-XHaskell2010", "-I."], ["base", "filepath", "os-string", "time", "unix", "file-io"]),
+    # GHC's coverage library (ghc-lib-parser needs it; Hackage's revision rules out base-4.21).
+    ("hpc", "0.7.0.2", "hackage/hpc-0.7.0.2", ["Trace", "LICENSE"], ["hpc"], ["-XHaskell98"],
+     ["base", "containers", "deepseq", "directory", "filepath", "time"]),
     ("process", "1.6.25.0", "hackage/process-1.6.25.0", ["System", "include", "cbits", "LICENSE"], ["process"],
      ["-XHaskell2010", "-Iinclude", "-c-source=cbits/posix/runProcess.c", "-c-source=cbits/posix/fork_exec.c",
       "-c-source=cbits/posix/posix_spawn.c", "-c-source=cbits/posix/find_executable.c"],
