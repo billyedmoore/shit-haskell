@@ -401,7 +401,7 @@ hscReifyType n = do
       DataD _ _ tvs k _ _ -> pure (kinded tvs (orStar k))
       NewtypeD _ _ tvs k _ _ -> pure (kinded tvs (orStar k))
       TypeDataD _ tvs k _ -> pure (kinded tvs (orStar k))
-      TySynD _ tvs _ -> pure (kinded tvs StarT)
+      TySynD _ tvs rhs -> fmap (kinded tvs) (rhsKind rhs)
       ClassD _ _ tvs _ _ -> pure (kinded tvs ConstraintT)
       DataFamilyD _ tvs k -> pure (kinded tvs (orStar k))
       OpenTypeFamilyD (TypeFamilyHead _ tvs res _) -> pure (kinded tvs (resultKind res))
@@ -414,6 +414,19 @@ hscReifyType n = do
     orStar = \k -> case k of { Just k' -> k'; Nothing -> StarT }
     binderKind (KindedTV _ _ k) = k
     binderKind (PlainTV _ _) = StarT
+    -- A synonym's right-hand side: its head's kind less the arguments it is applied to.
+    rhsKind t = case appHead t (0 :: Int) of
+      (ConT c, k) -> fmap (dropArrows k) (hscReifyType c) `catch` noKind
+      (ListT, k) -> pure (dropArrows k (arrows [StarT] StarT))
+      (TupleT m, k) -> pure (dropArrows k (arrows (replicate m StarT) StarT))
+      _ -> pure StarT
+    noKind :: SomeException -> IO Type
+    noKind _ = pure StarT
+    appHead (AppT f _) k = appHead f (k + 1)
+    appHead t k = (t, k)
+    dropArrows k r = case r of
+      AppT (AppT ArrowT _) rest | k > 0 -> dropArrows (k - 1) rest
+      _ -> r
     resultKind NoSig = StarT
     resultKind (KindSig k) = k
     resultKind (TyVarSig b) = binderKind b

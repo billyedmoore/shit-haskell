@@ -6,6 +6,10 @@ import Language.Haskell.TH
 
 data Pair a b = Pair a b
 
+type Wrap = Maybe
+
+type Partial a = Either a
+
 twice :: Int -> Int
 twice x = x * 2
 
@@ -16,4 +20,6 @@ main = do
   putStrLn $(reifyType 'twice >>= stringE . pprint)
   putStrLn $(reifyType ''Pair >>= stringE . pprint)
   putStrLn $(reifyType ''Either >>= stringE . pprint)
+  putStrLn $(reifyType ''Wrap >>= stringE . pprint)
+  putStrLn $(reifyType ''Partial >>= stringE . pprint)
   putStrLn $(recover (stringE "recovered") (reifyType (mkName "noSuchThing") >>= stringE . pprint))
