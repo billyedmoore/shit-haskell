@@ -345,7 +345,7 @@ pub(super) fn is_typeable_qname(module: &str, q: &QName) -> bool {
 
 /// Marks generated instances, so that a missing class is not an error for them.
 pub const DERIVED_MARK: &str = "derived";
-const DERIVED_ANYCLASS_MARK: &str = "derived anyclass";
+pub(super) const DERIVED_ANYCLASS_MARK: &str = "derived anyclass";
 
 pub fn is_derived(instance: &InstDecl) -> bool {
     matches!(instance.overlap.as_deref(), Some(DERIVED_MARK | DERIVED_ANYCLASS_MARK))
