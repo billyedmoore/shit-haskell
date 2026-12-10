@@ -1021,6 +1021,8 @@ fn build_program(
         }
     }
     let mut d = driver::Driver::new(search, pkg_dirs, o.flags.clone());
+    // Objects and archives named on the command line (a build tool's compiled C sources).
+    d.objects = o.inputs.iter().filter(|i| i.ends_with(".o") || i.ends_with(".a")).map(PathBuf::from).collect();
     d.home_targets.extend(targets.iter().cloned());
     if let Some((module, name)) = &o.main_is {
         d.entry_module = module.clone();
@@ -1043,9 +1045,7 @@ fn build_program(
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let out = exe.display().to_string();
-    // Objects and archives named on the command line (a build tool's compiled C sources).
-    let objects: Vec<PathBuf> = o.inputs.iter().filter(|i| i.ends_with(".o") || i.ends_with(".a")).map(PathBuf::from).collect();
-    let c_sources = d.program_c_code(&binds, &objects, &o.link_opts)?;
+    let c_sources = d.program_c_code(&binds, &o.link_opts)?;
     let written = if o.native {
         driver::write_native_with(&out, &binds, &c_sources, &driver::numeric_params(&d.checker.env.values))
     } else {
