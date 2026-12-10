@@ -186,7 +186,7 @@ instance Quasi IO where
   qLookupName           = hscLookupName
   qReify                = hscReify
   qReifyFixity          = hscReifyFixity
-  qReifyType _          = badIO "reifyFixity"
+  qReifyType            = hscReifyType
   qReifyInstances       = hscReifyInstances
   qReifyRoles           = hscReifyRoles
   qReifyAnnotations _   = badIO "reifyAnnotations"
@@ -380,6 +380,56 @@ hscReifyFixity (Name (OccName occ) flavour) = do
   pure (case [f | e@(_, _, f) <- table, matches e] of
           (f : _) -> Just f
           [] -> Nothing)
+
+-- | hsc: 'reifyType': a value's or data constructor's type as 'reify' has it, and a type
+-- constructor's kind from its declaration (a binder without a kind is of kind 'Type').
+hscReifyType :: Name -> IO Type
+hscReifyType n = do
+  info <- hscReify n
+  case info of
+    VarI _ t _ -> pure t
+    ClassOpI _ t _ -> pure t
+    DataConI _ t _ -> pure t
+    PatSynI _ t -> pure t
+    TyConI d -> declKind d
+    ClassI d _ -> declKind d
+    FamilyI d _ -> declKind d
+    PrimTyConI _ arity _ -> pure (arrows (replicate arity StarT) StarT)
+    TyVarI _ t -> pure t
+  where
+    declKind d = case d of
+      DataD _ _ tvs k _ _ -> pure (kinded tvs (orStar k))
+      NewtypeD _ _ tvs k _ _ -> pure (kinded tvs (orStar k))
+      TypeDataD _ tvs k _ -> pure (kinded tvs (orStar k))
+      TySynD _ tvs rhs -> fmap (kinded tvs) (rhsKind rhs)
+      ClassD _ _ tvs _ _ -> pure (kinded tvs ConstraintT)
+      DataFamilyD _ tvs k -> pure (kinded tvs (orStar k))
+      OpenTypeFamilyD (TypeFamilyHead _ tvs res _) -> pure (kinded tvs (resultKind res))
+      ClosedTypeFamilyD (TypeFamilyHead _ tvs res _) _ -> pure (kinded tvs (resultKind res))
+      _ -> fail ("reifyType: no kind for " ++ show n)
+    kinded tvs res = arrows (map binderKind tvs) res
+    arrows ks res = case ks of
+      [] -> res
+      k : rest -> AppT (AppT ArrowT k) (arrows rest res)
+    orStar = \k -> case k of { Just k' -> k'; Nothing -> StarT }
+    binderKind (KindedTV _ _ k) = k
+    binderKind (PlainTV _ _) = StarT
+    -- A synonym's right-hand side: its head's kind less the arguments it is applied to.
+    rhsKind t = case appHead t (0 :: Int) of
+      (ConT c, k) -> fmap (dropArrows k) (hscReifyType c) `catch` noKind
+      (ListT, k) -> pure (dropArrows k (arrows [StarT] StarT))
+      (TupleT m, k) -> pure (dropArrows k (arrows (replicate m StarT) StarT))
+      _ -> pure StarT
+    noKind :: SomeException -> IO Type
+    noKind _ = pure StarT
+    appHead (AppT f _) k = appHead f (k + 1)
+    appHead t k = (t, k)
+    dropArrows k r = case r of
+      AppT (AppT ArrowT _) rest | k > 0 -> dropArrows (k - 1) rest
+      _ -> r
+    resultKind NoSig = StarT
+    resultKind (KindSig k) = k
+    resultKind (TyVarSig b) = binderKind b
 
 -- | hsc: the instances of a class (as 'reify' has them) whose heads match the types: the head's
 -- variables are bound consistently, the types' own variables match anything, and both sides are
