@@ -26,6 +26,10 @@ pub fn collectable(prog: &SProgram, is_static: impl Fn(u32) -> bool, permanent: 
         if let Some((w, _)) = &gl.worker {
             closure_mentions(w, &mut refs);
         }
+        // Another unit's global: what its code mentions, as it published it.
+        if let Some(sig) = prog.imported.get(&(gi as u32)) {
+            refs.extend(sig.refs.iter().filter_map(|r| prog.index.get(r).copied()));
+        }
         refs.sort_unstable();
         refs.dedup();
         for r in refs {
@@ -33,7 +37,10 @@ pub fn collectable(prog: &SProgram, is_static: impl Fn(u32) -> bool, permanent: 
                 users[r as usize].push(gi as u32);
             }
         }
-        let caf = gl.closure.arity == 0 && !is_static(gi as u32);
+        let caf = match prog.imported.get(&(gi as u32)) {
+            Some(sig) => sig.caf,
+            None => gl.closure.arity == 0 && !is_static(gi as u32),
+        };
         if caf && !permanent.contains(&(gi as u32)) {
             out[gi] = true;
             work.push(gi as u32);
@@ -48,6 +55,16 @@ pub fn collectable(prog: &SProgram, is_static: impl Fn(u32) -> bool, permanent: 
         }
     }
     out
+}
+
+/// Every global a global's code mentions (its worker's too), with repeats.
+pub fn global_mentions(gl: &super::stg::SGlobal) -> Vec<u32> {
+    let mut refs = Vec::new();
+    closure_mentions(&gl.closure, &mut refs);
+    if let Some((w, _)) = &gl.worker {
+        closure_mentions(w, &mut refs);
+    }
+    refs
 }
 
 /// Every global a closure mentions, nested closures included.
@@ -400,8 +417,7 @@ mod tests {
     fn prog(globals: Vec<SClosure>) -> SProgram {
         SProgram {
             globals: globals.into_iter().enumerate().map(|(i, c)| SGlobal { name: format!("M.g{i}"), closure: c, worker: None }).collect(),
-            index: HashMap::default(),
-            con_raw: HashMap::default(),
+            ..Default::default()
         }
     }
 

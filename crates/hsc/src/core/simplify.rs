@@ -10284,7 +10284,9 @@ impl CallbackDemand {
 /// supplies a function strict in an argument, evaluate that argument at the indirect call site.
 /// A partial application tells us about its captured prefix. Its remaining arguments, and all
 /// arguments of an escaping or runtime entry function, must be treated as unknown.
-pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind]) {
+/// With `open`, the bindings' callers may be compiled apart (a package unit): only the
+/// lambda-lifted functions' callers are all seen.
+pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind], open: bool) {
     let globals: HashSet<_> = binds.iter().map(|b| b.name.clone()).collect();
     let indexes: HashMap<_, _> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
     let unique: Vec<_> = binds
@@ -10307,7 +10309,7 @@ pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind]) {
     let mut incoming: Vec<Vec<_>> = binds
         .iter()
         .map(|b| {
-            let initial = if is_external_entry(&b.name) {
+            let initial = if is_external_entry(&b.name) || (open && !b.name.contains("$lift$")) {
                 CallbackDemand::Unknown
             } else {
                 CallbackDemand::Unseen

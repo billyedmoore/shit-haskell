@@ -14159,6 +14159,34 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
     let mut fast_syms = Vec::with_capacity(n);
 
     for (gi, gl) in prog.globals.iter().enumerate() {
+        // Another unit's global: as it published itself.
+        if let Some(sig) = prog.imported.get(&(gi as u32)) {
+            global_names.push(gl.name.clone());
+            entry_syms.push(super::objcache::entry_sym(&gl.name));
+            fast_syms.push(sig.known.3.clone());
+            known_globals.push(sig.known.clone());
+            global_error_arity.push(sig.error_arity);
+            if let Some(lbl) = &sig.nullary_label {
+                nullary_globals.insert(gi as u32, lbl.clone());
+            }
+            if let Some(c) = &sig.nullary_con {
+                if nullary_con_set.insert(c.clone()) {
+                    nullary_cons.push(c.clone());
+                }
+            }
+            if let Some(l) = &sig.static_lit {
+                static_lit_globals.insert(gi as u32, l.clone());
+            }
+            workers.push(sig.worker.as_ref().zip(sig.worker_code.as_ref()).map(|((raw, _), (label, ret_raw, ret_pair, uses_closure, reg_ptrs))| WorkerInfo {
+                label: label.clone(),
+                raw: raw.clone(),
+                ret_raw: *ret_raw,
+                ret_pair: *ret_pair,
+                uses_closure: *uses_closure,
+                reg_ptrs: *reg_ptrs,
+            }));
+            continue;
+        }
         let entry = super::objcache::entry_sym(&gl.name);
         let arity = if gl.closure.captures.is_empty() { gl.closure.arity } else { 0 };
         let fast = (arity > 0 && can_reg_ptr(&gl.closure)).then(|| super::objcache::fast_sym(&gl.name));
@@ -14194,7 +14222,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
             }
         }
 
-        let worker = if used_workers.contains(&(gi as u32)) {
+        let worker = if prog.open || used_workers.contains(&(gi as u32)) {
             gl.worker.as_ref().map(|(c, raw)| {
                 let wl = super::objcache::worker_sym(&gl.name);
                 let reg_ptrs = can_reg_ptr(c);
@@ -14219,7 +14247,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
         let mut changed = false;
         for (gi, gl) in prog.globals.iter().enumerate() {
             let key = gi as u32;
-            if gl.closure.arity == 0 && gl.closure.captures.is_empty() {
+            if gl.closure.arity == 0 && gl.closure.captures.is_empty() && !prog.imported.contains_key(&key) {
                 if let SExpr::Atom(Atom::Global(target)) = &gl.closure.body {
                     if !nullary_globals.contains_key(&key) {
                         if let Some(lbl) = nullary_globals.get(target).cloned() {
@@ -14270,6 +14298,40 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
         entry_syms,
         fast_syms,
     }
+}
+
+/// The signatures a unit lowered apart publishes for its own globals: its lowering facts with
+/// the code generation facts other units' code needs to refer to them.
+pub(crate) fn publish(prog: &SProgram, info: &ProgramGlobalInfo) -> Vec<(String, super::stg::GlobalSig)> {
+    let mut out: Vec<(String, super::stg::GlobalSig)> = Vec::with_capacity(prog.published.len());
+    let con_of: HashMap<String, String> = info
+        .nullary_cons
+        .iter()
+        .map(|c| (super::objcache::con0_sym(c), c.clone()))
+        .collect();
+    for (gi, gl) in prog.globals.iter().enumerate() {
+        let Some(base) = prog.published.get(&(gi as u32)) else { continue };
+        let mut sig = base.clone();
+        let key = gi as u32;
+        sig.known = info.known_globals[gi].clone();
+        sig.error_arity = info.global_error_arity[gi];
+        sig.nullary_label = info.nullary_globals.get(&key).cloned();
+        sig.nullary_con = sig.nullary_label.as_ref().and_then(|l| con_of.get(l).cloned());
+        sig.static_lit = info.static_lit_globals.get(&key).cloned();
+        sig.worker_code = info.workers[gi]
+            .as_ref()
+            .map(|w| (w.label.clone(), w.ret_raw, w.ret_pair, w.uses_closure, w.reg_ptrs));
+        if sig.worker_code.is_none() {
+            sig.worker = None;
+        }
+        sig.caf = gl.closure.arity == 0 && !info.nullary_globals.contains_key(&key);
+        let mut refs: Vec<String> = super::srt::global_mentions(gl).into_iter().map(|r| info.global_names[r as usize].clone()).collect();
+        refs.sort();
+        refs.dedup();
+        sig.refs = refs;
+        out.push((gl.name.clone(), sig));
+    }
+    out
 }
 
 const INTLIKE_LO: i64 = -128;
@@ -15593,7 +15655,7 @@ mod known_global_call_tests {
             SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_pair: None, uses_closure: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
         ];
         let index = [("Main.main".to_string(), 0), ("Test.other".to_string(), 1)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, ..Default::default() });
         let table = asm.split_once("hsc_globals:\n").unwrap().1;
         for row in table.lines().take(2) {
             let label = row.rsplit_once(',').unwrap().1.split_whitespace().next().unwrap();
@@ -15642,7 +15704,7 @@ mod known_global_call_tests {
             worker: Some((worker_closure, vec![true, true])),
         }];
         let index = [("Test.swap".to_string(), 0)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, ..Default::default() });
         // Swaps %rsi and %rdi via %rax and jumps directly to .Lloop without stack ops.
         assert!(asm.contains("movq %rdi, %rax\n    movq %rsi, %rdi\n    movq %rax, %rsi\n"), "{asm}");
         assert!(asm.contains("jmp .Lloop"), "{asm}");
@@ -15682,7 +15744,7 @@ mod known_global_call_tests {
             worker: Some((worker_closure, vec![true])),
         }];
         let index = [("Test.unused_worker".to_string(), 0)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, ..Default::default() });
         assert!(!asm.contains("999"), "unreferenced worker body should not be emitted:\n{asm}");
     }
 
@@ -15928,7 +15990,7 @@ mod sprint6_codegen_tests {
             .enumerate()
             .map(|(i, g)| (g.name.clone(), i as u32))
             .collect();
-        SProgram { globals, index, con_raw: HashMap::default() }
+        SProgram { globals, index, ..Default::default() }
     }
 
     #[test]

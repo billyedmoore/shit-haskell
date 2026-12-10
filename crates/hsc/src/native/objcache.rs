@@ -280,9 +280,21 @@ fn name_boundary_hash(name: &str) -> u32 {
 pub(crate) fn partition_units(prog: &SProgram) -> Vec<Vec<u32>> {
     let mut by_mod: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for (gi, gl) in prog.globals.iter().enumerate() {
+        // Other units' globals are generated with them.
+        if prog.imported.contains_key(&(gi as u32)) {
+            continue;
+        }
         by_mod.entry(module_of(&gl.name)).or_default().push(gi as u32);
     }
     let mut units = Vec::with_capacity(by_mod.len() * 2);
+    // A package unit's globals are linked by what each program reaches: one object each.
+    if prog.open {
+        for (_, mut gis) in by_mod {
+            gis.sort_by(|&a, &b| prog.globals[a as usize].name.cmp(&prog.globals[b as usize].name));
+            units.extend(gis.into_iter().map(|gi| vec![gi]));
+        }
+        return units;
+    }
     for (_, mut gis) in by_mod {
         gis.sort_by(|&a, &b| prog.globals[a as usize].name.cmp(&prog.globals[b as usize].name));
         let mut cur: Vec<u32> = Vec::new();
@@ -797,9 +809,48 @@ pub(crate) fn build_objects(
     prog: &SProgram,
     build_dir: &Path,
     debug: bool,
+    prebuilt: Vec<(PathBuf, UnitMeta)>,
 ) -> Result<(Vec<PathBuf>, usize, usize), String> {
-    let cache_dir = native_cache_dir();
     let info = codegen::analyze_program_globals(prog);
+    let (objs, metas, hits, miss_count, _) = build_unit_objects(prog, &info, build_dir, debug)?;
+    let (mut all_objs, mut ordered_metas): (Vec<PathBuf>, Vec<UnitMeta>) = prebuilt.into_iter().unzip();
+    all_objs.extend(objs);
+    ordered_metas.extend(metas);
+    let runtime_obj = ensure_runtime_obj(native_cache_dir().as_deref(), build_dir, debug)?;
+
+    // Generate + assemble the per-program `glue.o` from the units' metadata.
+    let glue_asm = codegen::gen_glue(prog, &info, &ordered_metas);
+    let glue_s = build_dir.join("glue.s");
+    let glue_o = build_dir.join("glue.o");
+    std::fs::write(&glue_s, &glue_asm).map_err(|e| e.to_string())?;
+    drop(glue_asm);
+    assemble_file(&glue_s, &glue_o)?;
+    if !debug {
+        let _ = std::fs::remove_file(&glue_s);
+    }
+    all_objs.push(glue_o);
+    all_objs.push(runtime_obj);
+
+    if std::env::var_os("HSC_DEBUG_CACHE").is_some()
+        || std::env::var_os("HSC_TIME").is_some()
+        || std::env::var_os("HSC_TIME_SPLICES").is_some()
+    {
+        eprintln!("native-cache: {} units ({hits} hits, {miss_count} misses)", hits + miss_count);
+    }
+
+    Ok((all_objs, hits, miss_count))
+}
+
+/// The objects of a program's own globals (those not imported from units compiled apart), in
+/// chunks cached by content: their files and metadata, with the cache hits and misses.
+pub(crate) fn build_unit_objects(
+    prog: &SProgram,
+    info: &codegen::ProgramGlobalInfo,
+    build_dir: &Path,
+    debug: bool,
+) -> Result<(Vec<PathBuf>, Vec<UnitMeta>, usize, usize, Vec<Vec<u32>>), String> {
+    let cache_dir = native_cache_dir();
+    let info = info;
     let units = partition_units(prog);
 
     // Compute canonical content hashes for all units.
@@ -833,9 +884,6 @@ pub(crate) fn build_objects(
     }
 
     let miss_count = misses.len();
-
-    // Build cache misses + runtime.o in parallel using scoped threads.
-    let runtime_obj = ensure_runtime_obj(cache_dir.as_deref(), build_dir, debug)?;
 
     if !misses.is_empty() {
         let nthreads = std::thread::available_parallelism()
@@ -912,30 +960,20 @@ pub(crate) fn build_objects(
         }
     }
 
-    // Collect ordered unit metadata and generate + assemble per-program `glue.o`.
     let ordered_metas: Vec<UnitMeta> = metas.into_iter().map(|m| m.expect("unit meta")).collect();
-    let glue_asm = codegen::gen_glue(prog, &info, &ordered_metas);
-    let glue_s = build_dir.join("glue.s");
-    let glue_o = build_dir.join("glue.o");
-    std::fs::write(&glue_s, &glue_asm).map_err(|e| e.to_string())?;
-    drop(glue_asm);
-    assemble_file(&glue_s, &glue_o)?;
-    if !debug {
-        let _ = std::fs::remove_file(&glue_s);
-    }
+    let objs: Vec<PathBuf> = obj_paths.into_iter().map(|p| p.expect("unit obj")).collect();
+    Ok((objs, ordered_metas, hits, miss_count, units))
+}
 
-    let mut all_objs: Vec<PathBuf> = obj_paths.into_iter().map(|p| p.expect("unit obj")).collect();
-    all_objs.push(glue_o);
-    all_objs.push(runtime_obj);
+/// A chunk's cached object and metadata, by the file name of its object.
+pub(crate) fn cached_chunk(obj: &Path) -> Option<UnitMeta> {
+    let meta = obj.with_extension("meta");
+    UnitMeta::decode(&std::fs::read(meta).ok()?).filter(|_| obj.is_file())
+}
 
-    if std::env::var_os("HSC_DEBUG_CACHE").is_some()
-        || std::env::var_os("HSC_TIME").is_some()
-        || std::env::var_os("HSC_TIME_SPLICES").is_some()
-    {
-        eprintln!("native-cache: {} units ({hits} hits, {miss_count} misses)", units.len());
-    }
-
-    Ok((all_objs, hits, miss_count))
+pub(crate) fn native_cache(debug: bool) -> Option<PathBuf> {
+    let _ = debug;
+    native_cache_dir()
 }
 
 #[cfg(test)]
@@ -966,7 +1004,7 @@ mod tests {
             .enumerate()
             .map(|(i, g)| (g.name.clone(), i as u32))
             .collect();
-        SProgram { globals, index, con_raw }
+        SProgram { globals, index, con_raw, ..Default::default() }
     }
 
     #[test]

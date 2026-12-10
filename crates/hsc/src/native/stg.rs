@@ -319,7 +319,7 @@ struct UnboxedCon {
 
 type UnboxedCons = HashMap<String, UnboxedCon>;
 
-fn compute_unboxed_cons(binds: &[TopBind], numeric: &NumericParams) -> UnboxedCons {
+fn compute_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, scope: Option<&UnitScope>) -> UnboxedCons {
     if std::env::var_os("HSC_NO_UNBOX_CON").is_some() {
         return HashMap::default();
     }
@@ -361,7 +361,13 @@ fn compute_unboxed_cons(binds: &[TopBind], numeric: &NumericParams) -> UnboxedCo
     }
     // Infer additional unboxed numeric fields for non-escaping constructors whose fields are
     // provably WHNF (or total O(1) numeric primops on WHNF operands) at every construction site.
-    infer_whnf_unboxed_cons(binds, numeric, &mut out);
+    // Apart, only a unit that builds every value of a type (the program's own types, at its
+    // link) may find its fields evaluated by looking at how they are built.
+    match scope {
+        None => infer_whnf_unboxed_cons(binds, numeric, &mut out, &|_| true),
+        Some(sc) if !sc.open => infer_whnf_unboxed_cons(binds, numeric, &mut out, &|c| sc.owns_con(c)),
+        Some(_) => {}
+    }
     if out.is_empty() {
         return out;
     }
@@ -464,7 +470,7 @@ fn build_unboxed_con(field_kinds: Vec<u8>) -> Option<UnboxedCon> {
     Some(UnboxedCon { arity, field_kinds, phys_to_core, raw_count })
 }
 
-fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut UnboxedCons) {
+fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut UnboxedCons, owned: &dyn Fn(&str) -> bool) {
     let mut arities: HashMap<&str, usize> = crate::fx::map_with_capacity(binds.len());
     let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = crate::fx::map_with_capacity(binds.len());
     for b in binds {
@@ -673,6 +679,7 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                 || n.starts_with("GHC.Types.")
                 || n.starts_with("GHC.Num.")
                 || escaped.contains(n)
+                || !owned(n)
                 || !con_seen.contains(n)
                 || con_bad_arity.contains(n)
                 || np.is_empty()
@@ -1467,6 +1474,7 @@ fn raw_returns(
     w: &Workers,
     strict_map: &Workers,
     numeric: &NumericParams,
+    scope: Option<&UnitScope>,
 ) -> HashMap<String, u8> {
     // A result that is a call must be an exact call of another worker returning raw (so that a
     // tail call stays a jump: a call answering a boxed result would have to return here first).
@@ -1581,8 +1589,13 @@ fn raw_returns(
             }
         }
     }
-    let mut out = HashMap::default();
+    let mut out: HashMap<String, u8> = HashMap::default();
     let mut w_all = w.clone();
+    for (name, sig) in scope.into_iter().flat_map(|s| &s.imported) {
+        if let Some(k) = sig.raw_return {
+            out.insert(name.clone(), k);
+        }
+    }
     let mut bodies = Vec::new();
     for b in binds {
         let Some((n, kind)) = numeric.results.get(&b.name) else { continue };
@@ -2840,17 +2853,25 @@ fn pair_returns(
 /// it (strict parameter) or no strict numeric parameter exists / the function is self-recursive
 /// (WHNF-guarded parameter, invoked only at call sites passing a guaranteed-WHNF argument).
 pub fn workers(binds: &[TopBind], numeric: &NumericParams) -> Workers {
-    let unboxed = compute_unboxed_cons(binds, numeric);
-    workers_with_strict(binds, numeric, &unboxed).0
+    let unboxed = compute_unboxed_cons(binds, numeric, None);
+    workers_with_strict(binds, numeric, &unboxed, None).0
 }
 
 fn workers_with_strict(
     binds: &[TopBind],
     numeric: &NumericParams,
     unboxed: &UnboxedCons,
+    scope: Option<&UnitScope>,
 ) -> (Workers, Workers) {
     let mut w: Workers = HashMap::default();
     let mut strict_map: Workers = HashMap::default();
+    // Other units' workers are as they published them.
+    for (name, sig) in scope.into_iter().flat_map(|s| &s.imported) {
+        if let Some((raw, strict)) = &sig.worker {
+            w.insert(name.clone(), raw.clone());
+            strict_map.insert(name.clone(), strict.clone());
+        }
+    }
     let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = HashMap::default();
     for b in binds {
         let mut params = Vec::new();
@@ -2900,7 +2921,7 @@ fn workers_with_strict(
     }
     loop {
         let mut changed = false;
-        let names: Vec<String> = w.keys().cloned().collect();
+        let names: Vec<String> = w.keys().filter(|n| bodies.contains_key(n.as_str())).cloned().collect();
         for name in names {
             let (params, body) = &bodies[name.as_str()];
             let mut raw = w[&name].clone();
@@ -3170,11 +3191,189 @@ pub struct SGlobal {
     pub worker: Option<(SClosure, Vec<bool>)>,
 }
 
+#[derive(Default)]
 pub struct SProgram {
     pub globals: Vec<SGlobal>,
     pub index: HashMap<String, u32>,
     /// Number of trailing unboxed raw words in constructors with unboxed strict primitive fields.
     pub con_raw: HashMap<String, u32>,
+    /// The globals of other units (compiled apart): what their code publishes. Their entries in
+    /// `globals` are stand-ins, not generated.
+    pub imported: HashMap<u32, GlobalSig>,
+    /// The program's own globals may be called from code compiled apart (a package unit): all
+    /// their workers are generated.
+    pub open: bool,
+    /// Lowered apart: the calling conventions of the unit's own globals (the lowering part of
+    /// their `GlobalSig`s).
+    pub published: HashMap<u32, GlobalSig>,
+}
+
+/// What a global compiled in one unit publishes to the units compiled against it: how to call
+/// it (its lowering facts) and how to refer to it (its code generation facts).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GlobalSig {
+    /// The closure's arity (0 for a thunk).
+    pub arity: u32,
+    /// The parameter kinds its code assumes (`NumericParams::params`).
+    pub params: Option<Vec<u8>>,
+    /// Its numeric result (`NumericParams::results`).
+    pub result: Option<(usize, u8)>,
+    /// Its worker's raw parameters and which of them it certainly evaluates.
+    pub worker: Option<(Vec<bool>, Vec<bool>)>,
+    pub raw_return: Option<u8>,
+    pub pair_return: Option<PairRet>,
+    /// Code generation: the known entry (arity, label, uses its closure, register entry).
+    pub known: (u32, String, bool, Option<String>),
+    pub error_arity: Option<usize>,
+    /// The static cell standing for it (a nullary constructor's, a literal's).
+    pub nullary_label: Option<String>,
+    /// The nullary constructor whose static cell that is (the link emits it).
+    pub nullary_con: Option<String>,
+    pub static_lit: Option<SLit>,
+    /// Its worker's code generation facts: (label, raw results, pair raw fields, uses its
+    /// closure, register pointer arguments).
+    pub worker_code: Option<(String, bool, Option<(bool, bool)>, bool, bool)>,
+    /// A CAF (an arity-0 global that is not a static cell).
+    pub caf: bool,
+    /// The globals its code mentions.
+    pub refs: Vec<String>,
+}
+
+const SIG_SEP: char = '\u{1f}';
+
+impl GlobalSig {
+    /// One line: tab-separated fields, lists separated by U+001F (names have neither).
+    pub fn encode(&self, name: &str) -> String {
+        let bits = |v: &[bool]| v.iter().map(|b| if *b { '1' } else { '0' }).collect::<String>();
+        let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
+        let sep = SIG_SEP.to_string();
+        let fields: Vec<String> = vec![
+            name.to_string(),
+            self.arity.to_string(),
+            opt(self.params.as_ref().map(|p| p.iter().map(|k| char::from(b'0' + k)).collect())),
+            opt(self.result.map(|(n, k)| format!("{n}{SIG_SEP}{k}"))),
+            opt(self.worker.as_ref().map(|(r, st)| format!("{}{SIG_SEP}{}", bits(r), bits(st)))),
+            opt(self.raw_return.map(|k| k.to_string())),
+            opt(self.pair_return.as_ref().map(|p| format!("{}{SIG_SEP}{}{SIG_SEP}{}", p.con, p.raw0, p.raw1))),
+            format!("{}{SIG_SEP}{}{SIG_SEP}{}{SIG_SEP}{}", self.known.0, self.known.1, u8::from(self.known.2), self.known.3.clone().unwrap_or_else(|| "-".into())),
+            opt(self.error_arity.map(|n| n.to_string())),
+            opt(self.nullary_label.clone().map(|l| match &self.nullary_con {
+                Some(c) => format!("{l}{SIG_SEP}{c}"),
+                None => l,
+            })),
+            opt(self.static_lit.as_ref().and_then(|l| match l {
+                SLit::Int(i) => Some(format!("i{i}")),
+                SLit::Char(c) => Some(format!("c{}", *c as u32)),
+                SLit::Double(d) => Some(format!("d{}", d.to_bits())),
+                _ => None,
+            })),
+            opt(self.worker_code.as_ref().map(|(l, rr, rp, uc, reg)| {
+                let rp = rp.map_or("-".to_string(), |(a, b)| format!("{}{}", u8::from(a), u8::from(b)));
+                format!("{l}{SIG_SEP}{}{SIG_SEP}{rp}{SIG_SEP}{}{SIG_SEP}{}", u8::from(*rr), u8::from(*uc), u8::from(*reg))
+            })),
+            u8::from(self.caf).to_string(),
+            self.refs.join(&sep),
+        ];
+        fields.join("\t")
+    }
+
+    pub fn decode(line: &str) -> Option<(String, GlobalSig)> {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() != 14 {
+            return None;
+        }
+        fn opt(s: &str) -> Option<&str> {
+            (s != "-").then_some(s)
+        }
+        let bits = |s: &str| -> Option<Vec<bool>> { s.chars().map(|c| match c { '1' => Some(true), '0' => Some(false), _ => None }).collect() };
+        let parts = |s: &str| s.split(SIG_SEP).map(str::to_string).collect::<Vec<_>>();
+        let mut sig = GlobalSig { arity: f[1].parse().ok()?, ..Default::default() };
+        if let Some(p) = opt(f[2]) {
+            sig.params = Some(p.bytes().map(|b| b.wrapping_sub(b'0')).collect());
+        }
+        if let Some(r) = opt(f[3]) {
+            let p = parts(r);
+            sig.result = Some((p.first()?.parse().ok()?, p.get(1)?.parse().ok()?));
+        }
+        if let Some(w) = opt(f[4]) {
+            let p = parts(w);
+            sig.worker = Some((bits(p.first()?)?, bits(p.get(1)?)?));
+        }
+        sig.raw_return = opt(f[5]).and_then(|k| k.parse().ok());
+        if let Some(pr) = opt(f[6]) {
+            let p = parts(pr);
+            sig.pair_return = Some(PairRet { con: p.first()?.clone(), raw0: p.get(1)?.parse().ok()?, raw1: p.get(2)?.parse().ok()? });
+        }
+        let k = parts(f[7]);
+        sig.known = (k.first()?.parse().ok()?, k.get(1)?.clone(), k.get(2)? == "1", opt(k.get(3)?).map(str::to_string));
+        sig.error_arity = opt(f[8]).and_then(|n| n.parse().ok());
+        if let Some(l) = opt(f[9]) {
+            let mut p = parts(l).into_iter();
+            sig.nullary_label = p.next();
+            sig.nullary_con = p.next();
+        }
+        sig.static_lit = match opt(f[10]) {
+            None => None,
+            Some(l) => Some(match l.split_at(1) {
+                ("i", v) => SLit::Int(v.parse().ok()?),
+                ("c", v) => SLit::Char(char::from_u32(v.parse().ok()?)?),
+                ("d", v) => SLit::Double(f64::from_bits(v.parse().ok()?)),
+                _ => return None,
+            }),
+        };
+        if let Some(w) = opt(f[11]) {
+            let p = parts(w);
+            let rp = match p.get(2)?.as_str() {
+                "-" => None,
+                ab if ab.len() == 2 => Some((ab.starts_with('1'), ab.ends_with('1'))),
+                _ => return None,
+            };
+            sig.worker_code = Some((p.first()?.clone(), p.get(1)? == "1", rp, p.get(3)? == "1", p.get(4)? == "1"));
+        }
+        sig.caf = f[12] == "1";
+        sig.refs = if f[13].is_empty() { Vec::new() } else { parts(f[13]) };
+        Some((f[0].to_string(), sig))
+    }
+}
+
+/// How a unit compiled apart sees the rest of the program.
+#[derive(Default)]
+pub struct UnitScope {
+    /// The globals of the units below it.
+    pub imported: HashMap<String, GlobalSig>,
+    /// Its globals may be called from units compiled later (a package unit): only the
+    /// lambda-lifted ones are its own to analyse by their callers.
+    pub open: bool,
+    /// Modules whose constructors only this unit's code builds (the program's own, at its link).
+    pub own_modules: HashSet<String>,
+}
+
+impl UnitScope {
+    /// Whether every caller of a global is in the unit (so analyses may go by its callers).
+    fn private(&self, name: &str) -> bool {
+        !self.open || name.contains("$lift$")
+    }
+
+    fn owns_con(&self, con: &str) -> bool {
+        !self.open && con.rsplit_once('.').is_some_and(|(m, _)| self.own_modules.contains(m))
+    }
+}
+
+/// The stand-in of a global of another unit: its arity; its code is the other unit's.
+fn stand_in(arity: u32) -> SClosure {
+    SClosure {
+        arity,
+        captures: Vec::new(),
+        raw_captures: 0,
+        nslots: arity + 1,
+        nraw: 0,
+        raw_args: Vec::new(),
+        raw_free: Vec::new(),
+        ret_raw: false,
+        ret_pair: None,
+        uses_closure: false,
+        body: SExpr::Fail("imported".into()),
+    }
 }
 
 /// The lowering state of one closure body being built.
@@ -3266,7 +3465,7 @@ impl Body {
 /// functions that lack complete typechecker entries in `numeric` (such as `%dspec*`/`%spec*`
 /// copies created by `simplify.rs`). Parameter kinds are inferred only for non-escaping functions
 /// with at least one non-self caller whose every call passes a provably identical numeric kind.
-fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed: &UnboxedCons) {
+fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed: &UnboxedCons, private: &dyn Fn(&str) -> bool) {
     if std::env::var_os("HSC_NO_INFER_NUM").is_some() {
         return;
     }
@@ -3768,6 +3967,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             let arity = arities[f];
             if arity == 0
                 || escaped.contains(f)
+                || !private(f)
                 || !has_non_self_caller.contains(f)
                 || crate::native::RTS_GLOBALS.contains(&f)
                 || f == "hsc$main"
@@ -3821,17 +4021,38 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
 impl Lowering {
     /// Lowers a whole program. Global names are the top-level bindings.
     pub fn program(binds: &[TopBind], numeric: &NumericParams) -> SProgram {
-        let index: HashMap<String, u32> = binds.iter().enumerate().map(|(i, b)| (b.name.clone(), i as u32)).collect();
+        Lowering::program_in(binds, numeric, None)
+    }
+
+    /// Lowers a unit compiled apart (with `scope`): the globals it imports are stand-ins that
+    /// follow, after its own, in `globals`.
+    pub fn program_in(binds: &[TopBind], numeric: &NumericParams, scope: Option<&UnitScope>) -> SProgram {
+        let mut index: HashMap<String, u32> = binds.iter().enumerate().map(|(i, b)| (b.name.clone(), i as u32)).collect();
+        // The imported globals' stand-ins follow the unit's own globals.
+        let mut stand_ins: Vec<&String> = scope.into_iter().flat_map(|s| s.imported.keys()).filter(|n| !index.contains_key(n.as_str())).collect();
+        stand_ins.sort();
+        for name in &stand_ins {
+            index.insert((*name).clone(), index.len() as u32);
+        }
         let no_workers = std::env::var_os("HSC_NO_WORKERS").is_some();
-        let unboxed_cons = compute_unboxed_cons(binds, numeric);
         let mut numeric = numeric.clone();
+        // Other units' code assumed these kinds: calls follow them.
+        for (name, sig) in scope.into_iter().flat_map(|s| &s.imported) {
+            if let Some(p) = &sig.params {
+                numeric.params.insert(name.clone(), p.clone());
+            }
+            if let Some(r) = sig.result {
+                numeric.results.insert(name.clone(), r);
+            }
+        }
+        let unboxed_cons = compute_unboxed_cons(binds, &numeric, scope);
         if !no_workers {
-            infer_numeric_params(binds, &mut numeric, &unboxed_cons);
+            infer_numeric_params(binds, &mut numeric, &unboxed_cons, &|f| scope.is_none_or(|s| s.private(f)));
         }
         let (workers, worker_strict) = if no_workers {
             (HashMap::default(), HashMap::default())
         } else {
-            workers_with_strict(binds, &numeric, &unboxed_cons)
+            workers_with_strict(binds, &numeric, &unboxed_cons, scope)
         };
         let con_raw: HashMap<String, u32> = unboxed_cons
             .iter()
@@ -3849,7 +4070,7 @@ impl Lowering {
             unboxed_cons,
         };
         if !no_workers {
-            lw.raw_returns = raw_returns(binds, &lw.workers, &lw.worker_strict, &numeric);
+            lw.raw_returns = raw_returns(binds, &lw.workers, &lw.worker_strict, &numeric, scope);
             for name in lw.raw_returns.keys() {
                 if !lw.workers.contains_key(name) {
                     let n = numeric.results[name].0;
@@ -3858,6 +4079,11 @@ impl Lowering {
                 }
             }
             lw.pair_returns = pair_returns(binds, &lw.workers, &lw.worker_strict, &lw.raw_returns, &numeric, &lw.unboxed_cons);
+            for (name, sig) in scope.into_iter().flat_map(|s| &s.imported) {
+                if let Some(p) = &sig.pair_return {
+                    lw.pair_returns.insert(name.clone(), p.clone());
+                }
+            }
             if !lw.pair_returns.is_empty() {
                 let arities: HashMap<&str, usize> = binds
                     .iter()
@@ -3873,7 +4099,7 @@ impl Lowering {
                     .collect();
                 for name in lw.pair_returns.keys() {
                     if !lw.workers.contains_key(name) {
-                        let n = arities[name.as_str()];
+                        let Some(&n) = arities.get(name.as_str()) else { continue };
                         lw.workers.insert(name.clone(), vec![false; n]);
                         lw.worker_strict.insert(name.clone(), vec![false; n]);
                     }
@@ -3892,8 +4118,29 @@ impl Lowering {
                 });
                 SGlobal { name: b.name.clone(), closure, worker }
             })
-            .collect();
-        SProgram { globals, index, con_raw }
+            .collect::<Vec<_>>();
+        let mut prog = SProgram { globals, index, con_raw, open: scope.is_some_and(|s| s.open), ..Default::default() };
+        if let Some(sc) = scope {
+            for (gi, b) in binds.iter().enumerate() {
+                let sig = GlobalSig {
+                    arity: prog.globals[gi].closure.arity,
+                    params: lw.numeric.params.get(&b.name).cloned(),
+                    result: lw.numeric.results.get(&b.name).copied(),
+                    worker: prog.globals[gi].worker.as_ref().map(|(_, raw)| (raw.clone(), lw.worker_strict.get(&b.name).cloned().unwrap_or_else(|| vec![false; raw.len()]))),
+                    raw_return: lw.raw_returns.get(&b.name).copied(),
+                    pair_return: lw.pair_returns.get(&b.name).cloned(),
+                    ..Default::default()
+                };
+                prog.published.insert(gi as u32, sig);
+            }
+            for name in stand_ins {
+                let sig = &sc.imported[name];
+                let gi = prog.globals.len() as u32;
+                prog.globals.push(SGlobal { name: name.clone(), closure: stand_in(sig.arity), worker: None });
+                prog.imported.insert(gi, sig.clone());
+            }
+        }
+        prog
     }
 
     /// The closure of a top-level or delayed expression: a lambda's parameters, or a thunk.

@@ -55,6 +55,24 @@ pub struct Driver {
     pub(crate) bind_module: HashMap<String, String>,
     /// The modules each loaded module imports (`{boot}M` for a SOURCE import).
     pub(crate) module_deps: HashMap<String, Vec<String>>,
+    /// Separate optimisation for native code: record the package units to compile apart.
+    pub(crate) want_native_units: bool,
+    /// The package units compiled apart, in dependency order (see `NativeUnit`); empty when the
+    /// program is compiled whole.
+    pub(crate) native_units: Vec<NativeUnit>,
+}
+
+/// A package unit (strongly connected modules) whose native code is compiled apart: its objects
+/// and the signatures of its globals are saved in the native cache under its key, the next
+/// programs link them.
+pub(crate) struct NativeUnit {
+    pub(crate) key: String,
+    /// Its globals, as optimised.
+    pub(crate) names: Vec<String>,
+    /// Its optimised Core, while its native code is not saved yet.
+    pub(crate) core: Option<Vec<TopBind>>,
+    /// The units below it (indices in the list).
+    pub(crate) below: Vec<usize>,
 }
 
 /// Where a module was found: its source, the flags it is compiled with, and whether it is one of
@@ -444,6 +462,8 @@ impl Driver {
             recorded_splices: HashMap::new(),
             bind_module: HashMap::new(),
             module_deps: HashMap::new(),
+            want_native_units: false,
+            native_units: Vec::new(),
         }
     }
 
@@ -2286,7 +2306,10 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
         if prog { eprintln!("optimise start: {} binds, opt_level={}", binds.len(), crate::core::opt_level()); }
         let separate = std::env::var_os("HSC_SEPARATE").is_some();
         if separate {
-            binds = optimise_separately(d, binds);
+            let want = d.want_native_units;
+            let (optimised, native) = optimise_separately(d, binds, false, want);
+            binds = optimised;
+            d.native_units = native;
             step("optimise_separately", &mut t0);
         }
         if !separate {
@@ -2363,10 +2386,12 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
 /// modules that import each other through SOURCE imports are optimised together. Then the
 /// program's own modules, together, against the packages' bindings. Answers every binding,
 /// optimised (the program's modules as written at -O0).
-fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
+/// With `library`, the modules being compiled are a package's (`hsc -c`): they are optimised and
+/// saved as package units, for the programs that use them.
+pub(crate) fn optimise_separately(d: &Driver, binds: Vec<TopBind>, library: bool, want_native: bool) -> (Vec<TopBind>, Vec<NativeUnit>) {
     use crate::fx::{FxHashMap, FxHashSet};
     let prog = std::env::var_os("HSC_PROGRESS").is_some();
-    let modules: Vec<(&str, bool)> = d.sources.iter().map(|(m, _, home)| (m.as_str(), *home)).collect();
+    let modules: Vec<(&str, bool)> = d.sources.iter().map(|(m, _, home)| (m.as_str(), *home && !library)).collect();
     let index: FxHashMap<&str, usize> = modules.iter().enumerate().map(|(i, (m, _))| (*m, i)).collect();
     let n = modules.len();
     let edges: Vec<Vec<usize>> = modules
@@ -2494,6 +2519,21 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
     let mut unit_digest: Vec<String> = vec![String::new(); units.len()];
     let mut out: Vec<TopBind> = shared.iter().map(|&i| binds[i].clone()).collect();
     let mut taken: FxHashSet<String> = out.iter().map(|b| b.name.clone()).collect();
+    // The native units' keys: a package unit's covers its optimised Core (the key of its saved
+    // bindings); the built-in wrappers' (shared by all), their Core.
+    let debug = std::env::var_os("HSC_DEBUG").is_some();
+    let mut native_ok = want_native;
+    let mut unit_native: Vec<Option<String>> = vec![None; units.len()];
+    let shared_key = {
+        let mut text = format!("native-shared 1\0{debug}\0{}", crate::cli::exe_env_key(std::env::vars_os()));
+        for b in &out {
+            text.push('\0');
+            text.push_str(&b.name);
+            text.push('\0');
+            text.push_str(&crate::core::pretty::show(&b.body));
+        }
+        md5_hex(text.as_bytes())
+    };
     for (u, ms) in units.iter().enumerate() {
         let t = std::time::Instant::now();
         let own: Vec<usize> = ms.iter().flat_map(|&m| by_module[m].iter().copied()).collect();
@@ -2533,6 +2573,12 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
                 crate::cache::dir().map(|dir| dir.join(format!("{}.opt", md5_hex(text.as_bytes()))))
             })
         };
+        if !is_home {
+            match cache_file.as_deref().and_then(|f| f.file_stem()) {
+                Some(stem) => unit_native[u] = Some(md5_hex(format!("native-unit 1\0{}\0{debug}", stem.to_string_lossy()).as_bytes())),
+                None => native_ok = false,
+            }
+        }
         if let Some(saved) = cache_file.as_deref().and_then(crate::cache::load_binds) {
             timing::add("optimised cache load", t);
             let start = out.len();
@@ -2633,7 +2679,30 @@ fn optimise_separately(d: &Driver, binds: Vec<TopBind>) -> Vec<TopBind> {
         unit_out[u] = start..out.len();
         unit_digest[u] = digest(&mut out[start..].iter().map(|b| b.name.as_str()));
     }
-    out
+    let mut native: Vec<NativeUnit> = Vec::new();
+    if native_ok {
+        let saved = |key: &str| crate::native::objcache::native_cache(debug).is_some_and(|dir| dir.join(format!("{key}.sigs")).is_file());
+        let shared_names: Vec<String> = shared.iter().map(|&i| binds[i].name.clone()).collect();
+        let shared_core = (!saved(&shared_key)).then(|| shared.iter().map(|&i| binds[i].clone()).collect());
+        native.push(NativeUnit { key: shared_key, names: shared_names, core: shared_core, below: Vec::new() });
+        let mut native_of: Vec<Option<usize>> = vec![None; units.len()];
+        for (u, key) in unit_native.into_iter().enumerate() {
+            let Some(key) = key else { continue };
+            let range = unit_out[u].clone();
+            let mut below_native: Vec<usize> = vec![0];
+            for &m in &below[u] {
+                if let Some(nu) = native_of[unit_of[m]] {
+                    below_native.push(nu);
+                }
+            }
+            below_native.sort_unstable();
+            below_native.dedup();
+            native_of[u] = Some(native.len());
+            let core = (!saved(&key)).then(|| out[range.clone()].to_vec());
+            native.push(NativeUnit { key, names: out[range].iter().map(|b| b.name.clone()).collect(), core, below: below_native });
+        }
+    }
+    (out, native)
 }
 
 /// Whether a top-level binding belongs to one of the program's own modules: its name is
@@ -3660,8 +3729,149 @@ pub fn numeric_params(values: &crate::tc::env::EnvMap<crate::tc::types::Scheme>)
     out
 }
 
+/// A package unit's native code: its objects (in the native cache) with their metadata, and the
+/// signatures of its globals.
+pub(crate) struct UnitCode {
+    pub(crate) objs: Vec<PathBuf>,
+    pub(crate) metas: Vec<crate::native::objcache::UnitMeta>,
+    pub(crate) sigs: Vec<(String, crate::native::stg::GlobalSig)>,
+    /// The object (chunk) of each global of `sigs`.
+    pub(crate) chunk_of: Vec<u32>,
+    /// A digest of its signatures file (the units above it were compiled against it).
+    pub(crate) digest: String,
+}
+
+const UNIT_SIGS_MAGIC: &str = "hsc-unit-sigs 1";
+
+/// The native code of the package units, in order: saved, or generated now (each against the
+/// signatures of the units below it, its globals all callable from later units).
+pub(crate) fn native_unit_code(
+    units: &mut [NativeUnit],
+    numeric: &crate::native::stg::NumericParams,
+    strict_cons: &crate::fx::FxHashMap<String, Vec<bool>>,
+) -> Result<Vec<UnitCode>, String> {
+    let _t = timing::scope("unit code");
+    let debug = std::env::var_os("HSC_DEBUG").is_some();
+    let dir = crate::native::objcache::native_cache(debug).ok_or("no native cache directory")?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let prog = std::env::var_os("HSC_PROGRESS").is_some();
+    let mut codes: Vec<UnitCode> = Vec::with_capacity(units.len());
+    for i in 0..units.len() {
+        let path = dir.join(format!("{}.sigs", units[i].key));
+        let below_digests: Vec<&str> = units[i].below.iter().map(|&b| codes[b].digest.as_str()).collect();
+        if let Some(code) = load_unit_code(&path, &dir, &below_digests) {
+            codes.push(code);
+            continue;
+        }
+        let t = std::time::Instant::now();
+        let Some(core) = units[i].core.take() else {
+            return Err(format!("the native code of a package unit is missing ({})", path.display()));
+        };
+        let mut imported: crate::fx::FxHashMap<String, crate::native::stg::GlobalSig> = crate::fx::FxHashMap::default();
+        for &b in &units[i].below {
+            for (name, sig) in &codes[b].sigs {
+                imported.insert(name.clone(), sig.clone());
+            }
+        }
+        let mut binds = core;
+        let mut numeric = numeric.clone();
+        numeric.strict_cons = strict_cons.clone();
+        crate::native::lift::lambda_lift(&mut binds, &mut numeric);
+        if crate::core::opt_level() > 0 {
+            crate::core::simplify::evaluate_strict_callback_args(&mut binds, true);
+        }
+        crate::native::stg::collapse_case_chains(&mut binds);
+        let scope = crate::native::stg::UnitScope { imported, open: true, own_modules: Default::default() };
+        let lowered = crate::native::stg::Lowering::program_in(&binds, &numeric, Some(&scope));
+        drop(scope);
+        let info = crate::native::codegen::analyze_program_globals(&lowered);
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let build = std::env::temp_dir().join(format!("hsc-unit-{}-{}", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::create_dir_all(&build).map_err(|e| format!("{}: {e}", build.display()))?;
+        let built = crate::native::objcache::build_unit_objects(&lowered, &info, &build, debug);
+        let _ = std::fs::remove_dir_all(&build);
+        let (objs, metas, _, _, chunks) = built?;
+        let sigs = crate::native::codegen::publish(&lowered, &info);
+        let mut chunk_of_global: crate::fx::FxHashMap<&str, u32> = crate::fx::FxHashMap::default();
+        for (c, gis) in chunks.iter().enumerate() {
+            for &gi in gis {
+                chunk_of_global.insert(lowered.globals[gi as usize].name.as_str(), c as u32);
+            }
+        }
+        let chunk_of: Vec<u32> = sigs.iter().map(|(n, _)| chunk_of_global.get(n.as_str()).copied().unwrap_or(0)).collect();
+        let mut text = format!("{UNIT_SIGS_MAGIC}\nbelow");
+        for d in &below_digests {
+            text.push('\t');
+            text.push_str(d);
+        }
+        text.push_str("\nobjs");
+        for o in &objs {
+            text.push('\t');
+            text.push_str(&o.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+        }
+        text.push('\n');
+        for ((name, sig), c) in sigs.iter().zip(&chunk_of) {
+            text.push_str(&format!("{c}\t{}\n", sig.encode(name)));
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if prog {
+            eprintln!("  native unit {} ({} globals): {:.3}s", units[i].names.first().map_or("", |n| n.as_str()), binds.len(), t.elapsed().as_secs_f64());
+        }
+        codes.push(UnitCode { objs, metas, sigs, chunk_of, digest: md5_hex(text.as_bytes()) });
+    }
+    Ok(codes)
+}
+
+/// A unit's saved native code, when it is complete and was compiled against the units below it
+/// as they are now.
+fn load_unit_code(path: &Path, dir: &Path, below: &[&str]) -> Option<UnitCode> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != UNIT_SIGS_MAGIC {
+        return None;
+    }
+    let saved_below: Vec<&str> = lines.next()?.strip_prefix("below")?.split('\t').filter(|s| !s.is_empty()).collect();
+    if saved_below != below {
+        return None;
+    }
+    let mut objs = Vec::new();
+    let mut metas = Vec::new();
+    for f in lines.next()?.strip_prefix("objs")?.split('\t').filter(|s| !s.is_empty()) {
+        let obj = dir.join(f);
+        metas.push(crate::native::objcache::cached_chunk(&obj)?);
+        objs.push(obj);
+    }
+    let mut sigs = Vec::new();
+    let mut chunk_of = Vec::new();
+    for line in lines {
+        let (c, rest) = line.split_once('\t')?;
+        let c: u32 = c.parse().ok()?;
+        if c as usize >= objs.len().max(1) {
+            return None;
+        }
+        sigs.push(crate::native::stg::GlobalSig::decode(rest)?);
+        chunk_of.push(c);
+    }
+    Some(UnitCode { objs, metas, sigs, chunk_of, digest: md5_hex(text.as_bytes()) })
+}
+
 /// As `write_native`, with the C sources of the program's packages compiled and linked in.
 pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &[(PathBuf, Vec<String>)], numeric: &crate::native::stg::NumericParams) -> Result<(), String> {
+    write_native_units(out, binds, c_sources, numeric, None)
+}
+
+/// As `write_native_with`; with `units`, the package units' code is compiled apart (or was
+/// saved) and only the program's own modules (`home`) are lowered, against their signatures.
+pub(crate) fn write_native_units(
+    out: &str,
+    binds: &[crate::core::TopBind],
+    c_sources: &[(PathBuf, Vec<String>)],
+    numeric: &crate::native::stg::NumericParams,
+    units: Option<(&mut [NativeUnit], &[String])>,
+) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let runtime = exe.parent().map(|d| d.join("libhsc.a")).unwrap_or_default();
     if !runtime.is_file() {
@@ -3696,18 +3906,102 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     let t = std::time::Instant::now();
     // Before `reachable` drops the constructor wrappers that were inlined everywhere.
     let strict_cons = crate::core::simplify::extract_strict_cons(&binds);
-    let mut binds = crate::native::reachable(binds, &roots);
+    let single_object = std::env::var_os("HSC_ALLOC_SITES").is_some() || std::env::var_os("HSC_NO_PER_UNIT").is_some();
+    // Compiled apart: the package units' code, saved or generated now; the program's own
+    // bindings are lowered against their signatures, and the units they reach are linked.
+    let mut prebuilt: Vec<(PathBuf, crate::native::objcache::UnitMeta)> = Vec::new();
+    let mut scope: Option<crate::native::stg::UnitScope> = None;
+    if let Some((units, home)) = units.filter(|_| !single_object) {
+        match native_unit_code(units, numeric, &strict_cons) {
+            Ok(codes) => {
+                let t_link = std::time::Instant::now();
+                // Each global's unit and place in its signatures; each chunk's globals.
+                let mut owner: crate::fx::FxHashMap<&str, (usize, usize)> = crate::fx::FxHashMap::default();
+                let mut chunk_globals: Vec<Vec<Vec<usize>>> = Vec::with_capacity(codes.len());
+                for (u, code) in codes.iter().enumerate() {
+                    let mut per: Vec<Vec<usize>> = vec![Vec::new(); code.objs.len()];
+                    for (k, (name, _)) in code.sigs.iter().enumerate() {
+                        owner.insert(name.as_str(), (u, k));
+                        if let Some(c) = per.get_mut(code.chunk_of[k] as usize) {
+                            c.push(k);
+                        }
+                    }
+                    chunk_globals.push(per);
+                }
+                binds.retain(|b| !owner.contains_key(b.name.as_str()));
+                let own = crate::native::reachable(std::mem::take(&mut binds), &roots);
+                // The chunks the program reaches: those of the globals it mentions, and of the
+                // globals their code mentions.
+                let mut linked: Vec<Vec<bool>> = codes.iter().map(|c| vec![false; c.objs.len()]).collect();
+                let mut work: Vec<(usize, usize)> = Vec::new();
+                let reach = |name: &str, linked: &mut Vec<Vec<bool>>, work: &mut Vec<(usize, usize)>| {
+                    if let Some(&(u, k)) = owner.get(name) {
+                        let c = codes[u].chunk_of[k] as usize;
+                        if c < linked[u].len() && !linked[u][c] {
+                            linked[u][c] = true;
+                            work.push((u, c));
+                        }
+                    }
+                };
+                for b in &own {
+                    let mut ms = Vec::new();
+                    crate::native::mentions(&b.body, &mut ms);
+                    for m in ms {
+                        reach(m, &mut linked, &mut work);
+                    }
+                }
+                for r in roots.iter().copied() {
+                    reach(r, &mut linked, &mut work);
+                }
+                while let Some((u, c)) = work.pop() {
+                    for &k in &chunk_globals[u][c] {
+                        for r in &codes[u].sigs[k].1.refs {
+                            reach(r, &mut linked, &mut work);
+                        }
+                    }
+                }
+                if std::env::var_os("HSC_PROGRESS").is_some() {
+                    let total: usize = linked.iter().map(Vec::len).sum();
+                    let used: usize = linked.iter().map(|l| l.iter().filter(|x| **x).count()).sum();
+                    let globals: usize = codes.iter().map(|c| c.sigs.len()).sum();
+                    let used_globals: usize = codes.iter().enumerate().map(|(u, c)| c.chunk_of.iter().filter(|&&k| linked[u][k as usize]).count()).sum();
+                    eprintln!("  link: {used} of {total} chunks, {used_globals} of {globals} globals");
+                }
+                let mut imported: crate::fx::FxHashMap<String, crate::native::stg::GlobalSig> = crate::fx::FxHashMap::default();
+                for (u, code) in codes.into_iter().enumerate() {
+                    for ((name, sig), c) in code.sigs.into_iter().zip(&code.chunk_of) {
+                        if linked[u][*c as usize] {
+                            imported.insert(name, sig);
+                        }
+                    }
+                    for (c, (obj, meta)) in code.objs.into_iter().zip(code.metas).enumerate() {
+                        if linked[u][c] {
+                            prebuilt.push((obj, meta));
+                        }
+                    }
+                }
+                scope = Some(crate::native::stg::UnitScope { imported, open: false, own_modules: home.iter().cloned().collect() });
+                binds = own;
+                timing::add("unit link", t_link);
+            }
+            Err(e) => {
+                if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
+                    eprintln!("hsc: {e}; the program is compiled whole");
+                }
+            }
+        }
+    }
+    let mut binds = if scope.is_some() { binds } else { crate::native::reachable(binds, &roots) };
     let mut numeric = numeric.clone();
     crate::native::lift::lambda_lift(&mut binds, &mut numeric);
     if crate::core::opt_level() > 0 {
-        crate::core::simplify::evaluate_strict_callback_args(&mut binds);
+        crate::core::simplify::evaluate_strict_callback_args(&mut binds, false);
     }
     crate::native::stg::collapse_case_chains(&mut binds);
     numeric.strict_cons = strict_cons;
-    let prog = crate::native::stg::Lowering::program(&binds, &numeric);
-    let monolithic = std::env::var_os("HSC_ALLOC_SITES").is_some()
-        || std::env::var_os("HSC_NO_PER_UNIT").is_some()
-        || prog.index.len() != prog.globals.len();
+    let prog = crate::native::stg::Lowering::program_in(&binds, &numeric, scope.as_ref());
+    drop(scope);
+    let monolithic = single_object || prog.index.len() != prog.globals.len();
     let run = |args: &[&str]| -> Result<(), String> {
         let st = std::process::Command::new("gcc").args(args).status().map_err(|e| format!("gcc: {e}"))?;
         if st.success() { Ok(()) } else { Err(format!("gcc {} failed", args.join(" "))) }
@@ -3746,7 +4040,7 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
         timing::add("assemble", t_asm);
         res
     } else {
-        let res = crate::native::objcache::build_objects(&prog, &dir, debug).map(|(objs, _, _)| objs);
+        let res = crate::native::objcache::build_objects(&prog, &dir, debug, prebuilt).map(|(objs, _, _)| objs);
         drop(prog);
         drop(binds);
         #[cfg(target_os = "linux")]

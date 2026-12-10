@@ -839,6 +839,19 @@ pub fn compile(o: &Opts) -> Result<i32, String> {
         }
     }
     d.load_booted()?;
+    // With separate optimisation, the package's modules are optimised now, as GHC compiles them:
+    // the programs that use the package load them optimised.
+    if !o.no_code && crate::core::opt_level() > 0 && std::env::var_os("HSC_SEPARATE").is_some() {
+        let _t = driver::timing::scope("optimise");
+        let binds = std::mem::take(&mut d.binds);
+        let (optimised, mut units) = driver::optimise_separately(&d, binds, true, o.native);
+        // ... and their native code generated.
+        if o.native && !units.is_empty() {
+            let numeric = driver::numeric_params(&d.checker.env.values);
+            let strict_cons = crate::core::simplify::extract_strict_cons(&optimised);
+            driver::native_unit_code(&mut units, &numeric, &strict_cons)?;
+        }
+    }
     for (m, path, home) in d.sources.clone() {
         if !home {
             continue;
@@ -983,6 +996,7 @@ fn build_program(
         }
     }
     let mut d = driver::Driver::new(search, pkg_dirs, o.flags.clone());
+    d.want_native_units = o.native && std::env::var_os("HSC_SEPARATE").is_some() && std::env::var_os("HSC_WHOLE_NATIVE").is_none();
     d.home_targets.extend(targets.iter().cloned());
     if let Some((module, name)) = &o.main_is {
         d.entry_module = module.clone();
@@ -1037,7 +1051,11 @@ fn build_program(
     // definitions, in every program.
     c_sources.push((driver::default_lib_dir().join("rts").join("hsc-rts-shim.c"), Vec::new()));
     let written = if o.native {
-        driver::write_native_with(&out, &binds, &c_sources, &driver::numeric_params(&d.checker.env.values))
+        let home: Vec<String> = d.sources.iter().filter(|(_, _, home)| *home).map(|(m, _, _)| m.clone()).collect();
+        let numeric = driver::numeric_params(&d.checker.env.values);
+        let mut units = std::mem::take(&mut d.native_units);
+        let units = (!units.is_empty()).then_some((&mut units[..], &home[..]));
+        driver::write_native_units(&out, &binds, &c_sources, &numeric, units)
     } else {
         // The interpreter loads the C sources as a shared library named in the program.
         let mut binds = binds;
