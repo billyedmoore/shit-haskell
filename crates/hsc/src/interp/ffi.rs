@@ -116,6 +116,71 @@ fn stat_field(rt: &Runtime, c: &Cell, at: usize, width: usize) -> RR {
     ret_int(i64::from_le_bytes(bytes))
 }
 
+/// A foreign export called from C in an interpreted program (see `machine::entry::hsc_fexport_call`):
+/// applies the export's binding to the C arguments and answers the C result's bits.
+///
+/// # Safety
+/// `ints` and `floats` hold the export's arguments, as its C stub packs them.
+pub unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Result<u64, String> {
+    let rt = super::conc::runtime().ok_or("no program runs")?;
+    if !super::conc::on_runtime_thread() {
+        return Err("called from a thread the runtime does not run (not supported)".into());
+    }
+    let (args, ret, io, _) = crate::core::foreign_export(name).ok_or("not an export")?;
+    let cell = rt.global(name).ok_or("not in the program")?;
+    let uncaught = |e: RtError| match e {
+        RtError::Exit(code) => std::process::exit(code),
+        RtError::Error(m) | RtError::Fail(m) | RtError::ErrorLoc(m, _) => format!("uncaught exception: {m}"),
+        _ => "uncaught exception".to_string(),
+    };
+    let mut v = rt.force(&cell).map_err(uncaught)?;
+    let (mut ni, mut nf) = (0usize, 0usize);
+    for a in args.chars() {
+        let arg = match a {
+            'd' | 'f' => {
+                nf += 1;
+                Value::Double(*floats.add(nf - 1))
+            }
+            _ => {
+                ni += 1;
+                Value::Int(*ints.add(ni - 1) as i64)
+            }
+        };
+        v = rt.apply(v, super::new_cell(super::Thunk::Done(arg))).map_err(uncaught)?;
+    }
+    if io {
+        v = rt.apply(v, super::new_cell(super::Thunk::Done(unit_value()))).map_err(uncaught)?;
+        v = match v {
+            Value::Con(c) if c.args.len() == 2 => rt.force(&c.args[1]).map_err(uncaught)?,
+            _ => return Err("internal: an IO export answered no result pair".into()),
+        };
+    }
+    if ret == 'v' {
+        return Ok(0);
+    }
+    // One-field boxes (CInt, Ptr) hold the machine value.
+    while let Value::Con(con) = &v {
+        if con.args.len() != 1 {
+            break;
+        }
+        let inner = con.args[0].clone();
+        v = rt.force(&inner).map_err(uncaught)?;
+    }
+    Ok(match v {
+        Value::Double(d) => d.to_bits(),
+        Value::Int(i) if matches!(ret, 'd' | 'f') => (i as f64).to_bits(),
+        Value::Int(i) => i as u64,
+        Value::Char(c) => c as u64,
+        // An address without a buffer (`nullPtr`, a C pointer) is its offset.
+        Value::Addr(b, off) => {
+            let vec = b.borrow();
+            if vec.is_empty() { off as u64 } else { vec.as_ptr() as u64 + off as u64 }
+        }
+        Value::Con(con) => matches!(con.name, "GHC.Types.True" | "GHC.Internal.Types.True") as u64,
+        _ => 0,
+    })
+}
+
 /// A C function called by its address with the arguments of a foreign import (see `crate::ccall`).
 /// A pointer argument is the address of its buffer's bytes; a pointer the function answers is an
 /// address into one of the argument buffers when it points into one, the null address when null,
@@ -206,7 +271,8 @@ pub fn generic_call(rt: &Runtime, f: *mut std::ffi::c_void, sig: &str, ret: char
     }
     // SAFETY: the foreign import declares the function's type; the buffers and arrays outlive the call.
     // A safe call lets the other threads run meanwhile.
-    let answer = if safe && super::conc::with(|s| s.multi()) {
+    // C code that calls a foreign export runs Haskell code: it keeps the baton.
+    let answer = if safe && super::conc::with(|s| s.multi()) && !super::conc::has_foreign_exports() {
         // SAFETY: no reference into the scheduler is held across the call.
         let back = unsafe { super::conc::S::enter_foreign(super::conc::sched(), interruptible) };
         let a = unsafe { crate::ccall::call_args(f, &ints, &floats, &stack, ret) };

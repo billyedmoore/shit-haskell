@@ -1246,7 +1246,8 @@ impl Ctx {
 /// Runs a safe foreign call: when other threads exist, on a worker OS thread while this one is
 /// blocked and the others run (errno comes back with the result).
 pub fn foreign_call<R>(m: &mut Machine, interruptible: bool, call: impl FnOnce() -> R) -> R {
-    if !m.conc.multi() {
+    // C code that calls a foreign export must run on the machine's thread.
+    if !m.conc.multi() || super::entry::HAS_FOREIGN_EXPORTS.load(std::sync::atomic::Ordering::Relaxed) {
         return call();
     }
     let Some(w) = worker() else { return call() };

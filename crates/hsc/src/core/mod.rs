@@ -15,6 +15,20 @@ pub mod simplify;
 /// An entry action that applies dictionaries or delegates to an imported main.
 pub(crate) const MAIN_ENTRY: &str = "Main.$hscEntry";
 
+/// The name part of a foreign export's binding: `M.$fexport:<args>><result>:<symbol>`, with the
+/// C classes of `crate::ccall` (see `tc::decls::foreign_export`).
+pub(crate) const FOREIGN_EXPORT_PREFIX: &str = "$fexport:";
+
+/// A foreign export's binding: its argument classes, result class, whether it is an IO action
+/// (a `!` after the result class: it takes the state token) and C symbol.
+pub fn foreign_export(name: &str) -> Option<(&str, char, bool, &str)> {
+    let at = name.find(".$fexport:")?;
+    let rest = &name[at + 1 + FOREIGN_EXPORT_PREFIX.len()..];
+    let (sig, sym) = rest.split_once(':')?;
+    let (args, ret) = sig.split_once('>')?;
+    Some((args, ret.chars().next()?, ret.ends_with('!'), sym))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Lit {
     /// Arbitrary-precision integer in decimal.

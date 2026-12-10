@@ -123,6 +123,11 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
         m.global_vec = gvec;
     }
     m.rts_raw = (t.rts, t.nrts as usize);
+    // C code may call back in (`hsc_fexport_call`) while this thread runs a C function.
+    PROGRAM_MACHINE.store(&mut *m as *mut Machine, std::sync::atomic::Ordering::Relaxed);
+    HAS_FOREIGN_EXPORTS.store(m.has_foreign_exports(), std::sync::atomic::Ordering::Relaxed);
+    ON_MACHINE_THREAD.with(|c| c.set(true));
+    crate::ccall::set_native_export_call(export_call);
     m.cafs = super::caf::Cafs::new(super::caf::Raw {
         pool: t.caf_pool,
         sets: t.caf_sets,
@@ -225,6 +230,73 @@ pub extern "C" fn hsc_native_main(table: *const NativeTable) -> i32 {
         }
     }
 }
+
+/// The program's machine, for C code calling a foreign export.
+static PROGRAM_MACHINE: std::sync::atomic::AtomicPtr<Machine> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Whether the program has foreign exports: then its safe C calls run on the machine's thread, as
+/// C may call back into Haskell from them (see `conc::foreign_call`).
+pub(super) static HAS_FOREIGN_EXPORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Whether this OS thread runs the program's Haskell threads (its green threads all do).
+    static ON_MACHINE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The native runtime's foreign export call (see `crate::ccall::hsc_fexport_call`), for the
+/// program machine of this OS thread.
+///
+/// # Safety
+/// `ints`/`floats` hold the export's arguments, as its C stub packs them.
+unsafe fn export_call(name: &str, ints: *const u64, floats: *const f64) -> Result<u64, String> {
+    let mp = PROGRAM_MACHINE.load(std::sync::atomic::Ordering::Relaxed);
+    if mp.is_null() || !ON_MACHINE_THREAD.with(|c| c.get()) {
+        return Err("called from a thread the runtime does not run (not supported)".into());
+    }
+    let m = &mut *mp;
+    let (args, ret, io, _) = crate::core::foreign_export(name).ok_or("not an export")?;
+    if m.rts_global(name).is_none() {
+        return Err("not in the program".into());
+    }
+    // The argument boxes are made without a collection between them (none holds the others).
+    m.reserve(4 * args.len() + 8);
+    let mut vals: Vec<Word> = Vec::with_capacity(args.len() + 1);
+    let (mut ni, mut nf) = (0usize, 0usize);
+    for a in args.chars() {
+        let v = match a {
+            'd' | 'f' => {
+                nf += 1;
+                super::prims_num::double_value(m, *floats.add(nf - 1))
+            }
+            'p' => {
+                ni += 1;
+                super::prims_ffi::addr_value(m, *ints.add(ni - 1))
+            }
+            _ => {
+                ni += 1;
+                super::prims::int_value(m, *ints.add(ni - 1) as i64)
+            }
+        };
+        vals.push(v);
+    }
+    if io {
+        // The state token.
+        vals.push(0);
+    }
+    // Looked up after the boxes: making them may have moved it.
+    let f = m.rts_global(name).unwrap_or(0);
+    let result = if vals.is_empty() { m.force(f) } else { m.apply_nested(f, &vals).and_then(|r| m.force(r)) };
+    let mut r = result.ok_or("uncaught exception")?;
+    if io {
+        let v = m.heap_get(r, 2);
+        r = m.force(v).ok_or("uncaught exception")?;
+    }
+    if ret == 'v' {
+        return Ok(0);
+    }
+    super::prims_ffi::c_word(m, r, ret).ok_or_else(|| "uncaught exception".into())
+}
+
 
 impl Machine {
     /// Runs `entry(self, arg)`, lazily switching thread 1 onto `big_cstack` if nested runtime
@@ -711,6 +783,7 @@ impl Machine {
         self.stack_store(a + 16, outer_top);
         let n = args.len();
         let base = a - 8 * n as Word;
+        // The first argument lowest (NATIVE.md).
         for (i, v) in args.iter().enumerate() {
             self.stack_store(base + 8 * i as Word, *v);
         }

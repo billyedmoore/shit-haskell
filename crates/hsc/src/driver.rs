@@ -1458,6 +1458,9 @@ impl Driver {
         if let Some(stub) = capi_source(binds, &capi_flags)? {
             c_sources.push(stub);
         }
+        if let Some(stub) = export_source(binds)? {
+            c_sources.push(stub);
+        }
         c_sources.extend(objects.iter().map(|o| (o.clone(), Vec::new())));
         for f in &self.flags {
             if let Some(a) = f.strip_prefix("-hsc-archive=") {
@@ -2335,6 +2338,9 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
             ];
             roots.extend_from_slice(crate::native::RTS_GLOBALS);
             roots.extend_from_slice(crate::native::RTS_CONS);
+            // C code calls the foreign exports.
+            let exports: Vec<String> = binds.iter().filter(|b| crate::core::foreign_export(&b.name).is_some()).map(|b| b.name.clone()).collect();
+            roots.extend(exports.iter().map(String::as_str));
             binds = crate::core::simplify::prune_reachable(binds, &roots);
             step("prune_reachable", &mut t0);
         }
@@ -3257,6 +3263,29 @@ pub fn capi_source(binds: &[TopBind], flags: &[String]) -> Result<Option<(PathBu
     Ok(Some((path, flags)))
 }
 
+/// The C functions of a program's foreign exports, as a C source to compile with the program
+/// (written in the cache, by its contents).
+pub fn export_source(binds: &[TopBind]) -> Result<Option<(PathBuf, Vec<String>)>, String> {
+    let exports: Vec<&str> = binds.iter().map(|b| b.name.as_str()).filter(|n| crate::core::foreign_export(n).is_some()).collect();
+    let Some(src) = crate::ccall::export_stubs(&exports) else { return Ok(None) };
+    let mut ctx = [0u8; 88];
+    crate::interp::md5::init(&mut ctx);
+    crate::interp::md5::update(&mut ctx, src.as_bytes());
+    let digest: String = crate::interp::md5::finish(&mut ctx).iter().map(|b| format!("{b:02x}")).collect();
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("hsc")
+        .join("capi");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(format!("fexport-{digest}.c"));
+    if !path.is_file() {
+        std::fs::write(&path, src).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(Some((path, Vec::new())))
+}
+
 /// The name of the binding a program's payload carries for its C libraries (their paths).
 pub const CBITS_BIND: &str = "hsc$cbits";
 
@@ -3453,6 +3482,8 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     let entry = if binds.iter().any(|b| b.name == "hsc$main") { "hsc$main" } else { action };
     let mut roots: Vec<&str> = vec![entry];
     roots.extend_from_slice(crate::native::RTS_GLOBALS);
+    let exports: Vec<String> = binds.iter().filter(|b| crate::core::foreign_export(&b.name).is_some()).map(|b| b.name.clone()).collect();
+    roots.extend(exports.iter().map(String::as_str));
     let t = std::time::Instant::now();
     // Before `reachable` drops the constructor wrappers that were inlined everywhere.
     let strict_cons = crate::core::simplify::extract_strict_cons(&binds);
@@ -3621,6 +3652,8 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
             } else if let Some(ref flag) = dyn_list_flag {
                 args.push(flag.as_str());
             }
+            // Foreign exports' C stubs (maybe in a C library loaded at run time) call into the runtime.
+            args.extend_from_slice(&["-Wl,-u,hsc_fexport_call", "-Wl,--export-dynamic-symbol=hsc_fexport_call"]);
             args.extend_from_slice(&[
                 "-Wl,--gc-sections",
                 "-Wl,--as-needed",

@@ -54,7 +54,7 @@ the header; aux is a kind-specific id).
 
 ## Calling convention
 
-- Arguments of a call are pushed on the Haskell stack by the caller, the first argument highest.
+- Arguments of a call are pushed on the Haskell stack by the caller, the first argument lowest (nearest the stack pointer).
   The callee pops them. A tail call reuses the caller's frame.
 - Return: a value in R1 and a jump to the continuation at the top of the stack. A continuation
   frame is `[return code address][saved live pointers...]`. Each return address has an info word
@@ -112,6 +112,12 @@ Allocation slow path, GC entry, blackhole/`<<loop>>` raising, primitive operatio
 allocate in the generated code (called with the machine record), thread switching, `raise#`
 unwinding, the FFI call stubs, and `hsc_native_main`. Primitive operations are implemented in Rust
 over the raw object model (ported from the interpreter's `prims*.rs`, `ffi.rs`, `conc.rs`).
+
+`foreign export ccall`: each export gets a C stub (`ccall::export_stubs`) that calls
+`hsc_fexport_call`, which runs the export's binding on the runtime's own OS thread (native or
+interpreted). Limit: a program with exports runs its safe C calls on that thread while holding
+it, so a safe call that waits for another Haskell thread blocks; calls from other OS threads
+are refused.
 
 ## Stages
 

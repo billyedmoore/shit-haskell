@@ -129,6 +129,12 @@ fn ret_int(m: &mut Machine, n: i64) -> Word {
 /// A C function called by its address with the arguments of a foreign import (see `crate::ccall`).
 /// None when forcing an argument raised.
 /// The answer of an address import: the symbol's address, as a C call would answer a pointer.
+/// An `Addr#` value for the raw address `a`.
+pub(super) fn addr_value(m: &mut Machine, a: u64) -> Word {
+    m.reserve(8);
+    addr_result(m, a as *mut u8, 0..0)
+}
+
 pub fn address_value(m: &mut Machine, a: u64) -> Word {
     m.reserve(8);
     let v = addr_result(m, a as *mut u8, 0..0);
@@ -149,6 +155,34 @@ pub fn generic_dynamic(m: &mut Machine, sig: &str, ret: char, safe: bool, interr
     };
     let rest_sig = sig.get(1..).unwrap_or("");
     generic_call_at(m, f, rest_sig, 1, ret, safe, interruptible)
+}
+
+/// The C value of an evaluated Haskell value of C class `class` (see `crate::ccall`): its bits, a
+/// `double`'s for d and f. None when evaluating a field raised.
+pub(super) fn c_word(m: &mut Machine, v: Word, class: char) -> Option<u64> {
+    let v = unbox(m, v)?;
+    let h = m.heap_get(v, 0);
+    Some(match class {
+        'd' | 'f' => {
+            let x = if heap::kind_of(h) == kind::DOUBLE
+                || (heap::kind_of(h) == kind::CON && heap::size_of(h) == 1 && heap::raw_captures_of(h) == 1)
+            {
+                f64::from_bits(m.heap_get(v, 1))
+            } else {
+                m.heap_get(v, 1) as i64 as f64
+            };
+            x.to_bits()
+        }
+        _ => match heap::kind_of(h) {
+            kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as u64,
+            kind::BYTES | kind::ARRAY => v + 8,
+            kind::CON if heap::raw_captures_of(h) == 0 => {
+                // Bool: True is `CON_TRUE` in `RTS_CONS`.
+                (heap::aux_of(h) == super::prims::CON_TRUE) as u64
+            }
+            _ => m.heap_get(v, 1),
+        },
+    })
 }
 
 /// A C call by its signature; a safe call lets the other threads run, and an interruptible one
@@ -180,35 +214,19 @@ fn generic_call_at(
     }
     for (k, class) in sig.bytes().enumerate() {
         let v = force_fast(m, arg_offset + k)?;
-        let v = unbox(m, v)?;
-        let h = m.heap_get(v, 0);
+        let w = c_word(m, v, class as char)?;
         match class {
             b'd' | b'f' => {
-                let x = if heap::kind_of(h) == kind::DOUBLE
-                    || (heap::kind_of(h) == kind::CON && heap::size_of(h) == 1 && heap::raw_captures_of(h) == 1)
-                {
-                    f64::from_bits(m.heap_get(v, 1))
-                } else {
-                    m.heap_get(v, 1) as i64 as f64
-                };
+                let x = f64::from_bits(w);
                 if nf < floats.len() {
                     floats[nf] = if class == b'f' { crate::ccall::float_arg(x) } else { x };
                     nf += 1;
                 } else if ns < stack.len() {
-                    stack[ns] = if class == b'f' { (x as f32).to_bits() as u64 } else { x.to_bits() };
+                    stack[ns] = if class == b'f' { (x as f32).to_bits() as u64 } else { w };
                     ns += 1;
                 }
             }
             _ => {
-                let w = match heap::kind_of(h) {
-                    kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as u64,
-                    kind::BYTES | kind::ARRAY => v + 8,
-                    kind::CON if heap::raw_captures_of(h) == 0 => {
-                        // Bool: True is `CON_TRUE` in `RTS_CONS`.
-                        (heap::aux_of(h) == super::prims::CON_TRUE) as u64
-                    }
-                    _ => m.heap_get(v, 1),
-                };
                 if ni < ints.len() {
                     ints[ni] = w;
                     ni += 1;

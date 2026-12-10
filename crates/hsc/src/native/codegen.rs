@@ -1436,7 +1436,7 @@ impl Gen {
         }
         // Static reference tables: which globals are collectable, and each global's worker set.
         {
-            let permanent: Vec<u32> = super::RTS_GLOBALS.iter().filter_map(|n| prog.index.get(*n).copied()).collect();
+            let permanent: Vec<u32> = super::runtime_globals(&prog.index).into_iter().map(|(_, i)| i).collect();
             let nullary = &g.nullary_globals;
             g.caf_coll = super::srt::collectable(prog, |gi| nullary.contains_key(&gi), &permanent);
             for (gi, gl) in prog.globals.iter().enumerate() {
@@ -1598,7 +1598,7 @@ impl Gen {
         }
         // The bindings the runtime uses: [name_off: u32, name_len: u32, global_idx: u32].
         let rts: Vec<(&str, u32)> =
-            super::RTS_GLOBALS.iter().filter_map(|n| prog.index.get(*n).map(|i| (*n, *i))).collect();
+            super::runtime_globals(&prog.index);
         g.out.push_str("    .p2align 2\nhsc_rts_globals:\n");
         let mut off = rts.len() * 12;
         for (n, idx) in &rts {
@@ -14255,7 +14255,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
     }
 
     let permanent: Vec<u32> =
-        super::RTS_GLOBALS.iter().filter_map(|n| prog.index.get(*n).copied()).collect();
+        super::runtime_globals(&prog.index).into_iter().map(|(_, i)| i).collect();
     let caf_coll = super::srt::collectable(prog, |gi| nullary_globals.contains_key(&gi), &permanent);
 
     ProgramGlobalInfo {
@@ -14647,7 +14647,7 @@ pub(crate) fn gen_glue(
 
     // RTS globals table.
     let rts: Vec<(&str, u32)> =
-        super::RTS_GLOBALS.iter().filter_map(|n| prog.index.get(*n).map(|i| (*n, *i))).collect();
+        super::runtime_globals(&prog.index);
     out.push_str("    .p2align 2\nhsc_rts_globals:\n");
     let mut off = rts.len() * 12;
     for (n, idx) in &rts {

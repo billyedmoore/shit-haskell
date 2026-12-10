@@ -433,6 +433,18 @@ impl Machine {
         p
     }
 
+    /// Whether the program has foreign exports (they are in the runtime's table of globals).
+    pub fn has_foreign_exports(&self) -> bool {
+        let (ptr, count) = self.rts_raw;
+        let base = ptr as *const u8;
+        (0..count).any(|i| {
+            // SAFETY: `rts_raw` points to immutable `.rodata` entries emitted by codegen.
+            let [off, len, _] = unsafe { *ptr.add(i) };
+            let name = unsafe { std::slice::from_raw_parts(base.add(off as usize), len as usize) };
+            std::str::from_utf8(name).is_ok_and(|n| crate::core::foreign_export(n).is_some())
+        })
+    }
+
     /// A binding the runtime uses, if the program has it.
     pub fn rts_global(&self, name: &str) -> Option<Word> {
         let (ptr, count) = self.rts_raw;

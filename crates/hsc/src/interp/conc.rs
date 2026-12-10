@@ -59,6 +59,22 @@ static RUNTIME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 
 pub fn set_runtime(rt: &super::Runtime) {
     RUNTIME.store(rt as *const super::Runtime as usize, Ordering::Relaxed);
+    let exports = rt.index.keys().any(|n| crate::core::foreign_export(n).is_some());
+    HAS_FOREIGN_EXPORTS.store(exports, Ordering::Relaxed);
+}
+
+/// Whether the program has foreign exports (C may call back into it).
+static HAS_FOREIGN_EXPORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn has_foreign_exports() -> bool {
+    HAS_FOREIGN_EXPORTS.load(Ordering::Relaxed)
+}
+
+/// The program's runtime, if one runs.
+pub fn runtime() -> Option<&'static super::Runtime> {
+    let p = RUNTIME.load(Ordering::Relaxed) as *const super::Runtime;
+    // SAFETY: the runtime lives until `clear_runtime`.
+    (!p.is_null()).then(|| unsafe { &*p })
 }
 
 /// Forgets the runtime `set_runtime` recorded (before it is dropped).
@@ -176,6 +192,11 @@ pub fn stm_commit(mark: usize) -> bool {
 
 thread_local! {
     static STACK_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this OS thread runs Haskell code (it recorded its stack base).
+pub fn on_runtime_thread() -> bool {
+    STACK_BASE.with(|b| b.get()) != 0
 }
 
 /// Records the current stack position as the top of this thread's stack. Must be called

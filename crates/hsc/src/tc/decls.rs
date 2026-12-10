@@ -593,6 +593,18 @@ impl Checker {
             }
         }
 
+        // Foreign exports: C-callable entries into this module's code (see `foreign_export`).
+        // ghc-internal's exports are entries of GHC's RTS (`forkOS_entry`), which hsc's runtime
+        // does not call.
+        if !self.boot && !self.module.starts_with("GHC.Internal.") {
+            for d in decls {
+                if let Decl::Foreign { import: false, entity, name, ty, loc, .. } = d {
+                    self.loc = *loc;
+                    self.foreign_export(name, entity.as_deref(), ty)?;
+                }
+            }
+        }
+
         // Check the entry action before defaulting, so e.g. the monomorphic binding
         // `main = pure ()` fixes its applicative to IO.
         if let Some((key, name, loc)) = main {
@@ -1196,6 +1208,64 @@ impl Checker {
             }
         }
         'i'
+    }
+
+    /// `foreign export ccall "sym" f :: T`: the binding `M.$fexport:<args>><result>:<sym>` (see
+    /// `crate::core::foreign_export`) takes the C arguments as the runtime gives a C call's raw
+    /// results (boxed here like a foreign import's result) and applies `f` to them, and the state
+    /// token for an IO type. The program's link makes the C function `sym` that runs it.
+    fn foreign_export(&mut self, key: &str, entity: Option<&str>, ty: &Type) -> TR<()> {
+        let loc = self.loc;
+        let scheme = self.sig_scheme(ty, &[])?;
+        let Some(var_scheme) = self.lookup_var(key) else {
+            return self.err(format!("The foreign export names ‘{}’, which is not defined", super::types::unqualify(key)));
+        };
+        let metas: Vec<Ty> = (0..scheme.nvars).map(|_| self.meta()).collect();
+        let declared = self.normalize(&super::types::subst_gen(&scheme.ty, &metas));
+        let (fun, actual) = self.inst_var(key, &var_scheme, loc);
+        self.unify_at(&actual, &declared).map_err(|mut err| {
+            err.msg.push_str(&format!("\nWhen checking the foreign export of ‘{}’", super::types::unqualify(key)));
+            err
+        })?;
+        let mut arg_tys = Vec::new();
+        let mut result = declared.clone();
+        while let Some((a, r)) = result.as_fun() {
+            arg_tys.push(a.clone());
+            result = self.normalize(r);
+        }
+        let io = matches!(result.split_apps().0, Ty::Con(c) if c == "GHC.Types.IO");
+        let value_ty = if io { result.split_apps().1.first().map(|t| (*t).clone()) } else { Some(result.clone()) };
+        let args: String = arg_tys.iter().map(|a| self.ffi_class(a)).collect();
+        let ret = value_ty.as_ref().map(|v| self.ffi_class(v)).unwrap_or('v');
+        let symbol = entity
+            .and_then(|e| e.split_whitespace().filter(|w| !w.ends_with(".h") && *w != "static").last())
+            .map(str::to_string)
+            .unwrap_or_else(|| super::types::unqualify(key).to_string());
+        if !symbol.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || symbol.starts_with(|c: char| c.is_ascii_digit()) {
+            return self.err(format!("The foreign export ‘{symbol}’ is not a C identifier"));
+        }
+        let params: Vec<String> = (0..arg_tys.len()).map(|_| self.fresh_name("fx")).collect();
+        let mut call = fun;
+        for (p, a) in params.iter().zip(&arg_tys) {
+            let arg = match self.ffi_result_kind(a) {
+                Some(kind) => self.ffi_wrap(kind, Core::Var(p.clone())),
+                None => Core::Var(p.clone()),
+            };
+            call = Core::App(Box::new(call), Box::new(arg));
+        }
+        let mut lams = params;
+        if io {
+            let s = self.fresh_name("fs");
+            call = Core::App(Box::new(call), Box::new(Core::Var(s.clone())));
+            lams.push(s);
+        }
+        for p in lams.iter().rev() {
+            call = Core::Lam(p.clone(), Box::new(call));
+        }
+        let io_mark = if io { "!" } else { "" };
+        let name = format!("{}.{}{args}>{ret}{io_mark}:{symbol}", self.module, crate::core::FOREIGN_EXPORT_PREFIX);
+        self.out.push(TopBind { name, body: call });
+        Ok(())
     }
 
     fn foreign_import(&mut self, name: &str, entity: Option<&str>, ty: &Type, is_prim: bool) -> TR<()> {

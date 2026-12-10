@@ -35,6 +35,16 @@ pub const RTS_GLOBALS: &[&str] = &[
     "GHC.Internal.Conc.Signal.hscRunPendingSignals",
 ];
 
+/// The globals the runtime finds by name: `RTS_GLOBALS` and the foreign exports (which C calls).
+pub fn runtime_globals(index: &FxHashMap<String, u32>) -> Vec<(&str, u32)> {
+    let mut out: Vec<(&str, u32)> = RTS_GLOBALS.iter().filter_map(|n| index.get(*n).map(|i| (*n, *i))).collect();
+    let mut exports: Vec<(&str, u32)> =
+        index.iter().filter(|(n, _)| crate::core::foreign_export(n).is_some()).map(|(n, i)| (n.as_str(), *i)).collect();
+    exports.sort_unstable();
+    out.extend(exports);
+    out
+}
+
 /// Maps a compiler-generated `Core::Fail` message to the corresponding
 /// `GHC.Internal.Control.Exception.Base.*` error function and its UTF-8 `Addr#` argument.
 pub(crate) fn fail_exception_call(msg: &str) -> Option<(&'static str, String)> {

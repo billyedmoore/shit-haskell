@@ -209,6 +209,58 @@ pub fn capi_stubs(prims: &[String]) -> Option<String> {
     Some(out)
 }
 
+/// The C functions of a program's foreign exports (their bindings' names, see
+/// `crate::core::foreign_export`): each packs its arguments and calls the runtime's
+/// `hsc_fexport_call`, which runs the binding. None when there are none.
+pub fn export_stubs(names: &[&str]) -> Option<String> {
+    let mut out = String::from(
+        "#include <stdint.h>\n#include <string.h>\n\
+         extern uint64_t hsc_fexport_call(const char *name, const uint64_t *ints, const double *floats);\n",
+    );
+    let mut seen: Vec<&str> = Vec::new();
+    for name in names {
+        let Some((args, ret, _, sym)) = crate::core::foreign_export(name) else { continue };
+        if seen.contains(&sym) {
+            continue;
+        }
+        seen.push(sym);
+        let params: Vec<String> = args.chars().enumerate().map(|(i, a)| format!("{} a{i}", c_type(a))).collect();
+        let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+        let (mut body, mut ni, mut nf) = (String::new(), 0usize, 0usize);
+        for (i, a) in args.chars().enumerate() {
+            match a {
+                'd' | 'f' => {
+                    body.push_str(&format!(" fl[{nf}] = (double)a{i};"));
+                    nf += 1;
+                }
+                'p' => {
+                    body.push_str(&format!(" in[{ni}] = (uint64_t)(uintptr_t)a{i};"));
+                    ni += 1;
+                }
+                // Signed values are sign-extended, unsigned ones zero-extended.
+                _ => {
+                    body.push_str(&format!(" in[{ni}] = (uint64_t)(int64_t)a{i};"));
+                    ni += 1;
+                }
+            }
+        }
+        let call = format!("hsc_fexport_call(\"{}\", in, fl)", name.replace('\\', "\\\\").replace('"', "\\\""));
+        let tail = match ret {
+            'v' => format!(" (void){call};"),
+            'd' | 'f' => format!(" uint64_t r = {call}; double d; memcpy(&d, &r, 8); return ({})d;", c_type(ret)),
+            'p' => format!(" return (void *)(uintptr_t){call};"),
+            _ => format!(" return ({}){call};", c_type(ret)),
+        };
+        out.push_str(&format!(
+            "{} {sym}({params}) {{ uint64_t in[{}]; double fl[{}];{body}{tail} }}\n",
+            c_type(ret),
+            ni.max(1),
+            nf.max(1)
+        ));
+    }
+    (!seen.is_empty()).then_some(out)
+}
+
 /// The address of a C symbol in the running program, if it has one.
 pub fn lookup(sym: &str) -> Option<*mut c_void> {
     // The RTS's own C functions, defined here.
@@ -504,4 +556,36 @@ pub fn run_c_finalizers(fins: Vec<(u64, u64, bool, u64)>) {
             }
         }
     }
+}
+
+/// How a native program answers a foreign export call (set as it starts; interpreted programs
+/// leave it unset). The pointer keeps the native runtime out of the `hsc` binary.
+static NATIVE_EXPORT_CALL: std::sync::atomic::AtomicPtr<()> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+type ExportCall = unsafe fn(&str, *const u64, *const f64) -> Result<u64, String>;
+
+pub fn set_native_export_call(f: ExportCall) {
+    NATIVE_EXPORT_CALL.store(f as *mut (), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A foreign export called from C (the stubs of `export_stubs`): runs the export's binding `name`
+/// on the C arguments, the integer and pointer ones in `ints` and the floating-point ones in
+/// `floats` (in order), and answers the C result's bits (a `double`'s for d and f).
+///
+/// # Safety
+/// `name` is a NUL-terminated export binding name, and `ints`/`floats` hold its arguments.
+#[no_mangle]
+pub unsafe extern "C" fn hsc_fexport_call(name: *const std::ffi::c_char, ints: *const u64, floats: *const f64) -> u64 {
+    let name = std::ffi::CStr::from_ptr(name).to_str().unwrap_or("");
+    let native = NATIVE_EXPORT_CALL.load(std::sync::atomic::Ordering::Relaxed);
+    let answer = if native.is_null() {
+        crate::interp::ffi::export_call(name, ints, floats)
+    } else {
+        // SAFETY: only `set_native_export_call` stores it.
+        std::mem::transmute::<*mut (), ExportCall>(native)(name, ints, floats)
+    };
+    answer.unwrap_or_else(|why| {
+        eprintln!("hsc runtime: foreign export {}: {why}", crate::core::foreign_export(name).map_or(name, |e| e.3));
+        std::process::exit(1)
+    })
 }
