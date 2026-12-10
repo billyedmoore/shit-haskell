@@ -49,6 +49,19 @@ const PINNED_BOOT_PACKAGES: &[&str] = &[
 /// GHC plugins, ...) is unsolvable, and the solver should say that plainly.
 pub const GHC_API_PACKAGES: &[&str] = &["ghc", "ghci"];
 
+/// Packages GHC 9.12.2 installs that hsc builds from source, with GHC's versions. cabal-install
+/// prefers installed versions of non-target packages, so with GHC it picks these; church prefers
+/// the same versions (stylish-haskell needs GHC's Cabal-3.14, not the newest).
+pub const GHC_BUNDLED: &[(&str, &[u64])] = &[
+    ("Cabal", &[3, 14, 1, 0]),
+    ("Cabal-syntax", &[3, 14, 1, 0]),
+    ("haddock-library", &[1, 11, 0]),
+    ("haskeline", &[0, 8, 2, 1]),
+    ("semaphore-compat", &[1, 0, 0]),
+    ("terminfo", &[0, 4, 1, 7]),
+    ("xhtml", &[3000, 2, 2, 1]),
+];
+
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum CompKey {
     Lib(Option<String>),
@@ -85,17 +98,36 @@ impl CompKey {
     }
 }
 
-/// Exact PubGrub version wrapper: `(Version, eps)` where real versions have `eps == 0`
-/// and `bump()` increments `eps` so `[v, v.bump())` is exact for arbitrary-length Cabal versions.
+/// Exact PubGrub version wrapper: `(Version, eps)`. `bump()` increments `eps`, so `[v, v.bump())`
+/// is exact for arbitrary-length Cabal versions. One Cabal version can have two candidates, as in
+/// cabal-install: the Hackage source (`eps == 0`) and the installed boot instance
+/// (`eps == INSTALLED_EPS`). A Cabal version range covers both (its bounds sit at `eps == u32::MAX`).
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct SolverVer {
     pub ver: Version,
     pub eps: u32,
 }
 
+/// The `eps` of an installed boot package instance.
+pub const INSTALLED_EPS: u32 = 1;
+
 impl SolverVer {
     pub fn real(ver: Version) -> Self {
         Self { ver, eps: 0 }
+    }
+
+    /// The installed instance of `ver`.
+    pub fn installed(ver: Version) -> Self {
+        Self { ver, eps: INSTALLED_EPS }
+    }
+
+    /// Above every candidate of `ver` and below the next version.
+    fn top(ver: Version) -> Self {
+        Self { ver, eps: u32::MAX }
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.eps == INSTALLED_EPS
     }
 
     pub fn int(n: u64) -> Self {
@@ -120,10 +152,10 @@ impl PartialOrd for SolverVer {
 
 impl fmt::Display for SolverVer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.eps == 0 {
-            write!(f, "{}", self.ver)
-        } else {
-            write!(f, "{}+", self.ver)
+        match self.eps {
+            0 => write!(f, "{}", self.ver),
+            INSTALLED_EPS => write!(f, "{} (installed)", self.ver),
+            _ => write!(f, "{}+", self.ver),
         }
     }
 }
@@ -149,11 +181,11 @@ pub fn to_pg_range(r: &VersionRange) -> Range<SolverVer> {
     match r {
         VersionRange::Any => Range::any(),
         VersionRange::None => Range::none(),
-        VersionRange::Eq(v) => Range::exact(SolverVer::real(v.clone())),
-        VersionRange::Gt(v) => Range::higher_than(SolverVer::real(v.clone()).bump()),
+        VersionRange::Eq(v) => any_instance(v),
+        VersionRange::Gt(v) => Range::higher_than(SolverVer::top(v.clone())),
         VersionRange::Ge(v) => Range::higher_than(SolverVer::real(v.clone())),
         VersionRange::Lt(v) => Range::strictly_lower_than(SolverVer::real(v.clone())),
-        VersionRange::Le(v) => Range::strictly_lower_than(SolverVer::real(v.clone()).bump()),
+        VersionRange::Le(v) => Range::strictly_lower_than(SolverVer::top(v.clone())),
         VersionRange::Wildcard(v) => Range::between(
             SolverVer::real(v.clone()),
             SolverVer::real(v.wildcard_upper()),
@@ -165,6 +197,11 @@ pub fn to_pg_range(r: &VersionRange) -> Range<SolverVer> {
         VersionRange::And(a, b) => to_pg_range(a).intersection(&to_pg_range(b)),
         VersionRange::Or(a, b) => to_pg_range(a).union(&to_pg_range(b)),
     }
+}
+
+/// Every candidate of version `v`: its Hackage source and its installed instance.
+pub fn any_instance(v: &Version) -> Range<SolverVer> {
+    Range::between(SolverVer::real(v.clone()), SolverVer::top(v.clone()))
 }
 
 /// Synthetic PubGrub package identifiers.
@@ -360,12 +397,12 @@ impl<'a> CabalProvider<'a> {
         self.boot_by_name.get(pkg)?.version()
     }
 
-    fn is_using_installed_boot(&self, pkg: &str, ver: &Version) -> bool {
-        if self.local_map.contains_key(pkg) {
+    fn is_using_installed_boot(&self, pkg: &str, ver: &SolverVer) -> bool {
+        if self.local_map.contains_key(pkg) || !ver.is_installed() {
             return false;
         }
         self.installed_boot_version(pkg)
-            .is_some_and(|bv| &bv == ver)
+            .is_some_and(|bv| bv == ver.ver)
     }
 
     fn get_gpd(&self, pkg: &str, ver: &Version) -> Result<Option<GenericPackageDescription>, String> {
@@ -523,14 +560,14 @@ impl<'a> CabalProvider<'a> {
                     insert_intersect(
                         out,
                         SolverPkg::Comp(pkg.to_string(), sub_comp),
-                        Range::exact(SolverVer::real(ver.clone())),
+                        any_instance(ver),
                     );
                 }
                 continue;
             }
             let range = if d.package == pkg {
                 // Internal dependency on own library/sublibrary is always pinned to exact same version!
-                Range::exact(SolverVer::real(ver.clone()))
+                any_instance(ver)
             } else {
                 self.effective_range(pkg, &d.package, &d.range)
             };
@@ -557,11 +594,14 @@ impl<'a> CabalProvider<'a> {
         }
     }
 
-    /// Lists candidate versions of package `pkg` in priority order (preferred first!).
-    fn candidate_versions(&self, pkg: &str) -> Vec<Version> {
+    /// Lists candidate versions of package `pkg` in priority order (preferred first!). Like
+    /// cabal-install, an installed reinstallable boot package comes first, then the Hackage
+    /// source of the same version (picked when the installed instance's fixed dependencies
+    /// conflict, e.g. githud's `bytestring < 0.12` against the installed parsec), then the rest.
+    fn candidate_versions(&self, pkg: &str) -> Vec<SolverVer> {
         // 1. Local workspace package -> pinned to local version
         if let Some(lp) = self.local_map.get(pkg) {
-            return vec![lp.gpd.version.clone()];
+            return vec![SolverVer::real(lp.gpd.version.clone())];
         }
         // 2. Pinned boot package / GHC API package -> ONLY the installed version (if any)
         if self.is_pinned_boot(pkg) || GHC_API_PACKAGES.contains(&pkg) {
@@ -569,14 +609,19 @@ impl<'a> CabalProvider<'a> {
                 .boot_by_name
                 .get(pkg)
                 .and_then(|p| p.version())
+                .map(SolverVer::installed)
                 .into_iter()
                 .collect();
         }
         let mut out = Vec::new();
         let boot_ver = self.installed_boot_version(pkg);
         if let Some(ref bv) = boot_ver {
-            out.push(bv.clone());
+            out.push(SolverVer::installed(bv.clone()));
         }
+        // The version GHC would have installed is tried first, as cabal-install would.
+        let bundled = boot_ver.clone().or_else(|| {
+            GHC_BUNDLED.iter().find(|(n, _)| *n == pkg).map(|(_, v)| Version::new(v.to_vec()))
+        });
         if self.force_installed.contains(pkg) {
             return out;
         }
@@ -585,13 +630,13 @@ impl<'a> CabalProvider<'a> {
             let mut preferred = Vec::new();
             let mut unpreferred = Vec::new();
             for ve in index.versions_of(pkg).into_iter().rev() {
-                if boot_ver.as_ref() == Some(&ve.version) {
-                    continue;
-                }
-                if pref.as_ref().is_none_or(|r| r.matches(&ve.version)) {
-                    preferred.push(ve.version.clone());
+                let cand = SolverVer::real(ve.version.clone());
+                if bundled.as_ref() == Some(&ve.version) {
+                    out.push(cand);
+                } else if pref.as_ref().is_none_or(|r| r.matches(&ve.version)) {
+                    preferred.push(cand);
                 } else {
-                    unpreferred.push(ve.version.clone());
+                    unpreferred.push(cand);
                 }
             }
             out.extend(preferred);
@@ -708,10 +753,7 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                 }
                 SolverPkg::PkgVer(name) | SolverPkg::Comp(name, _) => {
                     let cands = self.candidate_versions(name);
-                    let mut matching = cands
-                        .into_iter()
-                        .map(SolverVer::real)
-                        .filter(|v| range.contains(v));
+                    let mut matching = cands.into_iter().filter(|v| range.contains(v));
                     let first = matching.next();
                     let count = if first.is_some() {
                         1 + matching.count()
@@ -856,9 +898,7 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                 );
 
                 // Boot installed library?
-                if matches!(comp, CompKey::Lib(None))
-                    && self.is_using_installed_boot(name, &version.ver)
-                {
+                if matches!(comp, CompKey::Lib(None)) && self.is_using_installed_boot(name, version) {
                     if let Some(inst) = self.boot_by_name.get(name) {
                         for dep_id in inst.depends() {
                             if let Some(dp) = self.boot_by_id.get(&dep_id) {
@@ -866,7 +906,7 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                                     insert_intersect(
                                         &mut deps,
                                         SolverPkg::Comp(dp.name(), CompKey::Lib(None)),
-                                        Range::exact(SolverVer::real(dv)),
+                                        Range::exact(SolverVer::installed(dv)),
                                     );
                                 }
                             }
@@ -1062,15 +1102,17 @@ fn solve_install_plan_with_depth(
     // Extract resolved versions & flag assignments per package
     let mut pkg_versions: HashMap<String, Version> = HashMap::new();
     let mut pkg_flags: HashMap<String, BTreeMap<String, bool>> = HashMap::new();
-    let mut active_comps: Vec<(String, Version, CompKey)> = Vec::new();
+    let mut pkg_instances: HashMap<String, SolverVer> = HashMap::new();
+    let mut active_comps: Vec<(String, SolverVer, CompKey)> = Vec::new();
 
     for (spkg, sver) in &solution {
         match spkg {
             SolverPkg::PkgVer(p) => {
                 pkg_versions.insert(p.clone(), sver.ver.clone());
+                pkg_instances.insert(p.clone(), sver.clone());
             }
             SolverPkg::Comp(p, c) => {
-                active_comps.push((p.clone(), sver.ver.clone(), c.clone()));
+                active_comps.push((p.clone(), sver.clone(), c.clone()));
             }
             SolverPkg::Flag { pkg, flag, .. } => {
                 let val = sver.ver.numbers.first().copied().unwrap_or(0) != 0;
@@ -1120,7 +1162,7 @@ fn solve_install_plan_with_depth(
                     }
                 }
             }
-        } else if let Ok(Some(gpd)) = provider.get_gpd(pkg, ver) {
+        } else if let Ok(Some(gpd)) = provider.get_gpd(pkg, &ver.ver) {
             let flags = pkg_flags.get(pkg).cloned().unwrap_or_default();
             let bi: BuildInfo = match comp {
                 CompKey::Lib(None) => gpd
@@ -1371,7 +1413,7 @@ fn solve_install_plan_with_depth(
                 bpath,
             )
         } else if matches!(comp, CompKey::Lib(None))
-            && provider.is_using_installed_boot(pkg, &ver)
+            && pkg_instances.get(pkg).is_some_and(|v| provider.is_using_installed_boot(pkg, v))
         {
             let inst = provider.boot_by_name.get(pkg).unwrap();
             (UnitStyle::PreExisting, inst.id(), None, None, None)
