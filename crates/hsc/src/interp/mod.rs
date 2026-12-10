@@ -182,6 +182,42 @@ pub fn free_tracked() {
     BUDGET.with(|b| b.set(usize::MAX));
 }
 
+/// The C code the running program may call that this process has not loaded (a splice's
+/// packages' C sources and capi wrappers): built and loaded at the first call of a C function the
+/// process lacks (`load_pending_c_code`). Process-wide: threads the program forks call C too.
+static PENDING_C: std::sync::Mutex<Option<Vec<(std::path::PathBuf, Vec<String>)>>> = std::sync::Mutex::new(None);
+
+/// The C code whose library failed to build, by its sources: not tried again for each splice.
+static FAILED_C: std::sync::Mutex<Vec<Vec<(std::path::PathBuf, Vec<String>)>>> = std::sync::Mutex::new(Vec::new());
+
+/// Sets the C code the running program may call (see `PENDING_C`); `None` forgets it.
+pub fn set_pending_c_code(sources: Option<Vec<(std::path::PathBuf, Vec<String>)>>) {
+    let sources = sources.filter(|s| !FAILED_C.lock().unwrap_or_else(|e| e.into_inner()).contains(s));
+    *PENDING_C.lock().unwrap_or_else(|e| e.into_inner()) = sources;
+}
+
+/// Builds the pending C code into a shared library and loads it into the process, once:
+/// answers whether something was loaded (the caller then looks its symbol up again).
+pub(crate) fn load_pending_c_code() -> bool {
+    let Some(sources) = PENDING_C.lock().unwrap_or_else(|e| e.into_inner()).take() else { return false };
+    let lib = match crate::driver::c_sources_library(&sources) {
+        Ok(Some(lib)) => lib,
+        Ok(None) => return false,
+        Err(e) => {
+            eprintln!("hsc: cannot build the C code the splices call: {e}");
+            FAILED_C.lock().unwrap_or_else(|e| e.into_inner()).push(sources);
+            return false;
+        }
+    };
+    match crate::ccall::load(&lib.display().to_string()) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("hsc: cannot load {}: {e}", lib.display());
+            false
+        }
+    }
+}
+
 impl Runtime {
     /// Empties the top-level cells (and the stable pointers and RTS slots), so that the
     /// reference cycles through them (recursive bindings, the closures that mention them) are

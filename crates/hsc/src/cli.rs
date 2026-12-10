@@ -1005,37 +1005,9 @@ fn build_program(
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let out = exe.display().to_string();
-    let mut c_sources = d.c_sources.clone();
-    // The capi wrappers include the packages' headers: their include directories are searched.
-    let mut capi_flags = d.c_flags.clone();
-    capi_flags.extend(o.flags.iter().filter(|f| f.starts_with("-I")).cloned());
-    if let Some(stub) = driver::capi_source(&binds, &capi_flags)? {
-        c_sources.push(stub);
-    }
     // Objects and archives named on the command line (a build tool's compiled C sources).
-    for inp in &o.inputs {
-        if inp.ends_with(".o") || inp.ends_with(".a") {
-            c_sources.push((PathBuf::from(inp), Vec::new()));
-        }
-    }
-    // The C code of the packages' library archives, and the C libraries/linker options they need.
-    for f in &o.flags {
-        if let Some(a) = f.strip_prefix("-hsc-archive=") {
-            c_sources.push((PathBuf::from(a), Vec::new()));
-        } else if let Some(l) = f.strip_prefix("-hsc-lib=") {
-            c_sources.push((PathBuf::from(format!("-l{l}")), Vec::new()));
-        } else if let Some(d) = f.strip_prefix("-hsc-libdir=") {
-            c_sources.push((PathBuf::from(format!("-L{d}")), Vec::new()));
-        } else if let Some(opt) = f.strip_prefix("-hsc-ldopt=") {
-            c_sources.push((PathBuf::from(opt), Vec::new()));
-        }
-    }
-    for opt in &o.link_opts {
-        c_sources.push((PathBuf::from(opt), Vec::new()));
-    }
-    // The RTS functions library C code calls (include/Rts.h) and base's C helpers: their (weak)
-    // definitions, in every program.
-    c_sources.push((driver::default_lib_dir().join("rts").join("hsc-rts-shim.c"), Vec::new()));
+    let objects: Vec<PathBuf> = o.inputs.iter().filter(|i| i.ends_with(".o") || i.ends_with(".a")).map(PathBuf::from).collect();
+    let c_sources = d.program_c_code(&binds, &objects, &o.link_opts)?;
     let written = if o.native {
         driver::write_native_with(&out, &binds, &c_sources, &driver::numeric_params(&d.checker.env.values))
     } else {

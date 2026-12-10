@@ -1419,7 +1419,7 @@ impl Driver {
             self.compile_module(smod, exts.clone(), path, None, None)?;
             let pre = self.reify_values(&m.name, exts, path, first)?;
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_decl_splices(&self.binds, &m.name, locs.clone(), pre) {
+            match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[], &[]), &m.name, locs.clone(), pre) {
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
                     self.native_splices(&m.name, splices.len(), pre_io).and_then(|out| crate::th::native_decs(&out, locs))
                 }
@@ -1436,6 +1436,36 @@ impl Driver {
         self.binds.truncate(mark);
         self.ifaces.remove(&m.name);
         run
+    }
+
+    /// The C code linked with a program of `binds` besides its Haskell code: the packages' C
+    /// sources, the wrappers of its capi imports, the given objects, the archives, C libraries and
+    /// linker options the flags name (`-hsc-archive=` ..), the given linker options, and the RTS
+    /// functions C code calls (include/Rts.h) with base's C helpers.
+    pub fn program_c_code(&self, binds: &[TopBind], objects: &[PathBuf], link_opts: &[String]) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+        let mut c_sources = self.c_sources.clone();
+        // The capi wrappers include the packages' headers: their include directories are searched.
+        let mut capi_flags = self.c_flags.clone();
+        capi_flags.extend(self.flags.iter().filter(|f| f.starts_with("-I")).cloned());
+        if let Some(stub) = capi_source(binds, &capi_flags)? {
+            c_sources.push(stub);
+        }
+        c_sources.extend(objects.iter().map(|o| (o.clone(), Vec::new())));
+        for f in &self.flags {
+            if let Some(a) = f.strip_prefix("-hsc-archive=") {
+                c_sources.push((PathBuf::from(a), Vec::new()));
+            } else if let Some(l) = f.strip_prefix("-hsc-lib=") {
+                c_sources.push((PathBuf::from(format!("-l{l}")), Vec::new()));
+            } else if let Some(d) = f.strip_prefix("-hsc-libdir=") {
+                c_sources.push((PathBuf::from(format!("-L{d}")), Vec::new()));
+            } else if let Some(opt) = f.strip_prefix("-hsc-ldopt=") {
+                c_sources.push((PathBuf::from(opt), Vec::new()));
+            }
+        }
+        c_sources.extend(link_opts.iter().map(|o| (PathBuf::from(o), Vec::new())));
+        // Their (weak) definitions, in every program.
+        c_sources.push((default_lib_dir().join("rts").join("hsc-rts-shim.c"), Vec::new()));
+        Ok(c_sources)
     }
 
     /// Runs the splices of a compiled splice module as a native program (built beside the current
@@ -1460,9 +1490,7 @@ impl Driver {
         let dir = base.join(format!("{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let exe = dir.join("splices");
-        // As in every program: the RTS functions C code calls, and base's C helpers.
-        let mut c_sources = self.c_sources.clone();
-        c_sources.push((default_lib_dir().join("rts").join("hsc-rts-shim.c"), Vec::new()));
+        let c_sources = self.program_c_code(&binds, &[], &[])?;
         let numeric = numeric_params(&self.checker.env.values);
         let result = write_native_with(&exe.display().to_string(), &binds, &c_sources, &numeric).and_then(|()| {
             let t_run = std::time::Instant::now();
@@ -1888,7 +1916,7 @@ impl Driver {
                 eprintln!("splices compiled: {:?}", t0.elapsed());
             }
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_splices(&self.binds, &name, kinds.clone(), locs.clone(), pre) {
+            match crate::th::run_splices(&self.binds, &|b| self.program_c_code(b, &[], &[]), &name, kinds.clone(), locs.clone(), pre) {
                 // Too costly for the interpreter: the splices run as a native program.
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
                     self.native_splices(&name, splices.len(), pre_io).and_then(|out| crate::th::native_results(&out, &kinds, locs))
@@ -3113,7 +3141,9 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
     }
     let dir = base.join(format!("build-{digest}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let objs = compile_c_sources(sources, &dir)?;
+    let objs = compile_c_sources(sources, &dir).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&dir);
+    })?;
     let tmp = dir.join("lib.so");
     let st = std::process::Command::new("gcc")
         .arg("-shared")
@@ -3123,6 +3153,7 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
         .status()
         .map_err(|e| format!("gcc: {e}"))?;
     if !st.success() {
+        let _ = std::fs::remove_dir_all(&dir);
         return Err("gcc failed to link the C sources".into());
     }
     std::fs::rename(&tmp, &lib).map_err(|e| format!("{}: {e}", lib.display()))?;
