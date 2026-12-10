@@ -35,6 +35,9 @@ pub struct Driver {
     pub c_sources: Vec<(PathBuf, Vec<String>)>,
     /// The C include and macro flags of every package module loaded (for the capi wrappers).
     pub c_flags: Vec<String>,
+    /// The objects and archives named on the command line (a build tool's compiled C sources):
+    /// linked with the program, and callable by its splices, as in GHC.
+    pub objects: Vec<PathBuf>,
     /// The key of each module loaded (see `cache_key`).
     keys: HashMap<String, String>,
     /// Imports observed when a boot interface was checked. SOURCE edges are also
@@ -432,6 +435,7 @@ impl Driver {
             entry_name: "main".into(),
             c_sources: Vec::new(),
             c_flags: Vec::new(),
+            objects: Vec::new(),
             renamed: BTreeMap::new(),
             pkg_deps,
             keys: HashMap::new(),
@@ -1427,7 +1431,7 @@ impl Driver {
             self.compile_module(smod, exts.clone(), path, None, None)?;
             let pre = self.reify_values(&m.name, exts, path, first)?;
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[], &[]), &m.name, locs.clone(), pre) {
+            match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[]), &m.name, locs.clone(), pre) {
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
                     self.native_splices(&m.name, splices.len(), pre_io).and_then(|out| crate::th::native_decs(&out, locs))
                 }
@@ -1447,10 +1451,10 @@ impl Driver {
     }
 
     /// The C code linked with a program of `binds` besides its Haskell code: the packages' C
-    /// sources, the wrappers of its capi imports, the given objects, the archives, C libraries and
+    /// sources, the wrappers of its capi imports, the command line's objects, the archives, C libraries and
     /// linker options the flags name (`-hsc-archive=` ..), the given linker options, and the RTS
     /// functions C code calls (include/Rts.h) with base's C helpers.
-    pub fn program_c_code(&self, binds: &[TopBind], objects: &[PathBuf], link_opts: &[String]) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+    pub fn program_c_code(&self, binds: &[TopBind], link_opts: &[String]) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
         let mut c_sources = self.c_sources.clone();
         // The capi wrappers include the packages' headers: their include directories are searched.
         let mut capi_flags = self.c_flags.clone();
@@ -1461,7 +1465,7 @@ impl Driver {
         if let Some(stub) = export_source(binds)? {
             c_sources.push(stub);
         }
-        c_sources.extend(objects.iter().map(|o| (o.clone(), Vec::new())));
+        c_sources.extend(self.objects.iter().map(|o| (o.clone(), Vec::new())));
         for f in &self.flags {
             if let Some(a) = f.strip_prefix("-hsc-archive=") {
                 c_sources.push((PathBuf::from(a), Vec::new()));
@@ -1501,7 +1505,7 @@ impl Driver {
         let dir = base.join(format!("{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let exe = dir.join("splices");
-        let c_sources = self.program_c_code(&binds, &[], &[])?;
+        let c_sources = self.program_c_code(&binds, &[])?;
         let numeric = numeric_params(&self.checker.env.values);
         let result = write_native_with(&exe.display().to_string(), &binds, &c_sources, &numeric).and_then(|()| {
             let t_run = std::time::Instant::now();
@@ -1979,7 +1983,7 @@ impl Driver {
                 eprintln!("splices compiled: {:?}", t0.elapsed());
             }
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
-            match crate::th::run_splices(&self.binds, &|b| self.program_c_code(b, &[], &[]), &name, kinds.clone(), locs.clone(), pre) {
+            match crate::th::run_splices(&self.binds, &|b| self.program_c_code(b, &[]), &name, kinds.clone(), locs.clone(), pre) {
                 // Too costly for the interpreter: the splices run as a native program.
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
                     self.native_splices(&name, splices.len(), pre_io).and_then(|out| crate::th::native_results(&out, &kinds, locs))
@@ -3241,6 +3245,8 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
     let tmp = dir.join("lib.so");
     let st = std::process::Command::new("gcc")
         .arg("-shared")
+        // As in a program's link (see `write_native_with`): a symbol two packages define once.
+        .arg("-Wl,--allow-multiple-definition")
         .args(&objs)
         .arg("-o")
         .arg(&tmp)
@@ -3709,6 +3715,11 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
             args.extend_from_slice(&[
                 "-Wl,--gc-sections",
                 "-Wl,--as-needed",
+                // Every object of a package archive is linked (C functions are found by name),
+                // so two packages carrying the same C file (a package and its fork: hourglass
+                // and time-hourglass) define its symbols twice; the first is taken, as GHC's
+                // lazy linking of the archives takes one.
+                "-Wl,--allow-multiple-definition",
                 "-o",
                 out,
             ]);
