@@ -734,6 +734,55 @@ fn build_tool_path(ctx: &BuildContext<'_>, unit: &PlanUnit) -> String {
         .unwrap_or_default()
 }
 
+/// The `mixins` that rename a dependency's modules, as Cabal passes them to GHC:
+/// `-package-id "<unit> (Relude as Prelude, Data.Text)"` (summoner's `relude (Relude as Prelude)`).
+/// Hiding renamings are left out: they only make a correct program's imports stricter.
+fn mixin_hsc_args(ctx: &BuildContext<'_>, unit: &PlanUnit, bi: &crate::syntax::cabal::BuildInfo) -> Vec<String> {
+    let mut args = Vec::new();
+    for m in &bi.mixins {
+        let Some((pkg, sublib, renames)) = parse_mixin(m) else { continue };
+        let uid = unit.depends.iter().find(|uid| match ctx.plan.units.get(*uid) {
+            Some(u) => {
+                u.pkg_name == pkg
+                    && matches!(&u.comp, CompKey::Lib(l) if l.as_deref() == sublib.as_deref())
+            }
+            None => uid.strip_prefix(&format!("{pkg}-")).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit())),
+        });
+        let Some(uid) = uid else { continue };
+        let items: Vec<String> = renames.iter().map(|(from, to)| if from == to { from.clone() } else { format!("{from} as {to}") }).collect();
+        args.push("-package-id".into());
+        args.push(format!("{uid} ({})", items.join(", ")));
+    }
+    args
+}
+
+/// A `mixins` entry `pkg[:lib] (A as B, C)`: the package, its sublibrary, and the renamings
+/// (from, to). None for a default or hiding renaming (or Backpack's `requires`).
+pub fn parse_mixin(s: &str) -> Option<(String, Option<String>, Vec<(String, String)>)> {
+    let s = s.trim();
+    let name_end = s.find(|c: char| c.is_whitespace() || c == '(').unwrap_or(s.len());
+    let (name, rest) = s.split_at(name_end);
+    let (pkg, sublib) = match name.split_once(':') {
+        Some((p, l)) if p != l => (p.to_string(), Some(l.to_string())),
+        Some((p, _)) => (p.to_string(), None),
+        None => (name.to_string(), None),
+    };
+    let rest = rest.trim();
+    let body = rest.strip_prefix('(')?;
+    let body = &body[..body.find(')')?];
+    let mut out = Vec::new();
+    for item in body.split(',') {
+        let words: Vec<&str> = item.split_whitespace().collect();
+        match words.as_slice() {
+            [] => {}
+            [m] => out.push((m.to_string(), m.to_string())),
+            [m, "as", n] => out.push((m.to_string(), n.to_string())),
+            _ => return None,
+        }
+    }
+    Some((pkg, sublib, out))
+}
+
 fn base_hsc_pkg_args(ctx: &BuildContext<'_>, unit: &PlanUnit) -> Vec<String> {
     let mut args = vec![
         "-package-env=-".to_string(),
@@ -805,6 +854,7 @@ fn compile_library_modules(
         args.push(format!("-O{opt_level}"));
     }
     args.extend(base_hsc_pkg_args(ctx, unit));
+    args.extend(mixin_hsc_args(ctx, unit, bi));
     args.extend(build_info_to_hsc_args(
         bi,
         pkg_dir,
@@ -891,6 +941,7 @@ fn compile_and_link_exe(
         args.push(format!("-i{}", d.display()));
     }
     args.extend(base_hsc_pkg_args(ctx, unit));
+    args.extend(mixin_hsc_args(ctx, unit, bi));
     args.extend(build_info_to_hsc_args(
         bi,
         pkg_dir,
@@ -1103,4 +1154,18 @@ fn resolve_reexport_unit(unit: &PlanUnit, re: &ModuleReexport, stack: &PackageSt
         }
     }
     unit.unit_id.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_mixin;
+
+    #[test]
+    fn mixins_rename_like_cabal() {
+        let r = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert_eq!(parse_mixin("relude (Relude as Prelude, Relude.Extra)"), Some(("relude".into(), None, r(&[("Relude", "Prelude"), ("Relude.Extra", "Relude.Extra")]))));
+        assert_eq!(parse_mixin("foo:bar(A as B)"), Some(("foo".into(), Some("bar".into()), r(&[("A", "B")]))));
+        assert_eq!(parse_mixin("base hiding (Prelude)"), None);
+        assert_eq!(parse_mixin("base"), None);
+    }
 }

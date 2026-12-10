@@ -159,6 +159,10 @@ pub const PREPROCESSED_FLAG: &str = "-hsc-preprocessed";
 /// The flag of a reexported module of a package in scope: `-hsc-reexport=NAME=MODULE=DIR`.
 pub const REEXPORT_FLAG: &str = "-hsc-reexport=";
 
+/// A module of a dependency under another name, from Cabal's `mixins`
+/// (`-hsc-mixin=Prelude=Relude=<relude's import dir>`; see `Driver::apply_mixins`).
+pub const MIXIN_FLAG: &str = "-hsc-mixin=";
+
 /// The flag recording a package's direct dependency import directory: `-hsc-pkgdep=PKG_DIR=DEP_DIR`.
 pub const PKGDEP_FLAG: &str = "-hsc-pkgdep=";
 
@@ -554,6 +558,59 @@ impl Driver {
         })
     }
 
+    /// Applies the module's `mixins` renamings (`relude (Relude as Prelude)`, summoner): an import
+    /// of the new name is the dependency's module. A renamed Prelude is also the implicit import.
+    fn apply_mixins(&mut self, m: &mut Module, exts: &mut Extensions, flags: &[String]) -> Result<(), String> {
+        let mixins: Vec<(&str, &str, PathBuf)> = flags
+            .iter()
+            .filter_map(|f| f.strip_prefix(MIXIN_FLAG))
+            .filter_map(|r| {
+                let (name, rest) = r.split_once('=')?;
+                let (real, dir) = rest.split_once('=')?;
+                Some((name, real, PathBuf::from(dir)))
+            })
+            .collect();
+        if mixins.is_empty() {
+            return Ok(());
+        }
+        if mixins.iter().any(|(n, _, _)| *n == "Prelude") && exts.is_on("ImplicitPrelude") && m.name != "Prelude" {
+            if !m.imports.iter().any(|i| i.module == "Prelude") {
+                m.imports.insert(0, crate::syntax::ast::Import {
+                    module: "Prelude".into(),
+                    package: None,
+                    qualified: false,
+                    alias: None,
+                    hiding: false,
+                    items: None,
+                    loc: m.loc,
+                });
+            }
+            exts.apply("NoImplicitPrelude")?;
+        }
+        for imp in &mut m.imports {
+            if imp.package.is_some() {
+                continue;
+            }
+            let Some((_, real, dir)) = mixins.iter().find(|(n, _, _)| *n == imp.module) else { continue };
+            let real = real.to_string();
+            let target = Self::find_in_package_dir(dir, &real.replace('.', "/"));
+            let plain = self.find_module(&real);
+            let key = if target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path) {
+                real.clone()
+            } else {
+                let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+                let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+                self.renamed.insert(key.clone(), (real.clone(), dir.clone()));
+                key
+            };
+            if imp.alias.is_none() {
+                imp.alias = Some(imp.module.clone());
+            }
+            imp.module = key;
+        }
+        Ok(())
+    }
+
     /// Points the package-qualified imports of a module at the package they name. An import the
     /// plain module name would resolve elsewhere is loaded under an internal name of its own
     /// (still referred to by its real name in the importing module).
@@ -728,6 +785,7 @@ impl Driver {
             crate::syntax::parse_module_source(&src, &flags).map_err(|e| e.render(&path, &src))?;
         check_boot_declarations(&mut parsed)
             .map_err(|(loc, msg)| crate::diagnostic::error(&path, Some(&src), loc, msg))?;
+        self.apply_mixins(&mut parsed, &mut exts, &flags)?;
         let path_text = path.to_string_lossy();
         if ["/libs/ghc-internal/", "/libs/ghc-prim/", "/libs/ghc-bignum/", "/libs/base/"].iter().any(|p| path_text.contains(p)) {
             exts.apply("NoImplicitPrelude")?;
@@ -924,6 +982,7 @@ impl Driver {
             }
             parsed.name = module.to_string();
         }
+        self.apply_mixins(&mut parsed, &mut exts, &flags)?;
         self.resolve_package_imports(&mut parsed);
         if home {
             self.resolve_home_wired_imports(&mut parsed);
@@ -2245,7 +2304,8 @@ pub fn check_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Result<
 fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runtime: bool) -> Result<(), String> {
     let src = read_source(main_file).map_err(|e| format!("{}: {e}", main_file.display()))?;
     let src = preprocess_if_needed(src, main_file, flags)?;
-    let (mut parsed, exts) = crate::syntax::parse_module_source(&src, flags).map_err(|e| e.render(main_file, &src))?;
+    let (mut parsed, mut exts) = crate::syntax::parse_module_source(&src, flags).map_err(|e| e.render(main_file, &src))?;
+    d.apply_mixins(&mut parsed, &mut exts, flags)?;
     d.resolve_package_imports(&mut parsed);
     d.resolve_home_wired_imports(&mut parsed);
     let mut deps: Vec<String> = parsed.imports.iter().map(|i| i.module.clone()).collect();

@@ -494,16 +494,41 @@ fn db_stack(o: &Opts) -> Vec<PathBuf> {
     dbs
 }
 
+/// A `-package-id` or `-package` argument: the package, and the renamings of a
+/// `"pkg (A as B, C)"` form (from, to).
+pub fn split_package_arg(arg: &str) -> (String, Vec<(String, String)>) {
+    let Some((pkg, rest)) = arg.split_once('(') else { return (arg.trim().to_string(), Vec::new()) };
+    let body = rest.split(')').next().unwrap_or("");
+    let renames = body
+        .split(',')
+        .filter_map(|item| match item.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [m] => Some((m.to_string(), m.to_string())),
+            [m, "as", n] => Some((m.to_string(), n.to_string())),
+            _ => None,
+        })
+        .collect();
+    (pkg.trim().to_string(), renames)
+}
+
 /// The import directories of the packages a compilation can use: the closure of the packages it
 /// names, and every exposed package unless `-hide-all-packages`.
 /// The import directories of the packages in scope, and their include directories (which the C
 /// preprocessor searches, as GHC's does).
 fn package_dirs(o: &Opts) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<String>), String> {
     let stack = pkg::Stack::load(&db_stack(o))?;
-    let mut roots: Vec<String> = o.package_ids.clone();
+    // `-package-id "uid (A as B, C)"` (Cabal's `mixins`): the unit, and its modules under new names.
+    let mut roots: Vec<String> = Vec::new();
+    let mut mixins: Vec<(String, String, String)> = Vec::new();
+    for id in &o.package_ids {
+        let (uid, renames) = split_package_arg(id);
+        roots.push(uid.clone());
+        mixins.extend(renames.into_iter().map(|(from, to)| (uid.clone(), from, to)));
+    }
     for n in &o.package_names {
-        let p = stack.by_name(n).ok_or_else(|| format!("<command line>: cannot satisfy -package {n}"))?;
+        let (n, renames) = split_package_arg(n);
+        let p = stack.by_name(&n).ok_or_else(|| format!("<command line>: cannot satisfy -package {n}"))?;
         roots.push(p.id());
+        mixins.extend(renames.into_iter().map(|(from, to)| (p.id(), from, to)));
     }
     if !o.hide_all {
         for db in &stack.dbs {
@@ -519,8 +544,15 @@ fn package_dirs(o: &Opts) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<String>), S
         roots.retain(|r| r != me);
     }
     let pkgs = stack.closure(&roots)?;
+    let mut mixin_flags = Vec::new();
+    for (uid, from, to) in &mixins {
+        let p = stack.by_id(uid).ok_or_else(|| format!("<command line>: cannot satisfy -package-id {uid}"))?;
+        if let Some(dir) = p.list("import-dirs").into_iter().next() {
+            mixin_flags.push(format!("{}{to}={from}={dir}", crate::driver::MIXIN_FLAG));
+        }
+    }
     // The packages in scope (not their dependencies) have MIN_VERSION_ macros.
-    let mut visible = Vec::new();
+    let mut visible = mixin_flags;
     for r in &roots {
         if let Some(p) = stack.by_id(r) {
             let flag = format!("-hsc-pkgver={}:{}", p.name(), p.version());
@@ -1105,7 +1137,16 @@ pub fn payload_offset(bytes: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::exe_env_key;
+    use super::{exe_env_key, split_package_arg};
+
+    #[test]
+    fn package_args_carry_module_renamings() {
+        assert_eq!(split_package_arg("base-4.21.0.0"), ("base-4.21.0.0".into(), vec![]));
+        assert_eq!(
+            split_package_arg("relude-1.2 (Relude as Prelude, Relude.Extra)"),
+            ("relude-1.2".into(), vec![("Relude".into(), "Prelude".into()), ("Relude.Extra".into(), "Relude.Extra".into())])
+        );
+    }
 
     #[test]
     fn prefix_flags_drop_one_equals_like_ghc() {
