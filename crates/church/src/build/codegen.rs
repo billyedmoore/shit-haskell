@@ -42,6 +42,9 @@ pub fn generate_autogen_files(
     std::fs::create_dir_all(autogen_dir)
         .map_err(|e| format!("{}: {e}", autogen_dir.display()))?;
 
+    // Cabal lists the package itself among the macro packages (`Distribution.Simple.Build.Macros`),
+    // so an executable that does not depend on its own library still sees `VERSION_<pkg>` (hjsmin).
+    let direct_dep_versions = &with_own_package(gpd, direct_dep_versions);
     let macros_path = autogen_dir.join("cabal_macros.h");
     let macros = render_cabal_macros(gpd, unit_id, direct_dep_versions, compiler);
     write_if_changed(&macros_path, &macros)?;
@@ -60,6 +63,16 @@ pub fn generate_autogen_files(
     write_if_changed(&info_path, &info_src)?;
 
     Ok(macros_path)
+}
+
+/// The macro packages of a component: its direct dependencies and its own package.
+pub fn with_own_package(
+    gpd: &GenericPackageDescription,
+    direct_dep_versions: &BTreeMap<String, Version>,
+) -> BTreeMap<String, Version> {
+    let mut all = direct_dep_versions.clone();
+    all.entry(gpd.name.clone()).or_insert_with(|| gpd.version.clone());
+    all
 }
 
 fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {

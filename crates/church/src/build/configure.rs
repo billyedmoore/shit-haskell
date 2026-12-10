@@ -54,7 +54,7 @@ pub fn build_configure_unit(
         )?;
         let stamp_file = stamps_dir.join(format!("{}.ok", &stamp_key[..16]));
         let buildinfo_file = pkg_dir.join(format!("{}.buildinfo", unit.pkg_name));
-        if !stamp_file.is_file() {
+        if configure_needed(unit.style == UnitStyle::Store, &stamp_file, pkg_dir) {
             let pkg_settings = ctx.project.settings_for(&unit.pkg_name);
             let prefix = match unit.style {
                 UnitStyle::Store => ctx.store.unit_dir(&unit.unit_id),
@@ -122,4 +122,44 @@ pub fn build_configure_unit(
     }
 
     build_simple_unit(ctx, unit, pkg_dir, None)
+}
+
+/// Whether `./configure` must run. A store package's sources are unpacked afresh for each build
+/// and removed after it, so the project's stamp says nothing about them; a local package needs it
+/// again when its stamp is missing or the `.buildinfo` its `.buildinfo.in` makes is gone.
+pub fn configure_needed(fresh_unpack: bool, stamp_file: &Path, pkg_dir: &Path) -> bool {
+    if fresh_unpack || !stamp_file.is_file() {
+        return true;
+    }
+    let Ok(rd) = std::fs::read_dir(pkg_dir) else {
+        return true;
+    };
+    rd.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.strip_suffix(".buildinfo.in")
+            .is_some_and(|stem| !pkg_dir.join(format!("{stem}.buildinfo")).is_file())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::configure_needed;
+
+    #[test]
+    fn configure_reruns_when_its_output_is_gone() {
+        let dir = std::env::temp_dir().join(format!("church-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stamp = dir.join("stamp.ok");
+        assert!(configure_needed(false, &stamp, &dir));
+        std::fs::write(&stamp, "ok").unwrap();
+        assert!(!configure_needed(false, &stamp, &dir));
+        // postgresql-libpq-configure: a fresh unpack has no `.buildinfo` even with the stamp.
+        assert!(configure_needed(true, &stamp, &dir));
+        std::fs::write(dir.join("p.buildinfo.in"), "").unwrap();
+        assert!(configure_needed(false, &stamp, &dir));
+        std::fs::write(dir.join("p.buildinfo"), "").unwrap();
+        assert!(!configure_needed(false, &stamp, &dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

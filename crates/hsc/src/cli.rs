@@ -249,8 +249,8 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
                 let opt = value(&mut i)?;
                 o.flags.push(format!("-optF={opt}"));
             }
-            _ if a.starts_with("-optF") => o.flags.push(format!("-optF={}", &a[5..])),
-            _ if a.starts_with("-pgmF") => o.flags.push(format!("-pgmF={}", &a[5..])),
+            _ if a.starts_with("-optF") => o.flags.push(format!("-optF={}", drop_eq(&a[5..]))),
+            _ if a.starts_with("-pgmF") => o.flags.push(format!("-pgmF={}", drop_eq(&a[5..]))),
             _ if VALUE_FLAGS.contains(&a) => i += 1,
             _ if a.starts_with("-v") && a[2..].chars().all(|c| c.is_ascii_digit()) => {
                 o.verbosity = a[2..].parse().unwrap_or(1);
@@ -264,7 +264,7 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
             _ if a.starts_with("-D") || a.starts_with("-U") => o.flags.push(a.to_string()),
             _ if a.starts_with("-I") && a.len() > 2 => o.flags.push(format!("-I{}", absolute(&a[2..]).display())),
             _ if a.starts_with("-optP") => {
-                let opt = &a[5..];
+                let opt = drop_eq(&a[5..]);
                 if optp_include {
                     o.flags.push(format!("-include={}", absolute(opt).display()));
                     optp_include = false;
@@ -278,9 +278,9 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
                     o.flags.push(format!("-I{}", absolute(d).display()));
                 }
             }
-            _ if a.starts_with("-optcxx") => o.cxx_opts.push(a[7..].to_string()),
-            _ if a.starts_with("-optc") => o.c_opts.push(a[5..].to_string()),
-            _ if a.starts_with("-optl") => o.link_opts.push(a[5..].to_string()),
+            _ if a.starts_with("-optcxx") => o.cxx_opts.push(drop_eq(&a[7..]).to_string()),
+            _ if a.starts_with("-optc") => o.c_opts.push(drop_eq(&a[5..]).to_string()),
+            _ if a.starts_with("-optl") => o.link_opts.push(drop_eq(&a[5..]).to_string()),
             _ if a.starts_with("-l") || a.starts_with("-L") => o.link_opts.push(a.to_string()),
             _ if a.starts_with("-package-env=") => o.package_env = Some(a["-package-env=".len()..].to_string()),
             _ if a.starts_with("-package-db=") => o.package_dbs.push(absolute(&a["-package-db=".len()..])),
@@ -291,6 +291,12 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
         i += 1;
     }
     Ok(o)
+}
+
+/// GHC's flag parser drops one `=` between a prefix flag and its argument, so `-optc=-Wall` is
+/// `-optc-Wall` (`GHC.Driver.CmdLine.dropEq`).
+pub fn drop_eq(arg: &str) -> &str {
+    arg.strip_prefix('=').unwrap_or(arg)
 }
 
 /// The answer of an information mode.
@@ -1100,6 +1106,15 @@ pub fn payload_offset(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::exe_env_key;
+
+    #[test]
+    fn prefix_flags_drop_one_equals_like_ghc() {
+        let args = ["-optc=-Wno-pointer-sign", "-optcxx=-std=c++17", "-optl=-lz", "-optc-DA", "x.hs"];
+        let o = super::parse(args.iter().map(|s| s.to_string()).collect()).unwrap();
+        assert_eq!(o.c_opts, vec!["-Wno-pointer-sign", "-DA"]);
+        assert_eq!(o.cxx_opts, vec!["-std=c++17"]);
+        assert_eq!(o.link_opts, vec!["-lz"]);
+    }
     use std::ffi::OsString;
 
     fn key(vars: &[(&str, &str)]) -> String {
