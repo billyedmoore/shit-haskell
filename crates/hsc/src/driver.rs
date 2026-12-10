@@ -905,14 +905,22 @@ impl Driver {
             // Loaded under an internal name: `module M` of its own name in its export list (base's
             // `module GHC.Internal.TH.Syntax`) is still the module itself.
             let real = real.clone();
+            // An import aliased to the module's own name (`import Opt.Types as Opt`) also feeds
+            // `module Opt`; keep that half of the export under the real name.
+            let aliased = parsed.imports.iter().any(|i| i.alias.as_deref() == Some(real.as_str()));
             if let Some(items) = &mut parsed.exports {
+                let mut extra = Vec::new();
                 for item in items.iter_mut() {
                     if let crate::syntax::ast::IEItem::Module(m) = item {
                         if *m == real {
+                            if aliased {
+                                extra.push(crate::syntax::ast::IEItem::Module(real.clone()));
+                            }
                             *m = module.to_string();
                         }
                     }
                 }
+                items.extend(extra);
             }
             parsed.name = module.to_string();
         }
@@ -2743,6 +2751,38 @@ mod cache_tests {
             d.load("Hash").unwrap();
             d.load("Resolv").unwrap();
         }
+    }
+
+    #[test]
+    fn package_module_sees_its_own_self_reexporting_module_beside_a_home_one() {
+        // hspec-core's test suite compiles its own GetOpt.Declarative (which re-exports
+        // `GetOpt.Declarative.Types as GetOpt.Declarative`) and depends on hspec-meta, which has
+        // the same hidden modules: hspec-meta's modules must see their own.
+        let home = Sources::new();
+        let src = Sources::new();
+        let pkg = Sources::new();
+        let decl = "module Opt (module Opt) where\nimport Opt.Types as Opt\n";
+        let types = "module Opt.Types where\ndata Option c = Option c\n";
+        std::fs::create_dir_all(home.0.join("Opt")).unwrap();
+        home.write("Opt.hs", decl);
+        home.write("Opt/Types.hs", types);
+        home.write("Main.hs", "module Main where\nimport Opt\nimport Def\nx :: Option Def\nx = Option d\n");
+        let iface = |module: &str, text: &str| {
+            let rel = module.replace('.', "/");
+            let path = src.0.join(format!("{rel}.hs"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{{-# LANGUAGE NoImplicitPrelude #-}}\n{text}")).unwrap();
+            let hi = pkg.0.join(format!("{rel}.hi"));
+            std::fs::create_dir_all(hi.parent().unwrap()).unwrap();
+            write_interface(&hi, module, &path, &path, &["-XNoImplicitPrelude".into()]).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        };
+        iface("Opt", decl);
+        iface("Opt.Types", types);
+        iface("Def", "module Def (Def, d, opts) where\nimport Opt\ndata Def = Def\nd :: Def\nd = Def\nopts :: [Option Def]\nopts = [Option Def]\n");
+        let mut d = Driver::new(vec![home.0.clone()], vec![pkg.0.clone()], Vec::new());
+        d.load("Def").unwrap();
+        d.load("Main").unwrap();
     }
 
     #[test]
