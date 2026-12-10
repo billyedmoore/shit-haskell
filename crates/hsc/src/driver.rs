@@ -1450,12 +1450,14 @@ impl Driver {
         run
     }
 
-    /// The C code linked with a program of `binds` besides its Haskell code: the packages' C
-    /// sources, the wrappers of its capi imports, the command line's objects, the archives, C libraries and
+    /// The C code linked with a program of `binds` besides its Haskell code: the command line's
+    /// objects (first: where a package defines a symbol of theirs too, theirs is taken), the
+    /// packages' C sources, the wrappers of its capi imports, the archives, C libraries and
     /// linker options the flags name (`-hsc-archive=` ..), the given linker options, and the RTS
     /// functions C code calls (include/Rts.h) with base's C helpers.
     pub fn program_c_code(&self, binds: &[TopBind], link_opts: &[String]) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
-        let mut c_sources = self.c_sources.clone();
+        let mut c_sources: Vec<(PathBuf, Vec<String>)> = self.objects.iter().map(|o| (o.clone(), Vec::new())).collect();
+        c_sources.extend(self.c_sources.iter().cloned());
         // The capi wrappers include the packages' headers: their include directories are searched.
         let mut capi_flags = self.c_flags.clone();
         capi_flags.extend(self.flags.iter().filter(|f| f.starts_with("-I")).cloned());
@@ -1465,7 +1467,6 @@ impl Driver {
         if let Some(stub) = export_source(binds)? {
             c_sources.push(stub);
         }
-        c_sources.extend(self.objects.iter().map(|o| (o.clone(), Vec::new())));
         for f in &self.flags {
             if let Some(a) = f.strip_prefix("-hsc-archive=") {
                 c_sources.push((PathBuf::from(a), Vec::new()));
