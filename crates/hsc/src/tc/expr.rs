@@ -1058,7 +1058,8 @@ impl Checker {
         // A dictionary whose type is not known yet (`tryChecked $ tryChecked $ act`, its exception
         // types fixed by later uses of the result): the wanteds it may solve wait, as implications
         // `preds => wanted` solved with the enclosing binding's (see `defer_under`).
-        let (inner, deferred) = self.defer_under(inner, preds, &dparams);
+        let under: Vec<(Pred, Core)> = preds.iter().cloned().zip(dparams.iter().map(|d| Core::Var(d.clone()))).collect();
+        let (inner, deferred) = self.defer_under(inner, &under, false);
         let (mut binds, residual) = self.solve(inner)?;
         binds.extend(deferred);
         // A wanted whose type is not known yet that one of these givens about a rigid variable
@@ -1090,18 +1091,31 @@ impl Checker {
         Ok(core)
     }
 
-    /// The wanteds of an argument checked under dictionaries `preds` (parameters `dparams`) that
+    /// The wanteds of an argument checked under dictionaries `preds` (evidence in `under`) that
     /// wait for those dictionaries' types: a wanted of known type of the class of a given whose type
     /// has unknown parts, and an implication that itself waits. Each becomes an implication `preds => wanted`
-    /// pushed to the enclosing wanteds, and its evidence that implication's applied to `dparams`.
+    /// pushed to the enclosing wanteds, and its evidence that implication's applied to that evidence.
     /// Answers the wanteds solved now and the evidence bindings of those that wait.
-    fn defer_under(&mut self, inner: Vec<Wanted>, preds: &[Pred], dparams: &[String]) -> (Vec<Wanted>, Vec<(String, Core)>) {
+    pub(super) fn defer_under(&mut self, inner: Vec<Wanted>, under: &[(Pred, Core)], class_vars_only: bool) -> (Vec<Wanted>, Vec<(String, Core)>) {
+        let preds: Vec<Pred> = under.iter().map(|(p, _)| p.clone()).collect();
         let open: Vec<String> = preds
             .iter()
-            .filter(|p| p.args.iter().any(|a| self.has_metas(a)))
+            .filter(|p| !class_vars_only && p.args.iter().any(|a| self.has_metas(a)))
             .map(|p| p.class.clone())
             .collect();
-        if open.is_empty() {
+        // A constraint variable whose class is not known yet (`Dict c a` matched before `c` is
+        // decided by a later argument): any wanted over its types waits for it, including one
+        // whose types are unknown in the same places (`Show (g0 x)` under `c0 (g0 x)`).
+        let mut any_metas: Vec<u32> = Vec::new();
+        let mut any_open = false;
+        for p in &preds {
+            let z = self.metas_zonk_pred(p);
+            if z.class == super::convert::CONSTRAINT_VAR && z.args.len() == 1 && matches!(z.args[0].split_apps().0, Ty::Meta(_)) {
+                any_open = true;
+                self.metas.free_metas(&z.args[0], &mut any_metas);
+            }
+        }
+        if open.is_empty() && !any_open {
             return (inner, Vec::new());
         }
         let mut now = Vec::new();
@@ -1114,7 +1128,15 @@ impl Checker {
             let waits = if quantified {
                 self.quantified_waits(&w.pred)
             } else {
-                open.contains(&w.pred.class) && !w.pred.args.iter().any(|a| self.has_metas(a))
+                let mut wm = Vec::new();
+                for a in &w.pred.args {
+                    self.metas.free_metas(a, &mut wm);
+                }
+                (open.contains(&w.pred.class) && wm.is_empty())
+                    || (any_open
+                        && w.pred.class != super::convert::CONSTRAINT_VAR
+                        && !wm.is_empty()
+                        && wm.iter().all(|m| any_metas.contains(m)))
             };
             if !waits {
                 now.push(w);
@@ -1133,7 +1155,7 @@ impl Checker {
             let ev = self.fresh_name("qd");
             let pred = Pred { class: super::solve::QUANTIFIED_CLASS.into(), args: vec![Ty::Forall(Vec::new(), ctx, std::rc::Rc::new(head))] };
             self.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc, origin: w.origin });
-            let applied = dparams.iter().fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
+            let applied = under.iter().fold(Core::Var(ev), |f, (_, d)| Core::App(Box::new(f), Box::new(d.clone())));
             binds.push((w.ev, applied));
         }
         (now, binds)
