@@ -281,6 +281,10 @@ pub struct FamEqn {
     /// A class's default for an associated type (`type Arg e = ()` in the class): it applies
     /// only where no instance's own equation does, so it is tried after them.
     pub default: bool,
+    /// The kind of each pattern variable `Gen(i)` where the enclosing instance fixes it
+    /// (`instance KnownSymbol sym => HasLink (sym :> sub)`: `sym :: Symbol`), in the notation
+    /// of `InstInfo::var_kinds`. Empty when nothing is known.
+    pub var_kinds: Vec<Option<String>>,
 }
 
 #[derive(Clone, Debug)]

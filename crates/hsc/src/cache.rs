@@ -439,7 +439,7 @@ bin_struct!(Synonym { nparams, rhs });
 bin_enum!(Minimal { 0 => Method(a, b), 1 => All(a), 2 => Any(a) });
 bin_struct!(ClassInfo { name, nparams, supers, methods, defaults, default_schemes, dict_con, fundeps, minimal });
 bin_struct!(InstInfo { class, nvars, ctx, head, dict, kinds, var_kinds });
-bin_struct!(FamEqn { nvars, args, rhs, kinds, default });
+bin_struct!(FamEqn { nvars, args, rhs, kinds, default, var_kinds });
 bin_struct!(FamilyInfo { arity, data, closed, equations, injective, assoc_params, assoc_class });
 
 bin_enum!(CLit { 0 => Integer(a), 1 => Int(a), 2 => Double(a), 3 => Frac(a), 4 => Char(a), 5 => Str(a), 6 => Addr(a) });
@@ -745,7 +745,7 @@ mod tests {
     use super::*;
 
     fn equation(name: &str) -> FamEqn {
-        FamEqn { nvars: 0, args: vec![Ty::con(name)], rhs: Ty::con(name), kinds: Vec::new(), default: false }
+        FamEqn { nvars: 0, args: vec![Ty::con(name)], rhs: Ty::con(name), kinds: Vec::new(), default: false, var_kinds: Vec::new() }
     }
 
     fn base_env() -> (Env, EnvMap<Kind>) {
