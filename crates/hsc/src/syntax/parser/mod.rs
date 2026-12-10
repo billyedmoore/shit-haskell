@@ -611,8 +611,12 @@ impl Parser {
         }
         // An operator cannot begin an item (`(do ..\n  <|> e)` with `<|>` at the items' column),
         // except a negation, a bang or lazy pattern, a splice, an implicit parameter and a label.
+        // `$` is an operator unless it opens a splice (tomland: `case ma of .. \n    $ map ..`).
+        if matches!(self.tok(), Tok::VarSym(s) if s == "$" || s == "$$") {
+            return !self.at_splice();
+        }
         match self.tok() {
-            Tok::VarSym(s) if !matches!(s.as_str(), "-" | "!" | "~" | "$" | "$$" | "?" | "#") && !s.starts_with('?') => return true,
+            Tok::VarSym(s) if !matches!(s.as_str(), "-" | "!" | "~" | "?" | "#") && !s.starts_with('?') => return true,
             Tok::ConSym(_) | Tok::QVarSym(..) | Tok::QConSym(..) | Tok::Special('`') => return true,
             _ => {}
         }
