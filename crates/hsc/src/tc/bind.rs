@@ -1183,7 +1183,7 @@ fn annotate_pat(p: &Pat, sig: &dyn Fn(&str) -> Option<crate::syntax::ast::Type>)
 }
 
 /// Whether a type mentions a rigid type variable (an enclosing scoped one, in a signature).
-fn mentions_skolem(t: &Ty) -> bool {
+pub(super) fn mentions_skolem(t: &Ty) -> bool {
     match t {
         Ty::Skol(..) => true,
         Ty::App(f, x) => mentions_skolem(f) || mentions_skolem(x),
