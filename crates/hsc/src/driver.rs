@@ -1650,10 +1650,26 @@ impl Driver {
                 cons.entry(c.name.as_str()).or_default().push((module, dd.name.as_str()));
             }
         }
-        let mut work: Vec<Want> = crate::th::quoted_types(bodies)
-            .into_iter()
-            .map(|q| (q.qual.map(|m| m.trim_start_matches("%G:").to_string()), q.name))
-            .collect();
+        // A quoted constructor (`'C1`) may be reified, and then its type (th-abstraction's
+        // `reifyDatatype`): every type with a constructor of that name (the qualifier may be an
+        // import's alias). First in the work list, so taken last: splices quote many
+        // constructors, and the quoted types come first within the closure's budget.
+        let mut work: Vec<Want> = Vec::new();
+        for q in crate::th::quoted_values(bodies) {
+            for (m, tname) in cons.get(q.name.as_str()).into_iter().flatten() {
+                work.push((Some((*m).clone()), (*tname).to_string()));
+            }
+        }
+        work.extend(crate::th::quoted_types(bodies).into_iter().map(|q| (q.qual.map(|m| m.trim_start_matches("%G:").to_string()), q.name)));
+        // The data families of other modules by occurrence, with their modules.
+        let mut data_families: HashMap<String, Vec<(String, &crate::tc::env::FamilyInfo)>> = HashMap::new();
+        for (key, info) in self.checker.env.families.iter() {
+            let is_data = info.data || info.equations.iter().any(|q| matches!(q.rhs.split_apps().0, crate::tc::types::Ty::Con(c) if c.contains("R:")));
+            let (m, occ) = split(key);
+            if is_data && m != current {
+                data_families.entry(occ).or_default().push((m, info));
+            }
+        }
         // String literals in splice bodies may be passed to `lookupTypeName` / `lookupValueName`
         // and then to `reify`; seed any matching known types, synonyms, or data constructors.
         for s in crate::th::splice_string_lits(bodies) {
@@ -1694,6 +1710,42 @@ impl Driver {
                 continue;
             }
             let (module, n) = &want;
+            // A data instance's representation type (`R:Nullary5_1`) stands for its family.
+            if n.starts_with("R:") {
+                for (key, info) in self.checker.env.families.iter() {
+                    let rep_of = |q: &crate::tc::env::FamEqn| matches!(q.rhs.split_apps().0, crate::tc::types::Ty::Con(c) if crate::tc::types::unqualify(c) == n);
+                    if info.equations.iter().any(rep_of) {
+                        let (m, occ) = split(key);
+                        work.push((Some(m), occ));
+                    }
+                }
+                continue;
+            }
+            // Another module's data family: its instances' representation declarations.
+            // (Without a module, a data type or synonym of the same name is looked at too.)
+            let data_family = data_families.get(n).into_iter().flatten().find(|(m, _)| module.as_deref().is_none_or(|w| w == m));
+            if let Some((m, info)) = data_family {
+                let (m, occ) = (m.clone(), n.clone());
+                let mut insts = Vec::new();
+                for q in &info.equations {
+                    let crate::tc::types::Ty::Con(c) = q.rhs.split_apps().0 else { continue };
+                    let (rep_module, rep) = split(c);
+                    let decl = data.get(rep.as_str()).into_iter().flatten().find(|(dm, _)| rep_module.is_empty() || *dm == rep_module);
+                    if let Some((dm, dd)) = decl {
+                        for c in &dd.cons {
+                            match &c.fields {
+                                ConFields::Positional(fs) => fs.iter().for_each(|f| names(&f.ty, &mut work)),
+                                ConFields::Record(groups) => groups.iter().for_each(|(_, f)| names(&f.ty, &mut work)),
+                            }
+                        }
+                        insts.push(((*dm).to_string(), q, *dd));
+                    }
+                }
+                extra.extend(crate::th::imported_data_family_entries(&m, &occ, info.arity, &insts, loc));
+                if module.is_some() {
+                    continue;
+                }
+            }
             // The module named, if it has the name (a local declaration's qualifier may be an
             // import's alias instead: then any module's).
             let in_named = module.as_deref().is_some_and(|w| {
