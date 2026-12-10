@@ -30,9 +30,11 @@ fn app(f: Expr, a: Expr) -> Expr {
 
 impl<'a> Renamer<'a> {
     /// The code building the syntax of a renamed quoted expression.
-    pub(super) fn quote_exp(&self, e: &Expr, loc: Loc) -> RR<Expr> {
+    pub(super) fn quote_exp(&self, e: &Expr, loc: Loc, level: i32) -> RR<Expr> {
         let mut bound = HashSet::new();
         bound_in_expr(e, &mut bound);
+        // Variables an enclosing quotation binds at this level (`[| \proxy -> $(f [| proxy |]) |]`).
+        bound.extend(self.quote_locals.iter().filter(|(_, &l)| l == level).map(|(n, _)| n.clone()));
         let q = Q { rn: self, bound, loc, source_binders: false, data_reps: Vec::new() };
         q.exp(e)
     }

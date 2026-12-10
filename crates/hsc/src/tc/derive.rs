@@ -539,6 +539,7 @@ fn field_context(checker: &Checker, class: &QName, dd: &DataDecl, loc: Loc, last
         dd.tyvars.iter().map(|tv| tv.name.as_str()).collect()
     };
     let self_key = format!("{}.{}", checker.module, dd.name);
+    let class_key = resolve_class_key(checker, class);
     for c in &dd.cons {
         if last.is_some() && con_last_param(dd, c).is_none() {
             continue;
@@ -547,7 +548,7 @@ fn field_context(checker: &Checker, class: &QName, dd: &DataDecl, loc: Loc, last
         for t in &fields {
             let mut visited = std::collections::HashSet::new();
             visited.insert(self_key.clone());
-            collect_needs(checker, t, last, &mut visited, &mut |need: &Type| {
+            collect_needs(checker, &class_key, t, last, &mut visited, &mut |need: &Type| {
                 // Only add constraints mentioning the derived datatype's own parameters
                 // (never an existential variable from a nested datatype).
                 let mut vs = Vec::new();
@@ -610,6 +611,7 @@ fn generic1_context(checker: &Checker, dd: &DataDecl, loc: Loc, last: Option<&st
 /// The types a derived instance needs the class at, for one field type.
 fn collect_needs(
     checker: &Checker,
+    class_key: &str,
     t: &Type,
     last: Option<&str>,
     visited: &mut std::collections::HashSet<String>,
@@ -623,16 +625,16 @@ fn collect_needs(
     // Lists and tuples are instances of the class at their elements: a list needs what its
     // element needs (`[a]` needs `Show a`), a tuple what each component needs.
     match t {
-        Type::Sig(inner, _) => return collect_needs(checker, inner, last, visited, add),
-        Type::List(e, _) => return collect_needs(checker, e, last, visited, add),
+        Type::Sig(inner, _) => return collect_needs(checker, class_key, inner, last, visited, add),
+        Type::List(e, _) => return collect_needs(checker, class_key, e, last, visited, add),
         // A function field (`s -> m (a, s)`): what its argument and result need.
         Type::Fun(a, b) => {
-            collect_needs(checker, a, last, visited, add);
-            return collect_needs(checker, b, last, visited, add);
+            collect_needs(checker, class_key, a, last, visited, add);
+            return collect_needs(checker, class_key, b, last, visited, add);
         }
         Type::Tuple(ts, _) => {
             for x in ts {
-                collect_needs(checker, x, last, visited, add);
+                collect_needs(checker, class_key, x, last, visited, add);
             }
             return;
         }
@@ -646,7 +648,7 @@ fn collect_needs(
             if let Some(last_arg) = args.last().filter(|a| mentions(a, l)) {
                 add(&strip_last(&expanded));
                 // The argument is itself a field of the class's kind (`f (g p)` needs `g`).
-                collect_needs(checker, last_arg, last, visited, add);
+                collect_needs(checker, class_key, last_arg, last, visited, add);
             }
         }
         (Some(l), Type::Con(q, _)) => {
@@ -655,7 +657,18 @@ fn collect_needs(
             // inspect its fields (guarding against cycles) so `MLView` inherits `Functor m`.
             if args.last().is_some_and(|a| mentions(a, l)) {
                 let key = checker.resolve_type(&super::expr::qkey(q));
-                if let Some((_, inner_dd)) = checker.env.data_decls.get(&key) {
+                // Another module's type with an instance that has a context (ordered-containers'
+                // `Ord k => Traversable (OMap k)`): the field needs that instance, whose context
+                // the derived instance's is reduced to (see `reduce_derived_contexts`).
+                let foreign = !key.starts_with(&format!("{}.", checker.module));
+                let has_instance = foreign
+                    && checker.env.instances.for_class(class_key).any(|i| {
+                        !i.ctx.is_empty()
+                            && i.head.last().is_some_and(|h| matches!(h.split_apps().0, super::types::Ty::Con(c) if *c == key))
+                    });
+                if has_instance {
+                    add(&strip_last(&expanded));
+                } else if let Some((_, inner_dd)) = checker.env.data_decls.get(&key) {
                     if args.len() == inner_dd.tyvars.len() && visited.insert(key) {
                         let map: Vec<(&str, &Type)> = inner_dd
                             .tyvars
@@ -666,7 +679,7 @@ fn collect_needs(
                         for c in &inner_dd.cons {
                             for ft in field_types(c) {
                                 let sub = subst_ast_type(&ft, &map);
-                                collect_needs(checker, &sub, last, visited, add);
+                                collect_needs(checker, class_key, &sub, last, visited, add);
                             }
                         }
                     }
@@ -679,14 +692,14 @@ fn collect_needs(
             }
             for a in args {
                 if mentions(a, l) {
-                    collect_needs(checker, a, last, visited, add);
+                    collect_needs(checker, class_key, a, last, visited, add);
                 }
             }
         }
         (Some(l), _) => {
             for a in args {
                 if mentions(a, l) {
-                    collect_needs(checker, a, last, visited, add);
+                    collect_needs(checker, class_key, a, last, visited, add);
                 }
             }
         }
@@ -698,7 +711,7 @@ fn collect_needs(
                 add(&expanded);
             } else {
                 for a in args {
-                    collect_needs(checker, a, last, visited, add);
+                    collect_needs(checker, class_key, a, last, visited, add);
                 }
             }
         }

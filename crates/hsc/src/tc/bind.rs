@@ -274,7 +274,11 @@ impl Checker {
         let solved = self.solve(wanteds);
         self.given_wait = saved_wait;
         self.level = outer_level;
-        let (ev_binds, residual) = solved?;
+        let (mut ev_binds, residual) = solved?;
+        // Implications still waiting for the types of this group's own variables give their
+        // heads back as ordinary constraints, to be generalised (or defaulted) as before.
+        let (released, residual) = self.release_waiting(residual, Some(outer_level));
+        ev_binds.extend(released);
 
         // (With NoMonomorphismRestriction a variable binding is generalised too.)
         let restricted = not_closed

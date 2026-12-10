@@ -1248,7 +1248,12 @@ impl Checker {
                     }
                 }
                 // An implication whose context's types are not known yet (see
-                // `Checker::defer_under`) waits for them.
+                // `Checker::defer_under`) waits for them, unless its head fixes them through a
+                // functional dependency (`IP name a0 => IP name a`: `a0 := a`).
+                if self.quantified_waits(&pred) {
+                    self.improve_quantified(&pred)?;
+                }
+                let pred = self.metas_zonk_pred(&pred);
                 if self.quantified_waits(&pred) {
                     residual.push(Wanted { pred, ..w });
                     continue;
@@ -1406,6 +1411,13 @@ impl Checker {
                 let b = self.normalize(&self.metas.zonk(&q.args[1]));
                 if (self.has_metas(&a) || self.has_metas(&b)) && !self.has_family(&a) && !self.has_family(&b) {
                     let _ = self.metas.unify(&a, &b);
+                } else if let Some((m, other)) = match (&a, &b) {
+                    // An unknown equal to a family application (`i ~ RIndex r rs` of vinyl's
+                    // `RecElem`): the unknown is that application.
+                    (Ty::Meta(m), o) | (o, Ty::Meta(m)) if !self.occurs_meta(*m, o) => Some((*m, o.clone())),
+                    _ => None,
+                } {
+                    let _ = self.metas.unify(&Ty::Meta(m), &other);
                 } else if !self.deferred_eqs.is_empty() && (self.has_family(&a) || self.has_family(&b)) {
                     // Derived superclass family equality (e.g. `MLKEM ?p` has superclass
                     // `DecapsulationKey ?p ~ MLKEMDecapsulationKey ?p`): interact with deferred
@@ -1440,6 +1452,38 @@ impl Checker {
         }
         if interacted_deferred {
             self.retry_deferred()?;
+        }
+        Ok(())
+    }
+
+    /// Functional-dependency improvement inside an implication `ctx => head` (no variables of its
+    /// own): a context predicate of the head's class that agrees with it on the determining
+    /// arguments agrees on the determined ones (th-desugar's `bindIP`, `IP name a0 => IP name a`;
+    /// fused-effects' `reify`, `Reifies Skolem a0 => Reifies Skolem a`).
+    fn improve_quantified(&mut self, pred: &Pred) -> TR<()> {
+        let Ty::Forall(ids, ctx, head) = self.metas.zonk(&pred.args[0]) else { return Ok(()) };
+        if !ids.is_empty() {
+            return Ok(());
+        }
+        let (h, hargs) = head.split_apps();
+        let Ty::Con(class) = h else { return Ok(()) };
+        let fundeps = match self.class(class) {
+            Some(info) if !info.fundeps.is_empty() => info.fundeps.clone(),
+            _ => return Ok(()),
+        };
+        let hargs: Vec<Ty> = hargs.into_iter().map(|t| self.normalize(t)).collect();
+        for c in ctx.iter() {
+            if c.class != *class || c.args.len() != hargs.len() {
+                continue;
+            }
+            for (from, to) in &fundeps {
+                let cargs: Vec<Ty> = c.args.iter().map(|t| self.normalize(&self.metas.zonk(t))).collect();
+                if from.iter().all(|&i| cargs[i] == hargs[i]) {
+                    for &j in to {
+                        self.unify_at(&cargs[j], &hargs[j])?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1614,6 +1658,45 @@ impl Checker {
         given.class == want.class
             && given.args.len() == want.args.len()
             && given.args.iter().zip(&want.args).all(|(a, b)| self.could_unify(&self.metas.zonk(a), &self.metas.zonk(b)))
+    }
+
+    /// Releases implications `ctx => C t0` that wait only because `t0` is unknown (see
+    /// `check_qual_arg_body`): each becomes the plain wanted `C t0`, its evidence the
+    /// implication's ignoring the context's dictionaries, to be defaulted or generalised as
+    /// before. With `Some(level)`, only those whose unknowns are all deeper than `level`
+    /// (generalised by the binding group being finished).
+    pub(super) fn release_waiting(&mut self, residual: Vec<Wanted>, level: Option<u32>) -> (Vec<(String, Core)>, Vec<Wanted>) {
+        let mut binds = Vec::new();
+        let mut out = Vec::new();
+        for w in residual {
+            if w.pred.class == QUANTIFIED_CLASS {
+                if let Ty::Forall(ids, ctx, head) = self.metas.zonk(&w.pred.args[0]) {
+                    let (h, hargs) = head.split_apps();
+                    let ctx_known = ctx.iter().all(|p| !p.args.iter().any(|a| self.has_metas(a)));
+                    let mut ms = Vec::new();
+                    for a in &hargs {
+                        self.metas.free_metas(a, &mut ms);
+                    }
+                    let deep = match level {
+                        Some(l) => ms.iter().all(|m| self.metas.levels[*m as usize] > l),
+                        None => true,
+                    };
+                    if let (true, Ty::Con(class), true, false, true) = (ids.is_empty(), h, ctx_known, ms.is_empty(), deep) {
+                        let ev = self.fresh_name("rw");
+                        let mut core = Core::Var(ev.clone());
+                        for _ in 0..ctx.len() {
+                            core = Core::Lam(self.fresh_name("rwd"), Box::new(core));
+                        }
+                        binds.push((w.ev.clone(), core));
+                        let pred = Pred { class: class.clone(), args: hargs.into_iter().cloned().collect() };
+                        out.push(Wanted { pred, ev, ..w });
+                        continue;
+                    }
+                }
+            }
+            out.push(w);
+        }
+        (binds, out)
     }
 
     fn solve_quantified(&mut self, pred: &Pred, loc: crate::syntax::ast::Loc) -> TR<Core> {
@@ -2324,7 +2407,8 @@ impl Checker {
     }
 
     pub fn default_residual(&mut self, residual: Vec<Wanted>) -> TR<Vec<Wanted>> {
-        let mut residual = residual;
+        let (released, mut residual) = self.release_waiting(residual, None);
+        self.top_binds_from_evidence(released);
         loop {
             if residual.is_empty() {
                 break;

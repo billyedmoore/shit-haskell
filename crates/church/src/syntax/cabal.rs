@@ -1697,9 +1697,9 @@ pub fn apply_buildinfo_field(bi: &mut BuildInfo, name: &str, value: &str) -> Res
             bi.default_extensions.extend(parse_comma_or_space_list(value));
         }
         "other-extensions" => bi.other_extensions.extend(parse_comma_or_space_list(value)),
-        "ghc-options" => bi.ghc_options.extend(split_shell_words(value)),
-        "cpp-options" => bi.cpp_options.extend(split_shell_words(value)),
-        "cc-options" => bi.cc_options.extend(split_shell_words(value)),
+        "ghc-options" => bi.ghc_options.extend(split_option_tokens(value)),
+        "cpp-options" => bi.cpp_options.extend(split_option_tokens(value)),
+        "cc-options" => bi.cc_options.extend(split_option_tokens(value)),
         "cxx-options" => bi.cxx_options.extend(split_shell_words(value)),
         "ld-options" => bi.ld_options.extend(split_shell_words(value)),
         "hsc2hs-options" => bi.hsc2hs_options.extend(split_shell_words(value)),
@@ -2039,6 +2039,46 @@ pub fn parse_path_list(input: &str) -> Vec<String> {
     parse_comma_or_space_list(input)
 }
 
+/// Splits an options field (`ghc-options`, `cpp-options`, `cc-options`) as Cabal does: a token
+/// starting with `"` is a Haskell string literal, any other is a run of non-space characters
+/// kept as written (koka's `cpp-options: -DKOKA_MAIN="koka"` defines `KOKA_MAIN` as `"koka"`).
+pub fn split_option_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = input.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&first) = chars.peek() else { break };
+        let mut cur = String::new();
+        if first == '"' {
+            chars.next();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match chars.next() {
+                        Some('n') => cur.push('\n'),
+                        Some('t') => cur.push('\t'),
+                        Some(n) => cur.push(n),
+                        None => {}
+                    },
+                    c => cur.push(c),
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                cur.push(c);
+                chars.next();
+            }
+        }
+        out.push(cur);
+    }
+    out
+}
+
 /// Splits shell-like option lists (`ghc-options`, `cc-options`, `ld-options`) respecting quotes.
 pub fn split_shell_words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -2157,6 +2197,10 @@ executable demo
         assert!(lib.build_info.is_buildable());
         assert_eq!(lib.build_info.default_language.as_deref(), Some("GHC2021"));
         assert!(lib.build_info.cpp_options.contains(&"-DFAST".to_string()));
+        assert_eq!(
+            split_option_tokens(r#"-DKOKA_MAIN="koka" "-DX=a b" -O2"#),
+            vec![r#"-DKOKA_MAIN="koka""#.to_string(), "-DX=a b".to_string(), "-O2".to_string()]
+        );
         assert!(lib.build_info.build_depends.iter().any(|d| d.package == "unix"));
         let happy = lib
             .build_info

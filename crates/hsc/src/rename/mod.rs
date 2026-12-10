@@ -115,6 +115,12 @@ pub struct Renamer<'a> {
     /// Pattern synonyms of every loaded module and of this one.
     /// The depth of quotations being renamed (see `value_ref`).
     in_quote: usize,
+    /// The Template Haskell level: a quotation raises it, a splice lowers it.
+    stage: i32,
+    /// Locals bound inside a quotation, with the level of their binding: a nested quotation
+    /// (under a splice) at that same level refers to them by name, not by their value. A
+    /// top-level splice is level -1, so a quotation in it is level 0.
+    quote_locals: HashMap<String, i32>,
     patsyns: HashMap<GName, PatSynDef>,
     duplicate_record_fields: bool,
     field_selectors: bool,
@@ -270,6 +276,8 @@ pub(crate) fn rename_module_with_warnings(
         warn_duplicate_exports: extensions.warnings.level(crate::diagnostic::Warning::DuplicateExports).is_some(),
         boot,
         in_quote: 0,
+        stage: 0,
+        quote_locals: HashMap::default(),
         patsyns: ifaces
             .values()
             .flat_map(|i| i.patsyns.iter().map(|(g, d)| (g.clone(), d.clone())))
@@ -1051,7 +1059,11 @@ impl<'a> Renamer<'a> {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
         self.counter += 1;
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u64 + crate::core::name_base();
-        format!("{occ}%{n}")
+        let name = format!("{occ}%{n}");
+        if self.in_quote > 0 {
+            self.quote_locals.insert(name.clone(), self.stage);
+        }
+        name
     }
 
     fn ambiguous(&self, q: &QName, cands: &[Entity], loc: Loc) -> RnError {
@@ -2197,7 +2209,12 @@ impl<'a> Renamer<'a> {
                     }
                 }
             }
-            Expr::Splice(typed, e, loc) => Expr::Splice(typed, Box::new(self.expr(*e)?), loc),
+            Expr::Splice(typed, e, loc) => {
+                self.stage -= 1;
+                let e = self.expr(*e);
+                self.stage += 1;
+                Expr::Splice(typed, Box::new(e?), loc)
+            }
             Expr::QuoteType(t, loc) => {
                 let renamed = self.ty(t)?;
                 self.quote_type(&renamed, loc)?
@@ -2274,10 +2291,13 @@ impl<'a> Renamer<'a> {
                 match (kind, body) {
                     ('e' | 'T', Some(b)) => {
                         self.in_quote += 1;
+                        self.stage += 1;
                         let renamed = self.expr(*b);
+                        let level = self.stage;
+                        self.stage -= 1;
                         self.in_quote -= 1;
                         let renamed = renamed?;
-                        let built = self.quote_exp(&renamed, loc)?;
+                        let built = self.quote_exp(&renamed, loc, level)?;
                         if kind == 'T' {
                             let coerce = Expr::Var(QName { qual: Some("GHC.Internal.TH.Syntax".into()), name: "unsafeCodeCoerce".into() }, loc);
                             Expr::App(Box::new(coerce), Box::new(built))
@@ -3988,6 +4008,8 @@ pub fn splice_scope(
         warn_duplicate_exports: false,
         boot: false,
         in_quote: 0,
+        stage: 0,
+        quote_locals: HashMap::default(),
         patsyns: HashMap::default(),
     };
     let explicit_prelude = m.imports.iter().any(|i| i.module == PRELUDE);

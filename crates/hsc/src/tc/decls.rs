@@ -798,20 +798,40 @@ impl Checker {
                     body,
                 });
                 let _ = pos;
-                let field_ty = per_con
+                let (ci, field_ty) = per_con
                     .iter()
-                    .find_map(|(_, occs, tys, _)| occs.iter().position(|o| o == f).map(|p| tys[p].clone()))
+                    .enumerate()
+                    .find_map(|(ci, (_, occs, tys, _))| occs.iter().position(|o| o == f).map(|p| (ci, tys[p].clone())))
                     .expect("field occurs in some constructor");
-                self.env.values.insert(
-                    sel.clone(),
+                let owners = per_con.iter().filter(|(_, occs, _, _)| occs.contains(f)).count();
+                let scheme = if dd.cons[ci].gadt_result.is_some() && owners == 1 {
+                    // A field of one GADT constructor is over that constructor's own variables, and
+                    // its argument is that constructor's result (dejafu's `wsSetup :: Program (WithSetup x) n a -> ModelConc n x`).
+                    let cscheme = &per_con[ci].3;
+                    let mut res = &cscheme.ty;
+                    for _ in 0..per_con[ci].2.len() {
+                        res = match res.as_fun() {
+                            Some((_, r)) => r,
+                            None => res,
+                        };
+                    }
+                    Scheme {
+                        nvars: cscheme.nvars,
+                        names: cscheme.names.clone(),
+                        visible: (0..cscheme.nvars).collect(),
+                        preds: Vec::new(),
+                        ty: Ty::fun(res.clone(), field_ty),
+                    }
+                } else {
                     Scheme {
                         nvars: n,
                         names: tvs.clone(),
                         visible: (0..n).collect(),
                         preds: Vec::new(),
                         ty: Ty::fun(result_head.clone(), field_ty),
-                    },
-                );
+                    }
+                };
+                self.env.values.insert(sel.clone(), scheme);
                 self.vars.insert(
                     sel,
                     self.env.values[&format!("{}.{f}", self.module)].clone(),
@@ -1557,6 +1577,10 @@ impl Checker {
                     self.anyclass_context(&inst)
                 } else if matches!(short, "Eq" | "Ord" | "Show" | "Read" | "Data") && inst.head.len() == 1 {
                     self.derived_context(&inst, dd)
+                } else if matches!(short, "Functor" | "Foldable" | "Traversable") && inst.head.len() == 1 {
+                    // A class of the last parameter: its context (the fields' needs) is reduced
+                    // through the instances (`Traversable (OMap k)` to `Ord k`).
+                    self.reduce_derived_preds(&inst)
                 } else {
                     None
                 };
@@ -1696,6 +1720,16 @@ impl Checker {
         Some(out)
     }
 
+    fn reduce_derived_preds(&mut self, inst: &InstInfo) -> Option<Vec<Pred>> {
+        let this = Pred { class: inst.class.clone(), args: inst.head.clone() };
+        let mut out: Vec<Pred> = Vec::new();
+        let mut stack = vec![this];
+        for w in inst.ctx.clone() {
+            self.reduce_derived_pred(w, &mut stack, &mut out, 0)?;
+        }
+        Some(out)
+    }
+
     fn reduce_derived_pred(&mut self, p: Pred, stack: &mut Vec<Pred>, out: &mut Vec<Pred>, depth: usize) -> Option<()> {
         if depth > 40 {
             return None;
@@ -1715,6 +1749,18 @@ impl Checker {
         }
         // An instance being derived needs nothing more of itself (a recursive type).
         if stack.contains(&p) {
+            return Some(());
+        }
+        // `Typeable` has no instances to look up (the solver builds its evidence): an application
+        // needs its parts' (`Typeable 'L` of a field `Bias 'L (OMap k v)` needs nothing).
+        if p.class == super::solve::TYPEABLE_CLASS && p.args.len() == 1 {
+            let (head, args) = p.args[0].split_apps();
+            if !matches!(head, Ty::Con(_)) {
+                return None;
+            }
+            for a in args.into_iter().cloned().collect::<Vec<_>>() {
+                self.reduce_derived_pred(Pred { class: p.class.clone(), args: vec![a] }, stack, out, depth + 1)?;
+            }
             return Some(());
         }
         let (_, subs) = self.find_instance(&p)?;
@@ -1983,7 +2029,17 @@ impl Checker {
                     let sch = instantiate_method(mscheme, info.nparams, &head);
                     let method_key = format!("{}.{occ}@inst", self.module);
                     let core = if let Some(sig_ty) = inst_sig {
-                        let inst_sch = self.sig_scheme(sig_ty, &[])?;
+                        // The instance head's variables scope over an instance signature even
+                        // without ScopedTypeVariables (tasty-discover, Haskell2010).
+                        let sig_scope = self.scoped.len();
+                        if !self.scoped_type_variables {
+                            for (n, sk) in tvs.iter().zip(&skolems) {
+                                self.scoped.push((n.clone(), sk.clone()));
+                            }
+                        }
+                        let inst_sch = self.sig_scheme(sig_ty, &[]);
+                        self.scoped.truncate(sig_scope);
+                        let inst_sch = inst_sch?;
                         let mut kvs = Vec::new();
                         super::bind::kind_vars_of(sig_ty, false, &mut kvs);
                         self.sig_kind_vars.insert(method_key.clone(), kvs);

@@ -1188,7 +1188,11 @@ impl Checker {
         let introduced = self.alt_introduced(&mark);
         let inner = std::mem::replace(&mut self.wanted, mark.outer);
         let result = if introduced {
+            // Wanteds that wait for a given whose constraint is not known yet become implications.
+            let under: Vec<(Pred, Core)> = self.givens[mark.givens..].iter().map(|g| (g.pred.clone(), g.ev.clone())).collect();
+            let (inner, deferred) = self.defer_under(inner, &under, true);
             self.solve(inner).and_then(|(mut binds, mut residual)| {
+                binds.extend(deferred);
                 if !residual.is_empty() && !self.coercions.is_empty() {
                     let mut metas = Vec::new();
                     for w in &residual {
