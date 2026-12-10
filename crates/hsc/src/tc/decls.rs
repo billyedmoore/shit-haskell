@@ -407,7 +407,11 @@ impl Checker {
                 let inst_parts = inst.and_then(|id| instance_head_parts(&id.head).map(|(_, args)| (id.binders.as_slice(), args)));
                 let inst_ref = inst_parts.as_ref().map(|(bs, args)| (*bs, args.as_slice()));
                 self.check_assoc_instance_head(&key, inst_ref, &equation.args, default, equation.loc)?;
-                self.add_family_equation_as(&key, &equation.args, &equation.rhs, equation.loc, default)?;
+                let var_kinds = match inst {
+                    Some(id) => self.assoc_var_kinds(id),
+                    None => HashMap::new(),
+                };
+                self.add_family_equation_kinded(&key, &equation.args, &equation.rhs, equation.loc, default, &var_kinds)?;
             }
         }
 
@@ -1321,6 +1325,36 @@ impl Checker {
         self.env.values.insert(key.clone(), scheme.clone());
         self.vars.insert(key, scheme);
         Ok(())
+    }
+
+    /// The kinds an instance fixes for its variables, by name (see `instance_var_kinds`), for its
+    /// associated type equations. Empty when the head or context cannot be read yet.
+    fn assoc_var_kinds(&mut self, id: &InstDecl) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        let Some((Type::Con(q, _), args)) = instance_head_parts(&id.head) else { return out };
+        // The class may be declared later in the module: its kinds are then not used, the
+        // context's still are.
+        let class = global_tycon_name(q);
+        let loc = self.loc;
+        let mut tvs: Vec<String> = id.binders.iter().map(|b| b.name.clone()).collect();
+        let mut head = Vec::new();
+        for a in &args {
+            let Ok(t) = self.convert_type(a, &mut tvs) else { self.loc = loc; return out };
+            head.push(t);
+        }
+        let mut ctx = Vec::new();
+        for c in &id.context {
+            let Ok(ps) = self.convert_context_item(c, &mut tvs) else { self.loc = loc; return out };
+            ctx.extend(ps);
+        }
+        let kinds = self.instance_var_kinds(&class, &head, &ctx, tvs.len(), &args, &id.binders, &tvs);
+        for (v, k) in tvs.iter().zip(kinds) {
+            if let Some(k) = k {
+                out.insert(v.clone(), k);
+            }
+        }
+        self.loc = loc;
+        out
     }
 
     /// Registers an instance: its context, head and dictionary name.
@@ -2420,6 +2454,7 @@ impl Checker {
                 args: lhs,
                 rhs: Ty::apps(Ty::Con(name.clone()), rhs),
                 default: false,
+                var_kinds: Vec::new(),
             };
             if let Some(info) = self.env.families.get_mut(&name) {
                 if !info.equations.iter().any(|q| q.args == eqn.args && q.rhs == eqn.rhs) {

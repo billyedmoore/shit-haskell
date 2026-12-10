@@ -405,6 +405,18 @@ impl Checker {
                     Match::Stuck => result = Match::Stuck,
                 }
             }
+            // A variable whose kind the instance fixes matches types of that kind only
+            // (`MkLink (sym :> sub)` with `sym :: Symbol` is not `MkLink (QueryParam' .. :> sub)`).
+            if matches!(result, Match::Yes) {
+                for (k, t) in eqn.var_kinds.iter().zip(&sub) {
+                    if let (Some(want), Some(t)) = (k, t) {
+                        if self.var_kind_name(t).is_some_and(|have| !same_kind(&have, want)) {
+                            result = Match::No;
+                            break;
+                        }
+                    }
+                }
+            }
             if std::env::var_os("HSC_DEBUG_FAM").is_some() {
                 eprintln!("family {name}: {pats:?} against {args:?}: {result:?}");
             }
@@ -702,6 +714,14 @@ impl Checker {
 
     /// An equation, `default` for a class's default of an associated type (see `FamEqn`).
     pub fn add_family_equation_as(&mut self, name: &str, args: &[Type], rhs: &Type, loc: Loc, default: bool) -> TR<()> {
+        self.add_family_equation_kinded(name, args, rhs, loc, default, &std::collections::HashMap::new())
+    }
+
+    /// An equation whose variables have the kinds `var_kinds` gives by name (those its instance
+    /// fixes, see `FamEqn::var_kinds`).
+    pub fn add_family_equation_kinded(
+        &mut self, name: &str, args: &[Type], rhs: &Type, loc: Loc, default: bool, var_kinds: &std::collections::HashMap<String, String>,
+    ) -> TR<()> {
         self.loc = loc;
         let Some(family) = self.env.families.get(name) else {
             return self.err(format!("‘{}’ is not a type family", super::types::unqualify(name)));
@@ -792,12 +812,15 @@ impl Checker {
                 }
             }
         }
+        let var_kinds: Vec<Option<String>> = tvs.iter().map(|v| var_kinds.get(v).cloned()).collect();
+        let var_kinds = if var_kinds.iter().any(Option::is_some) { var_kinds } else { Vec::new() };
         let eqn = FamEqn {
             nvars: tvs.len() as u32,
             args: pats,
             rhs: rhs_ty,
             kinds,
             default,
+            var_kinds,
         };
         if let Some(info) = self.env.families.get_mut(name) {
             info.equations.push(eqn);

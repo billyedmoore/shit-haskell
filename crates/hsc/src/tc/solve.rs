@@ -1969,7 +1969,7 @@ impl Checker {
     /// The kind of a type matched to an instance variable, in `InstInfo::var_kinds` notation,
     /// when it is certain: literals, rigid variables of known kind, and constructors whose
     /// declared kind is known (applied to some of their arguments). `None` otherwise.
-    fn var_kind_name(&self, t: &Ty) -> Option<String> {
+    pub(super) fn var_kind_name(&self, t: &Ty) -> Option<String> {
         use super::kinds::Kind;
         let t = self.metas.zonk(t);
         let (head, args) = t.split_apps();
