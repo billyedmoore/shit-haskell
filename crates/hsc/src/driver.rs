@@ -785,6 +785,7 @@ impl Driver {
             crate::syntax::parse_module_source(&src, &flags).map_err(|e| e.render(&path, &src))?;
         check_boot_declarations(&mut parsed)
             .map_err(|(loc, msg)| crate::diagnostic::error(&path, Some(&src), loc, msg))?;
+        self.apply_mixins(&mut parsed, &mut exts, &flags)?;
         let path_text = path.to_string_lossy();
         if ["/libs/ghc-internal/", "/libs/ghc-prim/", "/libs/ghc-bignum/", "/libs/base/"].iter().any(|p| path_text.contains(p)) {
             exts.apply("NoImplicitPrelude")?;
