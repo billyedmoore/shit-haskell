@@ -188,7 +188,13 @@ impl Checker {
             let n = syn.nparams as usize;
             if args.len() >= n {
                 let expanded = super::types::subst_gen(&syn.rhs, &args[..n]);
-                return Ok(Ty::apps(expanded, args[n..].to_vec()));
+                let expanded = Ty::apps(expanded, args[n..].to_vec());
+                // LiberalTypeSynonyms: an unsaturated synonym passed as an argument
+                // (`Traversal_ WithCommonOptions`) may be saturated by the expansion.
+                if self.liberal_type_synonyms && args[..n].iter().any(|a| self.mentions_synonym(a)) {
+                    return Ok(self.expand_saturated(&expanded, 0));
+                }
+                return Ok(expanded);
             }
             if !self.liberal_type_synonyms {
                 let plural = if n == 1 { "" } else { "s" };
@@ -200,6 +206,45 @@ impl Checker {
             }
         }
         Ok(Ty::apps(Ty::Con(name.to_string()), args.to_vec()))
+    }
+
+    fn mentions_synonym(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Con(n) => self.env.synonyms.contains_key(n),
+            Ty::App(f, a) => self.mentions_synonym(f) || self.mentions_synonym(a),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                ps.iter().any(|p| p.args.iter().any(|a| self.mentions_synonym(a))) || self.mentions_synonym(b)
+            }
+            _ => false,
+        }
+    }
+
+    /// Expands every fully applied synonym in a type.
+    fn expand_saturated(&self, t: &Ty, depth: usize) -> Ty {
+        let preds = |ps: &Vec<Pred>| -> Vec<Pred> {
+            ps.iter()
+                .map(|p| Pred { class: p.class.clone(), args: p.args.iter().map(|a| self.expand_saturated(a, depth)).collect() })
+                .collect()
+        };
+        match t {
+            Ty::App(..) | Ty::Con(_) => {
+                let (head, args) = t.split_apps();
+                let args: Vec<Ty> = args.into_iter().map(|a| self.expand_saturated(a, depth)).collect();
+                if let Ty::Con(name) = head {
+                    if let Some(syn) = self.env.synonyms.get(name) {
+                        let n = syn.nparams as usize;
+                        if args.len() >= n && depth < 64 {
+                            let e = Ty::apps(super::types::subst_gen(&syn.rhs, &args[..n]), args[n..].to_vec());
+                            return self.expand_saturated(&e, depth + 1);
+                        }
+                    }
+                }
+                Ty::apps(head.clone(), args)
+            }
+            Ty::Qual(ps, b) => Ty::Qual(preds(ps), std::rc::Rc::new(self.expand_saturated(b, depth))),
+            Ty::Forall(ids, ps, b) => Ty::Forall(ids.clone(), preds(ps), std::rc::Rc::new(self.expand_saturated(b, depth))),
+            other => other.clone(),
+        }
     }
 
     /// Converts one item of a context into predicates: a class constraint, an implicit
