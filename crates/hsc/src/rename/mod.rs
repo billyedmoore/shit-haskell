@@ -266,7 +266,7 @@ pub(crate) fn rename_module_with_warnings(
         pat_seen: None,
         duplicate_record_fields,
         field_selectors,
-        no_selector_fields: HashSet::default(),
+        no_selector_fields: ifaces.values().flat_map(|i| i.no_selectors.iter().cloned()).collect(),
         warn_duplicate_exports: extensions.warnings.level(crate::diagnostic::Warning::DuplicateExports).is_some(),
         boot,
         in_quote: 0,
@@ -587,11 +587,14 @@ impl<'a> Renamer<'a> {
             .filter(|(g, _)| g.module == self.module)
             .map(|(g, d)| (g.clone(), d.clone()))
             .collect();
+        let mut no_selectors: Vec<GName> = self.no_selector_fields.iter().filter(|g| g.module == self.module).cloned().collect();
+        no_selectors.sort();
         let iface = Iface {
             module: self.module.clone(),
             exports,
             fixities,
             patsyns,
+            no_selectors,
         };
         let module = Module {
             name: m.name,

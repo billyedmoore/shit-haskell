@@ -425,7 +425,7 @@ bin_struct!(GName { module, name });
 bin_enum!(EntKind { 0 => PatSyn, 1 => Var, 2 => Con, 3 => Field, 4 => Method, 5 => TyCon, 6 => Class });
 bin_struct!(Entity { kind, global, subs, fields });
 bin_struct!(PatSynDef { params, names, pat, builder, arg_types });
-bin_struct!(Iface { module, exports, fixities, patsyns });
+bin_struct!(Iface { module, exports, fixities, patsyns, no_selectors });
 
 bin_struct!(Pred { class, args });
 bin_enum!(Ty {
