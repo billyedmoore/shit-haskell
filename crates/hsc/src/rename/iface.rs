@@ -93,4 +93,7 @@ pub struct Iface {
     pub exports: Vec<Entity>,
     pub fixities: BTreeMap<GName, (Assoc, u8)>,
     pub patsyns: BTreeMap<GName, PatSynDef>,
+    /// The module's record fields declared under NoFieldSelectors: not selector functions in
+    /// any module that imports them, so they never clash with a value of the same name.
+    pub no_selectors: Vec<GName>,
 }
