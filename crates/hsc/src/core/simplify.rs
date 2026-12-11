@@ -380,7 +380,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             let show_progress = std::env::var_os("HSC_PROGRESS").is_some();
             let mut prev_changed: Option<HashSet<String>> = None;
             for r in 0..2 {
-                let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), &rules, false);
+                let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), &rules, true);
                 eta_changed.extend(global_call_arity_eta_expand(binds));
                 if eta_changed.is_empty() {
                     break;
@@ -3243,16 +3243,21 @@ fn eta_expand_ex(
         if is_rule_binding(&b.name) || b.name == ONE_SHOT || only.is_some_and(|o| !o.contains(&b.name)) {
             continue;
         }
-        // During phases 2/1/0, an INLINE function keeps the parameters it is written with so it
-        // inlines at its source arity (`(.) f g`). After phase 0 + post_spec in whole-program
-        // mode, surviving INLINE wrappers can safely eta-expand to eliminate partial applications.
-        let pragma = !expand_inlines && matches!(rules.inlines.get(&b.name), Some((true, _, _)));
+        let inline = matches!(rules.inlines.get(&b.name), Some((true, _, _)));
         let before = fresh;
         let mut local = HashMap::default();
-        if let Some((n, k)) = expand_by_k(&b.body, &b.name, &arity, &mut local).filter(|_| !pragma) {
-            arity.insert(b.name.clone(), n + k);
-            for _ in 0..k {
-                add_param(&mut b.body, &mut fresh);
+        if !inline || expand_inlines {
+            if let Some((n, k)) = expand_by_k(&b.body, &b.name, &arity, &mut local) {
+                // Keep INLINE source arity through the rule phases. Afterwards, only add
+                // parameters that are visible through lazy lets. Even a cheap case can force
+                // a bottom before returning a lambda, which a partial call can observe.
+                let k = if inline { k.min(arity_through_lets(params(&b.body).1)) } else { k };
+                if k > 0 {
+                    arity.insert(b.name.clone(), n + k);
+                    for _ in 0..k {
+                        add_param(&mut b.body, &mut fresh);
+                    }
+                }
             }
         }
         // The local arities are by name: only where every binder is bound once.
@@ -3266,6 +3271,21 @@ fn eta_expand_ex(
     }
     FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
     changed
+}
+
+/// The extra lambdas visible without evaluating a scrutinee or calling a function.
+fn arity_through_lets(mut e: &Core) -> usize {
+    let mut arity = 0;
+    loop {
+        match e {
+            Core::Let(_, body) => e = body,
+            Core::Lam(_, body) => {
+                arity += 1;
+                e = body;
+            }
+            _ => return arity,
+        }
+    }
 }
 
 /// The current parameter count and how many extra cheap parameters `f = rhs` can take at once
@@ -18327,7 +18347,39 @@ mod rule_tests {
     }
 
     #[test]
-    fn global_call_arity_and_post_phase0_inline_eta_expand() {
+    fn whole_program_eta_expands_escaping_inline_method() {
+        // A StateT method builds a result before returning the function that takes the IO
+        // token. It escapes as a value, so call-arity analysis cannot add that parameter.
+        let pair = |a, b| Core::Con("Builtin.(,)".into(), vec![a, b]);
+        let result = Core::Let(
+            vec![("result".into(), pair(v("value"), v("state")))],
+            Box::new(Core::Lam(
+                "token".into(),
+                Box::new(pair(v("token"), pair(v("result"), v("result")))),
+            )),
+        );
+        let method = "T.stateMethod";
+        let mut binds = vec![
+            TopBind {
+                name: method.into(),
+                body: Core::Lam(
+                    "value".into(),
+                    Box::new(Core::Lam("state".into(), Box::new(result))),
+                ),
+            },
+            inline_marker(method, "I2%A"),
+            TopBind {
+                name: "Main.main".into(),
+                body: pair(v(method), Core::Lit(Lit::Int(0))),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let method = binds.iter().find(|b| b.name == method).unwrap();
+        assert_eq!(lambdas(&method.body).0, 3);
+    }
+
+    #[test]
+    fn call_arity_expands_saturated_calls_and_inline_eta_preserves_strict_cases() {
         let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
         let mut binds = vec![
             TopBind {
@@ -18388,8 +18440,9 @@ mod rule_tests {
         rules.inlines.insert("M.wrap".into(), (true, Act::Always, 1));
         assert!(eta_expand_ex(&mut inl_binds, None, &rules, false).is_empty());
         assert_eq!(lambdas(&inl_binds[0].body).0, 1);
-        assert!(eta_expand_ex(&mut inl_binds, None, &rules, true).contains("M.wrap"));
-        assert_eq!(lambdas(&inl_binds[0].body).0, 2);
+        // A partial application must still force x before answering a function.
+        assert!(eta_expand_ex(&mut inl_binds, None, &rules, true).is_empty());
+        assert_eq!(lambdas(&inl_binds[0].body).0, 1);
     }
 }
 
