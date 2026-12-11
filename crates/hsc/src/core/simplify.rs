@@ -380,7 +380,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             let show_progress = std::env::var_os("HSC_PROGRESS").is_some();
             let mut prev_changed: Option<HashSet<String>> = None;
             for r in 0..2 {
-                let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), &rules, false);
+                let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), &rules, true);
                 eta_changed.extend(global_call_arity_eta_expand(binds));
                 if eta_changed.is_empty() {
                     break;
@@ -18324,6 +18324,38 @@ mod rule_tests {
         // Ungrounded self-loop: `loop x = loop x` must NOT expand.
         let loop_rhs = Core::Lam("x".into(), Box::new(app(v("loop"), v("x"))));
         assert_eq!(expand_by_k(&loop_rhs, "loop", &globals, &mut local), None);
+    }
+
+    #[test]
+    fn whole_program_eta_expands_escaping_inline_method() {
+        // A StateT method builds a result before returning the function that takes the IO
+        // token. It escapes as a value, so call-arity analysis cannot add that parameter.
+        let pair = |a, b| Core::Con("Builtin.(,)".into(), vec![a, b]);
+        let result = Core::Let(
+            vec![("result".into(), pair(v("value"), v("state")))],
+            Box::new(Core::Lam(
+                "token".into(),
+                Box::new(pair(v("token"), pair(v("result"), v("result")))),
+            )),
+        );
+        let method = "T.stateMethod";
+        let mut binds = vec![
+            TopBind {
+                name: method.into(),
+                body: Core::Lam(
+                    "value".into(),
+                    Box::new(Core::Lam("state".into(), Box::new(result))),
+                ),
+            },
+            inline_marker(method, "I2%A"),
+            TopBind {
+                name: "Main.main".into(),
+                body: pair(v(method), Core::Lit(Lit::Int(0))),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let method = binds.iter().find(|b| b.name == method).unwrap();
+        assert_eq!(lambdas(&method.body).0, 3);
     }
 
     #[test]
