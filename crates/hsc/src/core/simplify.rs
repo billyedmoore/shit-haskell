@@ -1879,7 +1879,7 @@ fn specialise_dict_args(
             for _ in 0..4 {
                 let before = extra.len();
                 let mut moved = usize::MAX;
-                float_dicts_in(&mut b.body, &mut HashSet::default(), true, &format!("{}%dict_", b.name),
+                float_dicts_in(&mut b.body, &mut HashSet::default(), true, false, &format!("{}%dict_", b.name),
                     &mut n, &mut extra, &mut moved);
                 let globals: HashSet<&str> = extra.iter().map(|d| d.name.as_str()).chain(self.known.keys().map(|k| k.as_str())).chain(self.floated.keys().map(|k| k.as_str())).collect();
                 let aliased = inline_global_aliases(&mut b.body, &globals);
@@ -3503,9 +3503,11 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
         }
     }
 
-    // Only expand small/medium helpers (<= 200 Core nodes) so pushing continuation parameters
-    // into giant parser/writer dispatch tables never causes code-size or compile-time blowup.
-    const MAX_CALL_ARITY_BODY_SIZE: usize = 200;
+    // Only expand small/medium helpers (<= 800 Core nodes) so pushing continuation parameters
+    // into giant parser/writer dispatch tables never causes code-size or compile-time blowup,
+    // while still covering medium dispatchers like Happy's `happyDoAction` (inlining table
+    // lookup + array indexing).
+    const MAX_CALL_ARITY_BODY_SIZE: usize = 800;
     let small_enough: HashSet<&str> = binds
         .iter()
         .filter(|b| arity.contains_key(&b.name) && size(&b.body, MAX_CALL_ARITY_BODY_SIZE) <= MAX_CALL_ARITY_BODY_SIZE)
@@ -4338,7 +4340,7 @@ fn float_closed_dicts_filtered(
         // Each run names its globals apart (`f%dict0_0`, then `f%dict1_0`): deterministic, so
         // that cached modules agree.
         let owner = format!("{}%dict{run}_", b.name);
-        float_dicts_in(&mut b.body, &mut HashSet::default(), false, &owner, &mut n, &mut extra, budget);
+        float_dicts_in(&mut b.body, &mut HashSet::default(), false, false, &owner, &mut n, &mut extra, budget);
     }
     binds.extend(extra);
 }
@@ -5022,19 +5024,66 @@ fn rename_free_many(
     }
 }
 
-fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owner: &str, n: &mut usize, extra: &mut Vec<TopBind>, budget: &mut usize) {
+fn has_no_locals(e: &Core, locals: &HashSet<String>) -> bool {
+    match e {
+        Core::Var(v) => !locals.contains(v.as_str()),
+        Core::Lit(_) | Core::Fail(_) => true,
+        Core::App(f, a) => has_no_locals(f, locals) && has_no_locals(a, locals),
+        Core::Lam(_, b) => has_no_locals(b, locals),
+        Core::Let(bs, body) => {
+            bs.iter().all(|(_, r)| has_no_locals(r, locals)) && has_no_locals(body, locals)
+        }
+        Core::Case(s, _, alts) => {
+            has_no_locals(s, locals)
+                && alts.iter().all(|a| match a {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => has_no_locals(b, locals),
+                })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| has_no_locals(a, locals)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn float_dicts_in(
+    c: &mut Core,
+    locals: &mut HashSet<String>,
+    in_lam: bool,
+    under_lam: bool,
+    owner: &str,
+    n: &mut usize,
+    extra: &mut Vec<TopBind>,
+    budget: &mut usize,
+) {
     if *budget == 0 {
         return;
     }
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
-        Core::App(f, a) => {
-            float_dicts_in(f, locals, in_lam, owner, n, extra, budget);
-            float_dicts_in(a, locals, in_lam, owner, n, extra, budget);
+        Core::App(..) => {
+            // Walk spine arguments first (without floating partial-application prefixes of `$f...`
+            // builders) so nested closed dictionaries float before the enclosing application.
+            let is_dict = under_lam && *budget > 0 && is_dict_rhs(c);
+            {
+                let mut cur = &mut *c;
+                while let Core::App(f, a) = cur {
+                    float_dicts_in(a, locals, in_lam, under_lam, owner, n, extra, budget);
+                    cur = f;
+                }
+                if !matches!(cur, Core::Var(_)) {
+                    float_dicts_in(cur, locals, in_lam, under_lam, owner, n, extra, budget);
+                }
+            }
+            if is_dict && *budget > 0 && has_no_locals(c, locals) {
+                let global = format!("{owner}{n}");
+                *n += 1;
+                *budget -= 1;
+                let rhs = std::mem::replace(c, Core::Var(global.clone()));
+                extra.push(TopBind { name: global, body: rhs });
+            }
         }
         Core::Lam(x, b) => {
             locals.insert(x.clone());
-            float_dicts_in(b, locals, true, owner, n, extra, budget);
+            float_dicts_in(b, locals, true, true, owner, n, extra, budget);
         }
         Core::Let(bs, body) => {
             let trivial_self = !in_lam && bs.len() == 1 && matches!(&**body, Core::Var(v) if v == &bs[0].0);
@@ -5108,7 +5157,7 @@ fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owne
                 }
                 if bs.is_empty() {
                     *c = take(body);
-                    float_dicts_in(c, locals, in_lam, owner, n, extra, budget);
+                    float_dicts_in(c, locals, in_lam, under_lam, owner, n, extra, budget);
                     return;
                 }
             }
@@ -5116,24 +5165,24 @@ fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owne
                 locals.insert(x.clone());
             }
             for (_, r) in bs.iter_mut() {
-                float_dicts_in(r, locals, in_lam, owner, n, extra, budget);
+                float_dicts_in(r, locals, in_lam, under_lam, owner, n, extra, budget);
             }
-            float_dicts_in(body, locals, in_lam, owner, n, extra, budget);
+            float_dicts_in(body, locals, in_lam, under_lam, owner, n, extra, budget);
         }
         Core::Case(s, b, alts) => {
-            float_dicts_in(s, locals, in_lam, owner, n, extra, budget);
+            float_dicts_in(s, locals, in_lam, under_lam, owner, n, extra, budget);
             locals.insert(b.clone());
             for a in alts {
                 match a {
                     Alt::Con(_, vs, e) => {
                         locals.extend(vs.iter().cloned());
-                        float_dicts_in(e, locals, in_lam, owner, n, extra, budget);
+                        float_dicts_in(e, locals, in_lam, under_lam, owner, n, extra, budget);
                     }
-                    Alt::Lit(_, e) | Alt::Default(e) => float_dicts_in(e, locals, in_lam, owner, n, extra, budget),
+                    Alt::Lit(_, e) | Alt::Default(e) => float_dicts_in(e, locals, in_lam, under_lam, owner, n, extra, budget),
                 }
             }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| float_dicts_in(a, locals, in_lam, owner, n, extra, budget)),
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| float_dicts_in(a, locals, in_lam, under_lam, owner, n, extra, budget)),
     }
 }
 
@@ -5480,6 +5529,14 @@ fn pass_with_whnf(
                     .filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i))
                     .collect();
                 if !applied.is_empty() && size(inner, 2 * limit + 1) <= 2 * limit {
+                    scrut = Some(Trigger::FunArg(applied, 1));
+                } else if applied.len() == 1
+                    && !recursive.contains(b.name.as_str())
+                    && size(inner, 6 * limit + 1) <= 6 * limit
+                {
+                    // A non-recursive single-callback INLINE helper (e.g. `utf8DecodeChar#`)
+                    // specializes at call sites supplying a known function/lambda argument,
+                    // avoiding per-call closure allocation and indirect calls.
                     scrut = Some(Trigger::FunArg(applied, 1));
                 } else if applied.len() >= 2
                     && !recursive.contains(b.name.as_str())
@@ -6020,7 +6077,10 @@ impl Simp<'_> {
                 } else {
                     *bindings = kept;
                     self.strict_let(c);
-                    if self.float_let_into_case(c) || self.float_cold_let_inward(c) {
+                    if self.float_let_into_case(c)
+                        || self.float_cold_let_inward(c)
+                        || self.factor_join_case(c)
+                    {
                         self.changed = true;
                     }
                     self.speculate_let(c);
@@ -6355,6 +6415,14 @@ impl Simp<'_> {
                 self.expr_with_eval(&mut args[0], true);
                 let integer = p.starts_with("integer");
                 if integer {
+                    if matches!(&args[0], Core::Let(_, body) if can_fold_integer_to_word64(body)) {
+                        let Core::Prim(p, mut args) = take(c) else { unreachable!() };
+                        let Core::Let(bs, body) = args.pop().unwrap() else { unreachable!() };
+                        *c = Core::Let(bs, Box::new(Core::Prim(p, vec![*body])));
+                        self.changed = true;
+                        self.expr(c);
+                        return;
+                    }
                     let push_case = match &args[0] {
                         Core::Case(_, _, alts) if matches!(&alts[..], [Alt::Default(_)]) => true,
                         Core::Case(_, _, alts) if !alts.is_empty() => alts.iter().all(|a| {
@@ -6826,6 +6894,170 @@ impl Simp<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Factors a shared outer constructor match out of a pattern-match fallthrough join point:
+    /// ```text
+    /// let k u = case x as cb2 of { C vs2 -> inner2; rest... }
+    /// in  case x as cb1 of { C vs1 -> inner1; _ -> k () }
+    /// ```
+    /// becomes:
+    /// ```text
+    /// case x as cb1 of
+    ///   C vs1 -> let k u = inner2[vs2:=vs1, cb2:=cb1] in inner1
+    ///   rest[cb2:=cb1]...
+    /// ```
+    /// Collapses nested constructor-wrapped pattern match chains (such as Happy's 160-arm
+    /// `L _ ITxxx` in `happyTerminalToTok`) into a single outer destructuring plus a flat inner
+    /// jump table once `k` becomes single-use and `merge_same_scrutinee_case` runs.
+    fn factor_join_case(&mut self, c: &mut Core) -> bool {
+        fn contains_name(e: &Core, name: &str) -> bool {
+            match e {
+                Core::Var(v) => v == name,
+                Core::Lit(_) | Core::Fail(_) => false,
+                Core::App(f, a) => contains_name(f, name) || contains_name(a, name),
+                Core::Lam(p, b) => p == name || contains_name(b, name),
+                Core::Let(bs, b) => {
+                    bs.iter().any(|(n, r)| n == name || contains_name(r, name))
+                        || contains_name(b, name)
+                }
+                Core::Case(s, cb, alts) => {
+                    contains_name(s, name)
+                        || cb == name
+                        || alts.iter().any(|a| match a {
+                            Alt::Con(_, vs, b) => {
+                                vs.iter().any(|v| v == name) || contains_name(b, name)
+                            }
+                            Alt::Lit(_, b) | Alt::Default(b) => contains_name(b, name),
+                        })
+                }
+                Core::Con(_, args) | Core::Prim(_, args) => {
+                    args.iter().any(|a| contains_name(a, name))
+                }
+            }
+        }
+
+        let Core::Let(bs, body) = c else { return false };
+        let [(k, Core::Lam(u, k_body))] = &bs[..] else { return false };
+        if mentions(k_body, k)
+            || mentions(k_body, u)
+            || self.pending.keys().any(|p| mentions(k_body, p))
+        {
+            return false;
+        }
+        let Core::Case(scrut1, cb1, alts1) = &**body else { return false };
+        let Core::Var(x1) = &**scrut1 else { return false };
+        if x1 == k || x1 == u {
+            return false;
+        }
+        let [Alt::Con(c1, vs1, _inner1), Alt::Default(def1)] = &alts1[..] else {
+            return false;
+        };
+        // Default branch must be a direct call `k ()` (or other non-diverging nullary con/lit).
+        let Core::App(df, darg) = def1 else { return false };
+        if !matches!(&**df, Core::Var(v) if v == k) {
+            return false;
+        }
+        if !matches!(&**darg, Core::Con(_, a) if a.is_empty()) && !matches!(&**darg, Core::Lit(_)) {
+            return false;
+        }
+        if cb1 == k || vs1.iter().any(|v| v == k) {
+            return false;
+        }
+        // `k_body` must scrutinise the same `Var(x1)` with a matching constructor `c1` before any
+        // `Default` alternative.
+        let Core::Case(scrut2, cb2, alts2) = &**k_body else { return false };
+        let Core::Var(x2) = &**scrut2 else { return false };
+        if x2 != x1 {
+            return false;
+        }
+        let match_idx = alts2
+            .iter()
+            .take_while(|a| !matches!(a, Alt::Default(_)))
+            .position(|a| matches!(a, Alt::Con(c2, vs2, _) if c2 == c1 && vs2.len() == vs1.len()));
+        let Some(match_idx) = match_idx else { return false };
+        if alts2.iter().any(|a| matches!(a, Alt::Lit(..))) {
+            return false;
+        }
+        // Ensure `cb1` and `vs1` cannot collide with or be captured by anything in `k_body`.
+        if (cb1 != cb2 && contains_name(k_body, cb1))
+            || vs1.iter().any(|v| contains_name(k_body, v))
+        {
+            return false;
+        }
+        // Also ensure `vs1` has distinct names (so parallel renaming `vs2 -> vs1` is sound).
+        if vs1.iter().enumerate().any(|(i, v)| v == cb1 || vs1[..i].contains(v)) {
+            return false;
+        }
+
+        let Core::Let(mut bs, body) = take(c) else { unreachable!() };
+        let (k, k_lam) = bs.pop().expect("one binding");
+        let Core::Lam(u, k_body) = k_lam else { unreachable!() };
+        let Core::Case(_, cb2, alts2) = *k_body else { unreachable!() };
+        let Core::Case(scrut1, cb1, mut alts1) = *body else { unreachable!() };
+        let Alt::Con(c1, vs1, inner1) = alts1.remove(0) else { unreachable!() };
+
+        let mut matched: Option<(Vec<String>, Core)> = None;
+        let mut rest_alts = Vec::with_capacity(alts2.len().saturating_sub(1));
+        for (i, a) in alts2.into_iter().enumerate() {
+            if i == match_idx {
+                let Alt::Con(_, vs2, inner2) = a else { unreachable!() };
+                matched = Some((vs2, inner2));
+            } else if matches!(&a, Alt::Con(c2, _, _) if c2 == &c1) {
+                // Unreachable duplicate constructor arm.
+                continue;
+            } else {
+                rest_alts.push(a);
+            }
+        }
+        let (vs2, mut inner2) = matched.expect("matched constructor arm");
+
+        // Rename `cb2 -> cb1` and `vs2 -> vs1` (with `vs2` shadowing `cb2`) in `inner2`.
+        let mut renames: HashMap<String, String> = HashMap::default();
+        if cb2 != cb1 {
+            renames.insert(cb2.clone(), cb1.clone());
+        }
+        for (v2, v1) in vs2.iter().zip(vs1.iter()) {
+            if v2 == v1 {
+                renames.remove(v2.as_str());
+            } else {
+                renames.insert(v2.clone(), v1.clone());
+            }
+        }
+        if !renames.is_empty() {
+            let mut shadowed = HashMap::default();
+            rename_free_many(&mut inner2, &renames, &mut shadowed);
+        }
+
+        // Rename `cb2 -> cb1` in `rest_alts` (respecting shadowing by each arm's pattern vars).
+        if cb2 != cb1 {
+            let mut cb_renames: HashMap<String, String> = HashMap::default();
+            cb_renames.insert(cb2.clone(), cb1.clone());
+            let mut shadowed = HashMap::default();
+            for a in &mut rest_alts {
+                match a {
+                    Alt::Con(_, rvs, rbody) => {
+                        if !rvs.iter().any(|v| v == &cb2) {
+                            rename_free_many(rbody, &cb_renames, &mut shadowed);
+                        }
+                    }
+                    Alt::Lit(_, rbody) | Alt::Default(rbody) => {
+                        rename_free_many(rbody, &cb_renames, &mut shadowed);
+                    }
+                }
+            }
+        }
+
+        let new_inner1 = if mentions(&inner1, &k) {
+            Core::Let(vec![(k, Core::Lam(u, Box::new(inner2)))], Box::new(inner1))
+        } else {
+            inner1
+        };
+        let mut new_alts = Vec::with_capacity(1 + rest_alts.len());
+        new_alts.push(Alt::Con(c1, vs1, new_inner1));
+        new_alts.extend(rest_alts);
+        *c = Core::Case(scrut1, cb1, new_alts);
+        true
     }
 
     /// Whether a leaf result expression is a known constructor, literal, or enum tag that
@@ -9484,20 +9716,31 @@ fn is_zero_mod_2_64(e: &Core) -> bool {
 }
 
 fn can_fold_integer_to_word64(e: &Core) -> bool {
-    match e {
-        Core::Lit(Lit::Integer(t)) => t.parse::<i64>().is_ok(),
-        Core::Con(k, fields) => k == "GHC.Num.Integer.IS" && fields.len() == 1,
-        Core::Prim(p, args) if p == "intToInteger" && args.len() == 1 => true,
-        Core::App(f, _) => matches!(&**f, Core::Var(v) if v == "GHC.Num.Integer.integerFromWord#"),
-        Core::Prim(p, args) if (p == "integerAdd" || p == "integerSub") && args.len() == 2 => {
-            is_zero_mod_2_64(&args[1]) || (p == "integerAdd" && is_zero_mod_2_64(&args[0]))
+    fn go(e: &Core, depth: usize) -> bool {
+        match e {
+            Core::Lit(Lit::Integer(t)) => t.parse::<i64>().is_ok(),
+            Core::Con(k, fields) => k == "GHC.Num.Integer.IS" && fields.len() == 1,
+            Core::Prim(p, args) if p == "intToInteger" && args.len() == 1 => true,
+            Core::App(f, _) => matches!(&**f, Core::Var(v) if v == "GHC.Num.Integer.integerFromWord#"),
+            Core::Prim(p, args) if (p == "integerAdd" || p == "integerSub") && args.len() == 2 => {
+                is_zero_mod_2_64(&args[1]) || (p == "integerAdd" && is_zero_mod_2_64(&args[0]))
+            }
+            Core::Fail(_) => true,
+            Core::Prim(p, _) if p == "raise#" => true,
+            Core::Let(_, body) if depth > 0 => go(body, depth - 1),
+            Core::Case(_, _, alts) if depth > 0 && !alts.is_empty() => alts.iter().all(|a| {
+                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                go(b, depth - 1)
+            }),
+            _ => false,
         }
-        _ => false,
     }
+    go(e, 8)
 }
 
 /// Folds `integerToInt` / `integerToWord` (low 64 bits) applied to `e` when `e` is an `Int#`/`Word#`
-/// round-trip (`intToInteger`, `IS`, `integerFromWord#`, literal) or shifts by `>= 64` bits.
+/// round-trip (`intToInteger`, `IS`, `integerFromWord#`, literal), diverging (`Fail`/`raise#`),
+/// or shifts by `>= 64` bits.
 fn fold_integer_to_word64(e: &mut Core, outer_prim: &str) -> Option<Core> {
     match e {
         Core::Lit(Lit::Integer(t)) => t.parse::<i64>().ok().map(|i| Core::Lit(Lit::Int(i))),
@@ -9506,6 +9749,8 @@ fn fold_integer_to_word64(e: &mut Core, outer_prim: &str) -> Option<Core> {
         Core::App(f, a) if matches!(&**f, Core::Var(v) if v == "GHC.Num.Integer.integerFromWord#") => {
             Some(take(a))
         }
+        Core::Fail(_) => Some(take(e)),
+        Core::Prim(p, _) if p == "raise#" => Some(take(e)),
         Core::Prim(p, args) if (p == "integerAdd" || p == "integerSub") && args.len() == 2 => {
             if is_zero_mod_2_64(&args[1]) {
                 Some(
@@ -18444,7 +18689,208 @@ mod rule_tests {
         assert!(eta_expand_ex(&mut inl_binds, None, &rules, true).is_empty());
         assert_eq!(lambdas(&inl_binds[0].body).0, 1);
     }
+
+    #[test]
+    fn integer_to_int_folds_through_nested_case_let_and_fail() {
+        let expr = Core::Prim(
+            "integerToInt".into(),
+            vec![Core::Case(
+                Box::new(v("c")),
+                "cb".into(),
+                vec![
+                    Alt::Con(
+                        "GHC.Internal.Word.W8#".into(),
+                        vec!["w".into()],
+                        Core::Let(
+                            vec![("unused".into(), Core::Lit(Lit::Int(1)))],
+                            Box::new(Core::Case(
+                                Box::new(v("w")),
+                                "w1".into(),
+                                vec![Alt::Default(Core::Con(
+                                    "GHC.Num.Integer.IS".into(),
+                                    vec![v("w1")],
+                                ))],
+                            )),
+                        ),
+                    ),
+                    Alt::Default(Core::Fail("non-exhaustive".into())),
+                ],
+            )],
+        );
+        let mut binds = vec![TopBind {
+            name: "Main.main".into(),
+            body: Core::Lam("c".into(), Box::new(expr)),
+        }];
+        simplify_whole_program(&mut binds);
+        let s = format!("{:?}", binds[0].body);
+        assert!(!s.contains("GHC.Num.Integer.IS"), "IS should fold away: {s}");
+        assert!(!s.contains("integerToInt"), "integerToInt should fold away: {s}");
+    }
+
+    #[test]
+    fn inline_pragma_single_callback_above_2x_inlines_with_lambda_arg() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // Build a flat multi-branch non-recursive INLINE function whose body is ~350 Core nodes
+        // (> 2*120, <= 6*120) and applies its single parameter `f`.
+        let mut alts: Vec<Alt> = (0..70i64)
+            .map(|i| {
+                Alt::Lit(
+                    Lit::Int(i),
+                    Core::Prim("+#".into(), vec![app(v("f"), Core::Lit(Lit::Int(i))), Core::Lit(Lit::Int(i + 1))]),
+                )
+            })
+            .collect();
+        alts.push(Alt::Default(Core::Lit(Lit::Int(0))));
+        let big = Core::Case(Box::new(app(v("f"), Core::Lit(Lit::Int(0)))), "c0".into(), alts);
+        let big_sz = size(&big, 800);
+        assert!(big_sz > 240 && big_sz <= 720, "unexpected big_sz={big_sz}");
+        let mut binds = vec![
+            TopBind {
+                name: "M.decode".into(),
+                body: Core::Lam("f".into(), Box::new(big)),
+            },
+            inline_marker("M.decode", "I1%A"),
+            TopBind {
+                name: "M.withLam".into(),
+                body: Core::Lam(
+                    "x".into(),
+                    Box::new(app(
+                        v("M.decode"),
+                        Core::Lam("i".into(), Box::new(Core::Prim("+#".into(), vec![v("x"), v("i")]))),
+                    )),
+                ),
+            },
+            TopBind {
+                name: "M.withVar".into(),
+                body: Core::Lam("g".into(), Box::new(app(v("M.decode"), v("g")))),
+            },
+            TopBind {
+                name: "Main.main".into(),
+                body: Core::Con("Builtin.(,)".into(), vec![v("M.withLam"), v("M.withVar")]),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let with_lam = binds.iter().find(|b| b.name == "M.withLam").unwrap();
+        let with_var = binds.iter().find(|b| b.name == "M.withVar").unwrap();
+        assert!(!mentions(&with_lam.body, "M.decode"), "known lambda arg should inline M.decode");
+        assert!(mentions(&with_var.body, "M.decode"), "unknown var arg must not inline M.decode");
+    }
+
+    #[test]
+    fn float_dicts_floats_unlet_closed_dict_app_without_partial_prefix() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let closed_dict = app(app(v("M.$fOrdPair"), v("M.$fOrdInt")), v("M.$fOrdInt"));
+        let open_dict = app(app(v("M.$fOrdPair"), v("M.$fOrdInt")), v("dLocal"));
+        let mut binds = vec![TopBind {
+            name: "M.use".into(),
+            body: Core::Lam(
+                "dLocal".into(),
+                Box::new(Core::Con(
+                    "Builtin.(,)".into(),
+                    vec![
+                        Core::Case(
+                            Box::new(closed_dict),
+                            "d".into(),
+                            vec![Alt::Con("M.D:Ord".into(), vec!["cmp".into()], v("cmp"))],
+                        ),
+                        open_dict,
+                    ],
+                )),
+            ),
+        }];
+        let mut budget = usize::MAX;
+        float_closed_dicts(&mut binds, 0, &mut budget);
+        assert_eq!(binds.len(), 2, "only the closed $fOrdPair app should float, not the partial prefix: {binds:?}");
+        assert!(binds[1].name.starts_with("M.use%dict0_"));
+        let floated = format!("{:?}", binds[1].body);
+        assert!(floated.contains("M.$fOrdPair"), "{floated}");
+        // The open dict must keep `M.$fOrdPair M.$fOrdInt dLocal` intact (no partial app floated).
+        let main_s = format!("{:?}", binds[0].body);
+        assert!(main_s.contains("M.$fOrdPair") && main_s.contains("dLocal"), "{main_s}");
+    }
+
+    #[test]
+    fn factor_join_case_collapses_nested_con_match_chain() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let unit = || Core::Con("Builtin.()".into(), vec![]);
+        let l_arm = |idx: usize, tok: &str, res: i64, fail: Core| -> Core {
+            Core::Case(
+                Box::new(v("term")),
+                format!("cb{idx}"),
+                vec![
+                    Alt::Con(
+                        "M.L".into(),
+                        vec![format!("loc{idx}"), format!("tok{idx}")],
+                        Core::Case(
+                            Box::new(v(&format!("tok{idx}"))),
+                            format!("tb{idx}"),
+                            vec![
+                                Alt::Con(tok.into(), vec![], Core::Lit(Lit::Int(res))),
+                                Alt::Default(fail.clone()),
+                            ],
+                        ),
+                    ),
+                    Alt::Default(fail),
+                ],
+            )
+        };
+        let mut chain = l_arm(4, "M.T4", 4, Core::Lit(Lit::Int(-1)));
+        for (idx, tok, res) in [(3, "M.T3", 3), (2, "M.T2", 2), (1, "M.T1", 1)] {
+            let k = format!("k{idx}");
+            let u = format!("u{idx}");
+            let call_k = app(v(&k), unit());
+            chain = Core::Let(
+                vec![(k, Core::Lam(u, Box::new(chain)))],
+                Box::new(l_arm(idx, tok, res, call_k)),
+            );
+        }
+        let mut binds = vec![TopBind {
+            name: "Main.main".into(),
+            body: Core::Lam("term".into(), Box::new(chain)),
+        }];
+        simplify_whole_program(&mut binds);
+        let Core::Lam(_, body) = &binds[0].body else { panic!("{:?}", binds[0].body) };
+        let Core::Case(scrut, _, outer_alts) = &**body else { panic!("{body:?}") };
+        assert!(matches!(&**scrut, Core::Var(x) if x == "term"));
+        assert_eq!(outer_alts.len(), 2, "expected single L + Default: {outer_alts:?}");
+        let Alt::Con(con, _, inner) = &outer_alts[0] else { panic!("{outer_alts:?}") };
+        assert_eq!(con, "M.L");
+        let Core::Case(_, _, tok_alts) = inner else { panic!("expected flat inner token case: {inner:?}") };
+        assert_eq!(tok_alts.len(), 5, "expected 4 token constructors + Default: {tok_alts:?}");
+    }
+
+    #[test]
+    fn call_arity_expands_medium_body_above_200_nodes() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // Build a ~310-node non-escaping function (above the old 200-node cap, within 800) that
+        // takes 1 param and returns a lambda, called everywhere with 2 args.
+        let mut guard_expr = v("x");
+        for i in 0..150 {
+            guard_expr = Core::Prim("+#".into(), vec![guard_expr, Core::Lit(Lit::Int(i))]);
+        }
+        let body = Core::Case(
+            Box::new(guard_expr),
+            "r".into(),
+            vec![Alt::Default(Core::Lam("s".into(), Box::new(Core::Prim("+#".into(), vec![v("r"), v("s")]))))],
+        );
+        let body_sz = size(&body, 900);
+        assert!(body_sz > 200 && body_sz <= 800, "unexpected body_sz={body_sz}");
+        let mut binds = vec![
+            TopBind {
+                name: "M.dispatch".into(),
+                body: Core::Lam("x".into(), Box::new(body)),
+            },
+            TopBind {
+                name: "Main.main".into(),
+                body: app(app(v("M.dispatch"), Core::Lit(Lit::Int(1))), Core::Lit(Lit::Int(2))),
+            },
+        ];
+        let changed = global_call_arity_eta_expand(&mut binds);
+        assert!(changed.contains("M.dispatch"));
+        assert_eq!(lambdas(&binds[0].body).0, 2);
+    }
 }
+
 
 
 
