@@ -239,11 +239,20 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
         step("float_closed_constants", binds, &mut t0);
     }
     let mut float_budget = usize::MAX;
+    let before_float0 = binds.len();
     float_closed_dicts(binds, 0, &mut float_budget);
     step("float_closed_dicts0", binds, &mut t0);
     tie_dict_builder_knots(binds);
     step("tie_dict_builder_knots0", binds, &mut t0);
+    let mut ev0 = HashMap::default();
+    if binds.len() > before_float0 {
+        seed_evidence_by_body(&binds[..before_float0], &mut ev0);
+        dedup_floated_dicts(binds, before_float0, &mut ev0);
+    }
     expand_closed_dict_apps(binds, 0);
+    if binds.len() > before_float0 {
+        dedup_floated_dicts(binds, before_float0, &mut ev0);
+    }
     step("expand_closed_dict_apps0", binds, &mut t0);
     float_con_fields(binds, 0, &mut float_budget);
     step("float_con_fields0", binds, &mut t0);
@@ -268,9 +277,18 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     step("pass2", binds, &mut t0);
     pass_full(binds, 1, &rules, &strict_cons, whole_program);
     step("pass1", binds, &mut t0);
+    let before_float1 = binds.len();
     float_closed_dicts(binds, 1, &mut float_budget);
     tie_dict_builder_knots(binds);
+    let mut ev1 = HashMap::default();
+    if binds.len() > before_float1 {
+        seed_evidence_by_body(&binds[..before_float1], &mut ev1);
+        dedup_floated_dicts(binds, before_float1, &mut ev1);
+    }
     expand_closed_dict_apps(binds, 0);
+    if binds.len() > before_float1 {
+        dedup_floated_dicts(binds, before_float1, &mut ev1);
+    }
     float_con_fields(binds, 1, &mut float_budget);
     step("post_pass1_dicts", binds, &mut t0);
     // The INLINE pragmas the dictionaries expanded since have taken from their instances.
@@ -300,9 +318,15 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             let mut moved = usize::MAX;
             float_closed_dicts(binds, 200, &mut moved);
             tie_dict_builder_knots(binds);
+            let mut ev_spec = HashMap::default();
+            if binds.len() > after_spec {
+                seed_evidence_by_body(&binds[..after_spec], &mut ev_spec);
+            }
             for sub in 0..3u32 {
                 let before = binds.len();
+                dedup_floated_dicts(binds, after_spec, &mut ev_spec);
                 expand_closed_dict_apps(binds, after_spec);
+                dedup_floated_dicts(binds, after_spec, &mut ev_spec);
                 float_con_fields(binds, 200 + sub, &mut moved);
                 if binds.len() == before {
                     break;
@@ -3021,6 +3045,8 @@ enum Trigger {
     KnownCon(usize),
     /// At least `min` of these a function (the body applies them).
     FunArg(Vec<usize>, usize),
+    /// This single callback argument is a literal lambda (the body applies it).
+    LamArg(usize),
     /// Call supplies at least the template's arity (single-use whole-program global function).
     Saturated,
 }
@@ -5532,12 +5558,13 @@ fn pass_with_whnf(
                     scrut = Some(Trigger::FunArg(applied, 1));
                 } else if applied.len() == 1
                     && !recursive.contains(b.name.as_str())
-                    && size(inner, 6 * limit + 1) <= 6 * limit
+                    && size(inner, (6 * limit).min(600) + 1) <= (6 * limit).min(600)
                 {
                     // A non-recursive single-callback INLINE helper (e.g. `utf8DecodeChar#`)
-                    // specializes at call sites supplying a known function/lambda argument,
-                    // avoiding per-call closure allocation and indirect calls.
-                    scrut = Some(Trigger::FunArg(applied, 1));
+                    // specializes at call sites supplying a literal lambda argument, avoiding
+                    // per-call closure allocation and indirect calls without bloating call sites
+                    // that pass a top-level function or PAP.
+                    scrut = Some(Trigger::LamArg(applied[0]));
                 } else if applied.len() >= 2
                     && !recursive.contains(b.name.as_str())
                     && size(inner, 10 * limit + 1) <= 10 * limit
@@ -6961,7 +6988,7 @@ impl Simp<'_> {
         if !matches!(&**darg, Core::Con(_, a) if a.is_empty()) && !matches!(&**darg, Core::Lit(_)) {
             return false;
         }
-        if cb1 == k || vs1.iter().any(|v| v == k) {
+        if cb1 == k || cb1 == u || vs1.iter().any(|v| v == k || v == u) {
             return false;
         }
         // `k_body` must scrutinise the same `Var(x1)` with a matching constructor `c1` before any
@@ -7825,6 +7852,9 @@ impl Simp<'_> {
                     .count()
                     >= *min
             }
+            Some(Trigger::LamArg(i)) => args
+                .get(*i)
+                .is_some_and(|a| matches!(a, Core::Lam(..)) || one_shot_lambda(a).is_some()),
             Some(Trigger::Saturated) => n >= *arity,
         };
         if !fire {
@@ -9726,7 +9756,7 @@ fn can_fold_integer_to_word64(e: &Core) -> bool {
                 is_zero_mod_2_64(&args[1]) || (p == "integerAdd" && is_zero_mod_2_64(&args[0]))
             }
             Core::Fail(_) => true,
-            Core::Prim(p, _) if p == "raise#" => true,
+            Core::Prim(p, args) if p == "raise#" && args.len() == 1 => true,
             Core::Let(_, body) if depth > 0 => go(body, depth - 1),
             Core::Case(_, _, alts) if depth > 0 && !alts.is_empty() => alts.iter().all(|a| {
                 let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
@@ -9750,7 +9780,7 @@ fn fold_integer_to_word64(e: &mut Core, outer_prim: &str) -> Option<Core> {
             Some(take(a))
         }
         Core::Fail(_) => Some(take(e)),
-        Core::Prim(p, _) if p == "raise#" => Some(take(e)),
+        Core::Prim(p, args) if p == "raise#" && args.len() == 1 => Some(take(e)),
         Core::Prim(p, args) if (p == "integerAdd" || p == "integerSub") && args.len() == 2 => {
             if is_zero_mod_2_64(&args[1]) {
                 Some(
@@ -18761,18 +18791,28 @@ mod rule_tests {
                 ),
             },
             TopBind {
+                name: "M.knownTop".into(),
+                body: Core::Lam("i".into(), Box::new(Core::Prim("+#".into(), vec![v("i"), Core::Lit(Lit::Int(1))]))),
+            },
+            TopBind {
+                name: "M.withTop".into(),
+                body: Core::Lam("_x".into(), Box::new(app(v("M.decode"), v("M.knownTop")))),
+            },
+            TopBind {
                 name: "M.withVar".into(),
                 body: Core::Lam("g".into(), Box::new(app(v("M.decode"), v("g")))),
             },
             TopBind {
                 name: "Main.main".into(),
-                body: Core::Con("Builtin.(,)".into(), vec![v("M.withLam"), v("M.withVar")]),
+                body: Core::Con("Builtin.(,,)".into(), vec![v("M.withLam"), v("M.withTop"), v("M.withVar")]),
             },
         ];
         simplify_whole_program(&mut binds);
         let with_lam = binds.iter().find(|b| b.name == "M.withLam").unwrap();
+        let with_top = binds.iter().find(|b| b.name == "M.withTop").unwrap();
         let with_var = binds.iter().find(|b| b.name == "M.withVar").unwrap();
-        assert!(!mentions(&with_lam.body, "M.decode"), "known lambda arg should inline M.decode");
+        assert!(!mentions(&with_lam.body, "M.decode"), "literal lambda arg should inline M.decode");
+        assert!(mentions(&with_top.body, "M.decode"), "top-level function arg must not inline >2*limit M.decode");
         assert!(mentions(&with_var.body, "M.decode"), "unknown var arg must not inline M.decode");
     }
 
@@ -18807,6 +18847,32 @@ mod rule_tests {
         // The open dict must keep `M.$fOrdPair M.$fOrdInt dLocal` intact (no partial app floated).
         let main_s = format!("{:?}", binds[0].body);
         assert!(main_s.contains("M.$fOrdPair") && main_s.contains("dLocal"), "{main_s}");
+    }
+
+    #[test]
+    fn floated_closed_dict_apps_deduplicate_across_functions() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let closed_dict = || app(app(v("M.$fOrdPair"), v("M.$fOrdInt")), v("M.$fOrdInt"));
+        let mut binds = vec![
+            TopBind {
+                name: "M.use1".into(),
+                body: Core::Lam("x".into(), Box::new(app(app(v("M.ext"), closed_dict()), v("x")))),
+            },
+            TopBind {
+                name: "M.use2".into(),
+                body: Core::Lam("y".into(), Box::new(app(app(v("M.ext"), closed_dict()), v("y")))),
+            },
+            TopBind {
+                name: "Main.main".into(),
+                body: Core::Con("Builtin.(,)".into(), vec![v("M.use1"), v("M.use2")]),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let pair_apps = binds
+            .iter()
+            .filter(|b| b.name.contains("%dict") && matches!(b.body, Core::App(..)))
+            .count();
+        assert_eq!(pair_apps, 1, "identical floated closed dict apps should deduplicate to one canonical CAF: {binds:?}");
     }
 
     #[test]
