@@ -59,8 +59,8 @@ jobs:
           ghc-version: '9.12.2'
           cabal-version: '3.16.0.0'
       - uses: Swatinem/rust-cache@v2
-      - name: Build hsc
-        run: cargo build --release -p hsc
+      - name: Build hsc and church
+        run: cargo build --release -p hsc -p church
       - name: Restore ghc-lib GHC build
         uses: actions/cache/restore@v4
         with:
@@ -70,21 +70,23 @@ jobs:
             ~/.cabal/packages
           key: ghc-compiler-ghc-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ghc-compiler-ghc-v1-
-      - name: Restore ghc-lib hsc build
+      - name: Restore ghc-lib hsc (church) build
         uses: actions/cache/restore@v4
         with:
           path: |
             rw/store-hsc
             rw/ghc-compiler/hsc
-          key: ghc-compiler-hsc-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ghc-compiler-hsc-v1-${{ hashFiles('libs/**') }}-
-      - name: Build and time full GHC compiler (hsc-compiled GHC vs GHC-compiled GHC)
+            ~/.hsc/cabal/packages
+          key: ghc-compiler-hsc-church-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ghc-compiler-hsc-church-v1-${{ hashFiles('libs/**') }}-
+      - name: Build and time full GHC compiler (hsc via church vs GHC via cabal)
         id: run_bench
         env:
           HSC_LIBDIR: ${{ github.workspace }}/libs
         run: >-
           python3 tooling/tools/realworld.py --program ghc-compiler
-          --hsc target/release/hsc --work rw --repo-root .
+          --hsc target/release/hsc --church target/release/church
+          --work rw --repo-root .
           --runs "${{ github.event.inputs.runs || '5' }}" --build-timeout 15000
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save ghc-lib GHC build
@@ -97,14 +99,15 @@ jobs:
             rw/ghc-compiler/ghc
             ~/.cabal/packages
           key: ghc-compiler-ghc-v1-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Save ghc-lib hsc build
+      - name: Save ghc-lib hsc (church) build
         if: success()
         uses: actions/cache/save@v4
         with:
           path: |
             rw/store-hsc
             rw/ghc-compiler/hsc
-          key: ghc-compiler-hsc-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+            ~/.hsc/cabal/packages
+          key: ghc-compiler-hsc-church-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Save measurements
         if: always()
         uses: actions/upload-artifact@v4

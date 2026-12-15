@@ -597,6 +597,9 @@ PROGRAMS = {
         "target": "exe:ghc-compile-bench",
         "exe": "ghc-compile-bench",
         "expect_zero_exit": True,
+        # GHC 9.12.2 bundles semaphore-compat-1.0.0; ghc-lib leaves the bound open so Hackage
+        # otherwise resolves 2.0.x whose API breaks GHC.Driver.MakeSem.
+        "constraints": ["semaphore-compat == 1.0.0"],
         "files": {
             "ghc-compile-bench.cabal": GHC_COMPILE_BENCH_CABAL,
             "Main.hs": GHC_COMPILE_BENCH_MAIN,
@@ -719,7 +722,7 @@ def locate_datadir(store, pkg_dir, sentinel_file):
     return None
 
 
-def build(name, spec, compiler, work, opt, hsc, timeout):
+def build(name, spec, compiler, work, opt, hsc, timeout, church=None):
     """Builds the program with `compiler` ("ghc" or "hsc"); answers build metadata dict."""
     src = os.path.join(work, name, compiler)
     store = os.path.join(work, "store-" + compiler)
@@ -751,10 +754,14 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
     env = dict(os.environ)
     for k in ("HSC_TIME", "HSC_TIME_TC", "HSC_PROGRESS", "HSC_DEBUG_CACHE"):
         env.pop(k, None)
+    use_church = compiler == "hsc" and bool(church)
     if compiler == "hsc":
-        shims = os.path.join(work, "shims")
-        subprocess.run([hsc, "--install-ghc-shims", shims], check=True)
-        with_compiler = os.path.join(shims, "ghc")
+        if use_church:
+            with_compiler = hsc
+        else:
+            shims = os.path.join(work, "shims")
+            subprocess.run([hsc, "--install-ghc-shims", shims], check=True)
+            with_compiler = os.path.join(shims, "ghc")
         env["HSC_NATIVE"] = "1"
     else:
         with_compiler = shutil.which("ghc") or "ghc"
@@ -764,10 +771,26 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
     if compiler == "hsc":
         build_env["HSC_TIME"] = "1"
 
-    cmd = [
-        "cabal", f"--store-dir={store}", "build", spec["target"], "-j2", "-w", with_compiler,
-        f"--ghc-options=-O{opt}", f"--enable-optimization={min(opt, 2)}",
-    ]
+    if use_church:
+        cmd = [
+            church,
+            f"--store-dir={store}",
+            "--reuse-cabal-packages=true",
+            "--hsc-backend=native",
+            "-v2",
+            "build",
+            spec["target"],
+            "-j2",
+            "-w",
+            with_compiler,
+            f"--ghc-options=-O{opt}",
+            f"--enable-optimization={min(opt, 2)}",
+        ]
+    else:
+        cmd = [
+            "cabal", f"--store-dir={store}", "build", spec["target"], "-j2", "-w", with_compiler,
+            f"--ghc-options=-O{opt}", f"--enable-optimization={min(opt, 2)}",
+        ]
     log(f"build {name} with {compiler}: {' '.join(cmd)}")
     logf = os.path.join(work, f"{name}-{compiler}-build.log")
     t = time.monotonic()
@@ -778,12 +801,26 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
         subprocess.run(["tail", "-40", logf])
         sys.exit(f"{name}: the {compiler} build failed (log {logf})")
 
-    # Never set HSC_TIME=1 on `cabal list-bin`.
-    exe = subprocess.run(
-        [
+    # Never set HSC_TIME=1 or -v2 on `list-bin`.
+    if use_church:
+        list_bin_cmd = [
+            church,
+            f"--store-dir={store}",
+            "--reuse-cabal-packages=true",
+            "--hsc-backend=native",
+            "list-bin",
+            spec["target"],
+            "-w",
+            with_compiler,
+            f"--enable-optimization={min(opt, 2)}",
+        ]
+    else:
+        list_bin_cmd = [
             "cabal", f"--store-dir={store}", "list-bin", spec["target"], "-w", with_compiler,
             f"--enable-optimization={min(opt, 2)}",
-        ],
+        ]
+    exe = subprocess.run(
+        list_bin_cmd,
         cwd=pkg_dir, env=env, capture_output=True, text=True, check=True,
     ).stdout.strip().splitlines()[-1]
 
@@ -901,6 +938,7 @@ def expand_cases(inputs, runs, extra_vars=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--hsc", required=True)
+    ap.add_argument("--church", help="optional path to church binary to drive hsc builds instead of cabal")
     ap.add_argument("--work", required=True)
     ap.add_argument("--opt", type=int, default=1, help="optimisation level for both compilers")
     ap.add_argument("--runs", type=int, default=5)
@@ -911,12 +949,13 @@ def main():
     a = ap.parse_args()
     work = os.path.abspath(a.work)
     hsc = os.path.abspath(a.hsc)
+    church = os.path.abspath(a.church) if a.church else None
     repo_root = os.path.abspath(a.repo_root)
     os.makedirs(work, exist_ok=True)
     ghc_bin = shutil.which("ghc") or "ghc"
     ghc_libdir = subprocess.check_output([ghc_bin, "--print-libdir"], text=True).strip()
 
-    results = {"opt": a.opt, "programs": {}}
+    results = {"opt": a.opt, "hsc_builder": "church" if church else "cabal", "programs": {}}
     rows = []
     failed = False
     for name in a.program or list(PROGRAMS):
@@ -936,7 +975,7 @@ def main():
 
         builds = {}
         for compiler in ("ghc", "hsc"):
-            builds[compiler] = build(name, spec, compiler, work, a.opt, hsc, a.build_timeout)
+            builds[compiler] = build(name, spec, compiler, work, a.opt, hsc, a.build_timeout, church=church)
 
         prog = {
             "build_seconds": {c: builds[c]["seconds"] for c in ("ghc", "hsc")},
@@ -998,8 +1037,9 @@ def main():
     with open(os.path.join(work, "times.json"), "w") as f:
         json.dump(results, f, indent=1)
 
+    builder_note = " (hsc built via church)" if church else ""
     lines = [
-        f"### Real-world programs (hsc against GHC, -O{a.opt})",
+        f"### Real-world programs (hsc against GHC, -O{a.opt}){builder_note}",
         "",
         "| Program | Input | GHC min ms | hsc min ms | min hsc/GHC | GHC med ms | hsc med ms | med hsc/GHC | Output |",
         "|---|---|---:|---:|---:|---:|---:|---:|---|",
@@ -1017,9 +1057,9 @@ def main():
     # Compile-time summary & phase breakdown comparing hsc vs GHC.
     lines += [
         "",
-        f"### Compile times (hsc against GHC, -O{a.opt})",
+        f"### Compile times (hsc against GHC, -O{a.opt}){builder_note}",
         "",
-        "Dependencies come from the Cabal store when cached; the target executable is rebuilt for both compilers. "
+        "Dependencies come from the store when cached; the target executable is rebuilt for both compilers. "
         "The 4 hsc phase columns break down the final executable whole-program link/optimise invocation (`hsc link`).",
         "",
         "| Program | GHC build (s) | hsc build (s) | hsc/GHC | hsc link (s) | Front-end (s) | Optimise (s) | Codegen (s) | Link/Other (s) | native-cache |",
