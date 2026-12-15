@@ -92,7 +92,7 @@ pub(super) fn raw(bytes: Word, off: i64) -> *mut u8 {
 #[inline(always)]
 fn force_fast(m: &mut Machine, k: usize) -> Option<Word> {
     let v = m.args[k];
-    if heap::is_tagged(v) {
+    if v == 0 || heap::is_tagged(v) {
         return Some(v);
     }
     if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
@@ -123,7 +123,7 @@ fn addr_result(m: &mut Machine, p: *mut u8, candidates: std::ops::Range<usize>) 
     m.heap_set(a, heap::header(kind::ADDR, 2, 0));
     m.heap_set(a + 8, base_off.0);
     m.heap_set(a + 16, base_off.1 as Word);
-    a
+    heap::tag_ptr(a, 1)
 }
 
 fn ret_int(m: &mut Machine, n: i64) -> Word {
@@ -565,7 +565,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             m.heap_set(a, heap::header(kind::ADDR, 2, 0));
             m.heap_set(a + 8, bytes);
             m.heap_set(a + 16, 0);
-            state_pair(m, a)
+            state_pair(m, heap::tag_ptr(a, 1))
         }
         "getNumberOfProcessors" => {
             let n = std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1);

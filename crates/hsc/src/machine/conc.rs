@@ -2108,7 +2108,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let r = m.alloc(2);
             m.heap_set(r, heap::header(kind::MVAR, 1, key as u32));
             m.heap_set(r + 8, 0);
-            state_pair(m, r)
+            state_pair(m, heap::tag_ptr(r, 1))
         }
         "takeMVar#" => {
             force_arg(m, 0)?;
@@ -2189,7 +2189,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let r = m.alloc(2);
             m.heap_set(r, heap::header(kind::REF, 1, 0));
             m.heap_set(r + 8, v);
-            state_pair(m, r)
+            state_pair(m, heap::tag_ptr(r, 1))
         }
         "readTVar#" | "readTVarIO#" => {
             let tv = force_arg(m, 0)?;

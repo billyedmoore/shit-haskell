@@ -42,7 +42,7 @@ pub fn double_value(m: &mut Machine, x: f64) -> Word {
     };
     m.heap_set(p, heap::header(DOUBLE, 1, 0));
     m.heap_set(p + 8, x.to_bits());
-    p
+    heap::tag_ptr(p, 1)
 }
 
 fn int(m: &mut Machine, x: i64) -> Word {
@@ -722,7 +722,7 @@ impl NumOp {
                     m.heap_set(a, heap::header(kind::ADDR, 2, 0));
                     m.heap_set(a + 8, 0);
                     m.heap_set(a + 16, bits);
-                    return state_pair_fast(m, a);
+                    return state_pair_fast(m, heap::tag_ptr(a, 1));
                 }
             }
         }
@@ -752,7 +752,7 @@ impl NumOp {
                 m.heap_set(a, heap::header(kind::ADDR, 2, 0));
                 m.heap_set(a + 8, 0);
                 m.heap_set(a + 16, bits);
-                a
+                heap::tag_ptr(a, 1)
             }
         };
         if IS_READ { state_pair_fast(m, v) } else { v }
@@ -1408,7 +1408,7 @@ impl NumOp {
             Self::RunRW => {
                 let Some(f) = force_fast(m, 0) else { return 0 };
                 let Some(r) = m.apply_nested(f, &[0]) else { return 0 };
-                if !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
+                if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
                     m.force(r).unwrap_or(0)
                 } else {
                     r
@@ -1417,7 +1417,7 @@ impl NumOp {
             Self::KeepAlive => {
                 let f = m.args[2];
                 let Some(r) = m.apply_nested(f, &[0]) else { return 0 };
-                if !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
+                if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
                     m.force(r).unwrap_or(0)
                 } else {
                     r

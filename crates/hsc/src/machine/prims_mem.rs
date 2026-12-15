@@ -14,7 +14,7 @@ pub fn state_pair(m: &mut Machine, v: Word) -> Word {
     m.heap_set(p, heap::header(kind::CON, 2, 1));
     m.heap_set(p + 8, 0);
     m.heap_set(p + 16, v);
-    p
+    heap::tag_ptr(p, 1)
 }
 
 /// `state_pair` for a value that was got by running Haskell code (or by another thread running),
@@ -28,7 +28,7 @@ pub fn state_pair_rooted(m: &mut Machine, v: Word) -> Word {
         m.heap_set(p, heap::header(kind::CON, 2, 1));
         m.heap_set(p + 8, 0);
         m.heap_set(p + 16, v);
-        return p;
+        return heap::tag_ptr(p, 1);
     }
     let slot = super::ARG_SLOTS - 1;
     m.args[slot] = v;
@@ -148,7 +148,7 @@ pub(crate) enum MemOp {
 #[inline(always)]
 fn force_fast(m: &mut Machine, k: usize) -> Option<Word> {
     let v = m.args[k];
-    if heap::is_tagged(v) {
+    if v == 0 || heap::is_tagged(v) {
         return Some(v);
     }
     if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
@@ -287,8 +287,8 @@ impl MemOp {
                 m.heap_set(r + 8, v);
                 m.heap_set(pair, heap::header(kind::CON, 2, 1));
                 m.heap_set(pair + 8, 0);
-                m.heap_set(pair + 16, r);
-                pair
+                m.heap_set(pair + 16, heap::tag_ptr(r, 1));
+                heap::tag_ptr(pair, 1)
             }
             Self::ReadMutVar => {
                 let Some(r) = force_fast(m, 0) else { return 0 };
@@ -337,7 +337,7 @@ impl MemOp {
                 for i in 0..n {
                     m.heap_set(a + 8 + 8 * i as Word, init);
                 }
-                state_pair(m, a)
+                state_pair(m, heap::tag_ptr(a, 1))
             }
             Self::ReadArray => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
@@ -359,7 +359,7 @@ impl MemOp {
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let a = m.args[0];
                 let v = m.heap_get(a, 1 + i as usize);
-                if !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+                if v != 0 && !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
                     m.force(v).unwrap_or(0)
                 } else {
                     v
@@ -428,6 +428,7 @@ impl MemOp {
                         );
                     }
                 }
+                let a = heap::tag_ptr(a, 1);
                 if matches!(self, Self::CloneArray) { a } else { state_pair(m, a) }
             }
             Self::ShrinkSmallMutableArray => {
@@ -462,7 +463,7 @@ impl MemOp {
                 m.heap_set(b, heap::header(kind::BYTES, words as u32, n as u32));
                 // SAFETY: `b` has `words` payload words after the header.
                 unsafe { std::ptr::write_bytes((b + 8) as *mut u8, 0, words * 8) };
-                state_pair(m, b)
+                state_pair(m, heap::tag_ptr(b, 1))
             }
             Self::NewPinnedByteArray => {
                 let Some(n) = int_arg_fast(m, 0) else { return 0 };
@@ -601,7 +602,7 @@ impl MemOp {
                 m.heap_set(p, heap::header(kind::ADDR, 2, 0));
                 m.heap_set(p + 8, b);
                 m.heap_set(p + 16, 0);
-                p
+                heap::tag_ptr(p, 1)
             }
             Self::NullAddr => super::prims::static_null_addr(),
             Self::PlusAddr => {
@@ -614,7 +615,7 @@ impl MemOp {
                 m.heap_set(p, heap::header(kind::ADDR, 2, 0));
                 m.heap_set(p + 8, base);
                 m.heap_set(p + 16, off as Word);
-                p
+                heap::tag_ptr(p, 1)
             }
             Self::EqAddr | Self::NeAddr | Self::LtAddr | Self::LeAddr | Self::GtAddr | Self::GeAddr | Self::MinusAddr => {
                 let (Some(_), Some(_)) = (force_fast(m, 0), force_fast(m, 1)) else { return 0 };
@@ -641,7 +642,7 @@ impl MemOp {
                 m.heap_set(p, heap::header(kind::ADDR, 2, 0));
                 m.heap_set(p + 8, 0);
                 m.heap_set(p + 16, n as Word);
-                p
+                heap::tag_ptr(p, 1)
             }
             Self::IndexWord8Array | Self::ReadWord8Array => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
@@ -914,13 +915,13 @@ impl MemOp {
                     m.heap_set(a, heap::header(kind::ADDR, 2, 0));
                     m.heap_set(a + 8, 0);
                     m.heap_set(a + 16, bits);
-                    state_pair(m, a)
+                    state_pair(m, heap::tag_ptr(a, 1))
                 } else {
                     let a = m.alloc(3);
                     m.heap_set(a, heap::header(kind::ADDR, 2, 0));
                     m.heap_set(a + 8, 0);
                     m.heap_set(a + 16, bits);
-                    a
+                    heap::tag_ptr(a, 1)
                 }
             }
             Self::WriteAddrOffAddr => {
@@ -981,7 +982,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let r = m.alloc(2);
             m.heap_set(r, heap::header(kind::REF, 1, 0));
             m.heap_set(r + 8, v);
-            state_pair(m, r)
+            state_pair(m, heap::tag_ptr(r, 1))
         }
         "readMutVar#" => {
             let Some(r) = force_arg(m, 0) else { return Some(0) };
@@ -1035,7 +1036,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             for i in 0..n {
                 m.heap_set(a + 8 + 8 * i as Word, init);
             }
-            state_pair(m, a)
+            state_pair(m, heap::tag_ptr(a, 1))
         }
         "readArray#" => {
             let (Some(_), Some(i)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
@@ -1071,7 +1072,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         // to object (the censuses) stay in step.
         "shrinkSmallMutableArray#" => {
             let (Some(_), Some(n)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
-            let a = m.args[0];
+            let a = heap::untag(m.args[0]);
             let h = m.heap_get(a, 0);
             let n = (n.max(0) as u32).min(heap::size_of(h));
             let shrunk = heap::header(heap::kind_of(h), n, heap::aux_of(h));
@@ -1114,14 +1115,14 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(p, heap::header(kind::ADDR, 2, 0));
             m.heap_set(p + 8, b);
             m.heap_set(p + 16, 0);
-            p
+            heap::tag_ptr(p, 1)
         }
         "nullAddr#" => {
             let p = m.alloc(3);
             m.heap_set(p, heap::header(kind::ADDR, 2, 0));
             m.heap_set(p + 8, 0);
             m.heap_set(p + 16, 0);
-            p
+            heap::tag_ptr(p, 1)
         }
         "plusAddr#" => {
             let (Some(_), Some(n)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
@@ -1132,7 +1133,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(p, heap::header(kind::ADDR, 2, 0));
             m.heap_set(p + 8, base);
             m.heap_set(p + 16, off as Word);
-            p
+            heap::tag_ptr(p, 1)
         }
         // Addresses compare (and subtract) as machine addresses, however they were made.
         "eqAddr#" | "minusAddr#" => {
@@ -1152,7 +1153,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(p, heap::header(kind::ADDR, 2, 0));
             m.heap_set(p + 8, 0);
             m.heap_set(p + 16, n as Word);
-            p
+            heap::tag_ptr(p, 1)
         }
         "setByteArray#" => {
             // setByteArray# arr off n c
@@ -1330,6 +1331,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 let v = m.heap_get(src, 1 + off as usize + i);
                 m.heap_write(a, 1 + i as usize, v);
             }
+            let a = heap::tag_ptr(a, 1);
             if name.starts_with("clone") && name != "cloneMutableArray#" { a } else { state_pair(m, a) }
         }
         "eqStablePtr#" => {
@@ -1358,7 +1360,7 @@ fn new_byte_array(m: &mut Machine, n: usize) -> Word {
     for i in 0..words {
         m.heap_set(b + 8 + 8 * i as Word, 0);
     }
-    b
+    heap::tag_ptr(b, 1)
 }
 
 /// The length in bytes of a byte array object.
@@ -1588,7 +1590,7 @@ fn element_access(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(a, heap::header(kind::ADDR, 2, 0));
             m.heap_set(a + 8, 0);
             m.heap_set(a + 16, bits);
-            a
+            heap::tag_ptr(a, 1)
         }
         "char8" => char_object(m, bits as u8 as char),
         "char32" => super::prims::char_code_value(m, bits as u32),

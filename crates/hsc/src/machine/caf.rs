@@ -356,8 +356,9 @@ impl Cafs {
             let h = if kind_arity > 0 { heap::header(kind::FUN, 1, kind_arity as u32) } else { heap::header(kind::THUNK, 1, 0) };
             let p = heap.try_alloc(2, h).expect("old generation allocation");
             heap.set_word(p, 1, code);
+            let tagged = if kind_arity > 0 { heap::tag_ptr(p, (kind_arity as u32).min(7) as u8) } else { p };
             // SAFETY: the globals table has a slot per global.
-            unsafe { *globals.add(g) = p };
+            unsafe { *globals.add(g) = tagged };
             self.reset += 1;
         }
     }

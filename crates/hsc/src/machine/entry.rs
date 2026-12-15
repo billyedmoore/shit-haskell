@@ -97,7 +97,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
         } else {
             heap::header(kind::THUNK, 1, 0)
         };
-        if m.heap.generational {
+        let p = if m.heap.generational {
             let p = m.heap.try_alloc(2, h).expect("old generation allocation for global");
             m.heap.set_word(p, 1, code as Word);
             p
@@ -105,6 +105,11 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
             let p = m.alloc_no_gc(2);
             m.heap_set(p, h);
             m.heap_set(p + 8, code as Word);
+            p
+        };
+        if kind_arity > 0 {
+            heap::tag_ptr(p, (kind_arity as u32).min(7) as u8)
+        } else {
             p
         }
     };
@@ -353,7 +358,7 @@ impl Machine {
     pub fn force(&mut self, p: Word) -> Option<Word> {
         let mut v = p;
         loop {
-            if heap::is_tagged(v) {
+            if v == 0 || heap::is_tagged(v) {
                 return Some(v);
             }
             let h = self.heap_get(v, 0);
@@ -386,7 +391,7 @@ impl Machine {
         if status == 0 {
             let r = self.r1;
             self.r1 = 0;
-            if !heap::is_tagged(r) && matches!(heap::kind_of(self.heap_get(r, 0)), kind::THUNK | kind::IND) {
+            if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(self.heap_get(r, 0)), kind::THUNK | kind::IND) {
                 return self.force(r);
             }
             Some(r)
@@ -599,7 +604,7 @@ pub extern "C" fn hsc_apply_slow(m: *mut Machine) -> i32 {
                     m.heap_set(pap + 16 + 8 * i as Word, v);
                 }
                 m.sp += 8 * n as Word;
-                m.r1 = pap;
+                m.r1 = heap::tag_ptr(pap, 7);
                 2
             }
         }

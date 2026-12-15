@@ -185,7 +185,10 @@ impl Program {
     #[inline(always)]
     pub fn con_tag(&self, i: u32) -> u8 {
         let idx = i as usize;
-        if idx >= self.ncons || self.con_tags.is_null() {
+        if self.con_tags.is_null() {
+            return prims::RTS_CON_TAGS.get(idx).copied().unwrap_or(1);
+        }
+        if idx >= self.ncons {
             return 1;
         }
         // SAFETY: `con_tags` points to immutable `.rodata` bytes of length `ncons`.
@@ -443,7 +446,7 @@ impl Machine {
         let p = self.alloc(2);
         let id = self.lookup_con_id("GHC.Internal.Exception.ErrorCall").unwrap_or(0);
         self.heap_set(p, heap::header(kind::CON, 0, id));
-        p
+        heap::tag_ptr(p, 1)
     }
 
     /// Whether the program has foreign exports (they are in the runtime's table of globals).
@@ -556,7 +559,10 @@ impl Machine {
         if alloc_census::on() {
             alloc_census::pinned(n);
         }
-        self.heap.alloc_pinned(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32), pinned)
+        heap::tag_ptr(
+            self.heap.alloc_pinned(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32), pinned),
+            1,
+        )
     }
 
     /// Collects the heap, with every root the machine holds.
