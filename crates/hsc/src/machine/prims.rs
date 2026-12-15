@@ -107,12 +107,19 @@ pub fn int_of(m: &Machine, p: Word) -> i64 {
 #[inline(always)]
 pub fn force_arg(m: &mut Machine, i: usize) -> Option<Word> {
     let mut v = m.args[i];
+    if heap::is_tagged(v) {
+        return Some(v);
+    }
     let mut k = heap::kind_of(m.heap_get(v, 0));
     if k.wrapping_sub(kind::THUNK) > 1 {
         return Some(v);
     }
     while k == kind::IND {
         v = m.heap_get(v, 1);
+        if heap::is_tagged(v) {
+            m.args[i] = v;
+            return Some(v);
+        }
         k = heap::kind_of(m.heap_get(v, 0));
     }
     if k == kind::THUNK {
@@ -639,7 +646,7 @@ pub fn integer_of(m: &mut Machine, p: Word) -> Option<BigInt> {
     let bp = m.force(field)?;
     let words = heap::size_of(m.heap_get(bp, 0)) as usize;
     // SAFETY: `bp` is a forced `BYTES` object with `words` 64-bit payload words.
-    let limbs = unsafe { std::slice::from_raw_parts((bp as *const u64).add(1), words) };
+    let limbs = unsafe { std::slice::from_raw_parts((heap::untag(bp) as *const u64).add(1), words) };
     Some(BigInt::from_u64_limbs(id == CON_IN, limbs))
 }
 

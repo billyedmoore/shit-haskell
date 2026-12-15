@@ -151,11 +151,11 @@ enum CmpKind {
 #[inline(always)]
 fn force_integer_arg(m: &mut Machine, k: usize) -> Option<Word> {
     let mut v = m.args[k];
-    if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+    if !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
         v = force_arg(m, k)?;
     }
     let field = m.heap_get(v, 1);
-    if matches!(heap::kind_of(m.heap_get(field, 0)), kind::THUNK | kind::IND) {
+    if !heap::is_tagged(field) && matches!(heap::kind_of(m.heap_get(field, 0)), kind::THUNK | kind::IND) {
         // Forcing the inner thunk updates it in place with an IND (and may move `v` via GC).
         let _ = m.force(field)?;
         v = m.args[k];
@@ -165,7 +165,7 @@ fn force_integer_arg(m: &mut Machine, k: usize) -> Option<Word> {
 
 #[inline(always)]
 fn follow_ind(m: &Machine, mut p: Word) -> Word {
-    while heap::kind_of(m.heap_get(p, 0)) == kind::IND {
+    while !heap::is_tagged(p) && heap::kind_of(m.heap_get(p, 0)) == kind::IND {
         p = m.heap_get(p, 1);
     }
     p
@@ -188,7 +188,7 @@ fn view_forced(m: &Machine, v: Word) -> IntView {
     let neg = id == CON_IN;
     let mut len = heap::size_of(m.heap_get(field, 0)) as usize;
     // SAFETY: `field` is a forced `BYTES` object with `len` 64-bit limb words.
-    let ptr = unsafe { (field as *const u64).add(1) };
+    let ptr = unsafe { (heap::untag(field) as *const u64).add(1) };
     while len > 0 && unsafe { *ptr.add(len - 1) } == 0 {
         len -= 1;
     }
@@ -211,7 +211,7 @@ fn view_forced(m: &Machine, v: Word) -> IntView {
 /// while the returned slice is alive.
 #[inline(always)]
 unsafe fn limbs_of<'a>(bp: Word, len: usize) -> &'a [u64] {
-    std::slice::from_raw_parts((bp as *const u64).add(1), len)
+    std::slice::from_raw_parts((heap::untag(bp) as *const u64).add(1), len)
 }
 
 #[inline(always)]
@@ -818,7 +818,7 @@ fn mul_big_by_u64(m: &mut Machine, big_arg: usize, out_neg: bool, big_len: usize
     let mut carry = 0u64;
     // SAFETY: `src_bp` has `big_len` limbs; `dst_bp` was just allocated with `1 + max_words` words.
     unsafe {
-        let src = (src_bp as *const u64).add(1);
+        let src = (heap::untag(src_bp) as *const u64).add(1);
         let dst = (dst_bp as *mut u64).add(1);
         let mut i = 0usize;
         while i + 4 <= big_len {
@@ -906,7 +906,7 @@ fn add_sub_big_u64(
     let dst_bp = m.alloc(1 + max_words);
     // SAFETY: `src_bp` has `big_len >= 1` limbs (`|big| > i64::MAX` or `|big| > 2^63`); `dst_bp` has `max_words`.
     let words = unsafe {
-        let src = (src_bp as *const u64).add(1);
+        let src = (heap::untag(src_bp) as *const u64).add(1);
         let dst = (dst_bp as *mut u64).add(1);
         if add_mag {
             let (s0, c0) = (*src).overflowing_add(k);
@@ -984,7 +984,7 @@ fn divop_big_by_small(
             let mut rem = 0u64;
             // SAFETY: `src_bp` has `a_len` limbs; no GC occurs in this loop.
             unsafe {
-                let src = (src_bp as *const u64).add(1);
+                let src = (heap::untag(src_bp) as *const u64).add(1);
                 for i in (0..a_len).rev() {
                     let (_, ri) = div_rem_u128_by_u64(rem, *src.add(i), d);
                     rem = ri;
@@ -1008,7 +1008,7 @@ fn divop_big_by_small(
             let mut rem = 0u64;
             // SAFETY: `src_bp` has `a_len` limbs; `dst_bp` has `1 + a_len` words.
             let mut words = unsafe {
-                let src = (src_bp as *const u64).add(1);
+                let src = (heap::untag(src_bp) as *const u64).add(1);
                 let dst = (dst_bp as *mut u64).add(1);
                 for i in (0..a_len).rev() {
                     let (qi, ri) = div_rem_u128_by_u64(rem, *src.add(i), d);
@@ -1362,7 +1362,7 @@ fn quotrem_big_by_small(
     let mut rem = 0u64;
     // SAFETY: `src_bp` has `a_len` limbs; `dst_bp` has `1 + a_len` words.
     let mut words = unsafe {
-        let src = (src_bp as *const u64).add(1);
+        let src = (heap::untag(src_bp) as *const u64).add(1);
         let dst = (dst_bp as *mut u64).add(1);
         for i in (0..a_len).rev() {
             let (qi, ri) = div_rem_u128_by_u64(rem, *src.add(i), d);

@@ -42,7 +42,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             0
         }
         "reallyUnsafePtrEquality#" | "reallyUnsafePtrEquality" | "unsafePtrEquality#" => {
-            let same = m.args[0] == m.args[1];
+            let same = heap::untag(m.args[0]) == heap::untag(m.args[1]);
             int_value(m, same as i64)
         }
         "noDuplicate#" | "touch#" | "realWorld#" | "proxy#" | "void#" | "labelThread#" => {

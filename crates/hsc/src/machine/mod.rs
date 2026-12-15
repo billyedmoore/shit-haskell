@@ -166,6 +166,7 @@ pub(super) enum PrimDispatch {
 pub struct Program {
     pub nglobals: usize,
     pub con_names: *const [u32; 2],
+    pub con_tags: *const u8,
     pub ncons: usize,
     pub prim_names: *const [u32; 2],
     pub nprims: usize,
@@ -179,6 +180,16 @@ impl Program {
         }
         // SAFETY: `con_names` points to immutable `.rodata` entries emitted by codegen.
         unsafe { entry::name_at(self.con_names, i) }
+    }
+
+    #[inline(always)]
+    pub fn con_tag(&self, i: u32) -> u8 {
+        let idx = i as usize;
+        if idx >= self.ncons || self.con_tags.is_null() {
+            return 1;
+        }
+        // SAFETY: `con_tags` points to immutable `.rodata` bytes of length `ncons`.
+        unsafe { *self.con_tags.add(idx) }
     }
 
     #[inline]
@@ -357,6 +368,7 @@ impl Machine {
 
     /// Records object `obj` in the remembered set (it may hold pointers into the nursery).
     pub fn remember(&mut self, obj: Word) {
+        let obj = heap::untag(obj);
         let n = self.rem_count();
         if self.rem_buf[n - 1] == obj {
             return;
@@ -372,6 +384,7 @@ impl Machine {
     /// Writes pointer field `i` of object `obj`, which may be an old object (a mutation, not
     /// the initialisation of a new object): the write barrier remembers it when `v` is young.
     pub fn heap_write(&mut self, obj: Word, i: usize, v: Word) {
+        let obj = heap::untag(obj);
         // SAFETY: callers pass live objects and a field index within them.
         unsafe { *((obj as *mut Word).add(i)) = v };
         if obj.wrapping_sub(self.nursery_lo) >= self.nursery_len
@@ -384,13 +397,13 @@ impl Machine {
     /// Writes a heap word at an address.
     pub fn heap_set(&mut self, p: Word, v: Word) {
         // SAFETY: callers pass addresses of objects in the current heap space.
-        unsafe { *(p as *mut Word) = v }
+        unsafe { *(heap::untag(p) as *mut Word) = v }
     }
 
     /// Reads word `i` of the object at `p` (word 0 is its header).
     pub fn heap_get(&self, p: Word, i: usize) -> Word {
         // SAFETY: callers pass addresses of objects in the current heap space.
-        unsafe { *((p as *const Word).add(i)) }
+        unsafe { *((heap::untag(p) as *const Word).add(i)) }
     }
 
     /// Reads a stack word at an address.
@@ -813,7 +826,7 @@ impl Machine {
             self.heap.for_each_old(|p, h| {
                 let (first, count) = heap::pointer_fields(h);
                 for f in first..first + count {
-                    let v = self.heap_get(p, f);
+                    let v = heap::untag(self.heap_get(p, f));
                     if self.heap.contains(v) {
                         parent.entry(v).or_insert(p);
                     }
@@ -1259,7 +1272,7 @@ mod alloc_census {
                 kind::CON => heap::aux_of(h) as u64,
                 // A partial application, by its function's code.
                 kind::PAP => {
-                    let f = unsafe { *((p + 8) as *const Word) };
+                    let f = heap::untag(unsafe { *((p + 8) as *const Word) });
                     let fh = unsafe { *(f as *const Word) };
                     if heap::kind_of(fh) == kind::FUN {
                         unsafe { *((f + 8) as *const Word) }

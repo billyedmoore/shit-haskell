@@ -299,10 +299,32 @@ pub struct NumericParams {
     /// Constructor strict-field flags (`extract_strict_cons`), populated before `reachable` drops
     /// constructor wrappers.
     pub strict_cons: HashMap<String, Vec<bool>>,
+    /// Per-constructor dynamic pointer tag `(tag_1based_capped_7, total_cons_in_tycon)` built from
+    /// `tc::env::Env.tycons`.
+    pub con_tags: HashMap<String, (u8, u32)>,
 }
 pub const NUM_INT: u8 = 1;
 pub const NUM_CHAR: u8 = 2;
 pub const NUM_DOUBLE: u8 = 3;
+
+/// Default `(tag, total_cons)` for well-known RTS constructors when `con_tags` is absent (e.g.
+/// synthetic Core-only unit tests). Returns `(1, u32::MAX)` for unknown constructors so dispatch
+/// falls back to full `con_id` checks.
+#[inline]
+pub fn default_con_tag(name: &str) -> (u8, u32) {
+    match name {
+        "Builtin.()" | "Builtin.(,)" | "Builtin.(,,)" | "GHC.Internal.Exception.ErrorCall"
+        | "GHC.Internal.Real.:%" => (1, 1),
+        "Builtin.[]" | "GHC.Types.False" | "GHC.Internal.Maybe.Nothing"
+        | "Data.Maybe.Nothing" => (1, 2),
+        "Builtin.:" | "GHC.Types.True" | "GHC.Internal.Maybe.Just"
+        | "Data.Maybe.Just" => (2, 2),
+        "GHC.Num.Integer.IS" | "GHC.Types.LT" => (1, 3),
+        "GHC.Num.Integer.IP" | "GHC.Types.EQ" => (2, 3),
+        "GHC.Num.Integer.IN" | "GHC.Types.GT" => (3, 3),
+        _ => (1, u32::MAX),
+    }
+}
 
 /// Physical heap layout for a data constructor whose strict primitive fields (`Int`/`Word`/`Char`/`Double`)
 /// are stored unboxed as trailing raw words after its boxed pointer fields.
@@ -3175,6 +3197,8 @@ pub struct SProgram {
     pub index: HashMap<String, u32>,
     /// Number of trailing unboxed raw words in constructors with unboxed strict primitive fields.
     pub con_raw: HashMap<String, u32>,
+    /// Per-constructor 3-bit dynamic pointer tag `(tag_1based_capped_7, total_cons_in_tycon)`.
+    pub con_tags: HashMap<String, (u8, u32)>,
 }
 
 /// The lowering state of one closure body being built.
@@ -3893,7 +3917,7 @@ impl Lowering {
                 SGlobal { name: b.name.clone(), closure, worker }
             })
             .collect();
-        SProgram { globals, index, con_raw }
+        SProgram { globals, index, con_raw, con_tags: numeric.con_tags.clone() }
     }
 
     /// The closure of a top-level or delayed expression: a lambda's parameters, or a thunk.
@@ -7871,6 +7895,7 @@ mod raw_slot_tests {
             results: HashMap::default(),
             monomorphic_ret: ["Test.eval".to_string()].into_iter().collect(),
             strict_cons: HashMap::default(),
+            con_tags: HashMap::default(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, raw) = prog.globals[0].worker.as_ref().expect("Test.eval should get PairRet worker");
@@ -7960,6 +7985,7 @@ mod raw_slot_tests {
             results: HashMap::default(),
             monomorphic_ret: crate::fx::FxHashSet::default(),
             strict_cons: [("Test.P".to_string(), vec![true, true])].into_iter().collect(),
+            con_tags: HashMap::default(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, _raw) = prog.globals[0].worker.as_ref().expect("Test.go should get raw Double PairRet worker");
@@ -8016,6 +8042,7 @@ mod raw_slot_tests {
             results: HashMap::default(),
             monomorphic_ret: crate::fx::FxHashSet::default(),
             strict_cons: [("Test.Iter".to_string(), vec![true, true])].into_iter().collect(),
+            con_tags: HashMap::default(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, _) = prog.globals[0].worker.as_ref().expect("Test.iter should get PairRet worker");
@@ -8052,6 +8079,7 @@ mod raw_slot_tests {
             results: HashMap::default(),
             monomorphic_ret: crate::fx::FxHashSet::default(),
             strict_cons: [("Test.Iter".to_string(), vec![true, true])].into_iter().collect(),
+            con_tags: HashMap::default(),
         };
         let prog = Lowering::program(&binds, &numeric);
         fn has_con(e: &SExpr, target: &str) -> bool {

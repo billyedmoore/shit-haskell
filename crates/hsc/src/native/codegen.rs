@@ -250,6 +250,8 @@ pub struct Gen {
     con_names: Vec<String>,
     /// Number of trailing unboxed raw words for constructors with unboxed strict primitive fields.
     con_raw: HashMap<String, u32>,
+    /// Per-constructor 3-bit dynamic pointer tag `(tag_1based_capped_7, total_cons_in_tycon)`.
+    con_tags: HashMap<String, (u8, u32)>,
     prim_ids: HashMap<String, u32>,
     prim_names: Vec<String>,
     /// Entry labels, fixed arities, `uses_closure`, and optional register-arg entry label in global order.
@@ -808,6 +810,7 @@ impl Gen {
             con_ids: HashMap::default(),
             con_names: Vec::new(),
             con_raw: HashMap::default(),
+            con_tags: HashMap::default(),
             prim_ids: HashMap::default(),
             prim_names: Vec::new(),
             known_globals: Vec::new(),
@@ -1329,6 +1332,7 @@ impl Gen {
     pub fn program(prog: &SProgram) -> String {
         let mut g = Gen::new();
         g.con_raw = prog.con_raw.clone();
+        g.con_tags = prog.con_tags.clone();
         g.out.reserve((prog.globals.len() * 1024).max(65536));
         for c in super::RTS_CONS {
             g.con_id(c);
@@ -1554,6 +1558,11 @@ impl Gen {
                 let _ = writeln!(g.out, "    .ascii \"{}\"", escape(n));
             }
         }
+        g.out.push_str("hsc_con_tags:\n");
+        for chunk in cons.chunks(32) {
+            let row: Vec<String> = chunk.iter().map(|n| g.con_tag(n).to_string()).collect();
+            let _ = writeln!(g.out, "    .byte {}", row.join(", "));
+        }
         let prims = std::mem::take(&mut g.prim_names);
         g.out.push_str("    .p2align 2\nhsc_prim_names:\n");
         let mut off = prims.len() * 8;
@@ -1681,7 +1690,7 @@ impl Gen {
         // The table the runtime reads (`machine::entry::NativeTable`).
         let _ = writeln!(
             g.out,
-            "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}, hsc_caf_pool, hsc_caf_sets, {}, hsc_caf_body, hsc_caf_rets, {}, hsc_caf_coll, hsc_code_end, 0",
+            "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}, hsc_caf_pool, hsc_caf_sets, {}, hsc_caf_body, hsc_caf_rets, {}, hsc_caf_coll, hsc_code_end, 0, hsc_con_tags",
             prog.globals.len(),
             cons.len(),
             prims.len(),
@@ -10487,6 +10496,27 @@ impl Gen {
         self.con_raw.get(name).copied().unwrap_or(0) as usize
     }
 
+    #[inline]
+    fn con_tag_info(&self, name: &str) -> (u8, u32) {
+        self.con_tags
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| super::stg::default_con_tag(name))
+    }
+
+    #[inline]
+    fn con_tag(&self, name: &str) -> u8 {
+        self.con_tag_info(name).0
+    }
+
+    /// True when the constructor's 3-bit pointer tag uniquely identifies it within its ADT
+    /// (i.e. tag is 1..=6, or tag == 7 and the ADT has at most 7 constructors).
+    #[inline]
+    fn con_tag_is_unique(&self, name: &str) -> bool {
+        let (tag, total) = self.con_tag_info(name);
+        total != u32::MAX && (tag < 7 || total <= 7)
+    }
+
     fn static_con(&mut self, id: u32, fields: Vec<String>) -> String {
         self.static_con_with_raw(id, 0, fields)
     }
@@ -14339,6 +14369,7 @@ pub(crate) fn gen_unit(
     g.unit_tag = tag.to_string();
     g.unit_global_names = info.global_names.clone();
     g.con_raw = prog.con_raw.clone();
+    g.con_tags = prog.con_tags.clone();
     g.known_globals = info.known_globals.clone();
     g.global_error_arity = info.global_error_arity.clone();
     g.nullary_globals = info.nullary_globals.clone();
@@ -14619,6 +14650,20 @@ pub(crate) fn gen_glue(
             let _ = writeln!(out, "    .ascii \"{}\"", escape(n));
         }
     }
+    out.push_str("hsc_con_tags:\n");
+    for chunk in cons.chunks(32) {
+        let row: Vec<String> = chunk
+            .iter()
+            .map(|n| {
+                prog.con_tags
+                    .get(n)
+                    .map(|&(t, _)| t)
+                    .unwrap_or_else(|| super::stg::default_con_tag(n).0)
+                    .to_string()
+            })
+            .collect();
+        let _ = writeln!(out, "    .byte {}", row.join(", "));
+    }
 
     out.push_str("    .p2align 2\nhsc_prim_names:\n");
     let mut off = prims.len() * 8;
@@ -14772,7 +14817,7 @@ pub(crate) fn gen_glue(
     out.push_str("    .section .data.rel.ro,\"aw\",@progbits\n    .p2align 3\n");
     let _ = writeln!(
         out,
-        "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}, hsc_caf_pool, hsc_caf_sets, {}, hsc_caf_body, hsc_caf_rets, {}, hsc_caf_coll, hsc_code_end, hsc_global_slots",
+        "    .globl hsc_table\nhsc_table:\n    .quad hsc_globals, {}, hsc_con_names, {}, hsc_prim_names, {}, {}, hsc_body_table, {}, hsc_rts_globals, {}, hsc_selectors, {}, hsc_caf_pool, hsc_caf_sets, {}, hsc_caf_body, hsc_caf_rets, {}, hsc_caf_coll, hsc_code_end, hsc_global_slots, hsc_con_tags",
         prog.globals.len(),
         cons.len(),
         prims.len(),
@@ -15310,12 +15355,15 @@ hsc_raise_pending:
 
 # The write barrier's slow path: old object %rax was given pointer %rcx; it is remembered when
 # %rcx is in the nursery. Every register is preserved (the flags are not).
+# Note: %rax may carry a low 3-bit pointer tag; the remembered set stores untagged addresses.
 hsc_wb_slow:
+    pushq %rax
     pushq %rdx
     movq %rcx, %rdx
     subq 200(%rbx), %rdx
     cmpq 208(%rbx), %rdx
     jae .Lrem_same
+    andq $-8, %rax
     movq 216(%rbx), %rdx
     cmpq -8(%rdx), %rax
     je .Lrem_same
@@ -15326,10 +15374,10 @@ hsc_wb_slow:
     movq %rdx, 216(%rbx)
 .Lrem_same:
     popq %rdx
+    popq %rax
     ret
 .Lrem_full:
     popq %rdx
-    pushq %rax
     pushq %rcx
     pushq %rdx
     pushq %rsi
@@ -15602,7 +15650,7 @@ mod known_global_call_tests {
             SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_pair: None, uses_closure: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
         ];
         let index = [("Main.main".to_string(), 0), ("Test.other".to_string(), 1)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
         let table = asm.split_once("hsc_globals:\n").unwrap().1;
         for row in table.lines().take(2) {
             let label = row.rsplit_once(',').unwrap().1.split_whitespace().next().unwrap();
@@ -15651,7 +15699,7 @@ mod known_global_call_tests {
             worker: Some((worker_closure, vec![true, true])),
         }];
         let index = [("Test.swap".to_string(), 0)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
         // Swaps %rsi and %rdi via %rax and jumps directly to .Lloop without stack ops.
         assert!(asm.contains("movq %rdi, %rax\n    movq %rsi, %rdi\n    movq %rax, %rsi\n"), "{asm}");
         assert!(asm.contains("jmp .Lloop"), "{asm}");
@@ -15691,7 +15739,7 @@ mod known_global_call_tests {
             worker: Some((worker_closure, vec![true])),
         }];
         let index = [("Test.unused_worker".to_string(), 0)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
         assert!(!asm.contains("999"), "unreferenced worker body should not be emitted:\n{asm}");
     }
 
@@ -15937,7 +15985,7 @@ mod sprint6_codegen_tests {
             .enumerate()
             .map(|(i, g)| (g.name.clone(), i as u32))
             .collect();
-        SProgram { globals, index, con_raw: HashMap::default() }
+        SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() }
     }
 
     #[test]

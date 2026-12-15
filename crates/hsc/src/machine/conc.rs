@@ -1528,6 +1528,7 @@ fn key_of(m: &Machine, mv: Word) -> u64 {
 /// Takes the contents of a full `MVar` `mv`; the first thread waiting to put, if any, puts.
 #[inline(always)]
 fn take_full_mv(m: &mut Machine, mv: Word, key: u64) -> Word {
+    let mv = heap::untag(mv);
     let v = m.heap_get(mv, 1);
     m.heap_set(mv + 8, 0);
     if m.conc.front_kind(key) == WAIT_PUTTER {

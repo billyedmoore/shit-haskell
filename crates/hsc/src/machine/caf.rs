@@ -51,7 +51,7 @@ extern "C" fn caf_poisoned(m: *mut super::Machine, obj: Word) -> ! {
     // SAFETY: the code is entered with the machine record in %rbx.
     let m = unsafe { &*m };
     // SAFETY: a slot per global.
-    let g = (0..m.prog.nglobals).find(|&g| unsafe { *m.globals.add(g) } == obj);
+    let g = (0..m.prog.nglobals).find(|&g| heap::untag(unsafe { *m.globals.add(g) }) == heap::untag(obj));
     let name = g.map_or_else(|| "?".to_string(), |g| m.body_name(m.cafs.global_code(g)));
     eprintln!("hsc: global {name} was reset by the collector but is still used");
     std::process::abort();
