@@ -229,7 +229,7 @@ import qualified Data.ByteString as BS
 import Data.Char (ord)
 import Data.Word (Word64)
 import Numeric (showHex)
-import System.Directory (getTemporaryDirectory, removeFile)
+import System.Directory (doesFileExist, getTemporaryDirectory, removeFile)
 import System.Environment (getArgs)
 import System.Exit (die)
 import System.IO (hClose, openTempFile)
@@ -249,18 +249,60 @@ import GHC
   , runGhc
   , setSessionDynFlags
   , setTargets
+  , setTopSessionDynFlags
   )
 import GHC.Core (CoreBind)
 import GHC.Core.Opt.Pipeline (core2core)
 import GHC.Core.Ppr (pprCoreBindings)
 import GHC.Core.Stats (CoreStats (..), coreBindsStats)
+import qualified GHC.Data.ShortText as ST
 import GHC.Driver.Backend (ncgBackend, noBackend)
-import GHC.Driver.Env (hscSetFlags)
+import GHC.Driver.Env (HscEnv (..), hscSetFlags, hsc_units)
 import GHC.Driver.Main (hscDesugar, hscGenHardCode, hscParse, hscTidy, hscTypecheckRename)
-import GHC.Driver.Session (updOptLevel)
+import GHC.Driver.Monad (modifySession)
+import GHC.Driver.Session (targetPlatform, updOptLevel, updatePlatformConstants)
+import GHC.Platform (PlatformConstants, platform_constants)
+import GHC.Platform.Constants (parseConstantsHeader)
 import GHC.Types.SrcLoc (noLoc)
+import GHC.Unit.Env (HomeUnitEnv (..), UnitEnv (..), ue_updateHomeUnitEnv)
 import GHC.Unit.Module.ModGuts (CgGuts (..))
+import GHC.Unit.State (lookupUnitId, unitIncludeDirs)
+import GHC.Unit.Types (rtsUnitId)
 import GHC.Utils.Outputable (SDocContext (..), defaultSDocContext, renderWithContext)
+
+-- ghc-lib-parser renames DerivedConstants.h -> GhclibDerivedConstants.h in
+-- GHC.Platform.lookupPlatformConstants, so initUnits leaves platform_constants
+-- as Nothing against a real GHC libdir; parse the RTS DerivedConstants.h here.
+findDerivedConstants :: [FilePath] -> IO (Maybe PlatformConstants)
+findDerivedConstants [] = pure Nothing
+findDerivedConstants (d : ds) = do
+  let p = d ++ "/DerivedConstants.h"
+  exists <- doesFileExist p
+  if exists
+    then Just <$> parseConstantsHeader p
+    else findDerivedConstants ds
+
+ensurePlatformConstants :: Ghc ()
+ensurePlatformConstants = do
+  hsc_env <- getSession
+  let dflags = hsc_dflags hsc_env
+  case platform_constants (targetPlatform dflags) of
+    Just _ -> pure ()
+    Nothing -> do
+      let dirs = case lookupUnitId (hsc_units hsc_env) rtsUnitId of
+            Just info -> map ST.unpack (unitIncludeDirs info)
+            Nothing   -> []
+      mc <- liftIO $ findDerivedConstants dirs
+      case mc of
+        Nothing -> liftIO $ die "DerivedConstants.h not found in RTS include-dirs"
+        Just pc -> do
+          dflags' <- liftIO $ updatePlatformConstants dflags (Just pc)
+          let uid = homeUnitId_ dflags'
+              ue0 = hsc_unit_env hsc_env
+              ue1 = ue_updateHomeUnitEnv (\\hue -> hue { homeUnitEnv_dflags = dflags' }) uid ue0
+              ue2 = ue1 { ue_platform = targetPlatform dflags' }
+          modifySession (\\h -> h { hsc_unit_env = ue2 })
+          setTopSessionDynFlags dflags'
 
 removeIfExists :: FilePath -> IO ()
 removeIfExists p = catch (removeFile p) (\\e -> let _ = e :: IOException in pure ())
@@ -352,6 +394,7 @@ main = do
           , ghcLink = NoLink
           }
     _ <- setSessionDynFlags dflags2
+    ensurePlatformConstants
     let loop 0 !m !b !t !c !by !h = pure (m, b, t, c, by, h)
         loop !k !m !b !t !c !by !h = do
           (!m1, !b1, !t1, !c1, !by1, !h1) <- runFiles doAsm tmpDir paths
