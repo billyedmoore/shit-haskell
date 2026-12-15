@@ -4264,7 +4264,12 @@ impl Lowering {
                     Core::Case(..) => {
                         let tag = self.next_join;
                         self.next_join += 1;
-                        let join = con_join_point(scrut, binder, alts, &self.unboxed_cons, tag)
+                        let enclosing: Vec<String> = self
+                            .bodies
+                            .iter()
+                            .flat_map(|b| b.locals.keys().cloned())
+                            .collect();
+                        let join = con_join_point(scrut, binder, alts, &self.unboxed_cons, &enclosing, tag)
                             .unwrap_or_else(|| join_point(scrut, binder, alts));
                         return self.strict(&join);
                     }
@@ -5336,6 +5341,7 @@ fn con_join_point(
     binder: &str,
     alts: &[Alt],
     unboxed_cons: &UnboxedCons,
+    enclosing_locals: &[String],
     tag: u32,
 ) -> Option<Core> {
     if std::env::var_os("HSC_NO_CON_JOIN").is_some() || alts_free_mention(alts, binder) {
@@ -5372,6 +5378,11 @@ fn con_join_point(
         def
     }
 
+    fn match_nullary_con(con: &str, alts: &[Alt]) -> Option<usize> {
+        alts.iter()
+            .position(|a| matches!(a, Alt::Con(c, vars, _) if c == con && vars.is_empty()))
+    }
+
     fn is_bottom_leaf(e: &Core) -> bool {
         match e {
             Core::Fail(_) => true,
@@ -5387,6 +5398,7 @@ fn con_join_point(
     fn analyze(
         e: &Core,
         alts: &[Alt],
+        shadowed: &mut Vec<String>,
         alt_uses: &mut [usize],
         con_leaves: &mut usize,
         fallback_uses: &mut usize,
@@ -5395,21 +5407,41 @@ fn con_join_point(
             return true;
         }
         match e {
-            Core::Case(_, _, inner_alts) => inner_alts.iter().all(|a| {
-                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
-                analyze(b, alts, alt_uses, con_leaves, fallback_uses)
-            }),
+            Core::Case(_, b, inner_alts) => {
+                let saved = shadowed.len();
+                shadowed.push(b.clone());
+                let ok = inner_alts.iter().all(|a| match a {
+                    Alt::Con(_, vs, body) => {
+                        let s2 = shadowed.len();
+                        shadowed.extend(vs.iter().cloned());
+                        let r = analyze(body, alts, shadowed, alt_uses, con_leaves, fallback_uses);
+                        shadowed.truncate(s2);
+                        r
+                    }
+                    Alt::Lit(_, body) | Alt::Default(body) => {
+                        analyze(body, alts, shadowed, alt_uses, con_leaves, fallback_uses)
+                    }
+                });
+                shadowed.truncate(saved);
+                ok
+            }
             Core::Let(bs, body) => {
                 if is_join(bs, body) {
                     return false;
                 }
-                analyze(body, alts, alt_uses, con_leaves, fallback_uses)
+                let saved = shadowed.len();
+                for (x, _) in bs {
+                    shadowed.push(x.clone());
+                }
+                let ok = analyze(body, alts, shadowed, alt_uses, con_leaves, fallback_uses);
+                shadowed.truncate(saved);
+                ok
             }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                analyze(&args[1], alts, alt_uses, con_leaves, fallback_uses)
+                analyze(&args[1], alts, shadowed, alt_uses, con_leaves, fallback_uses)
             }
             Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-                analyze(&args[0], alts, alt_uses, con_leaves, fallback_uses)
+                analyze(&args[0], alts, shadowed, alt_uses, con_leaves, fallback_uses)
             }
             Core::Con(con, args) => {
                 if let Some((idx, is_con)) = match_alt(con, args.len(), alts) {
@@ -5417,6 +5449,15 @@ fn con_join_point(
                     if is_con {
                         *con_leaves += 1;
                     }
+                } else {
+                    *fallback_uses += 1;
+                }
+                true
+            }
+            Core::Var(con) if !shadowed.iter().any(|s| s == con) => {
+                if let Some(idx) = match_nullary_con(con, alts) {
+                    alt_uses[idx] += 1;
+                    *con_leaves += 1;
                 } else {
                     *fallback_uses += 1;
                 }
@@ -5432,20 +5473,49 @@ fn con_join_point(
     let mut alt_uses = vec![0usize; alts.len()];
     let mut con_leaves = 0usize;
     let mut fallback_uses = 0usize;
-    if !analyze(scrut, alts, &mut alt_uses, &mut con_leaves, &mut fallback_uses) || con_leaves == 0 {
+    let mut shadowed_analyze = enclosing_locals.to_vec();
+    if !analyze(scrut, alts, &mut shadowed_analyze, &mut alt_uses, &mut con_leaves, &mut fallback_uses) || con_leaves == 0 {
         return None;
     }
 
+    fn is_head_strict_in(e: &Core, x: &str) -> bool {
+        match e {
+            Core::Var(v) => v == x,
+            Core::Case(s, _, _) => is_head_strict_in(s, x),
+            Core::Let(bs, body) => !bs.iter().any(|(b, _)| b == x) && is_head_strict_in(body, x),
+            Core::Prim(p, args) if p == "seq" && args.len() == 2 => is_head_strict_in(&args[0], x),
+            Core::Prim(p, args)
+                if !args.is_empty()
+                    && matches!(
+                        p.as_str(),
+                        "+#" | "-#" | "*#" | "quotInt#" | "remInt#" | "andI#" | "orI#" | "xorI#"
+                            | "notI#" | "negateInt#" | "==#" | "/=#" | "<#" | "<=#" | ">#" | ">=#"
+                            | "uncheckedIShiftL#" | "uncheckedIShiftRA#" | "uncheckedIShiftRL#"
+                            | "tagToEnum#" | "eqChar#" | "neChar#" | "ltChar#" | "leChar#" | "gtChar#"
+                            | "geChar#" | "ord#" | "chr#" | "plusWord#" | "minusWord#" | "timesWord#"
+                            | "and#" | "or#" | "xor#" | "eqWord#" | "neWord#" | "ltWord#" | "leWord#"
+                            | "gtWord#" | "geWord#" | "int2Word#" | "word2Int#" | "+##" | "-##" | "*##"
+                            | "/##" | "==##" | "/=##" | "<##" | "<=##" | ">##" | ">=##"
+                    ) =>
+            {
+                is_head_strict_in(&args[0], x)
+            }
+            _ => false,
+        }
+    }
+
     let mut used_cols: Vec<Vec<usize>> = Vec::with_capacity(alts.len());
+    let mut strict_cols: Vec<Option<usize>> = Vec::with_capacity(alts.len());
     let mut j_names: Vec<Option<String>> = Vec::with_capacity(alts.len());
     for (i, a) in alts.iter().enumerate() {
         let active = alt_uses[i] > 0 || fallback_uses > 0;
         if !active {
             used_cols.push(Vec::new());
+            strict_cols.push(None);
             j_names.push(None);
             continue;
         }
-        let cols = match a {
+        let (cols, head_strict) = match a {
             Alt::Con(_, vars, rhs) => {
                 let cs: Vec<usize> = vars
                     .iter()
@@ -5457,15 +5527,17 @@ fn con_join_point(
                 if cs.len() > 8 {
                     return None;
                 }
-                cs
+                let hs = cs.iter().copied().find(|&k| is_head_strict_in(rhs, &vars[k]));
+                (cs, hs)
             }
-            Alt::Lit(_, _) | Alt::Default(_) => Vec::new(),
+            Alt::Lit(_, _) | Alt::Default(_) => (Vec::new(), None),
         };
         let jn = format!("{binder}%cj{tag}_{i}");
         if mentions(scrut, &jn) || alts_mention(alts, &jn) {
             return None;
         }
         used_cols.push(cols);
+        strict_cols.push(head_strict);
         j_names.push(Some(jn));
     }
 
@@ -5484,7 +5556,9 @@ fn con_join_point(
     fn rewrite(
         e: &Core,
         alts: &[Alt],
+        shadowed: &mut Vec<String>,
         used_cols: &[Vec<usize>],
+        strict_cols: &[Option<usize>],
         j_names: &[Option<String>],
         j_fb: &str,
         binder: &str,
@@ -5496,29 +5570,77 @@ fn con_join_point(
             return e.clone();
         }
         match e {
-            Core::Let(bs, body) => Core::Let(
-                bs.clone(),
-                Box::new(rewrite(body, alts, used_cols, j_names, j_fb, binder, tag, unboxed_cons, leaf_id)),
-            ),
-            Core::Case(s, b, inner_alts) => Core::Case(
-                s.clone(),
-                b.clone(),
-                inner_alts
+            Core::Let(bs, body) => {
+                let saved = shadowed.len();
+                for (x, _) in bs {
+                    shadowed.push(x.clone());
+                }
+                let out = Core::Let(
+                    bs.clone(),
+                    Box::new(rewrite(
+                        body,
+                        alts,
+                        shadowed,
+                        used_cols,
+                        strict_cols,
+                        j_names,
+                        j_fb,
+                        binder,
+                        tag,
+                        unboxed_cons,
+                        leaf_id,
+                    )),
+                );
+                shadowed.truncate(saved);
+                out
+            }
+            Core::Case(s, b, inner_alts) => {
+                let saved = shadowed.len();
+                shadowed.push(b.clone());
+                let new_alts = inner_alts
                     .iter()
                     .map(|a| match a {
-                        Alt::Con(c, vs, body) => Alt::Con(
-                            c.clone(),
-                            vs.clone(),
-                            rewrite(body, alts, used_cols, j_names, j_fb, binder, tag, unboxed_cons, leaf_id),
-                        ),
+                        Alt::Con(c, vs, body) => {
+                            let s2 = shadowed.len();
+                            shadowed.extend(vs.iter().cloned());
+                            let nb = rewrite(
+                                body,
+                                alts,
+                                shadowed,
+                                used_cols,
+                                strict_cols,
+                                j_names,
+                                j_fb,
+                                binder,
+                                tag,
+                                unboxed_cons,
+                                leaf_id,
+                            );
+                            shadowed.truncate(s2);
+                            Alt::Con(c.clone(), vs.clone(), nb)
+                        }
                         Alt::Lit(l, body) => Alt::Lit(
                             l.clone(),
-                            rewrite(body, alts, used_cols, j_names, j_fb, binder, tag, unboxed_cons, leaf_id),
+                            rewrite(
+                                body,
+                                alts,
+                                shadowed,
+                                used_cols,
+                                strict_cols,
+                                j_names,
+                                j_fb,
+                                binder,
+                                tag,
+                                unboxed_cons,
+                                leaf_id,
+                            ),
                         ),
                         Alt::Default(body) => Alt::Default(rewrite(
                             body,
                             alts,
+                            shadowed,
                             used_cols,
+                            strict_cols,
                             j_names,
                             j_fb,
                             binder,
@@ -5527,18 +5649,42 @@ fn con_join_point(
                             leaf_id,
                         )),
                     })
-                    .collect(),
-            ),
+                    .collect();
+                shadowed.truncate(saved);
+                Core::Case(s.clone(), b.clone(), new_alts)
+            }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => Core::Prim(
                 p.clone(),
                 vec![
                     args[0].clone(),
-                    rewrite(&args[1], alts, used_cols, j_names, j_fb, binder, tag, unboxed_cons, leaf_id),
+                    rewrite(
+                        &args[1],
+                        alts,
+                        shadowed,
+                        used_cols,
+                        strict_cols,
+                        j_names,
+                        j_fb,
+                        binder,
+                        tag,
+                        unboxed_cons,
+                        leaf_id,
+                    ),
                 ],
             ),
-            Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-                rewrite(&args[0], alts, used_cols, j_names, j_fb, binder, tag, unboxed_cons, leaf_id)
-            }
+            Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => rewrite(
+                &args[0],
+                alts,
+                shadowed,
+                used_cols,
+                strict_cols,
+                j_names,
+                j_fb,
+                binder,
+                tag,
+                unboxed_cons,
+                leaf_id,
+            ),
             Core::Con(con, args) => {
                 if let Some((idx, _)) = match_alt(con, args.len(), alts) {
                     let lid = *leaf_id;
@@ -5547,14 +5693,21 @@ fn con_join_point(
                     let cols = &used_cols[idx];
                     let layout = unboxed_cons.get(con).filter(|l| l.arity == args.len());
                     let mut evals: Vec<(String, Core)> = Vec::new();
+                    let mut head_strict_eval: Option<(String, Core)> = None;
                     let mut jump_args: Vec<Option<Core>> = vec![None; cols.len()];
                     for (k, arg) in args.iter().enumerate() {
                         let strict_raw = layout.is_some_and(|l| l.field_kinds[k] != 0);
                         let is_lit = matches!(arg, Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_) | Lit::Addr(_)));
+                        let head_strict_thunk = strict_cols[idx] == Some(k)
+                            && matches!(arg, Core::App(..) | Core::Prim(..) | Core::Case(..));
                         if let Some(pos) = cols.iter().position(|&c| c == k) {
                             if strict_raw && !is_lit {
                                 let tmp = format!("{binder}%cf{tag}_{lid}_{k}");
                                 evals.push((tmp.clone(), arg.clone()));
+                                jump_args[pos] = Some(Core::Var(tmp));
+                            } else if head_strict_thunk {
+                                let tmp = format!("{binder}%cf{tag}_{lid}_{k}");
+                                head_strict_eval = Some((tmp.clone(), arg.clone()));
                                 jump_args[pos] = Some(Core::Var(tmp));
                             } else {
                                 jump_args[pos] = Some(arg.clone());
@@ -5563,6 +5716,9 @@ fn con_join_point(
                             let tmp = format!("{binder}%cu{tag}_{lid}_{k}");
                             evals.push((tmp, arg.clone()));
                         }
+                    }
+                    if let Some(hs) = head_strict_eval {
+                        evals.push(hs);
                     }
                     let mut res = Core::Var(jn.clone());
                     for a in jump_args {
@@ -5582,6 +5738,14 @@ fn con_join_point(
                     vec![Alt::Default(Core::App(Box::new(Core::Var(j_fb.to_string())), Box::new(Core::Var(v))))],
                 )
             }
+            Core::Var(con) if !shadowed.iter().any(|s| s == con) => {
+                if let Some(idx) = match_nullary_con(con, alts) {
+                    let jn = j_names[idx].as_ref().expect("active join");
+                    Core::Var(jn.clone())
+                } else {
+                    Core::App(Box::new(Core::Var(j_fb.to_string())), Box::new(e.clone()))
+                }
+            }
             other @ (Core::Var(_) | Core::Lit(_)) => {
                 Core::App(Box::new(Core::Var(j_fb.to_string())), Box::new(other.clone()))
             }
@@ -5599,10 +5763,13 @@ fn con_join_point(
     }
 
     let mut leaf_id = 0usize;
+    let mut shadowed_rewrite = enclosing_locals.to_vec();
     let mut out = rewrite(
         scrut,
         alts,
+        &mut shadowed_rewrite,
         &used_cols,
+        &strict_cols,
         &j_names,
         &j_fb,
         binder,
@@ -7931,6 +8098,246 @@ mod raw_slot_tests {
         assert_eq!(raw_params, &vec![true]);
         assert!(worker.ret_raw, "unannotated helper returning +# should return raw");
     }
+
+    #[test]
+    fn con_join_point_evaluates_head_strict_field_without_thunk() {
+        // `Test.f x y = case (case x of 1 -> Just (y +# 1#); _ -> Nothing) of Just a -> a +# 2#; Nothing -> 0#`
+        // `Just` is a polymorphic lazy constructor, yet the `Just a` join point is head-strict in `a`.
+        // `con_join_point` must force `y +# 1#` eagerly before jumping rather than allocating a thunk.
+        let inner = Core::Case(
+            Box::new(var("x")),
+            "xb".into(),
+            vec![
+                Alt::Lit(
+                    Lit::Int(1),
+                    Core::Con("Data.Maybe.Just".into(), vec![prim("+#", vec![var("y"), Core::Lit(Lit::Int(1))])]),
+                ),
+                Alt::Default(Core::Con("Data.Maybe.Nothing".into(), vec![])),
+            ],
+        );
+        let outer = Core::Case(
+            Box::new(inner),
+            "r".into(),
+            vec![
+                Alt::Con("Data.Maybe.Just".into(), vec!["a".into()], prim("+#", vec![var("a"), Core::Lit(Lit::Int(2))])),
+                Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+            ],
+        );
+        let binds = vec![TopBind {
+            name: "Test.f".into(),
+            body: Core::Lam("x".into(), Box::new(Core::Lam("y".into(), Box::new(outer)))),
+        }];
+        let prog = Lowering::program(&binds, &NumericParams::default());
+        fn has_thunk(e: &SExpr) -> bool {
+            match e {
+                SExpr::Let(bs, body) => {
+                    bs.iter().any(|(_, b)| matches!(b, SBind::Closure(c) if c.arity == 0)) || has_thunk(body)
+                }
+                SExpr::Case(s, _, alts) => {
+                    has_thunk(s)
+                        || alts.iter().any(|a| match a {
+                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_thunk(b),
+                        })
+                }
+                SExpr::Join(_, _, rhs, body) => has_thunk(rhs) || has_thunk(body),
+                _ => false,
+            }
+        }
+        assert!(
+            !has_thunk(&prog.globals[0].closure.body),
+            "head-strict field of Just should be evaluated before join jump without thunk allocation, got: {:?}",
+            prog.globals[0].closure.body
+        );
+    }
+
+    #[test]
+    fn con_join_point_matches_nullary_con_var_without_fallback() {
+        // Nullary constructors in Core are represented as `Core::Var("Data.Maybe.Nothing")`.
+        // `con_join_point` must route them directly to the `Nothing` join point with no `j_fb`.
+        let inner = Core::Case(
+            Box::new(var("x")),
+            "xb".into(),
+            vec![
+                Alt::Lit(
+                    Lit::Int(1),
+                    Core::Con("Data.Maybe.Just".into(), vec![prim("+#", vec![var("y"), Core::Lit(Lit::Int(1))])]),
+                ),
+                Alt::Default(var("Data.Maybe.Nothing")),
+            ],
+        );
+        let outer = Core::Case(
+            Box::new(inner),
+            "r".into(),
+            vec![
+                Alt::Con("Data.Maybe.Just".into(), vec!["a".into()], prim("+#", vec![var("a"), Core::Lit(Lit::Int(2))])),
+                Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+            ],
+        );
+        let binds = vec![TopBind {
+            name: "Test.f".into(),
+            body: Core::Lam("x".into(), Box::new(Core::Lam("y".into(), Box::new(outer)))),
+        }];
+        let prog = Lowering::program(&binds, &NumericParams::default());
+        fn count_joins_and_fb(e: &SExpr, joins: &mut usize, has_fb_case: &mut bool) {
+            match e {
+                SExpr::Join(_, params, rhs, body) => {
+                    *joins += 1;
+                    if !params.is_empty() && matches!(rhs.as_ref(), SExpr::Case(s, _, _) if matches!(s.as_ref(), SExpr::Atom(Atom::Slot(_)))) {
+                        *has_fb_case = true;
+                    }
+                    count_joins_and_fb(rhs, joins, has_fb_case);
+                    count_joins_and_fb(body, joins, has_fb_case);
+                }
+                SExpr::Case(s, _, alts) => {
+                    count_joins_and_fb(s, joins, has_fb_case);
+                    for a in alts {
+                        match a {
+                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                                count_joins_and_fb(b, joins, has_fb_case);
+                            }
+                        }
+                    }
+                }
+                SExpr::Let(_, body) => count_joins_and_fb(body, joins, has_fb_case),
+                _ => {}
+            }
+        }
+        let (mut joins, mut has_fb_case) = (0, false);
+        count_joins_and_fb(&prog.globals[0].closure.body, &mut joins, &mut has_fb_case);
+        assert_eq!(
+            joins, 2,
+            "expected only Just and Nothing joins (no j_fb), got {joins}: {:?}",
+            prog.globals[0].closure.body
+        );
+        assert!(
+            !has_fb_case,
+            "nullary Core::Var(Nothing) should jump directly to Nothing join without fallback dispatch, got: {:?}",
+            prog.globals[0].closure.body
+        );
+    }
+
+    #[test]
+    fn con_join_point_does_not_capture_sibling_var_for_let_field() {
+        // Regression test: `Pair (let y = 10# in y +# 1#) y` inside a case-of-case where `Pair a b`
+        // is head-strict in `a`. Eagerly forcing the `Core::Let` field would let `Lowering::strict`
+        // float `let y = 10#` over the sibling jump argument `y` and capture it.
+        let inner = Core::Case(
+            Box::new(var("x")),
+            "xb".into(),
+            vec![
+                Alt::Lit(
+                    Lit::Int(1),
+                    Core::Con(
+                        "Test.Pair".into(),
+                        vec![
+                            Core::Let(
+                                vec![("y".into(), Core::Lit(Lit::Int(10)))],
+                                Box::new(prim("+#", vec![var("y"), Core::Lit(Lit::Int(1))])),
+                            ),
+                            var("y"),
+                        ],
+                    ),
+                ),
+                Alt::Default(Core::Con(
+                    "Test.Pair".into(),
+                    vec![Core::Lit(Lit::Int(0)), Core::Lit(Lit::Int(0))],
+                )),
+            ],
+        );
+        let outer = Core::Case(
+            Box::new(inner),
+            "r".into(),
+            vec![Alt::Con(
+                "Test.Pair".into(),
+                vec!["a".into(), "b".into()],
+                prim("+#", vec![var("a"), var("b")]),
+            )],
+        );
+        let binds = vec![TopBind {
+            name: "Test.f".into(),
+            body: Core::Lam("x".into(), Box::new(Core::Lam("y".into(), Box::new(outer)))),
+        }];
+        let prog = Lowering::program(&binds, &NumericParams::default());
+        // The `1#` branch must NOT float `let y = 10` over the `Jump` so `y` stays bound to param slot 2
+        // (slot 0 = self, slot 1 = x, slot 2 = y).
+        fn jump_uses_slot2(e: &SExpr) -> bool {
+            match e {
+                SExpr::Jump(_, args) => args.iter().any(|a| matches!(a, Atom::Slot(2))),
+                SExpr::Join(_, _, rhs, body) => jump_uses_slot2(rhs) || jump_uses_slot2(body),
+                SExpr::Case(s, _, alts) => {
+                    jump_uses_slot2(s)
+                        || alts.iter().any(|a| match a {
+                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => jump_uses_slot2(b),
+                        })
+                }
+                SExpr::Let(_, body) => jump_uses_slot2(body),
+                _ => false,
+            }
+        }
+        assert!(
+            jump_uses_slot2(&prog.globals[0].closure.body),
+            "sibling parameter y (slot 2) must not be captured by inner let y = 10, got: {:?}",
+            prog.globals[0].closure.body
+        );
+    }
+
+    #[test]
+    fn con_join_point_respects_enclosing_shadowed_nullary_con_var() {
+        // When an enclosing lambda parameter shadows `"Data.Maybe.Nothing"`, `con_join_point`
+        // must NOT route `Core::Var("Data.Maybe.Nothing")` directly to the `Nothing` join point.
+        let inner = Core::Case(
+            Box::new(var("x")),
+            "xb".into(),
+            vec![
+                Alt::Lit(
+                    Lit::Int(1),
+                    Core::Con("Data.Maybe.Just".into(), vec![var("y")]),
+                ),
+                Alt::Default(var("Data.Maybe.Nothing")),
+            ],
+        );
+        let outer = Core::Case(
+            Box::new(inner),
+            "r".into(),
+            vec![
+                Alt::Con("Data.Maybe.Just".into(), vec!["a".into()], prim("+#", vec![var("a"), Core::Lit(Lit::Int(2))])),
+                Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+            ],
+        );
+        let binds = vec![TopBind {
+            name: "Test.f".into(),
+            body: Core::Lam(
+                "Data.Maybe.Nothing".into(),
+                Box::new(Core::Lam("x".into(), Box::new(Core::Lam("y".into(), Box::new(outer))))),
+            ),
+        }];
+        let prog = Lowering::program(&binds, &NumericParams::default());
+        fn count_joins(e: &SExpr) -> usize {
+            match e {
+                SExpr::Join(_, _, rhs, body) => 1 + count_joins(rhs) + count_joins(body),
+                SExpr::Case(s, _, alts) => {
+                    count_joins(s)
+                        + alts
+                            .iter()
+                            .map(|a| match a {
+                                SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => count_joins(b),
+                            })
+                            .sum::<usize>()
+                }
+                SExpr::Let(_, body) => count_joins(body),
+                _ => 0,
+            }
+        }
+        // With `Data.Maybe.Nothing` shadowed by an enclosing lambda, fallback join `j_fb` MUST be emitted (3 joins).
+        assert_eq!(
+            count_joins(&prog.globals[0].closure.body),
+            3,
+            "shadowed nullary con var must fall back to j_fb (3 joins), got: {:?}",
+            prog.globals[0].closure.body
+        );
+    }
 }
+
+
 
 
