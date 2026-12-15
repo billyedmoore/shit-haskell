@@ -598,9 +598,64 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
         pass(binds, 0, &no_rules, &strict_cons, Some(&int_changed));
         step("post_int_checks_clean", binds, &mut t0);
     }
+    // CorePrep magic expansion: `GHC.Magic.runRW#` and `GHC.Magic.lazy` carry `NOINLINE` only to
+    // prevent floating and premature strictness/speculation. Now that all floating, strictness,
+    // and speculation passes are complete, expand them inline so `unsafeDupablePerformIO`/`runST`/
+    // `withForeignPtr` beta-reduce without allocating closures, state pairs, or thunks.
+    if whole_program {
+        let magic_changed = inline_magic_coreprep(binds);
+        if !magic_changed.is_empty() {
+            let no_rules = Rules {
+                by_head: HashMap::default(),
+                protected: HashSet::default(),
+                inlines: rules.inlines.clone(),
+            };
+            pass(binds, 0, &no_rules, &strict_cons, Some(&magic_changed));
+            // Small inlinable functions that just lost `runRW#`/`lazy` (e.g. `runST`,
+            // `unsafeDupablePerformIO`, `nextChar`) can now inline cleanly into their callers,
+            // including callers that were themselves in `magic_changed`.
+            let tune = tuning();
+            let small_magic: HashSet<&str> = binds
+                .iter()
+                .filter(|b| {
+                    if !magic_changed.contains(&b.name)
+                        || lambdas(&b.body).0 == 0
+                        || mentions(&b.body, &b.name)
+                    {
+                        return false;
+                    }
+                    let limit = match no_rules.inlines.get(&b.name) {
+                        Some((false, _, _)) => return false,
+                        Some((true, act, _)) if !act.active(0) => return false,
+                        Some((true, _, _)) => tune.inline_pragma_size,
+                        None => tune.inline_size,
+                    };
+                    size(&b.body, limit + 1) <= limit
+                })
+                .map(|b| b.name.as_str())
+                .collect();
+            if !small_magic.is_empty() {
+                let mut callers: HashSet<String> = HashSet::default();
+                for b in binds.iter() {
+                    if !is_rule_binding(&b.name) && mentions_any(&b.body, &small_magic) {
+                        callers.insert(b.name.clone());
+                    }
+                }
+                if !callers.is_empty() {
+                    pass(binds, 0, &no_rules, &strict_cons, Some(&callers));
+                }
+            }
+            step("inline_magic_coreprep", binds, &mut t0);
+        }
+    }
     // `oneShot` was kept as a marker (see `into_one_shot`); it is the identity.
+    // In whole-program mode, `GHC.Magic.noinline` has finished blocking inlining and is stripped
+    // here (as in GHC's CorePrep) so it imposes zero runtime overhead.
     for b in binds.iter_mut() {
         strip_one_shot(&mut b.body);
+        if whole_program && b.name != MAGIC_NOINLINE {
+            strip_magic_noinline(&mut b.body);
+        }
     }
 }
 
@@ -5315,6 +5370,121 @@ fn strip_one_shot(c: &mut Core) {
     }
 }
 
+fn strip_magic_noinline(c: &mut Core) {
+    match c {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            strip_magic_noinline(f);
+            strip_magic_noinline(a);
+            if matches!(&**f, Core::Var(v) if v == MAGIC_NOINLINE) {
+                *c = take(a);
+            }
+        }
+        Core::Lam(_, b) => strip_magic_noinline(b),
+        Core::Let(binds, body) => {
+            binds.iter_mut().for_each(|(_, r)| strip_magic_noinline(r));
+            strip_magic_noinline(body);
+        }
+        Core::Case(s, _, alts) => {
+            strip_magic_noinline(s);
+            for a in alts {
+                match a {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => strip_magic_noinline(b),
+                }
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(strip_magic_noinline),
+    }
+}
+
+/// CorePrep-style expansion of `GHC.Magic.runRW#` and `GHC.Magic.lazy`, matching GHC's
+/// `CoreToStg.Prep` once all outward floating has completed.
+fn inline_magic_coreprep(binds: &mut [TopBind]) -> HashSet<String> {
+    let real_world = if binds.iter().any(|b| b.name == PRIM_REAL_WORLD) {
+        Core::Var(PRIM_REAL_WORLD.to_string())
+    } else {
+        Core::Prim("realWorld#".to_string(), Vec::new())
+    };
+    fn rewrite(c: &mut Core, real_world: &Core) -> bool {
+        match c {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+            Core::App(f, a) => {
+                let mut hit = rewrite(f, real_world);
+                hit |= rewrite(a, real_world);
+                if matches!(&**f, Core::Var(v) if v == MAGIC_RUN_RW) {
+                    *c = Core::App(Box::new(take(a)), Box::new(real_world.clone()));
+                    return true;
+                }
+                if matches!(&**f, Core::Var(v) if v == MAGIC_LAZY) {
+                    *c = take(a);
+                    return true;
+                }
+                hit
+            }
+            Core::Lam(_, b) => rewrite(b, real_world),
+            Core::Let(bs, body) => {
+                let mut hit = false;
+                for (_, r) in bs.iter_mut() {
+                    hit |= rewrite(r, real_world);
+                }
+                hit |= rewrite(body, real_world);
+                hit
+            }
+            Core::Case(s, _, alts) => {
+                let mut hit = rewrite(s, real_world);
+                for a in alts {
+                    match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                            hit |= rewrite(b, real_world);
+                        }
+                    }
+                }
+                hit
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                let mut hit = false;
+                for a in args {
+                    hit |= rewrite(a, real_world);
+                }
+                hit
+            }
+        }
+    }
+    let mut changed = HashSet::default();
+    for b in binds.iter_mut() {
+        if is_rule_binding(&b.name)
+            || b.name == MAGIC_RUN_RW
+            || b.name == MAGIC_LAZY
+            || b.name == MAGIC_NOINLINE
+        {
+            continue;
+        }
+        if rewrite(&mut b.body, &real_world) {
+            changed.insert(b.name.clone());
+        }
+    }
+    changed
+}
+
+fn mentions_any(e: &Core, names: &HashSet<&str>) -> bool {
+    match e {
+        Core::Var(v) => names.contains(v.as_str()),
+        Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(f, a) => mentions_any(f, names) || mentions_any(a, names),
+        Core::Lam(_, b) => mentions_any(b, names),
+        Core::Let(bs, body) => {
+            bs.iter().any(|(_, r)| mentions_any(r, names)) || mentions_any(body, names)
+        }
+        Core::Case(s, _, alts) => {
+            mentions_any(s, names)
+                || alts.iter().any(|a| match a {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => mentions_any(b, names),
+                })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| mentions_any(a, names)),
+    }
+}
+
 fn reachable_from_entries<'a>(binds: &'a [TopBind], globals: &HashSet<String>) -> HashSet<&'a str> {
     let by_name: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     let mut visited: HashSet<&str> = HashSet::default();
@@ -6506,6 +6676,14 @@ impl Simp<'_> {
                             return;
                         }
                     }
+                }
+                // `case <plusAddr# base off> as u of _ -> body` where `u` is only used as the
+                // base address of byte-stride `OffAddr#` / `plusAddr#` primops: fold `base` and
+                // `off` directly into those ops so no heap `ADDR` cell is allocated.
+                if fold_plus_addr_case(c, &self.evaluated) {
+                    self.changed = true;
+                    self.expr(c);
+                    return;
                 }
             }
             // Representation identities (Int# and Word# share it; Core is untyped, so coercions
@@ -9038,6 +9216,10 @@ fn occurrences_of(e: &Core, x: &str) -> usize {
 /// `GHC.Magic.oneShot`: marks a lambda called at most once (never inlined, so the marker
 /// stays for `into_one_shot`; removed after the last pass).
 const ONE_SHOT: &str = "GHC.Magic.oneShot";
+const MAGIC_RUN_RW: &str = "GHC.Magic.runRW#";
+const MAGIC_LAZY: &str = "GHC.Magic.lazy";
+const MAGIC_NOINLINE: &str = "GHC.Magic.noinline";
+const PRIM_REAL_WORLD: &str = "GHC.Prim.realWorld#";
 
 /// The lambda of `oneShot (\x -> e)`, if `e` is that.
 fn one_shot_lambda(e: &Core) -> Option<&Core> {
@@ -10053,6 +10235,11 @@ fn identity(p: &str, args: &[Core], evaluated: &HashSet<String>) -> Option<Core>
         {
             with(0, false).cloned()
         }
+        "plusAddr#"
+            if with(0, false).is_some_and(|a| is_atom(a) || matches!(a, Core::Lit(Lit::Addr(_)))) =>
+        {
+            with(0, false).cloned()
+        }
         "*#" | "timesWord#" if with(1, true).is_some() => with(1, true).cloned(),
         "*#" | "timesWord#" | "andI#" | "and#" if with(0, true).is_some_and(is_eval) => Some(zero),
         "andI#" | "and#" if with(-1, true).is_some() => with(-1, true).cloned(),
@@ -10063,6 +10250,296 @@ fn identity(p: &str, args: &[Core], evaluated: &HashSet<String>) -> Option<Core>
         "/=#" | "<#" | ">#" | "neWord#" | "ltWord#" | "gtWord#" | "neChar#" | "ltChar#" | "gtChar#" if same_eval => Some(zero),
         _ => None,
     }
+}
+
+/// Primops whose first argument is an `Addr#` and whose second argument is an unscaled byte offset
+/// (`scale == 1`), so `(plusAddr# base off, idx)` is equivalent to `(base, off +# idx)`.
+fn is_byte_stride_off_addr_prim(p: &str) -> bool {
+    if p == "plusAddr#" {
+        return true;
+    }
+    let Some(rest) = p
+        .strip_prefix("index")
+        .or_else(|| p.strip_prefix("read"))
+        .or_else(|| p.strip_prefix("write"))
+    else {
+        return false;
+    };
+    matches!(rest, "Word8OffAddr#" | "Int8OffAddr#" | "CharOffAddr#")
+        || (rest.starts_with("Word8OffAddrAs") && rest.ends_with('#'))
+}
+
+/// Whether `e` unconditionally evaluates `op binder 0#` as its very first strict operation (before
+/// any branch, lambda, let, or effect), guaranteeing `base` and `off` are still forced first in
+/// left-to-right order when `plusAddr# base off` is folded into `binder`.
+fn forces_plus_addr_binder_first(e: &Core, binder: &str) -> bool {
+    match e {
+        Core::Prim(op, args)
+            if is_byte_stride_off_addr_prim(op)
+                && (op == "plusAddr#" || op.starts_with("index"))
+                && args.len() >= 2 =>
+        {
+            matches!(&args[0], Core::Var(v) if v == binder)
+                && matches!(&args[1], Core::Lit(Lit::Int(0)))
+        }
+        Core::Case(scrut, _, _) => forces_plus_addr_binder_first(scrut, binder),
+        _ => false,
+    }
+}
+
+/// Folds `case <plusAddr# base off> as u of _ -> body` into `body` when every free occurrence of
+/// `u` is `args[0]` of a byte-stride `OffAddr#` / `plusAddr#` primop (so no heap `ADDR` cell is
+/// allocated for the intermediate pointer) without weakening strictness or introducing thunks.
+fn fold_plus_addr_case(c: &mut Core, evaluated: &HashSet<String>) -> bool {
+    let Core::Case(s, binder, alts) = c else { return false };
+    let [Alt::Default(body)] = &alts[..] else { return false };
+    let Core::Prim(p, args) = &**s else { return false };
+    if p != "plusAddr#" || args.len() != 2 {
+        return false;
+    }
+    let base = &args[0];
+    let off = &args[1];
+    if !(is_atom(base) || matches!(base, Core::Lit(Lit::Addr(_)))) || !is_atom(off) {
+        return false;
+    }
+    let is_eval_atom = |e: &Core| match e {
+        Core::Lit(_) => true,
+        Core::Var(v) => evaluated.contains(v),
+        _ => false,
+    };
+    if !(is_eval_atom(base) && is_eval_atom(off)) && !forces_plus_addr_binder_first(body, binder) {
+        return false;
+    }
+    let base_var = match base {
+        Core::Var(v) => Some(v.as_str()),
+        _ => None,
+    };
+    let off_var = match off {
+        Core::Var(v) => Some(v.as_str()),
+        _ => None,
+    };
+    if base_var == Some(binder.as_str()) || off_var == Some(binder.as_str()) {
+        return false;
+    }
+    let off_lit = match off {
+        Core::Lit(Lit::Int(n)) => Some(*n),
+        _ => None,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        e: &Core,
+        binder: &str,
+        base_var: Option<&str>,
+        off_var: Option<&str>,
+        off_lit: Option<i64>,
+        base_shadowed: bool,
+        off_shadowed: bool,
+        under_lam: bool,
+        uses: &mut usize,
+        adds: &mut usize,
+    ) -> bool {
+        match e {
+            Core::Var(v) => v != binder,
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::App(f, a) => {
+                check(f, binder, base_var, off_var, off_lit, base_shadowed, off_shadowed, under_lam, uses, adds)
+                    && check(a, binder, base_var, off_var, off_lit, base_shadowed, off_shadowed, under_lam, uses, adds)
+            }
+            Core::Lam(p, b) => {
+                if p == binder {
+                    return true;
+                }
+                check(
+                    b,
+                    binder,
+                    base_var,
+                    off_var,
+                    off_lit,
+                    base_shadowed || base_var == Some(p.as_str()),
+                    off_shadowed || off_var == Some(p.as_str()),
+                    true,
+                    uses,
+                    adds,
+                )
+            }
+            Core::Let(bs, b) => {
+                if bs.iter().any(|(n, _)| n == binder) {
+                    return true;
+                }
+                let bs_s = base_shadowed || bs.iter().any(|(n, _)| base_var == Some(n.as_str()));
+                let os_s = off_shadowed || bs.iter().any(|(n, _)| off_var == Some(n.as_str()));
+                for (_, r) in bs {
+                    if !check(r, binder, base_var, off_var, off_lit, bs_s, os_s, true, uses, adds) {
+                        return false;
+                    }
+                }
+                check(b, binder, base_var, off_var, off_lit, bs_s, os_s, under_lam, uses, adds)
+            }
+            Core::Case(scrut, cb, alts) => {
+                if !check(scrut, binder, base_var, off_var, off_lit, base_shadowed, off_shadowed, under_lam, uses, adds) {
+                    return false;
+                }
+                if cb == binder {
+                    return true;
+                }
+                let bs1 = base_shadowed || base_var == Some(cb.as_str());
+                let os1 = off_shadowed || off_var == Some(cb.as_str());
+                for a in alts {
+                    match a {
+                        Alt::Con(_, vs, b) => {
+                            if vs.iter().any(|v| v == binder) {
+                                continue;
+                            }
+                            let bs2 = bs1 || vs.iter().any(|v| base_var == Some(v.as_str()));
+                            let os2 = os1 || vs.iter().any(|v| off_var == Some(v.as_str()));
+                            if !check(b, binder, base_var, off_var, off_lit, bs2, os2, under_lam, uses, adds) {
+                                return false;
+                            }
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => {
+                            if !check(b, binder, base_var, off_var, off_lit, bs1, os1, under_lam, uses, adds) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            Core::Con(_, args) => args
+                .iter()
+                .all(|a| check(a, binder, base_var, off_var, off_lit, base_shadowed, off_shadowed, under_lam, uses, adds)),
+            Core::Prim(op, args) => {
+                if is_byte_stride_off_addr_prim(op)
+                    && args.len() >= 2
+                    && matches!(&args[0], Core::Var(v) if v == binder)
+                {
+                    if base_shadowed || off_shadowed {
+                        return false;
+                    }
+                    for a in &args[1..] {
+                        if !check(a, binder, base_var, off_var, off_lit, base_shadowed, off_shadowed, under_lam, uses, adds) {
+                            return false;
+                        }
+                    }
+                    let idx_lit = match &args[1] {
+                        Core::Lit(Lit::Int(j)) => Some(*j),
+                        _ => None,
+                    };
+                    let needs_add = !(idx_lit == Some(0)
+                        || off_lit == Some(0)
+                        || (off_lit.is_some() && idx_lit.is_some()));
+                    if needs_add {
+                        // `read*`/`write*` are not in `is_strict_prim`, so a nested `Prim("+#", ..)`
+                        // in `args[1]` would not be ANF-lifted and would allocate a thunk in STG.
+                        if under_lam
+                            || *adds >= 8
+                            || op.starts_with("read")
+                            || op.starts_with("write")
+                        {
+                            return false;
+                        }
+                        *adds += 1;
+                    }
+                    *uses += 1;
+                    true
+                } else {
+                    args.iter().all(|a| {
+                        check(a, binder, base_var, off_var, off_lit, base_shadowed, off_shadowed, under_lam, uses, adds)
+                    })
+                }
+            }
+        }
+    }
+
+    let mut uses = 0usize;
+    let mut adds = 0usize;
+    if !check(body, binder, base_var, off_var, off_lit, false, false, false, &mut uses, &mut adds)
+        || uses == 0
+    {
+        return false;
+    }
+
+    fn rewrite(e: &mut Core, binder: &str, base: &Core, off: &Core, off_lit: Option<i64>) {
+        match e {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                rewrite(f, binder, base, off, off_lit);
+                rewrite(a, binder, base, off, off_lit);
+            }
+            Core::Lam(p, b) => {
+                if p != binder {
+                    rewrite(b, binder, base, off, off_lit);
+                }
+            }
+            Core::Let(bs, b) => {
+                if !bs.iter().any(|(n, _)| n == binder) {
+                    for (_, r) in bs.iter_mut() {
+                        rewrite(r, binder, base, off, off_lit);
+                    }
+                    rewrite(b, binder, base, off, off_lit);
+                }
+            }
+            Core::Case(scrut, cb, alts) => {
+                rewrite(scrut, binder, base, off, off_lit);
+                if cb == binder {
+                    return;
+                }
+                for a in alts {
+                    match a {
+                        Alt::Con(_, vs, b) => {
+                            if !vs.iter().any(|v| v == binder) {
+                                rewrite(b, binder, base, off, off_lit);
+                            }
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => rewrite(b, binder, base, off, off_lit),
+                    }
+                }
+            }
+            Core::Con(_, args) => {
+                for a in args {
+                    rewrite(a, binder, base, off, off_lit);
+                }
+            }
+            Core::Prim(op, args) => {
+                if is_byte_stride_off_addr_prim(op)
+                    && args.len() >= 2
+                    && matches!(&args[0], Core::Var(v) if v == binder)
+                {
+                    for a in &mut args[1..] {
+                        rewrite(a, binder, base, off, off_lit);
+                    }
+                    args[0] = base.clone();
+                    match (&args[1], off_lit) {
+                        (Core::Lit(Lit::Int(0)), _) => {
+                            args[1] = off.clone();
+                        }
+                        (_, Some(0)) => {}
+                        (Core::Lit(Lit::Int(j)), Some(o)) => {
+                            args[1] = Core::Lit(Lit::Int(o.wrapping_add(*j)));
+                        }
+                        _ => {
+                            let idx = take(&mut args[1]);
+                            args[1] = Core::Prim("+#".to_string(), vec![off.clone(), idx]);
+                        }
+                    }
+                } else {
+                    for a in args {
+                        rewrite(a, binder, base, off, off_lit);
+                    }
+                }
+            }
+        }
+    }
+
+    let Core::Case(s, binder, mut alts) = take(c) else { unreachable!() };
+    let Core::Prim(_, mut args) = *s else { unreachable!() };
+    let off = args.pop().expect("two args");
+    let base = args.pop().expect("two args");
+    let Some(Alt::Default(mut body)) = alts.pop() else { unreachable!() };
+    rewrite(&mut body, &binder, &base, &off, off_lit);
+    *c = body;
+    true
 }
 
 /// A variable or a number or character literal: passed and substituted as it is.
@@ -19018,6 +19495,258 @@ mod rule_tests {
             "Lit::Addr must remain inline in indexWord8OffAddr#: {:?}",
             lit_idx.body
         );
+    }
+
+    #[test]
+    fn coreprep_expands_runrw_lazy_and_strips_noinline() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let make_binds = || {
+            vec![
+                TopBind { name: "GHC.Prim.realWorld#".into(), body: Core::Prim("realWorld#".into(), vec![]) },
+                TopBind {
+                    name: "GHC.Magic.runRW#".into(),
+                    body: Core::Lam("m".into(), Box::new(app(v("m"), v("GHC.Prim.realWorld#")))),
+                },
+                TopBind { name: "GHC.Magic.lazy".into(), body: Core::Lam("x".into(), Box::new(v("x"))) },
+                TopBind { name: "GHC.Magic.noinline".into(), body: Core::Lam("x".into(), Box::new(v("x"))) },
+                TopBind { name: "GHC.Magic.$rule%inl0%GHC.Magic.runRW#%N%A".into(), body: Core::Lit(Lit::Char('i')) },
+                TopBind { name: "GHC.Magic.$rule%inl1%GHC.Magic.lazy%N%A".into(), body: Core::Lit(Lit::Char('i')) },
+                TopBind { name: "GHC.Magic.$rule%inl2%GHC.Magic.noinline%N%A".into(), body: Core::Lit(Lit::Char('i')) },
+                TopBind {
+                    name: "M.small".into(),
+                    body: Core::Lam("x".into(), Box::new(Core::Prim("+#".into(), vec![v("x"), Core::Lit(Lit::Int(1))]))),
+                },
+                TopBind {
+                    name: "M.peek".into(),
+                    body: Core::Lam(
+                        "addr".into(),
+                        Box::new(Core::Lam(
+                            "fp".into(),
+                            Box::new(Core::Case(
+                                Box::new(app(
+                                    v("GHC.Magic.runRW#"),
+                                    Core::Lam(
+                                        "rw".into(),
+                                        Box::new(Core::Case(
+                                            Box::new(Core::Prim(
+                                                "readWord8OffAddr#".into(),
+                                                vec![v("addr"), Core::Lit(Lit::Int(0)), v("rw")],
+                                            )),
+                                            "r".into(),
+                                            vec![Alt::Con(
+                                                "Builtin.(,)".into(),
+                                                vec!["rw1".into(), "b".into()],
+                                                Core::Case(
+                                                    Box::new(Core::Prim("touch#".into(), vec![v("fp"), v("rw1")])),
+                                                    "rw2".into(),
+                                                    vec![Alt::Default(Core::Con(
+                                                        "Builtin.(,)".into(),
+                                                        vec![v("rw2"), v("b")],
+                                                    ))],
+                                                ),
+                                            )],
+                                        )),
+                                    ),
+                                )),
+                                "res".into(),
+                                vec![Alt::Con(
+                                    "Builtin.(,)".into(),
+                                    vec!["_s".into(), "val".into()],
+                                    app(v("GHC.Magic.lazy"), v("val")),
+                                )],
+                            )),
+                        )),
+                    ),
+                },
+                TopBind {
+                    name: "M.noinlUse".into(),
+                    body: Core::Lam("x".into(), Box::new(app(app(v("GHC.Magic.noinline"), v("M.small")), v("x")))),
+                },
+                TopBind {
+                    name: "Main.main".into(),
+                    body: Core::Con("Builtin.(,)".into(), vec![v("M.peek"), v("M.noinlUse")]),
+                },
+            ]
+        };
+
+        // Package mode must keep runRW#, lazy, and noinline intact for link-time floating.
+        let mut pkg = make_binds();
+        simplify(&mut pkg);
+        let pkg_peek = format!("{:?}", pkg.iter().find(|b| b.name == "M.peek").unwrap().body);
+        assert!(pkg_peek.contains("GHC.Magic.runRW#"), "package mode must keep runRW#: {pkg_peek}");
+        let pkg_noinl = format!("{:?}", pkg.iter().find(|b| b.name == "M.noinlUse").unwrap().body);
+        assert!(pkg_noinl.contains("GHC.Magic.noinline"), "package mode must keep noinline: {pkg_noinl}");
+
+        // Whole-program mode expands runRW# + lazy (collapsing the state pair while keeping touch#)
+        // and strips noinline after simplification without inlining M.small.
+        let mut wp = make_binds();
+        simplify_whole_program(&mut wp);
+        let peek = format!("{:?}", wp.iter().find(|b| b.name == "M.peek").unwrap().body);
+        assert!(!peek.contains("GHC.Magic.runRW#"), "runRW# should expand in whole-program mode: {peek}");
+        assert!(!peek.contains("GHC.Magic.lazy"), "lazy should expand in whole-program mode: {peek}");
+        assert!(peek.contains("touch#"), "touch# barrier must remain: {peek}");
+        assert_eq!(
+            peek.matches("Con(\"Builtin.(,)\"").count(),
+            1,
+            "outer state pair and case should cancel, leaving only readWord8OffAddr# return match: {peek}"
+        );
+        assert!(peek.contains("Default(Var(\"b\"))"), "touch# should return b directly: {peek}");
+        let noinl = format!("{:?}", wp.iter().find(|b| b.name == "M.noinlUse").unwrap().body);
+        assert!(!noinl.contains("GHC.Magic.noinline"), "noinline wrapper should be stripped: {noinl}");
+        assert!(noinl.contains("M.small"), "noinline must still block inlining of M.small: {noinl}");
+    }
+
+    #[test]
+    fn fold_plus_addr_case_eliminates_addr_alloc_for_byte_ops_only() {
+        let mut binds = vec![
+            // Byte-stride 0# and non-zero 1# (UTF-8 style) both fold and eliminate plusAddr#.
+            TopBind {
+                name: "M.utf8".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Lam(
+                        "off".into(),
+                        Box::new(Core::Case(
+                            Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), v("off")])),
+                            "u".into(),
+                            vec![Alt::Default(Core::Case(
+                                Box::new(Core::Prim(
+                                    "indexWord8OffAddr#".into(),
+                                    vec![v("u"), Core::Lit(Lit::Int(0))],
+                                )),
+                                "b0".into(),
+                                vec![Alt::Default(Core::Case(
+                                    Box::new(Core::Prim(
+                                        "indexWord8OffAddr#".into(),
+                                        vec![v("u"), Core::Lit(Lit::Int(1))],
+                                    )),
+                                    "b1".into(),
+                                    vec![Alt::Default(Core::Prim("+#".into(), vec![v("b0"), v("b1")]))],
+                                ))],
+                            ))],
+                        )),
+                    )),
+                ),
+            },
+            // Scaled 4-byte indexInt32OffAddr# must NOT fold plusAddr# (offset scale != 1).
+            TopBind {
+                name: "M.scaled".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Lam(
+                        "off".into(),
+                        Box::new(Core::Case(
+                            Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), v("off")])),
+                            "u".into(),
+                            vec![Alt::Default(Core::Prim(
+                                "indexInt32OffAddr#".into(),
+                                vec![v("u"), Core::Lit(Lit::Int(0))],
+                            ))],
+                        )),
+                    )),
+                ),
+            },
+            // plusAddr# a 0# simplifies to a via identity().
+            TopBind {
+                name: "M.zero".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), Core::Lit(Lit::Int(0))])),
+                ),
+            },
+            TopBind {
+                name: "Main.main".into(),
+                body: Core::Con(
+                    "Builtin.(,,)".into(),
+                    vec![v("M.utf8"), v("M.scaled"), v("M.zero")],
+                ),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let utf8 = format!("{:?}", binds.iter().find(|b| b.name == "M.utf8").unwrap().body);
+        assert!(!utf8.contains("plusAddr#"), "byte-stride OffAddr# uses should fold plusAddr#: {utf8}");
+        assert!(utf8.contains("indexWord8OffAddr#"), "expected indexWord8OffAddr#: {utf8}");
+        let scaled = format!("{:?}", binds.iter().find(|b| b.name == "M.scaled").unwrap().body);
+        assert!(scaled.contains("plusAddr#"), "scaled indexInt32OffAddr# must keep plusAddr#: {scaled}");
+        let zero = format!("{:?}", binds.iter().find(|b| b.name == "M.zero").unwrap().body);
+        assert!(!zero.contains("plusAddr#"), "plusAddr# a 0# should fold to a: {zero}");
+
+        let eval_both: HashSet<String> = ["a".to_string(), "off".to_string()].into_iter().collect();
+        let empty_eval: HashSet<String> = HashSet::default();
+
+        // Directly verify shadowing of `off` blocks fold_plus_addr_case (before alpha-renaming).
+        let mut shadow_case = Core::Case(
+            Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), v("off")])),
+            "u".into(),
+            vec![Alt::Default(Core::Lam(
+                "off".into(),
+                Box::new(Core::Prim(
+                    "indexWord8OffAddr#".into(),
+                    vec![v("u"), Core::Lit(Lit::Int(0))],
+                )),
+            ))],
+        );
+        assert!(!fold_plus_addr_case(&mut shadow_case, &eval_both), "shadowed offset variable must block fold");
+
+        // Directly verify a non-zero offset under a lambda blocks fold_plus_addr_case.
+        let mut under_lam_case = Core::Case(
+            Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), v("off")])),
+            "u".into(),
+            vec![Alt::Default(Core::Lam(
+                "k".into(),
+                Box::new(Core::Prim(
+                    "indexWord8OffAddr#".into(),
+                    vec![v("u"), Core::Lit(Lit::Int(1))],
+                )),
+            ))],
+        );
+        assert!(!fold_plus_addr_case(&mut under_lam_case, &eval_both), "non-zero offset under lambda must block fold");
+
+        // Unevaluated base/off with zero uses or conditional use must NOT fold (strictness soundness).
+        let mut dead_case = Core::Case(
+            Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), v("off")])),
+            "u".into(),
+            vec![Alt::Default(Core::Lit(Lit::Int(42)))],
+        );
+        assert!(!fold_plus_addr_case(&mut dead_case, &empty_eval), "zero uses must not fold");
+        assert!(!fold_plus_addr_case(&mut dead_case, &eval_both), "zero uses must not fold even if eval");
+
+        let mut branch_case = Core::Case(
+            Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), v("off")])),
+            "u".into(),
+            vec![Alt::Default(Core::Case(
+                Box::new(v("cond")),
+                "c".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Prim("indexWord8OffAddr#".into(), vec![v("u"), Core::Lit(Lit::Int(0))])),
+                ],
+            ))],
+        );
+        assert!(!fold_plus_addr_case(&mut branch_case, &empty_eval), "unevaluated branch must not fold");
+        assert!(fold_plus_addr_case(&mut branch_case, &eval_both), "evaluated branch may fold");
+
+        // `read*OffAddr#` with non-zero variable offset must NOT fold (would create non-ANF thunk),
+        // while zero offset folds cleanly to an atom.
+        let mut read_add = Core::Case(
+            Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), v("off")])),
+            "u".into(),
+            vec![Alt::Default(Core::Prim(
+                "readWord8OffAddr#".into(),
+                vec![v("u"), Core::Lit(Lit::Int(1)), v("rw")],
+            ))],
+        );
+        assert!(!fold_plus_addr_case(&mut read_add, &eval_both), "read* with needs_add must not fold");
+
+        let mut read_zero = Core::Case(
+            Box::new(Core::Prim("plusAddr#".into(), vec![v("a"), v("off")])),
+            "u".into(),
+            vec![Alt::Default(Core::Prim(
+                "readWord8OffAddr#".into(),
+                vec![v("u"), Core::Lit(Lit::Int(0)), v("rw")],
+            ))],
+        );
+        assert!(fold_plus_addr_case(&mut read_zero, &eval_both), "read* with 0# offset should fold");
     }
 }
 

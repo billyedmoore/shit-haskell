@@ -783,10 +783,11 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
             let container = rt.force(&args[0])?;
             let at = int(rt, &args[1])?;
             let scale = if element_unaligned(name) { 1 } else { size as i64 };
-            let off = (at * scale).max(0) as usize;
+            let delta = at * scale;
+            let off = delta.max(0) as usize;
             match (access, container) {
-                ("index", Value::Addr(bytes, o)) => Ok(read_element(&bytes.borrow(), o + off, size, kind)),
-                ("read", Value::Addr(bytes, o)) => Ok(io_result(read_element(&bytes.borrow(), o + off, size, kind))),
+                ("index", Value::Addr(bytes, o)) => Ok(read_element(&bytes.borrow(), (o as i64 + delta).max(0) as usize, size, kind)),
+                ("read", Value::Addr(bytes, o)) => Ok(io_result(read_element(&bytes.borrow(), (o as i64 + delta).max(0) as usize, size, kind))),
                 ("index", Value::Bytes(b)) => Ok(read_element(&b.data.borrow(), off, size, kind)),
                 ("read", Value::Bytes(b)) => Ok(io_result(read_element(&b.data.borrow(), off, size, kind))),
                 ("write", Value::Bytes(b)) => {
@@ -796,12 +797,12 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
                 }
                 ("write", Value::Addr(bytes, o)) => {
                     let v = unbox_element(rt, rt.force(&args[2])?)?;
-                    write_element(&mut bytes.borrow_mut(), o + off, size, kind, &v);
+                    write_element(&mut bytes.borrow_mut(), (o as i64 + delta).max(0) as usize, size, kind, &v);
                     Ok(unit_value())
                 }
                 // A raw machine address (memory a C function answered): read and written in place.
                 (acc, Value::Int(p)) if p != 0 => {
-                    let at = (p as usize).wrapping_add(off) as *mut u8;
+                    let at = (p as usize).wrapping_add(delta as isize as usize) as *mut u8;
                     if acc == "write" {
                         let v = unbox_element(rt, rt.force(&args[2])?)?;
                         let mut tmp = vec![0u8; size];
