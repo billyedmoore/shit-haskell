@@ -547,6 +547,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             step("post_spec_eta", binds, &mut t0);
         }
         if std::env::var_os("HSC_NO_FLOAT").is_none() {
+            float_closed_dicts(binds, 300, &mut float_budget);
             float_closed_con_trees(binds);
         }
         let strict_res_changed = caller_strict_result_fields(binds, &strict_cons);
@@ -2081,7 +2082,8 @@ fn specialise_dict_args(
             for _ in 0..4 {
                 let before = extra.len();
                 let mut moved = usize::MAX;
-                float_dicts_in(&mut b.body, &mut HashSet::default(), true, &format!("{}%dict_", b.name),
+                let empty_arity = HashMap::default();
+                float_dicts_in(&mut b.body, &mut HashSet::default(), &empty_arity, true, false, &format!("{}%dict_", b.name),
                     &mut n, &mut extra, &mut moved);
                 let globals: HashSet<&str> = extra.iter().map(|d| d.name.as_str()).chain(self.known.keys().map(|k| k.as_str())).chain(self.floated.keys().map(|k| k.as_str())).collect();
                 let aliased = inline_global_aliases(&mut b.body, &globals);
@@ -4530,6 +4532,14 @@ fn float_closed_dicts_filtered(
     budget: &mut usize,
     only: Option<(usize, &HashSet<String>)>,
 ) {
+    let fn_arity: HashMap<String, usize> = binds
+        .iter()
+        .filter(|b| !is_rule_binding(&b.name))
+        .filter_map(|b| {
+            let (a, _) = lambdas(&b.body);
+            (a > 0).then(|| (b.name.clone(), a))
+        })
+        .collect();
     let mut extra = Vec::new();
     for (idx, b) in binds.iter_mut().enumerate() {
         if is_rule_binding(&b.name) {
@@ -4544,7 +4554,7 @@ fn float_closed_dicts_filtered(
         // Each run names its globals apart (`f%dict0_0`, then `f%dict1_0`): deterministic, so
         // that cached modules agree.
         let owner = format!("{}%dict{run}_", b.name);
-        float_dicts_in(&mut b.body, &mut HashSet::default(), false, &owner, &mut n, &mut extra, budget);
+        float_dicts_in(&mut b.body, &mut HashSet::default(), &fn_arity, false, only.is_none(), &owner, &mut n, &mut extra, budget);
     }
     binds.extend(extra);
 }
@@ -4699,12 +4709,12 @@ fn tie_dict_builder_knots(binds: &mut [TopBind]) {
 /// specialised copy are available to the simplifier even when the older bindings fill the budget.
 fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
     const MAX_BUILDER_SIZE: usize = 800;
-    const MAX_EXPANSIONS: usize = 64;
+    const MAX_EXPANSIONS: usize = 512;
 
     // A dictionary written in place as an argument of a closed application (`$fMonadStateReaderT
-    // [D:MonadState ..]`, the `MonadState (StateT s m)` one inlined there) becomes a global of its
-    // own first, so the application has only globals as arguments (with nothing bound around
-    // it, the argument's free variables are globals).
+    // [D:MonadState ..]`, or a self-recursive `let this = [D:Class ..] in this` knot) becomes a
+    // global of its own first, so the application has only globals as arguments (with nothing
+    // bound around it, the argument's free variables are globals).
     let mut floated = Vec::new();
     for b in binds.iter_mut() {
         if is_rule_binding(&b.name) || !is_dict_rhs(&b.body) || !matches!(&b.body, Core::App(..)) {
@@ -4713,10 +4723,27 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
         let mut i = 0;
         let mut cur = &mut b.body;
         while let Core::App(f, a) = cur {
-            if matches!(&**a, Core::Con(k, _) if is_dict_con(k)) {
+            let is_inline_con = matches!(&**a, Core::Con(k, _) if is_dict_con(k));
+            let is_inline_knot = matches!(
+                &**a,
+                Core::Let(bs, body)
+                    if matches!(
+                        (&bs[..], &**body),
+                        ([(this, Core::Con(k, _))], Core::Var(v)) if v == this && is_dict_con(k)
+                    )
+            );
+            if is_inline_con || is_inline_knot {
                 let n = FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let name = format!("{}%arg{i}_{n}", b.name);
-                floated.push(TopBind { name: name.clone(), body: std::mem::replace(&mut **a, Core::Var(name)) });
+                let mut body = std::mem::replace(&mut **a, Core::Var(name.clone()));
+                if is_inline_knot {
+                    if let Core::Let(mut bs, _) = body {
+                        let (this, mut con_expr) = bs.pop().expect("single knot binding");
+                        rename_free(&mut con_expr, &this, &name);
+                        body = con_expr;
+                    }
+                }
+                floated.push(TopBind { name, body });
             }
             i += 1;
             cur = f;
@@ -5228,19 +5255,113 @@ fn rename_free_many(
     }
 }
 
-fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owner: &str, n: &mut usize, extra: &mut Vec<TopBind>, budget: &mut usize) {
+fn mentions_any_local(e: &Core, locals: &HashSet<String>) -> bool {
+    fn go(e: &Core, locals: &HashSet<String>, bound: &mut Vec<String>) -> bool {
+        match e {
+            Core::Var(v) => locals.contains(v.as_str()) && !bound.iter().any(|b| b == v),
+            Core::Lit(_) | Core::Fail(_) => false,
+            Core::App(f, a) => go(f, locals, bound) || go(a, locals, bound),
+            Core::Lam(x, b) => {
+                let saved = bound.len();
+                bound.push(x.clone());
+                let res = go(b, locals, bound);
+                bound.truncate(saved);
+                res
+            }
+            Core::Let(bs, body) => {
+                let saved = bound.len();
+                for (x, _) in bs {
+                    bound.push(x.clone());
+                }
+                let res = bs.iter().any(|(_, r)| go(r, locals, bound)) || go(body, locals, bound);
+                bound.truncate(saved);
+                res
+            }
+            Core::Case(s, b, alts) => {
+                if go(s, locals, bound) {
+                    return true;
+                }
+                let saved = bound.len();
+                bound.push(b.clone());
+                let res = alts.iter().any(|a| match a {
+                    Alt::Con(_, vs, body) => {
+                        let s2 = bound.len();
+                        bound.extend(vs.iter().cloned());
+                        let r = go(body, locals, bound);
+                        bound.truncate(s2);
+                        r
+                    }
+                    Alt::Lit(_, body) | Alt::Default(body) => go(body, locals, bound),
+                });
+                bound.truncate(saved);
+                res
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| go(a, locals, bound)),
+        }
+    }
+    if locals.is_empty() {
+        return false;
+    }
+    let mut bound = Vec::new();
+    go(e, locals, &mut bound)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn float_dicts_in(
+    c: &mut Core,
+    locals: &mut HashSet<String>,
+    fn_arity: &HashMap<String, usize>,
+    in_lam: bool,
+    float_bare_con: bool,
+    owner: &str,
+    n: &mut usize,
+    extra: &mut Vec<TopBind>,
+    budget: &mut usize,
+) {
     if *budget == 0 {
         return;
     }
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
-        Core::App(f, a) => {
-            float_dicts_in(f, locals, in_lam, owner, n, extra, budget);
-            float_dicts_in(a, locals, in_lam, owner, n, extra, budget);
+        Core::App(..) => {
+            if is_dict_rhs(c) {
+                let mut arg_count = 0usize;
+                let mut h = &*c;
+                while let Core::App(f, _) = h {
+                    arg_count += 1;
+                    h = f;
+                }
+                if in_lam
+                    && *budget > 0
+                    && matches!(h, Core::Var(f) if fn_arity.get(f.as_str()).is_some_and(|&a| a > 0 && arg_count == a))
+                    && !mentions_any_local(c, locals)
+                {
+                    let global = format!("{owner}{n}");
+                    *n += 1;
+                    *budget -= 1;
+                    let rhs = std::mem::replace(c, Core::Var(global.clone()));
+                    extra.push(TopBind { name: global, body: rhs });
+                    return;
+                }
+                // Walk only the arguments of a `$f...` spine so partial prefixes are never floated.
+                let mut cur = c;
+                while let Core::App(f, a) = cur {
+                    float_dicts_in(a, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
+                    cur = f;
+                }
+                return;
+            }
+            if let Core::App(f, a) = c {
+                float_dicts_in(f, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
+                float_dicts_in(a, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
+            }
         }
         Core::Lam(x, b) => {
-            locals.insert(x.clone());
-            float_dicts_in(b, locals, true, owner, n, extra, budget);
+            let added = locals.insert(x.clone());
+            float_dicts_in(b, locals, fn_arity, true, float_bare_con, owner, n, extra, budget);
+            if added {
+                locals.remove(x.as_str());
+            }
         }
         Core::Let(bs, body) => {
             let trivial_self = !in_lam && bs.len() == 1 && matches!(&**body, Core::Var(v) if v == &bs[0].0);
@@ -5314,32 +5435,70 @@ fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owne
                 }
                 if bs.is_empty() {
                     *c = take(body);
-                    float_dicts_in(c, locals, in_lam, owner, n, extra, budget);
+                    float_dicts_in(c, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
                     return;
                 }
             }
+            let mut added_let = Vec::new();
             for (x, _) in bs.iter() {
-                locals.insert(x.clone());
+                if locals.insert(x.clone()) {
+                    added_let.push(x.clone());
+                }
             }
             for (_, r) in bs.iter_mut() {
-                float_dicts_in(r, locals, in_lam, owner, n, extra, budget);
+                float_dicts_in(r, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
             }
-            float_dicts_in(body, locals, in_lam, owner, n, extra, budget);
+            float_dicts_in(body, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
+            for x in added_let {
+                locals.remove(x.as_str());
+            }
         }
         Core::Case(s, b, alts) => {
-            float_dicts_in(s, locals, in_lam, owner, n, extra, budget);
-            locals.insert(b.clone());
+            float_dicts_in(s, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
+            let added_b = locals.insert(b.clone());
             for a in alts {
                 match a {
                     Alt::Con(_, vs, e) => {
-                        locals.extend(vs.iter().cloned());
-                        float_dicts_in(e, locals, in_lam, owner, n, extra, budget);
+                        let mut added_vs = Vec::new();
+                        for v in vs.iter() {
+                            if locals.insert(v.clone()) {
+                                added_vs.push(v.clone());
+                            }
+                        }
+                        float_dicts_in(e, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
+                        for v in added_vs {
+                            locals.remove(v.as_str());
+                        }
                     }
-                    Alt::Lit(_, e) | Alt::Default(e) => float_dicts_in(e, locals, in_lam, owner, n, extra, budget),
+                    Alt::Lit(_, e) | Alt::Default(e) => {
+                        float_dicts_in(e, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget);
+                    }
                 }
             }
+            if added_b {
+                locals.remove(b.as_str());
+            }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| float_dicts_in(a, locals, in_lam, owner, n, extra, budget)),
+        Core::Con(k, args) => {
+            if float_bare_con
+                && in_lam
+                && *budget > 0
+                && !args.is_empty()
+                && is_dict_con(k)
+                && !args.iter().any(|a| mentions_any_local(a, locals))
+            {
+                let global = format!("{owner}{n}");
+                *n += 1;
+                *budget -= 1;
+                let rhs = std::mem::replace(c, Core::Var(global.clone()));
+                extra.push(TopBind { name: global, body: rhs });
+                return;
+            }
+            args.iter_mut().for_each(|a| float_dicts_in(a, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget));
+        }
+        Core::Prim(_, args) => {
+            args.iter_mut().for_each(|a| float_dicts_in(a, locals, fn_arity, in_lam, float_bare_con, owner, n, extra, budget));
+        }
     }
 }
 
@@ -6969,10 +7128,37 @@ impl Simp<'_> {
             depth += 1;
             cur = ibody;
         }
-        let Core::Case(scrut, binder, alts) = cur else { return false };
-        if mentions(scrut, x) || binder == x || mentions(rhs, binder) {
-            return false;
-        }
+        let alts_mention_free = |alts: &[Alt], binder: &str, name: &str| -> bool {
+            if binder == name {
+                return false;
+            }
+            alts.iter().any(|a| match a {
+                Alt::Con(_, vars, b) => !vars.iter().any(|v| v == name) && mentions(b, name),
+                Alt::Lit(_, b) | Alt::Default(b) => mentions(b, name),
+            })
+        };
+        let mut case_depth = 0usize;
+        let (binder, alts) = loop {
+            let Core::Case(scrut, binder, alts) = cur else { return false };
+            if mentions(scrut, x) {
+                if case_depth >= 8 || alts_mention_free(alts, binder, x) {
+                    return false;
+                }
+                case_depth += 1;
+                cur = scrut;
+                continue;
+            }
+            if binder == x || mentions(rhs, binder) {
+                return false;
+            }
+            // When descending into a scrutinee, require a multi-alt case so we never oscillate
+            // with `sink_scrut` (which sinks outer cases past single-alt cases).
+            if case_depth > 0 && alts.len() < 2 {
+                return false;
+            }
+            break (binder, alts);
+        };
+        let _ = binder;
         let mut used_idxs = Vec::new();
         for (i, a) in alts.iter().enumerate() {
             let (shadowed, abody) = match a {
@@ -6994,7 +7180,7 @@ impl Simp<'_> {
         }
         let should_float = match used_idxs.len() {
             1 => true,
-            2 => {
+            2 if case_depth == 0 => {
                 !self.is_value(rhs)
                     && size(rhs, 36) <= 35
                     && used_idxs.iter().any(|&i| {
@@ -7016,6 +7202,10 @@ impl Simp<'_> {
         for _ in 0..depth {
             let Core::Let(_, ibody) = target else { unreachable!() };
             target = ibody;
+        }
+        for _ in 0..case_depth {
+            let Core::Case(scrut, _, _) = target else { unreachable!() };
+            target = scrut;
         }
         let Core::Case(_, _, alts) = target else { unreachable!() };
         if used_idxs.len() == 1 {
@@ -7378,7 +7568,7 @@ impl Simp<'_> {
             return false;
         }
         let Core::Case(s, b, alts) = c else { return false };
-        let Core::Case(_, _, inner_alts) = s.as_ref() else { return false };
+        let Core::Case(_, b_in, inner_alts) = s.as_ref() else { return false };
         // When each (non-diverging) result of the inner case is a constructor or literal, and no
         // two select the same alternative of the outer one, pushing copies each outer
         // alternative at most once: no code grows, whatever their size, and the constructors
@@ -7390,12 +7580,18 @@ impl Simp<'_> {
         let no_dup = {
             let mut routes: Vec<Vec<usize>> = Vec::new();
             let all = inner_alts.iter().all(|a| {
-                let (Alt::Con(_, _, body) | Alt::Lit(_, body) | Alt::Default(body)) = a;
+                let (vars, body): (&[String], &Core) = match a {
+                    Alt::Con(_, vars, body) => (vars, body),
+                    Alt::Lit(_, body) | Alt::Default(body) => (&[], body),
+                };
                 if is_bottom_expr(body) {
                     return true;
                 }
                 let mut route = Vec::new();
-                if !self.route(alts, body, &mut route, 3) {
+                let mut shadowed = Vec::with_capacity(1 + vars.len());
+                shadowed.push(b_in.clone());
+                shadowed.extend(vars.iter().cloned());
+                if !self.route(alts, body, &mut route, &mut shadowed, 5) {
                     return false;
                 }
                 routes.push(route);
@@ -7487,19 +7683,44 @@ impl Simp<'_> {
 
     /// The alternatives of `alts` (and of cases of their fields, `depth` deep) that a
     /// constructor or literal `e` selects, appended to `route`; false when `e` is not one.
-    fn route(&self, alts: &[Alt], e: &Core, route: &mut Vec<usize>, depth: usize) -> bool {
+    fn route(&self, alts: &[Alt], mut e: &Core, route: &mut Vec<usize>, shadowed: &mut Vec<String>, depth: usize) -> bool {
+        let saved_len = shadowed.len();
+        loop {
+            match e {
+                Core::Let(bs, b) => {
+                    for (x, _) in bs {
+                        shadowed.push(x.clone());
+                    }
+                    e = b;
+                }
+                Core::Case(_, cb, inner) if matches!(&inner[..], [Alt::Default(_)]) => {
+                    shadowed.push(cb.clone());
+                    let [Alt::Default(b)] = &inner[..] else { unreachable!() };
+                    e = b;
+                }
+                _ => break,
+            }
+        }
         let known;
         let (con, fields): (Option<&str>, &[Core]) = match e {
             Core::Con(k, args) => (Some(k.as_str()), &args[..]),
-            Core::Var(v) => match self.local_known.get(v.as_str()).or_else(|| self.known.get(v.as_str())) {
-                Some(k) => {
-                    known = k;
-                    (Some(known.0.as_str()), &known.1[..])
+            Core::Var(v) if !shadowed.iter().any(|s| s == v) => {
+                match self.local_known.get(v.as_str()).or_else(|| self.known.get(v.as_str())) {
+                    Some(k) => {
+                        known = k;
+                        (Some(known.0.as_str()), &known.1[..])
+                    }
+                    None => {
+                        shadowed.truncate(saved_len);
+                        return false;
+                    }
                 }
-                None => return false,
-            },
+            }
             Core::Lit(Lit::Int(_) | Lit::Char(_)) => (None, &[]),
-            _ => return false,
+            _ => {
+                shadowed.truncate(saved_len);
+                return false;
+            }
         };
         let default = || alts.iter().position(|a| matches!(a, Alt::Default(_)));
         let i = match (con, e) {
@@ -7510,19 +7731,23 @@ impl Simp<'_> {
             (None, Core::Lit(l)) => alts.iter().position(|a| matches!(a, Alt::Lit(l2, _) if l2 == l)).or_else(default),
             _ => None,
         };
-        let Some(i) = i else { return false };
+        let Some(i) = i else {
+            shadowed.truncate(saved_len);
+            return false;
+        };
         route.push(i);
         // On through a case of one of the selected alternative's fields.
         if let Alt::Con(_, vars, Core::Case(sc, _, alts2)) = &alts[i] {
             if let Core::Var(x) = &**sc {
                 if let Some(j) = vars.iter().position(|v| v == x) {
-                    if depth > 0 && self.route(alts2, &fields[j], route, depth - 1) {
-                        return true;
+                    if depth > 0 {
+                        let _ = self.route(alts2, &fields[j], route, shadowed, depth - 1);
                     }
                     // Not known: the route stops at this alternative (and covers its cases).
                 }
             }
         }
+        shadowed.truncate(saved_len);
         true
     }
 
@@ -14514,7 +14739,7 @@ fn params(mut e: &Core) -> (Vec<&str>, &Core) {
 
 /// The variables an expression certainly evaluates when its value is demanded.
 fn forced(e: &Core, strict: &HashMap<String, Vec<bool>>) -> HashSet<String> {
-    forced_d(e, strict, true).0
+    forced_d(e, strict, true, &mut Vec::new()).0
 }
 
 /// The variables an expression certainly evaluates when its value is demanded (failures are
@@ -14527,7 +14752,7 @@ pub fn certainly_evaluated(e: &Core) -> HashSet<String> {
 /// What `forced` answers when a failing alternative counts as evaluating nothing: used where
 /// an earlier evaluation should not even precede a pattern failure (`strict_let`).
 fn forced_total(e: &Core) -> HashSet<String> {
-    forced_d(e, &HashMap::default(), false).0
+    forced_d(e, &HashMap::default(), false, &mut Vec::new()).0
 }
 
 /// Whether `f` is a compiler-generated pattern-match failure function (`patError`, etc.).
@@ -14638,7 +14863,12 @@ fn is_bottom_expr_with_opt(mut e: &Core, bottom_fns: Option<&HashMap<String, usi
 /// What `forced` answers, and whether the expression certainly fails (a pattern-match failure
 /// is bottom, as GHC takes it: a failing alternative constrains nothing). Calls of functions that
 /// raise are not counted as failing.
-fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (HashSet<String>, bool) {
+fn forced_d(
+    e: &Core,
+    strict: &HashMap<String, Vec<bool>>,
+    bottom: bool,
+    shadowed: &mut Vec<String>,
+) -> (HashSet<String>, bool) {
     let mut out = HashSet::default();
     let mut fails = false;
     match e {
@@ -14666,7 +14896,7 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
                         if args.len() >= s.len() {
                             for (a, st) in args.iter().zip(s) {
                                 if *st {
-                                    out.extend(forced(a, strict));
+                                    out.extend(forced_d(a, strict, true, shadowed).0);
                                 }
                             }
                         }
@@ -14675,7 +14905,11 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
             }
         }
         Core::Let(binds, body) => {
-            (out, fails) = forced_d(body, strict, bottom);
+            let saved = shadowed.len();
+            for (x, _) in binds {
+                shadowed.push(x.clone());
+            }
+            (out, fails) = forced_d(body, strict, bottom, shadowed);
             // A binding the body certainly evaluates is evaluated with it, and so is what its
             // right-hand side certainly evaluates (`let y = acc + x in g y`: `acc` too). A
             // binding of the group, or one its right-hand side mentions, is left out: a cycle.
@@ -14688,7 +14922,7 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
                     }
                     done[i] = true;
                     more = true;
-                    let (f, rf) = forced_d(r, strict, bottom);
+                    let (f, rf) = forced_d(r, strict, bottom, shadowed);
                     out.extend(f);
                     fails |= rf;
                 }
@@ -14696,6 +14930,7 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
                     break;
                 }
             }
+            shadowed.truncate(saved);
             for (x, _) in binds {
                 out.remove(x);
             }
@@ -14710,45 +14945,235 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
                 || (matches!(effect_form(s), Core::App(..))
                     && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k)))) =>
         {
-            (out, fails) = forced_d(s, strict, bottom);
+            (out, fails) = forced_d(s, strict, bottom, shadowed);
         }
         Core::Case(s, b, alts) => {
+            let mut alt_info: Vec<(HashSet<String>, HashSet<String>, bool)> = Vec::with_capacity(alts.len());
             let mut common: Option<HashSet<String>> = None;
+            let saved_case = shadowed.len();
+            shadowed.push(b.clone());
             for a in alts {
                 let (vars, body): (&[String], &Core) = match a {
                     Alt::Con(_, vars, body) => (vars, body),
                     Alt::Lit(_, body) | Alt::Default(body) => (&[], body),
                 };
-                let (mut f, alt_fails) = forced_d(body, strict, bottom);
-                if alt_fails {
-                    continue;
-                }
+                let s2 = shadowed.len();
+                shadowed.extend(vars.iter().cloned());
+                let (mut raw_f, alt_fails) = forced_d(body, strict, bottom, shadowed);
+                shadowed.truncate(s2);
+                raw_f.remove(b);
+                let mut ext_f = raw_f.clone();
                 for v in vars {
-                    f.remove(v);
+                    ext_f.remove(v);
                 }
-                common = Some(match common {
-                    None => f,
-                    Some(c) => c.intersection(&f).cloned().collect(),
-                });
+                if !alt_fails {
+                    common = Some(match common {
+                        None => ext_f.clone(),
+                        Some(c) => c.intersection(&ext_f).cloned().collect(),
+                    });
+                }
+                alt_info.push((raw_f, ext_f, alt_fails));
             }
-            // Every alternative fails: so does the case.
-            fails = common.is_none() && !alts.is_empty();
-            out = common.unwrap_or_default();
-            out.remove(b);
-            let (sf, s_fails) = forced_d(s, strict, bottom);
-            out.extend(sf);
-            fails |= s_fails;
+            shadowed.truncate(saved_case);
+            let outer_all_fail = common.is_none() && !alts.is_empty();
+            if matches!(&**s, Core::Case(..) | Core::Let(..)) && alts.iter().any(|a| matches!(a, Alt::Con(..))) {
+                #[allow(clippy::too_many_arguments)]
+                fn forced_scrut_paths(
+                    e: &Core,
+                    outer_b: &str,
+                    outer_alts: &[Alt],
+                    alt_info: &[(HashSet<String>, HashSet<String>, bool)],
+                    common_outer: Option<&HashSet<String>>,
+                    outer_all_fail: bool,
+                    strict: &HashMap<String, Vec<bool>>,
+                    bottom: bool,
+                    shadowed: &mut Vec<String>,
+                    depth: usize,
+                ) -> (HashSet<String>, bool) {
+                    if depth == 0 {
+                        let (mut sf, sfails) = forced_d(e, strict, bottom, shadowed);
+                        if let Some(co) = common_outer {
+                            sf.extend(co.iter().cloned());
+                        }
+                        return (sf, sfails || outer_all_fail);
+                    }
+                    match e {
+                        Core::Var(con) if !shadowed.iter().any(|s| s == con) => {
+                            if let Some(idx) = outer_alts
+                                .iter()
+                                .position(|a| matches!(a, Alt::Con(c, vs, _) if c == con && vs.is_empty()))
+                            {
+                                let (_, ext_f, af) = &alt_info[idx];
+                                return (ext_f.clone(), *af);
+                            }
+                            let (mut sf, sfails) = forced_d(e, strict, bottom, shadowed);
+                            if let Some(co) = common_outer {
+                                sf.extend(co.iter().cloned());
+                            }
+                            (sf, sfails || outer_all_fail)
+                        }
+                        Core::Con(con, args) => {
+                            let matched = outer_alts
+                                .iter()
+                                .position(|a| matches!(a, Alt::Con(c, vs, _) if c == con && vs.len() == args.len()))
+                                .or_else(|| outer_alts.iter().position(|a| matches!(a, Alt::Default(_))));
+                            if let Some(idx) = matched {
+                                let (raw_f, ext_f, af) = &alt_info[idx];
+                                let mut out = ext_f.clone();
+                                let mut fails = *af;
+                                if let Alt::Con(_, vars, _) = &outer_alts[idx] {
+                                    for (k, v) in vars.iter().enumerate() {
+                                        if v != outer_b
+                                            && !vars[k + 1..].iter().any(|u| u == v)
+                                            && raw_f.contains(v)
+                                        {
+                                            let (arg_f, arg_fails) = forced_d(&args[k], strict, bottom, shadowed);
+                                            out.extend(arg_f);
+                                            fails |= arg_fails;
+                                        }
+                                    }
+                                }
+                                return (out, fails);
+                            }
+                            let (mut sf, sfails) = forced_d(e, strict, bottom, shadowed);
+                            if let Some(co) = common_outer {
+                                sf.extend(co.iter().cloned());
+                            }
+                            (sf, sfails || outer_all_fail)
+                        }
+                        Core::Let(binds, body)
+                            if !binds.iter().any(|(x, _)| {
+                                alt_info.iter().any(|(_, ef, _)| ef.contains(x))
+                                    || common_outer.is_some_and(|co| co.contains(x))
+                            }) =>
+                        {
+                            let saved = shadowed.len();
+                            for (x, _) in binds {
+                                shadowed.push(x.clone());
+                            }
+                            let (mut out, mut fails) = forced_scrut_paths(
+                                body,
+                                outer_b,
+                                outer_alts,
+                                alt_info,
+                                common_outer,
+                                outer_all_fail,
+                                strict,
+                                bottom,
+                                shadowed,
+                                depth - 1,
+                            );
+                            let mut done: Vec<bool> = vec![false; binds.len()];
+                            loop {
+                                let mut more = false;
+                                for (i, (x, r)) in binds.iter().enumerate() {
+                                    if done[i] || !out.contains(x) || binds.iter().any(|(y, _)| mentions(r, y)) {
+                                        continue;
+                                    }
+                                    done[i] = true;
+                                    more = true;
+                                    let (f, rf) = forced_d(r, strict, bottom, shadowed);
+                                    out.extend(f);
+                                    fails |= rf;
+                                }
+                                if !more {
+                                    break;
+                                }
+                            }
+                            shadowed.truncate(saved);
+                            for (x, _) in binds {
+                                out.remove(x);
+                            }
+                            (out, fails)
+                        }
+                        Core::Case(s1, b1, alts1)
+                            if !(matches!(effect_form(s1), Core::Prim(p, _) if !is_strict_prim(p))
+                                || (matches!(effect_form(s1), Core::App(..))
+                                    && alts1.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k))))) =>
+                        {
+                            let saved = shadowed.len();
+                            shadowed.push(b1.clone());
+                            let mut inner_common: Option<HashSet<String>> = None;
+                            for a in alts1 {
+                                let (vars, body): (&[String], &Core) = match a {
+                                    Alt::Con(_, vars, body) => (vars, body),
+                                    Alt::Lit(_, body) | Alt::Default(body) => (&[], body),
+                                };
+                                let s2 = shadowed.len();
+                                shadowed.extend(vars.iter().cloned());
+                                let (mut f, alt_fails) = forced_scrut_paths(
+                                    body,
+                                    outer_b,
+                                    outer_alts,
+                                    alt_info,
+                                    common_outer,
+                                    outer_all_fail,
+                                    strict,
+                                    bottom,
+                                    shadowed,
+                                    depth - 1,
+                                );
+                                shadowed.truncate(s2);
+                                if alt_fails {
+                                    continue;
+                                }
+                                for v in vars {
+                                    f.remove(v);
+                                }
+                                inner_common = Some(match inner_common {
+                                    None => f,
+                                    Some(c) => c.intersection(&f).cloned().collect(),
+                                });
+                            }
+                            shadowed.truncate(saved);
+                            let mut fails = inner_common.is_none() && !alts1.is_empty();
+                            let mut out = inner_common.unwrap_or_default();
+                            out.remove(b1);
+                            let (sf, s_fails) = forced_d(s1, strict, bottom, shadowed);
+                            out.extend(sf);
+                            fails |= s_fails;
+                            (out, fails)
+                        }
+                        _ => {
+                            let (mut sf, sfails) = forced_d(e, strict, bottom, shadowed);
+                            if let Some(co) = common_outer {
+                                sf.extend(co.iter().cloned());
+                            }
+                            (sf, sfails || outer_all_fail)
+                        }
+                    }
+                }
+                (out, fails) = forced_scrut_paths(
+                    s,
+                    b,
+                    alts,
+                    &alt_info,
+                    common.as_ref(),
+                    outer_all_fail,
+                    strict,
+                    bottom,
+                    shadowed,
+                    6,
+                );
+            } else {
+                // Every alternative fails: so does the case.
+                fails = outer_all_fail;
+                out = common.unwrap_or_default();
+                let (sf, s_fails) = forced_d(s, strict, bottom, shadowed);
+                out.extend(sf);
+                fails |= s_fails;
+            }
         }
         Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-            let (a, fa) = forced_d(&args[0], strict, bottom);
-            let (b, fb) = forced_d(&args[1], strict, bottom);
+            let (a, fa) = forced_d(&args[0], strict, bottom, shadowed);
+            let (b, fb) = forced_d(&args[1], strict, bottom, shadowed);
             out = a;
             out.extend(b);
             fails = fa || fb;
         }
         Core::Prim(p, args) if is_strict_prim(p) => {
             for a in args {
-                let (f, fa) = forced_d(a, strict, bottom);
+                let (f, fa) = forced_d(a, strict, bottom, shadowed);
                 out.extend(f);
                 fails |= fa;
             }
@@ -19748,7 +20173,333 @@ mod rule_tests {
         );
         assert!(fold_plus_addr_case(&mut read_zero, &eval_both), "read* with 0# offset should fold");
     }
+
+    #[test]
+    fn float_let_into_case_descends_into_outer_case_scrutinee() {
+        // Make the outer case too large for `push_small_case` and have two inner arms return `Just`
+        // (so `no_dup` is false), ensuring the outer `Case` survives `self.expr(body)` and
+        // `float_let_into_case` actually descends into its scrutinee (`case_depth > 0`).
+        let mut big_just = v("a");
+        for k in 0..30 {
+            big_just = Core::App(Box::new(Core::App(Box::new(v("T.comb")), Box::new(big_just))), Box::new(Core::Lit(Lit::Int(k))));
+        }
+        let body = Core::Lam(
+            "st".into(),
+            Box::new(Core::Lam(
+                "i".into(),
+                Box::new(Core::Let(
+                    vec![("off".into(), Core::Prim("+#".into(), vec![v("st"), v("i")]))],
+                    Box::new(Core::Case(
+                        Box::new(Core::Case(
+                            Box::new(v("i")),
+                            "c".into(),
+                            vec![
+                                Alt::Lit(
+                                    Lit::Int(1),
+                                    Core::Con(
+                                        "Just".into(),
+                                        vec![Core::Prim("+#".into(), vec![v("off"), Core::Lit(Lit::Int(1))])],
+                                    ),
+                                ),
+                                Alt::Lit(Lit::Int(2), Core::Con("Just".into(), vec![Core::Lit(Lit::Int(7))])),
+                                Alt::Default(v("Nothing")),
+                            ],
+                        )),
+                        "r".into(),
+                        vec![
+                            Alt::Con("Just".into(), vec!["a".into()], big_just),
+                            Alt::Con("Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        ],
+                    )),
+                )),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "f".into(), body }];
+        simplify(&mut binds);
+        fn has_let_above_outer_case(e: &Core) -> bool {
+            let (_, body) = lambdas(e);
+            matches!(body, Core::Let(..))
+        }
+        assert!(
+            !has_let_above_outer_case(&binds[0].body),
+            "let off should float into the 1# arm of the inner scrutinee case, got: {:?}",
+            binds[0].body
+        );
+    }
+
+    #[test]
+    fn forced_tracks_path_sensitive_strictness_through_case_of_case() {
+        // `happyDoAction` strictness shape:
+        // `case (case i >=# 0# of 1# -> Just (st +# i); _ -> Nothing) of Just a -> a; Nothing -> st +# 1#`
+        // Both paths force `st` (the `1#` path via `Just a -> a` forcing `st +# i`, and the `_` path
+        // via `Nothing -> st +# 1#`), even though the outer alts' blind intersection is empty.
+        let expr = Core::Case(
+            Box::new(Core::Case(
+                Box::new(Core::Prim(">=#".into(), vec![v("i"), Core::Lit(Lit::Int(0))])),
+                "c".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Con("Just".into(), vec![Core::Prim("+#".into(), vec![v("st"), v("i")])])),
+                    Alt::Default(Core::Con("Nothing".into(), vec![])),
+                ],
+            )),
+            "r".into(),
+            vec![
+                Alt::Con("Just".into(), vec!["a".into()], v("a")),
+                Alt::Con("Nothing".into(), vec![], Core::Prim("+#".into(), vec![v("st"), Core::Lit(Lit::Int(1))])),
+            ],
+        );
+        let f = forced(&expr, &HashMap::default());
+        assert!(f.contains("st"), "st is forced on both paths through case-of-case, got: {f:?}");
+        assert!(f.contains("i"), "i is forced by inner scrutinee, got: {f:?}");
+
+        // Negative case: when `Just a` ignores `a`, `st` is NOT forced on the `1#` path.
+        let lazy_expr = Core::Case(
+            Box::new(Core::Case(
+                Box::new(Core::Prim(">=#".into(), vec![v("i"), Core::Lit(Lit::Int(0))])),
+                "c".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Con("Just".into(), vec![Core::Prim("+#".into(), vec![v("st"), v("i")])])),
+                    Alt::Default(Core::Con("Nothing".into(), vec![])),
+                ],
+            )),
+            "r".into(),
+            vec![
+                Alt::Con("Just".into(), vec!["a".into()], Core::Lit(Lit::Int(99))),
+                Alt::Con("Nothing".into(), vec![], Core::Prim("+#".into(), vec![v("st"), Core::Lit(Lit::Int(1))])),
+            ],
+        );
+        let f_lazy = forced(&lazy_expr, &HashMap::default());
+        assert!(!f_lazy.contains("st"), "st must NOT be considered forced when Just ignores its payload");
+    }
+
+    #[test]
+    fn forced_tracks_nullary_con_var_in_case_of_case() {
+        // Real Core represents nullary constructors like `GHC.Internal.Maybe.Nothing` as `Core::Var`.
+        let expr = Core::Case(
+            Box::new(Core::Case(
+                Box::new(Core::Prim(">=#".into(), vec![v("i"), Core::Lit(Lit::Int(0))])),
+                "c".into(),
+                vec![
+                    Alt::Lit(
+                        Lit::Int(1),
+                        Core::Con("GHC.Internal.Maybe.Just".into(), vec![Core::Prim("+#".into(), vec![v("st"), v("i")])]),
+                    ),
+                    Alt::Default(v("GHC.Internal.Maybe.Nothing")),
+                ],
+            )),
+            "r".into(),
+            vec![
+                Alt::Con("GHC.Internal.Maybe.Just".into(), vec!["a".into()], v("a")),
+                Alt::Con(
+                    "GHC.Internal.Maybe.Nothing".into(),
+                    vec![],
+                    Core::Prim("+#".into(), vec![v("st"), Core::Lit(Lit::Int(1))]),
+                ),
+            ],
+        );
+        let f = forced(&expr, &HashMap::default());
+        assert!(f.contains("st"), "st is forced on both paths when Nothing is Core::Var, got: {f:?}");
+
+        // Shadowed local variable inside scrutinee must NOT match the nullary constructor alt.
+        let shadowed_inner = Core::Case(
+            Box::new(Core::Let(
+                vec![("GHC.Internal.Maybe.Nothing".into(), v("unknown"))],
+                Box::new(v("GHC.Internal.Maybe.Nothing")),
+            )),
+            "r".into(),
+            vec![
+                Alt::Con("GHC.Internal.Maybe.Just".into(), vec!["a".into()], Core::Lit(Lit::Int(0))),
+                Alt::Con(
+                    "GHC.Internal.Maybe.Nothing".into(),
+                    vec![],
+                    Core::Prim("+#".into(), vec![v("st"), Core::Lit(Lit::Int(1))]),
+                ),
+            ],
+        );
+        let f_shad_inner = forced(&shadowed_inner, &HashMap::default());
+        assert!(!f_shad_inner.contains("st"), "inner shadowed local var must not match nullary constructor alt");
+
+        // Enclosing-scope shadowed local variable ABOVE the outer Case must ALSO NOT match.
+        let shadowed_enclosing = Core::Let(
+            vec![("GHC.Internal.Maybe.Nothing".into(), v("unknown"))],
+            Box::new(Core::Case(
+                Box::new(Core::Case(
+                    Box::new(v("i")),
+                    "c".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(1), v("GHC.Internal.Maybe.Nothing")),
+                        Alt::Default(v("GHC.Internal.Maybe.Nothing")),
+                    ],
+                )),
+                "r".into(),
+                vec![
+                    Alt::Con("GHC.Internal.Maybe.Just".into(), vec!["a".into()], Core::Lit(Lit::Int(0))),
+                    Alt::Con(
+                        "GHC.Internal.Maybe.Nothing".into(),
+                        vec![],
+                        Core::Prim("+#".into(), vec![v("st"), Core::Lit(Lit::Int(1))]),
+                    ),
+                ],
+            )),
+        );
+        let f_shad_enc = forced(&shadowed_enclosing, &HashMap::default());
+        assert!(!f_shad_enc.contains("st"), "enclosing shadowed local var must not match nullary constructor alt");
+    }
+
+    #[test]
+    fn float_closed_dicts_floats_bare_saturated_dict_app_inside_lambda() {
+        // Inside `\x -> T.use (T.$fStream T.$fMonadIO) x`, the bare saturated closed dict app
+        // `T.$fStream T.$fMonadIO` must float to a top-level CAF, while a partial prefix or
+        // an app mentioning local `x` must not.
+        let mut binds = vec![
+            TopBind {
+                name: "T.$fStream".into(),
+                body: Core::Lam("m".into(), Box::new(Core::Con("T.D:Stream".into(), vec![v("m")]))),
+            },
+            TopBind {
+                name: "T.$fPair".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Lam("b".into(), Box::new(Core::Con("T.D:Pair".into(), vec![v("a"), v("b")])))),
+                ),
+            },
+            TopBind {
+                name: "T.caller".into(),
+                body: Core::Lam(
+                    "x".into(),
+                    Box::new(Core::App(
+                        Box::new(Core::App(
+                            Box::new(v("T.use")),
+                            Box::new(Core::App(Box::new(v("T.$fStream")), Box::new(v("T.$fMonadIO")))),
+                        )),
+                        Box::new(Core::App(
+                            Box::new(Core::App(Box::new(v("T.$fPair")), Box::new(v("T.$fMonadIO")))),
+                            Box::new(v("x")),
+                        )),
+                    )),
+                ),
+            },
+        ];
+        let mut budget = usize::MAX;
+        float_closed_dicts(&mut binds, 0, &mut budget);
+        let floated: Vec<&TopBind> = binds.iter().filter(|b| b.name.starts_with("T.caller%dict0_")).collect();
+        assert_eq!(floated.len(), 1, "exactly the saturated closed $fStream app should float, got: {floated:?}");
+        assert_eq!(
+            floated[0].body,
+            Core::App(Box::new(v("T.$fStream")), Box::new(v("T.$fMonadIO")))
+        );
+    }
+
+    #[test]
+    fn expand_closed_dict_apps_floats_inline_dict_knot_arg() {
+        // `$fB (let this = D:A this in this)` should float the inline knot to a top-level
+        // self-recursive CAF and expand `$fB` against it.
+        let knot = Core::Let(
+            vec![("this".into(), Core::Con("T.D:A".into(), vec![v("this")]))],
+            Box::new(v("this")),
+        );
+        let mut binds = vec![
+            TopBind {
+                name: "T.$fB".into(),
+                body: Core::Lam("da".into(), Box::new(Core::Con("T.D:B".into(), vec![v("da")]))),
+            },
+            TopBind {
+                name: "T.d".into(),
+                body: Core::App(Box::new(v("T.$fB")), Box::new(knot)),
+            },
+        ];
+        expand_closed_dict_apps(&mut binds, 0);
+        let td = binds.iter().find(|b| b.name == "T.d").unwrap();
+        assert!(
+            matches!(&td.body, Core::Con(k, args) if k == "T.D:B" && args.len() == 1 && matches!(&args[0], Core::Var(_))),
+            "T.d should expand to T.D:B <floated_knot>, got: {:?}",
+            td.body
+        );
+        let floated = binds.iter().find(|b| b.name.starts_with("T.d%arg")).expect("inline knot floated");
+        assert!(
+            matches!(&floated.body, Core::Con(k, args) if k == "T.D:A" && args == &[Core::Var(floated.name.clone())]),
+            "floated knot should self-reference its top-level name, got: {:?}",
+            floated.body
+        );
+    }
+
+    #[test]
+    fn push_small_case_routes_through_let_and_strict_default_case() {
+        // Multi-alt inner case so `sink_scrut` cannot fire, with oversized outer alternatives so
+        // only `no_dup` (via `route` peeling `Let` and strict single-default `Case`) permits pushing.
+        let mut big_right = v("p");
+        for k in 0..30 {
+            big_right = Core::App(Box::new(Core::App(Box::new(v("T.comb")), Box::new(big_right))), Box::new(Core::Lit(Lit::Int(k))));
+        }
+        let inner = Core::Case(
+            Box::new(v("flag")),
+            "fb".into(),
+            vec![
+                Alt::Lit(
+                    Lit::Int(1),
+                    Core::Let(
+                        vec![("x".into(), Core::App(Box::new(v("f")), Box::new(v("io1"))))],
+                        Box::new(Core::Case(
+                            Box::new(v("io2")),
+                            "r2".into(),
+                            vec![Alt::Default(Core::Con(
+                                "Right".into(),
+                                vec![Core::Con("Pair".into(), vec![v("x"), v("r2")])],
+                            ))],
+                        )),
+                    ),
+                ),
+                Alt::Default(Core::Con("Left".into(), vec![Core::Lit(Lit::Int(0))])),
+            ],
+        );
+        let expr = Core::Lam(
+            "flag".into(),
+            Box::new(Core::Lam(
+                "io1".into(),
+                Box::new(Core::Lam(
+                    "io2".into(),
+                    Box::new(Core::Lam(
+                        "f".into(),
+                        Box::new(Core::Case(
+                            Box::new(inner),
+                            "res".into(),
+                            vec![
+                                Alt::Con("Right".into(), vec!["p".into()], big_right),
+                                Alt::Con("Left".into(), vec!["e".into()], v("e")),
+                            ],
+                        )),
+                    )),
+                )),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.run".into(), body: expr }];
+        simplify(&mut binds);
+        fn mentions_con(e: &Core, name: &str) -> bool {
+            match e {
+                Core::Con(k, args) => k == name || args.iter().any(|a| mentions_con(a, name)),
+                Core::App(f, a) => mentions_con(f, name) || mentions_con(a, name),
+                Core::Lam(_, b) => mentions_con(b, name),
+                Core::Let(bs, body) => bs.iter().any(|(_, r)| mentions_con(r, name)) || mentions_con(body, name),
+                Core::Case(s, _, alts) => {
+                    mentions_con(s, name)
+                        || alts.iter().any(|a| match a {
+                            Alt::Con(k, _, b) => k == name || mentions_con(b, name),
+                            Alt::Lit(_, b) | Alt::Default(b) => mentions_con(b, name),
+                        })
+                }
+                Core::Prim(_, args) => args.iter().any(|a| mentions_con(a, name)),
+                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+            }
+        }
+        assert!(
+            !mentions_con(&binds[0].body, "Right"),
+            "outer Right/Left case should push via no_dup route through let + strict default case, got: {:?}",
+            binds[0].body
+        );
+    }
 }
+
+
 
 
 
