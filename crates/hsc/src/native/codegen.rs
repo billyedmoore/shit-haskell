@@ -203,14 +203,14 @@ impl Pos {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RegPtrMode {
     /// Standard stack-argument convention (`f.a == c.arity`).
     None,
-    /// Worker taking all `c.arity` pointer arguments directly in `CACHE_REGS[n_raw..]`.
-    WorkerDirect,
-    /// Top-level global with slow stack-arg entry `label:` falling through into register-arg entry.
-    GlobalDual(String),
+    /// Takes all `c.arity` pointer arguments directly in `CACHE_REGS[n_raw..]`.
+    /// Used universally by every non-worker `FUN` with `1 <= arity <= 6` (top-level and nested
+    /// closures alike) and by workers whose raw + pointer arguments fit in `CACHE_REGS`.
+    RegDirect,
 }
 
 #[derive(Clone)]
@@ -231,7 +231,7 @@ enum StaticConHdr {
 
 /// Whole-program global metadata computed once before partitioning into per-unit objects.
 pub(crate) struct ProgramGlobalInfo {
-    pub(crate) known_globals: Vec<(u32, String, bool, Option<String>)>,
+    pub(crate) known_globals: Vec<(u32, String, bool, bool)>,
     pub(crate) global_error_arity: Vec<Option<usize>>,
     pub(crate) nullary_globals: HashMap<u32, String>,
     pub(crate) nullary_cons: Vec<String>,
@@ -240,7 +240,6 @@ pub(crate) struct ProgramGlobalInfo {
     pub(crate) caf_coll: Vec<bool>,
     pub(crate) global_names: Vec<String>,
     pub(crate) entry_syms: Vec<String>,
-    pub(crate) fast_syms: Vec<Option<String>>,
 }
 
 pub struct Gen {
@@ -252,8 +251,8 @@ pub struct Gen {
     con_raw: HashMap<String, u32>,
     prim_ids: HashMap<String, u32>,
     prim_names: Vec<String>,
-    /// Entry labels, fixed arities, `uses_closure`, and optional register-arg entry label in global order.
-    known_globals: Vec<(u32, String, bool, Option<String>)>,
+    /// Entry labels, fixed arities, `uses_closure`, and `reg_ptrs` in global order.
+    known_globals: Vec<(u32, String, bool, bool)>,
     /// Minimum argument count at which calling each global unconditionally diverges, if known.
     global_error_arity: Vec<Option<usize>>,
     /// Closure bodies still to generate: (label, closure, name for debugging, reg-ptr convention).
@@ -1334,22 +1333,14 @@ impl Gen {
             g.con_id(c);
         }
         let used_workers = collect_called_workers(prog);
-        let can_reg_ptr = |c: &SClosure| -> bool {
-            !c.uses_closure
-                && c.arity >= 1
-                && c.raw_args.iter().all(|(a, _)| *a == 0)
-                && c.raw_free.is_empty()
-                && c.raw_args.len() + c.arity as usize <= CACHE_REGS.len()
-                && c.nslots <= 64
-        };
         let mut global_labels = Vec::with_capacity(prog.globals.len());
         for (gi, gl) in prog.globals.iter().enumerate() {
             let l = g.label("g");
             global_labels.push(l.clone());
             // Register every entry before emitting bodies, including forward/mutual calls.
             let arity = if gl.closure.captures.is_empty() { gl.closure.arity } else { 0 };
-            let fast_lbl = (arity > 0 && can_reg_ptr(&gl.closure)).then(|| g.label("rf"));
-            g.known_globals.push((arity, l.clone(), gl.closure.uses_closure, fast_lbl.clone()));
+            let reg_ptrs = fun_uses_reg_ptrs(&gl.closure);
+            g.known_globals.push((arity, l.clone(), gl.closure.uses_closure, reg_ptrs));
             g.global_error_arity.push(crate::core::simplify::diverging_error_arity(&gl.name));
             if gl.closure.arity == 0 && gl.closure.captures.is_empty() {
                 match &gl.closure.body {
@@ -1369,16 +1360,13 @@ impl Gen {
                     _ => {}
                 }
             }
-            let reg_mode = match fast_lbl {
-                Some(fl) => RegPtrMode::GlobalDual(fl),
-                None => RegPtrMode::None,
-            };
+            let reg_mode = if reg_ptrs { RegPtrMode::RegDirect } else { RegPtrMode::None };
             g.pending.push((l, gl.closure.clone(), gl.name.clone(), reg_mode));
             let worker = if used_workers.contains(&(gi as u32)) {
                 gl.worker.as_ref().map(|(c, raw)| {
                     let wl = g.label("w");
-                    let reg_ptrs = can_reg_ptr(c);
-                    let w_mode = if reg_ptrs { RegPtrMode::WorkerDirect } else { RegPtrMode::None };
+                    let reg_ptrs = can_reg_ptr_worker(c);
+                    let w_mode = if reg_ptrs { RegPtrMode::RegDirect } else { RegPtrMode::None };
                     g.pending.push((wl.clone(), c.clone(), format!("{}/worker", gl.name), w_mode));
                     WorkerInfo {
                         label: wl,
@@ -1744,17 +1732,23 @@ impl Gen {
         }
     }
 
-    /// Emits a jump to `hsc_apply_1` / `hsc_apply_2` (specialized fast entries) or generic
-    /// `hsc_apply` with `%ecx = nargs`.
-    fn emit_apply(&mut self, nargs: i64) {
+    /// Emits a jump to `hsc_apply_1`..`hsc_apply_6` with arguments already in `CACHE_REGS[0..nargs]`.
+    fn emit_apply_reg(&mut self, nargs: usize) {
         match nargs {
             1 => self.emit("jmp hsc_apply_1"),
             2 => self.emit("jmp hsc_apply_2"),
-            n => {
-                let _ = writeln!(self.out, "    movl ${n}, %ecx");
-                self.emit("jmp hsc_apply");
-            }
+            3 => self.emit("jmp hsc_apply_3"),
+            4 => self.emit("jmp hsc_apply_4"),
+            5 => self.emit("jmp hsc_apply_5"),
+            6 => self.emit("jmp hsc_apply_6"),
+            n => panic!("internal: emit_apply_reg called with nargs={n}"),
         }
+    }
+
+    /// Emits a jump to generic stack-argument `hsc_apply` with `%ecx = nargs`.
+    fn emit_apply(&mut self, nargs: i64) {
+        let _ = writeln!(self.out, "    movl ${nargs}, %ecx");
+        self.emit("jmp hsc_apply");
     }
 
     /// Zeroes `count` contiguous 8-byte stack slots starting at `start_off(%rbp)` without
@@ -1968,12 +1962,26 @@ impl Gen {
                     .known_global_entry(func, args.len())
                     .map(|(l, uc, rp)| (l.to_owned(), uc, rp));
                 let n = args.len() as i64;
+                let use_reg = match &direct {
+                    Some((_, _, rp)) => *rp,
+                    None => (1..=CACHE_REGS.len()).contains(&args.len()),
+                };
                 self.put_label(label);
-                if let Some((entry, false, true)) = direct {
+                if use_reg {
                     for (i, a) in args.iter().enumerate() {
                         self.load_from_r14(a, CACHE_REGS[i]);
                     }
-                    let _ = writeln!(self.out, "    jmp {entry}");
+                    if direct.as_ref().is_none_or(|(_, uc, _)| *uc) {
+                        self.load_from_r14(func, "%r14");
+                    }
+                    match direct {
+                        Some((entry, _, _)) => {
+                            let _ = writeln!(self.out, "    jmp {entry}");
+                        }
+                        None => {
+                            self.emit_apply_reg(args.len());
+                        }
+                    }
                     return true;
                 }
                 if n > 0 {
@@ -1991,7 +1999,7 @@ impl Gen {
                         let _ = writeln!(self.out, "    jmp {entry}");
                     }
                     None => {
-                        self.emit_apply(n as i64);
+                        self.emit_apply(n);
                     }
                 }
                 true
@@ -2037,6 +2045,9 @@ impl Gen {
                     let ptr_base = reg_raw.len();
                     for (i, (a, _)) in stack_args.iter().enumerate() {
                         self.load_from_r14(a, CACHE_REGS[ptr_base + i]);
+                    }
+                    if uc {
+                        self.load_from_r14(&Atom::Global(*g), "%r14");
                     }
                     for (i, v) in reg_raw.into_iter().enumerate() {
                         let dst = CACHE_REGS[i];
@@ -3619,6 +3630,7 @@ impl Gen {
             || c.arity == 0
             || (!reg_ptrs && !c.raw_args.is_empty())
             || !c.raw_free.is_empty()
+            || c.nslots > SAFE_SLOTS_MAX
             || f.s <= f.a
         {
             return None;
@@ -4169,10 +4181,7 @@ impl Gen {
 
     fn closure_code_with(&mut self, label: &str, c: &SClosure, name: &str, reg_mode: RegPtrMode) {
         let reg_ptrs_entry = !matches!(reg_mode, RegPtrMode::None);
-        let eff_label = match &reg_mode {
-            RegPtrMode::GlobalDual(fl) => fl.as_str(),
-            _ => label,
-        };
+        let eff_label = label;
         self.current_name = name.to_string();
         self.cur_nslots = c.nslots;
         {
@@ -4238,20 +4247,7 @@ impl Gen {
         self.raw_uses.clear();
         let mut joins = HashMap::default();
         self.find_raw_uses(&c.body, &mut joins);
-        match &reg_mode {
-            RegPtrMode::GlobalDual(fast_lbl) => {
-                self.put_label(label);
-                for i in 0..c.arity {
-                    let reg = CACHE_REGS[c.raw_args.len() + i as usize];
-                    let _ = writeln!(self.out, "    movq {}(%rbp), {reg}", 8 * i as i64);
-                }
-                let _ = writeln!(self.out, "    addq ${}, %rbp", 8 * c.arity as i64);
-                self.put_label(fast_lbl);
-            }
-            _ => {
-                self.put_label(label);
-            }
-        }
+        self.put_label(label);
         if !reg_ptrs_entry && sel_info.is_none() && loop_lbl.is_none() && self.try_emit_native_raw_self_rec(label, c) {
             self.current_self = None;
             return;
@@ -4348,7 +4344,8 @@ impl Gen {
             if reg_ptrs_entry {
                 for k in 1..=c.arity {
                     let reg = CACHE_REGS[c.raw_args.len() + (k - 1) as usize];
-                    let stay_in_reg = hoisted.is_empty()
+                    let stay_in_reg = self.cur_nslots <= SAFE_SLOTS_MAX
+                        && hoisted.is_empty()
                         && loop_reg_ptrs.iter().any(|&(s, r, inv)| s == k && r == reg && !inv);
                     if !stay_in_reg {
                         let _ = writeln!(self.out, "    movq {reg}, {}(%rbp)", f.off(k));
@@ -4408,6 +4405,7 @@ impl Gen {
             }
             for &(slot, reg, inv) in &loop_reg_ptrs {
                 let already_in_reg = reg_ptrs_entry
+                    && self.cur_nslots <= SAFE_SLOTS_MAX
                     && hoisted.is_empty()
                     && !inv
                     && CACHE_REGS.get(c.raw_args.len() + (slot - 1) as usize) == Some(&reg);
@@ -4424,12 +4422,20 @@ impl Gen {
         }
         // For frames with <= SAFE_SLOTS_MAX pointer slots, local pointer slots are zeroed lazily
         // right before GC-capable points (and on cold slow paths) instead of eagerly on entry.
+        let eager_spilled_reg_args = self.cur_nslots > SAFE_SLOTS_MAX && reg_ptrs_entry && loop_lbl.is_none();
         if self.cur_nslots <= SAFE_SLOTS_MAX {
             self.safe_slots = pre_safe;
         } else {
-            let count = self.cur_nslots.saturating_sub(f.a + 1);
+            if eager_spilled_reg_args {
+                for k in 1..=c.arity {
+                    let reg = CACHE_REGS[c.raw_args.len() + (k - 1) as usize];
+                    let _ = writeln!(self.out, "    movq {reg}, {}(%rbp)", p.slot_off(k));
+                }
+            }
+            let start = if reg_ptrs_entry { c.arity + 1 } else { f.a + 1 };
+            let count = self.cur_nslots.saturating_sub(start);
             if count > 0 {
-                self.emit_zero_slot_range(p.slot_off(f.a + 1), count);
+                self.emit_zero_slot_range(p.slot_off(start), count);
             }
             self.safe_slots = SafeSlots::ALL;
         }
@@ -4456,8 +4462,23 @@ impl Gen {
                 let _ = writeln!(self.out, "    movq $0, {}(%rbp)", p.slot_off(arg));
             }
         }
+        // Register-passed pointer parameters occupy `CACHE_REGS[n_raw..n_raw + arity]`; record
+        // them before loading `raw_free` so `fresh_reg` never clobbers an incoming parameter.
+        if loop_lbl.is_some() {
+            for &(slot, reg, inv) in &loop_reg_ptrs {
+                self.cache_put(slot, reg, !inv);
+            }
+        } else if reg_ptrs_entry && entry_eval_alts.is_none() {
+            for k in 1..=c.arity {
+                self.cache_put(
+                    k,
+                    CACHE_REGS[c.raw_args.len() + (k - 1) as usize],
+                    !eager_spilled_reg_args,
+                );
+            }
+        }
         if loop_lbl.is_none() {
-            let pref = if c.raw_args.is_empty() && c.raw_free.len() <= CACHE_REGS.len() {
+            let pref = if !reg_ptrs_entry && c.raw_args.is_empty() && c.raw_free.len() <= CACHE_REGS.len() {
                 Some(self.preferred_raw_free_regs(&c.raw_free, body_to_emit))
             } else {
                 None
@@ -4476,15 +4497,6 @@ impl Gen {
                     let _ = writeln!(self.out, "    movq {off}(%r14), %rcx");
                     let _ = writeln!(self.out, "    movq %rcx, {}(%rbp)", p.slot_off(raw));
                 }
-            }
-        }
-        if loop_lbl.is_some() {
-            for &(slot, reg, inv) in &loop_reg_ptrs {
-                self.cache_put(slot, reg, !inv);
-            }
-        } else if reg_ptrs_entry && entry_eval_alts.is_none() {
-            for k in 1..=c.arity {
-                self.cache_put(k, CACHE_REGS[c.raw_args.len() + (k - 1) as usize], true);
             }
         }
         // A function's entry is a preemption point (inline arithmetic has none, and every loop
@@ -4570,22 +4582,12 @@ impl Gen {
 
     fn known_global_entry(&self, func: &Atom, nargs: usize) -> Option<(&str, bool, bool)> {
         let Atom::Global(index) = func else { return None };
-        let (arity, entry, uses_closure, fast_lbl) = self.known_globals.get(*index as usize)?;
+        let (arity, entry, uses_closure, reg_ptrs) = self.known_globals.get(*index as usize)?;
         if *arity > 0 && *arity as usize == nargs {
-            if let Some(fl) = fast_lbl {
-                Some((fl.as_str(), *uses_closure, true))
-            } else {
-                Some((entry.as_str(), *uses_closure, false))
-            }
+            Some((entry.as_str(), *uses_closure, *reg_ptrs))
         } else {
             None
         }
-    }
-
-    fn known_global_slow_entry(&self, func: &Atom, nargs: usize) -> Option<(&str, bool)> {
-        let Atom::Global(index) = func else { return None };
-        let (arity, entry, uses_closure, _) = self.known_globals.get(*index as usize)?;
-        (*arity > 0 && *arity as usize == nargs).then_some((entry.as_str(), *uses_closure))
     }
 
     /// Generates an expression. Only straight-line raw arithmetic, a case of a raw number, a
@@ -10769,7 +10771,8 @@ impl Gen {
         } else {
             self.label("c")
         };
-        self.pending.push((code.clone(), c.clone(), format!("{}/closure", self.current_name), RegPtrMode::None));
+        let reg_mode = if fun_uses_reg_ptrs(c) { RegPtrMode::RegDirect } else { RegPtrMode::None };
+        self.pending.push((code.clone(), c.clone(), format!("{}/closure", self.current_name), reg_mode));
         let size = (c.captures.len() as u64 + 1).max(1);
         self.count_site(if c.arity > 0 { "fun" } else { "thunk" }, &format!("{}w", size + 1));
         let hdr = if c.arity > 0 {
@@ -10790,8 +10793,9 @@ impl Gen {
     /// token. Its normal return pops the frame; an exception unwinds to it.
     fn catch(&mut self, args: &[Atom], p: Pos) {
         self.load(&args[1], p, "%rdx");
+        self.load(&args[2], p, "%rcx");
         self.load(&args[0], p, "%r14");
-        self.load(&args[2], p, "%r8");
+        self.emit("movq %rcx, %rsi");
         if p.mode == Mode::Tail && p.f.s > 0 {
             let _ = writeln!(self.out, "    addq ${}, %rbp", 8 * p.f.s as i64);
         }
@@ -10799,9 +10803,7 @@ impl Gen {
         self.emit("leaq hsc_catch_ret(%rip), %rax");
         self.emit("movq %rax, (%rbp)");
         self.emit("movq %rdx, 8(%rbp)");
-        self.emit("subq $8, %rbp");
-        self.emit("movq %r8, (%rbp)");
-        self.emit_apply(1);
+        self.emit_apply_reg(1);
     }
 
     /// A primitive: its arguments are copied into the machine's argument buffer (which the collector
@@ -11859,7 +11861,7 @@ impl Gen {
     /// A call: the ordinary entry of `func`, or (an exact call) a global's worker, which takes its
     /// first `MAX_REG_RAW_ARGS` raw parameters in `CACHE_REGS` and any further parameters on the stack.
     fn call(&mut self, func: &Atom, args: &[Atom], worker: Option<WorkerInfo>, p: Pos) {
-        let mut direct = match &worker {
+        let direct = match &worker {
             Some(w) => Some((w.label.clone(), w.uses_closure, w.reg_ptrs)),
             None => self.known_global_entry(func, args.len()).map(|(l, uc, rp)| (l.to_owned(), uc, rp)),
         };
@@ -11893,11 +11895,13 @@ impl Gen {
                 }
                 _ => false,
             };
-        let mut callee_reg_ptrs = direct.as_ref().is_some_and(|(_, _, rp)| *rp);
+        let callee_reg_ptrs = direct.as_ref().is_some_and(|(_, _, rp)| *rp);
+        let use_reg_apply = direct.is_none() && (1..=CACHE_REGS.len()).contains(&stack_args.len());
+        let pass_in_regs = callee_reg_ptrs || use_reg_apply;
 
         if p.mode == Mode::Tail
             && p.pushed == 0
-            && (!callee_reg_ptrs || is_self_loop)
+            && (!pass_in_regs || is_self_loop)
             && self.in_place_args(&stack_args, &reg_raw_args, is_self_loop, p)
         {
             if !is_self_loop && direct.as_ref().is_none_or(|(_, uc, _)| *uc) {
@@ -12003,17 +12007,32 @@ impl Gen {
         }
 
         // Register-passed pointer arguments: pass all raw and pointer arguments in `CACHE_REGS`
-        // directly without pushing onto `%rbp` (in both Tail and Scrut modes).
-        if callee_reg_ptrs {
+        // directly without pushing onto `%rbp` (in both Tail and Scrut modes, for direct calls
+        // and indirect `hsc_apply_1..6` calls alike).
+        if pass_in_regs {
             let has_non_static = stack_args
                 .iter()
                 .any(|(a, is_raw_arg)| *is_raw_arg || is_raw(a) || matches!(a, Atom::Lit(l) if !is_static_slit(l)));
-            if !has_non_static {
+            let need_func = direct.as_ref().is_none_or(|(_, uc, _)| *uc);
+            let func_non_static = need_func && matches!(func, Atom::Lit(l) if !is_static_slit(l));
+            if !has_non_static && !func_non_static {
                 if p.mode == Mode::Scrut && !self.cache.is_empty() {
                     self.flush_live_raws(p);
                 }
                 let ptr_args: Vec<&Atom> = stack_args.iter().map(|(a, _)| *a).collect();
+                let args_need_r14 = !p.f.has_closure && ptr_args.iter().any(|a| matches!(a, Atom::Free(_)));
+                debug_assert!(
+                    !(args_need_r14 && matches!(func, Atom::Slot(k) if self.cached(*k).is_some())),
+                    "frameless Free arg with cached func slot in {}",
+                    self.current_name
+                );
+                if need_func && !args_need_r14 {
+                    self.load(func, p, "%r14");
+                }
                 self.load_reg_args(&reg_raw_args, &ptr_args, p);
+                if need_func && args_need_r14 {
+                    self.load(func, p, "%r14");
+                }
                 if p.mode == Mode::Tail {
                     if p.f.s > 0 {
                         let _ = writeln!(self.out, "    addq ${}, %rbp", 8 * p.f.s as i64);
@@ -12023,23 +12042,22 @@ impl Gen {
                     used.extend(args.iter().cloned());
                     self.clear_dead(&used, p);
                 }
-                let (entry, _, _) = direct.unwrap();
-                let _ = writeln!(self.out, "    jmp {entry}");
+                match direct {
+                    Some((entry, _, _)) => {
+                        let _ = writeln!(self.out, "    jmp {entry}");
+                    }
+                    None => {
+                        self.emit_apply_reg(stack_args.len());
+                    }
+                }
                 return;
-            }
-            if worker.is_none() {
-                // GlobalDual with a non-static literal argument: fall back to the stack-arg entry.
-                direct = self
-                    .known_global_slow_entry(func, args.len())
-                    .map(|(l, uc)| (l.to_owned(), uc, false));
-                callee_reg_ptrs = false;
             }
         }
 
         // Tail-call register staging: when `in_place_args` cannot overwrite the frame directly
         // (e.g. `stack_n > p.f.s` or overlapping/swapped stack arguments), stage arguments into
         // free scratch registers, adjust `%rbp` once, and store directly to the callee's arg slots.
-        if p.mode == Mode::Tail && p.pushed == 0 && !is_self_loop && !callee_reg_ptrs && stack_n >= 1 {
+        if p.mode == Mode::Tail && p.pushed == 0 && !is_self_loop && !pass_in_regs && stack_n >= 1 {
             let need_func = direct.as_ref().is_none_or(|(_, uc, _)| *uc);
             let static_ptr = |a: &Atom| {
                 !matches!(a, Atom::Slot(k) if *k & RAW != 0)
@@ -12164,7 +12182,7 @@ impl Gen {
             self.load(func, inner, "%r14");
         }
         self.load_reg_args(&reg_raw_args, &[], inner);
-        if callee_reg_ptrs {
+        if pass_in_regs {
             let n_raw = reg_raw_args.len();
             for i in 0..stack_args.len() {
                 let _ = writeln!(self.out, "    movq {}(%rbp), {}", 8 * i as i64, CACHE_REGS[n_raw + i]);
@@ -12181,8 +12199,14 @@ impl Gen {
                 used.extend(args.iter().cloned());
                 self.clear_dead(&used, p);
             }
-            let (entry, _, _) = direct.unwrap();
-            let _ = writeln!(self.out, "    jmp {entry}");
+            match direct {
+                Some((entry, _, _)) => {
+                    let _ = writeln!(self.out, "    jmp {entry}");
+                }
+                None => {
+                    self.emit_apply_reg(stack_args.len());
+                }
+            }
             return;
         }
         if p.mode == Mode::Tail {
@@ -14108,13 +14132,23 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn can_reg_ptr(c: &SClosure) -> bool {
+/// Universal register-argument entry ABI for non-worker `FUN` closures: every `FUN` of arity
+/// `1..=6` (top-level or nested, with or without captures) receives its pointer arguments in
+/// `CACHE_REGS[0..arity]` and its closure pointer in `%r14`.
+#[inline]
+fn fun_uses_reg_ptrs(c: &SClosure) -> bool {
+    c.arity >= 1 && (c.arity as usize) <= CACHE_REGS.len() && c.raw_args.is_empty()
+}
+
+/// Whether a direct-called worker passes its pointer arguments in `CACHE_REGS[n_raw..]`.
+#[inline]
+fn can_reg_ptr_worker(c: &SClosure) -> bool {
     !c.uses_closure
         && c.arity >= 1
         && c.raw_args.iter().all(|(a, _)| *a == 0)
         && c.raw_free.is_empty()
         && c.raw_args.len() + c.arity as usize <= CACHE_REGS.len()
-        && c.nslots <= 64
+        && c.nslots <= SAFE_SLOTS_MAX
 }
 
 /// Canonical cross-unit label for a zero-arity global whose body is a static literal, plus an
@@ -14165,16 +14199,14 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
     let mut workers = Vec::with_capacity(n);
     let mut global_names = Vec::with_capacity(n);
     let mut entry_syms = Vec::with_capacity(n);
-    let mut fast_syms = Vec::with_capacity(n);
 
     for (gi, gl) in prog.globals.iter().enumerate() {
         let entry = super::objcache::entry_sym(&gl.name);
         let arity = if gl.closure.captures.is_empty() { gl.closure.arity } else { 0 };
-        let fast = (arity > 0 && can_reg_ptr(&gl.closure)).then(|| super::objcache::fast_sym(&gl.name));
+        let reg_ptrs = fun_uses_reg_ptrs(&gl.closure);
         global_names.push(gl.name.clone());
         entry_syms.push(entry.clone());
-        fast_syms.push(fast.clone());
-        known_globals.push((arity, entry, gl.closure.uses_closure, fast));
+        known_globals.push((arity, entry, gl.closure.uses_closure, reg_ptrs));
         global_error_arity.push(crate::core::simplify::diverging_error_arity(&gl.name));
 
         if gl.closure.arity == 0 && gl.closure.captures.is_empty() {
@@ -14206,7 +14238,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
         let worker = if used_workers.contains(&(gi as u32)) {
             gl.worker.as_ref().map(|(c, raw)| {
                 let wl = super::objcache::worker_sym(&gl.name);
-                let reg_ptrs = can_reg_ptr(c);
+                let reg_ptrs = can_reg_ptr_worker(c);
                 WorkerInfo {
                     label: wl,
                     raw: raw.clone(),
@@ -14277,7 +14309,6 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
         caf_coll,
         global_names,
         entry_syms,
-        fast_syms,
     }
 }
 
@@ -14369,9 +14400,10 @@ pub(crate) fn gen_unit(
                 }
             }
         }
-        let reg_mode = match &info.fast_syms[i] {
-            Some(fl) => RegPtrMode::GlobalDual(fl.clone()),
-            None => RegPtrMode::None,
+        let reg_mode = if fun_uses_reg_ptrs(&gl.closure) {
+            RegPtrMode::RegDirect
+        } else {
+            RegPtrMode::None
         };
         g.pending.push((entry_sym.clone(), gl.closure.clone(), gl.name.clone(), reg_mode));
         if let (Some((wc, _)), Some(wi)) = (&gl.worker, &info.workers[i]) {
@@ -14379,7 +14411,7 @@ pub(crate) fn gen_unit(
             if !wset.is_empty() {
                 g.caf_worker_sets.insert(entry_sym, wset);
             }
-            let w_mode = if wi.reg_ptrs { RegPtrMode::WorkerDirect } else { RegPtrMode::None };
+            let w_mode = if wi.reg_ptrs { RegPtrMode::RegDirect } else { RegPtrMode::None };
             g.pending.push((wi.label.clone(), wc.clone(), format!("{}/worker", gl.name), w_mode));
         }
     }
@@ -14789,10 +14821,11 @@ pub(crate) fn gen_glue(
 
 /// The runtime routines of generated code (see NATIVE.md for the protocols):
 /// `hsc_eval`: evaluate R1 to WHNF and return it to the continuation on top of the stack;
+/// `hsc_apply_1`..`hsc_apply_6`: apply R1 to 1..=6 arguments in `CACHE_REGS[0..k]`;
 /// `hsc_apply`: apply R1 to %rcx arguments on top of the stack, the continuation above them;
 /// the update, apply and catch return addresses; the raise path; and the entry and exit with the
 /// runtime. The call to the runtime's `hsc_apply_slow` returns an action in %eax:
-/// 1 enter (m.code, with the stack and R1 set), 2 return R1, 3 apply again (m.nargs), 4 raise.
+/// 1 enter R1 via `.Lap_enter_fun` (with the stack and R1 set), 2 return R1, 3 apply again (m.nargs), 4 raise.
 const RUNTIME_ASM: &str = r#"
     .globl hsc_enter
     .globl hsc_enter_eval
@@ -14803,6 +14836,10 @@ const RUNTIME_ASM: &str = r#"
     .globl hsc_apply
     .globl hsc_apply_1
     .globl hsc_apply_2
+    .globl hsc_apply_3
+    .globl hsc_apply_4
+    .globl hsc_apply_5
+    .globl hsc_apply_6
     .globl hsc_raise_pending
     .globl hsc_mask_ret
     .globl hsc_upd_ret
@@ -14923,6 +14960,9 @@ hsc_upd_ret:
     addq $16, %rbp
     jmp *(%rbp)
 
+    # Register-passing generic apply entry points: arguments live in CACHE_REGS[0..k]
+    # (%rsi, %rdi, %r8, %r9, %r10, %r11), closure in %r14, continuation at (%rbp).
+    # Only %rax, %rcx, %rdx are used as scratch.
     .p2align 4
 hsc_apply_1:
     movq (%r14), %rax
@@ -14933,17 +14973,15 @@ hsc_apply_1:
     jne .Lap1_under
     jmp *8(%r14)
 .Lap1_under:
-    leaq 24(%r12), %r9
-    cmpq %r13, %r9
+    leaq 24(%r12), %rdx
+    cmpq %r13, %rdx
     ja .Lap1_slow
-    movabsq $0x100000207, %rdx
-    movq %rdx, (%r12)
+    movabsq $0x100000207, %rcx
+    movq %rcx, (%r12)
     movq %r14, 8(%r12)
-    movq (%rbp), %rax
-    movq %rax, 16(%r12)
-    addq $8, %rbp
+    movq %rsi, 16(%r12)
     movq %r12, %r14
-    movq %r9, %r12
+    movq %rdx, %r12
     jmp *(%rbp)
 .Lap1_not_fun:
     cmpb $7, %al
@@ -14953,18 +14991,78 @@ hsc_apply_1:
     cmpb $9, %al
     je .Lap1_ind
 .Lap1_slow:
+    subq $8, %rbp
+    movq %rsi, (%rbp)
     movl $1, %ecx
     jmp .Lap_slow
 .Lap1_ind:
     movq 8(%r14), %r14
     jmp hsc_apply_1
 .Lap1_eval:
-    subq $16, %rbp
+    subq $24, %rbp
     leaq hsc_apply_ret(%rip), %rdx
     movq %rdx, (%rbp)
     movq $1, 8(%rbp)
+    movq %rsi, 16(%rbp)
     jmp hsc_enter_thunk
 .Lap1_pap:
+    shrq $32, %rax
+    movq 8(%r14), %rdx
+    movq (%rdx), %rcx
+    shrq $32, %rcx
+    decq %rcx
+    cmpq %rax, %rcx
+    jne .Lap1_pap_slow
+    cmpq $1, %rax
+    je .Lap1_pap_sat1
+    cmpq $2, %rax
+    je .Lap1_pap_sat2
+    cmpq $3, %rax
+    je .Lap1_pap_sat3
+    cmpq $4, %rax
+    je .Lap1_pap_sat4
+    cmpq $5, %rax
+    je .Lap1_pap_sat5
+    jmp .Lap1_pap_slow
+.Lap1_pap_sat1:
+    movq %rsi, %rdi
+    movq 16(%r14), %rsi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap1_pap_sat2:
+    movq %rsi, %r8
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap1_pap_sat3:
+    movq %rsi, %r9
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq 32(%r14), %r8
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap1_pap_sat4:
+    movq %rsi, %r10
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq 32(%r14), %r8
+    movq 40(%r14), %r9
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap1_pap_sat5:
+    movq %rsi, %r11
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq 32(%r14), %r8
+    movq 40(%r14), %r9
+    movq 48(%r14), %r10
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap1_pap_slow:
+    subq $8, %rbp
+    movq %rsi, (%rbp)
+    movq (%r14), %rax
     movl $1, %ecx
     jmp .Lap_pap
 
@@ -14979,28 +15077,23 @@ hsc_apply_2:
     jmp *8(%r14)
 .Lap2_arity:
     ja .Lap2_under
-    movq 8(%r14), %rdx
-    subq $16, %rbp
-    movq 16(%rbp), %r9
-    movq %r9, (%rbp)
-    leaq hsc_apply_ret(%rip), %r9
-    movq %r9, 8(%rbp)
-    movq $1, 16(%rbp)
-    jmp *%rdx
+    subq $24, %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq $1, 8(%rbp)
+    movq %rdi, 16(%rbp)
+    jmp *8(%r14)
 .Lap2_under:
-    leaq 32(%r12), %r9
-    cmpq %r13, %r9
+    leaq 32(%r12), %rdx
+    cmpq %r13, %rdx
     ja .Lap2_slow
-    movabsq $0x200000307, %rdx
-    movq %rdx, (%r12)
+    movabsq $0x200000307, %rcx
+    movq %rcx, (%r12)
     movq %r14, 8(%r12)
-    movq (%rbp), %rax
-    movq 8(%rbp), %rdx
-    movq %rax, 16(%r12)
-    movq %rdx, 24(%r12)
-    addq $16, %rbp
+    movq %rsi, 16(%r12)
+    movq %rdi, 24(%r12)
     movq %r12, %r14
-    movq %r9, %r12
+    movq %rdx, %r12
     jmp *(%rbp)
 .Lap2_not_fun:
     cmpb $7, %al
@@ -15010,20 +15103,464 @@ hsc_apply_2:
     cmpb $9, %al
     je .Lap2_ind
 .Lap2_slow:
+    subq $16, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
     movl $2, %ecx
     jmp .Lap_slow
 .Lap2_ind:
     movq 8(%r14), %r14
     jmp hsc_apply_2
 .Lap2_eval:
-    subq $16, %rbp
+    subq $32, %rbp
     leaq hsc_apply_ret(%rip), %rdx
     movq %rdx, (%rbp)
     movq $2, 8(%rbp)
+    movq %rsi, 16(%rbp)
+    movq %rdi, 24(%rbp)
     jmp hsc_enter_thunk
 .Lap2_pap:
+    shrq $32, %rax
+    movq 8(%r14), %rdx
+    movq (%rdx), %rcx
+    shrq $32, %rcx
+    subq $2, %rcx
+    cmpq %rax, %rcx
+    jne .Lap2_pap_slow
+    cmpq $1, %rax
+    je .Lap2_pap_sat1
+    cmpq $2, %rax
+    je .Lap2_pap_sat2
+    cmpq $3, %rax
+    je .Lap2_pap_sat3
+    cmpq $4, %rax
+    je .Lap2_pap_sat4
+    jmp .Lap2_pap_slow
+.Lap2_pap_sat1:
+    movq %rdi, %r8
+    movq %rsi, %rdi
+    movq 16(%r14), %rsi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap2_pap_sat2:
+    movq %rdi, %r9
+    movq %rsi, %r8
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap2_pap_sat3:
+    movq %rdi, %r10
+    movq %rsi, %r9
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq 32(%r14), %r8
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap2_pap_sat4:
+    movq %rdi, %r11
+    movq %rsi, %r10
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq 32(%r14), %r8
+    movq 40(%r14), %r9
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap2_pap_slow:
+    subq $16, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq (%r14), %rax
     movl $2, %ecx
     jmp .Lap_pap
+
+    .p2align 4
+hsc_apply_3:
+    movq (%r14), %rax
+    cmpb $6, %al
+    jne .Lap3_not_fun
+    shrq $32, %rax
+    cmpq $3, %rax
+    jne .Lap3_arity
+    jmp *8(%r14)
+.Lap3_arity:
+    jb .Lap3_over
+    leaq 40(%r12), %rdx
+    cmpq %r13, %rdx
+    ja .Lap3_slow
+    movabsq $0x300000407, %rcx
+    movq %rcx, (%r12)
+    movq %r14, 8(%r12)
+    movq %rsi, 16(%r12)
+    movq %rdi, 24(%r12)
+    movq %r8, 32(%r12)
+    movq %r12, %r14
+    movq %rdx, %r12
+    jmp *(%rbp)
+.Lap3_not_fun:
+    cmpb $7, %al
+    je .Lap3_pap
+    cmpb $8, %al
+    je .Lap3_eval
+    cmpb $9, %al
+    je .Lap3_ind
+.Lap3_slow:
+    subq $24, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq %r8, 16(%rbp)
+    movl $3, %ecx
+    jmp .Lap_slow
+.Lap3_ind:
+    movq 8(%r14), %r14
+    jmp hsc_apply_3
+.Lap3_eval:
+    subq $40, %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq $3, 8(%rbp)
+    movq %rsi, 16(%rbp)
+    movq %rdi, 24(%rbp)
+    movq %r8, 32(%rbp)
+    jmp hsc_enter_thunk
+.Lap3_pap:
+    shrq $32, %rax
+    movq 8(%r14), %rdx
+    movq (%rdx), %rcx
+    shrq $32, %rcx
+    subq $3, %rcx
+    cmpq %rax, %rcx
+    jne .Lap3_pap_slow
+    cmpq $1, %rax
+    je .Lap3_pap_sat1
+    cmpq $2, %rax
+    je .Lap3_pap_sat2
+    cmpq $3, %rax
+    je .Lap3_pap_sat3
+    jmp .Lap3_pap_slow
+.Lap3_pap_sat1:
+    movq %r8, %r9
+    movq %rdi, %r8
+    movq %rsi, %rdi
+    movq 16(%r14), %rsi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap3_pap_sat2:
+    movq %r8, %r10
+    movq %rdi, %r9
+    movq %rsi, %r8
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap3_pap_sat3:
+    movq %r8, %r11
+    movq %rdi, %r10
+    movq %rsi, %r9
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq 32(%r14), %r8
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap3_pap_slow:
+    subq $24, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq %r8, 16(%rbp)
+    movq (%r14), %rax
+    movl $3, %ecx
+    jmp .Lap_pap
+
+    .p2align 4
+hsc_apply_4:
+    movq (%r14), %rax
+    cmpb $6, %al
+    jne .Lap4_not_fun
+    shrq $32, %rax
+    cmpq $4, %rax
+    jne .Lap4_arity
+    jmp *8(%r14)
+.Lap4_arity:
+    jb .Lap4_over
+    leaq 48(%r12), %rdx
+    cmpq %r13, %rdx
+    ja .Lap4_slow
+    movabsq $0x400000507, %rcx
+    movq %rcx, (%r12)
+    movq %r14, 8(%r12)
+    movq %rsi, 16(%r12)
+    movq %rdi, 24(%r12)
+    movq %r8, 32(%r12)
+    movq %r9, 40(%r12)
+    movq %r12, %r14
+    movq %rdx, %r12
+    jmp *(%rbp)
+.Lap4_not_fun:
+    cmpb $7, %al
+    je .Lap4_pap
+    cmpb $8, %al
+    je .Lap4_eval
+    cmpb $9, %al
+    je .Lap4_ind
+.Lap4_slow:
+    subq $32, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq %r8, 16(%rbp)
+    movq %r9, 24(%rbp)
+    movl $4, %ecx
+    jmp .Lap_slow
+.Lap4_ind:
+    movq 8(%r14), %r14
+    jmp hsc_apply_4
+.Lap4_eval:
+    subq $48, %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq $4, 8(%rbp)
+    movq %rsi, 16(%rbp)
+    movq %rdi, 24(%rbp)
+    movq %r8, 32(%rbp)
+    movq %r9, 40(%rbp)
+    jmp hsc_enter_thunk
+.Lap4_pap:
+    shrq $32, %rax
+    movq 8(%r14), %rdx
+    movq (%rdx), %rcx
+    shrq $32, %rcx
+    subq $4, %rcx
+    cmpq %rax, %rcx
+    jne .Lap4_pap_slow
+    cmpq $1, %rax
+    je .Lap4_pap_sat1
+    cmpq $2, %rax
+    je .Lap4_pap_sat2
+    jmp .Lap4_pap_slow
+.Lap4_pap_sat1:
+    movq %r9, %r10
+    movq %r8, %r9
+    movq %rdi, %r8
+    movq %rsi, %rdi
+    movq 16(%r14), %rsi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap4_pap_sat2:
+    movq %r9, %r11
+    movq %r8, %r10
+    movq %rdi, %r9
+    movq %rsi, %r8
+    movq 16(%r14), %rsi
+    movq 24(%r14), %rdi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap4_pap_slow:
+    subq $32, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq %r8, 16(%rbp)
+    movq %r9, 24(%rbp)
+    movq (%r14), %rax
+    movl $4, %ecx
+    jmp .Lap_pap
+
+    .p2align 4
+hsc_apply_5:
+    movq (%r14), %rax
+    cmpb $6, %al
+    jne .Lap5_not_fun
+    shrq $32, %rax
+    cmpq $5, %rax
+    jne .Lap5_arity
+    jmp *8(%r14)
+.Lap5_arity:
+    jb .Lap5_over
+    leaq 56(%r12), %rdx
+    cmpq %r13, %rdx
+    ja .Lap5_slow
+    movabsq $0x500000607, %rcx
+    movq %rcx, (%r12)
+    movq %r14, 8(%r12)
+    movq %rsi, 16(%r12)
+    movq %rdi, 24(%r12)
+    movq %r8, 32(%r12)
+    movq %r9, 40(%r12)
+    movq %r10, 48(%r12)
+    movq %r12, %r14
+    movq %rdx, %r12
+    jmp *(%rbp)
+.Lap5_not_fun:
+    cmpb $7, %al
+    je .Lap5_pap
+    cmpb $8, %al
+    je .Lap5_eval
+    cmpb $9, %al
+    je .Lap5_ind
+.Lap5_slow:
+    subq $40, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq %r8, 16(%rbp)
+    movq %r9, 24(%rbp)
+    movq %r10, 32(%rbp)
+    movl $5, %ecx
+    jmp .Lap_slow
+.Lap5_ind:
+    movq 8(%r14), %r14
+    jmp hsc_apply_5
+.Lap5_eval:
+    subq $56, %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq $5, 8(%rbp)
+    movq %rsi, 16(%rbp)
+    movq %rdi, 24(%rbp)
+    movq %r8, 32(%rbp)
+    movq %r9, 40(%rbp)
+    movq %r10, 48(%rbp)
+    jmp hsc_enter_thunk
+.Lap5_pap:
+    shrq $32, %rax
+    movq 8(%r14), %rdx
+    movq (%rdx), %rcx
+    shrq $32, %rcx
+    subq $5, %rcx
+    cmpq %rax, %rcx
+    jne .Lap5_pap_slow
+    cmpq $1, %rax
+    jne .Lap5_pap_slow
+    movq %r10, %r11
+    movq %r9, %r10
+    movq %r8, %r9
+    movq %rdi, %r8
+    movq %rsi, %rdi
+    movq 16(%r14), %rsi
+    movq %rdx, %r14
+    jmp *8(%r14)
+.Lap5_pap_slow:
+    subq $40, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq %r8, 16(%rbp)
+    movq %r9, 24(%rbp)
+    movq %r10, 32(%rbp)
+    movq (%r14), %rax
+    movl $5, %ecx
+    jmp .Lap_pap
+
+    .p2align 4
+hsc_apply_6:
+    movq (%r14), %rax
+    cmpb $6, %al
+    jne .Lap6_not_fun
+    shrq $32, %rax
+    cmpq $6, %rax
+    jne .Lap6_arity
+    jmp *8(%r14)
+.Lap6_arity:
+    jb .Lap6_over
+    leaq 64(%r12), %rdx
+    cmpq %r13, %rdx
+    ja .Lap6_slow
+    movabsq $0x600000707, %rcx
+    movq %rcx, (%r12)
+    movq %r14, 8(%r12)
+    movq %rsi, 16(%r12)
+    movq %rdi, 24(%r12)
+    movq %r8, 32(%r12)
+    movq %r9, 40(%r12)
+    movq %r10, 48(%r12)
+    movq %r11, 56(%r12)
+    movq %r12, %r14
+    movq %rdx, %r12
+    jmp *(%rbp)
+.Lap6_not_fun:
+    cmpb $7, %al
+    je .Lap6_pap
+    cmpb $8, %al
+    je .Lap6_eval
+    cmpb $9, %al
+    je .Lap6_ind
+.Lap6_slow:
+    subq $48, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq %r8, 16(%rbp)
+    movq %r9, 24(%rbp)
+    movq %r10, 32(%rbp)
+    movq %r11, 40(%rbp)
+    movl $6, %ecx
+    jmp .Lap_slow
+.Lap6_ind:
+    movq 8(%r14), %r14
+    jmp hsc_apply_6
+.Lap6_eval:
+    subq $64, %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq $6, 8(%rbp)
+    movq %rsi, 16(%rbp)
+    movq %rdi, 24(%rbp)
+    movq %r8, 32(%rbp)
+    movq %r9, 40(%rbp)
+    movq %r10, 48(%rbp)
+    movq %r11, 56(%rbp)
+    jmp hsc_enter_thunk
+.Lap6_pap:
+    subq $48, %rbp
+    movq %rsi, (%rbp)
+    movq %rdi, 8(%rbp)
+    movq %r8, 16(%rbp)
+    movq %r9, 24(%rbp)
+    movq %r10, 32(%rbp)
+    movq %r11, 40(%rbp)
+    movl $6, %ecx
+    jmp .Lap_pap
+
+    # Shared over-application cascade for hsc_apply_3..6: 1 <= %rax (arity) < k <= 6.
+    # The first `arity` args stay in CACHE_REGS[0..arity]; remaining args are pushed onto (%rbp)
+    # under an apply frame [hsc_apply_ret, k - arity].
+.Lap6_over:
+    movl $6, %ecx
+    subq %rax, %rcx
+    subq $8, %rbp
+    movq %r11, (%rbp)
+    cmpq $5, %rax
+    je .Lap_over_finish
+    jmp .Lap5_over_push
+.Lap5_over:
+    movl $5, %ecx
+    subq %rax, %rcx
+.Lap5_over_push:
+    subq $8, %rbp
+    movq %r10, (%rbp)
+    cmpq $4, %rax
+    je .Lap_over_finish
+    jmp .Lap4_over_push
+.Lap4_over:
+    movl $4, %ecx
+    subq %rax, %rcx
+.Lap4_over_push:
+    subq $8, %rbp
+    movq %r9, (%rbp)
+    cmpq $3, %rax
+    je .Lap_over_finish
+    jmp .Lap3_over_push
+.Lap3_over:
+    movl $3, %ecx
+    subq %rax, %rcx
+.Lap3_over_push:
+    subq $8, %rbp
+    movq %r8, (%rbp)
+    cmpq $2, %rax
+    je .Lap_over_finish
+    subq $8, %rbp
+    movq %rdi, (%rbp)
+.Lap_over_finish:
+    subq $16, %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq %rcx, 8(%rbp)
+    jmp *8(%r14)
 
     .p2align 4
 hsc_apply:
@@ -15033,12 +15570,64 @@ hsc_apply:
     shrq $32, %rax
     cmpq %rcx, %rax
     jne .Lap_arity
-    jmp *8(%r14)
+    jmp .Lap_enter_fun
 .Lap_fun_after_pap:
     movq (%r14), %rax
     shrq $32, %rax
     cmpq %rcx, %rax
     jne .Lap_arity
+.Lap_enter_fun:
+    cmpq $6, %rax
+    ja .Lap_enter_stack
+    cmpq $1, %rax
+    je .Lap_ef1
+    cmpq $2, %rax
+    je .Lap_ef2
+    cmpq $3, %rax
+    je .Lap_ef3
+    cmpq $4, %rax
+    je .Lap_ef4
+    cmpq $5, %rax
+    je .Lap_ef5
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    movq 16(%rbp), %r8
+    movq 24(%rbp), %r9
+    movq 32(%rbp), %r10
+    movq 40(%rbp), %r11
+    addq $48, %rbp
+    jmp *8(%r14)
+.Lap_ef5:
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    movq 16(%rbp), %r8
+    movq 24(%rbp), %r9
+    movq 32(%rbp), %r10
+    addq $40, %rbp
+    jmp *8(%r14)
+.Lap_ef4:
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    movq 16(%rbp), %r8
+    movq 24(%rbp), %r9
+    addq $32, %rbp
+    jmp *8(%r14)
+.Lap_ef3:
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    movq 16(%rbp), %r8
+    addq $24, %rbp
+    jmp *8(%r14)
+.Lap_ef2:
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    addq $16, %rbp
+    jmp *8(%r14)
+.Lap_ef1:
+    movq (%rbp), %rsi
+    addq $8, %rbp
+    jmp *8(%r14)
+.Lap_enter_stack:
     jmp *8(%r14)
 .Lap_not_fun:
     cmpb $7, %al
@@ -15050,33 +15639,36 @@ hsc_apply:
     jmp .Lap_slow
 .Lap_arity:
     ja .Lap_under
-    # Over-application (arity rax < rcx): the first rax arguments move down two words, and an
-    # apply frame [hsc_apply_ret][count] holds the rest, which stay where they are.
-    subq $16, %rbp
+    # Over-application (1 <= arity rax < rcx):
+    cmpq $6, %rax
+    ja .Lap_over_stack
+    # arity <= 6: pop first `arity` args into CACHE_REGS[0..arity], leaving remaining args in
+    # place above the apply frame [hsc_apply_ret, rcx - arity] at %rbp + 8*arity - 16.
+    subq %rax, %rcx
+    movq (%rbp), %rsi
     cmpq $1, %rax
-    jne .Lap_over_not1
-    movq 8(%r14), %rdx
-    movq 16(%rbp), %r9
-    movq %r9, (%rbp)
-    leaq hsc_apply_ret(%rip), %r9
-    movq %r9, 8(%rbp)
-    decq %rcx
-    movq %rcx, 16(%rbp)
-    jmp *%rdx
-.Lap_over_not1:
+    je .Lap_over_reg_done
+    movq 8(%rbp), %rdi
     cmpq $2, %rax
-    jne .Lap_over_multi
-    movq 8(%r14), %rdx
+    je .Lap_over_reg_done
     movq 16(%rbp), %r8
+    cmpq $3, %rax
+    je .Lap_over_reg_done
     movq 24(%rbp), %r9
-    movq %r8, (%rbp)
-    movq %r9, 8(%rbp)
-    leaq hsc_apply_ret(%rip), %r9
-    movq %r9, 16(%rbp)
-    subq $2, %rcx
-    movq %rcx, 24(%rbp)
-    jmp *%rdx
-.Lap_over_multi:
+    cmpq $4, %rax
+    je .Lap_over_reg_done
+    movq 32(%rbp), %r10
+    cmpq $5, %rax
+    je .Lap_over_reg_done
+    movq 40(%rbp), %r11
+.Lap_over_reg_done:
+    leaq -16(%rbp,%rax,8), %rbp
+    leaq hsc_apply_ret(%rip), %rdx
+    movq %rdx, (%rbp)
+    movq %rcx, 8(%rbp)
+    jmp *8(%r14)
+.Lap_over_stack:
+    subq $16, %rbp
     xorl %r8d, %r8d
 .Lap_over_copy:
     cmpq %rax, %r8
@@ -15236,8 +15828,9 @@ hsc_apply:
     je .Lap_again
     jmp hsc_raise_pending
 .Lap_enter:
-    movq 56(%rbx), %rax
-    jmp *%rax
+    movq (%r14), %rax
+    shrq $32, %rax
+    jmp .Lap_enter_fun
 .Lap_return:
     jmp *(%rbp)
 .Lap_again:
@@ -15249,7 +15842,56 @@ hsc_apply:
 hsc_apply_ret:
     movq 8(%rbp), %rcx
     addq $16, %rbp
-    jmp hsc_apply
+    cmpq $6, %rcx
+    ja hsc_apply
+    cmpq $1, %rcx
+    je .Lapr1
+    cmpq $2, %rcx
+    je .Lapr2
+    cmpq $3, %rcx
+    je .Lapr3
+    cmpq $4, %rcx
+    je .Lapr4
+    cmpq $5, %rcx
+    je .Lapr5
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    movq 16(%rbp), %r8
+    movq 24(%rbp), %r9
+    movq 32(%rbp), %r10
+    movq 40(%rbp), %r11
+    addq $48, %rbp
+    jmp hsc_apply_6
+.Lapr5:
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    movq 16(%rbp), %r8
+    movq 24(%rbp), %r9
+    movq 32(%rbp), %r10
+    addq $40, %rbp
+    jmp hsc_apply_5
+.Lapr4:
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    movq 16(%rbp), %r8
+    movq 24(%rbp), %r9
+    addq $32, %rbp
+    jmp hsc_apply_4
+.Lapr3:
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    movq 16(%rbp), %r8
+    addq $24, %rbp
+    jmp hsc_apply_3
+.Lapr2:
+    movq (%rbp), %rsi
+    movq 8(%rbp), %rdi
+    addq $16, %rbp
+    jmp hsc_apply_2
+.Lapr1:
+    movq (%rbp), %rsi
+    addq $8, %rbp
+    jmp hsc_apply_1
 
     .p2align 4
     .quad 3, 1
@@ -15568,7 +16210,7 @@ mod known_global_call_tests {
     fn exact_global_calls_bypass_apply_in_both_return_modes() {
         for mode in [Mode::Tail, Mode::Scrut] {
             let mut gen = Gen::new();
-            gen.known_globals.push((2, ".Lknown_entry".into(), false, None));
+            gen.known_globals.push((2, ".Lknown_entry".into(), false, true));
             gen.expr(&SExpr::App(Atom::Global(0), vec![Atom::Slot(1), Atom::Slot(2)]), position(mode));
             assert!(gen.out.ends_with("    jmp .Lknown_entry\n"));
             assert!(!gen.out.contains("jmp hsc_apply"));
@@ -15581,18 +16223,68 @@ mod known_global_call_tests {
         for (func, arity, nargs) in [
             (Atom::Global(0), 2, 1), (Atom::Global(0), 2, 3),
             (Atom::Global(0), 0, 1), (Atom::Slot(0), 2, 2), (Atom::Free(0), 2, 2),
+            (Atom::Slot(0), 5, 5), (Atom::Slot(0), 6, 6), (Atom::Slot(0), 7, 7),
         ] {
             let mut gen = Gen::new();
-            gen.known_globals.push((arity, ".Lknown_entry".into(), true, None));
+            gen.known_globals.push((arity, ".Lknown_entry".into(), true, arity >= 1 && arity <= 6));
             let args = vec![Atom::Lit(SLit::Int(7)); nargs];
             gen.expr(&SExpr::App(func, args), position(Mode::Tail));
             let expected = match nargs {
                 1 => "    jmp hsc_apply_1\n",
                 2 => "    jmp hsc_apply_2\n",
+                3 => "    jmp hsc_apply_3\n",
+                4 => "    jmp hsc_apply_4\n",
+                5 => "    jmp hsc_apply_5\n",
+                6 => "    jmp hsc_apply_6\n",
                 _ => "    jmp hsc_apply\n",
             };
             assert!(gen.out.ends_with(expected), "nargs={nargs}, out={}", gen.out);
         }
+    }
+
+    #[test]
+    fn nested_closure_and_raw_free_use_reg_direct_abi() {
+        let nested = SClosure {
+            arity: 3,
+            captures: vec![Atom::Slot(1)],
+            raw_captures: 1,
+            nslots: 4,
+            nraw: 1,
+            raw_args: Vec::new(),
+            raw_free: vec![(0, RAW | 0)],
+            ret_raw: false,
+            ret_pair: None,
+            uses_closure: true,
+            body: SExpr::App(Atom::Free(0), vec![Atom::Slot(1), Atom::Slot(2), Atom::Slot(3)]),
+        };
+        let mut gen = Gen::new();
+        gen.closure_code_with(".Lnested", &nested, "nested", RegPtrMode::RegDirect);
+        // Should not pop stack args (f.a == 0) and should jump to hsc_apply_3.
+        assert!(gen.out.contains("jmp hsc_apply_3"), "nested call should use hsc_apply_3:\n{}", gen.out);
+        // Should not emit a separate slow stack prologue.
+        assert!(!gen.out.contains(".Lrf"), "unified ABI should not emit GlobalDual .Lrf:\n{}", gen.out);
+    }
+
+    #[test]
+    fn large_frame_reg_direct_spills_incoming_reg_args_eagerly() {
+        let big = SClosure {
+            arity: 2,
+            captures: Vec::new(),
+            raw_captures: 0,
+            nslots: SAFE_SLOTS_MAX + 5,
+            nraw: 0,
+            raw_args: Vec::new(),
+            raw_free: Vec::new(),
+            ret_raw: false,
+            ret_pair: None,
+            uses_closure: false,
+            body: SExpr::App(Atom::Slot(1), vec![Atom::Slot(2)]),
+        };
+        let mut gen = Gen::new();
+        gen.closure_code_with(".Lbig", &big, "big", RegPtrMode::RegDirect);
+        assert!(gen.out.contains("movq %rsi,"), "expected incoming arg 1 spilled:\n{}", gen.out);
+        assert!(gen.out.contains("movq %rdi,"), "expected incoming arg 2 spilled:\n{}", gen.out);
+        assert!(gen.out.contains("jmp hsc_apply_1"), "expected hsc_apply_1:\n{}", gen.out);
     }
 
     #[test]
@@ -15758,9 +16450,11 @@ mod known_global_call_tests {
             body: SExpr::App(Atom::Global(0), vec![Atom::Free(0), Atom::Free(1)]),
         };
         let mut g = Gen::new();
-        g.known_globals = vec![(2, "hsc_g0".into(), false, None)];
+        g.known_globals = vec![(2, "hsc_g0".into(), false, true)];
         g.closure_code("T_thunk", &thunk, "T_thunk");
         assert!(g.out.contains("jmp hsc_g0"), "direct thunk should tail-jump to target global:\n{}", g.out);
+        assert!(g.out.contains("movq 16(%r14), %rsi"), "direct thunk should pass arg0 in %rsi:\n{}", g.out);
+        assert!(g.out.contains("movq 24(%r14), %rdi"), "direct thunk should pass arg1 in %rdi:\n{}", g.out);
         assert!(!g.out.contains("movq %r14, 0(%r13)"), "frameless thunk should not build a frame:\n{}", g.out);
     }
 
@@ -16224,7 +16918,7 @@ mod sprint6_codegen_tests {
         assert!(before_loop.contains(".p2align 4"), "expected .p2align 4 before .Lloop:\n{g0}");
         // Cold slot 3 (offset 16(%rbp) when f.a == 0) should be zeroed before .Lloop and not re-zeroed inside the hot loop.
         assert!(before_loop.contains("movq $0, 16(%rbp)"), "expected hoisted cold slot zeroing before .Lloop:\n{g0}");
-        let before_call = in_loop.split("jmp .Lrf").next().unwrap_or(in_loop);
+        let before_call = in_loop.split("jmp .Lg").next().unwrap_or(in_loop);
         assert_eq!(
             before_call.matches("movq $0, 16(%rbp)").count(),
             0,
@@ -16394,10 +17088,29 @@ mod sprint6_codegen_tests {
             },
         ]);
         let asm = Gen::program(&prog);
-        let w_pos = asm.find("\n.Lw3:\n").expect("Test.f worker label .Lw3");
-        let w_end = asm[w_pos + 1..].find("\n.Lg1:\n").map(|i| i + 1).unwrap_or(asm.len() - w_pos);
+        let g0_lbl = asm
+            .split_once("hsc_globals:\n")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .rsplit_once(',')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let g0_body = asm.split_once(&format!("\n{g0_lbl}:\n")).unwrap().1;
+        let w_lbl = g0_body
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("jmp "))
+            .filter(|t| t.starts_with(".Lw"))
+            .expect("Test.f worker label .Lw*");
+        let w_pos = asm.find(&format!("\n{w_lbl}:\n")).expect("Test.f worker label");
+        let w_end = asm[w_pos + 1..].find("\n.Lg").map(|i| i + 1).unwrap_or(asm.len() - w_pos);
         let w_asm = &asm[w_pos.saturating_sub(20)..w_pos + w_end];
-        assert!(w_asm.contains(".p2align 4\n.Lw3:"), "expected .p2align 4 before worker:\n{w_asm}");
+        assert!(w_asm.contains(&format!(".p2align 4\n{w_lbl}:")), "expected .p2align 4 before worker:\n{w_asm}");
         let (before_sub, after_sub) = w_asm.split_once("subq $").expect("frame alloc");
         assert!(before_sub.contains("cmpq $2, %rsi"), "expected frameless cmpq before subq:\n{w_asm}");
         assert!(before_sub.contains("jl .Lfast"), "expected frameless fast exit jump:\n{w_asm}");

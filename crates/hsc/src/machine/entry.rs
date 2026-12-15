@@ -773,6 +773,7 @@ impl Machine {
     /// weak head normal form), or None when it raised. The arguments are saved and restored around it
     /// like those of a primitive.
     pub fn apply_nested(&mut self, f: Word, args: &[Word]) -> Option<Word> {
+        debug_assert!(!args.is_empty(), "apply_nested requires at least one argument");
         let outer_sp = self.sp;
         let outer_top = self.top;
         let stop = hsc_stop_ret as usize as Word;

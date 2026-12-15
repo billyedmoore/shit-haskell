@@ -4,7 +4,7 @@
 //! build or Template Haskell splice, the program's globals are partitioned into deterministic
 //! per-module chunks (split at content-defined boundaries for large modules). Each chunk is
 //! compiled into an independent ELF `.o` file with linker-resolved cross-unit symbols (`hs_e_*`,
-//! `hs_r_*`, `hs_w_*`, `hs_s_*`, `hs_n_*`, `hs_c_*`, `hs_c0_*`, `hs_p_*`) plus a compact `.meta`
+//! `hs_w_*`, `hs_s_*`, `hs_n_*`, `hs_c_*`, `hs_c0_*`, `hs_p_*`) plus a compact `.meta`
 //! sidecar recording its bodies, selector thunks, constructor/primitive names, and unfiltered SRT
 //! sets. Unchanged chunks are reused directly from `~/.cache/hsc/native-obj/<compiler_id>/`, and
 //! only the small per-program `glue.o` (and any uncached chunks, in parallel) are assembled.
@@ -20,8 +20,8 @@ use super::codegen::{self, ProgramGlobalInfo};
 use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SGlobal, SLit, SProgram};
 
 /// Bump whenever the `.meta` binary format or unit-object ABI changes.
-const CACHE_FORMAT_VERSION: u32 = 1;
-const META_MAGIC: &[u8; 8] = b"HSCM0001";
+const CACHE_FORMAT_VERSION: u32 = 2;
+const META_MAGIC: &[u8; 8] = b"HSCM0002";
 
 /// Metadata sidecar saved alongside each cached unit `.o` file so `glue.s` can assemble
 /// whole-program tables (`hsc_body_table`, `hsc_caf_*`, `hsc_selectors`, `hsc_con_names`,
@@ -50,11 +50,6 @@ pub(crate) struct UnitMeta {
 #[inline]
 pub(crate) fn entry_sym(name: &str) -> String {
     format!("hs_e_{}", md5_hex(name.as_bytes()))
-}
-
-#[inline]
-pub(crate) fn fast_sym(name: &str) -> String {
-    format!("hs_r_{}", md5_hex(name.as_bytes()))
 }
 
 #[inline]
@@ -653,17 +648,11 @@ pub(crate) fn unit_cache_key(
     for gi in sorted_refs {
         let i = gi as usize;
         h.str(&prog.globals[i].name);
-        let (arity, ref target_sym, uc, ref fast_sym) = info.known_globals[i];
+        let (arity, ref target_sym, uc, reg_ptrs) = info.known_globals[i];
         h.u32(arity);
         h.str(target_sym);
         h.bool(uc);
-        match fast_sym {
-            None => h.u8(0),
-            Some(fs) => {
-                h.u8(1);
-                h.str(fs);
-            }
-        }
+        h.bool(reg_ptrs);
         match info.global_error_arity[i] {
             None => h.u8(0),
             Some(ea) => {
