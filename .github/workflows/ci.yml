@@ -36,7 +36,7 @@ jobs:
       - name: Build hsc
         run: cargo build --release -p hsc
       - name: Benchmark tooling tests
-        run: python3 -m unittest tools/test_runtimebench.py
+        run: python3 -m unittest tools/test_runtimebench.py tools/test_compile_compare.py
       - name: Rust unit tests
         run: cargo test -p hsc --lib
       - name: GHC independence tests

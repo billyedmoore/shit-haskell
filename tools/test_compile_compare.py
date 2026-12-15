@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Unit tests for `tools/timing_parse.py` and `tools/compile_compare.py`.
+
+Run: python3 -m unittest tools/test_compile_compare.py (no hsc, GHC or Rust build needed).
+"""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import timing_parse
+
+COMPARE_TOOL = TOOLS_DIR / "compile_compare.py"
+
+MOCK_COMPILER = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+if argv == ["--numeric-version"]:
+    print("9.12.2")
+    sys.exit(0)
+
+is_hsc = "--native" in argv or os.environ.get("MOCK_ROLE") == "hsc"
+out_path = None
+if "-o" in argv:
+    out_path = Path(argv[argv.index("-o") + 1])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("#!/bin/sh\necho ok\n")
+    out_path.chmod(0o755)
+
+with open(os.environ["MOCK_LOG"], "a") as f:
+    f.write(json.dumps({
+        "argv": argv,
+        "hsc_time": os.environ.get("HSC_TIME"),
+        "hsc_no_cache": os.environ.get("HSC_NO_CACHE"),
+        "xdg_cache": os.environ.get("XDG_CACHE_HOME"),
+    }) + "\n")
+
+if os.environ.get("HSC_TIME") == "1":
+    sys.stderr.write(
+        "native-cache: 8 units (6 hits, 2 misses)\n"
+        "hsc time: parse           0.015s\n"
+        "hsc time: rename          0.010s\n"
+        "hsc time: typecheck       0.025s\n"
+        "hsc time: optimise        0.040s\n"
+        "hsc time: opt: prune      0.005s\n"
+        "hsc time: opt: simplify   0.030s\n"
+        "hsc time: stg lower       0.008s\n"
+        "hsc time: native: probe   0.002s\n"
+        "hsc time: native: units   0.012s\n"
+        "hsc time: native: glue    0.003s\n"
+        "hsc time: codegen         0.025s\n"
+        "hsc time: link: C sources 0.001s\n"
+        "hsc time: link            0.020s\n"
+        "hsc time: total           0.145s\n"
+    )
+elif "-ddump-timings" in argv:
+    sys.stderr.write(
+        "Chasing dependencies: alloc=250000 time=2.500\n"
+        "Parser [Main]: alloc=500000 time=4.000\n"
+        "Renamer/typechecker [Main]: alloc=4000000 time=28.000\n"
+        "Desugar [Main]: alloc=900000 time=6.000\n"
+        "Simplifier [Main]: alloc=6000000 time=45.000\n"
+        "CorePrep [Main]: alloc=800000 time=5.000\n"
+        "CodeGen [Main]: alloc=3500000 time=22.000\n"
+    )
+'''
+
+
+class TimingParseTests(unittest.TestCase):
+    def test_parse_hsc_time_and_buckets_no_double_count(self):
+        sample = """\
+native-cache: 10 units (7 hits, 3 misses)
+hsc time: interfaces      0.005s
+hsc time: cache load      0.010s
+hsc time: parse           0.015s
+hsc time: splices         0.012s
+hsc time: rename          0.010s
+hsc time: typecheck       0.020s
+hsc time: optimise        0.050s
+hsc time: opt: prune      0.010s
+hsc time: opt: simplify   0.035s
+hsc time: stg lower       0.010s
+hsc time: native: probe   0.004s
+hsc time: native: units   0.020s
+hsc time: native: glue    0.006s
+hsc time: codegen         0.040s
+hsc time: link: C sources 0.002s
+hsc time: link            0.030s
+hsc time: total           0.200s
+"""
+        parsed = timing_parse.parse_hsc_time(sample)
+        self.assertEqual(parsed["invocations"], 1)
+        self.assertEqual(parsed["native_cache"], {"units": 10, "hits": 7, "misses": 3})
+        self.assertEqual(parsed["last_native_cache"], {"units": 10, "hits": 7, "misses": 3})
+        self.assertAlmostEqual(parsed["phases_ms"]["splices"], 12.0)
+        self.assertAlmostEqual(parsed["phases_ms"]["opt: simplify"], 35.0)
+        self.assertAlmostEqual(parsed["phases_ms"]["native: units"], 20.0)
+
+        # Bucketing must NOT double-count sub-phases (splices, opt:*, stg lower, native:*, link: C sources).
+        buckets = timing_parse.bucket_hsc(parsed["phases_ms"], wall_ms=200.0)
+        self.assertAlmostEqual(buckets["front_end"], 60.0)   # 5+10+15+10+20 (excludes splices)
+        self.assertAlmostEqual(buckets["optimise"], 50.0)    # outer optimise only
+        self.assertAlmostEqual(buckets["codegen"], 40.0)     # outer codegen only
+        self.assertAlmostEqual(buckets["link_other"], 50.0)  # 30 link + 20 residual overhead
+        self.assertAlmostEqual(sum(buckets.values()), 200.0)
+
+    def test_parse_hsc_time_multi_invocation_sums_and_tracks_last(self):
+        sample = """\
+native-cache: 2 units (1 hits, 1 misses)
+hsc time: parse           0.010s
+hsc time: typecheck       0.020s
+hsc time: total           0.035s
+native-cache: 4 units (4 hits, 0 misses)
+hsc time: optimise        0.100s
+hsc time: codegen         0.050s
+hsc time: link            0.040s
+hsc time: total           0.210s
+"""
+        parsed = timing_parse.parse_hsc_time(sample)
+        self.assertEqual(parsed["invocations"], 2)
+        self.assertAlmostEqual(parsed["phases_ms"]["total"], 245.0)
+        self.assertAlmostEqual(parsed["last_phases_ms"]["total"], 210.0)
+        self.assertNotIn("parse", parsed["last_phases_ms"])
+        self.assertEqual(parsed["native_cache"], {"units": 6, "hits": 5, "misses": 1})
+        self.assertEqual(parsed["last_native_cache"], {"units": 4, "hits": 4, "misses": 0})
+
+    def test_parse_ghc_timings_and_buckets(self):
+        sample = """\
+Chasing dependencies: alloc=100000 time=2.000
+Parser [Main]: alloc=200000 time=3.500
+Renamer/typechecker [Main]: alloc=-12 time=20.000
+Simplifier [Main]: alloc=5000000 time=30.000
+CorePrep [Main]: alloc=400000 time=4.500
+StgCmm [Main]: alloc=2000000 time=15.000
+Native code gen [Main]: alloc=1500000 time=10.000
+"""
+        parsed = timing_parse.parse_ghc_timings(sample)
+        self.assertEqual(parsed["module_count"], 1)
+        self.assertAlmostEqual(parsed["total_cpu_ms"], 85.0)
+        # Negative alloc is clamped to 0.
+        self.assertEqual(parsed["alloc_bytes"]["Renamer/typechecker"], 0)
+        self.assertEqual(parsed["total_alloc_bytes"], 9200000)
+
+        # Wall time 120ms vs 85ms GHC CPU -> 35ms attributed to Link / Other (as/ld/startup).
+        buckets = timing_parse.bucket_ghc(parsed["phases_ms"], wall_ms=120.0)
+        self.assertAlmostEqual(buckets["front_end"], 25.5)
+        self.assertAlmostEqual(buckets["optimise"], 34.5)
+        self.assertAlmostEqual(buckets["codegen"], 25.0)
+        self.assertAlmostEqual(buckets["link_other"], 35.0)
+        self.assertAlmostEqual(sum(buckets.values()), 120.0)
+
+        # External tool passes reported by GHC should land in the right bucket.
+        self.assertEqual(timing_parse.classify_ghc_pass("systool:linker"), "link_other")
+        self.assertEqual(timing_parse.classify_ghc_pass("systool:cc"), "link_other")
+        self.assertEqual(timing_parse.classify_ghc_pass("systool:as"), "codegen")
+        self.assertEqual(timing_parse.classify_ghc_pass("systool:cpp"), "front_end")
+
+
+class CompileCompareEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.mock = self.root / "mockc"
+        self.mock.write_text(MOCK_COMPILER)
+        self.mock.chmod(0o755)
+        self.progs = self.root / "progs"
+        self.progs.mkdir()
+        (self.progs / "fib.hs").write_text("main = print (1 :: Int)\n")
+        self.work = self.root / "work"
+        self.log = self.root / "calls.log"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_progs_cold_and_warm_hygiene_and_report(self):
+        env = dict(os.environ, MOCK_LOG=str(self.log))
+        cmd = [
+            sys.executable, str(COMPARE_TOOL),
+            "--before", str(self.mock),
+            "--after", str(self.mock),
+            "--ghc", str(self.mock),
+            "--suite", "progs",
+            "--levels", "1",
+            "--cache-modes", "cold,warm",
+            "--runs", "1",
+            "--bench", str(self.progs),
+            "--work", str(self.work),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        # Verify headline runs have neither HSC_TIME nor -ddump-timings, and cold runs set HSC_NO_CACHE=1.
+        hsc_calls = [c for c in calls if "--native" in c["argv"]]
+        cold_hsc = [c for c in hsc_calls if c["hsc_no_cache"] == "1"]
+        warm_hsc = [c for c in hsc_calls if c["hsc_no_cache"] is None]
+        self.assertTrue(len(cold_hsc) >= 4)  # Before+After x (1 run + 1 profile)
+        self.assertTrue(len(warm_hsc) >= 6)  # Before+After x (1 warmup + 1 run + 1 profile)
+
+        # Warm before & after must have distinct XDG_CACHE_HOME directories.
+        warm_caches = {c["xdg_cache"] for c in warm_hsc}
+        self.assertEqual(len(warm_caches), 2)
+
+        # Profile passes enable HSC_TIME=1 (for hsc) and -ddump-timings (for GHC).
+        self.assertEqual(sum(1 for c in hsc_calls if c["hsc_time"] == "1"), 4)
+        ghc_calls = [c for c in calls if "--native" not in c["argv"]]
+        self.assertEqual(sum(1 for c in ghc_calls if "-ddump-timings" in c["argv"]), 2)
+
+        data = json.loads((self.work / "compile_times.json").read_text())
+        self.assertIn("cold", data["progs"])
+        self.assertIn("warm", data["progs"])
+        fib_cold = data["progs"]["cold"]["O1"]["fib"]
+        self.assertEqual(fib_cold["profiles"]["After"]["native_cache"]["hits"], 6)
+        self.assertIn("Simplifier", fib_cold["profiles"]["GHC"]["phases_ms"])
+
+        report = (self.work / "report.md").read_text()
+        self.assertIn("# Compile-Time Comparison (hsc vs GHC)", report)
+        self.assertIn("Phase breakdown — cold -O1", report)
+        self.assertIn("opt: simplify", report)
+        self.assertIn("Simplifier", report)
+        self.assertIn("xychart-beta", report)
+
+    def test_after_only_mode_without_before(self):
+        env = dict(os.environ, MOCK_LOG=str(self.log))
+        cmd = [
+            sys.executable, str(COMPARE_TOOL),
+            "--after", str(self.mock),
+            "--ghc", str(self.mock),
+            "--suite", "progs",
+            "--levels", "0",
+            "--cache-modes", "warm",
+            "--runs", "1",
+            "--bench", str(self.progs),
+            "--work", str(self.work),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = (self.work / "report.md").read_text()
+        self.assertIn("| Program | hsc ms | GHC ms | hsc/GHC |", report)
+
+
+if __name__ == "__main__":
+    unittest.main()

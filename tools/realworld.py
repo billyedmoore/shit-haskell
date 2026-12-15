@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Real-world program benchmark: build Hackage programs with hsc and with GHC, run both on real
-inputs, check that they agree, and compare their runtime.
+inputs, check that they agree, and compare both runtime and compile time (with phase details).
 
 The programs and their inputs are downloaded when this runs (pinned versions, checked against
 SHA-256 sums), never stored in the repository:
 
-  shellcheck  ShellCheck from Hackage, linting real shell scripts (neofetch, nvm.sh)
-  pandoc      Pandoc from Hackage, converting Pandoc's MANUAL.txt to HTML5, LaTeX, RST, and JSON
-  ghc         GHC 9.12.2 parser (ghc-lib-parser), parsing and pretty-printing real GHC compiler modules
+  shellcheck    ShellCheck from Hackage, linting real shell scripts (neofetch, nvm.sh)
+  pandoc        Pandoc from Hackage, converting Pandoc's MANUAL.txt to HTML5, LaTeX, RST, and JSON
+  ghc           GHC 9.12.2 parser (ghc-lib-parser), parsing and pretty-printing real GHC compiler modules
+  ghc-compiler  Full 821-module GHC 9.12.2 compiler (ghc-lib), running Core -O1 and x86_64 NCG codegen
+  happy         Happy 2.1.7 LALR(1) parser generator on GHC 9.12.2's Parser.y
+  alex          Alex 3.5.4.2 NFA/DFA lexer generator on GHC 9.12.2's Lexer.x
+  aeson         Aeson 2.2 JSON strict decode, AST transform, and Builder encode on real JSON corpora
 
 Each program is built with `cabal build` twice in its own store: with GHC (`-w ghc`) and with hsc
 through its ghc shims (`hsc --install-ghc-shims`, `HSC_NATIVE=1`), at the optimisation level
@@ -25,12 +29,20 @@ import glob
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import timing_parse
 
 GHC_PARSE_BENCH_CABAL = """\
 cabal-version: 3.0
@@ -190,9 +202,314 @@ main = do
             ++ " bytes=" ++ show nb
 """
 
+GHC_COMPILE_BENCH_CABAL = """\
+cabal-version: 3.0
+name:          ghc-compile-bench
+version:       0.1.0.0
+build-type:    Simple
+
+executable ghc-compile-bench
+  main-is:          Main.hs
+  default-language: Haskell2010
+  build-depends:
+    base >= 4.19 && < 5,
+    bytestring,
+    directory,
+    ghc-lib == 9.12.2.20250421
+"""
+
+GHC_COMPILE_BENCH_MAIN = """\
+{-# LANGUAGE BangPatterns #-}
+module Main (main) where
+
+import Control.Exception (IOException, catch, finally)
+import Control.Monad.IO.Class (liftIO)
+import Data.Bits (xor)
+import qualified Data.ByteString as BS
+import Data.Char (ord)
+import Data.Word (Word64)
+import Numeric (showHex)
+import System.Directory (getTemporaryDirectory, removeFile)
+import System.Environment (getArgs)
+import System.Exit (die)
+import System.IO (hClose, openTempFile)
+
+import GHC
+  ( DynFlags (..)
+  , Ghc
+  , GhcLink (..)
+  , ModSummary (..)
+  , depanal
+  , getLogger
+  , getSession
+  , getSessionDynFlags
+  , guessTarget
+  , mgModSummaries
+  , parseDynamicFlags
+  , runGhc
+  , setSessionDynFlags
+  , setTargets
+  )
+import GHC.Core (CoreBind)
+import GHC.Core.Opt.Pipeline (core2core)
+import GHC.Core.Ppr (pprCoreBindings)
+import GHC.Core.Stats (CoreStats (..), coreBindsStats)
+import GHC.Driver.Backend (ncgBackend, noBackend)
+import GHC.Driver.Env (hscSetFlags)
+import GHC.Driver.Main (hscDesugar, hscGenHardCode, hscParse, hscTidy, hscTypecheckRename)
+import GHC.Driver.Session (updOptLevel)
+import GHC.Types.SrcLoc (noLoc)
+import GHC.Unit.Module.ModGuts (CgGuts (..))
+import GHC.Utils.Outputable (SDocContext (..), defaultSDocContext, renderWithContext)
+
+removeIfExists :: FilePath -> IO ()
+removeIfExists p = catch (removeFile p) (\\e -> let _ = e :: IOException in pure ())
+
+fnvStr :: Word64 -> String -> (Int, Word64)
+fnvStr = go 0
+  where
+    go !n !h [] = (n, h)
+    go !n !h (c : cs) =
+      let !h' = (h `xor` fromIntegral (ord c)) * 1099511628211
+      in go (n + 1) h' cs
+
+fnvBS :: Word64 -> BS.ByteString -> (Int, Word64)
+fnvBS h0 bs = (BS.length bs, BS.foldl' step h0 bs)
+  where
+    step !h !b = (h `xor` fromIntegral b) * 1099511628211
+
+compileSummary :: Bool -> FilePath -> ModSummary -> Ghc (Int, Int, Int, Int, Word64)
+compileSummary doAsm tmpDir ms = do
+  hsc_env0 <- getSession
+  let hsc_env = hscSetFlags (ms_hspp_opts ms) hsc_env0
+  parsed <- liftIO $ hscParse hsc_env ms
+  (tc_gbl, _) <- liftIO $ hscTypecheckRename hsc_env ms parsed
+  desugared <- liftIO $ hscDesugar hsc_env ms tc_gbl
+  opt_guts <- liftIO $ core2core hsc_env desugared
+  (cg_guts, _) <- liftIO $ hscTidy hsc_env opt_guts
+  let binds :: [CoreBind]
+      binds = cg_binds cg_guts
+      !nBinds = length binds
+      !stats = coreBindsStats binds
+      !terms = cs_tm stats
+      !coercions = cs_co stats
+  if doAsm
+    then liftIO $ do
+      (asmPath, h) <- openTempFile tmpDir "ghc-bench.s"
+      hClose h
+      bs <-
+        (do (outPath, _, _, _, _) <- hscGenHardCode hsc_env cg_guts (ms_location ms) asmPath
+            BS.readFile outPath `finally` (if outPath /= asmPath then removeIfExists outPath else pure ()))
+          `finally` removeIfExists asmPath
+      let (!nBytes, !hash) = fnvBS 14695981039346656037 bs
+      pure (nBinds, terms, coercions, nBytes, hash)
+    else do
+      let ctx = defaultSDocContext { sdocSuppressUniques = True }
+          rendered = renderWithContext ctx (pprCoreBindings binds)
+          (!nBytes, !hash) = fnvStr 14695981039346656037 rendered
+      pure (nBinds, terms, coercions, nBytes, hash)
+
+compileFile :: Bool -> FilePath -> FilePath -> Ghc (Int, Int, Int, Int, Int, Word64)
+compileFile doAsm tmpDir path = do
+  target <- guessTarget path Nothing Nothing
+  setTargets [target]
+  modGraph <- depanal [] False
+  go 0 0 0 0 0 14695981039346656037 (mgModSummaries modGraph)
+  where
+    go !nm !nb !nt !nc !nby !nh [] = pure (nm, nb, nt, nc, nby, nh)
+    go !nm !nb !nt !nc !nby !nh (ms : rest) = do
+      (!b, !t, !c, !by, !h) <- compileSummary doAsm tmpDir ms
+      let !nh' = (nh `xor` h) * 1099511628211
+      go (nm + 1) (nb + b) (nt + t) (nc + c) (nby + by) nh' rest
+
+runFiles :: Bool -> FilePath -> [FilePath] -> Ghc (Int, Int, Int, Int, Int, Word64)
+runFiles doAsm tmpDir = go 0 0 0 0 0 14695981039346656037
+  where
+    go !nm !nb !nt !nc !nby !nh [] = pure (nm, nb, nt, nc, nby, nh)
+    go !nm !nb !nt !nc !nby !nh (p : ps) = do
+      (!m, !b, !t, !c, !by, !h) <- compileFile doAsm tmpDir p
+      let !nh' = (nh `xor` h) * 1099511628211
+      go (nm + m) (nb + b) (nt + t) (nc + c) (nby + by) nh' ps
+
+main :: IO ()
+main = do
+  args <- getArgs
+  (doAsm, libdir, itersStr, paths) <- case args of
+    ("core" : ld : n : ps@(_ : _)) -> pure (False, ld, n, ps)
+    ("asm"  : ld : n : ps@(_ : _)) -> pure (True,  ld, n, ps)
+    _ -> die "usage: ghc-compile-bench (core|asm) <libdir> <iters> <file>..."
+  iters <- case reads itersStr of
+    [(n, "")] | n > 0 -> pure n
+    _ -> die ("invalid iteration count: " ++ itersStr)
+  tmpDir <- getTemporaryDirectory
+  (nm, nb, nt, nc, nby, nh) <- runGhc (Just libdir) $ do
+    dflags0 <- getSessionDynFlags
+    logger <- getLogger
+    let pkgArgs = map noLoc ["-fobject-determinism", "-package", "containers", "-package", "array", "-package", "mtl"]
+    (dflags1, _, _) <- parseDynamicFlags logger dflags0 pkgArgs
+    let dflags2 = updOptLevel 1 $ dflags1
+          { backend = if doAsm then ncgBackend else noBackend
+          , ghcLink = NoLink
+          }
+    _ <- setSessionDynFlags dflags2
+    let loop 0 !m !b !t !c !by !h = pure (m, b, t, c, by, h)
+        loop !k !m !b !t !c !by !h = do
+          (!m1, !b1, !t1, !c1, !by1, !h1) <- runFiles doAsm tmpDir paths
+          let !h' = (h `xor` h1) * 1099511628211
+          loop (k - 1) (m + m1) (b + b1) (t + t1) (c + c1) (by + by1) h'
+    loop iters 0 0 0 0 0 14695981039346656037
+  putStrLn $
+    "mods=" ++ show nm
+    ++ " binds=" ++ show nb
+    ++ " terms=" ++ show nt
+    ++ " co=" ++ show nc
+    ++ " bytes=" ++ show nby
+    ++ " hash=" ++ showHex nh ""
+"""
+
+AESON_BENCH_CABAL = """\
+cabal-version: 3.0
+name:          aeson-bench
+version:       0.1.0.0
+build-type:    Simple
+
+executable aeson-bench
+  main-is:          Main.hs
+  default-language: Haskell2010
+  build-depends:
+    base >= 4.19 && < 5,
+    aeson >= 2.2.3.0 && < 2.3,
+    bytestring,
+    scientific,
+    text,
+    vector
+"""
+
+AESON_BENCH_MAIN = """\
+{-# LANGUAGE BangPatterns #-}
+module Main (main) where
+
+import Data.Aeson (Value (..), eitherDecodeStrict')
+import qualified Data.Aeson.Encoding as E
+import qualified Data.Aeson.Key as Key
+import qualified Data.Aeson.KeyMap as KM
+import Data.Bits (xor)
+import qualified Data.ByteString as BS
+import qualified Data.ByteString.Lazy as LBS
+import Data.Char (ord)
+import Data.List (sortBy)
+import Data.Ord (comparing)
+import Data.Scientific (Scientific, base10Exponent, coefficient, scientific)
+import qualified Data.Text as T
+import qualified Data.Vector as V
+import Data.Word (Word64)
+import Numeric (showHex)
+import System.Environment (getArgs)
+import System.Exit (die)
+
+fnvStep :: Word64 -> Word64 -> Word64
+fnvStep !h !v = (h `xor` v) * 1099511628211
+
+fnvText :: Word64 -> T.Text -> Word64
+fnvText = T.foldl' (\\h c -> fnvStep h (fromIntegral (ord c)))
+
+fnvLBS :: Word64 -> LBS.ByteString -> (Int, Word64)
+fnvLBS h0 lbs =
+  LBS.foldlChunks
+    (\\(!n, !h) bs -> (n + BS.length bs, BS.foldl' (\\a b -> fnvStep a (fromIntegral b)) h bs))
+    (0, h0)
+    lbs
+
+walkVal :: Value -> (Int, Word64) -> (Int, Word64)
+walkVal Null (!n, !h) = (n + 1, fnvStep h 1)
+walkVal (Bool b) (!n, !h) = (n + 1, fnvStep h (if b then 3 else 2))
+walkVal (Number s) (!n, !h) =
+  let !c = fromIntegral (coefficient s) :: Word64
+      !e = fromIntegral (base10Exponent s) :: Word64
+  in (n + 1, fnvStep (fnvStep h c) e)
+walkVal (String t) (!n, !h) = (n + 1, fnvText (fnvStep h 4) t)
+walkVal (Array v) (!n, !h) =
+  V.foldl' (\\acc el -> walkVal el acc) (n + 1, fnvStep h (fromIntegral (V.length v))) v
+walkVal (Object km) (!n, !h) =
+  let kvs = sortBy (comparing (Key.toText . fst)) (KM.toList km)
+  in foldl'Step (n + 1) (fnvStep h (fromIntegral (length kvs))) kvs
+  where
+    foldl'Step !accN !accH [] = (accN, accH)
+    foldl'Step !accN !accH ((k, v) : rest) =
+      let !h1 = fnvText accH (Key.toText k)
+          (!n2, !h2) = walkVal v (accN, h1)
+      in foldl'Step n2 h2 rest
+
+transformVal :: Value -> Value
+transformVal Null = Null
+transformVal (Bool b) = Bool (not b)
+transformVal (Number s) = Number (scaleSci s)
+  where
+    scaleSci :: Scientific -> Scientific
+    scaleSci sc = scientific (coefficient sc + 1) (base10Exponent sc)
+transformVal (String t) = String (if T.length t > 32 then T.take 32 t else t)
+transformVal (Array v) = Array (V.map transformVal v)
+transformVal (Object km) =
+  Object (KM.fromList [(k, transformVal v) | (k, v) <- KM.toList km, v /= Null])
+
+encodeDet :: Value -> E.Encoding
+encodeDet Null = E.null_
+encodeDet (Bool b) = E.bool b
+encodeDet (Number s) = E.scientific s
+encodeDet (String t) = E.text t
+encodeDet (Array v) = E.list encodeDet (V.toList v)
+encodeDet (Object km) =
+  let kvs = sortBy (comparing (Key.toText . fst)) (KM.toList km)
+  in E.pairs (foldMap (\\(k, v) -> E.pair k (encodeDet v)) kvs)
+
+runDecode :: Int -> BS.ByteString -> Either String (Int, Word64)
+runDecode iters bs = go iters 0 14695981039346656037
+  where
+    go 0 !nodes !h = Right (nodes, h)
+    go !k !nodes !h = case eitherDecodeStrict' bs of
+      Left err -> Left err
+      Right val ->
+        let (!n1, !h1) = walkVal val (0, 14695981039346656037)
+        in go (k - 1) (nodes + n1) (fnvStep h h1)
+
+runRoundtrip :: Int -> BS.ByteString -> Either String (Int, Word64)
+runRoundtrip iters bs = go iters 0 14695981039346656037
+  where
+    go 0 !bytes !h = Right (bytes, h)
+    go !k !bytes !h = case eitherDecodeStrict' bs of
+      Left err -> Left err
+      Right val ->
+        let !out = E.encodingToLazyByteString (encodeDet (transformVal val))
+            (!n1, !h1) = fnvLBS 14695981039346656037 out
+        in go (k - 1) (bytes + n1) (fnvStep h h1)
+
+main :: IO ()
+main = do
+  args <- getArgs
+  (mode, itersStr, path) <- case args of
+    [m, n, p] | m == "decode" || m == "roundtrip" -> pure (m, n, p)
+    _ -> die "usage: aeson-bench (decode|roundtrip) <iters> <json-file>"
+  iters <- case reads itersStr of
+    [(n, "")] | n > 0 -> pure n
+    _ -> die ("invalid iteration count: " ++ itersStr)
+  bs <- BS.readFile path
+  case mode of
+    "decode" -> case runDecode iters bs of
+      Left err -> die err
+      Right (nodes, h) ->
+        putStrLn $ "bytes=" ++ show (BS.length bs) ++ " nodes=" ++ show nodes ++ " hash=" ++ showHex h ""
+    _ -> case runRoundtrip iters bs of
+      Left err -> die err
+      Right (outBytes, h) ->
+        putStrLn $ "in_bytes=" ++ show (BS.length bs) ++ " out_bytes=" ++ show outBytes ++ " hash=" ++ showHex h ""
+"""
+
+NATIVEJSON_SHA = "478d5727c2a4048e835a29c65adecc7d795360d5"
+
 PROGRAMS = {
     "shellcheck": {
         "package": "ShellCheck-0.11.0",
+        "pkg_name": "ShellCheck",
         "target": "exe:shellcheck",
         "exe": "shellcheck",
         "inputs": {
@@ -213,6 +530,7 @@ PROGRAMS = {
     },
     "pandoc": {
         "package": "pandoc-cli-3.9",
+        "pkg_name": "pandoc-cli",
         "target": "exe:pandoc",
         "exe": "pandoc",
         "expect_zero_exit": True,
@@ -236,6 +554,7 @@ PROGRAMS = {
     },
     "ghc": {
         "package": "ghc-parse-bench-0.1.0.0",
+        "pkg_name": "ghc-parse-bench",
         "target": "exe:ghc-parse-bench",
         "exe": "ghc-parse-bench",
         "expect_zero_exit": True,
@@ -272,6 +591,88 @@ PROGRAMS = {
             ["ppr", "2", "{inputs}"],
         ],
     },
+    "ghc-compiler": {
+        "package": "ghc-compile-bench-0.1.0.0",
+        "pkg_name": "ghc-compile-bench",
+        "target": "exe:ghc-compile-bench",
+        "exe": "ghc-compile-bench",
+        "expect_zero_exit": True,
+        "files": {
+            "ghc-compile-bench.cabal": GHC_COMPILE_BENCH_CABAL,
+            "Main.hs": GHC_COMPILE_BENCH_MAIN,
+        },
+        # Compiles all repo-local bench/progs/*.hs through the full 821-module GHC 9.12.2 compiler.
+        "local_glob": "bench/progs/*.hs",
+        "inputs": {},
+        "runs": [
+            ["core", "{ghc_libdir}", "2", "{inputs}"],
+            ["asm", "{ghc_libdir}", "2", "{inputs}"],
+        ],
+    },
+    "happy": {
+        "package": "happy-2.1.7",
+        "pkg_name": "happy",
+        "target": "exe:happy",
+        "exe": "happy",
+        "expect_zero_exit": True,
+        "find_datadir": ("happy_lib_datadir", "HappyTemplate.hs"),
+        "inputs": {
+            "GHC.Parser.y": (
+                "https://raw.githubusercontent.com/ghc/ghc/ghc-9.12.2-release/compiler/GHC/Parser.y",
+                "c73af438c918759a",
+            ),
+        },
+        "runs": [
+            ["-g", "-a", "-c", "-o", "-", "{input}"],
+            ["-g", "-c", "-o", "-", "{input}"],
+        ],
+    },
+    "alex": {
+        "package": "alex-3.5.4.2",
+        "pkg_name": "alex",
+        "target": "exe:alex",
+        "exe": "alex",
+        "expect_zero_exit": True,
+        "inputs": {
+            "GHC.Parser.Lexer.x": (
+                "https://raw.githubusercontent.com/ghc/ghc/ghc-9.12.2-release/compiler/GHC/Parser/Lexer.x",
+                "271d3b76bece51b1",
+            ),
+        },
+        "runs": [
+            ["-g", "--template={pkg_dir}/data", "-o", "{out}", "{input}"],
+            ["--template={pkg_dir}/data", "-o", "{out}", "{input}"],
+        ],
+    },
+    "aeson": {
+        "package": "aeson-bench-0.1.0.0",
+        "pkg_name": "aeson-bench",
+        "target": "exe:aeson-bench",
+        "exe": "aeson-bench",
+        "expect_zero_exit": True,
+        "files": {
+            "aeson-bench.cabal": AESON_BENCH_CABAL,
+            "Main.hs": AESON_BENCH_MAIN,
+        },
+        "inputs": {
+            "canada.json": (
+                f"https://raw.githubusercontent.com/miloyip/nativejson-benchmark/{NATIVEJSON_SHA}/data/canada.json",
+                "f83b3b354030d5dd",
+            ),
+            "citm_catalog.json": (
+                f"https://raw.githubusercontent.com/miloyip/nativejson-benchmark/{NATIVEJSON_SHA}/data/citm_catalog.json",
+                "a73e7a883f6ea8de",
+            ),
+            "twitter.json": (
+                f"https://raw.githubusercontent.com/miloyip/nativejson-benchmark/{NATIVEJSON_SHA}/data/twitter.json",
+                "a08b769f32b95f42",
+            ),
+        },
+        "runs": [
+            ["decode", "4", "{input}"],
+            ["roundtrip", "2", "{input}"],
+        ],
+    },
 }
 
 
@@ -300,8 +701,26 @@ def fetch(url, dest, sha_prefix):
         sys.exit(f"{dest}: sha256 {digest} does not start with {sha_prefix}")
 
 
+def ensure_cabal_index():
+    """Run `cabal update` once if the Hackage index is missing (e.g. cold CI runner)."""
+    cabal_home = os.environ.get("CABAL_DIR") or os.path.expanduser("~/.cabal")
+    index = os.path.join(cabal_home, "packages", "hackage.haskell.org", "01-index.tar")
+    if not os.path.exists(index):
+        log("cabal index missing; running `cabal update`")
+        subprocess.run(["cabal", "update"], check=True)
+
+
+def locate_datadir(store, pkg_dir, sentinel_file):
+    """Locate a Cabal package data directory containing `sentinel_file`."""
+    for base in (store, pkg_dir):
+        matches = glob.glob(os.path.join(base, "**", sentinel_file), recursive=True)
+        if matches:
+            return os.path.dirname(matches[0])
+    return None
+
+
 def build(name, spec, compiler, work, opt, hsc, timeout):
-    """Builds the program with `compiler` ("ghc" or "hsc"); answers (executable, seconds)."""
+    """Builds the program with `compiler` ("ghc" or "hsc"); answers build metadata dict."""
     src = os.path.join(work, name, compiler)
     store = os.path.join(work, "store-" + compiler)
     pkg_dir = os.path.join(src, spec["package"])
@@ -310,21 +729,28 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
         for rel, content in spec["files"].items():
             write_if_changed(os.path.join(pkg_dir, rel), content)
     elif not os.path.isdir(pkg_dir):
+        ensure_cabal_index()
         os.makedirs(src, exist_ok=True)
         subprocess.run(["cabal", "get", spec["package"], "-d", src], check=True)
+
     project_lines = ["packages: ."]
     if compiler == "hsc":
         project_lines.append("allow-newer: base, ghc-prim")
     if spec.get("constraints"):
         project_lines.append("constraints: " + ",\n             ".join(spec["constraints"]))
+    # Enable GHC per-pass timings on the local target package only (never invalidating store deps).
+    if compiler == "ghc" and spec.get("pkg_name"):
+        project_lines.append(f"package {spec['pkg_name']}\n  ghc-options: -ddump-timings")
     write_if_changed(os.path.join(pkg_dir, "cabal.project"), "\n".join(project_lines) + "\n")
-    if compiler == "hsc":
-        # hsc optimises the whole program when it links the executable, so a cached build tree
-        # (its dependencies built by an earlier hsc, in the store) is reused but the executable is
-        # always linked again by this hsc: dropping its build directory makes cabal redo that.
-        for d in glob.glob(os.path.join(pkg_dir, "dist-newstyle", "build", "*", "*", spec["package"], "x", spec["exe"])):
-            shutil.rmtree(d)
+
+    # Drop the target executable build dir for BOTH compilers so cached runs compare rebuilding
+    # the target executable (reusing cached store dependencies) rather than a 0s no-op for GHC.
+    for d in glob.glob(os.path.join(pkg_dir, "dist-newstyle", "build", "*", "*", spec["package"], "x", spec["exe"])):
+        shutil.rmtree(d)
+
     env = dict(os.environ)
+    for k in ("HSC_TIME", "HSC_TIME_TC", "HSC_PROGRESS", "HSC_DEBUG_CACHE"):
+        env.pop(k, None)
     if compiler == "hsc":
         shims = os.path.join(work, "shims")
         subprocess.run([hsc, "--install-ghc-shims", shims], check=True)
@@ -332,19 +758,27 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
         env["HSC_NATIVE"] = "1"
     else:
         with_compiler = shutil.which("ghc") or "ghc"
+
+    ensure_cabal_index()
+    build_env = dict(env)
+    if compiler == "hsc":
+        build_env["HSC_TIME"] = "1"
+
     cmd = [
         "cabal", f"--store-dir={store}", "build", spec["target"], "-j2", "-w", with_compiler,
         f"--ghc-options=-O{opt}", f"--enable-optimization={min(opt, 2)}",
     ]
     log(f"build {name} with {compiler}: {' '.join(cmd)}")
     logf = os.path.join(work, f"{name}-{compiler}-build.log")
-    t = time.time()
+    t = time.monotonic()
     with open(logf, "w") as lf:
-        r = subprocess.run(cmd, cwd=pkg_dir, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout)
-    secs = time.time() - t
+        r = subprocess.run(cmd, cwd=pkg_dir, env=build_env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout)
+    secs = time.monotonic() - t
     if r.returncode != 0:
         subprocess.run(["tail", "-40", logf])
         sys.exit(f"{name}: the {compiler} build failed (log {logf})")
+
+    # Never set HSC_TIME=1 on `cabal list-bin`.
     exe = subprocess.run(
         [
             "cabal", f"--store-dir={store}", "list-bin", spec["target"], "-w", with_compiler,
@@ -352,23 +786,100 @@ def build(name, spec, compiler, work, opt, hsc, timeout):
         ],
         cwd=pkg_dir, env=env, capture_output=True, text=True, check=True,
     ).stdout.strip().splitlines()[-1]
-    return exe, secs
+
+    log_text = Path(logf).read_text(errors="replace")
+    if compiler == "hsc":
+        parsed = timing_parse.parse_hsc_time(log_text)
+        # Prefer final whole-program link/optimise invocation for per-phase buckets and
+        # native-cache stats when present, while also keeping summed totals across all invocations.
+        final_phases = parsed["last_phases_ms"] or parsed["phases_ms"]
+        final_native_cache = (
+            parsed["last_native_cache"] if parsed["invocations"] > 0 else parsed["native_cache"]
+        )
+        timing_info = {
+            "invocations": parsed["invocations"],
+            "phases_ms": parsed["phases_ms"],
+            "final_phases_ms": final_phases,
+            "final_total_ms": final_phases.get("total", 0.0),
+            "native_cache": parsed["native_cache"],
+            "final_native_cache": final_native_cache,
+            "buckets_ms": timing_parse.bucket_hsc(final_phases),
+        }
+    else:
+        parsed = timing_parse.parse_ghc_timings(log_text)
+        timing_info = {
+            "phases_ms": parsed["phases_ms"],
+            "alloc_bytes": parsed["alloc_bytes"],
+            "total_cpu_ms": parsed["total_cpu_ms"],
+            "total_alloc_bytes": parsed["total_alloc_bytes"],
+            "module_count": parsed["module_count"],
+            "buckets_ms": timing_parse.bucket_ghc(parsed["phases_ms"], wall_ms=secs * 1000.0),
+        }
+
+    run_env = dict(os.environ)
+    if spec.get("find_datadir"):
+        var_name, sentinel = spec["find_datadir"]
+        found_dir = locate_datadir(store, pkg_dir, sentinel)
+        if found_dir:
+            run_env[var_name] = found_dir
+
+    return {
+        "exe": exe,
+        "seconds": secs,
+        "pkg_dir": pkg_dir,
+        "store": store,
+        "run_env": run_env,
+        "timing": timing_info,
+    }
 
 
-def run_once(exe, args):
-    t = time.perf_counter()
-    p = subprocess.run([exe] + args, capture_output=True)
-    return time.perf_counter() - t, (p.returncode, p.stdout, p.stderr)
+def run_once(exe, args, env=None):
+    uses_out = "{out}" in args
+    out_path = None
+    actual_args = list(args)
+    if uses_out:
+        fd, out_path = tempfile.mkstemp(prefix="realworld-out-")
+        os.close(fd)
+        actual_args = [out_path if a == "{out}" else a for a in actual_args]
+    try:
+        t = time.perf_counter()
+        p = subprocess.run([exe] + actual_args, env=env, capture_output=True)
+        elapsed = time.perf_counter() - t
+        stdout = p.stdout
+        if uses_out and os.path.exists(out_path):
+            stdout = stdout + Path(out_path).read_bytes()
+        return elapsed, (p.returncode, stdout, p.stderr)
+    finally:
+        if out_path and os.path.exists(out_path):
+            os.unlink(out_path)
 
 
-def expand_cases(inputs, runs):
+def expand_cases(inputs, runs, extra_vars=None):
     """Yields (case_label, out_stem, argv) for a program's inputs and run templates."""
+    extra_vars = extra_vars or {}
+
+    def subst(tok, path=None):
+        s = tok
+        if path is not None:
+            s = s.replace("{input}", path)
+        for k, v in extra_vars.items():
+            s = s.replace("{" + k + "}", v)
+        return s
+
+    def label_tok(tok):
+        if tok in ("{input}", "{inputs}"):
+            return None
+        if "{pkg_dir}" in tok or "{ghc_libdir}" in tok or tok == "{out}":
+            return None
+        return tok
+
     batch_runs = [(k, argv) for k, argv in enumerate(runs) if "{inputs}" in argv]
     per_input_runs = [(k, argv) for k, argv in enumerate(runs) if "{inputs}" not in argv]
     for iname, path in inputs.items():
         for k, argv in per_input_runs:
-            args = [x.replace("{input}", path) for x in argv]
-            case = f"{iname} {' '.join(argv[:-1])}"
+            args = [subst(x, path) for x in argv]
+            lbl = [t for t in (label_tok(x) for x in argv) if t]
+            case = f"{iname} {' '.join(lbl)}".strip()
             yield case, f"{iname}-{k}", args
     if batch_runs:
         all_paths = list(inputs.values())
@@ -379,9 +890,11 @@ def expand_cases(inputs, runs):
                 if x == "{inputs}":
                     args.extend(all_paths)
                 else:
-                    args.append(x)
-                    label_parts.append(x)
-            case = f"{len(all_paths)} files {' '.join(label_parts)}"
+                    args.append(subst(x))
+                    lt = label_tok(x)
+                    if lt:
+                        label_parts.append(lt)
+            case = f"{len(all_paths)} files {' '.join(label_parts)}".strip()
             yield case, f"all-{k}", args
 
 
@@ -391,32 +904,58 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--opt", type=int, default=1, help="optimisation level for both compilers")
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--program", action="append", help="program to run; repeat for several")
+    ap.add_argument("--program", action="append", choices=sorted(PROGRAMS), help="program to run; repeat for several")
+    ap.add_argument("--repo-root", default=os.getcwd(), help="repository root for local_glob inputs (default: cwd)")
     ap.add_argument("--summary")
     ap.add_argument("--build-timeout", type=int, default=3 * 3600)
     a = ap.parse_args()
     work = os.path.abspath(a.work)
     hsc = os.path.abspath(a.hsc)
+    repo_root = os.path.abspath(a.repo_root)
     os.makedirs(work, exist_ok=True)
+    ghc_bin = shutil.which("ghc") or "ghc"
+    ghc_libdir = subprocess.check_output([ghc_bin, "--print-libdir"], text=True).strip()
+
     results = {"opt": a.opt, "programs": {}}
     rows = []
     failed = False
     for name in a.program or list(PROGRAMS):
         spec = PROGRAMS[name]
         inputs = {}
-        for iname, (url, sha) in spec["inputs"].items():
+        for iname, (url, sha) in spec.get("inputs", {}).items():
             dest = os.path.join(work, "inputs", iname)
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             fetch(url, dest, sha)
             inputs[iname] = dest
-        exes, build_secs = {}, {}
+        if spec.get("local_glob"):
+            local_files = sorted(glob.glob(os.path.join(repo_root, spec["local_glob"])))
+            if not local_files:
+                sys.exit(f"{name}: local_glob matched no files: {os.path.join(repo_root, spec['local_glob'])}")
+            for p in local_files:
+                inputs[os.path.basename(p)] = os.path.abspath(p)
+
+        builds = {}
         for compiler in ("ghc", "hsc"):
-            exes[compiler], build_secs[compiler] = build(name, spec, compiler, work, a.opt, hsc, a.build_timeout)
-        prog = {"build_seconds": build_secs, "cases": {}}
-        for case, out_stem, args in expand_cases(inputs, spec["runs"]):
+            builds[compiler] = build(name, spec, compiler, work, a.opt, hsc, a.build_timeout)
+
+        prog = {
+            "build_seconds": {c: builds[c]["seconds"] for c in ("ghc", "hsc")},
+            "build_timing": {c: builds[c]["timing"] for c in ("ghc", "hsc")},
+            "cases": {},
+        }
+        cases_by_compiler = {
+            c: list(expand_cases(
+                inputs,
+                spec["runs"],
+                extra_vars={"ghc_libdir": ghc_libdir, "pkg_dir": builds[c]["pkg_dir"]},
+            ))
+            for c in ("ghc", "hsc")
+        }
+        for (case, out_stem, args_g), (_, _, args_h) in zip(cases_by_compiler["ghc"], cases_by_compiler["hsc"]):
+            args_map = {"ghc": args_g, "hsc": args_h}
             # A warm-up of each, which must agree.
-            _, out_g = run_once(exes["ghc"], args)
-            _, out_h = run_once(exes["hsc"], args)
+            _, out_g = run_once(builds["ghc"]["exe"], args_map["ghc"], env=builds["ghc"]["run_env"])
+            _, out_h = run_once(builds["hsc"]["exe"], args_map["hsc"], env=builds["hsc"]["run_env"])
             same = out_g == out_h
             bad_exit = spec.get("expect_zero_exit") and (out_g[0] != 0 or out_h[0] != 0)
             if not same or bad_exit:
@@ -428,7 +967,7 @@ def main():
             for i in range(a.runs):
                 order = ("ghc", "hsc") if i % 2 == 0 else ("hsc", "ghc")
                 for c in order:
-                    t, _ = run_once(exes[c], args)
+                    t, _ = run_once(builds[c]["exe"], args_map[c], env=builds[c]["run_env"])
                     times[c].append(t)
             g_min, h_min = min(times["ghc"]), min(times["hsc"])
             g_med, h_med = statistics.median(times["ghc"]), statistics.median(times["hsc"])
@@ -455,8 +994,10 @@ def main():
                 status,
             ))
         results["programs"][name] = prog
+
     with open(os.path.join(work, "times.json"), "w") as f:
         json.dump(results, f, indent=1)
+
     lines = [
         f"### Real-world programs (hsc against GHC, -O{a.opt})",
         "",
@@ -472,10 +1013,54 @@ def main():
         geo_min = statistics.geometric_mean([r[4] for r in rows])
         geo_med = statistics.geometric_mean([r[7] for r in rows])
         lines.append(f"| **geomean** | | | | **{geo_min:.3f}** | | | **{geo_med:.3f}** | |")
-    lines.append("")
+
+    # Compile-time summary & phase breakdown comparing hsc vs GHC.
+    lines += [
+        "",
+        f"### Compile times (hsc against GHC, -O{a.opt})",
+        "",
+        "Dependencies come from the Cabal store when cached; the target executable is rebuilt for both compilers. "
+        "The 4 hsc phase columns break down the final executable whole-program link/optimise invocation (`hsc link`).",
+        "",
+        "| Program | GHC build (s) | hsc build (s) | hsc/GHC | hsc link (s) | Front-end (s) | Optimise (s) | Codegen (s) | Link/Other (s) | native-cache |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
     for name, prog in results["programs"].items():
         b = prog["build_seconds"]
-        lines.append(f"{name} build: GHC {b['ghc']:.0f} s, hsc {b['hsc']:.0f} s (dependencies from the cache when present; hsc always relinks).")
+        bt_h = prog["build_timing"]["hsc"]
+        hb = bt_h["buckets_ms"]
+        link_s = bt_h.get("final_total_ms", 0.0) / 1000.0
+        nc = bt_h.get("final_native_cache")
+        nc_str = f"{nc['hits']}/{nc['units']} hits" if nc else "-"
+        ratio = f"{b['hsc'] / b['ghc']:.2f}x" if b["ghc"] > 0 else "-"
+        lines.append(
+            f"| {name} | {b['ghc']:.1f} | {b['hsc']:.1f} | {ratio} | {link_s:.1f} | "
+            f"{hb['front_end'] / 1000:.1f} | {hb['optimise'] / 1000:.1f} | "
+            f"{hb['codegen'] / 1000:.1f} | {hb['link_other'] / 1000:.1f} | {nc_str} |"
+        )
+
+    for name, prog in results["programs"].items():
+        bt_h = prog["build_timing"]["hsc"]
+        bt_g = prog["build_timing"]["ghc"]
+        final_phases = bt_h.get("final_phases_ms") or {}
+        if final_phases or bt_g.get("phases_ms"):
+            lines += [
+                "",
+                f"<details><summary>Detailed compile phases: {name}</summary>",
+                "",
+            ]
+            if final_phases:
+                lines.append("**hsc final executable link/optimise phases (`HSC_TIME=1`)**")
+                lines.append("")
+                lines += timing_parse.format_hsc_phase_table(final_phases, bt_h.get("final_native_cache"))
+                lines.append("")
+            if bt_g.get("phases_ms"):
+                lines.append("**GHC target package top passes (`-ddump-timings`)**")
+                lines.append("")
+                lines += timing_parse.format_ghc_top_passes(bt_g, top_n=10)
+                lines.append("")
+            lines.append("</details>")
+
     report = "\n".join(lines) + "\n"
     with open(os.path.join(work, "report.md"), "w") as f:
         f.write(report)

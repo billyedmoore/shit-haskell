@@ -115,7 +115,14 @@ class RuntimeBenchEnv(unittest.TestCase):
         self.bench()
         builds = self.builds()
         self.assertEqual({b["cache"] for b in builds.values()}, {str(self.work / "cache")})
-        self.assertNotIn("build environment", (self.work / "chart.md").read_text())
+        chart = (self.work / "chart.md").read_text()
+        self.assertNotIn("build environment", chart)
+        self.assertIn("## Compile time", chart)
+        self.assertIn("### Compile -O1", chart)
+        evidence = json.loads((self.work / "times.json").read_text())
+        bt = evidence["programs"]["p"]["build_times"]
+        self.assertEqual(set(bt.keys()), {"Before -O1", "After -O1", "GHC -O1"})
+        self.assertTrue(all(v >= 0.0 for v in bt.values()))
 
     def test_invalid_overrides_are_rejected(self):
         for bad in (["--before-env", "HSC_NO_RULES"], ["--before-env", "1X=1"],
