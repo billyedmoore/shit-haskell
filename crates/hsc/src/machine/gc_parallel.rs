@@ -78,6 +78,7 @@ struct Shared<'a> {
 #[derive(Default)]
 pub(super) struct Survivors {
     pub words: usize,
+    pub rem_promoted: usize,
     pub remembered: Vec<Word>,
     deferred: Vec<(Word, Word)>,
     /// Slots of globals listed by the code of large functions or thunks: roots for one more
@@ -291,6 +292,7 @@ pub(super) unsafe fn copy<const MINOR: bool>(
         worker.seal_block();
         let mut survivors = shared.survivors.lock().unwrap();
         survivors.words += worker.result.words;
+        survivors.rem_promoted += worker.result.rem_promoted;
         survivors.remembered.append(&mut worker.result.remembered);
         survivors.deferred.append(&mut worker.result.deferred);
         survivors.had_large_split |= worker.result.had_large_split;
@@ -398,7 +400,8 @@ impl Worker<'_, '_> {
                 };
             }
         }
-        self.copy_object(raw, header, h, route == R_OLD || force_old) | tag
+        let from_rem = MINOR && force_old && route != R_OLD;
+        self.copy_object(raw, header, h, route == R_OLD || force_old, from_rem) | tag
     }
 
     #[inline(always)]
@@ -482,7 +485,8 @@ impl Worker<'_, '_> {
                 // at that thunk, including ordinary single-capture thunks.
                 let header = AtomicU64::from_ptr(addr as *mut Word);
                 let route = self.shared.route::<MINOR>(addr);
-                return Some(self.copy_object(addr, header, h, route == R_OLD || force_old));
+                let from_rem = MINOR && force_old && route != R_OLD;
+                return Some(self.copy_object(addr, header, h, route == R_OLD || force_old, from_rem));
             };
             let next_tag = heap::tag_of(next);
             let next_raw = heap::untag(next);
@@ -532,7 +536,7 @@ impl Worker<'_, '_> {
     }
 
     #[inline]
-    unsafe fn copy_object(&mut self, addr: Word, header: &AtomicU64, h: Word, old: bool) -> Word {
+    unsafe fn copy_object(&mut self, addr: Word, header: &AtomicU64, h: Word, old: bool, from_rem: bool) -> Word {
         // Claim before reserving bytes. A losing worker consumes no to-space, and a winner
         // publishes before it can scan any child. In particular it never waits on a claim.
         if let Err(actual) = header.compare_exchange(h, CLAIMED, AcqRel, Acquire) {
@@ -547,8 +551,14 @@ impl Worker<'_, '_> {
             self.result.words += words;
             to
         } else if words > heap::LARGE_WORDS {
+            if from_rem {
+                self.result.rem_promoted += words;
+            }
             return self.copy_large(addr, header, h, words);
         } else {
+            if from_rem {
+                self.result.rem_promoted += words;
+            }
             self.old.reserve(bytes).unwrap_or_else(|| {
                 self.next_block();
                 self.old.reserve(bytes).expect("object fits into a fresh block")
@@ -693,12 +703,45 @@ impl Worker<'_, '_> {
 
     #[inline(always)]
     unsafe fn scan_object<const MINOR: bool, const OLD: bool>(&mut self, addr: Word, h: Word) {
-        if !MINOR {
-            if let Some(n) = self.notes.as_mut() {
-                if let Some(code) = n.fresh(h, addr as *const Word) {
-                    self.reach(code);
+        let k = heap::kind_of(h);
+        if k == kind::CON {
+            let size = ((h >> 8) & 0xffff) as usize;
+            let raw = ((h >> 24) & 0x7f) as usize;
+            let ptrs = size.saturating_sub(raw);
+            if ptrs == 0 {
+                return;
+            }
+            if MINOR && OLD {
+                self.scan_fields::<true, true, false>(addr, addr + 8, ptrs, true);
+            } else {
+                self.scan_fields::<MINOR, false, false>(addr, addr + 8, ptrs, OLD);
+            }
+            return;
+        }
+        if k <= kind::CHAR {
+            // INT (2), DOUBLE (3), CHAR (4): no pointer fields, never a CAF carrier.
+            return;
+        }
+        if k == kind::FUN || k == kind::THUNK {
+            if !MINOR {
+                if let Some(n) = self.notes.as_mut() {
+                    if let Some(code) = n.fresh(h, addr as *const Word) {
+                        self.reach(code);
+                    }
                 }
             }
+            let size = ((h >> 8) & 0xffff) as usize;
+            let raw = ((h >> 24) & 0x7f) as usize;
+            let ptrs = size.saturating_sub(1 + raw);
+            if ptrs == 0 {
+                return;
+            }
+            if MINOR && OLD {
+                self.scan_fields::<true, true, false>(addr, addr + 16, ptrs, true);
+            } else {
+                self.scan_fields::<MINOR, false, false>(addr, addr + 16, ptrs, OLD);
+            }
+            return;
         }
         let (first, count) = heap::pointer_fields(h);
         if count == 0 {

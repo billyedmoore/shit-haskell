@@ -403,7 +403,7 @@ unsafe fn collect_minor_with_workers(
             let young = parallel::Young { survivor: surv, bounds: young, remembered };
             let result = parallel::copy::<true>(heap, roots, &[], route, minor, selectors, young, &team, None);
             still_young.extend(result.remembered);
-            return (result.words, actual, 0usize);
+            return (result.words, actual, result.rem_promoted);
         }
         let mut c = Copier::new(heap, route, minor, surv, selectors);
         if direct {

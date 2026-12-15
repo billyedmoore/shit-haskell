@@ -537,10 +537,7 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
             m.reserve(PRIM_SLACK);
             super::prims::run_ordinary(m, idx, module, nargs)
         }
-        super::PrimDispatch::CCall => {
-            m.reserve(PRIM_SLACK);
-            super::prims::run_ccall(m, idx, nargs)
-        }
+        super::PrimDispatch::CCall => super::prims::run_ccall(m, idx, nargs),
         super::PrimDispatch::Unclassified => unreachable!(),
     };
     // SAFETY: re-derive in case the primitive switched coroutines.
