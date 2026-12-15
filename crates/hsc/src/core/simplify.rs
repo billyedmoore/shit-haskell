@@ -84,6 +84,153 @@ const STRICT_PRIMS: &[&str] = &[
     "float2Int#", "word2Float#",
 ];
 
+/// Primitives that are pure (no IO side effects, do not observe/mutate mutable state) and
+/// unconditionally force all of their arguments left-to-right before returning or failing.
+fn is_strict_prim(p: &str) -> bool {
+    STRICT_PRIMS.contains(&p)
+        || matches!(
+            p,
+            "quotRemInt#"
+                | "quotWord#"
+                | "remWord#"
+                | "quotRemWord#"
+                | "quotRemWord2#"
+                | "addIntC#"
+                | "subIntC#"
+                | "timesInt2#"
+                | "addWordC#"
+                | "subWordC#"
+                | "plusWord2#"
+                | "timesWord2#"
+                | "float2Double#"
+                | "double2Float#"
+                | "expDouble#"
+                | "logDouble#"
+                | "sinDouble#"
+                | "cosDouble#"
+                | "tanDouble#"
+                | "asinDouble#"
+                | "acosDouble#"
+                | "atanDouble#"
+                | "sinhDouble#"
+                | "coshDouble#"
+                | "tanhDouble#"
+                | "asinhDouble#"
+                | "acoshDouble#"
+                | "atanhDouble#"
+                | "**##"
+                | "expFloat#"
+                | "logFloat#"
+                | "sinFloat#"
+                | "cosFloat#"
+                | "tanFloat#"
+                | "asinFloat#"
+                | "acosFloat#"
+                | "atanFloat#"
+                | "sinhFloat#"
+                | "coshFloat#"
+                | "tanhFloat#"
+                | "asinhFloat#"
+                | "acoshFloat#"
+                | "atanhFloat#"
+                | "powerFloat#"
+                | "decodeDouble_Int64#"
+                | "decodeFloat_Int#"
+                | "clz#"
+                | "clz8#"
+                | "clz16#"
+                | "clz32#"
+                | "clz64#"
+                | "ctz#"
+                | "ctz8#"
+                | "ctz16#"
+                | "ctz32#"
+                | "ctz64#"
+                | "popCnt#"
+                | "popCnt8#"
+                | "popCnt16#"
+                | "popCnt32#"
+                | "popCnt64#"
+                | "byteSwap#"
+                | "byteSwap16#"
+                | "byteSwap32#"
+                | "byteSwap64#"
+                | "bitReverse#"
+                | "bitReverse8#"
+                | "bitReverse16#"
+                | "bitReverse32#"
+                | "bitReverse64#"
+                | "narrow8Int#"
+                | "narrow16Int#"
+                | "narrow32Int#"
+                | "narrow8Word#"
+                | "narrow16Word#"
+                | "narrow32Word#"
+                | "intToInt8#"
+                | "int8ToInt#"
+                | "word8ToInt8#"
+                | "int8ToInt8#"
+                | "int8ToWord8#"
+                | "wordToWord8#"
+                | "word8ToWord#"
+                | "word8ToWord8#"
+                | "word8ToInt#"
+                | "intToWord8#"
+                | "intToInt16#"
+                | "int16ToInt#"
+                | "word16ToInt16#"
+                | "int16ToInt16#"
+                | "int16ToWord16#"
+                | "wordToWord16#"
+                | "word16ToWord#"
+                | "word16ToWord16#"
+                | "word16ToInt#"
+                | "intToWord16#"
+                | "intToInt32#"
+                | "int32ToInt#"
+                | "word32ToInt32#"
+                | "int32ToInt32#"
+                | "int32ToWord32#"
+                | "wordToWord32#"
+                | "word32ToWord#"
+                | "word32ToWord32#"
+                | "word32ToInt#"
+                | "intToWord32#"
+                | "intToInt64#"
+                | "int64ToInt#"
+                | "word64ToInt64#"
+                | "int64ToInt64#"
+                | "int64ToWord64#"
+                | "wordToWord64#"
+                | "word64ToWord#"
+                | "word64ToWord64#"
+                | "word64ToInt#"
+                | "int64ToWord#"
+                | "nullAddr#"
+                | "plusAddr#"
+                | "minusAddr#"
+                | "remAddr#"
+                | "addr2Int#"
+                | "int2Addr#"
+                | "eqAddr#"
+                | "neAddr#"
+                | "ltAddr#"
+                | "leAddr#"
+                | "gtAddr#"
+                | "geAddr#"
+                | "sizeofArray#"
+                | "sizeofSmallArray#"
+                | "sizeofByteArray#"
+                | "byteArrayContents#"
+                | "compareByteArrays#"
+        )
+        || (p.starts_with("index")
+            && (p.ends_with("Array#")
+                || p.ends_with("OffAddr#")
+                || (p.ends_with('#') && (p.contains("ArrayAs") || p.contains("OffAddrAs")))))
+        || crate::interp::prims_ghc::sized_alias(p).is_some()
+}
+
 /// The fresh-name counter, kept across passes so that names made in one are not made again.
 static FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -6240,7 +6387,7 @@ impl Simp<'_> {
                         }
                         Some(v.clone())
                     }
-                    Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
+                    Core::Prim(p, args) if is_strict_prim(p) => {
                         for a in args {
                             if let Core::Var(v) = a {
                                 if self.evaluated.insert(v.clone()) {
@@ -6412,12 +6559,12 @@ impl Simp<'_> {
                     self.expr(c);
                 }
             }
-            Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
+            Core::Prim(p, args) if is_strict_prim(p) => {
                 args.iter_mut().for_each(|a| self.expr_with_eval(a, true));
                 // Each argument that is not an atom is evaluated first, into a fresh variable.
                 let mut cases = Vec::new();
                 for a in args.iter_mut() {
-                    if !is_atom(a) {
+                    if !is_atom(a) && !matches!(a, Core::Lit(Lit::Addr(_))) {
                         *self.fresh += 1;
                         let v = format!("s~{}", self.fresh);
                         cases.push((v.clone(), std::mem::replace(a, Core::Var(v))));
@@ -9517,7 +9664,13 @@ fn fold(p: &str, args: &[Core]) -> Option<i64> {
     if args.len() == 1 {
         return match p {
             "negateInt#" => Some(a.wrapping_neg()),
-            "notI#" => Some(!a),
+            "notI#" | "not#" => Some(!a),
+            "narrow8Int#" | "intToInt8#" | "word8ToInt8#" | "int8ToInt8#" => Some((a as i8) as i64),
+            "narrow16Int#" | "intToInt16#" | "word16ToInt16#" | "int16ToInt16#" => Some((a as i16) as i64),
+            "narrow32Int#" | "intToInt32#" | "word32ToInt32#" | "int32ToInt32#" => Some((a as i32) as i64),
+            "narrow8Word#" | "wordToWord8#" | "int8ToWord8#" | "word8ToWord8#" => Some((a as u8) as i64),
+            "narrow16Word#" | "wordToWord16#" | "int16ToWord16#" | "word16ToWord16#" => Some((a as u16) as i64),
+            "narrow32Word#" | "wordToWord32#" | "int32ToWord32#" | "word32ToWord32#" => Some((a as u32) as i64),
             _ => None,
         };
     }
@@ -9531,6 +9684,8 @@ fn fold(p: &str, args: &[Core]) -> Option<i64> {
         "*#" => a.wrapping_mul(b),
         "quotInt#" if b != 0 => a.wrapping_div(b),
         "remInt#" if b != 0 => a.wrapping_rem(b),
+        "quotWord#" if b != 0 => ((a as u64) / (b as u64)) as i64,
+        "remWord#" if b != 0 => ((a as u64) % (b as u64)) as i64,
         "andI#" => a & b,
         "orI#" => a | b,
         "xorI#" => a ^ b,
@@ -9569,9 +9724,27 @@ fn is_total_prim_op(p: &str, args: &[Core]) -> bool {
         "plusFloat#", "minusFloat#", "timesFloat#", "divideFloat#", "eqFloat#", "neFloat#", "ltFloat#", "leFloat#",
         "gtFloat#", "geFloat#", "sqrtFloat#", "negateFloat#", "fabsFloat#", "int2Float#", "float2Int#",
         "word2Float#", "float2Double#", "double2Float#",
+        "narrow8Int#", "narrow16Int#", "narrow32Int#", "narrow8Word#", "narrow16Word#", "narrow32Word#",
+        "intToInt8#", "int8ToInt#", "word8ToInt8#", "int8ToInt8#", "int8ToWord8#", "wordToWord8#",
+        "word8ToWord#", "word8ToWord8#", "word8ToInt#", "intToWord8#",
+        "intToInt16#", "int16ToInt#", "word16ToInt16#", "int16ToInt16#", "int16ToWord16#", "wordToWord16#",
+        "word16ToWord#", "word16ToWord16#", "word16ToInt#", "intToWord16#",
+        "intToInt32#", "int32ToInt#", "word32ToInt32#", "int32ToInt32#", "int32ToWord32#", "wordToWord32#",
+        "word32ToWord#", "word32ToWord32#", "word32ToInt#", "intToWord32#",
+        "intToInt64#", "int64ToInt#", "word64ToInt64#", "int64ToInt64#", "int64ToWord64#", "wordToWord64#",
+        "word64ToWord#", "word64ToWord64#", "word64ToInt#", "int64ToWord#",
+        "clz#", "clz8#", "clz16#", "clz32#", "clz64#", "ctz#", "ctz8#", "ctz16#", "ctz32#", "ctz64#",
+        "popCnt#", "popCnt8#", "popCnt16#", "popCnt32#", "popCnt64#",
+        "byteSwap#", "byteSwap16#", "byteSwap32#", "byteSwap64#",
+        "bitReverse#", "bitReverse8#", "bitReverse16#", "bitReverse32#", "bitReverse64#",
+        "nullAddr#", "plusAddr#", "minusAddr#", "addr2Int#", "int2Addr#",
+        "eqAddr#", "neAddr#", "ltAddr#", "leAddr#", "gtAddr#", "geAddr#",
+        "sizeofArray#", "sizeofSmallArray#", "sizeofByteArray#",
     ];
-    let divides = matches!(p, "quotInt#" | "remInt#")
-        && matches!(args.get(1), Some(Core::Lit(Lit::Int(d))) if *d != 0 && *d != -1);
+    let divides = (matches!(p, "quotInt#" | "remInt#")
+        && matches!(args.get(1), Some(Core::Lit(Lit::Int(d))) if *d != 0 && *d != -1))
+        || (matches!(p, "quotWord#" | "remWord#")
+            && matches!(args.get(1), Some(Core::Lit(Lit::Int(d))) if *d != 0));
     let tag_to_enum = p == "tagToEnum#" && matches!(args, [Core::Lit(Lit::Int(0 | 1))]);
     TOTAL.contains(&p) || divides || tag_to_enum
 }
@@ -9784,56 +9957,10 @@ fn ok_for_speculation_with(
 /// Primitives that unconditionally force all their arguments left-to-right before returning or
 /// failing.
 fn is_left_to_right_strict_prim(p: &str) -> bool {
-    STRICT_PRIMS.contains(&p)
+    is_strict_prim(p)
         || matches!(
             p,
-            "quotRemInt#"
-                | "quotWord#"
-                | "remWord#"
-                | "quotRemWord#"
-                | "addIntC#"
-                | "subIntC#"
-                | "timesInt2#"
-                | "addWordC#"
-                | "subWordC#"
-                | "plusWord2#"
-                | "timesWord2#"
-                | "not#"
-                | "narrow8Int#"
-                | "narrow16Int#"
-                | "narrow32Int#"
-                | "narrow8Word#"
-                | "narrow16Word#"
-                | "narrow32Word#"
-                | "+##"
-                | "-##"
-                | "*##"
-                | "/##"
-                | "negateDouble#"
-                | "==##"
-                | "/=##"
-                | "<##"
-                | "<=##"
-                | ">##"
-                | ">=##"
-                | "int2Double#"
-                | "double2Int#"
-                | "plusFloat#"
-                | "minusFloat#"
-                | "timesFloat#"
-                | "divideFloat#"
-                | "negateFloat#"
-                | "eqFloat#"
-                | "neFloat#"
-                | "ltFloat#"
-                | "leFloat#"
-                | "gtFloat#"
-                | "geFloat#"
-                | "int2Float#"
-                | "float2Int#"
-                | "float2Double#"
-                | "double2Float#"
-                | "intToInteger"
+            "intToInteger"
                 | "integerToInt"
                 | "integerToWord"
                 | "integerAdd"
@@ -10858,7 +10985,7 @@ fn caller_strict_result_fields(
     // (no effectful primops and no calls to unknown/effectful functions). Used only to avoid the
     // conservative IO hack on `case pureFn args of (x, s) -> ...`.
     let is_pure_prim = |p: &str| {
-        STRICT_PRIMS.contains(&p)
+        is_strict_prim(p)
             || matches!(p, "seq" | "lazy" | "oneShot" | "inline" | "noinline" | "raise#")
     };
     let all_globals: HashSet<&str> = binds.iter().map(|b| b.name.as_str()).collect();
@@ -11429,7 +11556,7 @@ fn caller_strict_result_fields(
                 } else {
                     false
                 };
-                let io_hack = matches!(&**s, Core::Prim(p, _) if !STRICT_PRIMS.contains(&p.as_str()))
+                let io_hack = matches!(&**s, Core::Prim(p, _) if !is_strict_prim(p))
                     || (matches!(&**s, Core::App(..))
                         && !is_pure_scrut_call
                         && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k))));
@@ -11542,7 +11669,7 @@ fn caller_strict_result_fields(
             Core::Prim(p, args) if p == "raise#" && args.len() == 1 => {
                 fails = true;
             }
-            Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
+            Core::Prim(p, args) if is_strict_prim(p) => {
                 for a in args {
                     let (f, fa) = demanded_vars(
                         a,
@@ -11670,7 +11797,7 @@ fn caller_strict_result_fields(
                 } else {
                     false
                 };
-                let io_hack = matches!(&**s, Core::Prim(p, _) if !STRICT_PRIMS.contains(&p.as_str()))
+                let io_hack = matches!(&**s, Core::Prim(p, _) if !is_strict_prim(p))
                     || (matches!(&**s, Core::App(..))
                         && !is_pure_scrut_call
                         && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k))));
@@ -11767,7 +11894,7 @@ fn caller_strict_result_fields(
             Core::Prim(p, args) if p == "raise#" && args.len() == 1 => {
                 fails = true;
             }
-            Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
+            Core::Prim(p, args) if is_strict_prim(p) => {
                 for a in args {
                     let (f, fa) = demanded_self_args(
                         a,
@@ -12040,7 +12167,7 @@ fn caller_strict_result_fields(
                 } else {
                     false
                 };
-                let io_hack = matches!(&**s, Core::Prim(p, _) if !STRICT_PRIMS.contains(&p.as_str()))
+                let io_hack = matches!(&**s, Core::Prim(p, _) if !is_strict_prim(p))
                     || (matches!(&**s, Core::App(..))
                         && !is_pure_scrut_call
                         && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k))));
@@ -12150,7 +12277,7 @@ fn caller_strict_result_fields(
             Core::Prim(p, args) if p == "raise#" && args.len() == 1 => {
                 fails = true;
             }
-            Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
+            Core::Prim(p, args) if is_strict_prim(p) => {
                 for a in args {
                     let (d, fa) = demanded_consumers_of_var(
                         a,
@@ -13426,7 +13553,7 @@ fn caller_whnf_speculate(
                         let prev = scope.evaluated.contains(v.as_str());
                         extra_eval.push((v.as_str(), prev));
                     }
-                    Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
+                    Core::Prim(p, args) if is_strict_prim(p) => {
                         for a in args {
                             if let Core::Var(v) = a {
                                 if scope.is_local(v) && !extra_eval.iter().any(|(n, _)| *n == v.as_str()) {
@@ -13744,7 +13871,7 @@ fn caller_whnf_speculate(
                         let prev = scope.evaluated.contains(v.as_str());
                         extra_eval.push((v.clone(), prev));
                     }
-                    Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
+                    Core::Prim(p, args) if is_strict_prim(p) => {
                         for a in args {
                             if let Core::Var(v) = a {
                                 if scope.is_local(v) && !extra_eval.iter().any(|(n, _)| n == v) {
@@ -14102,7 +14229,7 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
         // under the bindings and evaluated arguments a call by value puts before it
         // (`case (case g z as v of _ -> act v s) of (s', r) -> k`).
         Core::Case(s, _, alts)
-            if matches!(effect_form(s), Core::Prim(p, _) if !STRICT_PRIMS.contains(&p.as_str()))
+            if matches!(effect_form(s), Core::Prim(p, _) if !is_strict_prim(p))
                 || (matches!(effect_form(s), Core::App(..))
                     && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k)))) =>
         {
@@ -14142,7 +14269,7 @@ fn forced_d(e: &Core, strict: &HashMap<String, Vec<bool>>, bottom: bool) -> (Has
             out.extend(b);
             fails = fa || fb;
         }
-        Core::Prim(p, args) if STRICT_PRIMS.contains(&p.as_str()) => {
+        Core::Prim(p, args) if is_strict_prim(p) => {
             for a in args {
                 let (f, fa) = forced_d(a, strict, bottom);
                 out.extend(f);
@@ -18824,6 +18951,73 @@ mod rule_tests {
         let changed = global_call_arity_eta_expand(&mut binds);
         assert!(changed.contains("M.dispatch"));
         assert_eq!(lambdas(&binds[0].body).0, 2);
+    }
+
+    #[test]
+    fn strict_prim_offaddr_forces_args_and_folds_narrow_ops() {
+        assert!(is_strict_prim("indexInt32OffAddr#"));
+        assert!(is_strict_prim("plusAddr#"));
+        assert!(is_strict_prim("narrow8Word#"));
+        assert!(!is_strict_prim("integerAdd"));
+        assert!(is_total_prim_op("narrow8Word#", &[]));
+        assert!(is_total_prim_op("plusAddr#", &[]));
+        assert!(!is_total_prim_op("indexInt32OffAddr#", &[]));
+        assert!(!is_total_prim_op("remAddr#", &[]));
+        // Constant folding for narrow*, not#, quotWord#, remWord#.
+        assert_eq!(fold("narrow8Word#", &[Core::Lit(Lit::Int(300))]), Some(44));
+        assert_eq!(fold("narrow8Int#", &[Core::Lit(Lit::Int(255))]), Some(-1));
+        assert_eq!(fold("not#", &[Core::Lit(Lit::Int(0))]), Some(-1));
+        assert_eq!(fold("quotWord#", &[Core::Lit(Lit::Int(17)), Core::Lit(Lit::Int(5))]), Some(3));
+        assert_eq!(fold("remWord#", &[Core::Lit(Lit::Int(17)), Core::Lit(Lit::Int(5))]), Some(2));
+        // ANF-evaluating a lazy expression passed to indexInt32OffAddr# unboxes it via Case
+        // rather than leaving an unevaluated thunk argument inside Prim.
+        let mut binds = vec![
+            TopBind {
+                name: "M.idx".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Lam(
+                        "x".into(),
+                        Box::new(Core::Prim(
+                            "indexInt32OffAddr#".into(),
+                            vec![v("a"), Core::App(Box::new(v("M.ext")), Box::new(v("x")))],
+                        )),
+                    )),
+                ),
+            },
+            TopBind {
+                name: "Main.main".into(),
+                body: v("M.idx"),
+            },
+        ];
+        simplify_whole_program(&mut binds);
+        let idx = binds.iter().find(|b| b.name == "M.idx").unwrap();
+        let s = format!("{:?}", idx.body);
+        assert!(s.contains("Case(App(Var(\"M.ext\")"), "expected strict ANF Case on indexInt32OffAddr# arg: {s}");
+        // Static Lit::Addr arguments must stay inline (not hoisted into a dead Case).
+        let mut lit_binds = vec![
+            TopBind {
+                name: "M.litIdx".into(),
+                body: Core::Lam(
+                    "i".into(),
+                    Box::new(Core::Prim(
+                        "indexWord8OffAddr#".into(),
+                        vec![Core::Lit(Lit::Addr("abc".into())), v("i")],
+                    )),
+                ),
+            },
+            TopBind {
+                name: "Main.main".into(),
+                body: v("M.litIdx"),
+            },
+        ];
+        simplify_whole_program(&mut lit_binds);
+        let lit_idx = lit_binds.iter().find(|b| b.name == "M.litIdx").unwrap();
+        assert!(
+            matches!(&lit_idx.body, Core::Lam(_, body) if matches!(&**body, Core::Prim(p, args) if p == "indexWord8OffAddr#" && matches!(&args[0], Core::Lit(Lit::Addr(_))))),
+            "Lit::Addr must remain inline in indexWord8OffAddr#: {:?}",
+            lit_idx.body
+        );
     }
 }
 

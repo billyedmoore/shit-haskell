@@ -12968,6 +12968,15 @@ impl Gen {
             self.fast_ret(p);
             return true;
         }
+        if access == "index" && op.val_kind == INT {
+            // Multi-byte integer index loads (Int16/Int32/Int64/Word16/Word32/Word64): reuse
+            // static `hsc_intlike` (-128..=1023) before heap-allocating a 2-word INT cell.
+            element(self);
+            op.emit_load(self, "%rdx", "%rcx");
+            self.box_int_rcx(p);
+            self.fast_ret(p);
+            return true;
+        }
         if access == "read" && op.width == 1 && (op.val_kind == CHAR || op.val_kind == INT) {
             // 1-byte read uses static `hsc_charlike`/`hsc_intlike`, allocating only the 3-word pair.
             let pair = self.con_id("Builtin.(,)");
@@ -18276,6 +18285,31 @@ mod sprint6_codegen_tests {
             idx_asm.contains("hsc_charlike"),
             "indexCharOffAddr# should use static hsc_charlike table:\n{idx_asm}"
         );
+    }
+
+    #[test]
+    fn index_int32_offaddr_uses_static_intlike_table() {
+        let r0 = RAW | 0;
+        let mut idx_i32 = simple_closure(
+            1,
+            2,
+            1,
+            SExpr::Prim("indexInt32OffAddr#".into(), vec![Atom::Slot(1), Atom::Slot(r0)]),
+        );
+        idx_i32.raw_args = vec![(1, r0)];
+        let prog = make_prog(vec![SGlobal {
+            name: "Test.idxInt32Addr".into(),
+            closure: idx_i32,
+            worker: None,
+        }]);
+        let asm = Gen::program(&prog);
+        let start = asm.find("\n.Lg").expect("generated function label");
+        let end = asm[start..].find("hsc_code_end:").map(|i| start + i).unwrap_or(asm.len());
+        let body = &asm[start..end];
+        let fast = body.split("\n.Lslow").next().unwrap_or(body);
+        assert!(fast.contains("movslq "), "expected 32-bit sign-extending load:\n{fast}");
+        assert!(fast.contains("hsc_intlike"), "indexInt32OffAddr# should reuse static hsc_intlike table:\n{fast}");
+        assert!(!fast.contains("hsc_prim"), "indexInt32OffAddr# fast path must not call hsc_prim:\n{fast}");
     }
 
     #[test]
