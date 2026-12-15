@@ -524,9 +524,11 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             // small non-escaping over-applied functions (e.g. monadic IO/StateT/ReaderT/ParsecT/
             // Builder helpers) can now take their extra parameters without interfering with
             // source-arity inlining or rewrite rules.
+            let empty_global = HashMap::default();
+            let empty_local = HashMap::default();
             let show_progress = std::env::var_os("HSC_PROGRESS").is_some();
             let mut prev_changed: Option<HashSet<String>> = None;
-            for r in 0..2 {
+            for r in 0..3 {
                 let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), &rules, true);
                 eta_changed.extend(global_call_arity_eta_expand(binds));
                 if eta_changed.is_empty() {
@@ -535,8 +537,86 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
                 if show_progress {
                     eprintln!("    post_spec_eta round {r}: {} changed", eta_changed.len());
                 }
-                pass(binds, 0, &no_rules, &strict_cons, Some(&eta_changed));
-                prev_changed = Some(eta_changed);
+                pass_with_whnf(
+                    binds,
+                    0,
+                    &no_rules,
+                    &strict_cons,
+                    Some(&eta_changed),
+                    &empty_global,
+                    &empty_local,
+                    false,
+                    false,
+                );
+                // Small non-recursive wrappers that just gained arity (e.g. surviving INLINE
+                // monadic `return`/`>>=` helpers) can now inline cleanly into their callers.
+                let mut small_expanded: HashSet<String> = binds
+                    .iter()
+                    .filter(|b| {
+                        eta_changed.contains(&b.name)
+                            && !rules.inlines.get(&b.name).is_some_and(|(inl, _, _)| !inl)
+                            && size(&b.body, 41) <= 40
+                            && !mentions(&b.body, &b.name)
+                    })
+                    .map(|b| b.name.clone())
+                    .collect();
+                if !small_expanded.is_empty() {
+                    loop {
+                        let mut added = false;
+                        for b in binds.iter() {
+                            if !is_rule_binding(&b.name)
+                                && !rules.inlines.get(&b.name).is_some_and(|(inl, _, _)| !inl)
+                                && matches!(&b.body, Core::Var(v) if small_expanded.contains(v.as_str()))
+                                && small_expanded.insert(b.name.clone())
+                            {
+                                added = true;
+                            }
+                        }
+                        if !added {
+                            break;
+                        }
+                    }
+                }
+                let mut callers_of_small: HashSet<String> = HashSet::default();
+                if !small_expanded.is_empty() {
+                    for b in binds.iter() {
+                        if !is_rule_binding(&b.name)
+                            && !eta_changed.contains(&b.name)
+                            && mentions_any_in(&b.body, &small_expanded)
+                        {
+                            callers_of_small.insert(b.name.clone());
+                        }
+                    }
+                    if !callers_of_small.is_empty() {
+                        pass_with_whnf(
+                            binds,
+                            0,
+                            &no_rules,
+                            &strict_cons,
+                            Some(&callers_of_small),
+                            &empty_global,
+                            &empty_local,
+                            false,
+                            false,
+                        );
+                    }
+                }
+                let mut next = eta_changed;
+                if r + 1 < 3 {
+                    let mut extra: HashSet<String> = HashSet::default();
+                    for b in binds.iter() {
+                        if !is_rule_binding(&b.name)
+                            && !next.contains(&b.name)
+                            && !callers_of_small.contains(&b.name)
+                            && mentions_any_in(&b.body, &next)
+                        {
+                            extra.insert(b.name.clone());
+                        }
+                    }
+                    next.extend(extra);
+                }
+                next.extend(callers_of_small);
+                prev_changed = Some(next);
             }
             if prev_changed.is_some() {
                 let cbv = call_by_value(binds);
@@ -4204,30 +4284,52 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<S
             k
         }
         Core::Let(bs, body) => {
-            if bs.iter().all(|(_, r)| is_cheap_value(r, globals, local, fuel)) {
-                let mut saved: Vec<(String, Option<usize>)> = Vec::new();
-                for (x, r) in bs {
-                    let n = value_arity(r);
-                    if n > 0 {
-                        let prev = local.insert(x.clone(), n);
-                        saved.push((x.clone(), prev));
-                    }
-                }
-                let res = cheap_arity(body, globals, local, fuel);
-                for (x, prev) in saved.into_iter().rev() {
-                    match prev {
-                        Some(p) => {
-                            local.insert(x, p);
-                        }
-                        None => {
-                            local.remove(&x);
-                        }
-                    }
-                }
-                res
-            } else {
-                0
+            let mut saved: Vec<(String, Option<usize>)> = Vec::with_capacity(bs.len());
+            for (x, _) in bs {
+                // Mask with 0 rather than removing so shadowed binders never fall through to `globals`.
+                saved.push((x.clone(), local.insert(x.clone(), 0)));
             }
+            let mut all_cheap = true;
+            for (x, r) in bs {
+                let arity = match r {
+                    Core::Var(v) => local.get(v.as_str()).or_else(|| globals.get(v.as_str())).copied().unwrap_or(0),
+                    Core::Lit(_) => 0,
+                    Core::Prim(p, args) if is_cheap_arity_prim(p, args) => 0,
+                    Core::Con(_, args) => {
+                        if !args.iter().all(|a| is_cheap_value(a, globals, local, fuel)) {
+                            all_cheap = false;
+                            break;
+                        }
+                        0
+                    }
+                    _ => {
+                        let n = match value_arity(r) {
+                            0 => cheap_arity(r, globals, local, fuel),
+                            n => n,
+                        };
+                        if n == 0 || n == BOTTOM {
+                            all_cheap = false;
+                            break;
+                        }
+                        n
+                    }
+                };
+                if arity > 0 && arity != BOTTOM {
+                    local.insert(x.clone(), arity);
+                }
+            }
+            let res = if all_cheap { cheap_arity(body, globals, local, fuel) } else { 0 };
+            for (x, prev) in saved.into_iter().rev() {
+                match prev {
+                    Some(p) => {
+                        local.insert(x, p);
+                    }
+                    None => {
+                        local.remove(&x);
+                    }
+                }
+            }
+            res
         }
         Core::Case(s, _, alts) => {
             let cheap = match &**s {
@@ -4268,8 +4370,9 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<S
     }
 }
 
-/// An expression whose evaluation does no work worth sharing: an atom, a constructor of cheap
-/// values (`Just (c, cs)`: only allocation), or a function value (after cheap work).
+/// An expression whose evaluation does no work worth sharing: an atom, a cheap O(1) primitive,
+/// a constructor of cheap values (`Just (c, Source cs (pos +# 1#))`: only allocation), or a
+/// function value (after cheap work).
 fn is_cheap_value(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<String, usize>, fuel: &mut usize) -> bool {
     if *fuel == 0 {
         return false;
@@ -4278,11 +4381,29 @@ fn is_cheap_value(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMa
     match e {
         _ if is_atom(e) => true,
         Core::Lit(_) => true,
+        Core::Prim(p, args) if is_cheap_arity_prim(p, args) => true,
         Core::Con(_, args) => args.iter().all(|a| is_cheap_value(a, globals, local, fuel)),
         _ => {
             let k = cheap_arity(e, globals, local, fuel);
             k >= 1 && k != BOTTOM
         }
+    }
+}
+
+fn mentions_any_in(e: &Core, targets: &HashSet<String>) -> bool {
+    match e {
+        Core::Var(v) => targets.contains(v.as_str()),
+        Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(f, a) => mentions_any_in(f, targets) || mentions_any_in(a, targets),
+        Core::Lam(_, b) => mentions_any_in(b, targets),
+        Core::Let(bs, b) => bs.iter().any(|(_, r)| mentions_any_in(r, targets)) || mentions_any_in(b, targets),
+        Core::Case(s, _, alts) => {
+            mentions_any_in(s, targets)
+                || alts.iter().any(|a| match a {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => mentions_any_in(b, targets),
+                })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| mentions_any_in(a, targets)),
     }
 }
 
@@ -4658,10 +4779,27 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
         let mut i = 0;
         let mut cur = &mut b.body;
         while let Core::App(f, a) = cur {
-            if matches!(&**a, Core::Con(k, _) if is_dict_con(k)) {
+            let is_inline_con = matches!(&**a, Core::Con(k, _) if is_dict_con(k));
+            let is_inline_knot = matches!(
+                &**a,
+                Core::Let(bs, body)
+                    if matches!(
+                        (&bs[..], &**body),
+                        ([(this, Core::Con(k, _))], Core::Var(v)) if v == this && is_dict_con(k)
+                    )
+            );
+            if is_inline_con || is_inline_knot {
                 let n = FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let name = format!("{}%arg{i}_{n}", b.name);
-                floated.push(TopBind { name: name.clone(), body: std::mem::replace(&mut **a, Core::Var(name)) });
+                let mut body = std::mem::replace(&mut **a, Core::Var(name.clone()));
+                if is_inline_knot {
+                    if let Core::Let(mut bs, _) = body {
+                        let (this, mut con_expr) = bs.pop().expect("single knot binding");
+                        rename_free(&mut con_expr, &this, &name);
+                        body = con_expr;
+                    }
+                }
+                floated.push(TopBind { name, body });
             }
             i += 1;
             cur = f;
@@ -7217,7 +7355,8 @@ impl Simp<'_> {
                     return true;
                 }
                 let mut route = Vec::new();
-                if !self.route(alts, body, &mut route, 3) {
+                let mut shadowed = Vec::new();
+                if !self.route(alts, body, &mut route, &mut shadowed, 5) {
                     return false;
                 }
                 routes.push(route);
@@ -7309,19 +7448,44 @@ impl Simp<'_> {
 
     /// The alternatives of `alts` (and of cases of their fields, `depth` deep) that a
     /// constructor or literal `e` selects, appended to `route`; false when `e` is not one.
-    fn route(&self, alts: &[Alt], e: &Core, route: &mut Vec<usize>, depth: usize) -> bool {
+    fn route(&self, alts: &[Alt], mut e: &Core, route: &mut Vec<usize>, shadowed: &mut Vec<String>, depth: usize) -> bool {
+        let saved_len = shadowed.len();
+        loop {
+            match e {
+                Core::Let(bs, b) => {
+                    for (x, _) in bs {
+                        shadowed.push(x.clone());
+                    }
+                    e = b;
+                }
+                Core::Case(_, cb, inner) if matches!(&inner[..], [Alt::Default(_)]) => {
+                    shadowed.push(cb.clone());
+                    let [Alt::Default(b)] = &inner[..] else { unreachable!() };
+                    e = b;
+                }
+                _ => break,
+            }
+        }
         let known;
         let (con, fields): (Option<&str>, &[Core]) = match e {
             Core::Con(k, args) => (Some(k.as_str()), &args[..]),
-            Core::Var(v) => match self.local_known.get(v.as_str()).or_else(|| self.known.get(v.as_str())) {
-                Some(k) => {
-                    known = k;
-                    (Some(known.0.as_str()), &known.1[..])
+            Core::Var(v) if !shadowed.iter().any(|s| s == v) => {
+                match self.local_known.get(v.as_str()).or_else(|| self.known.get(v.as_str())) {
+                    Some(k) => {
+                        known = k;
+                        (Some(known.0.as_str()), &known.1[..])
+                    }
+                    None => {
+                        shadowed.truncate(saved_len);
+                        return false;
+                    }
                 }
-                None => return false,
-            },
+            }
             Core::Lit(Lit::Int(_) | Lit::Char(_)) => (None, &[]),
-            _ => return false,
+            _ => {
+                shadowed.truncate(saved_len);
+                return false;
+            }
         };
         let default = || alts.iter().position(|a| matches!(a, Alt::Default(_)));
         let i = match (con, e) {
@@ -7332,19 +7496,23 @@ impl Simp<'_> {
             (None, Core::Lit(l)) => alts.iter().position(|a| matches!(a, Alt::Lit(l2, _) if l2 == l)).or_else(default),
             _ => None,
         };
-        let Some(i) = i else { return false };
+        let Some(i) = i else {
+            shadowed.truncate(saved_len);
+            return false;
+        };
         route.push(i);
         // On through a case of one of the selected alternative's fields.
         if let Alt::Con(_, vars, Core::Case(sc, _, alts2)) = &alts[i] {
             if let Core::Var(x) = &**sc {
                 if let Some(j) = vars.iter().position(|v| v == x) {
-                    if depth > 0 && self.route(alts2, &fields[j], route, depth - 1) {
-                        return true;
+                    if depth > 0 {
+                        let _ = self.route(alts2, &fields[j], route, shadowed, depth - 1);
                     }
                     // Not known: the route stops at this alternative (and covers its cases).
                 }
             }
         }
+        shadowed.truncate(saved_len);
         true
     }
 
@@ -9766,10 +9934,8 @@ fn is_cheap_arity_prim(p: &str, args: &[Core]) -> bool {
             | "sizeofByteArray#"
             | "sizeofMutableArray#"
             | "sizeofSmallMutableArray#"
-            | "sizeofMutableByteArray#"
             | "plusAddr#"
             | "minusAddr#"
-            | "remAddr#"
             | "addr2Int#"
             | "int2Addr#"
             | "eqAddr#"
@@ -9822,7 +9988,6 @@ fn is_cheap_arity_prim(p: &str, args: &[Core]) -> bool {
             | "intToWord16#"
             | "word32ToInt#"
             | "intToWord32#"
-            | "reallyUnsafePtrEquality#"
     ) || (p.starts_with("index") && (p.ends_with("Array#") || p.ends_with("OffAddr#")));
     (is_total_prim_op(p, args) || immutable_array) && args.iter().all(is_atom)
 }
@@ -19018,6 +19183,254 @@ mod rule_tests {
             "Lit::Addr must remain inline in indexWord8OffAddr#: {:?}",
             lit_idx.body
         );
+    }
+
+    #[test]
+    fn expand_closed_dict_apps_floats_and_unties_inline_dict_knot() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let inline_knot = Core::Let(
+            vec![(
+                "this".into(),
+                Core::Con(
+                    "GHC.Internal.Base.D:Functor".into(),
+                    vec![
+                        Core::Lam("f".into(), Box::new(Core::Lam("x".into(), Box::new(app(v("f"), v("x")))))),
+                        Core::Lam("a".into(), Box::new(v("this"))),
+                    ],
+                ),
+            )],
+            Box::new(v("this")),
+        );
+        let mut binds = vec![
+            TopBind {
+                name: "M.$fApplicativeT".into(),
+                body: Core::Lam(
+                    "df".into(),
+                    Box::new(Core::Lam(
+                        "dm".into(),
+                        Box::new(Core::Con(
+                            "GHC.Internal.Base.D:Applicative".into(),
+                            vec![v("df"), Core::Lam("x".into(), Box::new(app(v("dm"), v("x"))))],
+                        )),
+                    )),
+                ),
+            },
+            TopBind {
+                name: "M.$dBase".into(),
+                body: Core::Con("GHC.Internal.Base.D:Monad".into(), vec![Core::Lam("y".into(), Box::new(v("y")))]),
+            },
+            TopBind {
+                name: "M.target".into(),
+                body: app(app(v("M.$fApplicativeT"), inline_knot), v("M.$dBase")),
+            },
+        ];
+        expand_closed_dict_apps(&mut binds, 0);
+        let target = &binds.iter().find(|b| b.name == "M.target").unwrap().body;
+        let Core::Con(k, fields) = target else {
+            panic!("closed dict app with inline knot argument should expand to D:Applicative: {target:?}");
+        };
+        assert_eq!(k, "GHC.Internal.Base.D:Applicative");
+        let Core::Var(floated_name) = &fields[0] else {
+            panic!("first field of D:Applicative should reference floated D:Functor binding: {:?}", fields[0]);
+        };
+        let floated = &binds
+            .iter()
+            .find(|b| &b.name == floated_name)
+            .expect("floated D:Functor binding must exist at top level")
+            .body;
+        assert!(
+            matches!(floated, Core::Con(fk, _) if fk == "GHC.Internal.Base.D:Functor"),
+            "floated binding should be a top-level D:Functor constructor: {floated:?}"
+        );
+        assert!(mentions(floated, floated_name), "floated binding must tie its knot via its top-level name: {floated:?}");
+        assert!(!mentions(floated, "this"), "floated binding must not retain old local binder `this`: {floated:?}");
+    }
+
+    #[test]
+    fn cheap_arity_propagates_through_let_and_cheap_prim_con_fields() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let mut globals = HashMap::default();
+        globals.insert("M.pure".into(), 3);
+        globals.insert("M.uncons".into(), 3);
+        let mut local = HashMap::default();
+
+        // Constructor containing `+#` is a cheap value, so `let arg = pure (Just (Source cs (pos +# 1#))) in \st rw -> ...` has cheap_arity 2.
+        let uncons_body = Core::Let(
+            vec![(
+                "arg".into(),
+                app(
+                    v("M.pure"),
+                    Core::Con(
+                        "Just".into(),
+                        vec![Core::Con(
+                            "Source".into(),
+                            vec![v("cs"), Core::Prim("+#".into(), vec![v("pos"), Core::Lit(Lit::Int(1))])],
+                        )],
+                    ),
+                ),
+            )],
+            Box::new(Core::Lam("st".into(), Box::new(Core::Lam("rw".into(), Box::new(app(app(v("arg"), v("st")), v("rw"))))))),
+        );
+        let mut fuel = CHEAP_ARITY_FUEL;
+        assert_eq!(cheap_arity(&uncons_body, &globals, &mut local, &mut fuel), 2);
+
+        // Partial application in `Let`: `let u = uncons s in \st -> let m = u st in \rw -> m rw` has cheap_arity 2.
+        let caller_body = Core::Let(
+            vec![("u".into(), app(v("M.uncons"), v("s")))],
+            Box::new(Core::Lam(
+                "st".into(),
+                Box::new(Core::Let(
+                    vec![("m".into(), app(v("u"), v("st")))],
+                    Box::new(Core::Lam("rw".into(), Box::new(app(v("m"), v("rw"))))),
+                )),
+            )),
+        );
+        let mut fuel = CHEAP_ARITY_FUEL;
+        assert_eq!(cheap_arity(&caller_body, &globals, &mut local, &mut fuel), 2);
+
+        // Shadowed binder in `Let` bound to a cheap 0-arity value must not inherit outer local arity.
+        local.insert("u".into(), 3);
+        let shadowed_local = Core::Let(
+            vec![("u".into(), Core::Con("Just".into(), vec![v("y")]))],
+            Box::new(Core::Lam("x".into(), Box::new(app(v("u"), v("x"))))),
+        );
+        let mut fuel = CHEAP_ARITY_FUEL;
+        assert_eq!(cheap_arity(&shadowed_local, &globals, &mut local, &mut fuel), 1);
+        assert_eq!(local.get("u"), Some(&3), "local map must be restored after shadowed Let");
+
+        // Shadowed binder matching a global must mask `globals` with 0 rather than falling through.
+        let shadowed_global = Core::Let(
+            vec![("M.uncons".into(), Core::Con("Just".into(), vec![v("s")]))],
+            Box::new(Core::Lam("x".into(), Box::new(app(v("M.uncons"), v("x"))))),
+        );
+        let mut fuel = CHEAP_ARITY_FUEL;
+        assert_eq!(cheap_arity(&shadowed_global, &globals, &mut local, &mut fuel), 1);
+        assert!(!local.contains_key("M.uncons"), "temporary global mask must be removed after Let");
+    }
+
+    #[test]
+    fn push_small_case_fuses_four_layer_monad_stack_through_strict_state_case() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // Simulates ParsecT over ExceptT (StateT Int IO): 4 constructor layers (IO pair, StateT
+        // pair, Either Right, Maybe Nothing/Just) where the Cons branch first forces `st +# 1#`.
+        let inner = Core::Case(
+            Box::new(v("xs")),
+            "cb".into(),
+            vec![
+                Alt::Con(
+                    "Builtin.[]".into(),
+                    vec![],
+                    Core::Con(
+                        "Builtin.(,)".into(),
+                        vec![
+                            v("rw"),
+                            Core::Con(
+                                "Builtin.(,)".into(),
+                                vec![
+                                    Core::Con("Right".into(), vec![Core::Con("Nothing".into(), vec![])]),
+                                    v("st"),
+                                ],
+                            ),
+                        ],
+                    ),
+                ),
+                Alt::Con(
+                    "Builtin.:".into(),
+                    vec!["c".into(), "cs".into()],
+                    Core::Case(
+                        Box::new(Core::Prim("+#".into(), vec![v("st"), Core::Lit(Lit::Int(1))])),
+                        "st1".into(),
+                        vec![Alt::Default(Core::Con(
+                            "Builtin.(,)".into(),
+                            vec![
+                                v("rw"),
+                                Core::Con(
+                                    "Builtin.(,)".into(),
+                                    vec![
+                                        Core::Con(
+                                            "Right".into(),
+                                            vec![Core::Con(
+                                                "Just".into(),
+                                                vec![Core::Con("Builtin.(,)".into(), vec![v("c"), v("cs")])],
+                                            )],
+                                        ),
+                                        v("st1"),
+                                    ],
+                                ),
+                            ],
+                        ))],
+                    ),
+                ),
+            ],
+        );
+        // Make the Nothing branch intentionally large (> push_size) so only zero-dup `route` fires.
+        let mut big_err = v("M.err");
+        for i in 0..20 {
+            big_err = app(big_err, Core::Lit(Lit::Int(i)));
+        }
+        let outer = Core::Case(
+            Box::new(inner),
+            "r0".into(),
+            vec![Alt::Con(
+                "Builtin.(,)".into(),
+                vec!["rw1".into(), "p2".into()],
+                Core::Case(
+                    Box::new(v("p2")),
+                    "r1".into(),
+                    vec![Alt::Con(
+                        "Builtin.(,)".into(),
+                        vec!["res".into(), "st2".into()],
+                        Core::Case(
+                            Box::new(v("res")),
+                            "r2".into(),
+                            vec![
+                                Alt::Con("Left".into(), vec!["e".into()], app(v("M.onLeft"), v("e"))),
+                                Alt::Con(
+                                    "Right".into(),
+                                    vec!["m".into()],
+                                    Core::Case(
+                                        Box::new(v("m")),
+                                        "r3".into(),
+                                        vec![
+                                            Alt::Con("Nothing".into(), vec![], app(app(big_err, v("st2")), v("rw1"))),
+                                            Alt::Con(
+                                                "Just".into(),
+                                                vec!["p3".into()],
+                                                Core::Case(
+                                                    Box::new(v("p3")),
+                                                    "r4".into(),
+                                                    vec![Alt::Con(
+                                                        "Builtin.(,)".into(),
+                                                        vec!["ch".into(), "rest".into()],
+                                                        app(app(app(app(v("M.step"), v("ch")), v("rest")), v("st2")), v("rw1")),
+                                                    )],
+                                                ),
+                                            ),
+                                        ],
+                                    ),
+                                ),
+                            ],
+                        ),
+                    )],
+                ),
+            )],
+        );
+        let mut binds = vec![
+            TopBind {
+                name: "M.run".into(),
+                body: Core::Lam("xs".into(), Box::new(Core::Lam("st".into(), Box::new(Core::Lam("rw".into(), Box::new(outer)))))),
+            },
+            TopBind { name: "Main.main".into(), body: v("M.run") },
+        ];
+        simplify_whole_program(&mut binds);
+        let run = format!("{:?}", binds.iter().find(|b| b.name == "M.run").unwrap().body);
+        assert!(!run.contains("Right"), "Either Right layer should fuse away: {run}");
+        assert!(!run.contains("Just"), "Maybe Just layer should fuse away: {run}");
+        assert!(!run.contains("Builtin.(,)"), "IO and StateT pair layers should fuse away: {run}");
+        assert!(!run.contains("M.onLeft"), "dead Left arm should be eliminated: {run}");
+        assert!(run.contains("M.err"), "Nil branch should preserve M.err: {run}");
+        assert!(run.contains("+#"), "Cons branch should preserve strict state increment: {run}");
+        assert!(run.contains("M.step"), "Cons branch should reach M.step directly: {run}");
     }
 }
 
