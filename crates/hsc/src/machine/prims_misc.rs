@@ -42,7 +42,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             0
         }
         "reallyUnsafePtrEquality#" | "reallyUnsafePtrEquality" | "unsafePtrEquality#" => {
-            let same = m.args[0] == m.args[1];
+            let same = heap::untag(m.args[0]) == heap::untag(m.args[1]);
             int_value(m, same as i64)
         }
         "noDuplicate#" | "touch#" | "realWorld#" | "proxy#" | "void#" | "labelThread#" => {
@@ -134,7 +134,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             m.heap_set(a, heap::header(kind::ADDR, 2, 0));
             m.heap_set(a + 8, 0);
             m.heap_set(a + 16, idx);
-            state_pair_rooted(m, a)
+            state_pair_rooted(m, heap::tag_ptr(a, 1))
         }
         "deRefStablePtr#" => {
             let p = force_arg(m, 0)?;
@@ -171,7 +171,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             m.heap_set(w, heap::header(kind::REF, 2, id));
             m.heap_set(w + 8, v);
             m.heap_set(w + 16, fin);
-            state_pair_rooted(m, w)
+            state_pair_rooted(m, heap::tag_ptr(w, 1))
         }
         "deRefWeak#" => {
             let Some(_) = force_arg(m, 0) else { return Some(0) };

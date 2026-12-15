@@ -28,7 +28,7 @@ static SMALL_INTS: [[Word; 2]; SMALL_INT_COUNT] = {
 pub(super) fn cached_int(n: i64) -> Option<Word> {
     let idx = n.wrapping_sub(SMALL_INT_MIN) as u64;
     if idx < SMALL_INT_COUNT as u64 {
-        Some(SMALL_INTS[idx as usize].as_ptr() as Word)
+        Some(heap::tag_ptr(SMALL_INTS[idx as usize].as_ptr() as Word, 1))
     } else {
         None
     }
@@ -44,7 +44,8 @@ const SMALL_IS_COUNT: usize = (SMALL_IS_MAX - SMALL_IS_MIN + 1) as usize;
 #[derive(Copy, Clone)]
 struct StaticIS {
     header: Word,
-    field: *const [Word; 2],
+    // Tagged pointer (tag 1) to the corresponding `SMALL_INTS` cell.
+    field: *const u8,
 }
 // SAFETY: `StaticIS` is immutable and only references process-lived `SMALL_INTS` cells.
 unsafe impl Sync for StaticIS {}
@@ -56,7 +57,7 @@ static SMALL_IS: [StaticIS; SMALL_IS_COUNT] = {
         let int_idx = (SMALL_IS_MIN + i as i64 - SMALL_INT_MIN) as usize;
         cells[i] = StaticIS {
             header: heap::header(kind::CON, 1, CON_IS),
-            field: &SMALL_INTS[int_idx] as *const [Word; 2],
+            field: (&SMALL_INTS[int_idx] as *const [Word; 2] as *const u8).wrapping_add(1),
         };
         i += 1;
     }
@@ -67,7 +68,7 @@ static SMALL_IS: [StaticIS; SMALL_IS_COUNT] = {
 pub(super) fn cached_is(n: i64) -> Option<Word> {
     let idx = n.wrapping_sub(SMALL_IS_MIN) as u64;
     if idx < SMALL_IS_COUNT as u64 {
-        Some((&SMALL_IS[idx as usize] as *const StaticIS) as Word)
+        Some(heap::tag_ptr((&SMALL_IS[idx as usize] as *const StaticIS) as Word, 1))
     } else {
         None
     }
@@ -88,7 +89,7 @@ pub fn int_value(m: &mut Machine, n: i64) -> Word {
     };
     m.heap_set(p, heap::header(INT_KIND, 1, 0));
     m.heap_set(p + 8, n as Word);
-    p
+    heap::tag_ptr(p, 1)
 }
 
 const INT_KIND: u8 = INT;
@@ -107,12 +108,19 @@ pub fn int_of(m: &Machine, p: Word) -> i64 {
 #[inline(always)]
 pub fn force_arg(m: &mut Machine, i: usize) -> Option<Word> {
     let mut v = m.args[i];
+    if v == 0 || heap::is_tagged(v) {
+        return Some(v);
+    }
     let mut k = heap::kind_of(m.heap_get(v, 0));
     if k.wrapping_sub(kind::THUNK) > 1 {
         return Some(v);
     }
     while k == kind::IND {
         v = m.heap_get(v, 1);
+        if v == 0 || heap::is_tagged(v) {
+            m.args[i] = v;
+            return Some(v);
+        }
         k = heap::kind_of(m.heap_get(v, 0));
     }
     if k == kind::THUNK {
@@ -412,7 +420,7 @@ pub fn addr_literal(m: &mut Machine, bytes: &[u8]) -> Word {
     m.heap_set(p, heap::header(kind::ADDR, 2, 0));
     m.heap_set(p + 8, bp);
     m.heap_set(p + 16, 0);
-    p
+    heap::tag_ptr(p, 1)
 }
 
 /// A byte array object holding `bytes`, followed by a NUL.
@@ -428,7 +436,7 @@ pub fn bytes_object(m: &mut Machine, bytes: &[u8]) -> Word {
         // SAFETY: the object has `words * 8` bytes after its header, and `i < len <= that`.
         unsafe { *((p + 8) as *mut u8).add(i) = *b };
     }
-    p
+    heap::tag_ptr(p, 1)
 }
 
 /// A Haskell string: a list of characters.
@@ -467,7 +475,7 @@ static CHARLIKE: [[Word; 2]; 256] = {
 #[inline(always)]
 pub fn char_code_value(m: &mut Machine, c: u32) -> Word {
     if c < 256 {
-        return CHARLIKE[c as usize].as_ptr() as Word;
+        return heap::tag_ptr(CHARLIKE[c as usize].as_ptr() as Word, 1);
     }
     let p = if m.hp + 16 <= m.hplim {
         let p = m.hp;
@@ -478,7 +486,7 @@ pub fn char_code_value(m: &mut Machine, c: u32) -> Word {
     };
     m.heap_set(p, heap::header(CHAR, 1, 0));
     m.heap_set(p + 8, c as Word);
-    p
+    heap::tag_ptr(p, 1)
 }
 
 /// Static nullary constructor cells for every constructor in `RTS_CONS` (same order as `RTS_CONS`).
@@ -492,6 +500,12 @@ static STATIC_RTS_NULLARY: [[Word; 2]; crate::native::RTS_CONS.len()] = {
     cells
 };
 
+/// Dynamic 3-bit pointer tags for `RTS_CONS` in exact `RTS_CONS` order:
+/// `()`, `(,)`, `(,,)`, `:`, `[]`, `ErrorCall`, `Just`, `Nothing`, `:%`, `IN`, `IP`, `IS`, `False`, `True`.
+pub(super) const RTS_CON_TAGS: [u8; crate::native::RTS_CONS.len()] = [
+    1, 1, 1, 2, 1, 1, 2, 1, 1, 3, 2, 1, 1, 2,
+];
+
 /// Indices of runtime constructors in `native::RTS_CONS`.
 pub const CON_PAIR: u32 = 1;
 pub const CON_TRIPLE: u32 = 2;
@@ -504,7 +518,7 @@ pub const CON_TRUE: u32 = 13;
 /// Returns the static cell for a nullary constructor in `RTS_CONS` by index.
 #[inline(always)]
 pub fn static_rts_nullary(id: usize) -> Word {
-    STATIC_RTS_NULLARY[id].as_ptr() as Word
+    heap::tag_ptr(STATIC_RTS_NULLARY[id].as_ptr() as Word, RTS_CON_TAGS[id])
 }
 
 /// Returns the static `Bool` constructor cell (`GHC.Types.True` / `GHC.Types.False`).
@@ -525,7 +539,7 @@ pub fn con1_id(m: &mut Machine, id: u32, field: Word) -> Word {
     };
     m.heap_set(p, heap::header(kind::CON, 1, id));
     m.heap_set(p + 8, field);
-    p
+    heap::tag_ptr(p, m.prog.con_tag(id))
 }
 
 /// Allocates a 2-field constructor with a known constructor id (caller must have reserved if fields are heap-allocated).
@@ -541,7 +555,7 @@ pub fn con2_id(m: &mut Machine, id: u32, f0: Word, f1: Word) -> Word {
     m.heap_set(p, heap::header(kind::CON, 2, id));
     m.heap_set(p + 8, f0);
     m.heap_set(p + 16, f1);
-    p
+    heap::tag_ptr(p, m.prog.con_tag(id))
 }
 
 /// Allocates a 3-field constructor with a known constructor id (caller must have reserved if fields are heap-allocated).
@@ -558,7 +572,7 @@ pub fn con3_id(m: &mut Machine, id: u32, f0: Word, f1: Word, f2: Word) -> Word {
     m.heap_set(p + 8, f0);
     m.heap_set(p + 16, f1);
     m.heap_set(p + 24, f2);
-    p
+    heap::tag_ptr(p, m.prog.con_tag(id))
 }
 
 /// A constructor object of the named constructor with the fields given (pointers).
@@ -579,7 +593,7 @@ pub fn con_value(m: &mut Machine, name: &str, arity: usize, fields: &[Word]) -> 
     for (i, f) in fields.iter().enumerate() {
         m.heap_set(p + 8 * (1 + i as Word), *f);
     }
-    p
+    heap::tag_ptr(p, m.prog.con_tag(id))
 }
 
 /// Static immutable null `Addr#` cell (base = 0, offset = 0).
@@ -587,7 +601,7 @@ static STATIC_NULL_ADDR: [Word; 3] = [heap::header(kind::ADDR, 2, 0), 0, 0];
 
 #[inline(always)]
 pub(super) fn static_null_addr() -> Word {
-    STATIC_NULL_ADDR.as_ptr() as Word
+    heap::tag_ptr(STATIC_NULL_ADDR.as_ptr() as Word, 1)
 }
 
 /// An `Integer` object: `IS` for a machine word, else `IP`/`IN` with a byte array of its magnitude.
@@ -604,8 +618,8 @@ pub fn integer_value(m: &mut Machine, b: BigInt) -> Word {
                 m.heap_set(iv, heap::header(INT_KIND, 1, 0));
                 m.heap_set(iv + 8, i as Word);
                 m.heap_set(p, heap::header(kind::CON, 1, CON_IS));
-                m.heap_set(p + 8, iv);
-                return p;
+                m.heap_set(p + 8, heap::tag_ptr(iv, 1));
+                return heap::tag_ptr(p, 1);
             }
             m.reserve(4);
             let iv = int_value(m, i);
@@ -621,7 +635,7 @@ pub fn integer_value(m: &mut Machine, b: BigInt) -> Word {
             for i in 0..words {
                 m.heap_set(bp + 8 + 8 * i as Word, limb64(&b, i));
             }
-            con1_id(m, if neg { CON_IN } else { CON_IP }, bp)
+            con1_id(m, if neg { CON_IN } else { CON_IP }, heap::tag_ptr(bp, 1))
         }
     }
 }
@@ -639,7 +653,7 @@ pub fn integer_of(m: &mut Machine, p: Word) -> Option<BigInt> {
     let bp = m.force(field)?;
     let words = heap::size_of(m.heap_get(bp, 0)) as usize;
     // SAFETY: `bp` is a forced `BYTES` object with `words` 64-bit payload words.
-    let limbs = unsafe { std::slice::from_raw_parts((bp as *const u64).add(1), words) };
+    let limbs = unsafe { std::slice::from_raw_parts((heap::untag(bp) as *const u64).add(1), words) };
     Some(BigInt::from_u64_limbs(id == CON_IN, limbs))
 }
 
@@ -673,9 +687,9 @@ mod small_int_tests {
         for n in SMALL_INT_MIN..=SMALL_INT_MAX {
             let p = cached_int(n).unwrap();
             assert_eq!(Some(p), cached_int(n));
-            assert_eq!(p % std::mem::align_of::<Word>() as Word, 0);
-            // SAFETY: cached_int returns a process-lived static cell of two aligned words.
-            let cell = unsafe { std::slice::from_raw_parts(p as *const Word, 2) };
+            assert_eq!(heap::tag_of(p), 1);
+            // SAFETY: cached_int returns a tagged process-lived static cell of two aligned words.
+            let cell = unsafe { std::slice::from_raw_parts(heap::untag(p) as *const Word, 2) };
             assert_eq!(cell[0], heap::header(kind::INT, 1, 0));
             assert_eq!(cell[1], n as Word);
         }
@@ -683,9 +697,9 @@ mod small_int_tests {
             let p = cached_int(n).unwrap();
             let is_p = cached_is(n).unwrap();
             assert_eq!(Some(is_p), cached_is(n));
-            assert_eq!(is_p % std::mem::align_of::<Word>() as Word, 0);
-            // SAFETY: cached_is returns a process-lived static cell of two aligned words.
-            let is_cell = unsafe { std::slice::from_raw_parts(is_p as *const Word, 2) };
+            assert_eq!(heap::tag_of(is_p), 1);
+            // SAFETY: cached_is returns a tagged process-lived static cell of two aligned words.
+            let is_cell = unsafe { std::slice::from_raw_parts(heap::untag(is_p) as *const Word, 2) };
             assert_eq!(is_cell[0], heap::header(kind::CON, 1, CON_IS));
             assert_eq!(is_cell[1], p);
         }

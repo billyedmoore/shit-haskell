@@ -81,6 +81,7 @@ pub(super) fn addr_arg(m: &mut Machine, k: usize) -> Option<(Word, i64)> {
 
 /// The raw address of a byte position (bytes object data plus offset).
 pub(super) fn raw(bytes: Word, off: i64) -> *mut u8 {
+    let bytes = heap::untag(bytes);
     if bytes == 0 {
         // An address without an array is a raw machine address (null for the null address).
         return off as *mut u8;
@@ -91,6 +92,9 @@ pub(super) fn raw(bytes: Word, off: i64) -> *mut u8 {
 #[inline(always)]
 fn force_fast(m: &mut Machine, k: usize) -> Option<Word> {
     let v = m.args[k];
+    if v == 0 || heap::is_tagged(v) {
+        return Some(v);
+    }
     if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
         force_arg(m, k)
     } else {
@@ -104,11 +108,12 @@ fn addr_result(m: &mut Machine, p: *mut u8, candidates: std::ops::Range<usize>) 
     let mut base_off: (Word, i64) = (0, p as i64);
     for k in candidates {
         let Some((b, _)) = addr_arg(m, k) else { continue };
-        if b == 0 {
+        let b_raw = heap::untag(b);
+        if b_raw == 0 {
             continue;
         }
-        let start = b as i64 + 8;
-        let len = (m.heap_get(b, 0) >> 32) as i64;
+        let start = b_raw as i64 + 8;
+        let len = (m.heap_get(b_raw, 0) >> 32) as i64;
         if (p as i64) >= start && (p as i64) <= start + len {
             base_off = (b, p as i64 - start);
             break;
@@ -118,7 +123,7 @@ fn addr_result(m: &mut Machine, p: *mut u8, candidates: std::ops::Range<usize>) 
     m.heap_set(a, heap::header(kind::ADDR, 2, 0));
     m.heap_set(a + 8, base_off.0);
     m.heap_set(a + 16, base_off.1 as Word);
-    a
+    heap::tag_ptr(a, 1)
 }
 
 fn ret_int(m: &mut Machine, n: i64) -> Word {
@@ -175,7 +180,7 @@ pub(super) fn c_word(m: &mut Machine, v: Word, class: char) -> Option<u64> {
         }
         _ => match heap::kind_of(h) {
             kind::ADDR => raw(m.heap_get(v, 1), m.heap_get(v, 2) as i64) as u64,
-            kind::BYTES | kind::ARRAY => v + 8,
+            kind::BYTES | kind::ARRAY => heap::untag(v) + 8,
             kind::CON if heap::raw_captures_of(h) == 0 => {
                 // Bool: True is `CON_TRUE` in `RTS_CONS`.
                 (heap::aux_of(h) == super::prims::CON_TRUE) as u64
@@ -560,7 +565,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             m.heap_set(a, heap::header(kind::ADDR, 2, 0));
             m.heap_set(a + 8, bytes);
             m.heap_set(a + 16, 0);
-            state_pair(m, a)
+            state_pair(m, heap::tag_ptr(a, 1))
         }
         "getNumberOfProcessors" => {
             let n = std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1);

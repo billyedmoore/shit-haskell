@@ -42,7 +42,7 @@ pub fn double_value(m: &mut Machine, x: f64) -> Word {
     };
     m.heap_set(p, heap::header(DOUBLE, 1, 0));
     m.heap_set(p + 8, x.to_bits());
-    p
+    heap::tag_ptr(p, 1)
 }
 
 fn int(m: &mut Machine, x: i64) -> Word {
@@ -79,7 +79,7 @@ fn state_pair_fast(m: &mut Machine, v: Word) -> Word {
 
 #[inline(always)]
 fn raw_addr_forced(m: &Machine, a: Word) -> *mut u8 {
-    let base = m.heap_get(a, 1);
+    let base = heap::untag(m.heap_get(a, 1));
     let off = m.heap_get(a, 2) as i64;
     if base == 0 {
         off as *mut u8
@@ -628,7 +628,7 @@ impl NumOp {
         let target = m.args[0];
         let scale = if UNALIGNED { 1 } else { elem.elem_width() };
         let addr = if ON_ADDR {
-            let base = m.heap_get(target, 1);
+            let base = heap::untag(m.heap_get(target, 1));
             let base_off = m.heap_get(target, 2) as i64;
             if base == 0 {
                 base_off.wrapping_add(index.wrapping_mul(scale))
@@ -636,7 +636,7 @@ impl NumOp {
                 (base.wrapping_add(8) as i64).wrapping_add(base_off).wrapping_add(index.wrapping_mul(scale))
             }
         } else {
-            (target.wrapping_add(8) as i64).wrapping_add(index.wrapping_mul(scale))
+            (heap::untag(target).wrapping_add(8) as i64).wrapping_add(index.wrapping_mul(scale))
         };
         // Read bytes into a scalar before any allocation (which may trigger GC and move `target`).
         if IS_READ && m.hp + 48 > m.hplim {
@@ -722,7 +722,7 @@ impl NumOp {
                     m.heap_set(a, heap::header(kind::ADDR, 2, 0));
                     m.heap_set(a + 8, 0);
                     m.heap_set(a + 16, bits);
-                    return state_pair_fast(m, a);
+                    return state_pair_fast(m, heap::tag_ptr(a, 1));
                 }
             }
         }
@@ -752,7 +752,7 @@ impl NumOp {
                 m.heap_set(a, heap::header(kind::ADDR, 2, 0));
                 m.heap_set(a + 8, 0);
                 m.heap_set(a + 16, bits);
-                a
+                heap::tag_ptr(a, 1)
             }
         };
         if IS_READ { state_pair_fast(m, v) } else { v }
@@ -768,7 +768,7 @@ impl NumOp {
         let target = m.args[0];
         let scale = if UNALIGNED { 1 } else { elem.elem_width() };
         let addr = if ON_ADDR {
-            let base = m.heap_get(target, 1);
+            let base = heap::untag(m.heap_get(target, 1));
             let base_off = m.heap_get(target, 2) as i64;
             if base == 0 {
                 base_off.wrapping_add(index.wrapping_mul(scale))
@@ -776,7 +776,7 @@ impl NumOp {
                 (base.wrapping_add(8) as i64).wrapping_add(base_off).wrapping_add(index.wrapping_mul(scale))
             }
         } else {
-            (target.wrapping_add(8) as i64).wrapping_add(index.wrapping_mul(scale))
+            (heap::untag(target).wrapping_add(8) as i64).wrapping_add(index.wrapping_mul(scale))
         };
         // SAFETY: caller ensures valid memory at the target address.
         unsafe {
@@ -930,7 +930,7 @@ impl NumOp {
                 let tag = crate::interp::prims::con_tag(m.con_name(v));
                 int_value(m, tag)
             }
-            Self::PtrEq => int_value(m, (m.args[0] == m.args[1]) as i64),
+            Self::PtrEq => int_value(m, (heap::untag(m.args[0]) == heap::untag(m.args[1])) as i64),
             Self::NoOpUnit => super::prims_mem::unit(m),
             Self::UnsafeCoerce => force_fast(m, 0).unwrap_or(0),
             _ => self.run_cold(narrow, m),
@@ -1159,7 +1159,7 @@ impl NumOp {
                 if force_fast(m, 0).is_none() {
                     return 0;
                 }
-                let p = (m.args[0].wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *mut u64;
+                let p = (heap::untag(m.args[0]).wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *mut u64;
                 // SAFETY: caller ensures valid memory at element offset `idx`.
                 let old = unsafe { p.read_unaligned() };
                 let vu = v as u64;
@@ -1208,7 +1208,7 @@ impl NumOp {
                 if force_fast(m, 0).is_none() {
                     return 0;
                 }
-                let p = (m.args[0].wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *const i64;
+                let p = (heap::untag(m.args[0]).wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *const i64;
                 // SAFETY: caller ensures valid memory at element offset `idx`.
                 let old = unsafe { p.read_unaligned() };
                 if m.hp + 40 > m.hplim {
@@ -1223,7 +1223,7 @@ impl NumOp {
                 if force_fast(m, 0).is_none() {
                     return 0;
                 }
-                let p = (m.args[0].wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *mut i64;
+                let p = (heap::untag(m.args[0]).wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *mut i64;
                 // SAFETY: caller ensures valid memory at element offset `idx`.
                 unsafe { p.write_unaligned(v) };
                 super::prims_mem::unit(m)
@@ -1278,7 +1278,7 @@ impl NumOp {
                     return 0;
                 }
                 let p = if indexed {
-                    (m.args[0].wrapping_add(8).wrapping_add((idx.wrapping_mul(width as i64)) as Word)) as *mut u8
+                    (heap::untag(m.args[0]).wrapping_add(8).wrapping_add((idx.wrapping_mul(width as i64)) as Word)) as *mut u8
                 } else {
                     raw_addr_forced(m, m.args[0])
                 };
@@ -1332,7 +1332,7 @@ impl NumOp {
                 let (a, old, new) = (m.args[0], m.args[2], m.args[3]);
                 let idx = i as usize;
                 let cur = m.heap_get(a, 1 + idx);
-                let failed = cur != old;
+                let failed = heap::untag(cur) != heap::untag(old);
                 let v = if !failed {
                     m.heap_write(a, 1 + idx, new);
                     new
@@ -1408,7 +1408,7 @@ impl NumOp {
             Self::RunRW => {
                 let Some(f) = force_fast(m, 0) else { return 0 };
                 let Some(r) = m.apply_nested(f, &[0]) else { return 0 };
-                if matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
+                if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
                     m.force(r).unwrap_or(0)
                 } else {
                     r
@@ -1417,7 +1417,7 @@ impl NumOp {
             Self::KeepAlive => {
                 let f = m.args[2];
                 let Some(r) = m.apply_nested(f, &[0]) else { return 0 };
-                if matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
+                if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
                     m.force(r).unwrap_or(0)
                 } else {
                     r

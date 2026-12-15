@@ -1047,7 +1047,7 @@ fn build_program(
     let out = exe.display().to_string();
     let c_sources = d.program_c_code(&binds, &o.link_opts)?;
     let written = if o.native {
-        driver::write_native_with(&out, &binds, &c_sources, &driver::numeric_params(&d.checker.env.values))
+        driver::write_native_with(&out, &binds, &c_sources, &driver::numeric_params(&d.checker.env))
     } else {
         // The interpreter loads the C sources as a shared library named in the program.
         let mut binds = binds;

@@ -151,11 +151,11 @@ enum CmpKind {
 #[inline(always)]
 fn force_integer_arg(m: &mut Machine, k: usize) -> Option<Word> {
     let mut v = m.args[k];
-    if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+    if !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
         v = force_arg(m, k)?;
     }
     let field = m.heap_get(v, 1);
-    if matches!(heap::kind_of(m.heap_get(field, 0)), kind::THUNK | kind::IND) {
+    if !heap::is_tagged(field) && matches!(heap::kind_of(m.heap_get(field, 0)), kind::THUNK | kind::IND) {
         // Forcing the inner thunk updates it in place with an IND (and may move `v` via GC).
         let _ = m.force(field)?;
         v = m.args[k];
@@ -165,7 +165,7 @@ fn force_integer_arg(m: &mut Machine, k: usize) -> Option<Word> {
 
 #[inline(always)]
 fn follow_ind(m: &Machine, mut p: Word) -> Word {
-    while heap::kind_of(m.heap_get(p, 0)) == kind::IND {
+    while !heap::is_tagged(p) && heap::kind_of(m.heap_get(p, 0)) == kind::IND {
         p = m.heap_get(p, 1);
     }
     p
@@ -188,7 +188,7 @@ fn view_forced(m: &Machine, v: Word) -> IntView {
     let neg = id == CON_IN;
     let mut len = heap::size_of(m.heap_get(field, 0)) as usize;
     // SAFETY: `field` is a forced `BYTES` object with `len` 64-bit limb words.
-    let ptr = unsafe { (field as *const u64).add(1) };
+    let ptr = unsafe { (heap::untag(field) as *const u64).add(1) };
     while len > 0 && unsafe { *ptr.add(len - 1) } == 0 {
         len -= 1;
     }
@@ -211,7 +211,7 @@ fn view_forced(m: &Machine, v: Word) -> IntView {
 /// while the returned slice is alive.
 #[inline(always)]
 unsafe fn limbs_of<'a>(bp: Word, len: usize) -> &'a [u64] {
-    std::slice::from_raw_parts((bp as *const u64).add(1), len)
+    std::slice::from_raw_parts((heap::untag(bp) as *const u64).add(1), len)
 }
 
 #[inline(always)]
@@ -226,8 +226,8 @@ fn is_value(m: &mut Machine, n: i64) -> Word {
         m.heap_set(iv, heap::header(kind::INT, 1, 0));
         m.heap_set(iv + 8, n as Word);
         m.heap_set(p, heap::header(kind::CON, 1, CON_IS));
-        m.heap_set(p + 8, iv);
-        return p;
+        m.heap_set(p + 8, heap::tag_ptr(iv, 1));
+        return heap::tag_ptr(p, 1);
     }
     m.reserve(4);
     let iv = int_value(m, n);
@@ -258,14 +258,14 @@ fn encode_u128(m: &mut Machine, neg: bool, mag: u128) -> Word {
         let bp = m.alloc(2);
         m.heap_set(bp, heap::header(kind::BYTES, 1, 8));
         m.heap_set(bp + 8, lo);
-        return con1_id(m, if neg { CON_IN } else { CON_IP }, bp);
+        return con1_id(m, if neg { CON_IN } else { CON_IP }, heap::tag_ptr(bp, 1));
     }
     m.reserve(6);
     let bp = m.alloc(3);
     m.heap_set(bp, heap::header(kind::BYTES, 2, 16));
     m.heap_set(bp + 8, lo);
     m.heap_set(bp + 16, hi);
-    con1_id(m, if neg { CON_IN } else { CON_IP }, bp)
+    con1_id(m, if neg { CON_IN } else { CON_IP }, heap::tag_ptr(bp, 1))
 }
 
 /// Encodes normalized base-2^64 magnitude limbs with sign `neg` on the Haskell heap.
@@ -293,7 +293,7 @@ fn encode_u64_limbs(m: &mut Machine, neg: bool, mut limbs: &[u64]) -> Word {
     unsafe {
         std::ptr::copy_nonoverlapping(limbs.as_ptr(), (bp as *mut u64).add(1), words);
     }
-    con1_id(m, if neg { CON_IN } else { CON_IP }, bp)
+    con1_id(m, if neg { CON_IN } else { CON_IP }, heap::tag_ptr(bp, 1))
 }
 
 /// Forces both binary integer arguments; GC-safe because both are stored in `m.args[0..2]`.
@@ -818,7 +818,7 @@ fn mul_big_by_u64(m: &mut Machine, big_arg: usize, out_neg: bool, big_len: usize
     let mut carry = 0u64;
     // SAFETY: `src_bp` has `big_len` limbs; `dst_bp` was just allocated with `1 + max_words` words.
     unsafe {
-        let src = (src_bp as *const u64).add(1);
+        let src = (heap::untag(src_bp) as *const u64).add(1);
         let dst = (dst_bp as *mut u64).add(1);
         let mut i = 0usize;
         while i + 4 <= big_len {
@@ -867,7 +867,7 @@ fn mul_big_by_u64(m: &mut Machine, big_arg: usize, out_neg: bool, big_len: usize
         }
         m.heap_set(dst_bp, heap::header(kind::BYTES, words as u32, 8 * words as u32));
     }
-    con1_id(m, if out_neg { CON_IN } else { CON_IP }, dst_bp)
+    con1_id(m, if out_neg { CON_IN } else { CON_IP }, heap::tag_ptr(dst_bp, 1))
 }
 
 /// Adds or subtracts a nonzero `u64` magnitude to/from a forced `Big` integer in `m.args[big_arg]`.
@@ -906,7 +906,7 @@ fn add_sub_big_u64(
     let dst_bp = m.alloc(1 + max_words);
     // SAFETY: `src_bp` has `big_len >= 1` limbs (`|big| > i64::MAX` or `|big| > 2^63`); `dst_bp` has `max_words`.
     let words = unsafe {
-        let src = (src_bp as *const u64).add(1);
+        let src = (heap::untag(src_bp) as *const u64).add(1);
         let dst = (dst_bp as *mut u64).add(1);
         if add_mag {
             let (s0, c0) = (*src).overflowing_add(k);
@@ -961,7 +961,7 @@ fn add_sub_big_u64(
         }
     }
     m.heap_set(dst_bp, heap::header(kind::BYTES, words as u32, 8 * words as u32));
-    con1_id(m, if big_neg { CON_IN } else { CON_IP }, dst_bp)
+    con1_id(m, if big_neg { CON_IN } else { CON_IP }, heap::tag_ptr(dst_bp, 1))
 }
 
 /// Fast single-limb `Big / Small` and `Big % Small` without allocating a Rust `Vec`.
@@ -984,7 +984,7 @@ fn divop_big_by_small(
             let mut rem = 0u64;
             // SAFETY: `src_bp` has `a_len` limbs; no GC occurs in this loop.
             unsafe {
-                let src = (src_bp as *const u64).add(1);
+                let src = (heap::untag(src_bp) as *const u64).add(1);
                 for i in (0..a_len).rev() {
                     let (_, ri) = div_rem_u128_by_u64(rem, *src.add(i), d);
                     rem = ri;
@@ -1008,7 +1008,7 @@ fn divop_big_by_small(
             let mut rem = 0u64;
             // SAFETY: `src_bp` has `a_len` limbs; `dst_bp` has `1 + a_len` words.
             let mut words = unsafe {
-                let src = (src_bp as *const u64).add(1);
+                let src = (heap::untag(src_bp) as *const u64).add(1);
                 let dst = (dst_bp as *mut u64).add(1);
                 for i in (0..a_len).rev() {
                     let (qi, ri) = div_rem_u128_by_u64(rem, *src.add(i), d);
@@ -1061,7 +1061,7 @@ fn divop_big_by_small(
                 }
             }
             m.heap_set(dst_bp, heap::header(kind::BYTES, words as u32, 8 * words as u32));
-            con1_id(m, if q_neg { CON_IN } else { CON_IP }, dst_bp)
+            con1_id(m, if q_neg { CON_IN } else { CON_IP }, heap::tag_ptr(dst_bp, 1))
         }
     }
 }
@@ -1362,7 +1362,7 @@ fn quotrem_big_by_small(
     let mut rem = 0u64;
     // SAFETY: `src_bp` has `a_len` limbs; `dst_bp` has `1 + a_len` words.
     let mut words = unsafe {
-        let src = (src_bp as *const u64).add(1);
+        let src = (heap::untag(src_bp) as *const u64).add(1);
         let dst = (dst_bp as *mut u64).add(1);
         for i in (0..a_len).rev() {
             let (qi, ri) = div_rem_u128_by_u64(rem, *src.add(i), d);
@@ -1412,11 +1412,11 @@ fn quotrem_big_by_small(
             is_value(m, 0i64.wrapping_sub(w as i64))
         } else {
             m.heap_set(dst_bp, heap::header(kind::BYTES, 1, 8));
-            con1_id(m, if q_neg { CON_IN } else { CON_IP }, dst_bp)
+            con1_id(m, if q_neg { CON_IN } else { CON_IP }, heap::tag_ptr(dst_bp, 1))
         }
     } else {
         m.heap_set(dst_bp, heap::header(kind::BYTES, words as u32, 8 * words as u32));
-        con1_id(m, if q_neg { CON_IN } else { CON_IP }, dst_bp)
+        con1_id(m, if q_neg { CON_IN } else { CON_IP }, heap::tag_ptr(dst_bp, 1))
     };
     m.args[0] = qv;
     let rv = if r_u64 == 0 {
@@ -1801,7 +1801,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             for i in 0..words {
                 m.heap_set(bp + 8 + 8 * i as Word, limb64(&a, i));
             }
-            bp
+            heap::tag_ptr(bp, 1)
         }
         "integerFromBigNat" => {
             let bp = force_arg(m, 0)?;

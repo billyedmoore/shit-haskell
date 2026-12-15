@@ -55,6 +55,8 @@ pub struct NativeTable {
     /// Optional `.bss` slot array (`nglobals` words) for multi-object linking where each global's
     /// slot is referenced by symbol (`hs_s_*`); null in monolithic mode.
     pub global_slots: *mut Word,
+    /// Per-constructor 3-bit dynamic pointer tags (`ncons` bytes, each `1..=7`).
+    pub con_tags: *const u8,
 }
 
 /// The static name written at a relative byte offset and length in the program's read-only data.
@@ -77,6 +79,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
     let mut m = Machine::new(Program {
         nglobals,
         con_names: t.con_names,
+        con_tags: t.con_tags,
         ncons: t.ncons as usize,
         prim_names: t.prim_names,
         nprims: t.nprims as usize,
@@ -94,7 +97,7 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
         } else {
             heap::header(kind::THUNK, 1, 0)
         };
-        if m.heap.generational {
+        let p = if m.heap.generational {
             let p = m.heap.try_alloc(2, h).expect("old generation allocation for global");
             m.heap.set_word(p, 1, code as Word);
             p
@@ -102,6 +105,11 @@ pub unsafe fn run(table: *const NativeTable) -> i32 {
             let p = m.alloc_no_gc(2);
             m.heap_set(p, h);
             m.heap_set(p + 8, code as Word);
+            p
+        };
+        if kind_arity > 0 {
+            heap::tag_ptr(p, (kind_arity as u32).min(7) as u8)
+        } else {
             p
         }
     };
@@ -350,6 +358,9 @@ impl Machine {
     pub fn force(&mut self, p: Word) -> Option<Word> {
         let mut v = p;
         loop {
+            if v == 0 || heap::is_tagged(v) {
+                return Some(v);
+            }
             let h = self.heap_get(v, 0);
             match heap::kind_of(h) {
                 kind::IND => v = self.heap_get(v, 1),
@@ -380,7 +391,7 @@ impl Machine {
         if status == 0 {
             let r = self.r1;
             self.r1 = 0;
-            if matches!(heap::kind_of(self.heap_get(r, 0)), kind::THUNK | kind::IND) {
+            if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(self.heap_get(r, 0)), kind::THUNK | kind::IND) {
                 return self.force(r);
             }
             Some(r)
@@ -538,7 +549,7 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
     m.prim_nargs = prev_nargs;
     // Generated code takes a primitive's result as a value: a thunk (a result that is a variable of
     // the program, not yet evaluated) is evaluated here first.
-    if r != 0 && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
+    if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
         return m.force(r).unwrap_or(0);
     }
     r
@@ -561,6 +572,7 @@ pub extern "C" fn hsc_apply_slow(m: *mut Machine) -> i32 {
             let arity = heap::aux_of(h) as usize;
             let code = m.heap_get(f, 1);
             if arity == n {
+                m.r1 = heap::untag(f);
                 m.code = code;
                 1
             } else if arity < n {
@@ -575,6 +587,7 @@ pub extern "C" fn hsc_apply_slow(m: *mut Machine) -> i32 {
                 m.stack_store(base + 8 * arity as Word, hsc_apply_ret as usize as Word);
                 m.stack_store(base + 8 * arity as Word + 8, rest as Word);
                 m.sp = base;
+                m.r1 = heap::untag(f);
                 m.code = code;
                 1
             } else {
@@ -583,7 +596,7 @@ pub extern "C" fn hsc_apply_slow(m: *mut Machine) -> i32 {
                 let pap = m.alloc(words);
                 // The allocation may have collected: the function is read again from R1 (a root),
                 // since `f` is the address it had before.
-                let f = m.r1;
+                let f = heap::untag(m.r1);
                 m.heap_set(pap, heap::header(super::super::native::codegen::PAP, (n + 1) as u32, n as u32));
                 m.heap_set(pap + 8, f);
                 for i in 0..n {
@@ -591,7 +604,7 @@ pub extern "C" fn hsc_apply_slow(m: *mut Machine) -> i32 {
                     m.heap_set(pap + 16 + 8 * i as Word, v);
                 }
                 m.sp += 8 * n as Word;
-                m.r1 = pap;
+                m.r1 = heap::tag_ptr(pap, 7);
                 2
             }
         }

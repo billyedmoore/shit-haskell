@@ -24,16 +24,16 @@ pub(super) fn workers_for(words: usize) -> usize {
 /// collector the source payload stays immutable, even while a selector examines it.
 const CLAIMED: Word = Word::MAX;
 
-// Packed forwarding addresses are word-aligned. Use two spare bits to record the
-// original header when this address aliases another object instead of copying itself.
-const ALIAS_IND: Word = 1 << 8;
-const ALIAS_SELECTOR: Word = 2 << 8;
-const ALIAS_MASK: Word = ALIAS_IND | ALIAS_SELECTOR;
-
 fn forwarding(to: Word) -> Word {
     // Native user addresses fit in 56 bits, including on x86-64 with five-level paging.
     debug_assert!(to <= Word::MAX >> 8 && to & 7 == 0);
     (to << 8) | kind::FORWARD as Word
+}
+
+fn forwarding_alias(to: Word, fkind: u8) -> Word {
+    debug_assert!(to <= Word::MAX >> 8);
+    debug_assert!(fkind == kind::FORWARD_IND || fkind == kind::FORWARD_SELECTOR);
+    (to << 8) | fkind as Word
 }
 
 #[derive(Clone, Copy)]
@@ -374,34 +374,42 @@ impl Worker<'_, '_> {
 
     #[inline(always)]
     unsafe fn evacuate<const MINOR: bool>(&mut self, addr: Word, force_old: bool) -> Word {
-        let route = self.shared.route::<MINOR>(addr);
+        let tag = heap::tag_of(addr);
+        let raw = heap::untag(addr);
+        let route = self.shared.route::<MINOR>(raw);
         if route > R_OLD {
             if !MINOR && (route == R_LARGE || route == R_PIN) {
-                self.mark(addr, route);
+                self.mark(raw, route);
             }
             return addr;
         }
-        let header = AtomicU64::from_ptr(addr as *mut Word);
+        let header = AtomicU64::from_ptr(raw as *mut Word);
         let h = header.load(Acquire);
-        if heap::kind_of(h) == kind::FORWARD {
-            return Self::forwarded(header, h);
+        let k = heap::kind_of(h);
+        if k >= kind::FORWARD_SELECTOR {
+            return Self::forwarded(header, h, tag);
         }
-        if heap::kind_of(h) == kind::IND || h == SELECTOR_THUNK_HDR {
-            if let Some(to) = self.shortcut::<MINOR>(addr, h, force_old) {
-                let alias = if heap::kind_of(h) == kind::IND { ALIAS_IND } else { ALIAS_SELECTOR };
-                return match header.compare_exchange(h, forwarding(to) | alias, AcqRel, Acquire) {
+        if k == kind::IND || h == SELECTOR_THUNK_HDR {
+            if let Some(to) = self.shortcut::<MINOR>(raw, h, force_old) {
+                let fkind = if k == kind::IND { kind::FORWARD_IND } else { kind::FORWARD_SELECTOR };
+                return match header.compare_exchange(h, forwarding_alias(to, fkind), AcqRel, Acquire) {
                     Ok(_) => to,
-                    Err(actual) => Self::forwarded(header, actual),
+                    Err(actual) => Self::forwarded(header, actual, tag),
                 };
             }
         }
-        self.copy_object(addr, header, h, route == R_OLD || force_old)
+        self.copy_object(raw, header, h, route == R_OLD || force_old) | tag
     }
 
     #[inline(always)]
-    fn forwarded(header: &AtomicU64, h: Word) -> Word {
+    fn forwarded(header: &AtomicU64, h: Word, tag: Word) -> Word {
         let h = if h == CLAIMED { Self::wait_published(header) } else { h };
-        (h & !ALIAS_MASK) >> 8
+        if heap::kind_of(h) == kind::FORWARD {
+            (h >> 8) | tag
+        } else {
+            // FORWARD_IND / FORWARD_SELECTOR already encode the tagged target address.
+            h >> 8
+        }
     }
 
     #[cold]
@@ -434,12 +442,13 @@ impl Worker<'_, '_> {
         let header = AtomicU64::from_ptr(object);
         let raw = header.load(Acquire);
         let h = if raw == CLAIMED { Self::wait_published(header) } else { raw };
-        if heap::kind_of(h) != kind::FORWARD {
+        let k = heap::kind_of(h);
+        if k < kind::FORWARD_SELECTOR {
             return h;
         }
-        match h & ALIAS_MASK {
-            ALIAS_IND => heap::header(kind::IND, 1, 0),
-            ALIAS_SELECTOR => SELECTOR_THUNK_HDR,
+        match k {
+            kind::FORWARD_IND => heap::header(kind::IND, 1, 0),
+            kind::FORWARD_SELECTOR => SELECTOR_THUNK_HDR,
             _ => *((h >> 8) as *const Word),
         }
     }
@@ -455,7 +464,7 @@ impl Worker<'_, '_> {
             let next = match heap::kind_of(h) {
                 kind::IND => {
                     let target = *((addr + 8) as *const Word);
-                    (target != addr).then_some(target)
+                    (heap::untag(target) != addr).then_some(target)
                 }
                 kind::THUNK if h == SELECTOR_THUNK_HDR => {
                     if steps == 16 {
@@ -475,17 +484,23 @@ impl Worker<'_, '_> {
                 let route = self.shared.route::<MINOR>(addr);
                 return Some(self.copy_object(addr, header, h, route == R_OLD || force_old));
             };
-            if steps == 16 || next == origin || next == addr || next > Word::MAX >> 8 || next & 7 != 0 {
+            let next_tag = heap::tag_of(next);
+            let next_raw = heap::untag(next);
+            if steps == 16 || next_raw == origin || next_raw == addr || next > Word::MAX >> 8 {
                 return None;
             }
-            let route = self.shared.route::<MINOR>(next);
+            let route = self.shared.route::<MINOR>(next_raw);
             if route > R_OLD {
                 if !MINOR && (route == R_LARGE || route == R_PIN) {
-                    self.mark(next, route);
+                    self.mark(next_raw, route);
                 }
                 return Some(next);
             }
-            addr = next;
+            if next_tag != 0 {
+                // Tagged pointer is guaranteed WHNF (never IND or selector thunk): evacuate directly.
+                return Some(self.evacuate::<MINOR>(next, force_old));
+            }
+            addr = next_raw;
             h = self.original_header::<MINOR>(addr);
         }
         None
@@ -498,8 +513,9 @@ impl Worker<'_, '_> {
             if scrutinee == 0 {
                 break;
             }
-            let object = scrutinee as *const Word;
-            let h = self.original_header::<MINOR>(scrutinee);
+            let raw = heap::untag(scrutinee);
+            let object = raw as *const Word;
+            let h = self.original_header::<MINOR>(raw);
             match heap::kind_of(h) {
                 kind::IND => scrutinee = *object.add(1),
                 kind::CON => {
@@ -520,7 +536,7 @@ impl Worker<'_, '_> {
         // Claim before reserving bytes. A losing worker consumes no to-space, and a winner
         // publishes before it can scan any child. In particular it never waits on a claim.
         if let Err(actual) = header.compare_exchange(h, CLAIMED, AcqRel, Acquire) {
-            return Self::forwarded(header, actual);
+            return Self::forwarded(header, actual, 0);
         }
         let words = heap::total_words(h);
         let bytes = 8 * words as Word;

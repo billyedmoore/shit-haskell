@@ -26,12 +26,40 @@ pub mod kind {
     pub const ADDR: u8 = 14;
     pub const MVAR: u8 = 15;
     pub const TVAR: u8 = 16;
+    /// A forwarding pointer left behind by parallel GC for a selector thunk whose target is tagged.
+    pub const FORWARD_SELECTOR: u8 = 253;
+    /// A forwarding pointer left behind by parallel GC for an indirection whose target is tagged.
+    pub const FORWARD_IND: u8 = 254;
     /// A forwarding pointer left behind by the collector: word 1 is the new address.
     pub const FORWARD: u8 = 255;
 }
 
-/// A heap word, or a pointer to an object (its address).
+/// A heap word, or a (possibly low-3-bit tagged) pointer to an object.
 pub type Word = u64;
+
+/// Low 3-bit dynamic pointer tag mask (all heap and static objects are 8-byte aligned).
+/// Tag `0` = untagged/unknown/THUNK/IND/null; tags `1..=7` = guaranteed WHNF.
+pub const TAG_MASK: Word = 7;
+
+#[inline(always)]
+pub const fn tag_of(p: Word) -> Word {
+    p & TAG_MASK
+}
+
+#[inline(always)]
+pub const fn untag(p: Word) -> Word {
+    p & !TAG_MASK
+}
+
+#[inline(always)]
+pub const fn tag_ptr(p: Word, tag: u8) -> Word {
+    p | (tag as Word)
+}
+
+#[inline(always)]
+pub const fn is_tagged(p: Word) -> bool {
+    (p & TAG_MASK) != 0
+}
 
 /// Packs a header.
 pub const fn header(kind: u8, size: u32, aux: u32) -> Word {

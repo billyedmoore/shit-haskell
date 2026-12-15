@@ -583,38 +583,42 @@ impl<'a> Copier<'a> {
     /// `v` is a valid pointer word; source objects lie wholly in their blocks.
     #[inline(always)]
     unsafe fn evacuate<const MINOR: bool, const FORCE_OLD: bool>(&mut self, v: Word) -> Word {
-        let mut r = self.route::<MINOR>(v);
+        let mut tag = heap::tag_of(v);
+        let raw = heap::untag(v);
+        let mut r = self.route::<MINOR>(raw);
         if r > R_OLD {
             if !MINOR && r < R_NONE {
-                self.keep_in_place(v, r);
+                self.keep_in_place(raw, r);
             }
             return v;
         }
-        let mut from = v as *mut Word;
+        let mut from = raw as *mut Word;
         let mut h = *from;
         let k = heap::kind_of(h);
         if k == kind::FORWARD {
-            return *from.add(1);
+            return (*from.add(1)) | tag;
         }
         let mut ind_origin: *mut Word = std::ptr::null_mut();
         if k == kind::IND {
             // Fast path for the common 1-hop IND -> value indirection without an out-of-line call.
             let next = *from.add(1);
-            if next != v {
-                let nr = self.route::<MINOR>(next);
+            let next_tag = heap::tag_of(next);
+            let next_raw = heap::untag(next);
+            if next_raw != raw {
+                let nr = self.route::<MINOR>(next_raw);
                 if nr > R_OLD {
                     if !MINOR && nr < R_NONE {
-                        self.keep_in_place(next, nr);
+                        self.keep_in_place(next_raw, nr);
                     }
                     *from = kind::FORWARD as Word;
                     *from.add(1) = next;
                     return next;
                 }
-                let nf = next as *mut Word;
+                let nf = next_raw as *mut Word;
                 let nh = *nf;
                 let nk = heap::kind_of(nh);
                 if nk == kind::FORWARD {
-                    let to = *nf.add(1);
+                    let to = (*nf.add(1)) | next_tag;
                     *from = kind::FORWARD as Word;
                     *from.add(1) = to;
                     return to;
@@ -624,8 +628,9 @@ impl<'a> Copier<'a> {
                     from = nf;
                     h = nh;
                     r = nr;
+                    tag = next_tag;
                 } else {
-                    return self.indirection::<MINOR, FORCE_OLD>(v, r, from, h);
+                    return self.indirection::<MINOR, FORCE_OLD>(raw, r, from, h);
                 }
             }
         } else if h == SELECTOR_THUNK_HDR {
@@ -633,7 +638,7 @@ impl<'a> Copier<'a> {
                 return new_addr;
             }
         }
-        let to = self.copy_to::<FORCE_OLD>(r, from, h);
+        let to = self.copy_to::<FORCE_OLD>(r, from, h) | tag;
         if !ind_origin.is_null() {
             *ind_origin = kind::FORWARD as Word;
             *ind_origin.add(1) = to;
@@ -1038,10 +1043,11 @@ impl<'a> Copier<'a> {
                 if scrut == 0 {
                     break;
                 }
-                let sp = scrut as *const Word;
+                let scrut_raw = heap::untag(scrut);
+                let sp = scrut_raw as *const Word;
                 let sh = *sp;
                 let sk = heap::kind_of(sh);
-                if sk == kind::FORWARD || (sk == kind::IND && *sp.add(1) != scrut) {
+                if sk == kind::FORWARD || (sk == kind::IND && heap::untag(*sp.add(1)) != scrut_raw) {
                     scrut = *sp.add(1);
                     continue;
                 }
@@ -1061,16 +1067,18 @@ impl<'a> Copier<'a> {
             // Follow IND / FORWARD on the selected field (bounded to prevent IND cycles).
             let mut ind_ok = false;
             for _ in 0..8 {
-                let r = self.route::<MINOR>(target);
+                let t_tag = heap::tag_of(target);
+                let t_raw = heap::untag(target);
+                let r = self.route::<MINOR>(t_raw);
                 if r > R_OLD {
                     if !MINOR && r < R_NONE {
-                        self.keep_in_place(target, r);
+                        self.keep_in_place(t_raw, r);
                     }
                     *from = kind::FORWARD as Word;
                     *from.add(1) = target;
                     return Some(target);
                 }
-                let next_ptr = target as *mut Word;
+                let next_ptr = t_raw as *mut Word;
                 if next_ptr == from {
                     // Direct or indirect cycle back to `from`: preserve the thunk for blackholing.
                     return None;
@@ -1078,12 +1086,12 @@ impl<'a> Copier<'a> {
                 let nh = *next_ptr;
                 let nk = heap::kind_of(nh);
                 if nk == kind::FORWARD {
-                    let new_addr = *next_ptr.add(1);
+                    let new_addr = (*next_ptr.add(1)) | t_tag;
                     *from = kind::FORWARD as Word;
                     *from.add(1) = new_addr;
                     return Some(new_addr);
                 }
-                if nk == kind::IND && *next_ptr.add(1) != target {
+                if nk == kind::IND && heap::untag(*next_ptr.add(1)) != t_raw {
                     target = *next_ptr.add(1);
                     continue;
                 }
@@ -1092,7 +1100,7 @@ impl<'a> Copier<'a> {
                     ind_ok = true;
                     break;
                 }
-                let new_addr = self.copy_object::<MINOR, FORCE_OLD>(next_ptr, nh);
+                let new_addr = self.copy_object::<MINOR, FORCE_OLD>(next_ptr, nh) | t_tag;
                 *from = kind::FORWARD as Word;
                 *from.add(1) = new_addr;
                 return Some(new_addr);
@@ -1138,35 +1146,37 @@ impl<'a> Copier<'a> {
         let mut from = origin_ptr;
         for _ in 0..16 {
             let next = *from.add(1);
-            if next == v || next == origin {
+            let next_tag = heap::tag_of(next);
+            let next_raw = heap::untag(next);
+            if next_raw == v || next_raw == origin {
                 return self.copy_to::<FORCE_OLD>(origin_r, origin_ptr, origin_h);
             }
-            let nr = self.route::<MINOR>(next);
+            let nr = self.route::<MINOR>(next_raw);
             if nr > R_OLD {
                 if !MINOR && nr < R_NONE {
-                    self.keep_in_place(next, nr);
+                    self.keep_in_place(next_raw, nr);
                 }
                 *origin_ptr = kind::FORWARD as Word;
                 *origin_ptr.add(1) = next;
                 return next;
             }
-            let nf = next as *mut Word;
+            let nf = next_raw as *mut Word;
             let nh = *nf;
             let nk = heap::kind_of(nh);
             if nk == kind::FORWARD {
-                let to = *nf.add(1);
+                let to = (*nf.add(1)) | next_tag;
                 *origin_ptr = kind::FORWARD as Word;
                 *origin_ptr.add(1) = to;
                 return to;
             }
-            v = next;
+            v = next_raw;
             from = nf;
             if nk != kind::IND {
                 let to = if nh == SELECTOR_THUNK_HDR {
                     self.evacuate_selector::<MINOR, FORCE_OLD>(from)
                         .unwrap_or_else(|| self.copy_to::<FORCE_OLD>(nr, from, nh))
                 } else {
-                    self.copy_to::<FORCE_OLD>(nr, from, nh)
+                    self.copy_to::<FORCE_OLD>(nr, from, nh) | next_tag
                 };
                 *origin_ptr = kind::FORWARD as Word;
                 *origin_ptr.add(1) = to;

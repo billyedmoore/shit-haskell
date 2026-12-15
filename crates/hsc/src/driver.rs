@@ -1566,7 +1566,7 @@ impl Driver {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let exe = dir.join("splices");
         let c_sources = self.program_c_code(&binds, &[])?;
-        let numeric = numeric_params(&self.checker.env.values);
+        let numeric = numeric_params(&self.checker.env);
         let result = write_native_with(&exe.display().to_string(), &binds, &c_sources, &numeric).and_then(|()| {
             let t_run = std::time::Instant::now();
             let out = std::process::Command::new(&exe).output().map_err(|e| format!("{}: {e}", exe.display()))?;
@@ -3522,7 +3522,7 @@ pub fn function_valued(env: &crate::tc::env::Env) -> crate::fx::FxHashSet<String
 /// The parameters of each global function its type says are numbers (for the native back end's
 /// workers; see `native::stg::NumericParams`): the dictionaries of its predicates come first,
 /// then the arguments of its arrows. A rank-N or otherwise qualified inner type says nothing.
-pub fn numeric_params(values: &crate::tc::env::EnvMap<crate::tc::types::Scheme>) -> crate::native::stg::NumericParams {
+pub fn numeric_params(env: &crate::tc::env::Env) -> crate::native::stg::NumericParams {
     use crate::native::stg::{NUM_CHAR, NUM_DOUBLE, NUM_INT};
     use crate::tc::types::{Ty, ARROW};
     let kind = |t: &Ty| match t {
@@ -3542,7 +3542,14 @@ pub fn numeric_params(values: &crate::tc::env::EnvMap<crate::tc::types::Scheme>)
         }
     }
     let mut out = crate::native::stg::NumericParams::default();
-    for (name, scheme) in values {
+    for info in env.tycons.values() {
+        let total = info.cons.len() as u32;
+        for (i, cname) in info.cons.iter().enumerate() {
+            let tag = ((i + 1).min(7)) as u8;
+            out.con_tags.insert(cname.clone(), (tag, total));
+        }
+    }
+    for (name, scheme) in &env.values {
         if scheme.nvars == 0 && scheme.preds.is_empty() && is_mono_ty(&scheme.ty) {
             out.monomorphic_ret.insert(name.clone());
         }

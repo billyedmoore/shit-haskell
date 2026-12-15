@@ -14,7 +14,7 @@ pub fn state_pair(m: &mut Machine, v: Word) -> Word {
     m.heap_set(p, heap::header(kind::CON, 2, 1));
     m.heap_set(p + 8, 0);
     m.heap_set(p + 16, v);
-    p
+    heap::tag_ptr(p, 1)
 }
 
 /// `state_pair` for a value that was got by running Haskell code (or by another thread running),
@@ -28,7 +28,7 @@ pub fn state_pair_rooted(m: &mut Machine, v: Word) -> Word {
         m.heap_set(p, heap::header(kind::CON, 2, 1));
         m.heap_set(p + 8, 0);
         m.heap_set(p + 16, v);
-        return p;
+        return heap::tag_ptr(p, 1);
     }
     let slot = super::ARG_SLOTS - 1;
     m.args[slot] = v;
@@ -148,6 +148,9 @@ pub(crate) enum MemOp {
 #[inline(always)]
 fn force_fast(m: &mut Machine, k: usize) -> Option<Word> {
     let v = m.args[k];
+    if v == 0 || heap::is_tagged(v) {
+        return Some(v);
+    }
     if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
         force_arg(m, k)
     } else {
@@ -165,7 +168,7 @@ fn int_arg_fast(m: &mut Machine, k: usize) -> Option<i64> {
 fn raw_addr_forced(m: &Machine, a: Word) -> *mut u8 {
     match heap::kind_of(m.heap_get(a, 0)) {
         kind::ADDR => {
-            let (base, off) = (m.heap_get(a, 1), m.heap_get(a, 2) as i64);
+            let (base, off) = (heap::untag(m.heap_get(a, 1)), m.heap_get(a, 2) as i64);
             if base == 0 { off as *mut u8 } else { (base as i64 + 8 + off) as *mut u8 }
         }
         kind::INT => m.heap_get(a, 1) as *mut u8,
@@ -284,8 +287,8 @@ impl MemOp {
                 m.heap_set(r + 8, v);
                 m.heap_set(pair, heap::header(kind::CON, 2, 1));
                 m.heap_set(pair + 8, 0);
-                m.heap_set(pair + 16, r);
-                pair
+                m.heap_set(pair + 16, heap::tag_ptr(r, 1));
+                heap::tag_ptr(pair, 1)
             }
             Self::ReadMutVar => {
                 let Some(r) = force_fast(m, 0) else { return 0 };
@@ -309,7 +312,7 @@ impl MemOp {
                 let Some(r) = force_fast(m, 0) else { return 0 };
                 let old = m.heap_get(r, 1);
                 let expected = m.args[1];
-                let (flag, out) = if old == expected {
+                let (flag, out) = if heap::untag(old) == heap::untag(expected) {
                     let new = m.args[2];
                     m.heap_write(r, 1, new);
                     (0i64, new)
@@ -334,7 +337,7 @@ impl MemOp {
                 for i in 0..n {
                     m.heap_set(a + 8 + 8 * i as Word, init);
                 }
-                state_pair(m, a)
+                state_pair(m, heap::tag_ptr(a, 1))
             }
             Self::ReadArray => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
@@ -356,7 +359,7 @@ impl MemOp {
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let a = m.args[0];
                 let v = m.heap_get(a, 1 + i as usize);
-                if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+                if v != 0 && !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
                     m.force(v).unwrap_or(0)
                 } else {
                     v
@@ -372,7 +375,7 @@ impl MemOp {
                 ) else {
                     return 0;
                 };
-                let (src, dst) = (m.args[0], m.args[2]);
+                let (src, dst) = (heap::untag(m.args[0]), heap::untag(m.args[2]));
                 let count = n.max(0) as usize;
                 let so = so as usize;
                 let dof = dof as usize;
@@ -414,7 +417,7 @@ impl MemOp {
                 m.reserve_object(1 + n, 4);
                 let a = m.alloc_object(1 + n);
                 m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
-                let src = m.args[0];
+                let src = heap::untag(m.args[0]);
                 if n > 0 {
                     // SAFETY: `a` is freshly allocated (`alloc_object` already remembers large arrays).
                     unsafe {
@@ -425,11 +428,12 @@ impl MemOp {
                         );
                     }
                 }
+                let a = heap::tag_ptr(a, 1);
                 if matches!(self, Self::CloneArray) { a } else { state_pair(m, a) }
             }
             Self::ShrinkSmallMutableArray => {
                 let (Some(_), Some(n)) = (force_fast(m, 0), int_arg_fast(m, 1)) else { return 0 };
-                let a = m.args[0];
+                let a = heap::untag(m.args[0]);
                 let h = m.heap_get(a, 0);
                 let n = (n.max(0) as u32).min(heap::size_of(h));
                 let shrunk = heap::header(heap::kind_of(h), n, heap::aux_of(h));
@@ -459,7 +463,7 @@ impl MemOp {
                 m.heap_set(b, heap::header(kind::BYTES, words as u32, n as u32));
                 // SAFETY: `b` has `words` payload words after the header.
                 unsafe { std::ptr::write_bytes((b + 8) as *mut u8, 0, words * 8) };
-                state_pair(m, b)
+                state_pair(m, heap::tag_ptr(b, 1))
             }
             Self::NewPinnedByteArray => {
                 let Some(n) = int_arg_fast(m, 0) else { return 0 };
@@ -477,10 +481,10 @@ impl MemOp {
                 }
                 m.reserve(if n as i64 >= LARGE_BYTES { 4 } else { 1 + n.div_ceil(8) + 4 });
                 let nb = new_byte_array(m, n);
-                let old = m.args[0];
+                let old = heap::untag(m.args[0]);
                 let k = n.min(bytes_len(m, old));
                 // SAFETY: both ranges are inside their arrays.
-                unsafe { std::ptr::copy_nonoverlapping((old + 8) as *const u8, (nb + 8) as *mut u8, k) };
+                unsafe { std::ptr::copy_nonoverlapping((old + 8) as *const u8, (heap::untag(nb) + 8) as *mut u8, k) };
                 state_pair(m, nb)
             }
             Self::ShrinkMutableByteArray => {
@@ -497,7 +501,7 @@ impl MemOp {
                 else {
                     return 0;
                 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 let len = bytes_len(m, b);
                 let (off, n) = clamp(off, n, len);
                 // SAFETY: the range lies inside the array's bytes.
@@ -514,7 +518,7 @@ impl MemOp {
                 ) else {
                     return 0;
                 };
-                let (src, dst) = (m.args[0], m.args[2]);
+                let (src, dst) = (heap::untag(m.args[0]), heap::untag(m.args[2]));
                 let n = n.max(0) as usize;
                 if (so as usize) + n <= bytes_len(m, src) && (dof as usize) + n <= bytes_len(m, dst) {
                     // SAFETY: both ranges were checked against the arrays' lengths; `copy` allows overlap.
@@ -534,7 +538,7 @@ impl MemOp {
                 else {
                     return 0;
                 };
-                let src = m.args[0];
+                let src = heap::untag(m.args[0]);
                 let dst = raw_addr_forced(m, m.args[2]);
                 let n = n.max(0) as usize;
                 // SAFETY: the source range is inside the array; the address names writable memory.
@@ -548,7 +552,7 @@ impl MemOp {
                     return 0;
                 };
                 let src = raw_addr_forced(m, m.args[0]);
-                let dst = m.args[1];
+                let dst = heap::untag(m.args[1]);
                 let n = n.max(0) as usize;
                 // SAFETY: caller ensures valid source address and destination range.
                 unsafe { std::ptr::copy(src, ((dst + 8) as *mut u8).add(dof as usize), n) };
@@ -574,7 +578,7 @@ impl MemOp {
                 ) else {
                     return 0;
                 };
-                let (a, b) = (m.args[0], m.args[2]);
+                let (a, b) = (heap::untag(m.args[0]), heap::untag(m.args[2]));
                 let n = n.max(0) as usize;
                 // SAFETY: the ranges lie in the arrays (the library checks them).
                 let (x, y) = unsafe {
@@ -598,7 +602,7 @@ impl MemOp {
                 m.heap_set(p, heap::header(kind::ADDR, 2, 0));
                 m.heap_set(p + 8, b);
                 m.heap_set(p + 16, 0);
-                p
+                heap::tag_ptr(p, 1)
             }
             Self::NullAddr => super::prims::static_null_addr(),
             Self::PlusAddr => {
@@ -611,7 +615,7 @@ impl MemOp {
                 m.heap_set(p, heap::header(kind::ADDR, 2, 0));
                 m.heap_set(p + 8, base);
                 m.heap_set(p + 16, off as Word);
-                p
+                heap::tag_ptr(p, 1)
             }
             Self::EqAddr | Self::NeAddr | Self::LtAddr | Self::LeAddr | Self::GtAddr | Self::GeAddr | Self::MinusAddr => {
                 let (Some(_), Some(_)) = (force_fast(m, 0), force_fast(m, 1)) else { return 0 };
@@ -638,12 +642,12 @@ impl MemOp {
                 m.heap_set(p, heap::header(kind::ADDR, 2, 0));
                 m.heap_set(p + 8, 0);
                 m.heap_set(p + 16, n as Word);
-                p
+                heap::tag_ptr(p, 1)
             }
             Self::IndexWord8Array | Self::ReadWord8Array => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 let byte = unsafe { *((b + 8) as *const u8).offset(i as isize) };
                 // `byte` is 0..=255, always a static `SMALL_INTS` cell (zero allocation).
@@ -654,7 +658,7 @@ impl MemOp {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let Some(v) = int_arg_fast(m, 2) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 unsafe { *((b + 8) as *mut u8).offset(i as isize) = v as u8 };
                 unit(m)
@@ -662,7 +666,7 @@ impl MemOp {
             Self::IndexWord16Array | Self::ReadWord16Array => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 let val = unsafe { (((b + 8) as *const u8).offset((i * 2) as isize) as *const u16).read_unaligned() } as i64;
                 if matches!(self, Self::ReadWord16Array) {
@@ -677,7 +681,7 @@ impl MemOp {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let Some(v) = int_arg_fast(m, 2) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 unsafe { (((b + 8) as *mut u8).offset((i * 2) as isize) as *mut u16).write_unaligned(v as u16) };
                 unit(m)
@@ -685,7 +689,7 @@ impl MemOp {
             Self::IndexWord32Array | Self::ReadWord32Array => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 let val = unsafe { (((b + 8) as *const u8).offset((i * 4) as isize) as *const u32).read_unaligned() } as i64;
                 if matches!(self, Self::ReadWord32Array) {
@@ -700,7 +704,7 @@ impl MemOp {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let Some(v) = int_arg_fast(m, 2) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 unsafe { (((b + 8) as *mut u8).offset((i * 4) as isize) as *mut u32).write_unaligned(v as u32) };
                 unit(m)
@@ -708,7 +712,7 @@ impl MemOp {
             Self::IndexWordArray | Self::ReadWordArray | Self::IndexIntArray | Self::ReadIntArray => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 let val = unsafe { (((b + 8) as *const u8).offset((i * 8) as isize) as *const i64).read_unaligned() };
                 if matches!(self, Self::ReadWordArray | Self::ReadIntArray) {
@@ -723,7 +727,7 @@ impl MemOp {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let Some(v) = int_arg_fast(m, 2) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 unsafe { (((b + 8) as *mut u8).offset((i * 8) as isize) as *mut i64).write_unaligned(v) };
                 unit(m)
@@ -731,7 +735,7 @@ impl MemOp {
             Self::IndexCharArray | Self::ReadCharArray => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 let byte = unsafe { *((b + 8) as *const u8).offset(i as isize) };
                 // `byte` is 0..=255, always a static `CHARLIKE` cell (zero allocation).
@@ -742,7 +746,7 @@ impl MemOp {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let Some(v) = int_arg_fast(m, 2) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 unsafe { *((b + 8) as *mut u8).offset(i as isize) = v as u8 };
                 unit(m)
@@ -750,7 +754,7 @@ impl MemOp {
             Self::IndexWideCharArray | Self::ReadWideCharArray => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 let ch = unsafe { (((b + 8) as *const u8).offset((i * 4) as isize) as *const u32).read_unaligned() };
                 if matches!(self, Self::ReadWideCharArray) {
@@ -765,7 +769,7 @@ impl MemOp {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let Some(v) = int_arg_fast(m, 2) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 unsafe { (((b + 8) as *mut u8).offset((i * 4) as isize) as *mut u32).write_unaligned(v as u32) };
                 unit(m)
@@ -773,7 +777,7 @@ impl MemOp {
             Self::IndexDoubleArray | Self::ReadDoubleArray => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 // SAFETY: index lies within the byte array.
                 let bits = unsafe { (((b + 8) as *const u8).offset((i * 8) as isize) as *const u64).read_unaligned() };
                 if matches!(self, Self::ReadDoubleArray) {
@@ -788,7 +792,7 @@ impl MemOp {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let Some(v) = force_fast(m, 2) else { return 0 };
-                let b = m.args[0];
+                let b = heap::untag(m.args[0]);
                 let bits = m.heap_get(v, 1);
                 // SAFETY: index lies within the byte array.
                 unsafe { (((b + 8) as *mut u8).offset((i * 8) as isize) as *mut u64).write_unaligned(bits) };
@@ -911,13 +915,13 @@ impl MemOp {
                     m.heap_set(a, heap::header(kind::ADDR, 2, 0));
                     m.heap_set(a + 8, 0);
                     m.heap_set(a + 16, bits);
-                    state_pair(m, a)
+                    state_pair(m, heap::tag_ptr(a, 1))
                 } else {
                     let a = m.alloc(3);
                     m.heap_set(a, heap::header(kind::ADDR, 2, 0));
                     m.heap_set(a + 8, 0);
                     m.heap_set(a + 16, bits);
-                    a
+                    heap::tag_ptr(a, 1)
                 }
             }
             Self::WriteAddrOffAddr => {
@@ -978,7 +982,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let r = m.alloc(2);
             m.heap_set(r, heap::header(kind::REF, 1, 0));
             m.heap_set(r + 8, v);
-            state_pair(m, r)
+            state_pair(m, heap::tag_ptr(r, 1))
         }
         "readMutVar#" => {
             let Some(r) = force_arg(m, 0) else { return Some(0) };
@@ -1032,7 +1036,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             for i in 0..n {
                 m.heap_set(a + 8 + 8 * i as Word, init);
             }
-            state_pair(m, a)
+            state_pair(m, heap::tag_ptr(a, 1))
         }
         "readArray#" => {
             let (Some(_), Some(i)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
@@ -1068,7 +1072,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         // to object (the censuses) stay in step.
         "shrinkSmallMutableArray#" => {
             let (Some(_), Some(n)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
-            let a = m.args[0];
+            let a = heap::untag(m.args[0]);
             let h = m.heap_get(a, 0);
             let n = (n.max(0) as u32).min(heap::size_of(h));
             let shrunk = heap::header(heap::kind_of(h), n, heap::aux_of(h));
@@ -1111,14 +1115,14 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(p, heap::header(kind::ADDR, 2, 0));
             m.heap_set(p + 8, b);
             m.heap_set(p + 16, 0);
-            p
+            heap::tag_ptr(p, 1)
         }
         "nullAddr#" => {
             let p = m.alloc(3);
             m.heap_set(p, heap::header(kind::ADDR, 2, 0));
             m.heap_set(p + 8, 0);
             m.heap_set(p + 16, 0);
-            p
+            heap::tag_ptr(p, 1)
         }
         "plusAddr#" => {
             let (Some(_), Some(n)) = (force_arg(m, 0), int_arg(m, 1)) else { return Some(0) };
@@ -1129,7 +1133,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(p, heap::header(kind::ADDR, 2, 0));
             m.heap_set(p + 8, base);
             m.heap_set(p + 16, off as Word);
-            p
+            heap::tag_ptr(p, 1)
         }
         // Addresses compare (and subtract) as machine addresses, however they were made.
         "eqAddr#" | "minusAddr#" => {
@@ -1149,12 +1153,12 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(p, heap::header(kind::ADDR, 2, 0));
             m.heap_set(p + 8, 0);
             m.heap_set(p + 16, n as Word);
-            p
+            heap::tag_ptr(p, 1)
         }
         "setByteArray#" => {
             // setByteArray# arr off n c
             let (Some(_), Some(off), Some(n), Some(c)) = (force_arg(m, 0), int_arg(m, 1), int_arg(m, 2), int_arg(m, 3)) else { return Some(0) };
-            let b = m.args[0];
+            let b = heap::untag(m.args[0]);
             let len = bytes_len(m, b);
             let (off, n) = clamp(off, n, len);
             // SAFETY: the range lies inside the array's bytes.
@@ -1168,7 +1172,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             else {
                 return Some(0);
             };
-            let (src, dst) = (m.args[0], m.args[2]);
+            let (src, dst) = (heap::untag(m.args[0]), heap::untag(m.args[2]));
             let n = n.max(0) as usize;
             if (so as usize) + n <= bytes_len(m, src) && (dof as usize) + n <= bytes_len(m, dst) {
                 // SAFETY: both ranges were checked against the arrays' lengths; `copy` allows overlap.
@@ -1180,7 +1184,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             // copy src srcOff addr n
             let (Some(_), Some(so), Some(n)) = (force_arg(m, 0), int_arg(m, 1), int_arg(m, 3)) else { return Some(0) };
             let Some(dst) = addr_ptr(m, 2) else { return Some(0) };
-            let src = m.args[0];
+            let src = heap::untag(m.args[0]);
             let n = n.max(0) as usize;
             // SAFETY: the source range is inside the array; the address names writable memory of the program.
             unsafe { std::ptr::copy(((src + 8) as *const u8).add(so as usize), dst, n) };
@@ -1216,7 +1220,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             // copy addr dst dstOff n
             let (Some(_), Some(dof), Some(n)) = (force_arg(m, 1), int_arg(m, 2), int_arg(m, 3)) else { return Some(0) };
             let Some(src) = addr_ptr(m, 0) else { return Some(0) };
-            let dst = m.args[1];
+            let dst = heap::untag(m.args[1]);
             let n = n.max(0) as usize;
             // SAFETY: as above.
             unsafe { std::ptr::copy(src, ((dst + 8) as *mut u8).add(dof as usize), n) };
@@ -1229,7 +1233,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             else {
                 return Some(0);
             };
-            let (a, b) = (m.args[0], m.args[2]);
+            let (a, b) = (heap::untag(m.args[0]), heap::untag(m.args[2]));
             let n = n.max(0) as usize;
             // SAFETY: the ranges lie in the arrays (the library checks them).
             let (x, y) = unsafe {
@@ -1267,15 +1271,15 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             // Room for the array (unless it is large) and the answer's pair after it.
             m.reserve(if n as i64 >= LARGE_BYTES { 4 } else { 1 + n.div_ceil(8) + 4 });
             let nb = new_byte_array(m, n);
-            let old = m.args[0];
+            let old = heap::untag(m.args[0]);
             let k = n.min(bytes_len(m, old));
             // SAFETY: both ranges are inside their arrays.
-            unsafe { std::ptr::copy_nonoverlapping((old + 8) as *const u8, (nb + 8) as *mut u8, k) };
+            unsafe { std::ptr::copy_nonoverlapping((old + 8) as *const u8, (heap::untag(nb) + 8) as *mut u8, k) };
             state_pair(m, nb)
         }
         "isByteArrayPinned#" | "isMutableByteArrayPinned#" => {
             let Some(b) = force_arg(m, 0) else { return Some(0) };
-            let pinned = m.heap.is_pinned(b);
+            let pinned = m.heap.is_pinned(heap::untag(b));
             int_value(m, pinned as i64)
         }
         "copyArray#" | "copyMutableArray#" => {
@@ -1284,7 +1288,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             else {
                 return Some(0);
             };
-            let (src, dst) = (m.args[0], m.args[2]);
+            let (src, dst) = (heap::untag(m.args[0]), heap::untag(m.args[2]));
             let count = n.max(0) as usize;
             let so = so as usize;
             let dof = dof as usize;
@@ -1327,6 +1331,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 let v = m.heap_get(src, 1 + off as usize + i);
                 m.heap_write(a, 1 + i as usize, v);
             }
+            let a = heap::tag_ptr(a, 1);
             if name.starts_with("clone") && name != "cloneMutableArray#" { a } else { state_pair(m, a) }
         }
         "eqStablePtr#" => {
@@ -1355,7 +1360,7 @@ fn new_byte_array(m: &mut Machine, n: usize) -> Word {
     for i in 0..words {
         m.heap_set(b + 8 + 8 * i as Word, 0);
     }
-    b
+    heap::tag_ptr(b, 1)
 }
 
 /// The length in bytes of a byte array object.
@@ -1404,9 +1409,9 @@ fn atomic_access(m: &mut Machine, name: &str) -> Option<Word> {
         let i = if indexed { int_arg(m, 1)? } else { 0 };
         force_arg(m, 0)?;
         if indexed {
-            return Some((m.args[0] + 8 + (i * width as i64) as Word) as *mut u8);
+            return Some((heap::untag(m.args[0]) + 8 + (i * width as i64) as Word) as *mut u8);
         }
-        let (b, o) = (m.heap_get(m.args[0], 1), m.heap_get(m.args[0], 2) as i64);
+        let (b, o) = (heap::untag(m.heap_get(m.args[0], 1)), m.heap_get(m.args[0], 2) as i64);
         Some(if b == 0 { o as *mut u8 } else { (b as i64 + 8 + o) as *mut u8 })
     }
     fn load(p: *mut u8, width: usize) -> u64 {
@@ -1499,14 +1504,14 @@ fn atomic_access(m: &mut Machine, name: &str) -> Option<Word> {
             // Forcing may have used up the room reserved for the result.
             m.reserve(8);
             let (a, old, new) = (m.args[0], m.args[2], m.args[3]);
-            let slot = a + 8 + 8 * i;
-            let failed = m.heap_get(slot, 0) != old;
+            let slot = heap::untag(a) + 8 + 8 * i;
+            let failed = heap::untag(m.heap_get(slot, 0)) != heap::untag(old);
             if !failed {
                 m.heap_write(a, 1 + i as usize, new);
             }
             let f = int_value(m, failed as i64);
             // The allocation may have moved the array: the element is read again.
-            let v = m.heap_get(m.args[0] + 8 + 8 * i, 0);
+            let v = m.heap_get(heap::untag(m.args[0]) + 8 + 8 * i, 0);
             Some(con_value(m, "Builtin.(,,)", 3, &[0, f, v]))
         }
         // `atomicSwapMutVar# r v`: the old contents.
@@ -1549,14 +1554,18 @@ fn element_access(m: &mut Machine, name: &str) -> Option<Word> {
     }
     let target = m.args[0];
     let index = m.heap_get(m.args[1], 1) as i64;
-    let (base, base_off) = if on_addr { (m.heap_get(target, 1), m.heap_get(target, 2) as i64) } else { (target, 0) };
+    let (base, base_off) = if on_addr {
+        (heap::untag(m.heap_get(target, 1)), m.heap_get(target, 2) as i64)
+    } else {
+        (heap::untag(target), 0)
+    };
     // An address without an array is a raw machine address (memory from C).
     let addr = if base == 0 { base_off + index * scale } else { (base + 8) as i64 + base_off + index * scale };
     if access == "write" {
         let v = m.args[2];
         // An address is stored as the machine address it names.
         let bits = if ekind == "addr" && heap::kind_of(m.heap_get(v, 0)) == kind::ADDR {
-            let (b, o) = (m.heap_get(v, 1), m.heap_get(v, 2) as i64);
+            let (b, o) = (heap::untag(m.heap_get(v, 1)), m.heap_get(v, 2) as i64);
             if b == 0 { o as Word } else { (b as i64 + 8 + o) as Word }
         } else if ekind == "float" {
             // A Float is held as a double: its four bytes are the single-precision encoding.
@@ -1581,7 +1590,7 @@ fn element_access(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(a, heap::header(kind::ADDR, 2, 0));
             m.heap_set(a + 8, 0);
             m.heap_set(a + 16, bits);
-            a
+            heap::tag_ptr(a, 1)
         }
         "char8" => char_object(m, bits as u8 as char),
         "char32" => super::prims::char_code_value(m, bits as u32),
