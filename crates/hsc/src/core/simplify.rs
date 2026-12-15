@@ -239,20 +239,11 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
         step("float_closed_constants", binds, &mut t0);
     }
     let mut float_budget = usize::MAX;
-    let before_float0 = binds.len();
     float_closed_dicts(binds, 0, &mut float_budget);
     step("float_closed_dicts0", binds, &mut t0);
     tie_dict_builder_knots(binds);
     step("tie_dict_builder_knots0", binds, &mut t0);
-    let mut ev0 = HashMap::default();
-    if binds.len() > before_float0 {
-        seed_evidence_by_body(&binds[..before_float0], &mut ev0);
-        dedup_floated_dicts(binds, before_float0, &mut ev0);
-    }
     expand_closed_dict_apps(binds, 0);
-    if binds.len() > before_float0 {
-        dedup_floated_dicts(binds, before_float0, &mut ev0);
-    }
     step("expand_closed_dict_apps0", binds, &mut t0);
     float_con_fields(binds, 0, &mut float_budget);
     step("float_con_fields0", binds, &mut t0);
@@ -277,18 +268,9 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     step("pass2", binds, &mut t0);
     pass_full(binds, 1, &rules, &strict_cons, whole_program);
     step("pass1", binds, &mut t0);
-    let before_float1 = binds.len();
     float_closed_dicts(binds, 1, &mut float_budget);
     tie_dict_builder_knots(binds);
-    let mut ev1 = HashMap::default();
-    if binds.len() > before_float1 {
-        seed_evidence_by_body(&binds[..before_float1], &mut ev1);
-        dedup_floated_dicts(binds, before_float1, &mut ev1);
-    }
     expand_closed_dict_apps(binds, 0);
-    if binds.len() > before_float1 {
-        dedup_floated_dicts(binds, before_float1, &mut ev1);
-    }
     float_con_fields(binds, 1, &mut float_budget);
     step("post_pass1_dicts", binds, &mut t0);
     // The INLINE pragmas the dictionaries expanded since have taken from their instances.
@@ -318,15 +300,9 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             let mut moved = usize::MAX;
             float_closed_dicts(binds, 200, &mut moved);
             tie_dict_builder_knots(binds);
-            let mut ev_spec = HashMap::default();
-            if binds.len() > after_spec {
-                seed_evidence_by_body(&binds[..after_spec], &mut ev_spec);
-            }
             for sub in 0..3u32 {
                 let before = binds.len();
-                dedup_floated_dicts(binds, after_spec, &mut ev_spec);
                 expand_closed_dict_apps(binds, after_spec);
-                dedup_floated_dicts(binds, after_spec, &mut ev_spec);
                 float_con_fields(binds, 200 + sub, &mut moved);
                 if binds.len() == before {
                     break;
@@ -1903,7 +1879,7 @@ fn specialise_dict_args(
             for _ in 0..4 {
                 let before = extra.len();
                 let mut moved = usize::MAX;
-                float_dicts_in(&mut b.body, &mut HashSet::default(), true, false, &format!("{}%dict_", b.name),
+                float_dicts_in(&mut b.body, &mut HashSet::default(), true, &format!("{}%dict_", b.name),
                     &mut n, &mut extra, &mut moved);
                 let globals: HashSet<&str> = extra.iter().map(|d| d.name.as_str()).chain(self.known.keys().map(|k| k.as_str())).chain(self.floated.keys().map(|k| k.as_str())).collect();
                 let aliased = inline_global_aliases(&mut b.body, &globals);
@@ -4366,7 +4342,7 @@ fn float_closed_dicts_filtered(
         // Each run names its globals apart (`f%dict0_0`, then `f%dict1_0`): deterministic, so
         // that cached modules agree.
         let owner = format!("{}%dict{run}_", b.name);
-        float_dicts_in(&mut b.body, &mut HashSet::default(), false, false, &owner, &mut n, &mut extra, budget);
+        float_dicts_in(&mut b.body, &mut HashSet::default(), false, &owner, &mut n, &mut extra, budget);
     }
     binds.extend(extra);
 }
@@ -5050,66 +5026,19 @@ fn rename_free_many(
     }
 }
 
-fn has_no_locals(e: &Core, locals: &HashSet<String>) -> bool {
-    match e {
-        Core::Var(v) => !locals.contains(v.as_str()),
-        Core::Lit(_) | Core::Fail(_) => true,
-        Core::App(f, a) => has_no_locals(f, locals) && has_no_locals(a, locals),
-        Core::Lam(_, b) => has_no_locals(b, locals),
-        Core::Let(bs, body) => {
-            bs.iter().all(|(_, r)| has_no_locals(r, locals)) && has_no_locals(body, locals)
-        }
-        Core::Case(s, _, alts) => {
-            has_no_locals(s, locals)
-                && alts.iter().all(|a| match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => has_no_locals(b, locals),
-                })
-        }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| has_no_locals(a, locals)),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn float_dicts_in(
-    c: &mut Core,
-    locals: &mut HashSet<String>,
-    in_lam: bool,
-    under_lam: bool,
-    owner: &str,
-    n: &mut usize,
-    extra: &mut Vec<TopBind>,
-    budget: &mut usize,
-) {
+fn float_dicts_in(c: &mut Core, locals: &mut HashSet<String>, in_lam: bool, owner: &str, n: &mut usize, extra: &mut Vec<TopBind>, budget: &mut usize) {
     if *budget == 0 {
         return;
     }
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
-        Core::App(..) => {
-            // Walk spine arguments first (without floating partial-application prefixes of `$f...`
-            // builders) so nested closed dictionaries float before the enclosing application.
-            let is_dict = under_lam && *budget > 0 && is_dict_rhs(c);
-            {
-                let mut cur = &mut *c;
-                while let Core::App(f, a) = cur {
-                    float_dicts_in(a, locals, in_lam, under_lam, owner, n, extra, budget);
-                    cur = f;
-                }
-                if !matches!(cur, Core::Var(_)) {
-                    float_dicts_in(cur, locals, in_lam, under_lam, owner, n, extra, budget);
-                }
-            }
-            if is_dict && *budget > 0 && has_no_locals(c, locals) {
-                let global = format!("{owner}{n}");
-                *n += 1;
-                *budget -= 1;
-                let rhs = std::mem::replace(c, Core::Var(global.clone()));
-                extra.push(TopBind { name: global, body: rhs });
-            }
+        Core::App(f, a) => {
+            float_dicts_in(f, locals, in_lam, owner, n, extra, budget);
+            float_dicts_in(a, locals, in_lam, owner, n, extra, budget);
         }
         Core::Lam(x, b) => {
             locals.insert(x.clone());
-            float_dicts_in(b, locals, true, true, owner, n, extra, budget);
+            float_dicts_in(b, locals, true, owner, n, extra, budget);
         }
         Core::Let(bs, body) => {
             let trivial_self = !in_lam && bs.len() == 1 && matches!(&**body, Core::Var(v) if v == &bs[0].0);
@@ -5183,7 +5112,7 @@ fn float_dicts_in(
                 }
                 if bs.is_empty() {
                     *c = take(body);
-                    float_dicts_in(c, locals, in_lam, under_lam, owner, n, extra, budget);
+                    float_dicts_in(c, locals, in_lam, owner, n, extra, budget);
                     return;
                 }
             }
@@ -5191,24 +5120,24 @@ fn float_dicts_in(
                 locals.insert(x.clone());
             }
             for (_, r) in bs.iter_mut() {
-                float_dicts_in(r, locals, in_lam, under_lam, owner, n, extra, budget);
+                float_dicts_in(r, locals, in_lam, owner, n, extra, budget);
             }
-            float_dicts_in(body, locals, in_lam, under_lam, owner, n, extra, budget);
+            float_dicts_in(body, locals, in_lam, owner, n, extra, budget);
         }
         Core::Case(s, b, alts) => {
-            float_dicts_in(s, locals, in_lam, under_lam, owner, n, extra, budget);
+            float_dicts_in(s, locals, in_lam, owner, n, extra, budget);
             locals.insert(b.clone());
             for a in alts {
                 match a {
                     Alt::Con(_, vs, e) => {
                         locals.extend(vs.iter().cloned());
-                        float_dicts_in(e, locals, in_lam, under_lam, owner, n, extra, budget);
+                        float_dicts_in(e, locals, in_lam, owner, n, extra, budget);
                     }
-                    Alt::Lit(_, e) | Alt::Default(e) => float_dicts_in(e, locals, in_lam, under_lam, owner, n, extra, budget),
+                    Alt::Lit(_, e) | Alt::Default(e) => float_dicts_in(e, locals, in_lam, owner, n, extra, budget),
                 }
             }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| float_dicts_in(a, locals, in_lam, under_lam, owner, n, extra, budget)),
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| float_dicts_in(a, locals, in_lam, owner, n, extra, budget)),
     }
 }
 
@@ -18814,65 +18743,6 @@ mod rule_tests {
         assert!(!mentions(&with_lam.body, "M.decode"), "literal lambda arg should inline M.decode");
         assert!(mentions(&with_top.body, "M.decode"), "top-level function arg must not inline >2*limit M.decode");
         assert!(mentions(&with_var.body, "M.decode"), "unknown var arg must not inline M.decode");
-    }
-
-    #[test]
-    fn float_dicts_floats_unlet_closed_dict_app_without_partial_prefix() {
-        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
-        let closed_dict = app(app(v("M.$fOrdPair"), v("M.$fOrdInt")), v("M.$fOrdInt"));
-        let open_dict = app(app(v("M.$fOrdPair"), v("M.$fOrdInt")), v("dLocal"));
-        let mut binds = vec![TopBind {
-            name: "M.use".into(),
-            body: Core::Lam(
-                "dLocal".into(),
-                Box::new(Core::Con(
-                    "Builtin.(,)".into(),
-                    vec![
-                        Core::Case(
-                            Box::new(closed_dict),
-                            "d".into(),
-                            vec![Alt::Con("M.D:Ord".into(), vec!["cmp".into()], v("cmp"))],
-                        ),
-                        open_dict,
-                    ],
-                )),
-            ),
-        }];
-        let mut budget = usize::MAX;
-        float_closed_dicts(&mut binds, 0, &mut budget);
-        assert_eq!(binds.len(), 2, "only the closed $fOrdPair app should float, not the partial prefix: {binds:?}");
-        assert!(binds[1].name.starts_with("M.use%dict0_"));
-        let floated = format!("{:?}", binds[1].body);
-        assert!(floated.contains("M.$fOrdPair"), "{floated}");
-        // The open dict must keep `M.$fOrdPair M.$fOrdInt dLocal` intact (no partial app floated).
-        let main_s = format!("{:?}", binds[0].body);
-        assert!(main_s.contains("M.$fOrdPair") && main_s.contains("dLocal"), "{main_s}");
-    }
-
-    #[test]
-    fn floated_closed_dict_apps_deduplicate_across_functions() {
-        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
-        let closed_dict = || app(app(v("M.$fOrdPair"), v("M.$fOrdInt")), v("M.$fOrdInt"));
-        let mut binds = vec![
-            TopBind {
-                name: "M.use1".into(),
-                body: Core::Lam("x".into(), Box::new(app(app(v("M.ext"), closed_dict()), v("x")))),
-            },
-            TopBind {
-                name: "M.use2".into(),
-                body: Core::Lam("y".into(), Box::new(app(app(v("M.ext"), closed_dict()), v("y")))),
-            },
-            TopBind {
-                name: "Main.main".into(),
-                body: Core::Con("Builtin.(,)".into(), vec![v("M.use1"), v("M.use2")]),
-            },
-        ];
-        simplify_whole_program(&mut binds);
-        let pair_apps = binds
-            .iter()
-            .filter(|b| b.name.contains("%dict") && matches!(b.body, Core::App(..)))
-            .count();
-        assert_eq!(pair_apps, 1, "identical floated closed dict apps should deduplicate to one canonical CAF: {binds:?}");
     }
 
     #[test]
