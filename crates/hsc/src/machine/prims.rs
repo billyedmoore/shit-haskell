@@ -205,6 +205,8 @@ pub enum CPlan {
     Unknown,
     /// A safe call of this C function (other threads run meanwhile).
     Safe(CCall, usize),
+    /// A pre-resolved hot C memory operation (`memcpy`/`memcmp`/`memchr`/`strlen`/etc.).
+    FastOwn(super::prims_ffi::OwnOp),
     /// The runtime's own version of the function.
     Own(CCall),
     /// An address import's address.
@@ -231,6 +233,9 @@ pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
         m.ccall_plans.resize(m.prog.nprims, CPlan::Unknown);
     }
     match m.ccall_plans[id] {
+        CPlan::FastOwn(op) => {
+            return super::prims_ffi::run_fast(op, m).unwrap_or(0);
+        }
         CPlan::Dynamic(c) => {
             return super::prims_ffi::generic_dynamic(m, c.sig, c.ret, c.safe, c.interruptible).unwrap_or(0);
         }
@@ -251,7 +256,10 @@ pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
     }
     // The first call (or an own version that declined): as `run`, recording what ran.
     let name = m.prog.prim_name(id);
-    let Some((sig, ret, sym)) = crate::ccall::parse(name) else { return run(m, name, nargs) };
+    let Some((sig, ret, sym)) = crate::ccall::parse(name) else {
+        m.reserve(1024);
+        return run(m, name, nargs);
+    };
     let c = CCall {
         sig,
         ret,
@@ -269,6 +277,14 @@ pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
             return super::prims_ffi::generic_call(m, f, c.sig, c.ret, true, c.interruptible).unwrap_or(0);
         }
     }
+    let capi_header_ok = crate::ccall::parse_capi(name)
+        .is_none_or(|ca| !ca.value && (ca.header.is_empty() || ca.header == "string.h"));
+    if capi_header_ok {
+        if let Some(op) = super::prims_ffi::OwnOp::from_sym(c.sym) {
+            m.ccall_plans[id] = CPlan::FastOwn(op);
+            return super::prims_ffi::run_fast(op, m).unwrap_or(0);
+        }
+    }
     if let Some(r) = super::prims_ffi::run(m, c.sym, nargs) {
         m.ccall_plans[id] = CPlan::Own(c);
         return r;
@@ -284,6 +300,7 @@ pub fn run_ccall(m: &mut Machine, id: usize, nargs: usize) -> Word {
         m.ccall_plans[id] = CPlan::Generic(c, f as usize);
         return super::prims_ffi::generic(m, f, c.sig, c.ret, c.safe).unwrap_or(0);
     }
+    m.reserve(1024);
     run(m, c.sym, nargs)
 }
 

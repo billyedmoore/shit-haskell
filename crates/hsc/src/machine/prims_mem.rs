@@ -331,7 +331,9 @@ impl MemOp {
                 let Some(n) = int_arg_fast(m, 0) else { return 0 };
                 let n = n.max(0) as usize;
                 m.reserve_object(1 + n, 4);
-                let a = m.alloc_object(1 + n);
+                let init = m.args[1];
+                let may_young = n > 0 && init.wrapping_sub(m.nursery_lo) < m.nursery_len;
+                let a = m.alloc_object(1 + n, may_young);
                 let init = m.args[1];
                 m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
                 for i in 0..n {
@@ -415,7 +417,7 @@ impl MemOp {
                 let n = n.max(0) as usize;
                 let off = off as usize;
                 m.reserve_object(1 + n, 4);
-                let a = m.alloc_object(1 + n);
+                let a = m.alloc_object(1 + n, n > 0);
                 m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
                 let src = heap::untag(m.args[0]);
                 if n > 0 {
@@ -1030,7 +1032,9 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let Some(n) = int_arg(m, 0) else { return Some(0) };
             let n = n.max(0) as usize;
             m.reserve_object(1 + n, 4);
-            let a = m.alloc_object(1 + n);
+            let init = m.args[1];
+            let may_young = n > 0 && init.wrapping_sub(m.nursery_lo) < m.nursery_len;
+            let a = m.alloc_object(1 + n, may_young);
             let init = m.args[1];
             m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
             for i in 0..n {
@@ -1324,7 +1328,7 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let (Some(_), Some(off), Some(n)) = (force_arg(m, 0), int_arg(m, 1), int_arg(m, 2)) else { return Some(0) };
             let n = n.max(0) as usize;
             m.reserve_object(1 + n, 4);
-            let a = m.alloc_object(1 + n);
+            let a = m.alloc_object(1 + n, false);
             m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
             let src = m.args[0];
             for i in 0..n {

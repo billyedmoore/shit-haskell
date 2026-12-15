@@ -523,12 +523,14 @@ impl Machine {
     /// is remembered, as an old object that may be filled with young ones. It does not use up
     /// the room `reserve` made, but counts against the nursery's, so that a program allocating
     /// many soon collects (and the old generation's growth soon makes that a major one).
-    pub fn alloc_object(&mut self, words: usize) -> Word {
+    pub fn alloc_object(&mut self, words: usize, may_hold_young: bool) -> Word {
         if words <= heap::LARGE_WORDS {
             return self.alloc(words);
         }
         let p = self.heap.alloc_large(words, 0);
-        self.remember(p);
+        if may_hold_young {
+            self.remember(p);
+        }
         if alloc_census::on() {
             self.new_large.push(p);
         }
@@ -677,7 +679,22 @@ impl Machine {
         let words = self.heap.nursery_words;
         if !major {
             // The mutator is stopped and the buffer is rebuilt only after collection returns.
-            let remembered = &self.rem_buf[1..self.rem_count()];
+            let rem_end = self.rem_count();
+            let rem_len = if rem_end > 33 {
+                let s = &mut self.rem_buf[1..rem_end];
+                s.sort_unstable();
+                let mut w = 1usize;
+                for r in 1..s.len() {
+                    if s[r] != s[w - 1] {
+                        s[w] = s[r];
+                        w += 1;
+                    }
+                }
+                w
+            } else {
+                rem_end - 1
+            };
+            let remembered = &self.rem_buf[1..1 + rem_len];
             // SAFETY: roots are live, writable slots outside the heap. The write barrier
             // recorded live old objects in the remembered set, and the mutator is stopped.
             let surv = unsafe {
@@ -972,11 +989,11 @@ pub fn stack_roots_codes(sp: Word, top: Word, out: &mut Vec<*mut Word>, codes: O
 /// it moves down by when a return reaches it: moving it far, not by a frame, keeps returns
 /// through it rare (one frame at a time, a stack popped and pushed again between collections
 /// made the program slower).
-const CLEAN_DEPTH: Word = 4096;
+const CLEAN_DEPTH: Word = 512;
 
 /// Pointer slots, at least, that the walk of a stack with no barrier finds for one to be put on
 /// it: on a shallower stack the walk costs little, and the barrier's work would not pay.
-const CLEAN_MIN_SLOTS: usize = 1 << 16;
+const CLEAN_MIN_SLOTS: usize = 1024;
 
 /// Places for the clean-stack barrier, found by `stack_walk`, shallowest first: return-address
 /// slots whose frame above is a body's frame with pointer words, `depth` words or more apart

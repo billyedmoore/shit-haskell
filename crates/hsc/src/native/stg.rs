@@ -147,7 +147,11 @@ pub const RAW_RESULT_PRIMS: &[&str] = &[
     "uncheckedIShiftL#", "uncheckedIShiftRA#", "uncheckedIShiftRL#", "==#", "/=#", "<#", "<=#",
     ">#", ">=#", "plusWord#", "minusWord#", "timesWord#", "and#", "or#", "xor#", "eqWord#",
     "neWord#", "ltWord#", "leWord#", "gtWord#", "geWord#", "uncheckedShiftL#",
-    "uncheckedShiftRL#", "not#", "clz#", "clz64#", "ctz#", "ctz64#", "byteSwap#", "byteSwap64#",
+    "uncheckedShiftRL#", "not#",
+    "clz#", "clz64#", "clz8#", "clz16#", "clz32#",
+    "ctz#", "ctz64#", "ctz8#", "ctz16#", "ctz32#",
+    "popCnt#", "popCnt64#", "popCnt8#", "popCnt16#", "popCnt32#",
+    "byteSwap#", "byteSwap64#", "byteSwap16#", "byteSwap32#",
     "int2Word#", "word2Int#",
     "intToInt8#", "word8ToInt8#", "int8ToInt8#", "narrow8Int#",
     "intToInt16#", "word16ToInt16#", "int16ToInt16#", "narrow16Int#",
@@ -171,12 +175,28 @@ pub fn is_ptr_eq_prim(p: &str) -> bool {
     matches!(p, "reallyUnsafePtrEquality#" | "reallyUnsafePtrEquality" | "unsafePtrEquality#")
 }
 
+/// Primitives taking boxed pointer/array/addr operands (plus optional raw indices) that return an
+/// inline `Int#` result supporting `raw_dest` in codegen. Kept separate from `RAW_RESULT_PRIMS` so
+/// their pointer arguments are never treated as raw and they are never speculated as total.
+fn is_extra_raw_int_prim(p: &str) -> bool {
+    matches!(
+        p,
+        "eqAddr#" | "neAddr#" | "ltAddr#" | "leAddr#" | "gtAddr#" | "geAddr#"
+            | "minusAddr#" | "addr2Int#"
+            | "sizeofByteArray#" | "sizeofMutableByteArray#"
+            | "sizeofArray#" | "sizeofMutableArray#"
+            | "sizeofSmallArray#" | "sizeofSmallMutableArray#"
+            | "compareByteArrays#" | "dataToTag#"
+    )
+}
+
 /// Primitives that can take raw operands in every argument (those, and `tagToEnum#`).
 fn raw_operand_prim(p: &str) -> bool {
     p == "tagToEnum#" || (RAW_RESULT_PRIMS.contains(&p) && !is_ptr_eq_prim(p))
 }
 
-/// Numeric result kind (`NUM_INT` or `NUM_CHAR`) for an inline byte-array or `OffAddr#` element suffix.
+/// Numeric result kind (`NUM_INT`, `NUM_CHAR`, or `NUM_DOUBLE`) for an inline byte-array or
+/// `OffAddr#` element suffix.
 fn bytes_elem_num_kind(rest: &str) -> Option<u8> {
     let elem = if let Some(e) = rest.strip_prefix("Word8ArrayAs").and_then(|r| r.strip_suffix('#')) {
         e
@@ -193,6 +213,7 @@ fn bytes_elem_num_kind(rest: &str) -> Option<u8> {
         "Int" | "Int64" | "Int8" | "Int16" | "Int32"
         | "Word" | "Word64" | "Word8" | "Word16" | "Word32" => NUM_INT,
         "Char" | "WideChar" => NUM_CHAR,
+        "Double" => NUM_DOUBLE,
         _ => return None,
     })
 }
@@ -217,13 +238,36 @@ fn is_bytes_write_prim(p: &str) -> bool {
 fn prim_arg_accepts_raw(p: &str, idx: usize) -> bool {
     raw_operand_prim(p)
         || (p == "plusAddr#" && idx == 1)
+        || (matches!(p, "int2Addr#" | "newByteArray#" | "newArray#" | "newSmallArray#") && idx == 0)
+        || (matches!(
+            p,
+            "indexArray#" | "indexSmallArray#" | "readArray#" | "readSmallArray#"
+                | "writeArray#" | "writeSmallArray#"
+        ) && idx == 1)
+        || (matches!(
+            p,
+            "copyByteArray#" | "copyMutableByteArray#" | "copyMutableByteArrayNonOverlapping#"
+                | "compareByteArrays#"
+        ) && matches!(idx, 1 | 3 | 4))
+        || (matches!(p, "copyByteArrayToAddr#" | "copyMutableByteArrayToAddr#") && matches!(idx, 1 | 3))
+        || (p == "copyAddrToByteArray#" && matches!(idx, 2 | 3))
+        || (p == "setByteArray#" && matches!(idx, 1 | 2 | 3))
         || ((is_bytes_index_prim(p) || bytes_read_kind(p).is_some()) && idx == 1)
         || (is_bytes_write_prim(p) && (idx == 1 || idx == 2))
 }
 
 fn prim_accepts_any_raw(p: &str) -> bool {
     raw_operand_prim(p)
-        || p == "plusAddr#"
+        || matches!(
+            p,
+            "plusAddr#" | "int2Addr#" | "newByteArray#" | "newArray#" | "newSmallArray#"
+                | "indexArray#" | "indexSmallArray#" | "readArray#" | "readSmallArray#"
+                | "writeArray#" | "writeSmallArray#"
+                | "copyByteArray#" | "copyMutableByteArray#" | "copyMutableByteArrayNonOverlapping#"
+                | "compareByteArrays#"
+                | "copyByteArrayToAddr#" | "copyMutableByteArrayToAddr#"
+                | "copyAddrToByteArray#" | "setByteArray#"
+        )
         || is_bytes_index_prim(p)
         || bytes_read_kind(p).is_some()
         || is_bytes_write_prim(p)
@@ -444,7 +488,10 @@ fn is_total_raw_prim(p: &str) -> bool {
             | "==#" | "/=#" | "<#" | "<=#" | ">#" | ">=#"
             | "plusWord#" | "minusWord#" | "timesWord#" | "and#" | "or#" | "xor#" | "not#"
             | "eqWord#" | "neWord#" | "ltWord#" | "leWord#" | "gtWord#" | "geWord#"
-            | "clz#" | "clz64#" | "ctz#" | "ctz64#" | "byteSwap#" | "byteSwap64#"
+            | "clz#" | "clz64#" | "clz8#" | "clz16#" | "clz32#"
+            | "ctz#" | "ctz64#" | "ctz8#" | "ctz16#" | "ctz32#"
+            | "popCnt#" | "popCnt64#" | "popCnt8#" | "popCnt16#" | "popCnt32#"
+            | "byteSwap#" | "byteSwap64#" | "byteSwap16#" | "byteSwap32#"
             | "int2Word#" | "word2Int#"
             | "eqChar#" | "neChar#" | "ltChar#" | "leChar#" | "gtChar#" | "geChar#" | "ord#"
             | "+##" | "-##" | "*##" | "/##" | "==##" | "/=##" | "<##" | "<=##" | ">##" | ">=##"
@@ -1056,7 +1103,7 @@ pub fn raw_prim_result_kind(p: &str) -> Option<u8> {
         "+##" | "-##" | "*##" | "/##" | "sqrtDouble#" | "negateDouble#" | "fabsDouble#" | "int2Double#"
     ) {
         Some(NUM_DOUBLE)
-    } else if RAW_RESULT_PRIMS.contains(&p) {
+    } else if RAW_RESULT_PRIMS.contains(&p) || is_extra_raw_int_prim(p) {
         Some(NUM_INT)
     } else {
         None
@@ -4431,6 +4478,7 @@ impl Lowering {
                     scrut_core.as_ref(),
                     Core::Prim(p, args)
                         if RAW_RESULT_PRIMS.contains(&p.as_str())
+                            || is_extra_raw_int_prim(p)
                             || (is_bytes_index_prim(p)
                                 && args.len() == 2
                                 && (!matches!(args[0], Core::Lit(_))

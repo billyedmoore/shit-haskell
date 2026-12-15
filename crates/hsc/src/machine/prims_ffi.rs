@@ -24,6 +24,34 @@ extern "C" {
     fn dup2(fd: i32, to: i32) -> i32;
     fn __errno_location() -> *mut i32;
     fn poll(fds: *mut PollFd, n: u64, timeout: i32) -> i32;
+    fn memchr(s: *const u8, c: i32, n: usize) -> *mut u8;
+    fn memcmp(s1: *const u8, s2: *const u8, n: usize) -> i32;
+    fn strlen(s: *const u8) -> usize;
+}
+
+/// Pre-resolved hot C memory operations handled directly without string dispatch or `PRIM_SLACK`.
+#[derive(Clone, Copy)]
+pub enum OwnOp {
+    Memcpy,
+    Memmove,
+    Memset,
+    Memcmp,
+    Memchr,
+    Strlen,
+}
+
+impl OwnOp {
+    pub fn from_sym(sym: &str) -> Option<Self> {
+        Some(match sym {
+            "memcpy" => Self::Memcpy,
+            "memmove" => Self::Memmove,
+            "memset" => Self::Memset,
+            "memcmp" => Self::Memcmp,
+            "memchr" => Self::Memchr,
+            "strlen" => Self::Strlen,
+            _ => return None,
+        })
+    }
 }
 
 /// `struct pollfd` for the readiness test.
@@ -126,9 +154,138 @@ fn addr_result(m: &mut Machine, p: *mut u8, candidates: std::ops::Range<usize>) 
     heap::tag_ptr(a, 1)
 }
 
+#[inline(always)]
 fn ret_int(m: &mut Machine, n: i64) -> Word {
+    if m.hp + 48 > m.hplim {
+        m.reserve(8);
+    }
     let v = int_value(m, n);
     state_pair(m, v)
+}
+
+#[inline(always)]
+fn ret_unit(m: &mut Machine) -> Word {
+    if m.hp + 32 > m.hplim {
+        m.reserve(8);
+    }
+    let u = unit(m);
+    state_pair(m, u)
+}
+
+#[inline(always)]
+fn fast_int_arg(m: &mut Machine, k: usize) -> Option<i64> {
+    let v = force_fast(m, k)?;
+    let v = unbox(m, v)?;
+    Some(m.heap_get(v, 1) as i64)
+}
+
+#[inline(always)]
+fn fast_addr_arg(m: &mut Machine, k: usize) -> Option<(Word, i64)> {
+    let v = force_fast(m, k)?;
+    let v = unbox(m, v)?;
+    let knd = heap::kind_of(m.heap_get(v, 0));
+    if knd == kind::BYTES {
+        return Some((v, 0));
+    }
+    if knd != kind::ADDR {
+        return Some((0, 0));
+    }
+    Some((m.heap_get(v, 1), m.heap_get(v, 2) as i64))
+}
+
+#[inline(always)]
+fn alloc_addr_pair(m: &mut Machine, base: Word, off: i64) -> Word {
+    let a = m.alloc(3);
+    m.heap_set(a, heap::header(kind::ADDR, 2, 0));
+    m.heap_set(a + 8, base);
+    m.heap_set(a + 16, off as Word);
+    state_pair(m, heap::tag_ptr(a, 1))
+}
+
+/// Fast path for hot C memory calls (`memcpy`/`memmove`/`memset`/`memcmp`/`memchr`/`strlen`).
+pub fn run_fast(op: OwnOp, m: &mut Machine) -> Option<Word> {
+    Some(match op {
+        OwnOp::Memcpy | OwnOp::Memmove => {
+            let _ = fast_addr_arg(m, 0)?;
+            let _ = fast_addr_arg(m, 1)?;
+            let n = fast_int_arg(m, 2)?.max(0) as usize;
+            if m.hp + 64 > m.hplim {
+                m.reserve(8);
+            }
+            let (db, doff) = fast_addr_arg(m, 0)?;
+            let (sb, soff) = fast_addr_arg(m, 1)?;
+            if n > 0 {
+                // SAFETY: caller passes valid buffers of at least `n` bytes; `copy` handles overlap.
+                unsafe { std::ptr::copy(raw(sb, soff), raw(db, doff), n) };
+            }
+            alloc_addr_pair(m, db, doff)
+        }
+        OwnOp::Memset => {
+            let _ = fast_addr_arg(m, 0)?;
+            let c = fast_int_arg(m, 1)? as u8;
+            let n = fast_int_arg(m, 2)?.max(0) as usize;
+            if m.hp + 64 > m.hplim {
+                m.reserve(8);
+            }
+            let (db, doff) = fast_addr_arg(m, 0)?;
+            if n > 0 {
+                // SAFETY: caller passes a valid buffer of at least `n` bytes.
+                unsafe { std::ptr::write_bytes(raw(db, doff), c, n) };
+            }
+            alloc_addr_pair(m, db, doff)
+        }
+        OwnOp::Memcmp => {
+            let _ = fast_addr_arg(m, 0)?;
+            let _ = fast_addr_arg(m, 1)?;
+            let n = fast_int_arg(m, 2)?.max(0) as usize;
+            let r = if n == 0 {
+                0i64
+            } else {
+                let (ab, ao) = fast_addr_arg(m, 0)?;
+                let (bb, bo) = fast_addr_arg(m, 1)?;
+                // SAFETY: caller passes valid buffers of at least `n` bytes; no GC during call.
+                unsafe { memcmp(raw(ab, ao), raw(bb, bo), n) as i64 }
+            };
+            ret_int(m, r)
+        }
+        OwnOp::Memchr => {
+            let _ = fast_addr_arg(m, 0)?;
+            let c = fast_int_arg(m, 1)? as u8;
+            let n = fast_int_arg(m, 2)?.max(0) as usize;
+            if m.hp + 64 > m.hplim {
+                m.reserve(8);
+            }
+            let (ab, ao) = fast_addr_arg(m, 0)?;
+            let p = raw(ab, ao);
+            if n == 0 || p.is_null() {
+                alloc_addr_pair(m, 0, 0)
+            } else {
+                // SAFETY: caller passes a valid buffer of at least `n` bytes.
+                let found = unsafe { memchr(p, c as i32, n) };
+                if found.is_null() {
+                    alloc_addr_pair(m, 0, 0)
+                } else {
+                    let ab_raw = heap::untag(ab);
+                    if ab_raw != 0 {
+                        alloc_addr_pair(m, ab, found as i64 - (ab_raw as i64 + 8))
+                    } else {
+                        alloc_addr_pair(m, 0, found as i64)
+                    }
+                }
+            }
+        }
+        OwnOp::Strlen => {
+            let (b, off) = fast_addr_arg(m, 0)?;
+            let p = raw(b, off);
+            let n = if p.is_null() {
+                0i64
+            } else {
+                // SAFETY: C string is NUL-terminated within its buffer.
+                unsafe { strlen(p) as i64 }
+            };
+            ret_int(m, n)
+        }
+    })
 }
 
 /// A C function called by its address with the arguments of a foreign import (see `crate::ccall`).
@@ -217,8 +374,18 @@ fn generic_call_at(
         m.exc = m.error_value("FFI call exceeds maximum supported argument count");
         return Some(0);
     }
-    for (k, class) in sig.bytes().enumerate() {
+    // Pass 1: force and unbox every argument before extracting raw pointers so a GC triggered by
+    // forcing a later thunk (or reserving output space for an unsafe call) cannot relocate an
+    // unpinned `ByteArray#` whose raw pointer was already staged.
+    for k in 0..nargs {
         let v = force_fast(m, arg_offset + k)?;
+        unbox(m, v)?;
+    }
+    if !safe && m.hp + 128 > m.hplim {
+        m.reserve(16);
+    }
+    for (k, class) in sig.bytes().enumerate() {
+        let v = m.args[arg_offset + k];
         let w = c_word(m, v, class as char)?;
         match class {
             b'd' | b'f' => {
@@ -252,11 +419,13 @@ fn generic_call_at(
         if super::conc::check(m) {
             return Some(0);
         }
+        if m.hp + 128 > m.hplim {
+            m.reserve(16);
+        }
         a
     } else {
         unsafe { crate::ccall::call_args(f, ints, floats, stack, ret) }
     };
-    m.reserve(16);
     let value = match (answer, ret) {
         (_, 'v') => unit(m),
         (crate::ccall::Answer::Double(d), _) => super::prims_num::double_value(m, d),
@@ -279,18 +448,19 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         }
         "write" => {
             let fd = int_arg(m, 0)? as i32;
-            let (b, off) = addr_arg(m, 1)?;
+            let _ = addr_arg(m, 1)?;
             let n = int_arg(m, 2)?.max(0) as usize;
-            let (b2, off2) = (b, off);
+            let (b, off) = addr_arg(m, 1)?;
             // SAFETY: the buffer is a live byte array; no collection happens during the call.
-            let r = unsafe { write(fd, raw(b2, off2), n) };
+            let r = unsafe { write(fd, raw(b, off), n) };
             let v = if r < 0 { -1 } else { r as i64 };
             ret_int(m, v)
         }
         "read" => {
             let fd = int_arg(m, 0)? as i32;
-            let (b, off) = addr_arg(m, 1)?;
+            let _ = addr_arg(m, 1)?;
             let n = int_arg(m, 2)?.max(0) as usize;
+            let (b, off) = addr_arg(m, 1)?;
             // SAFETY: as for write.
             let r = unsafe { read(fd, raw(b, off), n) };
             let v = if r < 0 { -1 } else { r as i64 };
@@ -301,8 +471,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let (ctx, co) = addr_arg(m, 0)?;
             // SAFETY: the context is a live byte array of the RTS's size, and no collection runs here.
             crate::interp::md5::init(unsafe { std::slice::from_raw_parts_mut(raw(ctx, co), crate::interp::md5::CONTEXT_SIZE) });
-            let u = unit(m);
-            state_pair(m, u)
+            ret_unit(m)
         }
         "__hsbase_MD5Update" => {
             // Both arguments are forced first: forcing may collect, so the addresses are read after.
@@ -319,8 +488,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
                 )
             };
             crate::interp::md5::update(c, d);
-            let u = unit(m);
-            state_pair(m, u)
+            ret_unit(m)
         }
         "__hsbase_MD5Final" => {
             let _ = addr_arg(m, 0)?;
@@ -333,8 +501,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
                 let d = crate::interp::md5::finish(c);
                 std::slice::from_raw_parts_mut(raw(digest, doff), 16).copy_from_slice(&d);
             }
-            let u = unit(m);
-            state_pair(m, u)
+            ret_unit(m)
         }
         "fdReady" => {
             // The RTS's readiness test: a write is always ready here; a read waits up to msecs.
@@ -393,17 +560,17 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         "performGC" | "performMajorGC" | "performBlockingMajorGC" => {
             m.force_major = true;
             m.collect(0);
-            let u = unit(m);
-            state_pair(m, u)
+            ret_unit(m)
         }
         "getppid" => {
             // SAFETY: no arguments.
             ret_int(m, unsafe { getppid() } as i64)
         }
         "open" | "__hscore_open" => {
-            let (b, off) = addr_arg(m, 0)?;
+            let _ = addr_arg(m, 0)?;
             let flags = int_arg(m, 1)? as i32;
             let mode = int_arg(m, 2)? as u32;
+            let (b, off) = addr_arg(m, 0)?;
             let mut bytes: Vec<u8> = Vec::new();
             let mut p = raw(b, off);
             if !p.is_null() {
@@ -421,9 +588,11 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             ret_int(m, if fd < 0 { -1 } else { fd as i64 })
         }
         "readlink" => {
+            let _ = addr_arg(m, 0)?;
+            let _ = addr_arg(m, 1)?;
+            let n = int_arg(m, 2)?.max(0) as usize;
             let (pb, poff) = addr_arg(m, 0)?;
             let (bb, boff) = addr_arg(m, 1)?;
-            let n = int_arg(m, 2)?.max(0) as usize;
             // SAFETY: the path is NUL-terminated within its array; the buffer holds `n` bytes.
             let r = unsafe { readlink(raw(pb, poff), raw(bb, boff), n) };
             ret_int(m, if r < 0 { -1 } else { r as i64 })
@@ -450,8 +619,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let e = int_arg(m, 0)? as i32;
             // SAFETY: __errno_location returns this thread's errno cell.
             unsafe { *__errno_location() = e };
-            let u = unit(m);
-            state_pair(m, u)
+            ret_unit(m)
         }
         // Constants of the C headers (Linux values).
         "__hscore_o_rdonly" => ret_int(m, 0),
@@ -480,60 +648,15 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             ret_int(m, crate::filelock::unlock_file(fd))
         }
         "rtsSupportsBoundThreads" | "rts_isThreaded" => ret_int(m, 0),
-        "memcpy" | "memmove" => {
-            let (db, doff) = addr_arg(m, 0)?;
-            let (sb, soff) = addr_arg(m, 1)?;
-            let n = int_arg(m, 2)?.max(0) as usize;
-            let (d, s) = (raw(db, doff), raw(sb, soff));
-            // SAFETY: the library passes valid buffers of at least `n` bytes; `copy` allows overlap.
-            unsafe { std::ptr::copy(s, d, n) };
-            m.reserve(8);
-            let r = addr_result(m, d, 0..1);
-            state_pair(m, r)
-        }
-        "memset" => {
-            let (db, doff) = addr_arg(m, 0)?;
-            let c = int_arg(m, 1)? as u8;
-            let n = int_arg(m, 2)?.max(0) as usize;
-            let d = raw(db, doff);
-            // SAFETY: as above.
-            unsafe { std::ptr::write_bytes(d, c, n) };
-            m.reserve(8);
-            let r = addr_result(m, d, 0..1);
-            state_pair(m, r)
-        }
-        "memcmp" => {
-            let (ab, ao) = addr_arg(m, 0)?;
-            let (bb, bo) = addr_arg(m, 1)?;
-            let n = int_arg(m, 2)?.max(0) as usize;
-            // SAFETY: as above.
-            let (x, y) = unsafe { (std::slice::from_raw_parts(raw(ab, ao), n), std::slice::from_raw_parts(raw(bb, bo), n)) };
-            let r = match x.cmp(y) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            };
-            ret_int(m, r)
-        }
-        "memchr" => {
-            let (ab, ao) = addr_arg(m, 0)?;
-            let c = int_arg(m, 1)? as u8;
-            let n = int_arg(m, 2)?.max(0) as usize;
-            let p = raw(ab, ao);
-            // SAFETY: as above.
-            let found = unsafe { std::slice::from_raw_parts(p, n) }.iter().position(|&b| b == c);
-            m.reserve(8);
-            let r = match found {
-                // SAFETY: the position is inside the buffer.
-                Some(i) => addr_result(m, unsafe { p.add(i) }, 0..1),
-                None => addr_result(m, std::ptr::null_mut(), 0..0),
-            };
-            state_pair(m, r)
-        }
+        "memcpy" | "memmove" => return run_fast(OwnOp::Memmove, m),
+        "memset" => return run_fast(OwnOp::Memset, m),
+        "memcmp" => return run_fast(OwnOp::Memcmp, m),
+        "memchr" => return run_fast(OwnOp::Memchr, m),
         "base_strerror_r" => {
             let e = int_arg(m, 0)? as i32;
-            let (b, off) = addr_arg(m, 1)?;
+            let _ = addr_arg(m, 1)?;
             let len = int_arg(m, 2)?.max(0) as usize;
+            let (b, off) = addr_arg(m, 1)?;
             let text = strerror(e);
             let n = text.len().min(len.saturating_sub(1));
             // SAFETY: the buffer holds `len` bytes (allocaBytes in the library).
@@ -572,24 +695,9 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             ret_int(m, n)
         }
         "rts_setMainThread" | "rts_enableThreadAllocationLimit" | "rts_disableThreadAllocationLimit" => {
-            let u = unit(m);
-            state_pair(m, u)
+            ret_unit(m)
         }
-        "strlen" => {
-            let (b, off) = addr_arg(m, 0)?;
-            let mut n = 0i64;
-            let mut p = raw(b, off);
-            if !p.is_null() {
-                // SAFETY: a C string is NUL-terminated within its array.
-                unsafe {
-                    while *p != 0 {
-                        n += 1;
-                        p = p.add(1);
-                    }
-                }
-            }
-            ret_int(m, n)
-        }
+        "strlen" => return run_fast(OwnOp::Strlen, m),
         // stat, fstat and lstat are the real C functions (the RTS shim's), which set errno.
         "__hscore_st_dev" | "__hscore_st_ino" | "__hscore_st_mode" | "__hscore_st_size" | "__hscore_st_mtime" => {
             let (b, off) = addr_arg(m, 0)?;
@@ -639,14 +747,15 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             ret_int(m, r as i64)
         }
         "errorBelch2" => {
+            let _ = addr_arg(m, 0)?;
+            let _ = addr_arg(m, 1)?;
             let (fb, fo) = addr_arg(m, 0)?;
             let (mb, mo) = addr_arg(m, 1)?;
             let fmt = c_string(raw(fb, fo));
             let msg = c_string(raw(mb, mo));
             let prog = m.prog_name().to_owned();
             eprintln!("{}: {}", prog, fmt.replacen("%s", &msg, 1));
-            let u = unit(m);
-            state_pair(m, u)
+            ret_unit(m)
         }
         "shutdownHaskellAndExit" | "shutdownHaskellAndSignal" => {
             let code = int_arg(m, 0)? as i32;
@@ -663,8 +772,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
                     *s = 0;
                 }
             }
-            let u = unit(m);
-            state_pair(m, u)
+            ret_unit(m)
         }
         _ if name.starts_with("getOrSet") => {
             // The argument is a `Ptr`; the slot keeps and answers the raw address object, which the
@@ -679,7 +787,7 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             } else {
                 stored
             };
-            state_pair(m, result)
+            super::prims_mem::state_pair_rooted(m, result)
         }
         _ => return None,
     };
