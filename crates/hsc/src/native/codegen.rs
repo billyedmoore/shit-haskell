@@ -1050,6 +1050,14 @@ impl Gen {
         });
     }
 
+    /// Fast tag-only WHNF check for statically-typed primop operands (`INT`, `CHAR`, `DOUBLE`,
+    /// `REF`, `ARRAY`, `BYTES`, `ADDR`): tag `0` (THUNK/IND/null) jumps to `eval_lbl`; non-zero
+    /// tag falls straight through with zero memory loads (1 macro-fused uop on x86-64).
+    fn emit_whnf_tag_check(&mut self, reg: &str, eval_lbl: &str) {
+        let _ = writeln!(self.out, "    testb $7, {}", byte_reg(reg));
+        let _ = writeln!(self.out, "    jz {eval_lbl}");
+    }
+
     /// Checks that `reg` holds a tag-1 WHNF cell of `in_kind`, preserving `reg` unchanged.
     /// Uses `%rdx` when `reg == "%rax"` and `%rax` otherwise (never clobbers `%rcx` or cache regs).
     /// Jumps to `eval_lbl` if `(reg & 7) != 1`, and to `slow_lbl` if tag is 1 but kind != `in_kind`.
@@ -3604,11 +3612,8 @@ impl Gen {
         };
         let full_lbl = self.label("full");
         if reg_ptrs {
-            self.emit("leaq -1(%rsi), %rax");
-            self.emit("testb $7, %al");
-            let _ = writeln!(self.out, "    jnz {full_lbl}");
-            let _ = writeln!(self.out, "    cmpb ${CHAR}, (%rax)");
-            let _ = writeln!(self.out, "    jne {full_lbl}");
+            self.emit("testb $7, %sil");
+            let _ = writeln!(self.out, "    jz {full_lbl}");
             self.emit("movq 7(%rsi), %rcx");
             if *bound == 0 {
                 self.emit("testq %rcx, %rcx");
@@ -3620,12 +3625,9 @@ impl Gen {
             self.emit("movq %rcx, %rsi");
         } else {
             self.emit("movq 0(%rbp), %rax");
-            self.emit("subq $1, %rax");
             self.emit("testb $7, %al");
-            let _ = writeln!(self.out, "    jnz {full_lbl}");
-            let _ = writeln!(self.out, "    cmpb ${CHAR}, (%rax)");
-            let _ = writeln!(self.out, "    jne {full_lbl}");
-            self.emit("movq 8(%rax), %rsi");
+            let _ = writeln!(self.out, "    jz {full_lbl}");
+            self.emit("movq 7(%rax), %rsi");
             if *bound == 0 {
                 self.emit("testq %rsi, %rsi");
             } else {
@@ -3690,7 +3692,7 @@ impl Gen {
         }
         let (con_name, leaf) = found?;
         let con_id = self.con_id_imm(con_name);
-        let con_tag = self.con_tag(con_name);
+        let (con_tag, con_total) = self.con_tag_info(con_name);
         let unique_tag = self.con_tag_is_unique(con_name);
         let full_lbl = self.label("full");
         let fast_lbl = self.label("fast");
@@ -3718,7 +3720,12 @@ impl Gen {
             self.emit("testb $7, %r14b");
             let _ = writeln!(self.out, "    jz {eval_lbl}");
             self.put_label(&ready_lbl);
-            if unique_tag {
+            if con_total == 1 {
+                let _ = writeln!(self.out, "    jmp {fast_lbl}");
+            } else if con_total == 2 {
+                let _ = writeln!(self.out, "    testb ${con_tag}, %r14b");
+                let _ = writeln!(self.out, "    jnz {fast_lbl}");
+            } else if unique_tag {
                 self.emit("movl %r14d, %eax");
                 self.emit("andl $7, %eax");
                 let _ = writeln!(self.out, "    cmpl ${con_tag}, %eax");
@@ -3727,8 +3734,6 @@ impl Gen {
                 let _ = writeln!(self.out, "    leaq -{con_tag}(%r14), %rax");
                 self.emit("testb $7, %al");
                 let _ = writeln!(self.out, "    jnz {full_lbl}");
-                let _ = writeln!(self.out, "    cmpb ${CON}, (%rax)");
-                let _ = writeln!(self.out, "    jne {full_lbl}");
                 let _ = writeln!(self.out, "    cmpl ${con_id}, 4(%rax)");
                 let _ = writeln!(self.out, "    je {fast_lbl}");
             }
@@ -3794,7 +3799,11 @@ impl Gen {
         }
         if reg_ptrs {
             let arg_reg = CACHE_REGS[c.raw_args.len() + (*k - 1) as usize];
-            if unique_tag {
+            if con_total <= 2 {
+                // Tag 0 (THUNK/IND) has bits 0 and 1 clear, so `testb $con_tag` is sound before eval.
+                let _ = writeln!(self.out, "    testb ${con_tag}, {}", byte_reg(arg_reg));
+                let _ = writeln!(self.out, "    jnz {fast_lbl}");
+            } else if unique_tag {
                 let _ = writeln!(self.out, "    movl {}, %eax", low32(arg_reg));
                 self.emit("andl $7, %eax");
                 let _ = writeln!(self.out, "    cmpl ${con_tag}, %eax");
@@ -3803,15 +3812,16 @@ impl Gen {
                 let _ = writeln!(self.out, "    leaq -{con_tag}({arg_reg}), %rax");
                 self.emit("testb $7, %al");
                 let _ = writeln!(self.out, "    jnz {full_lbl}");
-                let _ = writeln!(self.out, "    cmpb ${CON}, (%rax)");
-                let _ = writeln!(self.out, "    jne {full_lbl}");
                 let _ = writeln!(self.out, "    cmpl ${con_id}, 4(%rax)");
                 let _ = writeln!(self.out, "    je {fast_lbl}");
             }
         } else {
             let arg_off = 8 * (*k - 1) as i64;
             let _ = writeln!(self.out, "    movq {arg_off}(%rbp), %rax");
-            if unique_tag {
+            if con_total <= 2 {
+                let _ = writeln!(self.out, "    testb ${con_tag}, %al");
+                let _ = writeln!(self.out, "    jnz {fast_lbl}");
+            } else if unique_tag {
                 self.emit("andl $7, %eax");
                 let _ = writeln!(self.out, "    cmpl ${con_tag}, %eax");
                 let _ = writeln!(self.out, "    je {fast_lbl}");
@@ -3819,8 +3829,6 @@ impl Gen {
                 let _ = writeln!(self.out, "    subq ${con_tag}, %rax");
                 self.emit("testb $7, %al");
                 let _ = writeln!(self.out, "    jnz {full_lbl}");
-                let _ = writeln!(self.out, "    cmpb ${CON}, (%rax)");
-                let _ = writeln!(self.out, "    jne {full_lbl}");
                 let _ = writeln!(self.out, "    cmpl ${con_id}, 4(%rax)");
                 let _ = writeln!(self.out, "    je {fast_lbl}");
             }
@@ -4439,17 +4447,14 @@ impl Gen {
                     }
                 }
             }
-            for &(slot, kind) in &hoisted {
+            for &(slot, _kind) in &hoisted {
                 let pre_eval = self.label("pre_eval");
                 let pre_ok = self.label("pre_ok");
                 let pre_k = self.label("pre_k");
                 let off = f.off(slot);
                 let _ = writeln!(self.out, "    movq {off}(%rbp), %rax");
-                self.emit("subq $1, %rax");
                 self.emit("testb $7, %al");
-                let _ = writeln!(self.out, "    jnz {pre_eval}");
-                let _ = writeln!(self.out, "    cmpb ${kind}, (%rax)");
-                let _ = writeln!(self.out, "    jne {pre_eval}");
+                let _ = writeln!(self.out, "    jz {pre_eval}");
                 self.put_label(&pre_ok);
                 let raw_args = &c.raw_args;
                 let nslots = c.nslots;
@@ -6872,7 +6877,7 @@ impl Gen {
                         self.load(a, p, "%rcx");
                         "%rcx"
                     };
-                    self.emit_tag1_kind_check(ptr_reg, in_kind, &eval_lbl, &slow);
+                    self.emit_whnf_tag_check(ptr_reg, &eval_lbl);
                     self.put_label(&got_lbl);
                     let _ = writeln!(self.out, "    movq 7({ptr_reg}), %rcx");
                     self.emit_cold_eval_operand(
@@ -6943,7 +6948,7 @@ impl Gen {
                     };
                     let eval_lbl = self.label("opev");
                     let got_lbl = self.label("opgot");
-                    self.emit_tag1_kind_check(ptr_reg, in_kind, &eval_lbl, &slow);
+                    self.emit_whnf_tag_check(ptr_reg, &eval_lbl);
                     self.put_label(&got_lbl);
                     self.emit_cold_eval_operand(
                         &eval_lbl,
@@ -8482,7 +8487,7 @@ impl Gen {
                                             let skip_state = slots[0] == UNUSED_SLOT
                                                 || self.state_slot_unused(slots[0], body, mv_ref_slot.map(|s| (s, REF)), p);
                                             self.load(&args[0], p, "%rax");
-                                            self.emit_tag1_kind_check("%rax", REF, &slow, &slow);
+                                            self.emit_whnf_tag_check("%rax", &slow);
                                             if !skip_state {
                                                 let _ = writeln!(self.out, "    movq $0, {}(%rbp)", p.slot_off(slots[0]));
                                             }
@@ -8577,7 +8582,7 @@ impl Gen {
                                             _ => None,
                                         };
                                         self.load(&args[0], p, "%rax");
-                                        self.emit_tag1_kind_check("%rax", REF, &slow, &slow);
+                                        self.emit_whnf_tag_check("%rax", &slow);
                                         self.load(&args[1], p, "%rcx");
                                         self.emit("movq %rcx, 7(%rax)");
                                         self.write_barrier("%rax", "%rcx");
@@ -8782,13 +8787,17 @@ impl Gen {
                                                 if !arr_known {
                                                     let sl = slow.as_ref().unwrap();
                                                     self.load(&args[0], p, "%rax");
-                                                    self.emit_tag1_kind_check("%rax", base_kind, sl, sl);
+                                                    if base_kind == ADDR {
+                                                        self.emit_tag1_kind_check("%rax", ADDR, sl, sl);
+                                                    } else {
+                                                        self.emit_whnf_tag_check("%rax", sl);
+                                                    }
                                                     rax_has_arr = true;
                                                 }
                                                 if !idx_known {
                                                     let sl = slow.as_ref().unwrap();
                                                     self.load(&args[1], p, "%rax");
-                                                    self.emit_tag1_kind_check("%rax", INT, sl, sl);
+                                                    self.emit_whnf_tag_check("%rax", sl);
                                                     rax_has_arr = false;
                                                 }
                                                 let skip_state = slots[0] == UNUSED_SLOT
@@ -9121,19 +9130,23 @@ impl Gen {
                                             if !arr_known {
                                                 let sl = slow.as_ref().unwrap();
                                                 self.load(&args[0], p, "%rax");
-                                                self.emit_tag1_kind_check("%rax", base_kind, sl, sl);
+                                                if base_kind == ADDR {
+                                                    self.emit_tag1_kind_check("%rax", ADDR, sl, sl);
+                                                } else {
+                                                    self.emit_whnf_tag_check("%rax", sl);
+                                                }
                                                 rax_has_arr = true;
                                             }
                                             if !idx_known {
                                                 let sl = slow.as_ref().unwrap();
                                                 self.load(&args[1], p, "%rax");
-                                                self.emit_tag1_kind_check("%rax", INT, sl, sl);
+                                                self.emit_whnf_tag_check("%rax", sl);
                                                 rax_has_arr = false;
                                             }
                                             if !val_known {
                                                 let sl = slow.as_ref().unwrap();
                                                 self.load(&args[2], p, "%rax");
-                                                self.emit_tag1_kind_check("%rax", val_kind, sl, sl);
+                                                self.emit_whnf_tag_check("%rax", sl);
                                                 rax_has_arr = false;
                                             }
                                             let idx_str = match &args[1] {
@@ -9866,8 +9879,6 @@ impl Gen {
         if all_int || all_char {
             let has_def = end < alts.len();
             let def_lbl = if has_def { labels[end].clone() } else { self.label("fail") };
-            let kind = if all_char { CHAR } else { INT };
-            self.emit_tag1_kind_check("%r14", kind, &def_lbl, &def_lbl);
             if all_char {
                 self.emit("movl 7(%r14), %eax");
             } else {
@@ -10116,41 +10127,68 @@ impl Gen {
             }
         } else if let [SAlt::Con(name, _, _)] = alts {
             // Single-constructor match: invert to `jne fail` (cold) so alt 0 falls straight through.
-            let fl = self.label("fail");
-            if self.con_tag_is_unique(name) {
-                let tag = self.con_tag(name);
-                self.emit("movl %r14d, %eax");
-                self.emit("andl $7, %eax");
-                let _ = writeln!(self.out, "    cmpl ${tag}, %eax");
-            } else {
-                self.emit("andq $-8, %r14");
-                r14_untagged = true;
-                let id = self.con_id_imm(name);
-                let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
-            }
-            let _ = writeln!(self.out, "    jne {fl}");
-            fail_lbl = Some(fl);
-            fallthrough_idx = Some(0);
-        } else if let [SAlt::Con(name, _, b0), SAlt::Default(b1)] = alts {
-            if self.con_tag_is_unique(name) {
-                let tag = self.con_tag(name);
-                self.emit("movl %r14d, %eax");
-                self.emit("andl $7, %eax");
-                let _ = writeln!(self.out, "    cmpl ${tag}, %eax");
-            } else {
-                self.emit("andq $-8, %r14");
-                r14_untagged = true;
-                let id = self.con_id_imm(name);
-                let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
-            }
-            if fast_body.is_none() && self.is_cold_error(b0) && !self.is_cold_error(b1) {
-                // Alt 0 is a cold error: branch to it so the hot default falls straight through.
-                let _ = writeln!(self.out, "    je {}", labels[0]);
-                fallthrough_idx = Some(1);
-            } else {
-                // Con + Default: invert to `jne default` so alt 0 falls straight through.
-                let _ = writeln!(self.out, "    jne {}", labels[1]);
+            let (tag, total) = self.con_tag_info(name);
+            if total == 1 {
+                // Only constructor of a 1-con ADT (`(,)`, `I#`, `State`, etc.): zero tag check.
                 fallthrough_idx = Some(0);
+            } else {
+                let fl = self.label("fail");
+                if total == 2 {
+                    let _ = writeln!(self.out, "    testb ${tag}, %r14b");
+                    let _ = writeln!(self.out, "    jz {fl}");
+                } else if self.con_tag_is_unique(name) {
+                    self.emit("movl %r14d, %eax");
+                    self.emit("andl $7, %eax");
+                    let _ = writeln!(self.out, "    cmpl ${tag}, %eax");
+                    let _ = writeln!(self.out, "    jne {fl}");
+                } else {
+                    self.emit("andq $-8, %r14");
+                    r14_untagged = true;
+                    let id = self.con_id_imm(name);
+                    let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
+                    let _ = writeln!(self.out, "    jne {fl}");
+                }
+                fail_lbl = Some(fl);
+                fallthrough_idx = Some(0);
+            }
+        } else if let [SAlt::Con(name, _, b0), SAlt::Default(b1)] = alts {
+            let (tag, total) = self.con_tag_info(name);
+            if total == 1 {
+                // Only constructor of a 1-con ADT: default is unreachable.
+                fallthrough_idx = Some(0);
+                skipped_alts.insert(1);
+            } else {
+                let cold_b0 = fast_body.is_none() && self.is_cold_error(b0) && !self.is_cold_error(b1);
+                if total == 2 {
+                    let _ = writeln!(self.out, "    testb ${tag}, %r14b");
+                    if cold_b0 {
+                        let _ = writeln!(self.out, "    jnz {}", labels[0]);
+                        fallthrough_idx = Some(1);
+                    } else {
+                        let _ = writeln!(self.out, "    jz {}", labels[1]);
+                        fallthrough_idx = Some(0);
+                    }
+                } else {
+                    if self.con_tag_is_unique(name) {
+                        self.emit("movl %r14d, %eax");
+                        self.emit("andl $7, %eax");
+                        let _ = writeln!(self.out, "    cmpl ${tag}, %eax");
+                    } else {
+                        self.emit("andq $-8, %r14");
+                        r14_untagged = true;
+                        let id = self.con_id_imm(name);
+                        let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
+                    }
+                    if cold_b0 {
+                        // Alt 0 is a cold error: branch to it so the hot default falls straight through.
+                        let _ = writeln!(self.out, "    je {}", labels[0]);
+                        fallthrough_idx = Some(1);
+                    } else {
+                        // Con + Default: invert to `jne default` so alt 0 falls straight through.
+                        let _ = writeln!(self.out, "    jne {}", labels[1]);
+                        fallthrough_idx = Some(0);
+                    }
+                }
             }
         } else if let Some((n0, s0, b0, n1, s1, b1)) = match alts {
             [SAlt::Con(n0, s0, b0), SAlt::Con(n1, s1, b1)] => Some((n0, s0, b0, n1, s1, b1)),
@@ -10173,54 +10211,75 @@ impl Gen {
                 };
                 let other_idx = 1 - hot_idx;
                 let (hot_name, other_name) = if hot_idx == 0 { (n0, n1) } else { (n1, n0) };
-                let chk_other = self.label("conchk");
-                let fail_target = if alts.len() == 3 {
-                    labels[2].clone()
-                } else {
-                    let fl = self.label("fail");
-                    fail_lbl = Some(fl.clone());
-                    fl
-                };
-                if self.con_tag_is_unique(hot_name) && self.con_tag_is_unique(other_name) {
-                    let hot_tag = self.con_tag(hot_name);
-                    let other_tag = self.con_tag(other_name);
-                    self.emit("movl %r14d, %eax");
-                    self.emit("andl $7, %eax");
-                    let _ = writeln!(self.out, "    cmpl ${hot_tag}, %eax");
-                    let _ = writeln!(self.out, "    jne {chk_other}");
+                let (hot_tag, hot_total) = self.con_tag_info(hot_name);
+                let (other_tag, other_total) = self.con_tag_info(other_name);
+                if hot_total == 2 && other_total == 2 && hot_tag != other_tag {
+                    // Exhaustive 2-con ADT (`[]`/`:`, `Bool`, `Maybe`, `Either`): 1 macro-fused uop, no other guard!
+                    let _ = writeln!(self.out, "    testb ${hot_tag}, %r14b");
+                    let _ = writeln!(self.out, "    jz {}", labels[other_idx]);
                     fallthrough_idx = Some(hot_idx);
-                    other_con_guard = Some((other_idx, chk_other, ConGuard::Tag(other_tag), fail_target));
+                    if alts.len() == 3 {
+                        skipped_alts.insert(2);
+                    }
                 } else {
-                    self.emit("andq $-8, %r14");
-                    r14_untagged = true;
-                    let hot_id = self.con_id_imm(hot_name);
-                    let other_id = self.con_id_imm(other_name);
-                    let _ = writeln!(self.out, "    cmpl ${hot_id}, 4(%r14)");
-                    let _ = writeln!(self.out, "    jne {chk_other}");
-                    fallthrough_idx = Some(hot_idx);
-                    other_con_guard = Some((other_idx, chk_other, ConGuard::Id(other_id), fail_target));
+                    let chk_other = self.label("conchk");
+                    let fail_target = if alts.len() == 3 {
+                        labels[2].clone()
+                    } else {
+                        let fl = self.label("fail");
+                        fail_lbl = Some(fl.clone());
+                        fl
+                    };
+                    if self.con_tag_is_unique(hot_name) && self.con_tag_is_unique(other_name) {
+                        self.emit("movl %r14d, %eax");
+                        self.emit("andl $7, %eax");
+                        let _ = writeln!(self.out, "    cmpl ${hot_tag}, %eax");
+                        let _ = writeln!(self.out, "    jne {chk_other}");
+                        fallthrough_idx = Some(hot_idx);
+                        other_con_guard = Some((other_idx, chk_other, ConGuard::Tag(other_tag), fail_target));
+                    } else {
+                        self.emit("andq $-8, %r14");
+                        r14_untagged = true;
+                        let hot_id = self.con_id_imm(hot_name);
+                        let other_id = self.con_id_imm(other_name);
+                        let _ = writeln!(self.out, "    cmpl ${hot_id}, 4(%r14)");
+                        let _ = writeln!(self.out, "    jne {chk_other}");
+                        fallthrough_idx = Some(hot_idx);
+                        other_con_guard = Some((other_idx, chk_other, ConGuard::Id(other_id), fail_target));
+                    }
                 }
             } else {
-                let fail_target = if alts.len() == 3 {
-                    labels[2].clone()
+                let (tag, total) = self.con_tag_info(n0);
+                if total == 1 {
+                    fallthrough_idx = Some(0);
+                    if alts.len() == 3 {
+                        skipped_alts.insert(2);
+                    }
                 } else {
-                    let fl = self.label("fail");
-                    fail_lbl = Some(fl.clone());
-                    fl
-                };
-                if self.con_tag_is_unique(n0) {
-                    let tag = self.con_tag(n0);
-                    self.emit("movl %r14d, %eax");
-                    self.emit("andl $7, %eax");
-                    let _ = writeln!(self.out, "    cmpl ${tag}, %eax");
-                } else {
-                    self.emit("andq $-8, %r14");
-                    r14_untagged = true;
-                    let id = self.con_id_imm(n0);
-                    let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
+                    let fail_target = if alts.len() == 3 {
+                        labels[2].clone()
+                    } else {
+                        let fl = self.label("fail");
+                        fail_lbl = Some(fl.clone());
+                        fl
+                    };
+                    if total == 2 {
+                        let _ = writeln!(self.out, "    testb ${tag}, %r14b");
+                        let _ = writeln!(self.out, "    jz {fail_target}");
+                    } else if self.con_tag_is_unique(n0) {
+                        self.emit("movl %r14d, %eax");
+                        self.emit("andl $7, %eax");
+                        let _ = writeln!(self.out, "    cmpl ${tag}, %eax");
+                        let _ = writeln!(self.out, "    jne {fail_target}");
+                    } else {
+                        self.emit("andq $-8, %r14");
+                        r14_untagged = true;
+                        let id = self.con_id_imm(n0);
+                        let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
+                        let _ = writeln!(self.out, "    jne {fail_target}");
+                    }
+                    fallthrough_idx = Some(0);
                 }
-                let _ = writeln!(self.out, "    jne {fail_target}");
-                fallthrough_idx = Some(0);
             }
         } else {
             let mut has_default = false;
@@ -10233,6 +10292,33 @@ impl Gen {
                     SAlt::Default(_) => true,
                     _ => false,
                 });
+            // Check if all constructors of a small ADT (3..=7 cons) are exhaustively matched.
+            let exhaustive_unique_last: Option<usize> = if all_con_unique && con_count == alts.len() && con_count <= 7 {
+                let mut mask = 0u8;
+                let mut total_opt: Option<u32> = None;
+                let mut ok = true;
+                for a in alts {
+                    if let SAlt::Con(n, _, _) = a {
+                        let (tag, total) = self.con_tag_info(n);
+                        if total as usize != con_count || (mask & (1u8 << tag)) != 0 {
+                            ok = false;
+                            break;
+                        }
+                        if let Some(prev) = total_opt {
+                            if prev != total {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            total_opt = Some(total);
+                        }
+                        mask |= 1u8 << tag;
+                    }
+                }
+                if ok { Some(alts.len() - 1) } else { None }
+            } else {
+                None
+            };
             let load_con_tag = !has_lit && !all_con_unique && con_count >= 2;
             if all_con_unique {
                 self.emit("movl %r14d, %ecx");
@@ -10244,10 +10330,15 @@ impl Gen {
                     self.emit("movl 4(%r14), %ecx");
                 }
             }
-            for (a, l) in alts.iter().zip(&labels) {
+            for (idx, (a, l)) in alts.iter().zip(&labels).enumerate() {
                 match a {
                     SAlt::Con(name, _, _) => {
                         if all_con_unique {
+                            if exhaustive_unique_last == Some(idx) {
+                                fallthrough_idx = Some(idx);
+                                has_default = true;
+                                break;
+                            }
                             let tag = self.con_tag(name);
                             let _ = writeln!(self.out, "    cmpl ${tag}, %ecx");
                             let _ = writeln!(self.out, "    je {l}");
@@ -10280,11 +10371,15 @@ impl Gen {
                             Lit::Double(d) => (DOUBLE, d.to_bits(), "cmpq %rcx, 7(%r14)"),
                             _ => unreachable!(),
                         };
-                        self.emit_tag1_kind_check("%r14", kind, &next, &next);
+                        if con_count > 0 {
+                            self.emit_tag1_kind_check("%r14", kind, &next, &next);
+                        }
                         let _ = writeln!(self.out, "    movabsq ${payload}, %rcx");
                         self.emit(cmp);
                         let _ = writeln!(self.out, "    je {l}");
-                        self.put_label(&next);
+                        if con_count > 0 {
+                            self.put_label(&next);
+                        }
                     }
                     SAlt::Lit(lit, _) => {
                         // The runtime compares the scrutinee with the literal's text (no allocation).
@@ -10340,9 +10435,10 @@ impl Gen {
                 g.fail(&fail_msg, p);
             });
         }
-        let order: Vec<usize> = if fallthrough_idx == Some(1) {
-            let mut o = vec![1, 0];
-            o.extend(2..alts.len());
+        let order: Vec<usize> = if let Some(fi) = fallthrough_idx {
+            let mut o = Vec::with_capacity(alts.len());
+            o.push(fi);
+            o.extend((0..alts.len()).filter(|&i| i != fi));
             o
         } else {
             (0..alts.len()).collect()
@@ -11140,7 +11236,7 @@ impl Gen {
                 let got01_cold = self.label("opgotc");
                 let have_lbl = have_xmm_lbl.as_ref().unwrap().clone();
                 let store1 = store_slots[1];
-                self.emit_tag1_kind_check("%rax", in_kind, &eval0, slow);
+                self.emit_whnf_tag_check("%rax", &eval0);
                 self.emit_cold_eval_operand(
                     &eval0, &got0_cold, slow, "%rax", in_kind, None, false, &cached, safe_snap, p,
                 );
@@ -11149,7 +11245,7 @@ impl Gen {
                     g.put_label(&got0_cold);
                     g.emit("movq 7(%rax), %rcx");
                     g.load(&args[1], p, "%rax");
-                    g.emit_tag1_kind_check("%rax", in_kind, &eval01, slow);
+                    g.emit_whnf_tag_check("%rax", &eval01);
                     g.put_label(&got01_cold);
                     g.emit("movq %rcx, %xmm0");
                     g.emit("movsd 7(%rax), %xmm1");
@@ -11161,7 +11257,7 @@ impl Gen {
             } else {
                 let eval_lbl = self.label("opev");
                 let got_lbl = self.label("opgot");
-                self.emit_tag1_kind_check("%rax", in_kind, &eval_lbl, slow);
+                self.emit_whnf_tag_check("%rax", &eval_lbl);
                 self.put_label(&got_lbl);
                 self.emit_cold_eval_operand(
                     &eval_lbl, &got_lbl, slow, "%rax", in_kind, store_slot, false, &cached, safe_snap, p,
@@ -11489,7 +11585,7 @@ impl Gen {
                 let got01_cold = self.label("opgotc");
                 let have_lbl = have_ops_lbl.as_ref().unwrap().clone();
                 let store1 = store_slots[1];
-                self.emit_tag1_kind_check("%rax", in_kind, &eval0, slow);
+                self.emit_whnf_tag_check("%rax", &eval0);
                 self.emit_cold_eval_operand(
                     &eval0, &got0_cold, slow, "%rax", in_kind, None, false, &cached, safe_snap, p,
                 );
@@ -11498,7 +11594,7 @@ impl Gen {
                     g.put_label(&got0_cold);
                     g.emit("movq 7(%rax), %rcx");
                     g.load(&args[1], p, "%rax");
-                    g.emit_tag1_kind_check("%rax", in_kind, &eval01, slow);
+                    g.emit_whnf_tag_check("%rax", &eval01);
                     g.put_label(&got01_cold);
                     g.emit("movq 7(%rax), %rdx");
                     if let Some(reg) = dest_reg_for_have_ops {
@@ -11512,13 +11608,13 @@ impl Gen {
             } else if native_eval {
                 let eval_lbl = self.label("opev");
                 let got_lbl = self.label("opgot");
-                self.emit_tag1_kind_check("%rax", in_kind, &eval_lbl, slow);
+                self.emit_whnf_tag_check("%rax", &eval_lbl);
                 self.put_label(&got_lbl);
                 self.emit_cold_eval_operand(
                     &eval_lbl, &got_lbl, slow, "%rax", in_kind, store_target, false, &cached, safe_snap, p,
                 );
             } else {
-                self.emit_tag1_kind_check("%rax", in_kind, slow, slow);
+                self.emit_whnf_tag_check("%rax", slow);
             }
             rax_arg = Some(idx);
         }
@@ -12638,7 +12734,7 @@ impl Gen {
             return false;
         }
         self.load(&args[0], p, "%rax");
-        self.emit_tag1_kind_check("%rax", REF, slow, slow);
+        self.emit_whnf_tag_check("%rax", slow);
         self.fast_slow_used = true;
         if read {
             let pair = self.con_id("Builtin.(,)");
@@ -12692,7 +12788,7 @@ impl Gen {
         self.fast_ret(p);
     }
 
-    /// Checks that boxed argument `a` has heap object kind `kind`, branching to `slow` otherwise.
+    /// Checks that boxed argument `a` is an evaluated WHNF (tag != 0), branching to `slow` otherwise.
     fn emit_fast_kind_check(&mut self, a: &Atom, kind: u8, p: Pos, slow: &str) {
         if is_raw(a)
             || matches!(a, Atom::Lit(_))
@@ -12700,12 +12796,28 @@ impl Gen {
         {
             return;
         }
-        self.load(a, p, "%rax");
-        self.emit("subq $1, %rax");
-        self.emit("testb $7, %al");
-        self.emit(&format!("jnz {slow}"));
-        self.emit(&format!("cmpb ${kind}, (%rax)"));
-        self.emit(&format!("jne {slow}"));
+        let reg = match a {
+            Atom::Slot(s)
+                if *s & RAW == 0
+                    && !self.known_kind.get(s).is_some_and(KnownVal::is_deferred) =>
+            {
+                if let Some(r) = self.cached(*s) {
+                    r
+                } else {
+                    self.load(a, p, "%rax");
+                    "%rax"
+                }
+            }
+            _ => {
+                self.load(a, p, "%rax");
+                "%rax"
+            }
+        };
+        if kind == ADDR {
+            self.emit_tag1_kind_check(reg, ADDR, slow, slow);
+        } else {
+            self.emit_whnf_tag_check(reg, slow);
+        }
         self.fast_slow_used = true;
         if let Atom::Slot(s) = *a {
             if s != 0
@@ -13254,11 +13366,7 @@ impl Gen {
                     let is_tag = self.con_tag("GHC.Num.Integer.IS");
                     let hdr_is = header(CON, 1, is_id as u64);
                     self.load(&args[0], p, "%rax");
-                    self.emit("subq $1, %rax");
-                    self.emit("testb $7, %al");
-                    let _ = writeln!(self.out, "    jnz {slow}");
-                    let _ = writeln!(self.out, "    cmpb ${INT}, (%rax)");
-                    let _ = writeln!(self.out, "    jne {slow}");
+                    self.emit_whnf_tag_check("%rax", slow);
                     self.fast_slow_used = true;
                     self.alloc(2, p);
                     let _ = writeln!(self.out, "    movabsq ${hdr_is}, %rcx");
@@ -13305,10 +13413,11 @@ impl Gen {
         }
         let is_id = self.con_id("GHC.Num.Integer.IS");
         let is_tag = self.con_tag("GHC.Num.Integer.IS");
+        let unique_is = self.con_tag_is_unique("GHC.Num.Integer.IS");
         let hdr_is = header(CON, 1, is_id as u64);
 
         // Validate every non-literal operand is an `IS` cell holding an evaluated `INT` cell.
-        let mut need_hdr = true;
+        let mut need_hdr = !unique_is;
         for a in args {
             if small_lit(a).is_some() {
                 continue;
@@ -13318,13 +13427,20 @@ impl Gen {
                 need_hdr = false;
             }
             self.load(a, p, "%rax");
-            let _ = writeln!(self.out, "    subq ${is_tag}, %rax");
-            self.emit("testb $7, %al");
-            let _ = writeln!(self.out, "    jnz {slow}");
-            self.emit("cmpq %rcx, (%rax)");
-            let _ = writeln!(self.out, "    jne {slow}");
-            self.emit("movq 8(%rax), %rax");
-            self.emit_tag1_kind_check("%rax", INT, slow, slow);
+            if unique_is {
+                let _ = writeln!(self.out, "    leaq -{is_tag}(%rax), %rdx");
+                self.emit("testb $7, %dl");
+                let _ = writeln!(self.out, "    jnz {slow}");
+                self.emit("movq 8(%rdx), %rax");
+            } else {
+                let _ = writeln!(self.out, "    subq ${is_tag}, %rax");
+                self.emit("testb $7, %al");
+                let _ = writeln!(self.out, "    jnz {slow}");
+                self.emit("cmpq %rcx, (%rax)");
+                let _ = writeln!(self.out, "    jne {slow}");
+                self.emit("movq 8(%rax), %rax");
+            }
+            self.emit_whnf_tag_check("%rax", slow);
             self.fast_slow_used = true;
         }
 
@@ -15151,14 +15267,12 @@ hsc_apply_1:
     movq %rax, %r14
     jmp *8(%rax)
 .Lap1_not_exact:
-    andq $-8, %r14
-    movq (%r14), %rax
-    cmpb $6, %al
-    jne .Lap1_not_fun
-    shrq $32, %rax
-    cmpq $1, %rax
-    jne .Lap1_under
-    jmp *8(%r14)
+    movl %r14d, %eax
+    andl $7, %eax
+    jz .Lap1_untagged
+    cmpl $7, %eax
+    je .Lap1_tag7
+    subq %rax, %r14
 .Lap1_under:
     leaq 24(%r12), %r9
     cmpq %r13, %r9
@@ -15172,13 +15286,20 @@ hsc_apply_1:
     leaq 7(%r12), %r14
     movq %r9, %r12
     jmp *(%rbp)
-.Lap1_not_fun:
+.Lap1_tag7:
+    subq $7, %r14
+    movq (%r14), %rax
     cmpb $7, %al
     je .Lap1_pap
-    cmpb $8, %al
-    je .Lap1_eval
+    cmpb $6, %al
+    je .Lap1_under
+    jmp .Lap1_slow
+.Lap1_untagged:
+    movq (%r14), %rax
     cmpb $9, %al
     je .Lap1_ind
+    cmpb $8, %al
+    je .Lap1_eval
 .Lap1_slow:
     movl $1, %ecx
     jmp .Lap_slow
@@ -15203,16 +15324,14 @@ hsc_apply_2:
     movq %rax, %r14
     jmp *8(%rax)
 .Lap2_not_exact:
-    andq $-8, %r14
-    movq (%r14), %rax
-    cmpb $6, %al
-    jne .Lap2_not_fun
-    shrq $32, %rax
-    cmpq $2, %rax
-    jne .Lap2_arity
-    jmp *8(%r14)
-.Lap2_arity:
-    ja .Lap2_under
+    movl %r14d, %eax
+    andl $7, %eax
+    jz .Lap2_untagged
+    cmpl $7, %eax
+    je .Lap2_tag7
+    subq %rax, %r14
+    cmpl $1, %eax
+    jne .Lap2_under
     movq 8(%r14), %rdx
     subq $16, %rbp
     movq 16(%rbp), %r9
@@ -15236,13 +15355,20 @@ hsc_apply_2:
     leaq 7(%r12), %r14
     movq %r9, %r12
     jmp *(%rbp)
-.Lap2_not_fun:
+.Lap2_tag7:
+    subq $7, %r14
+    movq (%r14), %rax
     cmpb $7, %al
     je .Lap2_pap
-    cmpb $8, %al
-    je .Lap2_eval
+    cmpb $6, %al
+    je .Lap2_under
+    jmp .Lap2_slow
+.Lap2_untagged:
+    movq (%r14), %rax
     cmpb $9, %al
     je .Lap2_ind
+    cmpb $8, %al
+    je .Lap2_eval
 .Lap2_slow:
     movl $2, %ecx
     jmp .Lap_slow
@@ -15263,18 +15389,20 @@ hsc_apply_2:
 hsc_apply:
     movl %r14d, %eax
     andl $7, %eax
-    jz .Lap_not_exact
-    cmpq $7, %rax
-    je .Lap_not_exact
-    cmpq %rcx, %rax
-    jne .Lap_not_exact
+    jz .Lap_untagged
+    cmpl $7, %eax
+    je .Lap_tag7
     subq %rax, %r14
+    cmpq %rcx, %rax
+    jne .Lap_arity
     jmp *8(%r14)
-.Lap_not_exact:
-    andq $-8, %r14
+.Lap_tag7:
+    subq $7, %r14
     movq (%r14), %rax
+    cmpb $7, %al
+    je .Lap_pap
     cmpb $6, %al
-    jne .Lap_not_fun
+    jne .Lap_slow
     shrq $32, %rax
     cmpq %rcx, %rax
     jne .Lap_arity
@@ -15285,13 +15413,12 @@ hsc_apply:
     cmpq %rcx, %rax
     jne .Lap_arity
     jmp *8(%r14)
-.Lap_not_fun:
-    cmpb $7, %al
-    je .Lap_pap
-    cmpb $8, %al
-    je .Lap_eval
+.Lap_untagged:
+    movq (%r14), %rax
     cmpb $9, %al
     je .Lap_ind
+    cmpb $8, %al
+    je .Lap_eval
     jmp .Lap_slow
 .Lap_arity:
     ja .Lap_under
@@ -16433,10 +16560,10 @@ mod sprint6_codegen_tests {
             g0.contains("movq %r14, 7(%rsi)"),
             "expected direct %r14 store into known-REF MutVar:\n{g0}",
         );
-        // Only the readMutVar# checks REF tag; writeMutVar# skips the second cmpb $REF.
+        // Only the readMutVar# checks REF tag; writeMutVar# skips the second check.
         let hot = g0.split("\n.Lslow").next().unwrap_or(g0);
         assert_eq!(
-            hot.matches(&format!("cmpb ${REF},")).count(),
+            hot.matches("jz .Lslow").count(),
             1,
             "expected single REF tag check in hot path:\n{hot}",
         );
@@ -16991,7 +17118,7 @@ mod sprint6_codegen_tests {
         let g0 = &asm[start..end];
         let hot = g0.split("\n.Lslow").next().unwrap_or(g0);
         // Hot path should perform a single BYTES tag check and zero heap allocations (no ja .Lgc).
-        assert_eq!(hot.matches(&format!("cmpb ${BYTES}")).count(), 1, "expected single BYTES check:\n{hot}");
+        assert_eq!(hot.matches("jz .Lslow").count(), 1, "expected single BYTES check:\n{hot}");
         assert!(!hot.contains("ja .Lgc"), "expected zero heap allocation on hot path:\n{hot}");
         assert!(hot.contains("7(%rax,%rdx,8)"), "expected indexed word array load/store:\n{hot}");
     }
@@ -17249,7 +17376,7 @@ mod sprint6_codegen_tests {
             // Both operand tag checks must branch to `.Lopev` (native eval) on untagged/thunk pointers.
             let hot = body.split("\n.Lopev").next().unwrap_or(body);
             assert!(
-                hot.matches("jnz .Lopev").count() >= 2,
+                hot.matches("jz .Lopev").count() >= 2,
                 "{name}: expected native eval for both operands:\n{hot}"
             );
             // Second operand thunk eval preserves unboxed lhs in %rcx across hsc_eval.
@@ -17440,7 +17567,8 @@ mod sprint6_codegen_tests {
         assert!(!walk_hot.contains("testq %r14, %r14"), "unexpected NULL check on Con case:\n{walk_hot}");
         assert!(!walk_hot.contains("movq $0,"), "unexpected clear_dead store on GC-free tail case:\n{walk_hot}");
         assert!(!walk_hot.contains("movl 4(%r14), %ecx"), "expected single-compare 2-way Con fall-through:\n{walk_hot}");
-        assert!(walk_hot.contains("jne .Lconchk"), "expected fall-through to hot `:` branch:\n{walk_hot}");
+        assert!(walk_hot.contains("testb $2, %r14b"), "expected 1-uop tag check for hot `:` branch:\n{walk_hot}");
+        assert!(walk_hot.contains("jz .Lalt"), "expected direct fall-through to hot `:` branch:\n{walk_hot}");
 
         let cmp_asm = slice_fn(lbls[1]);
         assert!(!cmp_asm.contains("movq $2, %rcx"), "expected flipped cmpq $2, reg:\n{cmp_asm}");
@@ -17629,8 +17757,8 @@ mod sprint6_codegen_tests {
         let w_asm = &asm[w_start..w_end];
         let (pre_hdr, after_loop) = w_asm.split_once("\n.Lloop").expect("expected .Lloop");
         let loop_body = after_loop.split("\n.Lpre_eval").next().unwrap_or(after_loop).split("\n.Lyield").next().unwrap_or(after_loop);
-        assert!(pre_hdr.contains("cmpb $13, (%rax)"), "expected hoisted BYTES check in pre-header:\n{pre_hdr}");
-        assert!(!loop_body.contains("cmpb $13"), "unexpected per-iteration BYTES check inside loop:\n{loop_body}");
+        assert!(pre_hdr.contains("testb $7, %al"), "expected hoisted WHNF tag check in pre-header:\n{pre_hdr}");
+        assert!(!loop_body.contains("jz .Lslow"), "unexpected per-iteration BYTES check inside loop:\n{loop_body}");
         assert!(loop_body.contains("btrq "), "expected fused btrq in clear_loop:\n{loop_body}");
         assert!(!loop_body.contains("shlq "), "unexpected shlq when btrq fused:\n{loop_body}");
         assert!(!loop_body.contains("movq $0,"), "unexpected dead state store inside loop:\n{loop_body}");
@@ -18096,9 +18224,9 @@ mod sprint6_codegen_tests {
             hot.contains("imulq $3, 7(%rax), "),
             "expected delta = 3 to fold into immediate 3-operand imulq into a free CACHE_REG:\n{hot}"
         );
-        // Only 2 hot `cmpb $2` checks total (once for `rs` in `delta * rs`, once for `ls` in
+        // Only 2 hot operand WHNF tag checks total (once for `rs` in `delta * rs`, once for `ls` in
         // `ls > prod`); `delta` needs 0 checks and `1 + rs` reuses `rs`'s propagated `known_kind`.
-        let int_checks = hot.matches("cmpb $2,").count();
+        let int_checks = hot.matches("jz .Lopev").count();
         assert_eq!(
             int_checks, 2,
             "expected exactly 2 hot INT tag checks (rs once, ls once), got {int_checks}:\n{hot}"
@@ -18522,8 +18650,9 @@ mod sprint6_codegen_tests {
         assert!(rw_asm.contains("cmovneq "), "expected branchless ADDR base resolution:\n{rw_asm}");
         assert!(rw_asm.contains("movzbq "), "expected inline byte load for readWord8OffAddr#:\n{rw_asm}");
         assert!(rw_asm.contains("movl "), "expected inline 32-bit store for writeWideCharOffAddr#:\n{rw_asm}");
+        let rw_hot = rw_asm.split("\n.Lslow").next().unwrap_or(rw_asm);
         assert_eq!(
-            rw_asm.matches(&format!("cmpb ${ADDR}, ")).count(),
+            rw_hot.matches(&format!("cmpb ${ADDR},")).count(),
             1,
             "second OffAddr# op on same slot should reuse known ADDR kind:\n{rw_asm}"
         );

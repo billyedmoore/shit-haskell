@@ -20,8 +20,8 @@ use super::codegen::{self, ProgramGlobalInfo};
 use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SGlobal, SLit, SProgram};
 
 /// Bump whenever the `.meta` binary format or unit-object ABI changes.
-const CACHE_FORMAT_VERSION: u32 = 3;
-const META_MAGIC: &[u8; 8] = b"HSCM0003";
+const CACHE_FORMAT_VERSION: u32 = 4;
+const META_MAGIC: &[u8; 8] = b"HSCM0004";
 
 /// Metadata sidecar saved alongside each cached unit `.o` file so `glue.s` can assemble
 /// whole-program tables (`hsc_body_table`, `hsc_caf_*`, `hsc_selectors`, `hsc_con_names`,
@@ -709,7 +709,19 @@ pub(crate) fn unit_cache_key(
         }
     }
 
-    // Constructor unboxed-field counts and dynamic pointer tags for every constructor mentioned.
+    // Constructor unboxed-field counts and dynamic pointer tags for every constructor mentioned
+    // (plus implicit RTS/primop constructors whose `(tag, total)` affect codegen).
+    for c in [
+        "GHC.Num.Integer.IS",
+        "Builtin.()",
+        "Builtin.(,)",
+        "Builtin.[]",
+        "Builtin.:",
+        "GHC.Types.False",
+        "GHC.Types.True",
+    ] {
+        refs_cons.insert(c.to_string());
+    }
     let mut sorted_cons: Vec<String> = refs_cons.into_iter().collect();
     sorted_cons.sort();
     h.u32(sorted_cons.len() as u32);
