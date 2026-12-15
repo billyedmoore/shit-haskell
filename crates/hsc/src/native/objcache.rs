@@ -814,130 +814,142 @@ pub(crate) fn build_objects(
     debug: bool,
 ) -> Result<(Vec<PathBuf>, usize, usize), String> {
     let cache_dir = native_cache_dir();
-    let info = codegen::analyze_program_globals(prog);
-    let units = partition_units(prog);
+    let (info, units, keys, mut obj_paths, mut metas, misses, hits) = {
+        let _t = crate::driver::timing::scope("native: probe");
+        let info = codegen::analyze_program_globals(prog);
+        let units = partition_units(prog);
 
-    // Compute canonical content hashes for all units.
-    let keys: Vec<String> = units
-        .iter()
-        .map(|ug| unit_cache_key(prog, &info, ug, debug))
-        .collect();
+        // Compute canonical content hashes for all units.
+        let keys: Vec<String> = units
+            .iter()
+            .map(|ug| unit_cache_key(prog, &info, ug, debug))
+            .collect();
 
-    // Probe disk cache first so hits never touch codegen or `as`.
-    let mut obj_paths: Vec<Option<PathBuf>> = vec![None; units.len()];
-    let mut metas: Vec<Option<UnitMeta>> = vec![None; units.len()];
-    let mut misses: Vec<usize> = Vec::new();
-    let mut hits = 0usize;
+        // Probe disk cache first so hits never touch codegen or `as`.
+        let mut obj_paths: Vec<Option<PathBuf>> = vec![None; units.len()];
+        let mut metas: Vec<Option<UnitMeta>> = vec![None; units.len()];
+        let mut misses: Vec<usize> = Vec::new();
+        let mut hits = 0usize;
 
-    for (idx, key) in keys.iter().enumerate() {
-        if let Some(ref cd) = cache_dir {
-            let o_path = cd.join(format!("u-{key}.o"));
-            let m_path = cd.join(format!("u-{key}.meta"));
-            if o_path.is_file() {
-                if let Ok(m_bytes) = std::fs::read(&m_path) {
-                    if let Some(meta) = UnitMeta::decode(&m_bytes) {
-                        obj_paths[idx] = Some(o_path);
-                        metas[idx] = Some(meta);
-                        hits += 1;
-                        continue;
+        for (idx, key) in keys.iter().enumerate() {
+            if let Some(ref cd) = cache_dir {
+                let o_path = cd.join(format!("u-{key}.o"));
+                let m_path = cd.join(format!("u-{key}.meta"));
+                if o_path.is_file() {
+                    if let Ok(m_bytes) = std::fs::read(&m_path) {
+                        if let Some(meta) = UnitMeta::decode(&m_bytes) {
+                            obj_paths[idx] = Some(o_path);
+                            metas[idx] = Some(meta);
+                            hits += 1;
+                            continue;
+                        }
                     }
                 }
             }
+            misses.push(idx);
         }
-        misses.push(idx);
-    }
+        (info, units, keys, obj_paths, metas, misses, hits)
+    };
 
     let miss_count = misses.len();
 
     // Build cache misses + runtime.o in parallel using scoped threads.
-    let runtime_obj = ensure_runtime_obj(cache_dir.as_deref(), build_dir, debug)?;
+    let runtime_obj = {
+        let _t = crate::driver::timing::scope("native: units");
+        let runtime_obj = ensure_runtime_obj(cache_dir.as_deref(), build_dir, debug)?;
 
-    if !misses.is_empty() {
-        let nthreads = std::thread::available_parallelism()
-            .map_or(4, |n| n.get())
-            .clamp(1, 8)
-            .min(misses.len());
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let results: std::sync::Mutex<Vec<Result<(usize, PathBuf, UnitMeta), String>>> =
-            std::sync::Mutex::new(Vec::with_capacity(misses.len()));
-        let pid = std::process::id();
-        let seq = next_tmp_seq();
-        let cache_ref = cache_dir.as_deref();
+        if !misses.is_empty() {
+            let nthreads = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .clamp(1, 8)
+                .min(misses.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results: std::sync::Mutex<Vec<Result<(usize, PathBuf, UnitMeta), String>>> =
+                std::sync::Mutex::new(Vec::with_capacity(misses.len()));
+            let pid = std::process::id();
+            let seq = next_tmp_seq();
+            let cache_ref = cache_dir.as_deref();
 
-        std::thread::scope(|scope| -> Result<(), String> {
-            for worker in 0..nthreads {
-                std::thread::Builder::new()
-                    .name(format!("hsc-objcache-{worker}"))
-                    .stack_size(256 << 20)
-                    .spawn_scoped(scope, || loop {
-                        let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(&idx) = misses.get(pos) else { break };
-                        let key = &keys[idx];
-                        let tag = &key[..16];
-                        let res = (|| -> Result<(usize, PathBuf, UnitMeta), String> {
-                            let (asm_text, meta) =
-                                codegen::gen_unit(prog, &info, &units[idx], tag, debug);
-                            let asm_path = build_dir.join(format!("u-{idx}-{tag}.s"));
-                            std::fs::write(&asm_path, &asm_text).map_err(|e| e.to_string())?;
-                            drop(asm_text);
-                            let final_obj = if let Some(cd) = cache_ref {
-                                let o_final = cd.join(format!("u-{key}.o"));
-                                let m_final = cd.join(format!("u-{key}.meta"));
-                                let o_tmp = cd.join(format!("u-{key}.o.tmp.{pid}.{seq}.{idx}"));
-                                let m_tmp = cd.join(format!("u-{key}.meta.tmp.{pid}.{seq}.{idx}"));
-                                assemble_file(&asm_path, &o_tmp)?;
-                                if !debug {
-                                    let _ = std::fs::remove_file(&asm_path);
-                                }
-                                let encoded = meta.encode();
-                                std::fs::write(&m_tmp, &encoded).map_err(|e| e.to_string())?;
-                                // Rename `.o` first, then `.meta` (probes verify both exist and `.meta` decodes cleanly).
-                                if std::fs::rename(&o_tmp, &o_final).is_err() {
-                                    let _ = std::fs::remove_file(&o_tmp);
-                                }
-                                if std::fs::rename(&m_tmp, &m_final).is_err() {
-                                    let _ = std::fs::remove_file(&m_tmp);
-                                }
-                                if o_final.is_file() {
-                                    o_final
+            std::thread::scope(|scope| -> Result<(), String> {
+                for worker in 0..nthreads {
+                    std::thread::Builder::new()
+                        .name(format!("hsc-objcache-{worker}"))
+                        .stack_size(256 << 20)
+                        .spawn_scoped(scope, || loop {
+                            let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&idx) = misses.get(pos) else { break };
+                            let key = &keys[idx];
+                            let tag = &key[..16];
+                            let res = (|| -> Result<(usize, PathBuf, UnitMeta), String> {
+                                let (asm_text, meta) =
+                                    codegen::gen_unit(prog, &info, &units[idx], tag, debug);
+                                let asm_path = build_dir.join(format!("u-{idx}-{tag}.s"));
+                                std::fs::write(&asm_path, &asm_text).map_err(|e| e.to_string())?;
+                                drop(asm_text);
+                                let final_obj = if let Some(cd) = cache_ref {
+                                    let o_final = cd.join(format!("u-{key}.o"));
+                                    let m_final = cd.join(format!("u-{key}.meta"));
+                                    let o_tmp = cd.join(format!("u-{key}.o.tmp.{pid}.{seq}.{idx}"));
+                                    let m_tmp = cd.join(format!("u-{key}.meta.tmp.{pid}.{seq}.{idx}"));
+                                    assemble_file(&asm_path, &o_tmp)?;
+                                    if !debug {
+                                        let _ = std::fs::remove_file(&asm_path);
+                                    }
+                                    let encoded = meta.encode();
+                                    std::fs::write(&m_tmp, &encoded).map_err(|e| e.to_string())?;
+                                    // Rename `.o` first, then `.meta` (probes verify both exist and `.meta` decodes cleanly).
+                                    if std::fs::rename(&o_tmp, &o_final).is_err() {
+                                        let _ = std::fs::remove_file(&o_tmp);
+                                    }
+                                    if std::fs::rename(&m_tmp, &m_final).is_err() {
+                                        let _ = std::fs::remove_file(&m_tmp);
+                                    }
+                                    if o_final.is_file() {
+                                        o_final
+                                    } else {
+                                        return Err(format!("failed to install cached unit {}", o_final.display()));
+                                    }
                                 } else {
-                                    return Err(format!("failed to install cached unit {}", o_final.display()));
-                                }
-                            } else {
-                                let o_local = build_dir.join(format!("u-{idx}-{tag}.o"));
-                                assemble_file(&asm_path, &o_local)?;
-                                if !debug {
-                                    let _ = std::fs::remove_file(&asm_path);
-                                }
-                                o_local
-                            };
-                            Ok((idx, final_obj, meta))
-                        })();
-                        results.lock().unwrap().push(res);
-                    })
-                    .map_err(|e| format!("failed to spawn objcache worker thread: {e}"))?;
-            }
-            Ok(())
-        })?;
+                                    let o_local = build_dir.join(format!("u-{idx}-{tag}.o"));
+                                    assemble_file(&asm_path, &o_local)?;
+                                    if !debug {
+                                        let _ = std::fs::remove_file(&asm_path);
+                                    }
+                                    o_local
+                                };
+                                Ok((idx, final_obj, meta))
+                            })();
+                            results.lock().unwrap().push(res);
+                        })
+                        .map_err(|e| format!("failed to spawn objcache worker thread: {e}"))?;
+                }
+                Ok(())
+            })?;
 
-        for r in results.into_inner().unwrap() {
-            let (idx, path, meta) = r?;
-            obj_paths[idx] = Some(path);
-            metas[idx] = Some(meta);
+            for r in results.into_inner().unwrap() {
+                let (idx, path, meta) = r?;
+                obj_paths[idx] = Some(path);
+                metas[idx] = Some(meta);
+            }
         }
-    }
+        runtime_obj
+    };
 
     // Collect ordered unit metadata and generate + assemble per-program `glue.o`.
-    let ordered_metas: Vec<UnitMeta> = metas.into_iter().map(|m| m.expect("unit meta")).collect();
-    let glue_asm = codegen::gen_glue(prog, &info, &ordered_metas);
-    let glue_s = build_dir.join("glue.s");
-    let glue_o = build_dir.join("glue.o");
-    std::fs::write(&glue_s, &glue_asm).map_err(|e| e.to_string())?;
-    drop(glue_asm);
-    assemble_file(&glue_s, &glue_o)?;
-    if !debug {
-        let _ = std::fs::remove_file(&glue_s);
-    }
+    let glue_o = {
+        let _t = crate::driver::timing::scope("native: glue");
+        let ordered_metas: Vec<UnitMeta> = metas.into_iter().map(|m| m.expect("unit meta")).collect();
+        let glue_asm = codegen::gen_glue(prog, &info, &ordered_metas);
+        let glue_s = build_dir.join("glue.s");
+        let glue_o = build_dir.join("glue.o");
+        std::fs::write(&glue_s, &glue_asm).map_err(|e| e.to_string())?;
+        drop(glue_asm);
+        assemble_file(&glue_s, &glue_o)?;
+        if !debug {
+            let _ = std::fs::remove_file(&glue_s);
+        }
+        glue_o
+    };
 
     let mut all_objs: Vec<PathBuf> = obj_paths.into_iter().map(|p| p.expect("unit obj")).collect();
     all_objs.push(glue_o);

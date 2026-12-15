@@ -177,6 +177,28 @@ def report(evidence, levels):
                   f'    y-axis "Ratio" 0 --> {max(vs_ghc + [1.0]) * 1.1:.3f}',
                   "    bar [" + ", ".join(f"{r:.3f}" for r in vs_ghc) + "]",
                   "    line [" + ", ".join("1" for _ in programs) + "]", "```", ""]
+    if any(p.get("build_times") for p in programs.values()):
+        lines += ["## Compile time", "",
+                  "Wall-clock compile time during benchmark setup (shared hsc module cache across programs; "
+                  "ratios below 1 favour After).", ""]
+        for level in levels:
+            before, after, ghc = (f"{who} -O{level}" for who in ("Before", "After", "GHC"))
+            lines += [f"### Compile -O{level}", "",
+                      "| Program | Before ms | After ms | GHC ms | After/Before | After/GHC |",
+                      "|---|---:|---:|---:|---:|---:|"]
+            vs_before, vs_ghc = [], []
+            for name, p in programs.items():
+                bt = p.get("build_times")
+                if not bt or not all(k in bt for k in (before, after, ghc)):
+                    continue
+                rb = bt[after] / bt[before] if bt[before] > 0 else 1.0
+                rg = bt[after] / bt[ghc] if bt[ghc] > 0 else 1.0
+                vs_before.append(rb)
+                vs_ghc.append(rg)
+                lines.append(f"| {name} | {bt[before] * 1000:.1f} | {bt[after] * 1000:.1f} | {bt[ghc] * 1000:.1f} "
+                             f"| {rb:.3f} | {rg:.3f} |")
+            if vs_before:
+                lines += [f"| **geomean** | | | | **{geomean(vs_before):.3f}** | **{geomean(vs_ghc):.3f}** |", ""]
     return "\n".join(lines)
 
 
@@ -250,7 +272,7 @@ def main():
         flags_file, input_file = source.with_suffix(".flags"), source.with_suffix(".stdin")
         flags = shlex.split(flags_file.read_text()) if flags_file.exists() else []
         stdin = input_file.read_bytes() if input_file.exists() else b""
-        builds, commands = {}, {}
+        builds, commands, build_times = {}, {}, {}
         for name, compiler, options, build in compilers:
             out = program / name.replace(" ", "")
             # A fresh directory: hsc ignores -fforce-recomp and reuses an executable its build
@@ -260,8 +282,8 @@ def main():
             executable = out / "program"
             command = [compiler, "-v0", "-fforce-recomp", *flags, *options,
                        str(source), "-outputdir", str(out), "-o", str(executable)]
-            run(command, build, source.parent, b"", out / "build", args.timeout)
-            builds[name], commands[name] = command, [str(executable)]
+            build_elapsed, _ = run(command, build, source.parent, b"", out / "build", args.timeout)
+            builds[name], commands[name], build_times[name] = command, [str(executable)], build_elapsed
         expected = None
 
         def sample(name, tag):
@@ -285,7 +307,7 @@ def main():
                 print(f"{source.stem} {name}: {elapsed:.6f}s", flush=True)
         evidence["programs"][source.stem] = dict(
             source=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
-            builds=builds, commands=commands, results=results,
+            builds=builds, build_times=build_times, commands=commands, results=results,
             medians={name: statistics.median(values) for name, values in results.items()},
             best={name: min(values) for name, values in results.items()})
         # Retain completed programs if a later workload fails or exceeds its timeout.

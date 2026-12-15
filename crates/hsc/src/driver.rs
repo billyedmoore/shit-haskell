@@ -930,7 +930,6 @@ impl Driver {
                 }
             }
         }
-        let t_parse = std::time::Instant::now();
         let src = read_source(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let src = preprocess_if_needed(src, &path, &flags)?;
         // The module cache: an entry for this source (and flags) whose imports are unchanged
@@ -946,15 +945,18 @@ impl Driver {
             if std::env::var_os("HSC_DEBUG_CACHE").is_some() && cf.is_file() && crate::cache::load(cf).is_none() {
                 eprintln!("cache: {module}: entry {} does not decode", cf.display());
             }
-            if let Some(entry) = crate::cache::load(cf) {
-                let t = std::time::Instant::now();
-                let used = self.use_cached(module, entry, &own_hash, &path, home);
-                timing::add("cache load", t);
-                if used {
+            let t_cache = std::time::Instant::now();
+            let loaded_entry = crate::cache::load(cf);
+            if loaded_entry.is_some() {
+                timing::add("cache load", t_cache);
+            }
+            if let Some(entry) = loaded_entry {
+                if self.use_cached(module, entry, &own_hash, &path, home) {
                     return Ok(());
                 }
             }
         }
+        let t_parse = std::time::Instant::now();
         let (mut parsed, mut exts) = crate::syntax::parse_module_source(&src, &flags).map_err(|e| e.render(&path, &src))?;
         timing::add("parse", t_parse);
         if parsed.name != self.real_name(module) {
@@ -1238,6 +1240,7 @@ impl Driver {
             self.keys.insert(module.to_string(), self.completed_key(module, &own_hash, &dep_keys, &boot_key));
             if let Some(snap) = snapshot {
                 if let (Some(cf), Some(iface)) = (&cache_file, self.ifaces.get(module)) {
+                    let _t_save = timing::scope("cache save");
                     let kinds = &self.checker.kinds;
                     let mut env = crate::cache::delta(&self.checker.env, &kinds.tycons, &snap, |k| kinds.resolve(k));
                     let metas = &self.checker.metas;
@@ -1310,6 +1313,7 @@ impl Driver {
             }
         }
         self.loading.pop();
+        let _t_apply = timing::scope("cache load");
         if !entry.deps.iter().all(|(d, k)| self.dependency_key(d).as_ref() == Some(k)) {
             return false;
         }
@@ -1357,6 +1361,8 @@ impl Driver {
         path: &Path,
         mut replay: Option<VecDeque<(char, String)>>,
     ) -> Result<(), String> {
+        let _t_splices = (exts.is_on("TemplateHaskell") || exts.is_on("QuasiQuotes"))
+            .then(|| timing::scope("splices"));
         let mut recorded: Option<Vec<(char, String)>> = if replay.is_none() { Some(Vec::new()) } else { None };
         let groups_end = self.expand_decl_splices(m, exts, path, &mut recorded, replay.as_mut())?;
         self.expand_expr_splices(m, exts, path, groups_end, Some(&mut recorded), replay.as_mut())?;
@@ -2307,9 +2313,11 @@ pub fn check_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Result<
 }
 
 fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runtime: bool) -> Result<(), String> {
+    let t_parse = std::time::Instant::now();
     let src = read_source(main_file).map_err(|e| format!("{}: {e}", main_file.display()))?;
     let src = preprocess_if_needed(src, main_file, flags)?;
     let (mut parsed, mut exts) = crate::syntax::parse_module_source(&src, flags).map_err(|e| e.render(main_file, &src))?;
+    timing::add("parse", t_parse);
     d.apply_mixins(&mut parsed, &mut exts, flags)?;
     d.resolve_package_imports(&mut parsed);
     d.resolve_home_wired_imports(&mut parsed);
@@ -2458,10 +2466,14 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
             // C code calls the foreign exports.
             let exports: Vec<String> = binds.iter().filter(|b| crate::core::foreign_export(&b.name).is_some()).map(|b| b.name.clone()).collect();
             roots.extend(exports.iter().map(String::as_str));
-            binds = crate::core::simplify::prune_reachable(binds, &roots);
+            binds = {
+                let _t_prune = timing::scope("opt: prune");
+                crate::core::simplify::prune_reachable(binds, &roots)
+            };
             step("prune_reachable", &mut t0);
         }
         if crate::core::opt_level() > 0 {
+            let _t_simp = timing::scope("opt: simplify");
             crate::core::simplify::set_function_valued(function_valued(&d.checker.env));
             crate::core::simplify::simplify_whole_program(&mut binds);
             step("simplify_whole_program", &mut t0);
@@ -2473,7 +2485,10 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
             // them stand.
             let home = home_binding_filter(&d.sources);
             let (mut own, mut packages): (Vec<_>, Vec<_>) = binds.into_iter().partition(|b| home(&b.name));
-            crate::core::simplify::simplify(&mut packages);
+            {
+                let _t_simp = timing::scope("opt: simplify");
+                crate::core::simplify::simplify(&mut packages);
+            }
             step("simplify_packages", &mut t0);
             packages.append(&mut own);
             binds = packages;
@@ -3611,6 +3626,7 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     let exports: Vec<String> = binds.iter().filter(|b| crate::core::foreign_export(&b.name).is_some()).map(|b| b.name.clone()).collect();
     roots.extend(exports.iter().map(String::as_str));
     let t = std::time::Instant::now();
+    let t_stg = std::time::Instant::now();
     // Before `reachable` drops the constructor wrappers that were inlined everywhere.
     let strict_cons = crate::core::simplify::extract_strict_cons(&binds);
     let mut binds = crate::native::reachable(binds, &roots);
@@ -3622,6 +3638,7 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     crate::native::stg::collapse_case_chains(&mut binds);
     numeric.strict_cons = strict_cons;
     let prog = crate::native::stg::Lowering::program(&binds, &numeric);
+    timing::add("stg lower", t_stg);
     let monolithic = std::env::var_os("HSC_ALLOC_SITES").is_some()
         || std::env::var_os("HSC_NO_PER_UNIT").is_some()
         || prog.index.len() != prog.globals.len();
