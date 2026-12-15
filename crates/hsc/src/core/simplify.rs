@@ -474,8 +474,30 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     step("specialise_static_args1", binds, &mut t0);
     call_by_value(binds);
     step("call_by_value1", binds, &mut t0);
+    let pre_pass0_aliases: HashMap<String, String> = if whole_program {
+        binds
+            .iter()
+            .filter_map(|b| match &b.body {
+                Core::Var(v) => Some((b.name.clone(), v.clone())),
+                _ => None,
+            })
+            .collect()
+    } else {
+        HashMap::default()
+    };
     pass_full(binds, 0, &rules, &strict_cons, whole_program);
     step("pass0", binds, &mut t0);
+    if whole_program {
+        // Bindings that simplified to a bare variable alias (`g = h`) during `pass0` (e.g.
+        // floated dictionary methods `dict1_0%f1_3 = f20_1`) were not yet in `aliases` when
+        // callers earlier in `binds` were simplified. Re-simplify callers of newly-exposed
+        // small/INLINE aliases so they inline before post-pass0 eta-expansion and specialization.
+        let new_alias_callers = callers_of_new_small_aliases(binds, &rules, &pre_pass0_aliases, None);
+        if !new_alias_callers.is_empty() {
+            pass(binds, 0, &rules, &strict_cons, Some(&new_alias_callers));
+            step("pass0_new_aliases", binds, &mut t0);
+        }
+    }
     // Fusion in phase 0 makes local loops: their calls by value, and a clean-up of the
     // bindings that changed.
     // Loops made in phase 0 (`eftIntFB` inlined into a fused consumer) take their extra
@@ -526,6 +548,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             // source-arity inlining or rewrite rules.
             let show_progress = std::env::var_os("HSC_PROGRESS").is_some();
             let mut prev_changed: Option<HashSet<String>> = None;
+            let mut all_eta_changed: HashSet<String> = HashSet::default();
             for r in 0..2 {
                 let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), &rules, true);
                 eta_changed.extend(global_call_arity_eta_expand(binds));
@@ -535,10 +558,15 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
                 if show_progress {
                     eprintln!("    post_spec_eta round {r}: {} changed", eta_changed.len());
                 }
+                all_eta_changed.extend(eta_changed.iter().cloned());
                 pass(binds, 0, &no_rules, &strict_cons, Some(&eta_changed));
                 prev_changed = Some(eta_changed);
             }
-            if prev_changed.is_some() {
+            if !all_eta_changed.is_empty() {
+                let eta_callers = callers_of_new_small_aliases(binds, &no_rules, &HashMap::default(), Some(&all_eta_changed));
+                if !eta_callers.is_empty() {
+                    pass(binds, 0, &no_rules, &strict_cons, Some(&eta_callers));
+                }
                 let cbv = call_by_value(binds);
                 if !cbv.is_empty() {
                     pass(binds, 0, &no_rules, &strict_cons, Some(&cbv));
@@ -3223,6 +3251,8 @@ fn is_closed(e: &Core, is_global: &mut dyn FnMut(&str) -> bool) -> bool {
 enum Trigger {
     /// This one a known constructor (the body is a case of it).
     KnownCon(usize),
+    /// Either this parameter is a known constructor, or the fallback trigger fires.
+    KnownConOr(usize, Box<Trigger>),
     /// At least `min` of these a function (the body applies them).
     FunArg(Vec<usize>, usize),
     /// This single callback argument is a literal lambda (the body applies it).
@@ -4336,6 +4366,9 @@ fn is_cheap_value(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMa
         _ if is_atom(e) => true,
         Core::Lit(_) => true,
         Core::Con(_, args) => args.iter().all(|a| is_cheap_value(a, globals, local, fuel)),
+        Core::Prim(p, args) if is_total_prim_op(p, args) => {
+            args.iter().all(|a| is_cheap_value(a, globals, local, fuel))
+        }
         _ => {
             let k = cheap_arity(e, globals, local, fuel);
             k >= 1 && k != BOTTOM
@@ -5644,6 +5677,121 @@ fn mentions_any(e: &Core, names: &HashSet<&str>) -> bool {
     }
 }
 
+/// Finds non-rule bindings that reference either:
+/// - bindings that newly simplified to a bare variable alias (`g = h`) whose target is a small
+///   or active-`INLINE` function template (`eta_changed == None`), or
+/// - bindings in `eta_changed` (and aliases resolving to them) that are small or active-`INLINE`
+///   function templates (`eta_changed == Some(...)`).
+fn callers_of_new_small_aliases(
+    binds: &[TopBind],
+    rules: &Rules,
+    pre_aliases: &HashMap<String, String>,
+    eta_changed: Option<&HashSet<String>>,
+) -> HashSet<String> {
+    let tune = tuning();
+    let by_name: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    fn resolve<'a>(by_name: &HashMap<&'a str, &'a Core>, mut cur: &'a str) -> Option<&'a str> {
+        for _ in 0..8 {
+            match by_name.get(cur) {
+                Some(Core::Var(next)) if next.as_str() != cur => cur = next.as_str(),
+                Some(_) => return Some(cur),
+                None => return None,
+            }
+        }
+        None
+    }
+    let is_small_template = |name: &str| -> bool {
+        if is_rule_binding(name) || name == ONE_SHOT || is_cold_error_fn(name) {
+            return false;
+        }
+        let Some(body) = by_name.get(name) else { return false };
+        let (arity, inner) = lambdas(body);
+        if arity == 0 || is_bottom_expr(inner) || mentions(body, name) {
+            return false;
+        }
+        let limit = match rules.inlines.get(name) {
+            Some((true, act, _)) if act.active(0) => tune.inline_pragma_size,
+            Some((_, act, _)) if !act.active(0) => return false,
+            _ => tune.inline_size,
+        };
+        size(inner, limit + 1) <= limit
+    };
+
+    let mut targets: HashSet<&str> = HashSet::default();
+    match eta_changed {
+        None => {
+            for b in binds {
+                let Core::Var(v) = &b.body else { continue };
+                if is_rule_binding(&b.name) || pre_aliases.get(&b.name).is_some_and(|prev| prev == v) {
+                    continue;
+                }
+                if let Some(t) = resolve(&by_name, v.as_str()) {
+                    if is_small_template(t) {
+                        targets.insert(b.name.as_str());
+                    }
+                }
+            }
+            if !targets.is_empty() {
+                let newly_aliased: HashSet<&str> = targets.clone();
+                for b in binds {
+                    let Core::Var(v) = &b.body else { continue };
+                    if is_rule_binding(&b.name) || targets.contains(b.name.as_str()) {
+                        continue;
+                    }
+                    let mut cur = v.as_str();
+                    for _ in 0..8 {
+                        if newly_aliased.contains(cur) {
+                            targets.insert(b.name.as_str());
+                            break;
+                        }
+                        match by_name.get(cur) {
+                            Some(Core::Var(next)) if next.as_str() != cur => cur = next.as_str(),
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        }
+        Some(changed) => {
+            let mut small_changed: HashSet<&str> = HashSet::default();
+            for name in changed {
+                if is_small_template(name.as_str()) {
+                    small_changed.insert(name.as_str());
+                    targets.insert(name.as_str());
+                }
+            }
+            if !small_changed.is_empty() {
+                for b in binds {
+                    if let Core::Var(v) = &b.body {
+                        if let Some(t) = resolve(&by_name, v.as_str()) {
+                            if small_changed.contains(t) {
+                                targets.insert(b.name.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return HashSet::default();
+    }
+    let mut callers: HashSet<String> = HashSet::default();
+    for b in binds {
+        if is_rule_binding(&b.name) || matches!(&b.body, Core::Var(_)) {
+            continue;
+        }
+        let was_target = targets.remove(b.name.as_str());
+        if !targets.is_empty() && mentions_any(&b.body, &targets) {
+            callers.insert(b.name.clone());
+        }
+        if was_target {
+            targets.insert(b.name.as_str());
+        }
+    }
+    callers
+}
+
 fn reachable_from_entries<'a>(binds: &'a [TopBind], globals: &HashSet<String>) -> HashSet<&'a str> {
     let by_name: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     let mut visited: HashSet<&str> = HashSet::default();
@@ -5981,6 +6129,24 @@ fn pass_with_whnf(
                     scrut = Some(Trigger::FunArg(applied, 2));
                 }
             }
+            if !recursive.contains(b.name.as_str()) && size(inner, 3 * limit + 1) <= 3 * limit {
+                // An active INLINE combinator (e.g. `Data.ByteString.Builder.Prim.primBounded`)
+                // whose body unpacks a single-constructor non-dictionary record containing a
+                // function field (like `BP !Int fn`) specializes when the caller passes a known
+                // constructor, without suppressing any `FunArg`/`LamArg` trigger on other params.
+                if let Some(i) = ps
+                    .iter()
+                    .take(arity)
+                    .enumerate()
+                    .find_map(|(i, p)| unpacks_applied_field(inner, p).then_some(i))
+                {
+                    scrut = match scrut {
+                        None => Some(Trigger::KnownCon(i)),
+                        Some(Trigger::KnownCon(j)) if j == i => Some(Trigger::KnownCon(i)),
+                        Some(other) => Some(Trigger::KnownConOr(i, Box::new(other))),
+                    };
+                }
+            }
         } else if limit == tune.inline_size && arity > 0 && !recursive.contains(b.name.as_str()) && size(inner, limit + 1) > limit {
             let ps = params(&b.body).0;
             // An ordinary non-recursive function whose body immediately scrutinises a parameter
@@ -6181,6 +6347,9 @@ fn pass_with_whnf(
                 changed: false,
                 eval_pos: false,
                 in_app_head: false,
+                lam_params: Vec::new(),
+                chr_src: HashMap::default(),
+                word8_vars: HashSet::default(),
                 tune,
             };
             s.expr(&mut bind.body);
@@ -6268,6 +6437,15 @@ struct Simp<'a> {
     /// True while descending down the left function spine of a `Core::App`, so `speculate_app_args`
     /// runs once on the outermost application spine after inlining/beta-reduction.
     in_app_head: bool,
+    /// Enclosing `Core::Lam` parameter names in the current non-shared function scope (empty at
+    /// top-level CAF scope and inside 0-arity `let` RHSs so shared actions are not floated into `oneShot`).
+    lam_params: Vec<String>,
+    /// Case binders known to hold `chr# u` where `u` is a known `Word8#` (`0..=255`), mapped to `u`
+    /// so downstream `ord# cb` cancels back to `u` without changing 32-bit truncation semantics.
+    chr_src: HashMap<String, String>,
+    /// Variables known to hold an unsigned 8-bit value (`0..=255`), so redundant `wordToWord8#` /
+    /// `narrow8Word#` narrows cancel to the variable itself.
+    word8_vars: HashSet<String>,
     /// The thresholds of the optimisation level.
     tune: Tuning,
 }
@@ -6283,6 +6461,41 @@ impl Simp<'_> {
         self.expr(c);
         self.eval_pos = prev_eval;
         self.in_app_head = prev_head;
+    }
+
+    fn shadow_prim_facts(&mut self, names: &[&str]) -> (Vec<(String, String)>, Vec<String>) {
+        let mut saved_chr = Vec::new();
+        if !self.chr_src.is_empty() {
+            let keys: Vec<String> = self
+                .chr_src
+                .iter()
+                .filter(|(k, v)| names.iter().any(|n| *n == k.as_str() || *n == v.as_str()))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                if let Some(v) = self.chr_src.remove(&k) {
+                    saved_chr.push((k, v));
+                }
+            }
+        }
+        let mut saved_w8 = Vec::new();
+        if !self.word8_vars.is_empty() {
+            for &n in names {
+                if self.word8_vars.remove(n) {
+                    saved_w8.push(n.to_string());
+                }
+            }
+        }
+        (saved_chr, saved_w8)
+    }
+
+    fn restore_prim_facts(&mut self, saved_chr: Vec<(String, String)>, saved_w8: Vec<String>) {
+        for (k, v) in saved_chr {
+            self.chr_src.insert(k, v);
+        }
+        for v in saved_w8 {
+            self.word8_vars.insert(v);
+        }
     }
 
     fn expr(&mut self, c: &mut Core) {
@@ -6341,7 +6554,13 @@ impl Simp<'_> {
                     self.speculate_app_args(c);
                 }
             }
-            Core::Lam(_, b) => self.expr_with_eval(b, true),
+            Core::Lam(x, b) => {
+                self.lam_params.push(x.clone());
+                let (saved_chr, saved_w8) = self.shadow_prim_facts(&[x.as_str()]);
+                self.expr_with_eval(b, true);
+                self.restore_prim_facts(saved_chr, saved_w8);
+                self.lam_params.pop();
+            }
             Core::Let(bindings, _) => {
                 for (x, r) in bindings.iter() {
                     let n = value_arity(r);
@@ -6400,6 +6619,16 @@ impl Simp<'_> {
                         kept.push((name, rhs));
                     }
                 }
+                let group_names: Vec<&str> = if self.chr_src.is_empty() && self.word8_vars.is_empty() {
+                    Vec::new()
+                } else {
+                    group.iter().map(|s| s.as_str()).collect()
+                };
+                let (saved_let_chr, saved_let_w8) = if group_names.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else {
+                    self.shadow_prim_facts(&group_names)
+                };
                 for (name, rhs) in kept.iter_mut() {
                     let mut added_whnf = Vec::new();
                     if let Some(flags) = self.local_whnf.get(name.as_str()) {
@@ -6415,7 +6644,15 @@ impl Simp<'_> {
                             }
                         }
                     }
+                    let saved_lam_params = if matches!(rhs, Core::Lam(..)) {
+                        None
+                    } else {
+                        Some(std::mem::take(&mut self.lam_params))
+                    };
                     self.expr_with_eval(rhs, false);
+                    if let Some(prev) = saved_lam_params {
+                        self.lam_params = prev;
+                    }
                     for p in added_whnf {
                         self.caller_whnf.remove(&p);
                     }
@@ -6498,6 +6735,7 @@ impl Simp<'_> {
                     }
                 }
                 self.expr(body);
+                self.restore_prim_facts(saved_let_chr, saved_let_w8);
                 for v in added_eval {
                     self.evaluated.remove(&v);
                 }
@@ -6742,6 +6980,35 @@ impl Simp<'_> {
                 } else {
                     None
                 };
+                let (saved_case_chr, saved_case_w8) = self.shadow_prim_facts(&[binder.as_str()]);
+                let mut added_chr: Option<String> = None;
+                let mut added_w8: Option<String> = None;
+                let read_w8_pair = matches!(
+                    &**s,
+                    Core::Prim(p, _) if matches!(p.as_str(), "readWord8OffAddr#" | "readWord8Array#")
+                );
+                if let Core::Prim(p, args) = &**s {
+                    if p == "chr#" {
+                        if let [Core::Var(u)] = &args[..] {
+                            if u != binder && self.word8_vars.contains(u.as_str()) {
+                                self.chr_src.insert(binder.clone(), u.clone());
+                                added_chr = Some(binder.clone());
+                            }
+                        }
+                    } else if matches!(
+                        p.as_str(),
+                        "indexWord8OffAddr#"
+                            | "indexWord8Array#"
+                            | "wordToWord8#"
+                            | "narrow8Word#"
+                            | "int8ToWord8#"
+                            | "word8ToWord8#"
+                            | "intToWord8#"
+                    ) {
+                        self.word8_vars.insert(binder.clone());
+                        added_w8 = Some(binder.clone());
+                    }
+                }
                 for a in &mut *alts {
                     match a {
                         Alt::Con(con, vars, b) => {
@@ -6753,6 +7020,22 @@ impl Simp<'_> {
                                     }
                                 }
                             }
+                            let var_refs: Vec<&str> = if self.chr_src.is_empty() && self.word8_vars.is_empty() {
+                                Vec::new()
+                            } else {
+                                vars.iter().map(|v| v.as_str()).collect()
+                            };
+                            let (saved_alt_chr, saved_alt_w8) = if var_refs.is_empty() {
+                                (Vec::new(), Vec::new())
+                            } else {
+                                self.shadow_prim_facts(&var_refs)
+                            };
+                            let added_pair_w8 = if read_w8_pair && con == "Builtin.(,)" && vars.len() == 2 {
+                                self.word8_vars.insert(vars[1].clone());
+                                Some(vars[1].clone())
+                            } else {
+                                None
+                            };
                             let known_val = (con.clone(), vars.iter().map(|v| Core::Var(v.clone())).collect::<Vec<_>>());
                             let prev_binder = self.local_known.insert(binder.clone(), known_val.clone());
                             let prev_scrut = scrut_var
@@ -6772,6 +7055,10 @@ impl Simp<'_> {
                                     self.local_known.remove(&sv);
                                 }
                             }
+                            if let Some(v) = added_pair_w8 {
+                                self.word8_vars.remove(&v);
+                            }
+                            self.restore_prim_facts(saved_alt_chr, saved_alt_w8);
                             for v in alt_added {
                                 self.evaluated.remove(&v);
                             }
@@ -6779,6 +7066,13 @@ impl Simp<'_> {
                         Alt::Lit(_, b) | Alt::Default(b) => self.expr_with_eval(b, true),
                     }
                 }
+                if let Some(k) = added_chr {
+                    self.chr_src.remove(&k);
+                }
+                if let Some(k) = added_w8 {
+                    self.word8_vars.remove(&k);
+                }
+                self.restore_prim_facts(saved_case_chr, saved_case_w8);
                 if let Some((k, prev)) = added_enum_tag {
                     if let Some(t) = prev {
                         self.known_enum_tags.insert(k, t);
@@ -6898,6 +7192,38 @@ impl Simp<'_> {
             }
             Core::Prim(p, args) if is_strict_prim(p) => {
                 args.iter_mut().for_each(|a| self.expr_with_eval(a, true));
+                if p == "ord#" && args.len() == 1 {
+                    if let Core::Prim(ip, iargs) = &mut args[0] {
+                        if ip == "chr#" && iargs.len() == 1 {
+                            let fits_u32 = match &iargs[0] {
+                                Core::Lit(Lit::Int(n)) => (0..=u32::MAX as i64).contains(n),
+                                Core::Var(u) => self.word8_vars.contains(u.as_str()),
+                                _ => false,
+                            };
+                            if fits_u32 {
+                                let inner = take(&mut iargs[0]);
+                                *c = inner;
+                                self.changed = true;
+                                self.expr(c);
+                                return;
+                            }
+                        }
+                    }
+                } else if matches!(p.as_str(), "wordToWord8#" | "narrow8Word#" | "word8ToWord8#") && args.len() == 1 {
+                    if let Core::Prim(ip, iargs) = &args[0] {
+                        if matches!(
+                            ip.as_str(),
+                            "wordToWord8#" | "narrow8Word#" | "word8ToWord8#" | "int8ToWord8#" | "intToWord8#"
+                        ) && iargs.len() == 1
+                        {
+                            let inner = take(&mut args[0]);
+                            *c = inner;
+                            self.changed = true;
+                            self.expr(c);
+                            return;
+                        }
+                    }
+                }
                 // Each argument that is not an atom is evaluated first, into a fresh variable.
                 let mut cases = Vec::new();
                 for a in args.iter_mut() {
@@ -6909,14 +7235,38 @@ impl Simp<'_> {
                 }
                 if !cases.is_empty() {
                     self.changed = true;
-                } else if let Some(v) = fold(p, args) {
-                    *c = Core::Lit(Lit::Int(v));
-                    self.changed = true;
-                    return;
-                } else if let Some(a) = identity(p, args, &self.evaluated) {
-                    *c = a;
-                    self.changed = true;
-                    return;
+                } else if p == "ord#" && args.len() == 1 {
+                    if let Core::Lit(Lit::Char(ch)) = &args[0] {
+                        *c = Core::Lit(Lit::Int(*ch as i64));
+                        self.changed = true;
+                        return;
+                    }
+                    if let Core::Var(v) = &args[0] {
+                        if let Some(u) = self.chr_src.get(v.as_str()).cloned() {
+                            *c = Core::Var(u);
+                            self.changed = true;
+                            return;
+                        }
+                    }
+                } else if matches!(p.as_str(), "wordToWord8#" | "narrow8Word#" | "word8ToWord8#") && args.len() == 1 {
+                    if let Core::Var(v) = &args[0] {
+                        if self.word8_vars.contains(v.as_str()) {
+                            *c = Core::Var(v.clone());
+                            self.changed = true;
+                            return;
+                        }
+                    }
+                }
+                if cases.is_empty() {
+                    if let Some(v) = fold(p, args) {
+                        *c = Core::Lit(Lit::Int(v));
+                        self.changed = true;
+                        return;
+                    } else if let Some(a) = identity(p, args, &self.evaluated) {
+                        *c = a;
+                        self.changed = true;
+                        return;
+                    }
                 }
                 let mut e = take(c);
                 for (v, a) in cases.into_iter().rev() {
@@ -7756,10 +8106,15 @@ impl Simp<'_> {
     fn sink_case_into_scrut(&mut self, cur: &mut Core, binder: String, alts: Vec<Alt>) {
         let mut added_eval: Vec<String> = Vec::new();
         let mut saved_known: Vec<(String, Option<(String, Vec<Core>)>)> = Vec::new();
+        let mut saved_prim: Vec<(Vec<(String, String)>, Vec<String>)> = Vec::new();
         let mut target: &mut Core = cur;
         loop {
             match target {
                 Core::Let(bs, body) => {
+                    if !self.chr_src.is_empty() || !self.word8_vars.is_empty() {
+                        let names: Vec<&str> = bs.iter().map(|(n, _)| n.as_str()).collect();
+                        saved_prim.push(self.shadow_prim_facts(&names));
+                    }
                     for (name, rhs) in bs.iter() {
                         if matches!(rhs, Core::Con(..) | Core::Lam(..)) && self.evaluated.insert(name.clone()) {
                             added_eval.push(name.clone());
@@ -7787,6 +8142,9 @@ impl Simp<'_> {
                         }
                     }
                     if live_count == 0 {
+                        for (sc, sw) in saved_prim.into_iter().rev() {
+                            self.restore_prim_facts(sc, sw);
+                        }
                         for (k, prev) in saved_known.into_iter().rev() {
                             match prev {
                                 Some(p) => { self.local_known.insert(k, p); }
@@ -7803,6 +8161,9 @@ impl Simp<'_> {
                     }
                     let one = live_idx.unwrap();
                     let Core::Case(s2, b2, inner) = target else { unreachable!() };
+                    if !self.chr_src.is_empty() || !self.word8_vars.is_empty() {
+                        saved_prim.push(self.shadow_prim_facts(&[b2.as_str()]));
+                    }
                     if self.evaluated.insert(b2.clone()) {
                         added_eval.push(b2.clone());
                     }
@@ -7817,6 +8178,10 @@ impl Simp<'_> {
                     };
                     match &mut inner[one] {
                         Alt::Con(con, vars, b) => {
+                            if !self.chr_src.is_empty() || !self.word8_vars.is_empty() {
+                                let var_refs: Vec<&str> = vars.iter().map(|v| v.as_str()).collect();
+                                saved_prim.push(self.shadow_prim_facts(&var_refs));
+                            }
                             if let Some(flags) = self.strict_cons.get(con.as_str()) {
                                 for (v, &is_strict) in vars.iter().zip(flags) {
                                     if is_strict && self.evaluated.insert(v.clone()) {
@@ -7844,6 +8209,9 @@ impl Simp<'_> {
         let leaf = take(target);
         *target = Core::Case(Box::new(leaf), binder, alts);
         self.expr(target);
+        for (sc, sw) in saved_prim.into_iter().rev() {
+            self.restore_prim_facts(sc, sw);
+        }
         for (k, prev) in saved_known.into_iter().rev() {
             match prev {
                 Some(p) => { self.local_known.insert(k, p); }
@@ -7894,16 +8262,34 @@ impl Simp<'_> {
         }
     }
 
-    /// `let bs in oneShot (\x -> e)` as `\x -> let bs in e` when every binding is cheap (a value,
-    /// an atom, or ok for speculation), so the function it is the body of takes `x` too. An
-    /// expensive or unknown binding stays outside: the value the `let` builds may be run more than
-    /// once (a shared IO action, an IO CAF), and moving the work inside would redo it each run.
+    /// `let bs in oneShot (\x -> e)` as `oneShot (\x -> let bs in e)` when every binding is cheap
+    /// (a value, an atom, or ok for speculation), OR when inside an enclosing lambda (`lam_depth > 0`)
+    /// and a single non-recursive action binding `let m = f a ... in oneShot (\x -> ... m x ...)` is
+    /// applied solely to the one-shot state token `x` (monad-transformer binds like `StateT`/`ExceptT`
+    /// over `IO`/`ST`). Shared 0-arity IO CAFs and `unsafePerformIO`/`trace` initializers stay outside.
     fn into_one_shot(&mut self, c: &mut Core) -> bool {
         let Core::Let(bs, body) = c else { return false };
-        if one_shot_lambda(body).is_none() {
+        let Some(Core::Lam(x, inner)) = one_shot_lambda(body) else {
+            return false;
+        };
+        let all_cheap = bs
+            .iter()
+            .all(|(_, r)| self.is_value(r) || matches!(r, Core::Var(_) | Core::Lit(_)) || self.ok_for_spec(r));
+        let linear_io = !all_cheap
+            && !self.lam_params.is_empty()
+            && matches!(
+                &bs[..],
+                [(name, rhs)]
+                    if name != x
+                        && !mentions(rhs, name)
+                        && !mentions(rhs, x)
+                        && is_linear_io_action_rhs(rhs, &self.lam_params)
+                        && single_applied_to(inner, name, x)
+            );
+        if !all_cheap && !linear_io {
             return false;
         }
-        if !bs.iter().all(|(_, r)| self.is_value(r) || matches!(r, Core::Var(_) | Core::Lit(_)) || self.ok_for_spec(r)) {
+        if bs.iter().any(|(name, rhs)| name == x || mentions(rhs, x)) {
             return false;
         }
         let Core::Let(bs, body) = take(c) else { unreachable!() };
@@ -8316,26 +8702,32 @@ impl Simp<'_> {
         if undersaturated {
             return;
         }
-        let fire = match scrut {
-            None => true,
-            // A constructor of atoms only: one with other fields is let-bound, and a case of it
-            // no longer reduces where the parameter is used twice (`local_known` holds atoms).
-            Some(Trigger::KnownCon(i)) => match args.get(*i) {
-                Some(Core::Con(_, fields)) => fields.iter().all(is_atom),
-                Some(Core::Var(v)) => self.local_known.contains_key(v.as_str()) || self.known.contains_key(v.as_str()),
-                _ => false,
-            },
-            Some(Trigger::FunArg(ps, min)) => {
-                ps.iter()
-                    .filter(|&&i| args.get(i).is_some_and(|a| self.is_interesting_fn_arg(a)))
-                    .count()
-                    >= *min
+        fn trigger_fires(s: &Simp<'_>, trig: &Trigger, args: &[&Core], n: usize, arity: usize) -> bool {
+            match trig {
+                // A constructor of atoms only: one with other fields is let-bound, and a case of it
+                // no longer reduces where the parameter is used twice (`local_known` holds atoms).
+                Trigger::KnownCon(i) => match args.get(*i) {
+                    Some(Core::Con(_, fields)) => fields.iter().all(is_atom),
+                    Some(Core::Var(v)) => s.local_known.contains_key(v.as_str()) || s.known.contains_key(v.as_str()),
+                    _ => false,
+                },
+                Trigger::KnownConOr(i, other) => {
+                    trigger_fires(s, &Trigger::KnownCon(*i), args, n, arity)
+                        || trigger_fires(s, other, args, n, arity)
+                }
+                Trigger::FunArg(ps, min) => {
+                    ps.iter()
+                        .filter(|&&i| args.get(i).is_some_and(|a| s.is_interesting_fn_arg(a)))
+                        .count()
+                        >= *min
+                }
+                Trigger::LamArg(i) => args
+                    .get(*i)
+                    .is_some_and(|a| matches!(a, Core::Lam(..)) || one_shot_lambda(a).is_some()),
+                Trigger::Saturated => n >= arity,
             }
-            Some(Trigger::LamArg(i)) => args
-                .get(*i)
-                .is_some_and(|a| matches!(a, Core::Lam(..)) || one_shot_lambda(a).is_some()),
-            Some(Trigger::Saturated) => n >= *arity,
-        };
+        }
+        let fire = scrut.as_ref().is_none_or(|t| trigger_fires(self, t, &args, n, *arity));
         if !fire {
             return;
         }
@@ -9545,6 +9937,203 @@ fn app_head_mentions(e: &Core, var: &str) -> bool {
         }
         Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| app_head_mentions(a, var)),
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+    }
+}
+
+/// Whether `e` scrutinises `var` in a single-live-constructor non-dictionary `Case` and applies
+/// one of the unpacked constructor fields (e.g. `primBounded` unpacking `BP !Int fn` inside a
+/// `let`/lambda and calling `fn`), ignoring bottom/cold branches.
+fn unpacks_applied_field(e: &Core, var: &str) -> bool {
+    match e {
+        Core::Case(s, b, alts) => {
+            if matches!(s.as_ref(), Core::Var(v) if v == var) {
+                let mut live = alts.iter().filter(|a| {
+                    let (Alt::Con(_, _, body) | Alt::Lit(_, body) | Alt::Default(body)) = a;
+                    !is_bottom_expr(body)
+                });
+                if let (Some(Alt::Con(con, vars, body)), None) = (live.next(), live.next()) {
+                    if !is_dict_con(con) && vars.iter().any(|f| app_head_mentions(body, f)) {
+                        return true;
+                    }
+                }
+            }
+            unpacks_applied_field(s, var)
+                || (b != var
+                    && alts.iter().any(|a| match a {
+                        Alt::Con(_, vs, body) => {
+                            !is_bottom_expr(body)
+                                && !vs.iter().any(|v| v == var)
+                                && unpacks_applied_field(body, var)
+                        }
+                        Alt::Lit(_, body) | Alt::Default(body) => {
+                            !is_bottom_expr(body) && unpacks_applied_field(body, var)
+                        }
+                    }))
+        }
+        Core::Lam(x, b) => x != var && unpacks_applied_field(b, var),
+        Core::Let(bs, body) => {
+            !bs.iter().any(|(n, _)| n == var)
+                && (bs.iter().any(|(_, r)| unpacks_applied_field(r, var))
+                    || unpacks_applied_field(body, var))
+        }
+        Core::App(f, a) => unpacks_applied_field(f, var) || unpacks_applied_field(a, var),
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            args.iter().any(|a| unpacks_applied_field(a, var))
+        }
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+    }
+}
+
+fn contains_unsafe_io_or_trace(e: &Core) -> bool {
+    match e {
+        Core::Var(v) => {
+            let base = v.rsplit('.').next().unwrap_or(v);
+            matches!(
+                base,
+                "unsafePerformIO"
+                    | "unsafeDupablePerformIO"
+                    | "unsafeInterleaveIO"
+                    | "accursedUnutterablePerformIO"
+            ) || base.starts_with("trace")
+        }
+        Core::App(f, a) => contains_unsafe_io_or_trace(f) || contains_unsafe_io_or_trace(a),
+        Core::Lam(_, b) => contains_unsafe_io_or_trace(b),
+        Core::Let(bs, body) => {
+            bs.iter().any(|(_, r)| contains_unsafe_io_or_trace(r)) || contains_unsafe_io_or_trace(body)
+        }
+        Core::Case(s, _, alts) => {
+            contains_unsafe_io_or_trace(s)
+                || alts.iter().any(|a| match a {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => contains_unsafe_io_or_trace(b),
+                })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(contains_unsafe_io_or_trace),
+        Core::Lit(_) | Core::Fail(_) => false,
+    }
+}
+
+/// Whether `rhs` is an application `m a ...` whose spine head `m` is an enclosing lambda parameter
+/// (monad-transformer unwrapping such as `StateT`/`ExceptT`/`ReaderT` `>>=`), and contains no
+/// `unsafePerformIO` / `trace*` anywhere in its arguments.
+fn is_linear_io_action_rhs(rhs: &Core, lam_params: &[String]) -> bool {
+    let mut nargs = 0usize;
+    let mut h = rhs;
+    while let Core::App(f, _) = h {
+        nargs += 1;
+        h = f;
+    }
+    if nargs == 0 {
+        return false;
+    }
+    let Core::Var(head) = h else { return false };
+    lam_params.iter().any(|p| p == head) && !contains_unsafe_io_or_trace(rhs)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SingleApp {
+    Zero,
+    One,
+    Bad,
+}
+
+impl SingleApp {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Zero, x) | (x, Self::Zero) => x,
+            _ => Self::Bad,
+        }
+    }
+}
+
+/// Whether `name` occurs strictly once in `e`, outside any nested `Lam` or `Let` RHS, directly as
+/// the application `(name arg)` (where `arg` is not shadowed).
+fn single_applied_to(e: &Core, name: &str, arg: &str) -> bool {
+    count_applied_to(e, name, arg) == SingleApp::One
+}
+
+fn count_applied_to(e: &Core, name: &str, arg: &str) -> SingleApp {
+    match e {
+        Core::App(f, a) => {
+            if matches!(f.as_ref(), Core::Var(v) if v == name)
+                && matches!(a.as_ref(), Core::Var(v) if v == arg)
+            {
+                SingleApp::One
+            } else {
+                count_applied_to(f, name, arg).combine(count_applied_to(a, name, arg))
+            }
+        }
+        Core::Var(v) => {
+            if v == name {
+                SingleApp::Bad
+            } else {
+                SingleApp::Zero
+            }
+        }
+        Core::Lam(x, b) => {
+            if x != name && mentions(b, name) {
+                SingleApp::Bad
+            } else {
+                SingleApp::Zero
+            }
+        }
+        Core::Let(bs, body) => {
+            if bs.iter().any(|(n, _)| n == name) {
+                return SingleApp::Zero;
+            }
+            if bs.iter().any(|(_, r)| mentions(r, name)) {
+                return SingleApp::Bad;
+            }
+            if bs.iter().any(|(n, _)| n == arg) {
+                return if mentions(body, name) { SingleApp::Bad } else { SingleApp::Zero };
+            }
+            count_applied_to(body, name, arg)
+        }
+        Core::Case(s, b, alts) => {
+            let mut acc = count_applied_to(s, name, arg);
+            if acc == SingleApp::Bad || b == name {
+                return acc;
+            }
+            if b == arg {
+                return if alts.iter().any(|a| match a {
+                    Alt::Con(_, vs, body) => !vs.iter().any(|v| v == name) && mentions(body, name),
+                    Alt::Lit(_, body) | Alt::Default(body) => mentions(body, name),
+                }) {
+                    SingleApp::Bad
+                } else {
+                    acc
+                };
+            }
+            for a in alts {
+                let sub = match a {
+                    Alt::Con(_, vs, body) => {
+                        if vs.iter().any(|v| v == name) {
+                            SingleApp::Zero
+                        } else if vs.iter().any(|v| v == arg) {
+                            if mentions(body, name) { SingleApp::Bad } else { SingleApp::Zero }
+                        } else {
+                            count_applied_to(body, name, arg)
+                        }
+                    }
+                    Alt::Lit(_, body) | Alt::Default(body) => count_applied_to(body, name, arg),
+                };
+                acc = acc.combine(sub);
+                if acc == SingleApp::Bad {
+                    return SingleApp::Bad;
+                }
+            }
+            acc
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            let mut acc = SingleApp::Zero;
+            for a in args {
+                acc = acc.combine(count_applied_to(a, name, arg));
+                if acc == SingleApp::Bad {
+                    return SingleApp::Bad;
+                }
+            }
+            acc
+        }
+        Core::Lit(_) | Core::Fail(_) => SingleApp::Zero,
     }
 }
 
@@ -15343,7 +15932,7 @@ mod rule_tests {
         let mut s = Simp {
             once: &once, dead: &dead, scrutinised: &scrutinised, pending: HashMap::default(), known: &known, local_known: HashMap::default(), known_enum_tags: HashMap::default(), local_templates: HashMap::default(), literals: &literals, aliases: &aliases, templates: &templates, bottom_fns: &no_bottom,
             this: "Test.x", rules: &rules, strict_cons: &no_strict_cons, phase, rule_budget: RULE_BUDGET, atoms: HashMap::default(), evaluated: HashSet::default(), caller_whnf: HashSet::default(), local_whnf: &no_local_whnf, arities: &no_arities, local_arities: HashMap::default(),
-            fresh: &mut fresh, budget: 0, changed: false, eval_pos: false, in_app_head: false, tune: O1,
+            fresh: &mut fresh, budget: 0, changed: false, eval_pos: false, in_app_head: false, lam_params: Vec::new(), chr_src: HashMap::default(), word8_vars: HashSet::default(), tune: O1,
         };
         s.rewrite(&mut e).then_some(e)
     }
@@ -20496,6 +21085,583 @@ mod rule_tests {
             "outer Right/Left case should push via no_dup route through let + strict default case, got: {:?}",
             binds[0].body
         );
+    }
+
+    #[test]
+    fn into_one_shot_floats_linear_io_inside_lambda_but_not_caf_or_unsafe() {
+        let one_shot = |x: &str, body: Core| {
+            Core::App(Box::new(v(ONE_SHOT)), Box::new(Core::Lam(x.into(), Box::new(body))))
+        };
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let linear_bind = TopBind {
+            name: "T.bindStateIO".into(),
+            body: Core::Lam(
+                "m".into(),
+                Box::new(Core::Lam(
+                    "s".into(),
+                    Box::new(Core::Let(
+                        vec![("act".into(), app2(v("m"), v("s")))],
+                        Box::new(one_shot(
+                            "rw",
+                            Core::Case(
+                                Box::new(app2(v("act"), v("rw"))),
+                                "cb".into(),
+                                vec![Alt::Default(v("cb"))],
+                            ),
+                        )),
+                    )),
+                )),
+            ),
+        };
+        let caf_bind = TopBind {
+            name: "T.sharedCaf".into(),
+            body: Core::Let(
+                vec![("act".into(), app2(v("T.mk"), Core::Lit(Lit::Int(1))))],
+                Box::new(one_shot("rw", app2(v("act"), v("rw")))),
+            ),
+        };
+        let unsafe_bind = TopBind {
+            name: "T.withUnsafe".into(),
+            body: Core::Lam(
+                "k".into(),
+                Box::new(Core::Let(
+                    vec![("act".into(), app2(v("GHC.Internal.IO.Unsafe.unsafePerformIO"), v("k")))],
+                    Box::new(one_shot("rw", app2(v("act"), v("rw")))),
+                )),
+            ),
+        };
+        let mut binds = vec![linear_bind, caf_bind, unsafe_bind];
+        simplify(&mut binds);
+        assert_eq!(value_arity(&binds[0].body), 3, "linear StateT/IO bind should have arity 3: {:?}", binds[0].body);
+        assert_eq!(value_arity(&binds[1].body), 0, "0-arity shared IO CAF must not float into oneShot: {:?}", binds[1].body);
+        assert_eq!(value_arity(&binds[2].body), 1, "unsafePerformIO binding must not float into oneShot: {:?}", binds[2].body);
+    }
+
+    #[test]
+    fn eta_expands_through_cheap_prim_inside_constructor() {
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let ret_bind = TopBind {
+            name: "T.ret".into(),
+            body: Core::Lam(
+                "a".into(),
+                Box::new(Core::Lam(
+                    "s".into(),
+                    Box::new(Core::Lam(
+                        "rw".into(),
+                        Box::new(Core::Con(
+                            "Builtin.(,)".into(),
+                            vec![v("rw"), Core::Con("Builtin.(,)".into(), vec![v("a"), v("s")])],
+                        )),
+                    )),
+                )),
+            ),
+        };
+        let next_src = Core::Con(
+            "T.Source".into(),
+            vec![v("cs"), Core::Prim("+#".into(), vec![v("pos"), Core::Lit(Lit::Int(1))])],
+        );
+        let uncons_bind = TopBind {
+            name: "T.uncons".into(),
+            body: Core::Lam(
+                "src".into(),
+                Box::new(Core::Case(
+                    Box::new(v("src")),
+                    "cb".into(),
+                    vec![Alt::Con(
+                        "T.Source".into(),
+                        vec!["cs".into(), "pos".into()],
+                        Core::Let(
+                            vec![(
+                                "r".into(),
+                                app2(v("T.ret"), Core::Con("GHC.Internal.Maybe.Just".into(), vec![next_src])),
+                            )],
+                            Box::new(Core::Lam(
+                                "s".into(),
+                                Box::new(Core::Lam("rw".into(), Box::new(app2(app2(v("r"), v("s")), v("rw"))))),
+                            )),
+                        ),
+                    )],
+                )),
+            ),
+        };
+        let mut binds = vec![ret_bind, uncons_bind];
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        let changed = eta_expand(&mut binds, None, &rules);
+        assert!(changed.contains("T.uncons"));
+        assert_eq!(params(&binds[1].body).0.len(), 3, "{:?}", binds[1].body);
+    }
+
+    #[test]
+    fn post_eta_and_late_alias_re_simplifies_callers() {
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let caller = TopBind {
+            name: "T.caller".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Lam(
+                    "s".into(),
+                    Box::new(Core::Lam("rw".into(), Box::new(app2(app2(app2(v("T.alias"), v("x")), v("s")), v("rw"))))),
+                )),
+            ),
+        };
+        let alias = TopBind {
+            name: "T.alias".into(),
+            body: Core::Case(
+                Box::new(v("T.dict")),
+                "d".into(),
+                vec![Alt::Con("T.D".into(), vec!["m".into()], v("m"))],
+            ),
+        };
+        let dict = TopBind {
+            name: "T.dict".into(),
+            body: Core::Con("T.D".into(), vec![v("T.ret")]),
+        };
+        let ret = TopBind {
+            name: "T.ret".into(),
+            body: Core::Lam(
+                "a".into(),
+                Box::new(Core::Lam(
+                    "s".into(),
+                    Box::new(Core::Lam(
+                        "rw".into(),
+                        Box::new(Core::Con(
+                            "Builtin.(,)".into(),
+                            vec![v("rw"), Core::Con("Builtin.(,)".into(), vec![v("a"), v("s")])],
+                        )),
+                    )),
+                )),
+            ),
+        };
+        let mut binds = vec![caller, alias, dict, ret];
+        simplify(&mut binds);
+        assert!(
+            !mentions(&binds[0].body, "T.alias") && !mentions(&binds[0].body, "T.ret"),
+            "T.caller should inline late-exposed alias T.alias -> T.ret, got: {:?}",
+            binds[0].body
+        );
+    }
+
+    #[test]
+    fn inline_pragma_unpacking_applied_field_inlines_at_known_con() {
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // Wide constructor exceeds `inline_pragma_size` (120) at shallow depth while staying under 3x.
+        let mut fields: Vec<Core> = (0..130).map(|i| Core::Lit(Lit::Int(i))).collect();
+        fields.push(app2(v("fn"), v("x")));
+        let padded = Core::Con("T.Big".into(), fields);
+        let prim_bounded = TopBind {
+            name: "T.primBounded".into(),
+            body: Core::Lam(
+                "bp".into(),
+                Box::new(Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Lam(
+                        "k".into(),
+                        Box::new(Core::Case(
+                            Box::new(v("bp")),
+                            "cb".into(),
+                            vec![Alt::Con(
+                                "T.BP".into(),
+                                vec!["sz".into(), "fn".into()],
+                                app2(v("k"), padded),
+                            )],
+                        )),
+                    )),
+                )),
+            ),
+        };
+        let marker = TopBind {
+            name: "T.$rule%inl0%T.primBounded%I2%A".into(),
+            body: Core::Lit(Lit::Char('i')),
+        };
+        let caller = TopBind {
+            name: "T.useBP".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Lam(
+                    "k".into(),
+                    Box::new(app2(
+                        app2(
+                            app2(
+                                v("T.primBounded"),
+                                Core::Con("T.BP".into(), vec![Core::Lit(Lit::Int(3)), v("T.step")]),
+                            ),
+                            v("x"),
+                        ),
+                        v("k"),
+                    )),
+                )),
+            ),
+        };
+        let mut binds = vec![prim_bounded, marker, caller];
+        simplify(&mut binds);
+        let use_bp = binds.iter().find(|b| b.name == "T.useBP").unwrap();
+        assert!(
+            !mentions(&use_bp.body, "T.primBounded"),
+            "T.primBounded should inline at known T.BP call site, got: {:?}",
+            use_bp.body
+        );
+    }
+
+    #[test]
+    fn cancels_ord_of_chr_and_redundant_word8_narrow_respecting_shadowing() {
+        let w8_chain = |a: &str, w: &str| {
+            Core::Case(
+                Box::new(Core::Prim("ord#".into(), vec![v("cf")])),
+                a.into(),
+                vec![Alt::Default(Core::Case(
+                    Box::new(Core::Prim("wordToWord8#".into(), vec![v(a)])),
+                    w.into(),
+                    vec![Alt::Default(Core::Con("W8#".into(), vec![v(w)]))],
+                ))],
+            )
+        };
+        let body = Core::Lam(
+            "p".into(),
+            Box::new(Core::Lam(
+                "i".into(),
+                Box::new(Core::Case(
+                    Box::new(Core::Prim("indexWord8OffAddr#".into(), vec![v("p"), v("i")])),
+                    "u".into(),
+                    vec![Alt::Default(Core::Case(
+                        Box::new(Core::Prim("chr#".into(), vec![v("u")])),
+                        "cf".into(),
+                        vec![
+                            Alt::Lit(Lit::Char('\n'), w8_chain("a1", "w1")),
+                            Alt::Default(w8_chain("a2", "w2")),
+                        ],
+                    ))],
+                )),
+            )),
+        );
+        // Inner case shadows `u` with a different value `q`, so `ord# cf` must NOT resolve to inner `u`.
+        let shadowed = Core::Lam(
+            "p".into(),
+            Box::new(Core::Lam(
+                "i".into(),
+                Box::new(Core::Lam(
+                    "q".into(),
+                    Box::new(Core::Case(
+                        Box::new(Core::Prim("indexWord8OffAddr#".into(), vec![v("p"), v("i")])),
+                        "u".into(),
+                        vec![Alt::Default(Core::Case(
+                            Box::new(Core::Prim("chr#".into(), vec![v("u")])),
+                            "cf".into(),
+                            vec![Alt::Default(Core::Case(
+                                Box::new(Core::App(Box::new(v("T.ext")), Box::new(v("q")))),
+                                "u".into(),
+                                vec![Alt::Default(Core::Prim(
+                                    "+#".into(),
+                                    vec![Core::Prim("ord#".into(), vec![v("cf")]), v("u")],
+                                ))],
+                            ))],
+                        ))],
+                    )),
+                )),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.byte".into(), body }];
+        simplify(&mut binds);
+        // Test `Simp::expr` directly (bypassing `uniquify`) so inner `u` truly shadows outer `u`.
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        let (once, dead, scrutinised, known, aliases, templates) = (HashSet::default(), HashSet::default(), HashSet::default(), HashMap::default(), HashMap::default(), HashMap::default());
+        let literals = HashMap::default();
+        let mut fresh = 0;
+        let no_arities = HashMap::default();
+        let no_strict_cons = HashMap::default();
+        let no_bottom = HashMap::default();
+        let no_local_whnf = HashMap::default();
+        let mut s = Simp {
+            once: &once, dead: &dead, scrutinised: &scrutinised, pending: HashMap::default(), known: &known, local_known: HashMap::default(), known_enum_tags: HashMap::default(), local_templates: HashMap::default(), literals: &literals, aliases: &aliases, templates: &templates, bottom_fns: &no_bottom,
+            this: "T.shadow", rules: &rules, strict_cons: &no_strict_cons, phase: 0, rule_budget: RULE_BUDGET, atoms: HashMap::default(), evaluated: HashSet::default(), caller_whnf: HashSet::default(), local_whnf: &no_local_whnf, arities: &no_arities, local_arities: HashMap::default(),
+            fresh: &mut fresh, budget: 0, changed: false, eval_pos: false, in_app_head: false, lam_params: Vec::new(), chr_src: HashMap::default(), word8_vars: HashSet::default(), tune: O1,
+        };
+        let mut shadowed_expr = shadowed;
+        s.expr(&mut shadowed_expr);
+        fn mentions_prim(e: &Core, name: &str) -> bool {
+            match e {
+                Core::Prim(p, args) => p == name || args.iter().any(|a| mentions_prim(a, name)),
+                Core::App(f, a) => mentions_prim(f, name) || mentions_prim(a, name),
+                Core::Lam(_, b) => mentions_prim(b, name),
+                Core::Let(bs, b) => bs.iter().any(|(_, r)| mentions_prim(r, name)) || mentions_prim(b, name),
+                Core::Case(s, _, alts) => {
+                    mentions_prim(s, name)
+                        || alts.iter().any(|a| match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => mentions_prim(b, name),
+                        })
+                }
+                Core::Con(_, args) => args.iter().any(|a| mentions_prim(a, name)),
+                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
+            }
+        }
+        assert!(!mentions_prim(&binds[0].body, "ord#"), "ord# (chr# u) should cancel: {:?}", binds[0].body);
+        assert!(!mentions_prim(&binds[0].body, "wordToWord8#"), "redundant wordToWord8# should cancel: {:?}", binds[0].body);
+        assert!(mentions_prim(&shadowed_expr, "ord#"), "shadowed u must keep ord# cf: {:?}", shadowed_expr);
+
+        // Out-of-u32-range values must NOT drop `ord# (chr# x)` (chr# truncates to u32).
+        let neg_bind = TopBind {
+            name: "T.neg".into(),
+            body: Core::Prim("ord#".into(), vec![Core::Prim("chr#".into(), vec![Core::Lit(Lit::Int(-1))])]),
+        };
+        let big_bind = TopBind {
+            name: "T.big".into(),
+            body: Core::Prim("ord#".into(), vec![Core::Prim("chr#".into(), vec![Core::Lit(Lit::Int(0x1_0000_0041))])]),
+        };
+        let arb_bind = TopBind {
+            name: "T.arb".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(Core::Prim("chr#".into(), vec![v("x")])),
+                    "cf".into(),
+                    vec![Alt::Default(Core::Prim("ord#".into(), vec![v("cf")]))],
+                )),
+            ),
+        };
+        let mut range_binds = vec![neg_bind, big_bind, arb_bind];
+        simplify(&mut range_binds);
+        assert!(mentions_prim(&range_binds[0].body, "ord#"), "ord# (chr# -1#) must not cancel: {:?}", range_binds[0].body);
+        assert!(mentions_prim(&range_binds[1].body, "ord#"), "ord# (chr# 0x1_0000_0041#) must not cancel: {:?}", range_binds[1].body);
+        assert!(mentions_prim(&range_binds[2].body, "ord#"), "ord# (chr# arbitrary Int#) must not cancel: {:?}", range_binds[2].body);
+
+        // Shadowing across `sink_case_into_scrut` (case-of-case where inner case binder rebinds `u`).
+        let mut sink_expr = Core::Lam(
+            "p".into(),
+            Box::new(Core::Lam(
+                "i".into(),
+                Box::new(Core::Lam(
+                    "q".into(),
+                    Box::new(Core::Case(
+                        Box::new(Core::Prim("indexWord8OffAddr#".into(), vec![v("p"), v("i")])),
+                        "u".into(),
+                        vec![Alt::Default(Core::Case(
+                            Box::new(Core::Prim("chr#".into(), vec![v("u")])),
+                            "cf".into(),
+                            vec![Alt::Default(Core::Case(
+                                Box::new(Core::Case(
+                                    Box::new(Core::App(Box::new(v("T.ext")), Box::new(v("q")))),
+                                    "u".into(),
+                                    vec![Alt::Default(v("q"))],
+                                )),
+                                "r".into(),
+                                vec![Alt::Default(Core::Prim(
+                                    "+#".into(),
+                                    vec![Core::Prim("ord#".into(), vec![v("cf")]), v("u")],
+                                ))],
+                            ))],
+                        ))],
+                    )),
+                )),
+            )),
+        );
+        s.expr(&mut sink_expr);
+        assert!(mentions_prim(&sink_expr, "ord#"), "sink_case_into_scrut must shadow outer u: {:?}", sink_expr);
+    }
+
+    #[test]
+    fn is_cheap_value_rejects_unsafe_memory_mutable_and_trapping_prims() {
+        let globals = HashMap::default();
+        let mut local = HashMap::default();
+        for (prim, args) in [
+            ("indexArray#", vec![v("arr"), Core::Lit(Lit::Int(0))]),
+            ("indexWord8OffAddr#", vec![v("p"), Core::Lit(Lit::Int(0))]),
+            ("sizeofMutableByteArray#", vec![v("mba")]),
+            ("remAddr#", vec![v("p"), v("n")]),
+            ("reallyUnsafePtrEquality#", vec![v("a"), v("b")]),
+        ] {
+            let e = Core::Prim(prim.into(), args);
+            let mut fuel = CHEAP_ARITY_FUEL;
+            assert!(
+                !is_cheap_value(&e, &globals, &mut local, &mut fuel),
+                "is_cheap_value must reject unsafe/non-total prim {prim}"
+            );
+        }
+        let nested_pure = Core::Prim(
+            "*#".into(),
+            vec![Core::Prim("+#".into(), vec![v("pos"), Core::Lit(Lit::Int(1))]), Core::Lit(Lit::Int(2))],
+        );
+        let mut fuel = CHEAP_ARITY_FUEL;
+        assert!(is_cheap_value(&nested_pure, &globals, &mut local, &mut fuel));
+    }
+
+    #[test]
+    fn into_one_shot_blocks_unsafe_bypasses_closed_globals_and_local_zero_arity_actions() {
+        let one_shot = |x: &str, body: Core| {
+            Core::App(Box::new(v(ONE_SHOT)), Box::new(Core::Lam(x.into(), Box::new(body))))
+        };
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // 1. `($) unsafePerformIO k` inside lambda
+        let dollar_unsafe = TopBind {
+            name: "T.dollarUnsafe".into(),
+            body: Core::Lam(
+                "k".into(),
+                Box::new(Core::Let(
+                    vec![("act".into(), app2(app2(v("GHC.Internal.Base.$"), v("GHC.Internal.IO.Unsafe.unsafePerformIO")), v("k")))],
+                    Box::new(one_shot("rw", app2(v("act"), v("rw")))),
+                )),
+            ),
+        };
+        // 2. `m (unsafePerformIO k)` (unsafePerformIO in argument!)
+        let arg_unsafe = TopBind {
+            name: "T.argUnsafe".into(),
+            body: Core::Lam(
+                "m".into(),
+                Box::new(Core::Lam(
+                    "k".into(),
+                    Box::new(Core::Let(
+                        vec![("act".into(), app2(v("m"), app2(v("GHC.Internal.IO.Unsafe.unsafePerformIO"), v("k"))))],
+                        Box::new(one_shot("rw", app2(v("act"), v("rw")))),
+                    )),
+                )),
+            ),
+        };
+        // 3. Closed global `T.mk 1#` inside `\unused -> ...`
+        let closed_global = TopBind {
+            name: "T.closedGlobal".into(),
+            body: Core::Lam(
+                "unused".into(),
+                Box::new(Core::Let(
+                    vec![("act".into(), app2(v("T.mk"), Core::Lit(Lit::Int(1))))],
+                    Box::new(one_shot("rw", app2(v("act"), v("rw")))),
+                )),
+            ),
+        };
+        // 4. 0-arity local shared action inside `\m s -> let shared = let act = m s in oneShot (\rw -> act rw) in ...`
+        let local_shared = TopBind {
+            name: "T.localShared".into(),
+            body: Core::Lam(
+                "m".into(),
+                Box::new(Core::Lam(
+                    "s".into(),
+                    Box::new(Core::Let(
+                        vec![(
+                            "shared".into(),
+                            Core::Let(
+                                vec![("act".into(), app2(v("m"), v("s")))],
+                                Box::new(one_shot("rw", app2(v("act"), v("rw")))),
+                            ),
+                        )],
+                        Box::new(app2(app2(v("T.runTwice"), v("shared")), v("shared"))),
+                    )),
+                )),
+            ),
+        };
+        let mut binds = vec![dollar_unsafe, arg_unsafe, closed_global, local_shared];
+        simplify(&mut binds);
+        assert_eq!(value_arity(&binds[0].body), 1, "($) unsafePerformIO must not float: {:?}", binds[0].body);
+        assert_eq!(value_arity(&binds[1].body), 2, "m (unsafePerformIO k) must not float: {:?}", binds[1].body);
+        assert_eq!(value_arity(&binds[2].body), 1, "closed T.mk 1# must not float: {:?}", binds[2].body);
+        let Core::Lam(_, ref b1) = binds[3].body else { panic!("expected Lam") };
+        let Core::Lam(_, ref b2) = **b1 else { panic!("expected Lam") };
+        let Core::Let(ref lbs, _) = **b2 else { panic!("expected Let for shared: {:?}", b2) };
+        assert_eq!(value_arity(&lbs[0].1), 0, "0-arity local shared IO action must not float: {:?}", lbs[0].1);
+    }
+
+    #[test]
+    fn unpacks_applied_field_skips_dictionaries_and_known_con_or_keeps_fun_arg() {
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        // Overloaded INLINE function (size 121..360) taking D:Monad dictionary `d` + callback `k`.
+        let mut fields: Vec<Core> = (0..130).map(|i| Core::Lit(Lit::Int(i))).collect();
+        fields.push(app2(v("bind"), v("k")));
+        let padded_dict = Core::Con("T.Big".into(), fields);
+        let overloaded = TopBind {
+            name: "T.overloaded".into(),
+            body: Core::Lam(
+                "d".into(),
+                Box::new(Core::Lam(
+                    "k".into(),
+                    Box::new(Core::Case(
+                        Box::new(v("d")),
+                        "cb".into(),
+                        vec![Alt::Con("D:Monad".into(), vec!["bind".into()], app2(v("k"), padded_dict))],
+                    )),
+                )),
+            ),
+        };
+        let m1 = TopBind { name: "T.$rule%inl0%T.overloaded%I2%A".into(), body: Core::Lit(Lit::Char('i')) };
+        let dict_global = TopBind {
+            name: "T.$fMonadIO".into(),
+            body: Core::Con("D:Monad".into(), vec![v("T.bindIO")]),
+        };
+        // Polymorphic caller with lambda `k` MUST inline via FunArg; monomorphic caller with unknown `k` MUST NOT bloat.
+        let poly_lam_caller = TopBind {
+            name: "T.polyLam".into(),
+            body: Core::Lam(
+                "d".into(),
+                Box::new(app2(app2(v("T.overloaded"), v("d")), Core::Lam("y".into(), Box::new(v("y"))))),
+            ),
+        };
+        let mono_unknown_caller = TopBind {
+            name: "T.monoUnknown".into(),
+            body: Core::Lam("k".into(), Box::new(app2(app2(v("T.overloaded"), v("T.$fMonadIO")), v("k")))),
+        };
+        // Non-dict record `T.BP` + callback `k`: BOTH known-BP AND unknown-BP-with-lambda-k inline via KnownConOr.
+        let mut bp_fields: Vec<Core> = (0..130).map(|i| Core::Lit(Lit::Int(i))).collect();
+        bp_fields.push(app2(v("fn"), v("x")));
+        let bp_fn = TopBind {
+            name: "T.primB".into(),
+            body: Core::Lam(
+                "bp".into(),
+                Box::new(Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Lam(
+                        "k".into(),
+                        Box::new(Core::Case(
+                            Box::new(v("bp")),
+                            "cb".into(),
+                            vec![Alt::Con("T.BP".into(), vec!["sz".into(), "fn".into()], app2(v("k"), Core::Con("T.Big".into(), bp_fields)))],
+                        )),
+                    )),
+                )),
+            ),
+        };
+        let m2 = TopBind { name: "T.$rule%inl0%T.primB%I3%A".into(), body: Core::Lit(Lit::Char('i')) };
+        let bp_lam_caller = TopBind {
+            name: "T.bpLam".into(),
+            body: Core::Lam(
+                "bp".into(),
+                Box::new(Core::Lam(
+                    "x".into(),
+                    Box::new(app2(app2(app2(v("T.primB"), v("bp")), v("x")), Core::Lam("z".into(), Box::new(v("z"))))),
+                )),
+            ),
+        };
+        let mut binds = vec![overloaded, m1, dict_global, poly_lam_caller, mono_unknown_caller, bp_fn, m2, bp_lam_caller];
+        simplify(&mut binds);
+        let poly = binds.iter().find(|b| b.name == "T.polyLam").unwrap();
+        let mono = binds.iter().find(|b| b.name == "T.monoUnknown").unwrap();
+        let bp_lam = binds.iter().find(|b| b.name == "T.bpLam").unwrap();
+        assert!(!mentions(&poly.body, "T.overloaded"), "polymorphic lambda caller should still inline via FunArg");
+        assert!(mentions(&mono.body, "T.overloaded"), "monomorphic dict caller with unknown k should not bloat");
+        assert!(!mentions(&bp_lam.body, "T.primB"), "unknown BP with lambda k should still inline via KnownConOr");
+    }
+
+    #[test]
+    fn callers_of_new_small_aliases_handles_alias_chains_and_co_eta_callers() {
+        let app2 = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        // 1. Pre-existing alias chain `T.a -> T.b`, where `T.b` newly became `T.c` (small template).
+        let binds = vec![
+            TopBind { name: "T.caller".into(), body: Core::Lam("x".into(), Box::new(app2(v("T.a"), v("x")))) },
+            TopBind { name: "T.a".into(), body: v("T.b") },
+            TopBind { name: "T.b".into(), body: v("T.c") },
+            TopBind { name: "T.c".into(), body: Core::Lam("y".into(), Box::new(v("y"))) },
+        ];
+        let mut pre = HashMap::default();
+        pre.insert("T.a".into(), "T.b".into());
+        let callers = callers_of_new_small_aliases(&binds, &rules, &pre, None);
+        assert!(callers.contains("T.caller"), "pre-existing alias chain T.a -> T.b -> T.c should find T.caller: {:?}", callers);
+
+        // 2. Both `T.f` and `T.g` eta-expanded (`eta_changed = {T.f, T.g}`) and `T.f` calls `T.g`.
+        let binds2 = vec![
+            TopBind { name: "T.f".into(), body: Core::Lam("x".into(), Box::new(app2(v("T.g"), v("x")))) },
+            TopBind { name: "T.g".into(), body: Core::Lam("y".into(), Box::new(v("y"))) },
+        ];
+        let mut changed = HashSet::default();
+        changed.insert("T.f".into());
+        changed.insert("T.g".into());
+        let callers2 = callers_of_new_small_aliases(&binds2, &rules, &HashMap::default(), Some(&changed));
+        assert!(callers2.contains("T.f"), "eta-expanded caller T.f calling eta-expanded T.g must be included: {:?}", callers2);
+        assert!(!callers2.contains("T.g"), "T.g does not call any other target: {:?}", callers2);
     }
 }
 
