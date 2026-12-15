@@ -505,23 +505,28 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // Loops made in phase 0 (`eftIntFB` inlined into a fused consumer) take their extra
     // parameters too (an IO loop its state token), in that clean-up. Up to two rounds handle
     // accumulator + state-token loops such as `foldM` over `[1..n]`.
-    for _ in 0..2 {
+    for r in 0..2 {
         let mut changed = if std::env::var_os("HSC_NO_ETA").is_none() { eta_expand(binds, None, &rules) } else { HashSet::default() };
+        step(&format!("post_spec_eta{r}"), binds, &mut t0);
         changed.extend(call_by_value(binds));
+        step(&format!("post_spec_cbv{r}"), binds, &mut t0);
         if changed.is_empty() {
             break;
         }
         pass(binds, 0, &rules, &strict_cons, Some(&changed));
+        step(&format!("post_spec_pass{r}({})", changed.len()), binds, &mut t0);
     }
     // A second specialization pass catches higher-order/dictionary calls exposed by phase-0
     // inlining (e.g. `fromListWith` -> `insertWithKey`), wrappers newly eta-expanded above, and
     // rule-headed combinators (`elem`, `any`, `all`, `map`, `filter`, `lookup`, ...) whose rewrite
     // rules have already had their chance to fire in phases 2, 1, and 0.
     let post_spec = specialise_static_args(binds, &rules, true);
+    step(&format!("post_spec_static({})", post_spec.len()), binds, &mut t0);
     if !post_spec.is_empty() {
         let mut clean = post_spec;
         clean.extend(call_by_value(binds));
         pass(binds, 0, &rules, &strict_cons, Some(&clean));
+        step(&format!("post_spec_clean1({})", clean.len()), binds, &mut t0);
         let mut clean2 = if std::env::var_os("HSC_NO_ETA").is_none() {
             eta_expand(binds, Some(&clean), &rules)
         } else {
@@ -531,8 +536,8 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
         if !clean2.is_empty() {
             pass(binds, 0, &rules, &strict_cons, Some(&clean2));
         }
+        step(&format!("post_spec_clean2({})", clean2.len()), binds, &mut t0);
     }
-    step("post_spec", binds, &mut t0);
     // Whole-program caller-strict product-result analysis: when every caller of a non-escaping
     // constructor-returning function strictly evaluates field `i` of the returned constructor,
     // evaluate field `i` before constructing the result (eliminating inner thunks such as
@@ -617,6 +622,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             false,
             false,
         );
+        step("caller_whnf_clean", binds, &mut t0);
     }
     let int_changed = super::opt::elim_redundant_int_checks(binds);
     step("elim_redundant_int_checks", binds, &mut t0);
@@ -3450,21 +3456,147 @@ fn eta_expand(binds: &mut [TopBind], only: Option<&HashSet<String>>, rules: &Rul
     eta_expand_ex(binds, only, rules, false)
 }
 
-fn has_app_lam_arg(c: &Core) -> bool {
-    match c {
-        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
-        Core::App(f, a) => !params(a).0.is_empty() || has_app_lam_arg(f) || has_app_lam_arg(a),
-        Core::Lam(_, b) => has_app_lam_arg(b),
-        Core::Let(bs, body) => bs.iter().any(|(_, r)| has_app_lam_arg(r)) || has_app_lam_arg(body),
-        Core::Case(s, _, alts) => {
-            has_app_lam_arg(s)
-                || alts.iter().any(|a| {
-                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
-                    has_app_lam_arg(b)
-                })
+#[inline]
+fn is_lam_or_oneshot_lam(e: &Core) -> bool {
+    matches!(e, Core::Lam(..)) || one_shot_lambda(e).is_some()
+}
+
+/// Collects every global head `g` of an application `g a0 .. an` where at least one argument
+/// `aj` is a lambda (directly or under `oneShot`), i.e., the only globals whose `param_call_arities`
+/// entry `eta_locals` can ever consult.
+fn collect_ho_callees<'a>(e: &'a Core, out: &mut HashSet<&'a str>) {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(..) => {
+            let mut has_lam_arg = false;
+            let mut h = e;
+            while let Core::App(f, a) = h {
+                if !has_lam_arg && is_lam_or_oneshot_lam(a) {
+                    has_lam_arg = true;
+                }
+                collect_ho_callees(a, out);
+                h = f;
+            }
+            if has_lam_arg {
+                if let Core::Var(g) = h {
+                    out.insert(g.as_str());
+                }
+            }
+            if !matches!(h, Core::Var(_)) {
+                collect_ho_callees(h, out);
+            }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(has_app_lam_arg),
+        Core::Lam(_, b) => collect_ho_callees(b, out),
+        Core::Let(bs, body) => {
+            for (_, r) in bs {
+                collect_ho_callees(r, out);
+            }
+            collect_ho_callees(body, out);
+        }
+        Core::Case(s, _, alts) => {
+            collect_ho_callees(s, out);
+            for a in alts {
+                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                collect_ho_callees(b, out);
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                collect_ho_callees(a, out);
+            }
+        }
     }
+}
+
+trait ArityLookup {
+    fn get_arity(&self, name: &str) -> Option<usize>;
+}
+
+impl ArityLookup for HashMap<String, usize> {
+    #[inline]
+    fn get_arity(&self, name: &str) -> Option<usize> {
+        self.get(name).copied()
+    }
+}
+
+struct VecArity<'a> {
+    index: &'a HashMap<&'a str, usize>,
+    arities: std::cell::RefCell<Vec<usize>>,
+}
+
+impl<'a> ArityLookup for VecArity<'a> {
+    #[inline]
+    fn get_arity(&self, name: &str) -> Option<usize> {
+        let &idx = self.index.get(name)?;
+        let n = self.arities.borrow()[idx];
+        (n > 0).then_some(n)
+    }
+}
+
+struct LazyArity<'a> {
+    binds: &'a [TopBind],
+    index: &'a HashMap<&'a str, usize>,
+    orig_work_arity: HashMap<usize, usize>,
+    cache: std::cell::RefCell<HashMap<String, usize>>,
+}
+
+impl<'a> LazyArity<'a> {
+    fn resolve_orig_arity(&self, idx: usize) -> usize {
+        if let Some(&n) = self.orig_work_arity.get(&idx) {
+            return n;
+        }
+        let mut cur = &self.binds[idx].body;
+        for _ in 0..16 {
+            match cur {
+                Core::Var(v) => match self.index.get(v.as_str()) {
+                    Some(&next_idx) => {
+                        if let Some(&n) = self.orig_work_arity.get(&next_idx) {
+                            return n;
+                        }
+                        cur = &self.binds[next_idx].body;
+                    }
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        value_arity(cur)
+    }
+
+    fn update(&self, name: String, n: usize) {
+        self.cache.borrow_mut().insert(name, n);
+    }
+}
+
+impl<'a> ArityLookup for LazyArity<'a> {
+    #[inline]
+    fn get_arity(&self, name: &str) -> Option<usize> {
+        if let Some(&n) = self.cache.borrow().get(name) {
+            return (n > 0).then_some(n);
+        }
+        let &idx = self.index.get(name)?;
+        let n = self.resolve_orig_arity(idx);
+        self.cache.borrow_mut().insert(name.to_string(), n);
+        (n > 0).then_some(n)
+    }
+}
+
+fn resolve_body_arity<'a>(
+    start: &'a Core,
+    index: &HashMap<&str, usize>,
+    body_of: &impl Fn(usize) -> &'a Core,
+) -> usize {
+    let mut cur = start;
+    for _ in 0..16 {
+        match cur {
+            Core::Var(v) => match index.get(v.as_str()) {
+                Some(&next_idx) => cur = body_of(next_idx),
+                None => break,
+            },
+            _ => break,
+        }
+    }
+    value_arity(cur)
 }
 
 fn eta_expand_ex(
@@ -3476,79 +3608,144 @@ fn eta_expand_ex(
     if only.is_some_and(|o| o.is_empty()) {
         return HashSet::default();
     }
-    let mut need_calls = only.is_none();
+    let mut changed = HashSet::default();
+    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
+
     if let Some(o) = only {
-        let mut any_target = false;
-        for b in binds.iter() {
+        let mut work: Vec<(usize, Core)> = Vec::new();
+        for (i, b) in binds.iter_mut().enumerate() {
             if is_rule_binding(&b.name) || b.name == ONE_SHOT || !o.contains(&b.name) {
                 continue;
             }
-            any_target = true;
-            if !need_calls && has_app_lam_arg(&b.body) {
-                need_calls = true;
+            let body = std::mem::replace(&mut b.body, Core::Lit(Lit::Int(0)));
+            work.push((i, body));
+        }
+        if work.is_empty() {
+            return changed;
+        }
+        let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        let (calls, orig_work_arity, init_cache) = {
+            let work_map: HashMap<usize, &Core> = work.iter().map(|(i, body)| (*i, body)).collect();
+            let body_of = |i: usize| -> &Core { work_map.get(&i).copied().unwrap_or(&binds[i].body) };
+            let mut wanted: HashSet<&str> = HashSet::default();
+            for (_, body) in &work {
+                collect_ho_callees(body, &mut wanted);
+            }
+            let calls = if wanted.is_empty() {
+                HashMap::default()
+            } else {
+                param_call_arities_for(binds, &index, &wanted, &body_of)
+            };
+            let mut orig_work_arity: HashMap<usize, usize> = HashMap::default();
+            let mut init_cache: HashMap<String, usize> = HashMap::default();
+            for (i, body) in &work {
+                let n = resolve_body_arity(body, &index, &body_of);
+                orig_work_arity.insert(*i, n);
+                init_cache.insert(binds[*i].name.clone(), n);
+            }
+            (calls, orig_work_arity, init_cache)
+        };
+        let arity = LazyArity {
+            binds,
+            index: &index,
+            orig_work_arity,
+            cache: std::cell::RefCell::new(init_cache),
+        };
+        for (i, body) in work.iter_mut() {
+            let name = &binds[*i].name;
+            let inline = matches!(rules.inlines.get(name), Some((true, _, _)));
+            let before = fresh;
+            let mut local = HashMap::default();
+            if !inline || expand_inlines {
+                if let Some((n, k)) = expand_by_k(body, name, &arity, &mut local) {
+                    let k = if inline { k.min(arity_through_lets(params(body).1)) } else { k };
+                    if k > 0 {
+                        arity.update(name.clone(), n + k);
+                        for _ in 0..k {
+                            add_param(body, &mut fresh);
+                        }
+                    }
+                }
+            }
+            if unique_binders(body, &index, &mut HashSet::default()) {
+                eta_locals(body, &arity, &calls, &mut local, &mut fresh);
+            }
+            if fresh != before {
+                changed.insert(name.clone());
             }
         }
-        if !any_target {
-            return HashSet::default();
+        drop(arity);
+        drop(index);
+        for (i, body) in work {
+            binds[i].body = body;
         }
+        FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
+        return changed;
     }
-    let mut changed = HashSet::default();
-    let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
-    let bodies: HashMap<&str, &Core> = binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    // Each global's parameters, through aliases.
-    let mut arity: HashMap<String, usize> = HashMap::default();
-    for b in binds.iter() {
-        let mut cur = &b.body;
-        for _ in 0..16 {
-            match cur {
-                Core::Var(v) => match bodies.get(v.as_str()) {
-                    Some(next) => cur = next,
-                    None => break,
-                },
-                _ => break,
+
+    let mut bodies: Vec<Core> = binds
+        .iter_mut()
+        .map(|b| std::mem::replace(&mut b.body, Core::Lit(Lit::Int(0))))
+        .collect();
+    let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let (calls, arity_vec) = {
+        let body_of = |i: usize| -> &Core { &bodies[i] };
+        let mut wanted: HashSet<&str> = HashSet::default();
+        for (i, body) in bodies.iter().enumerate() {
+            if !is_rule_binding(&binds[i].name) && binds[i].name != ONE_SHOT {
+                collect_ho_callees(body, &mut wanted);
             }
         }
-        let n = value_arity(cur);
-        if n > 0 {
-            arity.insert(b.name.clone(), n);
-        }
-    }
-    drop(bodies);
-    let calls = if need_calls {
-        param_call_arities(binds)
-    } else {
-        HashMap::default()
+        let calls = if wanted.is_empty() {
+            HashMap::default()
+        } else {
+            param_call_arities_for(binds, &index, &wanted, &body_of)
+        };
+        let arity_vec: Vec<usize> = bodies
+            .iter()
+            .map(|body| resolve_body_arity(body, &index, &body_of))
+            .collect();
+        (calls, arity_vec)
     };
-    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
-    for b in binds.iter_mut() {
-        if is_rule_binding(&b.name) || b.name == ONE_SHOT || only.is_some_and(|o| !o.contains(&b.name)) {
+    let arity = VecArity {
+        index: &index,
+        arities: std::cell::RefCell::new(arity_vec),
+    };
+    for (i, body) in bodies.iter_mut().enumerate() {
+        let name = &binds[i].name;
+        if is_rule_binding(name) || name == ONE_SHOT {
             continue;
         }
-        let inline = matches!(rules.inlines.get(&b.name), Some((true, _, _)));
+        let inline = matches!(rules.inlines.get(name), Some((true, _, _)));
         let before = fresh;
         let mut local = HashMap::default();
         if !inline || expand_inlines {
-            if let Some((n, k)) = expand_by_k(&b.body, &b.name, &arity, &mut local) {
+            if let Some((n, k)) = expand_by_k(body, name, &arity, &mut local) {
                 // Keep INLINE source arity through the rule phases. Afterwards, only add
                 // parameters that are visible through lazy lets. Even a cheap case can force
                 // a bottom before returning a lambda, which a partial call can observe.
-                let k = if inline { k.min(arity_through_lets(params(&b.body).1)) } else { k };
+                let k = if inline { k.min(arity_through_lets(params(body).1)) } else { k };
                 if k > 0 {
-                    arity.insert(b.name.clone(), n + k);
+                    arity.arities.borrow_mut()[i] = n + k;
                     for _ in 0..k {
-                        add_param(&mut b.body, &mut fresh);
+                        add_param(body, &mut fresh);
                     }
                 }
             }
         }
         // The local arities are by name: only where every binder is bound once.
-        if unique_binders(&b.body, &globals, &mut HashSet::default()) {
-            eta_locals(&mut b.body, &arity, &calls, &mut local, &mut fresh);
+        if unique_binders(body, &index, &mut HashSet::default()) {
+            eta_locals(body, &arity, &calls, &mut local, &mut fresh);
         }
         // Every new parameter takes a fresh name.
         if fresh != before {
-            changed.insert(b.name.clone());
+            changed.insert(name.clone());
         }
+    }
+    drop(arity);
+    drop(index);
+    for (b, body) in binds.iter_mut().zip(bodies) {
+        b.body = body;
     }
     FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
     changed
@@ -3571,10 +3768,10 @@ fn arity_through_lets(mut e: &Core) -> usize {
 
 /// The current parameter count and how many extra cheap parameters `f = rhs` can take at once
 /// (capped at 8 extra parameters and total arity 12).
-fn expand_by_k(
+fn expand_by_k<A: ArityLookup>(
     rhs: &Core,
     f: &str,
-    globals: &HashMap<String, usize>,
+    globals: &A,
     local: &mut HashMap<String, usize>,
 ) -> Option<(usize, usize)> {
     let (ps, body) = params(rhs);
@@ -4032,7 +4229,7 @@ fn add_param(rhs: &mut Core, fresh: &mut u64) {
 }
 
 /// Eta-expansion of the let-bound functions of an expression, and of the lambdas it passes.
-fn eta_locals(c: &mut Core, globals: &HashMap<String, usize>, calls: &HashMap<String, Vec<usize>>, local: &mut HashMap<String, usize>, fresh: &mut u64) {
+fn eta_locals<A: ArityLookup>(c: &mut Core, globals: &A, calls: &HashMap<String, Vec<usize>>, local: &mut HashMap<String, usize>, fresh: &mut u64) {
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
         Core::App(..) => {
@@ -4116,13 +4313,134 @@ fn eta_locals(c: &mut Core, globals: &HashMap<String, usize>, calls: &HashMap<St
     }
 }
 
+/// Collects globals `h` to which `e` directly passes any parameter `p in ps` as an argument.
+fn collect_param_callees<'a>(e: &'a Core, ps: &[&'a str], out: &mut HashSet<&'a str>) {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(..) => {
+            let mut h = e;
+            let mut passed_param = false;
+            while let Core::App(f, a) = h {
+                if let Core::Var(v) = &**a {
+                    if ps.contains(&v.as_str()) {
+                        passed_param = true;
+                    }
+                } else {
+                    collect_param_callees(a, ps, out);
+                }
+                h = f;
+            }
+            if passed_param {
+                if let Core::Var(g) = h {
+                    if !ps.contains(&g.as_str()) {
+                        out.insert(g.as_str());
+                    }
+                }
+            }
+            if !matches!(h, Core::Var(_)) {
+                collect_param_callees(h, ps, out);
+            }
+        }
+        Core::Lam(_, b) => collect_param_callees(b, ps, out),
+        Core::Let(bs, body) => {
+            for (_, r) in bs {
+                collect_param_callees(r, ps, out);
+            }
+            collect_param_callees(body, ps, out);
+        }
+        Core::Case(s, _, alts) => {
+            collect_param_callees(s, ps, out);
+            for a in alts {
+                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                collect_param_callees(b, ps, out);
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                collect_param_callees(a, ps, out);
+            }
+        }
+    }
+}
+
+/// Computes `param_call_arities` restricted to the depth <= 3 parameter-passing callee closure of
+/// `wanted`, producing identical entries for every global in `wanted` as full `param_call_arities`.
+fn param_call_arities_for<'a>(
+    binds: &'a [TopBind],
+    index: &HashMap<&str, usize>,
+    wanted: &HashSet<&str>,
+    body_of: &impl Fn(usize) -> &'a Core,
+) -> HashMap<String, Vec<usize>> {
+    let mut visited: HashSet<usize> = HashSet::default();
+    let mut frontier: Vec<usize> = Vec::new();
+    for &name in wanted {
+        if let Some(&idx) = index.get(name) {
+            if !is_rule_binding(&binds[idx].name) && visited.insert(idx) {
+                frontier.push(idx);
+            }
+        }
+    }
+    let mut candidates: Vec<(&str, Vec<&str>, &Core)> = Vec::new();
+    for depth in 0..4 {
+        let mut next_names: HashSet<&str> = HashSet::default();
+        for &idx in &frontier {
+            let (ps, body) = params(body_of(idx));
+            if ps.is_empty() || (0..ps.len()).any(|i| ps[i + 1..].contains(&ps[i])) {
+                continue;
+            }
+            if depth < 3 {
+                collect_param_callees(body, &ps, &mut next_names);
+            }
+            candidates.push((binds[idx].name.as_str(), ps, body));
+        }
+        if depth == 3 || next_names.is_empty() {
+            break;
+        }
+        frontier.clear();
+        for name in next_names {
+            if let Some(&idx) = index.get(name) {
+                if !is_rule_binding(&binds[idx].name) && visited.insert(idx) {
+                    frontier.push(idx);
+                }
+            }
+        }
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    solve_param_call_arities(&candidates)
+}
+
 /// For each global function, the number of arguments each parameter is always applied to: a
 /// parameter used only as the head of calls of at least `n` arguments (or passed on to such a
 /// parameter of a global) is `n`, and 0 otherwise. A lambda passed for it may take `n`
 /// parameters: no partial application of it is ever made, so none is shared, and the work its
 /// body does before answering a function is done once per call either way (`parserBind m k`
 /// applies `k` to six arguments, `bindIO m k` to two).
+#[cfg(test)]
 fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
+    let candidates: Vec<(&str, Vec<&str>, &Core)> = binds
+        .iter()
+        .filter_map(|b| {
+            if is_rule_binding(&b.name) {
+                return None;
+            }
+            let (ps, body) = params(&b.body);
+            if ps.is_empty() {
+                return None;
+            }
+            for i in 0..ps.len() {
+                if ps[i + 1..].contains(&ps[i]) {
+                    return None;
+                }
+            }
+            Some((b.name.as_str(), ps, body))
+        })
+        .collect();
+    solve_param_call_arities(&candidates)
+}
+
+fn solve_param_call_arities(candidates: &[(&str, Vec<&str>, &Core)]) -> HashMap<String, Vec<usize>> {
     fn walk<'a>(
         e: &'a Core,
         ps: &[&'a str],
@@ -4130,6 +4448,7 @@ fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
         nonzero: &mut usize,
         calls: &HashMap<String, Vec<usize>>,
         scratch: &mut Vec<&'a Core>,
+        passed_to_global: &mut bool,
     ) {
         if *nonzero == 0 {
             return;
@@ -4158,7 +4477,7 @@ fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
                 let end = scratch.len();
                 scratch[start..end].reverse();
                 let nargs = end - start;
-                let wants = match h {
+                let (head_is_global, wants) = match h {
                     Core::Var(v) => {
                         if let Some(idx) = ps.iter().position(|&p| p == v.as_str()) {
                             let prev = mins[idx];
@@ -4167,14 +4486,14 @@ fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
                             if prev != 0 && next == 0 {
                                 *nonzero -= 1;
                             }
-                            None
+                            (false, None)
                         } else {
-                            calls.get(v.as_str())
+                            (true, calls.get(v.as_str()))
                         }
                     }
                     _ => {
-                        walk(h, ps, mins, nonzero, calls, scratch);
-                        None
+                        walk(h, ps, mins, nonzero, calls, scratch, passed_to_global);
+                        (false, None)
                     }
                 };
                 for j in 0..nargs {
@@ -4185,6 +4504,9 @@ fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
                     match a {
                         Core::Var(v) => {
                             if let Some(idx) = ps.iter().position(|&p| p == v.as_str()) {
+                                if head_is_global {
+                                    *passed_to_global = true;
+                                }
                                 let want = wants.and_then(|w| w.get(j)).copied().unwrap_or(0);
                                 let prev = mins[idx];
                                 let next = prev.min(want);
@@ -4194,28 +4516,28 @@ fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
                                 }
                             }
                         }
-                        _ => walk(a, ps, mins, nonzero, calls, scratch),
+                        _ => walk(a, ps, mins, nonzero, calls, scratch, passed_to_global),
                     }
                 }
                 scratch.truncate(start);
             }
             Core::Lam(x, b) => {
                 use_at(x, 0, ps, mins, nonzero);
-                walk(b, ps, mins, nonzero, calls, scratch);
+                walk(b, ps, mins, nonzero, calls, scratch, passed_to_global);
             }
             Core::Let(bs, body) => {
                 for (x, r) in bs {
                     use_at(x, 0, ps, mins, nonzero);
-                    walk(r, ps, mins, nonzero, calls, scratch);
+                    walk(r, ps, mins, nonzero, calls, scratch, passed_to_global);
                     if *nonzero == 0 {
                         return;
                     }
                 }
-                walk(body, ps, mins, nonzero, calls, scratch);
+                walk(body, ps, mins, nonzero, calls, scratch, passed_to_global);
             }
             Core::Case(s, x, alts) => {
                 use_at(x, 0, ps, mins, nonzero);
-                walk(s, ps, mins, nonzero, calls, scratch);
+                walk(s, ps, mins, nonzero, calls, scratch, passed_to_global);
                 for a in alts {
                     if *nonzero == 0 {
                         return;
@@ -4225,9 +4547,9 @@ fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
                             for x in xs {
                                 use_at(x, 0, ps, mins, nonzero);
                             }
-                            walk(b, ps, mins, nonzero, calls, scratch);
+                            walk(b, ps, mins, nonzero, calls, scratch, passed_to_global);
                         }
-                        Alt::Lit(_, b) | Alt::Default(b) => walk(b, ps, mins, nonzero, calls, scratch),
+                        Alt::Lit(_, b) | Alt::Default(b) => walk(b, ps, mins, nonzero, calls, scratch, passed_to_global),
                     }
                 }
             }
@@ -4236,41 +4558,56 @@ fn param_call_arities(binds: &[TopBind]) -> HashMap<String, Vec<usize>> {
                     if *nonzero == 0 {
                         return;
                     }
-                    walk(a, ps, mins, nonzero, calls, scratch);
+                    walk(a, ps, mins, nonzero, calls, scratch, passed_to_global);
                 }
             }
         }
     }
-    let candidates: Vec<(&str, Vec<&str>, &Core)> = binds
-        .iter()
-        .filter_map(|b| {
-            if is_rule_binding(&b.name) {
-                return None;
-            }
-            let (ps, body) = params(&b.body);
-            if ps.is_empty() {
-                return None;
-            }
-            for i in 0..ps.len() {
-                if ps[i + 1..].contains(&ps[i]) {
-                    return None;
-                }
-            }
-            Some((b.name.as_str(), ps, body))
-        })
-        .collect();
-    // From none known: each round's answers hold, using the last round's (more of them each round).
+    if candidates.is_empty() {
+        return HashMap::default();
+    }
+    // Round 0 reads an empty map so results are order-independent and match 4-round propagation
+    // identically between full and scoped queries. Candidates that never pass a parameter to
+    // another global are already at their final fixed point and skipped in rounds 1..3.
+    let empty_calls: HashMap<String, Vec<usize>> = HashMap::default();
     let mut calls: HashMap<String, Vec<usize>> = HashMap::default();
+    let mut fixed_calls: HashMap<String, Vec<usize>> = HashMap::default();
+    let mut active_indices: Vec<usize> = Vec::new();
     let mut scratch: Vec<&Core> = Vec::with_capacity(32);
     let mut mins: Vec<usize> = Vec::with_capacity(16);
-    for _ in 0..4 {
-        let mut next: HashMap<String, Vec<usize>> = HashMap::default();
-        for &(name, ref ps, body) in &candidates {
+    for (ci, &(name, ref ps, body)) in candidates.iter().enumerate() {
+        mins.clear();
+        mins.resize(ps.len(), usize::MAX);
+        let mut nonzero = ps.len();
+        let mut passed_to_global = false;
+        scratch.clear();
+        walk(body, ps, &mut mins, &mut nonzero, &empty_calls, &mut scratch, &mut passed_to_global);
+        if passed_to_global {
+            active_indices.push(ci);
+        }
+        if nonzero > 0 && mins.iter().any(|&n| n != usize::MAX && n > 0) {
+            let v: Vec<usize> = mins.iter().map(|&n| if n != usize::MAX { n } else { 0 }).collect();
+            if passed_to_global {
+                calls.insert(name.to_string(), v);
+            } else {
+                fixed_calls.insert(name.to_string(), v.clone());
+                calls.insert(name.to_string(), v);
+            }
+        }
+    }
+    if calls.is_empty() || active_indices.is_empty() {
+        return calls;
+    }
+    for _ in 1..4 {
+        let mut next = fixed_calls.clone();
+        for &ci in &active_indices {
+            let &(name, ref ps, body) = &candidates[ci];
             mins.clear();
             mins.resize(ps.len(), usize::MAX);
             let mut nonzero = ps.len();
+            let mut dummy = false;
             scratch.clear();
-            walk(body, ps, &mut mins, &mut nonzero, &calls, &mut scratch);
+            walk(body, ps, &mut mins, &mut nonzero, &calls, &mut scratch, &mut dummy);
             if nonzero > 0 && mins.iter().any(|&n| n != usize::MAX && n > 0) {
                 let v: Vec<usize> = mins.iter().map(|&n| if n != usize::MAX { n } else { 0 }).collect();
                 next.insert(name.to_string(), v);
@@ -4290,7 +4627,7 @@ const CHEAP_ARITY_FUEL: usize = 2048;
 
 /// How many arguments an expression takes after only cheap work (`BOTTOM` when it fails):
 /// 0 when it does any real work first (a call, a case of a call, a let of a thunk).
-fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<String, usize>, fuel: &mut usize) -> usize {
+fn cheap_arity<A: ArityLookup>(e: &Core, globals: &A, local: &mut HashMap<String, usize>, fuel: &mut usize) -> usize {
     if *fuel == 0 {
         return 0;
     }
@@ -4298,7 +4635,7 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<S
     match e {
         Core::Fail(_) => BOTTOM,
         Core::Lam(_, b) => cheap_arity(b, globals, local, fuel).saturating_add(1),
-        Core::Var(v) => local.get(v.as_str()).or_else(|| globals.get(v.as_str())).copied().unwrap_or(0),
+        Core::Var(v) => local.get(v.as_str()).copied().or_else(|| globals.get_arity(v.as_str())).unwrap_or(0),
         Core::App(..) => {
             if let Some(l) = one_shot_lambda(e) {
                 return cheap_arity(l, globals, local, fuel);
@@ -4321,7 +4658,7 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<S
             {
                 return BOTTOM;
             }
-            let arity_f = local.get(f.as_str()).or_else(|| globals.get(f.as_str())).copied().unwrap_or(0);
+            let arity_f = local.get(f.as_str()).copied().or_else(|| globals.get_arity(f.as_str())).unwrap_or(0);
             let k = if arity_f == BOTTOM { BOTTOM } else { arity_f.saturating_sub(n) };
             if k == 0 {
                 return 0;
@@ -4402,7 +4739,7 @@ fn cheap_arity(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<S
 
 /// An expression whose evaluation does no work worth sharing: an atom, a constructor of cheap
 /// values (`Just (c, cs)`: only allocation), or a function value (after cheap work).
-fn is_cheap_value(e: &Core, globals: &HashMap<String, usize>, local: &mut HashMap<String, usize>, fuel: &mut usize) -> bool {
+fn is_cheap_value<A: ArityLookup>(e: &Core, globals: &A, local: &mut HashMap<String, usize>, fuel: &mut usize) -> bool {
     if *fuel == 0 {
         return false;
     }
@@ -6076,13 +6413,13 @@ fn cheap_arity_of_body(body: &Core) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compute_template_for_bind(
+fn compute_template_for_bind<G: GlobalLookup>(
     name: &str,
     body: &Core,
     phase: u32,
     rules: &Rules,
     tune: Tuning,
-    globals: &HashSet<String>,
+    globals: &G,
     cheap_arity: impl Fn(&str) -> usize,
     is_recursive: impl FnOnce(&str) -> bool,
     fresh: &mut u64,
@@ -6156,39 +6493,44 @@ fn compute_template_for_bind(
                 scrut = Some(Trigger::FunArg(applied, 2));
             }
         }
-        if size(inner, 3 * limit + 1) <= 3 * limit && !check_rec() {
+        if size(inner, 3 * limit + 1) <= 3 * limit {
             if let Some(i) = ps
                 .iter()
                 .take(arity)
                 .enumerate()
                 .find_map(|(i, p)| unpacks_applied_field(inner, p).then_some(i))
             {
-                scrut = match scrut {
-                    None => Some(Trigger::KnownCon(i)),
-                    Some(Trigger::KnownCon(j)) if j == i => Some(Trigger::KnownCon(i)),
-                    Some(other) => Some(Trigger::KnownConOr(i, Box::new(other))),
-                };
+                if !check_rec() {
+                    scrut = match scrut {
+                        None => Some(Trigger::KnownCon(i)),
+                        Some(Trigger::KnownCon(j)) if j == i => Some(Trigger::KnownCon(i)),
+                        Some(other) => Some(Trigger::KnownConOr(i, Box::new(other))),
+                    };
+                }
             }
         }
     } else if limit == tune.inline_size && arity > 0 && size(inner, limit + 1) > limit {
-        // Check cheap size bounds before triggering lazy recursive_globals SCC computation.
+        // Compute cheap syntactic trigger candidates before consulting `check_rec()`.
         let can_known_con = matches!(inner, Core::Case(sc, _, alts) if matches!(&**sc, Core::Var(_)) && alts.len() > 1)
             && size(inner, 4 * limit + 1) <= 4 * limit;
         let can_fun_arg = size(inner, tune.inline_pragma_size + 1) <= tune.inline_pragma_size;
-        if (can_known_con || can_fun_arg) && !check_rec() {
+        if can_known_con || can_fun_arg {
             let ps = params(body).0;
-            if let Core::Case(sc, _, alts) = inner {
-                let alt_size = |a: &Alt| {
-                    let (Alt::Con(_, _, x) | Alt::Lit(_, x) | Alt::Default(x)) = a;
-                    size(x, limit + 1)
-                };
-                if let Core::Var(v) = &**sc {
-                    if alts.len() > 1 && alts.iter().all(|a| alt_size(a) <= limit) && size(inner, 4 * limit + 1) <= 4 * limit {
-                        scrut = ps.iter().position(|p| p == v).filter(|&i| i < arity).map(Trigger::KnownCon);
+            let mut cand: Option<Trigger> = None;
+            if can_known_con {
+                if let Core::Case(sc, _, alts) = inner {
+                    let alt_size = |a: &Alt| {
+                        let (Alt::Con(_, _, x) | Alt::Lit(_, x) | Alt::Default(x)) = a;
+                        size(x, limit + 1)
+                    };
+                    if let Core::Var(v) = &**sc {
+                        if alts.len() > 1 && alts.iter().all(|a| alt_size(a) <= limit) {
+                            cand = ps.iter().position(|p| p == v).filter(|&i| i < arity).map(Trigger::KnownCon);
+                        }
                     }
                 }
             }
-            if scrut.is_none() && can_fun_arg {
+            if cand.is_none() && can_fun_arg {
                 let applied: Vec<usize> = ps
                     .iter()
                     .take(arity)
@@ -6196,8 +6538,11 @@ fn compute_template_for_bind(
                     .filter_map(|(i, p)| app_head_mentions(inner, p).then_some(i))
                     .collect();
                 if !applied.is_empty() {
-                    scrut = Some(Trigger::FunArg(applied, 1));
+                    cand = Some(Trigger::FunArg(applied, 1));
                 }
+            }
+            if cand.is_some() && !check_rec() {
+                scrut = cand;
             }
         }
     }
@@ -6225,12 +6570,15 @@ struct LazyPassEnv<'a> {
     binds: &'a [TopBind],
     index: HashMap<&'a str, usize>,
     only_orig: HashMap<usize, Core>,
-    globals: &'a HashSet<String>,
     rules: &'a Rules,
     phase: u32,
     tune: Tuning,
-    recursive: std::cell::OnceCell<HashSet<String>>,
-    templates: std::cell::RefCell<HashMap<String, Option<(usize, Core, Option<Trigger>)>>>,
+    tmpl_fresh_base: u64,
+    recursive: std::sync::OnceLock<HashSet<String>>,
+    rec_cache: std::sync::RwLock<HashMap<usize, bool>>,
+    callees_cache: std::sync::RwLock<HashMap<usize, Vec<usize>>>,
+    dfs_steps: std::sync::atomic::AtomicUsize,
+    templates: std::sync::RwLock<HashMap<String, Option<(usize, Core, Option<Trigger>)>>>,
 }
 
 impl<'a> LazyPassEnv<'a> {
@@ -6239,58 +6587,140 @@ impl<'a> LazyPassEnv<'a> {
         self.only_orig.get(&idx).unwrap_or(&self.binds[idx].body)
     }
 
-    fn is_recursive(&self, name: &str) -> bool {
-        let rec = self.recursive.get_or_init(|| {
-            recursive_globals_with(self.binds, |i| self.orig_body(i))
-        });
-        rec.contains(name)
+    fn callees_of(&self, idx: usize) -> Vec<usize> {
+        if let Some(cached) = self.callees_cache.read().unwrap().get(&idx) {
+            return cached.clone();
+        }
+        let mut names = Vec::new();
+        crate::native::mentions(self.orig_body(idx), &mut names);
+        let mut out: Vec<usize> = names.into_iter().filter_map(|n| self.index.get(n).copied()).collect();
+        out.sort_unstable();
+        out.dedup();
+        self.callees_cache.write().unwrap().insert(idx, out.clone());
+        out
     }
 
-    fn ensure_template(&self, name: &str, fresh: &mut u64) {
-        if self.templates.borrow().contains_key(name) {
+    fn is_recursive(&self, name: &str) -> bool {
+        if let Some(rec) = self.recursive.get() {
+            return rec.contains(name);
+        }
+        let Some(&start) = self.index.get(name) else {
+            return false;
+        };
+        if let Some(&cached) = self.rec_cache.read().unwrap().get(&start) {
+            return cached;
+        }
+        if mentions(self.orig_body(start), name) {
+            self.rec_cache.write().unwrap().insert(start, true);
+            return true;
+        }
+        let step_limit = (self.binds.len() / 2).max(64);
+        if self.dfs_steps.load(std::sync::atomic::Ordering::Relaxed) > step_limit {
+            let rec = self.recursive.get_or_init(|| {
+                recursive_globals_with(self.binds, |i| self.orig_body(i))
+            });
+            return rec.contains(name);
+        }
+        let mut stack = self.callees_of(start);
+        let mut visited: HashSet<usize> = HashSet::default();
+        while let Some(v) = stack.pop() {
+            if v == start {
+                self.rec_cache.write().unwrap().insert(start, true);
+                return true;
+            }
+            if !visited.insert(v) {
+                continue;
+            }
+            let steps = self.dfs_steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if steps > step_limit * 2 {
+                let rec = self.recursive.get_or_init(|| {
+                    recursive_globals_with(self.binds, |i| self.orig_body(i))
+                });
+                return rec.contains(name);
+            }
+            let cached_hit = {
+                let cache = self.callees_cache.read().unwrap();
+                if let Some(cached) = cache.get(&v) {
+                    for &w in cached {
+                        if w == start {
+                            drop(cache);
+                            self.rec_cache.write().unwrap().insert(start, true);
+                            return true;
+                        }
+                        if !visited.contains(&w) {
+                            stack.push(w);
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !cached_hit {
+                let nexts = self.callees_of(v);
+                for w in nexts {
+                    if w == start {
+                        self.rec_cache.write().unwrap().insert(start, true);
+                        return true;
+                    }
+                    if !visited.contains(&w) {
+                        stack.push(w);
+                    }
+                }
+            }
+        }
+        self.rec_cache.write().unwrap().insert(start, false);
+        false
+    }
+
+    fn ensure_template(&self, name: &str, _fresh: &mut u64) {
+        if self.templates.read().unwrap().contains_key(name) {
             return;
         }
         let entry = self.index.get(name).and_then(|&idx| {
             let b = &self.binds[idx];
+            let mut tmpl_fresh = self.tmpl_fresh_base.wrapping_add((idx as u64) << 16);
             compute_template_for_bind(
                 &b.name,
                 self.orig_body(idx),
                 self.phase,
                 self.rules,
                 self.tune,
-                self.globals,
+                &self.index,
                 |g| self.index.get(g).map_or(0, |&gi| cheap_arity_of_body(self.orig_body(gi))),
                 |g| self.is_recursive(g),
-                fresh,
+                &mut tmpl_fresh,
             )
         });
-        self.templates.borrow_mut().insert(name.to_string(), entry);
+        self.templates.write().unwrap().entry(name.to_string()).or_insert(entry);
     }
 }
 
+struct EagerGlobalEnv {
+    known: HashMap<String, (String, Vec<Core>)>,
+    aliases: HashMap<String, String>,
+    literals: HashMap<String, Lit>,
+    arities: HashMap<String, usize>,
+    templates: HashMap<String, (usize, Core, Option<Trigger>)>,
+    bottom_fns: HashMap<String, usize>,
+}
+
 enum GlobalEnv<'a> {
-    Eager {
-        known: HashMap<String, (String, Vec<Core>)>,
-        aliases: HashMap<String, String>,
-        literals: HashMap<String, Lit>,
-        arities: HashMap<String, usize>,
-        templates: HashMap<String, (usize, Core, Option<Trigger>)>,
-        bottom_fns: HashMap<String, usize>,
-    },
+    Eager(&'a EagerGlobalEnv),
     Lazy(LazyPassEnv<'a>),
 }
 
 impl<'a> GlobalEnv<'a> {
     fn arity(&self, v: &str) -> usize {
         match self {
-            GlobalEnv::Eager { arities, .. } => arities.get(v).copied().unwrap_or(0),
+            GlobalEnv::Eager(e) => e.arities.get(v).copied().unwrap_or(0),
             GlobalEnv::Lazy(l) => l.index.get(v).map_or(0, |&idx| lambdas(l.orig_body(idx)).0),
         }
     }
 
     fn bottom_arity(&self, v: &str) -> Option<usize> {
         match self {
-            GlobalEnv::Eager { bottom_fns, .. } => bottom_fns.get(v).copied(),
+            GlobalEnv::Eager(e) => e.bottom_fns.get(v).copied(),
             GlobalEnv::Lazy(l) => {
                 let &idx = l.index.get(v)?;
                 let (arity, inner) = lambdas(l.orig_body(idx));
@@ -6301,7 +6731,7 @@ impl<'a> GlobalEnv<'a> {
 
     fn literal(&self, v: &str) -> Option<&Lit> {
         match self {
-            GlobalEnv::Eager { literals, .. } => literals.get(v),
+            GlobalEnv::Eager(e) => e.literals.get(v),
             GlobalEnv::Lazy(l) => {
                 let &idx = l.index.get(v)?;
                 let mut e = l.orig_body(idx);
@@ -6321,7 +6751,7 @@ impl<'a> GlobalEnv<'a> {
 
     fn alias(&self, v: &str) -> Option<&str> {
         match self {
-            GlobalEnv::Eager { aliases, .. } => aliases.get(v).map(String::as_str),
+            GlobalEnv::Eager(e) => e.aliases.get(v).map(String::as_str),
             GlobalEnv::Lazy(l) => {
                 let &idx = l.index.get(v)?;
                 let mut body = l.orig_body(idx);
@@ -6345,7 +6775,7 @@ impl<'a> GlobalEnv<'a> {
 
     fn known(&self, v: &str) -> Option<(&str, &[Core])> {
         match self {
-            GlobalEnv::Eager { known, .. } => known.get(v).map(|(c, fs)| (c.as_str(), fs.as_slice())),
+            GlobalEnv::Eager(e) => e.known.get(v).map(|(c, fs)| (c.as_str(), fs.as_slice())),
             GlobalEnv::Lazy(l) => {
                 let &idx = l.index.get(v)?;
                 let mut body = l.orig_body(idx);
@@ -6374,10 +6804,10 @@ impl<'a> GlobalEnv<'a> {
 
     fn has_template(&self, v: &str, fresh: &mut u64) -> bool {
         match self {
-            GlobalEnv::Eager { templates, .. } => templates.contains_key(v),
+            GlobalEnv::Eager(e) => e.templates.contains_key(v),
             GlobalEnv::Lazy(l) => {
                 l.ensure_template(v, fresh);
-                l.templates.borrow().get(v).is_some_and(Option::is_some)
+                l.templates.read().unwrap().get(v).is_some_and(Option::is_some)
             }
         }
     }
@@ -6388,9 +6818,9 @@ impl<'a> GlobalEnv<'a> {
         f: impl FnOnce(usize, &Core, &Option<Trigger>) -> R,
     ) -> Option<R> {
         match self {
-            GlobalEnv::Eager { templates, .. } => templates.get(v).map(|(a, b, s)| f(*a, b, s)),
+            GlobalEnv::Eager(e) => e.templates.get(v).map(|(a, b, s)| f(*a, b, s)),
             GlobalEnv::Lazy(l) => {
-                let cache = l.templates.borrow();
+                let cache = l.templates.read().unwrap();
                 cache.get(v).and_then(|o| o.as_ref()).map(|(a, b, s)| f(*a, b, s))
             }
         }
@@ -6398,10 +6828,10 @@ impl<'a> GlobalEnv<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn simplify_single_bind(
+fn simplify_single_bind<G: GlobalLookup>(
     bind_name: &str,
     bind_body: &mut Core,
-    globals: &HashSet<String>,
+    globals: &G,
     env: &GlobalEnv<'_>,
     rules: &Rules,
     strict_cons: &HashMap<String, Vec<bool>>,
@@ -6520,6 +6950,22 @@ fn simplify_single_bind(
     }
 }
 
+fn simplify_threads(work_len: usize) -> usize {
+    if work_len < 32 {
+        return 1;
+    }
+    let max_useful = (work_len / 16).max(1);
+    if let Ok(v) = std::env::var("HSC_SIMPLIFY_THREADS") {
+        if let Ok(n) = v.parse::<usize>() {
+            return n.clamp(1, 16).min(max_useful);
+        }
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(max_useful)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pass_with_whnf(
     binds: &mut [TopBind],
@@ -6567,41 +7013,96 @@ fn pass_with_whnf(
         if work.is_empty() {
             return;
         }
-        let globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
+        let tmpl_fresh_base = fresh;
+        fresh = fresh.wrapping_add((binds.len() as u64) << 16);
         let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
         let env = GlobalEnv::Lazy(LazyPassEnv {
             binds,
             index,
             only_orig,
-            globals: &globals,
             rules,
             phase,
             tune,
-            recursive: std::cell::OnceCell::new(),
-            templates: std::cell::RefCell::new(HashMap::default()),
+            tmpl_fresh_base,
+            recursive: std::sync::OnceLock::new(),
+            rec_cache: std::sync::RwLock::new(HashMap::default()),
+            callees_cache: std::sync::RwLock::new(HashMap::default()),
+            dfs_steps: std::sync::atomic::AtomicUsize::new(0),
+            templates: std::sync::RwLock::new(HashMap::default()),
         });
-        for (_, name, body) in work.iter_mut() {
-            simplify_single_bind(
-                name,
-                body,
-                &globals,
-                &env,
-                rules,
-                strict_cons,
-                phase,
-                global_whnf,
-                local_whnf_by_bind,
-                tune,
-                &mut fresh,
-                slow,
-                trace_name.as_deref(),
+        let GlobalEnv::Lazy(ref lazy) = env else { unreachable!() };
+        let nthreads = simplify_threads(work.len());
+        if nthreads <= 1 {
+            for (_, name, body) in work.iter_mut() {
+                simplify_single_bind(
+                    name,
+                    body,
+                    &lazy.index,
+                    &env,
+                    rules,
+                    strict_cons,
+                    phase,
+                    global_whnf,
+                    local_whnf_by_bind,
+                    tune,
+                    &mut fresh,
+                    slow,
+                    trace_name.as_deref(),
+                );
+            }
+            FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            const CHUNK: usize = 8;
+            const BIND_FRESH_STRIDE: u64 = 1 << 20;
+            let fresh_base = fresh;
+            let chunks = std::sync::Mutex::new(work.chunks_mut(CHUNK).enumerate());
+            let trace_ref = trace_name.as_deref();
+            let env_ref = &env;
+            let index_ref = &lazy.index;
+            std::thread::scope(|scope| {
+                for worker in 0..nthreads {
+                    let chunks = &chunks;
+                    std::thread::Builder::new()
+                        .name(format!("hsc-simp-inc-{worker}"))
+                        .stack_size(256 << 20)
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let next = chunks.lock().unwrap().next();
+                                let Some((chunk_idx, chunk)) = next else { break };
+                                let base_idx = chunk_idx * CHUNK;
+                                for (offset, (_, name, body)) in chunk.iter_mut().enumerate() {
+                                    let mut local_fresh =
+                                        fresh_base.wrapping_add(((base_idx + offset) as u64).wrapping_mul(BIND_FRESH_STRIDE));
+                                    simplify_single_bind(
+                                        name,
+                                        body,
+                                        index_ref,
+                                        env_ref,
+                                        rules,
+                                        strict_cons,
+                                        phase,
+                                        global_whnf,
+                                        local_whnf_by_bind,
+                                        tune,
+                                        &mut local_fresh,
+                                        slow,
+                                        trace_ref,
+                                    );
+                                }
+                            }
+                        })
+                        .expect("spawn hsc-simp-inc worker");
+                }
+            });
+            FRESH.store(
+                fresh_base.wrapping_add((work.len() as u64).wrapping_mul(BIND_FRESH_STRIDE)),
+                std::sync::atomic::Ordering::Relaxed,
             );
         }
         drop(env);
         for (i, _, body) in work {
             binds[i].body = body;
         }
-        FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
         return;
     }
 
@@ -6744,7 +7245,7 @@ fn pass_with_whnf(
     if prog {
         eprintln!("    pass(p={phase}) templates: {:.3}s ({} templates)", pt0.elapsed().as_secs_f64(), templates.len());
     }
-    let env = GlobalEnv::Eager {
+    let eager = EagerGlobalEnv {
         known,
         aliases,
         literals,
@@ -6752,27 +7253,85 @@ fn pass_with_whnf(
         templates,
         bottom_fns,
     };
-    for bind in binds.iter_mut() {
-        if is_rule_binding(&bind.name) {
-            continue;
+    let nthreads = simplify_threads(binds.len());
+    if nthreads <= 1 {
+        let env = GlobalEnv::Eager(&eager);
+        for bind in binds.iter_mut() {
+            if is_rule_binding(&bind.name) {
+                continue;
+            }
+            simplify_single_bind(
+                &bind.name,
+                &mut bind.body,
+                &globals,
+                &env,
+                rules,
+                strict_cons,
+                phase,
+                global_whnf,
+                local_whnf_by_bind,
+                tune,
+                &mut fresh,
+                slow,
+                trace_name.as_deref(),
+            );
         }
-        simplify_single_bind(
-            &bind.name,
-            &mut bind.body,
-            &globals,
-            &env,
-            rules,
-            strict_cons,
-            phase,
-            global_whnf,
-            local_whnf_by_bind,
-            tune,
-            &mut fresh,
-            slow,
-            trace_name.as_deref(),
+        FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        // Deterministic per-binding fresh ID range so parallel simplification produces
+        // identical binder names across runs (preserving native-cache hit rates).
+        const CHUNK: usize = 16;
+        const BIND_FRESH_STRIDE: u64 = 1 << 24;
+        let fresh_base = fresh;
+        let chunks = std::sync::Mutex::new(binds.chunks_mut(CHUNK).enumerate());
+        let trace_ref = trace_name.as_deref();
+        std::thread::scope(|scope| {
+            for worker in 0..nthreads {
+                std::thread::Builder::new()
+                    .name(format!("hsc-simplify-{worker}"))
+                    .stack_size(256 << 20)
+                    .spawn_scoped(scope, || {
+                        let env = GlobalEnv::Eager(&eager);
+                        loop {
+                            let next = chunks.lock().unwrap().next();
+                            let Some((chunk_idx, chunk)) = next else { break };
+                            for (offset, bind) in chunk.iter_mut().enumerate() {
+                                if is_rule_binding(&bind.name) {
+                                    continue;
+                                }
+                                let bind_idx = chunk_idx * CHUNK + offset;
+                                let mut local_fresh =
+                                    fresh_base + (bind_idx as u64) * BIND_FRESH_STRIDE;
+                                simplify_single_bind(
+                                    &bind.name,
+                                    &mut bind.body,
+                                    &globals,
+                                    &env,
+                                    rules,
+                                    strict_cons,
+                                    phase,
+                                    global_whnf,
+                                    local_whnf_by_bind,
+                                    tune,
+                                    &mut local_fresh,
+                                    slow,
+                                    trace_ref,
+                                );
+                                debug_assert!(
+                                    local_fresh
+                                        < fresh_base + (bind_idx as u64 + 1) * BIND_FRESH_STRIDE
+                                );
+                            }
+                        }
+                    })
+                    .expect("spawn hsc-simplify worker");
+            }
+        });
+        FRESH.store(
+            fresh_base + (binds.len() as u64) * BIND_FRESH_STRIDE,
+            std::sync::atomic::Ordering::Relaxed,
         );
     }
-    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
 }
 
 enum LocalTrigger {
@@ -9799,14 +10358,14 @@ enum ConstArg {
     ClosedLam(Core),
 }
 
-fn is_closed_over_globals(c: &Core, globals: &HashSet<String>) -> bool {
-    fn go(c: &Core, globals: &HashSet<String>, bound: &mut Vec<String>) -> bool {
+fn is_closed_over_globals<G: GlobalLookup>(c: &Core, globals: &G) -> bool {
+    fn go<'a, G: GlobalLookup>(c: &'a Core, globals: &G, bound: &mut Vec<&'a str>) -> bool {
         match c {
-            Core::Var(v) => bound.iter().any(|b| b == v) || globals.contains(v),
+            Core::Var(v) => bound.contains(&v.as_str()) || globals.contains_global(v.as_str()),
             Core::Lit(_) | Core::Fail(_) => true,
             Core::App(f, a) => go(f, globals, bound) && go(a, globals, bound),
             Core::Lam(x, b) => {
-                bound.push(x.clone());
+                bound.push(x.as_str());
                 let ok = go(b, globals, bound);
                 bound.pop();
                 ok
@@ -9814,7 +10373,7 @@ fn is_closed_over_globals(c: &Core, globals: &HashSet<String>) -> bool {
             Core::Let(bs, body) => {
                 let n = bound.len();
                 for (x, _) in bs {
-                    bound.push(x.clone());
+                    bound.push(x.as_str());
                 }
                 let ok = bs.iter().all(|(_, r)| go(r, globals, bound)) && go(body, globals, bound);
                 bound.truncate(n);
@@ -9824,11 +10383,11 @@ fn is_closed_over_globals(c: &Core, globals: &HashSet<String>) -> bool {
                 if !go(s, globals, bound) {
                     return false;
                 }
-                bound.push(b.clone());
+                bound.push(b.as_str());
                 let ok = alts.iter().all(|a| match a {
                     Alt::Con(_, vs, e) => {
                         let n = bound.len();
-                        bound.extend(vs.iter().cloned());
+                        bound.extend(vs.iter().map(String::as_str));
                         let r = go(e, globals, bound);
                         bound.truncate(n);
                         r
@@ -9845,7 +10404,7 @@ fn is_closed_over_globals(c: &Core, globals: &HashSet<String>) -> bool {
 }
 
 impl ConstArg {
-    fn from_core(e: &Core, globals: &HashSet<String>) -> Option<Self> {
+    fn from_core<G: GlobalLookup>(e: &Core, globals: &G) -> Option<Self> {
         match e {
             Core::Var(x) => Some(ConstArg::Var(x.clone())),
             Core::Lit(Lit::Int(n)) => Some(ConstArg::Int(*n)),
@@ -9874,7 +10433,7 @@ struct Uses {
     replaced: HashMap<String, ConstArg>,
 }
 
-fn constant_args_in(c: &mut Core, globals: &HashSet<String>) {
+fn constant_args_in<G: GlobalLookup>(c: &mut Core, globals: &G) {
     let mut candidates = HashSet::default();
     let_functions(c, &mut candidates);
     if candidates.is_empty() {
@@ -9916,10 +10475,10 @@ fn let_functions(c: &Core, out: &mut HashSet<String>) {
 
 /// Every use of the candidates in `e`: a call (its arguments' variable names or primitive
 /// literals, None for others) where the candidate heads an application, else None.
-fn uses_of(
+fn uses_of<G: GlobalLookup>(
     e: &Core,
     candidates: &HashSet<String>,
-    globals: &HashSet<String>,
+    globals: &G,
     out: &mut HashMap<String, Vec<Option<Vec<Option<ConstArg>>>>>,
 ) {
     match e {
@@ -9965,7 +10524,7 @@ fn uses_of(
     }
 }
 
-fn constant_args(c: &mut Core, globals: &HashSet<String>, uses: &mut Uses) {
+fn constant_args<G: GlobalLookup>(c: &mut Core, globals: &G, uses: &mut Uses) {
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
         Core::App(f, a) => {
@@ -10037,7 +10596,7 @@ fn count_non_self_param_uses(c: &Core, f: &str, p: &str, param_idx: usize) -> us
     }
 }
 
-fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashSet<String>, uses: &mut Uses) {
+fn specialise_let<G: GlobalLookup>(binds: &mut [(String, Core)], body: &mut Core, globals: &G, uses: &mut Uses) {
     let (f, rhs) = &binds[0];
     let mut params = Vec::new();
     let mut rhs_inner = rhs;
@@ -10053,7 +10612,7 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
         let mut cur = a.clone();
         while let ConstArg::Var(v) = &cur {
             match uses.replaced.get(v) {
-                Some(next) => cur = next.clone(),
+                Some(g) => cur = g.clone(),
                 None => break,
             }
         }
@@ -10076,7 +10635,7 @@ fn specialise_let(binds: &mut [(String, Core)], body: &mut Core, globals: &HashS
             match call.get(i) {
                 Some(Some(ConstArg::Var(v))) if v == p => {}
                 Some(Some(arg @ ConstArg::Var(v)))
-                    if globals.contains(v) && val.is_none_or(|g| g == arg) =>
+                    if globals.contains_global(v.as_str()) && val.is_none_or(|g| g == arg) =>
                 {
                     val = Some(arg);
                 }
@@ -12015,13 +12574,50 @@ fn freshen(c: &mut Core, suffix: &str, map: &mut HashMap<String, String>) {
     }
 }
 
+trait GlobalLookup {
+    fn contains_global(&self, name: &str) -> bool;
+}
+
+impl GlobalLookup for HashSet<String> {
+    #[inline]
+    fn contains_global(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+}
+
+impl GlobalLookup for HashSet<&str> {
+    #[inline]
+    fn contains_global(&self, name: &str) -> bool {
+        self.contains(name)
+    }
+}
+
+impl<V> GlobalLookup for HashMap<&str, V> {
+    #[inline]
+    fn contains_global(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+}
+
 /// Renames binders apart: a binder whose name was already bound in the body (or is a global)
 /// gets a fresh name in its scope. `env` maps the names renamed in the current scope.
-fn uniquify(c: &mut Core, globals: &HashSet<String>, seen: &mut HashSet<String>, env: &mut HashMap<String, String>, fresh: &mut u64) {
+fn uniquify<G: GlobalLookup>(
+    c: &mut Core,
+    globals: &G,
+    seen: &mut HashSet<String>,
+    env: &mut HashMap<String, String>,
+    fresh: &mut u64,
+) {
     // Binds a name: answers the previous mapping, to restore at the end of the scope.
-    fn bind(x: &mut String, globals: &HashSet<String>, seen: &mut HashSet<String>, env: &mut HashMap<String, String>, fresh: &mut u64) -> (String, Option<String>) {
+    fn bind<G: GlobalLookup>(
+        x: &mut String,
+        globals: &G,
+        seen: &mut HashSet<String>,
+        env: &mut HashMap<String, String>,
+        fresh: &mut u64,
+    ) -> (String, Option<String>) {
         let old = x.clone();
-        let prev = if globals.contains(x.as_str()) || !seen.insert(x.clone()) {
+        let prev = if globals.contains_global(x.as_str()) || !seen.insert(x.clone()) {
             *fresh += 1;
             let new = format!("{x}~u{fresh}");
             seen.insert(new.clone());
@@ -12090,9 +12686,9 @@ struct Occ {
     scrutinised: bool,
 }
 
-fn unique_binders<'a>(c: &'a Core, globals: &HashSet<String>, names: &mut HashSet<&'a str>) -> bool {
-    fn bind<'a>(name: &'a str, globals: &HashSet<String>, names: &mut HashSet<&'a str>) -> bool {
-        !globals.contains(name) && names.insert(name)
+fn unique_binders<'a, G: GlobalLookup>(c: &'a Core, globals: &G, names: &mut HashSet<&'a str>) -> bool {
+    fn bind<'a, G: GlobalLookup>(name: &'a str, globals: &G, names: &mut HashSet<&'a str>) -> bool {
+        !globals.contains_global(name) && names.insert(name)
     }
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => true,
@@ -16637,7 +17233,7 @@ mod rule_tests {
     fn rewrite_with(rules: Vec<RuleDef>, phase: u32, mut e: Core) -> Option<Core> {
         let rules = Rules { by_head: rules.into_iter().fold(HashMap::default(), |mut m: HashMap<String, Vec<RuleDef>>, r| { m.entry(r.head.clone()).or_default().push(r); m }), protected: HashSet::default(), inlines: HashMap::default() };
         let (once, dead, scrutinised) = (HashSet::default(), HashSet::default(), HashSet::default());
-        let env = GlobalEnv::Eager {
+        let eager = EagerGlobalEnv {
             known: HashMap::default(),
             aliases: HashMap::default(),
             literals: HashMap::default(),
@@ -16645,6 +17241,7 @@ mod rule_tests {
             templates: HashMap::default(),
             bottom_fns: HashMap::default(),
         };
+        let env = GlobalEnv::Eager(&eager);
         let mut fresh = 0;
         let no_strict_cons = HashMap::default();
         let no_local_whnf = HashMap::default();
@@ -20820,7 +21417,7 @@ mod rule_tests {
             vec![("go".into(), go_rhs)],
             Box::new(app(app(v("go"), comb_lam), v("n"))),
         );
-        constant_args_in(&mut expr, &HashSet::default());
+        constant_args_in(&mut expr, &HashSet::<String>::default());
         let Core::Let(bs, body) = &expr else { panic!("expected Let") };
         assert_eq!(
             lambdas(&bs[0].1).0,
@@ -22083,7 +22680,7 @@ mod rule_tests {
         // Test `Simp::expr` directly (bypassing `uniquify`) so inner `u` truly shadows outer `u`.
         let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
         let (once, dead, scrutinised) = (HashSet::default(), HashSet::default(), HashSet::default());
-        let env = GlobalEnv::Eager {
+        let eager = EagerGlobalEnv {
             known: HashMap::default(),
             aliases: HashMap::default(),
             literals: HashMap::default(),
@@ -22091,6 +22688,7 @@ mod rule_tests {
             templates: HashMap::default(),
             bottom_fns: HashMap::default(),
         };
+        let env = GlobalEnv::Eager(&eager);
         let mut fresh = 0;
         let no_strict_cons = HashMap::default();
         let no_local_whnf = HashMap::default();

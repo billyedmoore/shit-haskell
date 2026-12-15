@@ -6,26 +6,67 @@ use crate::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{Alt, Core, Lit, TopBind};
 
+fn opt_threads(work_len: usize) -> usize {
+    if work_len < 64 {
+        return 1;
+    }
+    if let Ok(v) = std::env::var("HSC_SIMPLIFY_THREADS") {
+        if let Ok(n) = v.parse::<usize>() {
+            return n.clamp(1, 16);
+        }
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+}
+
 /// Replaces overloaded literals whose `Num`/`Fractional` dictionary is statically one of
 /// the built-in instances with direct literals. The dictionary's evidence variable is
 /// bound to the instance's global dictionary name, so the binding is found by name.
 pub fn specialise_literals(binds: &mut [TopBind]) {
-    let mut known: HashMap<String, String> = HashMap::default();
+    let mut global_aliases: HashMap<String, String> = HashMap::default();
     for b in binds.iter() {
-        collect_aliases(&b.body, &mut known);
         if let Core::Var(g) = &b.body {
-            known.insert(b.name.clone(), g.clone());
+            global_aliases.insert(b.name.clone(), g.clone());
         }
     }
-    for b in binds.iter_mut() {
-        rewrite(&mut b.body, &known);
+    let nthreads = opt_threads(binds.len());
+    if nthreads <= 1 {
+        let mut local_aliases: HashMap<String, String> = HashMap::default();
+        for b in binds.iter_mut() {
+            rewrite(&mut b.body, &global_aliases, &mut local_aliases);
+        }
+    } else {
+        let chunks = std::sync::Mutex::new(binds.chunks_mut(64));
+        std::thread::scope(|scope| {
+            for worker in 0..nthreads {
+                std::thread::Builder::new()
+                    .name(format!("hsc-spec-lit-{worker}"))
+                    .stack_size(256 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut local_aliases: HashMap<String, String> = HashMap::default();
+                        loop {
+                            let next = chunks.lock().unwrap().next();
+                            let Some(chunk) = next else { break };
+                            for b in chunk {
+                                rewrite(&mut b.body, &global_aliases, &mut local_aliases);
+                            }
+                        }
+                    })
+                    .expect("spawn hsc-spec-lit worker");
+            }
+        });
     }
 }
 
-fn dict_class(name: &str, aliases: &HashMap<String, String>) -> Option<&'static str> {
+fn dict_class(
+    name: &str,
+    global_aliases: &HashMap<String, String>,
+    local_aliases: &HashMap<String, String>,
+) -> Option<&'static str> {
     let mut name = name;
     for _ in 0..16 {
-        match aliases.get(name) {
+        match local_aliases.get(name).or_else(|| global_aliases.get(name)) {
             Some(next) => name = next,
             None => return builtin_dict_class(name),
         }
@@ -50,13 +91,19 @@ fn builtin_dict_class(global: &str) -> Option<&'static str> {
     None
 }
 
-fn rewrite(c: &mut Core, known: &HashMap<String, String>) {
-    // fromInteger d lit, with d a known dictionary
+fn rewrite(
+    c: &mut Core,
+    global_aliases: &HashMap<String, String>,
+    local_aliases: &mut HashMap<String, String>,
+) {
+    // fromInteger lit, with d a known dictionary
     if let Core::App(f, arg) = c {
         if let Core::App(g, dict) = f.as_ref() {
             if let (Core::Var(fname), Core::Var(ev)) = (g.as_ref(), dict.as_ref()) {
                 if fname == "GHC.Internal.Num.fromInteger" {
-                    if let (Some(cls), Core::Lit(Lit::Integer(s))) = (dict_class(ev, known), arg.as_ref()) {
+                    if let (Some(cls), Core::Lit(Lit::Integer(s))) =
+                        (dict_class(ev, global_aliases, local_aliases), arg.as_ref())
+                    {
                         match cls {
                             "Int" => {
                                 if let Ok(v) = s.parse::<i64>() {
@@ -80,7 +127,7 @@ fn rewrite(c: &mut Core, known: &HashMap<String, String>) {
                 }
                 if fname == "GHC.Internal.Real.fromRational" {
                     if let (Some("FractionalDouble"), Core::Prim(p, pargs)) =
-                        (dict_class(ev, known), arg.as_ref())
+                        (dict_class(ev, global_aliases, local_aliases), arg.as_ref())
                     {
                         if let ("ratioLit", [Core::Lit(Lit::Frac(s))]) = (p.as_str(), pargs.as_slice()) {
                             if let Ok(value) = s.parse::<f64>() {
@@ -95,25 +142,46 @@ fn rewrite(c: &mut Core, known: &HashMap<String, String>) {
     }
     match c {
         Core::App(f, a) => {
-            rewrite(f, known);
-            rewrite(a, known);
+            rewrite(f, global_aliases, local_aliases);
+            rewrite(a, global_aliases, local_aliases);
         }
-        Core::Lam(_, b) => rewrite(b, known),
+        Core::Lam(_, b) => rewrite(b, global_aliases, local_aliases),
         Core::Let(binds, body) => {
-            for (_, b) in binds.iter_mut() {
-                rewrite(b, known);
+            let mut saved: Vec<(String, Option<String>)> = Vec::new();
+            for (n, b) in binds.iter() {
+                if let Core::Var(g) = b {
+                    let prev = local_aliases.insert(n.clone(), g.clone());
+                    saved.push((n.clone(), prev));
+                }
             }
-            rewrite(body, known);
-        }
-        Core::Case(s, _, alts) => {
-            rewrite(s, known);
-            for a in alts.iter_mut() {
-                match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => rewrite(b, known),
+            for (_, b) in binds.iter_mut() {
+                rewrite(b, global_aliases, local_aliases);
+            }
+            rewrite(body, global_aliases, local_aliases);
+            for (k, prev) in saved.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        local_aliases.insert(k, v);
+                    }
+                    None => {
+                        local_aliases.remove(&k);
+                    }
                 }
             }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| rewrite(a, known)),
+        Core::Case(s, _, alts) => {
+            rewrite(s, global_aliases, local_aliases);
+            for a in alts.iter_mut() {
+                match a {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                        rewrite(b, global_aliases, local_aliases)
+                    }
+                }
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            args.iter_mut().for_each(|a| rewrite(a, global_aliases, local_aliases))
+        }
         _ => {}
     }
 }
@@ -127,11 +195,10 @@ pub fn resolve_known_methods(binds: &mut [TopBind]) {
     // Record each global field independently; selecting it does not force the other fields.
     let mut dicts: HashMap<String, (String, Vec<Option<String>>)> = HashMap::default();
     // Aliases of globals (evidence bound to a dictionary, or a dictionary bound to another).
-    let mut aliases: HashMap<String, String> = HashMap::default();
+    let mut global_aliases: HashMap<String, String> = HashMap::default();
     for b in binds.iter() {
-        collect_aliases(&b.body, &mut aliases);
         if let Core::Var(g) = &b.body {
-            aliases.insert(b.name.clone(), g.clone());
+            global_aliases.insert(b.name.clone(), g.clone());
         }
         if let Some(index) = selector_index(&b.body) {
             selectors.insert(b.name.clone(), index);
@@ -146,8 +213,41 @@ pub fn resolve_known_methods(binds: &mut [TopBind]) {
             }
         }
     }
-    for b in binds.iter_mut() {
-        rewrite_selection(&mut b.body, &selectors, &dicts, &aliases);
+    if selectors.is_empty() || dicts.is_empty() {
+        return;
+    }
+    let nthreads = opt_threads(binds.len());
+    if nthreads <= 1 {
+        let mut local_aliases: HashMap<String, String> = HashMap::default();
+        for b in binds.iter_mut() {
+            rewrite_selection(&mut b.body, &selectors, &dicts, &global_aliases, &mut local_aliases);
+        }
+    } else {
+        let chunks = std::sync::Mutex::new(binds.chunks_mut(64));
+        std::thread::scope(|scope| {
+            for worker in 0..nthreads {
+                std::thread::Builder::new()
+                    .name(format!("hsc-resolve-meth-{worker}"))
+                    .stack_size(256 << 20)
+                    .spawn_scoped(scope, || {
+                        let mut local_aliases: HashMap<String, String> = HashMap::default();
+                        loop {
+                            let next = chunks.lock().unwrap().next();
+                            let Some(chunk) = next else { break };
+                            for b in chunk {
+                                rewrite_selection(
+                                    &mut b.body,
+                                    &selectors,
+                                    &dicts,
+                                    &global_aliases,
+                                    &mut local_aliases,
+                                );
+                            }
+                        }
+                    })
+                    .expect("spawn hsc-resolve-meth worker");
+            }
+        });
     }
 }
 
@@ -164,38 +264,13 @@ fn selector_index(c: &Core) -> Option<(String, usize)> {
     None
 }
 
-fn collect_aliases(c: &Core, aliases: &mut HashMap<String, String>) {
-    match c {
-        Core::Let(binds, body) => {
-            for (n, b) in binds {
-                if let Core::Var(g) = b {
-                    aliases.insert(n.clone(), g.clone());
-                }
-                collect_aliases(b, aliases);
-            }
-            collect_aliases(body, aliases);
-        }
-        Core::App(f, a) => {
-            collect_aliases(f, aliases);
-            collect_aliases(a, aliases);
-        }
-        Core::Lam(_, b) => collect_aliases(b, aliases),
-        Core::Case(s, _, alts) => {
-            collect_aliases(s, aliases);
-            for a in alts {
-                match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => collect_aliases(b, aliases),
-                }
-            }
-        }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().for_each(|a| collect_aliases(a, aliases)),
-        _ => {}
-    }
-}
-
-fn resolve_alias<'a>(mut cur: &'a str, aliases: &'a HashMap<String, String>) -> Option<&'a str> {
+fn resolve_alias<'a>(
+    mut cur: &'a str,
+    global_aliases: &'a HashMap<String, String>,
+    local_aliases: &'a HashMap<String, String>,
+) -> Option<&'a str> {
     for _ in 0..16 {
-        match aliases.get(cur) {
+        match local_aliases.get(cur).or_else(|| global_aliases.get(cur)) {
             Some(next) => cur = next.as_str(),
             None => return Some(cur),
         }
@@ -207,15 +282,16 @@ fn rewrite_selection(
     c: &mut Core,
     selectors: &HashMap<String, (String, usize)>,
     dicts: &HashMap<String, (String, Vec<Option<String>>)>,
-    aliases: &HashMap<String, String>,
+    global_aliases: &HashMap<String, String>,
+    local_aliases: &mut HashMap<String, String>,
 ) {
     match c {
         Core::App(f, a) => {
-            rewrite_selection(f, selectors, dicts, aliases);
-            rewrite_selection(a, selectors, dicts, aliases);
+            rewrite_selection(f, selectors, dicts, global_aliases, local_aliases);
+            rewrite_selection(a, selectors, dicts, global_aliases, local_aliases);
             if let (Core::Var(sel), Core::Var(d)) = (f.as_ref(), a.as_ref()) {
                 if let Some((expected_con, index)) = selectors.get(sel.as_str()) {
-                    if let Some(dict) = resolve_alias(d.as_str(), aliases) {
+                    if let Some(dict) = resolve_alias(d.as_str(), global_aliases, local_aliases) {
                         if let Some((actual_con, fields)) = dicts.get(dict) {
                             if expected_con == actual_con {
                                 if let Some(Some(method)) = fields.get(*index) {
@@ -227,23 +303,43 @@ fn rewrite_selection(
                 }
             }
         }
-        Core::Lam(_, b) => rewrite_selection(b, selectors, dicts, aliases),
+        Core::Lam(_, b) => rewrite_selection(b, selectors, dicts, global_aliases, local_aliases),
         Core::Let(binds, body) => {
-            for (_, b) in binds.iter_mut() {
-                rewrite_selection(b, selectors, dicts, aliases);
+            let mut saved: Vec<(String, Option<String>)> = Vec::new();
+            for (n, b) in binds.iter() {
+                if let Core::Var(g) = b {
+                    let prev = local_aliases.insert(n.clone(), g.clone());
+                    saved.push((n.clone(), prev));
+                }
             }
-            rewrite_selection(body, selectors, dicts, aliases);
+            for (_, b) in binds.iter_mut() {
+                rewrite_selection(b, selectors, dicts, global_aliases, local_aliases);
+            }
+            rewrite_selection(body, selectors, dicts, global_aliases, local_aliases);
+            for (k, prev) in saved.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        local_aliases.insert(k, v);
+                    }
+                    None => {
+                        local_aliases.remove(&k);
+                    }
+                }
+            }
         }
         Core::Case(s, _, alts) => {
-            rewrite_selection(s, selectors, dicts, aliases);
+            rewrite_selection(s, selectors, dicts, global_aliases, local_aliases);
             for a in alts.iter_mut() {
                 match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => rewrite_selection(b, selectors, dicts, aliases),
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                        rewrite_selection(b, selectors, dicts, global_aliases, local_aliases)
+                    }
                 }
             }
         }
         Core::Con(_, args) | Core::Prim(_, args) => {
-            args.iter_mut().for_each(|a| rewrite_selection(a, selectors, dicts, aliases))
+            args.iter_mut()
+                .for_each(|a| rewrite_selection(a, selectors, dicts, global_aliases, local_aliases))
         }
         _ => {}
     }
@@ -847,19 +943,56 @@ fn inline_calls(c: &mut Core, wrappers: &HashMap<String, (usize, String)>) {
 /// Returns the names of top-level bindings that were rewritten so the caller can run a targeted
 /// cleanup pass (dropping dead branches and alias `case`s).
 pub(crate) fn elim_redundant_int_checks(binds: &mut [TopBind]) -> HashSet<String> {
-    let mut changed_binds = HashSet::default();
-    for bind in binds.iter_mut() {
+    let run_bind = |bind: &mut TopBind| -> bool {
         if !has_prim(&bind.body) {
-            continue;
+            return false;
         }
         let (shadowed, rec_prim_loops) = analyze_bind(&bind.body);
         let mut env = IntEnv::new(&shadowed, &rec_prim_loops);
         let mut changed = false;
         opt_expr(&mut bind.body, &mut env, &mut changed);
-        if changed {
-            changed_binds.insert(bind.name.clone());
+        changed
+    };
+    let nthreads = opt_threads(binds.len());
+    if nthreads <= 1 {
+        let mut changed_binds = HashSet::default();
+        for bind in binds.iter_mut() {
+            if run_bind(bind) {
+                changed_binds.insert(bind.name.clone());
+            }
         }
+        return changed_binds;
     }
+    let chunks = std::sync::Mutex::new(binds.chunks_mut(32));
+    let mut changed_binds = HashSet::default();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(nthreads);
+        for worker in 0..nthreads {
+            let chunks = &chunks;
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("hsc-int-opt-{worker}"))
+                    .stack_size(256 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let next = chunks.lock().unwrap().next();
+                            let Some(chunk) = next else { break };
+                            for bind in chunk {
+                                if run_bind(bind) {
+                                    local.push(bind.name.clone());
+                                }
+                            }
+                        }
+                        local
+                    })
+                    .expect("spawn hsc-int-opt worker"),
+            );
+        }
+        for h in handles {
+            changed_binds.extend(h.join().expect("hsc-int-opt worker panicked"));
+        }
+    });
     changed_binds
 }
 
@@ -1433,6 +1566,9 @@ impl<'a> IntEnv<'a> {
         }
         if let (IAtom::Lit(x), IAtom::Lit(y)) = (&a, &b) {
             return if x < y { Some(true) } else if x == y { Some(false) } else { None };
+        }
+        if self.le.is_empty() && self.lt.is_empty() {
+            return None;
         }
         let mut queue: VecDeque<(IAtom, bool)> = VecDeque::new();
         let mut seen_le: HashSet<IAtom> = HashSet::default();
