@@ -780,10 +780,11 @@ fn call_named(rt: &Runtime, name: &str, args: &[Cell]) -> RR {
         _ if element_access(name).is_some() => {
             let (access, elem) = element_access(name).unwrap_or(("", ""));
             let (size, kind) = element_spec(elem).unwrap_or((8, "int"));
+            let container = rt.force(&args[0])?;
             let at = int(rt, &args[1])?;
             let scale = if element_unaligned(name) { 1 } else { size as i64 };
             let off = (at * scale).max(0) as usize;
-            match (access, rt.force(&args[0])?) {
+            match (access, container) {
                 ("index", Value::Addr(bytes, o)) => Ok(read_element(&bytes.borrow(), o + off, size, kind)),
                 ("read", Value::Addr(bytes, o)) => Ok(io_result(read_element(&bytes.borrow(), o + off, size, kind))),
                 ("index", Value::Bytes(b)) => Ok(read_element(&b.data.borrow(), off, size, kind)),

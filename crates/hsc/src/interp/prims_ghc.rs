@@ -1126,19 +1126,18 @@ fn array_index(rt: &Runtime, arr: &Cell, i: &Cell) -> Result<Cell, RtError> {
 }
 
 fn array_slot(rt: &Runtime, arr: &Cell, i: &Cell) -> Result<(Rc<RefCell<Vec<Cell>>>, usize), RtError> {
+    let v = match rt.force(arr)? {
+        Value::Vec(v) => v,
+        _ => return Err(RtError::Fail("internal: array operation on a non-array".into())),
+    };
     let idx = match rt.force(i)? {
         Value::Int(n) => n as usize,
         _ => return Err(RtError::Fail("internal: array index".into())),
     };
-    match rt.force(arr)? {
-        Value::Vec(v) => {
-            if idx >= v.borrow().len() {
-                return Err(RtError::Fail("internal: array index out of range".into()));
-            }
-            Ok((v, idx))
-        }
-        _ => Err(RtError::Fail("internal: array operation on a non-array".into())),
+    if idx >= v.borrow().len() {
+        return Err(RtError::Fail("internal: array index out of range".into()));
     }
+    Ok((v, idx))
 }
 
 /// A fresh array holding the cells `off .. off+n` of the source.

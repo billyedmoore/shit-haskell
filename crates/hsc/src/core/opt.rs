@@ -714,46 +714,54 @@ fn drop_aliases(c: &mut Core, resolved: &HashMap<String, String>) {
 /// they are folded, known strict and compiled inline like it, instead of each call going to the
 /// runtime by name (aeson's escaping compares every output byte as a `Word8`).
 pub fn base_sized_prims(binds: &mut [TopBind]) {
-    fn base(name: &str) -> Option<&'static str> {
+    fn rewrite(name: &str) -> Option<(&'static str, Option<&'static str>)> {
         match name {
-            "word8ToWord#" | "word16ToWord#" | "word32ToWord#" | "word64ToWord#" | "wordToWord64#" | "int64ToWord64#" | "word64ToWord64#" => Some("int2Word#"),
-            "int8ToInt#" | "int16ToInt#" | "int32ToInt#" | "int64ToInt#" | "intToInt64#" | "word64ToInt64#" | "int64ToInt64#" | "word8ToInt#" | "word16ToInt#" | "word32ToInt#" | "word64ToInt#" => Some("word2Int#"),
-            _ => match crate::interp::prims_ghc::sized_alias(name) {
-                Some((b, None)) => Some(b),
-                _ => None,
-            },
+            "word8ToWord#" | "word16ToWord#" | "word32ToWord#" | "word64ToWord#" | "wordToWord64#" | "int64ToWord64#" | "word64ToWord64#" => Some(("int2Word#", None)),
+            "int8ToInt#" | "int16ToInt#" | "int32ToInt#" | "int64ToInt#" | "intToInt64#" | "word64ToInt64#" | "int64ToInt64#" | "word8ToInt#" | "word16ToInt#" | "word32ToInt#" | "word64ToInt#" => Some(("word2Int#", None)),
+            _ => crate::interp::prims_ghc::sized_alias(name),
         }
     }
-    fn go(c: &mut Core) {
+    fn go(c: &mut Core, fresh: &mut usize) {
         match c {
             Core::App(f, a) => {
-                go(f);
-                go(a);
+                go(f, fresh);
+                go(a, fresh);
             }
-            Core::Lam(_, b) => go(b),
+            Core::Lam(_, b) => go(b, fresh),
             Core::Let(bs, body) => {
-                bs.iter_mut().for_each(|(_, b)| go(b));
-                go(body);
+                bs.iter_mut().for_each(|(_, b)| go(b, fresh));
+                go(body, fresh);
             }
             Core::Case(sc, _, alts) => {
-                go(sc);
+                go(sc, fresh);
                 for a in alts.iter_mut() {
                     let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
-                    go(b);
+                    go(b, fresh);
                 }
             }
-            Core::Con(_, args) => args.iter_mut().for_each(go),
+            Core::Con(_, args) => args.iter_mut().for_each(|a| go(a, fresh)),
             Core::Prim(p, args) => {
-                if let Some(b) = base(p) {
+                args.iter_mut().for_each(|a| go(a, fresh));
+                if let Some((b, narrow)) = rewrite(p) {
                     *p = b.to_string();
+                    if let Some(n) = narrow {
+                        *fresh += 1;
+                        let v = format!("sz~{}", *fresh);
+                        let inner = std::mem::replace(c, Core::Lit(Lit::Int(0)));
+                        *c = Core::Case(
+                            Box::new(inner),
+                            v.clone(),
+                            vec![Alt::Default(Core::Prim(n.to_string(), vec![Core::Var(v)]))],
+                        );
+                    }
                 }
-                args.iter_mut().for_each(go);
             }
             _ => {}
         }
     }
+    let mut fresh = 0usize;
     for b in binds.iter_mut() {
-        go(&mut b.body);
+        go(&mut b.body, &mut fresh);
     }
 }
 
@@ -3096,9 +3104,25 @@ mod sized_prim_tests {
         }];
         base_sized_prims(&mut binds);
         let Core::Con(_, args) = &binds[0].body else { unreachable!() };
-        let names: Vec<&str> = args.iter().map(|a| match a { Core::Prim(p, _) => p.as_str(), _ => "" }).collect();
-        // The narrowing ones (an add that may overflow the width, a truncation) stay.
-        assert_eq!(names, ["eqWord#", "int2Word#", "word2Int#", "plusWord8#", "wordToWord8#"]);
+        let names: Vec<&str> = args
+            .iter()
+            .map(|a| match a {
+                Core::Prim(p, _) => p.as_str(),
+                Core::Case(_, _, alts) => match &alts[..] {
+                    [Alt::Default(Core::Prim(p, _))] => p.as_str(),
+                    _ => "",
+                },
+                _ => "",
+            })
+            .collect();
+        // Narrowing sized arithmetic (`plusWord8#`) lowers to `case plusWord# ... as v of _ -> narrow8Word# v`.
+        assert_eq!(names, ["eqWord#", "int2Word#", "word2Int#", "narrow8Word#", "wordToWord8#"]);
+        assert!(matches!(
+            &args[3],
+            Core::Case(scrut, v, alts)
+                if matches!(&**scrut, Core::Prim(b, a) if b == "plusWord#" && a.len() == 2)
+                    && matches!(&alts[..], [Alt::Default(Core::Prim(n, inner))] if n == "narrow8Word#" && matches!(&inner[..], [Core::Var(u)] if u == v))
+        ));
     }
 }
 
