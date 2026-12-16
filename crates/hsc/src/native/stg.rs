@@ -172,7 +172,12 @@ pub const RAW_RESULT_PRIMS: &[&str] = &[
     "eqChar#", "neChar#", "ltChar#", "leChar#", "gtChar#", "geChar#",
     "ord#", "chr#",
     "+##", "-##", "*##", "/##", "==##", "/=##", "<##", "<=##", ">##", ">=##",
-    "sqrtDouble#", "negateDouble#", "fabsDouble#", "int2Double#", "double2Int#",
+    "sqrtDouble#", "negateDouble#", "fabsDouble#", "int2Double#", "word2Double#", "double2Int#",
+    "plusFloat#", "+#f", "minusFloat#", "-#f", "timesFloat#", "*#f", "divideFloat#", "/#f",
+    "eqFloat#", "==#f", "neFloat#", "/=#f", "ltFloat#", "<#f", "leFloat#", "<=#f", "gtFloat#", ">#f",
+    "geFloat#", ">=#f", "sqrtFloat#", "negateFloat#", "fabsFloat#",
+    "int2Float#", "word2Float#", "float2Int#", "float2Double#", "double2Float#",
+    "castDoubleToWord64#", "castWord64ToDouble#", "castFloatToWord32#", "castWord32ToFloat#",
     "reallyUnsafePtrEquality#", "reallyUnsafePtrEquality", "unsafePtrEquality#",
 ];
 
@@ -181,9 +186,10 @@ pub fn is_ptr_eq_prim(p: &str) -> bool {
     matches!(p, "reallyUnsafePtrEquality#" | "reallyUnsafePtrEquality" | "unsafePtrEquality#")
 }
 
-/// Primitives taking boxed pointer/array/addr operands (plus optional raw indices) that return an
-/// inline `Int#` result supporting `raw_dest` in codegen. Kept separate from `RAW_RESULT_PRIMS` so
-/// their pointer arguments are never treated as raw and they are never speculated as total.
+/// Primitives taking boxed pointer/array/addr/Integer operands (plus optional raw indices) that
+/// return an inline `Int#`/`Word#` result supporting `raw_dest` in codegen. Kept separate from
+/// `RAW_RESULT_PRIMS` so their pointer arguments are never treated as raw and they are never
+/// speculated as total.
 fn is_extra_raw_int_prim(p: &str) -> bool {
     matches!(
         p,
@@ -193,15 +199,38 @@ fn is_extra_raw_int_prim(p: &str) -> bool {
             | "sizeofArray#" | "sizeofMutableArray#"
             | "sizeofSmallArray#" | "sizeofSmallMutableArray#"
             | "compareByteArrays#" | "dataToTag#"
+            | "integerToInt" | "integerPopCount" | "integerLog2"
     )
+}
+
+/// `libm` transcendental `Double#`/`Float#` primitives compiled as direct leaf `@PLT` calls.
+pub fn is_libm_prim(p: &str) -> bool {
+    matches!(
+        p,
+        "**##" | "powerFloat#"
+            | "expDouble#" | "expFloat#" | "expm1Double#" | "expm1Float#"
+            | "logDouble#" | "logFloat#" | "log1pDouble#" | "log1pFloat#"
+            | "sinDouble#" | "sinFloat#" | "cosDouble#" | "cosFloat#"
+            | "tanDouble#" | "tanFloat#" | "asinDouble#" | "asinFloat#"
+            | "acosDouble#" | "acosFloat#" | "atanDouble#" | "atanFloat#"
+            | "sinhDouble#" | "sinhFloat#" | "coshDouble#" | "coshFloat#"
+            | "tanhDouble#" | "tanhFloat#" | "asinhDouble#" | "asinhFloat#"
+            | "acoshDouble#" | "acoshFloat#" | "atanhDouble#" | "atanhFloat#"
+    )
+}
+
+/// Primitives supporting `raw_dest` with a `Double#` (`NUM_DOUBLE`) result outside `RAW_RESULT_PRIMS`
+/// (never speculated as pure/total by `raw_op`).
+fn is_extra_raw_double_prim(p: &str) -> bool {
+    is_libm_prim(p) || matches!(p, "integerToDouble" | "integerEncodeDouble")
 }
 
 /// Primitives that can take raw operands in every argument (those, and `tagToEnum#`).
 fn raw_operand_prim(p: &str) -> bool {
-    p == "tagToEnum#" || (RAW_RESULT_PRIMS.contains(&p) && !is_ptr_eq_prim(p))
+    p == "tagToEnum#" || is_libm_prim(p) || (RAW_RESULT_PRIMS.contains(&p) && !is_ptr_eq_prim(p))
 }
 
-/// Numeric result kind (`NUM_INT`, `NUM_CHAR`, or `NUM_DOUBLE`) for an inline byte-array or
+/// Numeric result kind (`NUM_INT`, `NUM_CHAR`, `NUM_DOUBLE`) for an inline byte-array or
 /// `OffAddr#` element suffix.
 fn bytes_elem_num_kind(rest: &str) -> Option<u8> {
     let elem = if let Some(e) = rest.strip_prefix("Word8ArrayAs").and_then(|r| r.strip_suffix('#')) {
@@ -219,7 +248,7 @@ fn bytes_elem_num_kind(rest: &str) -> Option<u8> {
         "Int" | "Int64" | "Int8" | "Int16" | "Int32"
         | "Word" | "Word64" | "Word8" | "Word16" | "Word32" => NUM_INT,
         "Char" | "WideChar" => NUM_CHAR,
-        "Double" => NUM_DOUBLE,
+        "Double" | "Float" => NUM_DOUBLE,
         _ => return None,
     })
 }
@@ -244,11 +273,21 @@ fn is_bytes_write_prim(p: &str) -> bool {
 fn prim_arg_accepts_raw(p: &str, idx: usize) -> bool {
     raw_operand_prim(p)
         || (p == "plusAddr#" && idx == 1)
-        || (matches!(p, "int2Addr#" | "newByteArray#" | "newArray#" | "newSmallArray#") && idx == 0)
+        || (matches!(
+            p,
+            "int2Addr#"
+                | "newByteArray#"
+                | "newArray#"
+                | "newSmallArray#"
+                | "intToInteger"
+                | "decodeDouble_Int64#"
+                | "integerDecodeDouble"
+        ) && idx == 0)
         || (matches!(
             p,
             "indexArray#" | "indexSmallArray#" | "readArray#" | "readSmallArray#"
                 | "writeArray#" | "writeSmallArray#"
+                | "integerShiftL" | "integerShiftR" | "integerTestBit" | "integerEncodeDouble"
         ) && idx == 1)
         || (matches!(
             p,
@@ -267,6 +306,8 @@ fn prim_accepts_any_raw(p: &str) -> bool {
         || matches!(
             p,
             "plusAddr#" | "int2Addr#" | "newByteArray#" | "newArray#" | "newSmallArray#"
+                | "intToInteger" | "decodeDouble_Int64#" | "integerDecodeDouble"
+                | "integerShiftL" | "integerShiftR" | "integerTestBit" | "integerEncodeDouble"
                 | "indexArray#" | "indexSmallArray#" | "readArray#" | "readSmallArray#"
                 | "writeArray#" | "writeSmallArray#"
                 | "copyByteArray#" | "copyMutableByteArray#" | "copyMutableByteArrayNonOverlapping#"
@@ -510,7 +551,12 @@ fn is_total_raw_prim(p: &str) -> bool {
             | "int2Word#" | "word2Int#"
             | "eqChar#" | "neChar#" | "ltChar#" | "leChar#" | "gtChar#" | "geChar#" | "ord#"
             | "+##" | "-##" | "*##" | "/##" | "==##" | "/=##" | "<##" | "<=##" | ">##" | ">=##"
-            | "sqrtDouble#" | "negateDouble#" | "fabsDouble#" | "int2Double#" | "double2Int#"
+            | "sqrtDouble#" | "negateDouble#" | "fabsDouble#" | "int2Double#" | "word2Double#" | "double2Int#"
+            | "plusFloat#" | "+#f" | "minusFloat#" | "-#f" | "timesFloat#" | "*#f" | "divideFloat#" | "/#f"
+            | "eqFloat#" | "==#f" | "neFloat#" | "/=#f" | "ltFloat#" | "<#f" | "leFloat#" | "<=#f"
+            | "gtFloat#" | ">#f" | "geFloat#" | ">=#f" | "sqrtFloat#" | "negateFloat#" | "fabsFloat#"
+            | "int2Float#" | "word2Float#" | "float2Int#" | "float2Double#" | "double2Float#"
+            | "castDoubleToWord64#" | "castWord64ToDouble#" | "castFloatToWord32#" | "castWord32ToFloat#"
     )
 }
 
@@ -803,7 +849,9 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                 }
             }
         }
-        if matches!(con, "GHC.Types.I#" | "GHC.Types.W#" | "GHC.Types.C#" | "GHC.Types.D#") && vars.len() == 1 {
+        if matches!(con, "GHC.Types.I#" | "GHC.Types.W#" | "GHC.Types.C#" | "GHC.Types.D#" | "GHC.Types.F#")
+            && vars.len() == 1
+        {
             if whnf.insert(vars[0].clone()) {
                 added.push(vars[0].clone());
             }
@@ -1143,14 +1191,21 @@ pub fn raw_kind_bits(kind: u8) -> u32 {
     }
 }
 
-/// Numeric result kind (`NUM_INT`, `NUM_CHAR`, `NUM_DOUBLE`) of a primitive in `RAW_RESULT_PRIMS`.
+/// Numeric result kind (`NUM_INT`, `NUM_CHAR`, `NUM_DOUBLE`) of a primitive in `RAW_RESULT_PRIMS`
+/// or `is_extra_raw_*_prim`.
 pub fn raw_prim_result_kind(p: &str) -> Option<u8> {
     if p == "chr#" {
         Some(NUM_CHAR)
     } else if matches!(
         p,
-        "+##" | "-##" | "*##" | "/##" | "sqrtDouble#" | "negateDouble#" | "fabsDouble#" | "int2Double#"
-    ) {
+        "+##" | "-##" | "*##" | "/##" | "sqrtDouble#" | "negateDouble#" | "fabsDouble#"
+            | "int2Double#" | "word2Double#"
+            | "plusFloat#" | "+#f" | "minusFloat#" | "-#f" | "timesFloat#" | "*#f"
+            | "divideFloat#" | "/#f" | "sqrtFloat#" | "negateFloat#" | "fabsFloat#"
+            | "int2Float#" | "word2Float#" | "float2Double#" | "double2Float#"
+            | "castWord64ToDouble#" | "castWord32ToFloat#"
+    ) || is_extra_raw_double_prim(p)
+    {
         Some(NUM_DOUBLE)
     } else if RAW_RESULT_PRIMS.contains(&p) || is_extra_raw_int_prim(p) {
         Some(NUM_INT)
@@ -4971,6 +5026,7 @@ impl LoweringCtx<'_> {
                     Core::Prim(p, args)
                         if RAW_RESULT_PRIMS.contains(&p.as_str())
                             || is_extra_raw_int_prim(p)
+                            || is_extra_raw_double_prim(p)
                             || (is_bytes_index_prim(p)
                                 && args.len() == 2
                                 && (!matches!(args[0], Core::Lit(_))
@@ -5300,11 +5356,14 @@ impl LoweringCtx<'_> {
             {
                 let mut new_args = args.to_vec();
                 let mut evals: Vec<(String, Core)> = Vec::new();
-                for a in &mut new_args {
+                for (i, a) in new_args.iter_mut().enumerate() {
                     let ready = match a {
                         Core::Lit(Lit::Integer(s)) => s.parse::<i64>().is_ok(),
                         Core::Lit(Lit::Int(_)) if name == "intToInteger" => true,
-                        Core::Var(v) => v.starts_with("ip%"),
+                        Core::Var(v) => {
+                            v.starts_with("ip%")
+                                || (prim_arg_accepts_raw(name, i) && self.is_direct_raw_var(v))
+                        }
                         _ => false,
                     };
                     if !ready {
@@ -5322,10 +5381,20 @@ impl LoweringCtx<'_> {
                     return self.strict(&wrapped);
                 }
                 let mark = self.pending_len();
-                let atoms = args.iter().map(|a| self.atom(a)).collect();
+                let atoms = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        if prim_arg_accepts_raw(name, i) {
+                            self.raw_or_boxed_atom(a)
+                        } else {
+                            self.atom(a)
+                        }
+                    })
+                    .collect();
                 let prim = self.allocating(mark, SExpr::Prim(name.clone(), atoms));
                 match self.raw_result() {
-                    Some(kind) => self.through_raw(prim, kind),
+                    Some(kind) => self.through_raw(prim, raw_prim_result_kind(name).unwrap_or(kind)),
                     None => prim,
                 }
             }
@@ -9147,6 +9216,60 @@ mod raw_slot_tests {
             raw_flags,
             &vec![true, true, true],
             "all three params (Int, cosDouble#, sinDouble#) should be raw"
+        );
+    }
+
+    #[test]
+    fn int_to_integer_preserves_raw_int_arg_without_box_raw() {
+        // f x = intToInteger (x +# 1#)
+        let binds = vec![TopBind {
+            name: "Test.f".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(prim(
+                    "intToInteger",
+                    vec![prim("+#", vec![var("x"), Core::Lit(Lit::Int(1))])],
+                )),
+            ),
+        }];
+        let mut numeric = NumericParams::default();
+        numeric.params.insert("Test.f".into(), vec![NUM_INT]);
+        let prog = Lowering::program(&binds, &numeric);
+        let f = prog.globals.iter().find(|g| g.name == "Test.f").unwrap();
+        let (w_closure, _) = f.worker.as_ref().expect("Test.f should have a raw worker");
+        fn has_box_raw(e: &SExpr) -> bool {
+            match e {
+                SExpr::Let(bs, b) => bs.iter().any(|(_, sb)| matches!(sb, SBind::BoxRaw(_))) || has_box_raw(b),
+                SExpr::Case(s, _, alts) => {
+                    has_box_raw(s)
+                        || alts.iter().any(|a| match a {
+                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_box_raw(b),
+                        })
+                }
+                _ => false,
+            }
+        }
+        fn has_raw_int_to_integer(e: &SExpr) -> bool {
+            match e {
+                SExpr::Prim(name, args) if name == "intToInteger" => {
+                    matches!(args.as_slice(), [Atom::Slot(s)] if s & RAW != 0)
+                }
+                SExpr::Let(_, b) => has_raw_int_to_integer(b),
+                SExpr::Case(_, _, alts) => alts.iter().any(|a| match a {
+                    SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_raw_int_to_integer(b),
+                }),
+                _ => false,
+            }
+        }
+        assert!(
+            !has_box_raw(&w_closure.body),
+            "intToInteger on raw Int# must not emit SBind::BoxRaw: {:?}",
+            w_closure.body
+        );
+        assert!(
+            has_raw_int_to_integer(&w_closure.body),
+            "intToInteger should receive raw slot directly: {:?}",
+            w_closure.body
         );
     }
 }

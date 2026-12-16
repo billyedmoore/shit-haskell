@@ -15,8 +15,27 @@ use crate::core::{Alt, Core, TopBind};
 fn strict_operands(prim: &str) -> bool {
     matches!(
         prim,
-        "+##" | "-##" | "*##" | "/##" | "==##" | "/=##" | "<##" | "<=##" | ">##" | ">=##" | "sqrtDouble#"
-            | "negateDouble#" | "fabsDouble#"
+        "+##" | "-##" | "*##" | "/##" | "==##" | "/=##" | "<##" | "<=##" | ">##" | ">=##"
+            | "sqrtDouble#" | "negateDouble#" | "fabsDouble#"
+            | "int2Double#" | "word2Double#" | "double2Int#"
+            | "plusFloat#" | "+#f" | "minusFloat#" | "-#f" | "timesFloat#" | "*#f"
+            | "divideFloat#" | "/#f"
+            | "eqFloat#" | "==#f" | "neFloat#" | "/=#f" | "ltFloat#" | "<#f"
+            | "leFloat#" | "<=#f" | "gtFloat#" | ">#f" | "geFloat#" | ">=#f"
+            | "sqrtFloat#" | "negateFloat#" | "fabsFloat#"
+            | "int2Float#" | "word2Float#" | "float2Int#" | "float2Double#" | "double2Float#"
+            | "castDoubleToWord64#" | "castWord64ToDouble#"
+            | "castFloatToWord32#" | "castWord32ToFloat#"
+            | "**##" | "powerFloat#"
+            | "expDouble#" | "expFloat#" | "expm1Double#" | "expm1Float#"
+            | "logDouble#" | "logFloat#" | "log1pDouble#" | "log1pFloat#"
+            | "sinDouble#" | "sinFloat#" | "cosDouble#" | "cosFloat#"
+            | "tanDouble#" | "tanFloat#" | "asinDouble#" | "asinFloat#"
+            | "acosDouble#" | "acosFloat#" | "atanDouble#" | "atanFloat#"
+            | "sinhDouble#" | "sinhFloat#" | "coshDouble#" | "coshFloat#"
+            | "tanhDouble#" | "tanhFloat#" | "asinhDouble#" | "asinhFloat#"
+            | "acoshDouble#" | "acoshFloat#" | "atanhDouble#" | "atanhFloat#"
+            | "decodeDouble_Int64#" | "integerDecodeDouble"
     )
 }
 
