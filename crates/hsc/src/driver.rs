@@ -53,10 +53,20 @@ pub struct Driver {
     /// `write_interface` can store them in `.hi` and downstream builds can replay them without
     /// re-running compile-time IO.
     pub recorded_splices: HashMap<String, Vec<(char, String)>>,
+    /// Incremental global rename tables (fixities, NoFieldSelectors, pattern synonyms) kept in
+    /// sync with `ifaces` so renaming each module avoids O(M) cloning.
+    rename_index: crate::rename::RenameIndex,
+    /// Memoized `find_in_package_dir` lookups `(pkg_dir, stem) -> Option<Found>`.
+    pkg_find_cache: std::cell::RefCell<crate::fx::FxHashMap<(PathBuf, String), Option<Found>>>,
+    /// Cached `ghc-internal` import directory (computed once in `Driver::new`).
+    wired_dir_cache: Option<PathBuf>,
+    /// Preprocessed source texts keyed by canonicalized path, reused by `write_interface`.
+    pub preprocessed: HashMap<PathBuf, String>,
 }
 
 /// Where a module was found: its source, the flags it is compiled with, and whether it is one of
 /// the program's own modules (found in a `-i` directory).
+#[derive(Clone)]
 pub struct Found {
     pub path: PathBuf,
     pub flags: Vec<String>,
@@ -336,13 +346,44 @@ pub fn write_interface_with_splices(
     flags: &[String],
     splices: &[(char, String)],
 ) -> Result<(), String> {
+    write_interface_with_splices_cached(path, module, source, name, flags, splices, None, None)
+}
+
+pub fn write_interface_with_splices_cached(
+    path: &Path,
+    module: &str,
+    source: &Path,
+    name: &Path,
+    flags: &[String],
+    splices: &[(char, String)],
+    pre_text: Option<&str>,
+    pre_boot: Option<&str>,
+) -> Result<(), String> {
     let pre = |p: &Path| -> Result<String, String> {
         let src = read_source(p).map_err(|e| format!("{}: {e}", p.display()))?;
         preprocess_if_needed(src, p, flags)
     };
-    let text = pre(source)?;
-    let boot_path = source.with_extension("hs-boot");
-    let boot = if boot_path.is_file() { Some(pre(&boot_path)?) } else { None };
+    let owned_text;
+    let text: &str = match pre_text {
+        Some(t) => t,
+        None => {
+            owned_text = pre(source)?;
+            &owned_text
+        }
+    };
+    let owned_boot;
+    let boot: Option<&str> = match pre_boot {
+        Some(b) => Some(b),
+        None => {
+            let boot_path = source.with_extension("hs-boot");
+            if boot_path.is_file() {
+                owned_boot = pre(&boot_path)?;
+                Some(&owned_boot)
+            } else {
+                None
+            }
+        }
+    };
     // `name`: the source as the compiler was given it (relative to the build), which Template
     // Haskell's `location` and call stacks show, as GHC's do.
     let mut out = format!("{IFACE_MAGIC}\nmodule: {module}\nsource: {}\nname: {}\n", source.display(), name.display());
@@ -423,6 +464,7 @@ impl Driver {
                 }
             }
         }
+        let wired_dir_cache = pkg_dirs.iter().find(|d| Self::dir_of_package(d, "ghc-internal")).cloned();
         Driver {
             search,
             pkg_dirs,
@@ -445,7 +487,28 @@ impl Driver {
             keys: HashMap::new(),
             boot_deps: HashMap::new(),
             recorded_splices: HashMap::new(),
+            rename_index: crate::rename::RenameIndex::default(),
+            pkg_find_cache: std::cell::RefCell::new(crate::fx::FxHashMap::default()),
+            wired_dir_cache,
+            preprocessed: HashMap::new(),
         }
+    }
+
+    fn insert_iface(&mut self, name: String, iface: Iface) {
+        let replacing = self.ifaces.contains_key(&name);
+        self.rename_index.add_iface(&iface, replacing);
+        self.ifaces.insert(name, iface);
+    }
+
+    fn remove_iface(&mut self, name: &str) {
+        if self.ifaces.remove(name).is_some() {
+            self.rename_index.remove_module(name);
+        }
+    }
+
+    fn record_preprocessed(&mut self, path: &Path, text: &str) {
+        let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.preprocessed.insert(abs, text.to_string());
     }
 
     /// Finds a module: among the program's own first, then in the packages (by interface file or
@@ -455,13 +518,13 @@ impl Driver {
             if self.search.contains(dir) {
                 return self.find_home_in(dir, &real.replace('.', "/"));
             }
-            return Self::find_in_package_dir(dir, &real.replace('.', "/"));
+            return self.find_in_package_dir(dir, &real.replace('.', "/"));
         }
         let stem = module.replace('.', "/");
         // A module of ghc-internal (the package the compiler wires in) is always its own: a
         // program's module of the same name is loaded under an internal name (see
         // `resolve_home_wired_imports`).
-        if let Some(found) = self.wired_dir().and_then(|d| Self::find_in_package_dir(d, &stem)) {
+        if let Some(found) = self.wired_dir().and_then(|d| self.find_in_package_dir(d, &stem)) {
             return Some(found);
         }
         if let Some(path) = self.home_targets.get(module) {
@@ -472,12 +535,12 @@ impl Driver {
                 return Some(found);
             }
         }
-        self.pkg_dirs.iter().find_map(|d| Self::find_in_package_dir(d, &stem))
+        self.pkg_dirs.iter().find_map(|d| self.find_in_package_dir(d, &stem))
     }
 
     /// The import directory of ghc-internal, if it is among the packages.
     fn wired_dir(&self) -> Option<&PathBuf> {
-        self.pkg_dirs.iter().find(|d| Self::dir_of_package(d, "ghc-internal"))
+        self.wired_dir_cache.as_ref()
     }
 
     /// A program's module (by its path stem) in one of its `-i` directories.
@@ -519,7 +582,7 @@ impl Driver {
     /// (registering it), or None when the name is not such a module.
     pub fn home_wired_key(&mut self, module: &str) -> Option<String> {
         let stem = module.replace('.', "/");
-        let wired = self.wired_dir().and_then(|d| Self::find_in_package_dir(d, &stem))?;
+        let wired = self.wired_dir().cloned().and_then(|d| self.find_in_package_dir(&d, &stem))?;
         let dir = self.search.iter().find(|d| self.find_home_in(d, &stem).is_some_and(|f| f.path != wired.path))?.clone();
         let key = format!("{module}_home");
         self.renamed.insert(key.clone(), (module.to_string(), dir));
@@ -531,8 +594,18 @@ impl Driver {
         self.renamed.get(module).map(|(r, _)| r.as_str()).unwrap_or(module)
     }
 
-    /// A module (by its path stem) in one package import directory.
-    fn find_in_package_dir(d: &Path, stem: &str) -> Option<Found> {
+    /// A module (by its path stem) in one package import directory (memoized per Driver session).
+    fn find_in_package_dir(&self, d: &Path, stem: &str) -> Option<Found> {
+        let key = (d.to_path_buf(), stem.to_string());
+        if let Some(cached) = self.pkg_find_cache.borrow().get(&key) {
+            return cached.clone();
+        }
+        let found = Self::find_in_package_dir_uncached(d, stem);
+        self.pkg_find_cache.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    fn find_in_package_dir_uncached(d: &Path, stem: &str) -> Option<Found> {
         if let Some((path, flags)) = read_interface(&d.join(format!("{stem}.hi"))) {
             if path.is_file() {
                 return Some(Found { path, flags, home: false, pkg_dir: Some(d.to_path_buf()) });
@@ -597,7 +670,7 @@ impl Driver {
             }
             let Some((_, real, dir)) = mixins.iter().find(|(n, _, _)| *n == imp.module) else { continue };
             let real = real.to_string();
-            let target = Self::find_in_package_dir(dir, &real.replace('.', "/"));
+            let target = self.find_in_package_dir(dir, &real.replace('.', "/"));
             let plain = self.find_module(&real);
             let key = if target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path) {
                 real.clone()
@@ -640,7 +713,7 @@ impl Driver {
                 continue;
             }
             let stem = real.replace('.', "/");
-            let target = Self::find_in_package_dir(dir, &stem);
+            let target = self.find_in_package_dir(dir, &stem);
             let plain = self.find_module(real);
             let key = if real != &m.name
                 && target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path)
@@ -667,7 +740,7 @@ impl Driver {
                 .pkg_dirs
                 .iter()
                 .filter(|d| Self::dir_of_package(d, &pkg))
-                .find_map(|d| Self::find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
+                .find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
             {
                 let plain = self.find_module(&imp.module).map(|f| f.path);
                 if plain.as_ref() == Some(&found.path) && imp.module != m.name {
@@ -686,7 +759,7 @@ impl Driver {
             // reexport entry's canonical module.
             let Some((_, real, dir)) = reexports.iter().find(|(n, _, _)| *n == imp.module) else { continue };
             let rstem = real.replace('.', "/");
-            let target = Self::find_in_package_dir(dir, &rstem);
+            let target = self.find_in_package_dir(dir, &rstem);
             let plain = self.find_module(real);
             let key = if real != &m.name
                 && target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path)
@@ -728,14 +801,14 @@ impl Driver {
             // plain name finds a home module (one of the program's, as ghc-lib-parser's
             // GHC.Internal.TH.Syntax), the packages' one: a package's modules never see the
             // program's.
-            let (from_dir, own) = match Self::find_in_package_dir(&dir, &stem) {
+            let (from_dir, own) = match self.find_in_package_dir(&dir, &stem) {
                 Some(own) => (dir.clone(), own),
                 None => match self.pkg_deps.get(&dir).and_then(|deps| {
-                    deps.iter().find_map(|d| Self::find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
+                    deps.iter().find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
                 }) {
                     Some(hit) => hit,
                     None if found.as_ref().is_some_and(|f| f.home) => {
-                        match self.pkg_dirs.iter().find_map(|d| Self::find_in_package_dir(d, &stem).map(|f| (d.clone(), f))) {
+                        match self.pkg_dirs.iter().find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f))) {
                             Some(hit) => hit,
                             None => continue,
                         }
@@ -782,9 +855,13 @@ impl Driver {
         if self.booted.contains(module) {
             return Ok(());
         }
+        let home = found.as_ref().is_some_and(|f| f.home);
         let flags = found.map(|f| f.flags).unwrap_or_default();
         let src = read_source(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let src = preprocess_if_needed(src, &path, &flags)?;
+        if home {
+            self.record_preprocessed(&path, &src);
+        }
         let (mut parsed, mut exts) =
             crate::syntax::parse_module_source(&src, &flags).map_err(|e| e.render(&path, &src))?;
         check_boot_declarations(&mut parsed)
@@ -932,12 +1009,24 @@ impl Driver {
         }
         let src = read_source(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let src = preprocess_if_needed(src, &path, &flags)?;
+        if home {
+            self.record_preprocessed(&path, &src);
+        }
         // The module cache: an entry for this source (and flags) whose imports are unchanged
         // stands for the module (see `crate::cache`).
         // An implementation's cache also depends on the declarations in its boot file.
         let boot_src = if let Some(boot_path) = self.find_boot(module, Some(&path)) {
-            let text = read_source(&boot_path).map_err(|e| format!("{}: {e}", boot_path.display()))?;
-            preprocess_if_needed(text, &boot_path, &flags)?
+            let abs_boot = std::fs::canonicalize(&boot_path).unwrap_or_else(|_| boot_path.clone());
+            if let Some(cached) = home.then(|| self.preprocessed.get(&abs_boot)).flatten() {
+                cached.clone()
+            } else {
+                let text = read_source(&boot_path).map_err(|e| format!("{}: {e}", boot_path.display()))?;
+                let pre = preprocess_if_needed(text, &boot_path, &flags)?;
+                if home {
+                    self.preprocessed.insert(abs_boot, pre.clone());
+                }
+                pre
+            }
         } else { String::new() };
         let own_hash = md5_hex(format!("{module}\0{}\0{}\0{src}\0{boot_src}", path.display(), flags.join("\u{1}")).as_bytes());
         let cache_file = crate::cache::dir().map(|d| d.join(format!("{own_hash}.bin")));
@@ -1330,7 +1419,7 @@ impl Driver {
         }
         crate::cache::apply(&mut self.checker.env, &mut self.checker.kinds.tycons, entry.env);
         self.keys.insert(module.to_string(), self.completed_key(module, own_hash, &entry.deps, &entry.boot_key));
-        self.ifaces.insert(module.to_string(), entry.iface);
+        self.insert_iface(module.to_string(), entry.iface);
         if self.booted.contains(module) {
             let names: HashSet<&str> = entry.binds.iter().map(|b| b.name.as_str()).collect();
             self.binds.retain(|b| !names.contains(b.name.as_str()));
@@ -1511,7 +1600,7 @@ impl Driver {
         self.checker.kinds = saved_kinds;
         self.checker.metas.families = saved_families;
         self.binds.truncate(mark);
-        self.ifaces.remove(&m.name);
+        self.remove_iface(&m.name);
         run
     }
 
@@ -1572,7 +1661,7 @@ impl Driver {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let exe = dir.join("splices");
         let c_sources = self.program_c_code(&binds, &[])?;
-        let numeric = numeric_params(&self.checker.env);
+        let numeric = numeric_params_for(&self.checker.env, &binds);
         let result = write_native_with(&exe.display().to_string(), &binds, &c_sources, &numeric).and_then(|()| {
             let t_run = std::time::Instant::now();
             let out = std::process::Command::new(&exe).output().map_err(|e| format!("{}: {e}", exe.display()))?;
@@ -1620,7 +1709,7 @@ impl Driver {
         let mut exts = exts.clone();
         exts.apply("NoImplicitPrelude")?;
         self.compile_module(vm, exts, path, None, None)?;
-        self.ifaces.remove(&name);
+        self.remove_iface(&name);
         Ok(Some(format!("{name}.{}", crate::th::REIFY_VALUES)))
     }
 
@@ -2065,9 +2154,9 @@ impl Driver {
         self.checker.metas.families = saved_families;
         self.binds.truncate(mark);
         if !own {
-            self.ifaces.remove(&name);
+            self.remove_iface(&name);
         } else {
-            self.ifaces.remove(&m.name);
+            self.remove_iface(&m.name);
         }
         let (results, added_top_decls, recs) = results?;
         if let Some(slot) = recorded.as_deref_mut() {
@@ -2145,7 +2234,7 @@ impl Driver {
             Vec::new()
         };
         let t = std::time::Instant::now();
-        let (renamed, iface, rename_warnings) = crate::rename::rename_module_with_warnings(m, &self.ifaces, &exts, boot)
+        let (renamed, iface, rename_warnings) = crate::rename::rename_module_with_index(m, &self.ifaces, &self.rename_index, &exts, boot)
             .map_err(|errors| errors.0.iter().map(|e| located(e.loc, &e.msg)).collect::<Vec<_>>().join("\n\n"))?;
         timing::add("rename", t);
         let t = std::time::Instant::now();
@@ -2186,7 +2275,7 @@ impl Driver {
             warnings.extend(module_warnings);
         }
         self.binds.extend(binds);
-        self.ifaces.insert(name, iface);
+        self.insert_iface(name, iface);
         Ok(warnings)
     }
 
@@ -2316,6 +2405,7 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     let t_parse = std::time::Instant::now();
     let src = read_source(main_file).map_err(|e| format!("{}: {e}", main_file.display()))?;
     let src = preprocess_if_needed(src, main_file, flags)?;
+    d.record_preprocessed(main_file, &src);
     let (mut parsed, mut exts) = crate::syntax::parse_module_source(&src, flags).map_err(|e| e.render(main_file, &src))?;
     timing::add("parse", t_parse);
     d.apply_mixins(&mut parsed, &mut exts, flags)?;
@@ -2474,17 +2564,26 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
         step("resolve_known_methods", &mut t0);
         if crate::core::opt_level() > 0 {
             let _t_simp = timing::scope("opt: simplify");
-            let fv = function_valued(&d.checker.env);
+            let fv = function_valued_for(&d.checker.env, &binds);
             if crate::cache::core_opt_dir().is_some() {
                 let home = home_binding_filter(&d.sources);
                 let (own, packages): (Vec<_>, Vec<_>) = binds.into_iter().partition(|b| home(&b.name));
                 if packages.len() >= 256 && !own.is_empty() {
-                    let mut pkg_fv: Vec<String> = packages
-                        .iter()
-                        .filter(|b| fv.contains(&b.name))
-                        .map(|b| b.name.clone())
-                        .collect();
+                    let mut pkg_fv: Vec<String> = Vec::new();
+                    for b in &packages {
+                        if fv.contains(&b.name) {
+                            pkg_fv.push(b.name.clone());
+                        }
+                        if let Some(locals) = grp_member_locals(b) {
+                            for (name, _) in locals {
+                                if fv.contains(name) {
+                                    pkg_fv.push(name.clone());
+                                }
+                            }
+                        }
+                    }
                     pkg_fv.sort_unstable();
+                    pkg_fv.dedup();
                     let pkg_fv_refs: Vec<&str> = pkg_fv.iter().map(String::as_str).collect();
                     crate::core::simplify::set_function_valued(fv);
                     binds = crate::core::simplify::simplify_whole_program_with_packages(
@@ -3515,6 +3614,42 @@ pub fn write_native(out: &str, binds: &[crate::core::TopBind]) -> Result<(), Str
 /// (see `core::simplify::set_function_valued`); a copy of an overloaded data value would keep
 /// the data alive for the whole run, as constants are never collected.
 pub fn function_valued(env: &crate::tc::env::Env) -> crate::fx::FxHashSet<String> {
+    function_valued_iter(env, env.values.iter().map(|(n, s)| (n.as_str(), s)))
+}
+
+fn grp_member_locals(b: &crate::core::TopBind) -> Option<&[(String, crate::core::Core)]> {
+    if !b.name.ends_with("$grp") {
+        return None;
+    }
+    let mut cur = &b.body;
+    while let crate::core::Core::Lam(_, body) = cur {
+        cur = body;
+    }
+    match cur {
+        crate::core::Core::Let(locals, _) => Some(locals.as_slice()),
+        _ => None,
+    }
+}
+
+/// Scoped `function_valued`: inspects only the bindings present in `binds` (plus local member
+/// names carried inside `$grp` mutually recursive group carriers, whose top-level wrappers may
+/// have been pruned) instead of all loaded environment schemes.
+pub fn function_valued_for(env: &crate::tc::env::Env, binds: &[crate::core::TopBind]) -> crate::fx::FxHashSet<String> {
+    let entries = binds.iter().flat_map(|b| {
+        let top = env.values.get(&b.name).map(|s| (b.name.as_str(), s));
+        let members = grp_member_locals(b)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, _)| env.values.get(name).map(|s| (name.as_str(), s)));
+        top.into_iter().chain(members)
+    });
+    function_valued_iter(env, entries)
+}
+
+fn function_valued_iter<'a>(
+    env: &crate::tc::env::Env,
+    entries: impl Iterator<Item = (&'a str, &'a crate::tc::types::Scheme)>,
+) -> crate::fx::FxHashSet<String> {
     use crate::tc::types::{subst_gen, Ty, ARROW};
     // A synonym application, expanded (with any arguments beyond its parameters reapplied).
     fn expand(env: &crate::tc::env::Env, t: &Ty) -> Option<Ty> {
@@ -3593,10 +3728,9 @@ pub fn function_valued(env: &crate::tc::env::Env) -> crate::fx::FxHashSet<String
             }
         }
     }
-    (&env.values)
-        .into_iter()
+    entries
         .filter(|(_, s)| !s.preds.is_empty() && strip(env, &s.ty, 16).is_some_and(|t| is_fun(env, &t, 16)))
-        .map(|(n, _)| n.clone())
+        .map(|(n, _)| n.to_string())
         .collect()
 }
 
@@ -3604,6 +3738,69 @@ pub fn function_valued(env: &crate::tc::env::Env) -> crate::fx::FxHashSet<String
 /// workers; see `native::stg::NumericParams`): the dictionaries of its predicates come first,
 /// then the arguments of its arrows. A rank-N or otherwise qualified inner type says nothing.
 pub fn numeric_params(env: &crate::tc::env::Env) -> crate::native::stg::NumericParams {
+    numeric_params_iter(env, env.values.iter().map(|(n, s)| (n.as_str(), s)))
+}
+
+/// Scoped `numeric_params`: inspects only top-level bindings and constructors referenced in
+/// `binds` instead of scanning all loaded environment schemes.
+pub fn numeric_params_for(env: &crate::tc::env::Env, binds: &[crate::core::TopBind]) -> crate::native::stg::NumericParams {
+    fn collect_cons<'a>(e: &'a crate::core::Core, out: &mut crate::fx::FxHashSet<&'a str>) {
+        match e {
+            crate::core::Core::Var(_) | crate::core::Core::Lit(_) | crate::core::Core::Fail(_) => {}
+            crate::core::Core::App(f, a) => {
+                collect_cons(f, out);
+                collect_cons(a, out);
+            }
+            crate::core::Core::Lam(_, b) => collect_cons(b, out),
+            crate::core::Core::Let(bs, body) => {
+                for (_, rhs) in bs {
+                    collect_cons(rhs, out);
+                }
+                collect_cons(body, out);
+            }
+            crate::core::Core::Case(s, _, alts) => {
+                collect_cons(s, out);
+                for alt in alts {
+                    match alt {
+                        crate::core::Alt::Con(c, _, rhs) => {
+                            out.insert(c.as_str());
+                            collect_cons(rhs, out);
+                        }
+                        crate::core::Alt::Lit(_, rhs) | crate::core::Alt::Default(rhs) => {
+                            collect_cons(rhs, out);
+                        }
+                    }
+                }
+            }
+            crate::core::Core::Con(c, args) => {
+                out.insert(c.as_str());
+                for a in args {
+                    collect_cons(a, out);
+                }
+            }
+            crate::core::Core::Prim(_, args) => {
+                for a in args {
+                    collect_cons(a, out);
+                }
+            }
+        }
+    }
+    let mut needed: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
+    needed.reserve(binds.len() * 2);
+    for b in binds {
+        needed.insert(b.name.as_str());
+        collect_cons(&b.body, &mut needed);
+    }
+    numeric_params_iter(
+        env,
+        needed.into_iter().filter_map(|n| env.values.get(n).map(|s| (n, s))),
+    )
+}
+
+fn numeric_params_iter<'a>(
+    env: &crate::tc::env::Env,
+    entries: impl Iterator<Item = (&'a str, &'a crate::tc::types::Scheme)>,
+) -> crate::native::stg::NumericParams {
     use crate::native::stg::{NUM_CHAR, NUM_DOUBLE, NUM_INT};
     use crate::tc::types::{subst_gen, Ty, ARROW};
     fn expand_syn(env: &crate::tc::env::Env, t: &Ty) -> Option<Ty> {
@@ -3706,9 +3903,9 @@ pub fn numeric_params(env: &crate::tc::env::Env) -> crate::native::stg::NumericP
             out.con_tags.insert(cname.clone(), (tag, total));
         }
     }
-    for (name, scheme) in &env.values {
+    for (name, scheme) in entries {
         if scheme.nvars == 0 && scheme.preds.is_empty() && is_mono_ty(&scheme.ty) {
-            out.monomorphic_ret.insert(name.clone());
+            out.monomorphic_ret.insert(name.to_string());
         }
         let mut params = vec![0u8; scheme.preds.len()];
         let mut cur = scheme.ty.clone();
@@ -3737,10 +3934,10 @@ pub fn numeric_params(env: &crate::tc::env::Env) -> crate::native::stg::NumericP
         }
         let ret_k = kind(env, &cur, 16);
         if ret_k != 0 && params.len() > scheme.preds.len() {
-            out.results.insert(name.clone(), (params.len(), ret_k));
+            out.results.insert(name.to_string(), (params.len(), ret_k));
         }
         if params.iter().any(|k| *k != 0) {
-            out.params.insert(name.clone(), params);
+            out.params.insert(name.to_string(), params);
         }
     }
     out

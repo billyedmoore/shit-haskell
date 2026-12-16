@@ -152,12 +152,95 @@ pub struct InstInfo {
 }
 
 /// Instances in registration order, indexed by class. Keeping the index here ensures that
+/// Returns the spine head constructor name of a type (unwinding `Ty::App`), if concrete.
+fn inst_head_con(ty: &Ty) -> Option<&str> {
+    let mut cur = ty;
+    while let Ty::App(f, _) = cur {
+        cur = f;
+    }
+    match cur {
+        Ty::Con(c) => Some(c.as_str()),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Default)]
+struct ClassInstIndex {
+    all: Vec<usize>,
+    by_con: FxHashMap<String, Vec<usize>>,
+    wild: Vec<usize>,
+}
+
+/// Zero-allocation sorted merge iterator over two ascending slices of instance indices.
+pub struct InstIdxIter<'a> {
+    a: &'a [usize],
+    b: &'a [usize],
+    ia: usize,
+    ib: usize,
+}
+
+impl<'a> Iterator for InstIdxIter<'a> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        match (self.a.get(self.ia), self.b.get(self.ib)) {
+            (Some(&va), Some(&vb)) => {
+                if va < vb {
+                    self.ia += 1;
+                    Some(va)
+                } else {
+                    self.ib += 1;
+                    Some(vb)
+                }
+            }
+            (Some(&va), None) => {
+                self.ia += 1;
+                Some(va)
+            }
+            (None, Some(&vb)) => {
+                self.ib += 1;
+                Some(vb)
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+/// Extracts the owning module prefix of a dictionary/global name (matching `cache::owned_by`).
+fn module_of_dict(global: &str) -> Option<&str> {
+    let mut end = 0usize;
+    let bytes = global.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = global[pos..].find('.') {
+        let dot = pos + rel;
+        let comp = &global[pos..dot];
+        let is_mod_part = comp.chars().next().is_some_and(char::is_uppercase)
+            && comp.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '\'');
+        if pos == 0 || is_mod_part {
+            end = dot;
+            pos = dot + 1;
+            if pos >= bytes.len() {
+                break;
+            }
+            if !is_mod_part {
+                // First component was not an uppercase module name; stop unless later components match.
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    (end > 0).then(|| &global[..end])
+}
+
 /// cached modules, derived instances and boot-file replacements all update it together.
 #[derive(Clone, Default)]
 pub struct Instances {
     entries: Vec<InstInfo>,
-    by_class: FxHashMap<String, Vec<usize>>,
+    by_class: FxHashMap<String, ClassInstIndex>,
     by_dict: FxHashMap<String, usize>,
+    by_module: FxHashMap<String, Vec<usize>>,
 }
 
 impl Instances {
@@ -166,7 +249,37 @@ impl Instances {
     }
 
     pub fn for_class(&self, class: &str) -> impl DoubleEndedIterator<Item = &InstInfo> {
-        self.by_class.get(class).into_iter().flatten().map(|&i| &self.entries[i])
+        self.by_class.get(class).map(|c| c.all.as_slice()).unwrap_or(&[]).iter().map(|&i| &self.entries[i])
+    }
+
+    /// Indices of instances for `class` that can structurally match a first argument with spine
+    /// head `head0` (exact same ascending order as `for_class`). When `head0` is `None` or has a
+    /// non-constructor spine head (meta/var/skol/forall), yields all instances of `class`.
+    pub fn for_class_head_indices(&self, class: &str, head0: Option<&Ty>) -> InstIdxIter<'_> {
+        let Some(idx) = self.by_class.get(class) else {
+            return InstIdxIter { a: &[], b: &[], ia: 0, ib: 0 };
+        };
+        if let Some(con) = head0.and_then(inst_head_con) {
+            let con_slice = idx.by_con.get(con).map(|v| v.as_slice()).unwrap_or(&[]);
+            InstIdxIter { a: con_slice, b: &idx.wild, ia: 0, ib: 0 }
+        } else {
+            InstIdxIter { a: &idx.all, b: &[], ia: 0, ib: 0 }
+        }
+    }
+
+    /// Instances for `class` that can structurally match a first argument with spine head `head0`.
+    pub fn for_class_head(&self, class: &str, head0: Option<&Ty>) -> impl Iterator<Item = &InstInfo> {
+        self.for_class_head_indices(class, head0).map(|i| &self.entries[i])
+    }
+
+    /// Instances whose dictionary name is owned by `module`.
+    pub fn for_module(&self, module: &str) -> impl Iterator<Item = &InstInfo> {
+        self.by_module
+            .get(module)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .map(|&i| &self.entries[i])
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &InstInfo> {
@@ -186,8 +299,18 @@ impl Instances {
         if let Some(&i) = self.by_dict.get(&inst.dict) {
             self.remove(i);
         }
-        self.by_dict.insert(inst.dict.clone(), self.entries.len());
-        self.by_class.entry(inst.class.clone()).or_default().push(self.entries.len());
+        let pos = self.entries.len();
+        self.by_dict.insert(inst.dict.clone(), pos);
+        if let Some(m) = module_of_dict(&inst.dict) {
+            self.by_module.entry(m.to_string()).or_default().push(pos);
+        }
+        let cls = self.by_class.entry(inst.class.clone()).or_default();
+        cls.all.push(pos);
+        if let Some(con) = inst.head.first().and_then(inst_head_con) {
+            cls.by_con.entry(con.to_string()).or_default().push(pos);
+        } else {
+            cls.wild.push(pos);
+        }
         self.entries.push(inst);
     }
 
@@ -199,13 +322,23 @@ impl Instances {
         }
         // Removal is rare (a boot-file instance is replaced by its implementation). Preserve
         // the order of every class, including those whose entries follow the removed one.
-        for indices in self.by_class.values_mut() {
+        let fix = |indices: &mut Vec<usize>| {
             indices.retain(|&i| i != index);
             for i in indices {
                 if *i > index {
                     *i -= 1;
                 }
             }
+        };
+        for cls in self.by_class.values_mut() {
+            fix(&mut cls.all);
+            fix(&mut cls.wild);
+            for indices in cls.by_con.values_mut() {
+                fix(indices);
+            }
+        }
+        for indices in self.by_module.values_mut() {
+            fix(indices);
         }
         inst
     }
@@ -215,7 +348,7 @@ impl Instances {
     }
 
     pub fn position(&self, class: &str, matches: impl Fn(&InstInfo) -> bool) -> Option<usize> {
-        self.by_class.get(class)?.iter().copied().find(|&i| matches(&self.entries[i]))
+        self.by_class.get(class)?.all.iter().copied().find(|&i| matches(&self.entries[i]))
     }
 }
 
@@ -251,6 +384,18 @@ mod tests {
         }
     }
 
+    fn instance_with_head(class: &str, dict: &str, head0: Ty) -> InstInfo {
+        InstInfo {
+            class: class.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![head0],
+            dict: dict.into(),
+            kinds: Vec::new(),
+            var_kinds: Vec::new(),
+        }
+    }
+
     #[test]
     fn instance_index_survives_boot_replacement_and_cache_extension() {
         let mut insts = Instances::default();
@@ -266,6 +411,38 @@ mod tests {
         assert!(names("Missing").is_empty());
         assert_eq!(insts.position("D", |i| i.dict == "d0"), Some(3));
         assert_eq!(insts.since(3).iter().map(|i| i.dict.as_str()).collect::<Vec<_>>(), ["d0", "c2"]);
+    }
+
+    #[test]
+    fn instance_head_and_module_indices_preserve_order_and_wildcards() {
+        let mut insts = Instances::default();
+        let list_a = Ty::app(Ty::con("[]"), Ty::Gen(0));
+        let f_int = Ty::app(Ty::Gen(0), Ty::con("Int"));
+        insts.push(instance_with_head("Eq", "Mod.A.$f1", Ty::con("Int")));
+        insts.push(instance_with_head("Eq", "Mod.A.$f2", Ty::Gen(0)));
+        insts.push(instance_with_head("Eq", "Mod.B.$f3", list_a.clone()));
+        insts.push(instance_with_head("Eq", "Mod.B.$f4", f_int));
+        insts.push(instance_with_head("Eq", "Mod.A.Sub.$f5", Ty::con("Int")));
+
+        fn dicts_for<'a>(insts: &'a Instances, h: Option<&Ty>) -> Vec<&'a str> {
+            insts.for_class_head("Eq", h).map(|i| i.dict.as_str()).collect()
+        }
+        assert_eq!(dicts_for(&insts, Some(&Ty::con("Int"))), ["Mod.A.$f1", "Mod.A.$f2", "Mod.B.$f4", "Mod.A.Sub.$f5"]);
+        assert_eq!(dicts_for(&insts, Some(&Ty::app(Ty::con("[]"), Ty::con("Char")))), ["Mod.A.$f2", "Mod.B.$f3", "Mod.B.$f4"]);
+        assert_eq!(dicts_for(&insts, Some(&Ty::con("Bool"))), ["Mod.A.$f2", "Mod.B.$f4"]);
+        assert_eq!(dicts_for(&insts, Some(&Ty::Meta(0))), ["Mod.A.$f1", "Mod.A.$f2", "Mod.B.$f3", "Mod.B.$f4", "Mod.A.Sub.$f5"]);
+        assert_eq!(dicts_for(&insts, None), ["Mod.A.$f1", "Mod.A.$f2", "Mod.B.$f3", "Mod.B.$f4", "Mod.A.Sub.$f5"]);
+
+        let mod_a: Vec<&str> = insts.for_module("Mod.A").map(|i| i.dict.as_str()).collect();
+        assert_eq!(mod_a, ["Mod.A.$f1", "Mod.A.$f2"]);
+        let mod_sub: Vec<&str> = insts.for_module("Mod.A.Sub").map(|i| i.dict.as_str()).collect();
+        assert_eq!(mod_sub, ["Mod.A.Sub.$f5"]);
+
+        // Boot replacement shifts indices across by_con, wild, and by_module.
+        insts.push(instance_with_head("Eq", "Mod.A.$f2", Ty::Gen(0)));
+        assert_eq!(dicts_for(&insts, Some(&Ty::con("Int"))), ["Mod.A.$f1", "Mod.B.$f4", "Mod.A.Sub.$f5", "Mod.A.$f2"]);
+        let mod_a_after: Vec<&str> = insts.for_module("Mod.A").map(|i| i.dict.as_str()).collect();
+        assert_eq!(mod_a_after, ["Mod.A.$f1", "Mod.A.$f2"]);
     }
 }
 

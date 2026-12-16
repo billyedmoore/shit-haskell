@@ -7306,10 +7306,12 @@ pub fn collapse_case_chains(binds: &mut [TopBind]) {
         }
         float_let_into_case(e);
     }
-    for b in binds {
-        rewrite_bools(&mut b.body);
-        walk(&mut b.body);
-    }
+    crate::pool::par_for_each_chunk_mut(binds, 64, 128, |_, chunk| {
+        for b in chunk {
+            rewrite_bools(&mut b.body);
+            walk(&mut b.body);
+        }
+    });
 }
 
 /// The head and arguments of an application spine.

@@ -823,34 +823,48 @@ pub(crate) fn build_objects(
         let info = codegen::analyze_program_globals(prog);
         let units = partition_units(prog);
 
-        // Compute canonical content hashes for all units.
-        let keys: Vec<String> = units
-            .iter()
-            .map(|ug| unit_cache_key(prog, &info, ug, debug))
-            .collect();
+        // Compute canonical content hashes and probe disk cache in parallel across units so
+        // warm builds never serialize hashing or `.meta` decoding on a single core.
+        let cache_ref = cache_dir.as_deref();
+        let probed: Vec<Vec<(String, Option<(PathBuf, UnitMeta)>)>> =
+            crate::pool::par_map_chunks(&units, 8, 16, |_, chunk| {
+                let mut out = Vec::with_capacity(chunk.len());
+                for ug in chunk {
+                    let key = unit_cache_key(prog, &info, ug, debug);
+                    let mut hit = None;
+                    if let Some(cd) = cache_ref {
+                        let o_path = cd.join(format!("u-{key}.o"));
+                        let m_path = cd.join(format!("u-{key}.meta"));
+                        if o_path.is_file() {
+                            if let Ok(m_bytes) = std::fs::read(&m_path) {
+                                if let Some(meta) = UnitMeta::decode(&m_bytes) {
+                                    hit = Some((o_path, meta));
+                                }
+                            }
+                        }
+                    }
+                    out.push((key, hit));
+                }
+                out
+            });
 
-        // Probe disk cache first so hits never touch codegen or `as`.
-        let mut obj_paths: Vec<Option<PathBuf>> = vec![None; units.len()];
-        let mut metas: Vec<Option<UnitMeta>> = vec![None; units.len()];
+        let mut keys: Vec<String> = Vec::with_capacity(units.len());
+        let mut obj_paths: Vec<Option<PathBuf>> = Vec::with_capacity(units.len());
+        let mut metas: Vec<Option<UnitMeta>> = Vec::with_capacity(units.len());
         let mut misses: Vec<usize> = Vec::new();
         let mut hits = 0usize;
 
-        for (idx, key) in keys.iter().enumerate() {
-            if let Some(ref cd) = cache_dir {
-                let o_path = cd.join(format!("u-{key}.o"));
-                let m_path = cd.join(format!("u-{key}.meta"));
-                if o_path.is_file() {
-                    if let Ok(m_bytes) = std::fs::read(&m_path) {
-                        if let Some(meta) = UnitMeta::decode(&m_bytes) {
-                            obj_paths[idx] = Some(o_path);
-                            metas[idx] = Some(meta);
-                            hits += 1;
-                            continue;
-                        }
-                    }
-                }
+        for (idx, (key, hit)) in probed.into_iter().flatten().enumerate() {
+            keys.push(key);
+            if let Some((o_path, meta)) = hit {
+                obj_paths.push(Some(o_path));
+                metas.push(Some(meta));
+                hits += 1;
+            } else {
+                obj_paths.push(None);
+                metas.push(None);
+                misses.push(idx);
             }
-            misses.push(idx);
         }
         (info, units, keys, obj_paths, metas, misses, hits)
     };

@@ -243,26 +243,55 @@ pub(crate) struct ProgramGlobalInfo {
     pub(crate) static_lit_globals: HashMap<u32, SLit>,
     pub(crate) workers: Vec<Option<WorkerInfo>>,
     pub(crate) caf_coll: Vec<bool>,
+    /// Unfiltered SRT mask (`vec![true; globals.len()]`), shared across all parallel `gen_unit` calls.
+    pub(crate) all_caf_coll: Vec<bool>,
     pub(crate) global_names: Vec<String>,
     pub(crate) entry_syms: Vec<String>,
     pub(crate) fast_syms: Vec<Option<String>>,
 }
 
-pub struct Gen {
+/// Read-mostly whole-program table: owned in monolithic `Gen::program`, borrowed in `gen_unit`.
+enum Shared<'a, T> {
+    Owned(T),
+    Borrowed(&'a T),
+}
+
+impl<T> std::ops::Deref for Shared<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        match self {
+            Shared::Owned(v) => v,
+            Shared::Borrowed(r) => r,
+        }
+    }
+}
+
+impl<T> Shared<'_, T> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut T {
+        match self {
+            Shared::Owned(v) => v,
+            Shared::Borrowed(_) => unreachable!("borrowed shared table mutated"),
+        }
+    }
+}
+
+pub struct Gen<'a> {
     out: String,
     labels: u64,
     con_ids: HashMap<String, u32>,
     con_names: Vec<String>,
     /// Number of trailing unboxed raw words for constructors with unboxed strict primitive fields.
-    con_raw: HashMap<String, u32>,
+    con_raw: Shared<'a, HashMap<String, u32>>,
     /// Per-constructor 3-bit dynamic pointer tag `(tag_1based_capped_7, total_cons_in_tycon)`.
-    con_tags: HashMap<String, (u8, u32)>,
+    con_tags: Shared<'a, HashMap<String, (u8, u32)>>,
     prim_ids: HashMap<String, u32>,
     prim_names: Vec<String>,
     /// Entry labels, fixed arities, `uses_closure`, and optional register-arg entry label in global order.
-    known_globals: Vec<(u32, String, bool, Option<String>)>,
+    known_globals: Shared<'a, Vec<(u32, String, bool, Option<String>)>>,
     /// Minimum argument count at which calling each global unconditionally diverges, if known.
-    global_error_arity: Vec<Option<usize>>,
+    global_error_arity: Shared<'a, Vec<Option<usize>>>,
     /// Closure bodies still to generate: (label, closure, name for debugging, reg-ptr convention).
     pending: Vec<(String, SClosure, String, RegPtrMode)>,
     /// The bodies in the order they are emitted (their addresses increase): (label, name).
@@ -297,9 +326,9 @@ pub struct Gen {
     /// Shared static cells for constructors without fields, indexed by constructor ID.
     nullary_cons: HashMap<u32, String>,
     /// Global indices whose body is a nullary constructor or static literal (loaded directly via `leaq`).
-    nullary_globals: HashMap<u32, String>,
+    nullary_globals: Shared<'a, HashMap<u32, String>>,
     /// Global indices whose body is a static scalar literal (`Int`, `Char`, `Double`).
-    static_lit_globals: HashMap<u32, SLit>,
+    static_lit_globals: Shared<'a, HashMap<u32, SLit>>,
     /// Boxed operand slots `(slot, kind)` tag-checked by the most recent `int_fast_path`.
     fast_checked_slots: Vec<(u32, u8)>,
     /// True when the preceding Case continuation left its 8-byte return slot on `(%rbp)` so the
@@ -312,7 +341,7 @@ pub struct Gen {
     /// The frame slots still used after the scrutinee being generated returns (innermost last).
     live: Vec<crate::fx::FxHashSet<u32>>,
     /// Static reference tables (`srt`): the collectable globals, by global index.
-    caf_coll: Vec<bool>,
+    caf_coll: Shared<'a, Vec<bool>>,
     /// The distinct sets, by id (id 0 is the empty set).
     caf_sets: Vec<super::srt::Set>,
     caf_ids: HashMap<super::srt::Set, u32>,
@@ -332,7 +361,7 @@ pub struct Gen {
     /// The slots each join point's code uses (a jump to it uses them).
     join_uses: HashMap<u32, crate::fx::FxHashSet<u32>>,
     /// The worker entries in program-global index order.
-    workers: Vec<Option<WorkerInfo>>,
+    workers: Shared<'a, Vec<Option<WorkerInfo>>>,
     /// The body being generated returns its result raw (see `stg::raw_returns`).
     ret_raw: bool,
     /// The body being generated returns a 2..=4-field constructor unboxed in `RET_TUPLE_REGS` (`raw[i]` per field).
@@ -395,7 +424,7 @@ pub struct Gen {
     /// Unique per-unit hex tag used to namespace `.globl` nested-closure and return-point symbols.
     unit_tag: String,
     /// Program global names indexed by global index (used in unit mode for `hs_s_*` and SRT metadata).
-    unit_global_names: Vec<String>,
+    unit_global_names: Shared<'a, Vec<String>>,
     /// Nullary constructor names referenced via `hs_c0_*` in unit mode.
     unit_nullary_cons: crate::fx::FxHashSet<String>,
     /// Single-capture selector thunks in unit mode: `(body_sym, con_name, field_word)`.
@@ -1078,19 +1107,19 @@ const ALL_LIVE: u32 = u32::MAX;
 /// later checks of the same captured variable find the direct cell instead of an `IND`.
 const STORE_FREE: u32 = 1 << 27;
 
-impl Gen {
-    fn new() -> Gen {
+impl<'g> Gen<'g> {
+    fn new() -> Gen<'g> {
         Gen {
             out: String::new(),
             labels: 0,
             con_ids: HashMap::default(),
             con_names: Vec::new(),
-            con_raw: HashMap::default(),
-            con_tags: HashMap::default(),
+            con_raw: Shared::Owned(HashMap::default()),
+            con_tags: Shared::Owned(HashMap::default()),
             prim_ids: HashMap::default(),
             prim_names: Vec::new(),
-            known_globals: Vec::new(),
-            global_error_arity: Vec::new(),
+            known_globals: Shared::Owned(Vec::new()),
+            global_error_arity: Shared::Owned(Vec::new()),
             pending: Vec::new(),
             body_names: Vec::new(),
             current_name: String::new(),
@@ -1105,8 +1134,8 @@ impl Gen {
             static_cells: HashMap::default(),
             static_addrs: HashMap::default(),
             nullary_cons: HashMap::default(),
-            nullary_globals: HashMap::default(),
-            static_lit_globals: HashMap::default(),
+            nullary_globals: Shared::Owned(HashMap::default()),
+            static_lit_globals: Shared::Owned(HashMap::default()),
             fast_checked_slots: Vec::new(),
             cont_reused: false,
             strings: Vec::new(),
@@ -1116,11 +1145,11 @@ impl Gen {
             fast_done: None,
             slow_only: false,
             raw_dest: None,
-            workers: Vec::new(),
+            workers: Shared::Owned(Vec::new()),
             ret_raw: false,
             ret_tuple: None,
             live: Vec::new(),
-            caf_coll: Vec::new(),
+            caf_coll: Shared::Owned(Vec::new()),
             caf_sets: vec![super::srt::Set::from(Vec::new())],
             caf_ids: HashMap::default(),
             caf_body_ids: Vec::new(),
@@ -1153,7 +1182,7 @@ impl Gen {
             cold_out: String::new(),
             unit_mode: false,
             unit_tag: String::new(),
-            unit_global_names: Vec::new(),
+            unit_global_names: Shared::Owned(Vec::new()),
             unit_nullary_cons: crate::fx::FxHashSet::default(),
             unit_selectors: Vec::new(),
             unit_ret_aliases: Vec::new(),
@@ -1623,8 +1652,8 @@ impl Gen {
     /// Generates the assembly of a whole program.
     pub fn program(prog: &SProgram) -> String {
         let mut g = Gen::new();
-        g.con_raw = prog.con_raw.clone();
-        g.con_tags = prog.con_tags.clone();
+        g.con_raw = Shared::Borrowed(&prog.con_raw);
+        g.con_tags = Shared::Borrowed(&prog.con_tags);
         g.out.reserve((prog.globals.len() * 1024).max(65536));
         for c in super::RTS_CONS {
             g.con_id(c);
@@ -1646,20 +1675,20 @@ impl Gen {
             // Register every entry before emitting bodies, including forward/mutual calls.
             let arity = if gl.closure.captures.is_empty() { gl.closure.arity } else { 0 };
             let fast_lbl = (arity > 0 && can_reg_ptr(&gl.closure)).then(|| g.label("rf"));
-            g.known_globals.push((arity, l.clone(), gl.closure.uses_closure, fast_lbl.clone()));
-            g.global_error_arity.push(crate::core::simplify::diverging_error_arity(&gl.name));
+            g.known_globals.get_mut().push((arity, l.clone(), gl.closure.uses_closure, fast_lbl.clone()));
+            g.global_error_arity.get_mut().push(crate::core::simplify::diverging_error_arity(&gl.name));
             if gl.closure.arity == 0 && gl.closure.captures.is_empty() {
                 match &gl.closure.body {
                     SExpr::Con(name, args) if args.is_empty() => {
                         let id = g.con_id(name);
                         let lbl = g.nullary_con(id);
-                        g.nullary_globals.insert(gi as u32, lbl);
+                        g.nullary_globals.get_mut().insert(gi as u32, lbl);
                     }
                     SExpr::Atom(Atom::Lit(l)) => {
                         if let Some(lbl) = g.static_literal_label(l) {
-                            g.nullary_globals.insert(gi as u32, lbl);
+                            g.nullary_globals.get_mut().insert(gi as u32, lbl);
                             if matches!(l, SLit::Int(_) | SLit::Char(_) | SLit::Double(_)) {
-                                g.static_lit_globals.insert(gi as u32, l.clone());
+                                g.static_lit_globals.get_mut().insert(gi as u32, l.clone());
                             }
                         }
                     }
@@ -1689,7 +1718,7 @@ impl Gen {
             } else {
                 None
             };
-            g.workers.push(worker);
+            g.workers.get_mut().push(worker);
         }
         // Propagate static WHNF cells and known global function entries through zero-arity global
         // aliases (e.g. `$fMonoidAll = True`, `toUpper = toSimpleUpperCase`).
@@ -1701,26 +1730,26 @@ impl Gen {
                     if let SExpr::Atom(Atom::Global(target)) = &gl.closure.body {
                         if !g.nullary_globals.contains_key(&key) {
                             if let Some(lbl) = g.nullary_globals.get(target).cloned() {
-                                g.nullary_globals.insert(key, lbl);
+                                g.nullary_globals.get_mut().insert(key, lbl);
                                 changed = true;
                             }
                         }
                         if !g.static_lit_globals.contains_key(&key) {
                             if let Some(lit) = g.static_lit_globals.get(target).cloned() {
-                                g.static_lit_globals.insert(key, lit);
+                                g.static_lit_globals.get_mut().insert(key, lit);
                                 changed = true;
                             }
                         }
                         if g.known_globals[gi].0 == 0 {
                             let info = g.known_globals[*target as usize].clone();
                             if info.0 > 0 && !info.2 {
-                                g.known_globals[gi] = info;
+                                g.known_globals.get_mut()[gi] = info;
                                 changed = true;
                             }
                         }
                         if g.global_error_arity[gi].is_none() {
                             if let Some(min) = g.global_error_arity[*target as usize] {
-                                g.global_error_arity[gi] = Some(min);
+                                g.global_error_arity.get_mut()[gi] = Some(min);
                                 changed = true;
                             }
                         }
@@ -1734,8 +1763,8 @@ impl Gen {
         // Static reference tables: which globals are collectable, and each global's worker set.
         {
             let permanent: Vec<u32> = super::runtime_globals(&prog.index).into_iter().map(|(_, i)| i).collect();
-            let nullary = &g.nullary_globals;
-            g.caf_coll = super::srt::collectable(prog, |gi| nullary.contains_key(&gi), &permanent);
+            let caf_coll = super::srt::collectable(prog, |gi| g.nullary_globals.contains_key(&gi), &permanent);
+            g.caf_coll = Shared::Owned(caf_coll);
             for (gi, gl) in prog.globals.iter().enumerate() {
                 if let (Some((w, _)), Some(_)) = (&gl.worker, &g.workers[gi]) {
                     let (_, set) = super::srt::BodySrt::new(w, &g.caf_coll);
@@ -18896,6 +18925,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
     let permanent: Vec<u32> =
         super::runtime_globals(&prog.index).into_iter().map(|(_, i)| i).collect();
     let caf_coll = super::srt::collectable(prog, |gi| nullary_globals.contains_key(&gi), &permanent);
+    let all_caf_coll = vec![true; prog.globals.len()];
 
     ProgramGlobalInfo {
         known_globals,
@@ -18905,6 +18935,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
         static_lit_globals,
         workers,
         caf_coll,
+        all_caf_coll,
         global_names,
         entry_syms,
         fast_syms,
@@ -18977,17 +19008,17 @@ pub(crate) fn gen_unit(
     let mut g = Gen::new();
     g.unit_mode = true;
     g.unit_tag = tag.to_string();
-    g.unit_global_names = info.global_names.clone();
-    g.con_raw = prog.con_raw.clone();
-    g.con_tags = prog.con_tags.clone();
-    g.known_globals = info.known_globals.clone();
-    g.global_error_arity = info.global_error_arity.clone();
-    g.nullary_globals = info.nullary_globals.clone();
-    g.static_lit_globals = info.static_lit_globals.clone();
-    g.workers = info.workers.clone();
+    g.unit_global_names = Shared::Borrowed(&info.global_names);
+    g.con_raw = Shared::Borrowed(&prog.con_raw);
+    g.con_tags = Shared::Borrowed(&prog.con_tags);
+    g.known_globals = Shared::Borrowed(&info.known_globals);
+    g.global_error_arity = Shared::Borrowed(&info.global_error_arity);
+    g.nullary_globals = Shared::Borrowed(&info.nullary_globals);
+    g.static_lit_globals = Shared::Borrowed(&info.static_lit_globals);
+    g.workers = Shared::Borrowed(&info.workers);
     // Unfiltered SRT analysis: every global is treated as potentially collectable so cached
     // unit metadata stays valid across programs with different reachability/CAF sets.
-    g.caf_coll = vec![true; prog.globals.len()];
+    g.caf_coll = Shared::Borrowed(&info.all_caf_coll);
     g.out.reserve((unit_globals.len() * 1024).max(16384));
 
     for c in super::RTS_CONS {
@@ -20331,7 +20362,7 @@ mod known_global_call_tests {
     fn exact_global_calls_bypass_apply_in_both_return_modes() {
         for mode in [Mode::Tail, Mode::Scrut] {
             let mut gen = Gen::new();
-            gen.known_globals.push((2, ".Lknown_entry".into(), false, None));
+            gen.known_globals = Shared::Owned(vec![(2, ".Lknown_entry".into(), false, None)]);
             gen.expr(&SExpr::App(Atom::Global(0), vec![Atom::Slot(1), Atom::Slot(2)]), position(mode));
             assert!(gen.out.ends_with("    jmp .Lknown_entry\n"));
             assert!(!gen.out.contains("jmp hsc_apply"));
@@ -20346,7 +20377,7 @@ mod known_global_call_tests {
             (Atom::Global(0), 0, 1), (Atom::Slot(0), 2, 2), (Atom::Free(0), 2, 2),
         ] {
             let mut gen = Gen::new();
-            gen.known_globals.push((arity, ".Lknown_entry".into(), true, None));
+            gen.known_globals = Shared::Owned(vec![(arity, ".Lknown_entry".into(), true, None)]);
             let args = vec![Atom::Lit(SLit::Int(7)); nargs];
             gen.expr(&SExpr::App(func, args), position(Mode::Tail));
             let expected = match nargs {
@@ -20524,7 +20555,7 @@ mod known_global_call_tests {
             body: SExpr::App(Atom::Global(0), vec![Atom::Free(0), Atom::Free(1)]),
         };
         let mut g = Gen::new();
-        g.known_globals = vec![(2, "hsc_g0".into(), false, None)];
+        g.known_globals = Shared::Owned(vec![(2, "hsc_g0".into(), false, None)]);
         g.closure_code("T_thunk", &thunk, "T_thunk");
         assert!(g.out.contains("jmp hsc_g0"), "direct thunk should tail-jump to target global:\n{}", g.out);
         assert!(!g.out.contains("movq %r14, 0(%r13)"), "frameless thunk should not build a frame:\n{}", g.out);

@@ -666,6 +666,106 @@ fn out_path(dir: &Option<PathBuf>, module: &str, source: &Path, suffix: &str) ->
     }
 }
 
+/// Builds a minimal valid ELF64 little-endian relocatable object (`ET_REL`) containing only
+/// `.note.GNU-stack`, an empty `.symtab`/`.strtab`, and `.shstrtab`. Accepted cleanly by `ar`,
+/// `ld`, `lld`, `gcc`, `objdump`, and `readelf` without spawning an external compiler process.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn minimal_empty_elf64() -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    const E_MACHINE: u16 = 62; // EM_X86_64
+    #[cfg(target_arch = "aarch64")]
+    const E_MACHINE: u16 = 183; // EM_AARCH64
+
+    // Section string table: "\0.note.GNU-stack\0.symtab\0.strtab\0.shstrtab\0"
+    const SHSTRTAB: &[u8] = b"\0.note.GNU-stack\0.symtab\0.strtab\0.shstrtab\0";
+    const OFF_NOTE_NAME: u32 = 1;
+    const OFF_SYMTAB_NAME: u32 = 17;
+    const OFF_STRTAB_NAME: u32 = 25;
+    const OFF_SHSTRTAB_NAME: u32 = 33;
+
+    const EHDR_SIZE: usize = 64;
+    const SYMTAB_OFF: usize = EHDR_SIZE; // 64 (8-byte aligned)
+    const SYMTAB_SIZE: usize = 24; // 1 null Elf64_Sym
+    const STRTAB_OFF: usize = SYMTAB_OFF + SYMTAB_SIZE; // 88
+    const STRTAB_SIZE: usize = 1; // "\0"
+    const SHSTRTAB_OFF: usize = STRTAB_OFF + STRTAB_SIZE; // 89
+    const SHSTRTAB_SIZE: usize = SHSTRTAB.len(); // 43
+    const SHDRS_OFF: usize = (SHSTRTAB_OFF + SHSTRTAB_SIZE + 7) & !7; // 136 (8-byte aligned)
+    const NUM_SHDRS: u16 = 5;
+
+    let mut buf = Vec::with_capacity(SHDRS_OFF + (NUM_SHDRS as usize) * 64);
+    let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_le_bytes());
+    let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+    let push_u64 = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
+
+    // Elf64_Ehdr (64 bytes)
+    buf.extend_from_slice(&[
+        0x7f, b'E', b'L', b'F', // e_ident[0..4]
+        2,                      // ELFCLASS64
+        1,                      // ELFDATA2LSB
+        1,                      // EV_CURRENT
+        0,                      // ELFOSABI_NONE
+        0, 0, 0, 0, 0, 0, 0, 0, // padding
+    ]);
+    push_u16(&mut buf, 1); // ET_REL
+    push_u16(&mut buf, E_MACHINE);
+    push_u32(&mut buf, 1); // EV_CURRENT
+    push_u64(&mut buf, 0); // e_entry
+    push_u64(&mut buf, 0); // e_phoff
+    push_u64(&mut buf, SHDRS_OFF as u64); // e_shoff
+    push_u32(&mut buf, 0); // e_flags
+    push_u16(&mut buf, EHDR_SIZE as u16); // e_ehsize
+    push_u16(&mut buf, 0); // e_phentsize
+    push_u16(&mut buf, 0); // e_phnum
+    push_u16(&mut buf, 64); // e_shentsize
+    push_u16(&mut buf, NUM_SHDRS); // e_shnum
+    push_u16(&mut buf, 4); // e_shstrndx (.shstrtab)
+    debug_assert_eq!(buf.len(), SYMTAB_OFF);
+
+    // .symtab: single null symbol (24 zero bytes)
+    buf.resize(SYMTAB_OFF + SYMTAB_SIZE, 0);
+    // .strtab: "\0"
+    buf.push(0);
+    // .shstrtab
+    buf.extend_from_slice(SHSTRTAB);
+    // Pad to 8-byte alignment for section header table
+    buf.resize(SHDRS_OFF, 0);
+
+    let push_shdr = |b: &mut Vec<u8>,
+                     sh_name: u32,
+                     sh_type: u32,
+                     sh_flags: u64,
+                     sh_offset: u64,
+                     sh_size: u64,
+                     sh_link: u32,
+                     sh_info: u32,
+                     sh_addralign: u64,
+                     sh_entsize: u64| {
+        push_u32(b, sh_name);
+        push_u32(b, sh_type);
+        push_u64(b, sh_flags);
+        push_u64(b, 0); // sh_addr
+        push_u64(b, sh_offset);
+        push_u64(b, sh_size);
+        push_u32(b, sh_link);
+        push_u32(b, sh_info);
+        push_u64(b, sh_addralign);
+        push_u64(b, sh_entsize);
+    };
+
+    // [0] NULL
+    push_shdr(&mut buf, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    // [1] .note.GNU-stack (SHT_PROGBITS = 1, non-executable stack marker)
+    push_shdr(&mut buf, OFF_NOTE_NAME, 1, 0, SYMTAB_OFF as u64, 0, 0, 0, 1, 0);
+    // [2] .symtab (SHT_SYMTAB = 2, link=.strtab(3), info=1 first non-local)
+    push_shdr(&mut buf, OFF_SYMTAB_NAME, 2, 0, SYMTAB_OFF as u64, SYMTAB_SIZE as u64, 3, 1, 8, 24);
+    // [3] .strtab (SHT_STRTAB = 3)
+    push_shdr(&mut buf, OFF_STRTAB_NAME, 3, 0, STRTAB_OFF as u64, STRTAB_SIZE as u64, 0, 0, 1, 0);
+    // [4] .shstrtab (SHT_STRTAB = 3)
+    push_shdr(&mut buf, OFF_SHSTRTAB_NAME, 3, 0, SHSTRTAB_OFF as u64, SHSTRTAB_SIZE as u64, 0, 0, 1, 0);
+    buf
+}
+
 /// An empty object file (written where GHC writes a module's object code: hsc keeps the code of a
 /// package in its sources until a program is built).
 fn empty_object(path: &Path) -> Result<(), String> {
@@ -675,14 +775,24 @@ fn empty_object(path: &Path) -> Result<(), String> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    let st = std::process::Command::new("gcc")
-        .args(["-c", "-x", "c", "/dev/null", "-o"])
-        .arg(path)
-        .status();
-    if !st.is_ok_and(|s| s.success()) {
-        std::fs::write(path, b"").map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        static EMPTY_ELF: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let bytes = EMPTY_ELF.get_or_init(minimal_empty_elf64);
+        std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    {
+        let st = std::process::Command::new("gcc")
+            .args(["-c", "-x", "c", "/dev/null", "-o"])
+            .arg(path)
+            .status();
+        if !st.is_ok_and(|s| s.success()) {
+            std::fs::write(path, b"").map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok(())
+    }
 }
 
 /// Reports legacy language flags from this invocation before source pragmas are applied.
@@ -884,10 +994,10 @@ pub fn compile(o: &Opts) -> Result<i32, String> {
         let splices = d.recorded_splices.get(&m).map(|v| v.as_slice()).unwrap_or(&[]);
         if o.no_code {
             if o.write_interface {
-                write_interface(o, d.real_name(&m), &path, &o.hisuf, splices)?;
+                write_interface(o, d.real_name(&m), &path, &o.hisuf, splices, &d.preprocessed)?;
             }
         } else {
-            write_outputs(o, d.real_name(&m), &path, splices)?;
+            write_outputs(o, d.real_name(&m), &path, splices, &d.preprocessed)?;
         }
     }
     Ok(0)
@@ -919,17 +1029,42 @@ fn abi_hash(o: &Opts, search: &[PathBuf], modules: &[&String]) -> Result<i32, St
 }
 
 /// The interface and object files of a module of the program.
-fn write_interface(o: &Opts, module: &str, path: &Path, suffix: &str, splices: &[(char, String)]) -> Result<(), String> {
+fn write_interface(
+    o: &Opts,
+    module: &str,
+    path: &Path,
+    suffix: &str,
+    splices: &[(char, String)],
+    preprocessed: &std::collections::HashMap<PathBuf, String>,
+) -> Result<(), String> {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let hi_dir = o.hidir.clone().or_else(|| o.odir.clone());
-    driver::write_interface_with_splices(&out_path(&hi_dir, module, path, suffix), module, &abs, path, &o.flags, splices)
+    let pre_text = preprocessed.get(&abs).map(String::as_str);
+    let boot_path = abs.with_extension("hs-boot");
+    let pre_boot = preprocessed.get(&boot_path).map(String::as_str);
+    driver::write_interface_with_splices_cached(
+        &out_path(&hi_dir, module, path, suffix),
+        module,
+        &abs,
+        path,
+        &o.flags,
+        splices,
+        pre_text,
+        pre_boot,
+    )
 }
 
-fn write_outputs(o: &Opts, module: &str, path: &Path, splices: &[(char, String)]) -> Result<(), String> {
-    write_interface(o, module, path, &o.hisuf, splices)?;
+fn write_outputs(
+    o: &Opts,
+    module: &str,
+    path: &Path,
+    splices: &[(char, String)],
+    preprocessed: &std::collections::HashMap<PathBuf, String>,
+) -> Result<(), String> {
+    write_interface(o, module, path, &o.hisuf, splices, preprocessed)?;
     empty_object(&out_path(&o.odir, module, path, &o.osuf))?;
     if o.dynamic_too {
-        write_interface(o, module, path, &o.dynhisuf, splices)?;
+        write_interface(o, module, path, &o.dynhisuf, splices, preprocessed)?;
         empty_object(&out_path(&o.odir, module, path, &o.dynosuf))?;
     }
     Ok(())
@@ -1032,7 +1167,13 @@ fn build_program(
     // The program's own modules get their interface and object files, as GHC writes them.
     for (m, path, home) in d.sources.clone() {
         if home && (o.odir.is_some() || o.hidir.is_some()) {
-            write_outputs(o, &m, &path, d.recorded_splices.get(&m).map(|v| v.as_slice()).unwrap_or(&[]))?;
+            write_outputs(
+                o,
+                &m,
+                &path,
+                d.recorded_splices.get(&m).map(|v| v.as_slice()).unwrap_or(&[]),
+                &d.preprocessed,
+            )?;
         }
     }
     if o.dump_core {
@@ -1047,7 +1188,7 @@ fn build_program(
     let out = exe.display().to_string();
     let c_sources = d.program_c_code(&binds, &o.link_opts)?;
     let written = if o.native {
-        driver::write_native_with(&out, &binds, &c_sources, &driver::numeric_params(&d.checker.env))
+        driver::write_native_with(&out, &binds, &c_sources, &driver::numeric_params_for(&d.checker.env, &binds))
     } else {
         // The interpreter loads the C sources as a shared library named in the program.
         let mut binds = binds;
@@ -1184,5 +1325,29 @@ mod tests {
         // A switch is on when present, whatever its value: `=0` still changes the build.
         assert_ne!(key(&[]), key(&[("HSC_NO_ETA", "0")]));
         assert_eq!(key(&[]), key(&[("HSC_NO_CACHE", "1"), ("HSC_DEBUG", "1")]));
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[test]
+    fn minimal_empty_elf64_has_valid_header_and_sections() {
+        let bytes = super::minimal_empty_elf64();
+        assert_eq!(&bytes[0..4], b"\x7fELF");
+        assert_eq!(bytes[4], 2); // ELFCLASS64
+        assert_eq!(bytes[5], 1); // ELFDATA2LSB
+        assert_eq!(u16::from_le_bytes(bytes[16..18].try_into().unwrap()), 1); // ET_REL
+        let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+        let shentsize = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+        let shnum = u16::from_le_bytes(bytes[60..62].try_into().unwrap()) as usize;
+        let shstrndx = u16::from_le_bytes(bytes[62..64].try_into().unwrap()) as usize;
+        assert_eq!(shoff % 8, 0);
+        assert_eq!(shentsize, 64);
+        assert_eq!(shnum, 5);
+        assert_eq!(shstrndx, 4);
+        assert_eq!(bytes.len(), shoff + shnum * shentsize);
+        let shstr_hdr = &bytes[shoff + shstrndx * 64..shoff + (shstrndx + 1) * 64];
+        let shstr_off = u64::from_le_bytes(shstr_hdr[24..32].try_into().unwrap()) as usize;
+        let shstr_sz = u64::from_le_bytes(shstr_hdr[32..40].try_into().unwrap()) as usize;
+        let shstr = &bytes[shstr_off..shstr_off + shstr_sz];
+        assert!(shstr.starts_with(b"\0.note.GNU-stack\0.symtab\0.strtab\0.shstrtab\0"));
     }
 }

@@ -85,10 +85,66 @@ fn builtin(name: &str, loc: Loc) -> QName {
     }
 }
 
+/// Incrementally maintained global rename tables shared immutably across modules in a session,
+/// avoiding O(M^2) rebuilding and deep-cloning of fixities, NoFieldSelectors, and pattern synonyms.
+pub struct RenameIndex {
+    pub fixities: HashMap<GName, (Assoc, u8)>,
+    pub no_selectors: HashSet<GName>,
+    pub patsyns: HashMap<GName, PatSynDef>,
+}
+
+impl Default for RenameIndex {
+    fn default() -> Self {
+        let mut fixities = HashMap::default();
+        fixities.insert(GName::new(BUILTIN, ":"), (Assoc::Right, 5));
+        // The promoted cons in types (`x ': xs`, or `x : xs` with DataKinds) associates as `:` does.
+        fixities.insert(GName::new(BUILTIN, "':"), (Assoc::Right, 5));
+        Self {
+            fixities,
+            no_selectors: HashSet::default(),
+            patsyns: HashMap::default(),
+        }
+    }
+}
+
+impl RenameIndex {
+    pub fn from_ifaces(ifaces: &BTreeMap<String, Iface>) -> Self {
+        let mut idx = Self::default();
+        for iface in ifaces.values() {
+            idx.add_iface(iface, false);
+        }
+        idx
+    }
+
+    /// Incorporates `iface` into the index. When `replacing` is true (a full module replacing its
+    /// `.hs-boot` interface), stale entries from `iface.module` are pruned first.
+    pub fn add_iface(&mut self, iface: &Iface, replacing: bool) {
+        if replacing {
+            self.remove_module(&iface.module);
+        }
+        for (g, f) in &iface.fixities {
+            self.fixities.insert(g.clone(), *f);
+        }
+        for g in &iface.no_selectors {
+            self.no_selectors.insert(g.clone());
+        }
+        for (g, d) in &iface.patsyns {
+            self.patsyns.insert(g.clone(), d.clone());
+        }
+    }
+
+    pub fn remove_module(&mut self, module: &str) {
+        self.fixities.retain(|g, _| g.module != module);
+        self.no_selectors.retain(|g| g.module != module);
+        self.patsyns.retain(|g, _| g.module != module);
+    }
+}
+
 pub struct Renamer<'a> {
     module: String,
     ifaces: &'a BTreeMap<String, Iface>,
-    fixities: HashMap<GName, (Assoc, u8)>,
+    imported: &'a RenameIndex,
+    own_fixities: HashMap<GName, (Assoc, u8)>,
     /// RebindableSyntax: literals, negation, `if` and literal patterns use the names in scope.
     rebindable: bool,
     partial_type_signatures: bool,
@@ -112,7 +168,6 @@ pub struct Renamer<'a> {
     counter: usize,
     /// Binders seen so far in the pattern group being renamed (for duplicate detection).
     pat_seen: Option<HashSet<String>>,
-    /// Pattern synonyms of every loaded module and of this one.
     /// The depth of quotations being renamed (see `value_ref`).
     in_quote: usize,
     /// The Template Haskell level: a quotation raises it, a splice lowers it.
@@ -121,10 +176,10 @@ pub struct Renamer<'a> {
     /// (under a splice) at that same level refers to them by name, not by their value. A
     /// top-level splice is level -1, so a quotation in it is level 0.
     quote_locals: HashMap<String, i32>,
-    patsyns: HashMap<GName, PatSynDef>,
+    own_patsyns: HashMap<GName, PatSynDef>,
     duplicate_record_fields: bool,
     field_selectors: bool,
-    no_selector_fields: HashSet<GName>,
+    own_no_selectors: HashSet<GName>,
     warn_duplicate_exports: bool,
     /// Renaming a `.hs-boot` file: signatures declare values without bindings.
     boot: bool,
@@ -231,8 +286,19 @@ pub fn rename_module(
 }
 
 pub(crate) fn rename_module_with_warnings(
+    m: Module,
+    ifaces: &BTreeMap<String, Iface>,
+    extensions: &Extensions,
+    boot: bool,
+) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
+    let index = RenameIndex::from_ifaces(ifaces);
+    rename_module_with_index(m, ifaces, &index, extensions, boot)
+}
+
+pub(crate) fn rename_module_with_index(
     mut m: Module,
     ifaces: &BTreeMap<String, Iface>,
+    index: &RenameIndex,
     extensions: &Extensions,
     boot: bool,
 ) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
@@ -241,18 +307,11 @@ pub(crate) fn rename_module_with_warnings(
     if duplicate_record_fields || !field_selectors {
         name_record_fields(&mut m.decls, duplicate_record_fields, !field_selectors);
     }
-    // Global names are unique, so the fixities of every loaded module can be merged. This
-    // matters for re-exports: `Prelude` exports operators whose fixities `Base` declares.
-    let mut fixities = HashMap::default();
-    for iface in ifaces.values() {
-        for (g, f) in &iface.fixities {
-            fixities.insert(g.clone(), *f);
-        }
-    }
     let mut rn = Renamer {
         module: m.name.clone(),
         ifaces,
-        fixities,
+        imported: index,
+        own_fixities: HashMap::default(),
         rebindable: extensions.is_on("RebindableSyntax"),
         partial_type_signatures: extensions.is_on("PartialTypeSignatures"),
         named_wildcards: extensions.is_on("NamedWildCards"),
@@ -272,20 +331,14 @@ pub(crate) fn rename_module_with_warnings(
         pat_seen: None,
         duplicate_record_fields,
         field_selectors,
-        no_selector_fields: ifaces.values().flat_map(|i| i.no_selectors.iter().cloned()).collect(),
+        own_no_selectors: HashSet::default(),
         warn_duplicate_exports: extensions.warnings.level(crate::diagnostic::Warning::DuplicateExports).is_some(),
         boot,
         in_quote: 0,
         stage: 0,
         quote_locals: HashMap::default(),
-        patsyns: ifaces
-            .values()
-            .flat_map(|i| i.patsyns.iter().map(|(g, d)| (g.clone(), d.clone())))
-            .collect(),
+        own_patsyns: HashMap::default(),
     };
-    rn.fixities.insert(GName::new(BUILTIN, ":"), (Assoc::Right, 5));
-    // The promoted cons in types (`x ': xs`, or `x : xs` with DataKinds) associates as `:` does.
-    rn.fixities.insert(GName::new(BUILTIN, "':"), (Assoc::Right, 5));
     rn.run(m, extensions.is_on("ImplicitPrelude"))
 }
 
@@ -346,7 +399,7 @@ impl<'a> Renamer<'a> {
             self.add_entity(e.clone(), true, Some(&self.module.clone()));
             for s in &e.subs {
                 if !self.field_selectors && s.kind == EntKind::Field {
-                    self.no_selector_fields.insert(s.global.clone());
+                    self.own_no_selectors.insert(s.global.clone());
                 }
                 self.add_entity(s.clone(), true, Some(&self.module.clone()));
             }
@@ -412,7 +465,7 @@ impl<'a> Renamer<'a> {
                             msg: format!("The fixity signature for ‘{op}’ lacks an accompanying binding"),
                         }.into());
                     }
-                    self.fixities
+                    self.own_fixities
                         .insert(GName::new(self.module.clone(), op.clone()), (*assoc, *prec));
                 }
             }
@@ -457,7 +510,7 @@ impl<'a> Renamer<'a> {
                             None => None,
                         });
                     }
-                    if let Some(def) = self.patsyns.get_mut(&GName::new(self.module.clone(), name)) {
+                    if let Some(def) = self.own_patsyns.get_mut(&GName::new(self.module.clone(), name)) {
                         def.arg_types = renamed;
                     }
                 }
@@ -584,18 +637,18 @@ impl<'a> Renamer<'a> {
         let mut warnings = std::mem::take(&mut self.warnings);
         let exports = self.compute_exports(m.exports.as_deref(), &m.export_locs, m.loc, &imports, &mut warnings)?;
         let mut fixities = BTreeMap::new();
-        for (g, f) in self.fixities.iter() {
+        for (g, f) in self.own_fixities.iter() {
             if g.module == self.module {
                 fixities.insert(g.clone(), *f);
             }
         }
         let patsyns = self
-            .patsyns
+            .own_patsyns
             .iter()
             .filter(|(g, _)| g.module == self.module)
             .map(|(g, d)| (g.clone(), d.clone()))
             .collect();
-        let mut no_selectors: Vec<GName> = self.no_selector_fields.iter().filter(|g| g.module == self.module).cloned().collect();
+        let mut no_selectors: Vec<GName> = self.own_no_selectors.iter().filter(|g| g.module == self.module).cloned().collect();
         no_selectors.sort();
         let iface = Iface {
             module: self.module.clone(),
@@ -655,9 +708,6 @@ impl<'a> Renamer<'a> {
                 imp.module
             ),
         })?;
-        for (g, f) in &iface.fixities {
-            self.fixities.entry(g.clone()).or_insert(*f);
-        }
         let qualifier = imp.alias.clone().unwrap_or_else(|| imp.module.clone());
 
         let selected: Vec<Entity> = match &imp.items {
@@ -1039,7 +1089,11 @@ impl<'a> Renamer<'a> {
         let filtered: Vec<Entity> = list
             .into_iter()
             .flatten()
-            .filter(|e| !(e.kind == EntKind::Field && self.no_selector_fields.contains(&e.global)))
+            .filter(|e| {
+                !(e.kind == EntKind::Field
+                    && (self.own_no_selectors.contains(&e.global)
+                        || self.imported.no_selectors.contains(&e.global)))
+            })
             .cloned()
             .collect();
         match filtered.as_slice() {
@@ -1384,11 +1438,14 @@ impl<'a> Renamer<'a> {
 
     fn fixity_of(&self, q: &QName) -> (Assoc, u8) {
         match &q.qual {
-            Some(m) => self
-                .fixities
-                .get(&GName::new(m.clone(), q.name.clone()))
-                .copied()
-                .unwrap_or((Assoc::Left, 9)),
+            Some(m) => {
+                let g = GName::new(m.clone(), q.name.clone());
+                self.own_fixities
+                    .get(&g)
+                    .or_else(|| self.imported.fixities.get(&g))
+                    .copied()
+                    .unwrap_or((Assoc::Left, 9))
+            }
             None => self.local_fixities.get(&q.name).copied().unwrap_or((Assoc::Left, 9)),
         }
     }
@@ -1410,10 +1467,14 @@ impl<'a> Renamer<'a> {
                 Err(_) => return Ok(None),
             }
         }
-        let owner = self.patsyns.iter().find(|(g, def)| {
-            def.builder
-                && globals.iter().all(|q| q.qual.as_deref() == Some(g.module.as_str()) && def.names.iter().any(|n| *n == q.name))
-        });
+        let owner = self
+            .own_patsyns
+            .iter()
+            .chain(self.imported.patsyns.iter().filter(|(g, _)| !self.own_patsyns.contains_key(*g)))
+            .find(|(g, def)| {
+                def.builder
+                    && globals.iter().all(|q| q.qual.as_deref() == Some(g.module.as_str()) && def.names.iter().any(|n| *n == q.name))
+            });
         let Some((g, def)) = owner.map(|(g, d)| (g.clone(), d.clone())) else { return Ok(None) };
         let vars: Vec<String> = def.names.iter().map(|n| self.fresh(n)).collect();
         let pats: Vec<Pat> = vars.iter().map(|v| Pat::Var(v.clone(), loc)).collect();
@@ -1436,7 +1497,11 @@ impl<'a> Renamer<'a> {
 
     fn patsyn_of(&self, q: &QName) -> Option<PatSynDef> {
         let module = q.qual.clone()?;
-        self.patsyns.get(&GName::new(module, q.name.clone())).cloned()
+        let g = GName::new(module, q.name.clone());
+        self.own_patsyns
+            .get(&g)
+            .or_else(|| self.imported.patsyns.get(&g))
+            .cloned()
     }
 
     /// Renames a pattern synonym's pattern with its arguments bound, and records it.
@@ -1472,7 +1537,7 @@ impl<'a> Renamer<'a> {
             builder: !matches!(dir, PatSynDir::Unidirectional),
             arg_types: Vec::new(),
         };
-        self.patsyns.insert(GName::new(self.module.clone(), name), def);
+        self.own_patsyns.insert(GName::new(self.module.clone(), name), def);
         Ok(())
     }
 
@@ -2231,7 +2296,7 @@ impl<'a> Renamer<'a> {
                 let saved_own = self.own.clone();
                 let saved_vals = self.vals.clone();
                 let saved_types = self.types.clone();
-                let saved_fixities = self.fixities.clone();
+                let saved_fixities = self.own_fixities.clone();
                 let saved_local_fixities = self.local_fixities.clone();
                 let depth = self.locals.len();
                 let saved_in_quote = self.in_quote;
@@ -2262,7 +2327,7 @@ impl<'a> Renamer<'a> {
                     for d in &decls {
                         if let Decl::Fixity { assoc, prec, ops, .. } = d {
                             for op in ops {
-                                self.fixities.insert(GName::new(LOCAL_IN_QUOTE, op.clone()), (*assoc, *prec));
+                                self.own_fixities.insert(GName::new(LOCAL_IN_QUOTE, op.clone()), (*assoc, *prec));
                                 self.local_fixities.insert(op.clone(), (*assoc, *prec));
                             }
                         }
@@ -2277,7 +2342,7 @@ impl<'a> Renamer<'a> {
                 self.own = saved_own;
                 self.vals = saved_vals;
                 self.types = saved_types;
-                self.fixities = saved_fixities;
+                self.own_fixities = saved_fixities;
                 self.local_fixities = saved_local_fixities;
                 self.locals.truncate(depth);
                 self.in_quote = saved_in_quote;
@@ -3980,10 +4045,12 @@ pub fn splice_scope(
     extensions: &crate::syntax::extensions::Extensions,
     ifaces: &BTreeMap<String, Iface>,
 ) -> String {
+    let empty_index = RenameIndex::default();
     let mut rn = Renamer {
         module: m.name.clone(),
         ifaces,
-        fixities: HashMap::default(),
+        imported: &empty_index,
+        own_fixities: HashMap::default(),
         rebindable: false,
         partial_type_signatures: false,
         named_wildcards: false,
@@ -4003,13 +4070,13 @@ pub fn splice_scope(
         pat_seen: None,
         duplicate_record_fields: extensions.is_on("DuplicateRecordFields"),
         field_selectors: extensions.is_on("FieldSelectors"),
-        no_selector_fields: HashSet::default(),
+        own_no_selectors: HashSet::default(),
         warn_duplicate_exports: false,
         boot: false,
         in_quote: 0,
         stage: 0,
         quote_locals: HashMap::default(),
-        patsyns: HashMap::default(),
+        own_patsyns: HashMap::default(),
     };
     let explicit_prelude = m.imports.iter().any(|i| i.module == PRELUDE);
     let mut imports = m.imports.clone();
