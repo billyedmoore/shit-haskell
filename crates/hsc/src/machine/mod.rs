@@ -903,7 +903,7 @@ impl Machine {
             p += 8;
             use crate::native::codegen::frame;
             let what = match fkind {
-                frame::BODY | frame::BODY_MAP => {
+                frame::BODY | frame::BODY_MAP | frame::BODY_MAP256 => {
                     p += 8 * size;
                     "body"
                 }
@@ -953,7 +953,9 @@ impl Machine {
             let size = crate::native::codegen::frame::words(frame_word(ret, 8));
             p += 8;
             match fkind {
-                crate::native::codegen::frame::BODY | crate::native::codegen::frame::BODY_MAP => p += 8 * size,
+                crate::native::codegen::frame::BODY
+                | crate::native::codegen::frame::BODY_MAP
+                | crate::native::codegen::frame::BODY_MAP256 => p += 8 * size,
                 crate::native::codegen::frame::UPDATE => p += 8,
                 crate::native::codegen::frame::CATCH | crate::native::codegen::frame::MASK => p += 8,
                 crate::native::codegen::frame::APPLY => {
@@ -969,7 +971,7 @@ impl Machine {
 
 /// The pointer slots of the Haskell stack: the innermost `top` words, then every frame above
 /// A word of a return address's frame metadata, `back` bytes before it (the kind at 16, the size at
-/// 8, a liveness mask at 24). Code labels are not 8-byte aligned, so the read is unaligned.
+/// 8, a liveness mask at 24..48). Code labels are not 8-byte aligned, so the read is unaligned.
 pub(crate) fn frame_word(ret: Word, back: Word) -> Word {
     // SAFETY: every return address on the stack is preceded by its frame's metadata words.
     unsafe { ((ret - back) as *const Word).read_unaligned() }
@@ -1032,6 +1034,8 @@ std::arch::global_asm!(
     "cmp rdx, 1",
     "je .Lclean_body",
     "cmp rdx, 7",
+    "je .Lclean_body",
+    "cmp rdx, 8",
     "je .Lclean_body",
     "cmp rdx, 4",
     "je .Lclean_apply",
@@ -1159,7 +1163,7 @@ fn stack_walk(
         }
         let fkind = frame_word(ret, 16);
         let size = frame_word(ret, 8);
-        if !(1..=7).contains(&fkind) {
+        if !(1..=8).contains(&fkind) {
             eprintln!("hsc: bad frame at {p:#x} (sp {sp:#x}, top {first_top}): word {ret:#x} (stack_roots is at {:#x}); the last frames before it, innermost first:", stack_roots as usize);
             for i in walked.saturating_sub(TRAIL)..walked {
                 let (r, k, n, at) = trail[i % TRAIL];
@@ -1171,7 +1175,8 @@ fn stack_walk(
         let at = p;
         p += 8;
         top = 0;
-        sized = matches!(fkind, frame::BODY | frame::BODY_MAP) && frame::words(size) > frame::raw(size);
+        sized = matches!(fkind, frame::BODY | frame::BODY_MAP | frame::BODY_MAP256)
+            && frame::words(size) > frame::raw(size);
         match fkind {
             frame::STOP => {
                 let outer_sp = unsafe { *(p as *const Word) };
@@ -1189,13 +1194,28 @@ fn stack_walk(
                 p += 8 * frame::words(size);
             }
             frame::BODY_MAP => {
-                let mask = frame_word(ret, 24);
-                for i in frame::raw(size)..frame::words(size) {
-                    if mask & (1 << i) != 0 {
-                        out.push((p + 8 * i) as *mut Word);
-                    }
+                let mut mask = frame_word(ret, 24);
+                while mask != 0 {
+                    let i = mask.trailing_zeros() as u64;
+                    out.push((p + 8 * i) as *mut Word);
+                    mask &= mask - 1;
                 }
                 p += 8 * frame::words(size);
+            }
+            frame::BODY_MAP256 => {
+                let raw = frame::raw(size);
+                let words = frame::words(size);
+                let nwords = ((words.saturating_sub(raw) + 63) / 64).min(4);
+                for w in 0..nwords {
+                    let mut mask = frame_word(ret, 24 + 8 * w);
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as u64;
+                        let idx = raw + 64 * w + bit;
+                        out.push((p + 8 * idx) as *mut Word);
+                        mask &= mask - 1;
+                    }
+                }
+                p += 8 * words;
             }
             frame::UPDATE => {
                 out.push(p as *mut Word);

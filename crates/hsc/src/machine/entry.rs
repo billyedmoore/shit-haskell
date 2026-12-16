@@ -644,7 +644,7 @@ pub extern "C" fn hsc_unwind(m: *mut Machine) -> i32 {
                 m.sp = p - 8;
                 return 0;
             }
-            frame::BODY | frame::BODY_MAP => {
+            frame::BODY | frame::BODY_MAP | frame::BODY_MAP256 => {
                 let size = crate::native::codegen::frame::words(super::frame_word(ret, 8));
                 p += 8 * size;
             }

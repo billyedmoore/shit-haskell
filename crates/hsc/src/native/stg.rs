@@ -460,6 +460,9 @@ pub struct NumericParams {
     /// Per-constructor dynamic pointer tag `(tag_1based_capped_7, total_cons_in_tycon)` built from
     /// `tc::env::Env.tycons`.
     pub con_tags: HashMap<String, (u8, u32)>,
+    /// Per-TyCon constructor lists (deterministic order) so `gen_glue` assigns contiguous `con_id`s
+    /// to every ADT for dense O(1) static jump tables.
+    pub con_groups: Vec<Vec<String>>,
 }
 pub const NUM_INT: u8 = 1;
 pub const NUM_CHAR: u8 = 2;
@@ -5725,6 +5728,25 @@ pub struct SProgram {
     pub con_raw: HashMap<String, u32>,
     /// Per-constructor 3-bit dynamic pointer tag `(tag_1based_capped_7, total_cons_in_tycon)`.
     pub con_tags: HashMap<String, (u8, u32)>,
+    /// Per-TyCon constructor lists so `gen_glue` assigns contiguous `con_id`s per ADT.
+    pub con_groups: Vec<Vec<String>>,
+}
+
+/// Metadata for a join point in scope in a `Body`, including a bitmask of which parameters are
+/// actually used in the join RHS so unused parameters (e.g. `matcher.rs` `()` failure continuations)
+/// allocate neither parameter slots nor call-site arguments.
+#[derive(Clone, Copy)]
+struct JoinEntry {
+    id: u32,
+    arity: usize,
+    used_mask: u64,
+}
+
+impl JoinEntry {
+    #[inline]
+    fn param_used(self, i: usize) -> bool {
+        i >= 64 || (self.used_mask & (1u64 << i)) != 0
+    }
 }
 
 /// The lowering state of one closure body being built.
@@ -5742,8 +5764,8 @@ struct Body {
     raw_captures: Vec<(String, Atom, u32)>,
     /// Raw captured names by their temporary inner raw slot (`RAW | kind | RAW_FREE_TMP | idx`).
     raw_capture_index: HashMap<String, u32>,
-    /// The join points in scope, to their id and arity.
-    joins: HashMap<String, (u32, usize)>,
+    /// The join points in scope, to their id, source arity, and used-parameter mask.
+    joins: HashMap<String, JoinEntry>,
     /// Objects for the non-atomic arguments of the operation being lowered in this body.
     pending: Vec<(u32, SBind)>,
     /// Variables known to be in WHNF (or raw) at the current point in this body.
@@ -6480,6 +6502,7 @@ impl Lowering {
             }
         }
         let con_tags = numeric.con_tags.clone();
+        let con_groups = numeric.con_groups.clone();
         let env = LoweringEnv {
             index: index.clone(),
             workers,
@@ -6515,7 +6538,7 @@ impl Lowering {
             mark_single_entry_thunks(&mut globals);
             step("single_entry_thunks", &mut t0);
         }
-        SProgram { globals, index, con_raw, con_tags }
+        SProgram { globals, index, con_raw, con_tags, con_groups }
     }
 }
 
@@ -6648,6 +6671,7 @@ impl LoweringCtx<'_> {
             body,
         };
         compact_raw_slots(&mut closure);
+        compact_ptr_slots(&mut closure);
         closure
     }
 
@@ -6912,7 +6936,7 @@ impl LoweringCtx<'_> {
         }
         match e {
             Core::Var(v) => match self.join(v, 0) {
-                Some(id) => SExpr::Jump(id, Vec::new()),
+                Some(entry) => SExpr::Jump(entry.id, Vec::new()),
                 None => {
                     if self.ctx() == Ctx::Tail && self.is_unshadowed_global(v) {
                         if let (Some(sr), Some(caf)) = (
@@ -6954,9 +6978,14 @@ impl LoweringCtx<'_> {
             Core::App(..) => {
                 let mark = self.pending_len();
                 let (f, args) = spine(e);
-                if let Some(id) = match f { Core::Var(v) => self.join(v, args.len()), _ => None } {
-                    let aa = args.iter().map(|a| self.atom(a)).collect();
-                    return self.allocating(mark, SExpr::Jump(id, aa));
+                if let Some(entry) = match f { Core::Var(v) => self.join(v, args.len()), _ => None } {
+                    let aa = args
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| entry.param_used(i))
+                        .map(|(_, a)| self.atom(a))
+                        .collect();
+                    return self.allocating(mark, SExpr::Jump(entry.id, aa));
                 }
                 let callee_raw = self.raw_call(e);
                 let callee_pair = self.pair_call(e);
@@ -7003,30 +7032,56 @@ impl LoweringCtx<'_> {
             }
             Core::Let(binds, body) if is_join(binds, body) => {
                 let (name, rhs) = &binds[0];
-                let mut removed_params = Vec::new();
-                let mut saved_params: Vec<(String, Option<u32>, Option<(u32, usize)>)> = Vec::new();
-                let mut params = Vec::new();
+                let mut param_names: Vec<&str> = Vec::new();
                 let mut code = rhs;
                 while let Core::Lam(x, b) = code {
-                    {
-                        let top = self.bodies.last_mut().expect("body");
-                        saved_params.push((
-                            x.clone(),
-                            top.locals.get(x).copied(),
-                            top.joins.get(x).copied(),
-                        ));
-                        if let Some(old) = top.whnf.take(x) {
-                            removed_params.push(old);
-                        }
-                    }
-                    params.push(self.bind_local(x));
+                    param_names.push(x.as_str());
                     code = b;
                 }
+                let arity = param_names.len();
+                let mut used_mask: u64 = 0;
+                let mut removed_params = Vec::new();
+                let mut saved_params: Vec<(String, Option<u32>, Option<JoinEntry>)> = Vec::new();
+                let mut params = Vec::new();
+                for (i, &x) in param_names.iter().enumerate() {
+                    let is_used = i >= 64
+                        || (param_names[i + 1..].iter().all(|&u| u != x) && free_mentions(code, x));
+                    if is_used {
+                        if i < 64 {
+                            used_mask |= 1u64 << i;
+                        }
+                        {
+                            let top = self.bodies.last_mut().expect("body");
+                            saved_params.push((
+                                x.to_string(),
+                                top.locals.get(x).copied(),
+                                top.joins.get(x).copied(),
+                            ));
+                            if let Some(old) = top.whnf.take(x) {
+                                removed_params.push(old);
+                            }
+                        }
+                        params.push(self.bind_local(x));
+                    }
+                }
+                // `code` and `body` only transfer control in one direction (`body` -> `Jump` -> `code`),
+                // and every local allocated inside `code` is dead in `body`, so `body` reuses the slot
+                // range above `params` instead of stacking monotonically across deep matcher join chains.
+                let (code_base, code_raw_base) = {
+                    let top = self.bodies.last().expect("body");
+                    (top.nslots, top.nraw)
+                };
                 let code = self.strict(code);
+                let (code_top, code_raw_top) = {
+                    let top = self.bodies.last().expect("body");
+                    (top.nslots, top.nraw)
+                };
                 let id = self.next_join;
                 self.next_join += 1;
                 let removed_name = {
                     let top = self.bodies.last_mut().expect("body");
+                    top.nslots = code_base;
+                    top.nraw = code_raw_base;
                     for (x, prev_local, prev_join) in saved_params.into_iter().rev() {
                         match prev_local {
                             Some(s) => {
@@ -7048,9 +7103,14 @@ impl LoweringCtx<'_> {
                     pop_removed_whnf(removed_params, &mut top.whnf);
                     top.whnf.take(name)
                 };
-                let prev = self.bodies.last_mut().expect("body").joins.insert(name.clone(), (id, params.len()));
+                let prev = self.bodies.last_mut().expect("body").joins.insert(
+                    name.clone(),
+                    JoinEntry { id, arity, used_mask },
+                );
                 let body = self.strict(body);
                 let top = self.bodies.last_mut().expect("body");
+                top.nslots = top.nslots.max(code_top);
+                top.nraw = top.nraw.max(code_raw_top);
                 if let Some(n) = removed_name {
                     top.whnf.insert(n);
                 }
@@ -7081,7 +7141,7 @@ impl LoweringCtx<'_> {
                                 if kept.is_empty() {
                                     return self.lower_sum_ret(tag as u8, &var.raw, iargs, false);
                                 }
-                                let saved_locals: Vec<(String, Option<u32>, Option<(u32, usize)>)> = kept
+                                let saved_locals: Vec<(String, Option<u32>, Option<JoinEntry>)> = kept
                                     .iter()
                                     .map(|(n, _)| {
                                         let b = self.bodies.last().expect("body");
@@ -7123,13 +7183,43 @@ impl LoweringCtx<'_> {
                         }
                     }
                 }
+                let saved_locals: Vec<(String, Option<u32>, Option<JoinEntry>)> = binds
+                    .iter()
+                    .map(|(n, _)| {
+                        let b = self.bodies.last().expect("body");
+                        (
+                            n.clone(),
+                            b.locals.get(n).copied(),
+                            b.joins.get(n).copied(),
+                        )
+                    })
+                    .collect();
                 let removed = push_shadow_whnf(
                     binds.iter().map(|(n, _)| n.as_str()),
                     &mut self.bodies.last_mut().expect("body").whnf,
                 );
                 let bound = self.let_binds(binds);
                 let body = self.strict(body);
-                pop_removed_whnf(removed, &mut self.bodies.last_mut().expect("body").whnf);
+                let b = self.bodies.last_mut().expect("body");
+                for (n, prev_local, prev_join) in saved_locals.into_iter().rev() {
+                    match prev_local {
+                        Some(s) => {
+                            b.locals.insert(n.clone(), s);
+                        }
+                        None => {
+                            b.locals.remove(&n);
+                        }
+                    }
+                    match prev_join {
+                        Some(j) => {
+                            b.joins.insert(n, j);
+                        }
+                        None => {
+                            b.joins.remove(&n);
+                        }
+                    }
+                }
+                pop_removed_whnf(removed, &mut b.whnf);
                 SExpr::Let(bound, Box::new(body))
             }
             Core::Case(scrut, binder, alts) => {
@@ -7386,7 +7476,7 @@ impl LoweringCtx<'_> {
                                                             && free_mentions(body, &vars[i])
                                                     })
                                                     .collect();
-                                                let saved_locals: Vec<(Option<u32>, Option<(u32, usize)>)> = (0..eff_arity)
+                                                let saved_locals: Vec<(Option<u32>, Option<JoinEntry>)> = (0..eff_arity)
                                                     .map(|i| {
                                                         if v_used[i] {
                                                             let b = self.bodies.last().expect("body");
@@ -7617,19 +7707,33 @@ impl LoweringCtx<'_> {
                     || alts.iter().any(|a| {
                         matches!(a, Alt::Lit(l, _) if !matches!(l, Lit::Int(_) | Lit::Char(_) | Lit::Double(_)))
                     });
-                let mut saved_binder_local: Option<Option<u32>> = None;
+                let mut saved_binder: Option<(Option<u32>, Option<JoinEntry>)> = None;
                 let bslot = if let Some(r) = scrut_raw_slot {
                     // Codegen skips writing `bslot` when scrutinizing a raw atom; alias `binder`
                     // directly to the raw slot so any use in the alts reads (or boxes) `r`.
                     if alts_free_mention(alts, binder) {
                         let b = self.bodies.last_mut().expect("body");
+                        saved_binder = Some((
+                            b.locals.get(binder).copied(),
+                            b.joins.get(binder).copied(),
+                        ));
                         b.joins.remove(binder);
-                        saved_binder_local = Some(b.locals.insert(binder.clone(), r));
+                        b.locals.insert(binder.clone(), r);
                     }
                     UNUSED_SLOT
                 } else if raw {
+                    let b = self.bodies.last().expect("body");
+                    saved_binder = Some((
+                        b.locals.get(binder).copied(),
+                        b.joins.get(binder).copied(),
+                    ));
                     self.bind_raw(binder, raw_kind)
                 } else if needs_bslot {
+                    let b = self.bodies.last().expect("body");
+                    saved_binder = Some((
+                        b.locals.get(binder).copied(),
+                        b.joins.get(binder).copied(),
+                    ));
                     self.bind_local(binder)
                 } else {
                     UNUSED_SLOT
@@ -7677,6 +7781,14 @@ impl LoweringCtx<'_> {
                     let lowered_alt = if let (Some(read_kind), 0) = (fused_bytes_read_kind, alt_idx) {
                         if let Alt::Con(name, vars, body) = a {
                             if name == "Builtin.(,)" && vars.len() == 2 && vars[0] != vars[1] {
+                                let saved_v0 = {
+                                    let b = self.bodies.last().expect("body");
+                                    (b.locals.get(&vars[0]).copied(), b.joins.get(&vars[0]).copied())
+                                };
+                                let saved_v1 = {
+                                    let b = self.bodies.last().expect("body");
+                                    (b.locals.get(&vars[1]).copied(), b.joins.get(&vars[1]).copied())
+                                };
                                 let inserted_v1 = self
                                     .bodies
                                     .last_mut()
@@ -7705,8 +7817,29 @@ impl LoweringCtx<'_> {
                                     UNUSED_SLOT
                                 };
                                 let alt_res = SAlt::Con(name.clone(), vec![s0, s1], self.strict(body));
+                                let b = self.bodies.last_mut().expect("body");
                                 if inserted_v1 {
-                                    self.bodies.last_mut().expect("body").whnf.remove(&vars[1]);
+                                    b.whnf.remove(&vars[1]);
+                                }
+                                if s1 != UNUSED_SLOT {
+                                    match saved_v1.0 {
+                                        Some(s) => { b.locals.insert(vars[1].clone(), s); }
+                                        None => { b.locals.remove(&vars[1]); }
+                                    }
+                                    match saved_v1.1 {
+                                        Some(j) => { b.joins.insert(vars[1].clone(), j); }
+                                        None => { b.joins.remove(&vars[1]); }
+                                    }
+                                }
+                                if s0 != UNUSED_SLOT {
+                                    match saved_v0.0 {
+                                        Some(s) => { b.locals.insert(vars[0].clone(), s); }
+                                        None => { b.locals.remove(&vars[0]); }
+                                    }
+                                    match saved_v0.1 {
+                                        Some(j) => { b.joins.insert(vars[0].clone(), j); }
+                                        None => { b.joins.remove(&vars[0]); }
+                                    }
                                 }
                                 alt_res
                             } else {
@@ -7726,13 +7859,21 @@ impl LoweringCtx<'_> {
                 }
                 let b = self.bodies.last_mut().expect("body");
                 pop_added_whnf(added_case_whnf, &mut b.whnf);
-                if let Some(prev) = saved_binder_local {
-                    match prev {
+                if let Some((prev_local, prev_join)) = saved_binder {
+                    match prev_local {
                         Some(s) => {
                             b.locals.insert(binder.clone(), s);
                         }
                         None => {
                             b.locals.remove(binder);
+                        }
+                    }
+                    match prev_join {
+                        Some(j) => {
+                            b.joins.insert(binder.clone(), j);
+                        }
+                        None => {
+                            b.joins.remove(binder);
                         }
                     }
                 }
@@ -7783,7 +7924,7 @@ impl LoweringCtx<'_> {
                                                     let saved_locals: Vec<(
                                                         String,
                                                         Option<u32>,
-                                                        Option<(u32, usize)>,
+                                                        Option<JoinEntry>,
                                                     )> = kept
                                                         .iter()
                                                         .map(|(n, _)| {
@@ -8156,9 +8297,9 @@ impl LoweringCtx<'_> {
     }
 
     /// The join point a variable names in the current body, when it is applied to `n` arguments.
-    fn join(&self, name: &str, n: usize) -> Option<u32> {
+    fn join(&self, name: &str, n: usize) -> Option<JoinEntry> {
         let b = self.bodies.last()?;
-        b.joins.get(name).filter(|(_, arity)| *arity == n).map(|(id, _)| *id)
+        b.joins.get(name).copied().filter(|j| j.arity == n)
     }
 
     /// Binds a name to a fresh raw slot of the given numeric kind (`NUM_INT`, `NUM_CHAR`, `NUM_DOUBLE`).
@@ -8202,6 +8343,7 @@ impl LoweringCtx<'_> {
     fn alt(&mut self, a: &Alt) -> SAlt {
         match a {
             Alt::Con(name, vars, body) => {
+                let mut saved: Vec<(String, Option<u32>, Option<JoinEntry>)> = Vec::new();
                 if let Some(layout) = self.unboxed_cons.get(name).filter(|l| l.arity == vars.len()).cloned() {
                     let core_slots: Vec<u32> = vars
                         .iter()
@@ -8209,28 +8351,58 @@ impl LoweringCtx<'_> {
                         .map(|(i, v)| {
                             if !free_mentions(body, v) || vars[i + 1..].iter().any(|u| u == v) {
                                 UNUSED_SLOT
-                            } else if layout.field_kinds[i] != 0 {
-                                self.bind_raw(v, layout.field_kinds[i])
                             } else {
-                                self.bind_local(v)
+                                let b = self.bodies.last().expect("body");
+                                saved.push((v.clone(), b.locals.get(v).copied(), b.joins.get(v).copied()));
+                                if layout.field_kinds[i] != 0 {
+                                    self.bind_raw(v, layout.field_kinds[i])
+                                } else {
+                                    self.bind_local(v)
+                                }
                             }
                         })
                         .collect();
                     let phys_slots: Vec<u32> = layout.phys_to_core.iter().map(|&ci| core_slots[ci]).collect();
-                    return SAlt::Con(name.clone(), phys_slots, self.strict(body));
+                    let res = SAlt::Con(name.clone(), phys_slots, self.strict(body));
+                    let b = self.bodies.last_mut().expect("body");
+                    for (v, prev_local, prev_join) in saved.into_iter().rev() {
+                        match prev_local {
+                            Some(s) => { b.locals.insert(v.clone(), s); }
+                            None => { b.locals.remove(&v); }
+                        }
+                        match prev_join {
+                            Some(j) => { b.joins.insert(v, j); }
+                            None => { b.joins.remove(&v); }
+                        }
+                    }
+                    return res;
                 }
                 let slots = vars
                     .iter()
                     .enumerate()
                     .map(|(i, v)| {
                         if free_mentions(body, v) && !vars[i + 1..].iter().any(|u| u == v) {
+                            let b = self.bodies.last().expect("body");
+                            saved.push((v.clone(), b.locals.get(v).copied(), b.joins.get(v).copied()));
                             self.bind_local(v)
                         } else {
                             UNUSED_SLOT
                         }
                     })
                     .collect();
-                SAlt::Con(name.clone(), slots, self.strict(body))
+                let res = SAlt::Con(name.clone(), slots, self.strict(body));
+                let b = self.bodies.last_mut().expect("body");
+                for (v, prev_local, prev_join) in saved.into_iter().rev() {
+                    match prev_local {
+                        Some(s) => { b.locals.insert(v.clone(), s); }
+                        None => { b.locals.remove(&v); }
+                    }
+                    match prev_join {
+                        Some(j) => { b.joins.insert(v, j); }
+                        None => { b.joins.remove(&v); }
+                    }
+                }
+                res
             }
             Alt::Lit(l, body) => SAlt::Lit(l.clone(), self.strict(body)),
             Alt::Default(body) => SAlt::Default(self.strict(body)),
@@ -8286,190 +8458,385 @@ impl LoweringCtx<'_> {
     }
 }
 
+const COMPACT_SLOTS_MAX: usize = 4096;
+
+#[derive(Clone)]
+enum SlotBitSet {
+    Small(u64),
+    Large(Box<[u64]>),
+}
+
+impl SlotBitSet {
+    #[inline]
+    fn new(nwords: usize) -> Self {
+        if nwords <= 1 {
+            Self::Small(0)
+        } else {
+            Self::Large(vec![0u64; nwords].into_boxed_slice())
+        }
+    }
+
+    fn full(n: usize) -> Self {
+        let nwords = (n + 63) / 64;
+        if nwords <= 1 {
+            let mask = if n == 0 {
+                0
+            } else if n == 64 {
+                u64::MAX
+            } else {
+                (1u64 << n) - 1
+            };
+            Self::Small(mask)
+        } else {
+            let mut words = vec![u64::MAX; nwords];
+            let rem = n % 64;
+            if rem != 0 {
+                words[nwords - 1] = (1u64 << rem) - 1;
+            }
+            Self::Large(words.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Small(w) => *w == 0,
+            Self::Large(ws) => ws.iter().all(|&w| w == 0),
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize) {
+        match self {
+            Self::Small(w) => *w |= 1u64 << i,
+            Self::Large(ws) => ws[i / 64] |= 1u64 << (i % 64),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self, i: usize) {
+        match self {
+            Self::Small(w) => *w &= !(1u64 << i),
+            Self::Large(ws) => ws[i / 64] &= !(1u64 << (i % 64)),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, i: usize) -> bool {
+        match self {
+            Self::Small(w) => (*w & (1u64 << i)) != 0,
+            Self::Large(ws) => (ws[i / 64] & (1u64 << (i % 64))) != 0,
+        }
+    }
+
+    #[inline]
+    fn or_assign(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => *a |= *b,
+            (Self::Large(a), Self::Large(b)) => {
+                for (x, y) in a.iter_mut().zip(b.iter()) {
+                    *x |= *y;
+                }
+            }
+            _ => unreachable!("mismatched SlotBitSet widths"),
+        }
+    }
+
+    #[inline]
+    fn and_not_assign(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => *a &= !*b,
+            (Self::Large(a), Self::Large(b)) => {
+                for (x, y) in a.iter_mut().zip(b.iter()) {
+                    *x &= !*y;
+                }
+            }
+            _ => unreachable!("mismatched SlotBitSet widths"),
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(usize)) {
+        match self {
+            Self::Small(w) => {
+                let mut rem = *w;
+                while rem != 0 {
+                    let bit = rem.trailing_zeros() as usize;
+                    f(bit);
+                    rem &= rem - 1;
+                }
+            }
+            Self::Large(ws) => {
+                for (wi, &w) in ws.iter().enumerate() {
+                    let mut rem = w;
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        f(wi * 64 + bit);
+                        rem &= rem - 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct FlatAdj {
+    nwords: usize,
+    words: Vec<u64>,
+}
+
+impl FlatAdj {
+    fn new(n: usize, nwords: usize) -> Self {
+        Self { nwords, words: vec![0u64; n * nwords] }
+    }
+
+    #[inline]
+    fn interfere(&mut self, def: usize, live: &SlotBitSet) {
+        let nw = self.nwords;
+        let def_base = def * nw;
+        let def_w = def / 64;
+        let def_bit = 1u64 << (def % 64);
+        match live {
+            SlotBitSet::Small(w) => {
+                let m = *w & !def_bit;
+                if m == 0 {
+                    return;
+                }
+                self.words[def_base] |= m;
+                let mut rem = m;
+                while rem != 0 {
+                    let j = rem.trailing_zeros() as usize;
+                    self.words[j * nw] |= def_bit;
+                    rem &= rem - 1;
+                }
+            }
+            SlotBitSet::Large(ws) => {
+                for (wi, &w) in ws.iter().enumerate() {
+                    let mut m = w;
+                    if wi == def_w {
+                        m &= !def_bit;
+                    }
+                    if m == 0 {
+                        continue;
+                    }
+                    self.words[def_base + wi] |= m;
+                    let mut rem = m;
+                    while rem != 0 {
+                        let j = wi * 64 + rem.trailing_zeros() as usize;
+                        self.words[j * nw + def_w] |= def_bit;
+                        rem &= rem - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn for_each_neighbor(&self, i: usize, mut f: impl FnMut(usize)) {
+        let row = &self.words[i * self.nwords..(i + 1) * self.nwords];
+        for (wi, &w) in row.iter().enumerate() {
+            let mut rem = w;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                f(wi * 64 + bit);
+                rem &= rem - 1;
+            }
+        }
+    }
+}
+
+fn greedy_color(
+    n: usize,
+    nwords: usize,
+    active: &SlotBitSet,
+    adj: &FlatAdj,
+    priority: &[usize],
+) -> (Vec<u32>, u32, bool) {
+    let mut color = vec![u32::MAX; n];
+    let mut max_color = 0u32;
+    let mut colored_any = false;
+    let mut used = vec![0u64; nwords];
+    let mut assign = |i: usize| {
+        if color[i] != u32::MAX {
+            return;
+        }
+        used.fill(0);
+        adj.for_each_neighbor(i, |j| {
+            let c = color[j];
+            if c != u32::MAX {
+                let ci = c as usize;
+                used[ci / 64] |= 1u64 << (ci % 64);
+            }
+        });
+        let mut col = 0u32;
+        for (wi, &w) in used.iter().enumerate() {
+            if w != u64::MAX {
+                col = (wi * 64) as u32 + (!w).trailing_zeros();
+                break;
+            }
+        }
+        color[i] = col;
+        max_color = max_color.max(col);
+        colored_any = true;
+    };
+    for &i in priority {
+        assign(i);
+    }
+    for i in 0..n {
+        if active.contains(i) {
+            assign(i);
+        }
+    }
+    (color, max_color, colored_any)
+}
+
 /// Compacts raw slot indices in `c` via backward liveness + interference-graph greedy coloring
 /// so dead sequential raw temporaries reuse slots and shrink the frame size (e.g. `fib`: 7 -> 2).
 fn compact_raw_slots(c: &mut SClosure) {
     let n = c.nraw as usize;
-    if n <= 1 || n > 64 {
+    if n <= 1 || n > COMPACT_SLOTS_MAX {
         return;
     }
-    let all_mask: u64 = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-    let mut adj = [0u64; 64];
-    let mut active = 0u64;
+    let nwords = (n + 63) / 64;
+    let all_mask = SlotBitSet::full(n);
+    let mut adj = FlatAdj::new(n, nwords);
+    let mut active = SlotBitSet::new(nwords);
 
-    let raw_bit = |s: u32| -> u64 {
-        if s & RAW != 0 {
-            1u64 << (s & !RAW_MASK)
-        } else {
-            0
-        }
-    };
-    let atom_bit = |a: &Atom| -> u64 {
-        match a {
-            Atom::Slot(s) => raw_bit(*s),
-            _ => 0,
-        }
-    };
-    let interfere = |adj: &mut [u64; 64], def: usize, live: u64| {
-        let m = live & !(1u64 << def);
-        adj[def] |= m;
-        let mut rem = m;
-        while rem != 0 {
-            let j = rem.trailing_zeros() as usize;
-            adj[j] |= 1u64 << def;
-            rem &= rem - 1;
+    let mark_atom = |a: &Atom, out: &mut SlotBitSet, active: &mut SlotBitSet| {
+        if let Atom::Slot(s) = a {
+            if *s & RAW != 0 {
+                let idx = (*s & !RAW_MASK) as usize;
+                out.set(idx);
+                active.set(idx);
+            }
         }
     };
 
     fn liveness(
         e: &SExpr,
-        live_after: u64,
-        all_mask: u64,
-        joins: &mut HashMap<u32, u64>,
-        adj: &mut [u64; 64],
-        active: &mut u64,
-        atom_bit: &impl Fn(&Atom) -> u64,
-        interfere: &impl Fn(&mut [u64; 64], usize, u64),
-    ) -> u64 {
+        live_after: &SlotBitSet,
+        nwords: usize,
+        all_mask: &SlotBitSet,
+        joins: &mut HashMap<u32, SlotBitSet>,
+        adj: &mut FlatAdj,
+        active: &mut SlotBitSet,
+        mark_atom: &impl Fn(&Atom, &mut SlotBitSet, &mut SlotBitSet),
+    ) -> SlotBitSet {
         match e {
             SExpr::Atom(a) => {
-                let u = atom_bit(a);
-                *active |= u;
-                live_after | u
+                let mut out = live_after.clone();
+                mark_atom(a, &mut out, active);
+                out
             }
             SExpr::App(f, args) => {
-                let u = args.iter().fold(atom_bit(f), |m, a| m | atom_bit(a));
-                *active |= u;
-                live_after | u
+                let mut out = live_after.clone();
+                mark_atom(f, &mut out, active);
+                for a in args {
+                    mark_atom(a, &mut out, active);
+                }
+                out
             }
-            SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::SumRet(_, args) | SExpr::Prim(_, args) => {
-                let u = args.iter().fold(0u64, |m, a| m | atom_bit(a));
-                *active |= u;
-                live_after | u
+            SExpr::CallWorker(_, args)
+            | SExpr::Con(_, args)
+            | SExpr::SumRet(_, args)
+            | SExpr::Prim(_, args) => {
+                let mut out = live_after.clone();
+                for a in args {
+                    mark_atom(a, &mut out, active);
+                }
+                out
             }
             SExpr::Let(binds, body) => {
-                let body_in = liveness(body, live_after, all_mask, joins, adj, active, atom_bit, interfere);
-                let mut u = 0u64;
+                let mut body_in = liveness(body, live_after, nwords, all_mask, joins, adj, active, mark_atom);
                 for (_, b) in binds {
                     match b {
-                        SBind::BoxRaw(r) => u |= 1u64 << (*r & !RAW_MASK),
+                        SBind::BoxRaw(r) => {
+                            let idx = (*r & !RAW_MASK) as usize;
+                            body_in.set(idx);
+                            active.set(idx);
+                        }
                         _ => {
                             for a in b.atoms() {
-                                u |= atom_bit(a);
+                                mark_atom(a, &mut body_in, active);
                             }
                         }
                     }
                 }
-                *active |= u;
-                body_in | u
+                body_in
             }
             SExpr::Case(scrut, bslot, alts) => {
-                let mut alts_in = 0u64;
+                let mut alts_in = SlotBitSet::new(nwords);
                 for a in alts {
                     let (con_slots, b) = match a {
                         SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => (slots.as_slice(), b),
                         SAlt::Lit(_, b) | SAlt::Default(b) => (&[][..], b),
                     };
-                    let mut branch_in = liveness(b, live_after, all_mask, joins, adj, active, atom_bit, interfere);
-                    let mut con_def_mask = 0u64;
+                    let mut branch_in = liveness(b, live_after, nwords, all_mask, joins, adj, active, mark_atom);
+                    let mut con_def = SlotBitSet::new(nwords);
                     for &s in con_slots {
                         if s & RAW != 0 {
                             let d = (s & !RAW_MASK) as usize;
-                            con_def_mask |= 1u64 << d;
-                            *active |= 1u64 << d;
+                            con_def.set(d);
+                            active.set(d);
                         }
                     }
-                    for &s in con_slots {
-                        if s & RAW != 0 {
-                            let d = (s & !RAW_MASK) as usize;
-                            interfere(adj, d, branch_in | con_def_mask);
-                        }
+                    if !con_def.is_empty() {
+                        let mut live_at_con = branch_in.clone();
+                        live_at_con.or_assign(&con_def);
+                        con_def.for_each(|d| adj.interfere(d, &live_at_con));
+                        branch_in.and_not_assign(&con_def);
                     }
-                    branch_in &= !con_def_mask;
-                    alts_in |= branch_in;
+                    alts_in.or_assign(&branch_in);
                 }
                 if *bslot & RAW != 0 {
                     let d = (*bslot & !RAW_MASK) as usize;
-                    *active |= 1u64 << d;
-                    interfere(adj, d, alts_in);
-                    alts_in &= !(1u64 << d);
+                    active.set(d);
+                    adj.interfere(d, &alts_in);
+                    alts_in.clear(d);
                 }
-                liveness(scrut, alts_in, all_mask, joins, adj, active, atom_bit, interfere)
+                liveness(scrut, &alts_in, nwords, all_mask, joins, adj, active, mark_atom)
             }
             SExpr::Closure(cl) => {
-                let u = cl.captures.iter().fold(0u64, |m, a| m | atom_bit(a));
-                *active |= u;
-                live_after | u
+                let mut out = live_after.clone();
+                for a in &cl.captures {
+                    mark_atom(a, &mut out, active);
+                }
+                out
             }
-            SExpr::Fail(_) => live_after,
+            SExpr::Fail(_) => live_after.clone(),
             SExpr::Join(id, _, code, body) => {
-                let code_in = liveness(code, live_after, all_mask, joins, adj, active, atom_bit, interfere);
+                let code_in = liveness(code, live_after, nwords, all_mask, joins, adj, active, mark_atom);
                 joins.insert(*id, code_in);
-                liveness(body, live_after, all_mask, joins, adj, active, atom_bit, interfere)
+                liveness(body, live_after, nwords, all_mask, joins, adj, active, mark_atom)
             }
             SExpr::Jump(id, args) => {
-                let u = args.iter().fold(0u64, |m, a| m | atom_bit(a));
-                *active |= u;
-                let j = joins.get(id).copied().unwrap_or(all_mask);
-                j | u
-            }
-        }
-    }
-
-    let mut joins = HashMap::default();
-    let body_in = liveness(&c.body, 0, all_mask, &mut joins, &mut adj, &mut active, &atom_bit, &interfere);
-    let mut raw_entry_mask = 0u64;
-    for &(_, r) in c.raw_args.iter().chain(c.raw_free.iter()) {
-        let d = (r & !RAW_MASK) as usize;
-        raw_entry_mask |= 1u64 << d;
-        active |= 1u64 << d;
-    }
-    for &(_, r) in c.raw_args.iter().chain(c.raw_free.iter()) {
-        let d = (r & !RAW_MASK) as usize;
-        interfere(&mut adj, d, body_in | raw_entry_mask);
-    }
-
-    let mut color = [u32::MAX; 64];
-    let mut max_color = 0u32;
-    let mut colored_any = false;
-    // Keep raw_args and raw_free in their original 0.. order when possible.
-    for &(_, r) in c.raw_args.iter().chain(c.raw_free.iter()) {
-        let i = (r & !RAW_MASK) as usize;
-        if color[i] == u32::MAX {
-            let mut used = 0u64;
-            let mut nb = adj[i];
-            while nb != 0 {
-                let j = nb.trailing_zeros() as usize;
-                if color[j] != u32::MAX {
-                    used |= 1u64 << color[j];
+                let mut out = joins.get(id).cloned().unwrap_or_else(|| all_mask.clone());
+                for a in args {
+                    mark_atom(a, &mut out, active);
                 }
-                nb &= nb - 1;
+                out
             }
-            let col = (!used).trailing_zeros();
-            color[i] = col;
-            max_color = max_color.max(col);
-            colored_any = true;
         }
-    }
-    for i in 0..n {
-        if (active & (1u64 << i)) == 0 || color[i] != u32::MAX {
-            continue;
-        }
-        let mut used = 0u64;
-        let mut nb = adj[i];
-        while nb != 0 {
-            let j = nb.trailing_zeros() as usize;
-            if color[j] != u32::MAX {
-                used |= 1u64 << color[j];
-            }
-            nb &= nb - 1;
-        }
-        let col = (!used).trailing_zeros();
-        color[i] = col;
-        max_color = max_color.max(col);
-        colored_any = true;
     }
 
+    let empty = SlotBitSet::new(nwords);
+    let mut joins = HashMap::default();
+    let body_in = liveness(&c.body, &empty, nwords, &all_mask, &mut joins, &mut adj, &mut active, &mark_atom);
+    let mut raw_entry = SlotBitSet::new(nwords);
+    let mut priority = Vec::with_capacity(c.raw_args.len() + c.raw_free.len());
+    for &(_, r) in c.raw_args.iter().chain(c.raw_free.iter()) {
+        let d = (r & !RAW_MASK) as usize;
+        raw_entry.set(d);
+        active.set(d);
+        priority.push(d);
+    }
+    if !raw_entry.is_empty() {
+        let mut live_at_entry = body_in;
+        live_at_entry.or_assign(&raw_entry);
+        raw_entry.for_each(|d| adj.interfere(d, &live_at_entry));
+    }
+
+    let (color, max_color, colored_any) = greedy_color(n, nwords, &active, &adj, &priority);
     let new_nraw = if colored_any { max_color + 1 } else { 0 };
     if new_nraw >= c.nraw {
         return;
@@ -8499,6 +8866,221 @@ fn compact_raw_slots(c: &mut SClosure) {
     c.nraw = new_nraw;
 }
 
+/// Compacts local boxed pointer slot indices (`base..c.nslots`, where `base = c.arity + 1`) via
+/// backward liveness + interference-graph greedy coloring so dead sequential `Let`/`Case`/`Join`
+/// temporaries share stack slots, keeping frames small and avoiding large prologue zero-loops.
+fn compact_ptr_slots(c: &mut SClosure) {
+    let base = c.arity + 1;
+    let n = c.nslots.saturating_sub(base) as usize;
+    if n <= 1 || n > COMPACT_SLOTS_MAX {
+        return;
+    }
+    let nslots = c.nslots;
+    let nwords = (n + 63) / 64;
+    let all_mask = SlotBitSet::full(n);
+    let mut adj = FlatAdj::new(n, nwords);
+    let mut active = SlotBitSet::new(nwords);
+
+    let local_idx = |s: u32| -> Option<usize> {
+        if s != UNUSED_SLOT && s & RAW == 0 && s >= base && s < nslots {
+            Some((s - base) as usize)
+        } else {
+            None
+        }
+    };
+    let mark_atom = |a: &Atom, out: &mut SlotBitSet, active: &mut SlotBitSet| {
+        if let Atom::Slot(s) = a {
+            if let Some(idx) = local_idx(*s) {
+                out.set(idx);
+                active.set(idx);
+            }
+        }
+    };
+
+    fn liveness(
+        e: &SExpr,
+        live_after: &SlotBitSet,
+        nwords: usize,
+        all_mask: &SlotBitSet,
+        joins: &mut HashMap<u32, (SlotBitSet, SlotBitSet, Vec<usize>)>,
+        adj: &mut FlatAdj,
+        active: &mut SlotBitSet,
+        local_idx: &impl Fn(u32) -> Option<usize>,
+        mark_atom: &impl Fn(&Atom, &mut SlotBitSet, &mut SlotBitSet),
+    ) -> SlotBitSet {
+        match e {
+            SExpr::Atom(a) => {
+                let mut out = live_after.clone();
+                mark_atom(a, &mut out, active);
+                out
+            }
+            SExpr::App(f, args) => {
+                let mut out = live_after.clone();
+                mark_atom(f, &mut out, active);
+                for a in args {
+                    mark_atom(a, &mut out, active);
+                }
+                out
+            }
+            SExpr::CallWorker(_, args)
+            | SExpr::Con(_, args)
+            | SExpr::SumRet(_, args)
+            | SExpr::Prim(_, args) => {
+                let mut out = live_after.clone();
+                for a in args {
+                    mark_atom(a, &mut out, active);
+                }
+                out
+            }
+            SExpr::Let(binds, body) => {
+                let mut body_in = liveness(body, live_after, nwords, all_mask, joins, adj, active, local_idx, mark_atom);
+                let mut def_set = SlotBitSet::new(nwords);
+                let mut rhs_uses = SlotBitSet::new(nwords);
+                for (s, b) in binds {
+                    if let Some(d) = local_idx(*s) {
+                        def_set.set(d);
+                        active.set(d);
+                    }
+                    for a in b.atoms() {
+                        mark_atom(a, &mut rhs_uses, active);
+                    }
+                }
+                // Codegen writes all LHS pointers before reading any RHS atoms (to support letrec),
+                // so every LHS must interfere with `body_in`, all `rhs_uses`, and all sibling LHSes.
+                if !def_set.is_empty() {
+                    let mut live_at_def = body_in.clone();
+                    live_at_def.or_assign(&rhs_uses);
+                    live_at_def.or_assign(&def_set);
+                    def_set.for_each(|d| adj.interfere(d, &live_at_def));
+                    body_in.or_assign(&rhs_uses);
+                    body_in.and_not_assign(&def_set);
+                } else {
+                    body_in.or_assign(&rhs_uses);
+                }
+                body_in
+            }
+            SExpr::Case(scrut, bslot, alts) => {
+                let mut alts_in = SlotBitSet::new(nwords);
+                for a in alts {
+                    let (con_slots, b) = match a {
+                        SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => (slots.as_slice(), b),
+                        SAlt::Lit(_, b) | SAlt::Default(b) => (&[][..], b),
+                    };
+                    let mut branch_in = liveness(b, live_after, nwords, all_mask, joins, adj, active, local_idx, mark_atom);
+                    let mut con_def = SlotBitSet::new(nwords);
+                    for &s in con_slots {
+                        if let Some(d) = local_idx(s) {
+                            con_def.set(d);
+                            active.set(d);
+                        }
+                    }
+                    if !con_def.is_empty() {
+                        let mut live_at_con = branch_in.clone();
+                        live_at_con.or_assign(&con_def);
+                        con_def.for_each(|d| adj.interfere(d, &live_at_con));
+                        branch_in.and_not_assign(&con_def);
+                    }
+                    alts_in.or_assign(&branch_in);
+                }
+                if let Some(d) = local_idx(*bslot) {
+                    active.set(d);
+                    adj.interfere(d, &alts_in);
+                    alts_in.clear(d);
+                }
+                liveness(scrut, &alts_in, nwords, all_mask, joins, adj, active, local_idx, mark_atom)
+            }
+            SExpr::Closure(cl) => {
+                let mut out = live_after.clone();
+                for a in &cl.captures {
+                    mark_atom(a, &mut out, active);
+                }
+                out
+            }
+            SExpr::Fail(_) => live_after.clone(),
+            SExpr::Join(id, params, code, body) => {
+                let mut code_in = liveness(code, live_after, nwords, all_mask, joins, adj, active, local_idx, mark_atom);
+                let mut param_set = SlotBitSet::new(nwords);
+                let mut param_indices = Vec::new();
+                for &p in params {
+                    if let Some(d) = local_idx(p) {
+                        param_set.set(d);
+                        active.set(d);
+                        param_indices.push(d);
+                    }
+                }
+                if !param_set.is_empty() {
+                    let mut live_at_param = code_in.clone();
+                    live_at_param.or_assign(&param_set);
+                    param_set.for_each(|d| adj.interfere(d, &live_at_param));
+                    code_in.and_not_assign(&param_set);
+                }
+                joins.insert(*id, (code_in, param_set, param_indices));
+                liveness(body, live_after, nwords, all_mask, joins, adj, active, local_idx, mark_atom)
+            }
+            SExpr::Jump(id, args) => {
+                let mut u = SlotBitSet::new(nwords);
+                for a in args {
+                    mark_atom(a, &mut u, active);
+                }
+                if let Some((j_live, j_param_set, j_params)) = joins.get(id) {
+                    // `SExpr::Jump` copies `args` into `params` sequentially, so every join param
+                    // must interfere with all jump args, all slots live into `code`, and each other.
+                    if !j_params.is_empty() {
+                        let mut live_at_jump = u.clone();
+                        live_at_jump.or_assign(j_live);
+                        live_at_jump.or_assign(j_param_set);
+                        for &d in j_params {
+                            adj.interfere(d, &live_at_jump);
+                        }
+                    }
+                    u.or_assign(j_live);
+                    u
+                } else {
+                    let mut out = all_mask.clone();
+                    out.or_assign(&u);
+                    out
+                }
+            }
+        }
+    }
+
+    let empty = SlotBitSet::new(nwords);
+    let mut joins = HashMap::default();
+    let _ = liveness(
+        &c.body,
+        &empty,
+        nwords,
+        &all_mask,
+        &mut joins,
+        &mut adj,
+        &mut active,
+        &local_idx,
+        &mark_atom,
+    );
+
+    let (color, max_color, colored_any) = greedy_color(n, nwords, &active, &adj, &[]);
+    let new_nslots = base + if colored_any { max_color + 1 } else { 0 };
+    if new_nslots >= c.nslots {
+        return;
+    }
+
+    let remap = |s: &mut u32| {
+        if let Some(idx) = local_idx(*s) {
+            let col = color[idx];
+            debug_assert!(col != u32::MAX, "internal: uncolored ptr slot {}", *s);
+            *s = base + col;
+        }
+    };
+    let remap_atom = |a: &mut Atom| {
+        if let Atom::Slot(s) = a {
+            remap(s);
+        }
+    };
+
+    rewrite_expr(&mut c.body, &remap, &remap_atom);
+    c.nslots = new_nslots;
+}
+
 fn rewrite_expr(e: &mut SExpr, remap: &impl Fn(&mut u32), remap_atom: &impl Fn(&mut Atom)) {
     match e {
         SExpr::Atom(a) => remap_atom(a),
@@ -8514,7 +9096,8 @@ fn rewrite_expr(e: &mut SExpr, remap: &impl Fn(&mut u32), remap_atom: &impl Fn(&
             args.iter_mut().for_each(remap_atom);
         }
         SExpr::Let(binds, body) => {
-            for (_, b) in binds {
+            for (s, b) in binds {
+                remap(s);
                 match b {
                     SBind::Closure(cl) => cl.captures.iter_mut().for_each(remap_atom),
                     SBind::Con(_, args) => args.iter_mut().for_each(remap_atom),
@@ -8540,7 +9123,10 @@ fn rewrite_expr(e: &mut SExpr, remap: &impl Fn(&mut u32), remap_atom: &impl Fn(&
         }
         SExpr::Closure(cl) => cl.captures.iter_mut().for_each(remap_atom),
         SExpr::Fail(_) => {}
-        SExpr::Join(_, _, code, body) => {
+        SExpr::Join(_, params, code, body) => {
+            for p in params {
+                remap(p);
+            }
             rewrite_expr(code, remap, remap_atom);
             rewrite_expr(body, remap, remap_atom);
         }
@@ -11964,6 +12550,7 @@ mod raw_slot_tests {
             monomorphic_ret: ["Test.eval".to_string()].into_iter().collect(),
             strict_cons: HashMap::default(),
             con_tags: HashMap::default(),
+            con_groups: Vec::new(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, raw) = prog.globals[0].worker.as_ref().expect("Test.eval should get PairRet worker");
@@ -12054,6 +12641,7 @@ mod raw_slot_tests {
             monomorphic_ret: crate::fx::FxHashSet::default(),
             strict_cons: [("Test.P".to_string(), vec![true, true])].into_iter().collect(),
             con_tags: HashMap::default(),
+            con_groups: Vec::new(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, _raw) = prog.globals[0].worker.as_ref().expect("Test.go should get raw Double TupleRet worker");
@@ -12111,6 +12699,7 @@ mod raw_slot_tests {
             monomorphic_ret: crate::fx::FxHashSet::default(),
             strict_cons: [("Test.Iter".to_string(), vec![true, true])].into_iter().collect(),
             con_tags: HashMap::default(),
+            con_groups: Vec::new(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, _) = prog.globals[0].worker.as_ref().expect("Test.iter should get TupleRet worker");
@@ -12181,6 +12770,7 @@ mod raw_slot_tests {
             monomorphic_ret: ["Test.step".to_string()].into_iter().collect(),
             strict_cons: HashMap::default(),
             con_tags: HashMap::default(),
+            con_groups: Vec::new(),
         };
         let prog = Lowering::program(&binds, &numeric);
         let (worker, _) = prog.globals[0].worker.as_ref().expect("Test.step should get 3-field TupleRet worker");
@@ -12235,6 +12825,7 @@ mod raw_slot_tests {
             monomorphic_ret: crate::fx::FxHashSet::default(),
             strict_cons: [("Test.Iter".to_string(), vec![true, true])].into_iter().collect(),
             con_tags: HashMap::default(),
+            con_groups: Vec::new(),
         };
         let prog = Lowering::program(&binds, &numeric);
         fn has_con(e: &SExpr, target: &str) -> bool {
@@ -14068,6 +14659,230 @@ mod raw_slot_tests {
         assert_eq!(l1.get_free(68), ThunkUse::Many);
         l1.clear_slot(95);
         assert_eq!(l1.get_slot(95), ThunkUse::Zero);
+    }
+
+    #[test]
+    fn case_branch_overlay_keeps_200_alt_case_under_16_slots() {
+        let mut alts = Vec::with_capacity(200);
+        for i in 0..200 {
+            let body = Core::Let(
+                vec![
+                    (format!("t1_{i}"), Core::Con("Test.Pair".into(), vec![var("a"), var("b")])),
+                    (format!("t2_{i}"), Core::Con("Test.Pair".into(), vec![var(&format!("t1_{i}")), var("a")])),
+                ],
+                Box::new(Core::App(Box::new(var("Test.k")), Box::new(var(&format!("t2_{i}"))))),
+            );
+            alts.push(Alt::Con(format!("Test.C{i}"), vec!["a".into(), "b".into()], body));
+        }
+        let f = Core::Lam("x".into(), Box::new(Core::Case(Box::new(var("x")), "xb".into(), alts)));
+        let binds = vec![
+            TopBind { name: "Test.f".into(), body: f },
+            TopBind { name: "Test.k".into(), body: Core::Var("Test.k".into()) },
+        ];
+        let prog = Lowering::program(&binds, &NumericParams::default());
+        let c = &prog.globals[0].closure;
+        assert!(
+            c.nslots < 16,
+            "200-alt Core::Case should overlay branch slots (< 16), got nslots={}",
+            c.nslots
+        );
+    }
+
+    #[test]
+    fn matcher_join_chain_200_rows_drops_unit_params_and_overlays_slots() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                // Exact `matcher.rs` shape (`primOpTag` / large pattern matches):
+                //   let k_0 = \u_0 -> (let k_1 = \u_1 -> ... in case x of C_1 -> rhs_1; _ -> k_1 ())
+                //   in case x of C_0 -> rhs_0; _ -> k_0 ()
+                let mut cur = Core::Lit(Lit::Int(999));
+                for i in (0..200).rev() {
+                    let k_name = format!("k_{i}");
+                    let rhs = Core::Let(
+                        vec![(format!("box_{i}"), Core::Con("Test.Box".into(), vec![var("a")]))],
+                        Box::new(Core::App(Box::new(var("Test.k")), Box::new(var(&format!("box_{i}"))))),
+                    );
+                    let jump_call = Core::App(
+                        Box::new(var(&k_name)),
+                        Box::new(Core::Con("Builtin.()".into(), vec![])),
+                    );
+                    let branch = Core::Case(
+                        Box::new(var("x")),
+                        format!("cb_{i}"),
+                        vec![
+                            Alt::Con(format!("Test.C{i}"), vec!["a".into()], rhs),
+                            Alt::Default(jump_call),
+                        ],
+                    );
+                    cur = Core::Let(
+                        vec![(k_name, Core::Lam(format!("u_{i}"), Box::new(cur)))],
+                        Box::new(branch),
+                    );
+                }
+                let binds = vec![
+                    TopBind { name: "Test.primOpTag".into(), body: Core::Lam("x".into(), Box::new(cur)) },
+                    TopBind { name: "Test.k".into(), body: Core::Var("Test.k".into()) },
+                ];
+                let prog = Lowering::program(&binds, &NumericParams::default());
+                let c = &prog.globals[0].closure;
+                assert!(
+                    c.nslots < 16,
+                    "200-row matcher join chain must stay under 16 slots, got nslots={}",
+                    c.nslots
+                );
+                assert_eq!(c.nraw, 0);
+                fn assert_zero_arg_jumps(e: &SExpr) {
+                    match e {
+                        SExpr::Jump(_, args) => assert!(args.is_empty(), "unused () join arg should be dropped"),
+                        SExpr::Join(_, params, code, body) => {
+                            assert!(params.is_empty(), "unused join param should be dropped");
+                            assert_zero_arg_jumps(code);
+                            assert_zero_arg_jumps(body);
+                        }
+                        SExpr::Case(s, _, alts) => {
+                            assert_zero_arg_jumps(s);
+                            for a in alts {
+                                match a {
+                                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                                        assert_zero_arg_jumps(b);
+                                    }
+                                }
+                            }
+                        }
+                        SExpr::Let(_, b) => assert_zero_arg_jumps(b),
+                        _ => {}
+                    }
+                }
+                assert_zero_arg_jumps(&c.body);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn compact_ptr_slots_shrinks_sequential_100_step_case_chain() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                // Sequential monadic chain: case (k x0) of x1 -> case (k x1) of x2 -> ... -> x100
+                let mut cur = var("x100");
+                for i in (0..100).rev() {
+                    let prev = format!("x{i}");
+                    let next = format!("x{}", i + 1);
+                    cur = Core::Case(
+                        Box::new(Core::App(Box::new(var("Test.k")), Box::new(var(&prev)))),
+                        next,
+                        vec![Alt::Default(cur)],
+                    );
+                }
+                let binds = vec![
+                    TopBind { name: "Test.chain".into(), body: Core::Lam("x0".into(), Box::new(cur)) },
+                    TopBind { name: "Test.k".into(), body: Core::Var("Test.k".into()) },
+                ];
+                let prog = Lowering::program(&binds, &NumericParams::default());
+                let c = &prog.globals[0].closure;
+                assert!(
+                    c.nslots < 16,
+                    "100-step sequential Case chain should compact to < 16 slots, got nslots={}",
+                    c.nslots
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn compact_ptr_slots_preserves_multi_param_jump_non_aliasing() {
+        // Join point j(p1, p2) = k p1 p2 called with j a b where a, b are live locals:
+        // p1 and p2 must not alias each other or a, b (Jump copies sequentially).
+        let j_rhs = Core::Lam(
+            "p1".into(),
+            Box::new(Core::Lam(
+                "p2".into(),
+                Box::new(Core::App(
+                    Box::new(Core::App(Box::new(var("Test.k")), Box::new(var("p1")))),
+                    Box::new(var("p2")),
+                )),
+            )),
+        );
+        let jump_ab = Core::App(
+            Box::new(Core::App(Box::new(var("j")), Box::new(var("a")))),
+            Box::new(var("b")),
+        );
+        let jump_ba = Core::App(
+            Box::new(Core::App(Box::new(var("j")), Box::new(var("b")))),
+            Box::new(var("a")),
+        );
+        let body = Core::Case(
+            Box::new(Core::App(Box::new(var("Test.k")), Box::new(var("x")))),
+            "a".into(),
+            vec![Alt::Default(Core::Case(
+                Box::new(Core::App(Box::new(var("Test.k")), Box::new(var("y")))),
+                "b".into(),
+                vec![Alt::Default(Core::Case(
+                    Box::new(var("x")),
+                    "c".into(),
+                    vec![
+                        Alt::Con("GHC.Types.True".into(), vec![], jump_ab),
+                        Alt::Default(jump_ba),
+                    ],
+                ))],
+            ))],
+        );
+        let binds = vec![
+            TopBind {
+                name: "Test.f".into(),
+                body: Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Lam(
+                        "y".into(),
+                        Box::new(Core::Let(vec![("j".into(), j_rhs)], Box::new(body))),
+                    )),
+                ),
+            },
+            TopBind { name: "Test.k".into(), body: Core::Var("Test.k".into()) },
+        ];
+        let prog = Lowering::program(&binds, &NumericParams::default());
+        let c = &prog.globals[0].closure;
+        let SExpr::Join(_, params, _, body) = &c.body else {
+            panic!("expected Join, got {:?}", c.body);
+        };
+        assert_eq!(params.len(), 2);
+        assert_ne!(params[0], params[1]);
+        fn check_jumps(e: &SExpr, params: &[u32]) {
+            match e {
+                SExpr::Jump(_, args) => {
+                    for a in args {
+                        if let Atom::Slot(s) = a {
+                            assert!(
+                                !params.contains(s),
+                                "Jump arg slot {s} must not alias join params {params:?}"
+                            );
+                        }
+                    }
+                }
+                SExpr::Case(s, _, alts) => {
+                    check_jumps(s, params);
+                    for a in alts {
+                        match a {
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                                check_jumps(b, params);
+                            }
+                        }
+                    }
+                }
+                SExpr::Let(_, b) => check_jumps(b, params),
+                SExpr::Join(_, _, c, b) => {
+                    check_jumps(c, params);
+                    check_jumps(b, params);
+                }
+                _ => {}
+            }
+        }
+        check_jumps(body, params);
     }
 }
 
