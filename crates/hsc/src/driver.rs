@@ -261,6 +261,7 @@ fn module_cache_own_hash(
     module: &str,
     path: &Path,
     flags: &[String],
+    driver_flags: &[String],
     src: &str,
     boot_src: &str,
     boot: bool,
@@ -291,6 +292,22 @@ fn module_cache_own_hash(
         .filter(|f| !is_non_semantic_cache_flag(f))
         .collect();
     kept_flags.dedup();
+    // Reexport rules (`-hsc-reexport=Alias=Real=Dir`) can rewrite an import to a plain module
+    // name in `entry.deps`. Hash any rule whose alias name appears in the module's source (from
+    // either the build's `driver_flags` or the module's `flags`), so changing or removing an
+    // active reexport invalidates the cache while unrelated reexports never cause misses.
+    let mut active_reexports: Vec<&str> = driver_flags
+        .iter()
+        .chain(flags.iter())
+        .map(String::as_str)
+        .filter(|f| {
+            f.strip_prefix(REEXPORT_FLAG)
+                .and_then(|r| r.split_once('='))
+                .is_some_and(|(alias, _)| src.contains(alias) || boot_src.contains(alias))
+        })
+        .collect();
+    active_reexports.sort_unstable();
+    active_reexports.dedup();
     let splices_hash = if boot {
         String::new()
     } else {
@@ -317,6 +334,13 @@ fn module_cache_own_hash(
             crate::interp::md5::update(&mut ctx, b"\x01");
         }
         crate::interp::md5::update(&mut ctx, f.as_bytes());
+    }
+    crate::interp::md5::update(&mut ctx, b"\0");
+    for (idx, r) in active_reexports.iter().enumerate() {
+        if idx > 0 {
+            crate::interp::md5::update(&mut ctx, b"\x01");
+        }
+        crate::interp::md5::update(&mut ctx, r.as_bytes());
     }
     crate::interp::md5::update(&mut ctx, b"\0");
     crate::interp::md5::update(&mut ctx, splices_hash.as_bytes());
@@ -1063,7 +1087,8 @@ impl Driver {
         self.checker.boot = false;
         result?;
         let inst_key = self.instance_key(module);
-        let own_hash = module_cache_own_hash(module, &path, &flags, &src, "", true, Some(&inst_key));
+        let own_hash =
+            module_cache_own_hash(module, &path, &flags, &self.flags, &src, "", true, Some(&inst_key));
         if let Some(deps) = dep_keys {
             self.keys.insert(format!("{{boot}}{module}"), cache_key(&own_hash, &deps));
             self.boot_deps.insert(module.to_string(), dep_names);
@@ -1204,7 +1229,8 @@ impl Driver {
                 pre
             }
         } else { String::new() };
-        let own_hash = module_cache_own_hash(module, &path, &flags, &src, &boot_src, false, None);
+        let own_hash =
+            module_cache_own_hash(module, &path, &flags, &self.flags, &src, &boot_src, false, None);
         let cache_file = crate::cache::dir().map(|d| d.join(format!("{own_hash}.bin")));
         if let Some(cf) = &cache_file {
             let t_cache = std::time::Instant::now();
@@ -1219,7 +1245,7 @@ impl Driver {
                 eprintln!("cache: {module}: entry {} does not decode or lacks content-addressed .core", cf.display());
             }
             if let Some((entry, core_file)) = loaded_entry {
-                if self.use_cached(module, entry, Some(core_file), &own_hash, &path, home) {
+                if self.use_cached(module, entry, Some(core_file), &own_hash, &path, home, pkg_dir.as_deref()) {
                     return Ok(());
                 }
             }
@@ -1568,9 +1594,49 @@ impl Driver {
         own_hash: &str,
         path: &Path,
         home: bool,
+        pkg_dir: Option<&Path>,
     ) -> bool {
         if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
             eprintln!("cache: {module} needs {:?}", entry.deps.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>());
+        }
+        // Validate that `resolve_own_package_imports` would not redirect any cached dependency
+        // to a different package directory (e.g. when `-hsc-pkgdep=` changes between builds).
+        let own_pkg_dir = pkg_dir.map(PathBuf::from).or_else(|| {
+            self.pkg_dirs
+                .iter()
+                .filter(|d| path.starts_with(d))
+                .max_by_key(|d| d.as_os_str().len())
+                .cloned()
+        });
+        if let Some(dir) = own_pkg_dir {
+            for (dep, _) in &entry.deps {
+                let dep_name = dep.strip_prefix("{boot}").unwrap_or(dep.as_str());
+                if dep_name == module || dep_name.contains("_pkg_") || self.renamed.contains_key(dep_name) {
+                    continue;
+                }
+                let stem = dep_name.replace('.', "/");
+                let found = self.find_module(dep_name);
+                let expected = self
+                    .find_in_package_dir(&dir, &stem)
+                    .or_else(|| {
+                        self.pkg_deps.get(&dir).and_then(|deps| {
+                            deps.iter().find_map(|d| self.find_in_package_dir(d, &stem))
+                        })
+                    })
+                    .or_else(|| {
+                        found.as_ref().is_some_and(|f| f.home).then(|| {
+                            self.pkg_dirs.iter().find_map(|d| self.find_in_package_dir(d, &stem))
+                        }).flatten()
+                    });
+                if let Some(own) = expected {
+                    if found.map(|f| f.path) != Some(own.path) {
+                        if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
+                            eprintln!("cache: {module} not used: pkgdep redirects {dep_name}");
+                        }
+                        return false;
+                    }
+                }
+            }
         }
         self.loading.push(module.to_string());
         for (dep, _) in &entry.deps {
@@ -2810,15 +2876,19 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
                 let _t_simp = timing::scope("opt: simplify");
                 if let Some(cache_dir) = crate::cache::core_opt_dir() {
                     let key = crate::cache::core_opt_key("O0-pkgs", &packages, &[]);
-                    if let Some((cached, next_fresh)) = crate::cache::load_core_opt(&cache_dir, &key) {
+                    if let Some((cached, _start_fresh, next_fresh)) =
+                        crate::cache::load_core_opt(&cache_dir, &key)
+                    {
                         crate::core::simplify::advance_fresh(next_fresh);
                         packages = cached;
                     } else {
+                        let start_fresh = crate::core::simplify::fresh_counter();
                         crate::core::simplify::simplify(&mut packages);
                         crate::cache::save_core_opt(
                             &cache_dir,
                             &key,
                             &packages,
+                            start_fresh,
                             crate::core::simplify::fresh_counter(),
                         );
                     }
@@ -3311,7 +3381,7 @@ mod cache_tests {
             warnings: Vec::new(),
             core_hash: String::new(),
         };
-        assert!(!d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true));
+        assert!(!d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true, None));
         assert!(!d.loaded.contains("A"));
         let entry = crate::cache::EntryMeta {
             boot_key: d.boot_key("A"),
@@ -3322,7 +3392,7 @@ mod cache_tests {
             warnings: Vec::new(),
             core_hash: String::new(),
         };
-        assert!(d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true));
+        assert!(d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true, None));
     }
 
     #[test]
@@ -4575,18 +4645,33 @@ mod tests {
         .collect();
 
         let h_compile =
-            module_cache_own_hash("Foo", real_path, &compile_flags, src, "", false, None);
-        let h_link = module_cache_own_hash("Foo", iface_path, &link_flags, src, "", false, None);
+            module_cache_own_hash("Foo", real_path, &compile_flags, &[], src, "", false, None);
+        let h_link =
+            module_cache_own_hash("Foo", iface_path, &link_flags, &[], src, "", false, None);
         assert_eq!(
             h_compile, h_link,
             "--make -c and --make -o (.hi interface) must share the same module cache key"
         );
 
+        // Active `-hsc-reexport=Alias=Real=Dir` matching a name in source MUST invalidate the key,
+        // while an unrelated reexport does not break `--make -c` vs `--make -o` sharing.
+        let src_reexp = "module Main where\nimport Bar (val)\nmain = print val\n";
+        let reexp_a = vec!["-hsc-reexport=Bar=RealA=/pkg/a".to_string()];
+        let reexp_b = vec!["-hsc-reexport=Bar=RealB=/pkg/b".to_string()];
+        let h_re_none =
+            module_cache_own_hash("Main", real_path, &[], &[], src_reexp, "", false, None);
+        let h_re_a =
+            module_cache_own_hash("Main", real_path, &[], &reexp_a, src_reexp, "", false, None);
+        let h_re_b =
+            module_cache_own_hash("Main", real_path, &[], &reexp_b, src_reexp, "", false, None);
+        assert_ne!(h_re_none, h_re_a, "adding an active reexport must invalidate module cache key");
+        assert_ne!(h_re_a, h_re_b, "changing an active reexport target must invalidate module cache key");
+
         // Boot modules normalize `-hsc-source-name` to `.hs-boot` too.
         let h_boot_compile =
-            module_cache_own_hash("Foo", real_boot, &compile_flags, src, "", true, None);
+            module_cache_own_hash("Foo", real_boot, &compile_flags, &[], src, "", true, None);
         let h_boot_link =
-            module_cache_own_hash("Foo", iface_boot, &link_flags, src, "", true, None);
+            module_cache_own_hash("Foo", iface_boot, &link_flags, &[], src, "", true, None);
         assert_eq!(
             h_boot_compile, h_boot_link,
             "--make -c and --make -o must share the same boot module cache key"
@@ -4598,7 +4683,7 @@ mod tests {
         strict_flags.push("-XStrict".into());
         assert_ne!(
             h_link,
-            module_cache_own_hash("Foo", iface_path, &strict_flags, src, "", false, None),
+            module_cache_own_hash("Foo", iface_path, &strict_flags, &[], src, "", false, None),
             "adding -XStrict must invalidate module cache key"
         );
 
@@ -4606,7 +4691,7 @@ mod tests {
         no_prelude_flags.push("-XNoImplicitPrelude".into());
         assert_ne!(
             h_link,
-            module_cache_own_hash("Foo", iface_path, &no_prelude_flags, src, "", false, None),
+            module_cache_own_hash("Foo", iface_path, &no_prelude_flags, &[], src, "", false, None),
             "adding -XNoImplicitPrelude must invalidate module cache key"
         );
 
@@ -4614,7 +4699,7 @@ mod tests {
         quiet_flags.push("-w".into());
         assert_ne!(
             h_link,
-            module_cache_own_hash("Foo", iface_path, &quiet_flags, src, "", false, None),
+            module_cache_own_hash("Foo", iface_path, &quiet_flags, &[], src, "", false, None),
             "changing warning flags (-w) must invalidate module cache key"
         );
 
@@ -4622,7 +4707,7 @@ mod tests {
         mixin_flags.push("-hsc-mixin=Foo=Bar".into());
         assert_ne!(
             h_link,
-            module_cache_own_hash("Foo", iface_path, &mixin_flags, src, "", false, None),
+            module_cache_own_hash("Foo", iface_path, &mixin_flags, &[], src, "", false, None),
             "adding -hsc-mixin must invalidate module cache key"
         );
 
@@ -4630,8 +4715,8 @@ mod tests {
         let ord_a = vec!["-XStrict".to_string(), "-XNoStrict".to_string()];
         let ord_b = vec!["-XNoStrict".to_string(), "-XStrict".to_string()];
         assert_ne!(
-            module_cache_own_hash("Foo", real_path, &ord_a, src, "", false, None),
-            module_cache_own_hash("Foo", real_path, &ord_b, src, "", false, None),
+            module_cache_own_hash("Foo", real_path, &ord_a, &[], src, "", false, None),
+            module_cache_own_hash("Foo", real_path, &ord_b, &[], src, "", false, None),
             "semantic flag ordering must affect module cache key"
         );
 
@@ -4642,6 +4727,7 @@ mod tests {
                 "Foo",
                 iface_path,
                 &link_flags,
+                &[],
                 "module Foo where\nfoo x = x + 2\n",
                 "",
                 false,
@@ -4661,7 +4747,7 @@ mod tests {
             .collect();
         assert_ne!(
             h_link,
-            module_cache_own_hash("Foo", iface_path, &renamed_flags, src, "", false, None),
+            module_cache_own_hash("Foo", iface_path, &renamed_flags, &[], src, "", false, None),
             "canonical source name change must invalidate module cache key"
         );
 
@@ -4671,13 +4757,15 @@ mod tests {
         std::fs::write(&splice_path, "E 1\n").unwrap();
         let mut splice_flags = link_flags.clone();
         splice_flags.push(format!("-hsc-splices={}", splice_path.display()));
-        let h_sp1 = module_cache_own_hash("Foo", iface_path, &splice_flags, src, "", false, None);
+        let h_sp1 =
+            module_cache_own_hash("Foo", iface_path, &splice_flags, &[], src, "", false, None);
         let h_boot_sp1 =
-            module_cache_own_hash("Foo", iface_boot, &splice_flags, src, "", true, None);
+            module_cache_own_hash("Foo", iface_boot, &splice_flags, &[], src, "", true, None);
         std::fs::write(&splice_path, "E 2\n").unwrap();
-        let h_sp2 = module_cache_own_hash("Foo", iface_path, &splice_flags, src, "", false, None);
+        let h_sp2 =
+            module_cache_own_hash("Foo", iface_path, &splice_flags, &[], src, "", false, None);
         let h_boot_sp2 =
-            module_cache_own_hash("Foo", iface_boot, &splice_flags, src, "", true, None);
+            module_cache_own_hash("Foo", iface_boot, &splice_flags, &[], src, "", true, None);
         let _ = std::fs::remove_file(&splice_path);
         assert_ne!(
             h_sp1, h_sp2,

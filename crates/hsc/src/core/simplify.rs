@@ -469,48 +469,51 @@ fn simplify_whole_program_with_packages_in_dir(
     let pkg_base_hash = crate::cache::core_opt_binds_hash(&packages, pkg_extra_keys);
     let key_p1 = crate::cache::core_opt_derived_key("wp-p1", &pkg_base_hash, &[]);
 
-    let (pkg_p1, next_fresh_p1) = if let Some((p1, next_fresh_p1)) = crate::cache::load_core_opt(cache_dir, &key_p1) {
-        advance_fresh(next_fresh_p1);
-        step("pkg_wp_p1_cache_hit", &p1, &mut t0);
-        (p1, next_fresh_p1)
-    } else {
-        // Simplify a clone of `packages` FIRST so `FRESH` advances identically on cache
-        // miss and cache hit, guaranteeing 100% deterministic fresh names and `native-cache`
-        // keys between the populating build and warm rebuilds.
-        let mut pkg_work = packages.clone();
-        let mut pkg_budget = usize::MAX;
-        if std::env::var_os("HSC_NO_FLOAT").is_none() {
-            let n = float_closed_constants(&mut pkg_work);
-            if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
-                eprintln!("float: {n} constants floated (packages)");
-            }
-        }
-        float_closed_dicts(&mut pkg_work, 0, &mut pkg_budget);
-        tie_dict_builder_knots(&mut pkg_work);
-        expand_closed_dict_apps(&mut pkg_work, 0);
-        float_con_fields(&mut pkg_work, 0, &mut pkg_budget);
-        let mut pkg_rules = if enabled {
-            Rules::new(extract_rules(&pkg_work))
+    let (pkg_p1, next_fresh_p1) =
+        if let Some((p1, _start_fresh_p1, next_fresh_p1)) = crate::cache::load_core_opt(cache_dir, &key_p1) {
+            advance_fresh(next_fresh_p1);
+            step("pkg_wp_p1_cache_hit", &p1, &mut t0);
+            (p1, next_fresh_p1)
         } else {
-            Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() }
+            // Simplify a clone of `packages` FIRST so `FRESH` advances identically on cache
+            // miss and cache hit, guaranteeing 100% deterministic fresh names and `native-cache`
+            // keys between the populating build and warm rebuilds.
+            let start_fresh_p1 = fresh_counter();
+            let mut pkg_work = packages.clone();
+            let mut pkg_budget = usize::MAX;
+            if std::env::var_os("HSC_NO_FLOAT").is_none() {
+                let n = float_closed_constants(&mut pkg_work);
+                if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
+                    eprintln!("float: {n} constants floated (packages)");
+                }
+            }
+            float_closed_dicts(&mut pkg_work, 0, &mut pkg_budget);
+            tie_dict_builder_knots(&mut pkg_work);
+            expand_closed_dict_apps(&mut pkg_work, 0);
+            float_con_fields(&mut pkg_work, 0, &mut pkg_budget);
+            let mut pkg_rules = if enabled {
+                Rules::new(extract_rules(&pkg_work))
+            } else {
+                Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() }
+            };
+            if pragmas {
+                pkg_rules.inlines = extract_inlines(&pkg_work);
+            }
+            pass_full(&mut pkg_work, 2, &pkg_rules, &pkg_strict_cons, false);
+            pass_full(&mut pkg_work, 1, &pkg_rules, &pkg_strict_cons, false);
+            float_closed_dicts(&mut pkg_work, 1, &mut pkg_budget);
+            tie_dict_builder_knots(&mut pkg_work);
+            expand_closed_dict_apps(&mut pkg_work, 0);
+            float_con_fields(&mut pkg_work, 1, &mut pkg_budget);
+            let next_fresh_p1 = fresh_counter();
+            crate::cache::save_core_opt(cache_dir, &key_p1, &pkg_work, start_fresh_p1, next_fresh_p1);
+            step("pkg_wp_p1_cache_miss", &pkg_work, &mut t0);
+            (pkg_work, next_fresh_p1)
         };
-        if pragmas {
-            pkg_rules.inlines = extract_inlines(&pkg_work);
-        }
-        pass_full(&mut pkg_work, 2, &pkg_rules, &pkg_strict_cons, false);
-        pass_full(&mut pkg_work, 1, &pkg_rules, &pkg_strict_cons, false);
-        float_closed_dicts(&mut pkg_work, 1, &mut pkg_budget);
-        tie_dict_builder_knots(&mut pkg_work);
-        expand_closed_dict_apps(&mut pkg_work, 0);
-        float_con_fields(&mut pkg_work, 1, &mut pkg_budget);
-        let next_fresh_p1 = fresh_counter();
-        crate::cache::save_core_opt(cache_dir, &key_p1, &pkg_work, next_fresh_p1);
-        step("pkg_wp_p1_cache_miss", &pkg_work, &mut t0);
-        (pkg_work, next_fresh_p1)
-    };
     // Keep `FRESH` strictly monotonic while guaranteeing disjoint fresh-name ranges between
-    // `own` (`[own_start_fresh, fresh_after_own)`) and `wp-full` (`[pkg_full_start, next_fresh_full)`).
-    const OWN_FRESH_RESERVE: u64 = 1u64 << 42;
+    // `own` (`[own_start_fresh, fresh_after_own)`) and `wp-full` (`[start_fresh_full, next_fresh_full)`).
+    // 2^50 leaves room for >67M 2^24-stride bind passes in `own` while keeping >16K headroom in u64.
+    const OWN_FRESH_RESERVE: u64 = 1u64 << 50;
     let pkg_full_start = next_fresh_p1.saturating_add(OWN_FRESH_RESERVE);
     let own_start_fresh = fresh_counter();
 
@@ -651,14 +654,19 @@ fn simplify_whole_program_with_packages_in_dir(
         }
     }
     drop(pkg_p1_names);
-    let mut own_pkg_refs_sorted: Vec<&str> = own_pkg_refs.iter().map(String::as_str).collect();
-    own_pkg_refs_sorted.sort_unstable();
-    let key_full = crate::cache::core_opt_derived_key("wp-full", &pkg_base_hash, &own_pkg_refs_sorted);
+    let p1_fresh_tag = format!("p1-fresh={next_fresh_p1}");
+    let mut full_extra: Vec<&str> = Vec::with_capacity(own_pkg_refs.len() + 1);
+    full_extra.push(p1_fresh_tag.as_str());
+    full_extra.extend(own_pkg_refs.iter().map(String::as_str));
+    full_extra[1..].sort_unstable();
+    let key_full = crate::cache::core_opt_derived_key("wp-full", &pkg_base_hash, &full_extra);
 
-    let pkg_full = if let Some((full, next_fresh_full)) =
-        crate::cache::load_core_opt(cache_dir, &key_full).filter(|(_, next_fresh_full)| {
-            fresh_after_own <= pkg_full_start || own_start_fresh >= *next_fresh_full
-        })
+    let pkg_full = if let Some((full, _start_fresh_full, next_fresh_full)) =
+        crate::cache::load_core_opt(cache_dir, &key_full).filter(
+            |(_, start_fresh_full, next_fresh_full)| {
+                fresh_after_own <= *start_fresh_full || own_start_fresh >= *next_fresh_full
+            },
+        )
     {
         drop(pkg_p1);
         advance_fresh(fresh_after_own.max(next_fresh_full));
@@ -671,6 +679,7 @@ fn simplify_whole_program_with_packages_in_dir(
         // whole-program passes.
         let mut full = pkg_p1;
         advance_fresh(pkg_full_start);
+        let start_fresh_full = fresh_counter();
         let mut full_budget = usize::MAX;
         let mut full_rules = if enabled {
             Rules::new(extract_rules(&full))
@@ -700,7 +709,7 @@ fn simplify_whole_program_with_packages_in_dir(
             Some(&own_pkg_refs),
         );
         let next_fresh_full = fresh_counter();
-        crate::cache::save_core_opt(cache_dir, &key_full, &full, next_fresh_full);
+        crate::cache::save_core_opt(cache_dir, &key_full, &full, start_fresh_full, next_fresh_full);
         step("pkg_wp_full_cache_miss", &full, &mut t0);
         full
     };

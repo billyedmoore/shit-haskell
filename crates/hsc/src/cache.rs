@@ -734,7 +734,7 @@ pub fn save_split(meta_path: &std::path::Path, meta: &mut EntryMeta, binds: &[To
     }
 }
 
-const CORE_OPT_MAGIC: &str = "hsc-core-opt 5";
+const CORE_OPT_MAGIC: &str = "hsc-core-opt 6";
 
 /// Directory for cached pre-simplified package Core snapshots, or `None` when caching is disabled.
 pub fn core_opt_dir() -> Option<std::path::PathBuf> {
@@ -1007,20 +1007,28 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
     core_opt_derived_key(tag, &base, &[])
 }
 
-/// Loads a cached pre-simplified Core snapshot (`binds`, `next_fresh`).
-pub fn load_core_opt(dir: &std::path::Path, key: &str) -> Option<(Vec<TopBind>, u64)> {
+/// Loads a cached pre-simplified Core snapshot (`binds`, `start_fresh`, `next_fresh`).
+pub fn load_core_opt(dir: &std::path::Path, key: &str) -> Option<(Vec<TopBind>, u64, u64)> {
     let bytes = std::fs::read(dir.join(format!("{key}.core"))).ok()?;
     let rest = bytes.strip_prefix(CORE_OPT_MAGIC.as_bytes())?;
     let mut r = R::new(rest);
+    let start_fresh = u64::get(&mut r)?;
     let next_fresh = u64::get(&mut r)?;
     let binds = Vec::<TopBind>::get(&mut r)?;
-    (r.pos == rest.len()).then_some((binds, next_fresh))
+    (r.pos == rest.len()).then_some((binds, start_fresh, next_fresh))
 }
 
-/// Atomically saves a pre-simplified Core snapshot (`binds`, `next_fresh`).
-pub fn save_core_opt(dir: &std::path::Path, key: &str, binds: &[TopBind], next_fresh: u64) {
+/// Atomically saves a pre-simplified Core snapshot (`binds`, `start_fresh`, `next_fresh`).
+pub fn save_core_opt(
+    dir: &std::path::Path,
+    key: &str,
+    binds: &[TopBind],
+    start_fresh: u64,
+    next_fresh: u64,
+) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut w = W::new(CORE_OPT_MAGIC.as_bytes().to_vec(), false);
+    start_fresh.put(&mut w);
     next_fresh.put(&mut w);
     (binds.len() as u32).put(&mut w);
     for b in binds {
