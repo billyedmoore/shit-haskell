@@ -600,7 +600,7 @@ fn total_raw_op(name: &str, args: &[Atom]) -> bool {
         };
         return args.len() == arity && args.iter().all(num);
     }
-    let Some(k) = int_op(name) else { return false };
+    let Some((k, _)) = int_op_narrow(name) else { return false };
     let arity = if matches!(
         k,
         K::Un(_) | K::Clz(_) | K::Ctz(_) | K::PopCnt(_) | K::ByteSwap(_) | K::Ord | K::Id | K::Chr | K::Narrow(..) | K::TagToEnum
@@ -650,7 +650,7 @@ enum K {
     TagToEnum,
 }
 
-fn int_op(name: &str) -> Option<K> {
+fn int_op_base(name: &str) -> Option<K> {
     Some(match name {
         "+#" => K::Bin("addq"), "-#" => K::Bin("subq"), "*#" => K::Bin("imulq"),
         "andI#" => K::Bin("andq"), "orI#" => K::Bin("orq"), "xorI#" => K::Bin("xorq"),
@@ -704,6 +704,33 @@ fn int_op(name: &str) -> Option<K> {
         "wordToWord32#" | "int32ToWord32#" | "word32ToWord32#" | "narrow32Word#" => K::Narrow(32, false),
         _ => return None,
     })
+}
+
+/// Classifies an inline integer/word/char primitive, including sized `Int8..64#`/`Word8..64#`
+/// aliases from `sized_alias`, returning `(base_op, optional_post_narrow)`.
+fn int_op_narrow(name: &str) -> Option<(K, Option<(u8, bool)>)> {
+    if let Some(k) = int_op_base(name) {
+        return Some((k, None));
+    }
+    let (base, narrow_name) = crate::interp::prims_ghc::sized_alias(name)?;
+    let k = int_op_base(base)?;
+    let narrow = match narrow_name {
+        None => None,
+        Some("narrow8Int#") => Some((8, true)),
+        Some("narrow16Int#") => Some((16, true)),
+        Some("narrow32Int#") => Some((32, true)),
+        Some("narrow8Word#") => Some((8, false)),
+        Some("narrow16Word#") => Some((16, false)),
+        Some("narrow32Word#") => Some((32, false)),
+        _ => return None,
+    };
+    Some((k, narrow))
+}
+
+/// Inline integer/word/char operations that require no post-operation narrowing (includes all
+/// 64-bit `Int64#`/`Word64#` ops and all 8/16/32-bit comparisons).
+fn int_op(name: &str) -> Option<K> {
+    int_op_narrow(name).and_then(|(k, n)| n.is_none().then_some(k))
 }
 
 /// The value a byte-array write stores, into `%rcx`.
@@ -4619,8 +4646,7 @@ impl<'g> Gen<'g> {
                             && total_raw_op(name, args)
                             && !matches!(int_op(name), Some(K::Cmp(_) | K::CharCmp(_)))
                             && !double_op(name).is_some_and(D::is_cmp)
-                            && name != "remInt#"
-                            && name != "uncheckedIShiftRA#" =>
+                            && !matches!(int_op_narrow(name), Some((K::Div(false) | K::Shift("sarq"), _))) =>
                     {
                         let [SAlt::Default(next)] = &alts[..] else { unreachable!() };
                         e = next;
@@ -6060,7 +6086,7 @@ impl<'g> Gen<'g> {
             }
             return;
         }
-        let k = int_op(name).expect("internal: not an inline operation");
+        let (k, narrow) = int_op_narrow(name).expect("internal: not an inline operation");
         let min0 = self.get_known_min(&args[0]);
         let min1 = args.get(1).and_then(|a| self.get_known_min(a));
         let s0 = self.raw_src(&args[0], p, &[]);
@@ -6376,6 +6402,14 @@ impl<'g> Gen<'g> {
                 self.emit(&format!("movzbl {}, {}", byte_reg(d), low32(d)));
             }
             K::UDiv(_) | K::TagToEnum => unreachable!("not total"),
+        }
+        // Sized `Int8..32#`/`Word8..32#` operations: canonicalise the 64-bit result (IntN
+        // sign-extended, WordN zero-extended), exactly as the runtime's `sized_alias` narrowing.
+        if let Some((bits, signed)) = narrow {
+            self.emit_narrow(bits, signed, d);
+            self.cache_put(dest, d, true);
+            self.set_known_min(dest, (!signed).then_some(0));
+            return;
         }
         // Overflow-sound lower-bound propagation for raw integer ops.
         let new_min = match (name, s0, s1) {
@@ -15640,7 +15674,7 @@ impl<'g> Gen<'g> {
         if self.libm_fast_path(name, args, p, slow) {
             return true;
         }
-        let Some(k) = int_op(name) else { return false };
+        let Some((k, narrow)) = int_op_narrow(name) else { return false };
         let arity = if matches!(
             k,
             K::Un(_)
@@ -16011,6 +16045,9 @@ impl<'g> Gen<'g> {
                     }
                 };
                 emit_bin_rcx(self, rax_holds_arg0, rax_holds_arg1, have_ops_lbl.as_deref());
+                if let Some((bits, signed)) = narrow {
+                    self.emit_narrow(bits, signed, "%rcx");
+                }
                 if out_kind == INT {
                     self.box_int_rcx(p);
                 } else {
@@ -16188,6 +16225,9 @@ impl<'g> Gen<'g> {
                         K::Div(_) | K::UDiv(_) | K::MulOflo | K::Cmp(_) | K::CharCmp(_) | K::TagToEnum => unreachable!(),
                     }
                 }
+                if let Some((bits, signed)) = narrow {
+                    self.emit_narrow(bits, signed, reg);
+                }
                 self.fast_raw_reg = Some(reg);
                 self.fast_ret(p);
                 return true;
@@ -16238,6 +16278,9 @@ impl<'g> Gen<'g> {
             K::Chr => self.emit("movl %ecx, %ecx"),
             K::Narrow(bits, signed) => self.emit_narrow(bits, signed, "%rcx"),
             K::Cmp(_) | K::CharCmp(_) | K::TagToEnum => unreachable!("answered without allocating"),
+        }
+        if let Some((bits, signed)) = narrow {
+            self.emit_narrow(bits, signed, "%rcx");
         }
         match dest {
             Some(d) => self.emit(&format!("movq %rcx, {}", p.slot(d))),
@@ -21278,6 +21321,41 @@ mod sprint6_codegen_tests {
         let g0 = &asm[g0_start..g0_start + g0_end];
         assert!(g0.contains("addq $40, %r12"), "expected combined 5-word (40-byte) bump:\n{g0}");
         assert_eq!(g0.matches("call hsc_gc_rt").count(), 1, "expected single GC check:\n{g0}");
+    }
+
+    #[test]
+    fn sized_ops_classify_with_narrowing() {
+        assert!(matches!(int_op_narrow("plusWord8#"), Some((K::Bin("addq"), Some((8, false))))));
+        assert!(matches!(int_op_narrow("timesInt16#"), Some((K::Bin("imulq"), Some((16, true))))));
+        assert!(matches!(int_op_narrow("quotInt32#"), Some((K::Div(true), Some((32, true))))));
+        assert!(matches!(int_op_narrow("remWord8#"), Some((K::UDiv(false), Some((8, false))))));
+        assert!(matches!(int_op_narrow("uncheckedShiftRAInt8#"), Some((K::Shift("sarq"), Some((8, true))))));
+        assert!(matches!(int_op_narrow("negateInt8#"), Some((K::Un("negq"), Some((8, true))))));
+        assert!(matches!(int_op_narrow("plusInt64#"), Some((K::Bin("addq"), None))));
+        // Comparisons need no narrowing (operands are canonical), so `int_op` still accepts them.
+        assert!(matches!(int_op("ltWord8#"), Some(K::Cmp("setb"))));
+        assert!(matches!(int_op("geInt16#"), Some(K::Cmp("setge"))));
+        // Narrowed ops are only reachable through `int_op_narrow`.
+        assert!(int_op("plusWord8#").is_none());
+        let raw = |s: u32| Atom::Slot(s | RAW);
+        assert!(total_raw_op("plusWord8#", &[raw(1), raw(2)]));
+        assert!(total_raw_op("quotInt8#", &[raw(1), Atom::Lit(SLit::Int(3))]));
+        assert!(!total_raw_op("quotInt8#", &[raw(1), raw(2)]));
+        assert!(!total_raw_op("quotWord8#", &[raw(1), Atom::Lit(SLit::Int(3))]));
+        assert!(crate::native::stg::is_raw_result_prim("plusWord8#"));
+        assert!(crate::native::stg::is_raw_result_prim("eqInt32#"));
+        assert!(!crate::native::stg::is_raw_result_prim("quotRemInt8#"));
+    }
+
+    #[test]
+    fn boxed_sized_add_narrows_before_boxing() {
+        for (name, ins) in [("plusWord8#", "movzbq %cl, %rcx"), ("plusInt16#", "movswq %cx, %rcx"), ("timesInt32#", "movslq %ecx, %rcx")] {
+            let body = SExpr::Prim(name.into(), vec![Atom::Slot(1), Atom::Lit(SLit::Int(1))]);
+            let prog = make_prog(vec![SGlobal { name: "Test.f".into(), closure: simple_closure(1, 2, 0, body), worker: None }]);
+            let asm = Gen::program(&prog);
+            assert!(asm.contains(ins), "expected `{ins}` for {name}:\n{asm}");
+            assert!(asm.contains("hsc_intlike"), "expected inline boxing for {name}:\n{asm}");
+        }
     }
 
     #[test]

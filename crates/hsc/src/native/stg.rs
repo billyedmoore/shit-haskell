@@ -280,9 +280,21 @@ fn is_extra_raw_double_prim(p: &str) -> bool {
     is_libm_prim(p) || matches!(p, "integerToDouble" | "integerEncodeDouble")
 }
 
+/// Whether `p` is a raw-result primitive (either directly in `RAW_RESULT_PRIMS` or a sized
+/// `Int8..64#`/`Word8..64#` alias of one via `sized_alias`).
+pub fn is_raw_result_prim(p: &str) -> bool {
+    if RAW_RESULT_PRIMS.contains(&p) {
+        return true;
+    }
+    if let Some((base, _)) = crate::interp::prims_ghc::sized_alias(p) {
+        return RAW_RESULT_PRIMS.contains(&base);
+    }
+    false
+}
+
 /// Primitives that can take raw operands in every argument (those, and `tagToEnum#`).
 fn raw_operand_prim(p: &str) -> bool {
-    p == "tagToEnum#" || is_libm_prim(p) || (RAW_RESULT_PRIMS.contains(&p) && !is_ptr_eq_prim(p))
+    p == "tagToEnum#" || is_libm_prim(p) || (is_raw_result_prim(p) && !is_ptr_eq_prim(p))
 }
 
 /// Numeric result kind (`NUM_INT`, `NUM_CHAR`, `NUM_DOUBLE`) for an inline byte-array or
@@ -1262,7 +1274,7 @@ pub fn raw_prim_result_kind(p: &str) -> Option<u8> {
     ) || is_extra_raw_double_prim(p)
     {
         Some(NUM_DOUBLE)
-    } else if RAW_RESULT_PRIMS.contains(&p) || is_extra_raw_int_prim(p) {
+    } else if is_raw_result_prim(p) || is_extra_raw_int_prim(p) {
         Some(NUM_INT)
     } else {
         None
@@ -1348,9 +1360,11 @@ pub fn prim_numeric_result_kind(p: &str) -> Option<u8> {
     }
 }
 
-/// Primitives in `RAW_RESULT_PRIMS` that cannot trap (excludes integer division/remainder by zero).
+/// Primitives in `is_raw_result_prim` that cannot trap (excludes integer division/remainder by zero).
 fn total_raw_prim(p: &str) -> bool {
-    RAW_RESULT_PRIMS.contains(&p) && !matches!(p, "quotInt#" | "remInt#" | "quotWord#" | "remWord#")
+    let base = crate::interp::prims_ghc::sized_alias(p).map_or(p, |(b, _)| b);
+    RAW_RESULT_PRIMS.contains(&base)
+        && !matches!(base, "quotInt#" | "remInt#" | "quotWord#" | "remWord#")
 }
 
 /// Whether `e` is guaranteed to evaluate to WHNF without diverging or throwing an exception,
@@ -1386,7 +1400,7 @@ fn push_case_whnf(
                 added.push(v.clone());
             }
         }
-        Core::Prim(p, args) if RAW_RESULT_PRIMS.contains(&p.as_str()) && !is_ptr_eq_prim(p) => {
+        Core::Prim(p, args) if is_raw_result_prim(p) && !is_ptr_eq_prim(p) => {
             for a in args {
                 if let Core::Var(v) = a {
                     if !whnf.contains(v.as_str()) {
@@ -7528,7 +7542,7 @@ impl LoweringCtx<'_> {
                 let raw_eligible = matches!(
                     scrut_core.as_ref(),
                     Core::Prim(p, args)
-                        if RAW_RESULT_PRIMS.contains(&p.as_str())
+                        if is_raw_result_prim(p)
                             || is_extra_raw_int_prim(p)
                             || is_extra_raw_double_prim(p)
                             || (is_bytes_index_prim(p)
@@ -9354,7 +9368,7 @@ fn mk_tag_to_enum_case(arg: Core, b_prefix: &str, false_rhs: Core, true_rhs: Cor
     let b_inner = format!("{b_prefix}%ti");
     let bool_alts = vec![Alt::Lit(Lit::Int(0), false_rhs), Alt::Default(true_rhs)];
     let needs_raw_wrapper =
-        matches!(&arg, Core::Prim(p, _) if RAW_RESULT_PRIMS.contains(&p.as_str())) || matches!(&arg, Core::App(..));
+        matches!(&arg, Core::Prim(p, _) if is_raw_result_prim(p)) || matches!(&arg, Core::App(..));
     if needs_raw_wrapper {
         let b_raw = format!("{b_prefix}%te");
         Core::Case(
@@ -9619,7 +9633,7 @@ fn small_pure_rhs(e: &Core, budget: &mut usize) -> bool {
         Core::Var(_) | Core::Lit(_) => true,
         Core::App(f, a) => small_pure_rhs(f, budget) && small_pure_rhs(a, budget),
         Core::Con(_, args) => args.iter().all(|a| small_pure_rhs(a, budget)),
-        Core::Prim(p, args) if RAW_RESULT_PRIMS.contains(&p.as_str()) => {
+        Core::Prim(p, args) if is_raw_result_prim(p) => {
             args.iter().all(|a| small_pure_rhs(a, budget))
         }
         Core::Case(s, _, alts) if alts.len() <= 3 => {
@@ -9741,8 +9755,18 @@ fn match_eq_step(e: &Core) -> Option<(&str, Lit, bool, &Core, &Core, &str)> {
     let (var, lit, is_char) = match (p.as_str(), &args[0], &args[1]) {
         ("eqChar#", Core::Var(x), Core::Lit(l @ Lit::Char(_)))
         | ("eqChar#", Core::Lit(l @ Lit::Char(_)), Core::Var(x)) => (x.as_str(), l.clone(), true),
-        ("==#" | "eqWord#", Core::Var(x), Core::Lit(l @ Lit::Int(_)))
-        | ("==#" | "eqWord#", Core::Lit(l @ Lit::Int(_)), Core::Var(x)) => (x.as_str(), l.clone(), false),
+        (
+            "==#" | "eqWord#" | "eqWord8#" | "eqWord16#" | "eqWord32#" | "eqWord64#"
+            | "eqInt8#" | "eqInt16#" | "eqInt32#" | "eqInt64#",
+            Core::Var(x),
+            Core::Lit(l @ Lit::Int(_)),
+        )
+        | (
+            "==#" | "eqWord#" | "eqWord8#" | "eqWord16#" | "eqWord32#" | "eqWord64#"
+            | "eqInt8#" | "eqInt16#" | "eqInt32#" | "eqInt64#",
+            Core::Lit(l @ Lit::Int(_)),
+            Core::Var(x),
+        ) => (x.as_str(), l.clone(), false),
         _ => return None,
     };
     fn extract_bool_alts(alts: &[Alt]) -> Option<(&Core, &Core)> {
@@ -9778,7 +9802,7 @@ fn match_eq_step(e: &Core) -> Option<(&str, Lit, bool, &Core, &Core, &str)> {
 /// case shell (`case rawPrim ... as r of _ -> case r of ...`).
 fn may_flatten_case(scrut: &Core, alts: &[Alt]) -> bool {
     let raw_shell = matches!(alts, [Alt::Default(_)])
-        && (matches!(scrut, Core::Prim(p, _) if RAW_RESULT_PRIMS.contains(&p.as_str()))
+        && (matches!(scrut, Core::Prim(p, _) if is_raw_result_prim(p))
             || matches!(scrut, Core::App(..)));
     !raw_shell
 }
@@ -10154,7 +10178,7 @@ fn is_once_prim(p: &str) -> bool {
     if is_ptr_eq_prim(p) {
         return false;
     }
-    if RAW_RESULT_PRIMS.contains(&p) || is_extra_raw_int_prim(p) || is_libm_prim(p) {
+    if is_raw_result_prim(p) || is_extra_raw_int_prim(p) || is_libm_prim(p) {
         return true;
     }
     matches!(
