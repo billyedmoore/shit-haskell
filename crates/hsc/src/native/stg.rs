@@ -90,17 +90,21 @@ pub enum SAlt {
     Default(SExpr),
 }
 
-/// Maximum number of raw worker arguments passed directly in `CACHE_REGS`.
+/// Maximum number of non-FP raw worker arguments passed directly in `CACHE_REGS`.
 pub const MAX_REG_RAW_ARGS: usize = 6;
+/// Maximum number of raw `Double#` worker arguments passed directly in `XMM_CACHE_REGS`.
+pub const MAX_REG_FP_ARGS: usize = 8;
 
-/// Unboxed 2-field constructor return convention for a worker: field 0 is returned in `%r14`
-/// (raw if `raw0 != 0`, else boxed pointer) and field 1 in `%rax` (raw if `raw1 != 0`, else
-/// boxed pointer), avoiding heap allocation of the 2-field product on every return.
+/// Maximum number of fields in an unboxed multi-value worker return (`%r14`, `%rax`, `%rdx`, `%rcx`).
+pub const MAX_TUPLE_RET: usize = 4;
+
+/// Unboxed 2..=4-field constructor return convention for a worker: field `i` is returned in
+/// `RET_TUPLE_REGS[i]` (`%r14`, `%rax`, `%rdx`, `%rcx`), raw if `raw[i] != 0`, else boxed pointer,
+/// avoiding heap allocation of the product on every return.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairRet {
+pub struct TupleRet {
     pub con: String,
-    pub raw0: u8,
-    pub raw1: u8,
+    pub raw: Vec<u8>,
 }
 
 /// A closure: a function of `arity` stack arguments, or a thunk (arity 0), with its captured atoms.
@@ -118,16 +122,17 @@ pub struct SClosure {
     /// The raw (unboxed) slots, numbered `RAW | i` (see `RAW`), apart from those.
     pub nraw: u32,
     /// A worker's raw parameters: `(arg_slot, raw_slot)`. `arg_slot == 0` means the raw parameter
-    /// arrives directly in a cache register (`CACHE_REGS[i]`) rather than on the stack.
+    /// arrives directly in a cache register (`CACHE_REGS[i]` or `XMM_CACHE_REGS[i]`) rather than
+    /// on the stack.
     pub raw_args: Vec<(u32, u32)>,
     /// Captured raw variables loaded from the closure's free-variable tail on entry:
     /// `(free_idx, raw_slot)`, where `free_idx >= captures.len() - raw_captures`.
     pub raw_free: Vec<(u32, u32)>,
     /// The body returns its (numeric) result raw in R1, not a pointer (see `raw_returns`).
     pub ret_raw: bool,
-    /// The body returns a 2-field constructor unboxed in `(%r14, %rax)` (see `pair_returns`):
-    /// `(field0_is_raw, field1_is_raw)`.
-    pub ret_pair: Option<(bool, bool)>,
+    /// The body returns a 2..=4-field constructor unboxed in `(%r14, %rax, %rdx, %rcx)`
+    /// (see `tuple_returns`): entry `i` is `true` iff field `i` is returned raw.
+    pub ret_tuple: Option<Vec<bool>>,
     /// Whether the body (or nested closure captures) ever reads slot 0 (`Slot(0)` or `Free(_)`).
     pub uses_closure: bool,
     pub body: SExpr,
@@ -1131,6 +1136,85 @@ pub fn raw_prim_result_kind(p: &str) -> Option<u8> {
     }
 }
 
+/// Numeric result kind (`NUM_INT`, `NUM_CHAR`, `NUM_DOUBLE`) of any primitive whose result is
+/// guaranteed to be a numeric value (either raw or boxed). Superset of `raw_prim_result_kind`
+/// for type/kind inference (not for deciding whether codegen emits an unboxed result directly).
+pub fn prim_numeric_result_kind(p: &str) -> Option<u8> {
+    if let Some(k) = raw_prim_result_kind(p).or_else(|| bytes_index_kind(p)) {
+        return Some(k);
+    }
+    match p {
+        "**##"
+        | "powerFloat#"
+        | "expDouble#"
+        | "expFloat#"
+        | "expm1Double#"
+        | "expm1Float#"
+        | "logDouble#"
+        | "logFloat#"
+        | "log1pDouble#"
+        | "log1pFloat#"
+        | "sinDouble#"
+        | "sinFloat#"
+        | "cosDouble#"
+        | "cosFloat#"
+        | "tanDouble#"
+        | "tanFloat#"
+        | "asinDouble#"
+        | "asinFloat#"
+        | "acosDouble#"
+        | "acosFloat#"
+        | "atanDouble#"
+        | "atanFloat#"
+        | "sinhDouble#"
+        | "sinhFloat#"
+        | "coshDouble#"
+        | "coshFloat#"
+        | "tanhDouble#"
+        | "tanhFloat#"
+        | "asinhDouble#"
+        | "asinhFloat#"
+        | "acoshDouble#"
+        | "acoshFloat#"
+        | "atanhDouble#"
+        | "atanhFloat#"
+        | "word2Double#"
+        | "word2Float#"
+        | "int2Float#"
+        | "float2Double#"
+        | "double2Float#"
+        | "plusFloat#"
+        | "+#f"
+        | "minusFloat#"
+        | "-#f"
+        | "timesFloat#"
+        | "*#f"
+        | "divideFloat#"
+        | "/#f"
+        | "negateFloat#"
+        | "fabsFloat#"
+        | "sqrtFloat#"
+        | "castWord64ToDouble#"
+        | "castWord32ToFloat#" => Some(NUM_DOUBLE),
+        "float2Int#"
+        | "eqFloat#"
+        | "==#f"
+        | "neFloat#"
+        | "/=#f"
+        | "ltFloat#"
+        | "<#f"
+        | "leFloat#"
+        | "<=#f"
+        | "gtFloat#"
+        | ">#f"
+        | "geFloat#"
+        | ">=#f"
+        | "castDoubleToWord64#"
+        | "castFloatToWord32#" => Some(NUM_INT),
+        _ => None,
+    }
+}
+
 /// Primitives in `RAW_RESULT_PRIMS` that cannot trap (excludes integer division/remainder by zero).
 fn total_raw_prim(p: &str) -> bool {
     RAW_RESULT_PRIMS.contains(&p) && !matches!(p, "quotInt#" | "remInt#" | "quotWord#" | "remWord#")
@@ -1210,6 +1294,54 @@ fn pop_removed_whnf(removed: Vec<String>, whnf: &mut crate::fx::FxHashSet<String
     }
 }
 
+/// Temporarily removes shadowed names from `raw_vars` (which holds no duplicates) and returns
+/// the removed entries to restore on exit.
+fn push_shadow_raw<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    raw_vars: &mut Vec<&'a str>,
+) -> Vec<&'a str> {
+    let mut removed = Vec::new();
+    for n in names {
+        if let Some(pos) = raw_vars.iter().position(|&v| v == n) {
+            removed.push(raw_vars.swap_remove(pos));
+        }
+    }
+    removed
+}
+
+fn pop_shadow_raw<'a>(removed: Vec<&'a str>, raw_vars: &mut Vec<&'a str>) {
+    raw_vars.extend(removed);
+}
+
+fn remove_raw_var(name: &str, raw_vars: &mut Vec<&str>) {
+    if let Some(pos) = raw_vars.iter().position(|&v| v == name) {
+        raw_vars.swap_remove(pos);
+    }
+}
+
+/// Whether any variable in `vars` occurs in `e` (shadowing ignored: conservative).
+fn mentions_any(e: &Core, vars: &[&str]) -> bool {
+    if vars.is_empty() {
+        return false;
+    }
+    match e {
+        Core::Var(v) => vars.contains(&v.as_str()),
+        Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(f, a) => mentions_any(f, vars) || mentions_any(a, vars),
+        Core::Lam(_, b) => mentions_any(b, vars),
+        Core::Let(binds, body) => {
+            binds.iter().any(|(_, r)| mentions_any(r, vars)) || mentions_any(body, vars)
+        }
+        Core::Case(s, _, alts) => {
+            mentions_any(s, vars)
+                || alts.iter().any(|a| match a {
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => mentions_any(b, vars),
+                })
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| mentions_any(a, vars)),
+    }
+}
+
 /// Whether an exact call `g args` may invoke `g`'s worker given `strict_map` and the currently
 /// known-WHNF variables: every non-strict raw parameter must receive a guaranteed-WHNF argument.
 fn can_call_worker(
@@ -1258,8 +1390,9 @@ fn pop_con_alt_whnf(
 }
 
 /// Whether every use of `x` in `e` can take it raw: as an operand of an inline primitive, as the
-/// scrutinee of a case on literals whose binder is unused, as a raw argument of a worker call,
-/// as an unboxed constructor field, or as the body's result (boxed once, when returned).
+/// scrutinee of a case on literals (or bang-pattern default, aliasing its binder to the same raw
+/// slot), as a raw argument of a worker call, as an unboxed constructor field, or as the body's
+/// result (boxed once, when returned).
 fn raw_uses(
     e: &Core,
     x: &str,
@@ -1268,283 +1401,378 @@ fn raw_uses(
     unboxed: &UnboxedCons,
     whnf: &mut crate::fx::FxHashSet<String>,
 ) -> bool {
-    raw_uses_in(e, x, w, strict_map, unboxed, whnf, true, None)
+    let mut raw_vars = vec![x];
+    raw_uses_in_vars(e, &mut raw_vars, w, strict_map, unboxed, whnf, true, None)
 }
 
-fn raw_uses_with_pair(
+fn raw_uses_with_tuple(
     e: &Core,
     x: &str,
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
     whnf: &mut crate::fx::FxHashSet<String>,
-    ret_pair: Option<&PairRet>,
+    ret_tuple: Option<&TupleRet>,
 ) -> bool {
-    raw_uses_in(e, x, w, strict_map, unboxed, whnf, true, ret_pair)
+    let mut raw_vars = vec![x];
+    raw_uses_in_vars(e, &mut raw_vars, w, strict_map, unboxed, whnf, true, ret_tuple)
 }
 
-/// Whether an argument lowered via `atom()` can mention raw variable `x` without boxing `x` in
-/// the enclosing body: constructors recurse into their fields (accepting `x` raw in unboxed fields),
-/// and any non-atomic expression (thunk or lambda) becomes a closure that captures `x` raw in its
-/// trailing raw-capture words.
-fn raw_uses_atom(
-    a: &Core,
-    x: &str,
+/// Whether an argument lowered via `atom()` can mention any raw variable in `raw_vars` without
+/// boxing it in the enclosing body: constructors recurse into their fields (accepting raw vars
+/// in unboxed fields), and any non-atomic expression (thunk or lambda) becomes a closure that
+/// captures raw vars in its trailing raw-capture words.
+fn raw_uses_atom_vars<'a>(
+    a: &'a Core,
+    raw_vars: &mut Vec<&'a str>,
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
     whnf: &mut crate::fx::FxHashSet<String>,
 ) -> bool {
-    if !mentions(a, x) {
+    if raw_vars.is_empty() {
         return true;
     }
     match a {
-        Core::Var(_) | Core::Lit(_) => false,
+        Core::Var(v) => !raw_vars.contains(&v.as_str()),
+        Core::Lit(_) | Core::Fail(_) => true,
         Core::Con(con, args) => {
             if let Some(layout) = unboxed.get(con).filter(|l| l.arity == args.len()) {
                 args.iter().enumerate().all(|(i, sub)| {
                     if layout.field_kinds[i] != 0 {
-                        matches!(sub, Core::Var(v) if v == x)
-                            || raw_uses_in(sub, x, w, strict_map, unboxed, whnf, false, None)
+                        matches!(sub, Core::Var(v) if raw_vars.contains(&v.as_str()))
+                            || raw_uses_in_vars(sub, raw_vars, w, strict_map, unboxed, whnf, false, None)
                     } else {
-                        raw_uses_atom(sub, x, w, strict_map, unboxed, whnf)
+                        raw_uses_atom_vars(sub, raw_vars, w, strict_map, unboxed, whnf)
                     }
                 })
             } else {
-                args.iter().all(|sub| raw_uses_atom(sub, x, w, strict_map, unboxed, whnf))
+                args.iter()
+                    .all(|sub| raw_uses_atom_vars(sub, raw_vars, w, strict_map, unboxed, whnf))
             }
         }
-        other => raw_uses_in(other, x, w, strict_map, unboxed, whnf, true, None),
+        other => raw_uses_in_vars(other, raw_vars, w, strict_map, unboxed, whnf, true, None),
     }
 }
 
-/// `raw_uses`; `result` says whether `e` is in a result position of the body. Elsewhere (inside a
-/// scrutinee, whose own results become a join point's arguments, or an operand) `x` itself must
-/// not be the value.
-fn raw_uses_in(
-    e: &Core,
-    x: &str,
+/// `raw_uses` tracking a set of variables aliased to the same raw slot (e.g. `x` and case binders
+/// from `case x of b -> ...`) in a single linear pass; `result` says whether `e` is in a result
+/// position of the body. Elsewhere (inside a scrutinee, whose own results become a join point's
+/// arguments, or an operand) a raw variable itself must not be the value.
+fn raw_uses_in_vars<'a>(
+    e: &'a Core,
+    raw_vars: &mut Vec<&'a str>,
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
     whnf: &mut crate::fx::FxHashSet<String>,
     result: bool,
-    ret_pair: Option<&PairRet>,
+    ret_pair: Option<&TupleRet>,
 ) -> bool {
+    if raw_vars.is_empty() {
+        return true;
+    }
     match e {
-        Core::Var(v) => v != x || result,
+        Core::Var(v) => !raw_vars.contains(&v.as_str()) || result,
         Core::Lit(_) | Core::Fail(_) => true,
-        // An operand that is not an atom becomes a thunk, which can capture `x` raw.
+        // An operand that is not an atom becomes a thunk, which can capture raw vars directly.
         Core::Prim(p, args) if prim_accepts_any_raw(p) => args.iter().enumerate().all(|(i, a)| {
-            (prim_arg_accepts_raw(p, i) && matches!(a, Core::Var(v) if v == x))
-                || raw_uses_atom(a, x, w, strict_map, unboxed, whnf)
+            (prim_arg_accepts_raw(p, i)
+                && matches!(a, Core::Var(v) if raw_vars.contains(&v.as_str())))
+                || raw_uses_atom_vars(a, raw_vars, w, strict_map, unboxed, whnf)
         }),
         Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-            if mentions(&args[0], x) {
+            let scrut_is_raw_var = matches!(&args[0], Core::Var(v) if raw_vars.contains(&v.as_str()));
+            if !scrut_is_raw_var && mentions_any(&args[0], raw_vars) {
                 return false;
             }
             if let Core::Var(v) = &args[0] {
                 let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
-                let ok = raw_uses_in(&args[1], x, w, strict_map, unboxed, whnf, result, ret_pair);
+                let ok = raw_uses_in_vars(&args[1], raw_vars, w, strict_map, unboxed, whnf, result, ret_pair);
                 if inserted {
                     whnf.remove(v.as_str());
                 }
                 ok
             } else {
-                raw_uses_in(&args[1], x, w, strict_map, unboxed, whnf, result, ret_pair)
+                raw_uses_in_vars(&args[1], raw_vars, w, strict_map, unboxed, whnf, result, ret_pair)
             }
         }
         Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-            raw_uses_in(&args[0], x, w, strict_map, unboxed, whnf, result, ret_pair)
+            raw_uses_in_vars(&args[0], raw_vars, w, strict_map, unboxed, whnf, result, ret_pair)
         }
-        Core::Case(s, b, alts) if matches!(&**s, Core::Var(v) if v == x) => {
+        Core::Case(s, b, alts) if matches!(&**s, Core::Var(v) if raw_vars.contains(&v.as_str())) => {
             let added = push_case_whnf(s, b, whnf);
+            let pushed_b = !raw_vars.contains(&b.as_str());
+            if pushed_b {
+                raw_vars.push(b.as_str());
+            }
             let ok = alts.iter().all(|a| match a {
                 Alt::Lit(Lit::Int(_) | Lit::Char(_), body) | Alt::Default(body) => {
-                    !mentions(body, b) && raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair)
+                    raw_uses_in_vars(body, raw_vars, w, strict_map, unboxed, whnf, result, ret_pair)
                 }
                 _ => false,
             });
+            if pushed_b {
+                remove_raw_var(b.as_str(), raw_vars);
+            }
             pop_added_whnf(added, whnf);
             ok
         }
         Core::App(..) => {
             let (f, args) = spine(e);
             if let Core::Var(g) = f {
-                if g != x && is_diverging_call(g.as_str(), args.len()) {
-                    return no_bad_raw_case(e, x);
+                if !raw_vars.contains(&g.as_str()) && is_diverging_call(g.as_str(), args.len()) {
+                    return no_bad_raw_case_vars(e, raw_vars);
                 }
                 if can_call_worker(g.as_str(), &args, w, strict_map, whnf) {
                     let raw = &w[g.as_str()];
                     // A raw parameter's argument is evaluated in place (see `worker_call`); the others
                     // are lowered via `atom()` (non-atomic arguments become raw-capturing thunks).
-                    return g != x
+                    return !raw_vars.contains(&g.as_str())
                         && args.iter().zip(raw).all(|(a, r)| match a {
-                            Core::Var(v) if v == x => *r,
-                            a if *r => raw_uses_in(a, x, w, strict_map, unboxed, whnf, false, None),
-                            a => raw_uses_atom(a, x, w, strict_map, unboxed, whnf),
+                            Core::Var(v) if raw_vars.contains(&v.as_str()) => *r,
+                            a if *r => raw_uses_in_vars(a, raw_vars, w, strict_map, unboxed, whnf, false, None),
+                            a => raw_uses_atom_vars(a, raw_vars, w, strict_map, unboxed, whnf),
                         });
                 }
             }
             // Otherwise the function and arguments are lowered via `atom()`.
-            raw_uses_atom(f, x, w, strict_map, unboxed, whnf)
-                && args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, unboxed, whnf))
+            raw_uses_atom_vars(f, raw_vars, w, strict_map, unboxed, whnf)
+                && args
+                    .iter()
+                    .all(|a| raw_uses_atom_vars(a, raw_vars, w, strict_map, unboxed, whnf))
         }
         Core::Lam(p, b) => {
-            if p == x {
-                return true;
-            }
-            let removed = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
-            let ok = raw_uses_in(b, x, w, strict_map, unboxed, whnf, true, None);
-            pop_removed_whnf(removed, whnf);
+            let rem_raw = push_shadow_raw(std::iter::once(p.as_str()), raw_vars);
+            let ok = if raw_vars.is_empty() {
+                true
+            } else {
+                let removed = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
+                let ok = raw_uses_in_vars(b, raw_vars, w, strict_map, unboxed, whnf, true, None);
+                pop_removed_whnf(removed, whnf);
+                ok
+            };
+            pop_shadow_raw(rem_raw, raw_vars);
             ok
         }
         Core::Let(binds, body) => {
-            let body_shadowed = binds.iter().any(|(n, _)| n == x);
             if result && is_join(binds, body) {
                 let mut cur = &binds[0].1;
-                let mut shadowed = false;
                 let mut params = Vec::new();
                 while let Core::Lam(p, inner) = cur {
-                    if p == x {
-                        shadowed = true;
-                    }
                     params.push(p.as_str());
                     cur = inner;
                 }
-                let code_ok = if shadowed {
+                let rem_raw_p = push_shadow_raw(params.iter().copied(), raw_vars);
+                let code_ok = if raw_vars.is_empty() {
                     true
                 } else {
                     let removed = push_shadow_whnf(params, whnf);
-                    let ok = raw_uses_in(cur, x, w, strict_map, unboxed, whnf, result, ret_pair);
+                    let ok = raw_uses_in_vars(cur, raw_vars, w, strict_map, unboxed, whnf, result, ret_pair);
                     pop_removed_whnf(removed, whnf);
                     ok
                 };
+                pop_shadow_raw(rem_raw_p, raw_vars);
                 if !code_ok {
                     return false;
                 }
-                if body_shadowed {
-                    return true;
-                }
-                let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
-                let ok = raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair);
-                pop_removed_whnf(removed, whnf);
+                let rem_raw_b = push_shadow_raw(binds.iter().map(|(n, _)| n.as_str()), raw_vars);
+                let ok = if raw_vars.is_empty() {
+                    true
+                } else {
+                    let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
+                    let ok = raw_uses_in_vars(body, raw_vars, w, strict_map, unboxed, whnf, result, ret_pair);
+                    pop_removed_whnf(removed, whnf);
+                    ok
+                };
+                pop_shadow_raw(rem_raw_b, raw_vars);
                 ok
             } else {
-                if body_shadowed {
-                    return true;
-                }
-                let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
-                let binds_ok = binds.iter().all(|(_, r)| match r {
-                    Core::Con(..) => raw_uses_atom(r, x, w, strict_map, unboxed, whnf),
-                    other => raw_uses_in(other, x, w, strict_map, unboxed, whnf, true, None),
-                });
-                let ok = binds_ok && raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair);
-                pop_removed_whnf(removed, whnf);
+                let rem_raw = push_shadow_raw(binds.iter().map(|(n, _)| n.as_str()), raw_vars);
+                let ok = if raw_vars.is_empty() {
+                    true
+                } else {
+                    let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
+                    let binds_ok = binds.iter().all(|(_, r)| match r {
+                        Core::Con(..) => raw_uses_atom_vars(r, raw_vars, w, strict_map, unboxed, whnf),
+                        other => raw_uses_in_vars(other, raw_vars, w, strict_map, unboxed, whnf, true, None),
+                    });
+                    let ok = binds_ok
+                        && raw_uses_in_vars(body, raw_vars, w, strict_map, unboxed, whnf, result, ret_pair);
+                    pop_removed_whnf(removed, whnf);
+                    ok
+                };
+                pop_shadow_raw(rem_raw, raw_vars);
                 ok
             }
         }
         Core::Case(s, b, alts) => {
-            if !raw_uses_in(s, x, w, strict_map, unboxed, whnf, false, None) {
+            if !raw_uses_in_vars(s, raw_vars, w, strict_map, unboxed, whnf, false, None) {
                 return false;
             }
-            if b == x {
-                return true;
-            }
-            let added = push_case_whnf(s, b, whnf);
-            let ok = alts.iter().all(|a| match a {
-                Alt::Con(con, vars, body) => {
-                    if vars.iter().any(|v| v == x) {
-                        return true;
+            let rem_raw_b = push_shadow_raw(std::iter::once(b.as_str()), raw_vars);
+            let ok = if raw_vars.is_empty() {
+                true
+            } else {
+                let added = push_case_whnf(s, b, whnf);
+                let ok = alts.iter().all(|a| match a {
+                    Alt::Con(con, vars, body) => {
+                        let rem_raw_c = push_shadow_raw(vars.iter().map(|v| v.as_str()), raw_vars);
+                        let ok = if raw_vars.is_empty() {
+                            true
+                        } else {
+                            let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                            let ok = raw_uses_in_vars(
+                                body, raw_vars, w, strict_map, unboxed, whnf, result, ret_pair,
+                            );
+                            pop_con_alt_whnf(saved, whnf);
+                            ok
+                        };
+                        pop_shadow_raw(rem_raw_c, raw_vars);
+                        ok
                     }
-                    let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
-                    let ok = raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair);
-                    pop_con_alt_whnf(saved, whnf);
-                    ok
-                }
-                Alt::Lit(_, body) | Alt::Default(body) => {
-                    raw_uses_in(body, x, w, strict_map, unboxed, whnf, result, ret_pair)
-                }
-            });
-            pop_added_whnf(added, whnf);
+                    Alt::Lit(_, body) | Alt::Default(body) => {
+                        raw_uses_in_vars(body, raw_vars, w, strict_map, unboxed, whnf, result, ret_pair)
+                    }
+                });
+                pop_added_whnf(added, whnf);
+                ok
+            };
+            pop_shadow_raw(rem_raw_b, raw_vars);
             ok
         }
-        Core::Prim(p, _) if p == "raise#" => no_bad_raw_case(e, x),
+        Core::Prim(p, _) if p == "raise#" => no_bad_raw_case_vars(e, raw_vars),
         Core::Con(con, args) => {
             if result {
                 if let Some(pr) = ret_pair {
-                    if con == &pr.con && args.len() == 2 {
-                        let f0 = if pr.raw0 != 0 {
-                            matches!(&args[0], Core::Var(v) if v == x)
-                                || raw_uses_in(&args[0], x, w, strict_map, unboxed, whnf, false, None)
-                        } else {
-                            raw_uses_atom(&args[0], x, w, strict_map, unboxed, whnf)
-                        };
-                        let f1 = if pr.raw1 != 0 {
-                            matches!(&args[1], Core::Var(v) if v == x)
-                                || raw_uses_in(&args[1], x, w, strict_map, unboxed, whnf, false, None)
-                        } else {
-                            raw_uses_atom(&args[1], x, w, strict_map, unboxed, whnf)
-                        };
-                        return f0 && f1;
+                    if con == &pr.con && args.len() == pr.raw.len() {
+                        return args.iter().enumerate().all(|(i, a)| {
+                            if pr.raw[i] != 0 {
+                                matches!(a, Core::Var(v) if raw_vars.contains(&v.as_str()))
+                                    || raw_uses_in_vars(a, raw_vars, w, strict_map, unboxed, whnf, false, None)
+                            } else {
+                                raw_uses_atom_vars(a, raw_vars, w, strict_map, unboxed, whnf)
+                            }
+                        });
                     }
                 }
             }
-            raw_uses_atom(e, x, w, strict_map, unboxed, whnf)
+            raw_uses_atom_vars(e, raw_vars, w, strict_map, unboxed, whnf)
         }
         Core::Prim(p, args) => {
             if strict_integer_arity(p).is_some_and(|n| n == args.len()) {
-                args.iter().all(|a| !mentions(a, x))
+                args.iter().all(|a| !mentions_any(a, raw_vars))
             } else {
-                args.iter().all(|a| raw_uses_atom(a, x, w, strict_map, unboxed, whnf))
+                args.iter()
+                    .all(|a| raw_uses_atom_vars(a, raw_vars, w, strict_map, unboxed, whnf))
             }
         }
     }
 }
 
-/// Whether `e` uses `x` as a number: an operand of an inline primitive, the scrutinee of a
-/// case with number or character literal alternatives, or an unboxed constructor field.
+/// Whether `e` uses `x` (or any case binder aliased to `x` via `case x of b -> ...`) as a number:
+/// an operand of an inline primitive, the scrutinee of a case with number or character literal
+/// alternatives, or an unboxed constructor field.
 fn numeric_use(e: &Core, x: &str, unboxed: &UnboxedCons) -> bool {
+    let mut raw_vars = vec![x];
+    numeric_use_vars(e, &mut raw_vars, unboxed)
+}
+
+fn numeric_use_vars<'a>(e: &'a Core, raw_vars: &mut Vec<&'a str>, unboxed: &UnboxedCons) -> bool {
+    if raw_vars.is_empty() {
+        return false;
+    }
     match e {
         Core::Prim(p, args)
-            if args
-                .iter()
-                .enumerate()
-                .any(|(i, a)| prim_arg_accepts_raw(p, i) && matches!(a, Core::Var(v) if v == x)) =>
+            if args.iter().enumerate().any(|(i, a)| {
+                prim_arg_accepts_raw(p, i)
+                    && matches!(a, Core::Var(v) if raw_vars.contains(&v.as_str()))
+            }) =>
         {
             true
         }
-        Core::Case(s, _, alts)
-            if matches!(&**s, Core::Var(v) if v == x)
-                && alts.iter().any(|a| matches!(a, Alt::Lit(Lit::Int(_) | Lit::Char(_), _))) =>
-        {
-            true
+        Core::Case(s, b, alts) if matches!(&**s, Core::Var(v) if raw_vars.contains(&v.as_str())) => {
+            if alts.iter().any(|a| matches!(a, Alt::Lit(Lit::Int(_) | Lit::Char(_), _))) {
+                return true;
+            }
+            let raw_case_ok = alts
+                .iter()
+                .all(|a| matches!(a, Alt::Lit(Lit::Int(_) | Lit::Char(_), _) | Alt::Default(_)));
+            if raw_case_ok {
+                let pushed_b = !raw_vars.contains(&b.as_str());
+                if pushed_b {
+                    raw_vars.push(b.as_str());
+                }
+                let found = alts.iter().any(|a| match a {
+                    Alt::Lit(_, body) | Alt::Default(body) => numeric_use_vars(body, raw_vars, unboxed),
+                    Alt::Con(..) => false,
+                });
+                if pushed_b {
+                    remove_raw_var(b.as_str(), raw_vars);
+                }
+                found
+            } else {
+                let rem_b = push_shadow_raw(std::iter::once(b.as_str()), raw_vars);
+                let found = !raw_vars.is_empty()
+                    && alts.iter().any(|a| match a {
+                        Alt::Con(_, vars, body) => {
+                            let rem_c = push_shadow_raw(vars.iter().map(|v| v.as_str()), raw_vars);
+                            let ok = numeric_use_vars(body, raw_vars, unboxed);
+                            pop_shadow_raw(rem_c, raw_vars);
+                            ok
+                        }
+                        Alt::Lit(_, body) | Alt::Default(body) => numeric_use_vars(body, raw_vars, unboxed),
+                    });
+                pop_shadow_raw(rem_b, raw_vars);
+                found
+            }
         }
         Core::Con(con, args) => {
             if let Some(layout) = unboxed.get(con).filter(|l| l.arity == args.len()) {
-                if args
-                    .iter()
-                    .enumerate()
-                    .any(|(i, a)| layout.field_kinds[i] != 0 && matches!(a, Core::Var(v) if v == x))
-                {
+                if args.iter().enumerate().any(|(i, a)| {
+                    layout.field_kinds[i] != 0
+                        && matches!(a, Core::Var(v) if raw_vars.contains(&v.as_str()))
+                }) {
                     return true;
                 }
             }
-            args.iter().any(|a| numeric_use(a, x, unboxed))
+            args.iter().any(|a| numeric_use_vars(a, raw_vars, unboxed))
         }
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
-        Core::App(f, a) => numeric_use(f, x, unboxed) || numeric_use(a, x, unboxed),
-        Core::Lam(_, b) => numeric_use(b, x, unboxed),
+        Core::App(f, a) => numeric_use_vars(f, raw_vars, unboxed) || numeric_use_vars(a, raw_vars, unboxed),
+        Core::Lam(p, b) => {
+            let rem = push_shadow_raw(std::iter::once(p.as_str()), raw_vars);
+            let ok = numeric_use_vars(b, raw_vars, unboxed);
+            pop_shadow_raw(rem, raw_vars);
+            ok
+        }
         Core::Let(binds, body) => {
-            binds.iter().any(|(_, r)| numeric_use(r, x, unboxed)) || numeric_use(body, x, unboxed)
+            let rem = push_shadow_raw(binds.iter().map(|(n, _)| n.as_str()), raw_vars);
+            let ok = !raw_vars.is_empty()
+                && (binds.iter().any(|(_, r)| numeric_use_vars(r, raw_vars, unboxed))
+                    || numeric_use_vars(body, raw_vars, unboxed));
+            pop_shadow_raw(rem, raw_vars);
+            ok
         }
-        Core::Case(s, _, alts) => {
-            numeric_use(s, x, unboxed)
-                || alts.iter().any(|a| match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => numeric_use(b, x, unboxed),
-                })
+        Core::Case(s, b, alts) => {
+            if numeric_use_vars(s, raw_vars, unboxed) {
+                return true;
+            }
+            let rem_b = push_shadow_raw(std::iter::once(b.as_str()), raw_vars);
+            let ok = !raw_vars.is_empty()
+                && alts.iter().any(|a| match a {
+                    Alt::Con(_, vars, body) => {
+                        let rem_c = push_shadow_raw(vars.iter().map(|v| v.as_str()), raw_vars);
+                        let ok = numeric_use_vars(body, raw_vars, unboxed);
+                        pop_shadow_raw(rem_c, raw_vars);
+                        ok
+                    }
+                    Alt::Lit(_, body) | Alt::Default(body) => numeric_use_vars(body, raw_vars, unboxed),
+                });
+            pop_shadow_raw(rem_b, raw_vars);
+            ok
         }
-        Core::Prim(_, args) => args.iter().any(|a| numeric_use(a, x, unboxed)),
+        Core::Prim(_, args) => args.iter().any(|a| numeric_use_vars(a, raw_vars, unboxed)),
     }
 }
 
@@ -1722,20 +1950,20 @@ fn raw_returns(
     }
 }
 
-/// Workers that return a 2-field constructor unboxed in `(%r14, %rax)` instead of allocating the
-/// pair on the heap. Any top-level function (`arity > 0`, not already returning raw) whose
-/// non-bottom tail exits all construct the same 2-field constructor `C` (or tail-call peer pair
-/// workers with the same `C`) and that has at least one unpacking `Case` caller gets a `PairRet`
-/// worker. For monomorphic `Builtin.(,)` functions, fields that are already WHNF on every exit,
+/// Workers that return a 2..=4-field constructor unboxed in `(%r14, %rax, %rdx, %rcx)` instead
+/// of allocating the product on the heap. Any top-level function (`arity > 0`, not already
+/// returning raw) whose non-bottom tail exits all construct the same 2..=4-field constructor `C`
+/// (or tail-call peer tuple workers with the same `(C, arity)`) and that has at least one
+/// unpacking `Case` caller gets a `TupleRet` worker. Fields that are already WHNF on every exit,
 /// have a unique numeric kind, and are used numerically by callers are also returned raw.
-fn pair_returns(
+fn tuple_returns(
     binds: &[TopBind],
     w: &Workers,
     strict_map: &Workers,
     raw_rets: &HashMap<String, u8>,
     numeric: &NumericParams,
     unboxed: &UnboxedCons,
-) -> HashMap<String, PairRet> {
+) -> HashMap<String, TupleRet> {
     let mut w_all = w.clone();
     let mut arities: HashMap<&str, usize> = HashMap::default();
     let mut bodies: HashMap<&str, (&Core, Vec<&str>)> = HashMap::default();
@@ -1758,7 +1986,7 @@ fn pair_returns(
     }
 
     enum PairExit {
-        Con(String),
+        Con(String, usize),
         Call(String),
     }
 
@@ -1778,8 +2006,8 @@ fn pair_returns(
             Core::Fail(_) => true,
             Core::Prim(p, args) if p == "raise#" && args.len() == 1 => true,
             Core::Var(v) if joins.get(v.as_str()).is_some_and(|&ar| ar == 0) => true,
-            Core::Con(con, args) if args.len() == 2 => {
-                out.push(PairExit::Con(con.clone()));
+            Core::Con(con, args) if (2..=MAX_TUPLE_RET).contains(&args.len()) => {
+                out.push(PairExit::Con(con.clone(), args.len()));
                 true
             }
             Core::App(..) => {
@@ -1911,7 +2139,7 @@ fn pair_returns(
     }
 
     let mut fn_exits: HashMap<String, Vec<PairExit>> = HashMap::default();
-    let mut pair_con: HashMap<String, Option<String>> = HashMap::default();
+    let mut pair_con: HashMap<String, Option<(String, usize)>> = HashMap::default();
     for (&name, (body, params)) in &bodies {
         let mut whnf = crate::fx::FxHashSet::default();
         let mut shadowed = HashMap::default();
@@ -1930,13 +2158,13 @@ fn pair_returns(
         if !collect_pair_exits(body, &arities, &w_all, strict_map, unboxed, &mut whnf, &mut shadowed, &mut joins, &mut exits) {
             continue;
         }
-        let mut con: Option<String> = None;
+        let mut con: Option<(String, usize)> = None;
         let mut conflict = false;
         for ex in &exits {
-            if let PairExit::Con(c) = ex {
+            if let PairExit::Con(c, ar) = ex {
                 match &con {
-                    None => con = Some(c.clone()),
-                    Some(c0) if c0 == c => {}
+                    None => con = Some((c.clone(), *ar)),
+                    Some((c0, ar0)) if c0 == c && *ar0 == *ar => {}
                     _ => {
                         conflict = true;
                         break;
@@ -1950,7 +2178,7 @@ fn pair_returns(
         }
     }
 
-    // Fixed point for constructor name consistency across tail calls.
+    // Fixed point for constructor (name, arity) consistency across tail calls.
     loop {
         let mut changed = false;
         let keys: Vec<String> = pair_con.keys().cloned().collect();
@@ -1989,7 +2217,7 @@ fn pair_returns(
             break;
         }
     }
-    let mut pair_con: HashMap<String, String> = pair_con
+    let mut pair_con: HashMap<String, (String, usize)> = pair_con
         .into_iter()
         .filter_map(|(k, v)| v.map(|c| (k, c)))
         .collect();
@@ -2001,13 +2229,13 @@ fn pair_returns(
     // existing raw-parameter workers), and numeric uses of unpacked fields.
     let mut unpack_callers: HashMap<String, usize> = HashMap::default();
     let mut non_unpack_callers: HashMap<String, usize> = HashMap::default();
-    let mut field_numeric_use: HashMap<String, [bool; 2]> = HashMap::default();
+    let mut field_numeric_use: HashMap<String, Vec<bool>> = HashMap::default();
 
     #[allow(clippy::too_many_arguments)]
     fn scan_pair_calls(
         e: &Core,
         tail_fn: Option<&str>,
-        pair_con: &HashMap<String, String>,
+        pair_con: &HashMap<String, (String, usize)>,
         w_all: &Workers,
         strict_map: &Workers,
         unboxed: &UnboxedCons,
@@ -2015,7 +2243,7 @@ fn pair_returns(
         shadowed: &mut HashMap<String, usize>,
         unpack_callers: &mut HashMap<String, usize>,
         non_unpack_callers: &mut HashMap<String, usize>,
-        field_numeric_use: &mut HashMap<String, [bool; 2]>,
+        field_numeric_use: &mut HashMap<String, Vec<bool>>,
     ) {
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
@@ -2027,18 +2255,23 @@ fn pair_returns(
                     let (f, args) = spine(scrut);
                     if let Core::Var(g) = f {
                         if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 {
-                            if let Some(con) = pair_con.get(g.as_str()) {
+                            if let Some((con, arity)) = pair_con.get(g.as_str()) {
                                 if can_call_worker(g.as_str(), &args, w_all, strict_map, whnf)
                                     && !alts_free_mention(eff_alts, binder)
                                 {
-                                    let matching = eff_alts.iter().find_map(|a| match a {
-                                        Alt::Con(c, vars, rhs) if c == con && vars.len() == 2 => {
-                                            Some((vars, rhs))
+                                    let mut matching = None;
+                                    for a in eff_alts {
+                                        match a {
+                                            Alt::Con(c, vars, rhs) if c == con && vars.len() == *arity => {
+                                                matching = Some((vars, rhs));
+                                                break;
+                                            }
+                                            Alt::Default(_) => break,
+                                            _ => {}
                                         }
-                                        _ => None,
-                                    });
+                                    }
                                     let others_ok = eff_alts.iter().all(|a| match a {
-                                        Alt::Con(c, vars, _) if c == con && vars.len() == 2 => true,
+                                        Alt::Con(c, vars, _) if c == con && vars.len() == *arity => true,
                                         Alt::Con(c, _, _) if c != con => true,
                                         Alt::Default(_) => true,
                                         _ => false,
@@ -2046,12 +2279,15 @@ fn pair_returns(
                                     if let Some((vars, rhs)) = matching.filter(|_| others_ok) {
                                         handled = true;
                                         *unpack_callers.entry(g.clone()).or_default() += 1;
-                                        let entry = field_numeric_use.entry(g.clone()).or_insert([false, false]);
-                                        if vars[0] != vars[1] && numeric_use(rhs, &vars[0], unboxed) {
-                                            entry[0] = true;
-                                        }
-                                        if numeric_use(rhs, &vars[1], unboxed) {
-                                            entry[1] = true;
+                                        let entry = field_numeric_use
+                                            .entry(g.clone())
+                                            .or_insert_with(|| vec![false; *arity]);
+                                        for i in 0..*arity {
+                                            if vars[i + 1..].iter().all(|v| v != &vars[i])
+                                                && numeric_use(rhs, &vars[i], unboxed)
+                                            {
+                                                entry[i] = true;
+                                            }
                                         }
                                         for a in args {
                                             scan_pair_calls(
@@ -2370,10 +2606,10 @@ fn pair_returns(
     }
 
     // Drop existing raw-parameter workers whose non-unpacking callers outnumber unpacking
-    // callers (for 2-field `UnboxedCon`s like `Data.Text.Unsafe.Iter`, keep `PairRet` whenever
+    // callers (for `UnboxedCon`s like `Data.Text.Unsafe.Iter`, keep `TupleRet` whenever
     // unpacking callers are at least as common as non-unpacking callers), and keep only
     // functions reachable from an unpacking caller via tail calls.
-    pair_con.retain(|f, con| {
+    pair_con.retain(|f, (con, _)| {
         if !w.contains_key(f) {
             return true;
         }
@@ -2393,7 +2629,7 @@ fn pair_returns(
         let valid: crate::fx::FxHashSet<String> = pair_con.keys().cloned().collect();
         pair_con.retain(|f, _| {
             fn_exits[f].iter().all(|ex| match ex {
-                PairExit::Con(_) => true,
+                PairExit::Con(..) => true,
                 PairExit::Call(g) => valid.contains(g),
             })
         });
@@ -2429,16 +2665,20 @@ fn pair_returns(
     // Propagate callers' numeric field uses forward along tail calls.
     loop {
         let mut changed = false;
-        for f in pair_con.keys() {
-            let f_use = field_numeric_use.get(f).copied().unwrap_or([false, false]);
-            if !f_use[0] && !f_use[1] {
+        for (f, (_, arity)) in &pair_con {
+            let Some(f_use) = field_numeric_use.get(f).cloned() else {
+                continue;
+            };
+            if !f_use.iter().any(|&b| b) {
                 continue;
             }
             for ex in &fn_exits[f] {
                 if let PairExit::Call(g) = ex {
                     if pair_con.contains_key(g) {
-                        let gu = field_numeric_use.entry(g.clone()).or_insert([false, false]);
-                        for i in 0..2 {
+                        let gu = field_numeric_use
+                            .entry(g.clone())
+                            .or_insert_with(|| vec![false; *arity]);
+                        for i in 0..*arity {
                             if f_use[i] && !gu[i] {
                                 gu[i] = true;
                                 changed = true;
@@ -2496,7 +2736,7 @@ fn pair_returns(
             Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
                 let_rhs_kind(&args[0])
             }
-            Core::Prim(p, _) => raw_prim_result_kind(p).unwrap_or(0),
+            Core::Prim(p, _) => prim_numeric_result_kind(p).unwrap_or(0),
             _ => 0,
         }
     }
@@ -2513,7 +2753,7 @@ fn pair_returns(
             Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
                 scrut_kind(&args[0], var_kind, raw_rets)
             }
-            Core::Prim(p, _) => raw_prim_result_kind(p).unwrap_or(0),
+            Core::Prim(p, _) => prim_numeric_result_kind(p).unwrap_or(0),
             Core::Var(v) => var_kind.get(v.as_str()).copied().unwrap_or(0),
             Core::App(..) => {
                 let (f, _) = spine(s);
@@ -2556,28 +2796,21 @@ fn pair_returns(
         var_kind: &mut HashMap<String, u8>,
         self_pair_vars: &mut HashMap<String, usize>,
         raw_rets: &HashMap<String, u8>,
-        acc: &mut [FieldAcc; 2],
+        acc: &mut [FieldAcc],
     ) {
         match e {
-            Core::Con(con, args) if con == target_con && args.len() == 2 => {
-                acc[0].merge(infer_field_kind(
-                    &args[0],
-                    0,
-                    monomorphic,
-                    whnf,
-                    var_kind,
-                    self_pair_vars,
-                    raw_rets,
-                ));
-                acc[1].merge(infer_field_kind(
-                    &args[1],
-                    1,
-                    monomorphic,
-                    whnf,
-                    var_kind,
-                    self_pair_vars,
-                    raw_rets,
-                ));
+            Core::Con(con, args) if con == target_con && args.len() == acc.len() => {
+                for (i, a) in args.iter().enumerate() {
+                    acc[i].merge(infer_field_kind(
+                        a,
+                        i,
+                        monomorphic,
+                        whnf,
+                        var_kind,
+                        self_pair_vars,
+                        raw_rets,
+                    ));
+                }
             }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
                 let inserted = matches!(&args[0], Core::Var(v) if !whnf.contains(v.as_str()) && whnf.insert(v.clone()));
@@ -2744,7 +2977,7 @@ fn pair_returns(
                         Alt::Con(con, vars, rhs) => {
                             let con_params =
                                 numeric.params.get(con.as_str()).filter(|np| np.len() == vars.len());
-                            let bind_self_pair = is_self_call && con == target_con && vars.len() == 2;
+                            let bind_self_pair = is_self_call && con == target_con && vars.len() == acc.len();
                             let mut saved_k = Vec::new();
                             let mut saved_sp = Vec::new();
                             for (i, v) in vars.iter().enumerate() {
@@ -2839,12 +3072,13 @@ fn pair_returns(
         }
     }
 
-    let mut raw_fields: HashMap<String, [u8; 2]> = HashMap::default();
-    for (f, con) in &pair_con {
-        let mut r = [0u8; 2];
-        if let Some(layout) = unboxed.get(con.as_str()).filter(|l| l.arity == 2) {
-            r = [layout.field_kinds[0], layout.field_kinds[1]];
-        } else if con == "Builtin.(,)" {
+    let mut raw_fields: HashMap<String, Vec<u8>> = HashMap::default();
+    for (f, (con, arity)) in &pair_con {
+        let arity = *arity;
+        let mut r = vec![0u8; arity];
+        if let Some(layout) = unboxed.get(con.as_str()).filter(|l| l.arity == arity) {
+            r = layout.field_kinds[..arity].to_vec();
+        } else if let Some(used_num) = field_numeric_use.get(f).filter(|u| u.iter().any(|&b| b)) {
             let monomorphic = numeric.monomorphic_ret.contains(f);
             let (body, params) = &bodies[f.as_str()];
             let mut whnf = crate::fx::FxHashSet::default();
@@ -2862,7 +3096,7 @@ fn pair_returns(
                 }
             }
             let self_fn = (!params.contains(&f.as_str())).then_some((f.as_str(), params.len()));
-            let mut acc = [FieldAcc::Unknown, FieldAcc::Unknown];
+            let mut acc = vec![FieldAcc::Unknown; arity];
             scan_field_kinds(
                 body,
                 con,
@@ -2876,8 +3110,7 @@ fn pair_returns(
                 raw_rets,
                 &mut acc,
             );
-            let used_num = field_numeric_use.get(f).copied().unwrap_or([false, false]);
-            for i in 0..2 {
+            for i in 0..arity {
                 if used_num[i] {
                     if let FieldAcc::Kind(k) = acc[i] {
                         r[i] = k;
@@ -2892,11 +3125,11 @@ fn pair_returns(
     loop {
         let mut changed = false;
         for f in pair_con.keys() {
-            let rf = raw_fields[f];
+            let rf = raw_fields[f].clone();
             for ex in &fn_exits[f] {
                 if let PairExit::Call(g) = ex {
-                    let rg = raw_fields[g];
-                    for i in 0..2 {
+                    let rg = raw_fields[g].clone();
+                    for i in 0..rf.len() {
                         if rf[i] != rg[i] {
                             if rf[i] != 0 {
                                 raw_fields.get_mut(f).unwrap()[i] = 0;
@@ -2918,9 +3151,9 @@ fn pair_returns(
 
     pair_con
         .into_iter()
-        .map(|(f, con)| {
-            let r = raw_fields[&f];
-            (f, PairRet { con, raw0: r[0], raw1: r[1] })
+        .map(|(f, (con, _))| {
+            let raw = raw_fields.remove(&f).unwrap();
+            (f, TupleRet { con, raw })
         })
         .collect()
 }
@@ -3051,18 +3284,34 @@ fn workers_with_strict(
     (w, strict_map)
 }
 
-/// Whether `e` never scrutinizes `x` with a `Case` whose alternatives cannot match a raw slot
-/// (anything other than `Int`/`Char` literals or `Default`).
+/// Whether `e` never scrutinizes `x` (or any case binder aliased to `x` via `case x of b -> ...`)
+/// with a `Case` whose alternatives cannot match a raw slot (anything other than `Int`/`Char`
+/// literals or `Default`).
 fn no_bad_raw_case(e: &Core, x: &str) -> bool {
+    let mut raw_vars = vec![x];
+    no_bad_raw_case_vars(e, &mut raw_vars)
+}
+
+fn no_bad_raw_case_vars<'a>(e: &'a Core, raw_vars: &mut Vec<&'a str>) -> bool {
+    if raw_vars.is_empty() {
+        return true;
+    }
     match e {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => true,
-        Core::App(f, a) => no_bad_raw_case(f, x) && no_bad_raw_case(a, x),
-        Core::Lam(p, b) => p == x || no_bad_raw_case(b, x),
+        Core::App(f, a) => no_bad_raw_case_vars(f, raw_vars) && no_bad_raw_case_vars(a, raw_vars),
+        Core::Lam(p, b) => {
+            let rem = push_shadow_raw(std::iter::once(p.as_str()), raw_vars);
+            let ok = no_bad_raw_case_vars(b, raw_vars);
+            pop_shadow_raw(rem, raw_vars);
+            ok
+        }
         Core::Let(binds, body) => {
-            if binds.iter().any(|(n, _)| n == x) {
-                return true;
-            }
-            binds.iter().all(|(_, r)| no_bad_raw_case(r, x)) && no_bad_raw_case(body, x)
+            let rem = push_shadow_raw(binds.iter().map(|(n, _)| n.as_str()), raw_vars);
+            let ok = raw_vars.is_empty()
+                || (binds.iter().all(|(_, r)| no_bad_raw_case_vars(r, raw_vars))
+                    && no_bad_raw_case_vars(body, raw_vars));
+            pop_shadow_raw(rem, raw_vars);
+            ok
         }
         Core::Case(s, b, alts) => {
             let mut cur = s.as_ref();
@@ -3073,23 +3322,45 @@ fn no_bad_raw_case(e: &Core, x: &str) -> bool {
                     break;
                 }
             }
-            if matches!(cur, Core::Var(v) if v == x) {
+            if matches!(cur, Core::Var(v) if raw_vars.contains(&v.as_str())) {
                 let alts_ok = alts
                     .iter()
                     .all(|a| matches!(a, Alt::Lit(Lit::Int(_) | Lit::Char(_), _) | Alt::Default(_)));
                 if !alts_ok {
                     return false;
                 }
-            } else if !no_bad_raw_case(s, x) {
-                return false;
+                let pushed_b = !raw_vars.contains(&b.as_str());
+                if pushed_b {
+                    raw_vars.push(b.as_str());
+                }
+                let ok = alts.iter().all(|a| match a {
+                    Alt::Lit(_, body) | Alt::Default(body) => no_bad_raw_case_vars(body, raw_vars),
+                    Alt::Con(..) => false,
+                });
+                if pushed_b {
+                    remove_raw_var(b.as_str(), raw_vars);
+                }
+                ok
+            } else {
+                if !no_bad_raw_case_vars(s, raw_vars) {
+                    return false;
+                }
+                let rem_b = push_shadow_raw(std::iter::once(b.as_str()), raw_vars);
+                let ok = raw_vars.is_empty()
+                    || alts.iter().all(|a| match a {
+                        Alt::Con(_, vars, body) => {
+                            let rem_c = push_shadow_raw(vars.iter().map(|v| v.as_str()), raw_vars);
+                            let ok = no_bad_raw_case_vars(body, raw_vars);
+                            pop_shadow_raw(rem_c, raw_vars);
+                            ok
+                        }
+                        Alt::Lit(_, body) | Alt::Default(body) => no_bad_raw_case_vars(body, raw_vars),
+                    });
+                pop_shadow_raw(rem_b, raw_vars);
+                ok
             }
-            b == x
-                || alts.iter().all(|a| match a {
-                    Alt::Con(_, vars, body) => vars.iter().any(|v| v == x) || no_bad_raw_case(body, x),
-                    Alt::Lit(_, body) | Alt::Default(body) => no_bad_raw_case(body, x),
-                })
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| no_bad_raw_case(a, x)),
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| no_bad_raw_case_vars(a, raw_vars)),
     }
 }
 
@@ -3163,116 +3434,177 @@ fn has_unboxed_recursive_path(
     unboxed: &UnboxedCons,
     whnf: &mut crate::fx::FxHashSet<String>,
 ) -> bool {
+    let mut raw_vars = vec![x];
+    has_unboxed_recursive_path_vars(e, &mut raw_vars, target, w, strict_map, unboxed, whnf)
+}
+
+fn has_unboxed_recursive_path_vars<'a>(
+    e: &'a Core,
+    raw_vars: &mut Vec<&'a str>,
+    target: &str,
+    w: &Workers,
+    strict_map: &Workers,
+    unboxed: &UnboxedCons,
+    whnf: &mut crate::fx::FxHashSet<String>,
+) -> bool {
+    if raw_vars.is_empty() {
+        return false;
+    }
     match e {
         Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-            if mentions(&args[0], x) {
+            let scrut_is_raw_var = matches!(&args[0], Core::Var(v) if raw_vars.contains(&v.as_str()));
+            if !scrut_is_raw_var && mentions_any(&args[0], raw_vars) {
                 return false;
             }
             if let Core::Var(v) = &args[0] {
                 let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
-                let ok = has_unboxed_recursive_path(&args[1], x, target, w, strict_map, unboxed, whnf);
+                let ok = has_unboxed_recursive_path_vars(
+                    &args[1], raw_vars, target, w, strict_map, unboxed, whnf,
+                );
                 if inserted {
                     whnf.remove(v.as_str());
                 }
                 ok
             } else {
-                has_unboxed_recursive_path(&args[1], x, target, w, strict_map, unboxed, whnf)
+                has_unboxed_recursive_path_vars(
+                    &args[1], raw_vars, target, w, strict_map, unboxed, whnf,
+                )
             }
         }
         Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-            has_unboxed_recursive_path(&args[0], x, target, w, strict_map, unboxed, whnf)
+            has_unboxed_recursive_path_vars(
+                &args[0], raw_vars, target, w, strict_map, unboxed, whnf,
+            )
         }
         Core::Let(binds, body) => {
-            if binds.iter().any(|(n, _)| n == x) {
-                return false;
-            }
             if is_join(binds, body) {
                 let mut cur = &binds[0].1;
-                let mut shadowed = false;
                 let mut params = Vec::new();
                 while let Core::Lam(p, inner) = cur {
-                    if p == x {
-                        shadowed = true;
-                    }
                     params.push(p.as_str());
                     cur = inner;
                 }
-                let code_ok = if shadowed {
+                let rem_raw_p = push_shadow_raw(params.iter().copied(), raw_vars);
+                let code_ok = if raw_vars.is_empty() {
                     true
                 } else {
                     let removed = push_shadow_whnf(params, whnf);
-                    let ok = raw_uses_in(cur, x, w, strict_map, unboxed, whnf, true, None);
+                    let ok = raw_uses_in_vars(cur, raw_vars, w, strict_map, unboxed, whnf, true, None);
                     pop_removed_whnf(removed, whnf);
                     ok
                 };
+                pop_shadow_raw(rem_raw_p, raw_vars);
                 if !code_ok {
                     return false;
                 }
-                let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
-                let ok = has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf);
-                pop_removed_whnf(removed, whnf);
+                let rem_raw_b = push_shadow_raw(binds.iter().map(|(n, _)| n.as_str()), raw_vars);
+                let ok = if raw_vars.is_empty() {
+                    false
+                } else {
+                    let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
+                    let ok = has_unboxed_recursive_path_vars(
+                        body, raw_vars, target, w, strict_map, unboxed, whnf,
+                    );
+                    pop_removed_whnf(removed, whnf);
+                    ok
+                };
+                pop_shadow_raw(rem_raw_b, raw_vars);
                 ok
             } else {
-                let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
-                let binds_ok = binds.iter().all(|(_, r)| match r {
-                    Core::Con(..) => raw_uses_atom(r, x, w, strict_map, unboxed, whnf),
-                    other => raw_uses_in(other, x, w, strict_map, unboxed, whnf, true, None),
-                });
-                let ok = binds_ok
-                    && (binds.iter().any(|(_, r)| {
-                        !matches!(r, Core::Var(_) | Core::Lit(_) | Core::Con(..))
-                            && numeric_use(r, x, unboxed)
-                            && has_self_raw_call(r, target, w, strict_map, unboxed, whnf)
-                    }) || has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf));
-                pop_removed_whnf(removed, whnf);
+                let rem_raw = push_shadow_raw(binds.iter().map(|(n, _)| n.as_str()), raw_vars);
+                let ok = if raw_vars.is_empty() {
+                    false
+                } else {
+                    let removed = push_shadow_whnf(binds.iter().map(|(n, _)| n.as_str()), whnf);
+                    let binds_ok = binds.iter().all(|(_, r)| match r {
+                        Core::Con(..) => raw_uses_atom_vars(r, raw_vars, w, strict_map, unboxed, whnf),
+                        other => raw_uses_in_vars(other, raw_vars, w, strict_map, unboxed, whnf, true, None),
+                    });
+                    let ok = binds_ok
+                        && (binds.iter().any(|(_, r)| {
+                            !matches!(r, Core::Var(_) | Core::Lit(_) | Core::Con(..))
+                                && numeric_use_vars(r, raw_vars, unboxed)
+                                && has_self_raw_call(r, target, w, strict_map, unboxed, whnf)
+                        }) || has_unboxed_recursive_path_vars(
+                            body, raw_vars, target, w, strict_map, unboxed, whnf,
+                        ));
+                    pop_removed_whnf(removed, whnf);
+                    ok
+                };
+                pop_shadow_raw(rem_raw, raw_vars);
                 ok
             }
         }
         Core::Case(s, b, alts) => {
-            let scrut_is_x = matches!(&**s, Core::Var(v) if v == x);
-            if !scrut_is_x && !raw_uses_in(s, x, w, strict_map, unboxed, whnf, false, None) {
+            let scrut_is_raw = matches!(&**s, Core::Var(v) if raw_vars.contains(&v.as_str()));
+            if !scrut_is_raw && !raw_uses_in_vars(s, raw_vars, w, strict_map, unboxed, whnf, false, None) {
                 return false;
             }
-            if b == x {
-                return false;
-            }
-            let added = push_case_whnf(s, b, whnf);
-            let ok = alts.iter().any(|a| match a {
-                Alt::Con(con, vars, body) => {
-                    if scrut_is_x || vars.iter().any(|v| v == x) {
-                        return false;
+            if scrut_is_raw {
+                let added = push_case_whnf(s, b, whnf);
+                let pushed_b = !raw_vars.contains(&b.as_str());
+                if pushed_b {
+                    raw_vars.push(b.as_str());
+                }
+                let ok = alts.iter().any(|a| match a {
+                    Alt::Lit(Lit::Int(_) | Lit::Char(_), body) | Alt::Default(body) => {
+                        (raw_uses_in_vars(body, raw_vars, w, strict_map, unboxed, whnf, true, None)
+                            && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
+                            || has_unboxed_recursive_path_vars(
+                                body, raw_vars, target, w, strict_map, unboxed, whnf,
+                            )
                     }
-                    let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
-                    let ok = (raw_uses_in(body, x, w, strict_map, unboxed, whnf, true, None)
-                        && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
-                        || has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf);
-                    pop_con_alt_whnf(saved, whnf);
+                    _ => false,
+                });
+                if pushed_b {
+                    remove_raw_var(b.as_str(), raw_vars);
+                }
+                pop_added_whnf(added, whnf);
+                ok
+            } else {
+                let rem_b = push_shadow_raw(std::iter::once(b.as_str()), raw_vars);
+                let ok = if raw_vars.is_empty() {
+                    false
+                } else {
+                    let added = push_case_whnf(s, b, whnf);
+                    let ok = alts.iter().any(|a| match a {
+                        Alt::Con(con, vars, body) => {
+                            let rem_c = push_shadow_raw(vars.iter().map(|v| v.as_str()), raw_vars);
+                            let ok = if raw_vars.is_empty() {
+                                false
+                            } else {
+                                let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                                let ok = (raw_uses_in_vars(
+                                    body, raw_vars, w, strict_map, unboxed, whnf, true, None,
+                                ) && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
+                                    || has_unboxed_recursive_path_vars(
+                                        body, raw_vars, target, w, strict_map, unboxed, whnf,
+                                    );
+                                pop_con_alt_whnf(saved, whnf);
+                                ok
+                            };
+                            pop_shadow_raw(rem_c, raw_vars);
+                            ok
+                        }
+                        Alt::Lit(_, body) | Alt::Default(body) => {
+                            (raw_uses_in_vars(body, raw_vars, w, strict_map, unboxed, whnf, true, None)
+                                && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
+                                || has_unboxed_recursive_path_vars(
+                                    body, raw_vars, target, w, strict_map, unboxed, whnf,
+                                )
+                        }
+                    });
+                    pop_added_whnf(added, whnf);
                     ok
-                }
-                Alt::Lit(l, body) => {
-                    if scrut_is_x && (!matches!(l, Lit::Int(_) | Lit::Char(_)) || mentions(body, b)) {
-                        return false;
-                    }
-                    (raw_uses_in(body, x, w, strict_map, unboxed, whnf, true, None)
-                        && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
-                        || has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf)
-                }
-                Alt::Default(body) => {
-                    if scrut_is_x && mentions(body, b) {
-                        return false;
-                    }
-                    (raw_uses_in(body, x, w, strict_map, unboxed, whnf, true, None)
-                        && has_self_raw_call(body, target, w, strict_map, unboxed, whnf))
-                        || has_unboxed_recursive_path(body, x, target, w, strict_map, unboxed, whnf)
-                }
-            });
-            pop_added_whnf(added, whnf);
-            ok
+                };
+                pop_shadow_raw(rem_b, raw_vars);
+                ok
+            }
         }
         Core::Con(_, args) => args.iter().any(|a| {
             !matches!(a, Core::Var(_) | Core::Lit(_) | Core::Con(..))
-                && numeric_use(a, x, unboxed)
-                && raw_uses_in(a, x, w, strict_map, unboxed, whnf, true, None)
+                && numeric_use_vars(a, raw_vars, unboxed)
+                && raw_uses_in_vars(a, raw_vars, w, strict_map, unboxed, whnf, true, None)
                 && has_self_raw_call(a, target, w, strict_map, unboxed, whnf)
         }),
         _ => false,
@@ -3321,8 +3653,8 @@ struct Body {
     ctx: Ctx,
     /// The kind of the raw result this body returns (a worker returning its number raw).
     ret_raw: Option<u8>,
-    /// The unboxed pair convention this body returns (a worker returning a 2-field constructor in registers).
-    ret_pair: Option<PairRet>,
+    /// The unboxed tuple convention this body returns (a worker returning a 2..=4-field constructor in registers).
+    ret_pair: Option<TupleRet>,
 }
 
 /// Where an expression is lowered: its result returned from the body, a case scrutinee, or the
@@ -3346,8 +3678,8 @@ struct LoweringEnv {
     numeric: NumericParams,
     /// The workers that return their result raw, with its kind (see `raw_returns`).
     raw_returns: HashMap<String, u8>,
-    /// The workers that return a 2-field constructor unboxed in `(%r14, %rax)` (see `pair_returns`).
-    pair_returns: HashMap<String, PairRet>,
+    /// The workers that return a 2..=4-field constructor unboxed in `(%r14, %rax, %rdx, %rcx)` (see `tuple_returns`).
+    pair_returns: HashMap<String, TupleRet>,
     /// Data constructors with unboxed strict primitive fields.
     unboxed_cons: UnboxedCons,
 }
@@ -3523,7 +3855,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             Core::Var(v) => env.get(v.as_str()).copied().unwrap_or(0),
             Core::Prim(p, args) if safe_identity(p) && args.len() == 1 => expr_kind(&args[0], env, numeric),
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => expr_kind(&args[1], env, numeric),
-            Core::Prim(p, _) => raw_prim_result_kind(p).or_else(|| bytes_index_kind(p)).unwrap_or(0),
+            Core::Prim(p, _) => prim_numeric_result_kind(p).unwrap_or(0),
             Core::App(..) => {
                 let (f, args) = spine(e);
                 if let Core::Var(g) = f {
@@ -4007,8 +4339,8 @@ impl Lowering {
                     worker_strict.insert(name.clone(), vec![false; n]);
                 }
             }
-            pair_rets = pair_returns(binds, &workers, &worker_strict, &raw_rets, &numeric, &unboxed_cons);
-            step("pair_returns", &mut t0);
+            pair_rets = tuple_returns(binds, &workers, &worker_strict, &raw_rets, &numeric, &unboxed_cons);
+            step("tuple_returns", &mut t0);
             if !pair_rets.is_empty() {
                 let arities: HashMap<&str, usize> = binds
                     .iter()
@@ -4120,7 +4452,7 @@ impl LoweringCtx<'_> {
         e: &Core,
         raw: Option<(&[bool], &[u8])>,
         ret_raw: Option<u8>,
-        ret_pair: Option<PairRet>,
+        ret_pair: Option<TupleRet>,
     ) -> SClosure {
         let mut body = Body::new();
         // Variables already in WHNF in the enclosing body stay in WHNF whenever this closure runs.
@@ -4141,7 +4473,8 @@ impl LoweringCtx<'_> {
                 }
                 let top = self.bodies.last_mut().expect("body");
                 let mut stack_arity = 0u32;
-                let mut reg_raws = 0usize;
+                let mut reg_gp_raws = 0usize;
+                let mut reg_fp_raws = 0usize;
                 for (i, p) in params.iter().enumerate() {
                     if let Some((_, kinds)) = raw.filter(|(r, _)| r[i]) {
                         let kind = raw_kind_bits(kinds.get(i).copied().unwrap_or(0));
@@ -4149,8 +4482,20 @@ impl LoweringCtx<'_> {
                         top.nraw += 1;
                         top.locals.insert(p.clone(), r);
                         top.whnf.insert(p.clone());
-                        if reg_raws < MAX_REG_RAW_ARGS {
-                            reg_raws += 1;
+                        let in_reg = if kind & RAW_DOUBLE != 0 {
+                            if reg_fp_raws < MAX_REG_FP_ARGS {
+                                reg_fp_raws += 1;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if reg_gp_raws < MAX_REG_RAW_ARGS {
+                            reg_gp_raws += 1;
+                            true
+                        } else {
+                            false
+                        };
+                        if in_reg {
                             raw_args.push((0, r));
                         } else {
                             let s = top.fresh_slot();
@@ -4207,7 +4552,7 @@ impl LoweringCtx<'_> {
             raw_args,
             raw_free,
             ret_raw: b.ret_raw.is_some(),
-            ret_pair: b.ret_pair.as_ref().map(|p| (p.raw0 != 0, p.raw1 != 0)),
+            ret_tuple: b.ret_pair.as_ref().map(|p| p.raw.iter().map(|&k| k != 0).collect()),
             uses_closure,
             body,
         };
@@ -4333,7 +4678,7 @@ impl LoweringCtx<'_> {
     }
 
     /// The unboxed pair convention of an exact call of a worker returning a 2-field constructor.
-    fn pair_call(&self, e: &Core) -> Option<PairRet> {
+    fn pair_call(&self, e: &Core) -> Option<TupleRet> {
         let (f, args) = spine(e);
         let Core::Var(g) = f else { return None };
         if !self.can_invoke_worker(g.as_str(), &args) {
@@ -4488,15 +4833,23 @@ impl LoweringCtx<'_> {
                 }
                 let scrut_core = scrut;
                 if let Some(pr) = self.pair_call(scrut_core) {
+                    let arity = pr.raw.len();
                     let flat_pair_alts = flatten_case_alts(scrut_core, binder, alts);
                     let pair_alts: &[Alt] = flat_pair_alts.as_deref().unwrap_or(alts);
                     if !alts_free_mention(pair_alts, binder) {
-                        let matching = pair_alts.iter().find_map(|a| match a {
-                            Alt::Con(c, vars, body) if c == &pr.con && vars.len() == 2 => Some((vars, body)),
-                            _ => None,
-                        });
+                        let mut matching = None;
+                        for a in pair_alts {
+                            match a {
+                                Alt::Con(c, vars, body) if c == &pr.con && vars.len() == arity => {
+                                    matching = Some((vars, body));
+                                    break;
+                                }
+                                Alt::Default(_) => break,
+                                _ => {}
+                            }
+                        }
                         let others_ok = pair_alts.iter().all(|a| match a {
-                            Alt::Con(c, vars, _) if c == &pr.con && vars.len() == 2 => true,
+                            Alt::Con(c, vars, _) if c == &pr.con && vars.len() == arity => true,
                             Alt::Con(c, _, _) if c != &pr.con => true,
                             Alt::Default(_) => true,
                             _ => false,
@@ -4504,67 +4857,53 @@ impl LoweringCtx<'_> {
                         if let Some((vars, body)) = matching.filter(|_| others_ok) {
                             let (f, args) = spine(scrut_core);
                             if let Some((evals, pending_binds, call_expr)) = self.worker_call_parts(f, &args) {
-                                let v0_used = vars[0] != vars[1] && free_mentions(body, &vars[0]);
-                                let v1_used = free_mentions(body, &vars[1]);
-                                let saved_v0 = if v0_used {
-                                    self.bodies.last().expect("body").locals.get(&vars[0]).copied()
-                                } else {
-                                    None
-                                };
-                                let saved_v1 = if v1_used {
-                                    self.bodies.last().expect("body").locals.get(&vars[1]).copied()
-                                } else {
-                                    None
-                                };
+                                let v_used: Vec<bool> = (0..arity)
+                                    .map(|i| {
+                                        vars[i + 1..].iter().all(|v| v != &vars[i])
+                                            && free_mentions(body, &vars[i])
+                                    })
+                                    .collect();
+                                let saved_locals: Vec<Option<u32>> = (0..arity)
+                                    .map(|i| {
+                                        if v_used[i] {
+                                            self.bodies.last().expect("body").locals.get(&vars[i]).copied()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
                                 let removed_whnf = push_shadow_whnf(
                                     vars.iter().map(|v| v.as_str()),
                                     &mut self.bodies.last_mut().expect("body").whnf,
                                 );
-                                let s0 = if v0_used {
-                                    if pr.raw0 != 0 {
-                                        self.bodies.last_mut().expect("body").whnf.insert(vars[0].clone());
-                                        self.bind_raw(&vars[0], pr.raw0)
+                                let mut slots = Vec::with_capacity(arity);
+                                for i in 0..arity {
+                                    let s = if v_used[i] {
+                                        if pr.raw[i] != 0 {
+                                            self.bodies.last_mut().expect("body").whnf.insert(vars[i].clone());
+                                            self.bind_raw(&vars[i], pr.raw[i])
+                                        } else {
+                                            self.bind_local(&vars[i])
+                                        }
                                     } else {
-                                        self.bind_local(&vars[0])
-                                    }
-                                } else {
-                                    UNUSED_SLOT
-                                };
-                                let s1 = if v1_used {
-                                    if pr.raw1 != 0 {
-                                        self.bodies.last_mut().expect("body").whnf.insert(vars[1].clone());
-                                        self.bind_raw(&vars[1], pr.raw1)
-                                    } else {
-                                        self.bind_local(&vars[1])
-                                    }
-                                } else {
-                                    UNUSED_SLOT
-                                };
+                                        UNUSED_SLOT
+                                    };
+                                    slots.push(s);
+                                }
                                 let lowered_body = self.strict(body);
                                 let b = self.bodies.last_mut().expect("body");
-                                if v0_used {
-                                    if pr.raw0 != 0 {
-                                        b.whnf.remove(&vars[0]);
-                                    }
-                                    match saved_v0 {
-                                        Some(s) => {
-                                            b.locals.insert(vars[0].clone(), s);
+                                for i in (0..arity).rev() {
+                                    if v_used[i] {
+                                        if pr.raw[i] != 0 {
+                                            b.whnf.remove(&vars[i]);
                                         }
-                                        None => {
-                                            b.locals.remove(&vars[0]);
-                                        }
-                                    }
-                                }
-                                if v1_used {
-                                    if pr.raw1 != 0 {
-                                        b.whnf.remove(&vars[1]);
-                                    }
-                                    match saved_v1 {
-                                        Some(s) => {
-                                            b.locals.insert(vars[1].clone(), s);
-                                        }
-                                        None => {
-                                            b.locals.remove(&vars[1]);
+                                        match saved_locals[i] {
+                                            Some(s) => {
+                                                b.locals.insert(vars[i].clone(), s);
+                                            }
+                                            None => {
+                                                b.locals.remove(&vars[i]);
+                                            }
                                         }
                                     }
                                 }
@@ -4572,7 +4911,7 @@ impl LoweringCtx<'_> {
                                 let mut res = SExpr::Case(
                                     Box::new(call_expr),
                                     UNUSED_SLOT,
-                                    vec![SAlt::Con(pr.con, vec![s0, s1], lowered_body)],
+                                    vec![SAlt::Con(pr.con, slots, lowered_body)],
                                 );
                                 if !pending_binds.is_empty() {
                                     res = SExpr::Let(pending_binds, Box::new(res));
@@ -4593,20 +4932,18 @@ impl LoweringCtx<'_> {
                 };
                 let ret_pair_raw_kind = if self.pair_call(scrut_core).is_none() {
                     cur_ret_pair.as_ref().and_then(|pr| match &alts[..] {
-                        [Alt::Default(Core::Con(c, args))] if c == &pr.con && args.len() == 2 => {
-                            if pr.raw0 != 0
-                                && matches!(&args[0], Core::Var(v) if v == binder)
-                                && !free_mentions(&args[1], binder)
-                            {
-                                Some(pr.raw0)
-                            } else if pr.raw1 != 0
-                                && matches!(&args[1], Core::Var(v) if v == binder)
-                                && !free_mentions(&args[0], binder)
-                            {
-                                Some(pr.raw1)
-                            } else {
-                                None
+                        [Alt::Default(Core::Con(c, args))] if c == &pr.con && args.len() == pr.raw.len() => {
+                            let mut found = None;
+                            for (i, a) in args.iter().enumerate() {
+                                if pr.raw[i] != 0
+                                    && matches!(a, Core::Var(v) if v == binder)
+                                    && args.iter().enumerate().all(|(j, other)| j == i || !free_mentions(other, binder))
+                                {
+                                    found = Some(pr.raw[i]);
+                                    break;
+                                }
                             }
+                            found
                         }
                         _ => None,
                     })
@@ -4631,7 +4968,7 @@ impl LoweringCtx<'_> {
                         [Alt::Default(body)] => {
                             let whnf = &mut self.bodies.last_mut().expect("body").whnf;
                             let added = push_case_whnf(scrut_core, binder, whnf);
-                            let ok = raw_uses_with_pair(
+                            let ok = raw_uses_with_tuple(
                                 body,
                                 binder,
                                 &self.env.workers,
@@ -4823,16 +5160,15 @@ impl LoweringCtx<'_> {
                     self.bodies
                         .last()
                         .and_then(|b| b.ret_pair.clone())
-                        .filter(|pr| pr.con == *name && args.len() == 2)
+                        .filter(|pr| pr.con == *name && args.len() == pr.raw.len())
                 } else {
                     None
                 };
-                if let Some(pr) = ret_pair.as_ref().filter(|pr| pr.raw0 != 0 || pr.raw1 != 0) {
-                    let kinds = [pr.raw0, pr.raw1];
+                if let Some(pr) = ret_pair.as_ref().filter(|pr| pr.raw.iter().any(|&k| k != 0)) {
                     let mut evals: Vec<(u32, SExpr)> = Vec::new();
-                    let mut atoms: [Option<Atom>; 2] = [None, None];
+                    let mut atoms: Vec<Option<Atom>> = vec![None; args.len()];
                     for (i, a) in args.iter().enumerate() {
-                        if kinds[i] == 0 {
+                        if pr.raw[i] == 0 {
                             continue;
                         }
                         let direct = match a {
@@ -4846,7 +5182,7 @@ impl LoweringCtx<'_> {
                             Some(at) => atoms[i] = Some(at),
                             None => {
                                 let scrut = self.strict_in(a, Ctx::RawScrut);
-                                let slot = self.bind_raw(&format!("p%{}", self.next_join), kinds[i]);
+                                let slot = self.bind_raw(&format!("p%{}", self.next_join), pr.raw[i]);
                                 self.next_join += 1;
                                 evals.push((slot, scrut));
                                 atoms[i] = Some(Atom::Slot(slot));
@@ -6972,12 +7308,16 @@ mod raw_slot_tests {
 
     #[test]
     fn results_that_escape_stay_boxed() {
-        // Passed to an unknown function, stored in a constructor, captured, the case binder used,
-        // in an argument expression, or a result of a scrutinee (a join point's argument).
+        // Passed to an unknown function, stored in a constructor, aliased case binder escaping to
+        // an unknown function, or a result of a scrutinee (a join point's argument).
         let escapes = vec![
             Core::App(Box::new(var("Test.k")), Box::new(var("y"))),
             Core::Con("Test.K".into(), vec![var("y")]),
-            Core::Case(Box::new(var("y")), "z".into(), vec![Alt::Default(var("z"))]),
+            Core::Case(
+                Box::new(var("y")),
+                "z".into(),
+                vec![Alt::Default(Core::App(Box::new(var("Test.k")), Box::new(var("z"))))],
+            ),
             Core::Case(
                 Box::new(Core::Case(Box::new(var("x")), "u".into(), vec![Alt::Default(var("y"))])),
                 "s".into(),
@@ -6988,6 +7328,10 @@ mod raw_slot_tests {
             let c = lower(case(prim("+#", vec![var("x"), var("x")]), "y", body.clone()));
             assert_eq!(c.nraw, 0, "{body:?}");
         }
+        // A case binder aliased to a raw scrutinee and returned in result position stays raw.
+        let aliased_ret = Core::Case(Box::new(var("y")), "z".into(), vec![Alt::Default(var("z"))]);
+        let c = lower(case(prim("+#", vec![var("x"), var("x")]), "y", aliased_ret));
+        assert_eq!(c.nraw, 1);
         // Thunks capturing `y` raw keep `y` unboxed in the outer body and record a trailing raw capture.
         let raw_captured_thunks = vec![
             Core::Let(vec![("t".into(), prim("+#", vec![var("y"), var("y")]))], Box::new(Core::Con("Test.K".into(), vec![var("t")]))),
@@ -8088,7 +8432,7 @@ mod raw_slot_tests {
         let prog = Lowering::program(&binds, &numeric);
         let (worker, raw) = prog.globals[0].worker.as_ref().expect("Test.eval should get PairRet worker");
         assert_eq!(raw, &vec![false, false]);
-        assert_eq!(worker.ret_pair, Some((true, false)), "field 0 should be returned raw, field 1 boxed");
+        assert_eq!(worker.ret_tuple, Some(vec![true, false]), "field 0 should be returned raw, field 1 boxed");
         match &prog.globals[1].closure.body {
             SExpr::Case(scrut, bslot, alts) => {
                 assert!(matches!(scrut.as_ref(), SExpr::CallWorker(0, _)), "expected CallWorker in run: {scrut:?}");
@@ -8176,10 +8520,10 @@ mod raw_slot_tests {
             con_tags: HashMap::default(),
         };
         let prog = Lowering::program(&binds, &numeric);
-        let (worker, _raw) = prog.globals[0].worker.as_ref().expect("Test.go should get raw Double PairRet worker");
+        let (worker, _raw) = prog.globals[0].worker.as_ref().expect("Test.go should get raw Double TupleRet worker");
         assert_eq!(
-            worker.ret_pair,
-            Some((true, true)),
+            worker.ret_tuple,
+            Some(vec![true, true]),
             "both Double pair fields should be returned raw even without monomorphic_ret and through 1-alt default shell"
         );
     }
@@ -8233,12 +8577,99 @@ mod raw_slot_tests {
             con_tags: HashMap::default(),
         };
         let prog = Lowering::program(&binds, &numeric);
-        let (worker, _) = prog.globals[0].worker.as_ref().expect("Test.iter should get PairRet worker");
+        let (worker, _) = prog.globals[0].worker.as_ref().expect("Test.iter should get TupleRet worker");
         assert_eq!(
-            worker.ret_pair,
-            Some((true, true)),
+            worker.ret_tuple,
+            Some(vec![true, true]),
             "2-field UnboxedCon Iter !Char !Int through a join point should return both fields raw in registers"
         );
+    }
+
+    #[test]
+    fn tuple_returns_unboxes_3_and_4_field_products() {
+        // Test.step x s = case x of 0 -> Triple 1 2.0 s; _ -> Triple 3 4.0 s
+        // Test.use x s = case Test.step x s of Triple a b c -> (a +# 1, b +## 1.0, c)
+        let step_body = Core::Lam(
+            "x".into(),
+            Box::new(Core::Lam(
+                "s".into(),
+                Box::new(Core::Case(
+                    Box::new(var("x")),
+                    "xb".into(),
+                    vec![
+                        Alt::Lit(
+                            Lit::Int(0),
+                            Core::Con(
+                                "Test.Triple".into(),
+                                vec![Core::Lit(Lit::Int(1)), Core::Lit(Lit::Double(2.0)), var("s")],
+                            ),
+                        ),
+                        Alt::Default(Core::Con(
+                            "Test.Triple".into(),
+                            vec![Core::Lit(Lit::Int(3)), Core::Lit(Lit::Double(4.0)), var("s")],
+                        )),
+                    ],
+                )),
+            )),
+        );
+        let use_body = Core::Lam(
+            "x".into(),
+            Box::new(Core::Lam(
+                "s".into(),
+                Box::new(Core::Case(
+                    Box::new(app(app(var("Test.step"), var("x")), var("s"))),
+                    "tb".into(),
+                    vec![Alt::Con(
+                        "Test.Triple".into(),
+                        vec!["a".into(), "b".into(), "c".into()],
+                        case(
+                            prim("+#", vec![var("a"), Core::Lit(Lit::Int(1))]),
+                            "a1",
+                            case(
+                                prim("+##", vec![var("b"), Core::Lit(Lit::Double(1.0))]),
+                                "b1",
+                                Core::Con("Builtin.(,,)".into(), vec![var("a1"), var("b1"), var("c")]),
+                            ),
+                        ),
+                    )],
+                )),
+            )),
+        );
+        let binds = vec![
+            TopBind { name: "Test.step".into(), body: step_body },
+            TopBind { name: "Test.use".into(), body: use_body },
+        ];
+        let numeric = NumericParams {
+            params: HashMap::default(),
+            results: HashMap::default(),
+            monomorphic_ret: ["Test.step".to_string()].into_iter().collect(),
+            strict_cons: HashMap::default(),
+            con_tags: HashMap::default(),
+        };
+        let prog = Lowering::program(&binds, &numeric);
+        let (worker, _) = prog.globals[0].worker.as_ref().expect("Test.step should get 3-field TupleRet worker");
+        assert_eq!(
+            worker.ret_tuple,
+            Some(vec![true, true, false]),
+            "3-field product should return raw Int#, raw Double#, boxed ptr in registers"
+        );
+        match &prog.globals[1].closure.body {
+            SExpr::Case(scrut, bslot, alts) => {
+                assert!(matches!(scrut.as_ref(), SExpr::CallWorker(0, _)));
+                assert_eq!(*bslot, UNUSED_SLOT);
+                match &alts[..] {
+                    [SAlt::Con(con, slots, _)] => {
+                        assert_eq!(con, "Test.Triple");
+                        assert_eq!(slots.len(), 3);
+                        assert!(slots[0] & RAW != 0 && slots[0] & RAW_DOUBLE == 0);
+                        assert!(slots[1] & RAW != 0 && slots[1] & RAW_DOUBLE != 0);
+                        assert!(slots[2] & RAW == 0 && slots[2] != UNUSED_SLOT);
+                    }
+                    other => panic!("expected 3-field Con alt, got {other:?}"),
+                }
+            }
+            other => panic!("expected Case(CallWorker), got {other:?}"),
+        }
     }
 
     #[test]
@@ -8550,6 +8981,157 @@ mod raw_slot_tests {
             3,
             "shadowed nullary con var must fall back to j_fb (3 joins), got: {:?}",
             prog.globals[0].closure.body
+        );
+    }
+
+    #[test]
+    fn raw_uses_follows_nested_bang_case_binders() {
+        let w = Workers::default();
+        let unboxed = UnboxedCons::default();
+        let mut whnf = crate::fx::FxHashSet::default();
+        whnf.insert("x".into());
+
+        // Nested bang-pattern aliasing: `case x of b1 -> case b1 of b2 -> b2 +## 1.0`
+        let ok_expr = Core::Case(
+            Box::new(var("x")),
+            "b1".into(),
+            vec![Alt::Default(Core::Case(
+                Box::new(var("b1")),
+                "b2".into(),
+                vec![Alt::Default(prim("+##", vec![var("b2"), Core::Lit(Lit::Double(1.0))]))],
+            ))],
+        );
+        assert!(raw_uses(&ok_expr, "x", &w, &w, &unboxed, &mut whnf));
+        assert!(numeric_use(&ok_expr, "x", &unboxed));
+
+        // Escaping aliased binder `b1` to an unknown function must be rejected.
+        let bad_expr = Core::Case(
+            Box::new(var("x")),
+            "b1".into(),
+            vec![Alt::Default(Core::App(Box::new(var("unknown")), Box::new(var("b1"))))],
+        );
+        assert!(!raw_uses(&bad_expr, "x", &w, &w, &unboxed, &mut whnf));
+
+        // Shadowing `b1` while `x` is still live must still check `x`.
+        let shadow_bad = Core::Case(
+            Box::new(var("x")),
+            "b1".into(),
+            vec![Alt::Default(Core::Lam(
+                "b1".into(),
+                Box::new(Core::App(Box::new(var("unknown")), Box::new(var("x")))),
+            ))],
+        );
+        assert!(!raw_uses(&shadow_bad, "x", &w, &w, &unboxed, &mut whnf));
+
+        // Fused `readDoubleArray#` with `case v of v' -> v' +## 2.0` must bind `v` raw.
+        let read_case = Core::Case(
+            Box::new(prim(
+                "readDoubleArray#",
+                vec![var("arr"), Core::Lit(Lit::Int(0)), var("s")],
+            )),
+            "r".into(),
+            vec![Alt::Con(
+                "Builtin.(,)".into(),
+                vec!["s1".into(), "v".into()],
+                Core::Case(
+                    Box::new(var("v")),
+                    "v_bang".into(),
+                    vec![Alt::Default(prim(
+                        "+##",
+                        vec![var("v_bang"), Core::Lit(Lit::Double(2.0))],
+                    ))],
+                ),
+            )],
+        );
+        let binds = vec![TopBind {
+            name: "Test.readAdd".into(),
+            body: Core::Lam("arr".into(), Box::new(Core::Lam("s".into(), Box::new(read_case)))),
+        }];
+        let prog = Lowering::program(&binds, &NumericParams::default());
+        let SExpr::Case(_, _, alts) = &prog.globals[0].closure.body else {
+            panic!("expected outer Case");
+        };
+        let SAlt::Con(_, fields, _) = &alts[0] else {
+            panic!("expected Con alt");
+        };
+        assert_ne!(
+            fields[1] & (RAW | RAW_DOUBLE),
+            0,
+            "readDoubleArray# value aliased by bang-pattern case must be bound RAW_DOUBLE, got {:?}",
+            fields[1]
+        );
+    }
+
+    #[test]
+    fn bang_pattern_double_param_and_transcendental_prim_get_raw_worker() {
+        // Helper `go n wr wi` called with `cosDouble#` and `sinDouble#`, with bang-pattern
+        // `case wr of wr' -> case wi of wi' -> ...` inside its body.
+        let go_body = Core::Lam(
+            "n".into(),
+            Box::new(Core::Lam(
+                "wr".into(),
+                Box::new(Core::Lam(
+                    "wi".into(),
+                    Box::new(Core::Case(
+                        Box::new(var("wr")),
+                        "wr_b".into(),
+                        vec![Alt::Default(Core::Case(
+                            Box::new(var("wi")),
+                            "wi_b".into(),
+                            vec![Alt::Default(Core::Case(
+                                Box::new(var("n")),
+                                "n_b".into(),
+                                vec![
+                                    Alt::Lit(
+                                        Lit::Int(0),
+                                        prim("+##", vec![var("wr_b"), var("wi_b")]),
+                                    ),
+                                    Alt::Default(Core::App(
+                                        Box::new(Core::App(
+                                            Box::new(Core::App(
+                                                Box::new(var("Test.go")),
+                                                Box::new(prim("-#", vec![var("n_b"), Core::Lit(Lit::Int(1))])),
+                                            )),
+                                            Box::new(prim("*##", vec![var("wr_b"), var("wi_b")])),
+                                        )),
+                                        Box::new(prim("+##", vec![var("wi_b"), Core::Lit(Lit::Double(1.0))])),
+                                    )),
+                                ],
+                            ))],
+                        ))],
+                    )),
+                )),
+            )),
+        );
+        let caller_body = Core::Lam(
+            "a".into(),
+            Box::new(Core::App(
+                Box::new(Core::App(
+                    Box::new(Core::App(
+                        Box::new(var("Test.go")),
+                        Box::new(Core::Lit(Lit::Int(10))),
+                    )),
+                    Box::new(prim("cosDouble#", vec![var("a")])),
+                )),
+                Box::new(prim("sinDouble#", vec![var("a")])),
+            )),
+        );
+        let binds = vec![
+            TopBind { name: "Test.go".into(), body: go_body },
+            TopBind { name: "Test.caller".into(), body: caller_body },
+        ];
+        let mut numeric = NumericParams::default();
+        numeric.params.insert("Test.caller".into(), vec![NUM_DOUBLE]);
+        let prog = Lowering::program(&binds, &numeric);
+        let go_global = prog.globals.iter().find(|g| g.name == "Test.go").unwrap();
+        let (_, raw_flags) = go_global
+            .worker
+            .as_ref()
+            .expect("Test.go should get a raw worker for bang-patterned n, wr, wi");
+        assert_eq!(
+            raw_flags,
+            &vec![true, true, true],
+            "all three params (Int, cosDouble#, sinDouble#) should be raw"
         );
     }
 }

@@ -410,6 +410,14 @@ impl NumOp {
         if let Some(pair) = Self::classify_element_access(name) {
             return Some(pair);
         }
+        if let Some(pair) = match name {
+            "quotRemInt8#" => Some((Self::QuotRemInt, Narrow::I8)),
+            "quotRemInt16#" => Some((Self::QuotRemInt, Narrow::I16)),
+            "quotRemInt32#" => Some((Self::QuotRemInt, Narrow::I32)),
+            _ => None,
+        } {
+            return Some(pair);
+        }
         // Sized `Int8/16/32/64` and `Word8/16/32/64` aliases.
         if let Some((base, n)) = crate::interp::prims_ghc::sized_alias(name) {
             if let Some(op) = Self::classify_base(base) {
@@ -951,7 +959,7 @@ impl NumOp {
                     return 0;
                 }
                 let (q, r) = if matches!(self, Self::QuotRemInt) {
-                    (a.wrapping_div(b), a.wrapping_rem(b))
+                    (narrow.apply(a.wrapping_div(b)), a.wrapping_rem(b))
                 } else {
                     (((a as u64) / (b as u64)) as i64, ((a as u64) % (b as u64)) as i64)
                 };
@@ -1484,15 +1492,17 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 con_pair(m, objs[0], objs[1])
             }
         }
-        "quotRemInt#" | "quotRemWord#" => {
+        "quotRemInt#" | "quotRemInt8#" | "quotRemInt16#" | "quotRemInt32#" | "quotRemWord#" => {
             let (Some(a), Some(b)) = (i(m, 0), i(m, 1)) else { return Some(0) };
             if b == 0 {
                 return Some(0);
             }
-            let (q, r) = if name == "quotRemInt#" {
-                (a.wrapping_div(b), a.wrapping_rem(b))
-            } else {
-                (((a as u64) / (b as u64)) as i64, ((a as u64) % (b as u64)) as i64)
+            let (q, r) = match name {
+                "quotRemInt#" => (a.wrapping_div(b), a.wrapping_rem(b)),
+                "quotRemInt8#" => (a.wrapping_div(b) as i8 as i64, a.wrapping_rem(b)),
+                "quotRemInt16#" => (a.wrapping_div(b) as i16 as i64, a.wrapping_rem(b)),
+                "quotRemInt32#" => (a.wrapping_div(b) as i32 as i64, a.wrapping_rem(b)),
+                _ => (((a as u64) / (b as u64)) as i64, ((a as u64) % (b as u64)) as i64),
             };
             let qv = int(m, q);
             let rv = int(m, r);

@@ -12,7 +12,7 @@ use crate::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::core::{Alt, Core, Lit, TopBind};
 
-use super::stg::{raw_prim_result_kind, NumericParams, NUM_CHAR, NUM_DOUBLE, NUM_INT};
+use super::stg::{prim_numeric_result_kind, NumericParams, NUM_CHAR, NUM_DOUBLE, NUM_INT};
 
 /// Maximum number of free variables captured by a lifted local function.
 const MAX_LIFT_FV: usize = 14;
@@ -955,7 +955,7 @@ fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericParams) -> u8
         Core::Lit(_) | Core::Fail(_) | Core::Con(..) | Core::Lam(..) => 0,
         Core::Var(v) => env.get(v).copied().unwrap_or(0),
         Core::Prim(p, args) => {
-            if let Some(k) = raw_prim_result_kind(p) {
+            if let Some(k) = prim_numeric_result_kind(p) {
                 k
             } else if p == "seq" && args.len() == 2 {
                 expr_kind(&args[1], env, numeric)

@@ -391,7 +391,7 @@ mod tests {
             raw_args: Vec::new(),
             raw_free: Vec::new(),
             ret_raw: false,
-            ret_pair: None,
+            ret_tuple: None,
             uses_closure: false,
             body,
         }
