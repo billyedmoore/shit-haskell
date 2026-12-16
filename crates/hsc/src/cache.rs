@@ -734,7 +734,7 @@ pub fn save_split(meta_path: &std::path::Path, meta: &mut EntryMeta, binds: &[To
     }
 }
 
-const CORE_OPT_MAGIC: &str = "hsc-core-opt 4";
+const CORE_OPT_MAGIC: &str = "hsc-core-opt 5";
 
 /// Directory for cached pre-simplified package Core snapshots, or `None` when caching is disabled.
 pub fn core_opt_dir() -> Option<std::path::PathBuf> {
@@ -744,13 +744,54 @@ pub fn core_opt_dir() -> Option<std::path::PathBuf> {
     sub_dir("core-opt")
 }
 
-/// Content hash for a slice of top-level Core bindings plus optimization flags and extra metadata.
-/// Local binders are alpha-normalized while preserving semantically significant binder prefixes
-/// (`dict_param`, `strict%`, rule self-binder).
-pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String {
-    fn put_str(s: &str, w: &mut W) {
-        (s.len() as u32).put(w);
-        w.out.extend_from_slice(s.as_bytes());
+/// Content hash for a slice of top-level Core bindings plus optimization flags and extra metadata,
+/// streamed into MD5 using a bounded scratch buffer to avoid multi-MB allocations on large
+/// package sets. Local binders are alpha-normalized while preserving semantically significant
+/// binder prefixes (`dict_param`, `strict%`, rule self-binder).
+pub fn core_opt_binds_hash(binds: &[TopBind], extra_keys: &[&str]) -> String {
+    const FLUSH_THRESHOLD: usize = 32 * 1024;
+    struct StreamHash {
+        ctx: [u8; 88],
+        w: W,
+    }
+    impl StreamHash {
+        fn new() -> Self {
+            let mut ctx = [0u8; 88];
+            crate::interp::md5::init(&mut ctx);
+            Self {
+                ctx,
+                w: W::new(Vec::with_capacity(FLUSH_THRESHOLD * 2), false),
+            }
+        }
+        #[inline]
+        fn maybe_flush(&mut self) {
+            if self.w.out.len() >= FLUSH_THRESHOLD {
+                crate::interp::md5::update(&mut self.ctx, &self.w.out);
+                self.w.out.clear();
+            }
+        }
+        #[inline]
+        fn u8(&mut self, b: u8) {
+            self.w.u8(b);
+        }
+        #[inline]
+        fn u32(&mut self, n: u32) {
+            n.put(&mut self.w);
+        }
+        #[inline]
+        fn put_str(&mut self, s: &str) {
+            (s.len() as u32).put(&mut self.w);
+            self.w.out.extend_from_slice(s.as_bytes());
+        }
+        fn finish(mut self) -> String {
+            if !self.w.out.is_empty() {
+                crate::interp::md5::update(&mut self.ctx, &self.w.out);
+            }
+            crate::interp::md5::finish(&mut self.ctx)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
     }
     fn is_dict_param(name: &str) -> bool {
         ["dg%", "dq%", "di%", "dm%", "imd%"].iter().any(|prefix| name.starts_with(prefix))
@@ -760,34 +801,34 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
         top_name: &str,
         env: &mut FxHashMap<&'a str, u32>,
         next_id: &mut u32,
-        w: &mut W,
+        h: &mut StreamHash,
     ) {
         match c {
             Core::Var(v) => {
                 if let Some(&id) = env.get(v.as_str()) {
-                    w.u8(0);
-                    id.put(w);
+                    h.u8(0);
+                    h.u32(id);
                 } else {
-                    w.u8(1);
-                    put_str(v, w);
+                    h.u8(1);
+                    h.put_str(v);
                 }
             }
             Core::Lit(l) => {
-                w.u8(2);
-                l.put(w);
+                h.u8(2);
+                l.put(&mut h.w);
             }
             Core::App(f, a) => {
-                w.u8(3);
-                put_core_alpha(f, top_name, env, next_id, w);
-                put_core_alpha(a, top_name, env, next_id, w);
+                h.u8(3);
+                put_core_alpha(f, top_name, env, next_id, h);
+                put_core_alpha(a, top_name, env, next_id, h);
             }
             Core::Lam(x, b) => {
-                w.u8(4);
-                w.u8(u8::from(is_dict_param(x)));
+                h.u8(4);
+                h.u8(u8::from(is_dict_param(x)));
                 let id = *next_id;
                 *next_id += 1;
                 let prev = env.insert(x.as_str(), id);
-                put_core_alpha(b, top_name, env, next_id, w);
+                put_core_alpha(b, top_name, env, next_id, h);
                 match prev {
                     Some(p) => {
                         env.insert(x.as_str(), p);
@@ -798,8 +839,8 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
                 }
             }
             Core::Let(bs, body) => {
-                w.u8(5);
-                (bs.len() as u32).put(w);
+                h.u8(5);
+                h.u32(bs.len() as u32);
                 let mut saved = Vec::with_capacity(bs.len());
                 for (name, _) in bs {
                     let id = *next_id;
@@ -807,23 +848,23 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
                     saved.push((name.as_str(), env.insert(name.as_str(), id)));
                 }
                 for (name, _) in bs {
-                    w.u8(u8::from(name == top_name));
+                    h.u8(u8::from(name == top_name));
                     if let Some(stripped) = name.strip_prefix(crate::tc::expr::STRICT_BIND) {
                         if let Some(&tid) = env.get(stripped) {
-                            w.u8(1);
-                            tid.put(w);
+                            h.u8(1);
+                            h.u32(tid);
                         } else {
-                            w.u8(2);
-                            put_str(stripped, w);
+                            h.u8(2);
+                            h.put_str(stripped);
                         }
                     } else {
-                        w.u8(0);
+                        h.u8(0);
                     }
                 }
                 for (_, rhs) in bs {
-                    put_core_alpha(rhs, top_name, env, next_id, w);
+                    put_core_alpha(rhs, top_name, env, next_id, h);
                 }
-                put_core_alpha(body, top_name, env, next_id, w);
+                put_core_alpha(body, top_name, env, next_id, h);
                 for (name, prev) in saved.into_iter().rev() {
                     match prev {
                         Some(p) => {
@@ -836,25 +877,25 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
                 }
             }
             Core::Case(s, b, alts) => {
-                w.u8(6);
-                put_core_alpha(s, top_name, env, next_id, w);
+                h.u8(6);
+                put_core_alpha(s, top_name, env, next_id, h);
                 let id = *next_id;
                 *next_id += 1;
                 let prev = env.insert(b.as_str(), id);
-                (alts.len() as u32).put(w);
+                h.u32(alts.len() as u32);
                 for a in alts {
                     match a {
                         Alt::Con(con, vars, body) => {
-                            w.u8(0);
-                            put_str(con, w);
-                            (vars.len() as u32).put(w);
+                            h.u8(0);
+                            h.put_str(con);
+                            h.u32(vars.len() as u32);
                             let mut saved = Vec::with_capacity(vars.len());
                             for v in vars {
                                 let vid = *next_id;
                                 *next_id += 1;
                                 saved.push((v.as_str(), env.insert(v.as_str(), vid)));
                             }
-                            put_core_alpha(body, top_name, env, next_id, w);
+                            put_core_alpha(body, top_name, env, next_id, h);
                             for (v, vp) in saved.into_iter().rev() {
                                 match vp {
                                     Some(p) => {
@@ -867,13 +908,13 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
                             }
                         }
                         Alt::Lit(l, body) => {
-                            w.u8(1);
-                            l.put(w);
-                            put_core_alpha(body, top_name, env, next_id, w);
+                            h.u8(1);
+                            l.put(&mut h.w);
+                            put_core_alpha(body, top_name, env, next_id, h);
                         }
                         Alt::Default(body) => {
-                            w.u8(2);
-                            put_core_alpha(body, top_name, env, next_id, w);
+                            h.u8(2);
+                            put_core_alpha(body, top_name, env, next_id, h);
                         }
                     }
                 }
@@ -887,31 +928,30 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
                 }
             }
             Core::Con(con, args) => {
-                w.u8(7);
-                put_str(con, w);
-                (args.len() as u32).put(w);
+                h.u8(7);
+                h.put_str(con);
+                h.u32(args.len() as u32);
                 for a in args {
-                    put_core_alpha(a, top_name, env, next_id, w);
+                    put_core_alpha(a, top_name, env, next_id, h);
                 }
             }
             Core::Prim(p, args) => {
-                w.u8(8);
-                put_str(p, w);
-                (args.len() as u32).put(w);
+                h.u8(8);
+                h.put_str(p);
+                h.u32(args.len() as u32);
                 for a in args {
-                    put_core_alpha(a, top_name, env, next_id, w);
+                    put_core_alpha(a, top_name, env, next_id, h);
                 }
             }
             Core::Fail(msg) => {
-                w.u8(9);
-                put_str(msg, w);
+                h.u8(9);
+                h.put_str(msg);
             }
         }
     }
-    let mut w = W::new(Vec::with_capacity(64 * 1024), false);
-    put_str(CORE_OPT_MAGIC, &mut w);
-    put_str(tag, &mut w);
-    crate::core::opt_level().put(&mut w);
+    let mut h = StreamHash::new();
+    h.put_str(CORE_OPT_MAGIC);
+    crate::core::opt_level().put(&mut h.w);
     let mut no_flags: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| {
             let s = k.into_string().ok()?;
@@ -919,23 +959,52 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
         })
         .collect();
     no_flags.sort_unstable();
-    (no_flags.len() as u32).put(&mut w);
+    h.u32(no_flags.len() as u32);
     for f in &no_flags {
-        put_str(f, &mut w);
+        h.put_str(f);
     }
-    (extra_keys.len() as u32).put(&mut w);
+    h.u32(extra_keys.len() as u32);
     for k in extra_keys {
-        put_str(k, &mut w);
+        h.put_str(k);
     }
-    (binds.len() as u32).put(&mut w);
+    h.u32(binds.len() as u32);
     let mut env = FxHashMap::default();
     for b in binds {
-        put_str(&b.name, &mut w);
+        h.put_str(&b.name);
         env.clear();
         let mut next_id = 0u32;
-        put_core_alpha(&b.body, &b.name, &mut env, &mut next_id, &mut w);
+        put_core_alpha(&b.body, &b.name, &mut env, &mut next_id, &mut h);
+        h.maybe_flush();
     }
-    crate::driver::md5_hex(&w.out)
+    h.finish()
+}
+
+/// Derives a tagged cache key (e.g. `"wp-p1"`, `"wp-full"` with sorted `own_pkg_refs`, `"O0-pkgs"`)
+/// from a precomputed `core_opt_binds_hash` without re-hashing the binding trees.
+pub fn core_opt_derived_key(tag: &str, binds_hash: &str, extra: &[&str]) -> String {
+    fn put(ctx: &mut [u8; 88], s: &str) {
+        crate::interp::md5::update(ctx, &(s.len() as u32).to_le_bytes());
+        crate::interp::md5::update(ctx, s.as_bytes());
+    }
+    let mut ctx = [0u8; 88];
+    crate::interp::md5::init(&mut ctx);
+    put(&mut ctx, CORE_OPT_MAGIC);
+    put(&mut ctx, tag);
+    put(&mut ctx, binds_hash);
+    crate::interp::md5::update(&mut ctx, &(extra.len() as u32).to_le_bytes());
+    for s in extra {
+        put(&mut ctx, s);
+    }
+    crate::interp::md5::finish(&mut ctx)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Content hash for a slice of top-level Core bindings plus optimization flags and extra metadata.
+pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String {
+    let base = core_opt_binds_hash(binds, extra_keys);
+    core_opt_derived_key(tag, &base, &[])
 }
 
 /// Loads a cached pre-simplified Core snapshot (`binds`, `next_fresh`).

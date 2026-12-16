@@ -219,6 +219,118 @@ pub(crate) fn md5_hex(bytes: &[u8]) -> String {
     crate::interp::md5::finish(&mut ctx).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Flags that only affect preprocessing, C compilation, linking, package lookup, or interface
+/// transport — none of which change parsing, renaming, typechecking, or desugaring once `src`
+/// and `boot_src` have already been preprocessed.
+fn is_non_semantic_cache_flag(f: &str) -> bool {
+    f == "-cpp"
+        || f == "-XCPP"
+        || f == "-XNoCPP"
+        || f == "-F"
+        || f == "-dcore-lint"
+        || f == PREPROCESSED_FLAG
+        || f.starts_with("-I")
+        || f.starts_with("-D")
+        || f.starts_with("-U")
+        || f.starts_with("-include=")
+        || f.starts_with("-optP")
+        || f.starts_with("-pgmF=")
+        || f.starts_with("-optF=")
+        || f.starts_with("-hsc-pkgver=")
+        || f.starts_with("-hsc-archive=")
+        || f.starts_with("-hsc-lib=")
+        || f.starts_with("-hsc-libdir=")
+        || f.starts_with("-hsc-ldopt=")
+        || f.starts_with("-c-source=")
+        || f.starts_with("-cc-option=")
+        || f.starts_with(REEXPORT_FLAG)
+        || f.starts_with(PKGDEP_FLAG)
+        || f.starts_with(SOURCE_NAME_FLAG)
+        || f.starts_with(SPLICES_FLAG)
+}
+
+/// Computes the normalized MD5 own-hash for a module (or `.hs-boot` file):
+/// - Uses the logical source name (`-hsc-source-name=` when loaded from `.hi`, otherwise `path`)
+///   instead of the ephemeral `~/.cache/hsc/ifaces/<md5>/...` path, so `--make -c` and `--make -o`
+///   share cache entries while still tracking `CallStack`/`SrcLoc` names and builtin `libs/` flags.
+/// - Filters out CPP/link/C/transport flags already reflected in the preprocessed source, while
+///   keeping all language extension (`-X*`), warning/error (`-W*`, `-w`, `-f[no-]warn-*`),
+///   and mixin (`-hsc-mixin=`) flags in order.
+/// - Hashes the contents (not temp path) of any `-hsc-splices=` replay file for non-boot modules.
+fn module_cache_own_hash(
+    module: &str,
+    path: &Path,
+    flags: &[String],
+    src: &str,
+    boot_src: &str,
+    boot: bool,
+    extra_suffix: Option<&str>,
+) -> String {
+    let named = flags.iter().find_map(|f| f.strip_prefix(SOURCE_NAME_FLAG)).map(PathBuf::from);
+    let shown = if boot {
+        named.map(|n| n.with_extension("hs-boot")).unwrap_or_else(|| path.to_path_buf())
+    } else {
+        named.unwrap_or_else(|| path.to_path_buf())
+    };
+    let path_text = path.to_string_lossy();
+    let lib_tag: u8 = u8::from(
+        ["/libs/ghc-internal/", "/libs/ghc-prim/", "/libs/ghc-bignum/", "/libs/base/"]
+            .iter()
+            .any(|p| path_text.contains(p)),
+    ) | (u8::from(path_text.contains("/libs/ghc-prim/")) << 1)
+        | (u8::from(path_text.contains("/libs/ghc-internal/")) << 2)
+        | (u8::from(
+            path_text.contains("libs/ghc-internal/")
+                || path_text.contains("libs/ghc-prim/")
+                || path_text.contains("libs/ghc-bignum/"),
+        ) << 3)
+        | (u8::from(!shown.starts_with(default_lib_dir())) << 4);
+    let mut kept_flags: Vec<&str> = flags
+        .iter()
+        .map(String::as_str)
+        .filter(|f| !is_non_semantic_cache_flag(f))
+        .collect();
+    kept_flags.dedup();
+    let splices_hash = if boot {
+        String::new()
+    } else {
+        flags
+            .iter()
+            .find_map(|f| f.strip_prefix(SPLICES_FLAG))
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|bytes| md5_hex(&bytes))
+            .unwrap_or_default()
+    };
+    let mut ctx = [0u8; 88];
+    crate::interp::md5::init(&mut ctx);
+    if boot {
+        crate::interp::md5::update(&mut ctx, b"boot\0");
+    }
+    crate::interp::md5::update(&mut ctx, module.as_bytes());
+    crate::interp::md5::update(&mut ctx, b"\0");
+    crate::interp::md5::update(&mut ctx, shown.to_string_lossy().as_bytes());
+    crate::interp::md5::update(&mut ctx, b"\0");
+    crate::interp::md5::update(&mut ctx, &[lib_tag]);
+    crate::interp::md5::update(&mut ctx, b"\0");
+    for (idx, f) in kept_flags.iter().enumerate() {
+        if idx > 0 {
+            crate::interp::md5::update(&mut ctx, b"\x01");
+        }
+        crate::interp::md5::update(&mut ctx, f.as_bytes());
+    }
+    crate::interp::md5::update(&mut ctx, b"\0");
+    crate::interp::md5::update(&mut ctx, splices_hash.as_bytes());
+    crate::interp::md5::update(&mut ctx, b"\0");
+    crate::interp::md5::update(&mut ctx, src.as_bytes());
+    crate::interp::md5::update(&mut ctx, b"\0");
+    crate::interp::md5::update(&mut ctx, boot_src.as_bytes());
+    if let Some(extra) = extra_suffix {
+        crate::interp::md5::update(&mut ctx, b"\0");
+        crate::interp::md5::update(&mut ctx, extra.as_bytes());
+    }
+    crate::interp::md5::finish(&mut ctx).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Reads an interface file written by `write_interface`: the module's source and its flags. The
 /// interface carries the module's preprocessed text (and its boot file's), since the package's
 /// build directory is gone once it is installed: the text is put in a cache file named by its
@@ -950,9 +1062,10 @@ impl Driver {
         let result = self.compile_module(parsed, exts, &path, Some(&src), None);
         self.checker.boot = false;
         result?;
-        let own = format!("boot\0{module}\0{}\0{}\0{src}\0{}", path.display(), flags.join("\u{1}"), self.instance_key(module));
+        let inst_key = self.instance_key(module);
+        let own_hash = module_cache_own_hash(module, &path, &flags, &src, "", true, Some(&inst_key));
         if let Some(deps) = dep_keys {
-            self.keys.insert(format!("{{boot}}{module}"), cache_key(&md5_hex(own.as_bytes()), &deps));
+            self.keys.insert(format!("{{boot}}{module}"), cache_key(&own_hash, &deps));
             self.boot_deps.insert(module.to_string(), dep_names);
         }
         self.booted.insert(module.to_string());
@@ -1091,7 +1204,7 @@ impl Driver {
                 pre
             }
         } else { String::new() };
-        let own_hash = md5_hex(format!("{module}\0{}\0{}\0{src}\0{boot_src}", path.display(), flags.join("\u{1}")).as_bytes());
+        let own_hash = module_cache_own_hash(module, &path, &flags, &src, &boot_src, false, None);
         let cache_file = crate::cache::dir().map(|d| d.join(format!("{own_hash}.bin")));
         if let Some(cf) = &cache_file {
             let t_cache = std::time::Instant::now();
@@ -4408,5 +4521,169 @@ fn fast_ld_flag() -> Option<&'static str> {
 #[cfg(not(target_os = "linux"))]
 fn fast_ld_flag() -> Option<&'static str> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_cache_own_hash_normalizes_link_vs_compile_flags_and_stays_sensitive() {
+        let src = "module Foo where\nfoo :: Int -> Int\nfoo x = x + 1\n";
+        let real_path = Path::new("/proj/compiler/Foo.hs");
+        let iface_path = Path::new("/home/user/.cache/hsc/ifaces/0123456789abcdef/Foo.hs");
+        let real_boot = Path::new("/proj/compiler/Foo.hs-boot");
+        let iface_boot = Path::new("/home/user/.cache/hsc/ifaces/0123456789abcdef/Foo.hs-boot");
+
+        // Typical `--make -c` flags during package build (CPP, includes, defines, C/link/pkg metadata).
+        let compile_flags: Vec<String> = [
+            "-XBangPatterns",
+            "-XDeriveFunctor",
+            "-Wall",
+            "-cpp",
+            "-XCPP",
+            "-I/proj/includes",
+            "-DMY_MACRO=1",
+            "-UMY_UNDEF",
+            "-include=/proj/ghcversion.h",
+            "-optP-P",
+            "-hsc-pkgver=ghc_lib=9.12.2",
+            "-hsc-pkgdep=containers",
+            "-hsc-reexport=Data.Map",
+            "-c-source=/proj/cbits/foo.c",
+            "-cc-option=-O2",
+            "-hsc-archive=/proj/libfoo.a",
+            "-hsc-lib=z",
+            "-hsc-libdir=/usr/lib",
+            "-hsc-ldopt=-Wl,--as-needed",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // Typical `--make -o` / `hsc link` flags when loaded from `.hi` interface cache.
+        let link_flags: Vec<String> = [
+            "-XBangPatterns",
+            "-XDeriveFunctor",
+            "-Wall",
+            "-hsc-preprocessed",
+            "-hsc-source-name=/proj/compiler/Foo.hs",
+            "-dcore-lint",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let h_compile =
+            module_cache_own_hash("Foo", real_path, &compile_flags, src, "", false, None);
+        let h_link = module_cache_own_hash("Foo", iface_path, &link_flags, src, "", false, None);
+        assert_eq!(
+            h_compile, h_link,
+            "--make -c and --make -o (.hi interface) must share the same module cache key"
+        );
+
+        // Boot modules normalize `-hsc-source-name` to `.hs-boot` too.
+        let h_boot_compile =
+            module_cache_own_hash("Foo", real_boot, &compile_flags, src, "", true, None);
+        let h_boot_link =
+            module_cache_own_hash("Foo", iface_boot, &link_flags, src, "", true, None);
+        assert_eq!(
+            h_boot_compile, h_boot_link,
+            "--make -c and --make -o must share the same boot module cache key"
+        );
+        assert_ne!(h_compile, h_boot_compile, "boot vs non-boot must differ");
+
+        // Semantics-changing flags MUST change the cache key.
+        let mut strict_flags = link_flags.clone();
+        strict_flags.push("-XStrict".into());
+        assert_ne!(
+            h_link,
+            module_cache_own_hash("Foo", iface_path, &strict_flags, src, "", false, None),
+            "adding -XStrict must invalidate module cache key"
+        );
+
+        let mut no_prelude_flags = link_flags.clone();
+        no_prelude_flags.push("-XNoImplicitPrelude".into());
+        assert_ne!(
+            h_link,
+            module_cache_own_hash("Foo", iface_path, &no_prelude_flags, src, "", false, None),
+            "adding -XNoImplicitPrelude must invalidate module cache key"
+        );
+
+        let mut quiet_flags = link_flags.clone();
+        quiet_flags.push("-w".into());
+        assert_ne!(
+            h_link,
+            module_cache_own_hash("Foo", iface_path, &quiet_flags, src, "", false, None),
+            "changing warning flags (-w) must invalidate module cache key"
+        );
+
+        let mut mixin_flags = link_flags.clone();
+        mixin_flags.push("-hsc-mixin=Foo=Bar".into());
+        assert_ne!(
+            h_link,
+            module_cache_own_hash("Foo", iface_path, &mixin_flags, src, "", false, None),
+            "adding -hsc-mixin must invalidate module cache key"
+        );
+
+        // Flag ordering must matter (e.g. `-XStrict -XNoStrict` vs `-XNoStrict -XStrict`).
+        let ord_a = vec!["-XStrict".to_string(), "-XNoStrict".to_string()];
+        let ord_b = vec!["-XNoStrict".to_string(), "-XStrict".to_string()];
+        assert_ne!(
+            module_cache_own_hash("Foo", real_path, &ord_a, src, "", false, None),
+            module_cache_own_hash("Foo", real_path, &ord_b, src, "", false, None),
+            "semantic flag ordering must affect module cache key"
+        );
+
+        // Source content or canonical source name changes MUST change the cache key.
+        assert_ne!(
+            h_link,
+            module_cache_own_hash(
+                "Foo",
+                iface_path,
+                &link_flags,
+                "module Foo where\nfoo x = x + 2\n",
+                "",
+                false,
+                None,
+            ),
+            "source change must invalidate module cache key"
+        );
+        let renamed_flags: Vec<String> = link_flags
+            .iter()
+            .map(|f| {
+                if f.starts_with(SOURCE_NAME_FLAG) {
+                    format!("{SOURCE_NAME_FLAG}/proj/other/Foo.hs")
+                } else {
+                    f.clone()
+                }
+            })
+            .collect();
+        assert_ne!(
+            h_link,
+            module_cache_own_hash("Foo", iface_path, &renamed_flags, src, "", false, None),
+            "canonical source name change must invalidate module cache key"
+        );
+
+        // Recorded splice replay file contents must affect non-boot hash (and NOT boot hash).
+        let splice_path =
+            std::env::temp_dir().join(format!("hsc-test-splices-{}.txt", std::process::id()));
+        std::fs::write(&splice_path, "E 1\n").unwrap();
+        let mut splice_flags = link_flags.clone();
+        splice_flags.push(format!("-hsc-splices={}", splice_path.display()));
+        let h_sp1 = module_cache_own_hash("Foo", iface_path, &splice_flags, src, "", false, None);
+        let h_boot_sp1 =
+            module_cache_own_hash("Foo", iface_boot, &splice_flags, src, "", true, None);
+        std::fs::write(&splice_path, "E 2\n").unwrap();
+        let h_sp2 = module_cache_own_hash("Foo", iface_path, &splice_flags, src, "", false, None);
+        let h_boot_sp2 =
+            module_cache_own_hash("Foo", iface_boot, &splice_flags, src, "", true, None);
+        let _ = std::fs::remove_file(&splice_path);
+        assert_ne!(
+            h_sp1, h_sp2,
+            "changing splice replay contents must invalidate non-boot cache key"
+        );
+        assert_eq!(h_boot_sp1, h_boot_sp2, "boot module ignores splice replay contents");
+    }
 }
 
