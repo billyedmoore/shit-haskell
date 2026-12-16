@@ -46,7 +46,12 @@ fn dict_class(
 fn builtin_dict_class(global: &str) -> Option<&'static str> {
     let (module, rest) = global.split_once(".$f")?;
     let classes: &[(&str, &str)] = match module {
-        "GHC.Internal.Num" => &[("NumInt_", "Int"), ("NumWord_", "Word"), ("NumInteger_", "Integer")],
+        "GHC.Internal.Num" => &[
+            ("NumInt_", "Int"),
+            ("NumWord_", "Word"),
+            ("NumInteger_", "Integer"),
+            ("NumNatural_", "Natural"),
+        ],
         "GHC.Internal.Word" => &[
             ("NumWord8_", "Word8"),
             ("NumWord16_", "Word16"),
@@ -59,7 +64,12 @@ fn builtin_dict_class(global: &str) -> Option<&'static str> {
             ("NumInt32_", "Int32"),
             ("NumInt64_", "Int64"),
         ],
-        "GHC.Internal.Float" => &[("NumDouble_", "Double"), ("FractionalDouble_", "FractionalDouble")],
+        "GHC.Internal.Float" => &[
+            ("NumDouble_", "Double"),
+            ("FractionalDouble_", "FractionalDouble"),
+            ("NumFloat_", "Float"),
+            ("FractionalFloat_", "FractionalFloat"),
+        ],
         _ => return None,
     };
     for (prefix, class) in classes {
@@ -150,9 +160,26 @@ fn rewrite(
                                 *c = Core::Lit(Lit::Integer(s.clone()));
                                 return;
                             }
+                            "Natural" => {
+                                if !s.starts_with('-') {
+                                    if let Ok(v) = s.parse::<u64>() {
+                                        *c = Core::Con(
+                                            "GHC.Num.Integer.NS".into(),
+                                            vec![Core::Lit(Lit::Int(v as i64))],
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
                             "Double" => {
                                 if let Ok(value) = s.parse::<f64>() {
                                     *c = Core::Lit(Lit::Double(value));
+                                    return;
+                                }
+                            }
+                            "Float" => {
+                                if let Ok(value) = s.parse::<f32>() {
+                                    *c = Core::Lit(Lit::Double(value as f64));
                                     return;
                                 }
                             }
@@ -161,13 +188,24 @@ fn rewrite(
                     }
                 }
                 if fname == "GHC.Internal.Real.fromRational" {
-                    if let (Some("FractionalDouble"), Core::Prim(p, pargs)) =
+                    if let (Some(cls), Core::Prim(p, pargs)) =
                         (dict_class(ev, global_aliases, local_aliases), arg.as_ref())
                     {
                         if let ("ratioLit", [Core::Lit(Lit::Frac(s))]) = (p.as_str(), pargs.as_slice()) {
-                            if let Ok(value) = s.parse::<f64>() {
-                                *c = Core::Lit(Lit::Double(value));
-                                return;
+                            match cls {
+                                "FractionalDouble" => {
+                                    if let Ok(value) = s.parse::<f64>() {
+                                        *c = Core::Lit(Lit::Double(value));
+                                        return;
+                                    }
+                                }
+                                "FractionalFloat" => {
+                                    if let Ok(value) = s.parse::<f32>() {
+                                        *c = Core::Lit(Lit::Double(value as f64));
+                                        return;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -3979,6 +4017,45 @@ mod int_checks_tests {
         assert!(matches!(&items[3], Core::Lit(Lit::Int(-128))));
         assert!(matches!(&items[4], Core::App(..)), "out-of-range Int8 should fall back to fromInteger");
         assert!(matches!(&items[5], Core::Lit(Lit::Int(-1))));
+    }
+
+    #[test]
+    fn specialise_literals_handles_float_and_natural() {
+        let mk_int = |dict: &str, lit: &str| {
+            app(
+                app(var("GHC.Internal.Num.fromInteger"), var(dict)),
+                Core::Lit(Lit::Integer(lit.into())),
+            )
+        };
+        let mk_frac = |dict: &str, lit: &str| {
+            app(
+                app(var("GHC.Internal.Real.fromRational"), var(dict)),
+                Core::Prim("ratioLit".into(), vec![Core::Lit(Lit::Frac(lit.into()))]),
+            )
+        };
+        let mut binds = vec![TopBind {
+            name: "Main.fn".into(),
+            body: Core::Con(
+                "T".into(),
+                vec![
+                    mk_int("GHC.Internal.Float.$fNumFloat_0", "42"),
+                    mk_frac("GHC.Internal.Float.$fFractionalFloat_0", "0.001"),
+                    mk_int("GHC.Internal.Num.$fNumNatural_0", "19"),
+                    mk_int("GHC.Internal.Num.$fNumNatural_0", "-1"),
+                    mk_int("GHC.Internal.Num.$fNumNatural_0", "18446744073709551616"),
+                ],
+            ),
+        }];
+        specialise_literals(&mut binds);
+        let Core::Con(_, items) = &binds[0].body else { panic!("expected Con") };
+        assert!(matches!(&items[0], Core::Lit(Lit::Double(v)) if *v == 42.0f32 as f64));
+        assert!(matches!(&items[1], Core::Lit(Lit::Double(v)) if *v == 0.001f32 as f64));
+        assert!(matches!(
+            &items[2],
+            Core::Con(c, args) if c == "GHC.Num.Integer.NS" && matches!(args.as_slice(), [Core::Lit(Lit::Int(19))])
+        ));
+        assert!(matches!(&items[3], Core::App(..)), "negative Natural must not specialize");
+        assert!(matches!(&items[4], Core::App(..)), "Natural > u64::MAX must not specialize");
     }
 }
 

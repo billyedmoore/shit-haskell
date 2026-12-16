@@ -339,45 +339,82 @@ naturalZero = NS 0##
 naturalOne = NS 1##
 
 naturalIsZero :: Natural -> Bool
-naturalIsZero n = integerIsZero (naturalToInteger n)
+naturalIsZero (NS w) = isTrue# (eqWord# w 0##)
+naturalIsZero (NB b) = integerIsZero (integerFromBigNat# b)
 
 naturalEq, naturalNe, naturalLt, naturalLe, naturalGt, naturalGe :: Natural -> Natural -> Bool
+naturalEq (NS a) (NS b) = isTrue# (eqWord# a b)
 naturalEq a b = integerEqB (naturalToInteger a) (naturalToInteger b)
 naturalNe a b = not (naturalEq a b)
+naturalLt (NS a) (NS b) = isTrue# (ltWord# a b)
 naturalLt a b = integerLt (naturalToInteger a) (naturalToInteger b)
+naturalLe (NS a) (NS b) = isTrue# (leWord# a b)
 naturalLe a b = integerLe (naturalToInteger a) (naturalToInteger b)
 naturalGt a b = naturalLt b a
 naturalGe a b = naturalLe b a
 
 naturalCompare :: Natural -> Natural -> Ordering
+naturalCompare (NS a) (NS b) =
+  if isTrue# (ltWord# a b) then LT else if isTrue# (eqWord# a b) then EQ else GT
 naturalCompare a b = integerCompare (naturalToInteger a) (naturalToInteger b)
 
 naturalLift2 :: (Integer -> Integer -> Integer) -> Natural -> Natural -> Natural
 naturalLift2 f a b = naturalFromInteger (f (naturalToInteger a) (naturalToInteger b))
 
 naturalAdd, naturalMul, naturalQuot, naturalRem, naturalAnd, naturalOr, naturalXor :: Natural -> Natural -> Natural
-naturalAdd = naturalLift2 integerAdd
-naturalMul = naturalLift2 integerMul
-naturalQuot = naturalLift2 integerQuot
-naturalRem = naturalLift2 integerRem
-naturalAnd = naturalLift2 integerAnd
-naturalOr = naturalLift2 integerOr
-naturalXor = naturalLift2 integerXor
+naturalAdd (NS a) (NS b) = case plusWord2# a b of
+  (# c, s #) -> case eqWord# c 0## of
+    0# -> naturalFromInteger (integerAdd (integerFromWord# a) (integerFromWord# b))
+    _  -> NS s
+naturalAdd a b = naturalLift2 integerAdd a b
+
+naturalMul (NS a) (NS b) = case timesWord2# a b of
+  (# hi, lo #) -> case eqWord# hi 0## of
+    0# -> naturalFromInteger (integerMul (integerFromWord# a) (integerFromWord# b))
+    _  -> NS lo
+naturalMul a b = naturalLift2 integerMul a b
+
+naturalQuot (NS a) (NS b) = case eqWord# b 0## of
+  0# -> NS (quotWord# a b)
+  _  -> naturalLift2 integerQuot (NS a) (NS b)
+naturalQuot a b = naturalLift2 integerQuot a b
+
+naturalRem (NS a) (NS b) = case eqWord# b 0## of
+  0# -> NS (remWord# a b)
+  _  -> naturalLift2 integerRem (NS a) (NS b)
+naturalRem a b = naturalLift2 integerRem a b
+
+naturalAnd (NS a) (NS b) = NS (and# a b)
+naturalAnd a b = naturalLift2 integerAnd a b
+
+naturalOr (NS a) (NS b) = NS (or# a b)
+naturalOr a b = naturalLift2 integerOr a b
+
+naturalXor (NS a) (NS b) = NS (xor# a b)
+naturalXor a b = naturalLift2 integerXor a b
 
 naturalGcd, naturalLcm :: Natural -> Natural -> Natural
 naturalGcd = naturalLift2 integerGcd
 naturalLcm = naturalLift2 integerLcm
 
 naturalQuotRem :: Natural -> Natural -> (Natural, Natural)
-naturalQuotRem a b = (naturalQuot a b, naturalRem a b)
+naturalQuotRem a b = case naturalQuotRem# a b of (# q, r #) -> (q, r)
 
 -- | Subtraction; the sum tells whether the result is negative (the unit alternative).
 naturalSub :: Natural -> Natural -> (# (# #) | Natural #)
+naturalSub (NS a) (NS b) = case subWordC# a b of
+  (# d, c #) -> case c of
+    0# -> (# | NS d #)
+    _  -> (# (# #) | #)
 naturalSub a b =
   let d = integerSub (naturalToInteger a) (naturalToInteger b)
   in if integerLt d integerZero then (# (# #) | #) else (# | naturalFromInteger d #)
 
 naturalSubThrow :: Natural -> Natural -> Natural
+naturalSubThrow (NS a) (NS b) = case subWordC# a b of
+  (# d, c #) -> case c of
+    0# -> NS d
+    _  -> raiseUnderflow
 naturalSubThrow a b =
   let d = integerSub (naturalToInteger a) (naturalToInteger b)
   in if integerLt d integerZero then raiseUnderflow else naturalFromInteger d
@@ -393,25 +430,27 @@ naturalNegate n = if naturalIsZero n then n else raiseUnderflow
 
 naturalShiftL, naturalShiftR :: Natural -> Word -> Natural
 naturalShiftL n (W# k) = naturalFromInteger (integerShiftL# (naturalToInteger n) k)
-naturalShiftR n (W# k) = naturalFromInteger (integerShiftR# (naturalToInteger n) k)
+naturalShiftR n (W# k) = naturalShiftR# n k
 
 naturalTestBit :: Natural -> Word -> Bool
-naturalTestBit n (W# k) = integerTestBitB# (naturalToInteger n) k
+naturalTestBit n (W# k) = isTrue# (naturalTestBit# n k)
 
 naturalPopCount :: Natural -> Word
-naturalPopCount n = W# (int2Word# (integerPopCount# (naturalToInteger n)))
+naturalPopCount n = W# (naturalPopCount# n)
 
 naturalPopCount# :: Natural -> Word#
+naturalPopCount# (NS w) = popCnt# w
 naturalPopCount# n = int2Word# (integerPopCount# (naturalToInteger n))
 
 naturalToDouble# :: Natural -> Double#
+naturalToDouble# (NS w) = word2Double# w
 naturalToDouble# n = integerToDoubleP# (naturalToInteger n)
 
 naturalToFloat# :: Natural -> Float#
 naturalToFloat# n = double2Float# (naturalToDouble# n)
 
 naturalLog2 :: Natural -> Word
-naturalLog2 n = W# (integerLog2# (naturalToInteger n))
+naturalLog2 n = W# (naturalLog2# n)
 
 naturalFromWordList :: [Word] -> Natural
 naturalFromWordList ws = naturalFromInteger (integerFromWordList False ws)
@@ -452,7 +491,8 @@ instance Ord Natural where
   a >= b = naturalGe a b
 
 naturalIsOne :: Natural -> Bool
-naturalIsOne n = integerIsOne (naturalToInteger n)
+naturalIsOne (NS w) = isTrue# (eqWord# w 1##)
+naturalIsOne (NB b) = integerIsOne (integerFromBigNat# b)
 
 naturalFromWord2 :: Word# -> Word# -> Natural
 naturalFromWord2 hi lo = naturalFromInteger (integerAdd (integerShiftL# (integerFromWord# hi) 64##) (integerFromWord# lo))
@@ -513,6 +553,9 @@ naturalToBigNat# :: Natural -> BigNat#
 naturalToBigNat# n = integerBigNat# (naturalToInteger n)
 
 naturalLog2# :: Natural -> Word#
+naturalLog2# (NS w) = case eqWord# w 0## of
+  0# -> minusWord# 63## (clz# w)
+  _  -> integerLog2# (integerFromWord# 0##)
 naturalLog2# n = integerLog2# (naturalToInteger n)
 
 naturalLogBase# :: Natural -> Natural -> Word#
@@ -522,13 +565,22 @@ naturalLogBaseWord# :: Word# -> Natural -> Word#
 naturalLogBaseWord# b a = integerLogBase# (integerFromWord# b) (naturalToInteger a)
 
 naturalQuotRem# :: Natural -> Natural -> (# Natural, Natural #)
+naturalQuotRem# (NS a) (NS b) = case eqWord# b 0## of
+  0# -> case quotRemWord# a b of (# q, r #) -> (# NS q, NS r #)
+  _  -> (# naturalQuot (NS a) (NS b), naturalRem (NS a) (NS b) #)
 naturalQuotRem# a b = (# naturalQuot a b, naturalRem a b #)
 
 naturalShiftL#, naturalShiftR# :: Natural -> Word# -> Natural
 naturalShiftL# n k = naturalFromInteger (integerShiftL# (naturalToInteger n) k)
+naturalShiftR# (NS w) k = case ltWord# k 64## of
+  0# -> NS 0##
+  _  -> NS (uncheckedShiftRL# w (word2Int# k))
 naturalShiftR# n k = naturalFromInteger (integerShiftR# (naturalToInteger n) k)
 
 naturalTestBit# :: Natural -> Word# -> Int#
+naturalTestBit# (NS w) k = case ltWord# k 64## of
+  0# -> 0#
+  _  -> word2Int# (and# (uncheckedShiftRL# w (word2Int# k)) 1##)
 naturalTestBit# n k = integerTestBit# (naturalToInteger n) k
 
 naturalEncodeDouble# :: Natural -> Int# -> Double#
