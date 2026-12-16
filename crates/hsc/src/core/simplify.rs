@@ -1252,6 +1252,7 @@ fn specialise_static_args_from(
     own_start: usize,
 ) -> HashSet<String> {
     let Tuning { spec_size, spec_per_fn, spec_total, .. } = tuning();
+    let spec_total = (binds.len() / 50).clamp(spec_total, spec_total.max(640));
 
     let top_globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
     let mut global_fns: HashSet<String> = HashSet::default();
@@ -1304,6 +1305,7 @@ fn specialise_static_args_from(
         static_pos: Vec<Option<StaticKind>>,
         kind: CandKind,
         body: Core,
+        body_size: usize,
     }
 
     fn dict_case_mentions(e: &Core, var: &str) -> bool {
@@ -1468,7 +1470,8 @@ fn specialise_static_args_from(
             continue;
         }
         let (ps, inner) = params(&b.body);
-        if ps.len() < 2 || size(&b.body, spec_size + 1) > spec_size {
+        let body_size = size(&b.body, spec_size + 1);
+        if ps.len() < 2 || body_size > spec_size {
             continue;
         }
         if mentions(inner, &b.name) {
@@ -1495,7 +1498,7 @@ fn specialise_static_args_from(
             if static_pos.iter().any(|s| s.is_some()) && static_pos.iter().any(|s| s.is_none()) {
                 cands.insert(
                     b.name.clone(),
-                    Cand { arity: ps.len(), static_pos, kind: CandKind::Direct, body: b.body.clone() },
+                    Cand { arity: ps.len(), static_pos, kind: CandKind::Direct, body: b.body.clone(), body_size },
                 );
             }
         } else if let Core::Let(bs, let_body) = inner {
@@ -1561,6 +1564,7 @@ fn specialise_static_args_from(
                         static_pos,
                         kind: CandKind::LocalLoop { go_arity: qs.len(), go_param_map },
                         body: b.body.clone(),
+                        body_size,
                     },
                 );
             }
@@ -1789,15 +1793,23 @@ fn specialise_static_args_from(
     if counts.is_empty() {
         return HashSet::default();
     }
-    let mut ranked: Vec<(SpecKey, usize, bool, usize)> = counts
+    let mut ranked: Vec<(SpecKey, usize, bool, usize, usize)> = counts
         .into_iter()
-        .map(|(k, (cnt, hd, ord))| (k, cnt, hd, ord))
+        .map(|(k, (cnt, hd, ord))| {
+            let bsz = cands.get(&k.0).map_or(usize::MAX, |c| c.body_size);
+            (k, cnt, hd, bsz, ord)
+        })
         .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)).then_with(|| a.3.cmp(&b.3)));
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
     let mut allowed: HashSet<SpecKey> = HashSet::default();
     let mut per_fn_selected: HashMap<String, usize> = HashMap::default();
     let debug_spec = std::env::var_os("HSC_DEBUG_SPEC").is_some();
-    for (key, cnt, hd, _) in ranked {
+    for (key, cnt, hd, _, _) in ranked {
         if allowed.len() >= spec_total {
             break;
         }
@@ -2249,11 +2261,12 @@ fn specialise_dict_rounds_from(
     let mut all_changed = HashSet::default();
     let mut remaining = 500_000;
     let total: usize = binds.iter().map(|b| size(&b.body, usize::MAX)).sum();
+    let evidence_budget = (binds.len() / 40).clamp(MAX_NEW_EVIDENCE, 640);
     let mut copies = DictCopies {
         by_evidence: HashMap::default(),
         evidence_by_body: HashMap::default(),
         per_template: HashMap::default(),
-        evidence_left: MAX_NEW_EVIDENCE,
+        evidence_left: evidence_budget,
         fresh: 0,
     };
     seed_evidence_by_body(binds, &mut copies.evidence_by_body);
@@ -2393,6 +2406,8 @@ fn specialise_dict_args(
     const DIRECT_CONTEXTS: usize = 8;
     const COPY_CONTEXTS: usize = 4;
     const SMALL_TEMPLATE: usize = 500;
+    const MEDIUM_COMBINATOR: usize = 150;
+    let medium_direct_contexts = (binds.len() / 500).clamp(DIRECT_CONTEXTS, 20);
     let round_budget = (total / 8).min(800_000).max(MIN_SIZE);
     let budget = round_budget.min(*remaining);
     let max_fn = (round_budget / 16).max(MIN_SIZE);
@@ -2531,6 +2546,7 @@ fn specialise_dict_args(
         dict_fields: &'a HashMap<String, (String, Vec<Option<String>>)>,
         copies: &'a mut DictCopies,
         context_limit: usize,
+        medium_direct_contexts: usize,
         budget: usize,
         queue: Vec<TopBind>,
         local: HashMap<String, String>,
@@ -2730,12 +2746,20 @@ fn specialise_dict_args(
                             // for any callee (a copy's calls pass such evidence, `withContext`).
                             let dicts: Option<Vec<Core>> = args[..k].iter().map(|a| self.closed_evidence(a)).collect();
                             let count = self.copies.per_template.get(f.as_str()).copied().unwrap_or(0);
-                            // A small template (`analyze`, used at a dozen monads) may be copied
-                            // for more contexts from direct callers: each copy costs little. From
-                            // copies, recursive templates stay at `COPY_CONTEXTS` to guard against
-                            // polymorphic recursion, while small non-recursive helpers
-                            // (`withContext`, `called`) may specialise for more monad contexts.
-                            let limit = if n <= SMALL_TEMPLATE {
+                            // A small/medium combinator (`<= 150` nodes, e.g. `Monad`/`Applicative`
+                            // combinators like `mapM`/`foldM`/`traverse`) may specialise across
+                            // more monad contexts from both direct callers and copies, while
+                            // larger templates stay conservative to protect `.text` size and guard
+                            // against polymorphic recursion.
+                            let limit = if n <= MEDIUM_COMBINATOR {
+                                if self.context_limit == DIRECT_CONTEXTS {
+                                    (self.context_limit * 8).max(self.medium_direct_contexts * 4)
+                                } else if !self.recursive.contains(f.as_str()) && !self.carriers.contains(f.as_str()) {
+                                    self.context_limit * 4
+                                } else {
+                                    self.context_limit
+                                }
+                            } else if n <= SMALL_TEMPLATE {
                                 if self.context_limit == DIRECT_CONTEXTS {
                                     self.context_limit * 8
                                 } else if !self.recursive.contains(f.as_str()) && !self.carriers.contains(f.as_str()) {
@@ -2892,6 +2916,7 @@ fn specialise_dict_args(
         dict_fields: &dict_fields,
         copies,
         context_limit: DIRECT_CONTEXTS,
+        medium_direct_contexts,
         budget,
         queue: Vec::new(),
         local: HashMap::default(),
@@ -2917,39 +2942,185 @@ fn specialise_dict_args(
     let mut changed = HashSet::default();
     // Follow references *after* rewriting each reachable binding. Replacing a call can cut
     // the edge to its generic template. New copies are not indexed until the next round.
+    // Prioritize reachable bindings by static call-site hotness (hottest candidate calls first,
+    // then caller in-degree) so high-frequency combinators win budget before cold helpers.
     let index: HashMap<_, _> = binds.iter().enumerate().map(|(i, b)| (b.name.clone(), i)).collect();
+    let own_len = binds.len().saturating_sub(own_start);
+    let mut cand_freq = vec![0usize; binds.len()];
+    let mut in_deg = vec![0usize; binds.len()];
+    let mut bind_cands: Vec<Vec<usize>> = vec![Vec::new(); own_len];
+    if own_len > 0 {
+        fn scan_hotness(
+            e: &Core,
+            cands: &HashMap<String, (usize, usize, usize)>,
+            index: &HashMap<String, usize>,
+            cand_hits: &mut Vec<usize>,
+            ref_hits: &mut Vec<usize>,
+        ) {
+            match e {
+                Core::Var(v) => {
+                    if let Some(&idx) = index.get(v.as_str()) {
+                        ref_hits.push(idx);
+                    }
+                }
+                Core::Lit(_) | Core::Fail(_) => {}
+                Core::App(..) => {
+                    let mut nargs = 0usize;
+                    let mut cur = e;
+                    while let Core::App(f, a) = cur {
+                        nargs += 1;
+                        scan_hotness(a, cands, index, cand_hits, ref_hits);
+                        cur = f;
+                    }
+                    if let Core::Var(f) = cur {
+                        if let Some(&idx) = index.get(f.as_str()) {
+                            ref_hits.push(idx);
+                        }
+                        if let Some(&(k, cand_idx, _)) = cands.get(f.as_str()) {
+                            if nargs >= k {
+                                cand_hits.push(cand_idx);
+                            }
+                        }
+                    } else {
+                        scan_hotness(cur, cands, index, cand_hits, ref_hits);
+                    }
+                }
+                Core::Lam(_, b) => scan_hotness(b, cands, index, cand_hits, ref_hits),
+                Core::Let(bs, body) => {
+                    for (_, r) in bs {
+                        scan_hotness(r, cands, index, cand_hits, ref_hits);
+                    }
+                    scan_hotness(body, cands, index, cand_hits, ref_hits);
+                }
+                Core::Case(s, _, alts) => {
+                    scan_hotness(s, cands, index, cand_hits, ref_hits);
+                    for a in alts {
+                        match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                                scan_hotness(b, cands, index, cand_hits, ref_hits);
+                            }
+                        }
+                    }
+                }
+                Core::Con(_, args) | Core::Prim(_, args) => {
+                    for a in args {
+                        scan_hotness(a, cands, index, cand_hits, ref_hits);
+                    }
+                }
+            }
+        }
+        let scan_chunks = crate::pool::par_map_chunks(&binds[own_start..], 64, 128, |base, chunk| {
+            let mut local_cands: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut local_cand_freq: HashMap<usize, usize> = HashMap::default();
+            let mut local_in_deg: HashMap<usize, usize> = HashMap::default();
+            let mut cand_hits = Vec::new();
+            let mut ref_hits = Vec::new();
+            for (off, b) in chunk.iter().enumerate() {
+                if is_rule_binding(&b.name) {
+                    continue;
+                }
+                cand_hits.clear();
+                ref_hits.clear();
+                scan_hotness(&b.body, &cands, &index, &mut cand_hits, &mut ref_hits);
+                for &ci in &cand_hits {
+                    *local_cand_freq.entry(ci).or_default() += 1;
+                }
+                for &ri in &ref_hits {
+                    *local_in_deg.entry(ri).or_default() += 1;
+                }
+                if !cand_hits.is_empty() {
+                    cand_hits.sort_unstable();
+                    cand_hits.dedup();
+                    local_cands.push((base + off, cand_hits.clone()));
+                }
+            }
+            (local_cands, local_cand_freq, local_in_deg)
+        });
+        for (local_cands, local_cand_freq, local_in_deg) in scan_chunks {
+            for (rel, cs) in local_cands {
+                bind_cands[rel] = cs;
+            }
+            for (ci, cnt) in local_cand_freq {
+                cand_freq[ci] += cnt;
+            }
+            for (ri, cnt) in local_in_deg {
+                in_deg[ri] += cnt;
+            }
+        }
+    }
+    let priority = |i: usize| -> (u8, usize, usize, usize) {
+        let cs = &bind_cands[i - own_start];
+        if cs.is_empty() {
+            // Tier 1: no direct candidate calls — expand reachability without spending budget.
+            (1, 0, 0, i)
+        } else {
+            let max_freq = cs.iter().map(|&ci| cand_freq[ci]).max().unwrap_or(0);
+            (0, max_freq, in_deg[i], i)
+        }
+    };
     let entry = [super::MAIN_ENTRY, "Main.main"]
         .into_iter()
         .find_map(|name| index.get(name).copied())
         .filter(|&e| e >= own_start);
-    let mut work: Vec<usize> = if let Some(entry) = entry {
-        crate::native::RTS_GLOBALS.iter().filter_map(|name| index.get(*name).copied()).filter(|&i| i >= own_start)
-            .chain(binds.iter().enumerate().skip(own_start).filter(|(_, b)| super::foreign_export(&b.name).is_some()).map(|(i, _)| i))
-            .chain(std::iter::once(entry)).collect()
+    let mut work: std::collections::BinaryHeap<(u8, usize, usize, usize)> =
+        std::collections::BinaryHeap::new();
+    if let Some(entry) = entry {
+        for i in crate::native::RTS_GLOBALS
+            .iter()
+            .filter_map(|name| index.get(*name).copied())
+            .filter(|&i| i >= own_start)
+            .chain(
+                binds
+                    .iter()
+                    .enumerate()
+                    .skip(own_start)
+                    .filter(|(_, b)| super::foreign_export(&b.name).is_some())
+                    .map(|(i, _)| i),
+            )
+            .chain(std::iter::once(entry))
+        {
+            work.push(priority(i));
+        }
     } else {
-        (own_start..binds.len()).collect()
-    };
-    let mut visited = HashSet::default();
-    while let Some(i) = work.pop() {
-        if i < own_start || is_rule_binding(&binds[i].name) || !visited.insert(i) {
+        for i in own_start..binds.len() {
+            if !bind_cands[i - own_start].is_empty() {
+                work.push(priority(i));
+            }
+        }
+    }
+    let mut visited = vec![false; own_len];
+    let track_edges = entry.is_some();
+    while let Some((tier, _, _, i)) = work.pop() {
+        if i < own_start || is_rule_binding(&binds[i].name) || visited[i - own_start] {
             continue;
         }
-        let name = binds[i].name.clone();
-        ctx.changed = false;
-        ctx.local.clear();
-        ctx.context_limit = if name.contains("%dspec") { COPY_CONTEXTS } else { DIRECT_CONTEXTS };
-        ctx.self_body = cands.contains_key(&name).then(|| (i, binds[i].body.clone()));
-        let mut body = std::mem::replace(&mut binds[i].body, Core::Fail(String::new()));
-        // Evidence and fields floated from a copy inherit its name and context limit.
-        ctx.visit(&mut body, &name, binds);
-        ctx.self_body = None;
-        binds[i].body = body;
-        if ctx.changed {
-            changed.insert(name);
+        visited[i - own_start] = true;
+        if tier == 0 {
+            let name = binds[i].name.clone();
+            ctx.changed = false;
+            ctx.local.clear();
+            ctx.context_limit = if name.contains("%dspec") { COPY_CONTEXTS } else { DIRECT_CONTEXTS };
+            ctx.self_body = cands.contains_key(&name).then(|| (i, binds[i].body.clone()));
+            let mut body = std::mem::replace(&mut binds[i].body, Core::Fail(String::new()));
+            // Evidence and fields floated from a copy inherit its name and context limit.
+            ctx.visit(&mut body, &name, binds);
+            ctx.self_body = None;
+            binds[i].body = body;
+            if ctx.changed {
+                changed.insert(name);
+            }
         }
-        let mut names = Vec::new();
-        crate::native::mentions(&binds[i].body, &mut names);
-        work.extend(names.into_iter().rev().filter_map(|name| index.get(name).copied()).filter(|&j| j >= own_start));
+        if track_edges {
+            let mut names = Vec::new();
+            crate::native::mentions(&binds[i].body, &mut names);
+            for name in names {
+                if let Some(&j) = index.get(name) {
+                    if j >= own_start && !visited[j - own_start] {
+                        work.push(priority(j));
+                    }
+                }
+            }
+        }
     }
     let mut made = Vec::new();
     for mut b in std::mem::take(&mut ctx.queue) {
@@ -3476,38 +3647,46 @@ fn tarjan_recursive(binds: &[TopBind], edges: &[Vec<usize>]) -> HashSet<String> 
 
 /// Collects top-level names reachable via inlining from `e`.
 ///
-/// Mirrors `Simp::expr` (which sets `budget = 0` inside saturated diverging error applications)
-/// and `compute_template_for_bind` (which never creates templates for `is_cold_error_fn` or
-/// `is_bottom_expr` bodies): neither can participate in an inlining expansion cycle, so treating
-/// them as loop breakers avoids false mutual-recursion SCCs through `error`/`indexError`/`Show`.
-fn inline_call_mentions<'a>(c: &'a Core, out: &mut Vec<&'a str>) {
+/// Mirrors `Simp::expr` (which sets `budget = 0` inside saturated diverging error applications
+/// and diverging `Let`s) and `compute_template_for_bind` (which never creates templates for
+/// `is_cold_error_fn` or `is_bottom_expr_with_fn` bodies): neither can participate in an inlining
+/// expansion cycle, so treating them as loop breakers avoids false mutual-recursion SCCs through
+/// `error`/`pprPanic`/`indexError`/`Show`/`Outputable`.
+fn inline_call_mentions_with<'a, F: Fn(&str) -> Option<usize>>(
+    c: &'a Core,
+    bottom_arity: &F,
+    out: &mut Vec<&'a str>,
+) {
     match c {
         Core::Var(v) => out.push(v.as_str()),
         Core::Lit(_) | Core::Fail(_) => {}
         Core::App(f, a) => {
-            if is_bottom_expr(c) {
+            if is_bottom_expr_with_fn(c, bottom_arity) {
                 return;
             }
-            inline_call_mentions(f, out);
-            inline_call_mentions(a, out);
+            inline_call_mentions_with(f, bottom_arity, out);
+            inline_call_mentions_with(a, bottom_arity, out);
         }
-        Core::Lam(_, b) => inline_call_mentions(b, out),
+        Core::Lam(_, b) => inline_call_mentions_with(b, bottom_arity, out),
         Core::Let(bs, b) => {
-            for (_, r) in bs {
-                inline_call_mentions(r, out);
+            if is_direct_bottom_expr_with_fn(b, bottom_arity) {
+                return;
             }
-            inline_call_mentions(b, out);
+            for (_, r) in bs {
+                inline_call_mentions_with(r, bottom_arity, out);
+            }
+            inline_call_mentions_with(b, bottom_arity, out);
         }
         Core::Case(s, _, alts) => {
-            inline_call_mentions(s, out);
+            inline_call_mentions_with(s, bottom_arity, out);
             for a in alts {
                 let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
-                inline_call_mentions(b, out);
+                inline_call_mentions_with(b, bottom_arity, out);
             }
         }
         Core::Con(_, args) | Core::Prim(_, args) => {
             for a in args {
-                inline_call_mentions(a, out);
+                inline_call_mentions_with(a, bottom_arity, out);
             }
         }
     }
@@ -3515,36 +3694,31 @@ fn inline_call_mentions<'a>(c: &'a Core, out: &mut Vec<&'a str>) {
 
 /// Outgoing inlining call-graph edges for binding `(name, body)`.
 /// Non-inlineable cold/bottom bindings are loop breakers with no outgoing edges.
-fn inline_call_mentions_for_bind<'a>(name: &str, body: &'a Core, out: &mut Vec<&'a str>) {
-    if is_cold_error_fn(name) || is_bottom_expr(lambdas(body).1) {
+fn inline_call_mentions_for_bind_with<'a, F: Fn(&str) -> Option<usize>>(
+    name: &str,
+    body: &'a Core,
+    bottom_arity: &F,
+    out: &mut Vec<&'a str>,
+) {
+    if is_cold_error_fn(name)
+        || bottom_arity(name).is_some()
+        || is_bottom_expr_with_fn(lambdas(body).1, bottom_arity)
+    {
         return;
     }
-    inline_call_mentions(body, out);
+    inline_call_mentions_with(body, bottom_arity, out);
 }
 
 fn recursive_globals(binds: &[TopBind]) -> HashSet<String> {
-    let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-    let edge_chunks = crate::pool::par_map_chunks(binds, 64, 128, |_, chunk| {
-        let mut local = Vec::with_capacity(chunk.len());
-        let mut names = Vec::new();
-        for b in chunk {
-            names.clear();
-            inline_call_mentions_for_bind(&b.name, &b.body, &mut names);
-            let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
-            out.sort_unstable();
-            out.dedup();
-            local.push(out);
-        }
-        local
-    });
-    let mut edges: Vec<Vec<usize>> = Vec::with_capacity(binds.len());
-    for chunk in edge_chunks {
-        edges.extend(chunk);
-    }
-    tarjan_recursive(binds, &edges)
+    let bottom_fns = compute_bottom_fns(binds);
+    recursive_globals_with_bottom(binds, |i| &binds[i].body, &bottom_fns)
 }
 
-fn recursive_globals_with<'a>(binds: &'a [TopBind], body_of: impl Fn(usize) -> &'a Core + Sync) -> HashSet<String> {
+fn recursive_globals_with_bottom<'a>(
+    binds: &'a [TopBind],
+    body_of: impl Fn(usize) -> &'a Core + Sync,
+    bottom_fns: &HashMap<String, usize>,
+) -> HashSet<String> {
     let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
     let indices: Vec<usize> = (0..binds.len()).collect();
     let edge_chunks = crate::pool::par_map_chunks(&indices, 64, 128, |_, chunk| {
@@ -3552,7 +3726,12 @@ fn recursive_globals_with<'a>(binds: &'a [TopBind], body_of: impl Fn(usize) -> &
         let mut names = Vec::new();
         for &i in chunk {
             names.clear();
-            inline_call_mentions_for_bind(&binds[i].name, body_of(i), &mut names);
+            inline_call_mentions_for_bind_with(
+                &binds[i].name,
+                body_of(i),
+                &|g| bottom_fns.get(g).copied(),
+                &mut names,
+            );
             let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
             out.sort_unstable();
             out.dedup();
@@ -3572,6 +3751,7 @@ fn recursive_globals_with<'a>(binds: &'a [TopBind], body_of: impl Fn(usize) -> &
 struct RecGraph {
     edges: Vec<Vec<usize>>,
     recursive: HashSet<String>,
+    bottom_fns: HashMap<String, usize>,
     dirty: HashSet<String>,
     initialized: bool,
 }
@@ -3581,6 +3761,7 @@ impl RecGraph {
         Self {
             edges: Vec::new(),
             recursive: HashSet::default(),
+            bottom_fns: HashMap::default(),
             dirty: HashSet::default(),
             initialized: false,
         }
@@ -3598,18 +3779,26 @@ impl RecGraph {
         self.initialized = false;
         self.edges.clear();
         self.recursive.clear();
+        self.bottom_fns.clear();
         self.dirty.clear();
     }
 
     fn refresh(&mut self, binds: &[TopBind]) -> &HashSet<String> {
         let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
         if !self.initialized || binds.len() < self.edges.len() {
+            self.bottom_fns = compute_bottom_fns(binds);
+            let bottom_fns = &self.bottom_fns;
             let edge_chunks = crate::pool::par_map_chunks(binds, 64, 128, |_, chunk| {
                 let mut local = Vec::with_capacity(chunk.len());
                 let mut names = Vec::new();
                 for b in chunk {
                     names.clear();
-                    inline_call_mentions_for_bind(&b.name, &b.body, &mut names);
+                    inline_call_mentions_for_bind_with(
+                        &b.name,
+                        &b.body,
+                        &|g| bottom_fns.get(g).copied(),
+                        &mut names,
+                    );
                     let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
                     out.sort_unstable();
                     out.dedup();
@@ -3628,12 +3817,59 @@ impl RecGraph {
             return &self.recursive;
         }
         let mut need_scc = false;
-        if binds.len() > self.edges.len() {
-            let old_len = self.edges.len();
+        // Incrementally refresh `bottom_fns` only for newly appended or dirty bindings (O(|dirty|))
+        // instead of re-scanning the full program and rebuilding every edge on each `pass_cached`.
+        let old_len = self.edges.len();
+        if binds.len() > old_len || !self.dirty.is_empty() {
+            let mut shadowed = Vec::new();
+            let mut updates: Vec<(String, Option<usize>)> = Vec::new();
+            for b in &binds[old_len..] {
+                if !is_rule_binding(&b.name) {
+                    shadowed.clear();
+                    let next = bottom_required_args(&b.body, &|g| self.bottom_fns.get(g).copied(), &mut shadowed, 16);
+                    if next.is_some() {
+                        updates.push((b.name.clone(), next));
+                    }
+                }
+            }
+            for name in &self.dirty {
+                if let Some(&i) = index.get(name.as_str()) {
+                    if i < old_len && !is_rule_binding(&binds[i].name) {
+                        shadowed.clear();
+                        let next = bottom_required_args(
+                            &binds[i].body,
+                            &|g| self.bottom_fns.get(g).copied(),
+                            &mut shadowed,
+                            16,
+                        );
+                        if self.bottom_fns.get(binds[i].name.as_str()).copied() != next {
+                            updates.push((binds[i].name.clone(), next));
+                        }
+                    }
+                }
+            }
+            for (name, val) in updates {
+                match val {
+                    Some(ar) => {
+                        self.bottom_fns.insert(name, ar);
+                    }
+                    None => {
+                        self.bottom_fns.remove(&name);
+                    }
+                }
+            }
+        }
+        let bottom_fns = &self.bottom_fns;
+        if binds.len() > old_len {
             let mut names = Vec::new();
             for b in &binds[old_len..] {
                 names.clear();
-                inline_call_mentions_for_bind(&b.name, &b.body, &mut names);
+                inline_call_mentions_for_bind_with(
+                    &b.name,
+                    &b.body,
+                    &|g| bottom_fns.get(g).copied(),
+                    &mut names,
+                );
                 let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
                 out.sort_unstable();
                 out.dedup();
@@ -3646,7 +3882,12 @@ impl RecGraph {
             for name in self.dirty.drain() {
                 if let Some(&i) = index.get(name.as_str()) {
                     names.clear();
-                    inline_call_mentions_for_bind(&binds[i].name, &binds[i].body, &mut names);
+                    inline_call_mentions_for_bind_with(
+                        &binds[i].name,
+                        &binds[i].body,
+                        &|g| bottom_fns.get(g).copied(),
+                        &mut names,
+                    );
                     let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
                     out.sort_unstable();
                     out.dedup();
@@ -4642,14 +4883,225 @@ fn expand_by_k<A: ArityLookup>(
 /// calls) is eta-expanded by `d` parameters. Because no partial application of `f` is ever
 /// created or shared, eta-expanding `f` never duplicates work even when `f` performs non-cheap
 /// work (e.g. monadic IO/State/Parsec binds) before returning its continuation lambda.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ParamCallInfo {
+    /// Minimum argument count applied at every use of this parameter inside the function's
+    /// body (0 if unused, escaping, or applied to 0 args).
+    min_args: usize,
+    /// True iff the parameter is invoked at most once on every execution path and never
+    /// captured under an inner non-oneShot lambda or passed recursively.
+    one_shot: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamUsage {
+    Unused,
+    RecPass,
+    Called { min_args: usize, one_shot: bool },
+    Unsafe,
+}
+
+impl ParamUsage {
+    fn combine_seq(self, other: Self) -> Self {
+        use ParamUsage::*;
+        match (self, other) {
+            (Unsafe, _) | (_, Unsafe) => Unsafe,
+            (Unused, x) | (x, Unused) => x,
+            (RecPass, RecPass) => RecPass,
+            (RecPass, Called { min_args, .. }) | (Called { min_args, .. }, RecPass) => {
+                Called { min_args, one_shot: false }
+            }
+            (Called { min_args: m1, .. }, Called { min_args: m2, .. }) => {
+                Called { min_args: m1.min(m2), one_shot: false }
+            }
+        }
+    }
+
+    fn combine_branch(self, other: Self) -> Self {
+        use ParamUsage::*;
+        match (self, other) {
+            (Unsafe, _) | (_, Unsafe) => Unsafe,
+            (Unused, x) | (x, Unused) => x,
+            (RecPass, RecPass) => RecPass,
+            (RecPass, Called { min_args, .. }) | (Called { min_args, .. }, RecPass) => {
+                Called { min_args, one_shot: false }
+            }
+            (Called { min_args: m1, one_shot: o1 }, Called { min_args: m2, one_shot: o2 }) => {
+                Called { min_args: m1.min(m2), one_shot: o1 && o2 }
+            }
+        }
+    }
+}
+
+fn analyze_param_usage(
+    e: &Core,
+    fn_name: &str,
+    param_idx: usize,
+    param: &str,
+    all_arity: &HashMap<&str, usize>,
+    callee_info: Option<&HashMap<String, Vec<ParamCallInfo>>>,
+) -> ParamUsage {
+    match e {
+        Core::Var(v) => {
+            if v == param {
+                ParamUsage::Unsafe
+            } else {
+                ParamUsage::Unused
+            }
+        }
+        Core::Lit(_) | Core::Fail(_) => ParamUsage::Unused,
+        Core::Lam(x, b) => {
+            if x == param {
+                return ParamUsage::Unused;
+            }
+            match analyze_param_usage(b, fn_name, param_idx, param, all_arity, callee_info) {
+                ParamUsage::Called { min_args, .. } => ParamUsage::Called { min_args, one_shot: false },
+                other => other,
+            }
+        }
+        Core::Let(bs, body) => {
+            if bs.iter().any(|(x, _)| x == param) {
+                return ParamUsage::Unused;
+            }
+            let mut acc = ParamUsage::Unused;
+            for (_, r) in bs {
+                acc = acc.combine_seq(analyze_param_usage(r, fn_name, param_idx, param, all_arity, callee_info));
+                if acc == ParamUsage::Unsafe {
+                    return ParamUsage::Unsafe;
+                }
+            }
+            acc.combine_seq(analyze_param_usage(body, fn_name, param_idx, param, all_arity, callee_info))
+        }
+        Core::Case(s, cb, alts) => {
+            let u_scrut = analyze_param_usage(s, fn_name, param_idx, param, all_arity, callee_info);
+            if u_scrut == ParamUsage::Unsafe {
+                return ParamUsage::Unsafe;
+            }
+            if cb == param {
+                return u_scrut;
+            }
+            let mut u_alts = ParamUsage::Unused;
+            for a in alts {
+                let u_alt = match a {
+                    Alt::Con(_, vs, b) => {
+                        if vs.iter().any(|v| v == param) {
+                            ParamUsage::Unused
+                        } else {
+                            analyze_param_usage(b, fn_name, param_idx, param, all_arity, callee_info)
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => {
+                        analyze_param_usage(b, fn_name, param_idx, param, all_arity, callee_info)
+                    }
+                };
+                u_alts = u_alts.combine_branch(u_alt);
+                if u_alts == ParamUsage::Unsafe {
+                    return ParamUsage::Unsafe;
+                }
+            }
+            u_scrut.combine_seq(u_alts)
+        }
+        Core::App(..) => {
+            if let Some(Core::Lam(x, b)) = one_shot_lambda(e) {
+                return if x == param {
+                    ParamUsage::Unused
+                } else {
+                    analyze_param_usage(b, fn_name, param_idx, param, all_arity, callee_info)
+                };
+            }
+            let mut args = Vec::new();
+            let mut h = e;
+            while let Core::App(f, a) = h {
+                args.push(&**a);
+                h = f;
+            }
+            args.reverse();
+            let m = args.len();
+            if matches!(h, Core::Var(v) if v == param) {
+                let mut acc = ParamUsage::Called { min_args: m, one_shot: true };
+                for a in args {
+                    acc = acc.combine_seq(analyze_param_usage(a, fn_name, param_idx, param, all_arity, callee_info));
+                    if acc == ParamUsage::Unsafe {
+                        return ParamUsage::Unsafe;
+                    }
+                }
+                return acc;
+            }
+            if !fn_name.is_empty() && matches!(h, Core::Var(v) if v == fn_name) {
+                let mut acc = ParamUsage::Unused;
+                for (idx, a) in args.into_iter().enumerate() {
+                    let u = if idx == param_idx && matches!(a, Core::Var(v) if v == param) {
+                        ParamUsage::RecPass
+                    } else {
+                        analyze_param_usage(a, fn_name, param_idx, param, all_arity, callee_info)
+                    };
+                    acc = acc.combine_seq(u);
+                    if acc == ParamUsage::Unsafe {
+                        return ParamUsage::Unsafe;
+                    }
+                }
+                return acc;
+            }
+            if let (Some(cinfo), Core::Var(hv)) = (callee_info, h) {
+                if let (Some(&ha), Some(pinfos)) = (all_arity.get(hv.as_str()), cinfo.get(hv.as_str())) {
+                    if m >= ha {
+                        let mut acc = ParamUsage::Unused;
+                        for (idx, a) in args.into_iter().enumerate() {
+                            let u = if matches!(a, Core::Var(v) if v == param) {
+                                if let Some(pi) = pinfos.get(idx).filter(|pi| pi.min_args > 0) {
+                                    ParamUsage::Called { min_args: pi.min_args, one_shot: pi.one_shot }
+                                } else {
+                                    ParamUsage::Unsafe
+                                }
+                            } else {
+                                analyze_param_usage(a, fn_name, param_idx, param, all_arity, callee_info)
+                            };
+                            acc = acc.combine_seq(u);
+                            if acc == ParamUsage::Unsafe {
+                                return ParamUsage::Unsafe;
+                            }
+                        }
+                        return acc;
+                    }
+                }
+            }
+            let mut acc = analyze_param_usage(h, fn_name, param_idx, param, all_arity, callee_info);
+            if acc == ParamUsage::Unsafe {
+                return ParamUsage::Unsafe;
+            }
+            for a in args {
+                acc = acc.combine_seq(analyze_param_usage(a, fn_name, param_idx, param, all_arity, callee_info));
+                if acc == ParamUsage::Unsafe {
+                    return ParamUsage::Unsafe;
+                }
+            }
+            acc
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            let mut acc = ParamUsage::Unused;
+            for a in args {
+                acc = acc.combine_seq(analyze_param_usage(a, fn_name, param_idx, param, all_arity, callee_info));
+                if acc == ParamUsage::Unsafe {
+                    return ParamUsage::Unsafe;
+                }
+            }
+            acc
+        }
+    }
+}
+
 fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
     let mut arity: HashMap<String, usize> = HashMap::default();
+    let mut all_arity: HashMap<&str, usize> = HashMap::default();
     for b in binds.iter() {
-        if is_rule_binding(&b.name) || is_external_entry(&b.name) || b.name == ONE_SHOT {
+        if is_rule_binding(&b.name) || b.name == ONE_SHOT {
             continue;
         }
         let n = params(&b.body).0.len();
-        if (1..12).contains(&n) {
+        if n > 0 {
+            all_arity.insert(b.name.as_str(), n);
+        }
+        if !is_external_entry(&b.name) && (1..12).contains(&n) {
             arity.insert(b.name.clone(), n);
         }
     }
@@ -4657,20 +5109,125 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
         return HashSet::default();
     }
 
+    // Compute sound per-parameter call-arity and one-shot linearity for top-level functions
+    // (2 passes: direct uses, then 1 hop through saturated wrapper combinators like `thenM`).
+    const MAX_PARAM_ANALYZE_SIZE: usize = 600;
+    let pass1_chunks = crate::pool::par_map_chunks(binds, 64, 128, |_, chunk| {
+        let mut local: Vec<(String, Vec<ParamCallInfo>)> = Vec::new();
+        for b in chunk {
+            if is_rule_binding(&b.name) || b.name == ONE_SHOT {
+                continue;
+            }
+            let (ps, inner) = params(&b.body);
+            if ps.is_empty() || ps.len() > 12 || size(inner, MAX_PARAM_ANALYZE_SIZE + 1) > MAX_PARAM_ANALYZE_SIZE {
+                continue;
+            }
+            let infos: Vec<ParamCallInfo> = ps
+                .iter()
+                .enumerate()
+                .map(|(j, &p)| match analyze_param_usage(inner, &b.name, j, p, &all_arity, None) {
+                    ParamUsage::Called { min_args, one_shot } => ParamCallInfo { min_args, one_shot },
+                    _ => ParamCallInfo::default(),
+                })
+                .collect();
+            if infos.iter().any(|pi| pi.min_args > 0) {
+                local.push((b.name.clone(), infos));
+            }
+        }
+        local
+    });
+    let mut param_info: HashMap<String, Vec<ParamCallInfo>> = HashMap::default();
+    for chunk in pass1_chunks {
+        param_info.extend(chunk);
+    }
+    if !param_info.is_empty() {
+        fn mentions_any_key(e: &Core, keys: &HashMap<String, Vec<ParamCallInfo>>) -> bool {
+            match e {
+                Core::Var(v) => keys.contains_key(v.as_str()),
+                Core::Lit(_) | Core::Fail(_) => false,
+                Core::App(f, a) => mentions_any_key(f, keys) || mentions_any_key(a, keys),
+                Core::Lam(_, b) => mentions_any_key(b, keys),
+                Core::Let(bs, b) => bs.iter().any(|(_, r)| mentions_any_key(r, keys)) || mentions_any_key(b, keys),
+                Core::Case(s, _, alts) => {
+                    mentions_any_key(s, keys)
+                        || alts.iter().any(|a| match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => mentions_any_key(b, keys),
+                        })
+                }
+                Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| mentions_any_key(a, keys)),
+            }
+        }
+        let pass2_chunks = crate::pool::par_map_chunks(binds, 64, 128, |_, chunk| {
+            let mut local: Vec<(String, Vec<ParamCallInfo>)> = Vec::new();
+            for b in chunk {
+                if is_rule_binding(&b.name) || b.name == ONE_SHOT {
+                    continue;
+                }
+                let (ps, inner) = params(&b.body);
+                if ps.is_empty() || ps.len() > 12 || size(inner, MAX_PARAM_ANALYZE_SIZE + 1) > MAX_PARAM_ANALYZE_SIZE {
+                    continue;
+                }
+                let existing = param_info.get(&b.name);
+                if existing.is_some_and(|v| v.iter().all(|pi| pi.min_args > 0 && pi.one_shot)) {
+                    continue;
+                }
+                if !mentions_any_key(inner, &param_info) {
+                    continue;
+                }
+                let infos: Vec<ParamCallInfo> = ps
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &p)| {
+                        if let Some(pi) = existing.and_then(|v| v.get(j)).filter(|pi| pi.min_args > 0 && pi.one_shot) {
+                            return *pi;
+                        }
+                        match analyze_param_usage(inner, &b.name, j, p, &all_arity, Some(&param_info)) {
+                            ParamUsage::Called { min_args, one_shot } => ParamCallInfo { min_args, one_shot },
+                            _ => ParamCallInfo::default(),
+                        }
+                    })
+                    .collect();
+                if infos.iter().any(|pi| pi.min_args > 0) && existing != Some(&infos) {
+                    local.push((b.name.clone(), infos));
+                }
+            }
+            local
+        });
+        for chunk in pass2_chunks {
+            param_info.extend(chunk);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum SupplyCtx {
+        None,
+        Tail,
+        Bonus {
+            extra: usize,
+            one_shot: bool,
+            guard: Option<usize>,
+        },
+    }
+
     let mut escaping: HashSet<String> = HashSet::default();
     let mut nontail_min: HashMap<String, usize> = HashMap::default();
     let mut tail_edges: Vec<(String, String, usize)> = Vec::new();
+    // (caller, need_delta, callee, base_args, bonus_args)
+    let mut guarded_edges: Vec<(String, usize, String, usize, usize)> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn walk<'a>(
         e: &'a Core,
         caller: Option<&str>,
-        in_tail: bool,
+        ctx: SupplyCtx,
         arity: &HashMap<String, usize>,
+        all_arity: &HashMap<&str, usize>,
+        param_info: &HashMap<String, Vec<ParamCallInfo>>,
         shadowed: &mut HashMap<&'a str, usize>,
         escaping: &mut HashSet<String>,
         nontail_min: &mut HashMap<String, usize>,
         tail_edges: &mut Vec<(String, String, usize)>,
+        guarded_edges: &mut Vec<(String, usize, String, usize, usize)>,
     ) {
         match e {
             Core::Var(v) => {
@@ -4680,23 +5237,131 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
             }
             Core::Lit(_) | Core::Fail(_) => {}
             Core::App(..) => {
+                if let Some(Core::Lam(x, b)) = one_shot_lambda(e) {
+                    *shadowed.entry(x.as_str()).or_default() += 1;
+                    let inner_ctx = match ctx {
+                        SupplyCtx::Bonus { extra, one_shot, guard } if extra > 1 => {
+                            SupplyCtx::Bonus {
+                                extra: extra - 1,
+                                one_shot: true,
+                                guard: if one_shot { guard } else { None },
+                            }
+                        }
+                        _ => SupplyCtx::None,
+                    };
+                    walk(
+                        b,
+                        caller,
+                        inner_ctx,
+                        arity,
+                        all_arity,
+                        param_info,
+                        shadowed,
+                        escaping,
+                        nontail_min,
+                        tail_edges,
+                        guarded_edges,
+                    );
+                    *shadowed.get_mut(x.as_str()).unwrap() -= 1;
+                    return;
+                }
                 let mut args = Vec::new();
                 let mut h = e;
                 while let Core::App(f, a) = h {
                     args.push(&**a);
                     h = f;
                 }
-                for a in &args {
-                    walk(a, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                args.reverse();
+                let m = args.len();
+                let head_info = match h {
+                    Core::Var(g) if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 => {
+                        all_arity
+                            .get(g.as_str())
+                            .copied()
+                            .and_then(|ga| param_info.get(g.as_str()).map(|pi| (ga, pi)))
+                    }
+                    _ => None,
+                };
+                if let Some((ga, pinfos)) = head_info {
+                    let sat_guard: Option<Option<usize>> = if m >= ga {
+                        Some(None)
+                    } else {
+                        match ctx {
+                            SupplyCtx::Tail if caller.is_some() => Some(Some(ga - m)),
+                            SupplyCtx::Bonus { extra, one_shot: true, guard } if m + extra >= ga => Some(guard),
+                            _ => None,
+                        }
+                    };
+                    for (j, a) in args.iter().enumerate() {
+                        let arg_ctx = match pinfos.get(j) {
+                            Some(pi) if pi.min_args > 0 => {
+                                if pi.one_shot {
+                                    if let Some(g_guard) = sat_guard {
+                                        SupplyCtx::Bonus { extra: pi.min_args, one_shot: true, guard: g_guard }
+                                    } else {
+                                        SupplyCtx::Bonus { extra: pi.min_args, one_shot: false, guard: None }
+                                    }
+                                } else {
+                                    SupplyCtx::Bonus { extra: pi.min_args, one_shot: false, guard: None }
+                                }
+                            }
+                            _ => SupplyCtx::None,
+                        };
+                        walk(
+                            a,
+                            caller,
+                            arg_ctx,
+                            arity,
+                            all_arity,
+                            param_info,
+                            shadowed,
+                            escaping,
+                            nontail_min,
+                            tail_edges,
+                            guarded_edges,
+                        );
+                    }
+                } else {
+                    for a in &args {
+                        walk(
+                            a,
+                            caller,
+                            SupplyCtx::None,
+                            arity,
+                            all_arity,
+                            param_info,
+                            shadowed,
+                            escaping,
+                            nontail_min,
+                            tail_edges,
+                            guarded_edges,
+                        );
+                    }
                 }
                 if let Core::Var(g) = h {
                     if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 && arity.contains_key(g.as_str()) {
-                        let m = args.len();
-                        if in_tail {
-                            if let Some(c) = caller {
-                                tail_edges.push((c.to_string(), g.clone(), m));
+                        match ctx {
+                            SupplyCtx::Tail => {
+                                if let Some(c) = caller {
+                                    tail_edges.push((c.to_string(), g.clone(), m));
+                                    return;
+                                }
+                            }
+                            SupplyCtx::Bonus { extra, one_shot: true, guard: None } => {
+                                let eff = m + extra;
+                                nontail_min
+                                    .entry(g.clone())
+                                    .and_modify(|cur| *cur = (*cur).min(eff))
+                                    .or_insert(eff);
                                 return;
                             }
+                            SupplyCtx::Bonus { extra, one_shot: true, guard: Some(need) } => {
+                                if let Some(c) = caller {
+                                    guarded_edges.push((c.to_string(), need, g.clone(), m, extra));
+                                    return;
+                                }
+                            }
+                            _ => {}
                         }
                         nontail_min
                             .entry(g.clone())
@@ -4705,27 +5370,176 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
                         return;
                     }
                 }
-                walk(h, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                walk(
+                    h,
+                    caller,
+                    SupplyCtx::None,
+                    arity,
+                    all_arity,
+                    param_info,
+                    shadowed,
+                    escaping,
+                    nontail_min,
+                    tail_edges,
+                    guarded_edges,
+                );
             }
             Core::Lam(x, b) => {
                 *shadowed.entry(x.as_str()).or_default() += 1;
-                walk(b, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                let inner_ctx = match ctx {
+                    SupplyCtx::Bonus { extra, one_shot, guard } if extra > 1 => {
+                        SupplyCtx::Bonus {
+                            extra: extra - 1,
+                            one_shot: true,
+                            guard: if one_shot { guard } else { None },
+                        }
+                    }
+                    _ => SupplyCtx::None,
+                };
+                walk(
+                    b,
+                    caller,
+                    inner_ctx,
+                    arity,
+                    all_arity,
+                    param_info,
+                    shadowed,
+                    escaping,
+                    nontail_min,
+                    tail_edges,
+                    guarded_edges,
+                );
                 *shadowed.get_mut(x.as_str()).unwrap() -= 1;
             }
             Core::Let(bs, body) => {
                 for (x, _) in bs {
                     *shadowed.entry(x.as_str()).or_default() += 1;
                 }
-                for (_, r) in bs {
-                    walk(r, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                // A single non-recursive local binding `let m = rhs in \s1..sL -> body` whose
+                // sole use in `body` is a one-shot call with `>= c` args is itself one-shot
+                // whenever the enclosing context saturates the `L` lambdas.
+                // Gate cheaply on RHS head shape, `ctx` compatibility, and a `<= 256`-node cap
+                // so deep `let` chains stay strictly linear.
+                let single_rhs_ctx = if bs.len() == 1
+                    && matches!(&bs[0].1, Core::App(..) | Core::Case(..) | Core::Let(..) | Core::Lam(..))
+                {
+                    let m_name = bs[0].0.as_str();
+                    let mut lam_depth = 0usize;
+                    let mut cur: &Core = body;
+                    let mut shadowed_m = false;
+                    while lam_depth < 2 {
+                        if let Some(Core::Lam(p, inner)) = one_shot_lambda(cur) {
+                            if p == m_name {
+                                shadowed_m = true;
+                                break;
+                            }
+                            lam_depth += 1;
+                            cur = inner;
+                        } else if let Core::Lam(p, inner) = cur {
+                            if p == m_name {
+                                shadowed_m = true;
+                                break;
+                            }
+                            lam_depth += 1;
+                            cur = inner;
+                        } else {
+                            break;
+                        }
+                    }
+                    let ctx_guard: Option<Option<usize>> = if shadowed_m {
+                        None
+                    } else {
+                        match ctx {
+                            SupplyCtx::Tail if caller.is_some() => Some((lam_depth > 0).then_some(lam_depth)),
+                            SupplyCtx::Bonus { extra, one_shot: true, guard } if lam_depth <= extra => Some(guard),
+                            SupplyCtx::None if lam_depth == 0 => Some(None),
+                            _ => None,
+                        }
+                    };
+                    if let Some(guard) = ctx_guard {
+                        const MAX_LET_CTX_SIZE: usize = 256;
+                        if size(&bs[0].1, MAX_LET_CTX_SIZE + 1) <= MAX_LET_CTX_SIZE
+                            && size(cur, MAX_LET_CTX_SIZE + 1) <= MAX_LET_CTX_SIZE
+                            && !mentions(&bs[0].1, m_name)
+                        {
+                            if let ParamUsage::Called { min_args, one_shot: true } =
+                                analyze_param_usage(cur, "", 0, m_name, all_arity, Some(param_info))
+                            {
+                                Some(SupplyCtx::Bonus { extra: min_args, one_shot: true, guard })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(r_ctx) = single_rhs_ctx {
+                    walk(
+                        &bs[0].1,
+                        caller,
+                        r_ctx,
+                        arity,
+                        all_arity,
+                        param_info,
+                        shadowed,
+                        escaping,
+                        nontail_min,
+                        tail_edges,
+                        guarded_edges,
+                    );
+                } else {
+                    for (_, r) in bs {
+                        walk(
+                            r,
+                            caller,
+                            SupplyCtx::None,
+                            arity,
+                            all_arity,
+                            param_info,
+                            shadowed,
+                            escaping,
+                            nontail_min,
+                            tail_edges,
+                            guarded_edges,
+                        );
+                    }
                 }
-                walk(body, caller, in_tail, arity, shadowed, escaping, nontail_min, tail_edges);
+                walk(
+                    body,
+                    caller,
+                    ctx,
+                    arity,
+                    all_arity,
+                    param_info,
+                    shadowed,
+                    escaping,
+                    nontail_min,
+                    tail_edges,
+                    guarded_edges,
+                );
                 for (x, _) in bs {
                     *shadowed.get_mut(x.as_str()).unwrap() -= 1;
                 }
             }
             Core::Case(s, cb, alts) => {
-                walk(s, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                walk(
+                    s,
+                    caller,
+                    SupplyCtx::None,
+                    arity,
+                    all_arity,
+                    param_info,
+                    shadowed,
+                    escaping,
+                    nontail_min,
+                    tail_edges,
+                    guarded_edges,
+                );
                 *shadowed.entry(cb.as_str()).or_default() += 1;
                 for alt in alts {
                     match alt {
@@ -4733,25 +5547,85 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
                             for v in vars {
                                 *shadowed.entry(v.as_str()).or_default() += 1;
                             }
-                            walk(b, caller, in_tail, arity, shadowed, escaping, nontail_min, tail_edges);
+                            walk(
+                                b,
+                                caller,
+                                ctx,
+                                arity,
+                                all_arity,
+                                param_info,
+                                shadowed,
+                                escaping,
+                                nontail_min,
+                                tail_edges,
+                                guarded_edges,
+                            );
                             for v in vars {
                                 *shadowed.get_mut(v.as_str()).unwrap() -= 1;
                             }
                         }
                         Alt::Lit(_, b) | Alt::Default(b) => {
-                            walk(b, caller, in_tail, arity, shadowed, escaping, nontail_min, tail_edges);
+                            walk(
+                                b,
+                                caller,
+                                ctx,
+                                arity,
+                                all_arity,
+                                param_info,
+                                shadowed,
+                                escaping,
+                                nontail_min,
+                                tail_edges,
+                                guarded_edges,
+                            );
                         }
                     }
                 }
                 *shadowed.get_mut(cb.as_str()).unwrap() -= 1;
             }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                walk(&args[0], caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
-                walk(&args[1], caller, in_tail, arity, shadowed, escaping, nontail_min, tail_edges);
+                walk(
+                    &args[0],
+                    caller,
+                    SupplyCtx::None,
+                    arity,
+                    all_arity,
+                    param_info,
+                    shadowed,
+                    escaping,
+                    nontail_min,
+                    tail_edges,
+                    guarded_edges,
+                );
+                walk(
+                    &args[1],
+                    caller,
+                    ctx,
+                    arity,
+                    all_arity,
+                    param_info,
+                    shadowed,
+                    escaping,
+                    nontail_min,
+                    tail_edges,
+                    guarded_edges,
+                );
             }
             Core::Con(_, args) | Core::Prim(_, args) => {
                 for a in args {
-                    walk(a, caller, false, arity, shadowed, escaping, nontail_min, tail_edges);
+                    walk(
+                        a,
+                        caller,
+                        SupplyCtx::None,
+                        arity,
+                        all_arity,
+                        param_info,
+                        shadowed,
+                        escaping,
+                        nontail_min,
+                        tail_edges,
+                        guarded_edges,
+                    );
                 }
             }
         }
@@ -4761,6 +5635,7 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
         let mut local_escaping: HashSet<String> = HashSet::default();
         let mut local_nontail: HashMap<String, usize> = HashMap::default();
         let mut local_edges: Vec<(String, String, usize)> = Vec::new();
+        let mut local_guarded: Vec<(String, usize, String, usize, usize)> = Vec::new();
         let mut shadowed: HashMap<&str, usize> = HashMap::default();
         for b in chunk {
             shadowed.clear();
@@ -4772,29 +5647,35 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
                 walk(
                     inner,
                     Some(b.name.as_str()),
-                    true,
+                    SupplyCtx::Tail,
                     &arity,
+                    &all_arity,
+                    &param_info,
                     &mut shadowed,
                     &mut local_escaping,
                     &mut local_nontail,
                     &mut local_edges,
+                    &mut local_guarded,
                 );
             } else {
                 walk(
                     &b.body,
                     None,
-                    false,
+                    SupplyCtx::None,
                     &arity,
+                    &all_arity,
+                    &param_info,
                     &mut shadowed,
                     &mut local_escaping,
                     &mut local_nontail,
                     &mut local_edges,
+                    &mut local_guarded,
                 );
             }
         }
-        (local_escaping, local_nontail, local_edges)
+        (local_escaping, local_nontail, local_edges, local_guarded)
     });
-    for (le, ln, edges) in walk_chunks {
+    for (le, ln, edges, guarded) in walk_chunks {
         escaping.extend(le);
         for (k, m) in ln {
             nontail_min
@@ -4803,6 +5684,7 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
                 .or_insert(m);
         }
         tail_edges.extend(edges);
+        guarded_edges.extend(guarded);
     }
 
     // Reachability from non-tail calls so dead self-recursive cycles are not expanded.
@@ -4810,6 +5692,11 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
     loop {
         let mut added = false;
         for (caller, callee, _) in &tail_edges {
+            if reachable.contains(caller) && reachable.insert(callee.clone()) {
+                added = true;
+            }
+        }
+        for (caller, _, callee, _, _) in &guarded_edges {
             if reachable.contains(caller) && reachable.insert(callee.clone()) {
                 added = true;
             }
@@ -4844,12 +5731,23 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
         delta.insert(name.clone(), d);
     }
 
-    // Greatest fixed point along tail-call edges: if `caller` tail-calls `callee` with `m` args,
-    // `callee` receives `m + delta[caller]` args after both are expanded.
+    // Greatest fixed point along tail-call and guarded one-shot continuation edges.
     loop {
         let mut moved = false;
         for (caller, callee, m) in &tail_edges {
             let supply = (*m + delta[caller]).saturating_sub(arity[callee]);
+            if supply < delta[callee] {
+                delta.insert(callee.clone(), supply);
+                moved = true;
+            }
+        }
+        for (caller, need_delta, callee, base_args, bonus) in &guarded_edges {
+            let eff = if delta[caller] >= *need_delta {
+                *base_args + *bonus
+            } else {
+                *base_args
+            };
+            let supply = eff.saturating_sub(arity[callee]);
             if supply < delta[callee] {
                 delta.insert(callee.clone(), supply);
                 moved = true;
@@ -4894,12 +5792,50 @@ fn call_arity_expand_by_one(rhs: &Core, f: &str, let_body: &Core) -> Option<usiz
             Core::Var(v) => !conts.contains(v.as_str()),
             Core::Lit(_) | Core::Fail(_) => true,
             Core::App(f, a) => no_conts(f, conts) && no_conts(a, conts),
-            Core::Lam(_, b) => no_conts(b, conts),
-            Core::Let(bs, b) => bs.iter().all(|(_, r)| no_conts(r, conts)) && no_conts(b, conts),
-            Core::Case(s, _, alts) => {
+            Core::Lam(x, b) => {
+                if conts.contains(x.as_str()) {
+                    let mut inner = conts.clone();
+                    inner.remove(x.as_str());
+                    no_conts(b, &inner)
+                } else {
+                    no_conts(b, conts)
+                }
+            }
+            Core::Let(bs, b) => {
+                if bs.iter().any(|(x, _)| conts.contains(x.as_str())) {
+                    let mut inner = conts.clone();
+                    for (x, _) in bs {
+                        inner.remove(x.as_str());
+                    }
+                    bs.iter().all(|(_, r)| no_conts(r, &inner)) && no_conts(b, &inner)
+                } else {
+                    bs.iter().all(|(_, r)| no_conts(r, conts)) && no_conts(b, conts)
+                }
+            }
+            Core::Case(s, cb, alts) => {
                 no_conts(s, conts)
                     && alts.iter().all(|a| match a {
-                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => no_conts(b, conts),
+                        Alt::Con(_, vs, b) => {
+                            if conts.contains(cb.as_str()) || vs.iter().any(|v| conts.contains(v.as_str())) {
+                                let mut inner = conts.clone();
+                                inner.remove(cb.as_str());
+                                for v in vs {
+                                    inner.remove(v.as_str());
+                                }
+                                no_conts(b, &inner)
+                            } else {
+                                no_conts(b, conts)
+                            }
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => {
+                            if conts.contains(cb.as_str()) {
+                                let mut inner = conts.clone();
+                                inner.remove(cb.as_str());
+                                no_conts(b, &inner)
+                            } else {
+                                no_conts(b, conts)
+                            }
+                        }
                     })
             }
             Core::Con(_, args) | Core::Prim(_, args) => args.iter().all(|a| no_conts(a, conts)),
@@ -4925,18 +5861,23 @@ fn call_arity_expand_by_one(rhs: &Core, f: &str, let_body: &Core) -> Option<usiz
                 };
                 head_ok && args.iter().all(|a| all_calls_at_least(a, f, min_arity, seen))
             }
-            Core::Lam(_, b) => all_calls_at_least(b, f, min_arity, seen),
+            Core::Lam(x, b) => x == f || all_calls_at_least(b, f, min_arity, seen),
             Core::Let(bs, b) => {
+                if bs.iter().any(|(x, _)| x == f) {
+                    return true;
+                }
                 bs.iter().all(|(_, r)| all_calls_at_least(r, f, min_arity, seen))
                     && all_calls_at_least(b, f, min_arity, seen)
             }
-            Core::Case(s, _, alts) => {
+            Core::Case(s, cb, alts) => {
                 all_calls_at_least(s, f, min_arity, seen)
-                    && alts.iter().all(|a| match a {
-                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
-                            all_calls_at_least(b, f, min_arity, seen)
-                        }
-                    })
+                    && (cb == f
+                        || alts.iter().all(|a| match a {
+                            Alt::Con(_, vs, b) => {
+                                vs.iter().any(|v| v == f) || all_calls_at_least(b, f, min_arity, seen)
+                            }
+                            Alt::Lit(_, b) | Alt::Default(b) => all_calls_at_least(b, f, min_arity, seen),
+                        }))
             }
             Core::Con(_, args) | Core::Prim(_, args) => {
                 args.iter().all(|a| all_calls_at_least(a, f, min_arity, seen))
@@ -4970,7 +5911,8 @@ fn call_arity_expand_by_one(rhs: &Core, f: &str, let_body: &Core) -> Option<usiz
                         })
                 }
                 Core::Let(bs, body) => {
-                    bs.iter().all(|(_, r)| no_conts(r, conts) && all_calls_at_least(r, f, n + 1, &mut dummy))
+                    !bs.iter().any(|(x, _)| x == f)
+                        && bs.iter().all(|(_, r)| no_conts(r, conts) && all_calls_at_least(r, f, n + 1, &mut dummy))
                         && go(body, f, n, conts, found)
                 }
                 _ => no_conts(e, conts) && all_calls_at_least(e, f, n + 1, &mut dummy),
@@ -4984,23 +5926,65 @@ fn call_arity_expand_by_one(rhs: &Core, f: &str, let_body: &Core) -> Option<usiz
         match e {
             Core::Var(v) => v != f && !conts.contains(v.as_str()),
             Core::Lit(_) | Core::Fail(_) => true,
-            Core::Lam(_, b) => {
-                if can_peel_lam {
+            Core::Lam(x, b) => {
+                if x == f {
+                    return no_conts(b, conts);
+                }
+                let removed = conts.remove(x.as_str());
+                let ok = if can_peel_lam {
                     check_rhs(b, f, n, conts, false)
                 } else {
                     no_conts(b, conts) && all_calls_at_least(b, f, n + 1, &mut dummy)
+                };
+                if removed {
+                    conts.insert(x.as_str());
                 }
+                ok
             }
-            Core::Case(s, _, alts) => {
-                no_conts(s, conts)
-                    && all_calls_at_least(s, f, n + 1, &mut dummy)
-                    && alts.iter().all(|a| {
+            Core::Case(s, cb, alts) => {
+                if !no_conts(s, conts) || !all_calls_at_least(s, f, n + 1, &mut dummy) {
+                    return false;
+                }
+                if cb == f {
+                    return alts.iter().all(|a| {
                         let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
-                        check_rhs(b, f, n, conts, can_peel_lam)
-                    })
+                        no_conts(b, conts)
+                    });
+                }
+                let removed_cb = conts.remove(cb.as_str());
+                let ok = alts.iter().all(|a| match a {
+                    Alt::Con(_, vs, b) => {
+                        if vs.iter().any(|v| v == f) {
+                            return no_conts(b, conts);
+                        }
+                        let mut shadowed_conts: Vec<&str> = Vec::new();
+                        for v in vs {
+                            if conts.remove(v.as_str()) {
+                                shadowed_conts.push(v.as_str());
+                            }
+                        }
+                        let r = check_rhs(b, f, n, conts, can_peel_lam);
+                        for v in shadowed_conts {
+                            conts.insert(v);
+                        }
+                        r
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => check_rhs(b, f, n, conts, can_peel_lam),
+                });
+                if removed_cb {
+                    conts.insert(cb.as_str());
+                }
+                ok
             }
             Core::Let(bs, body) => {
-                if can_peel_lam && bs.len() == 1 && is_cont_rhs(&bs[0].1, f, n, conts) {
+                if bs.iter().any(|(x, _)| x == f) {
+                    return bs.iter().all(|(_, r)| no_conts(r, conts)) && no_conts(body, conts);
+                }
+                if can_peel_lam
+                    && bs.len() == 1
+                    && !mentions(&bs[0].1, &bs[0].0)
+                    && is_cont_rhs(&bs[0].1, f, n, conts)
+                {
                     let k = bs[0].0.as_str();
                     let inserted = conts.insert(k);
                     let ok = check_rhs(body, f, n, conts, true);
@@ -5009,14 +5993,32 @@ fn call_arity_expand_by_one(rhs: &Core, f: &str, let_body: &Core) -> Option<usiz
                     }
                     ok
                 } else {
-                    bs.iter().all(|(_, r)| no_conts(r, conts) && all_calls_at_least(r, f, n + 1, &mut dummy))
-                        && check_rhs(body, f, n, conts, can_peel_lam)
+                    let mut shadowed_conts: Vec<&str> = Vec::new();
+                    for (x, _) in bs {
+                        if conts.remove(x.as_str()) {
+                            shadowed_conts.push(x.as_str());
+                        }
+                    }
+                    let ok = bs.iter().all(|(_, r)| no_conts(r, conts) && all_calls_at_least(r, f, n + 1, &mut dummy))
+                        && check_rhs(body, f, n, conts, can_peel_lam);
+                    for v in shadowed_conts {
+                        conts.insert(v);
+                    }
+                    ok
                 }
             }
             Core::App(..) => {
                 if can_peel_lam {
-                    if let Some(Core::Lam(_, b)) = one_shot_lambda(e) {
-                        return check_rhs(b, f, n, conts, false);
+                    if let Some(Core::Lam(x, b)) = one_shot_lambda(e) {
+                        if x == f {
+                            return no_conts(b, conts);
+                        }
+                        let removed = conts.remove(x.as_str());
+                        let ok = check_rhs(b, f, n, conts, false);
+                        if removed {
+                            conts.insert(x.as_str());
+                        }
+                        return ok;
                     }
                 }
                 let mut args = Vec::new();
@@ -7079,13 +8081,14 @@ fn callers_of_new_small_aliases_from(
         }
         None
     }
+    let bottom_fns = compute_bottom_fns(binds);
     let is_small_template = |name: &str| -> bool {
-        if is_rule_binding(name) || name == ONE_SHOT || is_cold_error_fn(name) {
+        if is_rule_binding(name) || name == ONE_SHOT || is_cold_error_fn(name) || bottom_fns.contains_key(name) {
             return false;
         }
         let Some(body) = by_name.get(name) else { return false };
         let (arity, inner) = lambdas(body);
-        if arity == 0 || is_bottom_expr(inner) || mentions(body, name) {
+        if arity == 0 || is_bottom_expr_with_fn(inner, &|g| bottom_fns.get(g).copied()) || mentions(body, name) {
             return false;
         }
         let limit = match rules.inlines.get(name) {
@@ -7094,6 +8097,7 @@ fn callers_of_new_small_aliases_from(
             _ => tune.inline_size,
         };
         size(inner, limit + 1) <= limit
+            || (hot_size_with(inner, 21, &|g| bottom_fns.get(g).copied()) <= 20 && size(inner, 181) <= 180)
     };
 
     let mut targets: HashSet<&str> = HashSet::default();
@@ -7403,6 +8407,7 @@ fn compute_template_for_bind<G: GlobalLookup>(
     tune: Tuning,
     globals: &G,
     cheap_arity: impl Fn(&str) -> usize,
+    bottom_arity: impl Fn(&str) -> Option<usize>,
     is_recursive: impl FnOnce(&str) -> bool,
     fresh: &mut u64,
 ) -> Option<(usize, Core, Option<Trigger>)> {
@@ -7412,7 +8417,7 @@ fn compute_template_for_bind<G: GlobalLookup>(
         Some((_, act, _)) if !act.active(phase) => 0,
         _ => tune.inline_size,
     };
-    if is_bottom_expr(inner) || is_cold_error_fn(name) {
+    if is_bottom_expr_with_fn(inner, &bottom_arity) || is_cold_error_fn(name) {
         return None;
     }
     let mut rec_cached: Option<bool> = None;
@@ -7439,9 +8444,19 @@ fn compute_template_for_bind<G: GlobalLookup>(
             return Some((1, body.clone(), None));
         }
     }
+    // Cold-error leaf getters/selectors/wrappers (e.g. `case v of { Id .. info -> info; _ -> pprPanic ... }`):
+    // discount unconditionally diverging error alternatives when the non-error hot body is tiny
+    // (`<= 14` nodes) and total raw AST stays bounded (`<= 100` nodes) to prevent `.text` bloat.
+    const COLD_LEAF_HOT_LIMIT: usize = 14;
+    const COLD_LEAF_TOTAL_LIMIT: usize = 100;
+    let fits_unconditional = limit > 0
+        && (size(inner, limit + 1) <= limit
+            || (arity > 0
+                && hot_size_with(inner, COLD_LEAF_HOT_LIMIT + 1, &bottom_arity) <= COLD_LEAF_HOT_LIMIT
+                && size(inner, COLD_LEAF_TOTAL_LIMIT + 1) <= COLD_LEAF_TOTAL_LIMIT));
     // An INLINE body larger than the limit inlines where an argument makes it shrink.
     let mut scrut = None;
-    if limit == tune.inline_pragma_size && arity > 0 && size(inner, limit + 1) > limit {
+    if limit == tune.inline_pragma_size && arity > 0 && !fits_unconditional {
         let ps = params(body).0;
         if let Core::Case(sc, _, alts) = inner {
             let alt_size = |a: &Alt| {
@@ -7491,7 +8506,7 @@ fn compute_template_for_bind<G: GlobalLookup>(
                 }
             }
         }
-    } else if limit == tune.inline_size && arity > 0 && size(inner, limit + 1) > limit {
+    } else if limit == tune.inline_size && arity > 0 && !fits_unconditional {
         // Compute cheap syntactic trigger candidates before consulting `check_rec()`.
         let can_known_con = matches!(inner, Core::Case(sc, _, alts) if matches!(&**sc, Core::Var(_)) && alts.len() > 1)
             && size(inner, 4 * limit + 1) <= 4 * limit;
@@ -7528,7 +8543,7 @@ fn compute_template_for_bind<G: GlobalLookup>(
             }
         }
     }
-    if arity == 0 || (scrut.is_none() && size(inner, limit + 1) > limit) || mentions(body, name) {
+    if arity == 0 || (scrut.is_none() && !fits_unconditional) || mentions(body, name) {
         return None;
     }
     if is_rule_binding(name) || name == ONE_SHOT || (phase > 0 && rules.protected.contains(name)) {
@@ -7562,6 +8577,7 @@ struct LazyPassEnv<'a> {
     recursive: std::sync::OnceLock<HashSet<String>>,
     rec_cache: std::sync::RwLock<HashMap<usize, bool>>,
     callees_cache: std::sync::RwLock<HashMap<usize, Vec<usize>>>,
+    bottom_cache: std::sync::RwLock<HashMap<usize, Option<usize>>>,
     dfs_steps: std::sync::atomic::AtomicUsize,
     templates: std::sync::RwLock<HashMap<String, Option<(usize, Core, Option<Trigger>)>>>,
 }
@@ -7572,12 +8588,75 @@ impl<'a> LazyPassEnv<'a> {
         self.only_orig.get(&idx).unwrap_or(&self.binds[idx].body)
     }
 
+    fn bottom_arity_of(&self, v: &str) -> Option<usize> {
+        let &idx = self.index.get(v)?;
+        let mut incomplete = false;
+        self.bottom_arity_idx(idx, 8, &[], &mut incomplete)
+    }
+
+    fn bottom_arity_idx(
+        &self,
+        idx: usize,
+        depth: usize,
+        visiting: &[usize],
+        incomplete: &mut bool,
+    ) -> Option<usize> {
+        if let Some(&cached) = self.bottom_cache.read().unwrap().get(&idx) {
+            return cached;
+        }
+        if is_rule_binding(&self.binds[idx].name) {
+            self.bottom_cache.write().unwrap().insert(idx, None);
+            return None;
+        }
+        if depth == 0 || visiting.contains(&idx) {
+            *incomplete = true;
+            return None;
+        }
+        let body = self.orig_body(idx);
+        let mut shadowed = Vec::new();
+        if !could_be_bottom_expr(body, &mut shadowed, 16) {
+            self.bottom_cache.write().unwrap().insert(idx, None);
+            return None;
+        }
+        let mut next_visiting = Vec::with_capacity(visiting.len() + 1);
+        next_visiting.extend_from_slice(visiting);
+        next_visiting.push(idx);
+        shadowed.clear();
+        let sub_incomplete = std::cell::Cell::new(false);
+        let res = bottom_required_args(
+            body,
+            &|g| {
+                let &gi = self.index.get(g)?;
+                let mut child_inc = false;
+                let r = self.bottom_arity_idx(gi, depth - 1, &next_visiting, &mut child_inc);
+                if child_inc {
+                    sub_incomplete.set(true);
+                }
+                r
+            },
+            &mut shadowed,
+            16,
+        );
+        if sub_incomplete.get() {
+            *incomplete = true;
+        }
+        if res.is_some() || !sub_incomplete.get() || visiting.is_empty() {
+            self.bottom_cache.write().unwrap().insert(idx, res);
+        }
+        res
+    }
+
     fn callees_of(&self, idx: usize) -> Vec<usize> {
         if let Some(cached) = self.callees_cache.read().unwrap().get(&idx) {
             return cached.clone();
         }
         let mut names = Vec::new();
-        inline_call_mentions_for_bind(&self.binds[idx].name, self.orig_body(idx), &mut names);
+        inline_call_mentions_for_bind_with(
+            &self.binds[idx].name,
+            self.orig_body(idx),
+            &|g| self.bottom_arity_of(g),
+            &mut names,
+        );
         let mut out: Vec<usize> = names.into_iter().filter_map(|n| self.index.get(n).copied()).collect();
         out.sort_unstable();
         out.dedup();
@@ -7598,7 +8677,8 @@ impl<'a> LazyPassEnv<'a> {
         let step_limit = (self.binds.len() / 2).max(64);
         if self.dfs_steps.load(std::sync::atomic::Ordering::Relaxed) > step_limit {
             let rec = self.recursive.get_or_init(|| {
-                recursive_globals_with(self.binds, |i| self.orig_body(i))
+                let bottoms = compute_bottom_fns_with(self.binds, |i| self.orig_body(i));
+                recursive_globals_with_bottom(self.binds, |i| self.orig_body(i), &bottoms)
             });
             return rec.contains(name);
         }
@@ -7615,7 +8695,8 @@ impl<'a> LazyPassEnv<'a> {
             let steps = self.dfs_steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if steps > step_limit * 2 {
                 let rec = self.recursive.get_or_init(|| {
-                    recursive_globals_with(self.binds, |i| self.orig_body(i))
+                    let bottoms = compute_bottom_fns_with(self.binds, |i| self.orig_body(i));
+                    recursive_globals_with_bottom(self.binds, |i| self.orig_body(i), &bottoms)
                 });
                 return rec.contains(name);
             }
@@ -7661,6 +8742,10 @@ impl<'a> LazyPassEnv<'a> {
             return;
         }
         let entry = self.index.get(name).and_then(|&idx| {
+            let mut incomplete = false;
+            if self.bottom_arity_idx(idx, 8, &[], &mut incomplete).is_some() {
+                return None;
+            }
             let b = &self.binds[idx];
             let start = self.tmpl_fresh_base + (idx as u64) * Self::TMPL_FRESH_STRIDE;
             let mut tmpl_fresh = start;
@@ -7672,6 +8757,7 @@ impl<'a> LazyPassEnv<'a> {
                 self.tune,
                 &self.index,
                 |g| self.index.get(g).map_or(0, |&gi| cheap_arity_of_body(self.orig_body(gi))),
+                |g| self.bottom_arity_of(g),
                 |g| self.is_recursive(g),
                 &mut tmpl_fresh,
             );
@@ -7715,11 +8801,7 @@ impl<'a> GlobalEnv<'a> {
     fn bottom_arity(&self, v: &str) -> Option<usize> {
         match self {
             GlobalEnv::Eager(e) => e.bottom_fns.get(v).copied(),
-            GlobalEnv::Lazy(l) => {
-                let &idx = l.index.get(v)?;
-                let (arity, inner) = lambdas(l.orig_body(idx));
-                is_bottom_expr(inner).then_some(arity)
-            }
+            GlobalEnv::Lazy(l) => l.bottom_arity_of(v),
         }
     }
 
@@ -8032,6 +9114,7 @@ fn pass_with_whnf(
             recursive: recursive_cell,
             rec_cache: std::sync::RwLock::new(HashMap::default()),
             callees_cache: std::sync::RwLock::new(HashMap::default()),
+            bottom_cache: std::sync::RwLock::new(HashMap::default()),
             dfs_steps: std::sync::atomic::AtomicUsize::new(0),
             templates: std::sync::RwLock::new(HashMap::default()),
         });
@@ -8167,7 +9250,11 @@ fn pass_with_whnf(
                         continue;
                     }
                     let (arity, inner) = lambdas(orig);
-                    if arity == 0 || is_bottom_expr(inner) || size(inner, single_limit + 1) > single_limit {
+                    if arity == 0
+                        || env.bottom_arity(name).is_some()
+                        || is_bottom_expr_with(inner, &env)
+                        || size(inner, single_limit + 1) > single_limit
+                    {
                         continue;
                     }
                     lazy.ensure_template(name, &mut dummy_fresh);
@@ -8292,17 +9379,18 @@ fn pass_with_whnf(
             (n > 0).then_some((b.name.as_str(), n))
         })
         .collect();
+    // Transitive diverging/error arities (`throw` -> `throwGhcException` -> `pprPanic`, etc.)
+    // computed once before template selection so cold-error branches are discounted and never
+    // inlined themselves.
+    let bottom_fns = compute_bottom_fns(binds);
     // Globals on a cycle of calls (through other globals too): the interesting-argument
     // trigger below never fires for them, or inlining unrolls the cycle (`ping`/`pong`).
-    let recursive = precomputed_recursive.unwrap_or_else(|| recursive_globals(binds));
+    let recursive = precomputed_recursive.unwrap_or_else(|| recursive_globals_with_bottom(binds, |i| &binds[i].body, &bottom_fns));
     let tmpl_fresh_base = fresh;
     let tmpl_chunks = crate::pool::par_map_chunks(binds, 32, 64, |base_idx, chunk| {
-        let mut local_bottoms: Vec<(String, usize)> = Vec::new();
         let mut local_templates: Vec<(String, (usize, Core, Option<Trigger>))> = Vec::new();
         for (offset, b) in chunk.iter().enumerate() {
-            let (arity, inner) = lambdas(&b.body);
-            if is_bottom_expr(inner) {
-                local_bottoms.push((b.name.clone(), arity));
+            if bottom_fns.contains_key(&b.name) {
                 continue;
             }
             let bind_idx = base_idx + offset;
@@ -8316,6 +9404,7 @@ fn pass_with_whnf(
                 tune,
                 &globals,
                 |g| cheap_arities.get(g).copied().unwrap_or(0),
+                |g| bottom_fns.get(g).copied(),
                 |g| recursive.contains(g),
                 &mut local_fresh,
             ) {
@@ -8323,13 +9412,11 @@ fn pass_with_whnf(
                 local_templates.push((b.name.clone(), entry));
             }
         }
-        (local_bottoms, local_templates)
+        local_templates
     });
     fresh = tmpl_fresh_base + (binds.len() as u64) * LazyPassEnv::TMPL_FRESH_STRIDE;
     let mut templates: HashMap<String, (usize, Core, Option<Trigger>)> = HashMap::default();
-    let mut bottom_fns: HashMap<String, usize> = HashMap::default();
-    for (lb, lt) in tmpl_chunks {
-        bottom_fns.extend(lb);
+    for lt in tmpl_chunks {
         templates.extend(lt);
     }
     // Whole-program single-use global function inlining: a non-recursive function (`arity > 0`)
@@ -8342,6 +9429,7 @@ fn pass_with_whnf(
         let single_limit = 2 * tune.inline_pragma_size;
         for b in binds.iter() {
             if templates.contains_key(&b.name)
+                || bottom_fns.contains_key(&b.name)
                 || is_rule_binding(&b.name)
                 || is_external_entry(&b.name)
                 || is_cold_error_fn(&b.name)
@@ -8369,7 +9457,10 @@ fn pass_with_whnf(
                 continue;
             }
             let (arity, inner) = lambdas(&b.body);
-            if arity == 0 || is_bottom_expr(inner) || size(inner, single_limit + 1) > single_limit {
+            if arity == 0
+                || is_bottom_expr_with_fn(inner, &|g| bottom_fns.get(g).copied())
+                || size(inner, single_limit + 1) > single_limit
+            {
                 continue;
             }
             let mut names = HashSet::default();
@@ -8687,6 +9778,16 @@ impl Simp<'_> {
                     return;
                 }
                 let Core::Let(bindings, body) = c else { unreachable!() };
+                let cold_let =
+                    (self.budget > 0 || self.rule_budget > 0) && is_bottom_expr_with(body, self.env);
+                let (saved_let_budget, saved_let_rule_budget) = if cold_let {
+                    (
+                        std::mem::replace(&mut self.budget, 0),
+                        std::mem::replace(&mut self.rule_budget, 0),
+                    )
+                } else {
+                    (0, 0)
+                };
                 let mut kept = Vec::with_capacity(bindings.len());
                 let group: HashSet<String> = bindings.iter().map(|(n, _)| n.clone()).collect();
                 for (name, mut rhs) in std::mem::take(bindings) {
@@ -8783,11 +9884,12 @@ impl Simp<'_> {
                 let mut local_template_added: Option<String> = None;
                 if kept.len() == 1 {
                     let (name, rhs) = &kept[0];
-                    if !self.mentions_any_pending(rhs) {
+                    if !name.starts_with("jp~") && !self.mentions_any_pending(rhs) {
+                        let env_ref = self.env;
                         if !mentions(rhs, name) {
                             let (ps, inner) = params(rhs);
                             let arity = ps.len();
-                            if arity > 0 && !is_bottom_expr(inner) {
+                            if arity > 0 && !is_bottom_expr_with(inner, env_ref) {
                                 const TINY_LOCAL_SIZE: usize = 15;
                                 let ho_params: Vec<usize> = ps
                                     .iter()
@@ -8801,12 +9903,12 @@ impl Simp<'_> {
                                     },
                                     None => (None, None),
                                 };
-                                if hot_size(inner, TINY_LOCAL_SIZE + 1) <= TINY_LOCAL_SIZE {
+                                if hot_size_with(inner, TINY_LOCAL_SIZE + 1, &|v| env_ref.bottom_arity(v)) <= TINY_LOCAL_SIZE {
                                     self.local_templates
                                         .insert(name.clone(), (arity, rhs.clone(), LocalTrigger::Always));
                                     local_template_added = Some(name.clone());
                                 } else if (!ho_params.is_empty() || scrut_free.is_some() || scrut_param.is_some())
-                                    && hot_size(inner, self.tune.push_call_size + 1) <= self.tune.push_call_size
+                                    && hot_size_with(inner, self.tune.push_call_size + 1, &|v| env_ref.bottom_arity(v)) <= self.tune.push_call_size
                                 {
                                     self.local_templates.insert(
                                         name.clone(),
@@ -8826,7 +9928,7 @@ impl Simp<'_> {
                         } else {
                             let (ps, inner) = params(rhs);
                             if let Some(i) = list_unroll_param(name, &ps, inner) {
-                                if hot_size(inner, self.tune.push_call_size + 1) <= self.tune.push_call_size {
+                                if hot_size_with(inner, self.tune.push_call_size + 1, &|v| env_ref.bottom_arity(v)) <= self.tune.push_call_size {
                                     self.local_templates.insert(name.clone(), (ps.len(), rhs.clone(), LocalTrigger::ListUnroll(i)));
                                     local_template_added = Some(name.clone());
                                 }
@@ -8835,6 +9937,10 @@ impl Simp<'_> {
                     }
                 }
                 self.expr(body);
+                if cold_let {
+                    self.budget = saved_let_budget;
+                    self.rule_budget = saved_let_rule_budget;
+                }
                 self.restore_prim_facts(saved_let_prim);
                 for v in added_eval {
                     self.evaluated.remove(&v);
@@ -10092,7 +11198,7 @@ impl Simp<'_> {
             non_bottom <= PUSH_RESULTS && has_direct_known
         };
         if !deep_ok && !one_level {
-            return false;
+            return self.try_push_case_join(c);
         }
         if no_dup {
             // Nothing is copied twice: no size bound.
@@ -10113,9 +11219,9 @@ impl Simp<'_> {
             let mut total = 0usize;
             for a in alts.iter() {
                 let (Alt::Con(_, _, body) | Alt::Lit(_, body) | Alt::Default(body)) = a;
-                total += hot_size(body, (limit + 1).saturating_sub(total));
+                total += hot_size_with(body, (limit + 1).saturating_sub(total), &|v| self.env.bottom_arity(v));
                 if total > limit {
-                    return false;
+                    return self.try_push_case_join(c);
                 }
             }
         }
@@ -10154,6 +11260,111 @@ impl Simp<'_> {
             at_results(&mut inner, &mut wrap);
         }
         *c = inner;
+        true
+    }
+
+    /// Fallback for `push_small_case` when the outer case is a single constructor match
+    /// `[Con k xs -> big_body]` too large to duplicate into each inner alternative: lifts
+    /// `big_body` into a non-recursive tail-called join point `let jp = \xs -> big_body in ...`
+    /// so every inner branch returning `Con k args` jumps directly to `jp args` with zero heap
+    /// allocation and zero code duplication.
+    fn try_push_case_join(&mut self, c: &mut Core) -> bool {
+        fn ends_in_con(mut e: &Core, k: &str, arity: usize) -> bool {
+            loop {
+                match e {
+                    Core::Let(_, b) => e = b,
+                    Core::Case(_, _, alts) if matches!(&alts[..], [Alt::Default(_)]) => {
+                        let [Alt::Default(b)] = &alts[..] else { unreachable!() };
+                        e = b;
+                    }
+                    Core::Con(k2, args) => return k2 == k && args.len() == arity,
+                    _ => return false,
+                }
+            }
+        }
+        fn rewrite_con_tail(e: &mut Core, k: &str, arity: usize, jp: &str) -> bool {
+            match e {
+                Core::Let(_, b) => rewrite_con_tail(b, k, arity, jp),
+                Core::Case(_, _, alts) if matches!(&alts[..], [Alt::Default(_)]) => {
+                    let [Alt::Default(b)] = &mut alts[..] else { unreachable!() };
+                    rewrite_con_tail(b, k, arity, jp)
+                }
+                Core::Con(k2, args) if k2 == k && args.len() == arity => {
+                    let args = std::mem::take(args);
+                    let mut call = Core::Var(jp.to_string());
+                    for a in args {
+                        call = Core::App(Box::new(call), Box::new(a));
+                    }
+                    *e = call;
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        if self.budget == 0 {
+            return false;
+        }
+        let Core::Case(s, b, alts) = c else { return false };
+        let [Alt::Con(k, xs, body)] = &alts[..] else { return false };
+        if xs.is_empty()
+            || xs.len() > 6
+            || mentions(body, b)
+            || matches!(body, Core::Lam(..))
+            || one_shot_lambda(body).is_some()
+        {
+            return false;
+        }
+        if !self.pending.is_empty() && self.mentions_any_pending(body) {
+            return false;
+        }
+        let Core::Case(_, _, inner_alts) = s.as_ref() else { return false };
+        let mut non_bottom = 0usize;
+        let mut has_matching_con = false;
+        for a in inner_alts {
+            let (Alt::Con(_, _, abody) | Alt::Lit(_, abody) | Alt::Default(abody)) = a;
+            if !is_bottom_expr_with(abody, self.env) {
+                non_bottom += 1;
+                if ends_in_con(abody, k, xs.len()) {
+                    has_matching_con = true;
+                }
+            }
+        }
+        if non_bottom < 2 || non_bottom > 16 || !has_matching_con {
+            return false;
+        }
+
+        self.budget = self.budget.saturating_sub(1);
+        let Core::Case(inner_box, _, mut alts) = take(c) else { unreachable!() };
+        let mut inner = *inner_box;
+        let Alt::Con(k, xs, body) = alts.pop().unwrap() else { unreachable!() };
+        *self.fresh += 1;
+        let jp = format!("jp~{}", *self.fresh);
+        let mut jp_rhs = body;
+        for x in xs.iter().rev() {
+            jp_rhs = Core::Lam(x.clone(), Box::new(jp_rhs));
+        }
+        let arity = xs.len();
+        if let Core::Case(_, _, inner_alts) = &mut inner {
+            for a in inner_alts {
+                let (Alt::Con(_, _, abody) | Alt::Lit(_, abody) | Alt::Default(abody)) = a;
+                if is_bottom_expr_with(abody, self.env) {
+                    continue;
+                }
+                if !rewrite_con_tail(abody, &k, arity, &jp) {
+                    *self.fresh += 1;
+                    let fid = *self.fresh;
+                    let cb = format!("~jb{fid}");
+                    let fresh_xs: Vec<String> = (0..arity).map(|i| format!("~jx{fid}_{i}")).collect();
+                    let mut call = Core::Var(jp.clone());
+                    for fx in &fresh_xs {
+                        call = Core::App(Box::new(call), Box::new(Core::Var(fx.clone())));
+                    }
+                    *abody = Core::Case(Box::new(take(abody)), cb, vec![Alt::Con(k.clone(), fresh_xs, call)]);
+                }
+            }
+        }
+        *c = Core::Let(vec![(jp, jp_rhs)], Box::new(inner));
         true
     }
 
@@ -13616,36 +14827,40 @@ fn size(e: &Core, limit: usize) -> usize {
     n
 }
 
-/// Like `size`, but counts cold unconditionally diverging subtrees (`error`, `raise#`, `Fail`)
-/// as a single node so bounds-check error messages do not prevent inlining small hot loops.
-fn hot_size(e: &Core, limit: usize) -> usize {
-    fn go(e: &Core, n: &mut usize, limit: usize) {
+/// Like `size`, but counts cold unconditionally diverging subtrees (`error`, `raise#`, `Fail`,
+/// or saturated calls to known bottom-returning functions) as a single node so bounds-check and
+/// panic error messages do not prevent inlining small hot getters/loops.
+fn hot_size_with<F: Fn(&str) -> Option<usize>>(e: &Core, limit: usize, bottom_arity: &F) -> usize {
+    fn go<F: Fn(&str) -> Option<usize>>(e: &Core, n: &mut usize, limit: usize, bottom_arity: &F) {
         *n += 1;
-        if *n > limit || is_bottom_expr(e) {
+        if *n > limit {
+            return;
+        }
+        if !matches!(e, Core::Lit(_) | Core::Lam(..) | Core::Con(..)) && is_bottom_expr_with_fn(e, bottom_arity) {
             return;
         }
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
             Core::App(f, a) => {
-                go(f, n, limit);
-                go(a, n, limit);
+                go(f, n, limit, bottom_arity);
+                go(a, n, limit, bottom_arity);
             }
-            Core::Lam(_, b) => go(b, n, limit),
+            Core::Lam(_, b) => go(b, n, limit, bottom_arity),
             Core::Let(binds, body) => {
-                binds.iter().for_each(|(_, r)| go(r, n, limit));
-                go(body, n, limit);
+                binds.iter().for_each(|(_, r)| go(r, n, limit, bottom_arity));
+                go(body, n, limit, bottom_arity);
             }
             Core::Case(s, _, alts) => {
-                go(s, n, limit);
+                go(s, n, limit, bottom_arity);
                 alts.iter().for_each(|a| match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => go(b, n, limit),
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => go(b, n, limit, bottom_arity),
                 });
             }
-            Core::Con(_, args) | Core::Prim(_, args) => args.iter().for_each(|a| go(a, n, limit)),
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter().for_each(|a| go(a, n, limit, bottom_arity)),
         }
     }
     let mut n = 0;
-    go(e, &mut n, limit);
+    go(e, &mut n, limit, bottom_arity);
     n
 }
 
@@ -18012,6 +19227,13 @@ pub(crate) fn diverging_error_arity(f: &str) -> Option<usize> {
             Some(1)
         }
         ("GHC.Internal.Err" | "GHC.Err", "absentErr") => Some(0),
+        (
+            "GHC.Internal.Control.Exception.Base"
+            | "Control.Exception.Base"
+            | "GHC.Control.Exception.Base",
+            "noMethodBindingError" | "absentError" | "typeError",
+        ) => Some(1),
+        ("GHC.Prim.Panic", "absentError") => Some(1),
         ("GHC.Internal.Ix" | "GHC.Ix", "indexError") => Some(4),
         ("GHC.Prim", "raise#") => Some(1),
         _ => None,
@@ -18041,18 +19263,75 @@ fn is_cold_error_fn(name: &str) -> bool {
     )
 }
 
-/// Whether evaluating `e` unconditionally diverges (pattern failure, `raise#`, or saturated
-/// diverging error call), peeling enclosing `Let`s and `App`s.
+/// Whether evaluating `e` unconditionally diverges (pattern failure, `raise#`, saturated
+/// diverging error call, or a `Case` whose scrutinee or all alternatives diverge), peeling
+/// enclosing `Let`s and `App`s.
 fn is_bottom_expr(e: &Core) -> bool {
-    is_bottom_expr_with_opt(e, None)
+    is_bottom_expr_with_fn(e, &|_| None)
 }
 
 fn is_bottom_expr_with(e: &Core, env: &GlobalEnv<'_>) -> bool {
-    is_bottom_expr_with_opt(e, Some(env))
+    is_bottom_expr_with_fn(e, &|v| env.bottom_arity(v))
 }
 
-fn is_bottom_expr_with_opt(mut e: &Core, env: Option<&GlobalEnv<'_>>) -> bool {
-    loop {
+fn is_bottom_expr_with_fn<F: Fn(&str) -> Option<usize>>(e: &Core, bottom_arity: &F) -> bool {
+    fn go<F: Fn(&str) -> Option<usize>>(mut e: &Core, bottom_arity: &F, mut depth: usize) -> bool {
+        loop {
+            if depth == 0 {
+                return false;
+            }
+            match e {
+                Core::Let(_, b) => {
+                    depth -= 1;
+                    e = b;
+                }
+                Core::Fail(_) => return true,
+                Core::Prim(p, args) if p == "raise#" && args.len() == 1 => return true,
+                Core::Case(scrut, _, alts) => {
+                    if go(scrut, bottom_arity, depth - 1) {
+                        return true;
+                    }
+                    return !alts.is_empty()
+                        && alts.iter().all(|a| {
+                            let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                            go(b, bottom_arity, depth - 1)
+                        });
+                }
+                Core::App(..) => {
+                    let mut nargs = 0usize;
+                    let mut head = e;
+                    while let Core::App(f, _) = head {
+                        nargs += 1;
+                        head = f;
+                    }
+                    return match head {
+                        Core::Fail(_) => true,
+                        Core::Prim(p, args) if p == "raise#" && args.len() == 1 => true,
+                        Core::Var(v) => {
+                            is_diverging_error_call(v, nargs)
+                                || bottom_arity(v.as_str()).is_some_and(|min| nargs >= min)
+                        }
+                        Core::Case(..) | Core::Let(..) => go(head, bottom_arity, depth - 1),
+                        _ => false,
+                    };
+                }
+                Core::Var(v) => {
+                    return is_diverging_error_call(v, 0)
+                        || bottom_arity(v.as_str()).is_some_and(|min| min == 0);
+                }
+                _ => return false,
+            }
+        }
+    }
+    go(e, bottom_arity, 16)
+}
+
+/// Stricter variant of `is_bottom_expr_with_fn` for `Let` cycle breaking in `inline_call_mentions_with`:
+/// matches direct bottom expressions (`Fail`, `raise#`, or saturated bottom `App`/`Var`, peeling up to
+/// 16 `Let` wrappers) WITHOUT descending into `Core::Case`, so eliminating a single-use `Let` whose
+/// body is `case x of _ -> error ...` cannot expose an unguarded cycle in the next simplifier round.
+fn is_direct_bottom_expr_with_fn<F: Fn(&str) -> Option<usize>>(mut e: &Core, bottom_arity: &F) -> bool {
+    for _ in 0..16 {
         match e {
             Core::Let(_, b) => e = b,
             Core::Fail(_) => return true,
@@ -18069,20 +19348,249 @@ fn is_bottom_expr_with_opt(mut e: &Core, env: Option<&GlobalEnv<'_>>) -> bool {
                     Core::Prim(p, args) if p == "raise#" && args.len() == 1 => true,
                     Core::Var(v) => {
                         is_diverging_error_call(v, nargs)
-                            || env
-                                .and_then(|e| e.bottom_arity(v.as_str()))
-                                .is_some_and(|min| nargs >= min)
+                            || bottom_arity(v.as_str()).is_some_and(|min| nargs >= min)
                     }
                     _ => false,
                 };
             }
             Core::Var(v) => {
                 return is_diverging_error_call(v, 0)
-                    || env.and_then(|e| e.bottom_arity(v.as_str())).is_some_and(|min| min == 0);
+                    || bottom_arity(v.as_str()).is_some_and(|min| min == 0);
             }
             _ => return false,
         }
     }
+    false
+}
+
+/// Minimum number of arguments at which `e` unconditionally diverges, given `bottom_arity` for
+/// known diverging globals, or `None` if `e` may return normally.
+fn bottom_required_args<'a, F: Fn(&str) -> Option<usize>>(
+    e: &'a Core,
+    bottom_arity: &F,
+    shadowed: &mut Vec<&'a str>,
+    depth: usize,
+) -> Option<usize> {
+    if depth == 0 {
+        return None;
+    }
+    match e {
+        Core::Fail(_) => Some(0),
+        Core::Prim(p, args) if p == "raise#" && args.len() == 1 => Some(0),
+        Core::Lam(p, b) => {
+            shadowed.push(p.as_str());
+            let res = bottom_required_args(b, bottom_arity, shadowed, depth - 1).map(|d| d + 1);
+            shadowed.pop();
+            res
+        }
+        Core::Let(bs, b) => {
+            let saved = shadowed.len();
+            for (x, _) in bs {
+                shadowed.push(x.as_str());
+            }
+            let res = bottom_required_args(b, bottom_arity, shadowed, depth - 1);
+            shadowed.truncate(saved);
+            res
+        }
+        Core::Case(scrut, cb, alts) => {
+            if bottom_required_args(scrut, bottom_arity, shadowed, depth - 1) == Some(0) {
+                return Some(0);
+            }
+            if alts.is_empty() {
+                return None;
+            }
+            let saved = shadowed.len();
+            shadowed.push(cb.as_str());
+            let mut max_extra = 0usize;
+            for a in alts {
+                let alt_saved = shadowed.len();
+                let body = match a {
+                    Alt::Con(_, vs, b) => {
+                        for v in vs {
+                            shadowed.push(v.as_str());
+                        }
+                        b
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => b,
+                };
+                let Some(d) = bottom_required_args(body, bottom_arity, shadowed, depth - 1) else {
+                    shadowed.truncate(saved);
+                    return None;
+                };
+                shadowed.truncate(alt_saved);
+                max_extra = max_extra.max(d);
+            }
+            shadowed.truncate(saved);
+            Some(max_extra)
+        }
+        Core::App(..) => {
+            if let Some(Core::Lam(p, b)) = one_shot_lambda(e) {
+                shadowed.push(p.as_str());
+                let res = bottom_required_args(b, bottom_arity, shadowed, depth - 1).map(|d| d + 1);
+                shadowed.pop();
+                return res;
+            }
+            let mut nargs = 0usize;
+            let mut head = e;
+            while let Core::App(f, _) = head {
+                nargs += 1;
+                head = f;
+            }
+            match head {
+                Core::Fail(_) => Some(0),
+                Core::Prim(p, args) if p == "raise#" && args.len() == 1 => Some(0),
+                Core::Var(v) if !shadowed.iter().any(|&s| s == v.as_str()) => {
+                    diverging_error_arity(v)
+                        .or_else(|| bottom_arity(v.as_str()))
+                        .map(|min| min.saturating_sub(nargs))
+                }
+                Core::Case(..) | Core::Let(..) => {
+                    bottom_required_args(head, bottom_arity, shadowed, depth - 1)
+                        .map(|min| min.saturating_sub(nargs))
+                }
+                _ => None,
+            }
+        }
+        Core::Var(v) if !shadowed.iter().any(|&s| s == v.as_str()) => {
+            diverging_error_arity(v).or_else(|| bottom_arity(v.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// Fast pre-filter for `compute_bottom_fns_with`: whether every tail path of `e` ends in a
+/// known diverging form or an unshadowed global reference (so `e` could become bottom in a
+/// transitive fixpoint round). Rejects >95% of bindings in O(1).
+fn could_be_bottom_expr<'a>(e: &'a Core, shadowed: &mut Vec<&'a str>, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    match e {
+        Core::Fail(_) => true,
+        Core::Prim(p, args) if p == "raise#" && args.len() == 1 => true,
+        Core::Lam(p, b) => {
+            shadowed.push(p.as_str());
+            let ok = could_be_bottom_expr(b, shadowed, depth - 1);
+            shadowed.pop();
+            ok
+        }
+        Core::Let(bs, b) => {
+            let saved = shadowed.len();
+            for (x, _) in bs {
+                shadowed.push(x.as_str());
+            }
+            let ok = could_be_bottom_expr(b, shadowed, depth - 1);
+            shadowed.truncate(saved);
+            ok
+        }
+        Core::Case(scrut, cb, alts) => {
+            if could_be_bottom_expr(scrut, shadowed, depth - 1) {
+                return true;
+            }
+            if alts.is_empty() {
+                return false;
+            }
+            let saved = shadowed.len();
+            shadowed.push(cb.as_str());
+            let ok = alts.iter().all(|a| {
+                let alt_saved = shadowed.len();
+                let body = match a {
+                    Alt::Con(_, vs, b) => {
+                        for v in vs {
+                            shadowed.push(v.as_str());
+                        }
+                        b
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => b,
+                };
+                let r = could_be_bottom_expr(body, shadowed, depth - 1);
+                shadowed.truncate(alt_saved);
+                r
+            });
+            shadowed.truncate(saved);
+            ok
+        }
+        Core::App(..) => {
+            if let Some(Core::Lam(p, b)) = one_shot_lambda(e) {
+                shadowed.push(p.as_str());
+                let ok = could_be_bottom_expr(b, shadowed, depth - 1);
+                shadowed.pop();
+                return ok;
+            }
+            let mut head = e;
+            while let Core::App(f, _) = head {
+                head = f;
+            }
+            match head {
+                Core::Fail(_) => true,
+                Core::Prim(p, args) if p == "raise#" && args.len() == 1 => true,
+                Core::Var(v) => !shadowed.iter().any(|&s| s == v.as_str()),
+                Core::Case(..) | Core::Let(..) => could_be_bottom_expr(head, shadowed, depth - 1),
+                _ => false,
+            }
+        }
+        Core::Var(v) => !shadowed.iter().any(|&s| s == v.as_str()),
+        _ => false,
+    }
+}
+
+/// Computes the exact minimum argument count at which each unconditionally diverging top-level
+/// binding diverges, transitively through wrappers like `throw` -> `throwGhcException` ->
+/// `pprPanic` (up to 8 hops).
+fn compute_bottom_fns(binds: &[TopBind]) -> HashMap<String, usize> {
+    compute_bottom_fns_with(binds, |i| &binds[i].body)
+}
+
+fn compute_bottom_fns_with<'a>(
+    binds: &'a [TopBind],
+    body_of: impl Fn(usize) -> &'a Core + Sync,
+) -> HashMap<String, usize> {
+    let indices: Vec<usize> = (0..binds.len()).collect();
+    let chunks = crate::pool::par_map_chunks(&indices, 64, 128, |_, chunk| {
+        let mut known: Vec<(String, usize)> = Vec::new();
+        let mut cands: Vec<usize> = Vec::new();
+        let mut shadowed: Vec<&str> = Vec::new();
+        for &i in chunk {
+            if is_rule_binding(&binds[i].name) {
+                continue;
+            }
+            let body = body_of(i);
+            shadowed.clear();
+            if let Some(arity) = bottom_required_args(body, &|_| None, &mut shadowed, 16) {
+                known.push((binds[i].name.clone(), arity));
+            } else {
+                shadowed.clear();
+                if could_be_bottom_expr(body, &mut shadowed, 16) {
+                    cands.push(i);
+                }
+            }
+        }
+        (known, cands)
+    });
+    let mut bottom_fns: HashMap<String, usize> = HashMap::default();
+    let mut cands: Vec<usize> = Vec::new();
+    for (known, cs) in chunks {
+        bottom_fns.extend(known);
+        cands.extend(cs);
+    }
+    let mut shadowed: Vec<&str> = Vec::new();
+    for _ in 0..8 {
+        let mut newly_found: Vec<(String, usize)> = Vec::new();
+        for &i in &cands {
+            if bottom_fns.contains_key(&binds[i].name) {
+                continue;
+            }
+            shadowed.clear();
+            if let Some(arity) = bottom_required_args(body_of(i), &|v| bottom_fns.get(v).copied(), &mut shadowed, 16) {
+                newly_found.push((binds[i].name.clone(), arity));
+            }
+        }
+        if newly_found.is_empty() {
+            break;
+        }
+        bottom_fns.extend(newly_found);
+    }
+    bottom_fns
 }
 
 /// What `forced` answers, and whether the expression certainly fails (a pattern-match failure
@@ -24613,6 +26121,404 @@ mod rule_tests {
             "sibling `case x` must NOT be folded by leaked local_lits from first field, got {:?}",
             fields[1]
         );
+    }
+
+    #[test]
+    fn cold_error_leaf_inlines_with_large_error_branch() {
+        // Build a large (~60-node) error expression so total AST size far exceeds `inline_size = 40`,
+        // while the hot path (`Id x -> x`) is tiny (<= 20 nodes).
+        let mut big_msg = Core::Lit(Lit::Str("very long error message".into()));
+        for i in 0..20 {
+            big_msg = Core::App(
+                Box::new(Core::App(Box::new(v("T.append")), Box::new(big_msg))),
+                Box::new(Core::Lit(Lit::Int(i))),
+            );
+        }
+        let err_branch = app(v("GHC.Err.error"), vec![v("T.cs"), big_msg]);
+        let getter_body = Core::Lam(
+            "var".into(),
+            Box::new(Core::Case(
+                Box::new(v("var")),
+                "b".into(),
+                vec![
+                    Alt::Con("T.Id".into(), vec!["x".into()], v("x")),
+                    Alt::Default(err_branch),
+                ],
+            )),
+        );
+        assert!(size(&getter_body, 200) > 60, "test setup must exceed inline_size");
+        let caller_body = Core::Lam(
+            "u".into(),
+            Box::new(Core::Lam(
+                "w".into(),
+                Box::new(Core::Con(
+                    "Builtin.(,)".into(),
+                    vec![
+                        Core::App(Box::new(v("T.idInfo")), Box::new(v("u"))),
+                        Core::App(Box::new(v("T.idInfo")), Box::new(v("w"))),
+                    ],
+                )),
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "T.idInfo".into(), body: getter_body },
+            TopBind { name: "T.caller".into(), body: caller_body },
+        ];
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        pass(&mut binds, 0, &rules, &HashMap::default(), None);
+        let caller = binds.iter().find(|b| b.name == "T.caller").unwrap();
+        assert!(
+            !mentions(&caller.body, "T.idInfo"),
+            "tiny getter with large cold error branch must inline at multi-use call sites: {:?}",
+            caller.body
+        );
+    }
+
+    #[test]
+    fn cold_error_transitive_bottom_breaks_false_mutual_recursion() {
+        // Mirror GHC's `throw` (3 args, Case -> raise#) -> `pprPanic` (2 args) -> `idInfo`
+        // where `idInfo`'s cold branch calls `pprVar v` which calls `idInfo`, creating a false SCC.
+        let throw_body = Core::Lam(
+            "cs".into(),
+            Box::new(Core::Lam(
+                "dict".into(),
+                Box::new(Core::Lam(
+                    "ex".into(),
+                    Box::new(Core::Case(
+                        Box::new(v("ex")),
+                        "se".into(),
+                        vec![Alt::Default(Core::Prim("raise#".into(), vec![v("se")]))],
+                    )),
+                )),
+            )),
+        );
+        let ppr_panic_body = Core::Lam(
+            "msg".into(),
+            Box::new(Core::Lam(
+                "doc".into(),
+                Box::new(app(
+                    v("T.throw"),
+                    vec![v("T.cs"), v("T.dict"), Core::Con("T.Panic".into(), vec![v("msg"), v("doc")])],
+                )),
+            )),
+        );
+        let mut big_msg = Core::Lit(Lit::Str("idInfo called on TyVar".into()));
+        for i in 0..18 {
+            big_msg = app(v("T.append"), vec![big_msg, Core::Lit(Lit::Int(i))]);
+        }
+        let id_info_body = Core::Lam(
+            "var".into(),
+            Box::new(Core::Case(
+                Box::new(v("var")),
+                "b".into(),
+                vec![
+                    Alt::Con("T.Id".into(), vec!["info".into()], v("info")),
+                    Alt::Default(app(
+                        v("T.pprPanic"),
+                        vec![big_msg, Core::App(Box::new(v("T.pprVar")), Box::new(v("var")))],
+                    )),
+                ],
+            )),
+        );
+        let ppr_var_body = Core::Lam(
+            "x".into(),
+            Box::new(Core::App(Box::new(v("T.idInfo")), Box::new(v("x")))),
+        );
+        let caller_body = Core::Lam(
+            "u".into(),
+            Box::new(Core::Lam(
+                "w".into(),
+                Box::new(Core::Con(
+                    "Builtin.(,)".into(),
+                    vec![
+                        Core::App(Box::new(v("T.idInfo")), Box::new(v("u"))),
+                        Core::App(Box::new(v("T.idInfo")), Box::new(v("w"))),
+                    ],
+                )),
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "T.cs".into(), body: Core::Lit(Lit::Int(0)) },
+            TopBind { name: "T.dict".into(), body: Core::Lit(Lit::Int(0)) },
+            TopBind {
+                name: "T.append".into(),
+                body: Core::Lam("a".into(), Box::new(Core::Lam("b".into(), Box::new(Core::Con("T.Pair".into(), vec![v("a"), v("b")]))))),
+            },
+            TopBind { name: "T.throw".into(), body: throw_body },
+            TopBind { name: "T.pprPanic".into(), body: ppr_panic_body },
+            TopBind { name: "T.pprVar".into(), body: ppr_var_body },
+            TopBind { name: "T.idInfo".into(), body: id_info_body },
+            TopBind { name: "T.caller".into(), body: caller_body },
+        ];
+        let btm = compute_bottom_fns(&binds);
+        assert_eq!(btm.get("T.throw"), Some(&3), "throw must be detected as 3-arg bottom: {btm:?}");
+        assert_eq!(btm.get("T.pprPanic"), Some(&2), "pprPanic must be detected as 2-arg bottom: {btm:?}");
+        let rec = recursive_globals_with_bottom(&binds, |i| &binds[i].body, &btm);
+        assert!(!rec.contains("T.idInfo"), "T.idInfo must not be in false mutual-rec SCC: {rec:?}");
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        pass(&mut binds, 0, &rules, &HashMap::default(), None);
+        let caller = binds.iter().find(|b| b.name == "T.caller").unwrap();
+        assert!(
+            !mentions(&caller.body, "T.idInfo"),
+            "T.idInfo must inline after breaking false cycle through pprPanic: {:?}",
+            caller.body
+        );
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
+    }
+
+    #[test]
+    fn cold_error_does_not_inline_large_hot_body() {
+        // Hot body > inline_size (40) AND > COLD_LEAF_HOT_LIMIT (20) so neither normal inlining
+        // nor cold-error leaf discounting may inline `T.big`.
+        let mut hot_expr = v("x");
+        for i in 0..25 {
+            hot_expr = Core::Prim("+#".into(), vec![hot_expr, Core::Lit(Lit::Int(i))]);
+        }
+        let err_branch = app(v("GHC.Err.error"), vec![v("T.cs"), Core::Lit(Lit::Str("bad".into()))]);
+        let big_fn = Core::Lam(
+            "var".into(),
+            Box::new(Core::Case(
+                Box::new(v("var")),
+                "b".into(),
+                vec![
+                    Alt::Con("T.Id".into(), vec!["x".into()], hot_expr),
+                    Alt::Default(err_branch),
+                ],
+            )),
+        );
+        assert!(size(&big_fn, 200) > 45, "test setup must exceed inline_size");
+        let caller = Core::Lam(
+            "u".into(),
+            Box::new(Core::Lam(
+                "w".into(),
+                Box::new(Core::Con(
+                    "Builtin.(,)".into(),
+                    vec![
+                        Core::App(Box::new(v("T.big")), Box::new(v("u"))),
+                        Core::App(Box::new(v("T.big")), Box::new(v("w"))),
+                    ],
+                )),
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "T.big".into(), body: big_fn },
+            TopBind { name: "T.caller".into(), body: caller },
+        ];
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        pass(&mut binds, 0, &rules, &HashMap::default(), None);
+        let caller_after = binds.iter().find(|b| b.name == "T.caller").unwrap();
+        assert!(
+            mentions(&caller_after.body, "T.big"),
+            "function with large hot body (> COLD_LEAF_HOT_LIMIT) must NOT inline via cold-error discount"
+        );
+    }
+
+    #[test]
+    fn call_arity_soundness_rejects_shared_and_multishot_expands_oneshot_monadic() {
+        let mk_expensive = || {
+            Core::Lam(
+                "x".into(),
+                Box::new(Core::Let(
+                    vec![("work".into(), Core::Prim("+#".into(), vec![v("x"), Core::Lit(Lit::Int(1))]))],
+                    Box::new(Core::Lam(
+                        "s".into(),
+                        Box::new(Core::Con("Builtin.(,)".into(), vec![v("work"), v("s")])),
+                    )),
+                )),
+            )
+        };
+        // (a) Shared thunk `let f = T.expShared x in (f 1, f 2)` -> must NOT eta-expand.
+        let shared_caller = Core::Lam(
+            "x".into(),
+            Box::new(Core::Let(
+                vec![("f".into(), Core::App(Box::new(v("T.expShared")), Box::new(v("x"))))],
+                Box::new(Core::Con(
+                    "Builtin.(,)".into(),
+                    vec![
+                        Core::App(Box::new(v("f")), Box::new(Core::Lit(Lit::Int(1)))),
+                        Core::App(Box::new(v("f")), Box::new(Core::Lit(Lit::Int(2)))),
+                    ],
+                )),
+            )),
+        );
+        // (b) Multi-shot callee param `T.twice f = (f 1, f 2)` -> `T.expMulti` must NOT eta-expand.
+        let twice = Core::Lam(
+            "f".into(),
+            Box::new(Core::Con(
+                "Builtin.(,)".into(),
+                vec![
+                    Core::App(Box::new(v("f")), Box::new(Core::Lit(Lit::Int(1)))),
+                    Core::App(Box::new(v("f")), Box::new(Core::Lit(Lit::Int(2)))),
+                ],
+            )),
+        );
+        let multi_caller = Core::Lam(
+            "x".into(),
+            Box::new(Core::App(
+                Box::new(v("T.twice")),
+                Box::new(Core::App(Box::new(v("T.expMulti")), Box::new(v("x")))),
+            )),
+        );
+        // (c) One-shot monadic bind `T.bind m k s = case m s of (a, s1) -> k a s1` -> `T.expOneShot` MUST eta-expand.
+        let bind_fn = Core::Lam(
+            "m".into(),
+            Box::new(Core::Lam(
+                "k".into(),
+                Box::new(Core::Lam(
+                    "s".into(),
+                    Box::new(Core::Case(
+                        Box::new(Core::App(Box::new(v("m")), Box::new(v("s")))),
+                        "r".into(),
+                        vec![Alt::Con(
+                            "Builtin.(,)".into(),
+                            vec!["a".into(), "s1".into()],
+                            app(v("k"), vec![v("a"), v("s1")]),
+                        )],
+                    )),
+                )),
+            )),
+        );
+        let oneshot_caller = Core::Lam(
+            "x".into(),
+            Box::new(Core::Lam(
+                "s".into(),
+                Box::new(app(
+                    v("T.bind"),
+                    vec![
+                        Core::App(Box::new(v("T.expOneShot")), Box::new(v("x"))),
+                        Core::Lam(
+                            "a".into(),
+                            Box::new(Core::Lam(
+                                "s1".into(),
+                                Box::new(Core::Con("Builtin.(,)".into(), vec![v("a"), v("s1")])),
+                            )),
+                        ),
+                        v("s"),
+                    ],
+                )),
+            )),
+        );
+        // (d) Recursive local continuation `let k = \g -> ... k ... in k (f x)` must be rejected
+        // by `call_arity_expand_by_one` so a recursive continuation cannot duplicate work.
+        let rec_cont_let_body = Core::Let(
+            vec![(
+                "k".into(),
+                Core::Lam(
+                    "g".into(),
+                    Box::new(Core::Case(
+                        Box::new(Core::App(Box::new(v("g")), Box::new(Core::Lit(Lit::Int(0))))),
+                        "b".into(),
+                        vec![
+                            Alt::Lit(Lit::Int(0), Core::Lit(Lit::Int(0))),
+                            Alt::Default(Core::App(Box::new(v("k")), Box::new(v("g")))),
+                        ],
+                    )),
+                ),
+            )],
+            Box::new(Core::App(
+                Box::new(v("k")),
+                Box::new(Core::App(Box::new(v("f")), Box::new(Core::Lit(Lit::Int(1))))),
+            )),
+        );
+        assert!(call_arity_expand_by_one(&mk_expensive(), "f", &rec_cont_let_body).is_none());
+        let mut binds = vec![
+            TopBind { name: "T.expShared".into(), body: mk_expensive() },
+            TopBind { name: "T.sharedCaller".into(), body: shared_caller },
+            TopBind { name: "T.twice".into(), body: twice },
+            TopBind { name: "T.expMulti".into(), body: mk_expensive() },
+            TopBind { name: "T.multiCaller".into(), body: multi_caller },
+            TopBind { name: "T.bind".into(), body: bind_fn },
+            TopBind { name: "T.expOneShot".into(), body: mk_expensive() },
+            TopBind { name: "T.oneshotCaller".into(), body: oneshot_caller },
+        ];
+        let _ = global_call_arity_eta_expand(&mut binds);
+        assert_eq!(
+            lambdas(&binds.iter().find(|b| b.name == "T.expShared").unwrap().body).0,
+            1,
+            "shared thunk must NOT be eta-expanded"
+        );
+        assert_eq!(
+            lambdas(&binds.iter().find(|b| b.name == "T.expMulti").unwrap().body).0,
+            1,
+            "multi-shot callee arg must NOT be eta-expanded"
+        );
+        assert_eq!(
+            lambdas(&binds.iter().find(|b| b.name == "T.expOneShot").unwrap().body).0,
+            2,
+            "one-shot monadic bind arg MUST be eta-expanded to arity 2"
+        );
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
+    }
+
+    #[test]
+    fn push_small_case_creates_join_point_for_large_single_con_outer() {
+        // Inner case has 3 branches: 2 construct `T.Pair`, 1 calls `T.unknown`.
+        // Outer case unpacks `T.Pair x y` into a large (> 45 node) body that exceeds `push_size = 30`.
+        // `try_push_case_join` should create `let jp~... = \x y -> <big body>` and jump directly
+        // from the two `T.Pair` branches without allocating `T.Pair` or duplicating `<big body>`.
+        let mut big_body = Core::Prim("+#".into(), vec![v("x"), v("y")]);
+        for i in 1..20 {
+            big_body = Core::Prim("+#".into(), vec![big_body, Core::Lit(Lit::Int(i))]);
+        }
+        let inner_case = Core::Case(
+            Box::new(v("tag")),
+            "tb".into(),
+            vec![
+                Alt::Lit(Lit::Int(1), Core::Con("T.Pair".into(), vec![v("a"), v("b")])),
+                Alt::Lit(Lit::Int(2), Core::Con("T.Pair".into(), vec![v("c"), v("d")])),
+                Alt::Default(Core::App(Box::new(v("T.unknown")), Box::new(v("tag")))),
+            ],
+        );
+        let outer = Core::Case(
+            Box::new(inner_case),
+            "pb".into(),
+            vec![Alt::Con("T.Pair".into(), vec!["x".into(), "y".into()], big_body)],
+        );
+        let fn_body = Core::Lam(
+            "tag".into(),
+            Box::new(Core::Lam(
+                "a".into(),
+                Box::new(Core::Lam(
+                    "b".into(),
+                    Box::new(Core::Lam(
+                        "c".into(),
+                        Box::new(Core::Lam("d".into(), Box::new(outer))),
+                    )),
+                )),
+            )),
+        );
+        let mut binds = vec![
+            TopBind {
+                name: "T.unknown".into(),
+                body: Core::Lam("t".into(), Box::new(Core::Con("T.Pair".into(), vec![v("t"), v("t")]))),
+            },
+            TopBind { name: "T.joinTest".into(), body: fn_body },
+        ];
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        let only: HashSet<String> = ["T.joinTest".to_string()].into_iter().collect();
+        pass(&mut binds, 0, &rules, &HashMap::default(), Some(&only));
+        let jt = binds.iter().find(|b| b.name == "T.joinTest").unwrap();
+        let (_, inner) = lambdas(&jt.body);
+        let Core::Let(jbs, body) = inner else {
+            panic!("expected join-point Let wrapper, got {inner:?}");
+        };
+        assert_eq!(jbs.len(), 1);
+        assert!(jbs[0].0.starts_with("jp~"), "expected jp~ join point, got {}", jbs[0].0);
+        let Core::Case(_, _, alts) = body.as_ref() else {
+            panic!("expected inner Case under join-point Let, got {body:?}");
+        };
+        // First two branches should directly call `jp~...` instead of allocating `T.Pair`.
+        assert!(
+            matches!(&alts[0], Alt::Lit(Lit::Int(1), Core::App(..))),
+            "branch 1 should jump directly to join point: {:?}",
+            alts[0]
+        );
+        assert!(
+            matches!(&alts[1], Alt::Lit(Lit::Int(2), Core::App(..))),
+            "branch 2 should jump directly to join point: {:?}",
+            alts[1]
+        );
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
     }
 }
 
