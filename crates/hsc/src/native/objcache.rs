@@ -20,8 +20,8 @@ use super::codegen::{self, ProgramGlobalInfo};
 use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SGlobal, SLit, SProgram};
 
 /// Bump whenever the `.meta` binary format or unit-object ABI changes.
-const CACHE_FORMAT_VERSION: u32 = 5;
-const META_MAGIC: &[u8; 8] = b"HSCM0005";
+const CACHE_FORMAT_VERSION: u32 = 6;
+const META_MAGIC: &[u8; 8] = b"HSCM0006";
 
 /// Metadata sidecar saved alongside each cached unit `.o` file so `glue.s` can assemble
 /// whole-program tables (`hsc_body_table`, `hsc_caf_*`, `hsc_selectors`, `hsc_con_names`,
@@ -591,12 +591,14 @@ fn hash_closure(
         h.u32(r);
     }
     h.bool(c.ret_raw);
-    match c.ret_pair {
+    match &c.ret_tuple {
         None => h.u8(0),
-        Some((a, b)) => {
+        Some(raw) => {
             h.u8(1);
-            h.bool(a);
-            h.bool(b);
+            h.u32(raw.len() as u32);
+            for &r in raw {
+                h.bool(r);
+            }
         }
     }
     h.bool(c.uses_closure);
@@ -695,12 +697,14 @@ pub(crate) fn unit_cache_key(
                     h.u8(r);
                 }
                 h.bool(w.ret_raw);
-                match w.ret_pair {
+                match &w.ret_tuple {
                     None => h.u8(0),
-                    Some((a, b)) => {
+                    Some(raw) => {
                         h.u8(1);
-                        h.bool(a);
-                        h.bool(b);
+                        h.u32(raw.len() as u32);
+                        for &r in raw {
+                            h.bool(r);
+                        }
                     }
                 }
                 h.bool(w.uses_closure);
@@ -981,7 +985,7 @@ mod tests {
             raw_args: Vec::new(),
             raw_free: Vec::new(),
             ret_raw: false,
-            ret_pair: None,
+            ret_tuple: None,
             uses_closure: false,
             body,
         }

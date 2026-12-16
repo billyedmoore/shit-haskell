@@ -285,9 +285,10 @@ pub(crate) fn sized_alias(name: &str) -> Option<(&'static str, Option<&'static s
     })?;
     let int = ty == "Int";
     let small = w != "64";
-    // `quotRem` on a sized type: its operands are already extended to the full width, so the
-    // full-width operation's results are in range.
-    if op == "quotRem" {
+    // `quotRem` on unsigned or 64-bit signed types: full-width results are always in range.
+    // Signed small widths (`Int8#`/`Int16#`/`Int32#`) can overflow `minBound / -1` and must
+    // narrow the quotient (handled explicitly below and in `base_sized_prims` / `prims_num`).
+    if op == "quotRem" && (!int || !small) {
         return Some((if int { "quotRemInt#" } else { "quotRemWord#" }, None));
     }
     if !small {
@@ -391,7 +392,7 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "+#" => int(rt, &args[0]).and_then(|a| Ok(Value::Int(a.wrapping_add(int(rt, &args[1])?)))),
         "-#" => int(rt, &args[0]).and_then(|a| Ok(Value::Int(a.wrapping_sub(int(rt, &args[1])?)))),
         "*#" => int(rt, &args[0]).and_then(|a| Ok(Value::Int(a.wrapping_mul(int(rt, &args[1])?)))),
-        "quotInt#" | "remInt#" | "quotRemInt#" => (|| {
+        "quotInt#" | "remInt#" | "quotRemInt#" | "quotRemInt8#" | "quotRemInt16#" | "quotRemInt32#" => (|| {
             let a = int(rt, &args[0])?;
             let d = int(rt, &args[1])?;
             if d == 0 {
@@ -401,6 +402,9 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             Ok(match name {
                 "quotInt#" => Value::Int(q),
                 "remInt#" => Value::Int(r),
+                "quotRemInt8#" => pair(Value::Int(q as i8 as i64), Value::Int(r)),
+                "quotRemInt16#" => pair(Value::Int(q as i16 as i64), Value::Int(r)),
+                "quotRemInt32#" => pair(Value::Int(q as i32 as i64), Value::Int(r)),
                 _ => pair(Value::Int(q), Value::Int(r)),
             })
         })(),

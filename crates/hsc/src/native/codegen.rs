@@ -223,7 +223,7 @@ pub(crate) struct WorkerInfo {
     pub(crate) label: String,
     pub(crate) raw: Vec<u8>,
     pub(crate) ret_raw: bool,
-    pub(crate) ret_pair: Option<(bool, bool)>,
+    pub(crate) ret_tuple: Option<Vec<bool>>,
     pub(crate) uses_closure: bool,
     pub(crate) reg_ptrs: bool,
 }
@@ -335,8 +335,8 @@ pub struct Gen {
     workers: Vec<Option<WorkerInfo>>,
     /// The body being generated returns its result raw (see `stg::raw_returns`).
     ret_raw: bool,
-    /// The body being generated returns a 2-field constructor unboxed in `(%r14, %rax)` (`(raw0, raw1)`).
-    ret_pair: Option<(bool, bool)>,
+    /// The body being generated returns a 2..=4-field constructor unboxed in `RET_TUPLE_REGS` (`raw[i]` per field).
+    ret_tuple: Option<Vec<bool>>,
     /// The raw slot an inline primitive's number goes to (a case binder kept unboxed).
     raw_dest: Option<u32>,
     /// Where an inline primitive's value goes when it is a case scrutinee computed in place.
@@ -453,6 +453,10 @@ const XMM_CACHE_REGS: [&str; 14] = [
     "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7", "%xmm8",
     "%xmm9", "%xmm10", "%xmm11", "%xmm12", "%xmm13", "%xmm14", "%xmm15",
 ];
+
+/// Registers carrying the fields of an unboxed `TupleRet` product return (2..=4 fields),
+/// completely disjoint from `CACHE_REGS` and `XMM_CACHE_REGS`.
+const RET_TUPLE_REGS: [&str; 4] = ["%r14", "%rax", "%rdx", "%rcx"];
 
 /// The low byte of a cache or scratch register (for `setcc` / `movsbq` / `movzbq`).
 fn byte_reg(r: &str) -> &'static str {
@@ -940,7 +944,7 @@ impl Gen {
             raw_dest: None,
             workers: Vec::new(),
             ret_raw: false,
-            ret_pair: None,
+            ret_tuple: None,
             live: Vec::new(),
             caf_coll: Vec::new(),
             caf_sets: vec![super::srt::Set::from(Vec::new())],
@@ -1502,7 +1506,7 @@ impl Gen {
                         label: wl,
                         raw: worker_arg_kinds(c, raw),
                         ret_raw: c.ret_raw,
-                        ret_pair: c.ret_pair,
+                        ret_tuple: c.ret_tuple.clone(),
                         uses_closure: c.uses_closure,
                         reg_ptrs,
                     }
@@ -2089,7 +2093,7 @@ impl Gen {
             || c.nraw != 0
             || !c.uses_closure
             || c.ret_raw
-            || c.ret_pair.is_some()
+            || c.ret_tuple.is_some()
             || !c.raw_free.is_empty()
         {
             return false;
@@ -2135,7 +2139,7 @@ impl Gen {
                     label: entry,
                     raw: raw_pos,
                     ret_raw: false,
-                    ret_pair: None,
+                    ret_tuple: None,
                     uses_closure: uc,
                     reg_ptrs,
                 }) = self.workers.get(*g as usize).cloned().flatten()
@@ -2907,7 +2911,7 @@ impl Gen {
             || c.raw_args.len() > 4
             || !c.raw_args.iter().all(|&(a, r)| a == 0 && r & RAW_DOUBLE == 0)
             || !c.ret_raw
-            || c.ret_pair.is_some()
+            || c.ret_tuple.is_some()
             || c.nslots != 1
             || c.uses_closure
             || !c.raw_free.is_empty()
@@ -4451,7 +4455,7 @@ impl Gen {
             has_closure,
         };
         self.ret_raw = c.ret_raw;
-        self.ret_pair = c.ret_pair;
+        self.ret_tuple = c.ret_tuple.clone();
         let has_params = c.arity > 0 || !c.raw_args.is_empty();
         let (reaches_self, loop_written, loop_has_hot_zero) =
             if has_params && c.raw_args.iter().all(|(a, _)| *a == 0) {
@@ -4523,7 +4527,7 @@ impl Gen {
         // Frameless fast-exits before frame allocation & preemption check.
         let mut body_to_emit = &c.body;
         let mut entry_eval_alts: Option<&[SAlt]> = None;
-        if sel_info.is_none() && loop_lbl.is_none() && c.ret_pair.is_none() {
+        if sel_info.is_none() && loop_lbl.is_none() && c.ret_tuple.is_none() {
             if let Some(rest) = self.try_raw_cmp_fast_exit(c, reg_ptrs_entry) {
                 body_to_emit = rest;
             } else if !self.try_ord_leaf_fast_exit(c, f, reg_ptrs_entry) {
@@ -4542,7 +4546,7 @@ impl Gen {
         let frameless = !reg_ptrs_entry
             && sel_info.is_none()
             && loop_lbl.is_none()
-            && c.ret_pair.is_none()
+            && c.ret_tuple.is_none()
             && entry_eval_alts.is_none()
             && (!has_params || skip_preempt)
             && c.raw_args.iter().all(|(a, _)| *a == 0)
@@ -10178,38 +10182,52 @@ impl Gen {
             SExpr::App(func, args) => self.call(func, args, None, p),
             SExpr::Con(name, args) => {
                 if p.mode == Mode::Tail {
-                    if let Some((r0, r1)) = self.ret_pair {
-                        assert_eq!(args.len(), 2, "internal: pair worker Con arity mismatch");
-                        let load_field = |g: &mut Self, a: &Atom, is_raw_field: bool, dst: &str| {
-                            if is_raw_field {
+                    if let Some(raw_fields) = self.ret_tuple.clone() {
+                        assert!(
+                            args.len() == raw_fields.len()
+                                && (2..=RET_TUPLE_REGS.len()).contains(&args.len()),
+                            "internal: tuple worker Con arity mismatch ({} vs {}) in {}",
+                            args.len(),
+                            raw_fields.len(),
+                            self.current_name
+                        );
+                        // Load in reverse field order so `%r14` (`RET_TUPLE_REGS[0]`) is written
+                        // last, keeping `%r14` intact for `Atom::Free` reads when `!p.f.has_closure`.
+                        for i in (0..args.len()).rev() {
+                            let a = &args[i];
+                            let dst = RET_TUPLE_REGS[i];
+                            if raw_fields[i] {
                                 match a {
                                     Atom::Slot(k) if *k & RAW != 0 => {
-                                        if let Some(r) = g.cached(*k) {
+                                        if let Some(r) = self.cached(*k) {
                                             if r != dst {
-                                                g.emit(&format!("movq {r}, {dst}"));
+                                                self.emit(&format!("movq {r}, {dst}"));
                                             }
                                         } else {
-                                            g.emit(&format!("movq {}, {dst}", p.slot(*k)));
+                                            self.emit(&format!("movq {}, {dst}", p.slot(*k)));
                                         }
                                     }
-                                    Atom::Lit(SLit::Int(v)) => g.mov_src(Src::Imm(*v), dst),
+                                    Atom::Lit(SLit::Int(v)) => self.mov_src(Src::Imm(*v), dst),
                                     Atom::Lit(SLit::Char(ch)) => {
-                                        g.mov_src(Src::Imm(crate::syntax::lexer::char_code(*ch) as i64), dst);
+                                        self.mov_src(Src::Imm(crate::syntax::lexer::char_code(*ch) as i64), dst);
                                     }
                                     Atom::Lit(SLit::Double(d)) => {
-                                        g.mov_src(Src::Imm(d.to_bits() as i64), dst);
+                                        self.mov_src(Src::Imm(d.to_bits() as i64), dst);
                                     }
                                     _ => panic!(
-                                        "internal: non-raw atom in raw PairRet field in {}",
-                                        g.current_name
+                                        "internal: non-raw atom in raw TupleRet field in {}",
+                                        self.current_name
                                     ),
                                 }
                             } else {
-                                g.load(a, p, dst);
+                                assert!(
+                                    !matches!(a, Atom::Lit(l) if !is_static_slit(l)),
+                                    "internal: non-static literal in boxed TupleRet field in {}",
+                                    self.current_name
+                                );
+                                self.load(a, p, dst);
                             }
-                        };
-                        load_field(self, &args[0], r0, "%r14");
-                        load_field(self, &args[1], r1, "%rax");
+                        }
                         self.ret(p);
                         return;
                     }
@@ -10281,7 +10299,7 @@ impl Gen {
                     }
                     static_binds.push(None);
                 }
-                let allow_con_shortcut = !(p.mode == Mode::Tail && self.ret_pair.is_some());
+                let allow_con_shortcut = !(p.mode == Mode::Tail && self.ret_tuple.is_some());
                 let static_body_con = match body.as_ref() {
                     SExpr::Con(name, args)
                         if allow_con_shortcut && self.is_static_con_args(name, args, &local_static) =>
@@ -12135,36 +12153,34 @@ impl Gen {
                 if !live.contains(&ALL_LIVE) {
                     self.known_kind.retain(|k, _| live.contains(k));
                 }
-                if let Some((_r0, _r1)) = self.returns_pair(scrut) {
+                if let Some(raw_fields) = self.returns_tuple(scrut) {
+                    let n = raw_fields.len();
                     let [SAlt::Con(_, slots, body)] = &alts[..] else {
-                        panic!("internal: pair worker case must have single Con alt")
+                        panic!("internal: tuple worker case must have single Con alt")
                     };
-                    let [s0, s1] = [slots[0], slots[1]];
-                    self.known_kind.remove(&s0);
-                    self.known_kind.remove(&s1);
+                    assert!(
+                        slots.len() == n && (2..=RET_TUPLE_REGS.len()).contains(&n),
+                        "internal: tuple worker case arity mismatch ({} vs {})",
+                        slots.len(),
+                        n
+                    );
                     let mut gp_i = 0usize;
                     let mut fp_i = 0usize;
-                    if s0 != UNUSED_SLOT {
-                        let reg = if is_fp_slot(s0) {
-                            let r = XMM_CACHE_REGS[fp_i];
-                            fp_i += 1;
-                            r
-                        } else {
-                            let r = CACHE_REGS[gp_i];
-                            gp_i += 1;
-                            r
-                        };
-                        let _ = writeln!(self.out, "    movq %r14, {reg}");
-                        self.cache_put(s0, reg, true);
-                    }
-                    if s1 != UNUSED_SLOT {
-                        let reg = if is_fp_slot(s1) {
-                            XMM_CACHE_REGS[fp_i]
-                        } else {
-                            CACHE_REGS[gp_i]
-                        };
-                        let _ = writeln!(self.out, "    movq %rax, {reg}");
-                        self.cache_put(s1, reg, true);
+                    for (i, &s) in slots.iter().enumerate() {
+                        self.known_kind.remove(&s);
+                        if s != UNUSED_SLOT {
+                            let reg = if is_fp_slot(s) {
+                                let r = XMM_CACHE_REGS[fp_i];
+                                fp_i += 1;
+                                r
+                            } else {
+                                let r = CACHE_REGS[gp_i];
+                                gp_i += 1;
+                                r
+                            };
+                            let _ = writeln!(self.out, "    movq {}, {reg}", RET_TUPLE_REGS[i]);
+                            self.cache_put(s, reg, true);
+                        }
                     }
                     self.expr(body, p);
                     return;
@@ -12428,7 +12444,7 @@ impl Gen {
                 }
                 let _ = writeln!(self.out, "    cmpq ${span}, %rcx");
                 let _ = writeln!(self.out, "    jae {miss_high}");
-                let static_vals: Option<Vec<String>> = if p.mode == Mode::Tail && !self.ret_raw && self.ret_pair.is_none() {
+                let static_vals: Option<Vec<String>> = if p.mode == Mode::Tail && !self.ret_raw && self.ret_tuple.is_none() {
                     entries[..prefix_len]
                         .iter()
                         .map(|&(_, idx)| match &alts[idx] {
@@ -12586,7 +12602,7 @@ impl Gen {
                     let static_vals: Option<Vec<String>> = if fast_body.is_none()
                         && p.mode == Mode::Tail
                         && !self.ret_raw
-                        && self.ret_pair.is_none()
+                        && self.ret_tuple.is_none()
                     {
                         entries
                             .iter()
@@ -15291,15 +15307,15 @@ impl Gen {
         }
     }
 
-    /// Whether an expression is an exact call of a worker returning a 2-field constructor unboxed
-    /// in `(%r14, %rax)`, returning its `(raw0, raw1)` convention.
-    fn returns_pair(&self, e: &SExpr) -> Option<(bool, bool)> {
+    /// Whether an expression is an exact call of a worker returning a 2..=4-field constructor
+    /// unboxed in `RET_TUPLE_REGS`, returning its per-field raw-flag convention.
+    fn returns_tuple(&self, e: &SExpr) -> Option<&[bool]> {
         match e {
             SExpr::CallWorker(g, _) => self
                 .workers
                 .get(*g as usize)
                 .and_then(|w| w.as_ref())
-                .and_then(|w| w.ret_pair),
+                .and_then(|w| w.ret_tuple.as_deref()),
             _ => None,
         }
     }
@@ -16371,7 +16387,7 @@ impl Gen {
                 }
             }
             SExpr::Con(_, args) => {
-                args.is_empty() || (self.ret_pair.is_some() && args.iter().all(static_atom))
+                args.is_empty() || (self.ret_tuple.is_some() && args.iter().all(static_atom))
             }
             SExpr::App(_, args) | SExpr::CallWorker(_, args) => args.iter().all(static_atom),
             SExpr::Fail(_) => true,
@@ -16425,7 +16441,7 @@ impl Gen {
                 }
             }
             SExpr::Con(_, args) => {
-                args.is_empty() || (self.ret_pair.is_some() && args.iter().all(static_atom))
+                args.is_empty() || (self.ret_tuple.is_some() && args.iter().all(static_atom))
             }
             SExpr::App(_, args) | SExpr::CallWorker(_, args) => args.iter().all(static_atom),
             SExpr::Fail(_) => true,
@@ -17240,7 +17256,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
                     label: wl,
                     raw: worker_arg_kinds(c, raw),
                     ret_raw: c.ret_raw,
-                    ret_pair: c.ret_pair,
+                    ret_tuple: c.ret_tuple.clone(),
                     uses_closure: c.uses_closure,
                     reg_ptrs,
                 }
@@ -18753,8 +18769,8 @@ mod known_global_call_tests {
     #[test]
     fn forward_and_mutual_entries_are_registered_before_body_generation() {
         let globals = vec![
-            SGlobal { name: "Main.main".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_pair: None, uses_closure: false, body: SExpr::App(Atom::Global(1), vec![Atom::Slot(1)]) }, worker: None },
-            SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_pair: None, uses_closure: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
+            SGlobal { name: "Main.main".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, uses_closure: false, body: SExpr::App(Atom::Global(1), vec![Atom::Slot(1)]) }, worker: None },
+            SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, uses_closure: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
         ];
         let index = [("Main.main".to_string(), 0), ("Test.other".to_string(), 1)].into_iter().collect();
         let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
@@ -18784,7 +18800,7 @@ mod known_global_call_tests {
             raw_args: vec![(0, r0), (0, r1)],
             raw_free: Vec::new(),
             ret_raw: true,
-            ret_pair: None,
+            ret_tuple: None,
             uses_closure: false,
             body: SExpr::CallWorker(0, vec![Atom::Slot(r1), Atom::Slot(r0)]),
         };
@@ -18799,7 +18815,7 @@ mod known_global_call_tests {
                 raw_args: Vec::new(),
                 raw_free: Vec::new(),
                 ret_raw: false,
-                ret_pair: None,
+                ret_tuple: None,
                 uses_closure: false,
                 body: SExpr::Atom(Atom::Slot(1)),
             },
@@ -18824,7 +18840,7 @@ mod known_global_call_tests {
             raw_args: vec![(0, r0)],
             raw_free: Vec::new(),
             ret_raw: false,
-            ret_pair: None,
+            ret_tuple: None,
             uses_closure: false,
             body: SExpr::Atom(Atom::Lit(SLit::Int(999))),
         };
@@ -18839,7 +18855,7 @@ mod known_global_call_tests {
                 raw_args: Vec::new(),
                 raw_free: Vec::new(),
                 ret_raw: false,
-                ret_pair: None,
+                ret_tuple: None,
                 uses_closure: false,
                 body: SExpr::Atom(Atom::Slot(1)),
             },
@@ -18908,7 +18924,7 @@ mod known_global_call_tests {
             raw_args: Vec::new(),
             raw_free: Vec::new(),
             ret_raw: false,
-            ret_pair: None,
+            ret_tuple: None,
             uses_closure: true,
             body: SExpr::App(Atom::Global(0), vec![Atom::Free(0), Atom::Free(1)]),
         };
@@ -18942,7 +18958,7 @@ mod known_global_call_tests {
             raw_args: Vec::new(),
             raw_free: Vec::new(),
             ret_raw: false,
-            ret_pair: None,
+            ret_tuple: None,
             uses_closure: false,
             body: SExpr::Atom(Atom::Slot(1)),
         };
@@ -19081,7 +19097,7 @@ mod sprint6_codegen_tests {
             raw_free: Vec::new(),
             body,
             ret_raw: false,
-            ret_pair: None,
+            ret_tuple: None,
             uses_closure: false,
         }
     }
@@ -21101,7 +21117,7 @@ mod sprint6_codegen_tests {
             SExpr::Con("Builtin.(,)".into(), vec![Atom::Slot(r0), Atom::Slot(1)]),
         );
         worker.raw_args = vec![(0, r0)];
-        worker.ret_pair = Some((true, false));
+        worker.ret_tuple = Some(vec![true, false]);
 
         let entry = simple_closure(2, 3, 0, SExpr::Atom(Atom::Slot(1)));
         // Caller unpacks the pair worker call `(v, st)` and returns `v +# 1` boxed (or returns st).
@@ -21133,11 +21149,11 @@ mod sprint6_codegen_tests {
         let worker_asm = &asm[w_start..w_end];
         assert!(
             !worker_asm.contains("hsc_gc") && !worker_asm.contains("cmpq %r13"),
-            "PairRet worker should return without allocating:\n{worker_asm}"
+            "TupleRet worker should return without allocating:\n{worker_asm}"
         );
         assert!(
             worker_asm.contains(", %r14") && worker_asm.contains(", %rax"),
-            "PairRet worker should populate both %r14 and %rax:\n{worker_asm}"
+            "TupleRet worker should populate both %r14 and %rax:\n{worker_asm}"
         );
         // Caller continuation `.Lk...` should unpack %r14 and %rax directly into cache registers
         // without dereferencing a heap pair (`8(%r14)` / `16(%r14)`).
@@ -21150,11 +21166,96 @@ mod sprint6_codegen_tests {
         let cont_asm = &asm[k_start..k_end];
         assert!(
             cont_asm.contains("movq %r14, %rsi") && cont_asm.contains("movq %rax, %rdi"),
-            "PairRet continuation should unpack %r14 and %rax into CACHE_REGS:\n{cont_asm}"
+            "TupleRet continuation should unpack %r14 and %rax into CACHE_REGS:\n{cont_asm}"
         );
         assert!(
             !cont_asm.contains("8(%r14)") && !cont_asm.contains("16(%r14)"),
-            "PairRet continuation must not dereference heap pair fields:\n{cont_asm}"
+            "TupleRet continuation must not dereference heap pair fields:\n{cont_asm}"
+        );
+    }
+
+    #[test]
+    fn tuple4_worker_returns_in_r14_rax_rdx_rcx_and_unpacks_mixed_gp_fp_boxed() {
+        let ri = RAW | 0;
+        let rd = RAW | RAW_DOUBLE | 1;
+        let out_i = RAW | 0;
+        let out_d = RAW | RAW_DOUBLE | 1;
+        let out_d2 = RAW | RAW_DOUBLE | 2;
+        // 4-field TupleRet worker returning `State(ri, rd, Slot(1), rd)` with
+        // `ret_tuple = [true, true, false, true]`.
+        let mut worker = simple_closure(
+            1,
+            2,
+            2,
+            SExpr::Con(
+                "Test.State".into(),
+                vec![Atom::Slot(ri), Atom::Slot(rd), Atom::Slot(1), Atom::Slot(rd)],
+            ),
+        );
+        worker.raw_args = vec![(0, ri), (0, rd)];
+        worker.ret_tuple = Some(vec![true, true, false, true]);
+
+        let entry = simple_closure(3, 4, 0, SExpr::Atom(Atom::Slot(1)));
+        let caller = simple_closure(
+            1,
+            3,
+            3,
+            SExpr::Case(
+                Box::new(SExpr::CallWorker(
+                    0,
+                    vec![
+                        Atom::Lit(SLit::Int(7)),
+                        Atom::Lit(SLit::Double(2.5)),
+                        Atom::Slot(1),
+                    ],
+                )),
+                UNUSED_SLOT,
+                vec![SAlt::Con(
+                    "Test.State".into(),
+                    vec![out_i, out_d, 2, out_d2],
+                    SExpr::Atom(Atom::Slot(2)),
+                )],
+            ),
+        );
+        let prog = make_prog(vec![
+            SGlobal {
+                name: "Test.step4".into(),
+                closure: entry,
+                worker: Some((worker, vec![true, true, false])),
+            },
+            SGlobal { name: "Main.main".into(), closure: caller, worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        let w_start = asm.find("\n.Lw").expect("worker label") + 1;
+        let w_end = asm[w_start + 1..]
+            .find("\n.Lf")
+            .or_else(|| asm[w_start + 1..].find("\n    .section"))
+            .map(|i| w_start + 1 + i)
+            .unwrap_or(asm.len());
+        let worker_asm = &asm[w_start..w_end];
+        assert!(
+            !worker_asm.contains("hsc_gc") && !worker_asm.contains("cmpq %r13"),
+            "4-field TupleRet worker should return without allocating:\n{worker_asm}"
+        );
+        for reg in ["%r14", "%rax", "%rdx", "%rcx"] {
+            assert!(
+                worker_asm.contains(&format!(", {reg}")),
+                "4-field TupleRet worker should populate {reg}:\n{worker_asm}"
+            );
+        }
+        let k_start = asm.find("\n.Lk").expect("continuation label") + 1;
+        let k_end = asm[k_start + 1..]
+            .find("\n.L")
+            .or_else(|| asm[k_start + 1..].find("\n    .section"))
+            .map(|i| k_start + 1 + i)
+            .unwrap_or(asm.len());
+        let cont_asm = &asm[k_start..k_end];
+        assert!(
+            cont_asm.contains("movq %r14, %rsi")
+                && cont_asm.contains("movq %rax, %xmm2")
+                && cont_asm.contains("movq %rdx, %rdi")
+                && cont_asm.contains("movq %rcx, %xmm3"),
+            "4-field TupleRet continuation should unpack GP/boxed into CACHE_REGS and FP into XMM_CACHE_REGS:\n{cont_asm}"
         );
     }
 
@@ -21852,7 +21953,7 @@ mod sprint6_codegen_tests {
             raw_args: vec![(0, r0), (0, r1)],
             raw_free: Vec::new(),
             ret_raw: true,
-            ret_pair: None,
+            ret_tuple: None,
             uses_closure: false,
             body: SExpr::Case(
                 Box::new(SExpr::Prim("quotWord#".into(), vec![Atom::Slot(r0), Atom::Slot(r1)])),

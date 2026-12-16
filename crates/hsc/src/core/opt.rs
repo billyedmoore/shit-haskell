@@ -952,7 +952,37 @@ pub fn base_sized_prims(binds: &mut [TopBind]) {
             Core::Con(_, args) => args.iter_mut().for_each(|a| go(a, fresh)),
             Core::Prim(p, args) => {
                 args.iter_mut().for_each(|a| go(a, fresh));
-                if let Some((b, narrow)) = rewrite(p) {
+                let sized_quot_rem = match p.as_str() {
+                    "quotRemInt8#" if args.len() == 2 => Some("narrow8Int#"),
+                    "quotRemInt16#" if args.len() == 2 => Some("narrow16Int#"),
+                    "quotRemInt32#" if args.len() == 2 => Some("narrow32Int#"),
+                    _ => None,
+                };
+                if let Some(narrow_q) = sized_quot_rem {
+                    *p = "quotRemInt#".to_string();
+                    *fresh += 1;
+                    let pair_v = format!("szp~{}", *fresh);
+                    let q_v = format!("szq~{}", *fresh);
+                    let r_v = format!("szr~{}", *fresh);
+                    let qn_v = format!("szqn~{}", *fresh);
+                    let inner = std::mem::replace(c, Core::Lit(Lit::Int(0)));
+                    *c = Core::Case(
+                        Box::new(inner),
+                        pair_v,
+                        vec![Alt::Con(
+                            "Builtin.(,)".to_string(),
+                            vec![q_v.clone(), r_v.clone()],
+                            Core::Case(
+                                Box::new(Core::Prim(narrow_q.to_string(), vec![Core::Var(q_v)])),
+                                qn_v.clone(),
+                                vec![Alt::Default(Core::Con(
+                                    "Builtin.(,)".to_string(),
+                                    vec![Core::Var(qn_v), Core::Var(r_v)],
+                                ))],
+                            ),
+                        )],
+                    );
+                } else if let Some((b, narrow)) = rewrite(p) {
                     *p = b.to_string();
                     if let Some(n) = narrow {
                         *fresh += 1;
