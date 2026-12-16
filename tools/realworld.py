@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
@@ -978,6 +979,459 @@ def expand_cases(inputs, runs, extra_vars=None):
             yield case, f"all-{k}", args
 
 
+def format_duration(seconds):
+    """Format a duration in seconds, adding (Xm Ys) when >= 60s for quick scanning."""
+    if seconds < 60.0:
+        return f"{seconds:.1f}s"
+    total_secs = int(round(seconds))
+    mins, rem = divmod(total_secs, 60)
+    if mins >= 60:
+        hrs, mins = divmod(mins, 60)
+        return f"{seconds:.1f}s ({hrs}h {mins}m {rem}s)"
+    return f"{seconds:.1f}s ({mins}m {rem}s)"
+
+
+def format_ratio_vs_ghc(ratio, bold_ratio=True):
+    """Format an hsc/GHC time ratio (lower is faster) with explicit speedup/slowdown wording."""
+    if ratio is None or ratio <= 0:
+        return "-"
+    r_str = f"**{ratio:.2f}x**" if bold_ratio else f"{ratio:.2f}x"
+    if abs(ratio - 1.0) < 0.005:
+        return f"{r_str} (parity)"
+    if ratio < 1.0:
+        return f"{r_str} ({1.0 / ratio:.2f}x faster)"
+    return f"{r_str} ({ratio:.2f}x slower)"
+
+
+def describe_case(program, case_label):
+    """Return `(short_case, workload_description)` for a program's raw `expand_cases` label."""
+    if program == "ghc-compiler":
+        m = re.match(r"^(\d+)\s+files\s+(core|asm)\s+(\d+)$", case_label)
+        if m:
+            n_files, mode, iters = m.groups()
+            if mode == "core":
+                return (
+                    "core",
+                    f"Compile {n_files} `bench/progs/*.hs` → Core `-O1` (×{iters} iters)",
+                )
+            return (
+                "asm",
+                f"Compile {n_files} `bench/progs/*.hs` → x86_64 NCG asm `-O1` (×{iters} iters)",
+            )
+    elif program == "ghc":
+        m = re.match(r"^(\d+)\s+files\s+(parse|ppr)\s+(\d+)$", case_label)
+        if m:
+            n_files, mode, iters = m.groups()
+            if mode == "parse":
+                return ("parse", f"Parse {n_files} GHC 9.12.2 modules (×{iters} iters)")
+            return (
+                "ppr",
+                f"Parse + SDoc pretty-print {n_files} GHC 9.12.2 modules (×{iters} iters)",
+            )
+    elif program == "happy":
+        m = re.match(r"^(\S+)\s+(.*)$", case_label)
+        if m:
+            inp, flags = m.groups()
+            flag_toks = flags.split()
+            compact = " ".join(t for t in flag_toks if t not in ("-o", "-")) or flags
+            if "-a" in flag_toks:
+                return (compact, f"`{inp}` — LALR(1) tables (`{compact}`, array+coercions)")
+            return (compact, f"`{inp}` — LALR(1) tables (`{compact}`)")
+    elif program == "alex":
+        m = re.match(r"^(\S+)\s*(.*)$", case_label)
+        if m:
+            inp, flags = m.groups()
+            if "-g" in flags.split():
+                return ("-g", f"`{inp}` — DFA lexer tables (`-g`, GHC extensions)")
+            return ("h98", f"`{inp}` — DFA lexer tables (Haskell 98)")
+    elif program == "aeson":
+        m = re.match(r"^(\S+)\s+(decode|roundtrip)\s+(\d+)$", case_label)
+        if m:
+            inp, mode, iters = m.groups()
+            if mode == "decode":
+                return (
+                    f"{inp} decode",
+                    f"`{inp}` — strict JSON decode + AST walk (×{iters} iters)",
+                )
+            return (
+                f"{inp} roundtrip",
+                f"`{inp}` — decode + transform + Builder encode (×{iters} iters)",
+            )
+    elif program == "shellcheck":
+        m = re.match(r"^(\S+)\s+.*-f\s+(\S+)$", case_label)
+        if m:
+            inp, fmt = m.groups()
+            return (f"{inp} ({fmt})", f"`{inp}` — lint all checks (`-f {fmt}`)")
+    elif program == "pandoc":
+        m = re.match(r"^(\S+)\s+-f\s+(\S+)\s+-t\s+(\S+)$", case_label)
+        if m:
+            inp, src_fmt, dst_fmt = m.groups()
+            return (f"{src_fmt}->{dst_fmt}", f"`{inp}` — {src_fmt} → {dst_fmt}")
+    return (case_label, f"`{case_label}`")
+
+
+def short_chart_label(program, case_label, multi_program):
+    """Build a concise, Mermaid-safe x-axis label for `xychart-beta`."""
+    short_case, _ = describe_case(program, case_label)
+    if program == "ghc-compiler":
+        label = f"ghc-compiler: {short_case}" if multi_program else f"Runtime: {short_case}"
+    elif program == "aeson":
+        m = re.match(r"^(\S+)\s+(decode|roundtrip)\s+\d+$", case_label)
+        if m:
+            stem = Path(m.group(1)).stem.split("_")[0]
+            mode_abbr = "dec" if m.group(2) == "decode" else "rt"
+            label = f"aeson: {stem} {mode_abbr}" if multi_program else f"{stem} {mode_abbr}"
+        else:
+            label = f"{program}: {short_case}" if multi_program else short_case
+    elif multi_program:
+        label = f"{program}: {short_case}"
+    else:
+        label = short_case
+    return label.replace('"', "'").replace("[", "(").replace("]", ")")
+
+
+def case_status(program, case_data):
+    """Return `(ok, markdown_label)` for a case's output parity and exit status."""
+    same = bool(case_data.get("same_output"))
+    expect_zero = bool(PROGRAMS.get(program, {}).get("expect_zero_exit"))
+    exit_code = case_data.get("exit_code", 0)
+    bad_exit = False
+    if expect_zero:
+        if isinstance(exit_code, list):
+            bad_exit = any(c != 0 for c in exit_code)
+        else:
+            bad_exit = exit_code != 0
+    if same and not bad_exit:
+        return (True, "✅ exact hash match" if program == "ghc-compiler" else "✅ exact match")
+    if bad_exit:
+        return (False, "❌ **exit!=0**")
+    return (False, "❌ **differs**")
+
+
+def _ghc_timings_note(program, bt_g):
+    """Return `(heading, note)` clarifying the scope of GHC `-ddump-timings`."""
+    spec = PROGRAMS.get(program, {})
+    pkg_name = spec.get("pkg_name") or program
+    mod_count = bt_g.get("module_count")
+    mod_suffix = f", {mod_count} module{'s' if mod_count != 1 else ''}" if mod_count else ""
+    if program == "ghc-compiler":
+        heading = f"**GHC local target driver passes only (`{pkg_name}`{mod_suffix}, `-ddump-timings`)**"
+        note = (
+            f"> **Note:** `-ddump-timings` only instruments the local target driver package (`{pkg_name}`) "
+            "so cached store dependencies are never invalidated. `GHC build (s)` above measures full "
+            "`cabal build` wall time, including building `ghc-lib` (821 modules) whenever it is not cached "
+            "in the store — so `Total GHC CPU` below reflects only the small driver package, not `ghc-lib`."
+        )
+        return heading, note
+
+    dep_hint = {
+        "ghc": " (such as `ghc-lib-parser`)",
+        "aeson": " (such as `aeson`)",
+    }.get(program, "")
+    heading = f"**GHC local target package top passes (`{pkg_name}`{mod_suffix}, `-ddump-timings`)**"
+    note = (
+        f"> **Note:** `-ddump-timings` only instruments the local target package (`{pkg_name}`) so store "
+        "dependencies stay cacheable. `GHC build (s)` above measures full `cabal build` wall time, "
+        f"including any uncached store dependencies{dep_hint} — so `Total GHC CPU` below covers only "
+        f"`{pkg_name}`, not store dependencies."
+    )
+    return heading, note
+
+
+def _render_xychart(title, labels, values):
+    """Render a Mermaid `xychart-beta` bar chart with a 1.0x GHC parity reference line."""
+    if len(labels) < 2 or len(labels) != len(values):
+        return []
+    y_max = max(max(values + [1.0]) * 1.15, 1.2)
+    safe_title = title.replace('"', "'")
+    return [
+        "",
+        "```mermaid",
+        "xychart-beta",
+        f'    title "{safe_title}"',
+        "    x-axis [" + ", ".join(f'"{lbl}"' for lbl in labels) + "]",
+        f'    y-axis "hsc / GHC ratio" 0 --> {y_max:.2f}',
+        "    bar [" + ", ".join(f"{v:.2f}" for v in values) + "]",
+        "    line [" + ", ".join("1.0" for _ in values) + "]",
+        "```",
+    ]
+
+
+def _geomean(values):
+    pos = [v for v in values if v is not None and v > 0]
+    return statistics.geometric_mean(pos) if pos else None
+
+
+def render_report(results):
+    """Render the Markdown summary (`report.md` / `$GITHUB_STEP_SUMMARY`) from `times.json` data."""
+    opt = results.get("opt", 1)
+    hsc_builder = results.get("hsc_builder") or "cabal"
+    programs = results.get("programs") or {}
+    prog_names = list(programs.keys())
+    is_ghc_compiler_only = prog_names == ["ghc-compiler"]
+    multi_program = len(prog_names) > 1
+
+    # Collect per-case runtime rows across all programs.
+    runtime_rows = []
+    for name, prog in programs.items():
+        for case, cdata in (prog.get("cases") or {}).items():
+            g_min = float(cdata.get("ghc_min_ms", 0.0))
+            h_min = float(cdata.get("hsc_min_ms", 0.0))
+            g_med = float(cdata.get("ghc_median_ms", 0.0))
+            h_med = float(cdata.get("hsc_median_ms", 0.0))
+            r_min = (h_min / g_min) if g_min > 0 else None
+            r_med = (h_med / g_med) if g_med > 0 else None
+            ok, parity_cell = case_status(name, cdata)
+            short_case, workload = describe_case(name, case)
+            runtime_rows.append({
+                "program": name,
+                "case": case,
+                "short_case": short_case,
+                "workload": workload,
+                "g_min": g_min,
+                "h_min": h_min,
+                "r_min": r_min,
+                "g_med": g_med,
+                "h_med": h_med,
+                "r_med": r_med,
+                "ok": ok,
+                "parity_cell": parity_cell,
+            })
+
+    total_cases = len(runtime_rows)
+    ok_cases = sum(1 for r in runtime_rows if r["ok"])
+    geo_min = _geomean([r["r_min"] for r in runtime_rows])
+    geo_med = _geomean([r["r_med"] for r in runtime_rows])
+
+    lines = []
+
+    # ── Top-level At-a-Glance Summary ─────────────────────────────────────────
+    if is_ghc_compiler_only:
+        gc_prog = programs["ghc-compiler"]
+        b = gc_prog.get("build_seconds") or {"ghc": 0.0, "hsc": 0.0}
+        bt_h = (gc_prog.get("build_timing") or {}).get("hsc") or {}
+        ghc_s, hsc_s = float(b.get("ghc", 0.0)), float(b.get("hsc", 0.0))
+        build_ratio = (hsc_s / ghc_s) if ghc_s > 0 else None
+        link_s = float(bt_h.get("final_total_ms", 0.0)) / 1000.0
+
+        case_snippets = []
+        for r in runtime_rows:
+            lbl = "Core `-O1`" if r["short_case"] == "core" else (
+                "x86_64 NCG asm" if r["short_case"] == "asm" else f"`{r['short_case']}`"
+            )
+            val = f"**{r['r_med']:.2f}x**" if r["r_med"] is not None else "-"
+            case_snippets.append(f"{lbl}: {val}")
+        parity_badge = (
+            f"✅ {ok_cases}/{total_cases} exact hash match"
+            if ok_cases == total_cases and total_cases > 0
+            else f"❌ {ok_cases}/{total_cases} exact"
+        )
+        rt_details = " · ".join(case_snippets + [f"Parity: {parity_badge}"])
+        if geo_med is not None:
+            if abs(geo_med - 1.0) < 0.005:
+                rt_plain = "`hsc`-built GHC runs at parity with GHC-built GHC"
+            elif geo_med < 1.0:
+                rt_plain = f"`hsc`-built GHC is **{1.0 / geo_med:.2f}x faster** than GHC-built GHC"
+            else:
+                rt_plain = f"`hsc`-built GHC takes **{geo_med:.2f}x** as long as GHC-built GHC"
+            rt_details = f"{rt_plain} ({rt_details})"
+        build_details = (
+            f"`hsc`: **{format_duration(hsc_s)}** (`hsc link`: {link_s:.1f}s) "
+            f"vs GHC: **{format_duration(ghc_s)}**"
+        )
+
+        lines += [
+            f"## Full GHC 9.12.2 Compiler Benchmark (`hsc`-compiled GHC vs GHC-compiled GHC, -O{opt})",
+            "",
+            f"> **At a Glance** — Full 821-module GHC 9.12.2 (`ghc-lib == 9.12.2.20250421`), `hsc` built via `{hsc_builder}`",
+            "",
+            "| Metric | What It Measures | hsc / GHC | Details |",
+            "|---|---|---|---|",
+            f"| **1. Runtime Speed** | `hsc`-compiled GHC vs GHC-compiled GHC running on `bench/progs/*.hs` | {format_ratio_vs_ghc(geo_med)} | {rt_details} |",
+            f"| **2. Build Time** | `hsc` vs GHC compiling GHC (`ghc-lib`, 821 modules) | {format_ratio_vs_ghc(build_ratio)} | {build_details} |",
+        ]
+    else:
+        prog_list = ", ".join(f"`{p}`" for p in prog_names) if prog_names else "(none)"
+        total_ghc_s = sum(float((p.get("build_seconds") or {}).get("ghc", 0.0)) for p in programs.values())
+        total_hsc_s = sum(float((p.get("build_seconds") or {}).get("hsc", 0.0)) for p in programs.values())
+        total_build_ratio = (total_hsc_s / total_ghc_s) if total_ghc_s > 0 else None
+        parity_badge = (
+            f"✅ {ok_cases}/{total_cases} exact match"
+            if ok_cases == total_cases and total_cases > 0
+            else f"❌ {ok_cases}/{total_cases} exact"
+        )
+        prog_word = "program" if len(prog_names) == 1 else "programs"
+        case_word = "case" if total_cases == 1 else "cases"
+
+        lines += [
+            f"## Real-World Programs Benchmark (`hsc` vs GHC, -O{opt})",
+            "",
+            f"> **At a Glance** — Programs: {prog_list} · `hsc` built via `{hsc_builder}`",
+            "",
+            "| Metric | hsc / GHC | Details |",
+            "|---|---|---|",
+            f"| **1. Runtime Speed** (geomean median) | {format_ratio_vs_ghc(geo_med)} | {total_cases} {case_word} across {len(prog_names)} {prog_word} · Parity: {parity_badge} |",
+            f"| **2. Build Time** (total wall) | {format_ratio_vs_ghc(total_build_ratio)} | `hsc`: **{format_duration(total_hsc_s)}** vs GHC: **{format_duration(total_ghc_s)}** |",
+        ]
+        if "ghc-compiler" in programs:
+            gc_rows = [r for r in runtime_rows if r["program"] == "ghc-compiler"]
+            gc_geo_med = _geomean([r["r_med"] for r in gc_rows])
+            gc_b = programs["ghc-compiler"].get("build_seconds") or {"ghc": 0.0, "hsc": 0.0}
+            gc_ghc_s, gc_hsc_s = float(gc_b.get("ghc", 0.0)), float(gc_b.get("hsc", 0.0))
+            gc_build_ratio = (gc_hsc_s / gc_ghc_s) if gc_ghc_s > 0 else None
+            lines.append(
+                f"| **GHC Compiler (`ghc-compiler`)** | Runtime: {format_ratio_vs_ghc(gc_geo_med)} · Build: {format_ratio_vs_ghc(gc_build_ratio)} | "
+                f"`hsc`-compiled GHC runtime vs GHC-compiled GHC; `ghc-lib` build: **{format_duration(gc_hsc_s)}** vs **{format_duration(gc_ghc_s)}** |"
+            )
+
+    # ── Section 1: Runtime Speed ──────────────────────────────────────────────
+    lines.append("")
+    if is_ghc_compiler_only:
+        lines += [
+            f"### 1. Runtime Speed: `hsc`-compiled GHC vs GHC-compiled GHC (-O{opt})",
+            "",
+            "Both binaries are GHC 9.12.2 (`ghc-lib`) executing the compiler pipeline on `bench/progs/*.hs`. "
+            "Lower is faster (`< 1.00x` means `hsc`-compiled GHC runs faster than GHC-compiled GHC).",
+            "",
+            "| Case | Workload | GHC-built med (ms) | hsc-built med (ms) | Speed vs GHC (med) | GHC-built min (ms) | hsc-built min (ms) | min hsc/GHC | Output Parity |",
+            "|---|---|---:|---:|---|---:|---:|---:|---|",
+        ]
+        for r in runtime_rows:
+            min_ratio_str = f"{r['r_min']:.3f}x" if r["r_min"] is not None else "-"
+            lines.append(
+                f"| `{r['short_case']}` | {r['workload']} | {r['g_med']:.1f} | {r['h_med']:.1f} | "
+                f"{format_ratio_vs_ghc(r['r_med'])} | {r['g_min']:.1f} | {r['h_min']:.1f} | "
+                f"{min_ratio_str} | {r['parity_cell']} |"
+            )
+        if runtime_rows:
+            geo_min_str = f"**{geo_min:.3f}x**" if geo_min is not None else "-"
+            parity_tot = f"✅ {ok_cases}/{total_cases} exact" if ok_cases == total_cases else f"❌ {ok_cases}/{total_cases} exact"
+            lines.append(
+                f"| **geomean** | | | | {format_ratio_vs_ghc(geo_med)} | | | {geo_min_str} | {parity_tot} |"
+            )
+
+        chart_labels = [short_chart_label("ghc-compiler", r["case"], False) for r in runtime_rows if r["r_med"] is not None]
+        chart_values = [r["r_med"] for r in runtime_rows if r["r_med"] is not None]
+        gc_b = programs["ghc-compiler"].get("build_seconds") or {"ghc": 0.0, "hsc": 0.0}
+        if float(gc_b.get("ghc", 0.0)) > 0:
+            chart_labels.append("Build: ghc-lib")
+            chart_values.append(float(gc_b.get("hsc", 0.0)) / float(gc_b["ghc"]))
+        lines += _render_xychart(
+            f"GHC 9.12.2 (-O{opt}): hsc / GHC ratio (lower is faster, line = 1.0x parity)",
+            chart_labels,
+            chart_values,
+        )
+    else:
+        lines += [
+            f"### 1. Runtime Speed (`hsc`-compiled vs GHC-compiled binaries, -O{opt})",
+            "",
+            "Lower is faster (`< 1.00x` means the `hsc`-compiled binary runs faster than the GHC-compiled binary).",
+            "",
+            "| Program | Workload | GHC med (ms) | hsc med (ms) | Speed vs GHC (med) | GHC min (ms) | hsc min (ms) | min hsc/GHC | Output Parity |",
+            "|---|---|---:|---:|---|---:|---:|---:|---|",
+        ]
+        for r in runtime_rows:
+            min_ratio_str = f"{r['r_min']:.3f}x" if r["r_min"] is not None else "-"
+            lines.append(
+                f"| {r['program']} | {r['workload']} | {r['g_med']:.1f} | {r['h_med']:.1f} | "
+                f"{format_ratio_vs_ghc(r['r_med'])} | {r['g_min']:.1f} | {r['h_min']:.1f} | "
+                f"{min_ratio_str} | {r['parity_cell']} |"
+            )
+        if runtime_rows:
+            geo_min_str = f"**{geo_min:.3f}x**" if geo_min is not None else "-"
+            parity_tot = f"✅ {ok_cases}/{total_cases} exact" if ok_cases == total_cases else f"❌ {ok_cases}/{total_cases} exact"
+            lines.append(
+                f"| **geomean** | | | | {format_ratio_vs_ghc(geo_med)} | | | {geo_min_str} | {parity_tot} |"
+            )
+
+        chart_labels = [
+            short_chart_label(r["program"], r["case"], multi_program)
+            for r in runtime_rows if r["r_med"] is not None
+        ]
+        chart_values = [r["r_med"] for r in runtime_rows if r["r_med"] is not None]
+        lines += _render_xychart(
+            f"Runtime speed (-O{opt}): hsc / GHC median ratio (lower is faster, line = 1.0x parity)",
+            chart_labels,
+            chart_values,
+        )
+
+    # ── Section 2: Compile / Build Times & Phase Breakdown ───────────────────
+    compile_heading = (
+        f"### 2. Compiling GHC (`ghc-lib`, 821 modules) — Build Time (`hsc` vs GHC, -O{opt})"
+        if is_ghc_compiler_only
+        else f"### 2. Compile Times (`hsc` vs GHC, -O{opt})"
+    )
+    lines += [
+        "",
+        compile_heading,
+        "",
+        "Dependencies come from the store when cached; the target executable is always rebuilt for both compilers. "
+        "The 4 `hsc` phase columns break down the final executable whole-program link/optimise invocation (`hsc link`).",
+        "",
+        "| Program | GHC build (s) | hsc build (s) | hsc / GHC | hsc link (s) | Front-end (s) | Optimise (s) | Codegen (s) | Link/Other (s) | native-cache |",
+        "|---|---:|---:|---|---:|---:|---:|---:|---:|---|",
+    ]
+    sum_ghc_s = 0.0
+    sum_hsc_s = 0.0
+    sum_link_s = 0.0
+    sum_buckets = {k: 0.0 for k in timing_parse.BUCKETS}
+    for name, prog in programs.items():
+        b = prog.get("build_seconds") or {"ghc": 0.0, "hsc": 0.0}
+        bt_h = (prog.get("build_timing") or {}).get("hsc") or {}
+        hb = bt_h.get("buckets_ms") or {k: 0.0 for k in timing_parse.BUCKETS}
+        ghc_s = float(b.get("ghc", 0.0))
+        hsc_s = float(b.get("hsc", 0.0))
+        link_s = float(bt_h.get("final_total_ms", 0.0)) / 1000.0
+        sum_ghc_s += ghc_s
+        sum_hsc_s += hsc_s
+        sum_link_s += link_s
+        for k in timing_parse.BUCKETS:
+            sum_buckets[k] += float(hb.get(k, 0.0)) / 1000.0
+        nc = bt_h.get("final_native_cache")
+        nc_str = f"{nc['hits']}/{nc['units']} hits" if nc else "-"
+        ratio = (hsc_s / ghc_s) if ghc_s > 0 else None
+        lines.append(
+            f"| {name} | {ghc_s:.1f} | {hsc_s:.1f} | {format_ratio_vs_ghc(ratio)} | {link_s:.1f} | "
+            f"{hb.get('front_end', 0.0) / 1000:.1f} | {hb.get('optimise', 0.0) / 1000:.1f} | "
+            f"{hb.get('codegen', 0.0) / 1000:.1f} | {hb.get('link_other', 0.0) / 1000:.1f} | {nc_str} |"
+        )
+    if multi_program:
+        tot_ratio = (sum_hsc_s / sum_ghc_s) if sum_ghc_s > 0 else None
+        lines.append(
+            f"| **total** | **{sum_ghc_s:.1f}** | **{sum_hsc_s:.1f}** | {format_ratio_vs_ghc(tot_ratio)} | "
+            f"**{sum_link_s:.1f}** | **{sum_buckets['front_end']:.1f}** | **{sum_buckets['optimise']:.1f}** | "
+            f"**{sum_buckets['codegen']:.1f}** | **{sum_buckets['link_other']:.1f}** | |"
+        )
+
+    # ── Detailed Collapsible Phase Tables ────────────────────────────────────
+    for name, prog in programs.items():
+        bt_h = (prog.get("build_timing") or {}).get("hsc") or {}
+        bt_g = (prog.get("build_timing") or {}).get("ghc") or {}
+        final_phases = bt_h.get("final_phases_ms") or {}
+        if final_phases or bt_g.get("phases_ms"):
+            lines += [
+                "",
+                f"<details><summary>Detailed compile phases: {name}</summary>",
+                "",
+            ]
+            if final_phases:
+                lines.append("**hsc final executable link/optimise phases (`HSC_TIME=1`)**")
+                lines.append("")
+                lines += timing_parse.format_hsc_phase_table(final_phases, bt_h.get("final_native_cache"))
+                lines.append("")
+            if bt_g.get("phases_ms"):
+                ghc_heading, ghc_note = _ghc_timings_note(name, bt_g)
+                lines.append(ghc_heading)
+                lines.append("")
+                lines.append(ghc_note)
+                lines.append("")
+                lines += timing_parse.format_ghc_top_passes(bt_g, top_n=10)
+                lines.append("")
+            lines.append("</details>")
+
+    return "\n".join(lines) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--hsc", required=True)
@@ -999,7 +1453,6 @@ def main():
     ghc_libdir = subprocess.check_output([ghc_bin, "--print-libdir"], text=True).strip()
 
     results = {"opt": a.opt, "hsc_builder": "church" if church else "cabal", "programs": {}}
-    rows = []
     failed = False
     for name in a.program or list(PROGRAMS):
         spec = PROGRAMS[name]
@@ -1063,88 +1516,12 @@ def main():
                 "ghc_median_ms": g_med * 1000,
                 "hsc_median_ms": h_med * 1000,
             }
-            status = "same" if (same and not bad_exit) else ("**exit!=0**" if bad_exit else "**differs**")
-            rows.append((
-                name,
-                case,
-                g_min * 1000,
-                h_min * 1000,
-                h_min / g_min,
-                g_med * 1000,
-                h_med * 1000,
-                h_med / g_med,
-                status,
-            ))
         results["programs"][name] = prog
 
     with open(os.path.join(work, "times.json"), "w") as f:
         json.dump(results, f, indent=1)
 
-    builder_note = " (hsc built via church)" if church else ""
-    lines = [
-        f"### Real-world programs (hsc against GHC, -O{a.opt}){builder_note}",
-        "",
-        "| Program | Input | GHC min ms | hsc min ms | min hsc/GHC | GHC med ms | hsc med ms | med hsc/GHC | Output |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---|",
-    ]
-    for name, case, g_min, h_min, r_min, g_med, h_med, r_med, status in rows:
-        lines.append(
-            f"| {name} | {case} | {g_min:.1f} | {h_min:.1f} | {r_min:.3f} | "
-            f"{g_med:.1f} | {h_med:.1f} | {r_med:.3f} | {status} |"
-        )
-    if rows:
-        geo_min = statistics.geometric_mean([r[4] for r in rows])
-        geo_med = statistics.geometric_mean([r[7] for r in rows])
-        lines.append(f"| **geomean** | | | | **{geo_min:.3f}** | | | **{geo_med:.3f}** | |")
-
-    # Compile-time summary & phase breakdown comparing hsc vs GHC.
-    lines += [
-        "",
-        f"### Compile times (hsc against GHC, -O{a.opt}){builder_note}",
-        "",
-        "Dependencies come from the store when cached; the target executable is rebuilt for both compilers. "
-        "The 4 hsc phase columns break down the final executable whole-program link/optimise invocation (`hsc link`).",
-        "",
-        "| Program | GHC build (s) | hsc build (s) | hsc/GHC | hsc link (s) | Front-end (s) | Optimise (s) | Codegen (s) | Link/Other (s) | native-cache |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
-    ]
-    for name, prog in results["programs"].items():
-        b = prog["build_seconds"]
-        bt_h = prog["build_timing"]["hsc"]
-        hb = bt_h["buckets_ms"]
-        link_s = bt_h.get("final_total_ms", 0.0) / 1000.0
-        nc = bt_h.get("final_native_cache")
-        nc_str = f"{nc['hits']}/{nc['units']} hits" if nc else "-"
-        ratio = f"{b['hsc'] / b['ghc']:.2f}x" if b["ghc"] > 0 else "-"
-        lines.append(
-            f"| {name} | {b['ghc']:.1f} | {b['hsc']:.1f} | {ratio} | {link_s:.1f} | "
-            f"{hb['front_end'] / 1000:.1f} | {hb['optimise'] / 1000:.1f} | "
-            f"{hb['codegen'] / 1000:.1f} | {hb['link_other'] / 1000:.1f} | {nc_str} |"
-        )
-
-    for name, prog in results["programs"].items():
-        bt_h = prog["build_timing"]["hsc"]
-        bt_g = prog["build_timing"]["ghc"]
-        final_phases = bt_h.get("final_phases_ms") or {}
-        if final_phases or bt_g.get("phases_ms"):
-            lines += [
-                "",
-                f"<details><summary>Detailed compile phases: {name}</summary>",
-                "",
-            ]
-            if final_phases:
-                lines.append("**hsc final executable link/optimise phases (`HSC_TIME=1`)**")
-                lines.append("")
-                lines += timing_parse.format_hsc_phase_table(final_phases, bt_h.get("final_native_cache"))
-                lines.append("")
-            if bt_g.get("phases_ms"):
-                lines.append("**GHC target package top passes (`-ddump-timings`)**")
-                lines.append("")
-                lines += timing_parse.format_ghc_top_passes(bt_g, top_n=10)
-                lines.append("")
-            lines.append("</details>")
-
-    report = "\n".join(lines) + "\n"
+    report = render_report(results)
     with open(os.path.join(work, "report.md"), "w") as f:
         f.write(report)
     if a.summary:
