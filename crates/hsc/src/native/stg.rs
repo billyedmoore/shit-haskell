@@ -145,7 +145,8 @@ const RAW_FREE_TMP: u32 = 1 << 28;
 pub const RAW_RESULT_PRIMS: &[&str] = &[
     "+#", "-#", "*#", "andI#", "orI#", "xorI#", "negateInt#", "notI#", "quotInt#", "remInt#",
     "uncheckedIShiftL#", "uncheckedIShiftRA#", "uncheckedIShiftRL#", "==#", "/=#", "<#", "<=#",
-    ">#", ">=#", "plusWord#", "minusWord#", "timesWord#", "and#", "or#", "xor#", "eqWord#",
+    ">#", ">=#", "plusWord#", "minusWord#", "timesWord#", "quotWord#", "remWord#",
+    "mulIntMayOflo#", "and#", "or#", "xor#", "eqWord#",
     "neWord#", "ltWord#", "leWord#", "gtWord#", "geWord#", "uncheckedShiftL#",
     "uncheckedShiftRL#", "not#",
     "clz#", "clz64#", "clz8#", "clz16#", "clz32#",
@@ -1112,7 +1113,7 @@ pub fn raw_prim_result_kind(p: &str) -> Option<u8> {
 
 /// Primitives in `RAW_RESULT_PRIMS` that cannot trap (excludes integer division/remainder by zero).
 fn total_raw_prim(p: &str) -> bool {
-    RAW_RESULT_PRIMS.contains(&p) && !matches!(p, "quotInt#" | "remInt#")
+    RAW_RESULT_PRIMS.contains(&p) && !matches!(p, "quotInt#" | "remInt#" | "quotWord#" | "remWord#")
 }
 
 /// Whether `e` is guaranteed to evaluate to WHNF without diverging or throwing an exception,

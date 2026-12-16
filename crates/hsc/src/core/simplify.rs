@@ -47,8 +47,8 @@ const O1: Tuning = Tuning {
     rounds: 8,
     inline_budget: 64,
     spec_size: 115,
-    spec_per_fn: 8,
-    spec_total: 96,
+    spec_per_fn: 12,
+    spec_total: 320,
     push_size: 30,
     push_call_size: 90,
 };
@@ -59,8 +59,8 @@ const O2: Tuning = Tuning {
     rounds: 12,
     inline_budget: 128,
     spec_size: 160,
-    spec_per_fn: 12,
-    spec_total: 192,
+    spec_per_fn: 16,
+    spec_total: 640,
     push_size: 45,
     push_call_size: 135,
 };
@@ -1621,7 +1621,7 @@ fn returns_function(mut e: &Core) -> bool {
     }
 }
 
-const MAX_NEW_EVIDENCE: usize = 128;
+const MAX_NEW_EVIDENCE: usize = 384;
 
 struct DictCopies {
     by_evidence: HashMap<(String, Vec<String>), String>,
@@ -1854,7 +1854,7 @@ fn specialise_dict_args(
     const DIRECT_CONTEXTS: usize = 8;
     const COPY_CONTEXTS: usize = 4;
     const SMALL_TEMPLATE: usize = 500;
-    let round_budget = (total / 8).min(500_000).max(MIN_SIZE);
+    let round_budget = (total / 8).min(800_000).max(MIN_SIZE);
     let budget = round_budget.min(*remaining);
     let max_fn = (round_budget / 16).max(MIN_SIZE);
     let max_group = (round_budget / 4).max(MIN_SIZE);
@@ -5589,20 +5589,52 @@ fn strip_magic_noinline(c: &mut Core) {
     }
 }
 
-/// CorePrep-style expansion of `GHC.Magic.runRW#` and `GHC.Magic.lazy`, matching GHC's
-/// `CoreToStg.Prep` once all outward floating has completed.
+/// CorePrep-style expansion of `GHC.Magic.runRW#`, `GHC.Magic.lazy`, and `keepAlive#`, matching
+/// GHC's `CoreToStg.Prep` once all outward floating has completed.
 fn inline_magic_coreprep(binds: &mut [TopBind]) -> HashSet<String> {
     let real_world = if binds.iter().any(|b| b.name == PRIM_REAL_WORLD) {
         Core::Var(PRIM_REAL_WORLD.to_string())
     } else {
         Core::Prim("realWorld#".to_string(), Vec::new())
     };
-    fn rewrite(c: &mut Core, real_world: &Core) -> bool {
+    fn expand_keep_alive(x: Core, s: Core, f: Core, real_world: &Core, fresh: &mut u64) -> Core {
+        let n = *fresh;
+        *fresh += 1;
+        let res = format!("ka~{n}");
+        let tok = format!("kt~{n}");
+        let call = Core::App(Box::new(f), Box::new(s));
+        if matches!(&x, Core::Var(_)) {
+            Core::Case(
+                Box::new(call),
+                res.clone(),
+                vec![Alt::Default(Core::Case(
+                    Box::new(Core::Prim("touch#".to_string(), vec![x, real_world.clone()])),
+                    tok,
+                    vec![Alt::Default(Core::Var(res))],
+                ))],
+            )
+        } else {
+            let kx = format!("kx~{n}");
+            Core::Let(
+                vec![(kx.clone(), x)],
+                Box::new(Core::Case(
+                    Box::new(call),
+                    res.clone(),
+                    vec![Alt::Default(Core::Case(
+                        Box::new(Core::Prim("touch#".to_string(), vec![Core::Var(kx), real_world.clone()])),
+                        tok,
+                        vec![Alt::Default(Core::Var(res))],
+                    ))],
+                )),
+            )
+        }
+    }
+    fn rewrite(c: &mut Core, real_world: &Core, fresh: &mut u64) -> bool {
         match c {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => false,
             Core::App(f, a) => {
-                let mut hit = rewrite(f, real_world);
-                hit |= rewrite(a, real_world);
+                let mut hit = rewrite(f, real_world, fresh);
+                hit |= rewrite(a, real_world, fresh);
                 if matches!(&**f, Core::Var(v) if v == MAGIC_RUN_RW) {
                     *c = Core::App(Box::new(take(a)), Box::new(real_world.clone()));
                     return true;
@@ -5611,37 +5643,68 @@ fn inline_magic_coreprep(binds: &mut [TopBind]) -> HashSet<String> {
                     *c = take(a);
                     return true;
                 }
-                hit
-            }
-            Core::Lam(_, b) => rewrite(b, real_world),
-            Core::Let(bs, body) => {
-                let mut hit = false;
-                for (_, r) in bs.iter_mut() {
-                    hit |= rewrite(r, real_world);
-                }
-                hit |= rewrite(body, real_world);
-                hit
-            }
-            Core::Case(s, _, alts) => {
-                let mut hit = rewrite(s, real_world);
-                for a in alts {
-                    match a {
-                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
-                            hit |= rewrite(b, real_world);
+                if let Core::App(f2, s) = &mut **f {
+                    if let Core::App(f1, x) = &mut **f2 {
+                        if matches!(&**f1, Core::Var(v) if v == "GHC.Prim.keepAlive#") {
+                            let xv = take(x);
+                            let sv = take(s);
+                            let fv = take(a);
+                            *c = expand_keep_alive(xv, sv, fv, real_world, fresh);
+                            return true;
                         }
                     }
                 }
                 hit
             }
-            Core::Con(_, args) | Core::Prim(_, args) => {
+            Core::Lam(_, b) => rewrite(b, real_world, fresh),
+            Core::Let(bs, body) => {
+                let mut hit = false;
+                for (_, r) in bs.iter_mut() {
+                    hit |= rewrite(r, real_world, fresh);
+                }
+                hit |= rewrite(body, real_world, fresh);
+                hit
+            }
+            Core::Case(s, _, alts) => {
+                let mut hit = rewrite(s, real_world, fresh);
+                for a in alts {
+                    match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                            hit |= rewrite(b, real_world, fresh);
+                        }
+                    }
+                }
+                hit
+            }
+            Core::Con(_, args) => {
                 let mut hit = false;
                 for a in args {
-                    hit |= rewrite(a, real_world);
+                    hit |= rewrite(a, real_world, fresh);
+                }
+                hit
+            }
+            Core::Prim(p, args) => {
+                let mut hit = false;
+                for a in args.iter_mut() {
+                    hit |= rewrite(a, real_world, fresh);
+                }
+                if p == "runRW#" && args.len() == 1 {
+                    let a = take(&mut args[0]);
+                    *c = Core::App(Box::new(a), Box::new(real_world.clone()));
+                    return true;
+                }
+                if p == "keepAlive#" && args.len() == 3 {
+                    let x = take(&mut args[0]);
+                    let s = take(&mut args[1]);
+                    let f = take(&mut args[2]);
+                    *c = expand_keep_alive(x, s, f, real_world, fresh);
+                    return true;
                 }
                 hit
             }
         }
     }
+    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
     let mut changed = HashSet::default();
     for b in binds.iter_mut() {
         if is_rule_binding(&b.name)
@@ -5651,10 +5714,11 @@ fn inline_magic_coreprep(binds: &mut [TopBind]) -> HashSet<String> {
         {
             continue;
         }
-        if rewrite(&mut b.body, &real_world) {
+        if rewrite(&mut b.body, &real_world, &mut fresh) {
             changed.insert(b.name.clone());
         }
     }
+    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
     changed
 }
 

@@ -15,7 +15,10 @@ use crate::core::{Alt, Core, Lit, TopBind};
 use super::stg::{raw_prim_result_kind, NumericParams, NUM_CHAR, NUM_DOUBLE, NUM_INT};
 
 /// Maximum number of free variables captured by a lifted local function.
-const MAX_LIFT_FV: usize = 6;
+const MAX_LIFT_FV: usize = 14;
+
+/// Maximum total arity (`fvs.len() + params.len()`) of a lifted function to avoid huge frames.
+const MAX_LIFT_ARITY: usize = 20;
 
 /// Type-preserving identity primitives (excludes `unsafeCoerce`/`unsafeCoerce#`).
 const SAFE_IDENTITY_PRIMS: [&str; 4] = ["lazy", "oneShot", "inline", "noinline"];
@@ -144,8 +147,8 @@ impl<'a> Lifter<'a> {
                 }
             }
             Core::Let(binds, body) => {
-                // Iteratively peel off eligible local lambdas that do not depend on any other
-                // binding in the same `Let` group.
+                // Iteratively peel off eligible local lambdas (single bindings or mutually
+                // recursive closed groups) that do not depend on remaining siblings.
                 loop {
                     let mut lifted_idx = None;
                     for i in 0..binds.len() {
@@ -156,9 +159,12 @@ impl<'a> Lifter<'a> {
                     }
                     if let Some(i) = lifted_idx {
                         binds.remove(i);
-                    } else {
-                        break;
+                        continue;
                     }
+                    if binds.len() >= 2 && self.try_lift_group(binds, body, env) {
+                        continue;
+                    }
+                    break;
                 }
                 if binds.is_empty() {
                     let mut new_body = std::mem::replace(body.as_mut(), Core::Fail(String::new()));
@@ -215,7 +221,7 @@ impl<'a> Lifter<'a> {
 
         // Collect free local variables of `rhs` (excluding `name`, its params, and top-level globals).
         let fvs = free_locals(rhs, name, self.globals);
-        if fvs.len() > MAX_LIFT_FV {
+        if fvs.len() > MAX_LIFT_FV || fvs.len() + arity > MAX_LIFT_ARITY {
             return false;
         }
         // If non-recursive, only lift closed local functions (0 free vars): avoids introducing
@@ -301,6 +307,206 @@ impl<'a> Lifter<'a> {
         true
     }
 
+    /// Attempts to lift a closed mutually recursive subset of lambda bindings in `binds` to
+    /// top-level globals (sharing the union of their free variables). Returns `true` if a group
+    /// was lifted and removed from `binds`.
+    fn try_lift_group(
+        &mut self,
+        binds: &mut Vec<(String, Core)>,
+        body: &mut Core,
+        env: &HashMap<String, u8>,
+    ) -> bool {
+        let n = binds.len();
+        let mut in_group: Vec<bool> = binds.iter().map(|(_, r)| split_lambdas(r).0.len() > 0).collect();
+        // Iteratively exclude any binding that references a sibling outside the group.
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if !in_group[i] {
+                    continue;
+                }
+                for j in 0..n {
+                    if !in_group[j] && mentions(&binds[i].1, &binds[j].0) {
+                        in_group[i] = false;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let members: Vec<usize> = (0..n).filter(|&i| in_group[i]).collect();
+        if members.len() < 2 {
+            return false;
+        }
+        let arities: Vec<usize> = members.iter().map(|&i| split_lambdas(&binds[i].1).0.len()).collect();
+        let member_names: Vec<&str> = members.iter().map(|&i| binds[i].0.as_str()).collect();
+        let member_exprs: Vec<&Core> = members.iter().map(|&i| &binds[i].1).collect();
+        let fvs = free_locals_multi(&member_exprs, &member_names, self.globals);
+        if fvs.len() > MAX_LIFT_FV || arities.iter().any(|&a| fvs.len() + a > MAX_LIFT_ARITY) {
+            return false;
+        }
+        // Guard against any shadowing of any group member name or free variable.
+        let mut guard_set: HashSet<&str> = fvs.iter().map(String::as_str).collect();
+        for &mn in &member_names {
+            guard_set.insert(mn);
+        }
+        if binds_any(body, &guard_set) || binds.iter().any(|(_, r)| binds_any(r, &guard_set)) {
+            return false;
+        }
+        // Check internal and external call arities for every member.
+        let mut min_arities = vec![usize::MAX; members.len()];
+        let mut ext_counts = vec![0usize; members.len()];
+        let mut any_ext = false;
+        for (mi, &idx) in members.iter().enumerate() {
+            let name = &binds[idx].0;
+            let arity = arities[mi];
+            let mut int_min = usize::MAX;
+            let mut int_cnt = 0usize;
+            for &j in &members {
+                let (_, inner_j) = split_lambdas(&binds[j].1);
+                scan_call_arities(inner_j, name, &mut int_min, &mut int_cnt);
+            }
+            let mut ext_min = usize::MAX;
+            let mut ext_cnt = 0usize;
+            scan_call_arities(body, name, &mut ext_min, &mut ext_cnt);
+            for (k, (_, r)) in binds.iter().enumerate() {
+                if !in_group[k] {
+                    scan_call_arities(r, name, &mut ext_min, &mut ext_cnt);
+                }
+            }
+            if !fvs.is_empty() {
+                if int_cnt == 0 || int_min < arity {
+                    return false;
+                }
+                if ext_min < arity && ext_cnt > 1 {
+                    return false;
+                }
+            }
+            if ext_cnt > 0 {
+                any_ext = true;
+            }
+            ext_counts[mi] = ext_cnt;
+            min_arities[mi] = int_min.min(ext_min);
+        }
+        if !any_ext {
+            return false;
+        }
+        // Soundly infer numeric kinds for each member's parameters via greatest fixpoint grounded
+        // in external calls (members called only internally stay boxed unless refined safely).
+        let mut ext_env = env.clone();
+        for (bname, _) in binds.iter() {
+            ext_env.remove(bname);
+        }
+        let mut cand: Vec<Vec<u8>> = Vec::with_capacity(members.len());
+        for (mi, &idx) in members.iter().enumerate() {
+            let name = &binds[idx].0;
+            let arity = arities[mi];
+            let mut ext_kinds: Vec<Option<u8>> = vec![None; arity];
+            let mut saw_ext = false;
+            collect_call_arg_kinds(body, name, &ext_env, self.numeric, arity, &mut ext_kinds, &mut saw_ext);
+            for (k, (_, r)) in binds.iter().enumerate() {
+                if !in_group[k] {
+                    collect_call_arg_kinds(r, name, &ext_env, self.numeric, arity, &mut ext_kinds, &mut saw_ext);
+                }
+            }
+            cand.push(
+                (0..arity)
+                    .map(|j| if j < min_arities[mi] && saw_ext { ext_kinds[j].unwrap_or(0) } else { 0 })
+                    .collect(),
+            );
+        }
+        loop {
+            let mut changed = false;
+            for (caller_mi, &caller_idx) in members.iter().enumerate() {
+                let (cparams, cinner) = split_lambdas(&binds[caller_idx].1);
+                let mut body_env: HashMap<String, u8> = HashMap::default();
+                for fv in &fvs {
+                    if let Some(&k) = env.get(fv) {
+                        if k != 0 {
+                            body_env.insert(fv.clone(), k);
+                        }
+                    }
+                }
+                for (j, p) in cparams.iter().enumerate() {
+                    if cand[caller_mi][j] != 0 {
+                        body_env.insert((*p).to_string(), cand[caller_mi][j]);
+                    }
+                }
+                for (callee_mi, &callee_idx) in members.iter().enumerate() {
+                    let callee_name = &binds[callee_idx].0;
+                    let arity = arities[callee_mi];
+                    let mut int_kinds: Vec<Option<u8>> = vec![None; arity];
+                    let mut saw_int = false;
+                    collect_call_arg_kinds(cinner, callee_name, &body_env, self.numeric, arity, &mut int_kinds, &mut saw_int);
+                    if saw_int {
+                        for j in 0..arity {
+                            if cand[callee_mi][j] != 0 {
+                                if let Some(rk) = int_kinds[j] {
+                                    if rk != cand[callee_mi][j] {
+                                        cand[callee_mi][j] = 0;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Allocate fresh global names and record numeric params.
+        let mut rewrites: Vec<(String, String)> = Vec::with_capacity(members.len());
+        for (mi, &idx) in members.iter().enumerate() {
+            *self.next_id += 1;
+            let orig_name = binds[idx].0.clone();
+            let lifted_name = self.fresh_global_name(&orig_name);
+            self.globals.insert(lifted_name.clone());
+            let mut full_kinds: Vec<u8> = Vec::with_capacity(fvs.len() + arities[mi]);
+            for fv in &fvs {
+                full_kinds.push(env.get(fv).copied().unwrap_or(0));
+            }
+            full_kinds.extend_from_slice(&cand[mi]);
+            if full_kinds.iter().any(|&k| k != 0) {
+                self.numeric.params.insert(lifted_name.clone(), full_kinds);
+            }
+            rewrites.push((orig_name, lifted_name));
+        }
+        // Emit lifted top-level bindings with all group members rewritten.
+        for (mi, &idx) in members.iter().enumerate() {
+            let mut lifted_body = binds[idx].1.clone();
+            for (from, to) in &rewrites {
+                subst_lifted(&mut lifted_body, from, to, &fvs);
+            }
+            for fv in fvs.iter().rev() {
+                lifted_body = Core::Lam(fv.clone(), Box::new(lifted_body));
+            }
+            self.lifted.push(TopBind { name: rewrites[mi].1.clone(), body: lifted_body });
+        }
+        // Rewrite remaining siblings and body, then remove lifted members from `binds`.
+        for (k, (_, r)) in binds.iter_mut().enumerate() {
+            if !in_group[k] {
+                for (from, to) in &rewrites {
+                    subst_lifted(r, from, to, &fvs);
+                }
+            }
+        }
+        for (from, to) in &rewrites {
+            subst_lifted(body, from, to, &fvs);
+        }
+        let mut keep_idx = 0usize;
+        binds.retain(|_| {
+            let keep = !in_group[keep_idx];
+            keep_idx += 1;
+            keep
+        });
+        true
+    }
+
     fn fresh_global_name(&mut self, local_name: &str) -> String {
         let base = local_name.split('%').next().unwrap_or("lift");
         loop {
@@ -327,10 +533,14 @@ impl<'a> Lifter<'a> {
     ) -> (Vec<u8>, u8) {
         let arity = params.len();
         // Step 1: collect external call argument kinds (from `body` and sibling `binds`).
+        let mut ext_env = env.clone();
+        for (bname, _) in binds {
+            ext_env.remove(bname);
+        }
         let mut ext_kinds: Vec<Option<u8>> = vec![None; arity];
         let mut saw_ext = false;
         let mut collect_ext = |e: &Core| {
-            collect_call_arg_kinds(e, name, env, self.numeric, arity, &mut ext_kinds, &mut saw_ext);
+            collect_call_arg_kinds(e, name, &ext_env, self.numeric, arity, &mut ext_kinds, &mut saw_ext);
         };
         collect_ext(body);
         for (j, (_, r)) in binds.iter().enumerate() {
@@ -489,6 +699,11 @@ const JOIN_CHECK_FUEL: usize = 1 << 16;
 
 /// Free local variables of `e`, excluding `self_name` and `globals`, in deterministic order.
 fn free_locals(e: &Core, self_name: &str, globals: &HashSet<String>) -> Vec<String> {
+    free_locals_multi(&[e], &[self_name], globals)
+}
+
+/// Free local variables across `exprs`, excluding `excluded` and `globals`, in deterministic order.
+fn free_locals_multi(exprs: &[&Core], excluded: &[&str], globals: &HashSet<String>) -> Vec<String> {
     fn walk<'a>(
         e: &'a Core,
         bound: &mut HashSet<&'a str>,
@@ -562,10 +777,14 @@ fn free_locals(e: &Core, self_name: &str, globals: &HashSet<String>) -> Vec<Stri
         }
     }
     let mut bound = HashSet::default();
-    bound.insert(self_name);
+    for &ex in excluded {
+        bound.insert(ex);
+    }
     let mut seen = HashSet::default();
     let mut out = Vec::new();
-    walk(e, &mut bound, globals, &mut seen, &mut out);
+    for e in exprs {
+        walk(e, &mut bound, globals, &mut seen, &mut out);
+    }
     out
 }
 

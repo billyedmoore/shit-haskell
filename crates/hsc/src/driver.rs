@@ -3539,16 +3539,84 @@ pub fn function_valued(env: &crate::tc::env::Env) -> crate::fx::FxHashSet<String
 /// then the arguments of its arrows. A rank-N or otherwise qualified inner type says nothing.
 pub fn numeric_params(env: &crate::tc::env::Env) -> crate::native::stg::NumericParams {
     use crate::native::stg::{NUM_CHAR, NUM_DOUBLE, NUM_INT};
-    use crate::tc::types::{Ty, ARROW};
-    let kind = |t: &Ty| match t {
-        Ty::Con(c) => match c.as_str() {
-            "GHC.Types.Int" | "GHC.Prim.Int#" | "GHC.Types.Word" | "GHC.Prim.Word#" => NUM_INT,
-            "GHC.Types.Char" | "GHC.Prim.Char#" => NUM_CHAR,
-            "GHC.Types.Double" | "GHC.Prim.Double#" => NUM_DOUBLE,
+    use crate::tc::types::{subst_gen, Ty, ARROW};
+    fn expand_syn(env: &crate::tc::env::Env, t: &Ty) -> Option<Ty> {
+        let (head, args) = t.split_apps();
+        let Ty::Con(c) = head else { return None };
+        let syn = env.synonyms.get(c)?;
+        let n = syn.nparams as usize;
+        if args.len() < n {
+            return None;
+        }
+        let args: Vec<Ty> = args.into_iter().cloned().collect();
+        let mut e = subst_gen(&syn.rhs, &args[..n]);
+        for a in &args[n..] {
+            e = Ty::App(std::rc::Rc::new(e), std::rc::Rc::new(a.clone()));
+        }
+        Some(e)
+    }
+    fn unwrap_newtype(env: &crate::tc::env::Env, t: &Ty) -> Option<Ty> {
+        let (head, args) = t.split_apps();
+        let Ty::Con(c) = head else { return None };
+        let info = env.tycons.get(c)?;
+        let [con] = &info.cons[..] else { return None };
+        let dc = env.datacons.get(con)?;
+        if !dc.newtype || !dc.scheme.preds.is_empty() || args.len() != info.arity {
+            return None;
+        }
+        let (h, fa) = dc.scheme.ty.split_apps();
+        if !matches!(h, Ty::Con(a) if a == ARROW) || fa.len() != 2 {
+            return None;
+        }
+        let (rh, ra) = fa[1].split_apps();
+        if !matches!(rh, Ty::Con(r) if r == c) || ra.len() != args.len() {
+            return None;
+        }
+        let mut sub: Vec<Option<Ty>> = vec![None; dc.scheme.nvars as usize];
+        for (r, a) in ra.iter().zip(&args) {
+            let Ty::Gen(j) = r else { return None };
+            match sub.get_mut(*j as usize) {
+                Some(slot @ None) => *slot = Some((*a).clone()),
+                _ => return None,
+            }
+        }
+        let sub = sub.into_iter().collect::<Option<Vec<Ty>>>()?;
+        Some(subst_gen(fa[0], &sub))
+    }
+    fn kind(env: &crate::tc::env::Env, t: &Ty, depth: usize) -> u8 {
+        if depth == 0 {
+            return 0;
+        }
+        if let Some(e) = expand_syn(env, t) {
+            return kind(env, &e, depth - 1);
+        }
+        if let Some(u) = unwrap_newtype(env, t) {
+            return kind(env, &u, depth - 1);
+        }
+        match t {
+            Ty::Con(c) => match c.as_str() {
+                "GHC.Types.Int"
+                | "GHC.Prim.Int#"
+                | "GHC.Types.Word"
+                | "GHC.Prim.Word#"
+                | "GHC.Prim.Int8#"
+                | "GHC.Prim.Int16#"
+                | "GHC.Prim.Int32#"
+                | "GHC.Prim.Int64#"
+                | "GHC.Prim.Word8#"
+                | "GHC.Prim.Word16#"
+                | "GHC.Prim.Word32#"
+                | "GHC.Prim.Word64#" => NUM_INT,
+                "GHC.Types.Char" | "GHC.Prim.Char#" => NUM_CHAR,
+                "GHC.Types.Double"
+                | "GHC.Prim.Double#"
+                | "GHC.Types.Float"
+                | "GHC.Prim.Float#" => NUM_DOUBLE,
+                _ => 0,
+            },
             _ => 0,
-        },
-        _ => 0,
-    };
+        }
+    }
     fn is_mono_ty(t: &Ty) -> bool {
         match t {
             Ty::Con(_) => true,
@@ -3569,19 +3637,33 @@ pub fn numeric_params(env: &crate::tc::env::Env) -> crate::native::stg::NumericP
             out.monomorphic_ret.insert(name.clone());
         }
         let mut params = vec![0u8; scheme.preds.len()];
-        let mut t = &scheme.ty;
-        loop {
-            let (head, args) = t.split_apps();
-            match (head, &args[..]) {
-                (Ty::Con(c), [a, r]) if c == ARROW => {
-                    params.push(kind(a));
-                    t = r;
+        let mut cur = scheme.ty.clone();
+        for _ in 0..128 {
+            // Expand outer type synonyms so `type F = Int -> Int` exposes its arrow spine.
+            for _ in 0..16 {
+                match expand_syn(env, &cur) {
+                    Some(e) => cur = e,
+                    None => break,
                 }
-                _ => break,
+            }
+            let next = {
+                let (head, args) = cur.split_apps();
+                match (head, &args[..]) {
+                    (Ty::Con(c), [a, r]) if c == ARROW => {
+                        params.push(kind(env, a, 16));
+                        Some((*r).clone())
+                    }
+                    _ => None,
+                }
+            };
+            match next {
+                Some(r) => cur = r,
+                None => break,
             }
         }
-        if kind(t) != 0 && params.len() > scheme.preds.len() {
-            out.results.insert(name.clone(), (params.len(), kind(t)));
+        let ret_k = kind(env, &cur, 16);
+        if ret_k != 0 && params.len() > scheme.preds.len() {
+            out.results.insert(name.clone(), (params.len(), ret_k));
         }
         if params.iter().any(|k| *k != 0) {
             out.params.insert(name.clone(), params);
