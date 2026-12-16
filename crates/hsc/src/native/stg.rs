@@ -187,6 +187,9 @@ pub struct SClosure {
     pub ret_sum: Option<Vec<Vec<bool>>>,
     /// Whether the body (or nested closure captures) ever reads slot 0 (`Slot(0)` or `Free(_)`).
     pub uses_closure: bool,
+    /// Whether this local `arity == 0` thunk is provably entered at most once (non-updatable `THUNK_ONCE`).
+    /// Always `false` for functions (`arity > 0`), top-level CAFs, and recursive/escaping/shared thunks.
+    pub single_entry: bool,
     pub body: SExpr,
 }
 
@@ -6487,13 +6490,17 @@ impl Lowering {
             });
             SGlobal { name: b.name.clone(), closure, worker }
         };
-        let globals: Vec<SGlobal> = crate::pool::par_map_chunks(binds, 32, 64, |_, chunk| {
+        let mut globals: Vec<SGlobal> = crate::pool::par_map_chunks(binds, 32, 64, |_, chunk| {
             chunk.iter().map(|b| lower_one(b, &env)).collect::<Vec<SGlobal>>()
         })
         .into_iter()
         .flatten()
         .collect();
         step("lower_globals", &mut t0);
+        if std::env::var_os("HSC_NO_THUNK_ONCE").is_none() {
+            mark_single_entry_thunks(&mut globals);
+            step("single_entry_thunks", &mut t0);
+        }
         SProgram { globals, index, con_raw, con_tags }
     }
 }
@@ -6623,6 +6630,7 @@ impl LoweringCtx<'_> {
                     .collect()
             }),
             uses_closure,
+            single_entry: false,
             body,
         };
         compact_raw_slots(&mut closure);
@@ -6671,13 +6679,13 @@ impl LoweringCtx<'_> {
             return None;
         }
         // Capture from the enclosing body; raw slots are captured directly in the closure's
-        // trailing raw-capture words (up to the 127-word header limit; bit 31 is SELECTOR_BIT)
-        // so thunks and lambdas avoid boxing and unboxing them.
+        // trailing raw-capture words (up to the 63-word 6-bit header limit; bit 30 is
+        // THUNK_ONCE_BIT and bit 31 is SELECTOR_BIT) so thunks and lambdas avoid boxing/unboxing.
         let mut outer = self.resolve_at(depth - 1, name)?;
         if let Atom::Slot(r) = outer {
             if r & RAW != 0 {
                 let b = &mut self.bodies[depth];
-                if b.raw_captures.len() < 127
+                if b.raw_captures.len() < 63
                     && b.captures.len() + b.raw_captures.len() + 1 < (1 << 16)
                 {
                     let idx = b.raw_captures.len() as u32;
@@ -9928,6 +9936,834 @@ fn slit(l: &Lit) -> SLit {
     }
 }
 
+// ----- Single-entry (THUNK_ONCE) analysis ---------------------------------------------------
+
+/// Upper bound on how many times a thunk stored in a slot or free variable may be entered
+/// (or escape to an unknown consumer that could duplicate or share it).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ThunkUse {
+    Zero = 0,
+    Once = 1,
+    Many = 2,
+}
+
+impl ThunkUse {
+    #[inline]
+    fn add(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Zero, x) | (x, Self::Zero) => x,
+            _ => Self::Many,
+        }
+    }
+
+    #[inline]
+    fn max(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) { self } else { other }
+    }
+}
+
+const USE_FREE_TAG: u32 = 1 << 31;
+
+/// Compact usage map for a closure's slots and free variables.
+///
+/// - For `nslots <= 64 && nfrees <= 64` (the vast majority of closures), uses four `u64` words on
+///   the stack (`Zero = (0,0)`, `Once = (1,0)`, `Many = (1,1)` with invariant `many & !once == 0`),
+///   requiring zero heap allocations and 2-instruction `add`/`max`/`promote`.
+/// - For larger frames, stores only non-`Zero` entries sparsely in a `HashMap`, keeping traversal
+///   cost `O(E)` instead of `O(E * nslots)`.
+#[derive(Clone)]
+enum UseVecs {
+    Small {
+        s_once: u64,
+        s_many: u64,
+        f_once: u64,
+        f_many: u64,
+    },
+    Large(HashMap<u32, ThunkUse>),
+}
+
+impl UseVecs {
+    #[inline]
+    fn new(nslots: u32, nfrees: usize) -> Self {
+        if nslots <= 64 && nfrees <= 64 {
+            Self::Small { s_once: 0, s_many: 0, f_once: 0, f_many: 0 }
+        } else {
+            Self::Large(HashMap::default())
+        }
+    }
+
+    #[inline]
+    fn get_slot(&self, s: u32) -> ThunkUse {
+        match self {
+            Self::Small { s_once, s_many, .. } => {
+                if s >= 64 {
+                    return ThunkUse::Zero;
+                }
+                let bit = 1u64 << s;
+                if (*s_many & bit) != 0 {
+                    ThunkUse::Many
+                } else if (*s_once & bit) != 0 {
+                    ThunkUse::Once
+                } else {
+                    ThunkUse::Zero
+                }
+            }
+            Self::Large(m) => m.get(&s).copied().unwrap_or(ThunkUse::Zero),
+        }
+    }
+
+    #[inline]
+    fn get_free(&self, f: usize) -> ThunkUse {
+        match self {
+            Self::Small { f_once, f_many, .. } => {
+                if f >= 64 {
+                    return ThunkUse::Zero;
+                }
+                let bit = 1u64 << f;
+                if (*f_many & bit) != 0 {
+                    ThunkUse::Many
+                } else if (*f_once & bit) != 0 {
+                    ThunkUse::Once
+                } else {
+                    ThunkUse::Zero
+                }
+            }
+            Self::Large(m) => m.get(&(USE_FREE_TAG | (f as u32))).copied().unwrap_or(ThunkUse::Zero),
+        }
+    }
+
+    #[inline]
+    fn clear_slot(&mut self, s: u32) {
+        match self {
+            Self::Small { s_once, s_many, .. } => {
+                if s < 64 {
+                    let inv = !(1u64 << s);
+                    *s_once &= inv;
+                    *s_many &= inv;
+                }
+            }
+            Self::Large(m) => {
+                m.remove(&s);
+            }
+        }
+    }
+
+    #[inline]
+    fn add_atom(&mut self, a: &Atom, u: ThunkUse) {
+        if u == ThunkUse::Zero {
+            return;
+        }
+        match (self, a) {
+            (Self::Small { s_once, s_many, .. }, Atom::Slot(s)) => {
+                if *s < 64 {
+                    let bit = 1u64 << *s;
+                    if u == ThunkUse::Many || (*s_once & bit) != 0 {
+                        *s_many |= bit;
+                    }
+                    *s_once |= bit;
+                }
+            }
+            (Self::Small { f_once, f_many, .. }, Atom::Free(f)) => {
+                if *f < 64 {
+                    let bit = 1u64 << *f;
+                    if u == ThunkUse::Many || (*f_once & bit) != 0 {
+                        *f_many |= bit;
+                    }
+                    *f_once |= bit;
+                }
+            }
+            (Self::Large(m), Atom::Slot(s)) => {
+                m.entry(*s).and_modify(|e| *e = e.add(u)).or_insert(u);
+            }
+            (Self::Large(m), Atom::Free(f)) => {
+                m.entry(USE_FREE_TAG | *f).and_modify(|e| *e = e.add(u)).or_insert(u);
+            }
+            (_, Atom::Global(_) | Atom::Lit(_)) => {}
+        }
+    }
+
+    #[inline]
+    fn add_from(&mut self, other: &Self) {
+        match (self, other) {
+            (
+                Self::Small { s_once: so1, s_many: sm1, f_once: fo1, f_many: fm1 },
+                Self::Small { s_once: so2, s_many: sm2, f_once: fo2, f_many: fm2 },
+            ) => {
+                *sm1 |= *sm2 | (*so1 & *so2);
+                *so1 |= *so2;
+                *fm1 |= *fm2 | (*fo1 & *fo2);
+                *fo1 |= *fo2;
+            }
+            (Self::Large(a), Self::Large(b)) => {
+                for (&k, &v) in b {
+                    a.entry(k).and_modify(|e| *e = e.add(v)).or_insert(v);
+                }
+            }
+            _ => unreachable!("UseVecs variants always match within a closure"),
+        }
+    }
+
+    #[inline]
+    fn max_from(&mut self, other: &Self) {
+        match (self, other) {
+            (
+                Self::Small { s_once: so1, s_many: sm1, f_once: fo1, f_many: fm1 },
+                Self::Small { s_once: so2, s_many: sm2, f_once: fo2, f_many: fm2 },
+            ) => {
+                *so1 |= *so2;
+                *sm1 |= *sm2;
+                *fo1 |= *fo2;
+                *fm1 |= *fm2;
+            }
+            (Self::Large(a), Self::Large(b)) => {
+                for (&k, &v) in b {
+                    a.entry(k).and_modify(|e| *e = e.max(v)).or_insert(v);
+                }
+            }
+            _ => unreachable!("UseVecs variants always match within a closure"),
+        }
+    }
+
+    #[inline]
+    fn promote_nonzero_to_many(&mut self) {
+        match self {
+            Self::Small { s_once, s_many, f_once, f_many } => {
+                *s_many = *s_once;
+                *f_many = *f_once;
+            }
+            Self::Large(m) => {
+                for v in m.values_mut() {
+                    *v = ThunkUse::Many;
+                }
+            }
+        }
+    }
+}
+
+enum JoinUse {
+    Recursive,
+    NonRecursive {
+        param_uses: Vec<ThunkUse>,
+        env_uses: UseVecs,
+    },
+}
+
+/// Primitives that strictly force their operands at most once and return a fresh primitive/numeric
+/// result without ever storing or returning an unevaluated operand thunk.
+fn is_once_prim(p: &str) -> bool {
+    if is_ptr_eq_prim(p) {
+        return false;
+    }
+    if RAW_RESULT_PRIMS.contains(&p) || is_extra_raw_int_prim(p) || is_libm_prim(p) {
+        return true;
+    }
+    matches!(
+        p,
+        "integerAdd"
+            | "integerSub"
+            | "integerMul"
+            | "integerNegate"
+            | "integerAbs"
+            | "integerSignum"
+            | "integerEq"
+            | "integerNe"
+            | "integerLe"
+            | "integerLt"
+            | "integerGe"
+            | "integerGt"
+            | "integerCompare"
+            | "integerQuot"
+            | "integerRem"
+            | "integerDiv"
+            | "integerMod"
+            | "integerQuotRem"
+            | "integerDivMod"
+            | "integerAnd"
+            | "integerOr"
+            | "integerXor"
+            | "integerShiftL"
+            | "integerShiftR"
+            | "integerTestBit"
+            | "integerBit"
+            | "integerGcd"
+            | "integerEncodeDouble"
+            | "integerToWord"
+            | "integerToInt64"
+            | "integerToWord64"
+            | "integerToDouble"
+            | "intToInteger"
+            | "integerFromInt"
+            | "integerFromWord"
+            | "integerFromInt64"
+            | "integerFromWord64"
+            | "quotRemInt#"
+            | "quotRemWord#"
+            | "quotRemWord2#"
+            | "plusWord2#"
+            | "timesWord2#"
+            | "subWordC#"
+            | "addIntC#"
+            | "subIntC#"
+            | "decodeDouble_2Int#"
+            | "decodeDouble_Int64#"
+            | "decodeFloat_Int#"
+    )
+}
+
+/// Whether `e` contains `SExpr::Jump(target_id, _)` within the current closure body (without
+/// descending into nested closures, which cannot jump to outer join points).
+fn expr_jumps_to(e: &SExpr, target_id: u32) -> bool {
+    match e {
+        SExpr::Jump(id, _) => *id == target_id,
+        SExpr::Let(_, body) => expr_jumps_to(body, target_id),
+        SExpr::Case(scrut, _, alts) => {
+            expr_jumps_to(scrut, target_id)
+                || alts.iter().any(|a| match a {
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        expr_jumps_to(b, target_id)
+                    }
+                })
+        }
+        SExpr::Join(id, _, code, body) => {
+            (*id != target_id) && (expr_jumps_to(code, target_id) || expr_jumps_to(body, target_id))
+        }
+        SExpr::Atom(_)
+        | SExpr::App(..)
+        | SExpr::CallWorker(..)
+        | SExpr::Con(..)
+        | SExpr::SumRet(..)
+        | SExpr::Prim(..)
+        | SExpr::Closure(_)
+        | SExpr::Fail(_) => false,
+    }
+}
+
+struct SingleEntryCtx<'a> {
+    global_arities: &'a [u32],
+    once_fn: &'a [u64],
+    once_worker: &'a [u64],
+    mark_thunks: bool,
+    callees: Option<&'a mut Vec<u32>>,
+}
+
+fn analyze_closure_uses(c: &mut SClosure, ctx: &mut SingleEntryCtx<'_>) -> UseVecs {
+    let nslots = c.nslots;
+    let nfrees = c.captures.len();
+    let mut joins: HashMap<u32, JoinUse> = HashMap::default();
+    analyze_expr_uses(&mut c.body, nslots, nfrees, &mut joins, ctx)
+}
+
+fn analyze_expr_uses(
+    e: &mut SExpr,
+    nslots: u32,
+    nfrees: usize,
+    joins: &mut HashMap<u32, JoinUse>,
+    ctx: &mut SingleEntryCtx<'_>,
+) -> UseVecs {
+    match e {
+        SExpr::Atom(a) => {
+            // `SExpr::Atom(a)` forces `a` to WHNF once and returns the WHNF result (never the thunk itself).
+            let mut u = UseVecs::new(nslots, nfrees);
+            u.add_atom(a, ThunkUse::Once);
+            u
+        }
+        SExpr::App(f, args) => {
+            let mut u = UseVecs::new(nslots, nfrees);
+            if let Atom::Global(gi) = *f {
+                let arity = ctx.global_arities.get(gi as usize).copied().unwrap_or(0) as usize;
+                if arity > 0 && args.len() >= arity {
+                    let mask = ctx.once_fn[gi as usize];
+                    let mut has_var_arg = false;
+                    for (i, a) in args.iter().enumerate() {
+                        let au = if i < arity && i < 64 && ((mask >> i) & 1) != 0 {
+                            if matches!(a, Atom::Slot(_) | Atom::Free(_)) {
+                                has_var_arg = true;
+                            }
+                            ThunkUse::Once
+                        } else {
+                            ThunkUse::Many
+                        };
+                        u.add_atom(a, au);
+                    }
+                    if has_var_arg {
+                        if let Some(callees) = ctx.callees.as_deref_mut() {
+                            callees.push(gi);
+                        }
+                    }
+                } else {
+                    // Under-application (PAP) or unknown/CAF function: args may be shared/re-entered.
+                    for a in args.iter() {
+                        u.add_atom(a, ThunkUse::Many);
+                    }
+                }
+            } else {
+                // Calling an unknown function `f`: `f` itself is forced once, args are conservatively Many.
+                u.add_atom(f, ThunkUse::Once);
+                for a in args.iter() {
+                    u.add_atom(a, ThunkUse::Many);
+                }
+            }
+            u
+        }
+        SExpr::CallWorker(gi, args) => {
+            let mut u = UseVecs::new(nslots, nfrees);
+            let mask = ctx.once_worker[*gi as usize];
+            let mut has_var_arg = false;
+            for (i, a) in args.iter().enumerate() {
+                let au = if i < 64 && ((mask >> i) & 1) != 0 {
+                    if matches!(a, Atom::Slot(_) | Atom::Free(_)) {
+                        has_var_arg = true;
+                    }
+                    ThunkUse::Once
+                } else {
+                    ThunkUse::Many
+                };
+                u.add_atom(a, au);
+            }
+            if has_var_arg {
+                if let Some(callees) = ctx.callees.as_deref_mut() {
+                    callees.push(*gi);
+                }
+            }
+            u
+        }
+        SExpr::Con(_, args) | SExpr::SumRet(_, args) => {
+            // Constructors (and unboxed sum returns) escape to callers who may extract fields multiple times.
+            let mut u = UseVecs::new(nslots, nfrees);
+            for a in args.iter() {
+                u.add_atom(a, ThunkUse::Many);
+            }
+            u
+        }
+        SExpr::Prim(p, args) => {
+            let mut u = UseVecs::new(nslots, nfrees);
+            let au = if is_once_prim(p) { ThunkUse::Once } else { ThunkUse::Many };
+            for a in args.iter() {
+                u.add_atom(a, au);
+            }
+            u
+        }
+        SExpr::Closure(c) => {
+            // Directly returned closure escapes; never single-entry and captures may be entered many times.
+            let _ = analyze_closure_uses(c, ctx);
+            let mut u = UseVecs::new(nslots, nfrees);
+            for cap in &c.captures {
+                u.add_atom(cap, ThunkUse::Many);
+            }
+            u
+        }
+        SExpr::Fail(_) => UseVecs::new(nslots, nfrees),
+        SExpr::Case(scrut, bslot, alts) => {
+            let mut u_scrut = analyze_expr_uses(scrut, nslots, nfrees, joins, ctx);
+            let mut u_alts = UseVecs::new(nslots, nfrees);
+            for alt in alts.iter_mut() {
+                let mut u_alt = match alt {
+                    SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
+                        let mut ua = analyze_expr_uses(b, nslots, nfrees, joins, ctx);
+                        for &sl in slots.iter() {
+                            ua.clear_slot(sl);
+                        }
+                        ua
+                    }
+                    SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        analyze_expr_uses(b, nslots, nfrees, joins, ctx)
+                    }
+                };
+                u_alt.clear_slot(*bslot);
+                u_alts.max_from(&u_alt);
+            }
+            u_scrut.add_from(&u_alts);
+            u_scrut
+        }
+        SExpr::Join(id, params, code, body) => {
+            let is_rec = expr_jumps_to(code, *id);
+            if is_rec {
+                let prev = joins.insert(*id, JoinUse::Recursive);
+                let mut u_code = analyze_expr_uses(code, nslots, nfrees, joins, ctx);
+                for &p in params.iter() {
+                    u_code.clear_slot(p);
+                }
+                // Any outer slot/free var used inside a recursive join loop may be entered on every iteration.
+                u_code.promote_nonzero_to_many();
+                let mut u_body = analyze_expr_uses(body, nslots, nfrees, joins, ctx);
+                u_body.add_from(&u_code);
+                match prev {
+                    Some(old) => { joins.insert(*id, old); }
+                    None => { joins.remove(id); }
+                }
+                u_body
+            } else {
+                let mut u_code = analyze_expr_uses(code, nslots, nfrees, joins, ctx);
+                let param_uses: Vec<ThunkUse> = params.iter().map(|&p| u_code.get_slot(p)).collect();
+                for &p in params.iter() {
+                    u_code.clear_slot(p);
+                }
+                let prev = joins.insert(
+                    *id,
+                    JoinUse::NonRecursive { param_uses, env_uses: u_code },
+                );
+                let u_body = analyze_expr_uses(body, nslots, nfrees, joins, ctx);
+                match prev {
+                    Some(old) => { joins.insert(*id, old); }
+                    None => { joins.remove(id); }
+                }
+                u_body
+            }
+        }
+        SExpr::Jump(id, args) => {
+            if let Some(JoinUse::NonRecursive { param_uses, env_uses }) = joins.get(id) {
+                let mut u = env_uses.clone();
+                for (k, a) in args.iter().enumerate() {
+                    let pu = param_uses.get(k).copied().unwrap_or(ThunkUse::Many);
+                    u.add_atom(a, pu);
+                }
+                u
+            } else {
+                let mut u = UseVecs::new(nslots, nfrees);
+                for a in args.iter() {
+                    u.add_atom(a, ThunkUse::Many);
+                }
+                u
+            }
+        }
+        SExpr::Let(binds, body) => {
+            let mut u = analyze_expr_uses(body, nslots, nfrees, joins, ctx);
+            let process_bind = |s: u32, bind: &mut SBind, cyclic: bool, u: &mut UseVecs, ctx: &mut SingleEntryCtx<'_>| {
+                match bind {
+                    SBind::Closure(c) => {
+                        let inner = analyze_closure_uses(c, ctx);
+                        let self_ref = inner.get_slot(0) != ThunkUse::Zero;
+                        let is_once = c.arity == 0
+                            && !cyclic
+                            && !self_ref
+                            && u.get_slot(s) != ThunkUse::Many;
+                        if ctx.mark_thunks && is_once {
+                            c.single_entry = true;
+                        }
+                        for (idx, cap) in c.captures.iter().enumerate() {
+                            let cu = if is_once {
+                                inner.get_free(idx)
+                            } else {
+                                ThunkUse::Many
+                            };
+                            u.add_atom(cap, cu);
+                        }
+                    }
+                    SBind::Con(_, args) => {
+                        for a in args.iter() {
+                            u.add_atom(a, ThunkUse::Many);
+                        }
+                    }
+                    SBind::BoxRaw(_) => {}
+                }
+            };
+
+            if binds.len() == 1 {
+                let (s, ref mut bind) = binds[0];
+                let cyclic = bind.atoms().iter().any(|a| *a == Atom::Slot(s));
+                process_bind(s, bind, cyclic, &mut u, ctx);
+                u.clear_slot(s);
+            } else {
+                let k = binds.len();
+                // Map group slot -> index in O(k) for large let-groups so dependency discovery is linear.
+                let slot_map: Option<HashMap<u32, usize>> = if k > 8 {
+                    let mut m = HashMap::with_capacity_and_hasher(k, Default::default());
+                    for (idx, &(bs, _)) in binds.iter().enumerate() {
+                        m.insert(bs, idx);
+                    }
+                    Some(m)
+                } else {
+                    None
+                };
+                let lookup_group = |t: u32| -> Option<usize> {
+                    if let Some(m) = &slot_map {
+                        m.get(&t).copied()
+                    } else {
+                        binds.iter().position(|(bs, _)| *bs == t)
+                    }
+                };
+                // Check whether any binding in the group references another binding in the group.
+                let has_internal_ref = binds.iter().any(|(_, b)| {
+                    b.atoms().iter().any(|a| matches!(a, Atom::Slot(t) if lookup_group(*t).is_some()))
+                });
+                if !has_internal_ref {
+                    for (s, bind) in binds.iter_mut() {
+                        process_bind(*s, bind, false, &mut u, ctx);
+                    }
+                } else {
+                    // Kahn topological order from consumers to producers: process a binding once
+                    // every remaining binding in the group that references it has been processed.
+                    // Any remaining nodes are part of (or captured by) a recursive cycle and must
+                    // never be marked single-entry.
+                    let mut in_deg = vec![0usize; k];
+                    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); k];
+                    for i in 0..k {
+                        for a in binds[i].1.atoms() {
+                            if let Atom::Slot(t) = *a {
+                                if let Some(j) = lookup_group(t) {
+                                    if !deps[i].contains(&j) {
+                                        deps[i].push(j);
+                                        in_deg[j] += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut queue: Vec<usize> = (0..k).filter(|&i| in_deg[i] == 0).collect();
+                    let mut processed = vec![false; k];
+                    let mut head = 0usize;
+                    while head < queue.len() {
+                        let i = queue[head];
+                        head += 1;
+                        processed[i] = true;
+                        let s = binds[i].0;
+                        process_bind(s, &mut binds[i].1, false, &mut u, ctx);
+                        for &j in &deps[i] {
+                            in_deg[j] -= 1;
+                            if in_deg[j] == 0 {
+                                queue.push(j);
+                            }
+                        }
+                    }
+                    for i in 0..k {
+                        if !processed[i] {
+                            let s = binds[i].0;
+                            process_bind(s, &mut binds[i].1, true, &mut u, ctx);
+                        }
+                    }
+                }
+                for (s, _) in binds.iter() {
+                    u.clear_slot(*s);
+                }
+            }
+            u
+        }
+    }
+}
+
+/// Maps each worker parameter index `i` (`0..raw_flags.len()`) to its boxed stack slot in `w`
+/// (`None` if raw).
+fn worker_param_slots(w: &SClosure, raw_flags: &[bool]) -> Vec<Option<u32>> {
+    let mut out = Vec::with_capacity(raw_flags.len());
+    let mut raw_idx = 0usize;
+    let mut next_slot = 1u32;
+    for &is_raw in raw_flags {
+        if is_raw {
+            let (arg_slot, _) = w.raw_args[raw_idx];
+            raw_idx += 1;
+            if arg_slot != 0 {
+                debug_assert_eq!(arg_slot, next_slot);
+                next_slot += 1;
+            }
+            out.push(None);
+        } else {
+            out.push(Some(next_slot));
+            next_slot += 1;
+        }
+    }
+    out
+}
+
+fn closure_once_param_mask(c: &mut SClosure, ctx: &mut SingleEntryCtx<'_>) -> u64 {
+    if c.arity == 0 {
+        return 0;
+    }
+    let uses = analyze_closure_uses(c, ctx);
+    let mut mask = 0u64;
+    let n = (c.arity as usize).min(64);
+    for i in 0..n {
+        if uses.get_slot((i + 1) as u32) != ThunkUse::Many {
+            mask |= 1u64 << i;
+        }
+    }
+    mask
+}
+
+fn worker_once_param_mask(w: &mut SClosure, raw_flags: &[bool], ctx: &mut SingleEntryCtx<'_>) -> u64 {
+    let slots = worker_param_slots(w, raw_flags);
+    if !slots.iter().take(64).any(|s| s.is_some()) {
+        return 0;
+    }
+    let uses = analyze_closure_uses(w, ctx);
+    let mut mask = 0u64;
+    for (i, slot) in slots.into_iter().enumerate().take(64) {
+        if let Some(s) = slot {
+            if uses.get_slot(s) != ThunkUse::Many {
+                mask |= 1u64 << i;
+            }
+        }
+    }
+    mask
+}
+
+/// Whole-program sound single-entry (`THUNK_ONCE`) analysis on lowered STG.
+///
+/// Computes the exact greatest fixed point of `once_fn` / `once_worker` (per-parameter bitmasks of
+/// parameters guaranteed to be entered at most once without escaping) via a monotone-decreasing
+/// worklist, then marks every provably single-entry local `arity == 0` thunk (`SBind::Closure`)
+/// with `single_entry = true`.
+fn mark_single_entry_thunks(globals: &mut [SGlobal]) {
+    let n = globals.len();
+    if n == 0 {
+        return;
+    }
+    let global_arities: Vec<u32> = globals
+        .iter()
+        .map(|gl| if gl.closure.captures.is_empty() { gl.closure.arity } else { 0 })
+        .collect();
+
+    // Optimistic initialization: all boxed parameter bits start at 1 (Once) and monotonically
+    // shrink to 0 (Many) until exact fixed-point convergence.
+    let mut once_fn: Vec<u64> = global_arities
+        .iter()
+        .map(|&ar| {
+            let k = (ar as usize).min(64);
+            if k == 0 { 0 } else if k == 64 { u64::MAX } else { (1u64 << k) - 1 }
+        })
+        .collect();
+    let mut once_worker: Vec<u64> = globals
+        .iter()
+        .map(|gl| {
+            let Some((_, raw_flags)) = &gl.worker else { return 0 };
+            let mut m = 0u64;
+            for (i, &is_raw) in raw_flags.iter().enumerate().take(64) {
+                if !is_raw {
+                    m |= 1u64 << i;
+                }
+            }
+            m
+        })
+        .collect();
+
+    // Pass 1 (parallel): compute initial parameter masks and reverse caller graph.
+    let first_pass: Vec<Vec<(u32, u64, u64, Vec<u32>)>> = crate::pool::par_for_each_chunk_mut_collect(
+        globals,
+        64,
+        256,
+        |base, chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            for (offset, gl) in chunk.iter_mut().enumerate() {
+                let gi = (base + offset) as u32;
+                let mut callees = Vec::new();
+                let mut ctx = SingleEntryCtx {
+                    global_arities: &global_arities,
+                    once_fn: &once_fn,
+                    once_worker: &once_worker,
+                    mark_thunks: false,
+                    callees: Some(&mut callees),
+                };
+                let fn_mask = closure_once_param_mask(&mut gl.closure, &mut ctx);
+                let w_mask = match &mut gl.worker {
+                    Some((w, raw_flags)) => worker_once_param_mask(w, raw_flags, &mut ctx),
+                    None => 0,
+                };
+                callees.sort_unstable();
+                callees.dedup();
+                out.push((gi, fn_mask, w_mask, callees));
+            }
+            out
+        },
+    );
+
+    let mut callers: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut worklist: Vec<u32> = Vec::new();
+    let mut in_queue = vec![false; n];
+
+    for chunk in first_pass {
+        for (gi, fn_mask, w_mask, callees) in chunk {
+            let idx = gi as usize;
+            let next_fn = once_fn[idx] & fn_mask;
+            let next_w = once_worker[idx] & w_mask;
+            if next_fn != once_fn[idx] || next_w != once_worker[idx] {
+                once_fn[idx] = next_fn;
+                once_worker[idx] = next_w;
+                if !in_queue[idx] {
+                    in_queue[idx] = true;
+                    worklist.push(gi);
+                }
+            }
+            // Only functions with at least one remaining once-param can shrink further.
+            if once_fn[idx] != 0 || once_worker[idx] != 0 {
+                for callee in callees {
+                    callers[callee as usize].push(gi);
+                }
+            }
+        }
+    }
+
+    // Seed callers of globals whose masks shrank in Pass 1.
+    let initial_changed = std::mem::take(&mut worklist);
+    in_queue.fill(false);
+    for changed in initial_changed {
+        for &caller in &callers[changed as usize] {
+            let ci = caller as usize;
+            if (once_fn[ci] != 0 || once_worker[ci] != 0) && !in_queue[ci] {
+                in_queue[ci] = true;
+                worklist.push(caller);
+            }
+        }
+    }
+
+    // Pass 2: monotone-decreasing worklist to exact fixed point.
+    while let Some(gi) = worklist.pop() {
+        let idx = gi as usize;
+        in_queue[idx] = false;
+        if once_fn[idx] == 0 && once_worker[idx] == 0 {
+            continue;
+        }
+        let mut ctx = SingleEntryCtx {
+            global_arities: &global_arities,
+            once_fn: &once_fn,
+            once_worker: &once_worker,
+            mark_thunks: false,
+            callees: None,
+        };
+        let fn_mask = if once_fn[idx] != 0 {
+            closure_once_param_mask(&mut globals[idx].closure, &mut ctx)
+        } else {
+            0
+        };
+        let w_mask = if once_worker[idx] != 0 {
+            match &mut globals[idx].worker {
+                Some((w, raw_flags)) => worker_once_param_mask(w, raw_flags, &mut ctx),
+                None => 0,
+            }
+        } else {
+            0
+        };
+        let next_fn = once_fn[idx] & fn_mask;
+        let next_w = once_worker[idx] & w_mask;
+        if next_fn != once_fn[idx] || next_w != once_worker[idx] {
+            once_fn[idx] = next_fn;
+            once_worker[idx] = next_w;
+            for &caller in &callers[idx] {
+                let ci = caller as usize;
+                if (once_fn[ci] != 0 || once_worker[ci] != 0) && !in_queue[ci] {
+                    in_queue[ci] = true;
+                    worklist.push(caller);
+                }
+            }
+        }
+    }
+
+    // Pass 3 (parallel): mark provably single-entry local arity-0 thunks across all bodies.
+    crate::pool::par_for_each_chunk_mut(globals, 64, 256, |_, chunk| {
+        let mut ctx = SingleEntryCtx {
+            global_arities: &global_arities,
+            once_fn: &once_fn,
+            once_worker: &once_worker,
+            mark_thunks: true,
+            callees: None,
+        };
+        for gl in chunk.iter_mut() {
+            let _ = analyze_closure_uses(&mut gl.closure, &mut ctx);
+            if let Some((w, _)) = &mut gl.worker {
+                let _ = analyze_closure_uses(w, &mut ctx);
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod raw_slot_tests {
     use super::*;
@@ -12835,6 +13671,379 @@ mod raw_slot_tests {
             "bidirectional field_numeric_use propagation must propagate from peerB back to peerA"
         );
         assert_eq!(pb2.worker.as_ref().unwrap().0.ret_sum, Some(vec![vec![true], vec![]]));
+    }
+
+    fn collect_thunk_single_entry_flags(e: &SExpr, out: &mut Vec<bool>) {
+        match e {
+            SExpr::Let(binds, body) => {
+                for (_, b) in binds {
+                    if let SBind::Closure(c) = b {
+                        if c.arity == 0 {
+                            out.push(c.single_entry);
+                        }
+                        collect_thunk_single_entry_flags(&c.body, out);
+                    }
+                }
+                collect_thunk_single_entry_flags(body, out);
+            }
+            SExpr::Case(scrut, _, alts) => {
+                collect_thunk_single_entry_flags(scrut, out);
+                for a in alts {
+                    match a {
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                            collect_thunk_single_entry_flags(b, out);
+                        }
+                    }
+                }
+            }
+            SExpr::Join(_, _, code, body) => {
+                collect_thunk_single_entry_flags(code, out);
+                collect_thunk_single_entry_flags(body, out);
+            }
+            SExpr::Closure(c) => collect_thunk_single_entry_flags(&c.body, out),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn single_entry_thunk_positive_and_negative_cases() {
+        let app = |f: Core, a: Core| Core::App(Box::new(f), Box::new(a));
+        let binds = vec![
+            // Helper: consumer that uses its arg twice (NOT once-param)
+            TopBind {
+                name: "Test.dup".into(),
+                body: Core::Lam("x".into(), Box::new(prim("+#", vec![var("x"), var("x")]))),
+            },
+            // Helper: once-param consumer (forces its arg at most once in one branch)
+            TopBind {
+                name: "Test.maybeUse".into(),
+                body: Core::Lam(
+                    "flag".into(),
+                    Box::new(Core::Lam(
+                        "x".into(),
+                        Box::new(Core::Case(
+                            Box::new(var("flag")),
+                            "f".into(),
+                            vec![
+                                Alt::Con("Builtin.True".into(), vec![], prim("+#", vec![var("x"), Core::Lit(Lit::Int(1))])),
+                                Alt::Con("Builtin.False".into(), vec![], Core::Lit(Lit::Int(0))),
+                            ],
+                        )),
+                    )),
+                ),
+            },
+            // Helper: recursive once-param consumer (threads lazy `x` to base case)
+            TopBind {
+                name: "Test.recOnce".into(),
+                body: Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Lam(
+                        "x".into(),
+                        Box::new(Core::Case(
+                            Box::new(prim("==#", vec![var("n"), Core::Lit(Lit::Int(0))])),
+                            "c".into(),
+                            vec![
+                                Alt::Lit(Lit::Int(1), var("x")),
+                                Alt::Default(app(
+                                    app(var("Test.recOnce"), prim("-#", vec![var("n"), Core::Lit(Lit::Int(1))])),
+                                    var("x"),
+                                )),
+                            ],
+                        )),
+                    )),
+                ),
+            },
+            // Helper: recursive consumer that forces `x` every step (NOT once-param!)
+            TopBind {
+                name: "Test.recMany".into(),
+                body: Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Lam(
+                        "x".into(),
+                        Box::new(Core::Case(
+                            Box::new(prim("==#", vec![var("n"), Core::Lit(Lit::Int(0))])),
+                            "c".into(),
+                            vec![
+                                Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                                Alt::Default(prim(
+                                    "+#",
+                                    vec![
+                                        var("x"),
+                                        app(
+                                            app(var("Test.recMany"), prim("-#", vec![var("n"), Core::Lit(Lit::Int(1))])),
+                                            var("x"),
+                                        ),
+                                    ],
+                                )),
+                            ],
+                        )),
+                    )),
+                ),
+            },
+            // Helper: stores param in escaping constructor (NOT once-param!)
+            TopBind {
+                name: "Test.wrap".into(),
+                body: Core::Lam("x".into(), Box::new(Core::Con("Data.Maybe.Just".into(), vec![var("x")]))),
+            },
+            // 1. Positive: thunk forced in only one branch of Case -> MUST be single_entry
+            TopBind {
+                name: "Test.posBranch".into(),
+                body: Core::Lam(
+                    "flag".into(),
+                    Box::new(Core::Lam(
+                        "a".into(),
+                        Box::new(Core::Let(
+                            vec![("t".into(), app(var("Test.dup"), var("a")))],
+                            Box::new(Core::Case(
+                                Box::new(var("flag")),
+                                "f".into(),
+                                vec![
+                                    Alt::Con("Builtin.True".into(), vec![], prim("+#", vec![var("t"), Core::Lit(Lit::Int(1))])),
+                                    Alt::Con("Builtin.False".into(), vec![], Core::Lit(Lit::Int(0))),
+                                ],
+                            )),
+                        )),
+                    )),
+                ),
+            },
+            // 2. Positive: thunk passed to known once-param function -> MUST be single_entry
+            TopBind {
+                name: "Test.posOnceCall".into(),
+                body: Core::Lam(
+                    "flag".into(),
+                    Box::new(Core::Lam(
+                        "a".into(),
+                        Box::new(app(
+                            app(var("Test.maybeUse"), var("flag")),
+                            app(var("Test.dup"), var("a")),
+                        )),
+                    )),
+                ),
+            },
+            // 3. Positive: thunk passed to recursive once-param function -> MUST be single_entry
+            TopBind {
+                name: "Test.posRecOnce".into(),
+                body: Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Lam(
+                        "a".into(),
+                        Box::new(app(
+                            app(var("Test.recOnce"), var("n")),
+                            app(var("Test.dup"), var("a")),
+                        )),
+                    )),
+                ),
+            },
+            // 4. Negative: shared thunk `let x = ... in x + x` -> MUST NOT be single_entry
+            TopBind {
+                name: "Test.negShared".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Let(
+                        vec![("x".into(), app(var("Test.dup"), var("a")))],
+                        Box::new(prim("+#", vec![var("x"), var("x")])),
+                    )),
+                ),
+            },
+            // 5. Negative: thunk captured by lambda -> MUST NOT be single_entry
+            TopBind {
+                name: "Test.negLambda".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Let(
+                        vec![
+                            ("x".into(), app(var("Test.dup"), var("a"))),
+                            ("f".into(), Core::Lam("y".into(), Box::new(prim("+#", vec![var("x"), var("y")])))),
+                        ],
+                        Box::new(Core::Case(
+                            Box::new(app(var("f"), Core::Lit(Lit::Int(1)))),
+                            "r1".into(),
+                            vec![Alt::Default(Core::Case(
+                                Box::new(app(var("f"), Core::Lit(Lit::Int(2)))),
+                                "r2".into(),
+                                vec![Alt::Default(prim("+#", vec![var("r1"), var("r2")]))],
+                            ))],
+                        )),
+                    )),
+                ),
+            },
+            // 6. Negative: thunk stored in constructor -> MUST NOT be single_entry
+            TopBind {
+                name: "Test.negCon".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Let(
+                        vec![
+                            ("x".into(), app(var("Test.dup"), var("a"))),
+                            ("c".into(), Core::Con("Data.Maybe.Just".into(), vec![var("x")])),
+                        ],
+                        Box::new(Core::Case(
+                            Box::new(var("c")),
+                            "c1".into(),
+                            vec![Alt::Con(
+                                "Data.Maybe.Just".into(),
+                                vec!["u".into()],
+                                Core::Case(
+                                    Box::new(var("c")),
+                                    "c2".into(),
+                                    vec![Alt::Con(
+                                        "Data.Maybe.Just".into(),
+                                        vec!["v".into()],
+                                        prim("+#", vec![var("u"), var("v")]),
+                                    )],
+                                ),
+                            )],
+                        )),
+                    )),
+                ),
+            },
+            // 7. Negative: thunk passed to duplicating function -> MUST NOT be single_entry
+            TopBind {
+                name: "Test.negDupCall".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(app(var("Test.dup"), app(var("Test.dup"), var("a")))),
+                ),
+            },
+            // 8. Negative: thunk passed to recursive multi-use function -> MUST NOT be single_entry
+            TopBind {
+                name: "Test.negRecMany".into(),
+                body: Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Lam(
+                        "a".into(),
+                        Box::new(app(
+                            app(var("Test.recMany"), var("n")),
+                            app(var("Test.dup"), var("a")),
+                        )),
+                    )),
+                ),
+            },
+            // 9. Negative: thunk passed to constructor-wrapping function -> MUST NOT be single_entry
+            TopBind {
+                name: "Test.negWrapCall".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(app(var("Test.wrap"), app(var("Test.dup"), var("a")))),
+                ),
+            },
+            // 10. Negative: self-recursive thunk -> MUST NOT be single_entry (preserves blackhole)
+            TopBind {
+                name: "Test.negSelfRec".into(),
+                body: Core::Lam(
+                    "a".into(),
+                    Box::new(Core::Let(
+                        vec![("x".into(), app(var("Test.dup"), var("x")))],
+                        Box::new(var("x")),
+                    )),
+                ),
+            },
+            // 11. Negative: thunk used inside recursive join loop -> MUST NOT be single_entry
+            TopBind {
+                name: "Test.negRecJoin".into(),
+                body: Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Lam(
+                        "a".into(),
+                        Box::new(Core::Let(
+                            vec![("t".into(), app(var("Test.dup"), var("a")))],
+                            Box::new(Core::Let(
+                                vec![(
+                                    "loop".into(),
+                                    Core::Lam(
+                                        "k".into(),
+                                        Box::new(Core::Case(
+                                            Box::new(prim("==#", vec![var("k"), Core::Lit(Lit::Int(0))])),
+                                            "c".into(),
+                                            vec![
+                                                Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                                                Alt::Default(Core::Case(
+                                                    Box::new(var("t")),
+                                                    "tv".into(),
+                                                    vec![Alt::Default(Core::Case(
+                                                        Box::new(prim("-#", vec![var("k"), Core::Lit(Lit::Int(1))])),
+                                                        "k1".into(),
+                                                        vec![Alt::Default(app(var("loop"), var("k1")))],
+                                                    ))],
+                                                )),
+                                            ],
+                                        )),
+                                    ),
+                                )],
+                                Box::new(app(var("loop"), var("n"))),
+                            )),
+                        )),
+                    )),
+                ),
+            },
+        ];
+
+        let prog = Lowering::program(&binds, &NumericParams::default());
+        let flags_of = |name: &str| -> Vec<bool> {
+            let gl = prog.globals.iter().find(|g| g.name == name).unwrap();
+            assert!(!gl.closure.single_entry, "top-level global {name} must never be single_entry");
+            let mut out = Vec::new();
+            collect_thunk_single_entry_flags(&gl.closure.body, &mut out);
+            out
+        };
+
+        assert_eq!(flags_of("Test.posBranch"), vec![true], "branch-local thunk should be single_entry");
+        assert_eq!(flags_of("Test.posOnceCall"), vec![true], "once-param arg thunk should be single_entry");
+        assert_eq!(flags_of("Test.posRecOnce"), vec![true], "recursive once-param arg thunk should be single_entry");
+        assert_eq!(flags_of("Test.negShared"), vec![false], "shared thunk must NOT be single_entry");
+        assert_eq!(flags_of("Test.negLambda"), vec![false], "lambda-captured thunk must NOT be single_entry");
+        assert_eq!(flags_of("Test.negCon"), vec![false], "constructor-stored thunk must NOT be single_entry");
+        assert_eq!(flags_of("Test.negDupCall"), vec![false], "dup-arg thunk must NOT be single_entry");
+        assert_eq!(flags_of("Test.negRecMany"), vec![false], "recMany-arg thunk must NOT be single_entry");
+        assert_eq!(flags_of("Test.negWrapCall"), vec![false], "wrap-arg thunk must NOT be single_entry");
+        assert_eq!(flags_of("Test.negSelfRec"), vec![false], "self-recursive thunk must NOT be single_entry");
+        assert_eq!(flags_of("Test.negRecJoin"), vec![false], "recursive-join outer thunk must NOT be single_entry");
+    }
+
+    #[test]
+    fn use_vecs_small_and_large_agree() {
+        let mut s1 = UseVecs::new(16, 8);
+        let mut l1 = UseVecs::new(100, 70);
+        for u in [&mut s1, &mut l1] {
+            u.add_atom(&Atom::Slot(2), ThunkUse::Once);
+            u.add_atom(&Atom::Slot(5), ThunkUse::Once);
+            u.add_atom(&Atom::Slot(5), ThunkUse::Once);
+            u.add_atom(&Atom::Free(3), ThunkUse::Once);
+        }
+        let mut s2 = UseVecs::new(16, 8);
+        let mut l2 = UseVecs::new(100, 70);
+        for u in [&mut s2, &mut l2] {
+            u.add_atom(&Atom::Slot(2), ThunkUse::Once);
+            u.add_atom(&Atom::Slot(7), ThunkUse::Once);
+            u.add_atom(&Atom::Free(3), ThunkUse::Many);
+        }
+        s1.max_from(&s2);
+        l1.max_from(&l2);
+        assert_eq!(s1.get_slot(2), ThunkUse::Once);
+        assert_eq!(l1.get_slot(2), ThunkUse::Once);
+        assert_eq!(s1.get_slot(5), ThunkUse::Many);
+        assert_eq!(l1.get_slot(5), ThunkUse::Many);
+        assert_eq!(s1.get_slot(7), ThunkUse::Once);
+        assert_eq!(l1.get_slot(7), ThunkUse::Once);
+        assert_eq!(s1.get_free(3), ThunkUse::Many);
+        assert_eq!(l1.get_free(3), ThunkUse::Many);
+
+        s1.add_from(&s2);
+        l1.add_from(&l2);
+        assert_eq!(s1.get_slot(2), ThunkUse::Many);
+        assert_eq!(l1.get_slot(2), ThunkUse::Many);
+        assert_eq!(s1.get_slot(7), ThunkUse::Many);
+        assert_eq!(l1.get_slot(7), ThunkUse::Many);
+
+        l1.add_atom(&Atom::Slot(95), ThunkUse::Once);
+        l1.add_atom(&Atom::Free(68), ThunkUse::Once);
+        assert_eq!(l1.get_slot(95), ThunkUse::Once);
+        assert_eq!(l1.get_free(68), ThunkUse::Once);
+        l1.promote_nonzero_to_many();
+        assert_eq!(l1.get_slot(95), ThunkUse::Many);
+        assert_eq!(l1.get_free(68), ThunkUse::Many);
+        l1.clear_slot(95);
+        assert_eq!(l1.get_slot(95), ThunkUse::Zero);
     }
 }
 
