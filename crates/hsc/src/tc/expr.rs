@@ -2455,13 +2455,23 @@ impl Checker {
 /// The boxing constructors of unboxed types (`I#` and friends), which are identities here.
 /// The unboxed and boxed types of a boxing constructor such as `I#` (`Int#`, `Int`).
 pub fn boxing_types(key: &str) -> Option<(&'static str, &'static str)> {
-    Some(match key.rsplit_once('.').map_or(key, |(_, n)| n) {
-        "I#" if key.ends_with("I#") => ("GHC.Prim.Int#", "GHC.Types.Int"),
-        "W#" if key.ends_with("W#") => ("GHC.Prim.Word#", "GHC.Types.Word"),
-        "D#" if key.ends_with("D#") => ("GHC.Prim.Double#", "GHC.Types.Double"),
-        "F#" if key.ends_with("F#") => ("GHC.Prim.Float#", "GHC.Types.Float"),
-        "C#" if key.ends_with("C#") => ("GHC.Prim.Char#", "GHC.Types.Char"),
-        _ => return None,
+    Some(match key {
+        "GHC.Internal.Int.I8#" => ("GHC.Prim.Int8#", "GHC.Internal.Int.Int8"),
+        "GHC.Internal.Int.I16#" => ("GHC.Prim.Int16#", "GHC.Internal.Int.Int16"),
+        "GHC.Internal.Int.I32#" => ("GHC.Prim.Int32#", "GHC.Internal.Int.Int32"),
+        "GHC.Internal.Int.I64#" => ("GHC.Prim.Int64#", "GHC.Internal.Int.Int64"),
+        "GHC.Internal.Word.W8#" => ("GHC.Prim.Word8#", "GHC.Internal.Word.Word8"),
+        "GHC.Internal.Word.W16#" => ("GHC.Prim.Word16#", "GHC.Internal.Word.Word16"),
+        "GHC.Internal.Word.W32#" => ("GHC.Prim.Word32#", "GHC.Internal.Word.Word32"),
+        "GHC.Internal.Word.W64#" => ("GHC.Prim.Word64#", "GHC.Internal.Word.Word64"),
+        _ => match key.rsplit_once('.').map_or(key, |(_, n)| n) {
+            "I#" if key.ends_with("I#") => ("GHC.Prim.Int#", "GHC.Types.Int"),
+            "W#" if key.ends_with("W#") => ("GHC.Prim.Word#", "GHC.Types.Word"),
+            "D#" if key.ends_with("D#") => ("GHC.Prim.Double#", "GHC.Types.Double"),
+            "F#" if key.ends_with("F#") => ("GHC.Prim.Float#", "GHC.Types.Float"),
+            "C#" if key.ends_with("C#") => ("GHC.Prim.Char#", "GHC.Types.Char"),
+            _ => return None,
+        },
     })
 }
 
@@ -2470,6 +2480,8 @@ pub fn is_boxing_con(key: &str) -> bool {
         key,
         "GHC.Exts.I#" | "GHC.Exts.D#" | "GHC.Exts.C#" | "GHC.Exts.W#" | "GHC.Exts.F#"
             | "GHC.Types.I#" | "GHC.Types.D#" | "GHC.Types.C#" | "GHC.Types.W#" | "GHC.Types.F#"
+            | "GHC.Internal.Int.I8#" | "GHC.Internal.Int.I16#" | "GHC.Internal.Int.I32#" | "GHC.Internal.Int.I64#"
+            | "GHC.Internal.Word.W8#" | "GHC.Internal.Word.W16#" | "GHC.Internal.Word.W32#" | "GHC.Internal.Word.W64#"
     )
 }
 

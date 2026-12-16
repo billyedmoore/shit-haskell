@@ -1070,7 +1070,7 @@ Expected: {e}
             },
         );
         let total = ndicts + arity;
-        let body = if newtype {
+        let body = if newtype || expr::is_boxing_con(name) {
             Core::Lam("nt%".into(), Box::new(Core::Var("nt%".into())))
         } else if total == 0 {
             Core::Con(name.to_string(), vec![])

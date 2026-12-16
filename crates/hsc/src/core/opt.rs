@@ -81,7 +81,19 @@ fn dict_class(
 fn builtin_dict_class(global: &str) -> Option<&'static str> {
     let (module, rest) = global.split_once(".$f")?;
     let classes: &[(&str, &str)] = match module {
-        "GHC.Internal.Num" => &[("NumInt_", "Int"), ("NumInteger_", "Integer")],
+        "GHC.Internal.Num" => &[("NumInt_", "Int"), ("NumWord_", "Word"), ("NumInteger_", "Integer")],
+        "GHC.Internal.Word" => &[
+            ("NumWord8_", "Word8"),
+            ("NumWord16_", "Word16"),
+            ("NumWord32_", "Word32"),
+            ("NumWord64_", "Word64"),
+        ],
+        "GHC.Internal.Int" => &[
+            ("NumInt8_", "Int8"),
+            ("NumInt16_", "Int16"),
+            ("NumInt32_", "Int32"),
+            ("NumInt64_", "Int64"),
+        ],
         "GHC.Internal.Float" => &[("NumDouble_", "Double"), ("FractionalDouble_", "FractionalDouble")],
         _ => return None,
     };
@@ -121,9 +133,51 @@ fn rewrite(
                         (dict_class(ev, global_aliases, local_aliases), arg.as_ref())
                     {
                         match cls {
-                            "Int" => {
+                            "Int" | "Int64" => {
                                 if let Ok(v) = s.parse::<i64>() {
                                     *c = Core::Lit(Lit::Int(v));
+                                    return;
+                                }
+                            }
+                            "Int8" => {
+                                if let Ok(v) = s.parse::<i8>() {
+                                    *c = Core::Lit(Lit::Int(v as i64));
+                                    return;
+                                }
+                            }
+                            "Int16" => {
+                                if let Ok(v) = s.parse::<i16>() {
+                                    *c = Core::Lit(Lit::Int(v as i64));
+                                    return;
+                                }
+                            }
+                            "Int32" => {
+                                if let Ok(v) = s.parse::<i32>() {
+                                    *c = Core::Lit(Lit::Int(v as i64));
+                                    return;
+                                }
+                            }
+                            "Word" | "Word64" => {
+                                if let Ok(v) = s.parse::<u64>() {
+                                    *c = Core::Lit(Lit::Int(v as i64));
+                                    return;
+                                }
+                            }
+                            "Word8" => {
+                                if let Ok(v) = s.parse::<u8>() {
+                                    *c = Core::Lit(Lit::Int(v as i64));
+                                    return;
+                                }
+                            }
+                            "Word16" => {
+                                if let Ok(v) = s.parse::<u16>() {
+                                    *c = Core::Lit(Lit::Int(v as i64));
+                                    return;
+                                }
+                            }
+                            "Word32" => {
+                                if let Ok(v) = s.parse::<u32>() {
+                                    *c = Core::Lit(Lit::Int(v as i64));
                                     return;
                                 }
                             }
@@ -3941,6 +3995,38 @@ mod int_checks_tests {
         assert!(matches!(&mitems[0], Core::Lam(_, b) if matches!(b.as_ref(), Core::App(..))));
         assert!(matches!(&mitems[1], Core::Let(_, b) if matches!(b.as_ref(), Core::App(..))));
         assert!(matches!(&mitems[2], Core::Var(m) if m == "M.impl"));
+    }
+
+    #[test]
+    fn specialise_literals_handles_sized_word_and_int_types() {
+        let mk = |dict: &str, lit: &str| {
+            app(
+                app(var("GHC.Internal.Num.fromInteger"), var(dict)),
+                Core::Lit(Lit::Integer(lit.into())),
+            )
+        };
+        let mut binds = vec![TopBind {
+            name: "Main.sized".into(),
+            body: Core::Con(
+                "T".into(),
+                vec![
+                    mk("GHC.Internal.Word.$fNumWord64_0", "14695981039346656037"),
+                    mk("GHC.Internal.Word.$fNumWord8_0", "255"),
+                    mk("GHC.Internal.Word.$fNumWord8_0", "256"),
+                    mk("GHC.Internal.Int.$fNumInt8_0", "-128"),
+                    mk("GHC.Internal.Int.$fNumInt8_0", "128"),
+                    mk("GHC.Internal.Num.$fNumWord_0", "18446744073709551615"),
+                ],
+            ),
+        }];
+        specialise_literals(&mut binds);
+        let Core::Con(_, items) = &binds[0].body else { panic!("expected Con") };
+        assert!(matches!(&items[0], Core::Lit(Lit::Int(v)) if *v == 0xcbf29ce484222325u64 as i64));
+        assert!(matches!(&items[1], Core::Lit(Lit::Int(255))));
+        assert!(matches!(&items[2], Core::App(..)), "out-of-range Word8 should fall back to fromInteger");
+        assert!(matches!(&items[3], Core::Lit(Lit::Int(-128))));
+        assert!(matches!(&items[4], Core::App(..)), "out-of-range Int8 should fall back to fromInteger");
+        assert!(matches!(&items[5], Core::Lit(Lit::Int(-1))));
     }
 }
 
