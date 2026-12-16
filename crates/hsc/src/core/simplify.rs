@@ -6673,14 +6673,17 @@ impl<'a> LazyPassEnv<'a> {
         false
     }
 
+    const TMPL_FRESH_STRIDE: u64 = 1 << 20;
+
     fn ensure_template(&self, name: &str, _fresh: &mut u64) {
         if self.templates.read().unwrap().contains_key(name) {
             return;
         }
         let entry = self.index.get(name).and_then(|&idx| {
             let b = &self.binds[idx];
-            let mut tmpl_fresh = self.tmpl_fresh_base.wrapping_add((idx as u64) << 16);
-            compute_template_for_bind(
+            let start = self.tmpl_fresh_base + (idx as u64) * Self::TMPL_FRESH_STRIDE;
+            let mut tmpl_fresh = start;
+            let res = compute_template_for_bind(
                 &b.name,
                 self.orig_body(idx),
                 self.phase,
@@ -6690,7 +6693,9 @@ impl<'a> LazyPassEnv<'a> {
                 |g| self.index.get(g).map_or(0, |&gi| cheap_arity_of_body(self.orig_body(gi))),
                 |g| self.is_recursive(g),
                 &mut tmpl_fresh,
-            )
+            );
+            debug_assert!(tmpl_fresh < start + Self::TMPL_FRESH_STRIDE);
+            res
         });
         self.templates.write().unwrap().entry(name.to_string()).or_insert(entry);
     }
@@ -7014,7 +7019,7 @@ fn pass_with_whnf(
             return;
         }
         let tmpl_fresh_base = fresh;
-        fresh = fresh.wrapping_add((binds.len() as u64) << 16);
+        fresh += (binds.len() as u64) * LazyPassEnv::TMPL_FRESH_STRIDE;
         let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
         let env = GlobalEnv::Lazy(LazyPassEnv {
             binds,
@@ -7031,9 +7036,13 @@ fn pass_with_whnf(
             templates: std::sync::RwLock::new(HashMap::default()),
         });
         let GlobalEnv::Lazy(ref lazy) = env else { unreachable!() };
+        const BIND_FRESH_STRIDE: u64 = 1 << 24;
+        let fresh_base = fresh;
         let nthreads = simplify_threads(work.len());
         if nthreads <= 1 {
-            for (_, name, body) in work.iter_mut() {
+            for (work_idx, (_, name, body)) in work.iter_mut().enumerate() {
+                let start = fresh_base + (work_idx as u64) * BIND_FRESH_STRIDE;
+                let mut local_fresh = start;
                 simplify_single_bind(
                     name,
                     body,
@@ -7045,16 +7054,14 @@ fn pass_with_whnf(
                     global_whnf,
                     local_whnf_by_bind,
                     tune,
-                    &mut fresh,
+                    &mut local_fresh,
                     slow,
                     trace_name.as_deref(),
                 );
+                debug_assert!(local_fresh < start + BIND_FRESH_STRIDE);
             }
-            FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
         } else {
             const CHUNK: usize = 8;
-            const BIND_FRESH_STRIDE: u64 = 1 << 20;
-            let fresh_base = fresh;
             let chunks = std::sync::Mutex::new(work.chunks_mut(CHUNK).enumerate());
             let trace_ref = trace_name.as_deref();
             let env_ref = &env;
@@ -7071,8 +7078,8 @@ fn pass_with_whnf(
                                 let Some((chunk_idx, chunk)) = next else { break };
                                 let base_idx = chunk_idx * CHUNK;
                                 for (offset, (_, name, body)) in chunk.iter_mut().enumerate() {
-                                    let mut local_fresh =
-                                        fresh_base.wrapping_add(((base_idx + offset) as u64).wrapping_mul(BIND_FRESH_STRIDE));
+                                    let start = fresh_base + ((base_idx + offset) as u64) * BIND_FRESH_STRIDE;
+                                    let mut local_fresh = start;
                                     simplify_single_bind(
                                         name,
                                         body,
@@ -7088,17 +7095,18 @@ fn pass_with_whnf(
                                         slow,
                                         trace_ref,
                                     );
+                                    debug_assert!(local_fresh < start + BIND_FRESH_STRIDE);
                                 }
                             }
                         })
                         .expect("spawn hsc-simp-inc worker");
                 }
             });
-            FRESH.store(
-                fresh_base.wrapping_add((work.len() as u64).wrapping_mul(BIND_FRESH_STRIDE)),
-                std::sync::atomic::Ordering::Relaxed,
-            );
         }
+        FRESH.store(
+            fresh_base + (work.len() as u64) * BIND_FRESH_STRIDE,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         drop(env);
         for (i, _, body) in work {
             binds[i].body = body;
@@ -7253,13 +7261,19 @@ fn pass_with_whnf(
         templates,
         bottom_fns,
     };
+    // Deterministic per-binding fresh ID range so sequential and parallel simplification
+    // produce identical binder names across thread counts (preserving native-cache hit rates).
+    const BIND_FRESH_STRIDE: u64 = 1 << 24;
+    let fresh_base = fresh;
     let nthreads = simplify_threads(binds.len());
     if nthreads <= 1 {
         let env = GlobalEnv::Eager(&eager);
-        for bind in binds.iter_mut() {
+        for (bind_idx, bind) in binds.iter_mut().enumerate() {
             if is_rule_binding(&bind.name) {
                 continue;
             }
+            let start = fresh_base + (bind_idx as u64) * BIND_FRESH_STRIDE;
+            let mut local_fresh = start;
             simplify_single_bind(
                 &bind.name,
                 &mut bind.body,
@@ -7271,18 +7285,14 @@ fn pass_with_whnf(
                 global_whnf,
                 local_whnf_by_bind,
                 tune,
-                &mut fresh,
+                &mut local_fresh,
                 slow,
                 trace_name.as_deref(),
             );
+            debug_assert!(local_fresh < start + BIND_FRESH_STRIDE);
         }
-        FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
     } else {
-        // Deterministic per-binding fresh ID range so parallel simplification produces
-        // identical binder names across runs (preserving native-cache hit rates).
         const CHUNK: usize = 16;
-        const BIND_FRESH_STRIDE: u64 = 1 << 24;
-        let fresh_base = fresh;
         let chunks = std::sync::Mutex::new(binds.chunks_mut(CHUNK).enumerate());
         let trace_ref = trace_name.as_deref();
         std::thread::scope(|scope| {
@@ -7300,8 +7310,8 @@ fn pass_with_whnf(
                                     continue;
                                 }
                                 let bind_idx = chunk_idx * CHUNK + offset;
-                                let mut local_fresh =
-                                    fresh_base + (bind_idx as u64) * BIND_FRESH_STRIDE;
+                                let start = fresh_base + (bind_idx as u64) * BIND_FRESH_STRIDE;
+                                let mut local_fresh = start;
                                 simplify_single_bind(
                                     &bind.name,
                                     &mut bind.body,
@@ -7317,21 +7327,18 @@ fn pass_with_whnf(
                                     slow,
                                     trace_ref,
                                 );
-                                debug_assert!(
-                                    local_fresh
-                                        < fresh_base + (bind_idx as u64 + 1) * BIND_FRESH_STRIDE
-                                );
+                                debug_assert!(local_fresh < start + BIND_FRESH_STRIDE);
                             }
                         }
                     })
                     .expect("spawn hsc-simplify worker");
             }
         });
-        FRESH.store(
-            fresh_base + (binds.len() as u64) * BIND_FRESH_STRIDE,
-            std::sync::atomic::Ordering::Relaxed,
-        );
     }
+    FRESH.store(
+        fresh_base + (binds.len() as u64) * BIND_FRESH_STRIDE,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 enum LocalTrigger {
@@ -16561,65 +16568,124 @@ pub fn certainly_evaluated(e: &Core) -> HashSet<String> {
         .collect()
 }
 
-/// Zero-allocation check equivalent to `forced_d(e, &empty, false, ...).0.contains(target)`:
-/// whether `e` certainly evaluates `target` when failing alternatives count as evaluating nothing.
+/// Linear-time check whether `e` certainly evaluates `target` when failing alternatives count as
+/// evaluating nothing. Tracks the small set of variables whose evaluation forces `target` downward
+/// through single-binding `Let`s so each AST node is visited at most once (avoiding O(2^depth)
+/// blowup on deep `Let` chains).
 fn is_forced_total(e: &Core, target: &str) -> bool {
-    match e {
-        Core::Var(v) => v == target,
-        Core::Fail(_) | Core::Lit(_) | Core::Lam(..) | Core::Con(..) => false,
-        Core::App(..) => {
-            let mut head = e;
-            while let Core::App(f, _) = head {
-                head = f;
-            }
-            matches!(head, Core::Var(f) if f == target)
+    fn remove_var<'a>(derived: &mut Vec<&'a str>, name: &str) -> Option<&'a str> {
+        if let Some(pos) = derived.iter().position(|&v| v == name) {
+            Some(derived.swap_remove(pos))
+        } else {
+            None
         }
-        Core::Let(binds, body) => {
-            if binds.iter().any(|(x, _)| x == target) {
-                return false;
-            }
-            if is_forced_total(body, target) {
-                return true;
-            }
-            if let [(y, r)] = &binds[..] {
-                !mentions(r, y) && is_forced_total(body, y) && is_forced_total(r, target)
-            } else {
-                forced_d(e, &HashMap::default(), false, &mut Vec::new())
-                    .0
-                    .contains(target)
-            }
-        }
-        Core::Case(s, _, alts)
-            if matches!(effect_form(s), Core::Prim(p, _) if !is_strict_prim(p))
-                || (matches!(effect_form(s), Core::App(..))
-                    && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k)))) =>
-        {
-            is_forced_total(s, target)
-        }
-        Core::Case(s, b, alts) => {
-            if matches!(&**s, Core::Case(..) | Core::Let(..))
-                && alts.iter().any(|a| matches!(a, Alt::Con(..)))
-            {
-                return forced_d(e, &HashMap::default(), false, &mut Vec::new())
-                    .0
-                    .contains(target);
-            }
-            is_forced_total(s, target)
-                || (b != target
-                    && !alts.is_empty()
-                    && alts.iter().all(|a| match a {
-                        Alt::Con(_, vars, body) => {
-                            !vars.iter().any(|v| v == target) && is_forced_total(body, target)
-                        }
-                        Alt::Lit(_, body) | Alt::Default(body) => is_forced_total(body, target),
-                    }))
-        }
-        Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-            is_forced_total(&args[0], target) || is_forced_total(&args[1], target)
-        }
-        Core::Prim(p, args) if is_strict_prim(p) => args.iter().any(|a| is_forced_total(a, target)),
-        Core::Prim(..) => false,
     }
+
+    fn is_forced_any<'a>(e: &'a Core, derived: &mut Vec<&'a str>) -> bool {
+        if derived.is_empty() {
+            return false;
+        }
+        match e {
+            Core::Var(v) => derived.contains(&v.as_str()),
+            Core::Fail(_) | Core::Lit(_) | Core::Lam(..) | Core::Con(..) => false,
+            Core::App(..) => {
+                let mut head = e;
+                while let Core::App(f, _) = head {
+                    head = f;
+                }
+                matches!(head, Core::Var(f) if derived.contains(&f.as_str()))
+            }
+            Core::Let(binds, body) => {
+                if let [(y, r)] = &binds[..] {
+                    let removed = remove_var(derived, y.as_str());
+                    if derived.is_empty() {
+                        if let Some(prev) = removed {
+                            derived.push(prev);
+                        }
+                        return false;
+                    }
+                    let y_forces = !mentions(r, y) && is_forced_any(r, derived);
+                    if y_forces {
+                        derived.push(y.as_str());
+                    }
+                    let res = is_forced_any(body, derived);
+                    if y_forces {
+                        derived.pop();
+                    }
+                    if let Some(prev) = removed {
+                        derived.push(prev);
+                    }
+                    res
+                } else {
+                    let forced_set = forced_d(e, &HashMap::default(), false, &mut Vec::new()).0;
+                    derived.iter().any(|t| forced_set.contains(t))
+                }
+            }
+            Core::Case(s, _, alts)
+                if matches!(effect_form(s), Core::Prim(p, _) if !is_strict_prim(p))
+                    || (matches!(effect_form(s), Core::App(..))
+                        && alts.iter().any(|a| matches!(a, Alt::Con(k, _, _) if is_builtin_tuple(k)))) =>
+            {
+                is_forced_any(s, derived)
+            }
+            Core::Case(s, b, alts) => {
+                if matches!(&**s, Core::Case(..) | Core::Let(..))
+                    && alts.iter().any(|a| matches!(a, Alt::Con(..)))
+                {
+                    let forced_set = forced_d(e, &HashMap::default(), false, &mut Vec::new()).0;
+                    return derived.iter().any(|t| forced_set.contains(t));
+                }
+                if is_forced_any(s, derived) {
+                    return true;
+                }
+                if alts.is_empty() {
+                    return false;
+                }
+                let removed_b = remove_var(derived, b.as_str());
+                let res = if derived.is_empty() {
+                    false
+                } else {
+                    let mut all_force = true;
+                    for a in alts {
+                        let forced_alt = match a {
+                            Alt::Con(_, vars, body) => {
+                                let mut removed_vars: Vec<&'a str> = Vec::new();
+                                for v in vars {
+                                    if let Some(prev) = remove_var(derived, v.as_str()) {
+                                        removed_vars.push(prev);
+                                    }
+                                }
+                                let ok = !derived.is_empty() && is_forced_any(body, derived);
+                                derived.extend(removed_vars);
+                                ok
+                            }
+                            Alt::Lit(_, body) | Alt::Default(body) => is_forced_any(body, derived),
+                        };
+                        if !forced_alt {
+                            all_force = false;
+                            break;
+                        }
+                    }
+                    all_force
+                };
+                if let Some(prev) = removed_b {
+                    derived.push(prev);
+                }
+                res
+            }
+            Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                is_forced_any(&args[0], derived) || is_forced_any(&args[1], derived)
+            }
+            Core::Prim(p, args) if is_strict_prim(p) => {
+                args.iter().any(|a| is_forced_any(a, derived))
+            }
+            Core::Prim(..) => false,
+        }
+    }
+
+    let mut derived = Vec::with_capacity(4);
+    derived.push(target);
+    is_forced_any(e, &mut derived)
 }
 
 /// Whether `f` is a compiler-generated pattern-match failure function (`patError`, etc.).
@@ -22984,6 +23050,23 @@ mod rule_tests {
         let callers2 = callers_of_new_small_aliases(&binds2, &rules, &HashMap::default(), Some(&changed));
         assert!(callers2.contains("T.f"), "eta-expanded caller T.f calling eta-expanded T.g must be included: {:?}", callers2);
         assert!(!callers2.contains("T.g"), "T.g does not call any other target: {:?}", callers2);
+    }
+
+    #[test]
+    fn is_forced_total_handles_deep_nested_lets_linearly() {
+        // 45 nested single-binding lets: O(2^depth) would take trillions of steps;
+        // linear derived-target tracking finishes in microseconds.
+        let mut expr = v("y44");
+        for i in (0..45).rev() {
+            let rhs = if i == 0 {
+                Core::Prim("+#".into(), vec![v("target"), Core::Lit(Lit::Int(1))])
+            } else {
+                Core::Prim("+#".into(), vec![v(&format!("y{}", i - 1)), Core::Lit(Lit::Int(1))])
+            };
+            expr = Core::Let(vec![(format!("y{i}"), rhs)], Box::new(expr));
+        }
+        assert!(is_forced_total(&expr, "target"));
+        assert!(!is_forced_total(&expr, "other"));
     }
 }
 

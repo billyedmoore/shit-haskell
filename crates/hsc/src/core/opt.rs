@@ -32,7 +32,7 @@ pub fn specialise_literals(binds: &mut [TopBind]) {
     }
     let nthreads = opt_threads(binds.len());
     if nthreads <= 1 {
-        let mut local_aliases: HashMap<String, String> = HashMap::default();
+        let mut local_aliases: HashMap<String, Option<String>> = HashMap::default();
         for b in binds.iter_mut() {
             rewrite(&mut b.body, &global_aliases, &mut local_aliases);
         }
@@ -44,7 +44,7 @@ pub fn specialise_literals(binds: &mut [TopBind]) {
                     .name(format!("hsc-spec-lit-{worker}"))
                     .stack_size(256 << 20)
                     .spawn_scoped(scope, || {
-                        let mut local_aliases: HashMap<String, String> = HashMap::default();
+                        let mut local_aliases: HashMap<String, Option<String>> = HashMap::default();
                         loop {
                             let next = chunks.lock().unwrap().next();
                             let Some(chunk) = next else { break };
@@ -62,13 +62,17 @@ pub fn specialise_literals(binds: &mut [TopBind]) {
 fn dict_class(
     name: &str,
     global_aliases: &HashMap<String, String>,
-    local_aliases: &HashMap<String, String>,
+    local_aliases: &HashMap<String, Option<String>>,
 ) -> Option<&'static str> {
     let mut name = name;
     for _ in 0..16 {
-        match local_aliases.get(name).or_else(|| global_aliases.get(name)) {
-            Some(next) => name = next,
-            None => return builtin_dict_class(name),
+        match local_aliases.get(name) {
+            Some(Some(next)) => name = next,
+            Some(None) => return None,
+            None => match global_aliases.get(name) {
+                Some(next) => name = next,
+                None => return builtin_dict_class(name),
+            },
         }
     }
     None
@@ -91,10 +95,22 @@ fn builtin_dict_class(global: &str) -> Option<&'static str> {
     None
 }
 
+#[inline]
+fn restore_alias(local_aliases: &mut HashMap<String, Option<String>>, key: String, prev: Option<Option<String>>) {
+    match prev {
+        Some(v) => {
+            local_aliases.insert(key, v);
+        }
+        None => {
+            local_aliases.remove(&key);
+        }
+    }
+}
+
 fn rewrite(
     c: &mut Core,
     global_aliases: &HashMap<String, String>,
-    local_aliases: &mut HashMap<String, String>,
+    local_aliases: &mut HashMap<String, Option<String>>,
 ) {
     // fromInteger lit, with d a known dictionary
     if let Core::App(f, arg) = c {
@@ -145,38 +161,58 @@ fn rewrite(
             rewrite(f, global_aliases, local_aliases);
             rewrite(a, global_aliases, local_aliases);
         }
-        Core::Lam(_, b) => rewrite(b, global_aliases, local_aliases),
+        Core::Lam(p, b) => {
+            let prev = local_aliases.insert(p.clone(), None);
+            rewrite(b, global_aliases, local_aliases);
+            restore_alias(local_aliases, p.clone(), prev);
+        }
         Core::Let(binds, body) => {
-            let mut saved: Vec<(String, Option<String>)> = Vec::new();
+            let mut saved: Vec<(String, Option<Option<String>>)> = Vec::with_capacity(binds.len());
             for (n, b) in binds.iter() {
-                if let Core::Var(g) = b {
-                    let prev = local_aliases.insert(n.clone(), g.clone());
-                    saved.push((n.clone(), prev));
-                }
+                let val = match b {
+                    Core::Var(g) => Some(g.clone()),
+                    _ => None,
+                };
+                let prev = local_aliases.insert(n.clone(), val);
+                saved.push((n.clone(), prev));
             }
             for (_, b) in binds.iter_mut() {
                 rewrite(b, global_aliases, local_aliases);
             }
             rewrite(body, global_aliases, local_aliases);
             for (k, prev) in saved.into_iter().rev() {
-                match prev {
-                    Some(v) => {
-                        local_aliases.insert(k, v);
-                    }
-                    None => {
-                        local_aliases.remove(&k);
-                    }
-                }
+                restore_alias(local_aliases, k, prev);
             }
         }
-        Core::Case(s, _, alts) => {
+        Core::Case(s, cb, alts) => {
             rewrite(s, global_aliases, local_aliases);
+            let prev_cb = if cb.is_empty() {
+                None
+            } else {
+                Some((cb.clone(), local_aliases.insert(cb.clone(), None)))
+            };
             for a in alts.iter_mut() {
                 match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                    Alt::Con(_, vars, b) => {
+                        let mut saved: Vec<(String, Option<Option<String>>)> = Vec::with_capacity(vars.len());
+                        for v in vars.iter() {
+                            if !v.is_empty() {
+                                let prev = local_aliases.insert(v.clone(), None);
+                                saved.push((v.clone(), prev));
+                            }
+                        }
+                        rewrite(b, global_aliases, local_aliases);
+                        for (k, prev) in saved.into_iter().rev() {
+                            restore_alias(local_aliases, k, prev);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => {
                         rewrite(b, global_aliases, local_aliases)
                     }
                 }
+            }
+            if let Some((k, prev)) = prev_cb {
+                restore_alias(local_aliases, k, prev);
             }
         }
         Core::Con(_, args) | Core::Prim(_, args) => {
@@ -218,7 +254,7 @@ pub fn resolve_known_methods(binds: &mut [TopBind]) {
     }
     let nthreads = opt_threads(binds.len());
     if nthreads <= 1 {
-        let mut local_aliases: HashMap<String, String> = HashMap::default();
+        let mut local_aliases: HashMap<String, Option<String>> = HashMap::default();
         for b in binds.iter_mut() {
             rewrite_selection(&mut b.body, &selectors, &dicts, &global_aliases, &mut local_aliases);
         }
@@ -230,7 +266,7 @@ pub fn resolve_known_methods(binds: &mut [TopBind]) {
                     .name(format!("hsc-resolve-meth-{worker}"))
                     .stack_size(256 << 20)
                     .spawn_scoped(scope, || {
-                        let mut local_aliases: HashMap<String, String> = HashMap::default();
+                        let mut local_aliases: HashMap<String, Option<String>> = HashMap::default();
                         loop {
                             let next = chunks.lock().unwrap().next();
                             let Some(chunk) = next else { break };
@@ -267,12 +303,16 @@ fn selector_index(c: &Core) -> Option<(String, usize)> {
 fn resolve_alias<'a>(
     mut cur: &'a str,
     global_aliases: &'a HashMap<String, String>,
-    local_aliases: &'a HashMap<String, String>,
+    local_aliases: &'a HashMap<String, Option<String>>,
 ) -> Option<&'a str> {
     for _ in 0..16 {
-        match local_aliases.get(cur).or_else(|| global_aliases.get(cur)) {
-            Some(next) => cur = next.as_str(),
-            None => return Some(cur),
+        match local_aliases.get(cur) {
+            Some(Some(next)) => cur = next.as_str(),
+            Some(None) => return None,
+            None => match global_aliases.get(cur) {
+                Some(next) => cur = next.as_str(),
+                None => return Some(cur),
+            },
         }
     }
     None
@@ -283,7 +323,7 @@ fn rewrite_selection(
     selectors: &HashMap<String, (String, usize)>,
     dicts: &HashMap<String, (String, Vec<Option<String>>)>,
     global_aliases: &HashMap<String, String>,
-    local_aliases: &mut HashMap<String, String>,
+    local_aliases: &mut HashMap<String, Option<String>>,
 ) {
     match c {
         Core::App(f, a) => {
@@ -303,38 +343,58 @@ fn rewrite_selection(
                 }
             }
         }
-        Core::Lam(_, b) => rewrite_selection(b, selectors, dicts, global_aliases, local_aliases),
+        Core::Lam(p, b) => {
+            let prev = local_aliases.insert(p.clone(), None);
+            rewrite_selection(b, selectors, dicts, global_aliases, local_aliases);
+            restore_alias(local_aliases, p.clone(), prev);
+        }
         Core::Let(binds, body) => {
-            let mut saved: Vec<(String, Option<String>)> = Vec::new();
+            let mut saved: Vec<(String, Option<Option<String>>)> = Vec::with_capacity(binds.len());
             for (n, b) in binds.iter() {
-                if let Core::Var(g) = b {
-                    let prev = local_aliases.insert(n.clone(), g.clone());
-                    saved.push((n.clone(), prev));
-                }
+                let val = match b {
+                    Core::Var(g) => Some(g.clone()),
+                    _ => None,
+                };
+                let prev = local_aliases.insert(n.clone(), val);
+                saved.push((n.clone(), prev));
             }
             for (_, b) in binds.iter_mut() {
                 rewrite_selection(b, selectors, dicts, global_aliases, local_aliases);
             }
             rewrite_selection(body, selectors, dicts, global_aliases, local_aliases);
             for (k, prev) in saved.into_iter().rev() {
-                match prev {
-                    Some(v) => {
-                        local_aliases.insert(k, v);
-                    }
-                    None => {
-                        local_aliases.remove(&k);
-                    }
-                }
+                restore_alias(local_aliases, k, prev);
             }
         }
-        Core::Case(s, _, alts) => {
+        Core::Case(s, cb, alts) => {
             rewrite_selection(s, selectors, dicts, global_aliases, local_aliases);
+            let prev_cb = if cb.is_empty() {
+                None
+            } else {
+                Some((cb.clone(), local_aliases.insert(cb.clone(), None)))
+            };
             for a in alts.iter_mut() {
                 match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                    Alt::Con(_, vars, b) => {
+                        let mut saved: Vec<(String, Option<Option<String>>)> = Vec::with_capacity(vars.len());
+                        for v in vars.iter() {
+                            if !v.is_empty() {
+                                let prev = local_aliases.insert(v.clone(), None);
+                                saved.push((v.clone(), prev));
+                            }
+                        }
+                        rewrite_selection(b, selectors, dicts, global_aliases, local_aliases);
+                        for (k, prev) in saved.into_iter().rev() {
+                            restore_alias(local_aliases, k, prev);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => {
                         rewrite_selection(b, selectors, dicts, global_aliases, local_aliases)
                     }
                 }
+            }
+            if let Some((k, prev)) = prev_cb {
+                restore_alias(local_aliases, k, prev);
             }
         }
         Core::Con(_, args) | Core::Prim(_, args) => {
@@ -3806,6 +3866,81 @@ mod int_checks_tests {
         }
         let mut binds = vec![TopBind { name: "Main.deep".into(), body }];
         let _ = elim_redundant_int_checks(&mut binds);
+    }
+
+    #[test]
+    fn specialise_literals_and_methods_respect_shadowed_binders() {
+        // `let d = $fNumInt_0 in (\d -> fromInteger d 42)` must NOT specialise `fromInteger d 42`
+        // because the lambda parameter shadows `d`.
+        let from_int = app(
+            app(var("GHC.Internal.Num.fromInteger"), var("d")),
+            Core::Lit(Lit::Integer("42".into())),
+        );
+        let shadowed_lit = Core::Let(
+            vec![("d".into(), var("GHC.Internal.Num.$fNumInt_0"))],
+            Box::new(Core::Con(
+                "Pair".into(),
+                vec![
+                    lam("d", from_int.clone()),
+                    Core::Let(vec![("d".into(), app(var("mkDict"), var("x")))], Box::new(from_int.clone())),
+                    Core::Case(
+                        Box::new(var("scrut")),
+                        "cb".into(),
+                        vec![Alt::Con("Box".into(), vec!["d".into()], from_int.clone())],
+                    ),
+                    // Unshadowed use SHOULD still specialise to Lit::Int(42).
+                    from_int,
+                ],
+            )),
+        );
+        let mut lit_binds = vec![TopBind { name: "Main.litTest".into(), body: shadowed_lit }];
+        specialise_literals(&mut lit_binds);
+        let Core::Let(_, body) = &lit_binds[0].body else { panic!("expected Let") };
+        let Core::Con(_, items) = body.as_ref() else { panic!("expected Pair") };
+        assert!(matches!(&items[0], Core::Lam(_, b) if matches!(b.as_ref(), Core::App(..))));
+        assert!(matches!(&items[1], Core::Let(_, b) if matches!(b.as_ref(), Core::App(..))));
+        assert!(matches!(&items[2], Core::Case(_, _, alts) if matches!(&alts[0], Alt::Con(_, _, Core::App(..)))));
+        assert!(matches!(&items[3], Core::Lit(Lit::Int(42))));
+
+        // Same check for `resolve_known_methods`.
+        let sel_call = app(var("M.sel"), var("d"));
+        let mut meth_binds = vec![
+            TopBind {
+                name: "M.sel".into(),
+                body: lam(
+                    "x",
+                    Core::Case(
+                        Box::new(var("x")),
+                        "".into(),
+                        vec![Alt::Con("D:C".into(), vec!["m0".into()], var("m0"))],
+                    ),
+                ),
+            },
+            TopBind {
+                name: "M.$fCInt_0".into(),
+                body: Core::Con("D:C".into(), vec![var("M.impl")]),
+            },
+            TopBind {
+                name: "Main.methTest".into(),
+                body: Core::Let(
+                    vec![("d".into(), var("M.$fCInt_0"))],
+                    Box::new(Core::Con(
+                        "Pair".into(),
+                        vec![
+                            lam("d", sel_call.clone()),
+                            Core::Let(vec![("d".into(), app(var("mkDict"), var("y")))], Box::new(sel_call.clone())),
+                            sel_call,
+                        ],
+                    )),
+                ),
+            },
+        ];
+        resolve_known_methods(&mut meth_binds);
+        let Core::Let(_, mbody) = &meth_binds[2].body else { panic!("expected Let") };
+        let Core::Con(_, mitems) = mbody.as_ref() else { panic!("expected Pair") };
+        assert!(matches!(&mitems[0], Core::Lam(_, b) if matches!(b.as_ref(), Core::App(..))));
+        assert!(matches!(&mitems[1], Core::Let(_, b) if matches!(b.as_ref(), Core::App(..))));
+        assert!(matches!(&mitems[2], Core::Var(m) if m == "M.impl"));
     }
 }
 
