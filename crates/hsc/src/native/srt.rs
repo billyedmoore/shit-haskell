@@ -75,7 +75,9 @@ fn expr_mentions(e: &SExpr, out: &mut Vec<u32>) {
             out.push(*g);
             atoms_mentions(args, out);
         }
-        SExpr::Con(_, args) | SExpr::Prim(_, args) | SExpr::Jump(_, args) => atoms_mentions(args, out),
+        SExpr::Con(_, args) | SExpr::SumRet(_, args) | SExpr::Prim(_, args) | SExpr::Jump(_, args) => {
+            atoms_mentions(args, out)
+        }
         SExpr::Let(binds, body) => {
             for (_, b) in binds {
                 match b {
@@ -103,7 +105,7 @@ fn expr_mentions(e: &SExpr, out: &mut Vec<u32>) {
 
 fn alt_body(a: &SAlt) -> &SExpr {
     match a {
-        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
+        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
     }
 }
 
@@ -231,7 +233,7 @@ impl BodySrt {
                 add(direct, &[Atom::Global(*g)]);
                 add(direct, args);
             }
-            SExpr::Con(_, args) | SExpr::Prim(_, args) => add(direct, args),
+            SExpr::Con(_, args) | SExpr::SumRet(_, args) | SExpr::Prim(_, args) => add(direct, args),
             SExpr::Jump(j, args) => {
                 add(direct, args);
                 if let Some(c) = cur {
@@ -323,7 +325,9 @@ impl BodySrt {
                 Self::atoms(&[Atom::Global(*g)], coll, out);
                 Self::atoms(args, coll, out);
             }
-            SExpr::Con(_, args) | SExpr::Prim(_, args) => Self::atoms(args, coll, out),
+            SExpr::Con(_, args) | SExpr::SumRet(_, args) | SExpr::Prim(_, args) => {
+                Self::atoms(args, coll, out)
+            }
             SExpr::Jump(j, args) => {
                 Self::atoms(args, coll, out);
                 if let Some(s) = self.joins.get(j) {
@@ -392,6 +396,7 @@ mod tests {
             raw_free: Vec::new(),
             ret_raw: false,
             ret_tuple: None,
+            ret_sum: None,
             uses_closure: false,
             body,
         }

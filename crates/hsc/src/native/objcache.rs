@@ -20,8 +20,8 @@ use super::codegen::{self, ProgramGlobalInfo};
 use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SGlobal, SLit, SProgram};
 
 /// Bump whenever the `.meta` binary format or unit-object ABI changes.
-const CACHE_FORMAT_VERSION: u32 = 6;
-const META_MAGIC: &[u8; 8] = b"HSCM0006";
+const CACHE_FORMAT_VERSION: u32 = 7;
+const META_MAGIC: &[u8; 8] = b"HSCM0007";
 
 /// Metadata sidecar saved alongside each cached unit `.o` file so `glue.s` can assemble
 /// whole-program tables (`hsc_body_table`, `hsc_caf_*`, `hsc_selectors`, `hsc_con_names`,
@@ -533,6 +533,15 @@ fn hash_expr(
                         h.u8(2);
                         hash_expr(h, body, prog, refs_globals, refs_cons);
                     }
+                    SAlt::SumTag(tag, slots, body) => {
+                        h.u8(3);
+                        h.u8(*tag);
+                        h.u32(slots.len() as u32);
+                        for &s in slots {
+                            h.u32(s);
+                        }
+                        hash_expr(h, body, prog, refs_globals, refs_cons);
+                    }
                 }
             }
         }
@@ -557,6 +566,14 @@ fn hash_expr(
         SExpr::Jump(id, args) => {
             h.u8(10);
             h.u32(*id);
+            h.u32(args.len() as u32);
+            for a in args {
+                hash_atom(h, a, prog, refs_globals);
+            }
+        }
+        SExpr::SumRet(tag, args) => {
+            h.u8(11);
+            h.u8(*tag);
             h.u32(args.len() as u32);
             for a in args {
                 hash_atom(h, a, prog, refs_globals);
@@ -598,6 +615,19 @@ fn hash_closure(
             h.u32(raw.len() as u32);
             for &r in raw {
                 h.bool(r);
+            }
+        }
+    }
+    match &c.ret_sum {
+        None => h.u8(0),
+        Some(variants) => {
+            h.u8(1);
+            h.u32(variants.len() as u32);
+            for raw in variants {
+                h.u32(raw.len() as u32);
+                for &r in raw {
+                    h.bool(r);
+                }
             }
         }
     }
@@ -704,6 +734,19 @@ pub(crate) fn unit_cache_key(
                         h.u32(raw.len() as u32);
                         for &r in raw {
                             h.bool(r);
+                        }
+                    }
+                }
+                match &w.ret_sum {
+                    None => h.u8(0),
+                    Some(variants) => {
+                        h.u8(1);
+                        h.u32(variants.len() as u32);
+                        for raw in variants {
+                            h.u32(raw.len() as u32);
+                            for &r in raw {
+                                h.bool(r);
+                            }
                         }
                     }
                 }
@@ -988,6 +1031,7 @@ mod tests {
             raw_free: Vec::new(),
             ret_raw: false,
             ret_tuple: None,
+            ret_sum: None,
             uses_closure: false,
             body,
         }

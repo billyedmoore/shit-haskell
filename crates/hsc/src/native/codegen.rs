@@ -224,6 +224,7 @@ pub(crate) struct WorkerInfo {
     pub(crate) raw: Vec<u8>,
     pub(crate) ret_raw: bool,
     pub(crate) ret_tuple: Option<Vec<bool>>,
+    pub(crate) ret_sum: Option<Vec<Vec<bool>>>,
     pub(crate) uses_closure: bool,
     pub(crate) reg_ptrs: bool,
 }
@@ -366,6 +367,8 @@ pub struct Gen<'a> {
     ret_raw: bool,
     /// The body being generated returns a 2..=4-field constructor unboxed in `RET_TUPLE_REGS` (`raw[i]` per field).
     ret_tuple: Option<Vec<bool>>,
+    /// The body being generated returns a 2..=4-variant sum unboxed in `%r14` (tag) + `RET_SUM_FIELD_REGS` (`variants[tag][i]` raw flag).
+    ret_sum: Option<Vec<Vec<bool>>>,
     /// The raw slot an inline primitive's number goes to (a case binder kept unboxed).
     raw_dest: Option<u32>,
     /// Where an inline primitive's value goes when it is a case scrutinee computed in place.
@@ -488,6 +491,10 @@ const XMM_CACHE_REGS: [&str; 14] = [
 /// Registers carrying the fields of an unboxed `TupleRet` product return (2..=4 fields),
 /// completely disjoint from `CACHE_REGS` and `XMM_CACHE_REGS`.
 const RET_TUPLE_REGS: [&str; 4] = ["%r14", "%rax", "%rdx", "%rcx"];
+
+/// Registers carrying the payload fields of an unboxed `SumRet` sum return (0..=3 fields);
+/// `%r14` carries the 0-based variant tag. Completely disjoint from `CACHE_REGS`/`XMM_CACHE_REGS`.
+const RET_SUM_FIELD_REGS: [&str; 3] = ["%rax", "%rdx", "%rcx"];
 
 /// The low byte of a cache or scratch register (for `setcc` / `movsbq` / `movzbq`).
 fn byte_reg(r: &str) -> &'static str {
@@ -1148,6 +1155,7 @@ impl<'g> Gen<'g> {
             workers: Shared::Owned(Vec::new()),
             ret_raw: false,
             ret_tuple: None,
+            ret_sum: None,
             live: Vec::new(),
             caf_coll: Shared::Owned(Vec::new()),
             caf_sets: vec![super::srt::Set::from(Vec::new())],
@@ -1288,7 +1296,7 @@ impl<'g> Gen<'g> {
                 self.is_cold_error(scrut)
                     || (!alts.is_empty()
                         && alts.iter().all(|a| match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
                                 self.is_cold_error(b)
                             }
                         }))
@@ -1711,6 +1719,7 @@ impl<'g> Gen<'g> {
                         raw: worker_arg_kinds(c, raw),
                         ret_raw: c.ret_raw,
                         ret_tuple: c.ret_tuple.clone(),
+                        ret_sum: c.ret_sum.clone(),
                         uses_closure: c.uses_closure,
                         reg_ptrs,
                     }
@@ -2307,6 +2316,7 @@ impl<'g> Gen<'g> {
             || !c.uses_closure
             || c.ret_raw
             || c.ret_tuple.is_some()
+            || c.ret_sum.is_some()
             || !c.raw_free.is_empty()
         {
             return false;
@@ -2353,6 +2363,7 @@ impl<'g> Gen<'g> {
                     raw: raw_pos,
                     ret_raw: false,
                     ret_tuple: None,
+                    ret_sum: None,
                     uses_closure: uc,
                     reg_ptrs,
                 }) = self.workers.get(*g as usize).cloned().flatten()
@@ -2478,7 +2489,7 @@ impl<'g> Gen<'g> {
                 SExpr::Case(scrut, _, alts) => {
                     pure(scrut)
                         && alts.iter().all(|a| match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => pure(b),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => pure(b),
                         })
                 }
                 _ => false,
@@ -2559,7 +2570,10 @@ impl<'g> Gen<'g> {
                         mark_atom(a, cap, non_state);
                     }
                 }
-                SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::Jump(_, args) => {
+                SExpr::CallWorker(_, args)
+                | SExpr::Con(_, args)
+                | SExpr::SumRet(_, args)
+                | SExpr::Jump(_, args) => {
                     for a in args {
                         mark_atom(a, cap, non_state);
                     }
@@ -2591,7 +2605,7 @@ impl<'g> Gen<'g> {
                     walk(scrut, cap, non_state);
                     for a in alts {
                         match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => walk(b, cap, non_state),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => walk(b, cap, non_state),
                         }
                     }
                 }
@@ -2648,7 +2662,7 @@ impl<'g> Gen<'g> {
                     collect_writes(scrut, cap, written);
                     for a in alts {
                         match a {
-                            SAlt::Con(_, slots, b) => {
+                            SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                                 for s in slots {
                                     mark(*s, cap, written);
                                 }
@@ -2709,7 +2723,7 @@ impl<'g> Gen<'g> {
                     check_self_calls(g, entry_label, self_arity, cap, scrut, inv);
                     for a in alts {
                         match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
                                 check_self_calls(g, entry_label, self_arity, cap, b, inv);
                             }
                         }
@@ -2757,7 +2771,7 @@ impl<'g> Gen<'g> {
                     let mut saw_non_error = false;
                     for a in alts {
                         let (shadowed, body) = match a {
-                            SAlt::Con(_, slots, b) => (slots.contains(&slot), b),
+                            SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => (slots.contains(&slot), b),
                             SAlt::Lit(_, b) | SAlt::Default(b) => (false, b),
                         };
                         if g.is_cold_error(body) {
@@ -2840,7 +2854,7 @@ impl<'g> Gen<'g> {
                     collect_writes(scrut, cap, written);
                     for a in alts {
                         match a {
-                            SAlt::Con(_, slots, b) => {
+                            SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                                 for s in slots {
                                     mark(*s, cap, written);
                                 }
@@ -2905,7 +2919,7 @@ impl<'g> Gen<'g> {
                     collect_varying(g, entry_label, self_arity, cap, scrut, varying);
                     for a in alts {
                         match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
                                 collect_varying(g, entry_label, self_arity, cap, b, varying);
                             }
                         }
@@ -3125,6 +3139,7 @@ impl<'g> Gen<'g> {
             || !c.raw_args.iter().all(|&(a, r)| a == 0 && r & RAW_DOUBLE == 0)
             || !c.ret_raw
             || c.ret_tuple.is_some()
+            || c.ret_sum.is_some()
             || c.nslots != 1
             || c.uses_closure
             || !c.raw_free.is_empty()
@@ -4039,7 +4054,7 @@ impl<'g> Gen<'g> {
             let mut uses = crate::fx::FxHashSet::default();
             for a in alts {
                 match a {
-                    SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => self.slot_uses(b, &mut uses),
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => self.slot_uses(b, &mut uses),
                 }
             }
             !uses.contains(&1)
@@ -4215,7 +4230,11 @@ impl<'g> Gen<'g> {
         match e {
             SExpr::Atom(a) => atom_free(a),
             SExpr::App(f, args) => atom_free(f) || args.iter().any(atom_free),
-            SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::Prim(_, args) | SExpr::Jump(_, args) => {
+            SExpr::CallWorker(_, args)
+            | SExpr::Con(_, args)
+            | SExpr::SumRet(_, args)
+            | SExpr::Prim(_, args)
+            | SExpr::Jump(_, args) => {
                 args.iter().any(atom_free)
             }
             SExpr::Let(binds, body) => {
@@ -4224,7 +4243,7 @@ impl<'g> Gen<'g> {
             SExpr::Case(scrut, _, alts) => {
                 Self::expr_uses_free(scrut)
                     || alts.iter().any(|a| match a {
-                        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => Self::expr_uses_free(b),
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => Self::expr_uses_free(b),
                     })
             }
             SExpr::Closure(c) => c.captures.iter().any(atom_free),
@@ -4239,7 +4258,7 @@ impl<'g> Gen<'g> {
         fn walk(g: &Gen, e: &SExpr, in_scrut: bool) -> bool {
             let static_atom = |a: &Atom| !matches!(a, Atom::Lit(l) if !is_static_slit(l));
             match e {
-                SExpr::Con(_, args) => args.iter().all(static_atom),
+                SExpr::Con(_, args) | SExpr::SumRet(_, args) => args.iter().all(static_atom),
                 SExpr::Closure(c) => c.captures.iter().all(static_atom),
                 SExpr::Fail(_) => true,
                 SExpr::Atom(Atom::Lit(l)) => is_static_slit(l),
@@ -4259,7 +4278,7 @@ impl<'g> Gen<'g> {
                     };
                     scrut_ok
                         && alts.iter().all(|a| match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => walk(g, b, in_scrut),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => walk(g, b, in_scrut),
                         })
                 }
                 SExpr::Join(id, _, code, body) => {
@@ -4350,7 +4369,7 @@ impl<'g> Gen<'g> {
                         }
                     }
                     alts.iter().all(|a| match a {
-                        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
                             walk(g, entry_label, self_arity, b, joins)
                         }
                     })
@@ -4379,7 +4398,7 @@ impl<'g> Gen<'g> {
                         && alts.iter().all(|a| {
                             let Some(branch) = (match a {
                                 SAlt::Lit(_, br) | SAlt::Default(br) => Some(br),
-                                SAlt::Con(..) => None,
+                                SAlt::Con(..) | SAlt::SumTag(..) => None,
                             }) else {
                                 return false;
                             };
@@ -4668,6 +4687,7 @@ impl<'g> Gen<'g> {
         };
         self.ret_raw = c.ret_raw;
         self.ret_tuple = c.ret_tuple.clone();
+        self.ret_sum = c.ret_sum.clone();
         let has_params = c.arity > 0 || !c.raw_args.is_empty();
         let (reaches_self, loop_written, loop_has_hot_zero) =
             if has_params && c.raw_args.iter().all(|(a, _)| *a == 0) {
@@ -4739,7 +4759,7 @@ impl<'g> Gen<'g> {
         // Frameless fast-exits before frame allocation & preemption check.
         let mut body_to_emit = &c.body;
         let mut entry_eval_alts: Option<&[SAlt]> = None;
-        if sel_info.is_none() && loop_lbl.is_none() && c.ret_tuple.is_none() {
+        if sel_info.is_none() && loop_lbl.is_none() && c.ret_tuple.is_none() && c.ret_sum.is_none() {
             if let Some(rest) = self.try_raw_cmp_fast_exit(c, reg_ptrs_entry) {
                 body_to_emit = rest;
             } else if !self.try_ord_leaf_fast_exit(c, f, reg_ptrs_entry) {
@@ -4759,6 +4779,7 @@ impl<'g> Gen<'g> {
             && sel_info.is_none()
             && loop_lbl.is_none()
             && c.ret_tuple.is_none()
+            && c.ret_sum.is_none()
             && entry_eval_alts.is_none()
             && (!has_params || skip_preempt)
             && c.raw_args.iter().all(|(a, _)| *a == 0)
@@ -5129,7 +5150,10 @@ impl<'g> Gen<'g> {
                 atom(f, &mut out);
                 args.iter().for_each(|a| atom(a, &mut out));
             }
-            SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::Prim(_, args) => args.iter().for_each(|a| atom(a, &mut out)),
+            SExpr::CallWorker(_, args)
+            | SExpr::Con(_, args)
+            | SExpr::SumRet(_, args)
+            | SExpr::Prim(_, args) => args.iter().for_each(|a| atom(a, &mut out)),
             SExpr::Let(binds, body) => {
                 for (_, b) in binds {
                     if let SBind::BoxRaw(r) = b {
@@ -5148,7 +5172,7 @@ impl<'g> Gen<'g> {
                 let mut alt_uses = Vec::new();
                 for a in alts {
                     match a {
-                        SAlt::Con(_, slots, b) => {
+                        SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                             let mut bu = self.find_raw_uses(b, joins);
                             if slots.iter().any(|&sl| sl != UNUSED_SLOT) {
                                 bu.retain(|&s| {
@@ -5224,6 +5248,7 @@ impl<'g> Gen<'g> {
             | SExpr::App(..)
             | SExpr::CallWorker(..)
             | SExpr::Con(..)
+            | SExpr::SumRet(..)
             | SExpr::Prim(..)
             | SExpr::Closure(_)
             | SExpr::Fail(_) => false,
@@ -5266,7 +5291,7 @@ impl<'g> Gen<'g> {
                 if !alt_extra.is_empty() {
                     for a in alts {
                         match a {
-                            SAlt::Con(_, slots, b) => {
+                            SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                                 let con_buf: Vec<u32>;
                                 let con_extra: &[u32] = if slots.iter().any(|&sl| sl != UNUSED_SLOT) {
                                     con_buf = alt_extra
@@ -9400,7 +9425,7 @@ impl<'g> Gen<'g> {
         let end = inner_alts.iter().position(|a| matches!(a, SAlt::Default(_))).map_or(inner_alts.len(), |i| i + 1);
         let inner_alts = &inner_alts[..end];
         let body_of = |a: &SAlt| match a {
-            SAlt::Lit(_, e) | SAlt::Default(e) | SAlt::Con(_, _, e) => e as *const SExpr,
+            SAlt::Lit(_, e) | SAlt::Default(e) | SAlt::Con(_, _, e) | SAlt::SumTag(_, _, e) => e as *const SExpr,
         };
         let uses_b = inner_alts.iter().any(|a| {
             self.raw_uses
@@ -10108,7 +10133,7 @@ impl<'g> Gen<'g> {
         };
         let uses_b = peeled_joins.iter().any(|(_, _, code)| expr_uses_b(code))
             || alts.iter().any(|a| match a {
-                SAlt::Lit(_, e) | SAlt::Default(e) | SAlt::Con(_, _, e) => expr_uses_b(e),
+                SAlt::Lit(_, e) | SAlt::Default(e) | SAlt::Con(_, _, e) | SAlt::SumTag(_, _, e) => expr_uses_b(e),
             });
         if uses_b || p.mode == Mode::Scrut && self.live.last().is_none_or(|l| l.contains(&b) || l.contains(&ALL_LIVE)) {
             return false;
@@ -10461,7 +10486,7 @@ impl<'g> Gen<'g> {
         };
         let uses_b = peeled_joins.iter().any(|(_, _, code)| expr_uses_b(code))
             || inner_alts.iter().any(|a| match a {
-                SAlt::Lit(_, e) | SAlt::Default(e) | SAlt::Con(_, _, e) => expr_uses_b(e),
+                SAlt::Lit(_, e) | SAlt::Default(e) | SAlt::Con(_, _, e) | SAlt::SumTag(_, _, e) => expr_uses_b(e),
             });
         if uses_b || (p.mode == Mode::Scrut && self.live.last().is_none_or(|l| l.contains(&bslot) || l.contains(&ALL_LIVE))) {
             return false;
@@ -11488,6 +11513,67 @@ impl<'g> Gen<'g> {
                 }
                 self.ret(p);
             }
+            SExpr::SumRet(tag, args) => {
+                assert!(
+                    p.mode == Mode::Tail,
+                    "internal: SumRet in non-tail position in {}",
+                    self.current_name
+                );
+                let variants = self.ret_sum.clone().unwrap_or_else(|| {
+                    panic!("internal: SumRet outside ret_sum worker in {}", self.current_name)
+                });
+                let raw_fields = &variants[*tag as usize];
+                assert!(
+                    args.len() == raw_fields.len() && args.len() <= RET_SUM_FIELD_REGS.len(),
+                    "internal: sum worker arity mismatch ({} vs {}) in {}",
+                    args.len(),
+                    raw_fields.len(),
+                    self.current_name
+                );
+                // Load payload fields first (in reverse order) while `%r14` is still intact for
+                // any `Atom::Free` reads when `!p.f.has_closure`, then write the 0-based tag into `%r14`.
+                for i in (0..args.len()).rev() {
+                    let a = &args[i];
+                    let dst = RET_SUM_FIELD_REGS[i];
+                    if raw_fields[i] {
+                        match a {
+                            Atom::Slot(k) if *k & RAW != 0 => {
+                                if let Some(r) = self.cached(*k) {
+                                    if r != dst {
+                                        self.emit(&format!("movq {r}, {dst}"));
+                                    }
+                                } else {
+                                    self.emit(&format!("movq {}, {dst}", p.slot(*k)));
+                                }
+                            }
+                            Atom::Lit(SLit::Int(v)) => self.mov_src(Src::Imm(*v), dst),
+                            Atom::Lit(SLit::Char(ch)) => {
+                                self.mov_src(Src::Imm(crate::syntax::lexer::char_code(*ch) as i64), dst);
+                            }
+                            Atom::Lit(SLit::Double(d)) => {
+                                self.mov_src(Src::Imm(d.to_bits() as i64), dst);
+                            }
+                            _ => panic!(
+                                "internal: non-raw atom in raw SumRet field in {}",
+                                self.current_name
+                            ),
+                        }
+                    } else {
+                        assert!(
+                            !matches!(a, Atom::Lit(l) if !is_static_slit(l)),
+                            "internal: non-static literal in boxed SumRet field in {}",
+                            self.current_name
+                        );
+                        self.load(a, p, dst);
+                    }
+                }
+                if *tag == 0 {
+                    self.emit("xorl %r14d, %r14d");
+                } else {
+                    let _ = writeln!(self.out, "    movl ${tag}, %r14d");
+                }
+                self.ret(p);
+            }
             SExpr::Prim(name, args) => self.prim(name, args, p),
             SExpr::Let(binds, body) => {
                 let non_alloc = |a: &Atom| match a {
@@ -11524,7 +11610,8 @@ impl<'g> Gen<'g> {
                     }
                     static_binds.push(None);
                 }
-                let allow_con_shortcut = !(p.mode == Mode::Tail && self.ret_tuple.is_some());
+                let allow_con_shortcut =
+                    !(p.mode == Mode::Tail && (self.ret_tuple.is_some() || self.ret_sum.is_some()));
                 let static_body_con = match body.as_ref() {
                     SExpr::Con(name, args)
                         if allow_con_shortcut && self.is_static_con_args(name, args, &local_static) =>
@@ -11757,7 +11844,7 @@ impl<'g> Gen<'g> {
                                 }
                             }
                             SAlt::Default(_) => {}
-                            SAlt::Con(..) => panic!("internal: raw case on a constructor"),
+                            SAlt::Con(..) | SAlt::SumTag(..) => panic!("internal: raw case on a constructor"),
                         }
                     }
                     entries.sort_unstable_by_key(|&(v, _)| v);
@@ -11778,7 +11865,7 @@ impl<'g> Gen<'g> {
                                 self.emit(&format!("je {l}"));
                             }
                             SAlt::Default(_) => {}
-                            SAlt::Con(..) => panic!("internal: raw case on a constructor"),
+                            SAlt::Con(..) | SAlt::SumTag(..) => panic!("internal: raw case on a constructor"),
                         }
                     }
                 }
@@ -11826,7 +11913,7 @@ impl<'g> Gen<'g> {
                         let need_fast_clear = p.mode == Mode::Scrut
                             || !alts.iter().all(|alt| {
                                 let body = match alt {
-                                    SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
+                                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
                                 };
                                 self.expr_gc_free_tail(body)
                                     || (p.pushed == 0 && self.expr_no_full_gc(body, p))
@@ -11912,7 +11999,7 @@ impl<'g> Gen<'g> {
                                                                     let mut inner_uses = crate::fx::FxHashSet::default();
                                                                     for a in inner_alts {
                                                                         match a {
-                                                                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                                                                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
                                                                                 self.slot_uses(b, &mut inner_uses);
                                                                             }
                                                                         }
@@ -12030,7 +12117,7 @@ impl<'g> Gen<'g> {
                         let need_fast_clear = p.mode == Mode::Scrut
                             || !alts.iter().all(|alt| {
                                 let body = match alt {
-                                    SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
+                                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
                                 };
                                 self.expr_gc_free_tail(body)
                             });
@@ -13214,7 +13301,7 @@ impl<'g> Gen<'g> {
                     && base_p.pushed == 0
                     && alts.iter().all(|alt| {
                         let body = match alt {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
                         };
                         self.expr_no_full_gc(body, base_p)
                     });
@@ -13398,6 +13485,157 @@ impl<'g> Gen<'g> {
                         }
                     }
                     self.expr(body, p);
+                    return;
+                }
+                if let Some(variants) = self.returns_sum(scrut).map(|v| v.to_vec()) {
+                    let alt_safe = self.safe_slots;
+                    let alt_kind = self.known_kind.clone();
+                    let labels: Vec<String> = (0..alts.len()).map(|_| self.label("sumalt")).collect();
+                    let mut fallthrough_idx: Option<usize> = None;
+                    let mut fail_lbl: Option<String> = None;
+
+                    if alts.len() == variants.len()
+                        && alts.iter().all(|a| matches!(a, SAlt::SumTag(..)))
+                    {
+                        let mut hot_idx = 0usize;
+                        for (i, a) in alts.iter().enumerate() {
+                            let SAlt::SumTag(_, slots, body) = a else { unreachable!() };
+                            let SAlt::SumTag(_, cur_slots, cur_body) = &alts[hot_idx] else {
+                                unreachable!()
+                            };
+                            let i_cold = self.is_cold_error(body);
+                            let cur_cold = self.is_cold_error(cur_body);
+                            if (!i_cold && cur_cold)
+                                || (i_cold == cur_cold && slots.len() > cur_slots.len())
+                            {
+                                hot_idx = i;
+                            }
+                        }
+                        for (i, a) in alts.iter().enumerate() {
+                            if i == hot_idx {
+                                continue;
+                            }
+                            let SAlt::SumTag(tag, _, _) = a else { unreachable!() };
+                            if *tag == 0 {
+                                self.emit("testl %r14d, %r14d");
+                            } else {
+                                let _ = writeln!(self.out, "    cmpl ${tag}, %r14d");
+                            }
+                            let _ = writeln!(self.out, "    je {}", labels[i]);
+                        }
+                        fallthrough_idx = Some(hot_idx);
+                    } else if let [SAlt::SumTag(tag, _, b0), SAlt::Default(b1)] = alts.as_slice() {
+                        let cold_b0 = self.is_cold_error(b0) && !self.is_cold_error(b1);
+                        if *tag == 0 {
+                            self.emit("testl %r14d, %r14d");
+                        } else {
+                            let _ = writeln!(self.out, "    cmpl ${tag}, %r14d");
+                        }
+                        if cold_b0 {
+                            let _ = writeln!(self.out, "    je {}", labels[0]);
+                            fallthrough_idx = Some(1);
+                        } else {
+                            let _ = writeln!(self.out, "    jne {}", labels[1]);
+                            fallthrough_idx = Some(0);
+                        }
+                    } else {
+                        let has_def = matches!(alts.last(), Some(SAlt::Default(_)));
+                        let tag_end = if has_def { alts.len() - 1 } else { alts.len() };
+                        for (i, a) in alts[..tag_end].iter().enumerate() {
+                            let SAlt::SumTag(tag, _, _) = a else {
+                                panic!("internal: unexpected alt in returns_sum case");
+                            };
+                            if *tag == 0 {
+                                self.emit("testl %r14d, %r14d");
+                            } else {
+                                let _ = writeln!(self.out, "    cmpl ${tag}, %r14d");
+                            }
+                            let _ = writeln!(self.out, "    je {}", labels[i]);
+                        }
+                        if has_def {
+                            fallthrough_idx = Some(tag_end);
+                        } else {
+                            let fl = self.label("fail");
+                            let _ = writeln!(self.out, "    jmp {fl}");
+                            fail_lbl = Some(fl);
+                        }
+                    }
+
+                    let emit_one = |g: &mut Self, idx: usize, is_fallthrough: bool| {
+                        g.cache.clear();
+                        g.safe_slots = alt_safe;
+                        g.known_kind = alt_kind.clone();
+                        g.known_min.clear();
+                        if !is_fallthrough {
+                            g.put_label(&labels[idx]);
+                        }
+                        match &alts[idx] {
+                            SAlt::SumTag(tag, slots, body) => {
+                                let expected = variants[*tag as usize].len();
+                                assert!(
+                                    slots.len() == expected && expected <= RET_SUM_FIELD_REGS.len(),
+                                    "internal: sum worker case arity mismatch ({} vs {})",
+                                    slots.len(),
+                                    expected
+                                );
+                                let mut gp_i = 0usize;
+                                let mut fp_i = 0usize;
+                                for (i, &s) in slots.iter().enumerate() {
+                                    g.known_kind.remove(&s);
+                                    if s != UNUSED_SLOT {
+                                        let reg = if is_fp_slot(s) {
+                                            let r = XMM_CACHE_REGS[fp_i];
+                                            fp_i += 1;
+                                            r
+                                        } else {
+                                            let r = CACHE_REGS[gp_i];
+                                            gp_i += 1;
+                                            r
+                                        };
+                                        let _ = writeln!(
+                                            g.out,
+                                            "    movq {}, {reg}",
+                                            RET_SUM_FIELD_REGS[i]
+                                        );
+                                        g.cache_put(s, reg, true);
+                                    }
+                                }
+                                g.expr(body, p);
+                            }
+                            SAlt::Default(body) => {
+                                g.expr(body, p);
+                            }
+                            _ => panic!("internal: unexpected alt in returns_sum case"),
+                        }
+                    };
+
+                    if let Some(fi) = fallthrough_idx {
+                        emit_one(self, fi, true);
+                    }
+                    for idx in 0..alts.len() {
+                        if Some(idx) == fallthrough_idx {
+                            continue;
+                        }
+                        let body = match &alts[idx] {
+                            SAlt::SumTag(_, _, b) | SAlt::Default(b) => b,
+                            _ => panic!("internal: unexpected alt in returns_sum case"),
+                        };
+                        if self.is_cold_error(body) {
+                            self.emit_cold(|g| emit_one(g, idx, false));
+                        } else {
+                            emit_one(self, idx, false);
+                        }
+                    }
+                    if let Some(fl) = fail_lbl {
+                        self.emit_cold(|g| {
+                            g.put_label(&fl);
+                            g.cache.clear();
+                            g.safe_slots = alt_safe;
+                            g.known_kind = alt_kind.clone();
+                            g.known_min.clear();
+                            g.fail("non-exhaustive patterns in case", p);
+                        });
+                    }
                     return;
                 }
                 if raw_binder {
@@ -13659,7 +13897,11 @@ impl<'g> Gen<'g> {
                 }
                 let _ = writeln!(self.out, "    cmpq ${span}, %rcx");
                 let _ = writeln!(self.out, "    jae {miss_high}");
-                let static_vals: Option<Vec<String>> = if p.mode == Mode::Tail && !self.ret_raw && self.ret_tuple.is_none() {
+                let static_vals: Option<Vec<String>> = if p.mode == Mode::Tail
+                    && !self.ret_raw
+                    && self.ret_tuple.is_none()
+                    && self.ret_sum.is_none()
+                {
                     entries[..prefix_len]
                         .iter()
                         .map(|&(_, idx)| match &alts[idx] {
@@ -13818,6 +14060,7 @@ impl<'g> Gen<'g> {
                         && p.mode == Mode::Tail
                         && !self.ret_raw
                         && self.ret_tuple.is_none()
+                        && self.ret_sum.is_none()
                     {
                         entries
                             .iter()
@@ -14177,6 +14420,7 @@ impl<'g> Gen<'g> {
                         self.emit("testl %eax, %eax");
                         let _ = writeln!(self.out, "    jnz {l}");
                     }
+                    SAlt::SumTag(..) => panic!("internal: SumTag in non-SumRet case"),
                     SAlt::Default(def_body) => {
                         if !matches!(def_body, SExpr::Fail(_)) && !self.is_cold_error(def_body) {
                             fallthrough_idx = Some(idx);
@@ -14203,6 +14447,7 @@ impl<'g> Gen<'g> {
                 .iter()
                 .map(|a| match a {
                     SAlt::Con(n, _, _) => n.clone(),
+                    SAlt::SumTag(t, _, _) => format!("SumTag({t})"),
                     SAlt::Lit(l, _) => format!("{:?}", l),
                     SAlt::Default(_) => "_".into(),
                 })
@@ -14251,7 +14496,7 @@ impl<'g> Gen<'g> {
                 continue;
             }
             let body = match a {
-                SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
+                SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
             };
             let cold = Some(idx) != fallthrough_idx
                 && !(idx == 0 && fast_body.is_some())
@@ -14358,6 +14603,7 @@ impl<'g> Gen<'g> {
                         }
                         g.expr(body, p);
                     }
+                    SAlt::SumTag(..) => panic!("internal: SumTag in non-SumRet case"),
                 }
             };
             if cold {
@@ -16803,6 +17049,19 @@ impl<'g> Gen<'g> {
         }
     }
 
+    /// Whether an expression is an exact call of a worker returning a 2..=4-variant sum
+    /// unboxed in `%r14` (tag) + `RET_SUM_FIELD_REGS`, returning its per-variant raw-flag convention.
+    fn returns_sum(&self, e: &SExpr) -> Option<&[Vec<bool>]> {
+        match e {
+            SExpr::CallWorker(g, _) => self
+                .workers
+                .get(*g as usize)
+                .and_then(|w| w.as_ref())
+                .and_then(|w| w.ret_sum.as_deref()),
+            _ => None,
+        }
+    }
+
     /// `newMutVar#`, `readMutVar#`, and `writeMutVar#` inline: `newMutVar#` fuses the REF cell and
     /// state pair into one 5-word allocation; `readMutVar#` / `writeMutVar#` operate on an
     /// evaluated `MutVar#` (a REF cell), otherwise falling back to `slow`.
@@ -17971,7 +18230,7 @@ impl<'g> Gen<'g> {
         let mut live = crate::fx::FxHashSet::default();
         for a in alts {
             match a {
-                SAlt::Con(_, slots, b) => {
+                SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                     let mut a_uses = crate::fx::FxHashSet::default();
                     self.slot_uses(b, &mut a_uses);
                     for &sl in slots {
@@ -18045,6 +18304,7 @@ impl<'g> Gen<'g> {
             SExpr::Con(_, args) => {
                 args.is_empty() || (self.ret_tuple.is_some() && args.iter().all(static_atom))
             }
+            SExpr::SumRet(_, args) => args.iter().all(static_atom),
             SExpr::App(_, args) | SExpr::CallWorker(_, args) => args.iter().all(static_atom),
             SExpr::Fail(_) => true,
             SExpr::Prim(name, args) => {
@@ -18066,7 +18326,7 @@ impl<'g> Gen<'g> {
                 };
                 scrut_ok
                     && alts.iter().all(|alt| match alt {
-                        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
                             self.expr_gc_free_tail(b)
                         }
                     })
@@ -18099,6 +18359,7 @@ impl<'g> Gen<'g> {
             SExpr::Con(_, args) => {
                 args.is_empty() || (self.ret_tuple.is_some() && args.iter().all(static_atom))
             }
+            SExpr::SumRet(_, args) => args.iter().all(static_atom),
             SExpr::App(_, args) | SExpr::CallWorker(_, args) => args.iter().all(static_atom),
             SExpr::Fail(_) => true,
             SExpr::Prim(name, args) => {
@@ -18119,7 +18380,7 @@ impl<'g> Gen<'g> {
                 };
                 scrut_ok
                     && alts.iter().all(|alt| match alt {
-                        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
                             self.expr_no_full_gc(b, p)
                         }
                     })
@@ -18162,7 +18423,9 @@ impl<'g> Gen<'g> {
                 args.iter().for_each(|a| atom(a, out));
             }
             SExpr::CallWorker(_, args) => args.iter().for_each(|a| atom(a, out)),
-            SExpr::Con(_, args) | SExpr::Prim(_, args) => args.iter().for_each(|a| atom(a, out)),
+            SExpr::Con(_, args) | SExpr::SumRet(_, args) | SExpr::Prim(_, args) => {
+                args.iter().for_each(|a| atom(a, out))
+            }
             SExpr::Let(binds, body) => {
                 let mut let_uses = crate::fx::FxHashSet::default();
                 for (_, b) in binds {
@@ -18182,7 +18445,7 @@ impl<'g> Gen<'g> {
                 let mut alt_uses = crate::fx::FxHashSet::default();
                 for a in alts {
                     match a {
-                        SAlt::Con(_, slots, b) => {
+                        SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                             let mut a_uses = crate::fx::FxHashSet::default();
                             self.slot_uses_in(b, &mut a_uses, local);
                             for &sl in slots {
@@ -18312,7 +18575,7 @@ impl<'g> Gen<'g> {
                     let mut m = slot_bit(*bslot) | all_ptr_writes(scrut);
                     for a in alts {
                         match a {
-                            SAlt::Con(_, slots, b) => {
+                            SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                                 for s in slots {
                                     m |= slot_bit(*s);
                                 }
@@ -18409,7 +18672,7 @@ impl<'g> Gen<'g> {
                     let mut hot_zero = false;
                     for a in alts {
                         let (ar, aw, az) = match a {
-                            SAlt::Con(_, slots, b) => {
+                            SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                                 let (ar, mut aw, az) = walk(g, entry_label, self_arity, b, joins);
                                 if ar {
                                     for s in slots {
@@ -18599,7 +18862,7 @@ impl<'g> Gen<'g> {
                             return true;
                         }
                         match a {
-                            SAlt::Con(_, slots, b) => {
+                            SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                                 if slots.contains(&s0) {
                                     return true;
                                 }
@@ -18656,7 +18919,11 @@ impl<'g> Gen<'g> {
 fn sexpr_size(e: &SExpr) -> usize {
     match e {
         SExpr::Atom(_) | SExpr::Fail(_) | SExpr::Jump(_, _) => 1,
-        SExpr::App(_, args) | SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::Prim(_, args) => {
+        SExpr::App(_, args)
+        | SExpr::CallWorker(_, args)
+        | SExpr::Con(_, args)
+        | SExpr::SumRet(_, args)
+        | SExpr::Prim(_, args) => {
             1 + args.len()
         }
         SExpr::Closure(c) => 2 + c.captures.len(),
@@ -18667,7 +18934,7 @@ fn sexpr_size(e: &SExpr) -> usize {
                     .iter()
                     .map(|a| {
                         1 + match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => sexpr_size(b),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => sexpr_size(b),
                         }
                     })
                     .sum::<usize>()
@@ -18685,7 +18952,7 @@ fn has_join_jump_or_closure(e: &SExpr) -> bool {
         SExpr::Case(scrut, _, alts) => {
             has_join_jump_or_closure(scrut)
                 || alts.iter().any(|a| match a {
-                    SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_join_jump_or_closure(b),
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_join_jump_or_closure(b),
                 })
         }
         _ => false,
@@ -18701,7 +18968,7 @@ fn count_jumps(e: &SExpr, target: u32) -> usize {
                 + alts
                     .iter()
                     .map(|a| match a {
-                        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => count_jumps(b, target),
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => count_jumps(b, target),
                     })
                     .sum::<usize>()
         }
@@ -18717,7 +18984,7 @@ fn expr_contains_jump(e: &SExpr) -> bool {
         SExpr::Case(scrut, _, alts) => {
             expr_contains_jump(scrut)
                 || alts.iter().any(|a| match a {
-                    SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => expr_contains_jump(b),
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => expr_contains_jump(b),
                 })
         }
         SExpr::Join(_, _, code, body) => expr_contains_jump(code) || expr_contains_jump(body),
@@ -18732,7 +18999,13 @@ fn collect_called_workers(prog: &SProgram) -> crate::fx::FxHashSet<u32> {
             SExpr::CallWorker(g, _) => {
                 out.insert(*g);
             }
-            SExpr::Atom(_) | SExpr::App(..) | SExpr::Con(..) | SExpr::Prim(..) | SExpr::Fail(_) | SExpr::Jump(..) => {}
+            SExpr::Atom(_)
+            | SExpr::App(..)
+            | SExpr::Con(..)
+            | SExpr::SumRet(..)
+            | SExpr::Prim(..)
+            | SExpr::Fail(_)
+            | SExpr::Jump(..) => {}
             SExpr::Let(binds, body) => {
                 for (_, b) in binds {
                     if let SBind::Closure(c) = b {
@@ -18745,7 +19018,7 @@ fn collect_called_workers(prog: &SProgram) -> crate::fx::FxHashSet<u32> {
                 walk(s, out);
                 for a in alts {
                     match a {
-                        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => walk(b, out),
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => walk(b, out),
                     }
                 }
             }
@@ -18913,6 +19186,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
                     raw: worker_arg_kinds(c, raw),
                     ret_raw: c.ret_raw,
                     ret_tuple: c.ret_tuple.clone(),
+                    ret_sum: c.ret_sum.clone(),
                     uses_closure: c.uses_closure,
                     reg_ptrs,
                 }
@@ -20437,8 +20711,8 @@ mod known_global_call_tests {
     #[test]
     fn forward_and_mutual_entries_are_registered_before_body_generation() {
         let globals = vec![
-            SGlobal { name: "Main.main".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, uses_closure: false, body: SExpr::App(Atom::Global(1), vec![Atom::Slot(1)]) }, worker: None },
-            SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, uses_closure: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
+            SGlobal { name: "Main.main".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, body: SExpr::App(Atom::Global(1), vec![Atom::Slot(1)]) }, worker: None },
+            SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
         ];
         let index = [("Main.main".to_string(), 0), ("Test.other".to_string(), 1)].into_iter().collect();
         let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
@@ -20468,7 +20742,7 @@ mod known_global_call_tests {
             raw_args: vec![(0, r0), (0, r1)],
             raw_free: Vec::new(),
             ret_raw: true,
-            ret_tuple: None,
+            ret_tuple: None, ret_sum: None,
             uses_closure: false,
             body: SExpr::CallWorker(0, vec![Atom::Slot(r1), Atom::Slot(r0)]),
         };
@@ -20483,7 +20757,7 @@ mod known_global_call_tests {
                 raw_args: Vec::new(),
                 raw_free: Vec::new(),
                 ret_raw: false,
-                ret_tuple: None,
+                ret_tuple: None, ret_sum: None,
                 uses_closure: false,
                 body: SExpr::Atom(Atom::Slot(1)),
             },
@@ -20508,7 +20782,7 @@ mod known_global_call_tests {
             raw_args: vec![(0, r0)],
             raw_free: Vec::new(),
             ret_raw: false,
-            ret_tuple: None,
+            ret_tuple: None, ret_sum: None,
             uses_closure: false,
             body: SExpr::Atom(Atom::Lit(SLit::Int(999))),
         };
@@ -20523,7 +20797,7 @@ mod known_global_call_tests {
                 raw_args: Vec::new(),
                 raw_free: Vec::new(),
                 ret_raw: false,
-                ret_tuple: None,
+                ret_tuple: None, ret_sum: None,
                 uses_closure: false,
                 body: SExpr::Atom(Atom::Slot(1)),
             },
@@ -20592,7 +20866,7 @@ mod known_global_call_tests {
             raw_args: Vec::new(),
             raw_free: Vec::new(),
             ret_raw: false,
-            ret_tuple: None,
+            ret_tuple: None, ret_sum: None,
             uses_closure: true,
             body: SExpr::App(Atom::Global(0), vec![Atom::Free(0), Atom::Free(1)]),
         };
@@ -20626,7 +20900,7 @@ mod known_global_call_tests {
             raw_args: Vec::new(),
             raw_free: Vec::new(),
             ret_raw: false,
-            ret_tuple: None,
+            ret_tuple: None, ret_sum: None,
             uses_closure: false,
             body: SExpr::Atom(Atom::Slot(1)),
         };
@@ -20765,7 +21039,7 @@ mod sprint6_codegen_tests {
             raw_free: Vec::new(),
             body,
             ret_raw: false,
-            ret_tuple: None,
+            ret_tuple: None, ret_sum: None,
             uses_closure: false,
         }
     }
@@ -23621,7 +23895,7 @@ mod sprint6_codegen_tests {
             raw_args: vec![(0, r0), (0, r1)],
             raw_free: Vec::new(),
             ret_raw: true,
-            ret_tuple: None,
+            ret_tuple: None, ret_sum: None,
             uses_closure: false,
             body: SExpr::Case(
                 Box::new(SExpr::Prim("quotWord#".into(), vec![Atom::Slot(r0), Atom::Slot(r1)])),
@@ -23848,6 +24122,73 @@ mod sprint6_codegen_tests {
         assert!(asm.contains("call malloc@PLT"), "curated libc malloc should inline malloc@PLT:\n{asm}");
         assert!(asm.contains("cmpq $0, 8(%rax)"), "ret=='p' must guard against heap-backed ADDR args:\n{asm}");
         assert!(!asm.contains("call getpid@PLT"), "RTS-overridden getpid must NOT bypass prims_ffi:\n{asm}");
+    }
+
+    #[test]
+    fn wave5d2_sum_ret_worker_and_caller_dispatch_zero_heap_alloc() {
+        let r_tag_in = 1 | RAW;
+        let r_val = 2 | RAW;
+        let r_out = 1 | RAW;
+        let worker = SClosure {
+            arity: 2,
+            captures: Vec::new(),
+            raw_captures: 0,
+            nslots: 3,
+            nraw: 2,
+            raw_args: vec![(0, r_tag_in), (0, r_val)],
+            raw_free: Vec::new(),
+            ret_raw: false,
+            ret_tuple: None,
+            ret_sum: Some(vec![vec![false], vec![true, false]]),
+            uses_closure: false,
+            body: SExpr::Case(
+                Box::new(SExpr::Atom(Atom::Slot(r_tag_in))),
+                UNUSED_SLOT,
+                vec![
+                    SAlt::Lit(Lit::Int(0), SExpr::SumRet(0, vec![Atom::Slot(1)])),
+                    SAlt::Default(SExpr::SumRet(1, vec![Atom::Slot(r_val), Atom::Slot(2)])),
+                ],
+            ),
+        };
+        let wrapper = simple_closure(2, 3, 0, SExpr::Atom(Atom::Slot(1)));
+        let caller = simple_closure(
+            2,
+            5,
+            2,
+            SExpr::Case(
+                Box::new(SExpr::CallWorker(0, vec![Atom::Lit(SLit::Int(1)), Atom::Lit(SLit::Int(42))])),
+                UNUSED_SLOT,
+                vec![
+                    SAlt::SumTag(0, vec![3], SExpr::Atom(Atom::Slot(3))),
+                    SAlt::SumTag(1, vec![r_out, 4], SExpr::Atom(Atom::Slot(4))),
+                ],
+            ),
+        );
+        let prog = make_prog(vec![
+            SGlobal {
+                name: "Test.parse".into(),
+                closure: wrapper,
+                worker: Some((worker, vec![true, true])),
+            },
+            SGlobal {
+                name: "Test.caller".into(),
+                closure: caller,
+                worker: None,
+            },
+        ]);
+        let asm = Gen::program(&prog);
+        let w_idx = asm.find("\n.Lw").expect("worker label .Lw should be emitted") + 1;
+        let w_end = asm[w_idx + 1..]
+            .find("\n.Lbody")
+            .or_else(|| asm[w_idx + 1..].find("\n.Lg"))
+            .or_else(|| asm[w_idx + 1..].find("\n.Lentry"))
+            .map(|i| i + 1)
+            .unwrap_or(asm.len() - w_idx);
+        let w_asm = &asm[w_idx..w_idx + w_end];
+        assert!(w_asm.contains("xorl %r14d, %r14d"), "tag 0 should clear %r14d:\n{w_asm}");
+        assert!(w_asm.contains("movl $1, %r14d"), "tag 1 should set %r14d to 1:\n{w_asm}");
+        assert!(!w_asm.contains(", %r12"), "SumRet worker must not bump heap pointer %r12:\n{w_asm}");
+        assert!(asm.contains("testl %r14d, %r14d"), "caller continuation must test %r14d tag:\n{asm}");
     }
 }
 

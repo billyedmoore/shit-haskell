@@ -66,6 +66,9 @@ pub enum SExpr {
     CallWorker(u32, Vec<Atom>),
     /// Allocate a constructor and return it.
     Con(String, Vec<Atom>),
+    /// Return a `SumRet` variant unboxed: 0-based `tag` in `%r14` and up to `MAX_SUM_FIELDS`
+    /// payload words in `(%rax, %rdx, %rcx)`.
+    SumRet(u8, Vec<Atom>),
     /// A primitive operation on (lazy) atoms.
     Prim(String, Vec<Atom>),
     /// Allocate closures and constructors into slots, then continue.
@@ -86,6 +89,9 @@ pub enum SExpr {
 pub enum SAlt {
     /// A constructor with its field slots.
     Con(String, Vec<u32>, SExpr),
+    /// A `SumRet` variant matched by 0-based tag in `%r14`, unpacking payload words from
+    /// `(%rax, %rdx, %rcx)` into `slots`.
+    SumTag(u8, Vec<u32>, SExpr),
     Lit(Lit, SExpr),
     Default(SExpr),
 }
@@ -98,6 +104,11 @@ pub const MAX_REG_FP_ARGS: usize = 8;
 /// Maximum number of fields in an unboxed multi-value worker return (`%r14`, `%rax`, `%rdx`, `%rcx`).
 pub const MAX_TUPLE_RET: usize = 4;
 
+/// Maximum number of variants in an unboxed `SumRet` worker return (`%r14` tag `0..variants.len()`).
+pub const MAX_SUM_VARIANTS: usize = 4;
+/// Maximum number of payload fields per variant in an unboxed `SumRet` worker return (`%rax`, `%rdx`, `%rcx`).
+pub const MAX_SUM_FIELDS: usize = 3;
+
 /// Unboxed 2..=4-field constructor return convention for a worker: field `i` is returned in
 /// `RET_TUPLE_REGS[i]` (`%r14`, `%rax`, `%rdx`, `%rcx`), raw if `raw[i] != 0`, else boxed pointer,
 /// avoiding heap allocation of the product on every return.
@@ -105,6 +116,43 @@ pub const MAX_TUPLE_RET: usize = 4;
 pub struct TupleRet {
     pub con: String,
     pub raw: Vec<u8>,
+}
+
+/// One variant of an unboxed `SumRet` worker return: 0-based tag in `%r14`, and up to
+/// `MAX_SUM_FIELDS` payload words in `(%rax, %rdx, %rcx)` (raw if `raw[i] != 0`, else boxed).
+/// When `inner_con` is `Some((ic, iar))`, the outer 1-field constructor wraps an `iar`-field
+/// product constructor `ic` whose fields are returned directly in `(%rax, %rdx, %rcx)` without
+/// allocating either constructor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SumVariant {
+    pub con: String,
+    pub arity: usize,
+    pub inner_con: Option<(String, usize)>,
+    pub raw: Vec<u8>,
+}
+
+impl SumVariant {
+    pub fn eff_arity(&self) -> usize {
+        match &self.inner_con {
+            Some((_, iar)) => *iar,
+            None => self.arity,
+        }
+    }
+}
+
+/// Unboxed 2..=4-variant sum return convention for a worker (variants sorted canonically by `con`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SumRet {
+    pub variants: Vec<SumVariant>,
+}
+
+/// A top-level zero-arity CAF binding whose RHS is a static/shared constructor application
+/// (optionally wrapping a 1-level static 2..=3-field product constructor).
+#[derive(Clone, Debug)]
+struct CafCon {
+    con: String,
+    args: Vec<Core>,
+    inner_con: Option<(String, Vec<Core>)>,
 }
 
 /// A closure: a function of `arity` stack arguments, or a thunk (arity 0), with its captured atoms.
@@ -133,6 +181,10 @@ pub struct SClosure {
     /// The body returns a 2..=4-field constructor unboxed in `(%r14, %rax, %rdx, %rcx)`
     /// (see `tuple_returns`): entry `i` is `true` iff field `i` is returned raw.
     pub ret_tuple: Option<Vec<bool>>,
+    /// The body returns a 2..=4-variant sum unboxed with 0-based tag in `%r14` and up to 3
+    /// payload words in `(%rax, %rdx, %rcx)` (see `sum_returns`): entry `tag` lists per-field
+    /// raw flags for variant `tag`.
+    pub ret_sum: Option<Vec<Vec<bool>>>,
     /// Whether the body (or nested closure captures) ever reads slot 0 (`Slot(0)` or `Free(_)`).
     pub uses_closure: bool,
     pub body: SExpr,
@@ -1483,17 +1535,23 @@ fn raw_uses(
     raw_uses_in_vars(e, &mut raw_vars, w, strict_map, unboxed, whnf, true, None)
 }
 
-fn raw_uses_with_tuple(
+#[derive(Clone, Copy)]
+enum RetUnboxed<'a> {
+    Tuple(&'a TupleRet),
+    Sum(&'a SumRet),
+}
+
+fn raw_uses_with_unboxed(
     e: &Core,
     x: &str,
     w: &Workers,
     strict_map: &Workers,
     unboxed: &UnboxedCons,
     whnf: &mut crate::fx::FxHashSet<String>,
-    ret_tuple: Option<&TupleRet>,
+    ret_unboxed: Option<RetUnboxed<'_>>,
 ) -> bool {
     let mut raw_vars = vec![x];
-    raw_uses_in_vars(e, &mut raw_vars, w, strict_map, unboxed, whnf, true, ret_tuple)
+    raw_uses_in_vars(e, &mut raw_vars, w, strict_map, unboxed, whnf, true, ret_unboxed)
 }
 
 /// Whether an argument lowered via `atom()` can mention any raw variable in `raw_vars` without
@@ -1545,7 +1603,7 @@ fn raw_uses_in_vars<'a>(
     unboxed: &UnboxedCons,
     whnf: &mut crate::fx::FxHashSet<String>,
     result: bool,
-    ret_pair: Option<&TupleRet>,
+    ret_pair: Option<RetUnboxed<'_>>,
 ) -> bool {
     if raw_vars.is_empty() {
         return true;
@@ -1722,8 +1780,8 @@ fn raw_uses_in_vars<'a>(
         Core::Prim(p, _) if p == "raise#" => no_bad_raw_case_vars(e, raw_vars),
         Core::Con(con, args) => {
             if result {
-                if let Some(pr) = ret_pair {
-                    if con == &pr.con && args.len() == pr.raw.len() {
+                match ret_pair {
+                    Some(RetUnboxed::Tuple(pr)) if con == &pr.con && args.len() == pr.raw.len() => {
                         return args.iter().enumerate().all(|(i, a)| {
                             if pr.raw[i] != 0 {
                                 matches!(a, Core::Var(v) if raw_vars.contains(&v.as_str()))
@@ -1733,6 +1791,30 @@ fn raw_uses_in_vars<'a>(
                             }
                         });
                     }
+                    Some(RetUnboxed::Sum(sr)) => {
+                        if let Some(v) = sr.variants.iter().find(|v| v.con == *con && v.arity == args.len()) {
+                            let fargs: Option<&'a [Core]> = match &v.inner_con {
+                                None => Some(args.as_slice()),
+                                Some((ic, iar)) => match peel_identity(&args[0]) {
+                                    Core::Con(c2, iargs) if c2 == ic && iargs.len() == *iar => {
+                                        Some(iargs.as_slice())
+                                    }
+                                    _ => None,
+                                },
+                            };
+                            if let Some(fargs) = fargs {
+                                return fargs.iter().enumerate().all(|(i, a)| {
+                                    if v.raw[i] != 0 {
+                                        matches!(a, Core::Var(var) if raw_vars.contains(&var.as_str()))
+                                            || raw_uses_in_vars(a, raw_vars, w, strict_map, unboxed, whnf, false, None)
+                                    } else {
+                                        raw_uses_atom_vars(a, raw_vars, w, strict_map, unboxed, whnf)
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             raw_uses_atom_vars(e, raw_vars, w, strict_map, unboxed, whnf)
@@ -3273,6 +3355,1891 @@ fn tuple_returns(
         .collect()
 }
 
+fn peel_identity(mut e: &Core) -> &Core {
+    while let Core::Prim(p, args) = e {
+        if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 {
+            e = &args[0];
+        } else {
+            break;
+        }
+    }
+    e
+}
+
+/// Recognizes `Core::Let(bs, Con(con, [Var(v)]))` where `bs[idx]` is `(v, Con(ic, iargs))` with
+/// `2..=MAX_SUM_FIELDS` fields, `v` is uniquely bound in `bs`, and `v` is not free in any RHS of `bs`.
+fn peel_let_nested_con<'a>(
+    bs: &'a [(String, Core)],
+    body: &'a Core,
+) -> Option<(&'a str, &'a str, &'a [Core], usize)> {
+    let Core::Con(con, args) = peel_identity(body) else { return None };
+    if args.len() != 1 {
+        return None;
+    }
+    let Core::Var(v) = peel_identity(&args[0]) else { return None };
+    let mut found = None;
+    for (idx, (n, _)) in bs.iter().enumerate() {
+        if n == v {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(idx);
+        }
+    }
+    let idx = found?;
+    let Core::Con(ic, iargs) = peel_identity(&bs[idx].1) else { return None };
+    if !(2..=MAX_SUM_FIELDS).contains(&iargs.len()) {
+        return None;
+    }
+    if bs.iter().any(|(_, r)| free_mentions(r, v)) {
+        return None;
+    }
+    Some((con.as_str(), ic.as_str(), iargs.as_slice(), idx))
+}
+
+enum ArgInnerCon<'a> {
+    Direct(&'a str, &'a [Core]),
+    Let(&'a [(String, Core)], &'a str, &'a [Core], Option<usize>),
+    Caf(&'a str, &'a [Core]),
+}
+
+impl<'a> ArgInnerCon<'a> {
+    fn con_arity(&self) -> (&'a str, usize) {
+        match self {
+            ArgInnerCon::Direct(ic, iargs)
+            | ArgInnerCon::Let(_, ic, iargs, _)
+            | ArgInnerCon::Caf(ic, iargs) => (*ic, iargs.len()),
+        }
+    }
+}
+
+/// Extracts a 1-level nested 2..=3-field product constructor from the single argument of a 1-arg
+/// sum variant constructor (direct `Core::Con`, `Core::Let`-wrapped `Core::Con`, or static CAF).
+fn extract_arg_inner_con<'a>(
+    arg: &'a Core,
+    caf_cons: &'a HashMap<String, CafCon>,
+    is_unshadowed: impl Fn(&str) -> bool,
+) -> Option<ArgInnerCon<'a>> {
+    match peel_identity(arg) {
+        Core::Con(ic, iargs) if (2..=MAX_SUM_FIELDS).contains(&iargs.len()) => {
+            Some(ArgInnerCon::Direct(ic.as_str(), iargs.as_slice()))
+        }
+        Core::Let(bs, inner_body) if !is_join(bs, inner_body) => match peel_identity(inner_body) {
+            Core::Con(ic, iargs) if (2..=MAX_SUM_FIELDS).contains(&iargs.len()) => {
+                Some(ArgInnerCon::Let(bs.as_slice(), ic.as_str(), iargs.as_slice(), None))
+            }
+            Core::Var(v) => {
+                let mut found = None;
+                for (idx, (n, _)) in bs.iter().enumerate() {
+                    if n == v {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(idx);
+                    }
+                }
+                let idx = found?;
+                let Core::Con(ic, iargs) = peel_identity(&bs[idx].1) else { return None };
+                if !(2..=MAX_SUM_FIELDS).contains(&iargs.len())
+                    || bs.iter().any(|(_, r)| free_mentions(r, v))
+                {
+                    return None;
+                }
+                Some(ArgInnerCon::Let(bs.as_slice(), ic.as_str(), iargs.as_slice(), Some(idx)))
+            }
+            _ => None,
+        },
+        Core::Var(g) if is_unshadowed(g.as_str()) => {
+            let caf = caf_cons.get(g.as_str())?;
+            if (2..=MAX_SUM_FIELDS).contains(&caf.args.len()) {
+                Some(ArgInnerCon::Caf(caf.con.as_str(), caf.args.as_slice()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Checks whether an inner `Case` on `outer_var` immediately destructures it as `(ic, iar)`
+/// without escaping `outer_var` or `inner_binder`.
+fn match_inner_case<'a>(
+    inner_scrut: &Core,
+    inner_binder: &str,
+    inner_eff: &'a [Alt],
+    outer_var: &str,
+    ic: &str,
+    iar: usize,
+) -> Option<(&'a [String], &'a Core)> {
+    let Core::Var(sv) = peel_identity(inner_scrut) else { return None };
+    if sv != outer_var || alts_free_mention(inner_eff, inner_binder) {
+        return None;
+    }
+    let mut matching = None;
+    for a in inner_eff {
+        match a {
+            Alt::Con(c, ivars, irhs) if c == ic && ivars.len() == iar => {
+                matching = Some((ivars.as_slice(), irhs));
+                break;
+            }
+            Alt::Default(_) => break,
+            _ => {}
+        }
+    }
+    let others_ok = inner_eff.iter().all(|a| match a {
+        Alt::Con(c, ivars, _) if c == ic && ivars.len() == iar => true,
+        Alt::Con(c, _, _) if c != ic => true,
+        Alt::Default(_) => true,
+        _ => false,
+    });
+    let (ivars, irhs) = matching.filter(|_| others_ok)?;
+    if inner_binder != outer_var
+        && !ivars.iter().any(|v| v == outer_var)
+        && free_mentions(irhs, outer_var)
+    {
+        return None;
+    }
+    Some((ivars, irhs))
+}
+
+/// Builds a map of top-level zero-arity CAF bindings whose RHS is a static/shared constructor
+/// application (including simple `Core::Var` alias chains and 1-level static nested products).
+fn build_caf_cons(binds: &[TopBind]) -> HashMap<String, CafCon> {
+    let global_names: HashSet<&str> = binds.iter().map(|b| b.name.as_str()).collect();
+    let is_static_caf_arg = |a: &Core| -> bool {
+        match peel_identity(a) {
+            Core::Var(g) => global_names.contains(g.as_str()),
+            Core::Lit(Lit::Int(_) | Lit::Double(_) | Lit::Char(_) | Lit::Addr(_)) => true,
+            Core::Lit(Lit::Integer(s)) => s.parse::<i64>().is_ok(),
+            Core::Lit(Lit::Str(s)) => s.len() <= MAX_STATIC_STR_LEN,
+            Core::Con(_, sub) => sub.is_empty(),
+            _ => false,
+        }
+    };
+
+    let mut caf_cons: HashMap<String, CafCon> = HashMap::default();
+    let mut var_alias: HashMap<&str, &str> = HashMap::default();
+    for b in binds {
+        match peel_identity(&b.body) {
+            Core::Con(con, args) => {
+                if args.len() <= MAX_SUM_FIELDS && args.iter().all(is_static_caf_arg) {
+                    caf_cons.insert(
+                        b.name.clone(),
+                        CafCon { con: con.clone(), args: args.clone(), inner_con: None },
+                    );
+                } else if args.len() == 1 {
+                    if let Core::Con(ic, iargs) = peel_identity(&args[0]) {
+                        if (2..=MAX_SUM_FIELDS).contains(&iargs.len())
+                            && iargs.iter().all(is_static_caf_arg)
+                        {
+                            caf_cons.insert(
+                                b.name.clone(),
+                                CafCon {
+                                    con: con.clone(),
+                                    args: args.clone(),
+                                    inner_con: Some((ic.clone(), iargs.clone())),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Core::Var(target) => {
+                var_alias.insert(b.name.as_str(), target.as_str());
+            }
+            _ => {}
+        }
+    }
+
+    // Resolve acyclic simple `Core::Var` alias chains.
+    for (&name, &first_target) in &var_alias {
+        if caf_cons.contains_key(name) {
+            continue;
+        }
+        let mut cur = first_target;
+        for _ in 0..16 {
+            if let Some(cc) = caf_cons.get(cur).cloned() {
+                caf_cons.insert(name.to_string(), cc);
+                break;
+            }
+            let Some(&next) = var_alias.get(cur) else { break };
+            if next == name || next == cur {
+                break;
+            }
+            cur = next;
+        }
+    }
+
+    // Populate 1-level `inner_con` when a 1-arg static CAF wraps another 2..=3-arg static CAF.
+    let inner_updates: Vec<(String, (String, Vec<Core>))> = caf_cons
+        .iter()
+        .filter_map(|(name, cc)| {
+            if cc.inner_con.is_none() && cc.args.len() == 1 {
+                if let Core::Var(g) = peel_identity(&cc.args[0]) {
+                    if let Some(inner) = caf_cons.get(g.as_str()) {
+                        if (2..=MAX_SUM_FIELDS).contains(&inner.args.len())
+                            && inner.args.iter().all(is_static_caf_arg)
+                        {
+                            return Some((name.clone(), (inner.con.clone(), inner.args.clone())));
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .collect();
+    for (name, ic) in inner_updates {
+        if let Some(cc) = caf_cons.get_mut(&name) {
+            cc.inner_con = Some(ic);
+        }
+    }
+
+    caf_cons
+}
+
+/// Workers that return a 2..=4-variant sum constructor unboxed in `(%r14 = tag, %rax, %rdx, %rcx)`
+/// instead of allocating the sum constructor (and optionally a 1-level nested 2..=3-field product
+/// such as `Right (v, rest)` or `Just (x, s)`) on the heap. Mutually exclusive with `raw_returns`
+/// and `tuple_returns`.
+fn sum_returns(
+    binds: &[TopBind],
+    w: &Workers,
+    strict_map: &Workers,
+    raw_rets: &HashMap<String, u8>,
+    pair_rets: &HashMap<String, TupleRet>,
+    numeric: &NumericParams,
+    unboxed: &UnboxedCons,
+    caf_cons: &HashMap<String, CafCon>,
+) -> HashMap<String, SumRet> {
+    if std::env::var_os("HSC_NO_SUM_RET").is_some() {
+        return HashMap::default();
+    }
+    let mut w_all = w.clone();
+    let mut arities: HashMap<&str, usize> = HashMap::default();
+    let mut all_arities: HashMap<&str, usize> = HashMap::default();
+    let mut bodies: HashMap<&str, (&Core, Vec<&str>)> = HashMap::default();
+    for b in binds {
+        let mut params = Vec::new();
+        let mut cur = &b.body;
+        while let Core::Lam(p, inner) = cur {
+            params.push(p.as_str());
+            cur = inner;
+        }
+        if !params.is_empty() {
+            all_arities.insert(b.name.as_str(), params.len());
+        }
+        if raw_rets.contains_key(&b.name) || pair_rets.contains_key(&b.name) {
+            continue;
+        }
+        if params.is_empty() {
+            continue;
+        }
+        arities.insert(b.name.as_str(), params.len());
+        w_all.entry(b.name.clone()).or_insert_with(|| vec![false; params.len()]);
+        bodies.insert(b.name.as_str(), (cur, params));
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum InnerState {
+        Flat(String, usize),
+        Boxed,
+    }
+    impl InnerState {
+        fn merge(&mut self, other: &InnerState) -> bool {
+            match (&*self, other) {
+                (InnerState::Flat(c1, a1), InnerState::Flat(c2, a2)) if c1 == c2 && a1 == a2 => false,
+                (InnerState::Boxed, _) => false,
+                _ => {
+                    *self = InnerState::Boxed;
+                    true
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CandVariant {
+        con: String,
+        arity: usize,
+        inner: InnerState,
+    }
+
+    enum SumExit {
+        Con {
+            con: String,
+            arity: usize,
+            inner: InnerState,
+        },
+        Call(String),
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_sum_exits<'a>(
+        e: &'a Core,
+        arities: &HashMap<&str, usize>,
+        w_all: &Workers,
+        strict_map: &Workers,
+        unboxed: &UnboxedCons,
+        caf_cons: &HashMap<String, CafCon>,
+        whnf: &mut crate::fx::FxHashSet<String>,
+        shadowed: &mut HashMap<String, usize>,
+        joins: &mut HashMap<&'a str, usize>,
+        out: &mut Vec<SumExit>,
+    ) -> bool {
+        match e {
+            Core::Fail(_) => true,
+            Core::Prim(p, args) if p == "raise#" && args.len() == 1 => true,
+            Core::Var(v) if joins.get(v.as_str()).is_some_and(|&ar| ar == 0) => true,
+            Core::Var(v) if shadowed.get(v.as_str()).copied().unwrap_or(0) == 0 => {
+                if let Some(caf) = caf_cons.get(v.as_str()) {
+                    let inner = match &caf.inner_con {
+                        Some((ic, ia)) if !unboxed.contains_key(caf.con.as_str()) => {
+                            InnerState::Flat(ic.clone(), ia.len())
+                        }
+                        _ => InnerState::Boxed,
+                    };
+                    out.push(SumExit::Con { con: caf.con.clone(), arity: caf.args.len(), inner });
+                    true
+                } else {
+                    false
+                }
+            }
+            Core::Con(con, args) if args.len() <= MAX_SUM_FIELDS => {
+                let inner = if args.len() == 1 && !unboxed.contains_key(con.as_str()) {
+                    match extract_arg_inner_con(&args[0], caf_cons, |g| {
+                        shadowed.get(g).copied().unwrap_or(0) == 0
+                    }) {
+                        Some(found) => {
+                            let (ic, iar) = found.con_arity();
+                            InnerState::Flat(ic.to_string(), iar)
+                        }
+                        None => InnerState::Boxed,
+                    }
+                } else {
+                    InnerState::Boxed
+                };
+                out.push(SumExit::Con { con: con.clone(), arity: args.len(), inner });
+                true
+            }
+            Core::App(..) => {
+                let (f, args) = spine(e);
+                match f {
+                    Core::Fail(_) => true,
+                    Core::Prim(p, pa) if p == "raise#" && pa.len() == 1 => true,
+                    Core::Var(g) if joins.get(g.as_str()).is_some_and(|&ar| ar == args.len()) => true,
+                    Core::Var(g) if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 => {
+                        if is_diverging_call(g.as_str(), args.len()) {
+                            true
+                        } else if arities.get(g.as_str()).is_some_and(|&ar| ar == args.len())
+                            && can_call_worker(g.as_str(), &args, w_all, strict_map, whnf)
+                        {
+                            out.push(SumExit::Call(g.clone()));
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                if let Core::Var(v) = &args[0] {
+                    let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
+                    let ok = collect_sum_exits(
+                        &args[1], arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                    );
+                    if inserted {
+                        whnf.remove(v.as_str());
+                    }
+                    ok
+                } else {
+                    collect_sum_exits(
+                        &args[1], arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                    )
+                }
+            }
+            Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
+                collect_sum_exits(
+                    &args[0], arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                )
+            }
+            Core::Let(bs, body) => {
+                if !is_join(bs, body) {
+                    if let Some((con, ic, iargs, _)) = peel_let_nested_con(bs, body) {
+                        let inner = if !unboxed.contains_key(con) {
+                            InnerState::Flat(ic.to_string(), iargs.len())
+                        } else {
+                            InnerState::Boxed
+                        };
+                        out.push(SumExit::Con { con: con.to_string(), arity: 1, inner });
+                        return true;
+                    }
+                }
+                let join_info = if is_join(bs, body) {
+                    let mut cur = &bs[0].1;
+                    let mut params = Vec::new();
+                    while let Core::Lam(p, inner) = cur {
+                        params.push(p.as_str());
+                        *shadowed.entry(p.clone()).or_default() += 1;
+                        cur = inner;
+                    }
+                    let saved_j: Vec<(&str, Option<usize>)> =
+                        params.iter().map(|&p| (p, joins.remove(p))).collect();
+                    let removed = push_shadow_whnf(params.iter().copied(), whnf);
+                    let ok = collect_sum_exits(
+                        cur, arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                    );
+                    pop_removed_whnf(removed, whnf);
+                    for (p, prev) in saved_j.into_iter().rev() {
+                        if let Some(ar) = prev {
+                            joins.insert(p, ar);
+                        }
+                    }
+                    for p in &params {
+                        *shadowed.get_mut(*p).unwrap() -= 1;
+                    }
+                    if !ok {
+                        return false;
+                    }
+                    Some((bs[0].0.as_str(), params.len()))
+                } else {
+                    None
+                };
+                let saved_j: Vec<(&str, Option<usize>)> =
+                    bs.iter().map(|(n, _)| (n.as_str(), joins.remove(n.as_str()))).collect();
+                if let Some((jname, jarity)) = join_info {
+                    joins.insert(jname, jarity);
+                }
+                for (n, _) in bs {
+                    *shadowed.entry(n.clone()).or_default() += 1;
+                }
+                let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
+                let ok = collect_sum_exits(
+                    body, arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                );
+                pop_removed_whnf(removed, whnf);
+                if let Some((jname, _)) = join_info {
+                    joins.remove(jname);
+                }
+                for (n, prev) in saved_j.into_iter().rev() {
+                    if let Some(ar) = prev {
+                        joins.insert(n, ar);
+                    }
+                }
+                for (n, _) in bs {
+                    *shadowed.get_mut(n.as_str()).unwrap() -= 1;
+                }
+                ok
+            }
+            Core::Case(s, b, alts) => {
+                let added = push_case_whnf(s, b, whnf);
+                let prev_b = joins.remove(b.as_str());
+                *shadowed.entry(b.clone()).or_default() += 1;
+                let ok = alts.iter().all(|a| match a {
+                    Alt::Con(con, vars, rhs) => {
+                        let saved_j: Vec<(&str, Option<usize>)> =
+                            vars.iter().map(|v| (v.as_str(), joins.remove(v.as_str()))).collect();
+                        for v in vars {
+                            *shadowed.entry(v.clone()).or_default() += 1;
+                        }
+                        let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                        let ok = collect_sum_exits(
+                            rhs, arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                        );
+                        pop_con_alt_whnf(saved, whnf);
+                        for v in vars {
+                            *shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                        }
+                        for (v, prev) in saved_j.into_iter().rev() {
+                            if let Some(ar) = prev {
+                                joins.insert(v, ar);
+                            }
+                        }
+                        ok
+                    }
+                    Alt::Lit(_, rhs) | Alt::Default(rhs) => collect_sum_exits(
+                        rhs, arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                    ),
+                });
+                *shadowed.get_mut(b.as_str()).unwrap() -= 1;
+                if let Some(ar) = prev_b {
+                    joins.insert(b.as_str(), ar);
+                }
+                pop_added_whnf(added, whnf);
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    fn merge_variant_into(
+        dst: &mut Vec<CandVariant>,
+        con: &str,
+        arity: usize,
+        inner: &InnerState,
+    ) -> Result<bool, ()> {
+        if let Some(existing) = dst.iter_mut().find(|v| v.con == con) {
+            if existing.arity != arity {
+                return Err(());
+            }
+            Ok(existing.inner.merge(inner))
+        } else {
+            if dst.len() >= MAX_SUM_VARIANTS {
+                return Err(());
+            }
+            dst.push(CandVariant { con: con.to_string(), arity, inner: inner.clone() });
+            dst.sort_by(|a, b| a.con.cmp(&b.con));
+            Ok(true)
+        }
+    }
+
+    let body_entries: Vec<(&str, &Core, &[&str])> =
+        bodies.iter().map(|(&name, (body, params))| (name, *body, params.as_slice())).collect();
+    let exit_parts = crate::pool::par_map_chunks(&body_entries, 64, 256, |_, chunk| {
+        let mut local = Vec::new();
+        let mut whnf = crate::fx::FxHashSet::default();
+        let mut shadowed: HashMap<String, usize> = HashMap::default();
+        let mut joins = HashMap::default();
+        for &(name, body, params) in chunk {
+            whnf.clear();
+            shadowed.clear();
+            joins.clear();
+            for p in params {
+                *shadowed.entry((*p).to_string()).or_default() += 1;
+            }
+            if let Some(raw) = w.get(name) {
+                for (p, r) in params.iter().zip(raw) {
+                    if *r {
+                        whnf.insert((*p).to_string());
+                    }
+                }
+            }
+            let mut exits = Vec::new();
+            if !collect_sum_exits(
+                body,
+                &arities,
+                &w_all,
+                strict_map,
+                unboxed,
+                caf_cons,
+                &mut whnf,
+                &mut shadowed,
+                &mut joins,
+                &mut exits,
+            ) {
+                continue;
+            }
+            if exits.is_empty() {
+                continue;
+            }
+            let mut vars: Vec<CandVariant> = Vec::new();
+            let mut bad = false;
+            for ex in &exits {
+                if let SumExit::Con { con, arity, inner } = ex {
+                    if merge_variant_into(&mut vars, con, *arity, inner).is_err() {
+                        bad = true;
+                        break;
+                    }
+                }
+            }
+            if !bad {
+                local.push((name.to_string(), exits, vars));
+            }
+        }
+        local
+    });
+
+    let mut fn_exits: HashMap<String, Vec<SumExit>> = HashMap::default();
+    let mut sum_vars: HashMap<String, Vec<CandVariant>> = HashMap::default();
+    for part in exit_parts {
+        for (name, exits, vars) in part {
+            fn_exits.insert(name.clone(), exits);
+            sum_vars.insert(name, vars);
+        }
+    }
+
+    // Step 1 + 2: Directional fixed-point union (`f |= g` along `f -> g`), dropping any function
+    // calling a non-candidate or exceeding `MAX_SUM_VARIANTS` / conflicting arities.
+    loop {
+        let mut changed = false;
+        let keys: Vec<String> = sum_vars.keys().cloned().collect();
+        for f in keys {
+            let Some(mut fv) = sum_vars.get(&f).cloned() else { continue };
+            let mut bad = false;
+            for ex in &fn_exits[&f] {
+                if let SumExit::Call(g) = ex {
+                    let Some(gv) = sum_vars.get(g) else {
+                        bad = true;
+                        break;
+                    };
+                    for cv in gv {
+                        match merge_variant_into(&mut fv, &cv.con, cv.arity, &cv.inner) {
+                            Ok(true) => changed = true,
+                            Ok(false) => {}
+                            Err(()) => {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bad {
+                        break;
+                    }
+                }
+            }
+            if bad {
+                sum_vars.remove(&f);
+                changed = true;
+            } else {
+                sum_vars.insert(f, fv);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Step 3: Propagate caller variant sets downward to subset callees (e.g. a `{Left, Right}`
+    // function tail-calling a `{Right}`-only helper), then enforce exact variant-set equality
+    // across every remaining tail-call edge.
+    loop {
+        let mut changed = false;
+        let keys: Vec<String> = sum_vars.keys().cloned().collect();
+        for f in &keys {
+            let Some(fv) = sum_vars.get(f).cloned() else { continue };
+            if fv.len() < 2 {
+                continue;
+            }
+            for ex in &fn_exits[f] {
+                if let SumExit::Call(g) = ex {
+                    if let Some(mut gv) = sum_vars.get(g).cloned() {
+                        if gv != fv {
+                            let mut ok = true;
+                            let mut g_changed = false;
+                            for cv in &fv {
+                                match merge_variant_into(&mut gv, &cv.con, cv.arity, &cv.inner) {
+                                    Ok(c) => g_changed |= c,
+                                    Err(()) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok && g_changed {
+                                sum_vars.insert(g.clone(), gv);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Re-propagate upward so both ends converge on identical `InnerState` and variant sets.
+        for f in &keys {
+            let Some(mut fv) = sum_vars.get(f).cloned() else { continue };
+            let mut bad = false;
+            for ex in &fn_exits[f] {
+                if let SumExit::Call(g) = ex {
+                    let Some(gv) = sum_vars.get(g) else {
+                        bad = true;
+                        break;
+                    };
+                    for cv in gv {
+                        match merge_variant_into(&mut fv, &cv.con, cv.arity, &cv.inner) {
+                            Ok(true) => changed = true,
+                            Ok(false) => {}
+                            Err(()) => {
+                                bad = true;
+                                break;
+                            }
+                        }
+                    }
+                    if bad {
+                        break;
+                    }
+                }
+            }
+            if bad {
+                sum_vars.remove(f);
+                changed = true;
+            } else {
+                sum_vars.insert(f.clone(), fv);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Require 2..=MAX_SUM_VARIANTS distinct variants, at least one non-nullary variant (pure
+    // nullary enums like Bool/Ordering already allocate zero heap words), and identical variant
+    // layouts across every tail-call edge.
+    sum_vars.retain(|_, vs| {
+        (2..=MAX_SUM_VARIANTS).contains(&vs.len()) && vs.iter().any(|v| v.arity > 0)
+    });
+    loop {
+        let before = sum_vars.len();
+        let snapshot: HashMap<String, Vec<CandVariant>> = sum_vars.clone();
+        sum_vars.retain(|f, fv| {
+            fn_exits[f].iter().all(|ex| match ex {
+                SumExit::Con { .. } => true,
+                SumExit::Call(g) => snapshot.get(g) == Some(fv),
+            })
+        });
+        if sum_vars.len() == before {
+            break;
+        }
+    }
+    if sum_vars.is_empty() {
+        return HashMap::default();
+    }
+
+    // Step 4: Scan all call sites for unpacking callers, non-unpacking callers, 1-level inner-con
+    // destructuring checks, and numeric uses of unpacked fields.
+    let mut unpack_callers: HashMap<String, usize> = HashMap::default();
+    let mut non_unpack_callers: HashMap<String, usize> = HashMap::default();
+    let mut broken_inner: HashSet<(String, String)> = HashSet::default();
+    let mut field_numeric_use: HashMap<(String, String), Vec<bool>> = HashMap::default();
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_sum_calls(
+        e: &Core,
+        tail_fn: Option<&str>,
+        sum_vars: &HashMap<String, Vec<CandVariant>>,
+        w_all: &Workers,
+        strict_map: &Workers,
+        unboxed: &UnboxedCons,
+        whnf: &mut crate::fx::FxHashSet<String>,
+        shadowed: &mut HashMap<String, usize>,
+        unpack_callers: &mut HashMap<String, usize>,
+        non_unpack_callers: &mut HashMap<String, usize>,
+        broken_inner: &mut HashSet<(String, String)>,
+        field_numeric_use: &mut HashMap<(String, String), Vec<bool>>,
+    ) {
+        match e {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::Case(scrut, binder, alts) => {
+                let flat_alts = flatten_case_alts(scrut, binder, alts);
+                let eff_alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
+                let mut handled = false;
+                if let Core::App(..) = &**scrut {
+                    let (f, args) = spine(scrut);
+                    if let Core::Var(g) = f {
+                        if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 {
+                            if let Some(g_vars) = sum_vars.get(g.as_str()) {
+                                if can_call_worker(g.as_str(), &args, w_all, strict_map, whnf)
+                                    && !alts_free_mention(eff_alts, binder)
+                                {
+                                    let mut valid = true;
+                                    let mut seen_tags = [false; MAX_SUM_VARIANTS];
+                                    let mut matched_any = false;
+                                    let mut matched_alts: Vec<(usize, &[String], &Core)> = Vec::new();
+                                    for a in eff_alts {
+                                        match a {
+                                            Alt::Con(c, vars, rhs) => {
+                                                if let Some((tag, cv)) = g_vars.iter().enumerate().find(|(_, v)| &v.con == c) {
+                                                    if vars.len() != cv.arity {
+                                                        valid = false;
+                                                        break;
+                                                    }
+                                                    if !seen_tags[tag] {
+                                                        seen_tags[tag] = true;
+                                                        matched_any = true;
+                                                        matched_alts.push((tag, vars.as_slice(), rhs));
+                                                    }
+                                                }
+                                            }
+                                            Alt::Default(_) => break,
+                                            Alt::Lit(..) => {
+                                                valid = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if valid && matched_any {
+                                        handled = true;
+                                        *unpack_callers.entry(g.clone()).or_default() += 1;
+                                        for (tag, vars, rhs) in matched_alts {
+                                            let cv = &g_vars[tag];
+                                            match &cv.inner {
+                                                InnerState::Flat(ic, iar) => {
+                                                    let outer_v = &vars[0];
+                                                    if !free_mentions(rhs, outer_v) {
+                                                        // Payload unused: compatible with flattening.
+                                                    } else if let Core::Case(is, ib, ialts) = peel_identity(rhs) {
+                                                        let iflat = flatten_case_alts(is, ib, ialts);
+                                                        let ieff: &[Alt] = iflat.as_deref().unwrap_or(ialts);
+                                                        if let Some((ivars, irhs)) =
+                                                            match_inner_case(is, ib, ieff, outer_v, ic, *iar)
+                                                        {
+                                                            let entry = field_numeric_use
+                                                                .entry((g.clone(), cv.con.clone()))
+                                                                .or_insert_with(|| vec![false; *iar]);
+                                                            for i in 0..*iar {
+                                                                if ivars[i + 1..].iter().all(|v| v != &ivars[i])
+                                                                    && numeric_use(irhs, &ivars[i], unboxed)
+                                                                {
+                                                                    entry[i] = true;
+                                                                }
+                                                            }
+                                                        } else {
+                                                            broken_inner.insert((g.clone(), cv.con.clone()));
+                                                        }
+                                                    } else {
+                                                        broken_inner.insert((g.clone(), cv.con.clone()));
+                                                    }
+                                                }
+                                                InnerState::Boxed => {
+                                                    if !vars.is_empty() {
+                                                        let entry = field_numeric_use
+                                                            .entry((g.clone(), cv.con.clone()))
+                                                            .or_insert_with(|| vec![false; vars.len()]);
+                                                        for i in 0..vars.len() {
+                                                            if vars[i + 1..].iter().all(|v| v != &vars[i])
+                                                                && numeric_use(rhs, &vars[i], unboxed)
+                                                            {
+                                                                entry[i] = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        for a in args {
+                                            scan_sum_calls(
+                                                a,
+                                                None,
+                                                sum_vars,
+                                                w_all,
+                                                strict_map,
+                                                unboxed,
+                                                whnf,
+                                                shadowed,
+                                                unpack_callers,
+                                                non_unpack_callers,
+                                                broken_inner,
+                                                field_numeric_use,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !handled {
+                    scan_sum_calls(
+                        scrut,
+                        None,
+                        sum_vars,
+                        w_all,
+                        strict_map,
+                        unboxed,
+                        whnf,
+                        shadowed,
+                        unpack_callers,
+                        non_unpack_callers,
+                        broken_inner,
+                        field_numeric_use,
+                    );
+                }
+                let added = push_case_whnf(scrut, binder, whnf);
+                *shadowed.entry(binder.clone()).or_default() += 1;
+                for alt in eff_alts {
+                    match alt {
+                        Alt::Con(con, vars, rhs) => {
+                            for v in vars {
+                                *shadowed.entry(v.clone()).or_default() += 1;
+                            }
+                            let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                            scan_sum_calls(
+                                rhs,
+                                tail_fn,
+                                sum_vars,
+                                w_all,
+                                strict_map,
+                                unboxed,
+                                whnf,
+                                shadowed,
+                                unpack_callers,
+                                non_unpack_callers,
+                                broken_inner,
+                                field_numeric_use,
+                            );
+                            pop_con_alt_whnf(saved, whnf);
+                            for v in vars {
+                                *shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                            }
+                        }
+                        Alt::Lit(_, rhs) | Alt::Default(rhs) => {
+                            scan_sum_calls(
+                                rhs,
+                                tail_fn,
+                                sum_vars,
+                                w_all,
+                                strict_map,
+                                unboxed,
+                                whnf,
+                                shadowed,
+                                unpack_callers,
+                                non_unpack_callers,
+                                broken_inner,
+                                field_numeric_use,
+                            );
+                        }
+                    }
+                }
+                *shadowed.get_mut(binder.as_str()).unwrap() -= 1;
+                pop_added_whnf(added, whnf);
+            }
+            Core::App(..) => {
+                let (f, args) = spine(e);
+                if let Core::Var(g) = f {
+                    if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 {
+                        if let Some(g_vars) = sum_vars.get(g.as_str()) {
+                            let same_tail = tail_fn
+                                .and_then(|tf| sum_vars.get(tf))
+                                .is_some_and(|tf_vars| tf_vars == g_vars)
+                                && can_call_worker(g.as_str(), &args, w_all, strict_map, whnf);
+                            if !same_tail {
+                                *non_unpack_callers.entry(g.clone()).or_default() += 1;
+                            }
+                        }
+                    }
+                } else {
+                    scan_sum_calls(
+                        f,
+                        None,
+                        sum_vars,
+                        w_all,
+                        strict_map,
+                        unboxed,
+                        whnf,
+                        shadowed,
+                        unpack_callers,
+                        non_unpack_callers,
+                        broken_inner,
+                        field_numeric_use,
+                    );
+                }
+                for a in args {
+                    scan_sum_calls(
+                        a,
+                        None,
+                        sum_vars,
+                        w_all,
+                        strict_map,
+                        unboxed,
+                        whnf,
+                        shadowed,
+                        unpack_callers,
+                        non_unpack_callers,
+                        broken_inner,
+                        field_numeric_use,
+                    );
+                }
+            }
+            Core::Lam(p, body) => {
+                *shadowed.entry(p.clone()).or_default() += 1;
+                let removed = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
+                scan_sum_calls(
+                    body,
+                    None,
+                    sum_vars,
+                    w_all,
+                    strict_map,
+                    unboxed,
+                    whnf,
+                    shadowed,
+                    unpack_callers,
+                    non_unpack_callers,
+                    broken_inner,
+                    field_numeric_use,
+                );
+                pop_removed_whnf(removed, whnf);
+                *shadowed.get_mut(p.as_str()).unwrap() -= 1;
+            }
+            Core::Let(bs, body) => {
+                let is_j = is_join(bs, body);
+                for (n, _) in bs {
+                    *shadowed.entry(n.clone()).or_default() += 1;
+                }
+                let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
+                for (_, rhs) in bs {
+                    if is_j {
+                        let mut cur = rhs;
+                        let mut params = Vec::new();
+                        while let Core::Lam(p, inner) = cur {
+                            params.push(p.as_str());
+                            *shadowed.entry(p.clone()).or_default() += 1;
+                            cur = inner;
+                        }
+                        let prem = push_shadow_whnf(params.iter().copied(), whnf);
+                        scan_sum_calls(
+                            cur,
+                            tail_fn,
+                            sum_vars,
+                            w_all,
+                            strict_map,
+                            unboxed,
+                            whnf,
+                            shadowed,
+                            unpack_callers,
+                            non_unpack_callers,
+                            broken_inner,
+                            field_numeric_use,
+                        );
+                        pop_removed_whnf(prem, whnf);
+                        for p in params {
+                            *shadowed.get_mut(p).unwrap() -= 1;
+                        }
+                    } else {
+                        scan_sum_calls(
+                            rhs,
+                            None,
+                            sum_vars,
+                            w_all,
+                            strict_map,
+                            unboxed,
+                            whnf,
+                            shadowed,
+                            unpack_callers,
+                            non_unpack_callers,
+                            broken_inner,
+                            field_numeric_use,
+                        );
+                    }
+                }
+                scan_sum_calls(
+                    body,
+                    tail_fn,
+                    sum_vars,
+                    w_all,
+                    strict_map,
+                    unboxed,
+                    whnf,
+                    shadowed,
+                    unpack_callers,
+                    non_unpack_callers,
+                    broken_inner,
+                    field_numeric_use,
+                );
+                pop_removed_whnf(removed, whnf);
+                for (n, _) in bs {
+                    *shadowed.get_mut(n.as_str()).unwrap() -= 1;
+                }
+            }
+            Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                scan_sum_calls(
+                    &args[0],
+                    None,
+                    sum_vars,
+                    w_all,
+                    strict_map,
+                    unboxed,
+                    whnf,
+                    shadowed,
+                    unpack_callers,
+                    non_unpack_callers,
+                    broken_inner,
+                    field_numeric_use,
+                );
+                let inserted =
+                    matches!(&args[0], Core::Var(v) if !whnf.contains(v.as_str()) && whnf.insert(v.clone()));
+                scan_sum_calls(
+                    &args[1],
+                    tail_fn,
+                    sum_vars,
+                    w_all,
+                    strict_map,
+                    unboxed,
+                    whnf,
+                    shadowed,
+                    unpack_callers,
+                    non_unpack_callers,
+                    broken_inner,
+                    field_numeric_use,
+                );
+                if inserted {
+                    if let Core::Var(v) = &args[0] {
+                        whnf.remove(v.as_str());
+                    }
+                }
+            }
+            Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
+                scan_sum_calls(
+                    &args[0],
+                    tail_fn,
+                    sum_vars,
+                    w_all,
+                    strict_map,
+                    unboxed,
+                    whnf,
+                    shadowed,
+                    unpack_callers,
+                    non_unpack_callers,
+                    broken_inner,
+                    field_numeric_use,
+                );
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    scan_sum_calls(
+                        a,
+                        None,
+                        sum_vars,
+                        w_all,
+                        strict_map,
+                        unboxed,
+                        whnf,
+                        shadowed,
+                        unpack_callers,
+                        non_unpack_callers,
+                        broken_inner,
+                        field_numeric_use,
+                    );
+                }
+            }
+        }
+    }
+
+    let call_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+        let mut l_unpack: HashMap<String, usize> = HashMap::default();
+        let mut l_non_unpack: HashMap<String, usize> = HashMap::default();
+        let mut l_broken: HashSet<(String, String)> = HashSet::default();
+        let mut l_field_num: HashMap<(String, String), Vec<bool>> = HashMap::default();
+        let mut whnf = crate::fx::FxHashSet::default();
+        let mut shadowed: HashMap<String, usize> = HashMap::default();
+        let mut params = Vec::new();
+        for b in chunk {
+            whnf.clear();
+            shadowed.clear();
+            params.clear();
+            let mut cur = &b.body;
+            while let Core::Lam(p, inner) = cur {
+                params.push(p.as_str());
+                *shadowed.entry(p.clone()).or_default() += 1;
+                cur = inner;
+            }
+            if let Some(raw) = w.get(&b.name) {
+                for (p, r) in params.iter().zip(raw) {
+                    if *r {
+                        whnf.insert((*p).to_string());
+                    }
+                }
+            }
+            let tf = sum_vars.contains_key(&b.name).then_some(b.name.as_str());
+            scan_sum_calls(
+                cur,
+                tf,
+                &sum_vars,
+                &w_all,
+                strict_map,
+                unboxed,
+                &mut whnf,
+                &mut shadowed,
+                &mut l_unpack,
+                &mut l_non_unpack,
+                &mut l_broken,
+                &mut l_field_num,
+            );
+        }
+        (l_unpack, l_non_unpack, l_broken, l_field_num)
+    });
+    for (lu, lnu, lb, lfn) in call_parts {
+        for (k, v) in lu {
+            *unpack_callers.entry(k).or_default() += v;
+        }
+        for (k, v) in lnu {
+            *non_unpack_callers.entry(k).or_default() += v;
+        }
+        broken_inner.extend(lb);
+        for (k, v) in lfn {
+            let entry = field_numeric_use.entry(k).or_insert_with(|| vec![false; v.len()]);
+            if entry.len() == v.len() {
+                for (dst, src) in entry.iter_mut().zip(v) {
+                    *dst |= src;
+                }
+            }
+        }
+    }
+
+    // Drop existing raw-parameter workers whose non-unpacking callers are >= unpacking callers,
+    // prune callers of dropped callees, and keep only functions reachable from an unpacking caller.
+    sum_vars.retain(|f, _| {
+        if !w.contains_key(f) {
+            return true;
+        }
+        let non_unpack = non_unpack_callers.get(f).copied().unwrap_or(0);
+        if non_unpack == 0 {
+            return true;
+        }
+        let unpack = unpack_callers.get(f).copied().unwrap_or(0);
+        unpack > non_unpack
+    });
+    loop {
+        let before = sum_vars.len();
+        let valid: HashSet<String> = sum_vars.keys().cloned().collect();
+        sum_vars.retain(|f, _| {
+            fn_exits[f].iter().all(|ex| match ex {
+                SumExit::Con { .. } => true,
+                SumExit::Call(g) => valid.contains(g),
+            })
+        });
+        if sum_vars.len() == before {
+            break;
+        }
+    }
+    let mut reachable: HashSet<String> = unpack_callers
+        .into_keys()
+        .filter(|f| sum_vars.contains_key(f))
+        .collect();
+    loop {
+        let mut added = Vec::new();
+        for f in &reachable {
+            for ex in &fn_exits[f] {
+                if let SumExit::Call(g) = ex {
+                    if sum_vars.contains_key(g) && !reachable.contains(g) {
+                        added.push(g.clone());
+                    }
+                }
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        reachable.extend(added);
+    }
+    sum_vars.retain(|f, _| reachable.contains(f));
+    if sum_vars.is_empty() {
+        return HashMap::default();
+    }
+
+    // Apply broken inner-con downgrades and synchronize `InnerState::Boxed` across all tail-call
+    // edges so every peer uses the exact same flattening convention.
+    for (f, con) in &broken_inner {
+        if let Some(vs) = sum_vars.get_mut(f) {
+            for v in vs {
+                if &v.con == con && v.inner != InnerState::Boxed {
+                    v.inner = InnerState::Boxed;
+                    field_numeric_use.remove(&(f.clone(), con.clone()));
+                }
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        let keys: Vec<String> = sum_vars.keys().cloned().collect();
+        for f in &keys {
+            for ex in &fn_exits[f] {
+                if let SumExit::Call(g) = ex {
+                    let n = sum_vars[f].len();
+                    for ti in 0..n {
+                        let f_boxed = sum_vars[f][ti].inner == InnerState::Boxed;
+                        let g_boxed = sum_vars[g][ti].inner == InnerState::Boxed;
+                        if f_boxed != g_boxed {
+                            let con = sum_vars[f][ti].con.clone();
+                            if !f_boxed {
+                                sum_vars.get_mut(f).unwrap()[ti].inner = InnerState::Boxed;
+                                field_numeric_use.remove(&(f.clone(), con.clone()));
+                                changed = true;
+                            }
+                            if !g_boxed {
+                                sum_vars.get_mut(g).unwrap()[ti].inner = InnerState::Boxed;
+                                field_numeric_use.remove(&(g.clone(), con));
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Propagate callers' numeric field uses bidirectionally across tail-call peers.
+    loop {
+        let mut changed = false;
+        for (f, vs) in &sum_vars {
+            for v in vs {
+                let eff_ar = match &v.inner {
+                    InnerState::Flat(_, iar) => *iar,
+                    InnerState::Boxed => v.arity,
+                };
+                if eff_ar == 0 {
+                    continue;
+                }
+                let f_key = (f.clone(), v.con.clone());
+                for ex in &fn_exits[f] {
+                    if let SumExit::Call(g) = ex {
+                        if !sum_vars.contains_key(g) {
+                            continue;
+                        }
+                        let g_key = (g.clone(), v.con.clone());
+                        let f_use = field_numeric_use.get(&f_key).cloned();
+                        let g_use = field_numeric_use.get(&g_key).cloned();
+                        let f_has = f_use
+                            .as_ref()
+                            .is_some_and(|u| u.len() == eff_ar && u.iter().any(|&b| b));
+                        let g_has = g_use
+                            .as_ref()
+                            .is_some_and(|u| u.len() == eff_ar && u.iter().any(|&b| b));
+                        if !f_has && !g_has {
+                            continue;
+                        }
+                        let mut merged = vec![false; eff_ar];
+                        if let Some(fu) = &f_use {
+                            if fu.len() == eff_ar {
+                                for i in 0..eff_ar {
+                                    merged[i] |= fu[i];
+                                }
+                            }
+                        }
+                        if let Some(gu) = &g_use {
+                            if gu.len() == eff_ar {
+                                for i in 0..eff_ar {
+                                    merged[i] |= gu[i];
+                                }
+                            }
+                        }
+                        if f_use.as_deref() != Some(merged.as_slice()) {
+                            field_numeric_use.insert(f_key.clone(), merged.clone());
+                            changed = true;
+                        }
+                        if g_use.as_deref() != Some(merged.as_slice()) {
+                            field_numeric_use.insert(g_key, merged);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Step 5: Compute sound per-variant raw field kinds.
+    // For constructors in `unboxed`, use their proven `field_kinds`; otherwise infer raw kinds only
+    // when callers use a field numerically and every exit across the tail-call group supplies a
+    // WHNF value of a single numeric kind.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SumFieldAcc {
+        Unknown,
+        Kind(u8),
+        Invalid,
+    }
+    impl SumFieldAcc {
+        fn merge_opt(&mut self, k: Option<u8>) {
+            match (*self, k) {
+                (SumFieldAcc::Invalid, _) | (_, None) => *self = SumFieldAcc::Invalid,
+                (cur, Some(0)) => *self = cur,
+                (SumFieldAcc::Unknown, Some(k)) => *self = SumFieldAcc::Kind(k),
+                (SumFieldAcc::Kind(k0), Some(k1)) if k0 == k1 => {}
+                (SumFieldAcc::Kind(_), Some(_)) => *self = SumFieldAcc::Invalid,
+            }
+        }
+        fn merge_acc(&mut self, other: SumFieldAcc) -> bool {
+            let next = match (*self, other) {
+                (SumFieldAcc::Invalid, _) | (_, SumFieldAcc::Invalid) => SumFieldAcc::Invalid,
+                (SumFieldAcc::Unknown, x) | (x, SumFieldAcc::Unknown) => x,
+                (SumFieldAcc::Kind(k0), SumFieldAcc::Kind(k1)) if k0 == k1 => SumFieldAcc::Kind(k0),
+                (SumFieldAcc::Kind(_), SumFieldAcc::Kind(_)) => SumFieldAcc::Invalid,
+            };
+            if next != *self {
+                *self = next;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn infer_sum_field_kind(
+        e: &Core,
+        monomorphic: bool,
+        whnf: &crate::fx::FxHashSet<String>,
+        var_kind: &HashMap<String, u8>,
+    ) -> Option<u8> {
+        if !is_whnf_expr(e, whnf) {
+            return None;
+        }
+        match peel_identity(e) {
+            Core::Lit(Lit::Int(_)) => Some(NUM_INT),
+            Core::Lit(Lit::Char(_)) => Some(NUM_CHAR),
+            Core::Lit(Lit::Double(_)) => Some(NUM_DOUBLE),
+            Core::Prim(p, _) => raw_prim_result_kind(p),
+            Core::Var(v) => match var_kind.get(v.as_str()).copied().unwrap_or(0) {
+                0 if !monomorphic => None,
+                k => Some(k),
+            },
+            _ => None,
+        }
+    }
+
+    fn sum_let_rhs_kind(e: &Core) -> u8 {
+        match peel_identity(e) {
+            Core::Lit(Lit::Int(_)) => NUM_INT,
+            Core::Lit(Lit::Char(_)) => NUM_CHAR,
+            Core::Lit(Lit::Double(_)) => NUM_DOUBLE,
+            Core::Prim(p, _) => prim_numeric_result_kind(p).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn sum_scrut_kind(
+        s: &Core,
+        var_kind: &HashMap<String, u8>,
+        raw_rets: &HashMap<String, u8>,
+        shadowed: &HashMap<String, usize>,
+        all_arities: &HashMap<&str, usize>,
+    ) -> u8 {
+        let eff = peel_identity(s);
+        match eff {
+            Core::Lit(Lit::Int(_)) => NUM_INT,
+            Core::Lit(Lit::Char(_)) => NUM_CHAR,
+            Core::Lit(Lit::Double(_)) => NUM_DOUBLE,
+            Core::Prim(p, _) => prim_numeric_result_kind(p).unwrap_or(0),
+            Core::Var(v) => var_kind.get(v.as_str()).copied().unwrap_or(0),
+            Core::App(..) => {
+                let (f, args) = spine(eff);
+                match f {
+                    Core::Var(g)
+                        if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0
+                            && all_arities.get(g.as_str()) == Some(&args.len()) =>
+                    {
+                        raw_rets.get(g.as_str()).copied().unwrap_or(0)
+                    }
+                    _ => 0,
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_sum_field_kinds(
+        e: &Core,
+        variants: &[CandVariant],
+        monomorphic: bool,
+        numeric: &NumericParams,
+        unboxed: &UnboxedCons,
+        caf_cons: &HashMap<String, CafCon>,
+        all_arities: &HashMap<&str, usize>,
+        whnf: &mut crate::fx::FxHashSet<String>,
+        shadowed: &mut HashMap<String, usize>,
+        var_kind: &mut HashMap<String, u8>,
+        raw_rets: &HashMap<String, u8>,
+        acc: &mut [Vec<SumFieldAcc>],
+    ) {
+        let record = |tag: usize, fargs: &[Core], whnf: &crate::fx::FxHashSet<String>, var_kind: &HashMap<String, u8>, acc: &mut [Vec<SumFieldAcc>]| {
+            for (i, a) in fargs.iter().enumerate() {
+                acc[tag][i].merge_opt(infer_sum_field_kind(a, monomorphic, whnf, var_kind));
+            }
+        };
+        match e {
+            Core::Var(v) if shadowed.get(v.as_str()).copied().unwrap_or(0) == 0 => {
+                if let Some(caf) = caf_cons.get(v.as_str()) {
+                    if let Some((tag, cv)) = variants.iter().enumerate().find(|(_, cv)| cv.con == caf.con && cv.arity == caf.args.len()) {
+                        let empty_whnf = crate::fx::FxHashSet::default();
+                        let empty_vk = HashMap::default();
+                        match &cv.inner {
+                            InnerState::Boxed => record(tag, &caf.args, &empty_whnf, &empty_vk, acc),
+                            InnerState::Flat(..) => {
+                                if let Some((_, iargs)) = &caf.inner_con {
+                                    record(tag, iargs, &empty_whnf, &empty_vk, acc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Core::Con(con, args) => {
+                if let Some((tag, cv)) = variants.iter().enumerate().find(|(_, cv)| cv.con == *con && cv.arity == args.len()) {
+                    match &cv.inner {
+                        InnerState::Boxed => record(tag, args, whnf, var_kind, acc),
+                        InnerState::Flat(..) => {
+                            match extract_arg_inner_con(&args[0], caf_cons, |g| {
+                                shadowed.get(g).copied().unwrap_or(0) == 0
+                            }) {
+                                Some(ArgInnerCon::Direct(_, iargs)) => {
+                                    record(tag, iargs, whnf, var_kind, acc);
+                                }
+                                Some(ArgInnerCon::Caf(_, iargs)) => {
+                                    let empty_whnf = crate::fx::FxHashSet::default();
+                                    let empty_vk = HashMap::default();
+                                    record(tag, iargs, &empty_whnf, &empty_vk, acc);
+                                }
+                                Some(ArgInnerCon::Let(bs, _, iargs, _)) => {
+                                    let mut saved_k = Vec::new();
+                                    for (n, rhs) in bs {
+                                        let k = if !free_mentions(rhs, n) { sum_let_rhs_kind(rhs) } else { 0 };
+                                        let old = if k != 0 {
+                                            var_kind.insert(n.clone(), k)
+                                        } else {
+                                            var_kind.remove(n.as_str())
+                                        };
+                                        saved_k.push((n.clone(), old));
+                                    }
+                                    let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
+                                    record(tag, iargs, whnf, var_kind, acc);
+                                    pop_removed_whnf(removed, whnf);
+                                    for (n, old) in saved_k.into_iter().rev() {
+                                        match old {
+                                            Some(k) => { var_kind.insert(n, k); }
+                                            None => { var_kind.remove(n.as_str()); }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    for a in &mut acc[tag] {
+                                        *a = SumFieldAcc::Invalid;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                let inserted =
+                    matches!(&args[0], Core::Var(v) if !whnf.contains(v.as_str()) && whnf.insert(v.clone()));
+                scan_sum_field_kinds(
+                    &args[1], variants, monomorphic, numeric, unboxed, caf_cons, all_arities, whnf, shadowed, var_kind, raw_rets, acc,
+                );
+                if inserted {
+                    if let Core::Var(v) = &args[0] {
+                        whnf.remove(v.as_str());
+                    }
+                }
+            }
+            Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
+                scan_sum_field_kinds(
+                    &args[0], variants, monomorphic, numeric, unboxed, caf_cons, all_arities, whnf, shadowed, var_kind, raw_rets, acc,
+                );
+            }
+            Core::Let(bs, body) => {
+                if !is_join(bs, body) {
+                    if let Some((con, ic, iargs, skip_idx)) = peel_let_nested_con(bs, body) {
+                        if let Some((tag, cv)) = variants.iter().enumerate().find(|(_, cv)| {
+                            cv.con == con && matches!(&cv.inner, InnerState::Flat(c2, iar) if c2 == ic && *iar == iargs.len())
+                        }) {
+                            let mut saved_k = Vec::new();
+                            for (i, (n, rhs)) in bs.iter().enumerate() {
+                                if i == skip_idx {
+                                    continue;
+                                }
+                                let k = if !free_mentions(rhs, n) { sum_let_rhs_kind(rhs) } else { 0 };
+                                let old = if k != 0 {
+                                    var_kind.insert(n.clone(), k)
+                                } else {
+                                    var_kind.remove(n.as_str())
+                                };
+                                saved_k.push((n.clone(), old));
+                            }
+                            let removed = push_shadow_whnf(
+                                bs.iter().enumerate().filter(|(i, _)| *i != skip_idx).map(|(_, (n, _))| n.as_str()),
+                                whnf,
+                            );
+                            let _ = cv;
+                            record(tag, iargs, whnf, var_kind, acc);
+                            pop_removed_whnf(removed, whnf);
+                            for (n, old) in saved_k.into_iter().rev() {
+                                match old {
+                                    Some(k) => { var_kind.insert(n, k); }
+                                    None => { var_kind.remove(n.as_str()); }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+                if is_join(bs, body) {
+                    let mut cur = &bs[0].1;
+                    let mut params = Vec::new();
+                    let mut saved_k = Vec::new();
+                    while let Core::Lam(p, inner) = cur {
+                        params.push(p.as_str());
+                        *shadowed.entry(p.clone()).or_default() += 1;
+                        saved_k.push((p.clone(), var_kind.remove(p.as_str())));
+                        cur = inner;
+                    }
+                    let removed = push_shadow_whnf(params.iter().copied(), whnf);
+                    scan_sum_field_kinds(
+                        cur, variants, monomorphic, numeric, unboxed, caf_cons, all_arities, whnf, shadowed, var_kind, raw_rets, acc,
+                    );
+                    pop_removed_whnf(removed, whnf);
+                    for p in &params {
+                        *shadowed.get_mut(*p).unwrap() -= 1;
+                    }
+                    for (p, old) in saved_k.into_iter().rev() {
+                        match old {
+                            Some(k) => { var_kind.insert(p, k); }
+                            None => { var_kind.remove(p.as_str()); }
+                        }
+                    }
+                }
+                let mut saved_k = Vec::new();
+                for (n, rhs) in bs {
+                    *shadowed.entry(n.clone()).or_default() += 1;
+                    let k = if !free_mentions(rhs, n) { sum_let_rhs_kind(rhs) } else { 0 };
+                    let old = if k != 0 {
+                        var_kind.insert(n.clone(), k)
+                    } else {
+                        var_kind.remove(n.as_str())
+                    };
+                    saved_k.push((n.clone(), old));
+                }
+                let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
+                scan_sum_field_kinds(
+                    body, variants, monomorphic, numeric, unboxed, caf_cons, all_arities, whnf, shadowed, var_kind, raw_rets, acc,
+                );
+                pop_removed_whnf(removed, whnf);
+                for (n, _) in bs {
+                    *shadowed.get_mut(n.as_str()).unwrap() -= 1;
+                }
+                for (n, old) in saved_k.into_iter().rev() {
+                    match old {
+                        Some(k) => { var_kind.insert(n, k); }
+                        None => { var_kind.remove(n.as_str()); }
+                    }
+                }
+            }
+            Core::Case(s, b, alts) => {
+                let sk = sum_scrut_kind(s, var_kind, raw_rets, shadowed, all_arities);
+                let added = push_case_whnf(s, b, whnf);
+                *shadowed.entry(b.clone()).or_default() += 1;
+                let prev_b = if sk != 0 {
+                    var_kind.insert(b.clone(), sk)
+                } else {
+                    var_kind.remove(b.as_str())
+                };
+                let flat_alts = flatten_case_alts(s, b, alts);
+                let eff_alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
+                for a in eff_alts {
+                    match a {
+                        Alt::Con(con, vars, rhs) => {
+                            let con_params =
+                                numeric.params.get(con.as_str()).filter(|np| np.len() == vars.len());
+                            let mut saved_k = Vec::new();
+                            for (i, v) in vars.iter().enumerate() {
+                                *shadowed.entry(v.clone()).or_default() += 1;
+                                let k = con_params.and_then(|np| np.get(i).copied()).unwrap_or(0);
+                                let old_k = if k != 0 {
+                                    var_kind.insert(v.clone(), k)
+                                } else {
+                                    var_kind.remove(v.as_str())
+                                };
+                                saved_k.push((v.clone(), old_k));
+                            }
+                            let saved_whnf = push_con_alt_whnf(con, vars, unboxed, whnf);
+                            scan_sum_field_kinds(
+                                rhs, variants, monomorphic, numeric, unboxed, caf_cons, all_arities, whnf, shadowed, var_kind, raw_rets, acc,
+                            );
+                            pop_con_alt_whnf(saved_whnf, whnf);
+                            for v in vars {
+                                *shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                            }
+                            for (v, old) in saved_k.into_iter().rev() {
+                                match old {
+                                    Some(k) => { var_kind.insert(v, k); }
+                                    None => { var_kind.remove(v.as_str()); }
+                                }
+                            }
+                        }
+                        Alt::Lit(_, rhs) | Alt::Default(rhs) => {
+                            scan_sum_field_kinds(
+                                rhs, variants, monomorphic, numeric, unboxed, caf_cons, all_arities, whnf, shadowed, var_kind, raw_rets, acc,
+                            );
+                        }
+                    }
+                }
+                *shadowed.get_mut(b.as_str()).unwrap() -= 1;
+                match prev_b {
+                    Some(k) => { var_kind.insert(b.clone(), k); }
+                    None => { var_kind.remove(b.as_str()); }
+                }
+                pop_added_whnf(added, whnf);
+            }
+            _ => {}
+        }
+    }
+
+    let mut fn_accs: HashMap<String, Vec<Vec<SumFieldAcc>>> = HashMap::default();
+    for (f, vs) in &sum_vars {
+        let mut acc: Vec<Vec<SumFieldAcc>> = vs
+            .iter()
+            .map(|v| {
+                let eff_ar = match &v.inner {
+                    InnerState::Flat(_, iar) => *iar,
+                    InnerState::Boxed => v.arity,
+                };
+                vec![SumFieldAcc::Unknown; eff_ar]
+            })
+            .collect();
+        let needs_scan = vs.iter().any(|v| {
+            let unboxed_outer = matches!(v.inner, InnerState::Boxed)
+                && unboxed
+                    .get(v.con.as_str())
+                    .is_some_and(|l| l.arity == v.arity);
+            !unboxed_outer
+                && field_numeric_use
+                    .get(&(f.clone(), v.con.clone()))
+                    .is_some_and(|u| u.iter().any(|&b| b))
+        });
+        if needs_scan {
+            let monomorphic = numeric.monomorphic_ret.contains(f);
+            let (body, params) = &bodies[f.as_str()];
+            let mut whnf = crate::fx::FxHashSet::default();
+            let mut shadowed: HashMap<String, usize> = HashMap::default();
+            let mut var_kind = HashMap::default();
+            for p in params {
+                *shadowed.entry((*p).to_string()).or_default() += 1;
+            }
+            if let Some(raw) = w.get(f) {
+                let pkinds = numeric.params.get(f);
+                for (i, (p, &is_r)) in params.iter().zip(raw).enumerate() {
+                    if is_r {
+                        whnf.insert((*p).to_string());
+                        if let Some(k) = pkinds.and_then(|ks| ks.get(i).copied()).filter(|&k| k != 0) {
+                            var_kind.insert((*p).to_string(), k);
+                        }
+                    }
+                }
+            }
+            scan_sum_field_kinds(
+                body,
+                vs,
+                monomorphic,
+                numeric,
+                unboxed,
+                caf_cons,
+                &all_arities,
+                &mut whnf,
+                &mut shadowed,
+                &mut var_kind,
+                raw_rets,
+                &mut acc,
+            );
+        }
+        fn_accs.insert(f.clone(), acc);
+    }
+
+    // Merge field-kind accumulators bidirectionally across tail-call peers.
+    loop {
+        let mut changed = false;
+        for f in sum_vars.keys() {
+            for ex in &fn_exits[f] {
+                if let SumExit::Call(g) = ex {
+                    let fa = fn_accs[f].clone();
+                    let ga = fn_accs[g].clone();
+                    for ti in 0..fa.len() {
+                        for fi in 0..fa[ti].len() {
+                            let mut merged = fa[ti][fi];
+                            merged.merge_acc(ga[ti][fi]);
+                            if fn_accs[f][ti][fi] != merged {
+                                fn_accs.get_mut(f).unwrap()[ti][fi] = merged;
+                                changed = true;
+                            }
+                            if fn_accs[g][ti][fi] != merged {
+                                fn_accs.get_mut(g).unwrap()[ti][fi] = merged;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut raw_fields: HashMap<String, Vec<Vec<u8>>> = HashMap::default();
+    for (f, vs) in &sum_vars {
+        let acc = &fn_accs[f];
+        let mut per_var = Vec::with_capacity(vs.len());
+        for (ti, v) in vs.iter().enumerate() {
+            let (eff_con, eff_ar) = match &v.inner {
+                InnerState::Flat(ic, iar) => (ic.as_str(), *iar),
+                InnerState::Boxed => (v.con.as_str(), v.arity),
+            };
+            let mut r = vec![0u8; eff_ar];
+            if let Some(layout) = matches!(v.inner, InnerState::Boxed)
+                .then(|| unboxed.get(eff_con).filter(|l| l.arity == eff_ar))
+                .flatten()
+            {
+                r = layout.field_kinds[..eff_ar].to_vec();
+            } else if let Some(used_num) = field_numeric_use.get(&(f.clone(), v.con.clone())) {
+                if used_num.len() == eff_ar {
+                    for i in 0..eff_ar {
+                        if used_num[i] {
+                            if let SumFieldAcc::Kind(k) = acc[ti][i] {
+                                r[i] = k;
+                            }
+                        }
+                    }
+                }
+            }
+            per_var.push(r);
+        }
+        raw_fields.insert(f.clone(), per_var);
+    }
+
+    // Enforce identical per-variant raw conventions across all peer tail calls.
+    loop {
+        let mut changed = false;
+        for f in sum_vars.keys() {
+            let rf = raw_fields[f].clone();
+            for ex in &fn_exits[f] {
+                if let SumExit::Call(g) = ex {
+                    let rg = raw_fields[g].clone();
+                    for ti in 0..rf.len() {
+                        for fi in 0..rf[ti].len() {
+                            if rf[ti][fi] != rg[ti][fi] {
+                                if rf[ti][fi] != 0 {
+                                    raw_fields.get_mut(f).unwrap()[ti][fi] = 0;
+                                    changed = true;
+                                }
+                                if rg[ti][fi] != 0 {
+                                    raw_fields.get_mut(g).unwrap()[ti][fi] = 0;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    sum_vars
+        .into_iter()
+        .map(|(f, vs)| {
+            let raws = raw_fields.remove(&f).unwrap();
+            let variants = vs
+                .into_iter()
+                .zip(raws)
+                .map(|(cv, raw)| SumVariant {
+                    con: cv.con,
+                    arity: cv.arity,
+                    inner_con: match cv.inner {
+                        InnerState::Flat(ic, iar) => Some((ic, iar)),
+                        InnerState::Boxed => None,
+                    },
+                    raw,
+                })
+                .collect();
+            (f, SumRet { variants })
+        })
+        .collect()
+}
+
 /// The global functions given workers: a parameter is passed raw when its type says it is a number,
 /// the body uses it as a number, every use takes it raw, and either the body certainly evaluates
 /// it (strict parameter) or no strict numeric parameter exists / the function is self-recursive
@@ -3770,6 +5737,8 @@ struct Body {
     ret_raw: Option<u8>,
     /// The unboxed tuple convention this body returns (a worker returning a 2..=4-field constructor in registers).
     ret_pair: Option<TupleRet>,
+    /// The unboxed sum convention this body returns (a worker returning a 2..=4-variant sum in `%r14` + payload regs).
+    ret_sum: Option<SumRet>,
 }
 
 /// Where an expression is lowered: its result returned from the body, a case scrutinee, or the
@@ -3795,6 +5764,10 @@ struct LoweringEnv {
     raw_returns: HashMap<String, u8>,
     /// The workers that return a 2..=4-field constructor unboxed in `(%r14, %rax, %rdx, %rcx)` (see `tuple_returns`).
     pair_returns: HashMap<String, TupleRet>,
+    /// The workers that return a 2..=4-variant sum unboxed in `(%r14 = tag, %rax, %rdx, %rcx)` (see `sum_returns`).
+    sum_returns: HashMap<String, SumRet>,
+    /// Static zero-arity CAF constructor bindings eligible for unboxed `SumRet` exits.
+    caf_cons: HashMap<String, CafCon>,
     /// Data constructors with unboxed strict primitive fields.
     unboxed_cons: UnboxedCons,
 }
@@ -3832,6 +5805,7 @@ impl Body {
             ctx: Ctx::Tail,
             ret_raw: None,
             ret_pair: None,
+            ret_sum: None,
         }
     }
 
@@ -4440,6 +6414,8 @@ impl Lowering {
             .collect();
         let mut raw_rets = HashMap::default();
         let mut pair_rets = HashMap::default();
+        let mut sum_rets = HashMap::default();
+        let mut caf_cons = HashMap::default();
         if !no_workers {
             raw_rets = raw_returns(binds, &workers, &worker_strict, &numeric);
             step("raw_returns", &mut t0);
@@ -4452,7 +6428,19 @@ impl Lowering {
             }
             pair_rets = tuple_returns(binds, &workers, &worker_strict, &raw_rets, &numeric, &unboxed_cons);
             step("tuple_returns", &mut t0);
-            if !pair_rets.is_empty() {
+            caf_cons = build_caf_cons(binds);
+            sum_rets = sum_returns(
+                binds,
+                &workers,
+                &worker_strict,
+                &raw_rets,
+                &pair_rets,
+                &numeric,
+                &unboxed_cons,
+                &caf_cons,
+            );
+            step("sum_returns", &mut t0);
+            if !pair_rets.is_empty() || !sum_rets.is_empty() {
                 let arities: HashMap<&str, usize> = binds
                     .iter()
                     .map(|b| {
@@ -4465,7 +6453,7 @@ impl Lowering {
                         (b.name.as_str(), n)
                     })
                     .collect();
-                for name in pair_rets.keys() {
+                for name in pair_rets.keys().chain(sum_rets.keys()) {
                     if !workers.contains_key(name) {
                         let n = arities[name.as_str()];
                         workers.insert(name.clone(), vec![false; n]);
@@ -4482,6 +6470,8 @@ impl Lowering {
             numeric,
             raw_returns: raw_rets,
             pair_returns: pair_rets,
+            sum_returns: sum_rets,
+            caf_cons,
             unboxed_cons,
         };
         let lower_one = |b: &TopBind, env: &LoweringEnv| -> SGlobal {
@@ -4492,7 +6482,8 @@ impl Lowering {
                 let kinds = env.numeric.params.get(&b.name).cloned().unwrap_or_default();
                 let ret = env.raw_returns.get(&b.name).copied();
                 let ret_pair = env.pair_returns.get(&b.name).cloned();
-                (lw.closure_with(&b.body, Some((&raw, &kinds)), ret, ret_pair), raw)
+                let ret_sum = env.sum_returns.get(&b.name).cloned();
+                (lw.closure_with(&b.body, Some((&raw, &kinds)), ret, ret_pair, ret_sum), raw)
             });
             SGlobal { name: b.name.clone(), closure, worker }
         };
@@ -4511,7 +6502,7 @@ impl LoweringCtx<'_> {
 
     /// The closure of a top-level or delayed expression: a lambda's parameters, or a thunk.
     fn closure_of(&mut self, e: &Core) -> SClosure {
-        self.closure_with(e, None, None, None)
+        self.closure_with(e, None, None, None, None)
     }
 
     /// `closure_of`, with the parameters `raw` marks bound to raw slots (a worker): the first
@@ -4523,6 +6514,7 @@ impl LoweringCtx<'_> {
         raw: Option<(&[bool], &[u8])>,
         ret_raw: Option<u8>,
         ret_pair: Option<TupleRet>,
+        ret_sum: Option<SumRet>,
     ) -> SClosure {
         let mut body = Body::new();
         // Variables already in WHNF in the enclosing body stay in WHNF whenever this closure runs.
@@ -4531,6 +6523,7 @@ impl LoweringCtx<'_> {
         }
         body.ret_raw = ret_raw;
         body.ret_pair = ret_pair;
+        body.ret_sum = ret_sum;
         self.bodies.push(body);
         let mut raw_args = Vec::new();
         let (arity, body_expr) = match e {
@@ -4623,6 +6616,12 @@ impl LoweringCtx<'_> {
             raw_free,
             ret_raw: b.ret_raw.is_some(),
             ret_tuple: b.ret_pair.as_ref().map(|p| p.raw.iter().map(|&k| k != 0).collect()),
+            ret_sum: b.ret_sum.as_ref().map(|sr| {
+                sr.variants
+                    .iter()
+                    .map(|v| v.raw.iter().map(|&k| k != 0).collect())
+                    .collect()
+            }),
             uses_closure,
             body,
         };
@@ -4747,7 +6746,18 @@ impl LoweringCtx<'_> {
         self.raw_returns.get(g.as_str()).copied()
     }
 
-    /// The unboxed pair convention of an exact call of a worker returning a 2-field constructor.
+    /// Whether `g` refers to an unshadowed top-level global binding.
+    fn is_unshadowed_global(&self, g: &str) -> bool {
+        self.index.contains_key(g)
+            && !self.bodies.iter().any(|b| {
+                b.locals.contains_key(g)
+                    || b.capture_index.contains_key(g)
+                    || b.raw_capture_index.contains_key(g)
+                    || b.joins.contains_key(g)
+            })
+    }
+
+    /// The unboxed pair convention of an exact call of a worker returning a 2..=4-field constructor.
     fn pair_call(&self, e: &Core) -> Option<TupleRet> {
         let (f, args) = spine(e);
         let Core::Var(g) = f else { return None };
@@ -4755,6 +6765,111 @@ impl LoweringCtx<'_> {
             return None;
         }
         self.pair_returns.get(g.as_str()).cloned()
+    }
+
+    /// The unboxed sum convention of an exact call of a worker returning a 2..=4-variant sum.
+    fn sum_call(&self, e: &Core) -> Option<SumRet> {
+        let (f, args) = spine(e);
+        let Core::Var(g) = f else { return None };
+        if !self.can_invoke_worker(g.as_str(), &args) {
+            return None;
+        }
+        self.sum_returns.get(g.as_str()).cloned()
+    }
+
+    /// Resolves a static CAF field argument (`is_static_caf_arg`) in global scope so local
+    /// variables shadowing a global name cannot hijack expanded CAF fields.
+    fn caf_atom(&mut self, a: &Core) -> Atom {
+        match peel_identity(a) {
+            Core::Var(g) => Atom::Global(
+                *self
+                    .env
+                    .index
+                    .get(g.as_str())
+                    .unwrap_or_else(|| panic!("internal: unbound CAF global {g} in lowering")),
+            ),
+            Core::Lit(l @ (Lit::Int(_) | Lit::Double(_) | Lit::Char(_) | Lit::Addr(_))) => {
+                Atom::Lit(slit(l))
+            }
+            Core::Lit(Lit::Integer(s)) if s.parse::<i64>().is_ok() => Atom::Lit(SLit::Integer(s.clone())),
+            Core::Lit(Lit::Str(s)) if s.len() <= MAX_STATIC_STR_LEN => Atom::Lit(SLit::Str(s.clone())),
+            Core::Con(con, sub) if sub.is_empty() => {
+                let bind = self
+                    .try_direct_con_bind(con, sub)
+                    .unwrap_or_else(|| SBind::Con(con.clone(), Vec::new()));
+                let b = self.bodies.last_mut().expect("body");
+                let s = b.fresh_slot();
+                b.pending.push((s, bind));
+                Atom::Slot(s)
+            }
+            other => self.atom(other),
+        }
+    }
+
+    /// Lowers a tail `SumRet` variant exit with 0-based `tag`, per-field raw kinds, and field args.
+    fn lower_sum_ret(&mut self, tag: u8, raw_kinds: &[u8], fargs: &[Core], from_caf: bool) -> SExpr {
+        debug_assert_eq!(raw_kinds.len(), fargs.len());
+        if raw_kinds.iter().any(|&k| k != 0) {
+            let mut evals: Vec<(u32, SExpr)> = Vec::new();
+            let mut atoms: Vec<Option<Atom>> = vec![None; fargs.len()];
+            for (i, a) in fargs.iter().enumerate() {
+                if raw_kinds[i] == 0 {
+                    continue;
+                }
+                let eff = peel_identity(a);
+                let direct = match eff {
+                    Core::Var(v) if !from_caf && self.is_direct_raw_var(v) => Some(self.resolve(v)),
+                    Core::Lit(l @ (Lit::Int(_) | Lit::Char(_) | Lit::Double(_))) => {
+                        Some(Atom::Lit(slit(l)))
+                    }
+                    _ => None,
+                };
+                match direct {
+                    Some(at) => atoms[i] = Some(at),
+                    None => {
+                        let scrut = if from_caf {
+                            match eff {
+                                Core::Var(g) => SExpr::Atom(Atom::Global(
+                                    *self.env.index.get(g.as_str()).unwrap_or_else(|| {
+                                        panic!("internal: unbound CAF global {g} in lowering")
+                                    }),
+                                )),
+                                Core::Con(con, sub) if sub.is_empty() => {
+                                    SExpr::Con(con.clone(), Vec::new())
+                                }
+                                Core::Lit(l) => SExpr::Atom(Atom::Lit(slit(l))),
+                                other => self.strict_in(other, Ctx::RawScrut),
+                            }
+                        } else {
+                            self.strict_in(a, Ctx::RawScrut)
+                        };
+                        let slot = self.bind_raw(&format!("sr%{}", self.next_join), raw_kinds[i]);
+                        self.next_join += 1;
+                        evals.push((slot, scrut));
+                        atoms[i] = Some(Atom::Slot(slot));
+                    }
+                }
+            }
+            let mark = self.pending_len();
+            let final_atoms: Vec<Atom> = fargs
+                .iter()
+                .zip(atoms)
+                .map(|(a, at)| {
+                    at.unwrap_or_else(|| if from_caf { self.caf_atom(a) } else { self.atom(a) })
+                })
+                .collect();
+            let mut e = self.allocating(mark, SExpr::SumRet(tag, final_atoms));
+            for (slot, scrut) in evals.into_iter().rev() {
+                e = SExpr::Case(Box::new(scrut), slot, vec![SAlt::Default(e)]);
+            }
+            return e;
+        }
+        let mark = self.pending_len();
+        let atoms: Vec<Atom> = fargs
+            .iter()
+            .map(|a| if from_caf { self.caf_atom(a) } else { self.atom(a) })
+            .collect();
+        self.allocating(mark, SExpr::SumRet(tag, atoms))
     }
 
     /// `case e as r of _ -> r` with a raw binder of the given kind: the number of `e` (unboxed,
@@ -4777,6 +6892,32 @@ impl LoweringCtx<'_> {
             Core::Var(v) => match self.join(v, 0) {
                 Some(id) => SExpr::Jump(id, Vec::new()),
                 None => {
+                    if self.ctx() == Ctx::Tail && self.is_unshadowed_global(v) {
+                        if let (Some(sr), Some(caf)) = (
+                            self.bodies.last().and_then(|b| b.ret_sum.clone()),
+                            self.caf_cons.get(v.as_str()).cloned(),
+                        ) {
+                            if let Some((tag, var)) = sr
+                                .variants
+                                .iter()
+                                .enumerate()
+                                .find(|(_, sv)| sv.con == caf.con && sv.arity == caf.args.len())
+                            {
+                                let fargs: Option<&[Core]> = match (&var.inner_con, &caf.inner_con) {
+                                    (None, _) => Some(caf.args.as_slice()),
+                                    (Some((ic, iar)), Some((cic, ciargs)))
+                                        if ic == cic && *iar == ciargs.len() =>
+                                    {
+                                        Some(ciargs.as_slice())
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(fargs) = fargs {
+                                    return self.lower_sum_ret(tag as u8, &var.raw, fargs, true);
+                                }
+                            }
+                        }
+                    }
                     let a = self.resolve(v);
                     match self.raw_result() {
                         // A boxed variable as a raw result: evaluated, then its number returned.
@@ -4797,12 +6938,17 @@ impl LoweringCtx<'_> {
                 }
                 let callee_raw = self.raw_call(e);
                 let callee_pair = self.pair_call(e);
-                let allow_worker = match &callee_pair {
-                    Some(pr) => {
+                let callee_sum = self.sum_call(e);
+                let allow_worker = match (&callee_pair, &callee_sum) {
+                    (Some(pr), _) => {
                         self.ctx() == Ctx::Tail
                             && self.bodies.last().and_then(|b| b.ret_pair.as_ref()) == Some(pr)
                     }
-                    None => true,
+                    (_, Some(sr)) => {
+                        self.ctx() == Ctx::Tail
+                            && self.bodies.last().and_then(|b| b.ret_sum.as_ref()) == Some(sr)
+                    }
+                    (None, None) => true,
                 };
                 let call = match if allow_worker { self.worker_call(f, &args) } else { None } {
                     Some(call) => call,
@@ -4836,11 +6982,20 @@ impl LoweringCtx<'_> {
             Core::Let(binds, body) if is_join(binds, body) => {
                 let (name, rhs) = &binds[0];
                 let mut removed_params = Vec::new();
+                let mut saved_params: Vec<(String, Option<u32>, Option<(u32, usize)>)> = Vec::new();
                 let mut params = Vec::new();
                 let mut code = rhs;
                 while let Core::Lam(x, b) = code {
-                    if let Some(old) = self.bodies.last_mut().expect("body").whnf.take(x) {
-                        removed_params.push(old);
+                    {
+                        let top = self.bodies.last_mut().expect("body");
+                        saved_params.push((
+                            x.clone(),
+                            top.locals.get(x).copied(),
+                            top.joins.get(x).copied(),
+                        ));
+                        if let Some(old) = top.whnf.take(x) {
+                            removed_params.push(old);
+                        }
                     }
                     params.push(self.bind_local(x));
                     code = b;
@@ -4850,6 +7005,24 @@ impl LoweringCtx<'_> {
                 self.next_join += 1;
                 let removed_name = {
                     let top = self.bodies.last_mut().expect("body");
+                    for (x, prev_local, prev_join) in saved_params.into_iter().rev() {
+                        match prev_local {
+                            Some(s) => {
+                                top.locals.insert(x.clone(), s);
+                            }
+                            None => {
+                                top.locals.remove(&x);
+                            }
+                        }
+                        match prev_join {
+                            Some(j) => {
+                                top.joins.insert(x, j);
+                            }
+                            None => {
+                                top.joins.remove(&x);
+                            }
+                        }
+                    }
                     pop_removed_whnf(removed_params, &mut top.whnf);
                     top.whnf.take(name)
                 };
@@ -4866,6 +7039,68 @@ impl LoweringCtx<'_> {
                 SExpr::Join(id, params, Box::new(code), Box::new(body))
             }
             Core::Let(binds, body) => {
+                if self.ctx() == Ctx::Tail {
+                    if let Some(sr) = self.bodies.last().and_then(|b| b.ret_sum.clone()) {
+                        if let Some((con, ic, iargs, skip_idx)) = peel_let_nested_con(binds, body) {
+                            if let Some((tag, var)) = sr.variants.iter().enumerate().find(|(_, sv)| {
+                                sv.con == con
+                                    && sv.arity == 1
+                                    && sv
+                                        .inner_con
+                                        .as_ref()
+                                        .is_some_and(|(s, n)| s == ic && *n == iargs.len())
+                            }) {
+                                let kept: Vec<(String, Core)> = binds
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|&(i, _)| i != skip_idx)
+                                    .map(|(_, kv)| kv.clone())
+                                    .collect();
+                                if kept.is_empty() {
+                                    return self.lower_sum_ret(tag as u8, &var.raw, iargs, false);
+                                }
+                                let saved_locals: Vec<(String, Option<u32>, Option<(u32, usize)>)> = kept
+                                    .iter()
+                                    .map(|(n, _)| {
+                                        let b = self.bodies.last().expect("body");
+                                        (
+                                            n.clone(),
+                                            b.locals.get(n).copied(),
+                                            b.joins.get(n).copied(),
+                                        )
+                                    })
+                                    .collect();
+                                let removed = push_shadow_whnf(
+                                    kept.iter().map(|(n, _)| n.as_str()),
+                                    &mut self.bodies.last_mut().expect("body").whnf,
+                                );
+                                let bound = self.let_binds(&kept);
+                                let ret = self.lower_sum_ret(tag as u8, &var.raw, iargs, false);
+                                let b = self.bodies.last_mut().expect("body");
+                                for (n, prev_local, prev_join) in saved_locals.into_iter().rev() {
+                                    match prev_local {
+                                        Some(s) => {
+                                            b.locals.insert(n.clone(), s);
+                                        }
+                                        None => {
+                                            b.locals.remove(&n);
+                                        }
+                                    }
+                                    match prev_join {
+                                        Some(j) => {
+                                            b.joins.insert(n, j);
+                                        }
+                                        None => {
+                                            b.joins.remove(&n);
+                                        }
+                                    }
+                                }
+                                pop_removed_whnf(removed, &mut b.whnf);
+                                return SExpr::Let(bound, Box::new(ret));
+                            }
+                        }
+                    }
+                }
                 let removed = push_shadow_whnf(
                     binds.iter().map(|(n, _)| n.as_str()),
                     &mut self.bodies.last_mut().expect("body").whnf,
@@ -4994,32 +7229,293 @@ impl LoweringCtx<'_> {
                         }
                     }
                 }
+                if let Some(sr) = self.sum_call(scrut_core) {
+                    let flat_sum_alts = flatten_case_alts(scrut_core, binder, alts);
+                    let sum_alts: &[Alt] = flat_sum_alts.as_deref().unwrap_or(alts);
+                    if !alts_free_mention(sum_alts, binder) {
+                        enum SumAltKind<'a> {
+                            Tag {
+                                tag: usize,
+                                vars: &'a [String],
+                                bind_vars: bool,
+                                body: &'a Core,
+                            },
+                            Default(&'a Core),
+                        }
+                        let flat_inners: Vec<Option<Vec<Alt>>> = sum_alts
+                            .iter()
+                            .map(|a| {
+                                if let Alt::Con(_, _, rhs) = a {
+                                    if let Core::Case(is, ib, ialts) = peel_identity(rhs) {
+                                        return flatten_case_alts(is, ib, ialts);
+                                    }
+                                }
+                                None
+                            })
+                            .collect();
+                        let mut covered = vec![false; sr.variants.len()];
+                        let mut plans: Vec<SumAltKind<'_>> = Vec::with_capacity(sum_alts.len());
+                        let mut valid = true;
+                        let mut has_matching_con = false;
+                        for (idx, a) in sum_alts.iter().enumerate() {
+                            match a {
+                                Alt::Con(c, vars, rhs) => {
+                                    if let Some((tag, var)) = sr
+                                        .variants
+                                        .iter()
+                                        .enumerate()
+                                        .find(|(_, sv)| sv.con == *c)
+                                    {
+                                        if vars.len() != var.arity {
+                                            valid = false;
+                                            break;
+                                        }
+                                        if covered[tag] {
+                                            continue;
+                                        }
+                                        covered[tag] = true;
+                                        has_matching_con = true;
+                                        match &var.inner_con {
+                                            None => {
+                                                plans.push(SumAltKind::Tag {
+                                                    tag,
+                                                    vars: vars.as_slice(),
+                                                    bind_vars: true,
+                                                    body: rhs,
+                                                });
+                                            }
+                                            Some((ic, iar)) => {
+                                                if !free_mentions(rhs, &vars[0]) {
+                                                    plans.push(SumAltKind::Tag {
+                                                        tag,
+                                                        vars: &[],
+                                                        bind_vars: false,
+                                                        body: rhs,
+                                                    });
+                                                } else if let Core::Case(is, ib, ialts) = peel_identity(rhs) {
+                                                    let inner_eff: &[Alt] =
+                                                        flat_inners[idx].as_deref().unwrap_or(ialts);
+                                                    if let Some((ivars, irhs)) = match_inner_case(
+                                                        is,
+                                                        ib,
+                                                        inner_eff,
+                                                        &vars[0],
+                                                        ic,
+                                                        *iar,
+                                                    ) {
+                                                        plans.push(SumAltKind::Tag {
+                                                            tag,
+                                                            vars: ivars,
+                                                            bind_vars: true,
+                                                            body: irhs,
+                                                        });
+                                                    } else {
+                                                        valid = false;
+                                                        break;
+                                                    }
+                                                } else {
+                                                    valid = false;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Unreachable constructor alt not in `sr.variants`: skip.
+                                }
+                                Alt::Default(rhs) => {
+                                    if covered.iter().any(|&c| !c) {
+                                        plans.push(SumAltKind::Default(rhs));
+                                    }
+                                    break;
+                                }
+                                Alt::Lit(..) => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if valid && has_matching_con && !plans.is_empty() {
+                            let (f, args) = spine(scrut_core);
+                            if let Some((evals, pending_binds, call_expr)) = self.worker_call_parts(f, &args) {
+                                let (base, raw_base) = {
+                                    let b = self.bodies.last().expect("body");
+                                    (b.nslots, b.nraw)
+                                };
+                                let (mut top, mut raw_top) = (base, raw_base);
+                                let mut lowered_alts = Vec::with_capacity(plans.len());
+                                for plan in plans {
+                                    {
+                                        let b = self.bodies.last_mut().expect("body");
+                                        b.nslots = base;
+                                        b.nraw = raw_base;
+                                    }
+                                    let salt = match plan {
+                                        SumAltKind::Tag { tag, vars, bind_vars, body } => {
+                                            let var = &sr.variants[tag];
+                                            let eff_arity = var.eff_arity();
+                                            if !bind_vars || eff_arity == 0 {
+                                                let slots = vec![UNUSED_SLOT; eff_arity];
+                                                let lowered_body = self.strict(body);
+                                                SAlt::SumTag(tag as u8, slots, lowered_body)
+                                            } else {
+                                                let v_used: Vec<bool> = (0..eff_arity)
+                                                    .map(|i| {
+                                                        vars[i + 1..].iter().all(|v| v != &vars[i])
+                                                            && free_mentions(body, &vars[i])
+                                                    })
+                                                    .collect();
+                                                let saved_locals: Vec<(Option<u32>, Option<(u32, usize)>)> = (0..eff_arity)
+                                                    .map(|i| {
+                                                        if v_used[i] {
+                                                            let b = self.bodies.last().expect("body");
+                                                            (
+                                                                b.locals.get(&vars[i]).copied(),
+                                                                b.joins.get(&vars[i]).copied(),
+                                                            )
+                                                        } else {
+                                                            (None, None)
+                                                        }
+                                                    })
+                                                    .collect();
+                                                let removed_whnf = push_shadow_whnf(
+                                                    vars.iter().map(|v| v.as_str()),
+                                                    &mut self.bodies.last_mut().expect("body").whnf,
+                                                );
+                                                let mut slots = Vec::with_capacity(eff_arity);
+                                                for i in 0..eff_arity {
+                                                    let s = if v_used[i] {
+                                                        if var.raw[i] != 0 {
+                                                            self.bodies
+                                                                .last_mut()
+                                                                .expect("body")
+                                                                .whnf
+                                                                .insert(vars[i].clone());
+                                                            self.bind_raw(&vars[i], var.raw[i])
+                                                        } else {
+                                                            self.bind_local(&vars[i])
+                                                        }
+                                                    } else {
+                                                        UNUSED_SLOT
+                                                    };
+                                                    slots.push(s);
+                                                }
+                                                let lowered_body = self.strict(body);
+                                                let b = self.bodies.last_mut().expect("body");
+                                                for i in (0..eff_arity).rev() {
+                                                    if v_used[i] {
+                                                        if var.raw[i] != 0 {
+                                                            b.whnf.remove(&vars[i]);
+                                                        }
+                                                        match saved_locals[i].0 {
+                                                            Some(s) => {
+                                                                b.locals.insert(vars[i].clone(), s);
+                                                            }
+                                                            None => {
+                                                                b.locals.remove(&vars[i]);
+                                                            }
+                                                        }
+                                                        match saved_locals[i].1 {
+                                                            Some(j) => {
+                                                                b.joins.insert(vars[i].clone(), j);
+                                                            }
+                                                            None => {
+                                                                b.joins.remove(&vars[i]);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                pop_removed_whnf(removed_whnf, &mut b.whnf);
+                                                SAlt::SumTag(tag as u8, slots, lowered_body)
+                                            }
+                                        }
+                                        SumAltKind::Default(body) => SAlt::Default(self.strict(body)),
+                                    };
+                                    lowered_alts.push(salt);
+                                    let b = self.bodies.last().expect("body");
+                                    top = top.max(b.nslots);
+                                    raw_top = raw_top.max(b.nraw);
+                                }
+                                let b = self.bodies.last_mut().expect("body");
+                                b.nslots = top;
+                                b.nraw = raw_top;
+                                let mut res = SExpr::Case(Box::new(call_expr), UNUSED_SLOT, lowered_alts);
+                                if !pending_binds.is_empty() {
+                                    res = SExpr::Let(pending_binds, Box::new(res));
+                                }
+                                for (slot, ev_scrut) in evals.into_iter().rev() {
+                                    res = SExpr::Case(Box::new(ev_scrut), slot, vec![SAlt::Default(res)]);
+                                }
+                                return res;
+                            }
+                        }
+                    }
+                }
                 // The result of an inline primitive that is only used raw is kept unboxed.
                 let cur_ret_pair = if self.ctx() == Ctx::Tail {
                     self.bodies.last().and_then(|b| b.ret_pair.clone())
                 } else {
                     None
                 };
-                let ret_pair_raw_kind = if self.pair_call(scrut_core).is_none() {
-                    cur_ret_pair.as_ref().and_then(|pr| match &alts[..] {
-                        [Alt::Default(Core::Con(c, args))] if c == &pr.con && args.len() == pr.raw.len() => {
-                            let mut found = None;
-                            for (i, a) in args.iter().enumerate() {
-                                if pr.raw[i] != 0
-                                    && matches!(a, Core::Var(v) if v == binder)
-                                    && args.iter().enumerate().all(|(j, other)| j == i || !free_mentions(other, binder))
-                                {
-                                    found = Some(pr.raw[i]);
-                                    break;
-                                }
-                            }
-                            found
-                        }
-                        _ => None,
-                    })
+                let cur_ret_sum = if self.ctx() == Ctx::Tail {
+                    self.bodies.last().and_then(|b| b.ret_sum.clone())
                 } else {
                     None
                 };
+                let ret_unboxed_raw_kind = if self.pair_call(scrut_core).is_none()
+                    && self.sum_call(scrut_core).is_none()
+                {
+                    let find_in_args = |args: &[Core], raw: &[u8]| -> Option<u8> {
+                        for (i, a) in args.iter().enumerate() {
+                            if raw[i] != 0
+                                && matches!(a, Core::Var(v) if v == binder)
+                                && args
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(j, other)| j == i || !free_mentions(other, binder))
+                            {
+                                return Some(raw[i]);
+                            }
+                        }
+                        None
+                    };
+                    if let Some(pr) = cur_ret_pair.as_ref() {
+                        match &alts[..] {
+                            [Alt::Default(Core::Con(c, args))]
+                                if c == &pr.con && args.len() == pr.raw.len() =>
+                            {
+                                find_in_args(args, &pr.raw)
+                            }
+                            _ => None,
+                        }
+                    } else if let Some(sr) = cur_ret_sum.as_ref() {
+                        match &alts[..] {
+                            [Alt::Default(Core::Con(c, args))] => sr
+                                .variants
+                                .iter()
+                                .find(|v| v.con == *c && v.arity == args.len())
+                                .and_then(|v| match &v.inner_con {
+                                    None => find_in_args(args, &v.raw),
+                                    Some((ic, iar)) => match peel_identity(&args[0]) {
+                                        Core::Con(ac, aargs)
+                                            if ac == ic && aargs.len() == *iar =>
+                                        {
+                                            find_in_args(aargs, &v.raw)
+                                        }
+                                        _ => None,
+                                    },
+                                }),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let cur_ret_unboxed = cur_ret_pair
+                    .as_ref()
+                    .map(RetUnboxed::Tuple)
+                    .or_else(|| cur_ret_sum.as_ref().map(RetUnboxed::Sum));
                 let raw_call = self.raw_call(scrut_core);
                 let raw_eligible = matches!(
                     scrut_core.as_ref(),
@@ -5033,20 +7529,20 @@ impl LoweringCtx<'_> {
                                     || (p.contains("OffAddr") && matches!(args[0], Core::Lit(Lit::Addr(_)))))
                                 && !matches!(&args[1], Core::Lit(l) if !matches!(l, Lit::Int(_))))
                 ) || raw_call.is_some()
-                    || ret_pair_raw_kind.is_some();
+                    || ret_unboxed_raw_kind.is_some();
                 let raw = raw_eligible
                     && match &alts[..] {
                         [Alt::Default(body)] => {
                             let whnf = &mut self.bodies.last_mut().expect("body").whnf;
                             let added = push_case_whnf(scrut_core, binder, whnf);
-                            let ok = raw_uses_with_tuple(
+                            let ok = raw_uses_with_unboxed(
                                 body,
                                 binder,
                                 &self.env.workers,
                                 &self.env.worker_strict,
                                 &self.env.unboxed_cons,
                                 whnf,
-                                cur_ret_pair.as_ref(),
+                                cur_ret_unboxed,
                             );
                             pop_added_whnf(added, whnf);
                             ok
@@ -5056,9 +7552,9 @@ impl LoweringCtx<'_> {
                 let raw_kind = match scrut_core.as_ref() {
                     Core::Prim(p, _) => raw_prim_result_kind(p)
                         .or_else(|| bytes_index_kind(p))
-                        .or(ret_pair_raw_kind)
+                        .or(ret_unboxed_raw_kind)
                         .unwrap_or(NUM_INT),
-                    _ => raw_call.or(ret_pair_raw_kind).unwrap_or(NUM_INT),
+                    _ => raw_call.or(ret_unboxed_raw_kind).unwrap_or(NUM_INT),
                 };
                 let flat_alts = if !raw { flatten_case_alts(scrut_core, binder, alts) } else { None };
                 let alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
@@ -5227,6 +7723,92 @@ impl LoweringCtx<'_> {
                 }
             }
             Core::Con(name, args) => {
+                if self.ctx() == Ctx::Tail {
+                    if let Some(sr) = self.bodies.last().and_then(|b| b.ret_sum.clone()) {
+                        if let Some((tag, var)) = sr
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .find(|(_, sv)| sv.con == *name && sv.arity == args.len())
+                        {
+                            match &var.inner_con {
+                                None => {
+                                    return self.lower_sum_ret(tag as u8, &var.raw, args, false);
+                                }
+                                Some((ic, iar)) => {
+                                    if let Some(aic) = extract_arg_inner_con(&args[0], &self.env.caf_cons, |g| {
+                                        self.is_unshadowed_global(g)
+                                    }) {
+                                        let (aic_con, aic_ar) = aic.con_arity();
+                                        if aic_con == ic.as_str() && aic_ar == *iar {
+                                            match aic {
+                                                ArgInnerCon::Direct(_, iargs) => {
+                                                    return self.lower_sum_ret(tag as u8, &var.raw, iargs, false);
+                                                }
+                                                ArgInnerCon::Caf(_, iargs) => {
+                                                    return self.lower_sum_ret(tag as u8, &var.raw, iargs, true);
+                                                }
+                                                ArgInnerCon::Let(bs, _, iargs, skip_idx) => {
+                                                    let kept: Vec<(String, Core)> = bs
+                                                        .iter()
+                                                        .enumerate()
+                                                        .filter(|&(i, _)| Some(i) != skip_idx)
+                                                        .map(|(_, kv)| kv.clone())
+                                                        .collect();
+                                                    if kept.is_empty() {
+                                                        return self.lower_sum_ret(tag as u8, &var.raw, iargs, false);
+                                                    }
+                                                    let saved_locals: Vec<(
+                                                        String,
+                                                        Option<u32>,
+                                                        Option<(u32, usize)>,
+                                                    )> = kept
+                                                        .iter()
+                                                        .map(|(n, _)| {
+                                                            let b = self.bodies.last().expect("body");
+                                                            (
+                                                                n.clone(),
+                                                                b.locals.get(n).copied(),
+                                                                b.joins.get(n).copied(),
+                                                            )
+                                                        })
+                                                        .collect();
+                                                    let removed = push_shadow_whnf(
+                                                        kept.iter().map(|(n, _)| n.as_str()),
+                                                        &mut self.bodies.last_mut().expect("body").whnf,
+                                                    );
+                                                    let bound = self.let_binds(&kept);
+                                                    let ret = self.lower_sum_ret(tag as u8, &var.raw, iargs, false);
+                                                    let b = self.bodies.last_mut().expect("body");
+                                                    for (n, prev_local, prev_join) in saved_locals.into_iter().rev() {
+                                                        match prev_local {
+                                                            Some(s) => {
+                                                                b.locals.insert(n.clone(), s);
+                                                            }
+                                                            None => {
+                                                                b.locals.remove(&n);
+                                                            }
+                                                        }
+                                                        match prev_join {
+                                                            Some(j) => {
+                                                                b.joins.insert(n, j);
+                                                            }
+                                                            None => {
+                                                                b.joins.remove(&n);
+                                                            }
+                                                        }
+                                                    }
+                                                    pop_removed_whnf(removed, &mut b.whnf);
+                                                    return SExpr::Let(bound, Box::new(ret));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let ret_pair = if self.ctx() == Ctx::Tail {
                     self.bodies
                         .last()
@@ -5738,7 +8320,7 @@ fn compact_raw_slots(c: &mut SClosure) {
                 *active |= u;
                 live_after | u
             }
-            SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::Prim(_, args) => {
+            SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::SumRet(_, args) | SExpr::Prim(_, args) => {
                 let u = args.iter().fold(0u64, |m, a| m | atom_bit(a));
                 *active |= u;
                 live_after | u
@@ -5763,7 +8345,7 @@ fn compact_raw_slots(c: &mut SClosure) {
                 let mut alts_in = 0u64;
                 for a in alts {
                     let (con_slots, b) = match a {
-                        SAlt::Con(_, slots, b) => (slots.as_slice(), b),
+                        SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => (slots.as_slice(), b),
                         SAlt::Lit(_, b) | SAlt::Default(b) => (&[][..], b),
                     };
                     let mut branch_in = liveness(b, live_after, all_mask, joins, adj, active, atom_bit, interfere);
@@ -5902,7 +8484,11 @@ fn rewrite_expr(e: &mut SExpr, remap: &impl Fn(&mut u32), remap_atom: &impl Fn(&
             remap_atom(f);
             args.iter_mut().for_each(remap_atom);
         }
-        SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::Prim(_, args) | SExpr::Jump(_, args) => {
+        SExpr::CallWorker(_, args)
+        | SExpr::Con(_, args)
+        | SExpr::SumRet(_, args)
+        | SExpr::Prim(_, args)
+        | SExpr::Jump(_, args) => {
             args.iter_mut().for_each(remap_atom);
         }
         SExpr::Let(binds, body) => {
@@ -5920,7 +8506,7 @@ fn rewrite_expr(e: &mut SExpr, remap: &impl Fn(&mut u32), remap_atom: &impl Fn(&
             remap(bslot);
             for a in alts {
                 match a {
-                    SAlt::Con(_, slots, b) => {
+                    SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                         for s in slots {
                             remap(s);
                         }
@@ -5945,16 +8531,20 @@ fn expr_uses_closure(e: &SExpr) -> bool {
     match e {
         SExpr::Atom(a) => atom(a),
         SExpr::App(f, args) => atom(f) || args.iter().any(atom),
-        SExpr::CallWorker(_, args) | SExpr::Con(_, args) | SExpr::Prim(_, args) | SExpr::Jump(_, args) => {
-            args.iter().any(atom)
-        }
+        SExpr::CallWorker(_, args)
+        | SExpr::Con(_, args)
+        | SExpr::SumRet(_, args)
+        | SExpr::Prim(_, args)
+        | SExpr::Jump(_, args) => args.iter().any(atom),
         SExpr::Let(binds, body) => {
             binds.iter().any(|(_, b)| b.atoms().iter().any(atom)) || expr_uses_closure(body)
         }
         SExpr::Case(scrut, _, alts) => {
             expr_uses_closure(scrut)
                 || alts.iter().any(|a| match a {
-                    SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => expr_uses_closure(b),
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        expr_uses_closure(b)
+                    }
                 })
         }
         SExpr::Closure(c) => c.captures.iter().any(atom),
@@ -7943,7 +10533,7 @@ mod raw_slot_tests {
                 SExpr::Case(s, _, alts) => {
                     has_box_raw(s)
                         || alts.iter().any(|a| match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_box_raw(b),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_box_raw(b),
                         })
                 }
                 SExpr::Join(_, _, c, b) => has_box_raw(c) || has_box_raw(b),
@@ -8056,7 +10646,7 @@ mod raw_slot_tests {
                         + alts
                             .iter()
                             .map(|a| match a {
-                                SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => count_box_raw(b),
+                                SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => count_box_raw(b),
                             })
                             .sum::<usize>()
                 }
@@ -8234,7 +10824,7 @@ mod raw_slot_tests {
                 match e {
                     SExpr::CallWorker(0, _) => true,
                     SExpr::Case(s, _, alts) => walk(s) || alts.iter().any(|a| match a {
-                        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => walk(b),
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => walk(b),
                     }),
                     _ => false,
                 }
@@ -8313,7 +10903,7 @@ mod raw_slot_tests {
                 collect_binders(s, out);
                 for a in alts {
                     match a {
-                        SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => collect_binders(b, out),
+                        SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => collect_binders(b, out),
                     }
                 }
             }
@@ -8410,7 +11000,7 @@ mod raw_slot_tests {
                     collect_thunks(s, out);
                     for a in alts {
                         match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => collect_thunks(b, out),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => collect_thunks(b, out),
                         }
                     }
                 }
@@ -8796,7 +11386,7 @@ mod raw_slot_tests {
                 SExpr::Case(s, _, alts) => {
                     has_con(s, target)
                         || alts.iter().any(|a| match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_con(b, target),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_con(b, target),
                         })
                 }
                 SExpr::Join(_, _, rhs, body) => has_con(rhs, target) || has_con(body, target),
@@ -8869,7 +11459,7 @@ mod raw_slot_tests {
                 SExpr::Case(s, _, alts) => {
                     has_thunk(s)
                         || alts.iter().any(|a| match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_thunk(b),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_thunk(b),
                         })
                 }
                 SExpr::Join(_, _, rhs, body) => has_thunk(rhs) || has_thunk(body),
@@ -8925,7 +11515,7 @@ mod raw_slot_tests {
                     count_joins_and_fb(s, joins, has_fb_case);
                     for a in alts {
                         match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
                                 count_joins_and_fb(b, joins, has_fb_case);
                             }
                         }
@@ -9000,7 +11590,7 @@ mod raw_slot_tests {
                 SExpr::Case(s, _, alts) => {
                     jump_uses_slot2(s)
                         || alts.iter().any(|a| match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => jump_uses_slot2(b),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => jump_uses_slot2(b),
                         })
                 }
                 SExpr::Let(_, body) => jump_uses_slot2(body),
@@ -9053,7 +11643,7 @@ mod raw_slot_tests {
                         + alts
                             .iter()
                             .map(|a| match a {
-                                SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => count_joins(b),
+                                SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => count_joins(b),
                             })
                             .sum::<usize>()
                 }
@@ -9245,7 +11835,7 @@ mod raw_slot_tests {
                 SExpr::Case(s, _, alts) => {
                     has_box_raw(s)
                         || alts.iter().any(|a| match a {
-                            SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_box_raw(b),
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_box_raw(b),
                         })
                 }
                 _ => false,
@@ -9258,7 +11848,7 @@ mod raw_slot_tests {
                 }
                 SExpr::Let(_, b) => has_raw_int_to_integer(b),
                 SExpr::Case(_, _, alts) => alts.iter().any(|a| match a {
-                    SAlt::Con(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_raw_int_to_integer(b),
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => has_raw_int_to_integer(b),
                 }),
                 _ => false,
             }
@@ -9273,6 +11863,978 @@ mod raw_slot_tests {
             "intToInteger should receive raw slot directly: {:?}",
             w_closure.body
         );
+    }
+
+    #[test]
+    fn sum_returns_unboxes_either_maybe_and_skips_nullary_enums() {
+        let maybe_fn = TopBind {
+            name: "Test.mb".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(var("x")),
+                    "bx".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                        Alt::Default(Core::Con(
+                            "Data.Maybe.Just".into(),
+                            vec![prim("+#", vec![var("bx"), Core::Lit(Lit::Int(1))])],
+                        )),
+                    ],
+                )),
+            ),
+        };
+        let bool_fn = TopBind {
+            name: "Test.isZero".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(var("x")),
+                    "bx".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), Core::Con("Builtin.True".into(), vec![])),
+                        Alt::Default(Core::Con("Builtin.False".into(), vec![])),
+                    ],
+                )),
+            ),
+        };
+        let caller = TopBind {
+            name: "Test.use".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.mb"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con(
+                            "Data.Maybe.Just".into(),
+                            vec!["v".into()],
+                            prim("+#", vec![var("v"), Core::Lit(Lit::Int(10))]),
+                        ),
+                    ],
+                )),
+            ),
+        };
+        let bool_caller = TopBind {
+            name: "Test.useBool".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.isZero"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Builtin.True".into(), vec![], Core::Lit(Lit::Int(1))),
+                        Alt::Con("Builtin.False".into(), vec![], Core::Lit(Lit::Int(0))),
+                    ],
+                )),
+            ),
+        };
+        let mut numeric = NumericParams::default();
+        numeric.params.insert("Test.mb".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.isZero".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.use".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.useBool".into(), vec![NUM_INT]);
+        let prog = Lowering::program(&[maybe_fn, bool_fn, caller, bool_caller], &numeric);
+
+        let mb = prog.globals.iter().find(|g| g.name == "Test.mb").unwrap();
+        let (mb_w, _) = mb.worker.as_ref().expect("Test.mb should get SumRet worker");
+        assert_eq!(
+            mb_w.ret_sum,
+            Some(vec![vec![true], vec![]]),
+            "Just (raw Int#) + Nothing should have ret_sum [[true], []], got {:?}",
+            mb_w.ret_sum
+        );
+
+        let is_zero = prog.globals.iter().find(|g| g.name == "Test.isZero").unwrap();
+        if let Some((bw, _)) = &is_zero.worker {
+            assert_eq!(bw.ret_sum, None, "Pure nullary enum Bool must not get ret_sum");
+        }
+
+        let use_fn = prog.globals.iter().find(|g| g.name == "Test.use").unwrap();
+        let (use_w, _) = use_fn.worker.as_ref().expect("Test.use should have worker");
+        let mut inner = &use_w.body;
+        while let SExpr::Case(s, _, alts) = inner {
+            if matches!(s.as_ref(), SExpr::CallWorker(0, _)) {
+                break;
+            }
+            if let [SAlt::Default(b)] = alts.as_slice() {
+                inner = b;
+            } else {
+                break;
+            }
+        }
+        match inner {
+            SExpr::Case(scrut, _, alts) => {
+                assert!(matches!(scrut.as_ref(), SExpr::CallWorker(0, _)), "expected CallWorker(0), got {scrut:?}");
+                assert!(
+                    alts.iter().any(|a| matches!(a, SAlt::SumTag(0, slots, _) if slots.len() == 1 && slots[0] & RAW != 0)),
+                    "expected SumTag(0) with raw slot, got {alts:?}"
+                );
+                assert!(
+                    alts.iter().any(|a| matches!(a, SAlt::SumTag(1, slots, _) if slots.is_empty())),
+                    "expected SumTag(1) with 0 slots, got {alts:?}"
+                );
+            }
+            other => panic!("expected Case(CallWorker, SumTag), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sum_returns_flattens_nested_pair_and_static_caf_and_mutual_recursion() {
+        let caf_err = TopBind {
+            name: "Test.parseA%cf1".into(),
+            body: Core::Con("Either.Left".into(), vec![Core::Lit(Lit::Str("err".into()))]),
+        };
+        let parse_a = TopBind {
+            name: "Test.parseA".into(),
+            body: Core::Lam(
+                "s".into(),
+                Box::new(Core::Case(
+                    Box::new(var("s")),
+                    "bs".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), var("Test.parseA%cf1")),
+                        Alt::Lit(Lit::Int(1), app(var("Test.parseB"), var("bs"))),
+                        Alt::Default(Core::Con(
+                            "Either.Right".into(),
+                            vec![Core::Con("Builtin.(,)".into(), vec![var("bs"), var("bs")])],
+                        )),
+                    ],
+                )),
+            ),
+        };
+        let parse_b = TopBind {
+            name: "Test.parseB".into(),
+            body: Core::Lam(
+                "s".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.parseA"), var("s"))),
+                    "res".into(),
+                    vec![
+                        Alt::Con("Either.Left".into(), vec!["e".into()], Core::Con("Either.Left".into(), vec![var("e")])),
+                        Alt::Con(
+                            "Either.Right".into(),
+                            vec!["p".into()],
+                            Core::Case(
+                                Box::new(var("p")),
+                                "bp".into(),
+                                vec![Alt::Con(
+                                    "Builtin.(,)".into(),
+                                    vec!["v".into(), "rest".into()],
+                                    Core::Con(
+                                        "Either.Right".into(),
+                                        vec![Core::Con("Builtin.(,)".into(), vec![var("v"), var("rest")])],
+                                    ),
+                                )],
+                            ),
+                        ),
+                    ],
+                )),
+            ),
+        };
+        let escaper = TopBind {
+            name: "Test.escape".into(),
+            body: Core::Lam(
+                "s".into(),
+                Box::new(Core::Case(
+                    Box::new(var("s")),
+                    "bs".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), var("Test.parseA%cf1")),
+                        Alt::Default(Core::Con("Either.Right".into(), vec![var("bs")])),
+                    ],
+                )),
+            ),
+        };
+        let escape_caller = TopBind {
+            name: "Test.useEscape".into(),
+            body: Core::Lam("s".into(), Box::new(app(var("Test.escape"), var("s")))),
+        };
+        let entry = TopBind {
+            name: "Test.run".into(),
+            body: Core::Lam(
+                "s".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.parseB"), var("s"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Either.Left".into(), vec!["e".into()], var("e")),
+                        Alt::Con(
+                            "Either.Right".into(),
+                            vec!["p".into()],
+                            Core::Case(
+                                Box::new(var("p")),
+                                "bp".into(),
+                                vec![Alt::Con("Builtin.(,)".into(), vec!["v".into(), "_".into()], var("v"))],
+                            ),
+                        ),
+                    ],
+                )),
+            ),
+        };
+        let prog = Lowering::program(
+            &[caf_err, parse_a, parse_b, escaper, escape_caller, entry],
+            &NumericParams::default(),
+        );
+
+        let pa = prog.globals.iter().find(|g| g.name == "Test.parseA").unwrap();
+        let pb = prog.globals.iter().find(|g| g.name == "Test.parseB").unwrap();
+        let (pa_w, _) = pa.worker.as_ref().expect("Test.parseA should get SumRet worker");
+        let (pb_w, _) = pb.worker.as_ref().expect("Test.parseB should get SumRet worker");
+        assert_eq!(
+            pa_w.ret_sum,
+            Some(vec![vec![false], vec![false, false]]),
+            "parseA should flatten Right (v, rest) to 2 fields alongside Left 1 field"
+        );
+        assert_eq!(pb_w.ret_sum, pa_w.ret_sum, "mutually recursive parseA/parseB must share SumRet ABI");
+
+        fn has_sum_ret(e: &SExpr, tag: u8, nfields: usize) -> bool {
+            match e {
+                SExpr::SumRet(t, args) => *t == tag && args.len() == nfields,
+                SExpr::Let(_, b) => has_sum_ret(b, tag, nfields),
+                SExpr::Case(_, _, alts) => alts.iter().any(|a| match a {
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        has_sum_ret(b, tag, nfields)
+                    }
+                }),
+                SExpr::Join(_, _, c, b) => has_sum_ret(c, tag, nfields) || has_sum_ret(b, tag, nfields),
+                _ => false,
+            }
+        }
+        assert!(
+            has_sum_ret(&pa_w.body, 0, 1),
+            "CAF exit Test.parseA%cf1 should lower to SumRet(0, [\"err\"]): {:?}",
+            pa_w.body
+        );
+        assert!(
+            has_sum_ret(&pa_w.body, 1, 2),
+            "Right (bs, bs) should flatten to SumRet(1, [bs, bs]): {:?}",
+            pa_w.body
+        );
+
+        let esc = prog.globals.iter().find(|g| g.name == "Test.escape").unwrap();
+        assert!(
+            esc.worker.as_ref().is_none_or(|(w, _)| w.ret_sum.is_none()),
+            "escaping Test.escape with non-unpacking caller must NOT get ret_sum"
+        );
+    }
+
+    #[test]
+    fn sum_returns_flat_inner_unboxed_con_preserves_laziness() {
+        // Soundness #1: `Just` is lazy, `Test.SP` has strict unboxed fields, and field 0 is
+        // non-WHNF (`Core::Fail("boom")`). Flattening `Just (SP (error "boom") 1)` must NOT copy
+        // `SP`'s `unboxed` field_kinds onto the flattened return; field 0 must stay boxed.
+        let producer = TopBind {
+            name: "Test.mk".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(var("x")),
+                    "bx".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                        Alt::Default(Core::Con(
+                            "Data.Maybe.Just".into(),
+                            vec![Core::Con(
+                                "Test.SP".into(),
+                                vec![Core::Fail("boom".into()), Core::Lit(Lit::Int(1))],
+                            )],
+                        )),
+                    ],
+                )),
+            ),
+        };
+        let caller_ignore = TopBind {
+            name: "Test.useTag".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.mk"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con("Data.Maybe.Just".into(), vec!["_p".into()], Core::Lit(Lit::Int(42))),
+                    ],
+                )),
+            ),
+        };
+        let caller_num = TopBind {
+            name: "Test.useNum".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.mk"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con(
+                            "Data.Maybe.Just".into(),
+                            vec!["p".into()],
+                            Core::Case(
+                                Box::new(var("p")),
+                                "bp".into(),
+                                vec![Alt::Con(
+                                    "Test.SP".into(),
+                                    vec!["a".into(), "b".into()],
+                                    prim("+#", vec![var("a"), var("b")]),
+                                )],
+                            ),
+                        ),
+                    ],
+                )),
+            ),
+        };
+        let mut numeric = NumericParams::default();
+        numeric.params.insert("Test.mk".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.useTag".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.useNum".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.SP".into(), vec![NUM_INT, NUM_INT]);
+        numeric.strict_cons.insert("Test.SP".into(), vec![true, true]);
+
+        let prog = Lowering::program(&[producer, caller_ignore, caller_num], &numeric);
+        let mk = prog.globals.iter().find(|g| g.name == "Test.mk").unwrap();
+        let (mk_w, _) = mk.worker.as_ref().expect("Test.mk should get SumRet worker");
+        assert_eq!(
+            mk_w.ret_sum,
+            Some(vec![vec![false, true], vec![]]),
+            "flattened Just (SP (Fail boom) 1) must keep non-WHNF field 0 boxed and WHNF field 1 raw, got {:?}",
+            mk_w.ret_sum
+        );
+    }
+
+    #[test]
+    fn sum_returns_caf_global_not_shadowed_by_worker_local() {
+        // Soundness #2: a CAF references global `Test.g`, while a SumRet worker has a local
+        // parameter also named `Test.g`. Neither field-kind inference nor lowering (both boxed
+        // and unboxed-strict outer cons, and `ArgInnerCon::Caf`) may confuse the global with the
+        // worker's local parameter.
+        let global_g = TopBind {
+            name: "Test.g".into(),
+            body: prim("+#", vec![Core::Lit(Lit::Int(40)), Core::Lit(Lit::Int(2))]),
+        };
+        let caf_lazy = TopBind {
+            name: "Test.cafLazy".into(),
+            body: Core::Con("Data.Maybe.Just".into(), vec![var("Test.g")]),
+        };
+        let caf_pair = TopBind {
+            name: "Test.cafPair".into(),
+            body: Core::Con("Builtin.(,)".into(), vec![var("Test.g"), Core::Lit(Lit::Int(1))]),
+        };
+        let caf_strict = TopBind {
+            name: "Test.cafStrict".into(),
+            body: Core::Con("Test.SJust".into(), vec![var("Test.g")]),
+        };
+        let worker_lazy = TopBind {
+            name: "Test.fLazy".into(),
+            body: Core::Lam(
+                "Test.g".into(),
+                Box::new(Core::Case(
+                    Box::new(var("Test.g")),
+                    "bg".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), var("Test.cafLazy")),
+                        Alt::Default(Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                    ],
+                )),
+            ),
+        };
+        let caller_lazy = TopBind {
+            name: "Test.useLazy".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.fLazy"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con("Data.Maybe.Just".into(), vec!["v".into()], prim("+#", vec![var("v"), Core::Lit(Lit::Int(1))])),
+                    ],
+                )),
+            ),
+        };
+        let worker_pair = TopBind {
+            name: "Test.fPair".into(),
+            body: Core::Lam(
+                "Test.g".into(),
+                Box::new(Core::Case(
+                    Box::new(var("Test.g")),
+                    "bg".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Just".into(), vec![var("Test.cafPair")])),
+                        Alt::Default(Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                    ],
+                )),
+            ),
+        };
+        let caller_pair = TopBind {
+            name: "Test.usePair".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.fPair"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con(
+                            "Data.Maybe.Just".into(),
+                            vec!["p".into()],
+                            Core::Case(
+                                Box::new(var("p")),
+                                "bp".into(),
+                                vec![Alt::Con("Builtin.(,)".into(), vec!["a".into(), "b".into()], prim("+#", vec![var("a"), var("b")]))],
+                            ),
+                        ),
+                    ],
+                )),
+            ),
+        };
+        let worker_strict = TopBind {
+            name: "Test.fStrict".into(),
+            body: Core::Lam(
+                "Test.g".into(),
+                Box::new(Core::Case(
+                    Box::new(var("Test.g")),
+                    "bg".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), var("Test.cafStrict")),
+                        Alt::Default(Core::Con("Test.SNothing".into(), vec![])),
+                    ],
+                )),
+            ),
+        };
+        let caller_strict = TopBind {
+            name: "Test.useStrict".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.fStrict"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Test.SNothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con("Test.SJust".into(), vec!["v".into()], prim("+#", vec![var("v"), Core::Lit(Lit::Int(1))])),
+                    ],
+                )),
+            ),
+        };
+
+        let mut numeric = NumericParams::default();
+        for name in ["Test.fLazy", "Test.useLazy", "Test.fPair", "Test.usePair", "Test.fStrict", "Test.useStrict"] {
+            numeric.params.insert(name.into(), vec![NUM_INT]);
+        }
+        numeric.params.insert("Test.SJust".into(), vec![NUM_INT]);
+        numeric.strict_cons.insert("Test.SJust".into(), vec![true]);
+
+        let prog = Lowering::program(
+            &[
+                global_g,
+                caf_lazy,
+                caf_pair,
+                caf_strict,
+                worker_lazy,
+                caller_lazy,
+                worker_pair,
+                caller_pair,
+                worker_strict,
+                caller_strict,
+            ],
+            &numeric,
+        );
+        let g_idx = prog.index["Test.g"];
+
+        fn has_sum_ret_global(e: &SExpr, tag: u8, gi: u32) -> bool {
+            match e {
+                SExpr::SumRet(t, args) => *t == tag && args.iter().any(|a| matches!(a, Atom::Global(i) if *i == gi)),
+                SExpr::Let(_, b) => has_sum_ret_global(b, tag, gi),
+                SExpr::Case(_, _, alts) => alts.iter().any(|a| match a {
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        has_sum_ret_global(b, tag, gi)
+                    }
+                }),
+                SExpr::Join(_, _, c, b) => has_sum_ret_global(c, tag, gi) || has_sum_ret_global(b, tag, gi),
+                _ => false,
+            }
+        }
+        fn forces_global_into_raw(e: &SExpr, gi: u32) -> bool {
+            match e {
+                SExpr::Case(s, slot, alts) => {
+                    (matches!(s.as_ref(), SExpr::Atom(Atom::Global(i)) if *i == gi) && *slot & RAW != 0)
+                        || forces_global_into_raw(s, gi)
+                        || alts.iter().any(|a| match a {
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                                forces_global_into_raw(b, gi)
+                            }
+                        })
+                }
+                SExpr::Let(_, b) => forces_global_into_raw(b, gi),
+                SExpr::Join(_, _, c, b) => forces_global_into_raw(c, gi) || forces_global_into_raw(b, gi),
+                _ => false,
+            }
+        }
+
+        let fl = prog.globals.iter().find(|g| g.name == "Test.fLazy").unwrap();
+        let (fl_w, _) = fl.worker.as_ref().expect("Test.fLazy should get SumRet worker");
+        assert_eq!(
+            fl_w.ret_sum,
+            Some(vec![vec![false], vec![]]),
+            "CAF global Test.g must not inherit WHNF/var_kind from shadowing local param Test.g"
+        );
+        assert!(
+            has_sum_ret_global(&fl_w.body, 0, g_idx),
+            "CAF exit must emit Atom::Global(Test.g), not local slot: {:?}",
+            fl_w.body
+        );
+
+        let fp = prog.globals.iter().find(|g| g.name == "Test.fPair").unwrap();
+        let (fp_w, _) = fp.worker.as_ref().expect("Test.fPair should get SumRet worker");
+        assert_eq!(
+            fp_w.ret_sum,
+            Some(vec![vec![false, true], vec![]]),
+            "ArgInnerCon::Caf must keep global Test.g boxed and literal 1 raw"
+        );
+        assert!(
+            has_sum_ret_global(&fp_w.body, 0, g_idx),
+            "ArgInnerCon::Caf exit must emit Atom::Global(Test.g), not local slot: {:?}",
+            fp_w.body
+        );
+
+        let fs = prog.globals.iter().find(|g| g.name == "Test.fStrict").unwrap();
+        let (fs_w, _) = fs.worker.as_ref().expect("Test.fStrict should get SumRet worker");
+        assert_eq!(fs_w.ret_sum, Some(vec![vec![true], vec![]]));
+        assert!(
+            forces_global_into_raw(&fs_w.body, g_idx),
+            "raw CAF field must force Atom::Global(Test.g) into a raw slot, not use shadowing local: {:?}",
+            fs_w.body
+        );
+    }
+
+    #[test]
+    fn sum_returns_sum_scrut_kind_respects_shadowing_and_arity() {
+        // Soundness #3: `sum_scrut_kind` must check that a `raw_rets` callee is unshadowed and
+        // applied to its exact arity before assigning its numeric kind to the case binder.
+        let add2 = TopBind {
+            name: "Test.add2".into(),
+            body: Core::Lam(
+                "a".into(),
+                Box::new(Core::Lam(
+                    "b".into(),
+                    Box::new(prim("+#", vec![var("a"), var("b")])),
+                )),
+            ),
+        };
+        // Under-applied `Test.add2 x` (1 arg != arity 2): returns a PAP, NOT an Int!
+        let under = TopBind {
+            name: "Test.fUnder".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.add2"), var("x"))),
+                    "pap".into(),
+                    vec![Alt::Default(Core::Case(
+                        Box::new(var("x")),
+                        "bx".into(),
+                        vec![
+                            Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                            Alt::Default(Core::Con("Data.Maybe.Just".into(), vec![var("pap")])),
+                        ],
+                    ))],
+                )),
+            ),
+        };
+        let use_under = TopBind {
+            name: "Test.useUnder".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.fUnder"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con("Data.Maybe.Just".into(), vec!["v".into()], prim("+#", vec![var("v"), Core::Lit(Lit::Int(1))])),
+                    ],
+                )),
+            ),
+        };
+        // Shadowed local `Test.add2` applied to 2 args: NOT the global `Test.add2`!
+        let shadowed = TopBind {
+            name: "Test.fShadow".into(),
+            body: Core::Lam(
+                "Test.add2".into(),
+                Box::new(Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Case(
+                        Box::new(app(app(var("Test.add2"), var("x")), Core::Lit(Lit::Int(1)))),
+                        "res".into(),
+                        vec![Alt::Default(Core::Case(
+                            Box::new(var("x")),
+                            "bx".into(),
+                            vec![
+                                Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                                Alt::Default(Core::Con("Data.Maybe.Just".into(), vec![var("res")])),
+                            ],
+                        ))],
+                    )),
+                )),
+            ),
+        };
+        let use_shadowed = TopBind {
+            name: "Test.useShadow".into(),
+            body: Core::Lam(
+                "f".into(),
+                Box::new(Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Case(
+                        Box::new(app(app(var("Test.fShadow"), var("f")), var("n"))),
+                        "r".into(),
+                        vec![
+                            Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                            Alt::Con("Data.Maybe.Just".into(), vec!["v".into()], prim("+#", vec![var("v"), Core::Lit(Lit::Int(1))])),
+                        ],
+                    )),
+                )),
+            ),
+        };
+        // Positive control (+ Low #6 identity-prim fast path): unshadowed exact-arity `Test.add2 x 1`
+        // SHOULD be inferred as NUM_INT.
+        let exact = TopBind {
+            name: "Test.fExact".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(app(app(var("Test.add2"), var("x")), Core::Lit(Lit::Int(1)))),
+                    "res".into(),
+                    vec![Alt::Default(Core::Case(
+                        Box::new(var("x")),
+                        "bx".into(),
+                        vec![
+                            Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                            Alt::Default(Core::Con(
+                                "Data.Maybe.Just".into(),
+                                vec![prim("noinline", vec![var("res")])],
+                            )),
+                        ],
+                    ))],
+                )),
+            ),
+        };
+        let use_exact = TopBind {
+            name: "Test.useExact".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.fExact"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con("Data.Maybe.Just".into(), vec!["v".into()], prim("+#", vec![var("v"), Core::Lit(Lit::Int(1))])),
+                    ],
+                )),
+            ),
+        };
+
+        let mut numeric = NumericParams::default();
+        numeric.params.insert("Test.add2".into(), vec![NUM_INT, NUM_INT]);
+        numeric.results.insert("Test.add2".into(), (2, NUM_INT));
+        numeric.params.insert("Test.fUnder".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.useUnder".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.fShadow".into(), vec![0, NUM_INT]);
+        numeric.params.insert("Test.useShadow".into(), vec![0, NUM_INT]);
+        numeric.params.insert("Test.fExact".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.useExact".into(), vec![NUM_INT]);
+
+        let prog = Lowering::program(
+            &[add2, under, use_under, shadowed, use_shadowed, exact, use_exact],
+            &numeric,
+        );
+
+        let fu = prog.globals.iter().find(|g| g.name == "Test.fUnder").unwrap();
+        let (fu_w, _) = fu.worker.as_ref().expect("Test.fUnder should have worker");
+        assert_eq!(
+            fu_w.ret_sum,
+            Some(vec![vec![false], vec![]]),
+            "under-applied raw_rets call must NOT mark Just field raw"
+        );
+
+        let fs = prog.globals.iter().find(|g| g.name == "Test.fShadow").unwrap();
+        let (fs_w, _) = fs.worker.as_ref().expect("Test.fShadow should have worker");
+        assert_eq!(
+            fs_w.ret_sum,
+            Some(vec![vec![false], vec![]]),
+            "shadowed raw_rets call must NOT mark Just field raw"
+        );
+
+        let fe = prog.globals.iter().find(|g| g.name == "Test.fExact").unwrap();
+        let (fe_w, _) = fe.worker.as_ref().expect("Test.fExact should have worker");
+        assert_eq!(
+            fe_w.ret_sum,
+            Some(vec![vec![true], vec![]]),
+            "unshadowed exact-arity raw_rets call SHOULD mark Just field raw"
+        );
+    }
+
+    #[test]
+    fn sum_returns_alt_shadowing_enclosing_join_restores_join_for_sibling() {
+        // Soundness #4: in `case mb n of Just j -> j +# 2; Nothing -> j 10`, the pattern variable
+        // `j` in `Just j` shadows the enclosing join point `j`. Lowering must restore `b.joins`
+        // so the sibling `Nothing` branch still emits `SExpr::Jump`.
+        let mb = TopBind {
+            name: "Test.mb".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(var("x")),
+                    "bx".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                        Alt::Default(Core::Con("Data.Maybe.Just".into(), vec![var("bx")])),
+                    ],
+                )),
+            ),
+        };
+        let caller = TopBind {
+            name: "Test.useJoin".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Let(
+                    vec![(
+                        "j".into(),
+                        Core::Lam("a".into(), Box::new(prim("+#", vec![var("a"), Core::Lit(Lit::Int(1))]))),
+                    )],
+                    Box::new(Core::Case(
+                        Box::new(app(var("Test.mb"), var("n"))),
+                        "r".into(),
+                        vec![
+                            Alt::Con(
+                                "Data.Maybe.Just".into(),
+                                vec!["j".into()],
+                                prim("+#", vec![var("j"), Core::Lit(Lit::Int(2))]),
+                            ),
+                            Alt::Con(
+                                "Data.Maybe.Nothing".into(),
+                                vec![],
+                                app(var("j"), Core::Lit(Lit::Int(10))),
+                            ),
+                        ],
+                    )),
+                )),
+            ),
+        };
+        let mut numeric = NumericParams::default();
+        numeric.params.insert("Test.mb".into(), vec![NUM_INT]);
+        numeric.params.insert("Test.useJoin".into(), vec![NUM_INT]);
+
+        let prog = Lowering::program(&[mb, caller], &numeric);
+        let u = prog.globals.iter().find(|g| g.name == "Test.useJoin").unwrap();
+        let (u_w, _) = u.worker.as_ref().expect("Test.useJoin should have worker");
+        fn has_sum_tag_jump(e: &SExpr, tag: u8) -> bool {
+            match e {
+                SExpr::Case(_, _, alts) => alts.iter().any(|a| match a {
+                    SAlt::SumTag(t, _, b) if *t == tag => matches!(b, SExpr::Jump(_, _)),
+                    SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                        has_sum_tag_jump(b, tag)
+                    }
+                }),
+                SExpr::Let(_, b) => has_sum_tag_jump(b, tag),
+                SExpr::Join(_, _, c, b) => has_sum_tag_jump(c, tag) || has_sum_tag_jump(b, tag),
+                _ => false,
+            }
+        }
+        assert!(
+            has_sum_tag_jump(&u_w.body, 1),
+            "Nothing branch after shadowing Just j must still jump to enclosing join point: {:?}",
+            u_w.body
+        );
+    }
+
+    #[test]
+    fn sum_returns_join_param_shadowing_peer_worker_and_bidirectional_numeric_use() {
+        // Soundness #5 + Low #7:
+        // - `Test.peerA` defines a join point whose parameter is named `Test.peerB`, then tail-calls
+        //   the global peer SumRet worker `Test.peerB` in the join's body. Join lowering must
+        //   restore `b.locals` so `Test.peerB x` still lowers to `SExpr::CallWorker`.
+        // - Only `Test.peerB`'s direct caller uses `Just`'s field numerically while `Test.peerA`'s
+        //   caller does not; bidirectional `field_numeric_use` propagation ensures BOTH peers get
+        //   raw `Just` field `[true]` when all exits are WHNF.
+        let peer_b = TopBind {
+            name: "Test.peerB".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Case(
+                    Box::new(var("x")),
+                    "bx".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                        Alt::Default(Core::Con("Data.Maybe.Just".into(), vec![var("bx")])),
+                    ],
+                )),
+            ),
+        };
+        let peer_a = TopBind {
+            name: "Test.peerA".into(),
+            body: Core::Lam(
+                "x".into(),
+                Box::new(Core::Let(
+                    vec![(
+                        "j".into(),
+                        Core::Lam(
+                            "Test.peerB".into(),
+                            Box::new(Core::Con("Data.Maybe.Just".into(), vec![var("Test.peerB")])),
+                        ),
+                    )],
+                    Box::new(Core::Case(
+                        Box::new(var("x")),
+                        "bx".into(),
+                        vec![
+                            Alt::Lit(Lit::Int(0), app(var("j"), Core::Lit(Lit::Int(7)))),
+                            Alt::Default(app(var("Test.peerB"), var("bx"))),
+                        ],
+                    )),
+                )),
+            ),
+        };
+        let use_a = TopBind {
+            name: "Test.useA".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.peerA"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con("Data.Maybe.Just".into(), vec!["_v".into()], Core::Lit(Lit::Int(1))),
+                    ],
+                )),
+            ),
+        };
+        let use_b = TopBind {
+            name: "Test.useB".into(),
+            body: Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(app(var("Test.peerB"), var("n"))),
+                    "r".into(),
+                    vec![
+                        Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                        Alt::Con("Data.Maybe.Just".into(), vec!["v".into()], prim("+#", vec![var("v"), Core::Lit(Lit::Int(1))])),
+                    ],
+                )),
+            ),
+        };
+
+        let mut numeric = NumericParams::default();
+        for name in ["Test.peerA", "Test.peerB", "Test.useA", "Test.useB"] {
+            numeric.params.insert(name.into(), vec![NUM_INT]);
+        }
+        let prog = Lowering::program(&[peer_b, peer_a, use_a, use_b], &numeric);
+        let peer_b_idx = prog.index["Test.peerB"];
+        let pa = prog.globals.iter().find(|g| g.name == "Test.peerA").unwrap();
+        let pb = prog.globals.iter().find(|g| g.name == "Test.peerB").unwrap();
+        let (pa_w, _) = pa.worker.as_ref().expect("Test.peerA should get SumRet worker");
+        let (pb_w, _) = pb.worker.as_ref().expect("Test.peerB should get SumRet worker");
+
+        assert_eq!(
+            pa_w.ret_sum,
+            Some(vec![vec![false], vec![]]),
+            "peerA join param Test.peerB is non-WHNF in join body so field stays boxed, matching peerB"
+        );
+        assert_eq!(pa_w.ret_sum, pb_w.ret_sum);
+
+        fn has_call_worker(e: &SExpr, gi: u32) -> bool {
+            match e {
+                SExpr::CallWorker(i, _) => *i == gi,
+                SExpr::Let(_, b) => has_call_worker(b, gi),
+                SExpr::Case(s, _, alts) => {
+                    has_call_worker(s, gi)
+                        || alts.iter().any(|a| match a {
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => {
+                                has_call_worker(b, gi)
+                            }
+                        })
+                }
+                SExpr::Join(_, _, c, b) => has_call_worker(c, gi) || has_call_worker(b, gi),
+                _ => false,
+            }
+        }
+        assert!(
+            has_call_worker(&pa_w.body, peer_b_idx),
+            "join param named Test.peerB must NOT leak into join body and block CallWorker(Test.peerB): {:?}",
+            pa_w.body
+        );
+
+        // Bidirectional propagation (#7): peerA's exit is WHNF (literal 7) and only peerB's caller
+        // uses Just's field numerically -> both peerA and peerB should get [true].
+        let prog2 = Lowering::program(
+            &[
+                TopBind {
+                    name: "Test.peerB".into(),
+                    body: Core::Lam(
+                        "x".into(),
+                        Box::new(Core::Case(
+                            Box::new(var("x")),
+                            "bx".into(),
+                            vec![
+                                Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Nothing".into(), vec![])),
+                                Alt::Default(Core::Con(
+                                    "Data.Maybe.Just".into(),
+                                    vec![prim("+#", vec![var("bx"), Core::Lit(Lit::Int(1))])],
+                                )),
+                            ],
+                        )),
+                    ),
+                },
+                TopBind {
+                    name: "Test.peerA".into(),
+                    body: Core::Lam(
+                        "x".into(),
+                        Box::new(Core::Case(
+                            Box::new(var("x")),
+                            "bx".into(),
+                            vec![
+                                Alt::Lit(Lit::Int(0), Core::Con("Data.Maybe.Just".into(), vec![Core::Lit(Lit::Int(7))])),
+                                Alt::Default(app(var("Test.peerB"), var("bx"))),
+                            ],
+                        )),
+                    ),
+                },
+                TopBind {
+                    name: "Test.useA".into(),
+                    body: Core::Lam(
+                        "n".into(),
+                        Box::new(Core::Case(
+                            Box::new(app(var("Test.peerA"), var("n"))),
+                            "r".into(),
+                            vec![
+                                Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                                Alt::Con("Data.Maybe.Just".into(), vec!["_v".into()], Core::Lit(Lit::Int(1))),
+                            ],
+                        )),
+                    ),
+                },
+                TopBind {
+                    name: "Test.useB".into(),
+                    body: Core::Lam(
+                        "n".into(),
+                        Box::new(Core::Case(
+                            Box::new(app(var("Test.peerB"), var("n"))),
+                            "r".into(),
+                            vec![
+                                Alt::Con("Data.Maybe.Nothing".into(), vec![], Core::Lit(Lit::Int(0))),
+                                Alt::Con("Data.Maybe.Just".into(), vec!["v".into()], prim("+#", vec![var("v"), Core::Lit(Lit::Int(1))])),
+                            ],
+                        )),
+                    ),
+                },
+            ],
+            &numeric,
+        );
+        let pa2 = prog2.globals.iter().find(|g| g.name == "Test.peerA").unwrap();
+        let pb2 = prog2.globals.iter().find(|g| g.name == "Test.peerB").unwrap();
+        assert_eq!(
+            pa2.worker.as_ref().unwrap().0.ret_sum,
+            Some(vec![vec![true], vec![]]),
+            "bidirectional field_numeric_use propagation must propagate from peerB back to peerA"
+        );
+        assert_eq!(pb2.worker.as_ref().unwrap().0.ret_sum, Some(vec![vec![true], vec![]]));
     }
 }
 
