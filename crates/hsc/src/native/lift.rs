@@ -23,62 +23,134 @@ const MAX_LIFT_ARITY: usize = 20;
 /// Type-preserving identity primitives (excludes `unsafeCoerce`/`unsafeCoerce#`).
 const SAFE_IDENTITY_PRIMS: [&str; 4] = ["lazy", "oneShot", "inline", "noinline"];
 
-/// Lifts eligible local functions into top-level bindings and records sound `NumericParams`
-/// entries for them.
-pub fn lambda_lift(binds: &mut Vec<TopBind>, numeric: &mut NumericParams) {
-    let mut globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
-    let mut lifted: Vec<TopBind> = Vec::new();
-    let mut next_id: usize = 0;
-
-    // Process original top-level bindings first.
-    for b in binds.iter_mut() {
-        let mut lifter = Lifter {
-            globals: &mut globals,
-            numeric,
-            lifted: &mut lifted,
-            next_id: &mut next_id,
-            owner: &b.name,
-        };
-        lifter.lift_top_bind(&mut b.body);
-    }
-
-    // Also process newly lifted bindings (BFS) so nested local loops inside lifted helpers
-    // receive propagated `NumericParams` and get lifted too.
-    let mut cursor = 0;
-    while cursor < lifted.len() {
-        let mut bind = lifted[cursor].clone();
-        let owner = bind.name.clone();
-        let mut more: Vec<TopBind> = Vec::new();
-        {
-            let mut lifter = Lifter {
-                globals: &mut globals,
-                numeric,
-                lifted: &mut more,
-                next_id: &mut next_id,
-                owner: &owner,
-            };
-            lifter.lift_top_bind(&mut bind.body);
-        }
-        lifted[cursor] = bind;
-        lifted.extend(more);
-        cursor += 1;
-    }
-
-    binds.extend(lifted);
+struct GlobalsView<'a> {
+    base: &'a HashSet<String>,
+    local: HashSet<String>,
 }
 
-struct Lifter<'a> {
-    globals: &'a mut HashSet<String>,
-    numeric: &'a mut NumericParams,
+impl GlobalsView<'_> {
+    fn contains(&self, s: &str) -> bool {
+        self.base.contains(s) || self.local.contains(s)
+    }
+
+    fn insert(&mut self, s: String) {
+        self.local.insert(s);
+    }
+}
+
+struct NumericView<'a> {
+    base: &'a NumericParams,
+    local: NumericParams,
+}
+
+impl NumericView<'_> {
+    fn get_params(&self, name: &str) -> Option<&Vec<u8>> {
+        self.local.params.get(name).or_else(|| self.base.params.get(name))
+    }
+
+    fn get_result(&self, name: &str) -> Option<&(usize, u8)> {
+        self.local.results.get(name).or_else(|| self.base.results.get(name))
+    }
+}
+
+fn restore_one(env: &mut HashMap<String, u8>, key: &str, prev: Option<u8>) {
+    if let Some(k) = prev {
+        env.insert(key.to_string(), k);
+    } else {
+        env.remove(key);
+    }
+}
+
+fn restore_env(env: &mut HashMap<String, u8>, mut saved: Vec<(String, Option<u8>)>) {
+    while let Some((k, prev)) = saved.pop() {
+        if let Some(v) = prev {
+            env.insert(k, v);
+        } else {
+            env.remove(&k);
+        }
+    }
+}
+
+/// Lifts eligible local functions into top-level bindings and records sound `NumericParams`
+/// entries for them. Requires unique `TopBind::name` values across `binds` (enforced by
+/// `native::reachable` prior to lowering).
+pub fn lambda_lift(binds: &mut Vec<TopBind>, numeric: &mut NumericParams) {
+    let base_globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
+    debug_assert_eq!(base_globals.len(), binds.len(), "lambda_lift requires unique TopBind names");
+    let base_numeric: &NumericParams = &*numeric;
+
+    // Each top-level binding's lifted helpers carry `{owner}$lift$...` names private to that
+    // owner (and its own nested BFS descendants), so bindings lift completely independently.
+    let chunk_outputs: Vec<(Vec<TopBind>, NumericParams)> =
+        crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |_base, chunk| {
+            let mut out_lifted: Vec<TopBind> = Vec::new();
+            let mut local_numeric = NumericParams::default();
+            for b in chunk.iter_mut() {
+                let mut globals = GlobalsView { base: &base_globals, local: HashSet::default() };
+                let mut num_view = NumericView { base: base_numeric, local: NumericParams::default() };
+                let mut bind_lifted: Vec<TopBind> = Vec::new();
+                let mut next_id: usize = 0;
+                {
+                    let mut lifter = Lifter {
+                        globals: &mut globals,
+                        numeric: &mut num_view,
+                        lifted: &mut bind_lifted,
+                        next_id: &mut next_id,
+                        owner: &b.name,
+                    };
+                    lifter.lift_top_bind(&mut b.body);
+                }
+
+                // Also process newly lifted bindings (BFS) so nested local loops inside lifted
+                // helpers receive propagated `NumericParams` and get lifted too.
+                let mut cursor = 0;
+                while cursor < bind_lifted.len() {
+                    let mut bind = std::mem::replace(
+                        &mut bind_lifted[cursor],
+                        TopBind { name: String::new(), body: Core::Fail(String::new()) },
+                    );
+                    let owner = bind.name.clone();
+                    let mut more: Vec<TopBind> = Vec::new();
+                    {
+                        let mut lifter = Lifter {
+                            globals: &mut globals,
+                            numeric: &mut num_view,
+                            lifted: &mut more,
+                            next_id: &mut next_id,
+                            owner: &owner,
+                        };
+                        lifter.lift_top_bind(&mut bind.body);
+                    }
+                    bind_lifted[cursor] = bind;
+                    bind_lifted.extend(more);
+                    cursor += 1;
+                }
+                out_lifted.extend(bind_lifted);
+                local_numeric.params.extend(num_view.local.params);
+                local_numeric.results.extend(num_view.local.results);
+            }
+            (out_lifted, local_numeric)
+        });
+
+    for (lifted_chunk, num_chunk) in chunk_outputs {
+        binds.extend(lifted_chunk);
+        numeric.params.extend(num_chunk.params);
+        numeric.results.extend(num_chunk.results);
+    }
+}
+
+struct Lifter<'a, 'b> {
+    globals: &'a mut GlobalsView<'b>,
+    numeric: &'a mut NumericView<'b>,
     lifted: &'a mut Vec<TopBind>,
     next_id: &'a mut usize,
     owner: &'a str,
 }
 
-impl<'a> Lifter<'a> {
+impl<'a, 'b> Lifter<'a, 'b> {
     fn lift_top_bind(&mut self, body: &mut Core) {
         let mut env: HashMap<String, u8> = HashMap::default();
-        let kinds = self.numeric.params.get(self.owner).cloned();
+        let kinds = self.numeric.get_params(self.owner).cloned();
         let mut cur = body;
         let mut idx = 0usize;
         while let Core::Lam(p, inner) = cur {
@@ -88,10 +160,10 @@ impl<'a> Lifter<'a> {
             idx += 1;
             cur = inner;
         }
-        self.lift_expr(cur, &env);
+        self.lift_expr(cur, &mut env);
     }
 
-    fn lift_expr(&mut self, e: &mut Core, env: &HashMap<String, u8>) {
+    fn lift_expr(&mut self, e: &mut Core, env: &mut HashMap<String, u8>) {
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
             Core::App(f, a) => {
@@ -99,9 +171,11 @@ impl<'a> Lifter<'a> {
                 self.lift_expr(a, env);
             }
             Core::Lam(p, b) => {
-                let mut inner_env = env.clone();
-                inner_env.remove(p);
-                self.lift_expr(b, &inner_env);
+                let prev = env.remove(p);
+                self.lift_expr(b, env);
+                if let Some(k) = prev {
+                    env.insert(p.clone(), k);
+                }
             }
             Core::Con(_, args) | Core::Prim(_, args) => {
                 for a in args {
@@ -111,40 +185,40 @@ impl<'a> Lifter<'a> {
             Core::Case(scrut, binder, alts) => {
                 self.lift_expr(scrut, env);
                 let sk = expr_kind(scrut, env, self.numeric);
-                let mut base_env = env.clone();
-                if sk != 0 {
-                    base_env.insert(binder.clone(), sk);
+                let prev_b = if sk != 0 {
+                    env.insert(binder.clone(), sk)
                 } else {
-                    base_env.remove(binder);
-                }
+                    env.remove(binder)
+                };
                 for alt in alts {
                     match alt {
                         Alt::Con(con, fields, b) => {
-                            let mut aenv = base_env.clone();
-                            bind_con_field_kinds(&mut aenv, con, fields, self.numeric);
-                            self.lift_expr(b, &aenv);
+                            let mut saved = Vec::with_capacity(fields.len());
+                            bind_con_field_kinds_undo(env, con, fields, self.numeric, &mut saved);
+                            self.lift_expr(b, env);
+                            restore_env(env, saved);
                         }
                         Alt::Lit(lit, b) => {
-                            let mut aenv = base_env.clone();
-                            match lit {
-                                Lit::Int(_) => {
-                                    aenv.insert(binder.clone(), NUM_INT);
-                                }
-                                Lit::Char(_) => {
-                                    aenv.insert(binder.clone(), NUM_CHAR);
-                                }
-                                Lit::Double(_) => {
-                                    aenv.insert(binder.clone(), NUM_DOUBLE);
-                                }
-                                _ => {}
+                            let lit_k = match lit {
+                                Lit::Int(_) => NUM_INT,
+                                Lit::Char(_) => NUM_CHAR,
+                                Lit::Double(_) => NUM_DOUBLE,
+                                _ => 0,
+                            };
+                            if lit_k != 0 {
+                                let prev_lit = env.insert(binder.clone(), lit_k);
+                                self.lift_expr(b, env);
+                                restore_one(env, binder, prev_lit);
+                            } else {
+                                self.lift_expr(b, env);
                             }
-                            self.lift_expr(b, &aenv);
                         }
                         Alt::Default(b) => {
-                            self.lift_expr(b, &base_env);
+                            self.lift_expr(b, env);
                         }
                     }
                 }
+                restore_one(env, binder, prev_b);
             }
             Core::Let(binds, body) => {
                 // Iteratively peel off eligible local lambdas (single bindings or mutually
@@ -172,20 +246,21 @@ impl<'a> Lifter<'a> {
                     *e = new_body;
                     return;
                 }
-                let mut body_env = env.clone();
+                let mut saved = Vec::with_capacity(binds.len());
                 for (name, _) in binds.iter() {
-                    body_env.remove(name);
+                    saved.push((name.clone(), env.remove(name)));
                 }
                 for (name, rhs) in binds.iter_mut() {
-                    self.lift_expr(rhs, &body_env);
+                    self.lift_expr(rhs, env);
                     if !mentions(rhs, name) {
-                        let k = expr_kind(rhs, &body_env, self.numeric);
+                        let k = expr_kind(rhs, env, self.numeric);
                         if k != 0 {
-                            body_env.insert(name.clone(), k);
+                            env.insert(name.clone(), k);
                         }
                     }
                 }
-                self.lift_expr(body, &body_env);
+                self.lift_expr(body, env);
+                restore_env(env, saved);
             }
         }
     }
@@ -283,10 +358,10 @@ impl<'a> Lifter<'a> {
         }
         full_kinds.extend_from_slice(&param_kinds);
         if full_kinds.iter().any(|&k| k != 0) {
-            self.numeric.params.insert(lifted_name.clone(), full_kinds);
+            self.numeric.local.params.insert(lifted_name.clone(), full_kinds);
         }
         if ret_kind != 0 {
-            self.numeric.results.insert(lifted_name.clone(), (fvs.len() + arity, ret_kind));
+            self.numeric.local.results.insert(lifted_name.clone(), (fvs.len() + arity, ret_kind));
         }
 
         // Rewrite `name -> lifted_name fv0 ... fvk` in `rhs`, all siblings, and `body`.
@@ -472,7 +547,7 @@ impl<'a> Lifter<'a> {
             }
             full_kinds.extend_from_slice(&cand[mi]);
             if full_kinds.iter().any(|&k| k != 0) {
-                self.numeric.params.insert(lifted_name.clone(), full_kinds);
+                self.numeric.local.params.insert(lifted_name.clone(), full_kinds);
             }
             rewrites.push((orig_name, lifted_name));
         }
@@ -698,16 +773,16 @@ fn is_join_point(j: &str, arity: usize, body: &Core) -> bool {
 const JOIN_CHECK_FUEL: usize = 1 << 16;
 
 /// Free local variables of `e`, excluding `self_name` and `globals`, in deterministic order.
-fn free_locals(e: &Core, self_name: &str, globals: &HashSet<String>) -> Vec<String> {
+fn free_locals(e: &Core, self_name: &str, globals: &GlobalsView<'_>) -> Vec<String> {
     free_locals_multi(&[e], &[self_name], globals)
 }
 
 /// Free local variables across `exprs`, excluding `excluded` and `globals`, in deterministic order.
-fn free_locals_multi(exprs: &[&Core], excluded: &[&str], globals: &HashSet<String>) -> Vec<String> {
+fn free_locals_multi(exprs: &[&Core], excluded: &[&str], globals: &GlobalsView<'_>) -> Vec<String> {
     fn walk<'a>(
         e: &'a Core,
         bound: &mut HashSet<&'a str>,
-        globals: &HashSet<String>,
+        globals: &GlobalsView<'_>,
         seen: &mut HashSet<&'a str>,
         out: &mut Vec<String>,
     ) {
@@ -935,9 +1010,9 @@ fn bind_con_field_kinds(
     env: &mut HashMap<String, u8>,
     con: &str,
     fields: &[String],
-    numeric: &NumericParams,
+    numeric: &NumericView<'_>,
 ) {
-    let con_params = numeric.params.get(con).filter(|np| np.len() == fields.len());
+    let con_params = numeric.get_params(con).filter(|np| np.len() == fields.len());
     for (i, f) in fields.iter().enumerate() {
         if let Some(k) = con_params.and_then(|np| np.get(i).copied()).filter(|&k| k != 0) {
             env.insert(f.clone(), k);
@@ -947,7 +1022,25 @@ fn bind_con_field_kinds(
     }
 }
 
-fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericParams) -> u8 {
+fn bind_con_field_kinds_undo(
+    env: &mut HashMap<String, u8>,
+    con: &str,
+    fields: &[String],
+    numeric: &NumericView<'_>,
+    saved: &mut Vec<(String, Option<u8>)>,
+) {
+    let con_params = numeric.get_params(con).filter(|np| np.len() == fields.len());
+    for (i, f) in fields.iter().enumerate() {
+        let prev = if let Some(k) = con_params.and_then(|np| np.get(i).copied()).filter(|&k| k != 0) {
+            env.insert(f.clone(), k)
+        } else {
+            env.remove(f)
+        };
+        saved.push((f.clone(), prev));
+    }
+}
+
+fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericView<'_>) -> u8 {
     match e {
         Core::Lit(Lit::Int(_)) => NUM_INT,
         Core::Lit(Lit::Char(_)) => NUM_CHAR,
@@ -968,7 +1061,7 @@ fn expr_kind(e: &Core, env: &HashMap<String, u8>, numeric: &NumericParams) -> u8
         Core::App(..) => {
             let (head, args) = spine(e);
             if let Core::Var(g) = head {
-                if let Some(&(arity, kind)) = numeric.results.get(g.as_str()) {
+                if let Some(&(arity, kind)) = numeric.get_result(g.as_str()) {
                     if args.len() == arity {
                         return kind;
                     }
@@ -1049,7 +1142,7 @@ fn collect_call_arg_kinds(
     e: &Core,
     target: &str,
     env: &HashMap<String, u8>,
-    numeric: &NumericParams,
+    numeric: &NumericView<'_>,
     arity: usize,
     kinds: &mut [Option<u8>],
     saw_call: &mut bool,
@@ -1161,14 +1254,14 @@ fn infer_return_kind(
     self_name: &str,
     self_arity: usize,
     env: &HashMap<String, u8>,
-    numeric: &NumericParams,
+    numeric: &NumericView<'_>,
 ) -> u8 {
     enum Ret {
         SelfOrFail,
         Kind(u8),
         Unknown,
     }
-    fn walk(e: &Core, self_name: &str, self_arity: usize, env: &HashMap<String, u8>, numeric: &NumericParams) -> Ret {
+    fn walk(e: &Core, self_name: &str, self_arity: usize, env: &HashMap<String, u8>, numeric: &NumericView<'_>) -> Ret {
         match e {
             Core::Fail(_) => Ret::SelfOrFail,
             Core::App(..) => {

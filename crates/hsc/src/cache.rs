@@ -605,7 +605,12 @@ bin_struct!(Entry { boot_key, deps, iface, binds, env, explicit_sigs, warnings }
 /// numbering can differ between a boot interface and its implementation. Include
 /// the actual mapping, rather than assuming the source text fixes that numbering.
 pub fn instance_key(env: &Env, module: &str, zonk: impl Fn(&Ty) -> Ty) -> String {
-    let mut instances: Vec<_> = env.instances.iter().filter(|i| owned_by(module, &i.dict)).cloned().collect();
+    let mut instances: Vec<_> = env
+        .instances
+        .for_module(module)
+        .filter(|i| owned_by(module, &i.dict))
+        .cloned()
+        .collect();
     instances.sort_by(|a, b| a.dict.cmp(&b.dict));
     for i in &mut instances {
         i.head = i.head.iter().map(&zonk).collect();

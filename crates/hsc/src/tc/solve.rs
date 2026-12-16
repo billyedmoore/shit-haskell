@@ -1527,10 +1527,11 @@ impl Checker {
                 }
                 continue;
             }
-            let insts: Vec<InstInfo> = self.env.instances.for_class(&p.class).cloned().collect();
             let zonked: Vec<Ty> = p.args.iter().map(|t| norm(self, t)).collect();
-            let mut matches: Vec<(InstInfo, Vec<Option<Ty>>)> = Vec::new();
-            for inst in insts {
+            let head0 = from.contains(&0).then(|| zonked.first()).flatten();
+            let mut matches: Vec<(usize, Vec<Option<Ty>>)> = Vec::new();
+            for idx in self.env.instances.for_class_head_indices(&p.class, head0) {
+                let inst = &self.env.instances[idx];
                 if inst.head.len() != p.args.len() {
                     continue;
                 }
@@ -1543,12 +1544,12 @@ impl Checker {
                 }
                 let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
                 let ok = from.iter().all(|&i| self.match_ty(&inst.head[i], &zonked[i], &mut sub));
-                if ok && self.inst_ctx_kind_ok(&inst, &sub) && self.inst_var_kinds_ok(&inst, &sub) {
-                    matches.push((inst, sub));
+                if ok && self.inst_ctx_kind_ok(inst, &sub) && self.inst_var_kinds_ok(inst, &sub) {
+                    matches.push((idx, sub));
                 }
             }
             let rigid_vars: std::cell::OnceCell<Vec<Ty>> = std::cell::OnceCell::new();
-        let rigid = |t: &Ty| super::types::subst_gen(t, rigid_vars.get_or_init(|| (0..64).map(|i| Ty::Con(format!("%rigid{i}"))).collect()));
+            let rigid = |t: &Ty| super::types::subst_gen(t, rigid_vars.get_or_init(|| (0..64).map(|i| Ty::Con(format!("%rigid{i}"))).collect()));
             let more_general_from = |a: &InstInfo, b: &InstInfo| -> bool {
                 let mut sub: Vec<Option<Ty>> = vec![None; a.nvars as usize];
                 from.iter().all(|&i| self.match_ty(&a.head[i], &rigid(&b.head[i]), &mut sub))
@@ -1559,16 +1560,22 @@ impl Checker {
             // `KnownSymbol n => Reifies n String` on an unconstrained variable), do not guess.
             let best: Vec<usize> = (0..matches.len())
                 .filter(|&i| {
+                    let ia = &self.env.instances[matches[i].0];
                     (0..matches.len()).all(|j| {
-                        j == i || !more_general_from(&matches[i].0, &matches[j].0) || more_general_from(&matches[j].0, &matches[i].0)
+                        if j == i {
+                            return true;
+                        }
+                        let ib = &self.env.instances[matches[j].0];
+                        !more_general_from(ia, ib) || more_general_from(ib, ia)
                     })
                 })
                 .collect();
             if best.len() == 1 {
-                let (inst, sub) = matches.swap_remove(best[0]);
+                let (idx, sub) = matches.swap_remove(best[0]);
+                let heads: Vec<Ty> = to.iter().map(|&j| self.env.instances[idx].head[j].clone()).collect();
                 let args: Vec<Ty> = sub.into_iter().map(|x| x.unwrap_or_else(|| self.meta())).collect();
-                for &j in &to {
-                    let target = subst_gen(&inst.head[j], &args);
+                for (&j, h) in to.iter().zip(&heads) {
+                    let target = subst_gen(h, &args);
                     self.unify_at(&p.args[j], &target)?;
                 }
             }
@@ -2240,7 +2247,7 @@ impl Checker {
         // tracked, so this also tells apart instances GHC separates by kind (`HasResolution E12` and
         // `KnownNat n => HasResolution n`).
         let mut matches: Vec<(&InstInfo, Vec<Option<Ty>>)> = Vec::new();
-        for inst in self.env.instances.for_class(&want.class) {
+        for inst in self.env.instances.for_class_head(&want.class, zonked.first()) {
             if inst.head.len() != want.args.len() {
                 continue;
             }
@@ -2286,7 +2293,8 @@ impl Checker {
         if let Some(i) = best {
             let chosen = matches[i].0;
             if zonked.iter().any(|t| self.has_metas(t)) {
-                let blocked = self.env.instances.for_class(&want.class).any(|inst| {
+                let block_head0 = zonked.first().filter(|t| self.family_app(t).is_none());
+                let blocked = self.env.instances.for_class_head(&want.class, block_head0).any(|inst| {
                     inst.head.len() == zonked.len()
                         && !std::ptr::eq(inst, chosen)
                         && {

@@ -3006,6 +3006,63 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
         }
     }
 
+    fn encode_closed_con_key(e: &Core, buf: &mut Vec<u8>) {
+        match e {
+            Core::Lit(lit) => {
+                buf.push(0);
+                match lit {
+                    Lit::Integer(s) => {
+                        buf.push(0);
+                        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(s.as_bytes());
+                    }
+                    Lit::Int(n) => {
+                        buf.push(1);
+                        buf.extend_from_slice(&n.to_le_bytes());
+                    }
+                    Lit::Double(d) => {
+                        buf.push(2);
+                        buf.extend_from_slice(&d.to_bits().to_le_bytes());
+                    }
+                    Lit::Frac(s) => {
+                        buf.push(3);
+                        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(s.as_bytes());
+                    }
+                    Lit::Char(ch) => {
+                        buf.push(4);
+                        buf.extend_from_slice(&(*ch as u32).to_le_bytes());
+                    }
+                    Lit::Str(s) => {
+                        buf.push(5);
+                        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(s.as_bytes());
+                    }
+                    Lit::Addr(s) => {
+                        buf.push(6);
+                        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                        buf.extend_from_slice(s.as_bytes());
+                    }
+                }
+            }
+            Core::Var(v) => {
+                buf.push(1);
+                buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                buf.extend_from_slice(v.as_bytes());
+            }
+            Core::Con(con, args) => {
+                buf.push(2);
+                buf.extend_from_slice(&(con.len() as u32).to_le_bytes());
+                buf.extend_from_slice(con.as_bytes());
+                buf.extend_from_slice(&(args.len() as u32).to_le_bytes());
+                for a in args {
+                    encode_closed_con_key(a, buf);
+                }
+            }
+            _ => unreachable!("count_con_allocs only accepts closed Lit/Var/Con trees"),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn go(
         c: &mut Core,
@@ -3015,7 +3072,8 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
         in_lam: bool,
         owner: &str,
         n: &mut usize,
-        dedup: &mut HashMap<String, String>,
+        key_buf: &mut Vec<u8>,
+        dedup: &mut HashMap<Vec<u8>, String>,
         out: &mut Vec<TopBind>,
     ) {
         if in_lam {
@@ -3025,8 +3083,9 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
                     && size(c, MAX_NODES + 1) <= MAX_NODES
                     && count_con_allocs(c, whnf_globals, scope).is_some_and(|k| k >= 2)
                 {
-                    let key = format!("{c:?}");
-                    let name = if let Some(prev) = dedup.get(&key) {
+                    key_buf.clear();
+                    encode_closed_con_key(c, key_buf);
+                    let name = if let Some(prev) = dedup.get(key_buf.as_slice()) {
                         prev.clone()
                     } else {
                         let mut cand = format!("{owner}%ct{}", *n);
@@ -3037,7 +3096,7 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
                         }
                         let body = std::mem::replace(c, Core::Var(cand.clone()));
                         out.push(TopBind { name: cand.clone(), body });
-                        dedup.insert(key, cand.clone());
+                        dedup.insert(key_buf.clone(), cand.clone());
                         return;
                     };
                     *c = Core::Var(name);
@@ -3048,12 +3107,12 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
         match c {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
             Core::App(f, a) => {
-                go(f, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
-                go(a, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                go(f, whnf_globals, existing, scope, in_lam, owner, n, key_buf, dedup, out);
+                go(a, whnf_globals, existing, scope, in_lam, owner, n, key_buf, dedup, out);
             }
             Core::Lam(x, b) => {
                 scope.push(x.clone());
-                go(b, whnf_globals, existing, scope, true, owner, n, dedup, out);
+                go(b, whnf_globals, existing, scope, true, owner, n, key_buf, dedup, out);
                 scope.pop();
             }
             Core::Let(bs, body) => {
@@ -3062,13 +3121,13 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
                     scope.push(name.clone());
                 }
                 for (_, rhs) in bs.iter_mut() {
-                    go(rhs, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                    go(rhs, whnf_globals, existing, scope, in_lam, owner, n, key_buf, dedup, out);
                 }
-                go(body, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                go(body, whnf_globals, existing, scope, in_lam, owner, n, key_buf, dedup, out);
                 scope.truncate(mark);
             }
             Core::Case(s, b, alts) => {
-                go(s, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                go(s, whnf_globals, existing, scope, in_lam, owner, n, key_buf, dedup, out);
                 scope.push(b.clone());
                 for alt in alts.iter_mut() {
                     match alt {
@@ -3077,11 +3136,11 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
                             for x in xs.iter() {
                                 scope.push(x.clone());
                             }
-                            go(rhs, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                            go(rhs, whnf_globals, existing, scope, in_lam, owner, n, key_buf, dedup, out);
                             scope.truncate(mark);
                         }
                         Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                            go(rhs, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                            go(rhs, whnf_globals, existing, scope, in_lam, owner, n, key_buf, dedup, out);
                         }
                     }
                 }
@@ -3089,20 +3148,21 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
             }
             Core::Con(_, args) | Core::Prim(_, args) => {
                 for a in args.iter_mut() {
-                    go(a, whnf_globals, existing, scope, in_lam, owner, n, dedup, out);
+                    go(a, whnf_globals, existing, scope, in_lam, owner, n, key_buf, dedup, out);
                 }
             }
         }
     }
 
-    let mut dedup: HashMap<String, String> = HashMap::default();
+    let mut dedup: HashMap<Vec<u8>, String> = HashMap::default();
+    let mut key_buf: Vec<u8> = Vec::new();
     let mut out = Vec::new();
     for b in binds.iter_mut() {
         if is_rule_binding(&b.name) {
             continue;
         }
         let mut n = 0usize;
-        go(&mut b.body, &whnf_globals, &existing, &mut Vec::new(), false, &b.name, &mut n, &mut dedup, &mut out);
+        go(&mut b.body, &whnf_globals, &existing, &mut Vec::new(), false, &b.name, &mut n, &mut key_buf, &mut dedup, &mut out);
     }
     let made = out.len();
     binds.extend(out);
