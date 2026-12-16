@@ -680,6 +680,243 @@ pub fn save(path: &std::path::Path, e: &Entry) {
     }
 }
 
+const CORE_OPT_MAGIC: &str = "hsc-core-opt 2";
+
+/// Directory for cached pre-simplified package Core snapshots, or `None` when caching is disabled.
+pub fn core_opt_dir() -> Option<std::path::PathBuf> {
+    if std::env::var_os("HSC_NO_CORE_OPT_CACHE").is_some() {
+        return None;
+    }
+    sub_dir("core-opt")
+}
+
+/// Content hash for a slice of top-level Core bindings plus optimization flags and extra metadata.
+/// Local binders are alpha-normalized while preserving semantically significant binder prefixes
+/// (`dict_param`, `strict%`, rule self-binder).
+pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String {
+    fn put_str(s: &str, w: &mut W) {
+        (s.len() as u32).put(w);
+        w.out.extend_from_slice(s.as_bytes());
+    }
+    fn is_dict_param(name: &str) -> bool {
+        ["dg%", "dq%", "di%", "dm%", "imd%"].iter().any(|prefix| name.starts_with(prefix))
+    }
+    fn put_core_alpha<'a>(
+        c: &'a Core,
+        top_name: &str,
+        env: &mut FxHashMap<&'a str, u32>,
+        next_id: &mut u32,
+        w: &mut W,
+    ) {
+        match c {
+            Core::Var(v) => {
+                if let Some(&id) = env.get(v.as_str()) {
+                    w.u8(0);
+                    id.put(w);
+                } else {
+                    w.u8(1);
+                    put_str(v, w);
+                }
+            }
+            Core::Lit(l) => {
+                w.u8(2);
+                l.put(w);
+            }
+            Core::App(f, a) => {
+                w.u8(3);
+                put_core_alpha(f, top_name, env, next_id, w);
+                put_core_alpha(a, top_name, env, next_id, w);
+            }
+            Core::Lam(x, b) => {
+                w.u8(4);
+                w.u8(u8::from(is_dict_param(x)));
+                let id = *next_id;
+                *next_id += 1;
+                let prev = env.insert(x.as_str(), id);
+                put_core_alpha(b, top_name, env, next_id, w);
+                match prev {
+                    Some(p) => {
+                        env.insert(x.as_str(), p);
+                    }
+                    None => {
+                        env.remove(x.as_str());
+                    }
+                }
+            }
+            Core::Let(bs, body) => {
+                w.u8(5);
+                (bs.len() as u32).put(w);
+                let mut saved = Vec::with_capacity(bs.len());
+                for (name, _) in bs {
+                    let id = *next_id;
+                    *next_id += 1;
+                    saved.push((name.as_str(), env.insert(name.as_str(), id)));
+                }
+                for (name, _) in bs {
+                    w.u8(u8::from(name == top_name));
+                    if let Some(stripped) = name.strip_prefix(crate::tc::expr::STRICT_BIND) {
+                        if let Some(&tid) = env.get(stripped) {
+                            w.u8(1);
+                            tid.put(w);
+                        } else {
+                            w.u8(2);
+                            put_str(stripped, w);
+                        }
+                    } else {
+                        w.u8(0);
+                    }
+                }
+                for (_, rhs) in bs {
+                    put_core_alpha(rhs, top_name, env, next_id, w);
+                }
+                put_core_alpha(body, top_name, env, next_id, w);
+                for (name, prev) in saved.into_iter().rev() {
+                    match prev {
+                        Some(p) => {
+                            env.insert(name, p);
+                        }
+                        None => {
+                            env.remove(name);
+                        }
+                    }
+                }
+            }
+            Core::Case(s, b, alts) => {
+                w.u8(6);
+                put_core_alpha(s, top_name, env, next_id, w);
+                let id = *next_id;
+                *next_id += 1;
+                let prev = env.insert(b.as_str(), id);
+                (alts.len() as u32).put(w);
+                for a in alts {
+                    match a {
+                        Alt::Con(con, vars, body) => {
+                            w.u8(0);
+                            put_str(con, w);
+                            (vars.len() as u32).put(w);
+                            let mut saved = Vec::with_capacity(vars.len());
+                            for v in vars {
+                                let vid = *next_id;
+                                *next_id += 1;
+                                saved.push((v.as_str(), env.insert(v.as_str(), vid)));
+                            }
+                            put_core_alpha(body, top_name, env, next_id, w);
+                            for (v, vp) in saved.into_iter().rev() {
+                                match vp {
+                                    Some(p) => {
+                                        env.insert(v, p);
+                                    }
+                                    None => {
+                                        env.remove(v);
+                                    }
+                                }
+                            }
+                        }
+                        Alt::Lit(l, body) => {
+                            w.u8(1);
+                            l.put(w);
+                            put_core_alpha(body, top_name, env, next_id, w);
+                        }
+                        Alt::Default(body) => {
+                            w.u8(2);
+                            put_core_alpha(body, top_name, env, next_id, w);
+                        }
+                    }
+                }
+                match prev {
+                    Some(p) => {
+                        env.insert(b.as_str(), p);
+                    }
+                    None => {
+                        env.remove(b.as_str());
+                    }
+                }
+            }
+            Core::Con(con, args) => {
+                w.u8(7);
+                put_str(con, w);
+                (args.len() as u32).put(w);
+                for a in args {
+                    put_core_alpha(a, top_name, env, next_id, w);
+                }
+            }
+            Core::Prim(p, args) => {
+                w.u8(8);
+                put_str(p, w);
+                (args.len() as u32).put(w);
+                for a in args {
+                    put_core_alpha(a, top_name, env, next_id, w);
+                }
+            }
+            Core::Fail(msg) => {
+                w.u8(9);
+                put_str(msg, w);
+            }
+        }
+    }
+    let mut w = W::new(Vec::with_capacity(64 * 1024), false);
+    put_str(CORE_OPT_MAGIC, &mut w);
+    put_str(tag, &mut w);
+    crate::core::opt_level().put(&mut w);
+    for var in [
+        "HSC_NO_RULES",
+        "HSC_NO_ETA",
+        "HSC_NO_FLOAT",
+        "HSC_NO_INLINE_PRAGMAS",
+        "HSC_NO_DICT_SPEC",
+        "HSC_NO_SPEC_PHASES",
+    ] {
+        std::env::var_os(var).is_some().put(&mut w);
+    }
+    (extra_keys.len() as u32).put(&mut w);
+    for k in extra_keys {
+        put_str(k, &mut w);
+    }
+    (binds.len() as u32).put(&mut w);
+    let mut env = FxHashMap::default();
+    for b in binds {
+        put_str(&b.name, &mut w);
+        env.clear();
+        let mut next_id = 0u32;
+        put_core_alpha(&b.body, &b.name, &mut env, &mut next_id, &mut w);
+    }
+    crate::driver::md5_hex(&w.out)
+}
+
+/// Loads a cached pre-simplified Core snapshot (`binds`, `next_fresh`).
+pub fn load_core_opt(dir: &std::path::Path, key: &str) -> Option<(Vec<TopBind>, u64)> {
+    let bytes = std::fs::read(dir.join(format!("{key}.core"))).ok()?;
+    let rest = bytes.strip_prefix(CORE_OPT_MAGIC.as_bytes())?;
+    let mut r = R::new(rest);
+    let next_fresh = u64::get(&mut r)?;
+    let binds = Vec::<TopBind>::get(&mut r)?;
+    (r.pos == rest.len()).then_some((binds, next_fresh))
+}
+
+/// Atomically saves a pre-simplified Core snapshot (`binds`, `next_fresh`).
+pub fn save_core_opt(dir: &std::path::Path, key: &str, binds: &[TopBind], next_fresh: u64) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut w = W::new(CORE_OPT_MAGIC.as_bytes().to_vec(), false);
+    next_fresh.put(&mut w);
+    (binds.len() as u32).put(&mut w);
+    for b in binds {
+        b.put(&mut w);
+    }
+    if !w.ok {
+        return;
+    }
+    let path = dir.join(format!("{key}.core"));
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{key}.core.tmp.{}.{seq}", std::process::id()));
+    if std::fs::write(&tmp, &w.out).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Substitutes the solved unification variables in every type of a module's additions.
 /// Answers false when an unsolved one remains (the additions then mean nothing outside this
 /// compilation, and are not saved).

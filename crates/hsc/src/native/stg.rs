@@ -438,51 +438,60 @@ fn compute_unboxed_cons(binds: &[TopBind], numeric: &NumericParams) -> UnboxedCo
         return out;
     }
     // Verify every reachable construction and pattern match agrees on arity.
-    fn check_arity(e: &Core, out: &mut UnboxedCons) {
+    fn check_arity<'a>(e: &'a Core, out: &UnboxedCons, bad: &mut HashSet<&'a str>) {
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
             Core::App(f, a) => {
-                check_arity(f, out);
-                check_arity(a, out);
+                check_arity(f, out, bad);
+                check_arity(a, out, bad);
             }
-            Core::Lam(_, b) => check_arity(b, out),
+            Core::Lam(_, b) => check_arity(b, out, bad),
             Core::Let(bs, body) => {
                 for (_, r) in bs {
-                    check_arity(r, out);
+                    check_arity(r, out, bad);
                 }
-                check_arity(body, out);
+                check_arity(body, out, bad);
             }
             Core::Case(s, _, alts) => {
-                check_arity(s, out);
+                check_arity(s, out, bad);
                 for a in alts {
                     match a {
                         Alt::Con(c, vars, b) => {
                             if out.get(c).is_some_and(|l| l.arity != vars.len()) {
-                                out.remove(c);
+                                bad.insert(c.as_str());
                             }
-                            check_arity(b, out);
+                            check_arity(b, out, bad);
                         }
-                        Alt::Lit(_, b) | Alt::Default(b) => check_arity(b, out),
+                        Alt::Lit(_, b) | Alt::Default(b) => check_arity(b, out, bad),
                     }
                 }
             }
             Core::Con(c, args) => {
                 if out.get(c).is_some_and(|l| l.arity != args.len()) {
-                    out.remove(c);
+                    bad.insert(c.as_str());
                 }
                 for a in args {
-                    check_arity(a, out);
+                    check_arity(a, out, bad);
                 }
             }
             Core::Prim(_, args) => {
                 for a in args {
-                    check_arity(a, out);
+                    check_arity(a, out, bad);
                 }
             }
         }
     }
-    for b in binds {
-        check_arity(&b.body, &mut out);
+    let bad_sets = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+        let mut bad: HashSet<&str> = HashSet::default();
+        for b in chunk {
+            check_arity(&b.body, &out, &mut bad);
+        }
+        bad
+    });
+    for bad in bad_sets {
+        for c in bad {
+            out.remove(c);
+        }
     }
     out
 }
@@ -719,23 +728,37 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
         }
     }
 
-    for b in binds {
-        let (params, body) = &bodies[b.name.as_str()];
+    let scan_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+        let mut l_escaped: HashSet<&str> = HashSet::default();
+        let mut l_has_non_self: HashSet<&str> = HashSet::default();
+        let mut l_con_seen: HashSet<&str> = HashSet::default();
+        let mut l_con_bad_arity: HashSet<&str> = HashSet::default();
         let mut shadowed: HashMap<&str, usize> = HashMap::default();
-        for &p in params {
-            *shadowed.entry(p).or_insert(0) += 1;
+        for b in chunk {
+            let (params, body) = &bodies[b.name.as_str()];
+            shadowed.clear();
+            for &p in params {
+                *shadowed.entry(p).or_insert(0) += 1;
+            }
+            scan(
+                body,
+                b.name.as_str(),
+                &arities,
+                numeric,
+                &mut shadowed,
+                &mut l_escaped,
+                &mut l_has_non_self,
+                &mut l_con_seen,
+                &mut l_con_bad_arity,
+            );
         }
-        scan(
-            body,
-            b.name.as_str(),
-            &arities,
-            numeric,
-            &mut shadowed,
-            &mut escaped,
-            &mut has_non_self_caller,
-            &mut con_seen,
-            &mut con_bad_arity,
-        );
+        (l_escaped, l_has_non_self, l_con_seen, l_con_bad_arity)
+    });
+    for (le, lh, lc, lb) in scan_parts {
+        escaped.extend(le);
+        has_non_self_caller.extend(lh);
+        con_seen.extend(lc);
+        con_bad_arity.extend(lb);
     }
 
     let cands: Vec<(&str, &[u8])> = numeric
@@ -2138,43 +2161,57 @@ fn tuple_returns(
         }
     }
 
-    let mut fn_exits: HashMap<String, Vec<PairExit>> = HashMap::default();
-    let mut pair_con: HashMap<String, Option<(String, usize)>> = HashMap::default();
-    for (&name, (body, params)) in &bodies {
+    let body_entries: Vec<(&str, &Core, &[&str])> =
+        bodies.iter().map(|(&name, (body, params))| (name, *body, params.as_slice())).collect();
+    let exit_parts = crate::pool::par_map_chunks(&body_entries, 64, 256, |_, chunk| {
+        let mut local = Vec::new();
         let mut whnf = crate::fx::FxHashSet::default();
-        let mut shadowed = HashMap::default();
-        for p in params {
-            *shadowed.entry((*p).to_string()).or_default() += 1;
-        }
-        if let Some(raw) = w.get(name) {
-            for (p, r) in params.iter().zip(raw) {
-                if *r {
-                    whnf.insert((*p).to_string());
-                }
-            }
-        }
-        let mut exits = Vec::new();
+        let mut shadowed: HashMap<String, usize> = HashMap::default();
         let mut joins = HashMap::default();
-        if !collect_pair_exits(body, &arities, &w_all, strict_map, unboxed, &mut whnf, &mut shadowed, &mut joins, &mut exits) {
-            continue;
-        }
-        let mut con: Option<(String, usize)> = None;
-        let mut conflict = false;
-        for ex in &exits {
-            if let PairExit::Con(c, ar) = ex {
-                match &con {
-                    None => con = Some((c.clone(), *ar)),
-                    Some((c0, ar0)) if c0 == c && *ar0 == *ar => {}
-                    _ => {
-                        conflict = true;
-                        break;
+        for &(name, body, params) in chunk {
+            whnf.clear();
+            shadowed.clear();
+            joins.clear();
+            for p in params {
+                *shadowed.entry((*p).to_string()).or_default() += 1;
+            }
+            if let Some(raw) = w.get(name) {
+                for (p, r) in params.iter().zip(raw) {
+                    if *r {
+                        whnf.insert((*p).to_string());
                     }
                 }
             }
+            let mut exits = Vec::new();
+            if !collect_pair_exits(body, &arities, &w_all, strict_map, unboxed, &mut whnf, &mut shadowed, &mut joins, &mut exits) {
+                continue;
+            }
+            let mut con: Option<(String, usize)> = None;
+            let mut conflict = false;
+            for ex in &exits {
+                if let PairExit::Con(c, ar) = ex {
+                    match &con {
+                        None => con = Some((c.clone(), *ar)),
+                        Some((c0, ar0)) if c0 == c && *ar0 == *ar => {}
+                        _ => {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !conflict && !exits.is_empty() {
+                local.push((name.to_string(), exits, con));
+            }
         }
-        if !conflict && !exits.is_empty() {
-            fn_exits.insert(name.to_string(), exits);
-            pair_con.insert(name.to_string(), con);
+        local
+    });
+    let mut fn_exits: HashMap<String, Vec<PairExit>> = HashMap::default();
+    let mut pair_con: HashMap<String, Option<(String, usize)>> = HashMap::default();
+    for part in exit_parts {
+        for (name, exits, con) in part {
+            fn_exits.insert(name.clone(), exits);
+            pair_con.insert(name, con);
         }
     }
 
@@ -2572,37 +2609,60 @@ fn tuple_returns(
         }
     }
 
-    for b in binds {
+    let call_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+        let mut l_unpack: HashMap<String, usize> = HashMap::default();
+        let mut l_non_unpack: HashMap<String, usize> = HashMap::default();
+        let mut l_field_num: HashMap<String, Vec<bool>> = HashMap::default();
         let mut whnf = crate::fx::FxHashSet::default();
-        let mut shadowed = HashMap::default();
-        let mut cur = &b.body;
+        let mut shadowed: HashMap<String, usize> = HashMap::default();
         let mut params = Vec::new();
-        while let Core::Lam(p, inner) = cur {
-            params.push(p.as_str());
-            *shadowed.entry(p.clone()).or_default() += 1;
-            cur = inner;
-        }
-        if let Some(raw) = w.get(&b.name) {
-            for (p, r) in params.iter().zip(raw) {
-                if *r {
-                    whnf.insert((*p).to_string());
+        for b in chunk {
+            whnf.clear();
+            shadowed.clear();
+            params.clear();
+            let mut cur = &b.body;
+            while let Core::Lam(p, inner) = cur {
+                params.push(p.as_str());
+                *shadowed.entry(p.clone()).or_default() += 1;
+                cur = inner;
+            }
+            if let Some(raw) = w.get(&b.name) {
+                for (p, r) in params.iter().zip(raw) {
+                    if *r {
+                        whnf.insert((*p).to_string());
+                    }
                 }
             }
+            let tf = pair_con.contains_key(&b.name).then_some(b.name.as_str());
+            scan_pair_calls(
+                cur,
+                tf,
+                &pair_con,
+                &w_all,
+                strict_map,
+                unboxed,
+                &mut whnf,
+                &mut shadowed,
+                &mut l_unpack,
+                &mut l_non_unpack,
+                &mut l_field_num,
+            );
         }
-        let tf = pair_con.contains_key(&b.name).then_some(b.name.as_str());
-        scan_pair_calls(
-            cur,
-            tf,
-            &pair_con,
-            &w_all,
-            strict_map,
-            unboxed,
-            &mut whnf,
-            &mut shadowed,
-            &mut unpack_callers,
-            &mut non_unpack_callers,
-            &mut field_numeric_use,
-        );
+        (l_unpack, l_non_unpack, l_field_num)
+    });
+    for (lu, lnu, lfn) in call_parts {
+        for (k, v) in lu {
+            *unpack_callers.entry(k).or_default() += v;
+        }
+        for (k, v) in lnu {
+            *non_unpack_callers.entry(k).or_default() += v;
+        }
+        for (k, v) in lfn {
+            let entry = field_numeric_use.entry(k).or_insert_with(|| vec![false; v.len()]);
+            for (dst, src) in entry.iter_mut().zip(v) {
+                *dst |= src;
+            }
+        }
     }
 
     // Drop existing raw-parameter workers whose non-unpacking callers outnumber unpacking
@@ -3838,9 +3898,19 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
         }
     }
 
-    for b in binds {
-        let mut shadowed = HashMap::default();
-        find_escape(&b.body, b.name.as_str(), &arities, &mut shadowed, &mut escaped, &mut has_non_self_caller);
+    let escape_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+        let mut l_escaped: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
+        let mut l_has_non_self: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
+        for b in chunk {
+            shadowed.clear();
+            find_escape(&b.body, b.name.as_str(), &arities, &mut shadowed, &mut l_escaped, &mut l_has_non_self);
+        }
+        (l_escaped, l_has_non_self)
+    });
+    for (le, lh) in escape_parts {
+        escaped.extend(le);
+        has_non_self_caller.extend(lh);
     }
 
     fn safe_identity(p: &str) -> bool {
@@ -4283,20 +4353,6 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
     }
 }
 
-fn stg_threads(work_len: usize) -> usize {
-    if work_len < 64 {
-        return 1;
-    }
-    if let Ok(v) = std::env::var("HSC_SIMPLIFY_THREADS") {
-        if let Ok(n) = v.parse::<usize>() {
-            return n.clamp(1, 16);
-        }
-    }
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8)
-}
-
 impl Lowering {
     /// Lowers a whole program. Global names are the top-level bindings.
     pub fn program(binds: &[TopBind], numeric: &NumericParams) -> SProgram {
@@ -4385,53 +4441,12 @@ impl Lowering {
             });
             SGlobal { name: b.name.clone(), closure, worker }
         };
-        let nthreads = stg_threads(binds.len());
-        let globals: Vec<SGlobal> = if nthreads <= 1 {
-            binds.iter().map(|b| lower_one(b, &env)).collect()
-        } else {
-            const CHUNK: usize = 32;
-            let nchunks = binds.len().div_ceil(CHUNK);
-            let mut slots: Vec<Option<Vec<SGlobal>>> = (0..nchunks).map(|_| None).collect();
-            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
-            let env_ref = &env;
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(nthreads);
-                for worker in 0..nthreads {
-                    let next_chunk = &next_chunk;
-                    handles.push(
-                        std::thread::Builder::new()
-                            .name(format!("hsc-stg-lower-{worker}"))
-                            .stack_size(256 << 20)
-                            .spawn_scoped(scope, move || {
-                                let mut out = Vec::new();
-                                loop {
-                                    let ci = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if ci >= nchunks {
-                                        break;
-                                    }
-                                    let start = ci * CHUNK;
-                                    let end = (start + CHUNK).min(binds.len());
-                                    let chunk_res: Vec<SGlobal> =
-                                        binds[start..end].iter().map(|b| lower_one(b, env_ref)).collect();
-                                    out.push((ci, chunk_res));
-                                }
-                                out
-                            })
-                            .expect("spawn hsc-stg-lower worker"),
-                    );
-                }
-                for h in handles {
-                    for (ci, chunk_res) in h.join().expect("hsc-stg-lower worker panicked") {
-                        slots[ci] = Some(chunk_res);
-                    }
-                }
-            });
-            let mut globals = Vec::with_capacity(binds.len());
-            for s in slots {
-                globals.extend(s.unwrap());
-            }
-            globals
-        };
+        let globals: Vec<SGlobal> = crate::pool::par_map_chunks(binds, 32, 64, |_, chunk| {
+            chunk.iter().map(|b| lower_one(b, &env)).collect::<Vec<SGlobal>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect();
         step("lower_globals", &mut t0);
         SProgram { globals, index, con_raw, con_tags }
     }

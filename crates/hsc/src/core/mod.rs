@@ -117,6 +117,23 @@ pub fn name_base() -> u64 {
     })
 }
 
+/// Deterministic per-module base for local and synthetic binder numbering (`2^36` slots of `2^24`
+/// names each: `[base, base + 2^23)` for the renamer, `[base + 2^23, base + 2^24)` for the
+/// typechecker). Distinct across modules (and `.hs-boot` vs full module) so cached and freshly
+/// compiled modules never collide, while staying deterministic across compilations so Core and
+/// native object caches hit reliably even when a module is not in the module cache.
+pub fn module_name_base(module: &str, boot: bool) -> u64 {
+    let mut h: u64 = if boot { 0xcbf2_9ce4_8422_2325 } else { 0x8422_2325_cbf2_9ce4 };
+    for &b in module.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    (h % (1 << 36)) << 24
+}
+
 /// Replaces every occurrence of each variable the map names by its new name (in one pass).
 pub fn rename_vars(c: &mut Core, map: &std::collections::HashMap<String, String>) {
     match c {

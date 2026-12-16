@@ -15,6 +15,7 @@ pub mod interp;
 pub mod machine;
 pub mod native;
 pub mod pkg;
+pub mod pool;
 pub mod rename;
 pub mod sched;
 pub mod signals;
