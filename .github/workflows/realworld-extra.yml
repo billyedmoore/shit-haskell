@@ -91,6 +91,7 @@ jobs:
           --program happy --program alex --program aeson
           --hsc target/release/hsc --work rw --repo-root .
           --runs "${{ github.event.inputs.runs || '5' }}" --build-timeout 15000
+          --max-link-seconds happy=18 --max-link-seconds alex=12 --max-link-seconds aeson=14
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save realworld-extra GHC builds
         if: always() && steps.run_bench.outcome != 'skipped'

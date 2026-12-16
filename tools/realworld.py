@@ -28,6 +28,7 @@ import argparse
 import glob
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -1432,6 +1433,87 @@ def render_report(results):
     return "\n".join(lines) + "\n"
 
 
+def parse_max_link_seconds(specs):
+    """Parse repeatable `PROGRAM=SECONDS` link-time ceiling specifications."""
+    limits = {}
+    for spec in specs or ():
+        if "=" not in spec:
+            raise ValueError(f"invalid --max-link-seconds {spec!r}: expected PROGRAM=SECONDS")
+        prog, raw_sec = spec.split("=", 1)
+        prog = prog.strip()
+        if prog not in PROGRAMS:
+            raise ValueError(f"unknown program {prog!r} in --max-link-seconds (known: {', '.join(sorted(PROGRAMS))})")
+        if prog in limits:
+            raise ValueError(f"duplicate --max-link-seconds for {prog!r}")
+        try:
+            sec = float(raw_sec)
+        except ValueError as exc:
+            raise ValueError(f"invalid seconds {raw_sec!r} in --max-link-seconds {spec!r}") from exc
+        if not math.isfinite(sec) or sec <= 0:
+            raise ValueError(f"seconds must be positive in --max-link-seconds {spec!r}")
+        limits[prog] = sec
+    return limits
+
+
+def check_link_time_regressions(results, max_link_seconds):
+    """Check each configured program's final `hsc link` time (`final_total_ms`) against its ceiling."""
+    if not max_link_seconds:
+        return {"checked": False, "limits": {}, "entries": [], "failures": []}
+    programs = results.get("programs", {})
+    entries = []
+    failures = []
+    for name, limit_s in max_link_seconds.items():
+        if name not in programs:
+            continue
+        prog = programs[name]
+        bt_h = (prog.get("build_timing") or {}).get("hsc") or {}
+        final_ms = float(bt_h.get("final_total_ms") or 0.0)
+        if math.isfinite(final_ms) and final_ms > 0:
+            actual_s = final_ms / 1000.0
+            metric = "hsc link"
+        else:
+            actual_s = float((prog.get("build_seconds") or {}).get("hsc") or 0.0)
+            metric = "hsc build"
+        ok = actual_s <= limit_s
+        entries.append({
+            "program": name,
+            "metric": metric,
+            "actual_s": actual_s,
+            "limit_s": limit_s,
+            "ok": ok,
+        })
+        if not ok:
+            failures.append(
+                f"{name} ({metric}): {actual_s:.1f}s > limit {limit_s:.1f}s "
+                f"(+{100.0 * (actual_s / limit_s - 1.0):.1f}% over ceiling)"
+            )
+    return {
+        "checked": bool(entries),
+        "limits": dict(max_link_seconds),
+        "entries": entries,
+        "failures": failures,
+    }
+
+
+def format_link_time_guardrails(link_check):
+    if not link_check or not link_check.get("checked"):
+        return ""
+    lines = [
+        "",
+        "### Compile-Time Guardrails (`hsc link` ceiling)",
+        "",
+        "| Program | Metric | Observed (s) | Limit (s) | Status |",
+        "|---|---|---:|---:|---|",
+    ]
+    for e in link_check["entries"]:
+        status = "✅ PASS" if e["ok"] else "❌ FAIL"
+        lines.append(
+            f"| {e['program']} | {e['metric']} | {e['actual_s']:.1f} | {e['limit_s']:.1f} | {status} |"
+        )
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--hsc", required=True)
@@ -1443,7 +1525,13 @@ def main():
     ap.add_argument("--repo-root", default=os.getcwd(), help="repository root for local_glob inputs (default: cwd)")
     ap.add_argument("--summary")
     ap.add_argument("--build-timeout", type=int, default=3 * 3600)
+    ap.add_argument("--max-link-seconds", action="append", metavar="PROGRAM=SECONDS",
+                    help="fail if PROGRAM's final hsc link time exceeds SECONDS; repeatable")
     a = ap.parse_args()
+    try:
+        max_link_seconds = parse_max_link_seconds(a.max_link_seconds)
+    except ValueError as exc:
+        ap.error(str(exc))
     work = os.path.abspath(a.work)
     hsc = os.path.abspath(a.hsc)
     church = os.path.abspath(a.church) if a.church else None
@@ -1518,10 +1606,13 @@ def main():
             }
         results["programs"][name] = prog
 
+    link_check = check_link_time_regressions(results, max_link_seconds)
+    results["link_time_check"] = link_check
+
     with open(os.path.join(work, "times.json"), "w") as f:
         json.dump(results, f, indent=1)
 
-    report = render_report(results)
+    report = render_report(results) + format_link_time_guardrails(link_check)
     with open(os.path.join(work, "report.md"), "w") as f:
         f.write(report)
     if a.summary:
@@ -1530,6 +1621,11 @@ def main():
     print(report)
     if failed:
         sys.exit("outputs differ or unexpected non-zero exit between the hsc and GHC builds")
+    if link_check["failures"]:
+        sys.exit(
+            "compile-time link guardrail exceeded:\n  - "
+            + "\n  - ".join(link_check["failures"])
+        )
 
 
 if __name__ == "__main__":

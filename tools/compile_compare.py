@@ -628,6 +628,117 @@ def render_report(evidence):
     return "\n".join(lines)
 
 
+def check_regressions(evidence, max_suite_regression=None, max_item_regression=None, min_item_delta_ms=0.0):
+    """Evaluate After/Before compile-time ratios against regression thresholds.
+
+    Returns a dict with `checked`, configured thresholds, and `failures` (list of messages).
+    """
+    enabled = (
+        evidence.get("has_before", False)
+        and (max_suite_regression is not None or max_item_regression is not None)
+    )
+    failures = []
+    if not enabled:
+        return {
+            "checked": False,
+            "max_suite_regression": max_suite_regression,
+            "max_item_regression": max_item_regression,
+            "min_item_delta_ms": min_item_delta_ms,
+            "failures": failures,
+        }
+
+    for cache_mode, levels_dict in evidence.get("progs", {}).items():
+        for level_key, progs_dict in levels_dict.items():
+            if not progs_dict:
+                continue
+            suite_label = f"bench/progs ({cache_mode}, -{level_key})"
+            ratios = []
+            for pname, pdata in progs_dict.items():
+                med = pdata["median_ms"]
+                before_ms = med.get("Before", 0.0)
+                after_ms = med.get("After", 0.0)
+                if not (math.isfinite(before_ms) and math.isfinite(after_ms)) or before_ms <= 0 or after_ms <= 0:
+                    continue
+                ratio = after_ms / before_ms
+                ratios.append(ratio)
+                if (
+                    max_item_regression is not None
+                    and ratio > max_item_regression
+                    and (after_ms - before_ms) >= min_item_delta_ms
+                ):
+                    failures.append(
+                        f"{suite_label} / {pname}: After/Before {ratio:.3f}x "
+                        f"({after_ms:.1f}ms vs {before_ms:.1f}ms) > limit {max_item_regression:.3f}x"
+                    )
+            if ratios and max_suite_regression is not None:
+                geo = geomean(ratios)
+                if geo > max_suite_regression:
+                    failures.append(
+                        f"suite '{suite_label}': geomean After/Before {geo:.3f}x > limit {max_suite_regression:.3f}x"
+                    )
+
+    stress_dict = evidence.get("stress", {})
+    if stress_dict:
+        suite_label = "front-end stress"
+        ratios = []
+        for wl, sdata in stress_dict.items():
+            med = sdata["median_ms"]
+            before_ms = med.get("Before", 0.0)
+            after_ms = med.get("After", 0.0)
+            if not (math.isfinite(before_ms) and math.isfinite(after_ms)) or before_ms <= 0 or after_ms <= 0:
+                continue
+            ratio = after_ms / before_ms
+            ratios.append(ratio)
+            if (
+                max_item_regression is not None
+                and ratio > max_item_regression
+                and (after_ms - before_ms) >= min_item_delta_ms
+            ):
+                failures.append(
+                    f"{suite_label} / {wl}: After/Before {ratio:.3f}x "
+                    f"({after_ms:.1f}ms vs {before_ms:.1f}ms) > limit {max_item_regression:.3f}x"
+                )
+        if ratios and max_suite_regression is not None:
+            geo = geomean(ratios)
+            if geo > max_suite_regression:
+                failures.append(
+                    f"suite '{suite_label}': geomean After/Before {geo:.3f}x > limit {max_suite_regression:.3f}x"
+                )
+
+    return {
+        "checked": True,
+        "max_suite_regression": max_suite_regression,
+        "max_item_regression": max_item_regression,
+        "min_item_delta_ms": min_item_delta_ms,
+        "failures": failures,
+    }
+
+
+def _format_regression_section(regression_check):
+    if not regression_check or not regression_check.get("checked"):
+        return []
+    limits = []
+    if regression_check.get("max_suite_regression") is not None:
+        limits.append(f"suite geomean <= {regression_check['max_suite_regression']:.2f}x")
+    if regression_check.get("max_item_regression") is not None:
+        item_desc = f"single program/workload <= {regression_check['max_item_regression']:.2f}x"
+        min_delta = regression_check.get("min_item_delta_ms", 0.0)
+        if min_delta and min_delta > 0:
+            item_desc += f" (for >= +{min_delta:.0f}ms)"
+        limits.append(item_desc)
+    lines = ["## Compile-Time Regression Check", "", f"Limits: {', '.join(limits)}.", ""]
+    failures = regression_check.get("failures", [])
+    if not failures:
+        lines.append("✅ **PASS** — no compile-time regressions exceeded the configured limits.")
+    else:
+        lines.append(f"❌ **FAIL** — {len(failures)} compile-time regression(s) exceeded limits:")
+        lines.append("")
+        for msg in failures:
+            lines.append(f"- {msg}")
+    lines.append("")
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--before", help="baseline hsc binary (optional; omit to compare --after vs GHC only)")
@@ -647,10 +758,26 @@ def main():
     parser.add_argument("--work", type=Path, default=Path("target/compile-compare"))
     parser.add_argument("--summary", type=Path, help="append report to this Markdown file")
     parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--max-suite-regression", type=float, default=None,
+                        help="fail if any suite geomean After/Before exceeds this ratio (e.g. 1.10)")
+    parser.add_argument("--max-item-regression", type=float, default=None,
+                        help="fail if any single program or stress workload After/Before exceeds this ratio (e.g. 1.25)")
+    parser.add_argument("--min-item-delta-ms", type=float, default=0.0,
+                        help="minimum absolute slowdown in ms for --max-item-regression to trigger (default: 0)")
     args = parser.parse_args()
 
     if args.runs < 1 or args.timeout <= 0 or (args.cold_runs is not None and args.cold_runs < 1):
         parser.error("--runs, --cold-runs, and --timeout must be positive")
+    if args.max_suite_regression is not None and (
+        not math.isfinite(args.max_suite_regression) or args.max_suite_regression <= 1.0
+    ):
+        parser.error("--max-suite-regression must be a finite number > 1.0")
+    if args.max_item_regression is not None and (
+        not math.isfinite(args.max_item_regression) or args.max_item_regression <= 1.0
+    ):
+        parser.error("--max-item-regression must be a finite number > 1.0")
+    if not math.isfinite(args.min_item_delta_ms) or args.min_item_delta_ms < 0.0:
+        parser.error("--min-item-delta-ms must be a finite nonnegative number")
     try:
         levels = sorted({int(x) for x in args.levels.split(",") if x.strip()})
     except ValueError:
@@ -711,12 +838,29 @@ def main():
         )
         (work / "compile_times.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
+    regression_check = check_regressions(
+        evidence,
+        max_suite_regression=args.max_suite_regression,
+        max_item_regression=args.max_item_regression,
+        min_item_delta_ms=args.min_item_delta_ms,
+    )
+    evidence["regression_check"] = regression_check
+    (work / "compile_times.json").write_text(json.dumps(evidence, indent=2) + "\n")
+
     report_md = render_report(evidence)
+    reg_lines = _format_regression_section(regression_check)
+    if reg_lines:
+        report_md = report_md + "\n" + "\n".join(reg_lines)
     (work / "report.md").write_text(report_md + "\n")
     if args.summary:
         with args.summary.open("a") as f:
             f.write(report_md + "\n")
     print(report_md)
+    if regression_check["failures"]:
+        raise SystemExit(
+            "compile-time regression check failed:\n  - "
+            + "\n  - ".join(regression_check["failures"])
+        )
 
 
 if __name__ == "__main__":

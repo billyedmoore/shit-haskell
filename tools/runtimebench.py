@@ -199,7 +199,89 @@ def report(evidence, levels):
                              f"| {rb:.3f} | {rg:.3f} |")
             if vs_before:
                 lines += [f"| **geomean** | | | | **{geomean(vs_before):.3f}** | **{geomean(vs_ghc):.3f}** |", ""]
+    lines += format_compile_regression_section(evidence.get("compile_regression_check"))
     return "\n".join(lines)
+
+
+def check_compile_regressions(
+    evidence,
+    levels,
+    max_compile_regression=None,
+    max_compile_prog_regression=None,
+    min_compile_delta_ms=0.0,
+):
+    """Evaluate After/Before compile-time ratios across levels against regression limits."""
+    enabled = max_compile_regression is not None or max_compile_prog_regression is not None
+    failures = []
+    if not enabled:
+        return {
+            "checked": False,
+            "max_compile_regression": max_compile_regression,
+            "max_compile_prog_regression": max_compile_prog_regression,
+            "min_compile_delta_ms": min_compile_delta_ms,
+            "failures": failures,
+        }
+    programs = evidence.get("programs", {})
+    for level in levels:
+        before, after = f"Before -O{level}", f"After -O{level}"
+        ratios = []
+        for name, p in programs.items():
+            bt = p.get("build_times")
+            if not bt or before not in bt or after not in bt:
+                continue
+            b_s, a_s = bt[before], bt[after]
+            if not (math.isfinite(b_s) and math.isfinite(a_s)) or b_s <= 0 or a_s <= 0:
+                continue
+            ratio = a_s / b_s
+            ratios.append(ratio)
+            if (
+                max_compile_prog_regression is not None
+                and ratio > max_compile_prog_regression
+                and (a_s - b_s) * 1000.0 >= min_compile_delta_ms
+            ):
+                failures.append(
+                    f"Compile -O{level} / {name}: After/Before {ratio:.3f}x "
+                    f"({a_s * 1000:.1f}ms vs {b_s * 1000:.1f}ms) "
+                    f"> limit {max_compile_prog_regression:.3f}x"
+                )
+        if ratios and max_compile_regression is not None:
+            geo = geomean(ratios)
+            if geo > max_compile_regression:
+                failures.append(
+                    f"Compile -O{level} geomean After/Before {geo:.3f}x > limit {max_compile_regression:.3f}x"
+                )
+    return {
+        "checked": True,
+        "max_compile_regression": max_compile_regression,
+        "max_compile_prog_regression": max_compile_prog_regression,
+        "min_compile_delta_ms": min_compile_delta_ms,
+        "failures": failures,
+    }
+
+
+def format_compile_regression_section(regression_check):
+    if not regression_check or not regression_check.get("checked"):
+        return []
+    limits = []
+    if regression_check.get("max_compile_regression") is not None:
+        limits.append(f"level geomean <= {regression_check['max_compile_regression']:.2f}x")
+    if regression_check.get("max_compile_prog_regression") is not None:
+        prog_desc = f"single program <= {regression_check['max_compile_prog_regression']:.2f}x"
+        min_delta = regression_check.get("min_compile_delta_ms", 0.0)
+        if min_delta and min_delta > 0:
+            prog_desc += f" (for >= +{min_delta:.0f}ms)"
+        limits.append(prog_desc)
+    lines = ["## Compile-Time Regression Check", "", f"Limits: {', '.join(limits)}.", ""]
+    failures = regression_check.get("failures", [])
+    if not failures:
+        lines.append("✅ **PASS** — no compile-time regressions exceeded the configured limits.")
+    else:
+        lines.append(f"❌ **FAIL** — {len(failures)} compile-time regression(s) exceeded limits:")
+        lines.append("")
+        for msg in failures:
+            lines.append(f"- {msg}")
+    lines.append("")
+    return lines
 
 
 def main():
@@ -216,6 +298,12 @@ def main():
     parser.add_argument("--work", type=Path, default=Path("target/runtimebench"))
     parser.add_argument("--summary", type=Path, help="also append the report to this file")
     parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--max-compile-regression", type=float, default=None,
+                        help="fail if Compile -On geomean After/Before exceeds this ratio (e.g. 1.10)")
+    parser.add_argument("--max-compile-prog-regression", type=float, default=None,
+                        help="fail if any single program compile After/Before exceeds this ratio (e.g. 1.35)")
+    parser.add_argument("--min-compile-delta-ms", type=float, default=0.0,
+                        help="minimum absolute slowdown in ms for --max-compile-prog-regression to trigger (default: 0)")
     for side in ("before", "after"):
         parser.add_argument(f"--{side}-env", action="append", metavar="KEY=VALUE",
                             help=f"set a variable for the {side} hsc builds only; repeatable")
@@ -226,6 +314,12 @@ def main():
                  for side in ("before", "after")}
     if args.runs < 1 or args.warmups < 0 or args.timeout <= 0:
         parser.error("runs/timeout must be positive and warmups nonnegative")
+    if args.max_compile_regression is not None and (not math.isfinite(args.max_compile_regression) or args.max_compile_regression <= 1.0):
+        parser.error("--max-compile-regression must be a finite number > 1.0")
+    if args.max_compile_prog_regression is not None and (not math.isfinite(args.max_compile_prog_regression) or args.max_compile_prog_regression <= 1.0):
+        parser.error("--max-compile-prog-regression must be a finite number > 1.0")
+    if not math.isfinite(args.min_compile_delta_ms) or args.min_compile_delta_ms < 0.0:
+        parser.error("--min-compile-delta-ms must be a finite nonnegative number")
     try:
         levels = sorted({int(level) for level in args.levels.split(",")})
     except ValueError:
@@ -256,6 +350,10 @@ def main():
         env.pop(key, None)
     before, after, ghc = compiler_path(args.before), compiler_path(args.after), compiler_path(args.ghc)
     before_env, after_env = (build_env(env, overrides[side], work) for side in ("before", "after"))
+    if before != after and before_env["XDG_CACHE_HOME"] == after_env["XDG_CACHE_HOME"]:
+        # Keep c-objects/ (keyed by gcc, not hsc) isolated so Before's cold build does not warm After.
+        before_env["XDG_CACHE_HOME"] = f"{before_env['XDG_CACHE_HOME']}-before"
+        after_env["XDG_CACHE_HOME"] = f"{after_env['XDG_CACHE_HOME']}-after"
     compilers = []
     for level in levels:
         compilers += [(f"Before -O{level}", before, ["--native", f"-O{level}"], before_env),
@@ -312,12 +410,26 @@ def main():
             best={name: min(values) for name, values in results.items()})
         # Retain completed programs if a later workload fails or exceeds its timeout.
         (work / "times.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    reg_check = check_compile_regressions(
+        evidence,
+        levels,
+        max_compile_regression=args.max_compile_regression,
+        max_compile_prog_regression=args.max_compile_prog_regression,
+        min_compile_delta_ms=args.min_compile_delta_ms,
+    )
+    evidence["compile_regression_check"] = reg_check
+    (work / "times.json").write_text(json.dumps(evidence, indent=2) + "\n")
     text = report(evidence, levels)
     (work / "chart.md").write_text(text)
     if args.summary:
         with args.summary.open("a") as summary:
             summary.write(text + "\n")
     print(text)
+    if reg_check["failures"]:
+        raise SystemExit(
+            "compile-time regression check failed:\n  - "
+            + "\n  - ".join(reg_check["failures"])
+        )
 
 
 if __name__ == "__main__":
