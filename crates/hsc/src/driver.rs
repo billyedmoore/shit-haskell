@@ -3895,7 +3895,14 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
             }
             args.extend_from_slice(&["-lpthread", "-ldl", "-lm", "-lgcc_s"]);
             args.extend(deferred_libs);
-            run(&args)
+            if let Some(ld_flag) = fast_ld_flag() {
+                let mut fast_args = Vec::with_capacity(args.len() + 1);
+                fast_args.push(ld_flag);
+                fast_args.extend_from_slice(&args);
+                run(&fast_args).or_else(|_| run(&args))
+            } else {
+                run(&args)
+            }
         })();
         timing::add("link", t_link);
         r
@@ -3907,3 +3914,47 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     }
     result
 }
+
+/// Probes once for a fast GNU-compatible linker (`mold`, `lld`, or `gold`) on Linux so native
+/// links with `--gc-sections` over `libhsc.a` avoid single-threaded `ld.bfd`. Disabled when
+/// `HSC_NO_FAST_LD` is set.
+#[cfg(target_os = "linux")]
+fn fast_ld_flag() -> Option<&'static str> {
+    if std::env::var_os("HSC_NO_FAST_LD").is_some() {
+        return None;
+    }
+    static DETECTED: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        const REQUIRED_FLAGS: &[&str] = &[
+            "--export-dynamic-symbol",
+            "--dynamic-list",
+            "--gc-sections",
+            "--as-needed",
+            "--allow-multiple-definition",
+            "--exclude-libs",
+        ];
+        for (bin, flag) in [
+            ("ld.mold", "-fuse-ld=mold"),
+            ("ld.lld", "-fuse-ld=lld"),
+            ("ld.gold", "-fuse-ld=gold"),
+        ] {
+            let Ok(out) = std::process::Command::new(bin).arg("--help").output() else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let help = String::from_utf8_lossy(&out.stdout);
+            if REQUIRED_FLAGS.iter().all(|req| help.contains(req)) {
+                return Some(flag);
+            }
+        }
+        None
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fast_ld_flag() -> Option<&'static str> {
+    None
+}
+
