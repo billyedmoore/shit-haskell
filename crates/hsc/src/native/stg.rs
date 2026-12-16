@@ -90,8 +90,10 @@ pub enum SAlt {
     Default(SExpr),
 }
 
-/// Maximum number of raw worker arguments passed directly in `CACHE_REGS`.
+/// Maximum number of non-FP raw worker arguments passed directly in `CACHE_REGS`.
 pub const MAX_REG_RAW_ARGS: usize = 6;
+/// Maximum number of raw `Double#` worker arguments passed directly in `XMM_CACHE_REGS`.
+pub const MAX_REG_FP_ARGS: usize = 8;
 
 /// Unboxed 2-field constructor return convention for a worker: field 0 is returned in `%r14`
 /// (raw if `raw0 != 0`, else boxed pointer) and field 1 in `%rax` (raw if `raw1 != 0`, else
@@ -4468,7 +4470,8 @@ impl LoweringCtx<'_> {
                 }
                 let top = self.bodies.last_mut().expect("body");
                 let mut stack_arity = 0u32;
-                let mut reg_raws = 0usize;
+                let mut reg_gp_raws = 0usize;
+                let mut reg_fp_raws = 0usize;
                 for (i, p) in params.iter().enumerate() {
                     if let Some((_, kinds)) = raw.filter(|(r, _)| r[i]) {
                         let kind = raw_kind_bits(kinds.get(i).copied().unwrap_or(0));
@@ -4476,8 +4479,20 @@ impl LoweringCtx<'_> {
                         top.nraw += 1;
                         top.locals.insert(p.clone(), r);
                         top.whnf.insert(p.clone());
-                        if reg_raws < MAX_REG_RAW_ARGS {
-                            reg_raws += 1;
+                        let in_reg = if kind & RAW_DOUBLE != 0 {
+                            if reg_fp_raws < MAX_REG_FP_ARGS {
+                                reg_fp_raws += 1;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if reg_gp_raws < MAX_REG_RAW_ARGS {
+                            reg_gp_raws += 1;
+                            true
+                        } else {
+                            false
+                        };
+                        if in_reg {
                             raw_args.push((0, r));
                         } else {
                             let s = top.fresh_slot();

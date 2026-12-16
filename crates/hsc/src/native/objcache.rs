@@ -20,8 +20,8 @@ use super::codegen::{self, ProgramGlobalInfo};
 use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SGlobal, SLit, SProgram};
 
 /// Bump whenever the `.meta` binary format or unit-object ABI changes.
-const CACHE_FORMAT_VERSION: u32 = 4;
-const META_MAGIC: &[u8; 8] = b"HSCM0004";
+const CACHE_FORMAT_VERSION: u32 = 5;
+const META_MAGIC: &[u8; 8] = b"HSCM0005";
 
 /// Metadata sidecar saved alongside each cached unit `.o` file so `glue.s` can assemble
 /// whole-program tables (`hsc_body_table`, `hsc_caf_*`, `hsc_selectors`, `hsc_con_names`,
@@ -692,7 +692,7 @@ pub(crate) fn unit_cache_key(
                 h.str(&w.label);
                 h.u32(w.raw.len() as u32);
                 for &r in &w.raw {
-                    h.bool(r);
+                    h.u8(r);
                 }
                 h.bool(w.ret_raw);
                 match w.ret_pair {

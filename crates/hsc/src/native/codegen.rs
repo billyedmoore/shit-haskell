@@ -16,8 +16,8 @@ use crate::fx::FxHashMap as HashMap;
 use std::fmt::Write;
 
 use super::stg::{
-    is_ptr_eq_prim, Atom, SAlt, SBind, SClosure, SExpr, SLit, SProgram, MAX_REG_RAW_ARGS,
-    MAX_STATIC_STR_LEN, RAW, RAW_CHAR, RAW_DOUBLE, RAW_MASK, UNUSED_SLOT,
+    is_ptr_eq_prim, Atom, SAlt, SBind, SClosure, SExpr, SLit, SProgram, MAX_REG_FP_ARGS,
+    MAX_REG_RAW_ARGS, MAX_STATIC_STR_LEN, RAW, RAW_CHAR, RAW_DOUBLE, RAW_MASK, UNUSED_SLOT,
 };
 use crate::core::Lit;
 
@@ -213,10 +213,15 @@ enum RegPtrMode {
     GlobalDual(String),
 }
 
+/// Worker parameter kind stored in `WorkerInfo::raw`.
+pub(crate) const ARG_BOXED: u8 = 0;
+pub(crate) const ARG_RAW_GP: u8 = 1;
+pub(crate) const ARG_RAW_FP: u8 = 2;
+
 #[derive(Clone)]
 pub(crate) struct WorkerInfo {
     pub(crate) label: String,
-    pub(crate) raw: Vec<bool>,
+    pub(crate) raw: Vec<u8>,
     pub(crate) ret_raw: bool,
     pub(crate) ret_pair: Option<(bool, bool)>,
     pub(crate) uses_closure: bool,
@@ -381,9 +386,6 @@ pub struct Gen {
     rodata_tables: Vec<(String, Vec<String>)>,
     /// 8-byte zero-initialized pointer slots in `.bss` (lazy unit-mode constructor jump tables).
     bss_ptrs: Vec<String>,
-    /// Read-through shadow copies of raw `DOUBLE` slots held in `%xmm0` or `XMM_SHADOW_REGS`.
-    /// Canonical values always live in `cache`/frame slots; cleared on labels, calls, and overwrites.
-    xmm_shadow: Vec<(u32, &'static str)>,
     /// Out-of-line cold stubs (yield, GC, slow paths, failures) flushed after each closure body.
     cold_out: String,
     /// True when emitting an independent linkable unit `.o` file rather than a monolithic program.
@@ -439,15 +441,18 @@ enum Src {
     Imm(i64),
 }
 
-/// The registers that hold raw slots' numbers through straight-line arithmetic. They are
-/// caller-saved and nothing else in a body keeps values in them across code it generates, so
-/// they are stored back (`Gen::flush`) before any code that calls out, allocates or jumps to a
+/// The registers that hold non-FP raw slots and cached boxed pointers through straight-line code.
+/// They are caller-saved and nothing else in a body keeps values in them across code it generates,
+/// so they are stored back (`Gen::flush`) before any code that calls out, allocates or jumps to a
 /// label reached from elsewhere.
 const CACHE_REGS: [&str; 6] = ["%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"];
 
-/// Caller-saved XMM registers holding read-through shadow copies of raw `Double` slots across
-/// straight-line SSE2 arithmetic (avoiding GP<->XMM domain crossings on back-to-back FP ops).
-const XMM_SHADOW_REGS: [&str; 6] = ["%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7"];
+/// Caller-saved XMM registers holding canonical unboxed `Double#` (`RAW_DOUBLE`) slots across
+/// straight-line SSE2 code and worker calls (`%xmm0` and `%xmm1` are reserved as scratch).
+const XMM_CACHE_REGS: [&str; 14] = [
+    "%xmm2", "%xmm3", "%xmm4", "%xmm5", "%xmm6", "%xmm7", "%xmm8",
+    "%xmm9", "%xmm10", "%xmm11", "%xmm12", "%xmm13", "%xmm14", "%xmm15",
+];
 
 /// The low byte of a cache or scratch register (for `setcc` / `movsbq` / `movzbq`).
 fn byte_reg(r: &str) -> &'static str {
@@ -694,7 +699,9 @@ impl BytesElem {
 
     fn emit_load_from(self, g: &mut Gen, base_reg: &str, idx_reg: &str, dst: &str) {
         let mem = self.mem_expr_from(base_reg, idx_reg);
-        if self.load == "movl" {
+        if is_xmm_reg(dst) {
+            g.emit(&format!("movsd {mem}, {dst}"));
+        } else if self.load == "movl" {
             g.emit(&format!("movl {mem}, {}", low32(dst)));
         } else {
             g.emit(&format!("{} {mem}, {dst}", self.load));
@@ -810,6 +817,51 @@ fn same_cache_slot(a: u32, b: u32) -> bool {
     (a & RAW) == (b & RAW) && if a & RAW != 0 { raw_idx(a) == raw_idx(b) } else { a == b }
 }
 
+/// Whether `k` is a raw `Double#` slot canonically kept in `XMM_CACHE_REGS`.
+#[inline]
+fn is_fp_slot(k: u32) -> bool {
+    k & RAW != 0 && k & RAW_DOUBLE != 0
+}
+
+/// Whether `r` names an SSE/XMM register (`%xmm0`..`%xmm15`).
+#[inline]
+fn is_xmm_reg(r: &str) -> bool {
+    r.starts_with("%xmm")
+}
+
+/// Counts `(gp_reg_raws, fp_reg_raws)` among `raw_args` entries passed in registers (`arg == 0`).
+#[inline]
+fn count_reg_raw_args(raw_args: &[(u32, u32)]) -> (usize, usize) {
+    let mut gp = 0usize;
+    let mut fp = 0usize;
+    for &(arg, raw) in raw_args {
+        if arg == 0 {
+            if is_fp_slot(raw) {
+                fp += 1;
+            } else {
+                gp += 1;
+            }
+        }
+    }
+    (gp, fp)
+}
+
+/// Builds per-parameter `ARG_BOXED`/`ARG_RAW_GP`/`ARG_RAW_FP` descriptors for a worker closure.
+fn worker_arg_kinds(c: &SClosure, raw: &[bool]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut raw_it = c.raw_args.iter();
+    for &is_raw in raw {
+        if is_raw {
+            let &(_, r) = raw_it.next().expect("internal: worker raw_args matches raw flags");
+            out.push(if is_fp_slot(r) { ARG_RAW_FP } else { ARG_RAW_GP });
+        } else {
+            out.push(ARG_BOXED);
+        }
+    }
+    debug_assert!(raw_it.next().is_none(), "internal: extra worker raw_args entries");
+    out
+}
+
 /// Boxed heap cell kind corresponding to a raw slot's tag bits.
 fn raw_slot_kind(k: u32) -> u8 {
     if k & RAW_CHAR != 0 {
@@ -919,7 +971,6 @@ impl Gen {
             static_null_addr: None,
             rodata_tables: Vec::new(),
             bss_ptrs: Vec::new(),
-            xmm_shadow: Vec::new(),
             cold_out: String::new(),
             unit_mode: false,
             unit_tag: String::new(),
@@ -1046,12 +1097,10 @@ impl Gen {
         let saved_safe = self.safe_slots;
         let saved_cache = self.cache.clone();
         let saved_kind = self.known_kind.clone();
-        let saved_xmm = std::mem::take(&mut self.xmm_shadow);
         f(self);
         self.safe_slots = saved_safe;
         self.cache = saved_cache;
         self.known_kind = saved_kind;
-        self.xmm_shadow = saved_xmm;
         let chunk = std::mem::replace(&mut self.out, saved);
         self.cold_out.push_str(&chunk);
     }
@@ -1286,16 +1335,12 @@ impl Gen {
     }
 
     fn emit(&mut self, line: &str) {
-        if line.starts_with("call ") {
-            self.xmm_shadow.clear();
-        }
         self.out.push_str("    ");
         self.out.push_str(line);
         self.out.push('\n');
     }
 
     fn put_label(&mut self, l: &str) {
-        self.xmm_shadow.clear();
         if self.unit_mode && l.starts_with("hs_") {
             self.out.push_str("    .globl ");
             self.out.push_str(l);
@@ -1407,11 +1452,12 @@ impl Gen {
         }
         let used_workers = collect_called_workers(prog);
         let can_reg_ptr = |c: &SClosure| -> bool {
+            let (gp_raw_n, _) = count_reg_raw_args(&c.raw_args);
             !c.uses_closure
                 && c.arity >= 1
                 && c.raw_args.iter().all(|(a, _)| *a == 0)
                 && c.raw_free.is_empty()
-                && c.raw_args.len() + c.arity as usize <= CACHE_REGS.len()
+                && gp_raw_n + c.arity as usize <= CACHE_REGS.len()
                 && c.nslots <= 64
         };
         let mut global_labels = Vec::with_capacity(prog.globals.len());
@@ -1454,7 +1500,7 @@ impl Gen {
                     g.pending.push((wl.clone(), c.clone(), format!("{}/worker", gl.name), w_mode));
                     WorkerInfo {
                         label: wl,
-                        raw: raw.clone(),
+                        raw: worker_arg_kinds(c, raw),
                         ret_raw: c.ret_raw,
                         ret_pair: c.ret_pair,
                         uses_closure: c.uses_closure,
@@ -1929,21 +1975,21 @@ impl Gen {
     #[inline]
     fn evict_slot(&mut self, k: u32) {
         if k != UNUSED_SLOT {
-            if k & RAW != 0 {
-                let idx = raw_idx(k);
-                self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != idx);
-            }
             self.cache.retain(|c| !same_cache_slot(c.slot, k));
         }
     }
 
-    /// Saves all cached registers (raw and boxed pointer) to their frame slots (for a cold
-    /// call/GC that clobbers caller-saved registers), marking saved boxed pointer slots safe.
+    /// Saves all cached registers (GP raw, XMM raw, and boxed pointer) to their frame slots (for a
+    /// cold call/GC that clobbers caller-saved registers), marking saved boxed pointer slots safe.
     fn save_cache(&mut self, cached: &[Cached], p: Pos) {
         for c in cached {
-            let _ = writeln!(self.out, "    movq {}, {}(%rbp)", c.reg, p.slot_off(c.slot));
-            if c.slot & RAW == 0 {
-                self.mark_slot_safe(c.slot);
+            if is_xmm_reg(c.reg) {
+                let _ = writeln!(self.out, "    movsd {}, {}(%rbp)", c.reg, p.slot_off(c.slot));
+            } else {
+                let _ = writeln!(self.out, "    movq {}, {}(%rbp)", c.reg, p.slot_off(c.slot));
+                if c.slot & RAW == 0 {
+                    self.mark_slot_safe(c.slot);
+                }
             }
         }
     }
@@ -1951,7 +1997,11 @@ impl Gen {
     /// Reloads cached registers from their frame slots after a cold call/GC.
     fn reload_cache(&mut self, cached: &[Cached], p: Pos) {
         for c in cached {
-            let _ = writeln!(self.out, "    movq {}(%rbp), {}", p.slot_off(c.slot), c.reg);
+            if is_xmm_reg(c.reg) {
+                let _ = writeln!(self.out, "    movsd {}(%rbp), {}", p.slot_off(c.slot), c.reg);
+            } else {
+                let _ = writeln!(self.out, "    movq {}(%rbp), {}", p.slot_off(c.slot), c.reg);
+            }
         }
     }
 
@@ -2095,18 +2145,22 @@ impl Gen {
                 if raw_pos.len() != args.len() {
                     return false;
                 }
-                let mut reg_raw: Vec<i64> = Vec::new();
+                let mut reg_gp_raw: Vec<i64> = Vec::new();
+                let mut reg_fp_raw: Vec<u64> = Vec::new();
                 let mut stack_args: Vec<(&Atom, bool)> = Vec::new();
                 for (i, a) in args.iter().enumerate() {
-                    if raw_pos[i] {
+                    let kind = raw_pos[i];
+                    if kind != ARG_BOXED {
                         let v = match a {
                             Atom::Lit(SLit::Int(v)) => *v,
                             Atom::Lit(SLit::Char(ch)) => crate::syntax::lexer::char_code(*ch) as i64,
                             Atom::Lit(SLit::Double(d)) => d.to_bits() as i64,
                             _ => return false,
                         };
-                        if reg_raw.len() < MAX_REG_RAW_ARGS {
-                            reg_raw.push(v);
+                        if kind == ARG_RAW_FP && reg_fp_raw.len() < MAX_REG_FP_ARGS {
+                            reg_fp_raw.push(v as u64);
+                        } else if kind == ARG_RAW_GP && reg_gp_raw.len() < MAX_REG_RAW_ARGS {
+                            reg_gp_raw.push(v);
                         } else {
                             stack_args.push((a, true));
                         }
@@ -2116,13 +2170,24 @@ impl Gen {
                         return false;
                     }
                 }
+                let load_fp_regs = |g: &mut Self, fp_vals: &[u64]| {
+                    for (i, &bits) in fp_vals.iter().enumerate() {
+                        let dst = XMM_CACHE_REGS[i];
+                        if bits == 0 {
+                            let _ = writeln!(g.out, "    xorpd {dst}, {dst}");
+                        } else {
+                            let _ = writeln!(g.out, "    movabsq ${}, %rcx", bits as i64);
+                            let _ = writeln!(g.out, "    movq %rcx, {dst}");
+                        }
+                    }
+                };
                 self.put_label(label);
                 if reg_ptrs {
-                    let ptr_base = reg_raw.len();
+                    let ptr_base = reg_gp_raw.len();
                     for (i, (a, _)) in stack_args.iter().enumerate() {
                         self.load_from_r14(a, CACHE_REGS[ptr_base + i]);
                     }
-                    for (i, v) in reg_raw.into_iter().enumerate() {
+                    for (i, v) in reg_gp_raw.into_iter().enumerate() {
                         let dst = CACHE_REGS[i];
                         if v == 0 {
                             let l32 = low32(dst);
@@ -2133,6 +2198,7 @@ impl Gen {
                             let _ = writeln!(self.out, "    movabsq ${v}, {dst}");
                         }
                     }
+                    load_fp_regs(self, &reg_fp_raw);
                     let _ = writeln!(self.out, "    jmp {entry}");
                     return true;
                 }
@@ -2162,7 +2228,7 @@ impl Gen {
                 if uc {
                     self.load_from_r14(&Atom::Global(*g), "%r14");
                 }
-                for (i, v) in reg_raw.into_iter().enumerate() {
+                for (i, v) in reg_gp_raw.into_iter().enumerate() {
                     let dst = CACHE_REGS[i];
                     if v == 0 {
                         let l32 = low32(dst);
@@ -2173,6 +2239,7 @@ impl Gen {
                         let _ = writeln!(self.out, "    movabsq ${v}, {dst}");
                     }
                 }
+                load_fp_regs(self, &reg_fp_raw);
                 let _ = writeln!(self.out, "    jmp {entry}");
                 true
             }
@@ -2397,13 +2464,14 @@ impl Gen {
                 }
                 SExpr::CallWorker(w, args) => {
                     if let Some(Some(WorkerInfo { label: l, raw: raw_pos, .. })) = g.workers.get(*w as usize) {
-                        let mut reg_raw = 0usize;
+                        let mut gp_raw = 0usize;
+                        let mut fp_raw = 0usize;
                         let mut stack_args = Vec::new();
                         for (i, a) in args.iter().enumerate() {
-                            if raw_pos.get(i).copied().unwrap_or(false) && reg_raw < MAX_REG_RAW_ARGS {
-                                reg_raw += 1;
-                            } else {
-                                stack_args.push(a);
+                            match raw_pos.get(i).copied().unwrap_or(ARG_BOXED) {
+                                ARG_RAW_GP if gp_raw < MAX_REG_RAW_ARGS => gp_raw += 1,
+                                ARG_RAW_FP if fp_raw < MAX_REG_FP_ARGS => fp_raw += 1,
+                                _ => stack_args.push(a),
                             }
                         }
                         if l == entry_label && stack_args.len() == self_arity as usize {
@@ -2523,7 +2591,7 @@ impl Gen {
         if c.arity == 0 || c.nslots > 64 || !c.raw_args.iter().all(|(a, _)| *a == 0) {
             return Vec::new();
         }
-        let reg_raw_n = c.raw_args.len();
+        let (reg_raw_n, _) = count_reg_raw_args(&c.raw_args);
         let budget = 5usize.min(CACHE_REGS.len().saturating_sub(reg_raw_n));
         if budget == 0 {
             return Vec::new();
@@ -2592,13 +2660,14 @@ impl Gen {
                 }
                 SExpr::CallWorker(w, args) => {
                     if let Some(Some(WorkerInfo { label: l, raw: raw_pos, .. })) = g.workers.get(*w as usize) {
-                        let mut reg_raw = 0usize;
+                        let mut gp_raw = 0usize;
+                        let mut fp_raw = 0usize;
                         let mut stack_args = Vec::new();
                         for (i, a) in args.iter().enumerate() {
-                            if raw_pos.get(i).copied().unwrap_or(false) && reg_raw < MAX_REG_RAW_ARGS {
-                                reg_raw += 1;
-                            } else {
-                                stack_args.push(a);
+                            match raw_pos.get(i).copied().unwrap_or(ARG_BOXED) {
+                                ARG_RAW_GP if gp_raw < MAX_REG_RAW_ARGS => gp_raw += 1,
+                                ARG_RAW_FP if fp_raw < MAX_REG_FP_ARGS => fp_raw += 1,
+                                _ => stack_args.push(a),
                             }
                         }
                         if l == entry_label && stack_args.len() == self_arity as usize {
@@ -2714,10 +2783,16 @@ impl Gen {
             return None;
         }
         let reg_of = |slot: u32| -> Option<&'static str> {
-            c.raw_args
-                .iter()
-                .position(|&(_, r)| raw_idx(r) == raw_idx(slot))
-                .map(|i| CACHE_REGS[i])
+            let mut gp_i = 0usize;
+            for &(_, r) in &c.raw_args {
+                if !is_fp_slot(r) {
+                    if raw_idx(r) == raw_idx(slot) {
+                        return Some(CACHE_REGS[gp_i]);
+                    }
+                    gp_i += 1;
+                }
+            }
+            None
         };
         let to_src = |a: &Atom| -> Option<Src> {
             match a {
@@ -3843,7 +3918,8 @@ impl Gen {
             return Some(alts);
         }
         if reg_ptrs {
-            let arg_reg = CACHE_REGS[c.raw_args.len() + (*k - 1) as usize];
+            let (gp_raw_n, _) = count_reg_raw_args(&c.raw_args);
+            let arg_reg = CACHE_REGS[gp_raw_n + (*k - 1) as usize];
             if con_total <= 2 {
                 // Tag 0 (THUNK/IND) has bits 0 and 1 clear, so `testb $con_tag` is sound before eval.
                 let _ = writeln!(self.out, "    testb ${con_tag}, {}", byte_reg(arg_reg));
@@ -3997,13 +4073,14 @@ impl Gen {
                 }
                 SExpr::CallWorker(w, args) => {
                     if let Some(Some(WorkerInfo { label: l, raw: raw_pos, .. })) = g.workers.get(*w as usize) {
-                        let mut reg_raw = 0usize;
+                        let mut gp_raw = 0usize;
+                        let mut fp_raw = 0usize;
                         let mut stack_n = 0u32;
                         for i in 0..args.len() {
-                            if raw_pos.get(i).copied().unwrap_or(false) && reg_raw < MAX_REG_RAW_ARGS {
-                                reg_raw += 1;
-                            } else {
-                                stack_n += 1;
+                            match raw_pos.get(i).copied().unwrap_or(ARG_BOXED) {
+                                ARG_RAW_GP if gp_raw < MAX_REG_RAW_ARGS => gp_raw += 1,
+                                ARG_RAW_FP if fp_raw < MAX_REG_FP_ARGS => fp_raw += 1,
+                                _ => stack_n += 1,
                             }
                         }
                         if l == entry_label && stack_n == self_arity {
@@ -4070,11 +4147,11 @@ impl Gen {
     }
 
     /// Whether `body` can execute completely frameless (`f.s == f.a`, `f.r == 0`, `!has_closure`)
-    /// with all raw values staying in `CACHE_REGS` (never spilling to stack slots):
+    /// with all raw values staying in `CACHE_REGS`/`XMM_CACHE_REGS` (never spilling to stack slots):
     /// - A chain of total raw ops ending in a zero-stack-arg `CallWorker` (e.g. `build` thunks), or
     /// - A chain of total raw ops ending in a fused `Let(binds, Con)` (e.g. `build/worker`).
-    fn is_frameless_raw_body(&self, body: &SExpr, arity: u32, in_cache: usize) -> bool {
-        if in_cache > CACHE_REGS.len() {
+    fn is_frameless_raw_body(&self, body: &SExpr, arity: u32, in_gp: usize, in_fp: usize) -> bool {
+        if in_gp > CACHE_REGS.len() || in_fp > XMM_CACHE_REGS.len() {
             return false;
         }
         let non_alloc_atom = |a: &Atom| !matches!(a, Atom::Lit(l) if !is_static_slit(l));
@@ -4096,7 +4173,7 @@ impl Gen {
                                         .raw_uses
                                         .get(&(branch as *const SExpr))
                                         .is_some_and(|u| u.binary_search(b).is_err() && u.binary_search(&ALL_LIVE).is_err()));
-                            b_unused && self.is_frameless_raw_body(branch, arity, in_cache)
+                            b_unused && self.is_frameless_raw_body(branch, arity, in_gp, in_fp)
                         })
                     {
                         return true;
@@ -4113,8 +4190,14 @@ impl Gen {
                 }
                 let fused_cmp = matches!(int_op(name), Some(K::Cmp(_) | K::CharCmp(_)))
                     && matches!(next, SExpr::Case(s, _, _) if matches!(s.as_ref(), SExpr::Atom(Atom::Slot(k)) if *k == *b));
-                let next_cache = if fused_cmp { in_cache } else { in_cache + 1 };
-                self.is_frameless_raw_body(next, arity, next_cache)
+                let (next_gp, next_fp) = if fused_cmp {
+                    (in_gp, in_fp)
+                } else if is_fp_slot(*b) {
+                    (in_gp, in_fp + 1)
+                } else {
+                    (in_gp + 1, in_fp)
+                };
+                self.is_frameless_raw_body(next, arity, next_gp, next_fp)
             }
             SExpr::Atom(a) => {
                 arity == 0
@@ -4131,20 +4214,30 @@ impl Gen {
                 if w.raw.len() != args.len() {
                     return false;
                 }
-                let mut reg_raw = 0usize;
+                let mut gp_raw = 0usize;
+                let mut fp_raw = 0usize;
                 for (i, a) in args.iter().enumerate() {
-                    if w.raw[i] && reg_raw < MAX_REG_RAW_ARGS {
-                        if !is_raw(a) && !matches!(a, Atom::Lit(SLit::Int(_) | SLit::Char(_) | SLit::Double(_))) {
-                            return false;
+                    match w.raw[i] {
+                        ARG_RAW_GP if gp_raw < MAX_REG_RAW_ARGS => {
+                            if !is_raw(a) && !matches!(a, Atom::Lit(SLit::Int(_) | SLit::Char(_) | SLit::Double(_))) {
+                                return false;
+                            }
+                            gp_raw += 1;
                         }
-                        reg_raw += 1;
-                    } else if w.reg_ptrs
-                        && non_alloc_atom(a)
-                        && matches!(a, Atom::Free(_) | Atom::Global(_) | Atom::Lit(_))
-                    {
-                        // Pointer arg loaded directly into CACHE_REGS[reg_raw..] without pushing on `%rbp`.
-                    } else {
-                        return false;
+                        ARG_RAW_FP if fp_raw < MAX_REG_FP_ARGS => {
+                            if !is_raw(a) && !matches!(a, Atom::Lit(SLit::Int(_) | SLit::Char(_) | SLit::Double(_))) {
+                                return false;
+                            }
+                            fp_raw += 1;
+                        }
+                        ARG_BOXED
+                            if w.reg_ptrs
+                                && non_alloc_atom(a)
+                                && matches!(a, Atom::Free(_) | Atom::Global(_) | Atom::Lit(_)) =>
+                        {
+                            // Pointer arg loaded directly into CACHE_REGS[gp_raw..] without pushing on `%rbp`.
+                        }
+                        _ => return false,
                     }
                 }
                 true
@@ -4177,9 +4270,9 @@ impl Gen {
         }
     }
 
-    /// Computes preferred `CACHE_REGS` assignments for `c.raw_free` entries by tracing dataflow
-    /// through straight-line raw ops into a tail `CallWorker`'s register raw argument positions,
-    /// eliminating register swaps (e.g. `build/worker/closure`).
+    /// Computes preferred `CACHE_REGS`/`XMM_CACHE_REGS` assignments for `c.raw_free` entries by
+    /// tracing dataflow through straight-line raw ops into a tail `CallWorker`'s register raw
+    /// argument positions, eliminating register swaps (e.g. `build/worker/closure`).
     fn preferred_raw_free_regs(&self, raw_free: &[(u32, u32)], body: &SExpr) -> Vec<&'static str> {
         let mut origin: HashMap<u32, usize> = HashMap::default();
         for (i, &(_, raw)) in raw_free.iter().enumerate() {
@@ -4220,34 +4313,53 @@ impl Gen {
         let mut used_regs: Vec<&'static str> = Vec::new();
         if let SExpr::CallWorker(g, args) = cur {
             if let Some(Some(w)) = self.workers.get(*g as usize) {
-                let mut reg_i = 0usize;
+                let mut gp_i = 0usize;
+                let mut fp_i = 0usize;
                 for (i, a) in args.iter().enumerate() {
-                    if w.raw.get(i).copied().unwrap_or(false) && reg_i < MAX_REG_RAW_ARGS {
+                    let target = match w.raw.get(i).copied().unwrap_or(ARG_BOXED) {
+                        ARG_RAW_GP if gp_i < MAX_REG_RAW_ARGS => {
+                            let r = CACHE_REGS[gp_i];
+                            gp_i += 1;
+                            Some((r, false))
+                        }
+                        ARG_RAW_FP if fp_i < MAX_REG_FP_ARGS => {
+                            let r = XMM_CACHE_REGS[fp_i];
+                            fp_i += 1;
+                            Some((r, true))
+                        }
+                        _ => None,
+                    };
+                    if let Some((target, want_fp)) = target {
                         if let Atom::Slot(s) = a {
                             if *s & RAW != 0 {
                                 if let Some(&orig) = origin.get(&raw_idx(*s)) {
-                                    let target = CACHE_REGS[reg_i];
-                                    if assigned[orig].is_none() && !used_regs.contains(&target) {
+                                    let orig_fp = is_fp_slot(raw_free[orig].1);
+                                    if orig_fp == want_fp && assigned[orig].is_none() && !used_regs.contains(&target) {
                                         assigned[orig] = Some(target);
                                         used_regs.push(target);
                                     }
                                 }
                             }
                         }
-                        reg_i += 1;
                     }
                 }
             }
         }
         assigned
             .into_iter()
-            .map(|r| {
+            .enumerate()
+            .map(|(i, r)| {
                 r.unwrap_or_else(|| {
-                    let pick = CACHE_REGS
+                    let pool: &[&'static str] = if is_fp_slot(raw_free[i].1) {
+                        &XMM_CACHE_REGS
+                    } else {
+                        &CACHE_REGS
+                    };
+                    let pick = pool
                         .iter()
                         .copied()
                         .find(|cand| !used_regs.contains(cand))
-                        .expect("raw_free fits in CACHE_REGS");
+                        .expect("raw_free fits in register cache");
                     used_regs.push(pick);
                     pick
                 })
@@ -4361,11 +4473,14 @@ impl Gen {
         self.raw_uses.clear();
         let mut joins = HashMap::default();
         self.find_raw_uses(&c.body, &mut joins);
+        let (gp_raw_args_n, fp_raw_args_n) = count_reg_raw_args(&c.raw_args);
+        let gp_raw_free_n = c.raw_free.iter().filter(|&&(_, r)| !is_fp_slot(r)).count();
+        let fp_raw_free_n = c.raw_free.len() - gp_raw_free_n;
         match &reg_mode {
             RegPtrMode::GlobalDual(fast_lbl) => {
                 self.put_label(label);
                 for i in 0..c.arity {
-                    let reg = CACHE_REGS[c.raw_args.len() + i as usize];
+                    let reg = CACHE_REGS[gp_raw_args_n + i as usize];
                     let _ = writeln!(self.out, "    movq {}(%rbp), {reg}", 8 * i as i64);
                 }
                 let _ = writeln!(self.out, "    addq ${}, %rbp", 8 * c.arity as i64);
@@ -4431,9 +4546,15 @@ impl Gen {
             && entry_eval_alts.is_none()
             && (!has_params || skip_preempt)
             && c.raw_args.iter().all(|(a, _)| *a == 0)
-            && c.raw_args.len() + c.raw_free.len() <= CACHE_REGS.len()
+            && gp_raw_args_n + gp_raw_free_n <= CACHE_REGS.len()
+            && fp_raw_args_n + fp_raw_free_n <= XMM_CACHE_REGS.len()
             && (c.arity == 0 || !Self::expr_uses_free(body_to_emit))
-            && self.is_frameless_raw_body(body_to_emit, c.arity, c.raw_args.len() + c.raw_free.len());
+            && self.is_frameless_raw_body(
+                body_to_emit,
+                c.arity,
+                gp_raw_args_n + gp_raw_free_n,
+                fp_raw_args_n + fp_raw_free_n,
+            );
         if frameless {
             has_closure = false;
             f = Frame { s: c.arity, a: c.arity, r: 0, has_closure: false };
@@ -4473,7 +4594,7 @@ impl Gen {
             // kept in their exact entry register when no `hoisted` pre-eval exists.
             if reg_ptrs_entry {
                 for k in 1..=c.arity {
-                    let reg = CACHE_REGS[c.raw_args.len() + (k - 1) as usize];
+                    let reg = CACHE_REGS[gp_raw_args_n + (k - 1) as usize];
                     let stay_in_reg = hoisted.is_empty()
                         && loop_reg_ptrs.iter().any(|&(s, r, inv)| s == k && r == reg && !inv);
                     if !stay_in_reg {
@@ -4507,8 +4628,16 @@ impl Gen {
                 let size = f.size_word();
                 self.emit_cold(|g| {
                     g.put_label(&pre_eval);
-                    for (i, &(_, raw)) in raw_args.iter().enumerate() {
-                        let _ = writeln!(g.out, "    movq {}, {}(%rbp)", CACHE_REGS[i], f.off(raw));
+                    let mut gp_i = 0usize;
+                    let mut fp_i = 0usize;
+                    for &(_, raw) in raw_args {
+                        if is_fp_slot(raw) {
+                            let _ = writeln!(g.out, "    movsd {}, {}(%rbp)", XMM_CACHE_REGS[fp_i], f.off(raw));
+                            fp_i += 1;
+                        } else {
+                            let _ = writeln!(g.out, "    movq {}, {}(%rbp)", CACHE_REGS[gp_i], f.off(raw));
+                            gp_i += 1;
+                        }
                     }
                     for k in (f.a + 1)..nslots {
                         if !pre_safe.get(k) {
@@ -4524,8 +4653,16 @@ impl Gen {
                     g.put_label(&pre_k);
                     g.emit("addq $8, %rbp");
                     let _ = writeln!(g.out, "    movq %r14, {off}(%rbp)");
-                    for (i, &(_, raw)) in raw_args.iter().enumerate() {
-                        let _ = writeln!(g.out, "    movq {}(%rbp), {}", f.off(raw), CACHE_REGS[i]);
+                    let mut gp_i = 0usize;
+                    let mut fp_i = 0usize;
+                    for &(_, raw) in raw_args {
+                        if is_fp_slot(raw) {
+                            let _ = writeln!(g.out, "    movsd {}(%rbp), {}", f.off(raw), XMM_CACHE_REGS[fp_i]);
+                            fp_i += 1;
+                        } else {
+                            let _ = writeln!(g.out, "    movq {}(%rbp), {}", f.off(raw), CACHE_REGS[gp_i]);
+                            gp_i += 1;
+                        }
                     }
                     let _ = writeln!(g.out, "    jmp {pre_ok}");
                 });
@@ -4534,7 +4671,7 @@ impl Gen {
                 let already_in_reg = reg_ptrs_entry
                     && hoisted.is_empty()
                     && !inv
-                    && CACHE_REGS.get(c.raw_args.len() + (slot - 1) as usize) == Some(&reg);
+                    && CACHE_REGS.get(gp_raw_args_n + (slot - 1) as usize) == Some(&reg);
                 if !already_in_reg {
                     let _ = writeln!(self.out, "    movq {}(%rbp), {reg}", f.off(slot));
                 }
@@ -4557,19 +4694,34 @@ impl Gen {
             }
             self.safe_slots = SafeSlots::ALL;
         }
-        // A worker's first `MAX_REG_RAW_ARGS` raw parameters arrive directly in `CACHE_REGS[0..]`
-        // (`arg == 0`); any further ones arrive in stack argument slots and move to raw slots.
+        // A worker's first `MAX_REG_RAW_ARGS` GP raw parameters arrive in `CACHE_REGS[0..]` and
+        // first `MAX_REG_FP_ARGS` `Double#` parameters arrive in `XMM_CACHE_REGS[0..]` (`arg == 0`);
+        // any further ones arrive in stack argument slots and move to raw slots.
         self.cache.clear();
-        let mut reg_idx = 0usize;
+        let mut gp_reg_idx = 0usize;
+        let mut fp_reg_idx = 0usize;
         for &(arg, raw) in &c.raw_args {
             if arg == 0 {
-                self.cache_put(raw, CACHE_REGS[reg_idx], true);
-                reg_idx += 1;
+                if is_fp_slot(raw) {
+                    self.cache_put(raw, XMM_CACHE_REGS[fp_reg_idx], true);
+                    fp_reg_idx += 1;
+                } else {
+                    self.cache_put(raw, CACHE_REGS[gp_reg_idx], true);
+                    gp_reg_idx += 1;
+                }
             } else {
-                let r = if self.cache.len() < CACHE_REGS.len() { Some(self.fresh_reg(p, &[])) } else { None };
+                let r = if is_fp_slot(raw) {
+                    (self.fp_cache_len() < XMM_CACHE_REGS.len()).then(|| self.fresh_xmm_reg(p, &[]))
+                } else {
+                    (self.gp_cache_len() < CACHE_REGS.len()).then(|| self.fresh_reg(p, &[]))
+                };
                 match r {
                     Some(r) => {
-                        let _ = writeln!(self.out, "    movq {}(%rbp), {r}", p.slot_off(arg));
+                        if is_xmm_reg(r) {
+                            let _ = writeln!(self.out, "    movsd {}(%rbp), {r}", p.slot_off(arg));
+                        } else {
+                            let _ = writeln!(self.out, "    movq {}(%rbp), {r}", p.slot_off(arg));
+                        }
                         self.cache_put(raw, r, true);
                     }
                     None => {
@@ -4581,7 +4733,10 @@ impl Gen {
             }
         }
         if loop_lbl.is_none() {
-            let pref = if c.raw_args.is_empty() && c.raw_free.len() <= CACHE_REGS.len() {
+            let pref = if c.raw_args.is_empty()
+                && gp_raw_free_n <= CACHE_REGS.len()
+                && fp_raw_free_n <= XMM_CACHE_REGS.len()
+            {
                 Some(self.preferred_raw_free_regs(&c.raw_free, body_to_emit))
             } else {
                 None
@@ -4590,9 +4745,17 @@ impl Gen {
                 let off = 8 * (2 + free_idx) as i64;
                 if let Some(ref regs) = pref {
                     let r = regs[idx];
-                    let _ = writeln!(self.out, "    movq {off}(%r14), {r}");
+                    if is_xmm_reg(r) {
+                        let _ = writeln!(self.out, "    movsd {off}(%r14), {r}");
+                    } else {
+                        let _ = writeln!(self.out, "    movq {off}(%r14), {r}");
+                    }
                     self.cache_put(raw, r, true);
-                } else if self.cache.len() < CACHE_REGS.len() {
+                } else if is_fp_slot(raw) && self.fp_cache_len() < XMM_CACHE_REGS.len() {
+                    let r = self.fresh_xmm_reg(p, &[]);
+                    let _ = writeln!(self.out, "    movsd {off}(%r14), {r}");
+                    self.cache_put(raw, r, true);
+                } else if !is_fp_slot(raw) && self.gp_cache_len() < CACHE_REGS.len() {
                     let r = self.fresh_reg(p, &[]);
                     let _ = writeln!(self.out, "    movq {off}(%r14), {r}");
                     self.cache_put(raw, r, true);
@@ -4608,7 +4771,7 @@ impl Gen {
             }
         } else if reg_ptrs_entry && entry_eval_alts.is_none() {
             for k in 1..=c.arity {
-                self.cache_put(k, CACHE_REGS[c.raw_args.len() + (k - 1) as usize], true);
+                self.cache_put(k, CACHE_REGS[gp_raw_args_n + (k - 1) as usize], true);
             }
         }
         // A function's entry is a preemption point (inline arithmetic has none, and every loop
@@ -5023,18 +5186,44 @@ impl Gen {
         }
     }
 
-    /// The register holding slot `k`'s value (raw or boxed pointer), if one does.
+    /// The register holding slot `k`'s value (GP raw, XMM raw, or boxed pointer), if one does.
     fn cached(&self, k: u32) -> Option<&'static str> {
         self.cache.iter().find(|c| c.slot == k).map(|c| c.reg)
+    }
+
+    #[inline]
+    fn gp_cache_len(&self) -> usize {
+        self.cache.iter().filter(|c| !is_xmm_reg(c.reg)).count()
+    }
+
+    #[inline]
+    fn fp_cache_len(&self) -> usize {
+        self.cache.iter().filter(|c| is_xmm_reg(c.reg)).count()
+    }
+
+    fn free_cache_reg_for(&self, slot: u32) -> Option<&'static str> {
+        let pool: &[&'static str] = if is_fp_slot(slot) { &XMM_CACHE_REGS } else { &CACHE_REGS };
+        pool.iter().copied().find(|r| !self.cache.iter().any(|c| c.reg == *r))
+    }
+
+    fn free_cache_reg_for_except(&self, slot: u32, dest: u32) -> Option<&'static str> {
+        let pool: &[&'static str] = if is_fp_slot(slot) { &XMM_CACHE_REGS } else { &CACHE_REGS };
+        pool.iter()
+            .copied()
+            .find(|r| !self.cache.iter().any(|c| c.reg == *r && !same_cache_slot(c.slot, dest)))
     }
 
     /// Stores the cached values their slots may not have yet, and forgets the registers.
     fn flush(&mut self, p: Pos) {
         for c in std::mem::take(&mut self.cache) {
             if c.dirty {
-                self.emit(&format!("movq {}, {}", c.reg, p.slot(c.slot)));
-                if c.slot & RAW == 0 {
-                    self.mark_slot_safe(c.slot);
+                if is_xmm_reg(c.reg) {
+                    self.emit(&format!("movsd {}, {}", c.reg, p.slot(c.slot)));
+                } else {
+                    self.emit(&format!("movq {}, {}", c.reg, p.slot(c.slot)));
+                    if c.slot & RAW == 0 {
+                        self.mark_slot_safe(c.slot);
+                    }
                 }
             }
         }
@@ -5047,9 +5236,13 @@ impl Gen {
         let mut newly_safe = SafeSlots::EMPTY;
         for c in &mut self.cache {
             if c.dirty && live.is_none_or(|l| l.contains(&c.slot) || l.contains(&ALL_LIVE)) {
-                let _ = writeln!(self.out, "    movq {}, {}(%rbp)", c.reg, p.slot_off(c.slot));
-                if c.slot != UNUSED_SLOT && c.slot & RAW == 0 && c.slot < SAFE_SLOTS_MAX {
-                    newly_safe.set(c.slot);
+                if is_xmm_reg(c.reg) {
+                    let _ = writeln!(self.out, "    movsd {}, {}(%rbp)", c.reg, p.slot_off(c.slot));
+                } else {
+                    let _ = writeln!(self.out, "    movq {}, {}(%rbp)", c.reg, p.slot_off(c.slot));
+                    if c.slot != UNUSED_SLOT && c.slot & RAW == 0 && c.slot < SAFE_SLOTS_MAX {
+                        newly_safe.set(c.slot);
+                    }
                 }
                 c.dirty = false;
             }
@@ -5057,8 +5250,9 @@ impl Gen {
         self.safe_slots.union_assign(newly_safe);
     }
 
-    /// A cache register for a new value, none of `avoid`: a free one, or an evicted entry (preferring
-    /// boxed pointers over raw numbers, oldest first, storing dirty entries to their stack slots).
+    /// A GP cache register (`CACHE_REGS`) for a new value, none of `avoid`: a free one, or an
+    /// evicted GP entry (preferring boxed pointers over raw numbers, oldest first, storing dirty
+    /// entries to their stack slots).
     fn fresh_reg(&mut self, p: Pos, avoid: &[&str]) -> &'static str {
         if let Some(r) = CACHE_REGS.iter().find(|r| !avoid.contains(r) && self.cache.iter().all(|c| c.reg != **r)) {
             return r;
@@ -5066,9 +5260,9 @@ impl Gen {
         let i = self
             .cache
             .iter()
-            .position(|c| c.slot & RAW == 0 && !avoid.contains(&c.reg))
-            .or_else(|| self.cache.iter().position(|c| !avoid.contains(&c.reg)))
-            .expect("internal: no cache register");
+            .position(|c| !is_xmm_reg(c.reg) && c.slot & RAW == 0 && !avoid.contains(&c.reg))
+            .or_else(|| self.cache.iter().position(|c| !is_xmm_reg(c.reg) && !avoid.contains(&c.reg)))
+            .expect("internal: no GP cache register");
         let c = self.cache.remove(i);
         if c.dirty {
             self.emit(&format!("movq {}, {}", c.reg, p.slot(c.slot)));
@@ -5079,11 +5273,43 @@ impl Gen {
         c.reg
     }
 
+    /// An XMM cache register (`XMM_CACHE_REGS`) for a new `RAW_DOUBLE` value, none of `avoid`:
+    /// a free one, or the oldest evicted XMM entry (storing dirty entries with `movsd`).
+    fn fresh_xmm_reg(&mut self, p: Pos, avoid: &[&str]) -> &'static str {
+        if let Some(r) = XMM_CACHE_REGS.iter().find(|r| !avoid.contains(r) && self.cache.iter().all(|c| c.reg != **r)) {
+            return r;
+        }
+        let i = self
+            .cache
+            .iter()
+            .position(|c| is_xmm_reg(c.reg) && !avoid.contains(&c.reg))
+            .expect("internal: no XMM cache register");
+        let c = self.cache.remove(i);
+        if c.dirty {
+            self.emit(&format!("movsd {}, {}", c.reg, p.slot(c.slot)));
+        }
+        c.reg
+    }
+
+    /// Allocates a fresh cache register in the pool appropriate for `slot` (`XMM_CACHE_REGS` for
+    /// `RAW_DOUBLE`, `CACHE_REGS` otherwise).
+    fn fresh_reg_for(&mut self, slot: u32, p: Pos, avoid: &[&str]) -> &'static str {
+        if is_fp_slot(slot) {
+            self.fresh_xmm_reg(p, avoid)
+        } else {
+            self.fresh_reg(p, avoid)
+        }
+    }
+
     /// Records that `reg` holds slot `k`'s value; `dirty` when the stack slot does not have it.
     fn cache_put(&mut self, k: u32, reg: &'static str, dirty: bool) {
+        debug_assert_eq!(
+            is_fp_slot(k),
+            is_xmm_reg(reg),
+            "internal: cache register class mismatch for slot {k:#x} reg {reg}"
+        );
         if dirty && k & RAW != 0 {
             let idx = raw_idx(k);
-            self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != idx);
             // A new value: a lower bound proved for the slot's previous value no longer holds.
             // Producers that know a bound for the new value set it after this.
             self.known_min.retain(|&(s, _)| s != idx);
@@ -5092,10 +5318,11 @@ impl Gen {
         self.cache.push(Cached { slot: k, reg, dirty });
     }
 
-    /// A raw operand (a raw slot, kept in a cache register from now on, or a literal).
+    /// A non-FP raw operand (a raw slot, kept in a GP cache register from now on, or a literal).
     fn raw_src(&mut self, a: &Atom, p: Pos, avoid: &[&str]) -> Src {
         match a {
             Atom::Slot(k) if k & RAW != 0 => {
+                debug_assert!(!is_fp_slot(*k), "internal: raw_src called on RAW_DOUBLE slot {k:#x}");
                 if let Some(i) = self.cache.iter().position(|c| c.slot == *k) {
                     // Used now: the last to be evicted.
                     let c = self.cache.remove(i);
@@ -5111,6 +5338,29 @@ impl Gen {
             Atom::Lit(SLit::Char(c)) => Src::Imm(crate::syntax::lexer::char_code(*c) as i64),
             Atom::Lit(SLit::Double(d)) => Src::Imm(d.to_bits() as i64),
             other => panic!("internal: raw operand {other:?}"),
+        }
+    }
+
+    /// A raw `Double#` operand in an XMM register: returns its canonical `XMM_CACHE_REGS` register
+    /// (loading from stack on miss and caching it), or materializes literals / untagged raw slots
+    /// into `scratch` (`%xmm0` or `%xmm1`).
+    fn xmm_src(&mut self, a: &Atom, p: Pos, avoid: &[&str], scratch: &'static str) -> &'static str {
+        match a {
+            Atom::Slot(k) if is_fp_slot(*k) => {
+                if let Some(i) = self.cache.iter().position(|c| c.slot == *k) {
+                    let c = self.cache.remove(i);
+                    self.cache.push(c);
+                    return c.reg;
+                }
+                let r = self.fresh_xmm_reg(p, avoid);
+                self.emit(&format!("movsd {}, {r}", p.slot(*k)));
+                self.cache_put(*k, r, false);
+                r
+            }
+            _ => {
+                self.load_raw_xmm(a, p, scratch);
+                scratch
+            }
         }
     }
 
@@ -5140,7 +5390,13 @@ impl Gen {
         match a {
             Atom::Slot(k) if *k & RAW != 0 => {
                 if let Some(r) = self.cached(*k) {
-                    self.emit(&format!("movq {r}, {xmm}"));
+                    if r != xmm {
+                        if is_xmm_reg(r) {
+                            self.emit(&format!("movapd {r}, {xmm}"));
+                        } else {
+                            self.emit(&format!("movq {r}, {xmm}"));
+                        }
+                    }
                 } else {
                     self.emit(&format!("movsd {}, {xmm}", p.slot(*k)));
                 }
@@ -5160,124 +5416,20 @@ impl Gen {
         }
     }
 
-    fn xmm_shadow_for(&self, a: &Atom, prefer_xmm0: bool) -> Option<&'static str> {
-        let Atom::Slot(k) = a else { return None };
-        if *k & RAW == 0 || raw_slot_kind(*k) != DOUBLE {
-            return None;
-        }
-        let idx = raw_idx(*k);
-        if prefer_xmm0 && self.xmm_shadow.iter().any(|&(s, r)| raw_idx(s) == idx && r == "%xmm0") {
-            return Some("%xmm0");
-        }
-        if let Some(&(_, r)) = self.xmm_shadow.iter().find(|&&(s, r)| raw_idx(s) == idx && r != "%xmm0") {
-            return Some(r);
-        }
-        self.xmm_shadow.iter().find(|&&(s, _)| raw_idx(s) == idx).map(|&(_, r)| r)
-    }
-
-    fn xmm_shadow_record_result(&mut self, dest: u32, after: &SExpr, p: Pos) {
-        if dest & RAW == 0 || raw_slot_kind(dest) != DOUBLE || !self.raw_live(dest, after, p) {
-            return;
-        }
-        let idx = raw_idx(dest);
-        let xr = self
-            .xmm_shadow
-            .iter()
-            .find(|&&(s, r)| raw_idx(s) == idx && r != "%xmm0")
-            .map(|&(_, r)| r)
-            .or_else(|| {
-                XMM_SHADOW_REGS
-                    .iter()
-                    .copied()
-                    .find(|&r| !self.xmm_shadow.iter().any(|&(_, used)| used == r))
-            })
-            .or_else(|| {
-                self.xmm_shadow
-                    .iter()
-                    .find(|&&(s, r)| r != "%xmm0" && !self.raw_live(s, after, p))
-                    .map(|&(_, r)| r)
-            })
-            .or_else(|| self.xmm_shadow.iter().find(|&&(_, r)| r != "%xmm0").map(|&(_, r)| r))
-            .unwrap_or(XMM_SHADOW_REGS[0]);
-        self.emit(&format!("movapd %xmm0, {xr}"));
-        self.xmm_shadow.retain(|&(s, r)| raw_idx(s) != idx && r != xr && r != "%xmm0");
-        self.xmm_shadow.push((dest, xr));
-        self.xmm_shadow.push((dest, "%xmm0"));
-    }
-
-    fn load_raw_double_operands(
-        &mut self,
-        args: &[Atom],
-        p: Pos,
-        allow_same_xmm0: bool,
-        allow_shadow_rhs: bool,
-    ) -> (&'static str, bool) {
-        let same_args = args.len() == 2 && args[0] == args[1];
-        let hit0 = self.xmm_shadow_for(&args[0], true);
-        let hit1 = args
-            .get(1)
-            .filter(|_| !same_args)
-            .and_then(|a1| self.xmm_shadow_for(a1, false));
-        if !same_args && hit1 == Some("%xmm0") && hit0 != Some("%xmm0") {
-            self.emit("movapd %xmm0, %xmm1");
-            match hit0 {
-                Some(r) => self.emit(&format!("movapd {r}, %xmm0")),
-                None => self.load_raw_xmm(&args[0], p, "%xmm0"),
-            }
-            return ("%xmm1", true);
-        }
-        let wrote_xmm0 = match hit0 {
-            Some("%xmm0") => false,
-            Some(r) => {
-                self.emit(&format!("movapd {r}, %xmm0"));
-                true
-            }
-            None => {
-                self.load_raw_xmm(&args[0], p, "%xmm0");
-                true
-            }
-        };
-        let rhs = match args.get(1) {
-            None => "%xmm1",
-            Some(_) if same_args => {
-                if allow_same_xmm0 {
-                    "%xmm0"
-                } else {
-                    self.emit("movapd %xmm0, %xmm1");
-                    "%xmm1"
-                }
-            }
-            Some(_) if hit1.is_some() => {
-                let r1 = hit1.unwrap();
-                if allow_shadow_rhs && r1 != "%xmm0" {
-                    r1
-                } else {
-                    self.emit(&format!("movapd {r1}, %xmm1"));
-                    "%xmm1"
-                }
-            }
-            Some(a1) => {
-                self.load_raw_xmm(a1, p, "%xmm1");
-                "%xmm1"
-            }
-        };
-        (rhs, wrote_xmm0)
-    }
-
     /// Emits `ucomisd` (with IEEE-754 NaN handling for `==`/`/=`) comparing `%xmm0` against `%xmm1`,
     /// returning the x86 condition code suffix (`"a"`, `"ae"`, or `"ne"`) that holds when true.
     fn emit_dcmp_flags(&mut self, c: DCmp) -> &'static str {
-        self.emit_dcmp_flags_rhs(c, "%xmm1")
+        self.emit_dcmp_flags_pair(c, "%xmm0", "%xmm1")
     }
 
-    fn emit_dcmp_flags_rhs(&mut self, c: DCmp, rhs: &str) -> &'static str {
+    fn emit_dcmp_flags_pair(&mut self, c: DCmp, lhs: &str, rhs: &str) -> &'static str {
         match c {
-            DCmp::Lt => { self.emit(&format!("ucomisd %xmm0, {rhs}")); "a" }
-            DCmp::Le => { self.emit(&format!("ucomisd %xmm0, {rhs}")); "ae" }
-            DCmp::Gt => { self.emit(&format!("ucomisd {rhs}, %xmm0")); "a" }
-            DCmp::Ge => { self.emit(&format!("ucomisd {rhs}, %xmm0")); "ae" }
+            DCmp::Lt => { self.emit(&format!("ucomisd {lhs}, {rhs}")); "a" }
+            DCmp::Le => { self.emit(&format!("ucomisd {lhs}, {rhs}")); "ae" }
+            DCmp::Gt => { self.emit(&format!("ucomisd {rhs}, {lhs}")); "a" }
+            DCmp::Ge => { self.emit(&format!("ucomisd {rhs}, {lhs}")); "ae" }
             DCmp::Eq | DCmp::Ne => {
-                self.emit(&format!("ucomisd {rhs}, %xmm0"));
+                self.emit(&format!("ucomisd {rhs}, {lhs}"));
                 if c == DCmp::Eq {
                     self.emit("sete %cl");
                     self.emit("setnp %dl");
@@ -5348,72 +5500,136 @@ impl Gen {
             return;
         }
         if let Some(dk) = double_op(name) {
-            let (rhs_xmm, wrote_xmm0) = if dk == D::IntToDouble {
-                let s0 = self.raw_src(&args[0], p, &[]);
-                match s0 {
-                    Src::Reg(r) => self.emit(&format!("cvtsi2sdq {r}, %xmm0")),
-                    Src::Imm(v) => {
-                        self.mov_src(Src::Imm(v), "%rcx");
-                        self.emit("cvtsi2sdq %rcx, %xmm0");
-                    }
-                }
-                ("%xmm1", true)
-            } else {
-                self.load_raw_double_operands(
-                    args,
-                    p,
-                    !matches!(dk, D::Cmp(_)),
-                    matches!(dk, D::Bin(_) | D::Cmp(_)),
-                )
-            };
-            if wrote_xmm0 || matches!(dk, D::Bin(_) | D::Sqrt | D::IntToDouble) {
-                self.xmm_shadow.retain(|&(_, r)| r != "%xmm0");
-            }
-            let mut avoid: Vec<&str> = Vec::new();
-            let mut dead_reg: Option<&'static str> = None;
-            for a in args {
-                if let Atom::Slot(sk) = a {
-                    if let Some(r) = self.cached(*sk) {
-                        if raw_idx(*sk) == raw_idx(dest) || !self.raw_live(*sk, after, p) {
-                            if dead_reg.is_none() {
-                                dead_reg = Some(r);
-                            }
-                        } else if !avoid.contains(&r) {
-                            avoid.push(r);
-                        }
-                    }
-                }
-            }
-            let d = dead_reg.unwrap_or_else(|| self.fresh_reg(p, &avoid));
+            let dest_fp = is_fp_slot(dest);
+            let arg0_dead = matches!(
+                args.first(),
+                Some(Atom::Slot(sk)) if raw_idx(*sk) == raw_idx(dest) || !self.raw_live(*sk, after, p)
+            );
+            let arg1_dead = matches!(
+                args.get(1),
+                Some(Atom::Slot(sk)) if raw_idx(*sk) == raw_idx(dest) || !self.raw_live(*sk, after, p)
+            );
             match dk {
                 D::Bin(op) => {
-                    self.emit(&format!("{op} {rhs_xmm}, %xmm0"));
-                    self.emit(&format!("movq %xmm0, {d}"));
+                    let r0 = self.xmm_src(&args[0], p, &[], "%xmm0");
+                    let r1 = if args[1] == args[0] {
+                        r0
+                    } else {
+                        self.xmm_src(&args[1], p, &[r0], "%xmm1")
+                    };
+                    if dest_fp {
+                        let dead0 = is_xmm_reg(r0) && r0 != "%xmm0" && arg0_dead;
+                        let dead1 = is_xmm_reg(r1) && r1 != "%xmm1" && r1 != r0 && arg1_dead;
+                        let comm = matches!(op, "addsd" | "mulsd");
+                        let d = if dead0 {
+                            self.emit(&format!("{op} {r1}, {r0}"));
+                            r0
+                        } else if comm && dead1 {
+                            self.emit(&format!("{op} {r0}, {r1}"));
+                            r1
+                        } else {
+                            let d = self.fresh_xmm_reg(p, &[r0, r1]);
+                            self.emit(&format!("movapd {r0}, {d}"));
+                            self.emit(&format!("{op} {r1}, {d}"));
+                            d
+                        };
+                        self.set_known_min(dest, None);
+                        self.cache_put(dest, d, true);
+                    } else {
+                        if r0 != "%xmm0" {
+                            self.emit(&format!("movapd {r0}, %xmm0"));
+                        }
+                        self.emit(&format!("{op} {r1}, %xmm0"));
+                        let d = self.fresh_reg(p, &[]);
+                        self.emit(&format!("movq %xmm0, {d}"));
+                        self.set_known_min(dest, None);
+                        self.cache_put(dest, d, true);
+                    }
                 }
                 D::Sqrt => {
-                    self.emit("sqrtsd %xmm0, %xmm0");
-                    self.emit(&format!("movq %xmm0, {d}"));
+                    let r0 = self.xmm_src(&args[0], p, &[], "%xmm0");
+                    if dest_fp {
+                        let d = if is_xmm_reg(r0) && r0 != "%xmm0" && arg0_dead {
+                            r0
+                        } else {
+                            self.fresh_xmm_reg(p, &[r0])
+                        };
+                        self.emit(&format!("sqrtsd {r0}, {d}"));
+                        self.set_known_min(dest, None);
+                        self.cache_put(dest, d, true);
+                    } else {
+                        self.emit(&format!("sqrtsd {r0}, %xmm0"));
+                        let d = self.fresh_reg(p, &[]);
+                        self.emit(&format!("movq %xmm0, {d}"));
+                        self.set_known_min(dest, None);
+                        self.cache_put(dest, d, true);
+                    }
                 }
                 D::Negate | D::Abs => {
-                    self.emit(&format!("movq %xmm0, {d}"));
-                    self.emit(&format!("{} $63, {d}", if dk == D::Negate { "btcq" } else { "btrq" }));
+                    let r0 = self.xmm_src(&args[0], p, &[], "%xmm0");
+                    let bit_op = if dk == D::Negate { "btcq" } else { "btrq" };
+                    if dest_fp {
+                        let d = if is_xmm_reg(r0) && r0 != "%xmm0" && arg0_dead {
+                            r0
+                        } else {
+                            self.fresh_xmm_reg(p, &[r0])
+                        };
+                        self.emit(&format!("movq {r0}, %rcx"));
+                        self.emit(&format!("{bit_op} $63, %rcx"));
+                        self.emit(&format!("movq %rcx, {d}"));
+                        self.set_known_min(dest, None);
+                        self.cache_put(dest, d, true);
+                    } else {
+                        let d = self.fresh_reg(p, &[]);
+                        self.emit(&format!("movq {r0}, {d}"));
+                        self.emit(&format!("{bit_op} $63, {d}"));
+                        self.set_known_min(dest, None);
+                        self.cache_put(dest, d, true);
+                    }
                 }
                 D::IntToDouble => {
-                    self.emit(&format!("movq %xmm0, {d}"));
+                    let s0 = self.raw_src(&args[0], p, &[]);
+                    let src_gp = match s0 {
+                        Src::Reg(r) => r,
+                        Src::Imm(v) => {
+                            self.mov_src(Src::Imm(v), "%rcx");
+                            "%rcx"
+                        }
+                    };
+                    if dest_fp {
+                        let d = self.fresh_xmm_reg(p, &[]);
+                        self.emit(&format!("cvtsi2sdq {src_gp}, {d}"));
+                        self.set_known_min(dest, None);
+                        self.cache_put(dest, d, true);
+                    } else {
+                        self.emit(&format!("cvtsi2sdq {src_gp}, %xmm0"));
+                        let d = self.fresh_reg(p, &[]);
+                        self.emit(&format!("movq %xmm0, {d}"));
+                        self.set_known_min(dest, None);
+                        self.cache_put(dest, d, true);
+                    }
                 }
                 D::DoubleToInt => {
-                    self.emit(&format!("cvttsd2siq %xmm0, {d}"));
+                    let r0 = self.xmm_src(&args[0], p, &[], "%xmm0");
+                    let d = self.fresh_reg(p, &[]);
+                    self.emit(&format!("cvttsd2siq {r0}, {d}"));
+                    self.set_known_min(dest, None);
+                    self.cache_put(dest, d, true);
                 }
                 D::Cmp(c) => {
-                    let cc = self.emit_dcmp_flags_rhs(c, rhs_xmm);
+                    let r0 = self.xmm_src(&args[0], p, &[], "%xmm0");
+                    let r1 = if args[1] == args[0] {
+                        r0
+                    } else {
+                        self.xmm_src(&args[1], p, &[r0], "%xmm1")
+                    };
+                    let d = self.fresh_reg(p, &[]);
+                    let cc = self.emit_dcmp_flags_pair(c, r0, r1);
                     self.emit(&format!("set{cc} {}", byte_reg(d)));
                     self.emit(&format!("movzbl {}, {}", byte_reg(d), low32(d)));
+                    self.set_known_min(dest, None);
+                    self.cache_put(dest, d, true);
                 }
-            }
-            self.set_known_min(dest, None);
-            self.cache_put(dest, d, true);
-            if matches!(dk, D::Bin(_) | D::Sqrt | D::IntToDouble) {
-                self.xmm_shadow_record_result(dest, after, p);
             }
             return;
         }
@@ -5811,11 +6027,26 @@ impl Gen {
 
     /// Calls a leaf C symbol `sym` (no GC, no Haskell callbacks) with C arguments already staged
     /// in `(%r14 -> %rdi, %rax -> %rsi, %rdx -> %rdx)` (for `nargs` in 1..=3), preserving every
-    /// active `CACHE_REGS` register in `save_regs` on `%rsp`, aligning `%rsp` to 16 bytes via
-    /// `%r15`, leaving the C return value in `%rax`, and clearing `self.xmm_shadow`.
+    /// active `CACHE_REGS` and `XMM_CACHE_REGS` register in `save_regs` on `%rsp`, aligning `%rsp`
+    /// to 16 bytes via `%r15`, and leaving the C return value in `%rax`.
     fn emit_leaf_c_call(&mut self, sym: &str, nargs: usize, save_regs: &[&'static str]) {
+        let mut gp_regs: Vec<&'static str> = Vec::new();
+        let mut xmm_regs: Vec<&'static str> = Vec::new();
         for &r in save_regs {
+            if is_xmm_reg(r) {
+                xmm_regs.push(r);
+            } else {
+                gp_regs.push(r);
+            }
+        }
+        for &r in &gp_regs {
             let _ = writeln!(self.out, "    pushq {r}");
+        }
+        if !xmm_regs.is_empty() {
+            let _ = writeln!(self.out, "    subq ${}, %rsp", 8 * xmm_regs.len());
+            for (i, &r) in xmm_regs.iter().enumerate() {
+                let _ = writeln!(self.out, "    movsd {r}, {}(%rsp)", 8 * i);
+            }
         }
         if nargs >= 1 {
             self.emit("movq %r14, %rdi");
@@ -5827,10 +6058,15 @@ impl Gen {
         self.emit("andq $-16, %rsp");
         let _ = writeln!(self.out, "    call {sym}@PLT");
         self.emit("movq %r15, %rsp");
-        for &r in save_regs.iter().rev() {
+        if !xmm_regs.is_empty() {
+            for (i, &r) in xmm_regs.iter().enumerate() {
+                let _ = writeln!(self.out, "    movsd {}(%rsp), {r}", 8 * i);
+            }
+            let _ = writeln!(self.out, "    addq ${}, %rsp", 8 * xmm_regs.len());
+        }
+        for &r in gp_regs.iter().rev() {
             let _ = writeln!(self.out, "    popq {r}");
         }
-        self.xmm_shadow.clear();
     }
 
     /// Sign- or zero-extends the low `bits` (8, 16, or 32) of `reg` in place.
@@ -8565,11 +8801,9 @@ impl Gen {
                     ("e", false)
                 }
                 CmpKind::Double(dc) => {
-                    let (rhs, wrote_xmm0) = g.load_raw_double_operands(args, p, false, true);
-                    if wrote_xmm0 {
-                        g.xmm_shadow.retain(|&(_, r)| r != "%xmm0");
-                    }
-                    (g.emit_dcmp_flags_rhs(dc, rhs), false)
+                    let lhs = g.xmm_src(&args[0], p, &[], "%xmm0");
+                    let rhs = g.xmm_src(&args[1], p, &[lhs], "%xmm1");
+                    (g.emit_dcmp_flags_pair(dc, lhs, rhs), false)
                 }
                 CmpKind::Int(set, is_char) => {
                     let s0 = g.raw_src(&args[0], p, &[]);
@@ -9906,10 +10140,17 @@ impl Gen {
                     self.ret(p);
                 } else {
                     self.alloc(2, p);
-                    let src = self.cached(*k).map(str::to_owned).unwrap_or_else(|| p.slot(*k));
                     let _ = writeln!(self.out, "    movq ${}, (%rax)", header(raw_slot_kind(*k), 1, 0));
-                    let _ = writeln!(self.out, "    movq {src}, %rcx");
-                    self.emit("movq %rcx, 8(%rax)");
+                    if let Some(r) = self.cached(*k) {
+                        if is_xmm_reg(r) {
+                            let _ = writeln!(self.out, "    movsd {r}, 8(%rax)");
+                        } else {
+                            let _ = writeln!(self.out, "    movq {r}, 8(%rax)");
+                        }
+                    } else {
+                        let _ = writeln!(self.out, "    movq {}, %rcx", p.slot(*k));
+                        self.emit("movq %rcx, 8(%rax)");
+                    }
                     self.emit("leaq 1(%rax), %r14");
                     self.ret(p);
                 }
@@ -10175,7 +10416,8 @@ impl Gen {
                             let hdr = header(raw_slot_kind(*r), 1, 0);
                             self.store_imm_at_rax(hdr, 8 * base);
                             if let Some(reg) = self.cached(*r) {
-                                let _ = writeln!(self.out, "    movq {reg}, {}(%rax)", 8 * (base + 1));
+                                let ins = if is_xmm_reg(reg) { "movsd" } else { "movq" };
+                                let _ = writeln!(self.out, "    {ins} {reg}, {}(%rax)", 8 * (base + 1));
                             } else {
                                 let _ = writeln!(self.out, "    movq {}, %rdx", p.slot(*r));
                                 let _ = writeln!(self.out, "    movq %rdx, {}(%rax)", 8 * (base + 1));
@@ -10355,8 +10597,9 @@ impl Gen {
                             self.caf_pop();
                         }
                         if raw_binder {
-                            let r = self.fresh_reg(p, &[]);
-                            let _ = writeln!(self.out, "    movq 7(%r14), {r}");
+                            let r = self.fresh_reg_for(*bslot, p, &[]);
+                            let ins = if is_xmm_reg(r) { "movsd" } else { "movq" };
+                            let _ = writeln!(self.out, "    {ins} 7(%r14), {r}");
                             self.cache_put(*bslot, r, true);
                             self.set_known_min(*bslot, None);
                             let [SAlt::Default(body)] = &alts[..] else {
@@ -10623,8 +10866,9 @@ impl Gen {
                         self.safe_slots = saved_safe;
                         self.known_kind = fast_kind;
                         if raw_binder {
-                            let reg = self.fresh_reg(p, &[]);
-                            let _ = writeln!(self.out, "    movq 7(%r14), {reg}");
+                            let reg = self.fresh_reg_for(*bslot, p, &[]);
+                            let ins = if is_xmm_reg(reg) { "movsd" } else { "movq" };
+                            let _ = writeln!(self.out, "    {ins} 7(%r14), {reg}");
                             self.cache_put(*bslot, reg, true);
                             let [SAlt::Default(body)] = &alts[..] else {
                                 panic!("internal: raw binder with alternatives")
@@ -11024,7 +11268,9 @@ impl Gen {
                                                         };
                                                         let arr_cached = arr_slot.and_then(|s| self.cached(s));
                                                         self.evict_slot(val_slot);
-                                                        let reg = if let (Atom::Slot(is), Some(r)) = (&args[1], idx_cached) {
+                                                        let reg = if is_fp_slot(val_slot) {
+                                                            self.fresh_xmm_reg(p, &[])
+                                                        } else if let (Atom::Slot(is), Some(r)) = (&args[1], idx_cached) {
                                                             if !self.raw_live(*is, body, p) {
                                                                 self.evict_slot(*is);
                                                                 r
@@ -11066,7 +11312,12 @@ impl Gen {
                                                         self.expr(body, p);
                                                         return;
                                                     } else {
-                                                        let reg = CACHE_REGS
+                                                        let pool = if is_fp_slot(val_slot) {
+                                                            XMM_CACHE_REGS.as_slice()
+                                                        } else {
+                                                            CACHE_REGS.as_slice()
+                                                        };
+                                                        let reg = pool
                                                             .iter()
                                                             .copied()
                                                             .find(|r| !read_post_cache.iter().any(|c| c.reg == *r));
@@ -11088,8 +11339,6 @@ impl Gen {
                                                         if let Some(reg) = reg {
                                                             op.emit_load(self, idx_str, reg);
                                                         } else {
-                                                            let val_idx = raw_idx(val_slot);
-                                                            self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != val_idx);
                                                             op.emit_load(self, idx_str, "%rcx");
                                                             let _ = writeln!(self.out, "    movq %rcx, {}", p.slot(val_slot));
                                                         }
@@ -11224,7 +11473,8 @@ impl Gen {
                                                         if val_is_raw {
                                                             let _ = writeln!(g.out, "    movq {}(%r14), %rax", 16 - pair_tag);
                                                             if let Some(reg) = direct_reg {
-                                                                let _ = writeln!(g.out, "    movq 7(%rax), {reg}");
+                                                                let ins = if is_xmm_reg(reg) { "movsd" } else { "movq" };
+                                                                let _ = writeln!(g.out, "    {ins} 7(%rax), {reg}");
                                                             } else {
                                                                 g.emit("movq 7(%rax), %rcx");
                                                                 let _ = writeln!(g.out, "    movq %rcx, {}", p.slot(val_slot));
@@ -11365,14 +11615,22 @@ impl Gen {
                                                     "%rdx"
                                                 }
                                             };
-                                            // Resolve base/ADDR into %rax BEFORE loading the value into %rcx
+                                            // Resolve base/ADDR BEFORE loading the value into %rcx
                                             // (ADDR resolution clobbers %rcx, while `operand(..., "%rcx")` preserves %rax/%rdx).
-                                            if !rax_has_arr {
-                                                self.load(&args[0], p, "%rax");
-                                            }
-                                            if op.on_addr {
+                                            let arr_reg = if op.on_addr {
+                                                if !rax_has_arr {
+                                                    self.load(&args[0], p, "%rax");
+                                                }
                                                 self.emit_resolve_addr_rax();
-                                            }
+                                                "%rax"
+                                            } else if rax_has_arr {
+                                                "%rax"
+                                            } else if let Some(ar) = arr_slot.and_then(|s| self.cached(s)) {
+                                                ar
+                                            } else {
+                                                self.load(&args[0], p, "%rax");
+                                                "%rax"
+                                            };
                                             let direct_val = if op.store == "movq %rcx" {
                                                 match &args[2] {
                                                     Atom::Slot(s) if *s & RAW != 0 => self.cached(*s),
@@ -11384,9 +11642,10 @@ impl Gen {
                                             if direct_val.is_none() {
                                                 self.operand(&args[2], p, "%rcx");
                                             }
-                                            let mem = op.mem_expr(idx_str);
+                                            let mem = op.mem_expr_from(arr_reg, idx_str);
                                             if let Some(vr) = direct_val {
-                                                self.emit(&format!("movq {vr}, {mem}"));
+                                                let ins = if is_xmm_reg(vr) { "movsd" } else { "movq" };
+                                                self.emit(&format!("{ins} {vr}, {mem}"));
                                             } else {
                                                 self.emit(&format!("{}, {mem}", op.store));
                                             }
@@ -11582,7 +11841,8 @@ impl Gen {
                                     g.reload_cache(&post_cache, p);
                                     if raw_binder {
                                         if let Some(reg) = fast_reg {
-                                            let _ = writeln!(g.out, "    movq 7(%r14), {reg}");
+                                            let ins = if is_xmm_reg(reg) { "movsd" } else { "movq" };
+                                            let _ = writeln!(g.out, "    {ins} 7(%r14), {reg}");
                                         } else {
                                             g.emit("movq 7(%r14), %rcx");
                                             let _ = writeln!(g.out, "    movq %rcx, {}(%rbp)", p.slot_off(*bslot));
@@ -11882,15 +12142,27 @@ impl Gen {
                     let [s0, s1] = [slots[0], slots[1]];
                     self.known_kind.remove(&s0);
                     self.known_kind.remove(&s1);
-                    let mut reg_i = 0usize;
+                    let mut gp_i = 0usize;
+                    let mut fp_i = 0usize;
                     if s0 != UNUSED_SLOT {
-                        let reg = CACHE_REGS[reg_i];
-                        reg_i += 1;
+                        let reg = if is_fp_slot(s0) {
+                            let r = XMM_CACHE_REGS[fp_i];
+                            fp_i += 1;
+                            r
+                        } else {
+                            let r = CACHE_REGS[gp_i];
+                            gp_i += 1;
+                            r
+                        };
                         let _ = writeln!(self.out, "    movq %r14, {reg}");
                         self.cache_put(s0, reg, true);
                     }
                     if s1 != UNUSED_SLOT {
-                        let reg = CACHE_REGS[reg_i];
+                        let reg = if is_fp_slot(s1) {
+                            XMM_CACHE_REGS[fp_i]
+                        } else {
+                            CACHE_REGS[gp_i]
+                        };
                         let _ = writeln!(self.out, "    movq %rax, {reg}");
                         self.cache_put(s1, reg, true);
                     }
@@ -11943,7 +12215,7 @@ impl Gen {
                         } else {
                             // A worker returning raw answered the number itself in %r14: keep it in
                             // a cache register so straight-line arithmetic reads it without spilling.
-                            let reg = CACHE_REGS[0];
+                            let reg = if is_fp_slot(*bslot) { XMM_CACHE_REGS[0] } else { CACHE_REGS[0] };
                             let _ = writeln!(self.out, "    movq %r14, {reg}");
                             self.cache_put(*bslot, reg, true);
                         }
@@ -11951,8 +12223,9 @@ impl Gen {
                         self.emit("movq 7(%r14), %rcx");
                         let _ = writeln!(self.out, "    movq %rcx, {}(%rbp)", p_after.slot_off(*bslot));
                     } else {
-                        let reg = self.fresh_reg(p_after, &[]);
-                        let _ = writeln!(self.out, "    movq 7(%r14), {reg}");
+                        let reg = self.fresh_reg_for(*bslot, p_after, &[]);
+                        let ins = if is_xmm_reg(reg) { "movsd" } else { "movq" };
+                        let _ = writeln!(self.out, "    {ins} 7(%r14), {reg}");
                         self.cache_put(*bslot, reg, true);
                     }
                     self.expr(body, p_after);
@@ -12220,7 +12493,6 @@ impl Gen {
                 // Constructor IDs are linker-assigned symbols (`hs_c_*`) in unit mode: emit a
                 // compact `.rodata` descriptor and lazily build an O(1) dense jump table once via
                 // `hsc_con_switch_init` into a `.bss` pointer slot.
-                self.xmm_shadow.clear();
                 let sw_ptr = self.label("swptr");
                 let sw_desc = self.label("swdesc");
                 let sw_init = self.label("swinit");
@@ -12257,12 +12529,30 @@ impl Gen {
                     g.emit("pushq %r9");
                     g.emit("pushq %r10");
                     g.emit("pushq %r11");
+                    let live_xmms: Vec<&'static str> = g
+                        .cache
+                        .iter()
+                        .map(|c| c.reg)
+                        .filter(|r| is_xmm_reg(r))
+                        .collect();
+                    if !live_xmms.is_empty() {
+                        let _ = writeln!(g.out, "    subq ${}, %rsp", 8 * live_xmms.len());
+                        for (i, &r) in live_xmms.iter().enumerate() {
+                            let _ = writeln!(g.out, "    movsd {r}, {}(%rsp)", 8 * i);
+                        }
+                    }
                     g.emit("movq %rsp, %r15");
                     g.emit("andq $-16, %rsp");
                     let _ = writeln!(g.out, "    leaq {sw_desc}(%rip), %rdi");
                     let _ = writeln!(g.out, "    leaq {sw_ptr}(%rip), %rsi");
                     g.emit("call hsc_con_switch_init");
                     g.emit("movq %r15, %rsp");
+                    if !live_xmms.is_empty() {
+                        for (i, &r) in live_xmms.iter().enumerate() {
+                            let _ = writeln!(g.out, "    movsd {}(%rsp), {r}", 8 * i);
+                        }
+                        let _ = writeln!(g.out, "    addq ${}, %rsp", 8 * live_xmms.len());
+                    }
                     g.emit("popq %r11");
                     g.emit("popq %r10");
                     g.emit("popq %r9");
@@ -12735,16 +13025,17 @@ impl Gen {
                             if *s & RAW != 0 {
                                 if i >= boxed_count {
                                     // Unboxed strict primitive field stored directly as a raw word in CON.
-                                    if fast_body.is_none()
-                                        && g.raw_live(*s, body, p)
-                                        && g.cache.len() + 1 < CACHE_REGS.len()
-                                    {
-                                        let reg = CACHE_REGS
-                                            .iter()
-                                            .copied()
-                                            .find(|r| g.cache.iter().all(|c| c.reg != *r))
-                                            .expect("cache.len() + 1 < CACHE_REGS.len()");
-                                        let _ = writeln!(g.out, "    movq {field_off}(%r14), {reg}");
+                                    let fits = if is_fp_slot(*s) {
+                                        g.fp_cache_len() + 1 < XMM_CACHE_REGS.len()
+                                    } else {
+                                        g.gp_cache_len() + 1 < CACHE_REGS.len()
+                                    };
+                                    if fast_body.is_none() && g.raw_live(*s, body, p) && fits {
+                                        let reg = g
+                                            .free_cache_reg_for(*s)
+                                            .expect("free cache reg checked above");
+                                        let ins = if is_xmm_reg(reg) { "movsd" } else { "movq" };
+                                        let _ = writeln!(g.out, "    {ins} {field_off}(%r14), {reg}");
                                         g.cache_put(*s, reg, true);
                                     } else {
                                         let _ = writeln!(g.out, "    movq {field_off}(%r14), %rcx");
@@ -12760,13 +13051,13 @@ impl Gen {
                                 }
                             } else if fast_body.is_none()
                                 && g.raw_live(*s, body, p)
-                                && g.cache.len() + 1 < CACHE_REGS.len()
+                                && g.gp_cache_len() + 1 < CACHE_REGS.len()
                             {
                                 let reg = CACHE_REGS
                                     .iter()
                                     .copied()
                                     .find(|r| g.cache.iter().all(|c| c.reg != *r))
-                                    .expect("cache.len() + 1 < CACHE_REGS.len()");
+                                    .expect("gp_cache_len() + 1 < CACHE_REGS.len()");
                                 let _ = writeln!(g.out, "    movq {field_off}(%r14), {reg}");
                                 g.cache_put(*s, reg, true);
                                 g.known_kind.remove(s);
@@ -13155,7 +13446,8 @@ impl Gen {
                 let k = cached.len();
                 let _ = writeln!(g.out, "    subq ${}, %rbp", 8 * k);
                 for (i, c) in cached.iter().enumerate() {
-                    let _ = writeln!(g.out, "    movq {}, {}(%rbp)", c.reg, 8 * i);
+                    let ins = if is_xmm_reg(c.reg) { "movsd" } else { "movq" };
+                    let _ = writeln!(g.out, "    {ins} {}, {}(%rbp)", c.reg, 8 * i);
                 }
                 let top: u64 = ((p.f.s as u64) + (k as u64)) | ((k as u64) << 32);
                 let _ = writeln!(g.out, "    movl ${words}, %esi");
@@ -13163,7 +13455,8 @@ impl Gen {
                 g.emit("call hsc_gc_rt");
                 g.caf_resume();
                 for (i, c) in cached.iter().enumerate() {
-                    let _ = writeln!(g.out, "    movq {}(%rbp), {}", 8 * i, c.reg);
+                    let ins = if is_xmm_reg(c.reg) { "movsd" } else { "movq" };
+                    let _ = writeln!(g.out, "    {ins} {}(%rbp), {}", 8 * i, c.reg);
                 }
                 let _ = writeln!(g.out, "    addq ${}, %rbp", 8 * k);
             } else {
@@ -13208,7 +13501,8 @@ impl Gen {
             }
             if *k & RAW != 0 {
                 if let Some(r) = self.cached(*k) {
-                    let _ = writeln!(self.out, "    movq {r}, {dst_bytes}(%rax)");
+                    let ins = if is_xmm_reg(r) { "movsd" } else { "movq" };
+                    let _ = writeln!(self.out, "    {ins} {r}, {dst_bytes}(%rax)");
                 } else {
                     let _ = writeln!(self.out, "    movq {}(%rbp), %rdx", p.slot_off(*k));
                     let _ = writeln!(self.out, "    movq %rdx, {dst_bytes}(%rax)");
@@ -13403,11 +13697,6 @@ impl Gen {
             return false;
         }
         let dest = self.raw_dest;
-        self.xmm_shadow.retain(|&(_, r)| r != "%xmm0");
-        if let Some(d) = dest {
-            let idx = raw_idx(d);
-            self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != idx);
-        }
         let same_args = arity == 2 && args[0] == args[1];
         let needs_check = |idx: usize| -> bool {
             if idx == 1 && same_args {
@@ -13578,13 +13867,15 @@ impl Gen {
         }
         if let Some(d) = dest {
             let direct_reg = if !self.fast_slow_used {
-                Some(self.fresh_reg(p, &[]))
+                Some(self.fresh_reg_for(d, p, &[]))
             } else {
-                CACHE_REGS.iter().copied().find(|r| !self.cache.iter().any(|c| c.reg == *r))
+                self.free_cache_reg_for(d)
             };
             if let Some(reg) = direct_reg {
                 if k == D::DoubleToInt {
                     self.emit(&format!("cvttsd2siq %xmm0, {reg}"));
+                } else if is_xmm_reg(reg) {
+                    self.emit(&format!("movapd %xmm0, {reg}"));
                 } else {
                     self.emit(&format!("movq %xmm0, {reg}"));
                 }
@@ -14382,25 +14673,35 @@ impl Gen {
     }
 
     /// A call: the ordinary entry of `func`, or (an exact call) a global's worker, which takes its
-    /// first `MAX_REG_RAW_ARGS` raw parameters in `CACHE_REGS` and any further parameters on the stack.
+    /// first `MAX_REG_RAW_ARGS` GP raw parameters in `CACHE_REGS`, its first `MAX_REG_FP_ARGS`
+    /// `Double#` raw parameters in `XMM_CACHE_REGS`, and any further parameters on the stack.
     fn call(&mut self, func: &Atom, args: &[Atom], worker: Option<WorkerInfo>, p: Pos) {
         let mut direct = match &worker {
             Some(w) => Some((w.label.clone(), w.uses_closure, w.reg_ptrs)),
             None => self.known_global_entry(func, args.len()).map(|(l, uc, rp)| (l.to_owned(), uc, rp)),
         };
-        let mut reg_raw_args: Vec<&Atom> = Vec::new();
+        let mut reg_gp_raw_args: Vec<&Atom> = Vec::new();
+        let mut reg_fp_raw_args: Vec<&Atom> = Vec::new();
         let mut stack_args: Vec<(&Atom, bool)> = Vec::new();
         if let Some(ref w) = worker {
             let raw_pos = &w.raw;
             for (i, a) in args.iter().enumerate() {
-                if raw_pos.get(i).copied().unwrap_or(false) {
-                    if reg_raw_args.len() < MAX_REG_RAW_ARGS {
-                        reg_raw_args.push(a);
-                    } else {
-                        stack_args.push((a, true));
+                match raw_pos.get(i).copied().unwrap_or(ARG_BOXED) {
+                    ARG_RAW_GP => {
+                        if reg_gp_raw_args.len() < MAX_REG_RAW_ARGS {
+                            reg_gp_raw_args.push(a);
+                        } else {
+                            stack_args.push((a, true));
+                        }
                     }
-                } else {
-                    stack_args.push((a, false));
+                    ARG_RAW_FP => {
+                        if reg_fp_raw_args.len() < MAX_REG_FP_ARGS {
+                            reg_fp_raw_args.push(a);
+                        } else {
+                            stack_args.push((a, true));
+                        }
+                    }
+                    _ => stack_args.push((a, false)),
                 }
             }
         } else {
@@ -14423,7 +14724,7 @@ impl Gen {
         if p.mode == Mode::Tail
             && p.pushed == 0
             && (!callee_reg_ptrs || is_self_loop)
-            && self.in_place_args(&stack_args, &reg_raw_args, is_self_loop, p)
+            && self.in_place_args(&stack_args, &reg_gp_raw_args, &reg_fp_raw_args, is_self_loop, p)
         {
             if !is_self_loop && direct.as_ref().is_none_or(|(_, uc, _)| *uc) {
                 self.load(func, p, "%r14");
@@ -14447,7 +14748,10 @@ impl Gen {
                 };
                 match a {
                     Atom::Slot(k) if k & RAW != 0 => match self.cached(*k) {
-                        Some(r) => self.emit(&format!("movq {r}, {dst}")),
+                        Some(r) => {
+                            let ins = if is_xmm_reg(r) { "movsd" } else { "movq" };
+                            self.emit(&format!("{ins} {r}, {dst}"));
+                        }
                         None if p.slot(*k) == dst => {}
                         None => {
                             self.emit(&format!("movq {}, %rcx", p.slot(*k)));
@@ -14510,7 +14814,7 @@ impl Gen {
                     reg_ptr_args.push(stack_args[(s - 1) as usize].0);
                 }
             }
-            self.load_reg_args(&reg_raw_args, &reg_ptr_args, p);
+            self.load_reg_args(&reg_gp_raw_args, &reg_fp_raw_args, &reg_ptr_args, p);
             if is_self_loop {
                 let loop_lbl = self.current_self.as_ref().unwrap().1.clone();
                 let _ = writeln!(self.out, "    jmp {loop_lbl}");
@@ -14530,8 +14834,8 @@ impl Gen {
             return;
         }
 
-        // Register-passed pointer arguments: pass all raw and pointer arguments in `CACHE_REGS`
-        // directly without pushing onto `%rbp` (in both Tail and Scrut modes).
+        // Register-passed pointer arguments: pass all raw and pointer arguments in `CACHE_REGS` /
+        // `XMM_CACHE_REGS` directly without pushing onto `%rbp` (in both Tail and Scrut modes).
         if callee_reg_ptrs {
             let has_non_static = stack_args
                 .iter()
@@ -14541,7 +14845,7 @@ impl Gen {
                     self.flush_live_raws(p);
                 }
                 let ptr_args: Vec<&Atom> = stack_args.iter().map(|(a, _)| *a).collect();
-                self.load_reg_args(&reg_raw_args, &ptr_args, p);
+                self.load_reg_args(&reg_gp_raw_args, &reg_fp_raw_args, &ptr_args, p);
                 if p.mode == Mode::Tail {
                     if p.f.s > 0 {
                         let _ = writeln!(self.out, "    addq ${}, %rbp", 8 * p.f.s as i64);
@@ -14577,8 +14881,8 @@ impl Gen {
                 && (!need_func || static_ptr(func))
             {
                 let clobbered = |r: &str| -> bool {
-                    !reg_raw_args.is_empty()
-                        && (r == "%rax" || CACHE_REGS[..reg_raw_args.len()].contains(&r))
+                    ((!reg_gp_raw_args.is_empty() || !reg_fp_raw_args.is_empty()) && r == "%rax")
+                        || (!reg_gp_raw_args.is_empty() && CACHE_REGS[..reg_gp_raw_args.len()].contains(&r))
                 };
                 let all_scratch = ["%rax", "%rdx", "%rcx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"];
                 let free_regs: Vec<&'static str> = all_scratch
@@ -14618,7 +14922,7 @@ impl Gen {
                             self.emit("andq $-8, %r14");
                         }
                     }
-                    self.load_reg_args(&reg_raw_args, &[], p);
+                    self.load_reg_args(&reg_gp_raw_args, &reg_fp_raw_args, &[], p);
                     let delta = 8 * (p.f.s as i64 - stack_n);
                     if delta > 0 {
                         let _ = writeln!(self.out, "    addq ${delta}, %rbp");
@@ -14653,7 +14957,8 @@ impl Gen {
                 match a {
                     Atom::Slot(k) if k & RAW != 0 => match self.cached(*k) {
                         Some(r) => {
-                            let _ = writeln!(self.out, "    movq {r}, {}(%rbp)", 8 * i as i64);
+                            let ins = if is_xmm_reg(r) { "movsd" } else { "movq" };
+                            let _ = writeln!(self.out, "    {ins} {r}, {}(%rbp)", 8 * i as i64);
                             continue;
                         }
                         None => self.emit(&format!("movq {}, %rcx", inner.slot(*k))),
@@ -14697,9 +15002,9 @@ impl Gen {
                 self.emit("andq $-8, %r14");
             }
         }
-        self.load_reg_args(&reg_raw_args, &[], inner);
+        self.load_reg_args(&reg_gp_raw_args, &reg_fp_raw_args, &[], inner);
         if callee_reg_ptrs {
-            let n_raw = reg_raw_args.len();
+            let n_raw = reg_gp_raw_args.len();
             for i in 0..stack_args.len() {
                 let _ = writeln!(self.out, "    movq {}(%rbp), {}", 8 * i as i64, CACHE_REGS[n_raw + i]);
             }
@@ -14741,123 +15046,183 @@ impl Gen {
         }
     }
 
-    /// Moves register-passed raw arguments into `CACHE_REGS[0..raws.len()]` and self-loop
-    /// register-resident pointer arguments into `CACHE_REGS[raws.len()..raws.len()+ptrs.len()]`
-    /// using a single cycle-safe parallel register transfer (breaking cycles via `%rax`).
-    fn load_reg_args(&mut self, raws: &[&Atom], ptrs: &[&Atom], p: Pos) {
-        if raws.is_empty() && ptrs.is_empty() {
+    /// Moves register-passed GP raw arguments into `CACHE_REGS[0..gp_raws.len()]`, self-loop /
+    /// fast-entry pointer arguments into `CACHE_REGS[gp_raws.len()..gp_raws.len()+ptrs.len()]`,
+    /// and FP raw arguments into `XMM_CACHE_REGS[0..fp_raws.len()]` using independent cycle-safe
+    /// parallel register transfers (breaking GP cycles via `%rax` and FP cycles via `%xmm0`).
+    fn load_reg_args(&mut self, gp_raws: &[&Atom], fp_raws: &[&Atom], ptrs: &[&Atom], p: Pos) {
+        if gp_raws.is_empty() && fp_raws.is_empty() && ptrs.is_empty() {
             return;
         }
-        enum NonReg {
-            Mem(i64),
-            Imm(i64),
-            StaticLbl(String),
-            Free(Option<i64>, i64),
-            Global(u32),
-        }
-        let mut reg_moves: Vec<(usize, &'static str)> = Vec::new();
-        let mut non_reg: Vec<(usize, NonReg)> = Vec::new();
-        for (i, a) in raws.iter().enumerate() {
-            match a {
-                Atom::Slot(k) if k & RAW != 0 => match self.cached(*k) {
-                    Some(src_reg) => {
-                        if src_reg != CACHE_REGS[i] {
-                            reg_moves.push((i, src_reg));
+        if !gp_raws.is_empty() || !ptrs.is_empty() {
+            enum NonReg {
+                Mem(i64),
+                Imm(i64),
+                StaticLbl(String),
+                Free(Option<i64>, i64),
+                Global(u32),
+            }
+            let mut reg_moves: Vec<(usize, &'static str)> = Vec::new();
+            let mut non_reg: Vec<(usize, NonReg)> = Vec::new();
+            for (i, a) in gp_raws.iter().enumerate() {
+                match a {
+                    Atom::Slot(k) if k & RAW != 0 => match self.cached(*k) {
+                        Some(src_reg) => {
+                            debug_assert!(!is_xmm_reg(src_reg));
+                            if src_reg != CACHE_REGS[i] {
+                                reg_moves.push((i, src_reg));
+                            }
+                        }
+                        None => non_reg.push((i, NonReg::Mem(p.slot_off(*k)))),
+                    },
+                    Atom::Lit(SLit::Int(v)) => non_reg.push((i, NonReg::Imm(*v))),
+                    Atom::Lit(SLit::Char(c)) => non_reg.push((i, NonReg::Imm(crate::syntax::lexer::char_code(*c) as i64))),
+                    Atom::Lit(SLit::Double(d)) => non_reg.push((i, NonReg::Imm(d.to_bits() as i64))),
+                    other => panic!("internal: worker raw argument {other:?} is not raw"),
+                }
+            }
+            let ptr_base = gp_raws.len();
+            for (j, a) in ptrs.iter().enumerate() {
+                let dst_idx = ptr_base + j;
+                match a {
+                    Atom::Slot(k) if k & RAW != 0 => {
+                        panic!("internal: raw slot {k:#x} used as loop pointer arg in {}", self.current_name)
+                    }
+                    Atom::Slot(k) => {
+                        if let Some(KnownVal::StaticCon(lbl)) = self.known_kind.get(k) {
+                            non_reg.push((dst_idx, NonReg::StaticLbl(lbl.clone())));
+                        } else if matches!(self.known_kind.get(k), Some(KnownVal::Zero)) {
+                            non_reg.push((dst_idx, NonReg::Imm(0)));
+                        } else if let Some(src_reg) = self.cached(*k) {
+                            if src_reg != CACHE_REGS[dst_idx] {
+                                reg_moves.push((dst_idx, src_reg));
+                            }
+                        } else {
+                            non_reg.push((dst_idx, NonReg::Mem(p.slot_off(*k))));
                         }
                     }
-                    None => non_reg.push((i, NonReg::Mem(p.slot_off(*k)))),
-                },
-                Atom::Lit(SLit::Int(v)) => non_reg.push((i, NonReg::Imm(*v))),
-                Atom::Lit(SLit::Char(c)) => non_reg.push((i, NonReg::Imm(crate::syntax::lexer::char_code(*c) as i64))),
-                Atom::Lit(SLit::Double(d)) => non_reg.push((i, NonReg::Imm(d.to_bits() as i64))),
-                other => panic!("internal: worker raw argument {other:?} is not raw"),
-            }
-        }
-        let ptr_base = raws.len();
-        for (j, a) in ptrs.iter().enumerate() {
-            let dst_idx = ptr_base + j;
-            match a {
-                Atom::Slot(k) if k & RAW != 0 => {
-                    panic!("internal: raw slot {k:#x} used as loop pointer arg in {}", self.current_name)
-                }
-                Atom::Slot(k) => {
-                    if let Some(KnownVal::StaticCon(lbl)) = self.known_kind.get(k) {
-                        non_reg.push((dst_idx, NonReg::StaticLbl(lbl.clone())));
-                    } else if matches!(self.known_kind.get(k), Some(KnownVal::Zero)) {
-                        non_reg.push((dst_idx, NonReg::Imm(0)));
-                    } else if let Some(src_reg) = self.cached(*k) {
-                        if src_reg != CACHE_REGS[dst_idx] {
-                            reg_moves.push((dst_idx, src_reg));
+                    Atom::Free(fi) => {
+                        let c_off = if p.f.has_closure { Some(p.slot_off(0)) } else { None };
+                        non_reg.push((dst_idx, NonReg::Free(c_off, 8 * (2 + *fi as i64))));
+                    }
+                    Atom::Global(g) => {
+                        if let Some(lbl) = self.nullary_globals.get(g) {
+                            non_reg.push((dst_idx, NonReg::StaticLbl(lbl.clone())));
+                        } else {
+                            non_reg.push((dst_idx, NonReg::Global(*g)));
                         }
-                    } else {
-                        non_reg.push((dst_idx, NonReg::Mem(p.slot_off(*k))));
                     }
-                }
-                Atom::Free(fi) => {
-                    let c_off = if p.f.has_closure { Some(p.slot_off(0)) } else { None };
-                    non_reg.push((dst_idx, NonReg::Free(c_off, 8 * (2 + *fi as i64))));
-                }
-                Atom::Global(g) => {
-                    if let Some(lbl) = self.nullary_globals.get(g) {
-                        non_reg.push((dst_idx, NonReg::StaticLbl(lbl.clone())));
-                    } else {
-                        non_reg.push((dst_idx, NonReg::Global(*g)));
-                    }
-                }
-                Atom::Lit(l) => {
-                    let lbl = self
-                        .static_literal_label(l)
-                        .expect("internal: non-static literal in in-place loop reg arg");
-                    non_reg.push((dst_idx, NonReg::StaticLbl(lbl)));
-                }
-            }
-        }
-        while !reg_moves.is_empty() {
-            if let Some(pos) = reg_moves
-                .iter()
-                .position(|&(dst_idx, _)| !reg_moves.iter().any(|&(_, src)| src == CACHE_REGS[dst_idx]))
-            {
-                let (dst_idx, src) = reg_moves.remove(pos);
-                let _ = writeln!(self.out, "    movq {src}, {}", CACHE_REGS[dst_idx]);
-            } else {
-                // Pure cycle(s): save one source in %rax to break the cycle.
-                let cycle_src = reg_moves[0].1;
-                let _ = writeln!(self.out, "    movq {cycle_src}, %rax");
-                for &mut (_, ref mut src) in &mut reg_moves {
-                    if *src == cycle_src {
-                        *src = "%rax";
+                    Atom::Lit(l) => {
+                        let lbl = self
+                            .static_literal_label(l)
+                            .expect("internal: non-static literal in in-place loop reg arg");
+                        non_reg.push((dst_idx, NonReg::StaticLbl(lbl)));
                     }
                 }
             }
+            while !reg_moves.is_empty() {
+                if let Some(pos) = reg_moves
+                    .iter()
+                    .position(|&(dst_idx, _)| !reg_moves.iter().any(|&(_, src)| src == CACHE_REGS[dst_idx]))
+                {
+                    let (dst_idx, src) = reg_moves.remove(pos);
+                    let _ = writeln!(self.out, "    movq {src}, {}", CACHE_REGS[dst_idx]);
+                } else {
+                    // Pure cycle(s): save one source in %rax to break the cycle.
+                    let cycle_src = reg_moves[0].1;
+                    let _ = writeln!(self.out, "    movq {cycle_src}, %rax");
+                    for &mut (_, ref mut src) in &mut reg_moves {
+                        if *src == cycle_src {
+                            *src = "%rax";
+                        }
+                    }
+                }
+            }
+            for (dst_idx, src) in non_reg {
+                let dst = CACHE_REGS[dst_idx];
+                match src {
+                    NonReg::Mem(off) => {
+                        let _ = writeln!(self.out, "    movq {off}(%rbp), {dst}");
+                    }
+                    NonReg::Imm(0) => {
+                        let l32 = low32(dst);
+                        let _ = writeln!(self.out, "    xorl {l32}, {l32}");
+                    }
+                    NonReg::Imm(v) if i32::try_from(v).is_ok() => {
+                        let _ = writeln!(self.out, "    movq ${v}, {dst}");
+                    }
+                    NonReg::Imm(v) => {
+                        let _ = writeln!(self.out, "    movabsq ${v}, {dst}");
+                    }
+                    NonReg::StaticLbl(lbl) => {
+                        let _ = writeln!(self.out, "    leaq {lbl}(%rip), {dst}");
+                    }
+                    NonReg::Free(Some(c_off), f_off) => {
+                        let _ = writeln!(self.out, "    movq {c_off}(%rbp), {dst}");
+                        let _ = writeln!(self.out, "    movq {f_off}({dst}), {dst}");
+                    }
+                    NonReg::Free(None, f_off) => {
+                        let _ = writeln!(self.out, "    movq {f_off}(%r14), {dst}");
+                    }
+                    NonReg::Global(g) => {
+                        self.emit_load_global(g, dst);
+                    }
+                }
+            }
         }
-        for (dst_idx, src) in non_reg {
-            let dst = CACHE_REGS[dst_idx];
-            match src {
-                NonReg::Mem(off) => {
-                    let _ = writeln!(self.out, "    movq {off}(%rbp), {dst}");
+        if !fp_raws.is_empty() {
+            enum FpNonReg {
+                Mem(i64),
+                Imm(u64),
+            }
+            let mut fp_moves: Vec<(usize, &'static str)> = Vec::new();
+            let mut fp_non_reg: Vec<(usize, FpNonReg)> = Vec::new();
+            for (i, a) in fp_raws.iter().enumerate() {
+                match a {
+                    Atom::Slot(k) if k & RAW != 0 => match self.cached(*k) {
+                        Some(src_reg) => {
+                            debug_assert!(is_xmm_reg(src_reg));
+                            if src_reg != XMM_CACHE_REGS[i] {
+                                fp_moves.push((i, src_reg));
+                            }
+                        }
+                        None => fp_non_reg.push((i, FpNonReg::Mem(p.slot_off(*k)))),
+                    },
+                    Atom::Lit(SLit::Double(d)) => fp_non_reg.push((i, FpNonReg::Imm(d.to_bits()))),
+                    other => panic!("internal: worker FP raw argument {other:?} is not Double#"),
                 }
-                NonReg::Imm(0) => {
-                    let l32 = low32(dst);
-                    let _ = writeln!(self.out, "    xorl {l32}, {l32}");
+            }
+            while !fp_moves.is_empty() {
+                if let Some(pos) = fp_moves
+                    .iter()
+                    .position(|&(dst_idx, _)| !fp_moves.iter().any(|&(_, src)| src == XMM_CACHE_REGS[dst_idx]))
+                {
+                    let (dst_idx, src) = fp_moves.remove(pos);
+                    let _ = writeln!(self.out, "    movapd {src}, {}", XMM_CACHE_REGS[dst_idx]);
+                } else {
+                    // Pure XMM cycle(s): save one source in %xmm0 to break the cycle.
+                    let cycle_src = fp_moves[0].1;
+                    let _ = writeln!(self.out, "    movapd {cycle_src}, %xmm0");
+                    for &mut (_, ref mut src) in &mut fp_moves {
+                        if *src == cycle_src {
+                            *src = "%xmm0";
+                        }
+                    }
                 }
-                NonReg::Imm(v) if i32::try_from(v).is_ok() => {
-                    let _ = writeln!(self.out, "    movq ${v}, {dst}");
-                }
-                NonReg::Imm(v) => {
-                    let _ = writeln!(self.out, "    movabsq ${v}, {dst}");
-                }
-                NonReg::StaticLbl(lbl) => {
-                    let _ = writeln!(self.out, "    leaq {lbl}(%rip), {dst}");
-                }
-                NonReg::Free(Some(c_off), f_off) => {
-                    let _ = writeln!(self.out, "    movq {c_off}(%rbp), {dst}");
-                    let _ = writeln!(self.out, "    movq {f_off}({dst}), {dst}");
-                }
-                NonReg::Free(None, f_off) => {
-                    let _ = writeln!(self.out, "    movq {f_off}(%r14), {dst}");
-                }
-                NonReg::Global(g) => {
-                    self.emit_load_global(g, dst);
+            }
+            for (dst_idx, src) in fp_non_reg {
+                let dst = XMM_CACHE_REGS[dst_idx];
+                match src {
+                    FpNonReg::Mem(off) => {
+                        let _ = writeln!(self.out, "    movsd {off}(%rbp), {dst}");
+                    }
+                    FpNonReg::Imm(0) => {
+                        let _ = writeln!(self.out, "    xorpd {dst}, {dst}");
+                    }
+                    FpNonReg::Imm(bits) => {
+                        let _ = writeln!(self.out, "    movabsq ${}, %rax", bits as i64);
+                        let _ = writeln!(self.out, "    movq %rax, {dst}");
+                    }
                 }
             }
         }
@@ -14869,7 +15234,8 @@ impl Gen {
     fn in_place_args(
         &self,
         stack_args: &[(&Atom, bool)],
-        reg_raw_args: &[&Atom],
+        reg_gp_raw_args: &[&Atom],
+        reg_fp_raw_args: &[&Atom],
         is_self_loop: bool,
         p: Pos,
     ) -> bool {
@@ -14906,7 +15272,7 @@ impl Gen {
                 Atom::Lit(l) => is_static_slit(l),
             }
         });
-        let raw_ok = reg_raw_args.iter().all(|a| match a {
+        let raw_ok = reg_gp_raw_args.iter().chain(reg_fp_raw_args.iter()).all(|a| match a {
             Atom::Slot(k) if k & RAW != 0 && self.cached(*k).is_none() => !written(p.f.off(*k)),
             _ => true,
         });
@@ -15522,19 +15888,14 @@ impl Gen {
             return true;
         }
         if let Some(dest) = self.raw_dest {
-            let dest_idx = raw_idx(dest);
-            self.xmm_shadow.retain(|&(s, _)| raw_idx(s) != dest_idx);
             if !self.fast_slow_used {
                 element(self);
                 self.evict_slot(dest);
-                let reg = self.fresh_reg(p, &[]);
+                let reg = self.fresh_reg_for(dest, p, &[]);
                 op.emit_load(self, "%rdx", reg);
                 self.fast_raw_reg = Some(reg);
             } else {
-                let reg = CACHE_REGS
-                    .iter()
-                    .copied()
-                    .find(|r| !self.cache.iter().any(|c| c.reg == *r && !same_cache_slot(c.slot, dest)));
+                let reg = self.free_cache_reg_for_except(dest, dest);
                 element(self);
                 if let Some(reg) = reg {
                     op.emit_load(self, "%rdx", reg);
@@ -16247,7 +16608,6 @@ impl Gen {
     fn rt_call(&mut self, name: &str, p: Pos, nargs: usize) {
         let _ = nargs;
         self.emit_top(p);
-        self.xmm_shadow.clear();
         let _ = writeln!(self.out, "    call {name}_rt");
         self.caf_resume();
     }
@@ -16323,13 +16683,14 @@ impl Gen {
                 }
                 SExpr::CallWorker(w, args) => {
                     if let Some(Some(WorkerInfo { label: l, raw: raw_pos, .. })) = g.workers.get(*w as usize) {
-                        let mut reg_raw = 0usize;
+                        let mut gp_raw = 0usize;
+                        let mut fp_raw = 0usize;
                         let mut stack_n = 0u32;
                         for i in 0..args.len() {
-                            if raw_pos.get(i).copied().unwrap_or(false) && reg_raw < MAX_REG_RAW_ARGS {
-                                reg_raw += 1;
-                            } else {
-                                stack_n += 1;
+                            match raw_pos.get(i).copied().unwrap_or(ARG_BOXED) {
+                                ARG_RAW_GP if gp_raw < MAX_REG_RAW_ARGS => gp_raw += 1,
+                                ARG_RAW_FP if fp_raw < MAX_REG_FP_ARGS => fp_raw += 1,
+                                _ => stack_n += 1,
                             }
                         }
                         if l == entry_label && stack_n == self_arity {
@@ -16775,11 +17136,12 @@ fn escape(s: &str) -> String {
 }
 
 fn can_reg_ptr(c: &SClosure) -> bool {
+    let (gp_raw_n, _) = count_reg_raw_args(&c.raw_args);
     !c.uses_closure
         && c.arity >= 1
         && c.raw_args.iter().all(|(a, _)| *a == 0)
         && c.raw_free.is_empty()
-        && c.raw_args.len() + c.arity as usize <= CACHE_REGS.len()
+        && gp_raw_n + c.arity as usize <= CACHE_REGS.len()
         && c.nslots <= 64
 }
 
@@ -16876,7 +17238,7 @@ pub(crate) fn analyze_program_globals(prog: &SProgram) -> ProgramGlobalInfo {
                 let reg_ptrs = can_reg_ptr(c);
                 WorkerInfo {
                     label: wl,
-                    raw: raw.clone(),
+                    raw: worker_arg_kinds(c, raw),
                     ret_raw: c.ret_raw,
                     ret_pair: c.ret_pair,
                     uses_closure: c.uses_closure,
@@ -18100,18 +18462,46 @@ hsc_wb_slow:
     pushq %r10
     pushq %r11
     pushq %r15
-    subq $32, %rsp
-    movdqu %xmm0, (%rsp)
+    subq $256, %rsp
+    movdqu %xmm0, 0(%rsp)
     movdqu %xmm1, 16(%rsp)
+    movdqu %xmm2, 32(%rsp)
+    movdqu %xmm3, 48(%rsp)
+    movdqu %xmm4, 64(%rsp)
+    movdqu %xmm5, 80(%rsp)
+    movdqu %xmm6, 96(%rsp)
+    movdqu %xmm7, 112(%rsp)
+    movdqu %xmm8, 128(%rsp)
+    movdqu %xmm9, 144(%rsp)
+    movdqu %xmm10, 160(%rsp)
+    movdqu %xmm11, 176(%rsp)
+    movdqu %xmm12, 192(%rsp)
+    movdqu %xmm13, 208(%rsp)
+    movdqu %xmm14, 224(%rsp)
+    movdqu %xmm15, 240(%rsp)
     movq %rsp, %r15
     andq $-16, %rsp
     movq %rbx, %rdi
     movq %rax, %rsi
     call hsc_remember
     movq %r15, %rsp
-    movdqu (%rsp), %xmm0
+    movdqu 0(%rsp), %xmm0
     movdqu 16(%rsp), %xmm1
-    addq $32, %rsp
+    movdqu 32(%rsp), %xmm2
+    movdqu 48(%rsp), %xmm3
+    movdqu 64(%rsp), %xmm4
+    movdqu 80(%rsp), %xmm5
+    movdqu 96(%rsp), %xmm6
+    movdqu 112(%rsp), %xmm7
+    movdqu 128(%rsp), %xmm8
+    movdqu 144(%rsp), %xmm9
+    movdqu 160(%rsp), %xmm10
+    movdqu 176(%rsp), %xmm11
+    movdqu 192(%rsp), %xmm12
+    movdqu 208(%rsp), %xmm13
+    movdqu 224(%rsp), %xmm14
+    movdqu 240(%rsp), %xmm15
+    addq $256, %rsp
     popq %r15
     popq %r11
     popq %r10
@@ -19852,11 +20242,12 @@ mod sprint6_codegen_tests {
         };
         let body0 = slice_fn(lbls[0]);
         let body1 = slice_fn(lbls[1]);
-        // Worker uses fused ucomisd + mulsd %xmm0, %xmm0 + addsd + sqrtsd, with zero GC/prim calls.
-        assert!(body0.contains("ucomisd"), "missing fused ucomisd:\n{body0}");
-        assert!(body0.contains("mulsd %xmm0, %xmm0"), "missing same-arg square mulsd:\n{body0}");
+        // Worker uses fused ucomisd + mulsd %xmm2, %xmm2 + addsd + sqrtsd directly in XMM_CACHE_REGS,
+        // with zero GC/prim calls and zero intermediate GP<->XMM moves.
+        assert!(body0.contains("ucomisd %xmm2, %xmm1"), "missing fused ucomisd:\n{body0}");
+        assert!(body0.contains("mulsd %xmm2, %xmm2"), "missing same-arg square mulsd:\n{body0}");
         assert!(body0.contains("addsd"), "missing addsd:\n{body0}");
-        assert!(body0.contains("sqrtsd %xmm0, %xmm0"), "missing sqrtsd:\n{body0}");
+        assert!(body0.contains("sqrtsd %xmm2, %xmm2"), "missing sqrtsd:\n{body0}");
         assert!(!body0.contains("hsc_gc_rt"), "unexpected GC in raw double worker:\n{body0}");
         assert!(!body0.contains("hsc_prim"), "unexpected hsc_prim in raw double worker:\n{body0}");
         // Boxed-to-raw-to-boxed emits DOUBLE cell header tag, not INT.
@@ -21079,7 +21470,7 @@ mod sprint6_codegen_tests {
     }
 
     #[test]
-    fn xmm_shadow_reuses_xmm_registers_across_double_chain_and_cmp() {
+    fn xmm_cache_pool_keeps_double_chain_and_cmp_in_xmm_registers() {
         let rx = RAW | RAW_DOUBLE | 0;
         let ry = RAW | RAW_DOUBLE | 1;
         let rd = RAW | RAW_DOUBLE | 2;
@@ -21124,18 +21515,167 @@ mod sprint6_codegen_tests {
         let start = asm.find("\n.Lg").expect("generated function label");
         let end = asm[start..].find("hsc_code_end:").map(|i| start + i).unwrap_or(asm.len());
         let fn_asm = &asm[start..end];
-        assert!(fn_asm.contains("movapd %xmm0, %xmm2"), "expected shadow spill to %xmm2:\n{fn_asm}");
-        assert!(fn_asm.contains("ucomisd %xmm0, %xmm1"), "expected fused ucomisd using live %xmm0:\n{fn_asm}");
+        assert!(fn_asm.contains("subsd %xmm3, %xmm2"), "expected in-place subsd in XMM_CACHE_REGS:\n{fn_asm}");
+        assert!(fn_asm.contains("mulsd %xmm2, %xmm3"), "expected mulsd in XMM_CACHE_REGS:\n{fn_asm}");
+        assert!(fn_asm.contains("ucomisd %xmm3, %xmm1"), "expected fused ucomisd using live %xmm3:\n{fn_asm}");
         assert!(
-            fn_asm.contains("ja ") && fn_asm.contains("sqrtsd %xmm0, %xmm0"),
+            fn_asm.contains("ja ") && fn_asm.contains("sqrtsd %xmm3, %xmm3"),
             "expected zero-reload sqrtsd after fused ucomisd:\n{fn_asm}"
         );
-        let sqrtsd_pos = fn_asm.find("sqrtsd %xmm0, %xmm0").unwrap();
-        let between_cmp_and_sqrt = &fn_asm[fn_asm.find("ucomisd ").unwrap()..sqrtsd_pos];
+        assert!(fn_asm.contains("addsd %xmm3, %xmm2"), "expected addsd in XMM_CACHE_REGS:\n{fn_asm}");
+        // Only the final `movq %xmm2, %r14` return crosses XMM->GP; no stack spills (`jmp *(%rbp)` is the return).
         assert!(
-            !between_cmp_and_sqrt.contains(", %xmm0"),
-            "sqrtsd should reuse %xmm0 without reloading from GP/stack:\n{between_cmp_and_sqrt}"
+            !fn_asm.contains("(%rbp),") && !fn_asm.contains(", 0(%rbp)") && !fn_asm.contains(", 8(%rbp)"),
+            "expected zero stack spills in double chain:\n{fn_asm}"
         );
+    }
+
+    #[test]
+    fn xmm_pool_worker_keeps_9_args_in_regs_and_breaks_xmm_swap_cycle() {
+        // Tail-recursive worker with 3 Int# + 4 Double# + 2 boxed ptr args (9 total args,
+        // > MAX_REG_RAW_ARGS = 6) that swaps (d0, d1) and (d2, d3) on the self-call.
+        // Verifies: all 9 args stay in registers (CACHE_REGS[0..5] + XMM_CACHE_REGS[0..4]),
+        // `.Lloop` is emitted, and XMM swap cycles break via `%xmm0`.
+        let ri0 = RAW | 0;
+        let ri1 = RAW | 1;
+        let ri2 = RAW | 2;
+        let rd0 = RAW | RAW_DOUBLE | 3;
+        let rd1 = RAW | RAW_DOUBLE | 4;
+        let rd2 = RAW | RAW_DOUBLE | 5;
+        let rd3 = RAW | RAW_DOUBLE | 6;
+        let rcmp = RAW | 7;
+        let rnext = RAW | 8;
+        let rsum = RAW | RAW_DOUBLE | 9;
+        let body = SExpr::Case(
+            Box::new(SExpr::Prim("<#".into(), vec![Atom::Slot(ri0), Atom::Slot(ri1)])),
+            rcmp,
+            vec![SAlt::Default(SExpr::Case(
+                Box::new(SExpr::Atom(Atom::Slot(rcmp))),
+                UNUSED_SLOT,
+                vec![
+                    SAlt::Lit(
+                        Lit::Int(0),
+                        SExpr::Case(
+                            Box::new(SExpr::Prim("+##".into(), vec![Atom::Slot(rd0), Atom::Slot(rd2)])),
+                            rsum,
+                            vec![SAlt::Default(SExpr::Atom(Atom::Slot(rsum)))],
+                        ),
+                    ),
+                    SAlt::Default(SExpr::Case(
+                        Box::new(SExpr::Prim("+#".into(), vec![Atom::Slot(ri0), Atom::Slot(ri2)])),
+                        rnext,
+                        vec![SAlt::Default(SExpr::CallWorker(
+                            0,
+                            vec![
+                                Atom::Slot(rnext),
+                                Atom::Slot(ri1),
+                                Atom::Slot(ri2),
+                                Atom::Slot(rd1),
+                                Atom::Slot(rd0),
+                                Atom::Slot(rd3),
+                                Atom::Slot(rd2),
+                                Atom::Slot(1),
+                                Atom::Slot(2),
+                            ],
+                        ))],
+                    )),
+                ],
+            ))],
+        );
+        let mut worker_c = simple_closure(2, 4, 10, body);
+        worker_c.raw_args = vec![
+            (0, ri0),
+            (0, ri1),
+            (0, ri2),
+            (0, rd0),
+            (0, rd1),
+            (0, rd2),
+            (0, rd3),
+        ];
+        worker_c.ret_raw = true;
+        let raw_mask = vec![true, true, true, true, true, true, true, false, false];
+        let caller = simple_closure(
+            2,
+            4,
+            0,
+            SExpr::CallWorker(
+                0,
+                vec![
+                    Atom::Lit(SLit::Int(0)),
+                    Atom::Lit(SLit::Int(10)),
+                    Atom::Lit(SLit::Int(1)),
+                    Atom::Lit(SLit::Double(1.0)),
+                    Atom::Lit(SLit::Double(2.0)),
+                    Atom::Lit(SLit::Double(3.0)),
+                    Atom::Lit(SLit::Double(4.0)),
+                    Atom::Slot(1),
+                    Atom::Slot(2),
+                ],
+            ),
+        );
+        let prog = make_prog(vec![SGlobal {
+            name: "Test.xmm_loop".into(),
+            closure: caller,
+            worker: Some((worker_c, raw_mask)),
+        }]);
+        let asm = Gen::program(&prog);
+        let w_start = asm.find("\n.Lw").expect("worker label");
+        let w_end = asm[w_start..].find("hsc_code_end:").map(|i| w_start + i).unwrap_or(asm.len());
+        let w_asm = &asm[w_start..w_end];
+        let loop_start = w_asm.find(".Lloop").expect("9-arg FP+GP worker must keep tight .Lloop");
+        let loop_hot = w_asm[loop_start..].split("\n.Lyield").next().unwrap_or(&w_asm[loop_start..]);
+        assert!(
+            loop_hot.contains("movapd %xmm2, %xmm0") || loop_hot.contains("movapd %xmm3, %xmm0"),
+            "expected XMM swap cycle broken via %xmm0:\n{loop_hot}"
+        );
+        assert!(
+            !loop_hot.contains("(%rbp),") && !loop_hot.contains(", 0(%rbp)") && !loop_hot.contains(", 8(%rbp)"),
+            "all 9 FP+GP+ptr args should stay in registers with zero stack spills in loop:\n{loop_hot}"
+        );
+    }
+
+    #[test]
+    fn xmm_pool_fused_double_array_read_write_zero_gp_crossings() {
+        // readDoubleArray# arr i s0 -> (# s1, x #); y = x +## x; writeDoubleArray# arr i y s1 -> s2
+        let ri = RAW | 0;
+        let rx = RAW | RAW_DOUBLE | 1;
+        let ry = RAW | RAW_DOUBLE | 2;
+        let body = SExpr::Case(
+            Box::new(SExpr::Prim(
+                "readDoubleArray#".into(),
+                vec![Atom::Slot(1), Atom::Slot(ri), Atom::Slot(2)],
+            )),
+            UNUSED_SLOT,
+            vec![SAlt::Con(
+                "Builtin.(,)".into(),
+                vec![3, rx],
+                SExpr::Case(
+                    Box::new(SExpr::Prim("+##".into(), vec![Atom::Slot(rx), Atom::Slot(rx)])),
+                    ry,
+                    vec![SAlt::Default(SExpr::Case(
+                        Box::new(SExpr::Prim(
+                            "writeDoubleArray#".into(),
+                            vec![Atom::Slot(1), Atom::Slot(ri), Atom::Slot(ry), Atom::Slot(3)],
+                        )),
+                        4,
+                        vec![SAlt::Default(SExpr::Atom(Atom::Slot(4)))],
+                    ))],
+                ),
+            )],
+        );
+        let mut c = simple_closure(2, 6, 3, body);
+        c.raw_args = vec![(0, ri)];
+        let prog = make_prog(vec![SGlobal { name: "Test.darr".into(), closure: c, worker: None }]);
+        let asm = Gen::program(&prog);
+        let start = asm.find("\n.Lg").expect("function label");
+        let end = asm[start..].find("hsc_code_end:").map(|i| start + i).unwrap_or(asm.len());
+        let fn_asm = &asm[start..end];
+        let hot = fn_asm.split("\n.Lslow").next().unwrap_or(fn_asm);
+        assert!(hot.contains("movsd 7(") && hot.contains(", %xmm2"), "expected direct movsd load into %xmm2:\n{hot}");
+        assert!(hot.contains("addsd %xmm2, %xmm2"), "expected in-place addsd %xmm2, %xmm2:\n{hot}");
+        assert!(hot.contains("movsd %xmm2, 7("), "expected direct movsd store from %xmm2:\n{hot}");
+        assert!(!hot.contains("movq %xmm"), "unexpected XMM->GP crossing on hot path:\n{hot}");
+        assert!(!hot.contains(", %xmm0"), "unexpected GP->XMM crossing on hot path:\n{hot}");
     }
 
     #[test]
