@@ -2427,14 +2427,6 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
         };
         let mut t0 = std::time::Instant::now();
         if prog { eprintln!("optimise start: {} binds, opt_level={}", binds.len(), crate::core::opt_level()); }
-        crate::core::opt::inline_prim_wrappers(&mut binds);
-        step("inline_prim_wrappers", &mut t0);
-        crate::core::opt::base_sized_prims(&mut binds);
-        step("base_sized_prims", &mut t0);
-        crate::core::opt::specialise_literals(&mut binds);
-        step("specialise_literals", &mut t0);
-        crate::core::opt::resolve_known_methods(&mut binds);
-        step("resolve_known_methods", &mut t0);
         let entry_hsc = format!("{}.$hscEntry", d.entry_module);
         let entry_fn = format!("{}.{}", d.entry_module, d.entry_name);
         let has_entry = binds.iter().any(|b| {
@@ -2472,10 +2464,44 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
             };
             step("prune_reachable", &mut t0);
         }
+        crate::core::opt::inline_prim_wrappers(&mut binds);
+        step("inline_prim_wrappers", &mut t0);
+        crate::core::opt::base_sized_prims(&mut binds);
+        step("base_sized_prims", &mut t0);
+        crate::core::opt::specialise_literals(&mut binds);
+        step("specialise_literals", &mut t0);
+        crate::core::opt::resolve_known_methods(&mut binds);
+        step("resolve_known_methods", &mut t0);
         if crate::core::opt_level() > 0 {
             let _t_simp = timing::scope("opt: simplify");
-            crate::core::simplify::set_function_valued(function_valued(&d.checker.env));
-            crate::core::simplify::simplify_whole_program(&mut binds);
+            let fv = function_valued(&d.checker.env);
+            if crate::cache::core_opt_dir().is_some() {
+                let home = home_binding_filter(&d.sources);
+                let (own, packages): (Vec<_>, Vec<_>) = binds.into_iter().partition(|b| home(&b.name));
+                if packages.len() >= 256 && !own.is_empty() {
+                    let mut pkg_fv: Vec<String> = packages
+                        .iter()
+                        .filter(|b| fv.contains(&b.name))
+                        .map(|b| b.name.clone())
+                        .collect();
+                    pkg_fv.sort_unstable();
+                    let pkg_fv_refs: Vec<&str> = pkg_fv.iter().map(String::as_str).collect();
+                    crate::core::simplify::set_function_valued(fv);
+                    binds = crate::core::simplify::simplify_whole_program_with_packages(
+                        packages,
+                        own,
+                        &pkg_fv_refs,
+                    );
+                } else {
+                    crate::core::simplify::set_function_valued(fv);
+                    binds = packages;
+                    binds.extend(own);
+                    crate::core::simplify::simplify_whole_program(&mut binds);
+                }
+            } else {
+                crate::core::simplify::set_function_valued(fv);
+                crate::core::simplify::simplify_whole_program(&mut binds);
+            }
             step("simplify_whole_program", &mut t0);
         } else {
             // -O0 is GHC's: the program's own modules are compiled as written, and the packages
@@ -2487,7 +2513,23 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
             let (mut own, mut packages): (Vec<_>, Vec<_>) = binds.into_iter().partition(|b| home(&b.name));
             {
                 let _t_simp = timing::scope("opt: simplify");
-                crate::core::simplify::simplify(&mut packages);
+                if let Some(cache_dir) = crate::cache::core_opt_dir() {
+                    let key = crate::cache::core_opt_key("O0-pkgs", &packages, &[]);
+                    if let Some((cached, next_fresh)) = crate::cache::load_core_opt(&cache_dir, &key) {
+                        crate::core::simplify::advance_fresh(next_fresh);
+                        packages = cached;
+                    } else {
+                        crate::core::simplify::simplify(&mut packages);
+                        crate::cache::save_core_opt(
+                            &cache_dir,
+                            &key,
+                            &packages,
+                            crate::core::simplify::fresh_counter(),
+                        );
+                    }
+                } else {
+                    crate::core::simplify::simplify(&mut packages);
+                }
             }
             step("simplify_packages", &mut t0);
             packages.append(&mut own);
@@ -2508,6 +2550,9 @@ pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Resul
 fn home_binding_filter(sources: &[(String, PathBuf, bool)]) -> impl Fn(&str) -> bool {
     let modules: HashMap<String, bool> = sources.iter().map(|(m, _, home)| (m.clone(), *home)).collect();
     move |name: &str| {
+        if name == "hsc$main" || name == crate::core::MAIN_ENTRY || name == CBITS_BIND {
+            return true;
+        }
         let mut end = name.len();
         while let Some(dot) = name[..end].rfind('.') {
             if let Some(&home) = modules.get(&name[..dot]) {
@@ -3053,61 +3098,80 @@ pub fn run_payload_bytes(payload: Vec<u8>) -> i32 {
 /// Compiles the C sources of a program's packages into objects in `dir` (`-fPIC`, for a shared
 /// library too). Answers the object files.
 pub fn compile_c_sources(sources: &[(PathBuf, Vec<String>)], dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let c_opt = if crate::core::opt_level() == 0 { "-O0" } else { "-O2" };
+    let include_flag = format!("-I{}", default_lib_dir().join("include").display());
+    let results: Vec<Result<Vec<PathBuf>, String>> =
+        crate::pool::par_map_chunks(sources, 1, 2, |base_idx, chunk| {
+            let mut local = Vec::new();
+            for (offset, (src, flags)) in chunk.iter().enumerate() {
+                let i = base_idx + offset;
+                // A C library or linker option (`-lm`, `-L...`, `-Wl,...`) or compiled object is passed on as it is.
+                if src.to_string_lossy().starts_with('-') || src.extension().is_some_and(|e| e == "o") {
+                    local.push(src.clone());
+                    continue;
+                }
+                // A library archive: its objects, all of them (the program finds its C functions by name).
+                if src.extension().is_some_and(|e| e == "a") {
+                    let sub = dir.join(format!("a{i}"));
+                    std::fs::create_dir_all(&sub).map_err(|e| format!("{}: {e}", sub.display()))?;
+                    let abs = std::fs::canonicalize(src).map_err(|e| format!("{}: {e}", src.display()))?;
+                    let st = std::process::Command::new("ar")
+                        .arg("x")
+                        .arg(&abs)
+                        .current_dir(&sub)
+                        .status()
+                        .map_err(|e| format!("ar: {e}"))?;
+                    if !st.success() {
+                        return Err(format!("ar failed on {}", src.display()));
+                    }
+                    let mut objs: Vec<PathBuf> = std::fs::read_dir(&sub)
+                        .map_err(|e| e.to_string())?
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| p.extension().is_some_and(|e| e == "o"))
+                        .collect();
+                    objs.sort();
+                    local.extend(objs);
+                    continue;
+                }
+                let obj = dir.join(format!(
+                    "c{i}-{}.o",
+                    src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                ));
+                let mut args: Vec<String> = vec!["-c".into(), c_opt.into(), "-fPIC".into(), "-w".into()];
+                args.push(include_flag.clone());
+                for f in flags {
+                    args.push(f.strip_prefix("-cc-option=").unwrap_or(f).to_string());
+                }
+                // The packages' C sources are the same from one link to the next: their objects are
+                // cached (see `c_object_cache`).
+                let cache = c_object_cache::Cache::new(src, &args);
+                if let Some(cache) = &cache {
+                    if cache.fetch(&obj) {
+                        local.push(obj);
+                        continue;
+                    }
+                }
+                let deps = dir.join(format!("c{i}.d"));
+                let mut cmd = std::process::Command::new("gcc");
+                // The options as before: the source and output after the first four, then the rest.
+                cmd.args(&args[..4]).arg(src).arg("-o").arg(&obj).args(&args[4..]);
+                if cache.is_some() {
+                    cmd.arg("-MD").arg("-MF").arg(&deps);
+                }
+                let st = cmd.status().map_err(|e| format!("gcc: {e}"))?;
+                if !st.success() {
+                    return Err(format!("gcc failed on {}", src.display()));
+                }
+                if let Some(cache) = &cache {
+                    cache.store(&obj, &deps);
+                }
+                local.push(obj);
+            }
+            Ok(local)
+        });
     let mut out = Vec::new();
-    for (i, (src, flags)) in sources.iter().enumerate() {
-        // A C library or linker option (`-lm`, `-L...`, `-Wl,...`) or compiled object is passed on as it is.
-        if src.to_string_lossy().starts_with('-') || src.extension().is_some_and(|e| e == "o") {
-            out.push(src.clone());
-            continue;
-        }
-        // A library archive: its objects, all of them (the program finds its C functions by name).
-        if src.extension().is_some_and(|e| e == "a") {
-            let sub = dir.join(format!("a{i}"));
-            std::fs::create_dir_all(&sub).map_err(|e| format!("{}: {e}", sub.display()))?;
-            let abs = std::fs::canonicalize(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            let st = std::process::Command::new("ar").arg("x").arg(&abs).current_dir(&sub).status().map_err(|e| format!("ar: {e}"))?;
-            if !st.success() {
-                return Err(format!("ar failed on {}", src.display()));
-            }
-            let mut objs: Vec<PathBuf> = std::fs::read_dir(&sub)
-                .map_err(|e| e.to_string())?
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|e| e == "o"))
-                .collect();
-            objs.sort();
-            out.extend(objs);
-            continue;
-        }
-        let obj = dir.join(format!("c{i}-{}.o", src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()));
-        let mut args: Vec<String> = vec!["-c".into(), "-O2".into(), "-fPIC".into(), "-w".into()];
-        args.push(format!("-I{}", default_lib_dir().join("include").display()));
-        for f in flags {
-            args.push(f.strip_prefix("-cc-option=").unwrap_or(f).to_string());
-        }
-        // The packages' C sources are the same from one link to the next: their objects are
-        // cached (see `c_object_cache`).
-        let cache = c_object_cache::Cache::new(src, &args);
-        if let Some(cache) = &cache {
-            if cache.fetch(&obj) {
-                out.push(obj);
-                continue;
-            }
-        }
-        let deps = dir.join(format!("c{i}.d"));
-        let mut cmd = std::process::Command::new("gcc");
-        // The options as before: the source and output after the first four, then the rest.
-        cmd.args(&args[..4]).arg(src).arg("-o").arg(&obj).args(&args[4..]);
-        if cache.is_some() {
-            cmd.arg("-MD").arg("-MF").arg(&deps);
-        }
-        let st = cmd.status().map_err(|e| format!("gcc: {e}"))?;
-        if !st.success() {
-            return Err(format!("gcc failed on {}", src.display()));
-        }
-        if let Some(cache) = &cache {
-            cache.store(&obj, &deps);
-        }
-        out.push(obj);
+    for res in results {
+        out.extend(res?);
     }
     Ok(out)
 }
@@ -3229,10 +3293,12 @@ mod c_object_cache {
                 let Some(hash) = hash_file(&path) else { return };
                 record.push_str(&format!("{hash}\t{}\n", path.display()));
             }
+            static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let pid = std::process::id();
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let cached = self.dir.join(format!("{object}.o"));
-            let tmp_obj = self.dir.join(format!("{object}.o.tmp{pid}"));
-            let tmp_rec = self.record.with_extension(format!("deps.tmp{pid}"));
+            let tmp_obj = self.dir.join(format!("{object}.o.tmp{pid}.{seq}"));
+            let tmp_rec = self.record.with_extension(format!("deps.tmp{pid}.{seq}"));
             // The object goes in first, so that a record always finds its object.
             if (cached.is_file() || (std::fs::copy(obj, &tmp_obj).is_ok() && std::fs::rename(&tmp_obj, &cached).is_ok()))
                 && std::fs::write(&tmp_rec, record).is_ok()
@@ -3731,7 +3797,11 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     timing::add("stg lower", t_stg);
     let monolithic = std::env::var_os("HSC_ALLOC_SITES").is_some()
         || std::env::var_os("HSC_NO_PER_UNIT").is_some()
-        || prog.index.len() != prog.globals.len();
+        || prog.index.len() != prog.globals.len()
+        || (!debug
+            && crate::native::objcache::native_cache_dir().is_none()
+            && crate::pool::max_threads() <= 1
+            && prog.globals.len() <= 20_000);
     let run = |args: &[&str]| -> Result<(), String> {
         let st = std::process::Command::new("gcc").args(args).status().map_err(|e| format!("gcc: {e}"))?;
         if st.success() { Ok(()) } else { Err(format!("gcc {} failed", args.join(" "))) }
@@ -3792,7 +3862,14 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
             timing::add("link: C sources", t_c);
             let c_objs: Vec<String> = c_objs.iter().map(|p| p.display().to_string()).collect();
             let obj_strs: Vec<String> = objs.iter().map(|p| p.display().to_string()).collect();
-            let r = runtime.display().to_string();
+            let runtime_link = cached_rts_archive(&runtime, debug).unwrap_or_else(|| runtime.clone());
+            let r = runtime_link.display().to_string();
+            let runtime_basename = runtime_link
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("libhsc.a")
+                .to_string();
+            let exclude_rts_flag = format!("-Wl,--exclude-libs,{runtime_basename}");
             let mut rsp_arg: Option<String> = None;
             let mut args: Vec<&str> = Vec::new();
             if obj_strs.len() > 64 {
@@ -3881,7 +3958,7 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             args.push("-no-pie");
             if use_rdynamic {
-                args.extend_from_slice(&["-rdynamic", "-Wl,--exclude-libs,libhsc.a"]);
+                args.extend_from_slice(&["-rdynamic", exclude_rts_flag.as_str()]);
             } else if let Some(ref flag) = dyn_list_flag {
                 args.push(flag.as_str());
             }
@@ -3921,6 +3998,93 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
         let _ = std::fs::remove_dir_all(&dir);
     }
     result
+}
+
+/// Pre-links the 23 runtime entry points out of `libhsc.a` with GNU `ld -r --gc-sections -S`
+/// and wraps the resulting stripped object in a single-member cached archive (`librts-<key>.a`).
+/// This drops the compiler frontend/optimizer/codegen (~150 MB of sections + DWARF) once per
+/// compiler build so every subsequent native link reads ~12 MB instead of ~161 MB.
+/// Returns `None` (falling back safely to `libhsc.a`) if `debug` or `HSC_NO_RTS_CACHE` is set
+/// or if `ld`/`ar` fail.
+#[cfg(target_os = "linux")]
+fn cached_rts_archive(runtime: &Path, debug: bool) -> Option<PathBuf> {
+    if debug || std::env::var_os("HSC_NO_RTS_CACHE").is_some() {
+        return None;
+    }
+    const RTS_EXPORT_SYMS: &[&str] = &[
+        "hsc_fexport_call",
+        "hsc_preempt",
+        "hsc_blackhole",
+        "hsc_mask_restore",
+        "hsc_take_mvar",
+        "hsc_put_mvar",
+        "hsc_native_main",
+        "hsc_remember",
+        "hsc_gc",
+        "hsc_yield",
+        "hsc_prim",
+        "hsc_apply_slow",
+        "hsc_unwind",
+        "hsc_fail",
+        "hsc_lit_matches",
+        "hsc_nontermination",
+        "hsc_mk_literal",
+        "hsc_con_switch_init",
+        "hsc_caf_poisoned",
+        "hsc_coro_swap",
+        "hsc_coro_start",
+        "hsc_clean_ret",
+        "hsc_call_on_stack",
+    ];
+    let md = std::fs::metadata(runtime).ok()?;
+    let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let key = md5_hex(format!("rts-v1:{}:{}:{}", runtime.display(), md.len(), mtime).as_bytes());
+    let cache_dir = crate::cache::sub_dir("rts")?;
+    let archive_path = cache_dir.join(format!("librts-{key}.a"));
+    if archive_path.is_file() {
+        return Some(archive_path);
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = cache_dir.join(format!(".tmp-rts-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).ok()?;
+    let rts_o = tmp_dir.join("rts.o");
+    let rts_a = tmp_dir.join(format!("librts-{key}.a"));
+    let mut ld_cmd = std::process::Command::new("ld");
+    ld_cmd
+        .args(["-r", "--gc-sections", "-S"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    for sym in RTS_EXPORT_SYMS {
+        ld_cmd.arg("-u").arg(sym);
+    }
+    ld_cmd.arg(runtime).arg("-o").arg(&rts_o);
+    let built = ld_cmd
+        .status()
+        .ok()
+        .is_some_and(|st| st.success())
+        && std::process::Command::new("ar")
+            .args(["crs"])
+            .arg(&rts_a)
+            .arg(&rts_o)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()
+            .is_some_and(|st| st.success());
+    let res = if built {
+        let _ = std::fs::rename(&rts_a, &archive_path);
+        archive_path.is_file().then_some(archive_path)
+    } else {
+        None
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    res
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cached_rts_archive(_runtime: &Path, _debug: bool) -> Option<PathBuf> {
+    None
 }
 
 /// Probes once for a fast GNU-compatible linker (`mold`, `lld`, or `gold`) on Linux so native

@@ -289,6 +289,7 @@ impl Checker {
         self.deferred_eqs.clear();
         self.closed_locals.clear();
         self.dict_counter = 0;
+        self.counter = crate::core::module_name_base(&m.name, self.boot) + (1 << 23);
         self.numeric_defaults = None;
         self.warnings.clear();
         let decls = &m.decls;

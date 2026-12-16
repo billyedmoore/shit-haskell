@@ -6,20 +6,6 @@ use crate::fx::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::{Alt, Core, Lit, TopBind};
 
-fn opt_threads(work_len: usize) -> usize {
-    if work_len < 64 {
-        return 1;
-    }
-    if let Ok(v) = std::env::var("HSC_SIMPLIFY_THREADS") {
-        if let Ok(n) = v.parse::<usize>() {
-            return n.clamp(1, 16);
-        }
-    }
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8)
-}
-
 /// Replaces overloaded literals whose `Num`/`Fractional` dictionary is statically one of
 /// the built-in instances with direct literals. The dictionary's evidence variable is
 /// bound to the instance's global dictionary name, so the binding is found by name.
@@ -30,33 +16,12 @@ pub fn specialise_literals(binds: &mut [TopBind]) {
             global_aliases.insert(b.name.clone(), g.clone());
         }
     }
-    let nthreads = opt_threads(binds.len());
-    if nthreads <= 1 {
+    crate::pool::par_for_each_chunk_mut(binds, 64, 64, |_, chunk| {
         let mut local_aliases: HashMap<String, Option<String>> = HashMap::default();
-        for b in binds.iter_mut() {
+        for b in chunk {
             rewrite(&mut b.body, &global_aliases, &mut local_aliases);
         }
-    } else {
-        let chunks = std::sync::Mutex::new(binds.chunks_mut(64));
-        std::thread::scope(|scope| {
-            for worker in 0..nthreads {
-                std::thread::Builder::new()
-                    .name(format!("hsc-spec-lit-{worker}"))
-                    .stack_size(256 << 20)
-                    .spawn_scoped(scope, || {
-                        let mut local_aliases: HashMap<String, Option<String>> = HashMap::default();
-                        loop {
-                            let next = chunks.lock().unwrap().next();
-                            let Some(chunk) = next else { break };
-                            for b in chunk {
-                                rewrite(&mut b.body, &global_aliases, &mut local_aliases);
-                            }
-                        }
-                    })
-                    .expect("spawn hsc-spec-lit worker");
-            }
-        });
-    }
+    });
 }
 
 fn dict_class(
@@ -306,39 +271,18 @@ pub fn resolve_known_methods(binds: &mut [TopBind]) {
     if selectors.is_empty() || dicts.is_empty() {
         return;
     }
-    let nthreads = opt_threads(binds.len());
-    if nthreads <= 1 {
+    crate::pool::par_for_each_chunk_mut(binds, 64, 64, |_, chunk| {
         let mut local_aliases: HashMap<String, Option<String>> = HashMap::default();
-        for b in binds.iter_mut() {
-            rewrite_selection(&mut b.body, &selectors, &dicts, &global_aliases, &mut local_aliases);
+        for b in chunk {
+            rewrite_selection(
+                &mut b.body,
+                &selectors,
+                &dicts,
+                &global_aliases,
+                &mut local_aliases,
+            );
         }
-    } else {
-        let chunks = std::sync::Mutex::new(binds.chunks_mut(64));
-        std::thread::scope(|scope| {
-            for worker in 0..nthreads {
-                std::thread::Builder::new()
-                    .name(format!("hsc-resolve-meth-{worker}"))
-                    .stack_size(256 << 20)
-                    .spawn_scoped(scope, || {
-                        let mut local_aliases: HashMap<String, Option<String>> = HashMap::default();
-                        loop {
-                            let next = chunks.lock().unwrap().next();
-                            let Some(chunk) = next else { break };
-                            for b in chunk {
-                                rewrite_selection(
-                                    &mut b.body,
-                                    &selectors,
-                                    &dicts,
-                                    &global_aliases,
-                                    &mut local_aliases,
-                                );
-                            }
-                        }
-                    })
-                    .expect("spawn hsc-resolve-meth worker");
-            }
-        });
-    }
+    });
 }
 
 fn selector_index(c: &Core) -> Option<(String, usize)> {
@@ -999,10 +943,13 @@ pub fn base_sized_prims(binds: &mut [TopBind]) {
             _ => {}
         }
     }
-    let mut fresh = 0usize;
-    for b in binds.iter_mut() {
-        go(&mut b.body, &mut fresh);
-    }
+    const FRESH_STRIDE: usize = 1 << 16;
+    crate::pool::par_for_each_chunk_mut(binds, 64, 64, |base_idx, chunk| {
+        for (offset, b) in chunk.iter_mut().enumerate() {
+            let mut fresh = (base_idx + offset) * FRESH_STRIDE;
+            go(&mut b.body, &mut fresh);
+        }
+    });
 }
 
 /// A foreign primitive is a global `\p1 .. pn -> Prim(name, [p1 .. pn])`. A saturated call
@@ -1029,9 +976,11 @@ pub fn inline_prim_wrappers(binds: &mut [TopBind]) {
     if wrappers.is_empty() {
         return;
     }
-    for b in binds.iter_mut() {
-        inline_calls(&mut b.body, &wrappers);
-    }
+    crate::pool::par_for_each_chunk_mut(binds, 64, 64, |_, chunk| {
+        for b in chunk {
+            inline_calls(&mut b.body, &wrappers);
+        }
+    });
 }
 
 fn inline_calls(c: &mut Core, wrappers: &HashMap<String, (usize, String)>) {
@@ -1097,46 +1046,19 @@ pub(crate) fn elim_redundant_int_checks(binds: &mut [TopBind]) -> HashSet<String
         opt_expr(&mut bind.body, &mut env, &mut changed);
         changed
     };
-    let nthreads = opt_threads(binds.len());
-    if nthreads <= 1 {
-        let mut changed_binds = HashSet::default();
-        for bind in binds.iter_mut() {
+    let per_chunk = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |_, chunk| {
+        let mut local = Vec::new();
+        for bind in chunk {
             if run_bind(bind) {
-                changed_binds.insert(bind.name.clone());
+                local.push(bind.name.clone());
             }
         }
-        return changed_binds;
-    }
-    let chunks = std::sync::Mutex::new(binds.chunks_mut(32));
-    let mut changed_binds = HashSet::default();
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(nthreads);
-        for worker in 0..nthreads {
-            let chunks = &chunks;
-            handles.push(
-                std::thread::Builder::new()
-                    .name(format!("hsc-int-opt-{worker}"))
-                    .stack_size(256 << 20)
-                    .spawn_scoped(scope, move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let next = chunks.lock().unwrap().next();
-                            let Some(chunk) = next else { break };
-                            for bind in chunk {
-                                if run_bind(bind) {
-                                    local.push(bind.name.clone());
-                                }
-                            }
-                        }
-                        local
-                    })
-                    .expect("spawn hsc-int-opt worker"),
-            );
-        }
-        for h in handles {
-            changed_binds.extend(h.join().expect("hsc-int-opt worker panicked"));
-        }
+        local
     });
+    let mut changed_binds = HashSet::default();
+    for v in per_chunk {
+        changed_binds.extend(v);
+    }
     changed_binds
 }
 

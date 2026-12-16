@@ -236,6 +236,16 @@ fn is_strict_prim(p: &str) -> bool {
 /// The fresh-name counter, kept across passes so that names made in one are not made again.
 static FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Returns the current global fresh-name counter value.
+pub fn fresh_counter() -> u64 {
+    FRESH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ensures the global fresh-name counter is at least `min` (e.g. after loading cached Core).
+pub fn advance_fresh(min: u64) {
+    FRESH.fetch_max(min, std::sync::atomic::Ordering::Relaxed);
+}
+
 const TRUE: &str = "GHC.Types.True";
 const FALSE: &str = "GHC.Types.False";
 
@@ -369,6 +379,193 @@ pub fn simplify_whole_program(binds: &mut Vec<TopBind>) {
     simplify_with_mode(binds, true);
 }
 
+/// Whole-program simplification with a split between package bindings (`packages`, which do not
+/// reference `own`) and program-owned bindings (`own`).
+///
+/// The pre-`dict_spec` stages (`float_*`, `pass2`, `pass1`, `post_pass1_dicts`) on `packages`
+/// depend only on `packages` and are cached on disk under `core-opt/` so warm `-O1`/`-O2` builds
+/// skip re-simplifying all `base`/package bindings on phases 2 and 1, while running the exact same
+/// whole-program `dict_spec`, `pass0`, specialization, eta, strictness, and CorePrep stages on
+/// the combined program.
+pub fn simplify_whole_program_with_packages(
+    mut packages: Vec<TopBind>,
+    own: Vec<TopBind>,
+    pkg_extra_keys: &[&str],
+) -> Vec<TopBind> {
+    let Some(cache_dir) = crate::cache::core_opt_dir() else {
+        packages.extend(own);
+        simplify_whole_program(&mut packages);
+        return packages;
+    };
+    if packages.len() < 256 || own.is_empty() {
+        packages.extend(own);
+        simplify_whole_program(&mut packages);
+        return packages;
+    }
+    let pkg_names: HashSet<&str> = packages.iter().map(|b| b.name.as_str()).collect();
+    let own_affects_pkg_rules = own.iter().any(|b| match inline_marker_parts(&b.name) {
+        Some((target, _, _)) => pkg_names.contains(target),
+        None => is_rule_binding(&b.name),
+    });
+    drop(pkg_names);
+    if own_affects_pkg_rules {
+        packages.extend(own);
+        simplify_whole_program(&mut packages);
+        return packages;
+    }
+
+    let prog = std::env::var_os("HSC_PROGRESS").is_some();
+    let mut t0 = std::time::Instant::now();
+    let step = |label: &str, binds: &[TopBind], t0: &mut std::time::Instant| {
+        if prog {
+            eprintln!("  simplify {label}: {:.3}s ({} binds)", t0.elapsed().as_secs_f64(), binds.len());
+            *t0 = std::time::Instant::now();
+        }
+    };
+
+    // Infer strict constructors and mutually recursive function groups from untouched input
+    // bindings before swapping `packages` with the cached post-phase-1 snapshot.
+    let pkg_strict_cons = collect_strict_cons(&packages);
+    let mut strict_cons = pkg_strict_cons.clone();
+    strict_cons.extend(collect_strict_cons(&own));
+    if let Ok(mut guard) = LAST_STRICT_CONS.lock() {
+        *guard = Some(strict_cons.clone());
+    }
+    let dict_spec = std::env::var_os("HSC_NO_DICT_SPEC").is_none();
+    let mut groups = if dict_spec { function_groups(&packages) } else { DictGroups::default() };
+    if dict_spec {
+        let own_groups = function_groups(&own);
+        groups.carriers.extend(own_groups.carriers);
+        groups.members.extend(own_groups.members);
+    }
+
+    let enabled = std::env::var_os("HSC_NO_RULES").is_none();
+    let pragmas = std::env::var_os("HSC_NO_INLINE_PRAGMAS").is_none();
+    let key = crate::cache::core_opt_key("wp-p1", &packages, pkg_extra_keys);
+    let cached_pkgs = if let Some((cached_pkgs, next_fresh)) = crate::cache::load_core_opt(&cache_dir, &key) {
+        advance_fresh(next_fresh);
+        step("pkg_wp_p1_cache_hit", &cached_pkgs, &mut t0);
+        cached_pkgs
+    } else {
+        // Simplify a clone of `packages` FIRST so `FRESH` advances to the exact same `next_fresh`
+        // before `own_pass2` as on a cache hit, guaranteeing 100% identical fresh names and
+        // `native-cache` keys between the populating build and the very first warm rebuild.
+        let mut pkg_work = packages.clone();
+        let mut pkg_budget = usize::MAX;
+        if std::env::var_os("HSC_NO_FLOAT").is_none() {
+            let n = float_closed_constants(&mut pkg_work);
+            if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
+                eprintln!("float: {n} constants floated (packages)");
+            }
+        }
+        float_closed_dicts(&mut pkg_work, 0, &mut pkg_budget);
+        tie_dict_builder_knots(&mut pkg_work);
+        expand_closed_dict_apps(&mut pkg_work, 0);
+        float_con_fields(&mut pkg_work, 0, &mut pkg_budget);
+        let mut pkg_rules = if enabled {
+            Rules::new(extract_rules(&pkg_work))
+        } else {
+            Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() }
+        };
+        if pragmas {
+            pkg_rules.inlines = extract_inlines(&pkg_work);
+        }
+        // Keep `single_use_globals = false` in the cached package prefix because `own` bindings
+        // may also reference a package global that appears only once within `packages`.
+        pass_full(&mut pkg_work, 2, &pkg_rules, &pkg_strict_cons, false);
+        pass_full(&mut pkg_work, 1, &pkg_rules, &pkg_strict_cons, false);
+        float_closed_dicts(&mut pkg_work, 1, &mut pkg_budget);
+        tie_dict_builder_knots(&mut pkg_work);
+        expand_closed_dict_apps(&mut pkg_work, 0);
+        float_con_fields(&mut pkg_work, 1, &mut pkg_budget);
+        crate::cache::save_core_opt(&cache_dir, &key, &pkg_work, fresh_counter());
+        step("pkg_wp_p1_cache_miss", &pkg_work, &mut t0);
+        pkg_work
+    };
+
+    // Run `own` pre-pass2 dictionary/constant floating and phase-2 simplification against the
+    // untouched pre-pass2 package bindings, so small pre-pass2 package wrappers and dict builders
+    // (which expand dramatically during `packages` pass2/pass1) still inline into `own` just as
+    // in uncached whole-program simplification.
+    let own_start_pre = packages.len();
+    packages.extend(own);
+    let mut float_budget = usize::MAX;
+    if std::env::var_os("HSC_NO_FLOAT").is_none() {
+        let n = float_closed_constants_from(&mut packages, own_start_pre);
+        if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
+            eprintln!("float: {n} constants floated (own)");
+        }
+    }
+    float_closed_dicts_from(&mut packages, 0, &mut float_budget, own_start_pre);
+    tie_dict_builder_knots(&mut packages[own_start_pre..]);
+    expand_closed_dict_apps_only_from(&mut packages, own_start_pre);
+    float_con_fields_from(&mut packages, 0, &mut float_budget, own_start_pre);
+
+    let mut pre_rules = if enabled {
+        Rules::new(extract_rules(&packages))
+    } else {
+        Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() }
+    };
+    if pragmas {
+        pre_rules.inlines = extract_inlines(&packages);
+    }
+    let own_set_pre: HashSet<String> = packages[own_start_pre..]
+        .iter()
+        .filter(|b| !is_rule_binding(&b.name))
+        .map(|b| b.name.clone())
+        .collect();
+    pass(&mut packages, 2, &pre_rules, &strict_cons, Some(&own_set_pre));
+    step("own_pass2", &packages, &mut t0);
+    let own_after_p2 = packages.split_off(own_start_pre);
+    drop(packages);
+
+    let mut binds = cached_pkgs;
+    let own_start = binds.len();
+    binds.extend(own_after_p2);
+
+    let mut rules = if enabled {
+        Rules::new(extract_rules(&binds))
+    } else {
+        Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() }
+    };
+    if pragmas {
+        rules.inlines = extract_inlines(&binds);
+    }
+
+    let own_set: HashSet<String> = binds[own_start..]
+        .iter()
+        .filter(|b| !is_rule_binding(&b.name))
+        .map(|b| b.name.clone())
+        .collect();
+    pass(&mut binds, 1, &rules, &strict_cons, Some(&own_set));
+    step("own_pass1", &binds, &mut t0);
+
+    float_closed_dicts_from(&mut binds, 1, &mut float_budget, own_start);
+    tie_dict_builder_knots(&mut binds[own_start..]);
+    expand_closed_dict_apps_only_from(&mut binds, own_start);
+    float_con_fields_from(&mut binds, 1, &mut float_budget, own_start);
+    step("own_post_pass1_dicts", &binds, &mut t0);
+    if pragmas {
+        rules.inlines = extract_inlines(&binds);
+    }
+
+    let mut rec_graph = RecGraph::new();
+    simplify_after_pass1(
+        &mut binds,
+        &mut rules,
+        &strict_cons,
+        &groups,
+        &mut float_budget,
+        true,
+        pragmas,
+        dict_spec,
+        prog,
+        &mut t0,
+        &mut rec_graph,
+    );
+    binds
+}
+
 fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     let prog = std::env::var_os("HSC_PROGRESS").is_some();
     let mut t0 = std::time::Instant::now();
@@ -426,6 +623,42 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     if pragmas {
         rules.inlines = extract_inlines(binds);
     }
+    let mut rec_graph = RecGraph::new();
+    simplify_after_pass1(
+        binds,
+        &mut rules,
+        &strict_cons,
+        &groups,
+        &mut float_budget,
+        whole_program,
+        pragmas,
+        dict_spec,
+        prog,
+        &mut t0,
+        &mut rec_graph,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn simplify_after_pass1(
+    binds: &mut Vec<TopBind>,
+    rules: &mut Rules,
+    strict_cons: &HashMap<String, Vec<bool>>,
+    groups: &DictGroups,
+    float_budget: &mut usize,
+    whole_program: bool,
+    pragmas: bool,
+    dict_spec: bool,
+    prog: bool,
+    t0: &mut std::time::Instant,
+    rec_graph: &mut RecGraph,
+) {
+    let step = |label: &str, binds: &[TopBind], t0: &mut std::time::Instant| {
+        if prog {
+            eprintln!("  simplify {label}: {:.3}s ({} binds)", t0.elapsed().as_secs_f64(), binds.len());
+            *t0 = std::time::Instant::now();
+        }
+    };
     // Overloaded functions called at known dictionaries get a copy for those dictionaries
     // (GHC's specialiser): the copy's dictionaries are then built once, and its methods known.
     // After phases 2 and 1, which reduce the dictionaries passed on to globals (an instance's
@@ -433,15 +666,16 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // overloaded functions (copying before them slows `wordfreq` and `interp`).
     // HSC_NO_DICT_SPEC: without it (to compare); HSC_DEBUG_DICT_SPEC: the copies made.
     if dict_spec {
-        let copied = specialise_dict_rounds(binds, &mut rules, &groups, 2);
+        let copied = specialise_dict_rounds(binds, rules, groups, 2);
         // GHC specialises before its phases 2 and 1, so a copy still meets their rules: e.g. a
         // copied `and [f i | i <- [0 .. n - 1]]` (`eqArray` at `Array Int s`) fuses into a loop
         // through enumeration rules active only in phase 2. Copies made here, after those phases,
         // are simplified in them too (only the bindings the rounds made or changed).
         // HSC_NO_SPEC_PHASES: without it (to compare).
         if !copied.is_empty() && std::env::var_os("HSC_NO_SPEC_PHASES").is_none() {
-            pass(binds, 2, &rules, &strict_cons, Some(&copied));
-            pass(binds, 1, &rules, &strict_cons, Some(&copied));
+            rec_graph.invalidate();
+            pass_cached(binds, 2, rules, strict_cons, &copied, rec_graph);
+            pass_cached(binds, 1, rules, strict_cons, &copied, rec_graph);
             // Simplifying specialised copies and their floated dicts can reduce dictionary
             // projections and expose nested dictionary constructors / knots (`D:Monad` inside
             // `$fMonadStateReaderT`): float, expand, and untie them before phase 0.
@@ -457,6 +691,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
                     break;
                 }
             }
+            rec_graph.invalidate();
             if pragmas {
                 rules.inlines = extract_inlines(binds);
             }
@@ -467,15 +702,15 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
                         post_changed.insert(b.name.clone());
                     }
                 }
-                pass(binds, 1, &rules, &strict_cons, Some(&post_changed));
+                pass_cached(binds, 1, rules, strict_cons, &post_changed, rec_graph);
             }
         }
     }
-    step("dict_spec", binds, &mut t0);
-    specialise_static_args(binds, &rules, false);
-    step("specialise_static_args1", binds, &mut t0);
+    step("dict_spec", binds, t0);
+    specialise_static_args(binds, rules, false);
+    step("specialise_static_args1", binds, t0);
     call_by_value(binds);
-    step("call_by_value1", binds, &mut t0);
+    step("call_by_value1", binds, t0);
     let pre_pass0_aliases: HashMap<String, String> = if whole_program {
         binds
             .iter()
@@ -487,17 +722,18 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     } else {
         HashMap::default()
     };
-    pass_full(binds, 0, &rules, &strict_cons, whole_program);
-    step("pass0", binds, &mut t0);
+    pass_full(binds, 0, rules, strict_cons, whole_program);
+    rec_graph.invalidate();
+    step("pass0", binds, t0);
     if whole_program {
         // Bindings that simplified to a bare variable alias (`g = h`) during `pass0` (e.g.
         // floated dictionary methods `dict1_0%f1_3 = f20_1`) were not yet in `aliases` when
         // callers earlier in `binds` were simplified. Re-simplify callers of newly-exposed
         // small/INLINE aliases so they inline before post-pass0 eta-expansion and specialization.
-        let new_alias_callers = callers_of_new_small_aliases(binds, &rules, &pre_pass0_aliases, None);
+        let new_alias_callers = callers_of_new_small_aliases(binds, rules, &pre_pass0_aliases, None);
         if !new_alias_callers.is_empty() {
-            pass(binds, 0, &rules, &strict_cons, Some(&new_alias_callers));
-            step("pass0_new_aliases", binds, &mut t0);
+            pass_cached(binds, 0, rules, strict_cons, &new_alias_callers, rec_graph);
+            step("pass0_new_aliases", binds, t0);
         }
     }
     // Fusion in phase 0 makes local loops: their calls by value, and a clean-up of the
@@ -506,37 +742,40 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
     // parameters too (an IO loop its state token), in that clean-up. Up to two rounds handle
     // accumulator + state-token loops such as `foldM` over `[1..n]`.
     for r in 0..2 {
-        let mut changed = if std::env::var_os("HSC_NO_ETA").is_none() { eta_expand(binds, None, &rules) } else { HashSet::default() };
-        step(&format!("post_spec_eta{r}"), binds, &mut t0);
+        let mut changed = if std::env::var_os("HSC_NO_ETA").is_none() { eta_expand(binds, None, rules) } else { HashSet::default() };
+        step(&format!("post_spec_eta{r}"), binds, t0);
         changed.extend(call_by_value(binds));
-        step(&format!("post_spec_cbv{r}"), binds, &mut t0);
+        step(&format!("post_spec_cbv{r}"), binds, t0);
         if changed.is_empty() {
             break;
         }
-        pass(binds, 0, &rules, &strict_cons, Some(&changed));
-        step(&format!("post_spec_pass{r}({})", changed.len()), binds, &mut t0);
+        rec_graph.mark_dirty(changed.iter());
+        pass_cached(binds, 0, rules, strict_cons, &changed, rec_graph);
+        step(&format!("post_spec_pass{r}({})", changed.len()), binds, t0);
     }
     // A second specialization pass catches higher-order/dictionary calls exposed by phase-0
     // inlining (e.g. `fromListWith` -> `insertWithKey`), wrappers newly eta-expanded above, and
     // rule-headed combinators (`elem`, `any`, `all`, `map`, `filter`, `lookup`, ...) whose rewrite
     // rules have already had their chance to fire in phases 2, 1, and 0.
-    let post_spec = specialise_static_args(binds, &rules, true);
-    step(&format!("post_spec_static({})", post_spec.len()), binds, &mut t0);
+    let post_spec = specialise_static_args(binds, rules, true);
+    step(&format!("post_spec_static({})", post_spec.len()), binds, t0);
     if !post_spec.is_empty() {
         let mut clean = post_spec;
         clean.extend(call_by_value(binds));
-        pass(binds, 0, &rules, &strict_cons, Some(&clean));
-        step(&format!("post_spec_clean1({})", clean.len()), binds, &mut t0);
+        rec_graph.invalidate();
+        pass_cached(binds, 0, rules, strict_cons, &clean, rec_graph);
+        step(&format!("post_spec_clean1({})", clean.len()), binds, t0);
         let mut clean2 = if std::env::var_os("HSC_NO_ETA").is_none() {
-            eta_expand(binds, Some(&clean), &rules)
+            eta_expand(binds, Some(&clean), rules)
         } else {
             HashSet::default()
         };
         clean2.extend(call_by_value(binds));
         if !clean2.is_empty() {
-            pass(binds, 0, &rules, &strict_cons, Some(&clean2));
+            rec_graph.mark_dirty(clean2.iter());
+            pass_cached(binds, 0, rules, strict_cons, &clean2, rec_graph);
         }
-        step(&format!("post_spec_clean2({})", clean2.len()), binds, &mut t0);
+        step(&format!("post_spec_clean2({})", clean2.len()), binds, t0);
     }
     // Whole-program caller-strict product-result analysis: when every caller of a non-escaping
     // constructor-returning function strictly evaluates field `i` of the returned constructor,
@@ -557,7 +796,7 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             let mut prev_changed: Option<HashSet<String>> = None;
             let mut all_eta_changed: HashSet<String> = HashSet::default();
             for r in 0..2 {
-                let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), &rules, true);
+                let mut eta_changed = eta_expand_ex(binds, prev_changed.as_ref(), rules, true);
                 eta_changed.extend(global_call_arity_eta_expand(binds));
                 if eta_changed.is_empty() {
                     break;
@@ -566,43 +805,48 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
                     eprintln!("    post_spec_eta round {r}: {} changed", eta_changed.len());
                 }
                 all_eta_changed.extend(eta_changed.iter().cloned());
-                pass(binds, 0, &no_rules, &strict_cons, Some(&eta_changed));
+                rec_graph.mark_dirty(eta_changed.iter());
+                pass_cached(binds, 0, &no_rules, strict_cons, &eta_changed, rec_graph);
                 prev_changed = Some(eta_changed);
             }
             if !all_eta_changed.is_empty() {
                 let eta_callers = callers_of_new_small_aliases(binds, &no_rules, &HashMap::default(), Some(&all_eta_changed));
                 if !eta_callers.is_empty() {
-                    pass(binds, 0, &no_rules, &strict_cons, Some(&eta_callers));
+                    pass_cached(binds, 0, &no_rules, strict_cons, &eta_callers, rec_graph);
                 }
                 let cbv = call_by_value(binds);
                 if !cbv.is_empty() {
-                    pass(binds, 0, &no_rules, &strict_cons, Some(&cbv));
+                    rec_graph.mark_dirty(cbv.iter());
+                    pass_cached(binds, 0, &no_rules, strict_cons, &cbv, rec_graph);
                 }
             }
-            step("post_spec_eta", binds, &mut t0);
+            step("post_spec_eta", binds, t0);
         }
         if std::env::var_os("HSC_NO_FLOAT").is_none() {
-            float_closed_dicts(binds, 300, &mut float_budget);
+            float_closed_dicts(binds, 300, float_budget);
             float_closed_con_trees(binds);
+            rec_graph.invalidate();
         }
-        let strict_res_changed = caller_strict_result_fields(binds, &strict_cons);
+        let strict_res_changed = caller_strict_result_fields(binds, strict_cons);
         if !strict_res_changed.is_empty() {
             let no_rules = Rules {
                 by_head: HashMap::default(),
                 protected: HashSet::default(),
                 inlines: rules.inlines.clone(),
             };
-            pass(binds, 0, &no_rules, &strict_cons, Some(&strict_res_changed));
+            rec_graph.mark_dirty(strict_res_changed.iter());
+            pass_cached(binds, 0, &no_rules, strict_cons, &strict_res_changed, rec_graph);
         }
     }
     // Caller-WHNF parameter analysis and speculation of cheap total primitive arguments at call
     // sites (whole-program mode analyzes non-escaping top-level functions too; package mode analyzes
     // local `let`-bound functions only).
-    step("post_pass0_and_strict_res", binds, &mut t0);
+    step("post_pass0_and_strict_res", binds, t0);
     let (global_whnf, local_whnf, spec_changed) =
-        caller_whnf_speculate(binds, &strict_cons, whole_program);
-    step("caller_whnf_speculate", binds, &mut t0);
+        caller_whnf_speculate(binds, strict_cons, whole_program);
+    step("caller_whnf_speculate", binds, t0);
     if !spec_changed.is_empty() || !global_whnf.is_empty() || !local_whnf.is_empty() {
+        rec_graph.mark_dirty(spec_changed.iter());
         let mut to_clean = spec_changed;
         to_clean.extend(global_whnf.keys().cloned());
         to_clean.extend(local_whnf.keys().cloned());
@@ -611,29 +855,33 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
             protected: HashSet::default(),
             inlines: rules.inlines.clone(),
         };
+        let rec = rec_graph.refresh(binds).clone();
         pass_with_whnf(
             binds,
             0,
             &no_rules,
-            &strict_cons,
+            strict_cons,
             Some(&to_clean),
             &global_whnf,
             &local_whnf,
             false,
             false,
+            Some(rec),
         );
-        step("caller_whnf_clean", binds, &mut t0);
+        rec_graph.mark_dirty(to_clean.iter());
+        step("caller_whnf_clean", binds, t0);
     }
     let int_changed = super::opt::elim_redundant_int_checks(binds);
-    step("elim_redundant_int_checks", binds, &mut t0);
+    step("elim_redundant_int_checks", binds, t0);
     if !int_changed.is_empty() {
         let no_rules = Rules {
             by_head: HashMap::default(),
             protected: HashSet::default(),
             inlines: rules.inlines.clone(),
         };
-        pass(binds, 0, &no_rules, &strict_cons, Some(&int_changed));
-        step("post_int_checks_clean", binds, &mut t0);
+        rec_graph.mark_dirty(int_changed.iter());
+        pass_cached(binds, 0, &no_rules, strict_cons, &int_changed, rec_graph);
+        step("post_int_checks_clean", binds, t0);
     }
     // CorePrep magic expansion: `GHC.Magic.runRW#` and `GHC.Magic.lazy` carry `NOINLINE` only to
     // prevent floating and premature strictness/speculation. Now that all floating, strictness,
@@ -647,7 +895,8 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
                 protected: HashSet::default(),
                 inlines: rules.inlines.clone(),
             };
-            pass(binds, 0, &no_rules, &strict_cons, Some(&magic_changed));
+            rec_graph.mark_dirty(magic_changed.iter());
+            pass_cached(binds, 0, &no_rules, strict_cons, &magic_changed, rec_graph);
             // Small inlinable functions that just lost `runRW#`/`lazy` (e.g. `runST`,
             // `unsafeDupablePerformIO`, `nextChar`) can now inline cleanly into their callers,
             // including callers that were themselves in `magic_changed`.
@@ -672,17 +921,24 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
                 .map(|b| b.name.as_str())
                 .collect();
             if !small_magic.is_empty() {
-                let mut callers: HashSet<String> = HashSet::default();
-                for b in binds.iter() {
-                    if !is_rule_binding(&b.name) && mentions_any(&b.body, &small_magic) {
-                        callers.insert(b.name.clone());
+                let caller_chunks = crate::pool::par_map_chunks(binds, 64, 128, |_, chunk| {
+                    let mut local = Vec::new();
+                    for b in chunk {
+                        if !is_rule_binding(&b.name) && mentions_any(&b.body, &small_magic) {
+                            local.push(b.name.clone());
+                        }
                     }
+                    local
+                });
+                let mut callers: HashSet<String> = HashSet::default();
+                for v in caller_chunks {
+                    callers.extend(v);
                 }
                 if !callers.is_empty() {
-                    pass(binds, 0, &no_rules, &strict_cons, Some(&callers));
+                    pass_cached(binds, 0, &no_rules, strict_cons, &callers, rec_graph);
                 }
             }
-            step("inline_magic_coreprep", binds, &mut t0);
+            step("inline_magic_coreprep", binds, t0);
         }
     }
     // `oneShot` was kept as a marker (see `into_one_shot`); it is the identity.
@@ -701,7 +957,7 @@ static LAST_STRICT_CONS: std::sync::Mutex<Option<HashMap<String, Vec<bool>>>> =
 
 /// Identifies constructors whose wrapper binding forces one or more fields before building the
 /// `Core::Con` (`\c0..ck -> case c_i of _ -> ... -> Con(name, [c0..ck])`).
-pub(crate) fn extract_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool>> {
+fn collect_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool>> {
     let mut out = HashMap::default();
     for b in binds {
         let mut params = Vec::new();
@@ -740,6 +996,11 @@ pub(crate) fn extract_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool
             }
         }
     }
+    out
+}
+
+pub(crate) fn extract_strict_cons(binds: &[TopBind]) -> HashMap<String, Vec<bool>> {
+    let out = collect_strict_cons(binds);
     if let Ok(mut guard) = LAST_STRICT_CONS.lock() {
         *guard = Some(out.clone());
     }
@@ -1770,15 +2031,37 @@ fn specialise_dict_rounds(binds: &mut Vec<TopBind>, rules: &mut Rules, groups: &
         }
         let mut local = 0usize;
         let mut local_changed = HashSet::default();
-        for (idx, b) in binds.iter_mut().enumerate() {
-            if r > run && idx < prev_len && !last_changed.contains(&b.name) {
-                continue;
+        if r == run {
+            let chunks = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |_, chunk| {
+                let mut count = 0usize;
+                let mut names = Vec::new();
+                for b in chunk {
+                    let n = specialise_local_dict_funs(&mut b.body, &globals, &arity);
+                    if n > 0 {
+                        count += n;
+                        names.push(b.name.clone());
+                    }
+                }
+                (count, names)
+            });
+            for (c, names) in chunks {
+                local += c;
+                for name in names {
+                    local_changed.insert(name.clone());
+                    all_changed.insert(name);
+                }
             }
-            let n = specialise_local_dict_funs(&mut b.body, &globals, &arity);
-            if n > 0 {
-                local += n;
-                local_changed.insert(b.name.clone());
-                all_changed.insert(b.name.clone());
+        } else {
+            for (idx, b) in binds.iter_mut().enumerate() {
+                if idx < prev_len && !last_changed.contains(&b.name) {
+                    continue;
+                }
+                let n = specialise_local_dict_funs(&mut b.body, &globals, &arity);
+                if n > 0 {
+                    local += n;
+                    local_changed.insert(b.name.clone());
+                    all_changed.insert(b.name.clone());
+                }
             }
         }
         if std::env::var_os("HSC_DEBUG_DICT_SPEC").is_some() {
@@ -2458,6 +2741,10 @@ fn specialise_dict_args(
 /// function of literals: GHC keeps it as long as the function it came from is reachable, which
 /// for most programs is the whole run; hsc keeps it to the end. Returns the constants made.
 fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
+    float_closed_constants_from(binds, 0)
+}
+
+fn float_closed_constants_from(binds: &mut Vec<TopBind>, start: usize) -> usize {
     const MAX_INT: i64 = 1024;
     const MAX_NODES: usize = 2000;
     fn last(name: &str) -> &str {
@@ -2645,7 +2932,7 @@ fn float_closed_constants(binds: &mut Vec<TopBind>) -> usize {
         .collect();
     let env = Env { globals: &globals, bottoms: &bottoms, arity: &arity };
     let mut out = Vec::new();
-    for b in binds.iter_mut() {
+    for b in binds[start..].iter_mut() {
         if is_rule_binding(&b.name) {
             continue;
         }
@@ -2824,22 +3111,7 @@ fn float_closed_con_trees(binds: &mut Vec<TopBind>) -> usize {
 
 /// The globals that can reach themselves through the calls of global bindings (the members of
 /// the call graph's cycles, Tarjan's strongly connected components, and self-recursive ones).
-fn recursive_globals(binds: &[TopBind]) -> HashSet<String> {
-    recursive_globals_with(binds, |i| &binds[i].body)
-}
-
-fn recursive_globals_with<'a>(binds: &'a [TopBind], body_of: impl Fn(usize) -> &'a Core) -> HashSet<String> {
-    let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-    let edges: Vec<Vec<usize>> = (0..binds.len())
-        .map(|i| {
-            let mut names = Vec::new();
-            crate::native::mentions(body_of(i), &mut names);
-            let mut out: Vec<usize> = names.into_iter().filter_map(|n| index.get(n).copied()).collect();
-            out.sort_unstable();
-            out.dedup();
-            out
-        })
-        .collect();
+fn tarjan_recursive(binds: &[TopBind], edges: &[Vec<usize>]) -> HashSet<String> {
     let n = binds.len();
     let (mut order, mut low, mut on_stack) = (vec![usize::MAX; n], vec![0; n], vec![false; n]);
     let (mut stack, mut out, mut next) = (Vec::new(), HashSet::default(), 0usize);
@@ -2889,6 +3161,146 @@ fn recursive_globals_with<'a>(binds: &'a [TopBind], body_of: impl Fn(usize) -> &
         }
     }
     out
+}
+
+fn recursive_globals(binds: &[TopBind]) -> HashSet<String> {
+    let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let edge_chunks = crate::pool::par_map_chunks(binds, 64, 128, |_, chunk| {
+        let mut local = Vec::with_capacity(chunk.len());
+        let mut names = Vec::new();
+        for b in chunk {
+            names.clear();
+            crate::native::mentions(&b.body, &mut names);
+            let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
+            out.sort_unstable();
+            out.dedup();
+            local.push(out);
+        }
+        local
+    });
+    let mut edges: Vec<Vec<usize>> = Vec::with_capacity(binds.len());
+    for chunk in edge_chunks {
+        edges.extend(chunk);
+    }
+    tarjan_recursive(binds, &edges)
+}
+
+fn recursive_globals_with<'a>(binds: &'a [TopBind], body_of: impl Fn(usize) -> &'a Core + Sync) -> HashSet<String> {
+    let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let indices: Vec<usize> = (0..binds.len()).collect();
+    let edge_chunks = crate::pool::par_map_chunks(&indices, 64, 128, |_, chunk| {
+        let mut local = Vec::with_capacity(chunk.len());
+        let mut names = Vec::new();
+        for &i in chunk {
+            names.clear();
+            crate::native::mentions(body_of(i), &mut names);
+            let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
+            out.sort_unstable();
+            out.dedup();
+            local.push(out);
+        }
+        local
+    });
+    let mut edges: Vec<Vec<usize>> = Vec::with_capacity(binds.len());
+    for chunk in edge_chunks {
+        edges.extend(chunk);
+    }
+    tarjan_recursive(binds, &edges)
+}
+
+/// Incremental call-graph cache shared across sequential incremental simplifier passes so
+/// recursive-global queries stay O(1) without re-walking unchanged bindings.
+struct RecGraph {
+    edges: Vec<Vec<usize>>,
+    recursive: HashSet<String>,
+    dirty: HashSet<String>,
+    initialized: bool,
+}
+
+impl RecGraph {
+    fn new() -> Self {
+        Self {
+            edges: Vec::new(),
+            recursive: HashSet::default(),
+            dirty: HashSet::default(),
+            initialized: false,
+        }
+    }
+
+    fn mark_dirty<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
+        if self.initialized {
+            for n in names {
+                self.dirty.insert(n.clone());
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.initialized = false;
+        self.edges.clear();
+        self.recursive.clear();
+        self.dirty.clear();
+    }
+
+    fn refresh(&mut self, binds: &[TopBind]) -> &HashSet<String> {
+        let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        if !self.initialized || binds.len() < self.edges.len() {
+            let edge_chunks = crate::pool::par_map_chunks(binds, 64, 128, |_, chunk| {
+                let mut local = Vec::with_capacity(chunk.len());
+                let mut names = Vec::new();
+                for b in chunk {
+                    names.clear();
+                    crate::native::mentions(&b.body, &mut names);
+                    let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
+                    out.sort_unstable();
+                    out.dedup();
+                    local.push(out);
+                }
+                local
+            });
+            self.edges.clear();
+            self.edges.reserve(binds.len());
+            for chunk in edge_chunks {
+                self.edges.extend(chunk);
+            }
+            self.recursive = tarjan_recursive(binds, &self.edges);
+            self.dirty.clear();
+            self.initialized = true;
+            return &self.recursive;
+        }
+        let mut need_scc = false;
+        if binds.len() > self.edges.len() {
+            let old_len = self.edges.len();
+            let mut names = Vec::new();
+            for b in &binds[old_len..] {
+                names.clear();
+                crate::native::mentions(&b.body, &mut names);
+                let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
+                out.sort_unstable();
+                out.dedup();
+                self.edges.push(out);
+            }
+            need_scc = true;
+        }
+        if !self.dirty.is_empty() {
+            let mut names = Vec::new();
+            for name in self.dirty.drain() {
+                if let Some(&i) = index.get(name.as_str()) {
+                    names.clear();
+                    crate::native::mentions(&binds[i].body, &mut names);
+                    let mut out: Vec<usize> = names.iter().filter_map(|&n| index.get(n).copied()).collect();
+                    out.sort_unstable();
+                    out.dedup();
+                    self.edges[i] = out;
+                    need_scc = true;
+                }
+            }
+        }
+        if need_scc {
+            self.recursive = tarjan_recursive(binds, &self.edges);
+        }
+        &self.recursive
+    }
 }
 
 /// Specialises local overloaded functions at their one context, as GHC's specialiser does for
@@ -3533,6 +3945,20 @@ impl<'a> ArityLookup for VecArity<'a> {
     }
 }
 
+struct SliceArity<'a> {
+    index: &'a HashMap<&'a str, usize>,
+    arities: &'a [usize],
+}
+
+impl<'a> ArityLookup for SliceArity<'a> {
+    #[inline]
+    fn get_arity(&self, name: &str) -> Option<usize> {
+        let &idx = self.index.get(name)?;
+        let n = self.arities[idx];
+        (n > 0).then_some(n)
+    }
+}
+
 struct LazyArity<'a> {
     binds: &'a [TopBind],
     index: &'a HashMap<&'a str, usize>,
@@ -3690,11 +4116,19 @@ fn eta_expand_ex(
     let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
     let (calls, arity_vec) = {
         let body_of = |i: usize| -> &Core { &bodies[i] };
-        let mut wanted: HashSet<&str> = HashSet::default();
-        for (i, body) in bodies.iter().enumerate() {
-            if !is_rule_binding(&binds[i].name) && binds[i].name != ONE_SHOT {
-                collect_ho_callees(body, &mut wanted);
+        let wanted_chunks = crate::pool::par_map_chunks(&bodies, 64, 128, |base_idx, chunk| {
+            let mut local_wanted: HashSet<&str> = HashSet::default();
+            for (offset, body) in chunk.iter().enumerate() {
+                let name = &binds[base_idx + offset].name;
+                if !is_rule_binding(name) && name != ONE_SHOT {
+                    collect_ho_callees(body, &mut local_wanted);
+                }
             }
+            local_wanted
+        });
+        let mut wanted: HashSet<&str> = HashSet::default();
+        for w in wanted_chunks {
+            wanted.extend(w);
         }
         let calls = if wanted.is_empty() {
             HashMap::default()
@@ -3711,16 +4145,16 @@ fn eta_expand_ex(
         index: &index,
         arities: std::cell::RefCell::new(arity_vec),
     };
+    let mut local_buf = HashMap::default();
     for (i, body) in bodies.iter_mut().enumerate() {
         let name = &binds[i].name;
         if is_rule_binding(name) || name == ONE_SHOT {
             continue;
         }
         let inline = matches!(rules.inlines.get(name), Some((true, _, _)));
-        let before = fresh;
-        let mut local = HashMap::default();
         if !inline || expand_inlines {
-            if let Some((n, k)) = expand_by_k(body, name, &arity, &mut local) {
+            local_buf.clear();
+            if let Some((n, k)) = expand_by_k(body, name, &arity, &mut local_buf) {
                 // Keep INLINE source arity through the rule phases. Afterwards, only add
                 // parameters that are visible through lazy lets. Even a cheap case can force
                 // a bottom before returning a lambda, which a partial call can observe.
@@ -3730,24 +4164,52 @@ fn eta_expand_ex(
                     for _ in 0..k {
                         add_param(body, &mut fresh);
                     }
+                    changed.insert(name.clone());
                 }
             }
         }
-        // The local arities are by name: only where every binder is bound once.
-        if unique_binders(body, &index, &mut HashSet::default()) {
-            eta_locals(body, &arity, &calls, &mut local, &mut fresh);
-        }
-        // Every new parameter takes a fresh name.
-        if fresh != before {
-            changed.insert(name.clone());
-        }
     }
-    drop(arity);
+    let final_arities = arity.arities.into_inner();
+    let slice_arity = SliceArity {
+        index: &index,
+        arities: &final_arities,
+    };
+    const ETA_FRESH_STRIDE: u64 = 1 << 16;
+    let fresh_base = fresh;
+    let local_changed_chunks = crate::pool::par_for_each_chunk_mut_collect(&mut bodies, 32, 64, |base_idx, chunk| {
+        let mut local_changed = Vec::new();
+        let mut local = HashMap::default();
+        for (offset, body) in chunk.iter_mut().enumerate() {
+            let i = base_idx + offset;
+            let name = &binds[i].name;
+            if is_rule_binding(name) || name == ONE_SHOT {
+                continue;
+            }
+            if unique_binders(body, &index, &mut HashSet::default()) {
+                let start = fresh_base + (i as u64) * ETA_FRESH_STRIDE;
+                let mut local_fresh = start;
+                local.clear();
+                eta_locals(body, &slice_arity, &calls, &mut local, &mut local_fresh);
+                debug_assert!(local_fresh < start + ETA_FRESH_STRIDE);
+                if local_fresh != start {
+                    local_changed.push(name.clone());
+                }
+            }
+        }
+        local_changed
+    });
+    for v in local_changed_chunks {
+        changed.extend(v);
+    }
+    drop(slice_arity);
     drop(index);
     for (b, body) in binds.iter_mut().zip(bodies) {
         b.body = body;
     }
-    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
+    FRESH.store(
+        fresh_base + (binds.len() as u64) * ETA_FRESH_STRIDE,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     changed
 }
 
@@ -3936,35 +4398,52 @@ fn global_call_arity_eta_expand(binds: &mut [TopBind]) -> HashSet<String> {
         }
     }
 
-    for b in binds.iter() {
+    let walk_chunks = crate::pool::par_map_chunks(binds, 32, 64, |_, chunk| {
+        let mut local_escaping: HashSet<String> = HashSet::default();
+        let mut local_nontail: HashMap<String, usize> = HashMap::default();
+        let mut local_edges: Vec<(String, String, usize)> = Vec::new();
         let mut shadowed: HashMap<&str, usize> = HashMap::default();
-        if arity.contains_key(&b.name) {
-            let (ps, inner) = params(&b.body);
-            for p in &ps {
-                *shadowed.entry(*p).or_default() += 1;
+        for b in chunk {
+            shadowed.clear();
+            if arity.contains_key(&b.name) {
+                let (ps, inner) = params(&b.body);
+                for p in &ps {
+                    *shadowed.entry(*p).or_default() += 1;
+                }
+                walk(
+                    inner,
+                    Some(b.name.as_str()),
+                    true,
+                    &arity,
+                    &mut shadowed,
+                    &mut local_escaping,
+                    &mut local_nontail,
+                    &mut local_edges,
+                );
+            } else {
+                walk(
+                    &b.body,
+                    None,
+                    false,
+                    &arity,
+                    &mut shadowed,
+                    &mut local_escaping,
+                    &mut local_nontail,
+                    &mut local_edges,
+                );
             }
-            walk(
-                inner,
-                Some(b.name.as_str()),
-                true,
-                &arity,
-                &mut shadowed,
-                &mut escaping,
-                &mut nontail_min,
-                &mut tail_edges,
-            );
-        } else {
-            walk(
-                &b.body,
-                None,
-                false,
-                &arity,
-                &mut shadowed,
-                &mut escaping,
-                &mut nontail_min,
-                &mut tail_edges,
-            );
         }
+        (local_escaping, local_nontail, local_edges)
+    });
+    for (le, ln, edges) in walk_chunks {
+        escaping.extend(le);
+        for (k, m) in ln {
+            nontail_min
+                .entry(k)
+                .and_modify(|cur| *cur = (*cur).min(m))
+                .or_insert(m);
+        }
+        tail_edges.extend(edges);
     }
 
     // Reachability from non-tail calls so dead self-recursive cycles are not expanded.
@@ -4859,12 +5338,16 @@ fn untie_top_dict_let(
 }
 
 fn float_con_fields(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
+    float_con_fields_from(binds, run, budget, 0);
+}
+
+fn float_con_fields_from(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize, start: usize) {
     // The fields of a dictionary built by an INLINE instance are INLINE too.
     let mut markers = inline_markers(binds);
     let initial_len = binds.len();
     let mut root_of: Vec<usize> = (0..initial_len).collect();
     let mut next_seq: Vec<usize> = vec![0; initial_len];
-    let mut idx = 0;
+    let mut idx = start;
     while idx < binds.len() && *budget > 0 {
         if is_rule_binding(&binds[idx].name) {
             idx += 1;
@@ -4938,7 +5421,38 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
 /// a `Show [Int]`) become top-level bindings, built once, as GHC floats constant evidence:
 /// otherwise each call builds the dictionary again (a TypeRep's fingerprint each time).
 fn float_closed_dicts(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
-    float_closed_dicts_filtered(binds, run, budget, None);
+    float_closed_dicts_from(binds, run, budget, 0);
+}
+
+fn float_closed_dicts_from(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize, start: usize) {
+    let fn_arity: HashMap<String, usize> = binds
+        .iter()
+        .filter(|b| !is_rule_binding(&b.name))
+        .filter_map(|b| {
+            let (a, _) = lambdas(&b.body);
+            (a > 0).then(|| (b.name.clone(), a))
+        })
+        .collect();
+    let mut extra = Vec::new();
+    for b in binds[start..].iter_mut() {
+        if is_rule_binding(&b.name) {
+            continue;
+        }
+        let mut n = 0;
+        let owner = format!("{}%dict{run}_", b.name);
+        float_dicts_in(
+            &mut b.body,
+            &mut HashSet::default(),
+            &fn_arity,
+            false,
+            true,
+            &owner,
+            &mut n,
+            &mut extra,
+            budget,
+        );
+    }
+    binds.extend(extra);
 }
 
 fn float_closed_dicts_filtered(
@@ -5123,6 +5637,14 @@ fn tie_dict_builder_knots(binds: &mut [TopBind]) {
 /// Bindings from `first_new` have priority within the budget, so the methods needed by a
 /// specialised copy are available to the simplifier even when the older bindings fill the budget.
 fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
+    expand_closed_dict_apps_in(binds, first_new, false);
+}
+
+fn expand_closed_dict_apps_only_from(binds: &mut Vec<TopBind>, start: usize) {
+    expand_closed_dict_apps_in(binds, start, true);
+}
+
+fn expand_closed_dict_apps_in(binds: &mut Vec<TopBind>, first_new: usize, only_from: bool) {
     const MAX_BUILDER_SIZE: usize = 800;
     const MAX_EXPANSIONS: usize = 512;
 
@@ -5131,7 +5653,8 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
     // global of its own first, so the application has only globals as arguments (with nothing
     // bound around it, the argument's free variables are globals).
     let mut floated = Vec::new();
-    for b in binds.iter_mut() {
+    let float_slice = if only_from { &mut binds[first_new..] } else { &mut binds[..] };
+    for b in float_slice.iter_mut() {
         if is_rule_binding(&b.name) || !is_dict_rhs(&b.body) || !matches!(&b.body, Core::App(..)) {
             continue;
         }
@@ -5252,7 +5775,8 @@ fn expand_closed_dict_apps(binds: &mut Vec<TopBind>, first_new: usize) {
     for _ in 0..4 {
         let mut changed = false;
         let (older, newer) = binds.split_at_mut(first_new);
-        for b in newer.iter_mut().chain(older) {
+        let tail = if only_from { &mut [][..] } else { older };
+        for b in newer.iter_mut().chain(tail) {
             if is_rule_binding(&b.name) || !matches!(&b.body, Core::App(..)) {
                 continue;
             }
@@ -6086,21 +6610,35 @@ fn inline_magic_coreprep(binds: &mut [TopBind]) -> HashSet<String> {
             }
         }
     }
-    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
+    const MAGIC_FRESH_STRIDE: u64 = 1 << 16;
+    let fresh_base = FRESH.load(std::sync::atomic::Ordering::Relaxed);
+    let per_chunk = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |base_idx, chunk| {
+        let mut local_changed = Vec::new();
+        for (offset, b) in chunk.iter_mut().enumerate() {
+            if is_rule_binding(&b.name)
+                || b.name == MAGIC_RUN_RW
+                || b.name == MAGIC_LAZY
+                || b.name == MAGIC_NOINLINE
+            {
+                continue;
+            }
+            let start = fresh_base + ((base_idx + offset) as u64) * MAGIC_FRESH_STRIDE;
+            let mut local_fresh = start;
+            if rewrite(&mut b.body, &real_world, &mut local_fresh) {
+                debug_assert!(local_fresh < start + MAGIC_FRESH_STRIDE);
+                local_changed.push(b.name.clone());
+            }
+        }
+        local_changed
+    });
+    FRESH.store(
+        fresh_base + (binds.len() as u64) * MAGIC_FRESH_STRIDE,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut changed = HashSet::default();
-    for b in binds.iter_mut() {
-        if is_rule_binding(&b.name)
-            || b.name == MAGIC_RUN_RW
-            || b.name == MAGIC_LAZY
-            || b.name == MAGIC_NOINLINE
-        {
-            continue;
-        }
-        if rewrite(&mut b.body, &real_world, &mut fresh) {
-            changed.insert(b.name.clone());
-        }
+    for v in per_chunk {
+        changed.extend(v);
     }
-    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
     changed
 }
 
@@ -6365,9 +6903,28 @@ fn single_use_global_owners<'a>(
             }
         }
     }
-    for b in binds {
-        if is_rule_binding(&b.name) || reachable.contains(b.name.as_str()) {
-            walk(&b.body, b.name.as_str(), false, globals, &by_name, &mut owners);
+    let parts = crate::pool::par_map_chunks(binds, 64, 128, |_, chunk| {
+        let mut local: HashMap<&str, Option<&str>> = HashMap::default();
+        for b in chunk {
+            if is_rule_binding(&b.name) || reachable.contains(b.name.as_str()) {
+                walk(&b.body, b.name.as_str(), false, globals, &by_name, &mut local);
+            }
+        }
+        local
+    });
+    for part in parts {
+        for (k, v) in part {
+            match v {
+                None => {
+                    owners.insert(k, None);
+                }
+                Some(owner) => {
+                    owners
+                        .entry(k)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(owner));
+                }
+            }
         }
     }
     owners
@@ -6383,7 +6940,37 @@ fn pass(
 ) {
     let empty_global = HashMap::default();
     let empty_local = HashMap::default();
-    pass_with_whnf(binds, phase, rules, strict_cons, only, &empty_global, &empty_local, true, false);
+    pass_with_whnf(binds, phase, rules, strict_cons, only, &empty_global, &empty_local, true, false, None);
+}
+
+/// Incremental simplifier pass reusing a persistent `RecGraph` call-graph cache.
+fn pass_cached(
+    binds: &mut [TopBind],
+    phase: u32,
+    rules: &Rules,
+    strict_cons: &HashMap<String, Vec<bool>>,
+    only: &HashSet<String>,
+    rec_graph: &mut RecGraph,
+) {
+    if only.is_empty() {
+        return;
+    }
+    let empty_global = HashMap::default();
+    let empty_local = HashMap::default();
+    let rec = rec_graph.refresh(binds).clone();
+    pass_with_whnf(
+        binds,
+        phase,
+        rules,
+        strict_cons,
+        Some(only),
+        &empty_global,
+        &empty_local,
+        true,
+        false,
+        Some(rec),
+    );
+    rec_graph.mark_dirty(only.iter());
 }
 
 /// Full simplifier pass over all bindings, enabling whole-program single-use global inlining when
@@ -6397,7 +6984,7 @@ fn pass_full(
 ) {
     let empty_global = HashMap::default();
     let empty_local = HashMap::default();
-    pass_with_whnf(binds, phase, rules, strict_cons, None, &empty_global, &empty_local, true, whole_program);
+    pass_with_whnf(binds, phase, rules, strict_cons, None, &empty_global, &empty_local, true, whole_program, None);
 }
 
 fn cheap_arity_of_body(body: &Core) -> usize {
@@ -6718,8 +7305,16 @@ enum GlobalEnv<'a> {
 impl<'a> GlobalEnv<'a> {
     fn arity(&self, v: &str) -> usize {
         match self {
-            GlobalEnv::Eager(e) => e.arities.get(v).copied().unwrap_or(0),
-            GlobalEnv::Lazy(l) => l.index.get(v).map_or(0, |&idx| lambdas(l.orig_body(idx)).0),
+            GlobalEnv::Eager(e) => e
+                .arities
+                .get(v)
+                .copied()
+                .or_else(|| e.aliases.get(v).and_then(|t| e.arities.get(t)).copied())
+                .unwrap_or(0),
+            GlobalEnv::Lazy(l) => {
+                let target = self.alias(v).unwrap_or(v);
+                l.index.get(target).map_or(0, |&idx| lambdas(l.orig_body(idx)).0)
+            }
         }
     }
 
@@ -6848,6 +7443,11 @@ fn simplify_single_bind<G: GlobalLookup>(
     slow: Option<u128>,
     trace_name: Option<&str>,
 ) {
+    if matches!(bind_body, Core::Lit(_) | Core::Fail(_))
+        || matches!(bind_body, Core::Con(_, args) if args.is_empty())
+    {
+        return;
+    }
     let mut names = HashSet::default();
     if !unique_binders(bind_body, globals, &mut names) {
         // Rebound names (from pattern bindings and cloned alternatives) are renamed apart.
@@ -6865,33 +7465,47 @@ fn simplify_single_bind<G: GlobalLookup>(
     if trace.is_some() {
         eprintln!("== start\n{}", super::pretty::show(bind_body));
     }
+    let empty_local_whnf = HashMap::default();
+    let bind_local_whnf = local_whnf_by_bind.get(bind_name).unwrap_or(&empty_local_whnf);
     for _ in 0..tune.rounds {
-        let mut occ = HashMap::default();
-        let mut depth = HashMap::default();
-        occurrences(bind_body, 0, &mut depth, &mut occ);
         let mut once = HashSet::default();
         let mut dead = HashSet::default();
         let mut scrutinised = HashSet::default();
-        // Single uses outside lambdas first; then values (see `let_values`) used once even
-        // under a lambda: no work is repeated, and the call site can reduce them.
-        for (n, o) in &occ {
-            if o.scrutinised {
-                scrutinised.insert(n.clone());
+        let has_lets = {
+            let mut occ: HashMap<&str, Occ> = HashMap::default();
+            let mut depth: HashMap<&str, (i32, bool, bool)> = HashMap::default();
+            occurrences(bind_body, 0, &mut depth, &mut occ);
+            if occ.is_empty() {
+                false
+            } else {
+                // Single uses outside lambdas first; then values (see `let_values`) used once even
+                // under a lambda: no work is repeated, and the call site can reduce them.
+                let mut has_under_lam_once = false;
+                for (&n, o) in &occ {
+                    if o.scrutinised {
+                        scrutinised.insert(n.to_string());
+                    }
+                    if o.count == 0 {
+                        dead.insert(n.to_string());
+                    } else if o.count == 1 && !o.recursive {
+                        if !o.under_lambda {
+                            once.insert(n.to_string());
+                        } else {
+                            has_under_lam_once = true;
+                        }
+                    }
+                }
+                if has_under_lam_once {
+                    let values = let_values(bind_body, &|v| env.arity(v), &once);
+                    for (n, o) in occ {
+                        if o.count == 1 && o.under_lambda && !o.recursive && values.contains(n) {
+                            once.insert(n.to_string());
+                        }
+                    }
+                }
+                true
             }
-            if o.count == 0 {
-                dead.insert(n.clone());
-            } else if o.count == 1 && !o.under_lambda && !o.recursive {
-                once.insert(n.clone());
-            }
-        }
-        let values = let_values(bind_body, &|v| env.arity(v), &once);
-        for (n, o) in occ {
-            if o.count == 1 && o.under_lambda && !o.recursive && values.contains(&n) {
-                once.insert(n);
-            }
-        }
-        let empty_local_whnf = HashMap::default();
-        let bind_local_whnf = local_whnf_by_bind.get(bind_name).unwrap_or(&empty_local_whnf);
+        };
         let mut caller_whnf = HashSet::default();
         if let Some(flags) = global_whnf.get(bind_name) {
             let mut cur: &Core = bind_body;
@@ -6924,10 +7538,12 @@ fn simplify_single_bind<G: GlobalLookup>(
             evaluated: HashSet::default(),
             caller_whnf,
             local_whnf: bind_local_whnf,
-            local_arities: {
+            local_arities: if has_lets {
                 let mut a = HashMap::default();
                 local_arities(bind_body, &mut a);
                 a
+            } else {
+                HashMap::default()
             },
             fresh,
             budget: tune.inline_budget,
@@ -6955,22 +7571,6 @@ fn simplify_single_bind<G: GlobalLookup>(
     }
 }
 
-fn simplify_threads(work_len: usize) -> usize {
-    if work_len < 32 {
-        return 1;
-    }
-    let max_useful = (work_len / 16).max(1);
-    if let Ok(v) = std::env::var("HSC_SIMPLIFY_THREADS") {
-        if let Ok(n) = v.parse::<usize>() {
-            return n.clamp(1, 16).min(max_useful);
-        }
-    }
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, 8)
-        .min(max_useful)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn pass_with_whnf(
     binds: &mut [TopBind],
@@ -6982,6 +7582,7 @@ fn pass_with_whnf(
     local_whnf_by_bind: &HashMap<String, HashMap<String, Vec<bool>>>,
     run_eta: bool,
     single_use_globals: bool,
+    precomputed_recursive: Option<HashSet<String>>,
 ) {
     if only.is_some_and(|o| o.is_empty()) {
         return;
@@ -7021,6 +7622,10 @@ fn pass_with_whnf(
         let tmpl_fresh_base = fresh;
         fresh += (binds.len() as u64) * LazyPassEnv::TMPL_FRESH_STRIDE;
         let index: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+        let recursive_cell = match precomputed_recursive {
+            Some(rec) => std::sync::OnceLock::from(rec),
+            None => std::sync::OnceLock::new(),
+        };
         let env = GlobalEnv::Lazy(LazyPassEnv {
             binds,
             index,
@@ -7029,7 +7634,7 @@ fn pass_with_whnf(
             phase,
             tune,
             tmpl_fresh_base,
-            recursive: std::sync::OnceLock::new(),
+            recursive: recursive_cell,
             rec_cache: std::sync::RwLock::new(HashMap::default()),
             callees_cache: std::sync::RwLock::new(HashMap::default()),
             dfs_steps: std::sync::atomic::AtomicUsize::new(0),
@@ -7038,16 +7643,18 @@ fn pass_with_whnf(
         let GlobalEnv::Lazy(ref lazy) = env else { unreachable!() };
         const BIND_FRESH_STRIDE: u64 = 1 << 24;
         let fresh_base = fresh;
-        let nthreads = simplify_threads(work.len());
-        if nthreads <= 1 {
-            for (work_idx, (_, name, body)) in work.iter_mut().enumerate() {
-                let start = fresh_base + (work_idx as u64) * BIND_FRESH_STRIDE;
+        let trace_ref = trace_name.as_deref();
+        let env_ref = &env;
+        let index_ref = &lazy.index;
+        crate::pool::par_for_each_chunk_mut(&mut work, 4, 16, |base_idx, chunk| {
+            for (offset, (_, name, body)) in chunk.iter_mut().enumerate() {
+                let start = fresh_base + ((base_idx + offset) as u64) * BIND_FRESH_STRIDE;
                 let mut local_fresh = start;
                 simplify_single_bind(
                     name,
                     body,
-                    &lazy.index,
-                    &env,
+                    index_ref,
+                    env_ref,
                     rules,
                     strict_cons,
                     phase,
@@ -7056,53 +7663,11 @@ fn pass_with_whnf(
                     tune,
                     &mut local_fresh,
                     slow,
-                    trace_name.as_deref(),
+                    trace_ref,
                 );
                 debug_assert!(local_fresh < start + BIND_FRESH_STRIDE);
             }
-        } else {
-            const CHUNK: usize = 8;
-            let chunks = std::sync::Mutex::new(work.chunks_mut(CHUNK).enumerate());
-            let trace_ref = trace_name.as_deref();
-            let env_ref = &env;
-            let index_ref = &lazy.index;
-            std::thread::scope(|scope| {
-                for worker in 0..nthreads {
-                    let chunks = &chunks;
-                    std::thread::Builder::new()
-                        .name(format!("hsc-simp-inc-{worker}"))
-                        .stack_size(256 << 20)
-                        .spawn_scoped(scope, move || {
-                            loop {
-                                let next = chunks.lock().unwrap().next();
-                                let Some((chunk_idx, chunk)) = next else { break };
-                                let base_idx = chunk_idx * CHUNK;
-                                for (offset, (_, name, body)) in chunk.iter_mut().enumerate() {
-                                    let start = fresh_base + ((base_idx + offset) as u64) * BIND_FRESH_STRIDE;
-                                    let mut local_fresh = start;
-                                    simplify_single_bind(
-                                        name,
-                                        body,
-                                        index_ref,
-                                        env_ref,
-                                        rules,
-                                        strict_cons,
-                                        phase,
-                                        global_whnf,
-                                        local_whnf_by_bind,
-                                        tune,
-                                        &mut local_fresh,
-                                        slow,
-                                        trace_ref,
-                                    );
-                                    debug_assert!(local_fresh < start + BIND_FRESH_STRIDE);
-                                }
-                            }
-                        })
-                        .expect("spawn hsc-simp-inc worker");
-                }
-            });
-        }
+        });
         FRESH.store(
             fresh_base + (work.len() as u64) * BIND_FRESH_STRIDE,
             std::sync::atomic::Ordering::Relaxed,
@@ -7173,30 +7738,45 @@ fn pass_with_whnf(
             (n > 0).then_some((b.name.as_str(), n))
         })
         .collect();
-    let mut templates: HashMap<String, (usize, Core, Option<Trigger>)> = HashMap::default();
     // Globals on a cycle of calls (through other globals too): the interesting-argument
     // trigger below never fires for them, or inlining unrolls the cycle (`ping`/`pong`).
-    let recursive = recursive_globals(binds);
+    let recursive = precomputed_recursive.unwrap_or_else(|| recursive_globals(binds));
+    let tmpl_fresh_base = fresh;
+    let tmpl_chunks = crate::pool::par_map_chunks(binds, 32, 64, |base_idx, chunk| {
+        let mut local_bottoms: Vec<(String, usize)> = Vec::new();
+        let mut local_templates: Vec<(String, (usize, Core, Option<Trigger>))> = Vec::new();
+        for (offset, b) in chunk.iter().enumerate() {
+            let (arity, inner) = lambdas(&b.body);
+            if is_bottom_expr(inner) {
+                local_bottoms.push((b.name.clone(), arity));
+                continue;
+            }
+            let bind_idx = base_idx + offset;
+            let start = tmpl_fresh_base + (bind_idx as u64) * LazyPassEnv::TMPL_FRESH_STRIDE;
+            let mut local_fresh = start;
+            if let Some(entry) = compute_template_for_bind(
+                &b.name,
+                &b.body,
+                phase,
+                rules,
+                tune,
+                &globals,
+                |g| cheap_arities.get(g).copied().unwrap_or(0),
+                |g| recursive.contains(g),
+                &mut local_fresh,
+            ) {
+                debug_assert!(local_fresh < start + LazyPassEnv::TMPL_FRESH_STRIDE);
+                local_templates.push((b.name.clone(), entry));
+            }
+        }
+        (local_bottoms, local_templates)
+    });
+    fresh = tmpl_fresh_base + (binds.len() as u64) * LazyPassEnv::TMPL_FRESH_STRIDE;
+    let mut templates: HashMap<String, (usize, Core, Option<Trigger>)> = HashMap::default();
     let mut bottom_fns: HashMap<String, usize> = HashMap::default();
-    for b in binds.iter() {
-        let (arity, inner) = lambdas(&b.body);
-        if is_bottom_expr(inner) {
-            bottom_fns.insert(b.name.clone(), arity);
-            continue;
-        }
-        if let Some(entry) = compute_template_for_bind(
-            &b.name,
-            &b.body,
-            phase,
-            rules,
-            tune,
-            &globals,
-            |g| cheap_arities.get(g).copied().unwrap_or(0),
-            |g| recursive.contains(g),
-            &mut fresh,
-        ) {
-            templates.insert(b.name.clone(), entry);
-        }
+    for (lb, lt) in tmpl_chunks {
+        bottom_fns.extend(lb);
+        templates.extend(lt);
     }
     // Whole-program single-use global function inlining: a non-recursive function (`arity > 0`)
     // referenced exactly once in reachable code, whose unique owner is not itself an inlining
@@ -7265,13 +7845,14 @@ fn pass_with_whnf(
     // produce identical binder names across thread counts (preserving native-cache hit rates).
     const BIND_FRESH_STRIDE: u64 = 1 << 24;
     let fresh_base = fresh;
-    let nthreads = simplify_threads(binds.len());
-    if nthreads <= 1 {
-        let env = GlobalEnv::Eager(&eager);
-        for (bind_idx, bind) in binds.iter_mut().enumerate() {
+    let trace_ref = trace_name.as_deref();
+    let env = GlobalEnv::Eager(&eager);
+    crate::pool::par_for_each_chunk_mut(binds, 16, 32, |base_idx, chunk| {
+        for (offset, bind) in chunk.iter_mut().enumerate() {
             if is_rule_binding(&bind.name) {
                 continue;
             }
+            let bind_idx = base_idx + offset;
             let start = fresh_base + (bind_idx as u64) * BIND_FRESH_STRIDE;
             let mut local_fresh = start;
             simplify_single_bind(
@@ -7287,54 +7868,11 @@ fn pass_with_whnf(
                 tune,
                 &mut local_fresh,
                 slow,
-                trace_name.as_deref(),
+                trace_ref,
             );
             debug_assert!(local_fresh < start + BIND_FRESH_STRIDE);
         }
-    } else {
-        const CHUNK: usize = 16;
-        let chunks = std::sync::Mutex::new(binds.chunks_mut(CHUNK).enumerate());
-        let trace_ref = trace_name.as_deref();
-        std::thread::scope(|scope| {
-            for worker in 0..nthreads {
-                std::thread::Builder::new()
-                    .name(format!("hsc-simplify-{worker}"))
-                    .stack_size(256 << 20)
-                    .spawn_scoped(scope, || {
-                        let env = GlobalEnv::Eager(&eager);
-                        loop {
-                            let next = chunks.lock().unwrap().next();
-                            let Some((chunk_idx, chunk)) = next else { break };
-                            for (offset, bind) in chunk.iter_mut().enumerate() {
-                                if is_rule_binding(&bind.name) {
-                                    continue;
-                                }
-                                let bind_idx = chunk_idx * CHUNK + offset;
-                                let start = fresh_base + (bind_idx as u64) * BIND_FRESH_STRIDE;
-                                let mut local_fresh = start;
-                                simplify_single_bind(
-                                    &bind.name,
-                                    &mut bind.body,
-                                    &globals,
-                                    &env,
-                                    rules,
-                                    strict_cons,
-                                    phase,
-                                    global_whnf,
-                                    local_whnf_by_bind,
-                                    tune,
-                                    &mut local_fresh,
-                                    slow,
-                                    trace_ref,
-                                );
-                                debug_assert!(local_fresh < start + BIND_FRESH_STRIDE);
-                            }
-                        }
-                    })
-                    .expect("spawn hsc-simplify worker");
-            }
-        });
-    }
+    });
     FRESH.store(
         fresh_base + (binds.len() as u64) * BIND_FRESH_STRIDE,
         std::sync::atomic::Ordering::Relaxed,
@@ -12723,11 +13261,16 @@ fn unique_binders<'a, G: GlobalLookup>(c: &'a Core, globals: &G, names: &mut Has
 /// Counts the uses of each let-bound local. `depth` maps a let-bound name in scope to the lambda
 /// depth of its binding, whether its own RHS is being walked (for `recursive`), and whether any
 /// RHS in its `Let` group is being walked (for `ext_count`, which detects dead recursive groups).
-fn occurrences(c: &Core, lam: i32, depth: &mut HashMap<String, (i32, bool, bool)>, occ: &mut HashMap<String, Occ>) {
+fn occurrences<'a>(
+    c: &'a Core,
+    lam: i32,
+    depth: &mut HashMap<&'a str, (i32, bool, bool)>,
+    occ: &mut HashMap<&'a str, Occ>,
+) {
     match c {
         Core::Var(v) => {
-            if let Some(&(d, in_own_rhs, in_group_rhs)) = depth.get(v) {
-                let o = occ.entry(v.clone()).or_default();
+            if let Some(&(d, in_own_rhs, in_group_rhs)) = depth.get(v.as_str()) {
+                let o = occ.entry(v.as_str()).or_default();
                 o.count += 1;
                 if !in_group_rhs {
                     o.ext_count += 1;
@@ -12744,23 +13287,23 @@ fn occurrences(c: &Core, lam: i32, depth: &mut HashMap<String, (i32, bool, bool)
         Core::Lam(_, b) => occurrences(b, lam + 1, depth, occ),
         Core::Let(bindings, body) => {
             for (name, _) in bindings {
-                depth.insert(name.clone(), (lam, false, true));
-                occ.entry(name.clone()).or_default();
+                depth.insert(name.as_str(), (lam, false, true));
+                occ.entry(name.as_str()).or_default();
             }
             for (name, rhs) in bindings {
-                depth.insert(name.clone(), (lam, true, true));
+                depth.insert(name.as_str(), (lam, true, true));
                 occurrences(rhs, lam, depth, occ);
-                depth.insert(name.clone(), (lam, false, true));
+                depth.insert(name.as_str(), (lam, false, true));
             }
             for (name, _) in bindings {
-                depth.insert(name.clone(), (lam, false, false));
+                depth.insert(name.as_str(), (lam, false, false));
             }
             occurrences(body, lam, depth, occ);
             // If no binder in this Let group is referenced anywhere in `body`, the entire group
             // (including self-recursive or mutually recursive bindings) is unreachable and dead.
-            if bindings.iter().all(|(name, _)| occ.get(name).is_none_or(|o| o.ext_count == 0)) {
+            if bindings.iter().all(|(name, _)| occ.get(name.as_str()).is_none_or(|o| o.ext_count == 0)) {
                 for (name, _) in bindings {
-                    if let Some(o) = occ.get_mut(name) {
+                    if let Some(o) = occ.get_mut(name.as_str()) {
                         o.count = 0;
                     }
                 }
@@ -12768,8 +13311,8 @@ fn occurrences(c: &Core, lam: i32, depth: &mut HashMap<String, (i32, bool, bool)
         }
         Core::Case(s, _, alts) => {
             if let Core::Var(v) = &**s {
-                if alts.iter().any(|a| matches!(a, Alt::Con(..))) && depth.contains_key(v) {
-                    occ.entry(v.clone()).or_default().scrutinised = true;
+                if alts.iter().any(|a| matches!(a, Alt::Con(..))) && depth.contains_key(v.as_str()) {
+                    occ.entry(v.as_str()).or_default().scrutinised = true;
                 }
             }
             occurrences(s, lam, depth, occ);
@@ -12847,16 +13390,28 @@ fn call_by_value(binds: &mut [TopBind]) -> HashSet<String> {
             }
         }
     }
-    let mut callers: HashMap<&str, Vec<usize>> = HashMap::default();
-    for (idx, b) in binds.iter().enumerate() {
-        if !in_queue[idx] {
-            continue;
+    let dep_chunks = crate::pool::par_map_chunks(binds, 32, 64, |base_idx, chunk| {
+        let mut out: Vec<(usize, Vec<&str>)> = Vec::new();
+        for (offset, b) in chunk.iter().enumerate() {
+            let idx = base_idx + offset;
+            if !in_queue[idx] {
+                continue;
+            }
+            let (_, body) = lambdas(&b.body);
+            let mut deps = HashSet::default();
+            collect_strict_deps(body, &strict, &mut deps);
+            if !deps.is_empty() {
+                out.push((idx, deps.into_iter().collect()));
+            }
         }
-        let (_, body) = lambdas(&b.body);
-        let mut deps = HashSet::default();
-        collect_strict_deps(body, &strict, &mut deps);
-        for callee in deps {
-            callers.entry(callee).or_default().push(idx);
+        out
+    });
+    let mut callers: HashMap<&str, Vec<usize>> = HashMap::default();
+    for chunk in dep_chunks {
+        for (idx, deps) in chunk {
+            for callee in deps {
+                callers.entry(callee).or_default().push(idx);
+            }
         }
     }
     // Marks only weaken, so this ends; stopping early would keep unproven marks.
@@ -12885,53 +13440,71 @@ fn call_by_value(binds: &mut [TopBind]) -> HashSet<String> {
         }
     }
     strict.retain(|_, s| s.iter().any(|x| *x));
-    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
-    let mut changed = HashSet::default();
-    for b in binds.iter_mut() {
-        // The body's local functions (this relies on its binders being unique, as `uniquify`
-        // makes them; a function name bound twice, or named like a global, is left out): their strictness, with the globals', to a fixpoint.
-        let mut locals = Vec::new();
-        local_functions(&b.body, &mut locals);
-        let mut count: HashMap<&str, usize> = HashMap::default();
-        for (x, _) in &locals {
-            *count.entry(x).or_default() += 1;
-        }
-        locals.retain(|(x, _)| count[x] == 1 && !strict.contains_key(*x));
-        let names: Vec<String> = locals.iter().map(|(x, _)| x.to_string()).collect();
-        for (x, r) in &locals {
-            strict.insert(x.to_string(), vec![true; params(r).0.len()]);
-        }
-        loop {
-            let mut changed = false;
-            for (x, r) in &locals {
-                let (ps, body) = params(r);
-                let forced = forced(body, &strict);
-                let old = &strict[*x];
-                let new: Vec<bool> = ps.iter().zip(old).map(|(p, o)| *o && forced.contains(*p)).collect();
-                if &new != old {
-                    strict.insert(x.to_string(), new);
-                    changed = true;
+    const CBV_FRESH_STRIDE: u64 = 1 << 20;
+    let fresh_base = FRESH.load(std::sync::atomic::Ordering::Relaxed);
+    let per_chunk = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |base_idx, chunk| {
+        let mut local_changed = Vec::new();
+        let mut local_strict: HashMap<String, Vec<bool>> = HashMap::default();
+        for (offset, b) in chunk.iter_mut().enumerate() {
+            // The body's local functions (this relies on its binders being unique, as `uniquify`
+            // makes them; a function name bound twice, or named like a global, is left out):
+            // their strictness, with the globals', to a fixpoint.
+            local_strict.clear();
+            let mut locals = Vec::new();
+            local_functions(&b.body, &mut locals);
+            if !locals.is_empty() {
+                let mut count: HashMap<&str, usize> = HashMap::default();
+                for (x, _) in &locals {
+                    *count.entry(x).or_default() += 1;
                 }
+                locals.retain(|(x, _)| count[x] == 1 && !strict.contains_key(*x));
+                for (x, r) in &locals {
+                    local_strict.insert(x.to_string(), vec![true; params(r).0.len()]);
+                }
+                loop {
+                    let mut iter_changed = false;
+                    for (x, r) in &locals {
+                        let (ps, body) = params(r);
+                        let layered = LayeredStrict {
+                            global: &strict,
+                            local: &local_strict,
+                        };
+                        let fset = forced(body, &layered);
+                        let old = &local_strict[*x];
+                        let new: Vec<bool> = ps.iter().zip(old).map(|(p, o)| *o && fset.contains(*p)).collect();
+                        if &new != old {
+                            local_strict.insert(x.to_string(), new);
+                            iter_changed = true;
+                        }
+                    }
+                    if !iter_changed {
+                        break;
+                    }
+                }
+                local_strict.retain(|_, s| s.iter().any(|x| *x));
             }
-            if !changed {
-                break;
+            let start = fresh_base + ((base_idx + offset) as u64) * CBV_FRESH_STRIDE;
+            let mut local_fresh = start;
+            let layered = LayeredStrict {
+                global: &strict,
+                local: &local_strict,
+            };
+            by_value(&mut b.body, &layered, &mut local_fresh);
+            debug_assert!(local_fresh < start + CBV_FRESH_STRIDE);
+            if local_fresh != start {
+                local_changed.push(b.name.clone());
             }
         }
-        for x in &names {
-            if !strict[x].iter().any(|s| *s) {
-                strict.remove(x);
-            }
-        }
-        let before = fresh;
-        by_value(&mut b.body, &strict, &mut fresh);
-        if fresh != before {
-            changed.insert(b.name.clone());
-        }
-        for x in &names {
-            strict.remove(x);
-        }
+        local_changed
+    });
+    FRESH.store(
+        fresh_base + (binds.len() as u64) * CBV_FRESH_STRIDE,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let mut changed = HashSet::default();
+    for v in per_chunk {
+        changed.extend(v);
     }
-    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
     changed
 }
 
@@ -13551,29 +14124,43 @@ fn caller_strict_result_fields(
             }
         }
     }
+    let purity_chunks = crate::pool::par_map_chunks(binds, 32, 64, |base_idx, chunk| {
+        let mut local_lams = HashSet::default();
+        let mut shadowed = HashMap::default();
+        let mut deps = Vec::new();
+        let mut out: Vec<(usize, bool, Vec<usize>)> = Vec::with_capacity(chunk.len());
+        for (offset, b) in chunk.iter().enumerate() {
+            let idx = base_idx + offset;
+            if is_rule_binding(&b.name) {
+                out.push((idx, false, Vec::new()));
+                continue;
+            }
+            local_lams.clear();
+            shadowed.clear();
+            deps.clear();
+            if scan_purity(&b.body, &global_idx, &mut local_lams, &mut shadowed, &is_pure_prim, &mut deps) {
+                deps.sort_unstable();
+                deps.dedup();
+                out.push((idx, true, std::mem::take(&mut deps)));
+            } else {
+                out.push((idx, false, Vec::new()));
+            }
+        }
+        out
+    });
     let mut is_pure: Vec<bool> = vec![false; binds.len()];
     let mut rev_deps: Vec<Vec<usize>> = vec![Vec::new(); binds.len()];
     let mut impure_queue: VecDeque<usize> = VecDeque::new();
-    let mut local_lams = HashSet::default();
-    let mut shadowed = HashMap::default();
-    let mut deps = Vec::new();
-    for (idx, b) in binds.iter().enumerate() {
-        if is_rule_binding(&b.name) {
-            impure_queue.push_back(idx);
-            continue;
-        }
-        local_lams.clear();
-        shadowed.clear();
-        deps.clear();
-        if scan_purity(&b.body, &global_idx, &mut local_lams, &mut shadowed, &is_pure_prim, &mut deps) {
-            is_pure[idx] = true;
-            deps.sort_unstable();
-            deps.dedup();
-            for &callee in &deps {
-                rev_deps[callee].push(idx);
+    for chunk in purity_chunks {
+        for (idx, pure, deps) in chunk {
+            if pure {
+                is_pure[idx] = true;
+                for callee in deps {
+                    rev_deps[callee].push(idx);
+                }
+            } else {
+                impure_queue.push_back(idx);
             }
-        } else {
-            impure_queue.push_back(idx);
         }
     }
     while let Some(u) = impure_queue.pop_front() {
@@ -13602,8 +14189,6 @@ fn caller_strict_result_fields(
             cands.insert(b.name.clone(), n);
         }
     }
-    let mut escaped: HashSet<String> = HashSet::default();
-    let mut calls: HashMap<String, usize> = HashMap::default();
     fn scan_escapes(
         e: &Core,
         cands: &HashMap<String, usize>,
@@ -13688,12 +14273,26 @@ fn caller_strict_result_fields(
             }
         }
     }
-    for b in binds.iter() {
-        if is_rule_binding(&b.name) {
-            continue;
+    let esc_chunks = crate::pool::par_map_chunks(binds, 32, 64, |_, chunk| {
+        let mut local_esc: HashSet<String> = HashSet::default();
+        let mut local_calls: HashMap<String, usize> = HashMap::default();
+        let mut shadowed: HashMap<String, usize> = HashMap::default();
+        for b in chunk {
+            if is_rule_binding(&b.name) {
+                continue;
+            }
+            shadowed.clear();
+            scan_escapes(&b.body, &cands, &mut local_esc, &mut local_calls, &mut shadowed);
         }
-        let mut shadowed = HashMap::default();
-        scan_escapes(&b.body, &cands, &mut escaped, &mut calls, &mut shadowed);
+        (local_esc, local_calls)
+    });
+    let mut escaped: HashSet<String> = HashSet::default();
+    let mut calls: HashMap<String, usize> = HashMap::default();
+    for (le, lc) in esc_chunks {
+        escaped.extend(le);
+        for (k, v) in lc {
+            *calls.entry(k).or_default() += v;
+        }
     }
     cands.retain(|k, _| !escaped.contains(k) && calls.get(k).copied().unwrap_or(0) > 0);
     if cands.is_empty() {
@@ -15603,21 +16202,6 @@ fn caller_whnf_speculate(
         }
     }
 
-    let mut local_cands: Vec<HashMap<String, usize>> = Vec::with_capacity(binds.len());
-    for b in binds.iter() {
-        let mut lc = HashMap::default();
-        if !is_rule_binding(&b.name) && unique_binders(&b.body, &globals, &mut HashSet::default()) {
-            collect_local_lams(&b.body, &mut lc);
-        }
-        local_cands.push(lc);
-    }
-
-    // Scan all bindings for escaped (non-saturated / higher-order) occurrences and call counts.
-    let mut global_escaped: HashSet<String> = HashSet::default();
-    let mut global_calls: HashMap<String, usize> = HashMap::default();
-    let mut local_escaped: Vec<HashSet<String>> = vec![HashSet::default(); binds.len()];
-    let mut local_calls: Vec<HashMap<String, usize>> = vec![HashMap::default(); binds.len()];
-
     struct EscapeCtx<'a> {
         global_cands: &'a HashMap<String, usize>,
         local_cands: &'a HashMap<String, usize>,
@@ -15715,36 +16299,58 @@ fn caller_whnf_speculate(
         }
     }
 
-    for (idx, b) in binds.iter().enumerate() {
-        if is_rule_binding(&b.name) {
-            continue;
+    let chunk_scans = crate::pool::par_map_chunks(binds, 32, 64, |_, chunk| {
+        let mut g_esc: HashSet<String> = HashSet::default();
+        let mut g_calls: HashMap<String, usize> = HashMap::default();
+        let mut local_out: Vec<HashMap<String, Vec<bool>>> = Vec::with_capacity(chunk.len());
+        let mut names_buf: HashSet<&str> = HashSet::default();
+        for b in chunk {
+            if is_rule_binding(&b.name) {
+                local_out.push(HashMap::default());
+                continue;
+            }
+            let mut lc = HashMap::default();
+            names_buf.clear();
+            if unique_binders(&b.body, &globals, &mut names_buf) {
+                collect_local_lams(&b.body, &mut lc);
+            }
+            let mut l_esc: HashSet<String> = HashSet::default();
+            let mut l_calls: HashMap<String, usize> = HashMap::default();
+            let mut ctx = EscapeCtx {
+                global_cands: &global_cands,
+                local_cands: &lc,
+                global_escaped: &mut g_esc,
+                global_calls: &mut g_calls,
+                local_escaped: &mut l_esc,
+                local_calls: &mut l_calls,
+                shadowed: HashMap::default(),
+            };
+            scan_escapes(&b.body, &mut ctx);
+            let lw: HashMap<String, Vec<bool>> = lc
+                .into_iter()
+                .filter(|(k, _)| !l_esc.contains(k) && l_calls.get(k).copied().unwrap_or(0) > 0)
+                .map(|(k, n)| (k, vec![true; n]))
+                .collect();
+            local_out.push(lw);
         }
-        let mut ctx = EscapeCtx {
-            global_cands: &global_cands,
-            local_cands: &local_cands[idx],
-            global_escaped: &mut global_escaped,
-            global_calls: &mut global_calls,
-            local_escaped: &mut local_escaped[idx],
-            local_calls: &mut local_calls[idx],
-            shadowed: HashMap::default(),
-        };
-        scan_escapes(&b.body, &mut ctx);
+        (g_esc, g_calls, local_out)
+    });
+
+    let mut global_escaped: HashSet<String> = HashSet::default();
+    let mut global_calls: HashMap<String, usize> = HashMap::default();
+    let mut local_whnf: Vec<HashMap<String, Vec<bool>>> = Vec::with_capacity(binds.len());
+    for (g_esc, g_calls, local_out) in chunk_scans {
+        global_escaped.extend(g_esc);
+        for (k, c) in g_calls {
+            *global_calls.entry(k).or_default() += c;
+        }
+        local_whnf.extend(local_out);
     }
 
     let mut global_whnf: HashMap<String, Vec<bool>> = global_cands
         .into_iter()
         .filter(|(k, _)| !global_escaped.contains(k) && global_calls.get(k).copied().unwrap_or(0) > 0)
         .map(|(k, n)| (k, vec![true; n]))
-        .collect();
-    let mut local_whnf: Vec<HashMap<String, Vec<bool>>> = local_cands
-        .into_iter()
-        .enumerate()
-        .map(|(idx, lc)| {
-            lc.into_iter()
-                .filter(|(k, _)| !local_escaped[idx].contains(k) && local_calls[idx].get(k).copied().unwrap_or(0) > 0)
-                .map(|(k, n)| (k, vec![true; n]))
-                .collect()
-        })
         .collect();
 
     if global_whnf.is_empty() && local_whnf.iter().all(|m| m.is_empty()) {
@@ -16467,46 +17073,62 @@ fn caller_whnf_speculate(
         }
     }
 
-    let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
-    let mut changed_binds = HashSet::default();
-    let mut local_whnf_by_name: HashMap<String, HashMap<String, Vec<bool>>> = HashMap::default();
-    for (idx, b) in binds.iter_mut().enumerate() {
-        if is_rule_binding(&b.name) {
-            continue;
-        }
-        let before = fresh;
-        let mut scope = Scope::default();
-        let mut cur: &mut Core = &mut b.body;
-        let mut p_saved = Vec::new();
-        if let Some(flags) = global_whnf.get(&b.name) {
-            for &is_w in flags {
-                let Core::Lam(p, inner) = cur else { break };
-                let p_name = p.clone();
-                p_saved.push((p_name.clone(), scope.push_binder(&p_name, is_w, None)));
-                cur = inner;
+    const WHNF_FRESH_STRIDE: u64 = 1 << 20;
+    let fresh_base = FRESH.load(std::sync::atomic::Ordering::Relaxed);
+    let per_chunk = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |base_idx, chunk| {
+        let mut local_changed = Vec::new();
+        for (offset, b) in chunk.iter_mut().enumerate() {
+            if is_rule_binding(&b.name) {
+                continue;
+            }
+            let idx = base_idx + offset;
+            let start = fresh_base + (idx as u64) * WHNF_FRESH_STRIDE;
+            let mut local_fresh = start;
+            let mut scope = Scope::default();
+            let mut cur: &mut Core = &mut b.body;
+            let mut p_saved = Vec::new();
+            if let Some(flags) = global_whnf.get(&b.name) {
+                for &is_w in flags {
+                    let Core::Lam(p, inner) = cur else { break };
+                    let p_name = p.clone();
+                    p_saved.push((p_name.clone(), scope.push_binder(&p_name, is_w, None)));
+                    cur = inner;
+                }
+            }
+            speculate_calls(
+                cur,
+                &mut scope,
+                strict_cons,
+                &whnf_globals,
+                &global_arities,
+                &global_whnf,
+                &local_whnf[idx],
+                &mut local_fresh,
+            );
+            for (p, s) in p_saved.into_iter().rev() {
+                scope.pop_binder(&p, s);
+            }
+            debug_assert!(local_fresh < start + WHNF_FRESH_STRIDE);
+            if local_fresh != start {
+                local_changed.push(b.name.clone());
             }
         }
-        speculate_calls(
-            cur,
-            &mut scope,
-            strict_cons,
-            &whnf_globals,
-            &global_arities,
-            &global_whnf,
-            &local_whnf[idx],
-            &mut fresh,
-        );
-        for (p, s) in p_saved.into_iter().rev() {
-            scope.pop_binder(&p, s);
-        }
-        if fresh != before {
-            changed_binds.insert(b.name.clone());
-        }
-        if !local_whnf[idx].is_empty() {
-            local_whnf_by_name.insert(b.name.clone(), std::mem::take(&mut local_whnf[idx]));
+        local_changed
+    });
+    FRESH.store(
+        fresh_base + (binds.len() as u64) * WHNF_FRESH_STRIDE,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let mut changed_binds = HashSet::default();
+    for v in per_chunk {
+        changed_binds.extend(v);
+    }
+    let mut local_whnf_by_name: HashMap<String, HashMap<String, Vec<bool>>> = HashMap::default();
+    for (b, lw) in binds.iter().zip(local_whnf) {
+        if !lw.is_empty() {
+            local_whnf_by_name.insert(b.name.clone(), lw);
         }
     }
-    FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
     (global_whnf, local_whnf_by_name, changed_binds)
 }
 
@@ -16553,8 +17175,34 @@ fn params(mut e: &Core) -> (Vec<&str>, &Core) {
     }
 }
 
+trait StrictLookup {
+    fn get_strict(&self, name: &str) -> Option<&[bool]>;
+}
+
+impl StrictLookup for HashMap<String, Vec<bool>> {
+    #[inline]
+    fn get_strict(&self, name: &str) -> Option<&[bool]> {
+        self.get(name).map(Vec::as_slice)
+    }
+}
+
+struct LayeredStrict<'a> {
+    global: &'a HashMap<String, Vec<bool>>,
+    local: &'a HashMap<String, Vec<bool>>,
+}
+
+impl StrictLookup for LayeredStrict<'_> {
+    #[inline]
+    fn get_strict(&self, name: &str) -> Option<&[bool]> {
+        self.local
+            .get(name)
+            .or_else(|| self.global.get(name))
+            .map(Vec::as_slice)
+    }
+}
+
 /// The variables an expression certainly evaluates when its value is demanded.
-fn forced<'a>(e: &'a Core, strict: &HashMap<String, Vec<bool>>) -> HashSet<&'a str> {
+fn forced<'a, S: StrictLookup>(e: &'a Core, strict: &S) -> HashSet<&'a str> {
     forced_d(e, strict, true, &mut Vec::new()).0
 }
 
@@ -16796,9 +17444,9 @@ fn is_bottom_expr_with_opt(mut e: &Core, env: Option<&GlobalEnv<'_>>) -> bool {
 /// What `forced` answers, and whether the expression certainly fails (a pattern-match failure
 /// is bottom, as GHC takes it: a failing alternative constrains nothing). Calls of functions that
 /// raise are not counted as failing.
-fn forced_d<'a>(
+fn forced_d<'a, S: StrictLookup>(
     e: &'a Core,
-    strict: &HashMap<String, Vec<bool>>,
+    strict: &S,
     bottom: bool,
     shadowed: &mut Vec<&'a str>,
 ) -> (HashSet<&'a str>, bool) {
@@ -16824,7 +17472,7 @@ fn forced_d<'a>(
                     fails = true;
                 } else {
                     out.insert(f.as_str());
-                    if let Some(s) = strict.get(f.as_str()) {
+                    if let Some(s) = strict.get_strict(f.as_str()) {
                         if nargs >= s.len() {
                             let mut cur = e;
                             let mut idx = nargs;
@@ -16947,14 +17595,14 @@ fn forced_d<'a>(
                 shadowed.truncate(saved_case);
                 let outer_all_fail = common.is_none() && !alts.is_empty();
                 #[allow(clippy::too_many_arguments)]
-                fn forced_scrut_paths<'a>(
+                fn forced_scrut_paths<'a, S: StrictLookup>(
                     e: &'a Core,
                     outer_b: &str,
                     outer_alts: &[Alt],
                     alt_info: &[(HashSet<&'a str>, HashSet<&'a str>, bool)],
                     common_outer: Option<&HashSet<&'a str>>,
                     outer_all_fail: bool,
-                    strict: &HashMap<String, Vec<bool>>,
+                    strict: &S,
                     bottom: bool,
                     shadowed: &mut Vec<&'a str>,
                     depth: usize,
@@ -17169,7 +17817,7 @@ fn effect_form(mut e: &Core) -> &Core {
     }
 }
 
-fn by_value(c: &mut Core, strict: &HashMap<String, Vec<bool>>, fresh: &mut u64) {
+fn by_value<S: StrictLookup>(c: &mut Core, strict: &S, fresh: &mut u64) {
     match c {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => return,
         Core::App(f, a) => {
@@ -17221,7 +17869,7 @@ fn by_value(c: &mut Core, strict: &HashMap<String, Vec<bool>>, fresh: &mut u64) 
         head = f;
     }
     let Core::Var(f) = head else { return };
-    let Some(s) = strict.get(f) else { return };
+    let Some(s) = strict.get_strict(f.as_str()) else { return };
     if n < s.len() {
         return;
     }
