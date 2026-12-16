@@ -3059,13 +3059,73 @@ fn infer_loop_invariants<'a>(
     let mut cand_hi: Vec<Vec<IAtom>> = vec![Vec::new(); arity];
     let mut eval_ok: Vec<bool> = vec![false; arity];
 
-    // Gather candidate outer atoms from the first entry call + outer env.
+    // Gather candidate outer atoms from the first entry call, outer env, and comparisons in
+    // `fn_body` (e.g. `0#`, loop bounds `len`, or fixed table limits checked inside the loop).
     let mut pool = entry_calls[0].1.collect_atoms();
     for a in outer_env.collect_atoms() {
         if !pool.contains(&a) {
             pool.push(a);
         }
     }
+    if !pool.contains(&IAtom::Lit(0)) {
+        pool.push(IAtom::Lit(0));
+    }
+    fn collect_body_cmp_seeds(e: &Core, is_outer: &impl Fn(&IAtom) -> bool, out: &mut Vec<IAtom>, cap: usize) {
+        if out.len() >= cap {
+            return;
+        }
+        match e {
+            Core::Prim(p, args)
+                if args.len() == 2
+                    && matches!(p.as_str(), "<#" | "<=#" | ">#" | ">=#" | "==#" | "/=#") =>
+            {
+                for a in args {
+                    if out.len() >= cap {
+                        break;
+                    }
+                    let atom = match a {
+                        Core::Lit(Lit::Int(n)) => Some(IAtom::Lit(*n)),
+                        Core::Var(v) => Some(IAtom::Var(v.clone())),
+                        _ => None,
+                    };
+                    if let Some(atom) = atom {
+                        if is_outer(&atom) && !out.contains(&atom) {
+                            out.push(atom);
+                        }
+                    }
+                }
+                for a in args {
+                    collect_body_cmp_seeds(a, is_outer, out, cap);
+                }
+            }
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                collect_body_cmp_seeds(f, is_outer, out, cap);
+                collect_body_cmp_seeds(a, is_outer, out, cap);
+            }
+            Core::Lam(_, b) => collect_body_cmp_seeds(b, is_outer, out, cap),
+            Core::Let(bs, body) => {
+                for (_, r) in bs {
+                    collect_body_cmp_seeds(r, is_outer, out, cap);
+                }
+                collect_body_cmp_seeds(body, is_outer, out, cap);
+            }
+            Core::Case(s, _, alts) => {
+                collect_body_cmp_seeds(s, is_outer, out, cap);
+                for a in alts {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    collect_body_cmp_seeds(b, is_outer, out, cap);
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    collect_body_cmp_seeds(a, is_outer, out, cap);
+                }
+            }
+        }
+    }
+    let seed_cap = pool.len() + 16;
+    collect_body_cmp_seeds(fn_body, &is_outer, &mut pool, seed_cap);
     for (k, p) in ps.iter().enumerate() {
         if !outer_env.is_safe_var(p) {
             continue;
@@ -5095,6 +5155,53 @@ mod int_checks_tests {
         assert!(
             changed.is_empty(),
             "none of the capture/shadowing/dup-field loops should specialize, got {changed:?}"
+        );
+    }
+
+    #[test]
+    fn houdini_seeds_body_constants_eliminating_decrement_guard() {
+        // Countdown loop starting at `10#` where `5#` only appears in the body comparisons:
+        // Houdini seeding from body comparisons must infer `i >= 5#` as a loop invariant and
+        // eliminate the redundant `i <# 5#` check inside `go`.
+        let go_rhs = Core::Lam(
+            "i".into(),
+            Box::new(Core::Case(
+                Box::new(Core::Prim("<#".into(), vec![var("i"), Core::Lit(Lit::Int(5))])),
+                "c_lo".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(99))),
+                    Alt::Default(Core::Case(
+                        Box::new(Core::Prim("<=#".into(), vec![var("i"), Core::Lit(Lit::Int(5))])),
+                        "c_done".into(),
+                        vec![
+                            Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(42))),
+                            Alt::Default(Core::Case(
+                                Box::new(Core::Prim("-#".into(), vec![var("i"), Core::Lit(Lit::Int(1))])),
+                                "i1".into(),
+                                vec![Alt::Default(app(var("go"), var("i1")))],
+                            )),
+                        ],
+                    )),
+                ],
+            )),
+        );
+        let body = Core::Let(
+            vec![("go".into(), go_rhs)],
+            Box::new(app(var("go"), Core::Lit(Lit::Int(10)))),
+        );
+        let mut binds = vec![TopBind { name: "Test.countdown".into(), body }];
+        let changed = elim_redundant_int_checks(&mut binds);
+        assert!(
+            changed.contains("Test.countdown"),
+            "Houdini should infer i >= 5# and fold i <# 5# inside countdown loop"
+        );
+        let Core::Let(bs, _) = &binds[0].body else { panic!() };
+        let Core::Lam(_, go_body) = &bs[0].1 else { panic!() };
+        let Core::Case(scrut, _, _) = &**go_body else { panic!() };
+        assert_eq!(
+            scrut.as_ref(),
+            &Core::Lit(Lit::Int(0)),
+            "redundant `i <# 5#` scrutinee must fold to 0#, got {scrut:?}"
         );
     }
 }
