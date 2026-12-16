@@ -4310,6 +4310,8 @@ impl Gen {
         self.skip_clear_dead = false;
         self.cont_reused = false;
         self.inline_joins.clear();
+        self.joins.clear();
+        self.join_uses.clear();
         self.rax_slot = None;
         self.deferred_rax_slot = None;
         self.cold_out.clear();

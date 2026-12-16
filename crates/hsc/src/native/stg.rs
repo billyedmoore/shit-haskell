@@ -801,160 +801,180 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
         }
 
         // Greatest fixed point: shrink `param_whnf[g][j]` whenever any call passes a non-WHNF arg.
-        loop {
-            let mut changed = false;
-            #[allow(clippy::too_many_arguments)]
-            fn check_calls<'a>(
-                e: &'a Core,
-                arities: &HashMap<&'a str, usize>,
-                numeric: &NumericParams,
-                out: &UnboxedCons,
-                shadowed: &mut HashMap<&'a str, usize>,
-                whnf: &mut HashSet<String>,
-                param_whnf: &mut HashMap<&'a str, Vec<bool>>,
-                changed: &mut bool,
-            ) {
-                match e {
-                    Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
-                    Core::App(_, _) => {
-                        let mut cur = e;
-                        let mut args = Vec::new();
-                        while let Core::App(f, a) = cur {
-                            args.push(a.as_ref());
-                            cur = f.as_ref();
-                        }
-                        args.reverse();
-                        if let Core::Var(g) = cur {
-                            if !shadowed.contains_key(g.as_str()) {
-                                if let Some(flags) = param_whnf.get_mut(g.as_str()) {
-                                    if args.len() == flags.len() {
-                                        for (j, a) in args.iter().enumerate() {
-                                            if flags[j] && !is_whnf_or_total_prim(a, whnf) {
-                                                flags[j] = false;
-                                                *changed = true;
-                                            }
+        // In `check_calls` for binding `b`, `whnf` only depends on `param_whnf[b]` (never on any
+        // other function's `param_whnf`), so after pass 1 over all bindings we only need to
+        // re-visit a binding `g` when `param_whnf[g]` itself shrinks.
+        #[allow(clippy::too_many_arguments)]
+        fn check_calls<'a>(
+            e: &'a Core,
+            arities: &HashMap<&'a str, usize>,
+            numeric: &NumericParams,
+            out: &UnboxedCons,
+            shadowed: &mut HashMap<&'a str, usize>,
+            whnf: &mut HashSet<String>,
+            param_whnf: &mut HashMap<&'a str, Vec<bool>>,
+            worklist: &mut std::collections::VecDeque<&'a str>,
+            in_worklist: &mut HashSet<&'a str>,
+        ) {
+            match e {
+                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+                Core::App(_, _) => {
+                    let mut cur = e;
+                    let mut args = Vec::new();
+                    while let Core::App(f, a) = cur {
+                        args.push(a.as_ref());
+                        cur = f.as_ref();
+                    }
+                    args.reverse();
+                    if let Core::Var(g) = cur {
+                        if !shadowed.contains_key(g.as_str()) {
+                            if let Some((&gk, flags)) = param_whnf.get_key_value(g.as_str()) {
+                                if args.len() == flags.len() {
+                                    let mut shrunk = false;
+                                    let flags = param_whnf.get_mut(gk).unwrap();
+                                    for (j, a) in args.iter().enumerate() {
+                                        if flags[j] && !is_whnf_or_total_prim(a, whnf) {
+                                            flags[j] = false;
+                                            shrunk = true;
                                         }
-                                        for a in args {
-                                            check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                                        }
-                                        return;
                                     }
+                                    if shrunk && in_worklist.insert(gk) {
+                                        worklist.push_back(gk);
+                                    }
+                                    for a in args {
+                                        check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                                    }
+                                    return;
                                 }
                             }
                         }
-                        check_calls(cur, arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                        for a in args {
-                            check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                    }
+                    check_calls(cur, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    for a in args {
+                        check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    }
+                }
+                Core::Lam(p, body) => {
+                    let rem = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
+                    *shadowed.entry(p.as_str()).or_insert(0) += 1;
+                    check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    if let Some(c) = shadowed.get_mut(p.as_str()) {
+                        *c -= 1;
+                        if *c == 0 {
+                            shadowed.remove(p.as_str());
                         }
                     }
-                    Core::Lam(p, body) => {
-                        let rem = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
-                        *shadowed.entry(p.as_str()).or_insert(0) += 1;
-                        check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                        if let Some(c) = shadowed.get_mut(p.as_str()) {
+                    pop_removed_whnf(rem, whnf);
+                }
+                Core::Let(lbs, body) => {
+                    let rem = push_shadow_whnf(lbs.iter().map(|(n, _)| n.as_str()), whnf);
+                    for (n, _) in lbs {
+                        *shadowed.entry(n.as_str()).or_insert(0) += 1;
+                    }
+                    for (_, r) in lbs {
+                        check_calls(r, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    }
+                    let mut added = Vec::new();
+                    for (n, r) in lbs {
+                        if !lbs.iter().any(|(_, rhs)| free_mentions(rhs, n))
+                            && is_whnf_or_total_prim(r, whnf)
+                            && whnf.insert(n.clone())
+                        {
+                            added.push(n.clone());
+                        }
+                    }
+                    check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    pop_added_whnf(added, whnf);
+                    for (n, _) in lbs {
+                        if let Some(c) = shadowed.get_mut(n.as_str()) {
                             *c -= 1;
                             if *c == 0 {
-                                shadowed.remove(p.as_str());
+                                shadowed.remove(n.as_str());
                             }
                         }
-                        pop_removed_whnf(rem, whnf);
                     }
-                    Core::Let(lbs, body) => {
-                        let rem = push_shadow_whnf(lbs.iter().map(|(n, _)| n.as_str()), whnf);
-                        for (n, _) in lbs {
-                            *shadowed.entry(n.as_str()).or_insert(0) += 1;
-                        }
-                        for (_, r) in lbs {
-                            check_calls(r, arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                        }
-                        let mut added = Vec::new();
-                        for (n, r) in lbs {
-                            if !lbs.iter().any(|(_, rhs)| free_mentions(rhs, n))
-                                && is_whnf_or_total_prim(r, whnf)
-                                && whnf.insert(n.clone())
-                            {
-                                added.push(n.clone());
-                            }
-                        }
-                        check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                        pop_added_whnf(added, whnf);
-                        for (n, _) in lbs {
-                            if let Some(c) = shadowed.get_mut(n.as_str()) {
-                                *c -= 1;
-                                if *c == 0 {
-                                    shadowed.remove(n.as_str());
+                    pop_removed_whnf(rem, whnf);
+                }
+                Core::Case(s, b, alts) => {
+                    check_calls(s, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    let added = push_case_whnf(s, b, whnf);
+                    *shadowed.entry(b.as_str()).or_insert(0) += 1;
+                    for alt in alts {
+                        match alt {
+                            Alt::Con(c, vars, body) => {
+                                let saved = push_strict_con_whnf(c, vars, numeric, out, whnf);
+                                for v in vars {
+                                    *shadowed.entry(v.as_str()).or_insert(0) += 1;
                                 }
-                            }
-                        }
-                        pop_removed_whnf(rem, whnf);
-                    }
-                    Core::Case(s, b, alts) => {
-                        check_calls(s, arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                        let added = push_case_whnf(s, b, whnf);
-                        *shadowed.entry(b.as_str()).or_insert(0) += 1;
-                        for alt in alts {
-                            match alt {
-                                Alt::Con(c, vars, body) => {
-                                    let saved = push_strict_con_whnf(c, vars, numeric, out, whnf);
-                                    for v in vars {
-                                        *shadowed.entry(v.as_str()).or_insert(0) += 1;
-                                    }
-                                    check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                                    for v in vars {
-                                        if let Some(cnt) = shadowed.get_mut(v.as_str()) {
-                                            *cnt -= 1;
-                                            if *cnt == 0 {
-                                                shadowed.remove(v.as_str());
-                                            }
+                                check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                                for v in vars {
+                                    if let Some(cnt) = shadowed.get_mut(v.as_str()) {
+                                        *cnt -= 1;
+                                        if *cnt == 0 {
+                                            shadowed.remove(v.as_str());
                                         }
                                     }
-                                    pop_con_alt_whnf(saved, whnf);
                                 }
-                                Alt::Lit(_, body) | Alt::Default(body) => {
-                                    check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                                }
+                                pop_con_alt_whnf(saved, whnf);
                             }
-                        }
-                        if let Some(c) = shadowed.get_mut(b.as_str()) {
-                            *c -= 1;
-                            if *c == 0 {
-                                shadowed.remove(b.as_str());
-                            }
-                        }
-                        pop_added_whnf(added, whnf);
-                    }
-                    Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                        check_calls(&args[0], arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                        let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.clone()));
-                        check_calls(&args[1], arities, numeric, out, shadowed, whnf, param_whnf, changed);
-                        if ins {
-                            if let Core::Var(v) = &args[0] {
-                                whnf.remove(v.as_str());
+                            Alt::Lit(_, body) | Alt::Default(body) => {
+                                check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                             }
                         }
                     }
-                    Core::Con(_, args) | Core::Prim(_, args) => {
-                        for a in args {
-                            check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, changed);
+                    if let Some(c) = shadowed.get_mut(b.as_str()) {
+                        *c -= 1;
+                        if *c == 0 {
+                            shadowed.remove(b.as_str());
+                        }
+                    }
+                    pop_added_whnf(added, whnf);
+                }
+                Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                    check_calls(&args[0], arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.clone()));
+                    check_calls(&args[1], arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    if ins {
+                        if let Core::Var(v) = &args[0] {
+                            whnf.remove(v.as_str());
                         }
                     }
                 }
-            }
-            for b in binds {
-                let (params, body) = &bodies[b.name.as_str()];
-                let mut shadowed: HashMap<&str, usize> = HashMap::default();
-                let mut whnf: HashSet<String> = HashSet::default();
-                for (i, &p) in params.iter().enumerate() {
-                    *shadowed.entry(p).or_insert(0) += 1;
-                    if param_whnf.get(b.name.as_str()).is_some_and(|fs| fs[i]) {
-                        whnf.insert(p.to_string());
+                Core::Con(_, args) | Core::Prim(_, args) => {
+                    for a in args {
+                        check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                     }
                 }
-                check_calls(body, &arities, numeric, out, &mut shadowed, &mut whnf, &mut param_whnf, &mut changed);
             }
-            if !changed {
-                break;
+        }
+        let mut worklist: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+        let mut in_worklist: HashSet<&str> = HashSet::default();
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
+        let mut whnf: HashSet<String> = HashSet::default();
+        for b in binds {
+            let (params, body) = &bodies[b.name.as_str()];
+            shadowed.clear();
+            whnf.clear();
+            for (i, &p) in params.iter().enumerate() {
+                *shadowed.entry(p).or_insert(0) += 1;
+                if param_whnf.get(b.name.as_str()).is_some_and(|fs| fs[i]) {
+                    whnf.insert(p.to_string());
+                }
             }
+            check_calls(body, &arities, numeric, out, &mut shadowed, &mut whnf, &mut param_whnf, &mut worklist, &mut in_worklist);
+        }
+        while let Some(name) = worklist.pop_front() {
+            in_worklist.remove(name);
+            let (params, body) = &bodies[name];
+            shadowed.clear();
+            whnf.clear();
+            for (i, &p) in params.iter().enumerate() {
+                *shadowed.entry(p).or_insert(0) += 1;
+                if param_whnf.get(name).is_some_and(|fs| fs[i]) {
+                    whnf.insert(p.to_string());
+                }
+            }
+            check_calls(body, &arities, numeric, out, &mut shadowed, &mut whnf, &mut param_whnf, &mut worklist, &mut in_worklist);
         }
 
         // Check every `Core::Con(c, args)` for candidate constructors using the converged `param_whnf`.
@@ -2968,40 +2988,67 @@ fn workers_with_strict(
             }
         }
     }
-    loop {
-        let mut changed = false;
-        let names: Vec<String> = w.keys().cloned().collect();
-        for name in names {
-            let (params, body) = &bodies[name.as_str()];
-            let mut raw = w[&name].clone();
-            let mut init_whnf = crate::fx::FxHashSet::default();
-            for (p, r) in params.iter().zip(&raw) {
-                if *r {
-                    init_whnf.insert((*p).to_string());
-                }
+    let mut callers: HashMap<&str, Vec<&str>> = HashMap::default();
+    let mut worklist: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
+    let mut in_worklist: HashSet<&str> = HashSet::default();
+    let mut names_buf: Vec<&str> = Vec::new();
+    for (&fname, (_, body)) in &bodies {
+        worklist.push_back(fname);
+        in_worklist.insert(fname);
+        names_buf.clear();
+        crate::native::mentions(body, &mut names_buf);
+        names_buf.sort_unstable();
+        names_buf.dedup();
+        for &callee in &names_buf {
+            if bodies.contains_key(callee) {
+                callers.entry(callee).or_default().push(fname);
             }
-            for (i, p) in params.iter().enumerate() {
-                if raw[i]
-                    && !raw_uses(body, p, &w, &strict_map, unboxed, &mut init_whnf)
-                    && !(mentions(body, &name)
-                        && no_bad_raw_case(body, p)
-                        && has_unboxed_recursive_path(body, p, &name, &w, &strict_map, unboxed, &mut init_whnf))
-                {
-                    raw[i] = false;
-                    changed = true;
-                }
-            }
-            if raw.iter().any(|r| *r) {
-                w.insert(name, raw);
-            } else {
-                w.remove(&name);
-                strict_map.remove(&name);
-            }
-        }
-        if !changed {
-            return (w, strict_map);
         }
     }
+    let mut init_whnf = crate::fx::FxHashSet::default();
+    while let Some(name) = worklist.pop_front() {
+        in_worklist.remove(name);
+        let Some(cur_raw) = w.get(name) else { continue };
+        let (params, body) = &bodies[name];
+        let mut raw = cur_raw.clone();
+        init_whnf.clear();
+        for (p, r) in params.iter().zip(&raw) {
+            if *r {
+                init_whnf.insert((*p).to_string());
+            }
+        }
+        let mut shrunk = false;
+        for (i, p) in params.iter().enumerate() {
+            if raw[i]
+                && !raw_uses(body, p, &w, &strict_map, unboxed, &mut init_whnf)
+                && !(mentions(body, name)
+                    && no_bad_raw_case(body, p)
+                    && has_unboxed_recursive_path(body, p, name, &w, &strict_map, unboxed, &mut init_whnf))
+            {
+                raw[i] = false;
+                shrunk = true;
+            }
+        }
+        if shrunk {
+            if raw.iter().any(|r| *r) {
+                w.insert(name.to_string(), raw);
+                if in_worklist.insert(name) {
+                    worklist.push_back(name);
+                }
+            } else {
+                w.remove(name);
+                strict_map.remove(name);
+            }
+            if let Some(cs) = callers.get(name) {
+                for &caller in cs {
+                    if w.contains_key(caller) && in_worklist.insert(caller) {
+                        worklist.push_back(caller);
+                    }
+                }
+            }
+        }
+    }
+    (w, strict_map)
 }
 
 /// Whether `e` never scrutinizes `x` with a `Case` whose alternatives cannot match a raw slot
@@ -3287,12 +3334,10 @@ enum Ctx {
     RawScrut,
 }
 
-pub struct Lowering {
+pub struct Lowering;
+
+struct LoweringEnv {
     index: HashMap<String, u32>,
-    /// The stack of bodies being lowered: the innermost is last.
-    bodies: Vec<Body>,
-    /// The next join point id (unique in the program).
-    next_join: u32,
     /// The functions with workers (see `workers`).
     workers: Workers,
     /// For each worker, which raw parameters are certainly evaluated (vs WHNF-guarded).
@@ -3305,6 +3350,22 @@ pub struct Lowering {
     pair_returns: HashMap<String, PairRet>,
     /// Data constructors with unboxed strict primitive fields.
     unboxed_cons: UnboxedCons,
+}
+
+struct LoweringCtx<'a> {
+    env: &'a LoweringEnv,
+    /// The stack of bodies being lowered: the innermost is last.
+    bodies: Vec<Body>,
+    /// The next join point id (unique within the current top-level binding).
+    next_join: u32,
+}
+
+impl std::ops::Deref for LoweringCtx<'_> {
+    type Target = LoweringEnv;
+    #[inline]
+    fn deref(&self) -> &LoweringEnv {
+        self.env
+    }
 }
 
 impl Body {
@@ -3890,47 +3951,65 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
     }
 }
 
+fn stg_threads(work_len: usize) -> usize {
+    if work_len < 64 {
+        return 1;
+    }
+    if let Ok(v) = std::env::var("HSC_SIMPLIFY_THREADS") {
+        if let Ok(n) = v.parse::<usize>() {
+            return n.clamp(1, 16);
+        }
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+}
+
 impl Lowering {
     /// Lowers a whole program. Global names are the top-level bindings.
     pub fn program(binds: &[TopBind], numeric: &NumericParams) -> SProgram {
+        let prog = std::env::var_os("HSC_PROGRESS").is_some();
+        let mut t0 = std::time::Instant::now();
+        let step = |label: &str, t0: &mut std::time::Instant| {
+            if prog {
+                eprintln!("  stg {label}: {:.3}s", t0.elapsed().as_secs_f64());
+                *t0 = std::time::Instant::now();
+            }
+        };
         let index: HashMap<String, u32> = binds.iter().enumerate().map(|(i, b)| (b.name.clone(), i as u32)).collect();
         let no_workers = std::env::var_os("HSC_NO_WORKERS").is_some();
         let unboxed_cons = compute_unboxed_cons(binds, numeric);
+        step("unboxed_cons", &mut t0);
         let mut numeric = numeric.clone();
         if !no_workers {
             infer_numeric_params(binds, &mut numeric, &unboxed_cons);
+            step("infer_numeric_params", &mut t0);
         }
-        let (workers, worker_strict) = if no_workers {
+        let (mut workers, mut worker_strict) = if no_workers {
             (HashMap::default(), HashMap::default())
         } else {
             workers_with_strict(binds, &numeric, &unboxed_cons)
         };
+        step("workers_with_strict", &mut t0);
         let con_raw: HashMap<String, u32> = unboxed_cons
             .iter()
             .map(|(k, v)| (k.clone(), v.raw_count))
             .collect();
-        let mut lw = Lowering {
-            index: index.clone(),
-            bodies: Vec::new(),
-            next_join: 0,
-            workers,
-            worker_strict,
-            numeric: numeric.clone(),
-            raw_returns: HashMap::default(),
-            pair_returns: HashMap::default(),
-            unboxed_cons,
-        };
+        let mut raw_rets = HashMap::default();
+        let mut pair_rets = HashMap::default();
         if !no_workers {
-            lw.raw_returns = raw_returns(binds, &lw.workers, &lw.worker_strict, &numeric);
-            for name in lw.raw_returns.keys() {
-                if !lw.workers.contains_key(name) {
+            raw_rets = raw_returns(binds, &workers, &worker_strict, &numeric);
+            step("raw_returns", &mut t0);
+            for name in raw_rets.keys() {
+                if !workers.contains_key(name) {
                     let n = numeric.results[name].0;
-                    lw.workers.insert(name.clone(), vec![false; n]);
-                    lw.worker_strict.insert(name.clone(), vec![false; n]);
+                    workers.insert(name.clone(), vec![false; n]);
+                    worker_strict.insert(name.clone(), vec![false; n]);
                 }
             }
-            lw.pair_returns = pair_returns(binds, &lw.workers, &lw.worker_strict, &lw.raw_returns, &numeric, &lw.unboxed_cons);
-            if !lw.pair_returns.is_empty() {
+            pair_rets = pair_returns(binds, &workers, &worker_strict, &raw_rets, &numeric, &unboxed_cons);
+            step("pair_returns", &mut t0);
+            if !pair_rets.is_empty() {
                 let arities: HashMap<&str, usize> = binds
                     .iter()
                     .map(|b| {
@@ -3943,30 +4022,90 @@ impl Lowering {
                         (b.name.as_str(), n)
                     })
                     .collect();
-                for name in lw.pair_returns.keys() {
-                    if !lw.workers.contains_key(name) {
+                for name in pair_rets.keys() {
+                    if !workers.contains_key(name) {
                         let n = arities[name.as_str()];
-                        lw.workers.insert(name.clone(), vec![false; n]);
-                        lw.worker_strict.insert(name.clone(), vec![false; n]);
+                        workers.insert(name.clone(), vec![false; n]);
+                        worker_strict.insert(name.clone(), vec![false; n]);
                     }
                 }
             }
         }
-        let globals = binds
-            .iter()
-            .map(|b| {
-                let closure = lw.closure_of(&b.body);
-                let worker = lw.workers.get(&b.name).cloned().map(|raw| {
-                    let kinds = lw.numeric.params.get(&b.name).cloned().unwrap_or_default();
-                    let ret = lw.raw_returns.get(&b.name).copied();
-                    let ret_pair = lw.pair_returns.get(&b.name).cloned();
-                    (lw.closure_with(&b.body, Some((&raw, &kinds)), ret, ret_pair), raw)
-                });
-                SGlobal { name: b.name.clone(), closure, worker }
-            })
-            .collect();
-        SProgram { globals, index, con_raw, con_tags: numeric.con_tags.clone() }
+        let con_tags = numeric.con_tags.clone();
+        let env = LoweringEnv {
+            index: index.clone(),
+            workers,
+            worker_strict,
+            numeric,
+            raw_returns: raw_rets,
+            pair_returns: pair_rets,
+            unboxed_cons,
+        };
+        let lower_one = |b: &TopBind, env: &LoweringEnv| -> SGlobal {
+            let mut lw = LoweringCtx { env, bodies: Vec::new(), next_join: 0 };
+            let closure = lw.closure_of(&b.body);
+            let worker = env.workers.get(&b.name).cloned().map(|raw| {
+                lw.next_join = 0;
+                let kinds = env.numeric.params.get(&b.name).cloned().unwrap_or_default();
+                let ret = env.raw_returns.get(&b.name).copied();
+                let ret_pair = env.pair_returns.get(&b.name).cloned();
+                (lw.closure_with(&b.body, Some((&raw, &kinds)), ret, ret_pair), raw)
+            });
+            SGlobal { name: b.name.clone(), closure, worker }
+        };
+        let nthreads = stg_threads(binds.len());
+        let globals: Vec<SGlobal> = if nthreads <= 1 {
+            binds.iter().map(|b| lower_one(b, &env)).collect()
+        } else {
+            const CHUNK: usize = 32;
+            let nchunks = binds.len().div_ceil(CHUNK);
+            let mut slots: Vec<Option<Vec<SGlobal>>> = (0..nchunks).map(|_| None).collect();
+            let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+            let env_ref = &env;
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(nthreads);
+                for worker in 0..nthreads {
+                    let next_chunk = &next_chunk;
+                    handles.push(
+                        std::thread::Builder::new()
+                            .name(format!("hsc-stg-lower-{worker}"))
+                            .stack_size(256 << 20)
+                            .spawn_scoped(scope, move || {
+                                let mut out = Vec::new();
+                                loop {
+                                    let ci = next_chunk.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if ci >= nchunks {
+                                        break;
+                                    }
+                                    let start = ci * CHUNK;
+                                    let end = (start + CHUNK).min(binds.len());
+                                    let chunk_res: Vec<SGlobal> =
+                                        binds[start..end].iter().map(|b| lower_one(b, env_ref)).collect();
+                                    out.push((ci, chunk_res));
+                                }
+                                out
+                            })
+                            .expect("spawn hsc-stg-lower worker"),
+                    );
+                }
+                for h in handles {
+                    for (ci, chunk_res) in h.join().expect("hsc-stg-lower worker panicked") {
+                        slots[ci] = Some(chunk_res);
+                    }
+                }
+            });
+            let mut globals = Vec::with_capacity(binds.len());
+            for s in slots {
+                globals.extend(s.unwrap());
+            }
+            globals
+        };
+        step("lower_globals", &mut t0);
+        SProgram { globals, index, con_raw, con_tags }
     }
+}
+
+impl LoweringCtx<'_> {
 
     /// The closure of a top-level or delayed expression: a lambda's parameters, or a thunk.
     fn closure_of(&mut self, e: &Core) -> SClosure {
@@ -4495,9 +4634,9 @@ impl Lowering {
                             let ok = raw_uses_with_pair(
                                 body,
                                 binder,
-                                &self.workers,
-                                &self.worker_strict,
-                                &self.unboxed_cons,
+                                &self.env.workers,
+                                &self.env.worker_strict,
+                                &self.env.unboxed_cons,
                                 whnf,
                                 cur_ret_pair.as_ref(),
                             );
@@ -4604,7 +4743,7 @@ impl Lowering {
                         b.nslots = base;
                         b.nraw = raw_base;
                         if let Alt::Con(con, vars, _) = a {
-                            push_con_alt_whnf(con, vars, &self.unboxed_cons, &mut b.whnf)
+                            push_con_alt_whnf(con, vars, &self.env.unboxed_cons, &mut b.whnf)
                         } else {
                             (Vec::new(), Vec::new())
                         }
@@ -4622,9 +4761,9 @@ impl Lowering {
                                     && raw_uses(
                                         body,
                                         &vars[1],
-                                        &self.workers,
-                                        &self.worker_strict,
-                                        &self.unboxed_cons,
+                                        &self.env.workers,
+                                        &self.env.worker_strict,
+                                        &self.env.unboxed_cons,
                                         &mut self.bodies.last_mut().expect("body").whnf,
                                     );
                                 let s0 = if free_mentions(body, &vars[0]) {
