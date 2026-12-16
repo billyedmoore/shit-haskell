@@ -1320,17 +1320,25 @@ enum CmpOp {
     Le,
     Gt,
     Ge,
+    LtWord,
+    LeWord,
+    GtWord,
+    GeWord,
 }
 
 impl CmpOp {
     fn parse(p: &str) -> Option<Self> {
         match p {
-            "==#" => Some(Self::Eq),
-            "/=#" => Some(Self::Ne),
+            "==#" | "eqWord#" => Some(Self::Eq),
+            "/=#" | "neWord#" => Some(Self::Ne),
             "<#" => Some(Self::Lt),
             "<=#" => Some(Self::Le),
             ">#" => Some(Self::Gt),
             ">=#" => Some(Self::Ge),
+            "ltWord#" => Some(Self::LtWord),
+            "leWord#" => Some(Self::LeWord),
+            "gtWord#" => Some(Self::GtWord),
+            "geWord#" => Some(Self::GeWord),
             _ => None,
         }
     }
@@ -1343,6 +1351,10 @@ impl CmpOp {
             Self::Le => Self::Gt,
             Self::Gt => Self::Le,
             Self::Ge => Self::Lt,
+            Self::LtWord => Self::GeWord,
+            Self::LeWord => Self::GtWord,
+            Self::GtWord => Self::LeWord,
+            Self::GeWord => Self::LtWord,
         }
     }
 }
@@ -1352,6 +1364,8 @@ enum IDef {
     Add(IAtom, IAtom),
     Sub(IAtom, IAtom),
     RangeSize(IAtom, IAtom),
+    /// Non-negative arithmetic/logical right shift by a constant `1..64`.
+    ShiftR(IAtom, u8),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1648,6 +1662,34 @@ impl<'a> IntEnv<'a> {
                 self.add_le(b, a);
             }
             CmpOp::Ne => self.add_ne(a, b),
+            // Exact two's-complement unsigned -> signed facts:
+            // If `0 <=s b` and `a <u b`, then `a` cannot have bit 63 set, so `0 <=s a <s b`.
+            CmpOp::LtWord => {
+                self.add_ne(a.clone(), b.clone());
+                if self.prove_le(&IAtom::Lit(0), &b) {
+                    self.add_le(IAtom::Lit(0), a.clone());
+                    self.add_lt(a, b);
+                }
+            }
+            CmpOp::LeWord => {
+                if self.prove_le(&IAtom::Lit(0), &b) {
+                    self.add_le(IAtom::Lit(0), a.clone());
+                    self.add_le(a, b);
+                }
+            }
+            CmpOp::GtWord => {
+                self.add_ne(a.clone(), b.clone());
+                if self.prove_le(&IAtom::Lit(0), &a) {
+                    self.add_le(IAtom::Lit(0), b.clone());
+                    self.add_lt(b, a);
+                }
+            }
+            CmpOp::GeWord => {
+                if self.prove_le(&IAtom::Lit(0), &a) {
+                    self.add_le(IAtom::Lit(0), b.clone());
+                    self.add_le(b, a);
+                }
+            }
         }
     }
 
@@ -1780,6 +1822,14 @@ impl<'a> IntEnv<'a> {
                             return true;
                         }
                     }
+                    IDef::ShiftR(x, _) => {
+                        // `0 <= x` => `0 <= (x >> c)` (both arithmetic and logical right shift).
+                        if self.prove_le_d(&a, &IAtom::Lit(0), d1)
+                            && self.prove_le_d(&IAtom::Lit(0), x, d1)
+                        {
+                            return true;
+                        }
+                    }
                     IDef::RangeSize(..) => {}
                 }
             }
@@ -1817,6 +1867,14 @@ impl<'a> IntEnv<'a> {
                     }
                     IDef::Add(x, y) => {
                         if self.prove_add_le(x, y, &b, d1) || self.prove_add_le(y, x, &b, d1) {
+                            return true;
+                        }
+                    }
+                    IDef::ShiftR(x, _) => {
+                        // `0 <= x <= b` => `(x >> c) <= x <= b`.
+                        if self.prove_le_d(&IAtom::Lit(0), x, d1)
+                            && self.prove_le_d(x, &b, d1)
+                        {
                             return true;
                         }
                     }
@@ -2072,6 +2130,27 @@ impl<'a> IntEnv<'a> {
             }
             CmpOp::Ge => self.eval_cmp(CmpOp::Le, &b, &a),
             CmpOp::Gt => self.eval_cmp(CmpOp::Lt, &b, &a),
+            CmpOp::LtWord => {
+                if a == b {
+                    Some(false)
+                } else if let (IAtom::Lit(x), IAtom::Lit(y)) = (&a, &b) {
+                    Some((*x as u64) < (*y as u64))
+                } else if (self.prove_le(&IAtom::Lit(0), &a) && self.prove_lt(&a, &b))
+                    || (self.prove_lt(&a, &IAtom::Lit(0)) && self.prove_lt(&b, &IAtom::Lit(0)) && self.prove_lt(&a, &b))
+                    || (self.prove_le(&IAtom::Lit(0), &a) && self.prove_lt(&b, &IAtom::Lit(0)))
+                {
+                    Some(true)
+                } else if (self.prove_le(&IAtom::Lit(0), &b) && (self.prove_lt(&a, &IAtom::Lit(0)) || self.prove_le(&b, &a)))
+                    || (self.prove_lt(&a, &IAtom::Lit(0)) && self.prove_lt(&b, &IAtom::Lit(0)) && self.prove_le(&b, &a))
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            CmpOp::LeWord => self.eval_cmp(CmpOp::LtWord, &b, &a).map(|v| !v),
+            CmpOp::GtWord => self.eval_cmp(CmpOp::LtWord, &b, &a),
+            CmpOp::GeWord => self.eval_cmp(CmpOp::LtWord, &a, &b).map(|v| !v),
         }
     }
 
@@ -2194,7 +2273,13 @@ impl<'a> IntEnv<'a> {
                             self.insert_cse(key, binder);
                         }
                     }
-                    if let [c0, c1] = args.as_slice() {
+                    if let [c0] = args.as_slice() {
+                        if matches!(p.as_str(), "int2Word#" | "word2Int#") {
+                            if let Some(a) = self.atom_from_core(c0) {
+                                self.set_alias(binder.to_string(), a);
+                            }
+                        }
+                    } else if let [c0, c1] = args.as_slice() {
                         if let (Some(a), Some(b)) = (self.atom_from_core(c0), self.atom_from_core(c1)) {
                             if let Some(op) = CmpOp::parse(p) {
                                 self.set_cmp(binder.to_string(), (op, a, b));
@@ -2202,6 +2287,12 @@ impl<'a> IntEnv<'a> {
                                 self.set_def(binder.to_string(), IDef::Add(a, b));
                             } else if p == "-#" {
                                 self.set_def(binder.to_string(), IDef::Sub(a, b));
+                            } else if matches!(p.as_str(), "uncheckedIShiftRA#" | "uncheckedIShiftRL#" | "uncheckedShiftRL#") {
+                                if let IAtom::Lit(sh) = b {
+                                    if (1..64).contains(&sh) {
+                                        self.set_def(binder.to_string(), IDef::ShiftR(a, sh as u8));
+                                    }
+                                }
                             }
                         }
                     }
@@ -3090,6 +3181,744 @@ fn infer_loop_invariants<'a>(
         }
         if eval_ok[k] {
             fn_env.mark_eval(p);
+        }
+    }
+}
+
+/// Loop-invariant constructor unpack specialization (peeling iteration 0).
+///
+/// For any local self-recursive loop `let f = \p0..pk -> body in rest` where every recursive
+/// occurrence of `f` in `body` is dominated by one or more `case v of Con fs -> ...` matches on
+/// loop-invariant free variables `v` (such as `STUArray`/`Vector`/`ByteString` descriptors or
+/// environment records), inserts an inner worker `f~luN` at the deepest dominating `Alt::Con`
+/// whose body has all matches on those `v` statically eliminated using the already-unpacked `fs`.
+///
+/// Iteration 0 executes `f`'s original body verbatim (preserving exact laziness, effect ordering,
+/// and exception ordering even when a loop exits on iteration 0), then hands off all subsequent
+/// iterations to `f~luN` with zero repeated unpacking.
+pub(crate) fn specialize_loop_unpacks(binds: &mut [TopBind]) -> HashSet<String> {
+    const BIND_LU_STRIDE: u64 = 1 << 16;
+    let base = super::simplify::reserve_fresh_range((binds.len() as u64).saturating_mul(BIND_LU_STRIDE));
+    let per_chunk = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |chunk_start, chunk| {
+        let mut local = Vec::new();
+        for (offset, bind) in chunk.iter_mut().enumerate() {
+            let mut next_id = base + ((chunk_start + offset) as u64) * BIND_LU_STRIDE;
+            let id_limit = next_id + BIND_LU_STRIDE;
+            let mut changed = false;
+            specialize_loop_unpacks_expr(&mut bind.body, &mut next_id, id_limit, &mut changed);
+            if changed {
+                local.push(bind.name.clone());
+            }
+        }
+        local
+    });
+    let mut changed_binds = HashSet::default();
+    for v in per_chunk {
+        changed_binds.extend(v);
+    }
+    changed_binds
+}
+
+#[derive(Clone, Copy)]
+enum LuPathStep {
+    CaseAlt(usize),
+    LetBody,
+}
+
+fn lu_is_bottom_call(e: &Core) -> bool {
+    let mut cur = e;
+    loop {
+        match cur {
+            Core::Let(_, b) => cur = b,
+            Core::Fail(_) => return true,
+            Core::Prim(p, args) if p == "raise#" && args.len() == 1 => return true,
+            Core::App(..) => {
+                let mut nargs = 0usize;
+                let mut head = cur;
+                while let Core::App(f, _) = head {
+                    nargs += 1;
+                    head = f;
+                }
+                return match head {
+                    Core::Fail(_) => true,
+                    Core::Prim(p, args) if p == "raise#" && args.len() == 1 => true,
+                    Core::Var(v) => super::simplify::diverging_error_arity(v).is_some_and(|min| nargs >= min),
+                    _ => false,
+                };
+            }
+            Core::Var(v) => return super::simplify::diverging_error_arity(v).is_some_and(|min| min == 0),
+            _ => return false,
+        }
+    }
+}
+
+fn lu_hot_size(e: &Core, limit: usize) -> usize {
+    if limit == 0 || lu_is_bottom_call(e) {
+        return 0;
+    }
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => 1,
+        Core::App(f, a) => {
+            let s1 = 1 + lu_hot_size(f, limit.saturating_sub(1));
+            if s1 >= limit {
+                return limit;
+            }
+            (s1 + lu_hot_size(a, limit - s1)).min(limit)
+        }
+        Core::Lam(_, b) => (1 + lu_hot_size(b, limit.saturating_sub(1))).min(limit),
+        Core::Let(bs, b) => {
+            let mut acc = 1usize;
+            for (_, r) in bs {
+                if acc >= limit {
+                    return limit;
+                }
+                acc = (acc + lu_hot_size(r, limit - acc)).min(limit);
+            }
+            if acc >= limit {
+                return limit;
+            }
+            (acc + lu_hot_size(b, limit - acc)).min(limit)
+        }
+        Core::Case(s, _, alts) => {
+            let mut acc = 1 + lu_hot_size(s, limit.saturating_sub(1));
+            for a in alts {
+                if acc >= limit {
+                    return limit;
+                }
+                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                acc = (acc + lu_hot_size(b, limit - acc)).min(limit);
+            }
+            acc.min(limit)
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            let mut acc = 1usize;
+            for a in args {
+                if acc >= limit {
+                    return limit;
+                }
+                acc = (acc + lu_hot_size(a, limit - acc)).min(limit);
+            }
+            acc.min(limit)
+        }
+    }
+}
+
+fn lu_count_free_var(e: &Core, target: &str) -> usize {
+    match e {
+        Core::Var(v) => usize::from(v == target),
+        Core::Lit(_) | Core::Fail(_) => 0,
+        Core::App(f, a) => lu_count_free_var(f, target) + lu_count_free_var(a, target),
+        Core::Lam(p, b) => {
+            if p == target {
+                0
+            } else {
+                lu_count_free_var(b, target)
+            }
+        }
+        Core::Let(bs, b) => {
+            if bs.iter().any(|(n, _)| n == target) {
+                return 0;
+            }
+            bs.iter().map(|(_, r)| lu_count_free_var(r, target)).sum::<usize>() + lu_count_free_var(b, target)
+        }
+        Core::Case(s, cb, alts) => {
+            let mut total = lu_count_free_var(s, target);
+            if cb == target {
+                return total;
+            }
+            for a in alts {
+                match a {
+                    Alt::Con(_, fs, b) => {
+                        if !fs.iter().any(|x| x == target) {
+                            total += lu_count_free_var(b, target);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => {
+                        total += lu_count_free_var(b, target);
+                    }
+                }
+            }
+            total
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().map(|a| lu_count_free_var(a, target)).sum(),
+    }
+}
+
+/// Renames every local binder inside `e` by appending `tag`, leaving all free variables untouched.
+fn lu_freshen_all(e: &mut Core, tag: &str, env: &mut HashMap<String, String>) {
+    match e {
+        Core::Var(v) => {
+            if let Some(new_v) = env.get(v.as_str()) {
+                *v = new_v.clone();
+            }
+        }
+        Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            lu_freshen_all(f, tag, env);
+            lu_freshen_all(a, tag, env);
+        }
+        Core::Lam(p, b) => {
+            let old = p.clone();
+            let new_p = format!("{old}{tag}");
+            *p = new_p.clone();
+            let prev = env.insert(old.clone(), new_p);
+            lu_freshen_all(b, tag, env);
+            match prev {
+                Some(v) => {
+                    env.insert(old, v);
+                }
+                None => {
+                    env.remove(&old);
+                }
+            }
+        }
+        Core::Let(bs, body) => {
+            let mut saved = Vec::with_capacity(bs.len());
+            for (n, _) in bs.iter_mut() {
+                let old = n.clone();
+                let new_n = format!("{old}{tag}");
+                *n = new_n.clone();
+                let prev = env.insert(old.clone(), new_n);
+                saved.push((old, prev));
+            }
+            for (_, r) in bs.iter_mut() {
+                lu_freshen_all(r, tag, env);
+            }
+            lu_freshen_all(body, tag, env);
+            for (old, prev) in saved.into_iter().rev() {
+                match prev {
+                    Some(v) => {
+                        env.insert(old, v);
+                    }
+                    None => {
+                        env.remove(&old);
+                    }
+                }
+            }
+        }
+        Core::Case(s, cb, alts) => {
+            lu_freshen_all(s, tag, env);
+            let old_cb = cb.clone();
+            let new_cb = format!("{old_cb}{tag}");
+            *cb = new_cb.clone();
+            let prev_cb = env.insert(old_cb.clone(), new_cb);
+            for a in alts.iter_mut() {
+                match a {
+                    Alt::Con(_, fs, b) => {
+                        let mut saved = Vec::with_capacity(fs.len());
+                        for f in fs.iter_mut() {
+                            let old = f.clone();
+                            let new_f = format!("{old}{tag}");
+                            *f = new_f.clone();
+                            let prev = env.insert(old.clone(), new_f);
+                            saved.push((old, prev));
+                        }
+                        lu_freshen_all(b, tag, env);
+                        for (old, prev) in saved.into_iter().rev() {
+                            match prev {
+                                Some(v) => {
+                                    env.insert(old, v);
+                                }
+                                None => {
+                                    env.remove(&old);
+                                }
+                            }
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => lu_freshen_all(b, tag, env),
+                }
+            }
+            match prev_cb {
+                Some(v) => {
+                    env.insert(old_cb, v);
+                }
+                None => {
+                    env.remove(&old_cb);
+                }
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                lu_freshen_all(a, tag, env);
+            }
+        }
+    }
+}
+
+/// Simultaneous capture-free substitution of free variable occurrences according to `map`.
+fn lu_subst_many(e: &mut Core, map: &HashMap<&str, &str>) {
+    if map.is_empty() {
+        return;
+    }
+    match e {
+        Core::Var(v) => {
+            if let Some(&rep) = map.get(v.as_str()) {
+                *v = rep.to_string();
+            }
+        }
+        Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            lu_subst_many(f, map);
+            lu_subst_many(a, map);
+        }
+        Core::Lam(p, b) => {
+            if map.contains_key(p.as_str()) {
+                let mut sub = map.clone();
+                sub.remove(p.as_str());
+                lu_subst_many(b, &sub);
+            } else {
+                lu_subst_many(b, map);
+            }
+        }
+        Core::Let(bs, body) => {
+            let shadowed = bs.iter().any(|(n, _)| map.contains_key(n.as_str()));
+            if shadowed {
+                let mut sub = map.clone();
+                for (n, _) in bs.iter() {
+                    sub.remove(n.as_str());
+                }
+                for (_, r) in bs.iter_mut() {
+                    lu_subst_many(r, &sub);
+                }
+                lu_subst_many(body, &sub);
+            } else {
+                for (_, r) in bs.iter_mut() {
+                    lu_subst_many(r, map);
+                }
+                lu_subst_many(body, map);
+            }
+        }
+        Core::Case(s, cb, alts) => {
+            lu_subst_many(s, map);
+            let sub_cb_opt;
+            let base_map = if map.contains_key(cb.as_str()) {
+                let mut sub = map.clone();
+                sub.remove(cb.as_str());
+                sub_cb_opt = sub;
+                &sub_cb_opt
+            } else {
+                map
+            };
+            for a in alts.iter_mut() {
+                match a {
+                    Alt::Con(_, fs, b) => {
+                        if fs.iter().any(|f| base_map.contains_key(f.as_str())) {
+                            let mut sub = base_map.clone();
+                            for f in fs.iter() {
+                                sub.remove(f.as_str());
+                            }
+                            lu_subst_many(b, &sub);
+                        } else {
+                            lu_subst_many(b, base_map);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => lu_subst_many(b, base_map),
+                }
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                lu_subst_many(a, map);
+            }
+        }
+    }
+}
+
+/// Removes any entry from `dom_map` whose scrutinee variable or unpacked field is shadowed by `names`.
+fn lu_shadow_dom_map<'a>(
+    dom_map: &HashMap<&'a str, (&'a str, &'a [String])>,
+    names: &[&str],
+) -> Option<HashMap<&'a str, (&'a str, &'a [String])>> {
+    let any_hit = dom_map.iter().any(|(&k, &(_, fields))| {
+        names
+            .iter()
+            .any(|&n| n == k || fields.iter().any(|fld| fld.as_str() == n))
+    });
+    if !any_hit {
+        return None;
+    }
+    let mut sub = dom_map.clone();
+    sub.retain(|&k, &mut (_, fields)| {
+        !names
+            .iter()
+            .any(|&n| n == k || fields.iter().any(|fld| fld.as_str() == n))
+    });
+    Some(sub)
+}
+
+/// Collects all free variables of `e` (excluding binders in `bound`) into `out`.
+fn lu_collect_free_vars(e: &Core, bound: &mut HashSet<String>, out: &mut HashSet<String>) {
+    match e {
+        Core::Var(v) => {
+            if !bound.contains(v.as_str()) {
+                out.insert(v.clone());
+            }
+        }
+        Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            lu_collect_free_vars(f, bound, out);
+            lu_collect_free_vars(a, bound, out);
+        }
+        Core::Lam(p, b) => {
+            let added = bound.insert(p.clone());
+            lu_collect_free_vars(b, bound, out);
+            if added {
+                bound.remove(p.as_str());
+            }
+        }
+        Core::Let(bs, body) => {
+            let mut added = Vec::with_capacity(bs.len());
+            for (n, _) in bs {
+                if bound.insert(n.clone()) {
+                    added.push(n.clone());
+                }
+            }
+            for (_, r) in bs {
+                lu_collect_free_vars(r, bound, out);
+            }
+            lu_collect_free_vars(body, bound, out);
+            for n in added {
+                bound.remove(n.as_str());
+            }
+        }
+        Core::Case(s, cb, alts) => {
+            lu_collect_free_vars(s, bound, out);
+            let added_cb = bound.insert(cb.clone());
+            for a in alts {
+                match a {
+                    Alt::Con(_, fs, b) => {
+                        let mut added = Vec::with_capacity(fs.len());
+                        for fld in fs {
+                            if bound.insert(fld.clone()) {
+                                added.push(fld.clone());
+                            }
+                        }
+                        lu_collect_free_vars(b, bound, out);
+                        for fld in added {
+                            bound.remove(fld.as_str());
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => lu_collect_free_vars(b, bound, out),
+                }
+            }
+            if added_cb {
+                bound.remove(cb.as_str());
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                lu_collect_free_vars(a, bound, out);
+            }
+        }
+    }
+}
+
+/// Rewrites every `case v of { ... Con pat_vars -> body ... }` where `v -> (Con, fields)` is known.
+fn lu_elim_dom_cases(e: &mut Core, dom_map: &HashMap<&str, (&str, &[String])>) {
+    if dom_map.is_empty() {
+        return;
+    }
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            lu_elim_dom_cases(f, dom_map);
+            lu_elim_dom_cases(a, dom_map);
+        }
+        Core::Lam(p, b) => {
+            if let Some(sub) = lu_shadow_dom_map(dom_map, &[p.as_str()]) {
+                lu_elim_dom_cases(b, &sub);
+            } else {
+                lu_elim_dom_cases(b, dom_map);
+            }
+        }
+        Core::Let(bs, body) => {
+            let names: Vec<&str> = bs.iter().map(|(n, _)| n.as_str()).collect();
+            if let Some(sub) = lu_shadow_dom_map(dom_map, &names) {
+                for (_, r) in bs {
+                    lu_elim_dom_cases(r, &sub);
+                }
+                lu_elim_dom_cases(body, &sub);
+            } else {
+                for (_, r) in bs {
+                    lu_elim_dom_cases(r, dom_map);
+                }
+                lu_elim_dom_cases(body, dom_map);
+            }
+        }
+        Core::Case(s, cb, alts) => {
+            if let Core::Var(v) = &**s {
+                if let Some(&(con, fields)) = dom_map.get(v.as_str()) {
+                    let match_idx = alts
+                        .iter()
+                        .position(|a| matches!(a, Alt::Con(k, vs, _) if k == con && vs.len() == fields.len()))
+                        .or_else(|| alts.iter().position(|a| matches!(a, Alt::Default(_))));
+                    if let Some(idx) = match_idx {
+                        let v_owned = v.clone();
+                        let cb_owned = cb.clone();
+                        let picked = alts.swap_remove(idx);
+                        let mut body = match picked {
+                            Alt::Con(_, pat_vars, mut b) => {
+                                let mut smap: HashMap<&str, &str> = HashMap::default();
+                                smap.insert(cb_owned.as_str(), v_owned.as_str());
+                                for (pv, fv) in pat_vars.iter().zip(fields.iter()) {
+                                    smap.insert(pv.as_str(), fv.as_str());
+                                }
+                                lu_subst_many(&mut b, &smap);
+                                b
+                            }
+                            Alt::Default(mut b) => {
+                                let mut smap: HashMap<&str, &str> = HashMap::default();
+                                smap.insert(cb_owned.as_str(), v_owned.as_str());
+                                lu_subst_many(&mut b, &smap);
+                                b
+                            }
+                            Alt::Lit(..) => unreachable!(),
+                        };
+                        lu_elim_dom_cases(&mut body, dom_map);
+                        *e = body;
+                        return;
+                    }
+                }
+            }
+            lu_elim_dom_cases(s, dom_map);
+            let sub_cb = lu_shadow_dom_map(dom_map, &[cb.as_str()]);
+            let base_map = sub_cb.as_ref().unwrap_or(dom_map);
+            for a in alts {
+                match a {
+                    Alt::Con(_, fs, b) => {
+                        let fnames: Vec<&str> = fs.iter().map(|x| x.as_str()).collect();
+                        if let Some(sub) = lu_shadow_dom_map(base_map, &fnames) {
+                            lu_elim_dom_cases(b, &sub);
+                        } else {
+                            lu_elim_dom_cases(b, base_map);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => lu_elim_dom_cases(b, base_map),
+                }
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                lu_elim_dom_cases(a, dom_map);
+            }
+        }
+    }
+}
+
+fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_limit: u64) -> bool {
+    if *next_id >= id_limit {
+        return false;
+    }
+    let mut params = Vec::new();
+    let mut inner: &Core = rhs;
+    while let Core::Lam(p, b) = inner {
+        params.push(p.clone());
+        inner = b;
+    }
+    if params.is_empty() || params.iter().any(|p| p == f) {
+        return false;
+    }
+    let total_uses = lu_count_free_var(inner, f);
+    if total_uses == 0 || lu_hot_size(inner, 251) > 250 {
+        return false;
+    }
+    // Walk down the unique dominating spine that contains all recursive occurrences of `f`.
+    let mut bound_in_loop: HashSet<String> = HashSet::default();
+    bound_in_loop.insert(f.to_string());
+    for p in &params {
+        bound_in_loop.insert(p.clone());
+    }
+    let mut path: Vec<LuPathStep> = Vec::new();
+    // Each entry: (scrut_var, con_name, field_names, path_len_at_unpack)
+    let mut dom_unpacks: Vec<(String, String, Vec<String>, usize)> = Vec::new();
+    // Binders introduced at each path step (to verify no field or free var is shadowed before insertion).
+    let mut step_binders: Vec<Vec<String>> = Vec::new();
+    let mut cur = inner;
+    loop {
+        match cur {
+            Core::Case(scrut, cb, alts) => {
+                if lu_count_free_var(scrut, f) > 0 || cb == f {
+                    break;
+                }
+                let mut unique_alt = None;
+                for (i, a) in alts.iter().enumerate() {
+                    let (shadowed, abody) = match a {
+                        Alt::Con(_, fs, b) => (fs.iter().any(|x| x == f), b),
+                        Alt::Lit(_, b) | Alt::Default(b) => (false, b),
+                    };
+                    if !shadowed && lu_count_free_var(abody, f) == total_uses {
+                        unique_alt = Some(i);
+                        break;
+                    }
+                }
+                let Some(alt_idx) = unique_alt else { break };
+                path.push(LuPathStep::CaseAlt(alt_idx));
+                let mut introduced = vec![cb.clone()];
+                match &alts[alt_idx] {
+                    Alt::Con(con, fields, abody) => {
+                        if let Core::Var(v) = &**scrut {
+                            let has_dup_fields = (0..fields.len())
+                                .any(|i| fields[i + 1..].iter().any(|y| y == &fields[i]));
+                            if !bound_in_loop.contains(v.as_str())
+                                && !fields.is_empty()
+                                && fields.len() <= 8
+                                && cb != v
+                                && !fields.iter().any(|fld| fld == v)
+                                && !has_dup_fields
+                                && !dom_unpacks.iter().any(|(dv, _, _, _)| dv == v)
+                            {
+                                dom_unpacks.push((v.clone(), con.clone(), fields.clone(), path.len()));
+                            }
+                        }
+                        bound_in_loop.insert(cb.clone());
+                        for fld in fields {
+                            bound_in_loop.insert(fld.clone());
+                            introduced.push(fld.clone());
+                        }
+                        step_binders.push(introduced);
+                        cur = abody;
+                    }
+                    Alt::Lit(_, abody) | Alt::Default(abody) => {
+                        bound_in_loop.insert(cb.clone());
+                        step_binders.push(introduced);
+                        cur = abody;
+                    }
+                }
+            }
+            Core::Let(ibs, ibody) => {
+                if ibs.iter().any(|(n, _)| n == f) || lu_count_free_var(ibody, f) != total_uses {
+                    break;
+                }
+                path.push(LuPathStep::LetBody);
+                let mut introduced = Vec::with_capacity(ibs.len());
+                for (n, _) in ibs {
+                    bound_in_loop.insert(n.clone());
+                    introduced.push(n.clone());
+                }
+                step_binders.push(introduced);
+                cur = ibody;
+            }
+            _ => break,
+        }
+    }
+    if dom_unpacks.is_empty() {
+        return false;
+    }
+    // Ensure inserting `fw_rhs` at `insert_depth` cannot capture any free variable of `rhs`
+    // (excluding `f`, which is rewritten to `fw_name`) via binders in `step_binders[0..insert_depth]`.
+    let mut rhs_fvs: HashSet<String> = HashSet::default();
+    let mut init_bound: HashSet<String> = HashSet::default();
+    init_bound.insert(f.to_string());
+    lu_collect_free_vars(rhs, &mut init_bound, &mut rhs_fvs);
+    let conflict_depth = step_binders
+        .iter()
+        .position(|bs| bs.iter().any(|b| rhs_fvs.contains(b)))
+        .unwrap_or(step_binders.len());
+    dom_unpacks.retain(|(_, _, _, depth)| *depth <= conflict_depth);
+    if dom_unpacks.is_empty() {
+        return false;
+    }
+    // Keep prefix of dominating unpacks bounded to at most 10 unpacked fields total.
+    let mut field_budget = 0usize;
+    let mut keep_len = 0usize;
+    for (_, _, fs, _) in &dom_unpacks {
+        if field_budget + fs.len() > 10 {
+            break;
+        }
+        field_budget += fs.len();
+        keep_len += 1;
+    }
+    if keep_len == 0 {
+        return false;
+    }
+    dom_unpacks.truncate(keep_len);
+    let insert_depth = dom_unpacks.last().unwrap().3;
+    // Filter out any unpack whose scrut_var or unpacked fields are shadowed before `insert_depth`.
+    let mut valid_unpacks = Vec::with_capacity(dom_unpacks.len());
+    for (v, con, fields, depth) in dom_unpacks {
+        let mut shadowed = false;
+        for introduced in &step_binders[depth..insert_depth] {
+            if introduced.iter().any(|b| b == &v || fields.iter().any(|fld| fld == b)) {
+                shadowed = true;
+                break;
+            }
+        }
+        if !shadowed {
+            valid_unpacks.push((v, con, fields, depth));
+        }
+    }
+    if valid_unpacks.is_empty() {
+        return false;
+    }
+    let insert_depth = valid_unpacks.last().unwrap().3;
+
+    *next_id += 1;
+    let id = *next_id;
+    let tag = format!("~lu{id}");
+    let fw_name = format!("{f}{tag}");
+    let mut fw_rhs = rhs.clone();
+    lu_freshen_all(&mut fw_rhs, &tag, &mut HashMap::default());
+    let dom_map: HashMap<&str, (&str, &[String])> = valid_unpacks
+        .iter()
+        .map(|(v, con, fs, _)| (v.as_str(), (con.as_str(), fs.as_slice())))
+        .collect();
+    lu_elim_dom_cases(&mut fw_rhs, &dom_map);
+    let mut f_to_fw: HashMap<&str, &str> = HashMap::default();
+    f_to_fw.insert(f, fw_name.as_str());
+    lu_subst_many(&mut fw_rhs, &f_to_fw);
+
+    // Navigate mutably to `insert_depth` inside `rhs`, replace `f -> fw_name`, and bind `fw_name`.
+    let mut target: &mut Core = rhs;
+    for _ in 0..params.len() {
+        let Core::Lam(_, b) = target else { unreachable!() };
+        target = b;
+    }
+    for &step in &path[..insert_depth] {
+        target = match (step, target) {
+            (LuPathStep::CaseAlt(idx), Core::Case(_, _, alts)) => match &mut alts[idx] {
+                Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
+            },
+            (LuPathStep::LetBody, Core::Let(_, body)) => body,
+            _ => unreachable!(),
+        };
+    }
+    lu_subst_many(target, &f_to_fw);
+    let tail = std::mem::replace(target, Core::Fail(String::new()));
+    *target = Core::Let(vec![(fw_name, fw_rhs)], Box::new(tail));
+    true
+}
+
+fn specialize_loop_unpacks_expr(e: &mut Core, next_id: &mut u64, id_limit: u64, changed: &mut bool) {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            specialize_loop_unpacks_expr(f, next_id, id_limit, changed);
+            specialize_loop_unpacks_expr(a, next_id, id_limit, changed);
+        }
+        Core::Lam(_, b) => specialize_loop_unpacks_expr(b, next_id, id_limit, changed),
+        Core::Let(bs, body) => {
+            for (_, r) in bs.iter_mut() {
+                specialize_loop_unpacks_expr(r, next_id, id_limit, changed);
+            }
+            specialize_loop_unpacks_expr(body, next_id, id_limit, changed);
+            if bs.len() == 1 {
+                let (f, rhs) = &mut bs[0];
+                if try_specialize_loop_binding(f.as_str(), rhs, next_id, id_limit) {
+                    *changed = true;
+                }
+            }
+        }
+        Core::Case(s, _, alts) => {
+            specialize_loop_unpacks_expr(s, next_id, id_limit, changed);
+            for a in alts {
+                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                specialize_loop_unpacks_expr(b, next_id, id_limit, changed);
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                specialize_loop_unpacks_expr(a, next_id, id_limit, changed);
+            }
         }
     }
 }
@@ -4056,6 +4885,217 @@ mod int_checks_tests {
         ));
         assert!(matches!(&items[3], Core::App(..)), "negative Natural must not specialize");
         assert!(matches!(&items[4], Core::App(..)), "Natural > u64::MAX must not specialize");
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_peels_dominating_product_unpack() {
+        // \arr n -> let go = \i -> case i >=# n of { 1# -> 0#; _ -> case arr of { Box x y -> go (i +# x) } } in go 0#
+        let go_rhs = Core::Lam(
+            "i".into(),
+            Box::new(Core::Case(
+                Box::new(Core::Prim(">=#".into(), vec![var("i"), var("n")])),
+                "c".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Case(
+                        Box::new(var("arr")),
+                        "ab".into(),
+                        vec![Alt::Con(
+                            "Test.Box".into(),
+                            vec!["x".into(), "y".into()],
+                            app(var("go"), Core::Prim("+#".into(), vec![var("i"), var("x")])),
+                        )],
+                    )),
+                ],
+            )),
+        );
+        let mut binds = vec![TopBind {
+            name: "Test.loop".into(),
+            body: Core::Lam(
+                "arr".into(),
+                Box::new(Core::Lam(
+                    "n".into(),
+                    Box::new(Core::Let(
+                        vec![("go".into(), go_rhs)],
+                        Box::new(app(var("go"), Core::Lit(Lit::Int(0)))),
+                    )),
+                )),
+            ),
+        }];
+        let changed = specialize_loop_unpacks(&mut binds);
+        assert!(changed.contains("Test.loop"));
+        // Locate the inner worker `go~lu*` inside `arr`'s `Test.Box` alt and verify it has no `case arr`.
+        fn find_worker(e: &Core) -> Option<&Core> {
+            match e {
+                Core::Let(bs, b) => {
+                    for (n, r) in bs {
+                        if n.starts_with("go~lu") {
+                            return Some(r);
+                        }
+                        if let Some(found) = find_worker(r) {
+                            return Some(found);
+                        }
+                    }
+                    find_worker(b)
+                }
+                Core::Lam(_, b) => find_worker(b),
+                Core::Case(s, _, alts) => find_worker(s).or_else(|| {
+                    alts.iter().find_map(|a| match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => find_worker(b),
+                    })
+                }),
+                Core::App(f, a) => find_worker(f).or_else(|| find_worker(a)),
+                _ => None,
+            }
+        }
+        let worker = find_worker(&binds[0].body).expect("expected specialized worker go~lu*");
+        fn has_case_on(e: &Core, v: &str) -> bool {
+            match e {
+                Core::Case(s, _, alts) => {
+                    matches!(&**s, Core::Var(sv) if sv == v)
+                        || has_case_on(s, v)
+                        || alts.iter().any(|a| match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => has_case_on(b, v),
+                        })
+                }
+                Core::Lam(_, b) => has_case_on(b, v),
+                Core::Let(bs, b) => bs.iter().any(|(_, r)| has_case_on(r, v)) || has_case_on(b, v),
+                Core::App(f, a) => has_case_on(f, v) || has_case_on(a, v),
+                Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| has_case_on(a, v)),
+                _ => false,
+            }
+        }
+        assert!(!has_case_on(worker, "arr"), "specialized worker must not re-unpack arr: {worker:?}");
+        // Outer `go` still guards `case arr` behind `i >=# n`, preserving laziness when n <= 0.
+        assert!(has_case_on(&binds[0].body, "arr"), "iteration 0 must preserve guarded unpack of arr");
+    }
+
+    #[test]
+    fn elim_redundant_int_checks_folds_lt_word_from_signed_bounds() {
+        // \i n -> case 0# <=# i of { 1# -> case i <# n of { 1# -> ltWord# i n; _ -> 0# }; _ -> 0# }
+        let body = Core::Lam(
+            "i".into(),
+            Box::new(Core::Lam(
+                "n".into(),
+                Box::new(Core::Case(
+                    Box::new(Core::Prim("<=#".into(), vec![Core::Lit(Lit::Int(0)), var("i")])),
+                    "c1".into(),
+                    vec![
+                        Alt::Lit(
+                            Lit::Int(1),
+                            Core::Case(
+                                Box::new(Core::Prim("<#".into(), vec![var("i"), var("n")])),
+                                "c2".into(),
+                                vec![
+                                    Alt::Lit(
+                                        Lit::Int(1),
+                                        Core::Prim("ltWord#".into(), vec![var("i"), var("n")]),
+                                    ),
+                                    Alt::Default(Core::Lit(Lit::Int(0))),
+                                ],
+                            ),
+                        ),
+                        Alt::Default(Core::Lit(Lit::Int(0))),
+                    ],
+                )),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "Test.ltw".into(), body }];
+        let changed = elim_redundant_int_checks(&mut binds);
+        assert!(changed.contains("Test.ltw"));
+        let Core::Lam(_, b1) = &binds[0].body else { panic!() };
+        let Core::Lam(_, b2) = &**b1 else { panic!() };
+        let Core::Case(_, _, alts1) = &**b2 else { panic!() };
+        let Alt::Lit(Lit::Int(1), Core::Case(_, _, alts2)) = &alts1[0] else { panic!() };
+        let Alt::Lit(Lit::Int(1), res) = &alts2[0] else { panic!() };
+        assert_eq!(res, &Core::Lit(Lit::Int(1)), "0 <= i < n must fold ltWord# i n to 1#");
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_rejects_free_var_capture_and_shadowing() {
+        // Case 1: free var `x` used in `go` is shadowed by `Test.Box x y` on the dominating spine.
+        let go_capture = Core::Lam(
+            "i".into(),
+            Box::new(Core::Case(
+                Box::new(Core::Prim(">=#".into(), vec![var("i"), var("x")])),
+                "c".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Case(
+                        Box::new(var("arr")),
+                        "ab".into(),
+                        vec![Alt::Con(
+                            "Test.Box".into(),
+                            vec!["x".into(), "y".into()],
+                            app(var("go"), Core::Prim("+#".into(), vec![var("i"), var("x")])),
+                        )],
+                    )),
+                ],
+            )),
+        );
+        // Case 2: parameter shadows loop name `go`.
+        let go_param_shadow = Core::Lam(
+            "go".into(),
+            Box::new(Core::Case(
+                Box::new(var("arr")),
+                "ab".into(),
+                vec![Alt::Con(
+                    "Test.Box".into(),
+                    vec!["a".into(), "b".into()],
+                    app(var("go"), var("a")),
+                )],
+            )),
+        );
+        // Case 3: duplicate field names in `Alt::Con` (`Box a a`).
+        let go_dup_fields = Core::Lam(
+            "i".into(),
+            Box::new(Core::Case(
+                Box::new(var("arr")),
+                "ab".into(),
+                vec![Alt::Con(
+                    "Test.Box".into(),
+                    vec!["a".into(), "a".into()],
+                    app(var("go"), var("a")),
+                )],
+            )),
+        );
+        // Case 4: same-step shadowing of scrutinee (`case arr of Box arr b -> ...`).
+        let go_same_step = Core::Lam(
+            "i".into(),
+            Box::new(Core::Case(
+                Box::new(var("arr")),
+                "ab".into(),
+                vec![Alt::Con(
+                    "Test.Box".into(),
+                    vec!["arr".into(), "b".into()],
+                    app(var("go"), var("b")),
+                )],
+            )),
+        );
+        let mk_bind = |name: &str, rhs: Core| TopBind {
+            name: name.into(),
+            body: Core::Lam(
+                "arr".into(),
+                Box::new(Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Let(
+                        vec![("go".into(), rhs)],
+                        Box::new(app(var("go"), Core::Lit(Lit::Int(0)))),
+                    )),
+                )),
+            ),
+        };
+        let mut binds = vec![
+            mk_bind("Test.capture", go_capture),
+            mk_bind("Test.param_shadow", go_param_shadow),
+            mk_bind("Test.dup_fields", go_dup_fields),
+            mk_bind("Test.same_step", go_same_step),
+        ];
+        let changed = specialize_loop_unpacks(&mut binds);
+        assert!(
+            changed.is_empty(),
+            "none of the capture/shadowing/dup-field loops should specialize, got {changed:?}"
+        );
     }
 }
 

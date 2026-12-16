@@ -14064,6 +14064,15 @@ impl<'g> Gen<'g> {
                 None
             };
             let load_con_tag = !has_lit && !all_con_unique && con_count >= 2;
+            let small_all_char = con_count == 0
+                && end >= 1
+                && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Char(_), _)));
+            let small_all_int = !small_all_char
+                && con_count == 0
+                && end >= 1
+                && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Int(_), _)));
+            let hoisted_char = small_all_char && end >= 2;
+            let hoisted_int = small_all_int && end >= 2;
             if all_con_unique {
                 self.emit("movl %r14d, %ecx");
                 self.emit("andl $7, %ecx");
@@ -14073,6 +14082,10 @@ impl<'g> Gen<'g> {
                 if load_con_tag {
                     self.emit("movl 4(%r14), %ecx");
                 }
+            } else if hoisted_char {
+                self.emit("movl 7(%r14), %eax");
+            } else if hoisted_int {
+                self.emit("movq 7(%r14), %rax");
             }
             for (idx, (a, l)) in alts.iter().zip(&labels).enumerate() {
                 match a {
@@ -14105,6 +14118,31 @@ impl<'g> Gen<'g> {
                             }
                             let _ = writeln!(self.out, "    je {l}");
                         }
+                    }
+                    SAlt::Lit(Lit::Char(c), _) if small_all_char => {
+                        let code = crate::syntax::lexer::char_code(*c);
+                        if hoisted_char {
+                            let _ = writeln!(self.out, "    cmpl ${code}, %eax");
+                        } else {
+                            let _ = writeln!(self.out, "    cmpl ${code}, 7(%r14)");
+                        }
+                        let _ = writeln!(self.out, "    je {l}");
+                    }
+                    SAlt::Lit(Lit::Int(i), _) if small_all_int => {
+                        if hoisted_int {
+                            if let Ok(imm) = i32::try_from(*i) {
+                                let _ = writeln!(self.out, "    cmpq ${imm}, %rax");
+                            } else {
+                                let _ = writeln!(self.out, "    movabsq ${}, %rcx", *i as u64);
+                                self.emit("cmpq %rcx, %rax");
+                            }
+                        } else if let Ok(imm) = i32::try_from(*i) {
+                            let _ = writeln!(self.out, "    cmpq ${imm}, 7(%r14)");
+                        } else {
+                            let _ = writeln!(self.out, "    movabsq ${}, %rcx", *i as u64);
+                            self.emit("cmpq %rcx, 7(%r14)");
+                        }
+                        let _ = writeln!(self.out, "    je {l}");
                     }
                     SAlt::Lit(lit @ (Lit::Int(_) | Lit::Char(_) | Lit::Double(_)), _) => {
                         // A number or character: its kind and payload are compared inline.
@@ -14139,8 +14177,12 @@ impl<'g> Gen<'g> {
                         self.emit("testl %eax, %eax");
                         let _ = writeln!(self.out, "    jnz {l}");
                     }
-                    SAlt::Default(_) => {
-                        let _ = writeln!(self.out, "    jmp {l}");
+                    SAlt::Default(def_body) => {
+                        if !matches!(def_body, SExpr::Fail(_)) && !self.is_cold_error(def_body) {
+                            fallthrough_idx = Some(idx);
+                        } else {
+                            let _ = writeln!(self.out, "    jmp {l}");
+                        }
                         has_default = true;
                         break;
                     }

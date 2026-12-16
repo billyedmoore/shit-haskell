@@ -352,11 +352,22 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.globals.insert(lifted_name.clone());
 
         // Record inferred numeric kinds for the lifted top-level binding.
+        // For saturated recursive loops with free variables, place the changing loop `params`
+        // before loop-invariant `fvs` so hot loop variables claim the register argument slots
+        // (`MAX_REG_RAW_ARGS` / pointer caches) instead of being spilled by invariant context.
+        let params_first = is_rec && !fvs.is_empty() && rec_min_arity >= arity && ext_min_arity >= arity;
         let mut full_kinds: Vec<u8> = Vec::with_capacity(fvs.len() + arity);
-        for fv in &fvs {
-            full_kinds.push(env.get(fv).copied().unwrap_or(0));
+        if params_first {
+            full_kinds.extend_from_slice(&param_kinds);
+            for fv in &fvs {
+                full_kinds.push(env.get(fv).copied().unwrap_or(0));
+            }
+        } else {
+            for fv in &fvs {
+                full_kinds.push(env.get(fv).copied().unwrap_or(0));
+            }
+            full_kinds.extend_from_slice(&param_kinds);
         }
-        full_kinds.extend_from_slice(&param_kinds);
         if full_kinds.iter().any(|&k| k != 0) {
             self.numeric.local.params.insert(lifted_name.clone(), full_kinds);
         }
@@ -364,21 +375,44 @@ impl<'a, 'b> Lifter<'a, 'b> {
             self.numeric.local.results.insert(lifted_name.clone(), (fvs.len() + arity, ret_kind));
         }
 
-        // Rewrite `name -> lifted_name fv0 ... fvk` in `rhs`, all siblings, and `body`.
         let name_owned = name.clone();
-        let mut lifted_body = rhs.clone();
-        subst_lifted(&mut lifted_body, &name_owned, &lifted_name, &fvs);
-        for fv in fvs.iter().rev() {
-            lifted_body = Core::Lam(fv.clone(), Box::new(lifted_body));
-        }
-        self.lifted.push(TopBind { name: lifted_name.clone(), body: lifted_body });
-
-        for (j, (_, r)) in binds.iter_mut().enumerate() {
-            if j != idx {
-                subst_lifted(r, &name_owned, &lifted_name, &fvs);
+        if params_first {
+            // Rewrite saturated calls `name a0..a_{arity-1} [extra...]` ->
+            // `lifted_name a0..a_{arity-1} fv0..fvk [extra...]`, and lift as
+            // `\p0..p_{arity-1} -> \fv0..fvk -> inner`.
+            let mut lifted_inner = inner.clone();
+            subst_lifted_params_first(&mut lifted_inner, &name_owned, &lifted_name, arity, &fvs);
+            let mut lifted_body = lifted_inner;
+            for fv in fvs.iter().rev() {
+                lifted_body = Core::Lam(fv.clone(), Box::new(lifted_body));
             }
+            for p in params.iter().rev() {
+                lifted_body = Core::Lam((*p).to_string(), Box::new(lifted_body));
+            }
+            self.lifted.push(TopBind { name: lifted_name.clone(), body: lifted_body });
+
+            for (j, (_, r)) in binds.iter_mut().enumerate() {
+                if j != idx {
+                    subst_lifted_params_first(r, &name_owned, &lifted_name, arity, &fvs);
+                }
+            }
+            subst_lifted_params_first(body, &name_owned, &lifted_name, arity, &fvs);
+        } else {
+            // Rewrite `name -> lifted_name fv0 ... fvk` in `rhs`, all siblings, and `body`.
+            let mut lifted_body = rhs.clone();
+            subst_lifted(&mut lifted_body, &name_owned, &lifted_name, &fvs);
+            for fv in fvs.iter().rev() {
+                lifted_body = Core::Lam(fv.clone(), Box::new(lifted_body));
+            }
+            self.lifted.push(TopBind { name: lifted_name.clone(), body: lifted_body });
+
+            for (j, (_, r)) in binds.iter_mut().enumerate() {
+                if j != idx {
+                    subst_lifted(r, &name_owned, &lifted_name, &fvs);
+                }
+            }
+            subst_lifted(body, &name_owned, &lifted_name, &fvs);
         }
-        subst_lifted(body, &name_owned, &lifted_name, &fvs);
         true
     }
 
@@ -1002,6 +1036,87 @@ fn subst_lifted(e: &mut Core, from: &str, to: &str, fvs: &[String]) {
     }
 }
 
+/// Replaces every saturated application `from a0..a_{arity-1} [extra...]` with
+/// `to a0..a_{arity-1} fv0..fvk [extra...]`, recursively rewriting inside all arguments.
+fn subst_lifted_params_first(e: &mut Core, from: &str, to: &str, arity: usize, fvs: &[String]) {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(..) => {
+            let mut cur = &*e;
+            let mut nargs = 0usize;
+            while let Core::App(f, _) = cur {
+                nargs += 1;
+                cur = f;
+            }
+            if matches!(cur, Core::Var(v) if v == from) && nargs >= arity {
+                let mut args = Vec::with_capacity(nargs);
+                let mut owned = std::mem::replace(e, Core::Fail(String::new()));
+                while let Core::App(f, a) = owned {
+                    args.push(*a);
+                    owned = *f;
+                }
+                args.reverse();
+                for a in &mut args {
+                    subst_lifted_params_first(a, from, to, arity, fvs);
+                }
+                let mut app = Core::Var(to.to_string());
+                let mut iter = args.into_iter();
+                for _ in 0..arity {
+                    let a = iter.next().unwrap();
+                    app = Core::App(Box::new(app), Box::new(a));
+                }
+                for fv in fvs {
+                    app = Core::App(Box::new(app), Box::new(Core::Var(fv.clone())));
+                }
+                for a in iter {
+                    app = Core::App(Box::new(app), Box::new(a));
+                }
+                *e = app;
+            } else if let Core::App(f, a) = e {
+                subst_lifted_params_first(f, from, to, arity, fvs);
+                subst_lifted_params_first(a, from, to, arity, fvs);
+            }
+        }
+        Core::Lam(p, b) => {
+            if p != from {
+                subst_lifted_params_first(b, from, to, arity, fvs);
+            }
+        }
+        Core::Let(binds, body) => {
+            if binds.iter().any(|(n, _)| n == from) {
+                return;
+            }
+            for (_, r) in binds {
+                subst_lifted_params_first(r, from, to, arity, fvs);
+            }
+            subst_lifted_params_first(body, from, to, arity, fvs);
+        }
+        Core::Case(s, b, alts) => {
+            subst_lifted_params_first(s, from, to, arity, fvs);
+            if b == from {
+                return;
+            }
+            for alt in alts {
+                match alt {
+                    Alt::Con(_, fs, body) => {
+                        if !fs.iter().any(|f| f == from) {
+                            subst_lifted_params_first(body, from, to, arity, fvs);
+                        }
+                    }
+                    Alt::Lit(_, body) | Alt::Default(body) => {
+                        subst_lifted_params_first(body, from, to, arity, fvs);
+                    }
+                }
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                subst_lifted_params_first(a, from, to, arity, fvs);
+            }
+        }
+    }
+}
+
 /// Soundly determines whether `e` is guaranteed to evaluate to an `INT`/`WORD` (`NUM_INT`),
 /// `CHAR` (`NUM_CHAR`), or `DOUBLE` (`NUM_DOUBLE`) value, or `0` if unknown.
 /// Updates `env` with monomorphic numeric field kinds from `numeric.params` for a constructor
@@ -1525,5 +1640,11 @@ mod tests {
             "lifted loop should infer NUM_DOUBLE for captured constructor fields and accumulator"
         );
         assert_eq!(numeric.results.get(&lifted.name), Some(&(3, NUM_DOUBLE)));
+        let (lifted_params, _) = split_lambdas(&lifted.body);
+        assert_eq!(
+            lifted_params,
+            vec!["acc%4", "px%1", "py%2"],
+            "saturated recursive loop should place hot loop params before loop-invariant fvs"
+        );
     }
 }
