@@ -368,6 +368,61 @@ class RealworldSummaryTests(unittest.TestCase):
         empty_report = realworld.render_report({"opt": 1, "programs": {}})
         self.assertIn("## Real-World Programs Benchmark", empty_report)
 
+    def test_parse_max_link_seconds_valid_and_invalid(self):
+        self.assertEqual(realworld.parse_max_link_seconds(None), {})
+        self.assertEqual(
+            realworld.parse_max_link_seconds(["ghc-compiler=500", "happy=18.5"]),
+            {"ghc-compiler": 500.0, "happy": 18.5},
+        )
+        for bad in (
+            ["ghc-compiler"],
+            ["unknown-prog=10"],
+            ["happy=10", "happy=12"],
+            ["happy=abc"],
+            ["happy=0"],
+            ["happy=-5"],
+            ["happy=nan"],
+            ["happy=inf"],
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                realworld.parse_max_link_seconds(bad)
+
+    def test_check_link_time_regressions_and_formatting(self):
+        res = _realworld_extra_results()
+        # No limits -> unchecked
+        unchecked = realworld.check_link_time_regressions(res, {})
+        self.assertFalse(unchecked["checked"])
+        self.assertEqual(realworld.format_link_time_guardrails(unchecked), "")
+
+        # Pass case (happy 6.5s <= 18s, alex 5.1s <= 12s, aeson 8.9s <= 14s; unrun ghc ignored)
+        limits = {"happy": 18.0, "alex": 12.0, "aeson": 14.0, "ghc": 45.0}
+        passed = realworld.check_link_time_regressions(res, limits)
+        self.assertTrue(passed["checked"])
+        self.assertEqual(passed["failures"], [])
+        self.assertEqual(len(passed["entries"]), 3)
+        md_pass = realworld.format_link_time_guardrails(passed)
+        self.assertIn("Compile-Time Guardrails", md_pass)
+        self.assertIn("✅ PASS", md_pass)
+        self.assertNotIn("❌ FAIL", md_pass)
+
+        # Fail case (aeson 8.9s > 8.0s)
+        failed = realworld.check_link_time_regressions(res, {"happy": 18.0, "aeson": 8.0})
+        self.assertTrue(failed["checked"])
+        self.assertEqual(len(failed["failures"]), 1)
+        self.assertIn("aeson (hsc link): 8.9s > limit 8.0s", failed["failures"][0])
+        md_fail = realworld.format_link_time_guardrails(failed)
+        self.assertIn("❌ FAIL", md_fail)
+
+        # Fallback to build_seconds when final_total_ms is absent/zero
+        no_timing = {
+            "programs": {
+                "ghc": {"build_seconds": {"ghc": 10.0, "hsc": 50.0}, "build_timing": {"hsc": {"final_total_ms": 0.0}}}
+            }
+        }
+        fb = realworld.check_link_time_regressions(no_timing, {"ghc": 45.0})
+        self.assertEqual(fb["entries"][0]["metric"], "hsc build")
+        self.assertEqual(len(fb["failures"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

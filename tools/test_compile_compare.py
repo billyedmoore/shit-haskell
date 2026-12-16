@@ -248,6 +248,134 @@ class CompileCompareEndToEndTests(unittest.TestCase):
         report = (self.work / "report.md").read_text()
         self.assertIn("| Program | hsc ms | GHC ms | hsc/GHC |", report)
 
+    def test_regression_check_unit_pass_fail_and_edge_cases(self):
+        import compile_compare
+
+        evidence = {
+            "has_before": True,
+            "progs": {
+                "warm": {
+                    "O1": {
+                        "fib": {"median_ms": {"Before": 100.0, "After": 105.0, "GHC": 200.0}},
+                        "nbody": {"median_ms": {"Before": 100.0, "After": 102.0, "GHC": 200.0}},
+                    }
+                }
+            },
+            "stress": {
+                "wide-kinds": {"median_ms": {"Before": 50.0, "After": 52.0, "GHC -O1": 100.0}},
+                "zero-edge": {"median_ms": {"Before": 0.0, "After": 0.0, "GHC -O1": 100.0}},
+            },
+        }
+        disabled = compile_compare.check_regressions(evidence)
+        self.assertFalse(disabled["checked"])
+        self.assertEqual(disabled["failures"], [])
+
+        no_before = compile_compare.check_regressions(
+            dict(evidence, has_before=False), max_suite_regression=1.10, max_item_regression=1.25
+        )
+        self.assertFalse(no_before["checked"])
+
+        ok = compile_compare.check_regressions(
+            evidence, max_suite_regression=1.10, max_item_regression=1.25
+        )
+        self.assertTrue(ok["checked"])
+        self.assertEqual(ok["failures"], [])
+        self.assertIn("PASS", "\n".join(compile_compare._format_regression_section(ok)))
+
+        # Regress one program past item limit and push suite geomean past 1.10
+        regressed = json.loads(json.dumps(evidence))
+        regressed["progs"]["warm"]["O1"]["fib"]["median_ms"]["After"] = 140.0
+        regressed["stress"]["wide-kinds"]["median_ms"]["After"] = 70.0
+        bad = compile_compare.check_regressions(
+            regressed, max_suite_regression=1.10, max_item_regression=1.25
+        )
+        self.assertTrue(bad["checked"])
+        joined = "\n".join(bad["failures"])
+        self.assertIn("fib", joined)
+        self.assertIn("bench/progs (warm, -O1)", joined)
+        self.assertIn("front-end stress", joined)
+        self.assertIn("wide-kinds", joined)
+        self.assertIn("FAIL", "\n".join(compile_compare._format_regression_section(bad)))
+
+        # Tiny absolute jitter (+10ms on 30ms workload = 1.33x) suppressed when min_item_delta_ms=25
+        jitter = {
+            "has_before": True,
+            "progs": {},
+            "stress": {
+                "tiny-a": {"median_ms": {"Before": 30.0, "After": 40.0, "GHC -O1": 100.0}},
+                "tiny-b": {"median_ms": {"Before": 100.0, "After": 90.0, "GHC -O1": 100.0}},
+            },
+        }
+        suppressed = compile_compare.check_regressions(
+            jitter, max_suite_regression=1.10, max_item_regression=1.25, min_item_delta_ms=25.0
+        )
+        self.assertEqual(suppressed["failures"], [])
+        self.assertIn("for >= +25ms", "\n".join(compile_compare._format_regression_section(suppressed)))
+
+    def test_cli_regression_failure_writes_artifacts_and_exits_nonzero(self):
+        slow_mock = self.root / "slow_mockc"
+        slow_mock.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, time\n"
+            "if sys.argv[1:] != ['--numeric-version']:\n"
+            "    time.sleep(0.08)\n"
+            + MOCK_COMPILER.split("\n", 1)[1]
+        )
+        slow_mock.chmod(0o755)
+        summary = self.root / "summary.md"
+        env = dict(os.environ, MOCK_LOG=str(self.log))
+        cmd = [
+            sys.executable, str(COMPARE_TOOL),
+            "--before", str(self.mock),
+            "--after", str(slow_mock),
+            "--ghc", str(self.mock),
+            "--suite", "progs",
+            "--levels", "1",
+            "--cache-modes", "warm",
+            "--runs", "1",
+            "--max-suite-regression", "1.10",
+            "--max-item-regression", "1.25",
+            "--bench", str(self.progs),
+            "--work", str(self.work),
+            "--summary", str(summary),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("compile-time regression check failed", proc.stderr)
+        data = json.loads((self.work / "compile_times.json").read_text())
+        self.assertTrue(data["regression_check"]["checked"])
+        self.assertTrue(data["regression_check"]["failures"])
+        for path in (self.work / "report.md", summary):
+            text = path.read_text()
+            self.assertIn("## Compile-Time Regression Check", text)
+            self.assertIn("FAIL", text)
+
+    def test_cli_invalid_regression_limits_rejected(self):
+        env = dict(os.environ, MOCK_LOG=str(self.log))
+        for flag, val in (
+            ("--max-suite-regression", "1.0"),
+            ("--max-suite-regression", "0.9"),
+            ("--max-suite-regression", "nan"),
+            ("--max-suite-regression", "inf"),
+            ("--max-item-regression", "1.0"),
+            ("--max-item-regression", "nan"),
+            ("--min-item-delta-ms", "-1"),
+            ("--min-item-delta-ms", "nan"),
+        ):
+            cmd = [
+                sys.executable, str(COMPARE_TOOL),
+                "--before", str(self.mock),
+                "--after", str(self.mock),
+                "--ghc", str(self.mock),
+                "--suite", "progs",
+                "--bench", str(self.progs),
+                "--work", str(self.work),
+                flag, val,
+            ]
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2, (flag, val))
+            self.assertIn("error:", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

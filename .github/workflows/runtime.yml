@@ -59,6 +59,7 @@ jobs:
           python3 after/tools/runtimebench.py
           --before before/target/release/hsc --after after/target/release/hsc
           --levels 0,1,2 --runs 5 --cpu auto
+          --max-compile-regression 1.10 --max-compile-prog-regression 1.35
           --bench after/bench/progs --work "$RUNNER_TEMP/runtimebench"
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save measurements

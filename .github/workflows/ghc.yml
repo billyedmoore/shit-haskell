@@ -81,6 +81,7 @@ jobs:
         run: >-
           python3 tooling/tools/realworld.py --program ghc --hsc target/release/hsc --work rw
           --runs "${{ github.event.inputs.runs || '5' }}" --build-timeout 15000
+          --max-link-seconds ghc=45
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save GHC parser GHC build
         if: success()

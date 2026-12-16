@@ -88,6 +88,7 @@ jobs:
           --hsc target/release/hsc --church target/release/church
           --work rw --repo-root .
           --runs "${{ github.event.inputs.runs || '5' }}" --build-timeout 15000
+          --max-link-seconds ghc-compiler=500
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save ghc-lib GHC build
         # Save even if the hsc build fails or times out, so the next run does not rebuild GHC's store.
