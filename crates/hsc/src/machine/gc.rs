@@ -42,6 +42,12 @@ const THUNK1_HDR: Word = heap::header(kind::THUNK, 2, 0);
 /// Header of an unevaluated single-capture selector thunk (tagged with [`heap::SELECTOR_BIT`]).
 pub(super) const SELECTOR_THUNK_HDR: Word = heap::header(kind::THUNK, 2, 0) | heap::SELECTOR_BIT;
 
+/// Whether `h` is an unevaluated single-capture selector thunk (ignoring [`heap::THUNK_ONCE_BIT`]).
+#[inline(always)]
+pub(super) fn is_selector_thunk_hdr(h: Word) -> bool {
+    (h & !heap::THUNK_ONCE_BIT) == SELECTOR_THUNK_HDR
+}
+
 /// Open-addressed hash table mapping selector thunk code addresses to `(con_id, field_word)`,
 /// where `field_word` is the 1-based word offset of the selected field in the constructor.
 #[derive(Default)]
@@ -623,7 +629,7 @@ impl<'a> Copier<'a> {
                     *from.add(1) = to;
                     return to;
                 }
-                if nk != kind::IND && nh != SELECTOR_THUNK_HDR {
+                if nk != kind::IND && !is_selector_thunk_hdr(nh) {
                     ind_origin = from;
                     from = nf;
                     h = nh;
@@ -633,7 +639,7 @@ impl<'a> Copier<'a> {
                     return self.indirection::<MINOR, FORCE_OLD>(raw, r, from, h);
                 }
             }
-        } else if h == SELECTOR_THUNK_HDR {
+        } else if is_selector_thunk_hdr(h) {
             if let Some(new_addr) = self.evacuate_selector::<MINOR, FORCE_OLD>(from) {
                 return new_addr;
             }
@@ -838,7 +844,7 @@ impl<'a> Copier<'a> {
                 }
             }
             let size = ((h >> 8) & 0xffff) as usize;
-            let raw = ((h >> 24) & 0x7f) as usize;
+            let raw = ((h >> 24) & 0x3f) as usize;
             let ptrs = size.saturating_sub(1 + raw);
             let total = (size + 1).max(2);
             if ptrs == 0 {
@@ -1095,7 +1101,7 @@ impl<'a> Copier<'a> {
                     target = *next_ptr.add(1);
                     continue;
                 }
-                if nh == SELECTOR_THUNK_HDR {
+                if is_selector_thunk_hdr(nh) {
                     cur_ptr = next_ptr;
                     ind_ok = true;
                     break;
@@ -1172,7 +1178,7 @@ impl<'a> Copier<'a> {
             v = next_raw;
             from = nf;
             if nk != kind::IND {
-                let to = if nh == SELECTOR_THUNK_HDR {
+                let to = if is_selector_thunk_hdr(nh) {
                     self.evacuate_selector::<MINOR, FORCE_OLD>(from)
                         .unwrap_or_else(|| self.copy_to::<FORCE_OLD>(nr, from, nh))
                 } else {
@@ -2021,6 +2027,50 @@ mod tests {
         assert_eq!(heap.word(moved_boxed, 1), 777);
         assert_eq!(heap.word(moved, 3), boxed);
         assert_eq!(heap.word(moved, 4), 0xdead_beef_cafe_babe);
+    }
+
+    #[test]
+    fn thunk_once_preserved_and_selector_shortcut_across_gc() {
+        for workers in [1, 2] {
+            let mut heap = Heap::new(4096);
+            let boxed = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
+            heap.set_word(boxed, 1, 999);
+            // THUNK_ONCE with 1 boxed capture + 2 trailing raw captures: THUNK_ONCE_BIT must stay set,
+            // boxed capture must be evacuated, and raw captures must stay verbatim.
+            let once_hdr = heap::closure_header(kind::THUNK, 4, 2, 0) | heap::THUNK_ONCE_BIT;
+            let thunk = heap.try_alloc(5, once_hdr).unwrap();
+            heap.set_word(thunk, 1, 0x1111_2222);
+            heap.set_word(thunk, 2, boxed);
+            heap.set_word(thunk, 3, boxed); // raw word matching heap address — must stay verbatim
+            heap.set_word(thunk, 4, 0xfeed_face_1234_5678);
+
+            // Also test a THUNK_ONCE selector thunk is still shortcutted by GC.
+            let con_hdr = heap::header(kind::CON, 2, 42);
+            let pair = heap.try_alloc(3, con_hdr).unwrap();
+            heap.set_word(pair, 1, boxed);
+            heap.set_word(pair, 2, boxed);
+            let sel_code = 0x5555_6666;
+            let sel_once_hdr = SELECTOR_THUNK_HDR | heap::THUNK_ONCE_BIT;
+            let sel = heap.try_alloc(3, sel_once_hdr).unwrap();
+            heap.set_word(sel, 1, sel_code);
+            heap.set_word(sel, 2, pair);
+            let selectors = SelectorTable::new(&[(sel_code, 42, 1)]);
+
+            let mut roots = [thunk, sel];
+            let ptrs: Vec<*mut Word> = roots.iter_mut().map(|r| r as *mut Word).collect();
+            unsafe { collect_major(&mut heap, &ptrs, 0, &selectors, workers, None) };
+            let moved_thunk = roots[0];
+            assert_ne!(moved_thunk, thunk, "workers={workers}");
+            assert_eq!(heap.word(moved_thunk, 0), once_hdr, "workers={workers}");
+            assert_eq!(heap.word(moved_thunk, 1), 0x1111_2222, "workers={workers}");
+            let moved_boxed = heap.word(moved_thunk, 2);
+            assert_ne!(moved_boxed, boxed, "workers={workers}");
+            assert_eq!(heap.word(moved_boxed, 1), 999, "workers={workers}");
+            assert_eq!(heap.word(moved_thunk, 3), boxed, "workers={workers}");
+            assert_eq!(heap.word(moved_thunk, 4), 0xfeed_face_1234_5678, "workers={workers}");
+            // Selector THUNK_ONCE was shortcutted directly to the moved `boxed` Int!
+            assert_eq!(roots[1], moved_boxed, "workers={workers}");
+        }
     }
 
     #[test]

@@ -67,6 +67,11 @@ pub const fn header(kind: u8, size: u32, aux: u32) -> Word {
     kind as u64 | ((size as u64) << 8) | ((aux as u64) << 32)
 }
 
+/// Header bit set on provably single-entry non-updatable thunks (`THUNK_ONCE`). Lives in bit 30
+/// (byte 3, `0x40`), right below [`SELECTOR_BIT`] (bit 31), leaving `aux` bits `32..63` untouched
+/// and keeping non-selector `THUNK_ONCE` headers within `i32::MAX` for single-immediate x86 stores.
+pub const THUNK_ONCE_BIT: Word = 1 << 30;
+
 /// Header bit set on single-capture selector thunks so the collector only probes `SelectorTable`
 /// for actual selector thunks rather than every single-capture thunk. Lives in bit 31 (top bit of
 /// the `raw_captures` byte, leaving `aux` bits `32..63` untouched for blackhole thread IDs).
@@ -74,12 +79,13 @@ pub const SELECTOR_BIT: Word = 1 << 31;
 
 /// Packs a `FUN` or `THUNK` header whose trailing `raw_captures` free-variable words hold raw
 /// (non-pointer) values skipped by the collector. For closures, bits `8..23` hold `size` (words
-/// after the header, up to 65,535), bits `24..30` hold `raw_captures` (up to 127), and bit `31`
-/// is [`SELECTOR_BIT`]. When `raw_captures == 0`, this is bit-for-bit identical to [`header`].
+/// after the header, up to 65,535), bits `24..29` hold `raw_captures` (up to 63), bit `30` is
+/// [`THUNK_ONCE_BIT`], and bit `31` is [`SELECTOR_BIT`]. When `raw_captures == 0`, this is
+/// bit-for-bit identical to [`header`].
 pub const fn closure_header(kind: u8, size: u32, raw_captures: u32, aux: u32) -> Word {
     debug_assert!(kind == kind::FUN || kind == kind::THUNK);
     debug_assert!(size < (1 << 16), "closure too large");
-    debug_assert!(raw_captures < (1 << 7), "too many raw captures");
+    debug_assert!(raw_captures < (1 << 6), "too many raw captures");
     debug_assert!(raw_captures <= size.saturating_sub(1), "raw captures exceed free vars");
     kind as u64 | ((size as u64) << 8) | ((raw_captures as u64) << 24) | ((aux as u64) << 32)
 }
@@ -102,10 +108,14 @@ pub fn size_of(h: Word) -> u32 {
 /// The number of trailing raw (non-pointer) words in a `CON`, `FUN`, or `THUNK` object.
 #[inline(always)]
 pub fn raw_captures_of(h: Word) -> usize {
-    let k = kind_of(h) as u32;
-    // CON (1), FUN (6), THUNK (8) store a 7-bit raw-capture count in bits 24..30.
-    let mask = if k <= 8 && ((0x142u32 >> k) & 1) != 0 { 0x7f } else { 0 };
-    ((h >> 24) as usize) & mask
+    match kind_of(h) {
+        // CON (1) stores a 7-bit raw-field count in bits 24..30.
+        kind::CON => ((h >> 24) & 0x7f) as usize,
+        // FUN (6) and THUNK (8) store a 6-bit raw-capture count in bits 24..29
+        // (bit 30 is THUNK_ONCE_BIT, bit 31 is SELECTOR_BIT).
+        kind::FUN | kind::THUNK => ((h >> 24) & 0x3f) as usize,
+        _ => 0,
+    }
 }
 
 #[inline(always)]
@@ -133,10 +143,10 @@ pub fn pointer_fields(h: Word) -> (usize, usize) {
             (1, n.saturating_sub(raw))
         }
         // word 1 is the code entry (raw); boxed pointer captures come first, followed by
-        // `raw_captures` trailing raw words. FUN (6) and THUNK (8) share CON's 16-bit/7-bit split.
+        // `raw_captures` trailing raw words (bits 24..29; bit 30 = THUNK_ONCE_BIT, bit 31 = SELECTOR_BIT).
         kind::FUN | kind::THUNK => {
             let n = ((h >> 8) & 0xffff) as usize;
-            let raw = ((h >> 24) & 0x7f) as usize;
+            let raw = ((h >> 24) & 0x3f) as usize;
             (2, n.saturating_sub(1 + raw))
         }
         // ARRAY (12), REF (11), PAP (7) use the full 24-bit size with no trailing raw captures.
@@ -928,6 +938,23 @@ mod tests {
         assert_eq!(aux_of(sel), 0);
         assert_eq!(total_words(sel), 3);
         assert_eq!(pointer_fields(sel), (2, 1));
+        // THUNK_ONCE_BIT (alone and combined with SELECTOR_BIT and raw_captures) leaves all fields intact
+        // and keeps non-selector THUNK_ONCE headers within i32::MAX.
+        let once = closure_header(kind::THUNK, 4, 2, 0) | THUNK_ONCE_BIT;
+        assert!(once <= i32::MAX as u64);
+        assert_eq!(kind_of(once), kind::THUNK);
+        assert_eq!(size_of(once), 4);
+        assert_eq!(raw_captures_of(once), 2);
+        assert_eq!(aux_of(once), 0);
+        assert_eq!(total_words(once), 5);
+        assert_eq!(pointer_fields(once), (2, 1));
+        let sel_once = closure_header(kind::THUNK, 2, 0, 0) | SELECTOR_BIT | THUNK_ONCE_BIT;
+        assert_eq!(kind_of(sel_once), kind::THUNK);
+        assert_eq!(size_of(sel_once), 2);
+        assert_eq!(raw_captures_of(sel_once), 0);
+        assert_eq!(aux_of(sel_once), 0);
+        assert_eq!(total_words(sel_once), 3);
+        assert_eq!(pointer_fields(sel_once), (2, 1));
     }
 
     #[test]

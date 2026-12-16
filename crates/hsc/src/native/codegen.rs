@@ -988,13 +988,16 @@ fn header(kind: u8, size: u64, aux: u64) -> u64 {
     kind as u64 | (size << 8) | (aux << 32)
 }
 
+/// Header bit set on provably single-entry non-updatable thunks (`THUNK_ONCE`, byte 3 bit 6 = `0x40`).
+const THUNK_ONCE_BIT: u64 = 1 << 30;
+
 /// Header bit set on single-capture selector thunks so GC only probes `SelectorTable` for them.
 const SELECTOR_BIT: u64 = 1 << 31;
 
-/// The header word of a `FUN` or `THUNK` closure: `kind | size:16 << 8 | raw_captures:7 << 24 | selector:1 << 31 | aux << 32`.
+/// The header word of a `FUN` or `THUNK` closure: `kind | size:16 << 8 | raw_captures:6 << 24 | once:1 << 30 | selector:1 << 31 | aux << 32`.
 fn closure_header(kind: u8, size: u64, raw_captures: u64, aux: u64) -> u64 {
     debug_assert!(kind == FUN || kind == THUNK);
-    debug_assert!(size < (1 << 16) && raw_captures < (1 << 7));
+    debug_assert!(size < (1 << 16) && raw_captures < (1 << 6));
     kind as u64 | (size << 8) | (raw_captures << 24) | (aux << 32)
 }
 
@@ -15093,12 +15096,16 @@ impl<'g> Gen<'g> {
         };
         self.pending.push((code.clone(), c.clone(), format!("{}/closure", self.current_name), RegPtrMode::None));
         let size = (c.captures.len() as u64 + 1).max(1);
-        self.count_site(if c.arity > 0 { "fun" } else { "thunk" }, &format!("{}w", size + 1));
+        self.count_site(
+            if c.arity > 0 { "fun" } else if c.single_entry { "thunk_once" } else { "thunk" },
+            &format!("{}w", size + 1),
+        );
         let hdr = if c.arity > 0 {
             closure_header(FUN, size, c.raw_captures as u64, c.arity as u64)
         } else {
             let sel = if Self::selector_match(c).is_some() { SELECTOR_BIT } else { 0 };
-            closure_header(THUNK, size, c.raw_captures as u64, 0) | sel
+            let once = if c.single_entry { THUNK_ONCE_BIT } else { 0 };
+            closure_header(THUNK, size, c.raw_captures as u64, 0) | sel | once
         };
         self.store_imm_at_rax(hdr, 8 * base);
         let _ = writeln!(self.out, "    leaq {code}(%rip), %rcx");
@@ -19883,6 +19890,8 @@ hsc_eval:
     movq 8(%r14), %r14
     jmp hsc_eval
 hsc_enter_thunk:
+    testb $0x40, 3(%r14)
+    jnz .Lthunk_once
     cmpl $0, 4(%r14)
     jne .Leval_loop
     movq 8(%r14), %rdx
@@ -19893,6 +19902,8 @@ hsc_enter_thunk:
     movq %rcx, (%rbp)
     movq %r14, 8(%rbp)
     jmp *%rdx
+.Lthunk_once:
+    jmp *8(%r14)
 .Leval_loop:
     movq %r14, 40(%rbx)
     movq %r12, 0(%rbx)
@@ -20711,8 +20722,8 @@ mod known_global_call_tests {
     #[test]
     fn forward_and_mutual_entries_are_registered_before_body_generation() {
         let globals = vec![
-            SGlobal { name: "Main.main".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, body: SExpr::App(Atom::Global(1), vec![Atom::Slot(1)]) }, worker: None },
-            SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
+            SGlobal { name: "Main.main".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, single_entry: false, body: SExpr::App(Atom::Global(1), vec![Atom::Slot(1)]) }, worker: None },
+            SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, single_entry: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
         ];
         let index = [("Main.main".to_string(), 0), ("Test.other".to_string(), 1)].into_iter().collect();
         let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
@@ -20744,6 +20755,7 @@ mod known_global_call_tests {
             ret_raw: true,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
+            single_entry: false,
             body: SExpr::CallWorker(0, vec![Atom::Slot(r1), Atom::Slot(r0)]),
         };
         let globals = vec![SGlobal {
@@ -20759,6 +20771,7 @@ mod known_global_call_tests {
                 ret_raw: false,
                 ret_tuple: None, ret_sum: None,
                 uses_closure: false,
+                single_entry: false,
                 body: SExpr::Atom(Atom::Slot(1)),
             },
             worker: Some((worker_closure, vec![true, true])),
@@ -20784,6 +20797,7 @@ mod known_global_call_tests {
             ret_raw: false,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
+            single_entry: false,
             body: SExpr::Atom(Atom::Lit(SLit::Int(999))),
         };
         let globals = vec![SGlobal {
@@ -20799,6 +20813,7 @@ mod known_global_call_tests {
                 ret_raw: false,
                 ret_tuple: None, ret_sum: None,
                 uses_closure: false,
+                single_entry: false,
                 body: SExpr::Atom(Atom::Slot(1)),
             },
             worker: Some((worker_closure, vec![true])),
@@ -20868,6 +20883,7 @@ mod known_global_call_tests {
             ret_raw: false,
             ret_tuple: None, ret_sum: None,
             uses_closure: true,
+            single_entry: false,
             body: SExpr::App(Atom::Global(0), vec![Atom::Free(0), Atom::Free(1)]),
         };
         let mut g = Gen::new();
@@ -20902,6 +20918,7 @@ mod known_global_call_tests {
             ret_raw: false,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
+            single_entry: false,
             body: SExpr::Atom(Atom::Slot(1)),
         };
         let mut g_leaf = Gen::new();
@@ -21041,6 +21058,7 @@ mod sprint6_codegen_tests {
             ret_raw: false,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
+            single_entry: false,
         }
     }
 
@@ -23897,6 +23915,7 @@ mod sprint6_codegen_tests {
             ret_raw: true,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
+            single_entry: false,
             body: SExpr::Case(
                 Box::new(SExpr::Prim("quotWord#".into(), vec![Atom::Slot(r0), Atom::Slot(r1)])),
                 r2,
@@ -24141,6 +24160,7 @@ mod sprint6_codegen_tests {
             ret_tuple: None,
             ret_sum: Some(vec![vec![false], vec![true, false]]),
             uses_closure: false,
+            single_entry: false,
             body: SExpr::Case(
                 Box::new(SExpr::Atom(Atom::Slot(r_tag_in))),
                 UNUSED_SLOT,
@@ -24189,6 +24209,59 @@ mod sprint6_codegen_tests {
         assert!(w_asm.contains("movl $1, %r14d"), "tag 1 should set %r14d to 1:\n{w_asm}");
         assert!(!w_asm.contains(", %r12"), "SumRet worker must not bump heap pointer %r12:\n{w_asm}");
         assert!(asm.contains("testl %r14d, %r14d"), "caller continuation must test %r14d tag:\n{asm}");
+    }
+
+    #[test]
+    fn wave5f2_thunk_once_header_and_rts_fast_path() {
+        let once_thunk = SClosure {
+            arity: 0,
+            captures: vec![Atom::Slot(1)],
+            raw_captures: 0,
+            nslots: 1,
+            nraw: 0,
+            raw_args: Vec::new(),
+            raw_free: Vec::new(),
+            ret_raw: false,
+            ret_tuple: None,
+            ret_sum: None,
+            uses_closure: true,
+            single_entry: true,
+            body: SExpr::Atom(Atom::Free(0)),
+        };
+        let normal_thunk = SClosure { single_entry: false, ..once_thunk.clone() };
+        let caller = simple_closure(
+            1,
+            4,
+            0,
+            SExpr::Let(
+                vec![
+                    (2, SBind::Closure(once_thunk)),
+                    (3, SBind::Closure(normal_thunk)),
+                ],
+                Box::new(SExpr::App(Atom::Slot(2), vec![Atom::Slot(3)])),
+            ),
+        );
+        let prog = make_prog(vec![SGlobal {
+            name: "Test.thunkOnce".into(),
+            closure: caller,
+            worker: None,
+        }]);
+        let asm = Gen::program(&prog);
+        let expected_once_hdr = closure_header(crate::machine::heap::kind::THUNK, 2, 0, 0) | THUNK_ONCE_BIT;
+        let expected_norm_hdr = closure_header(crate::machine::heap::kind::THUNK, 2, 0, 0);
+        assert!(expected_once_hdr <= i32::MAX as u64, "THUNK_ONCE header must fit in signed 32-bit imm");
+        assert!(
+            asm.contains(&format!("movq ${expected_once_hdr}, 0(%rax)")),
+            "single-entry thunk should emit THUNK_ONCE_BIT in single movq:\n{asm}"
+        );
+        assert!(
+            asm.contains(&format!("movq ${expected_norm_hdr}, 24(%rax)")),
+            "normal thunk should emit standard THUNK header without THUNK_ONCE_BIT:\n{asm}"
+        );
+        assert!(
+            asm.contains("testb $0x40, 3(%r14)") && asm.contains("jnz .Lthunk_once") && asm.contains(".Lthunk_once:\n    jmp *8(%r14)"),
+            "hsc_enter_thunk must fast-path THUNK_ONCE without blackholing or update frame"
+        );
     }
 }
 

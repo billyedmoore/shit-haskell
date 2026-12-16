@@ -398,6 +398,7 @@ mod tests {
             ret_tuple: None,
             ret_sum: None,
             uses_closure: false,
+            single_entry: false,
             body,
         }
     }

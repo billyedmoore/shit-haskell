@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use super::{heap, kind, pool, space, CafRef, Heap, MinorRoute, Notes, SelectorTable, Word};
-use super::{R_LARGE, R_NONE, R_OLD, R_PIN, SELECTOR_THUNK_HDR};
+use super::{is_selector_thunk_hdr, R_LARGE, R_NONE, R_OLD, R_PIN, SELECTOR_THUNK_HDR};
 
 pub(super) fn workers_for(words: usize) -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
@@ -391,7 +391,7 @@ impl Worker<'_, '_> {
         if k >= kind::FORWARD_SELECTOR {
             return Self::forwarded(header, h, tag);
         }
-        if k == kind::IND || h == SELECTOR_THUNK_HDR {
+        if k == kind::IND || is_selector_thunk_hdr(h) {
             if let Some(to) = self.shortcut::<MINOR>(raw, h, force_old) {
                 let fkind = if k == kind::IND { kind::FORWARD_IND } else { kind::FORWARD_SELECTOR };
                 return match header.compare_exchange(h, forwarding_alias(to, fkind), AcqRel, Acquire) {
@@ -469,7 +469,7 @@ impl Worker<'_, '_> {
                     let target = *((addr + 8) as *const Word);
                     (heap::untag(target) != addr).then_some(target)
                 }
-                kind::THUNK if h == SELECTOR_THUNK_HDR => {
+                kind::THUNK if is_selector_thunk_hdr(h) => {
                     if steps == 16 {
                         return None;
                     }
@@ -731,7 +731,7 @@ impl Worker<'_, '_> {
                 }
             }
             let size = ((h >> 8) & 0xffff) as usize;
-            let raw = ((h >> 24) & 0x7f) as usize;
+            let raw = ((h >> 24) & 0x3f) as usize;
             let ptrs = size.saturating_sub(1 + raw);
             if ptrs == 0 {
                 return;
