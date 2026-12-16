@@ -583,23 +583,28 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 17";
+const MAGIC: &str = "hsc-module-cache 19";
+const CORE_MAGIC: &str = "hsc-module-core 1";
 
-/// A cached module: the keys of the modules it imports (as they were), its interface, Core and
-/// environment additions, and the extra state the driver keeps.
-pub struct Entry {
+/// Cached module metadata (everything needed to typecheck downstream modules without decoding
+/// this module's Core bindings): dependency keys, interface, environment delta, warnings, and
+/// the content hash of its immutable `.core` payload.
+/// Core bindings are stored in a content-addressed `<core_hash>.core` file and decoded lazily in
+/// parallel only when a build actually produces code or runs Template Haskell splices.
+pub struct EntryMeta {
     /// The SOURCE interface present before completing this module, if any.
     pub boot_key: Option<String>,
     pub deps: Vec<(String, String)>,
     pub iface: Iface,
-    pub binds: Vec<TopBind>,
     pub env: EnvDelta,
     pub explicit_sigs: Vec<String>,
     /// Nonfatal diagnostics produced when checking this module.
     pub warnings: Vec<String>,
+    /// MD5 content hash of the companion `<core_hash>.core` payload.
+    pub core_hash: String,
 }
 
-bin_struct!(Entry { boot_key, deps, iface, binds, env, explicit_sigs, warnings });
+bin_struct!(EntryMeta { boot_key, deps, iface, env, explicit_sigs, warnings, core_hash });
 
 /// Dictionary names are part of the interface consumed by SOURCE importers. Their
 /// numbering can differ between a boot interface and its implementation. Include
@@ -665,27 +670,71 @@ fn compiler_id() -> Option<String> {
     Some(crate::driver::md5_hex(format!("{}:{}:{}", exe.display(), md.len(), mtime).as_bytes()))
 }
 
-pub fn load(path: &std::path::Path) -> Option<Entry> {
+/// Content-addressed `.core` file path for a module cache entry (`<dir>/<core_hash>.core`).
+pub fn core_path(dir: &std::path::Path, core_hash: &str) -> std::path::PathBuf {
+    dir.join(format!("{core_hash}.core"))
+}
+
+/// Checks whether a content-addressed `.core` blob exists and is at least large enough to hold its header.
+pub fn core_file_present(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= CORE_MAGIC.len() as u64)
+}
+
+pub fn load_meta(path: &std::path::Path) -> Option<EntryMeta> {
     let bytes = std::fs::read(path).ok()?;
     let rest = bytes.strip_prefix(MAGIC.as_bytes())?;
     let mut r = R::new(rest);
-    let e = Entry::get(&mut r)?;
+    let e = EntryMeta::get(&mut r)?;
     (r.pos == rest.len()).then_some(e)
 }
 
-pub fn save(path: &std::path::Path, e: &Entry) {
-    let mut w = W::new(MAGIC.as_bytes().to_vec(), true);
-    e.put(&mut w);
-    if !w.ok {
+pub fn load_core(path: &std::path::Path) -> Option<Vec<TopBind>> {
+    let bytes = std::fs::read(path).ok()?;
+    let rest = bytes.strip_prefix(CORE_MAGIC.as_bytes())?;
+    let mut r = R::new(rest);
+    let binds = Vec::<TopBind>::get(&mut r)?;
+    (r.pos == rest.len()).then_some(binds)
+}
+
+/// Atomically writes the content-addressed `<core_hash>.core` payload first and then the `.bin`
+/// metadata entry referencing `core_hash`, eliminating crash-desync and concurrent TOCTOU races.
+pub fn save_split(meta_path: &std::path::Path, meta: &mut EntryMeta, binds: &[TopBind]) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(dir) = meta_path.parent() else {
+        return;
+    };
+    let mut wc = W::new(CORE_MAGIC.as_bytes().to_vec(), false);
+    (binds.len() as u32).put(&mut wc);
+    for b in binds {
+        b.put(&mut wc);
+    }
+    if !wc.ok {
         return;
     }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, &w.out).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
+    let core_hash = crate::driver::md5_hex(&wc.out);
+    meta.core_hash = core_hash.clone();
+    let mut wm = W::new(MAGIC.as_bytes().to_vec(), true);
+    meta.put(&mut wm);
+    if !wm.ok {
+        return;
+    }
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cp = core_path(dir, &core_hash);
+    if !core_file_present(&cp) {
+        let tmp_core = dir.join(format!("{core_hash}.core.tmp{pid}_{seq}"));
+        if std::fs::write(&tmp_core, &wc.out).is_err() || std::fs::rename(&tmp_core, &cp).is_err() {
+            let _ = std::fs::remove_file(&tmp_core);
+            return;
+        }
+    }
+    let tmp_meta = meta_path.with_extension(format!("tmp{pid}_{seq}"));
+    if std::fs::write(&tmp_meta, &wm.out).is_err() || std::fs::rename(&tmp_meta, meta_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_meta);
     }
 }
 
-const CORE_OPT_MAGIC: &str = "hsc-core-opt 2";
+const CORE_OPT_MAGIC: &str = "hsc-core-opt 3";
 
 /// Directory for cached pre-simplified package Core snapshots, or `None` when caching is disabled.
 pub fn core_opt_dir() -> Option<std::path::PathBuf> {
@@ -863,15 +912,16 @@ pub fn core_opt_key(tag: &str, binds: &[TopBind], extra_keys: &[&str]) -> String
     put_str(CORE_OPT_MAGIC, &mut w);
     put_str(tag, &mut w);
     crate::core::opt_level().put(&mut w);
-    for var in [
-        "HSC_NO_RULES",
-        "HSC_NO_ETA",
-        "HSC_NO_FLOAT",
-        "HSC_NO_INLINE_PRAGMAS",
-        "HSC_NO_DICT_SPEC",
-        "HSC_NO_SPEC_PHASES",
-    ] {
-        std::env::var_os(var).is_some().put(&mut w);
+    let mut no_flags: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| {
+            let s = k.into_string().ok()?;
+            (s.starts_with("HSC_NO_") && s != "HSC_NO_CACHE" && s != "HSC_NO_CORE_OPT_CACHE").then_some(s)
+        })
+        .collect();
+    no_flags.sort_unstable();
+    (no_flags.len() as u32).put(&mut w);
+    for f in &no_flags {
+        put_str(f, &mut w);
     }
     (extra_keys.len() as u32).put(&mut w);
     for k in extra_keys {
@@ -1065,20 +1115,25 @@ mod tests {
         let name = GName { module: "Views".into(), name: "P".into() };
         let mut iface = Iface { module: "Views".into(), ..Iface::default() };
         iface.patsyns.insert(name.clone(), pattern.clone());
-        let mut entry = Entry {
-            boot_key: None, deps: Vec::new(), iface, binds: Vec::new(), env: EnvDelta::default(),
+        let mut entry = EntryMeta {
+            boot_key: None, deps: Vec::new(), iface, env: EnvDelta::default(),
             explicit_sigs: Vec::new(), warnings: vec!["Views.hs:4:1: warning: [-Wtabs]".into()],
+            core_hash: String::new(),
         };
         let path = std::env::temp_dir().join(format!("hsc-view-cache-{}.bin", std::process::id()));
-        save(&path, &entry);
-        let loaded = load(&path).unwrap();
+        save_split(&path, &mut entry, &[]);
+        let loaded = load_meta(&path).unwrap();
         assert_eq!(loaded.iface.patsyns[&name], pattern);
         assert_eq!(loaded.warnings, entry.warnings);
+        assert!(!loaded.core_hash.is_empty());
+        let cp = core_path(path.parent().unwrap(), &loaded.core_hash);
+        assert_eq!(load_core(&cp).unwrap().len(), 0);
         let before = std::fs::read(&path).unwrap();
         entry.iface.patsyns.get_mut(&name).unwrap().pat = Pat::View(
             Box::new(Expr::Let(Vec::new(), Box::new(view), l)), Box::new(Pat::Wild(l)), l);
-        save(&path, &entry);
+        save_split(&path, &mut entry, &[]);
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_file(cp);
         std::fs::remove_file(path).unwrap();
     }
 

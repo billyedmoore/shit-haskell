@@ -62,6 +62,14 @@ pub struct Driver {
     wired_dir_cache: Option<PathBuf>,
     /// Preprocessed source texts keyed by canonicalized path, reused by `write_interface`.
     pub preprocessed: HashMap<PathBuf, String>,
+    /// Deferred module Core payloads (cached `.core` files decoded lazily in parallel, interleaved
+    /// with freshly compiled modules to preserve exact binding order).
+    pending_core: Vec<PendingCore>,
+}
+
+enum PendingCore {
+    Cached { path: PathBuf, boot_replace: bool },
+    Inline(Vec<TopBind>),
 }
 
 /// Where a module was found: its source, the flags it is compiled with, and whether it is one of
@@ -491,6 +499,7 @@ impl Driver {
             pkg_find_cache: std::cell::RefCell::new(crate::fx::FxHashMap::default()),
             wired_dir_cache,
             preprocessed: HashMap::new(),
+            pending_core: Vec::new(),
         }
     }
 
@@ -509,6 +518,60 @@ impl Driver {
     fn record_preprocessed(&mut self, path: &Path, text: &str) {
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         self.preprocessed.insert(abs, text.to_string());
+    }
+
+    fn push_binds(&mut self, binds: Vec<TopBind>) {
+        if self.pending_core.is_empty() {
+            self.binds.extend(binds);
+        } else if !binds.is_empty() {
+            self.pending_core.push(PendingCore::Inline(binds));
+        }
+    }
+
+    /// Decodes all deferred cached `.core` payloads in parallel and appends them (plus any
+    /// interleaved freshly compiled bindings) to `self.binds` in exact load order.
+    pub fn materialize_binds(&mut self) -> Result<(), String> {
+        if self.pending_core.is_empty() {
+            return Ok(());
+        }
+        let _t = timing::scope("cache load");
+        let pending = std::mem::take(&mut self.pending_core);
+        let cached_paths: Vec<(usize, &Path)> = pending
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| match p {
+                PendingCore::Cached { path, .. } => Some((i, path.as_path())),
+                PendingCore::Inline(_) => None,
+            })
+            .collect();
+        let decoded_chunks: Vec<Vec<(usize, Option<Vec<TopBind>>)>> =
+            crate::pool::par_map_chunks(&cached_paths, 8, 16, |_, chunk| {
+                chunk.iter().map(|&(idx, p)| (idx, crate::cache::load_core(p))).collect()
+            });
+        let mut decoded: Vec<Option<Vec<TopBind>>> = vec![None; pending.len()];
+        for chunk in decoded_chunks {
+            for (idx, binds) in chunk {
+                decoded[idx] = binds;
+            }
+        }
+        for (idx, item) in pending.into_iter().enumerate() {
+            match item {
+                PendingCore::Cached { path, boot_replace } => {
+                    let Some(binds) = decoded[idx].take() else {
+                        return Err(format!("failed to decode cached Core {}", path.display()));
+                    };
+                    if boot_replace {
+                        let names: HashSet<&str> = binds.iter().map(|b| b.name.as_str()).collect();
+                        self.binds.retain(|b| !names.contains(b.name.as_str()));
+                    }
+                    self.binds.extend(binds);
+                }
+                PendingCore::Inline(binds) => {
+                    self.binds.extend(binds);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Finds a module: among the program's own first, then in the packages (by interface file or
@@ -1031,16 +1094,19 @@ impl Driver {
         let own_hash = md5_hex(format!("{module}\0{}\0{}\0{src}\0{boot_src}", path.display(), flags.join("\u{1}")).as_bytes());
         let cache_file = crate::cache::dir().map(|d| d.join(format!("{own_hash}.bin")));
         if let Some(cf) = &cache_file {
-            if std::env::var_os("HSC_DEBUG_CACHE").is_some() && cf.is_file() && crate::cache::load(cf).is_none() {
-                eprintln!("cache: {module}: entry {} does not decode", cf.display());
-            }
             let t_cache = std::time::Instant::now();
-            let loaded_entry = crate::cache::load(cf);
+            let loaded_entry = crate::cache::load_meta(cf).and_then(|entry| {
+                let dir = cf.parent()?;
+                let core_file = crate::cache::core_path(dir, &entry.core_hash);
+                crate::cache::core_file_present(&core_file).then_some((entry, core_file))
+            });
             if loaded_entry.is_some() {
                 timing::add("cache load", t_cache);
+            } else if std::env::var_os("HSC_DEBUG_CACHE").is_some() && cf.is_file() {
+                eprintln!("cache: {module}: entry {} does not decode or lacks content-addressed .core", cf.display());
             }
-            if let Some(entry) = loaded_entry {
-                if self.use_cached(module, entry, &own_hash, &path, home) {
+            if let Some((entry, core_file)) = loaded_entry {
+                if self.use_cached(module, entry, Some(core_file), &own_hash, &path, home) {
                     return Ok(());
                 }
             }
@@ -1257,6 +1323,7 @@ impl Driver {
             }
         }).flatten();
         let boot_instances: Vec<_> = if completing_boot {
+            self.materialize_binds()?;
             let prefix = format!("{module}.$f");
             // Standalone deriving in a SOURCE consumer can create an A-prefixed
             // dictionary with an implementation already present. Only stubs need
@@ -1264,9 +1331,7 @@ impl Driver {
             let implemented: HashSet<&str> = self.binds.iter().map(|b| b.name.as_str()).collect();
             self.checker.env.instances.iter().filter(|i| i.dict.starts_with(&prefix) && !implemented.contains(i.dict.as_str())).cloned().collect()
         } else { Vec::new() };
-        let binds_before = self.binds.len();
-        let warnings = self.compile_module(parsed, exts, &shown, Some(&src), None)?;
-        let mut new_binds = self.binds.split_off(binds_before);
+        let (warnings, mut new_binds) = self.compile_module_binds(parsed, exts, &shown, Some(&src), None)?;
         if completing_boot {
             if let (Some(boot), Some(full)) = (&boot_iface, self.ifaces.get(module)) {
                 let exports: HashSet<_> = full.exports.iter()
@@ -1323,8 +1388,6 @@ impl Driver {
             let names: HashSet<&str> = new_binds.iter().map(|b| b.name.as_str()).collect();
             self.binds.retain(|b| !names.contains(b.name.as_str()));
         }
-        let binds_before = self.binds.len();
-        self.binds.extend(new_binds);
         if let Some(dep_keys) = dep_keys.filter(|_| !completing_boot || boot_key.is_some()) {
             self.keys.insert(module.to_string(), self.completed_key(module, &own_hash, &dep_keys, &boot_key));
             if let Some(snap) = snapshot {
@@ -1334,30 +1397,31 @@ impl Driver {
                     let mut env = crate::cache::delta(&self.checker.env, &kinds.tycons, &snap, |k| kinds.resolve(k));
                     let metas = &self.checker.metas;
                     let complete = crate::cache::zonk_delta(&mut env, &|t| metas.zonk(t));
-                    let entry = crate::cache::Entry {
+                    let mut entry = crate::cache::EntryMeta {
                         boot_key,
                         deps: dep_keys,
                         iface: iface.clone(),
-                        binds: self.binds[binds_before..].to_vec(),
                         env,
                         explicit_sigs: Vec::new(),
                         warnings,
+                        core_hash: String::new(),
                     };
                     if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
                         let prefix = format!("{module}.");
-                        let foreign: Vec<&str> = entry.binds.iter().map(|b| b.name.as_str()).filter(|n| !n.starts_with(&prefix)).take(6).collect();
+                        let foreign: Vec<&str> = new_binds.iter().map(|b| b.name.as_str()).filter(|n| !n.starts_with(&prefix)).take(6).collect();
                         if !foreign.is_empty() {
                             eprintln!("cache: {module} saves others' bindings {foreign:?}");
                         }
                     }
                     if complete {
-                        crate::cache::save(cf, &entry);
+                        crate::cache::save_split(cf, &mut entry, &new_binds);
                     } else if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
                         eprintln!("cache: {module} not saved: unsolved type variables");
                     }
                 }
             }
         }
+        self.push_binds(new_binds);
         self.loaded.insert(module.to_string());
         self.sources.push((module.to_string(), path.clone(), home));
         if let Some(n) = std::env::var_os("HSC_DEBUG_SCHEME") {
@@ -1383,7 +1447,15 @@ impl Driver {
 
     /// Loads a module from its cache entry, if the modules it imports (loaded first) are the
     /// ones it was checked against. Answers whether it did.
-    fn use_cached(&mut self, module: &str, entry: crate::cache::Entry, own_hash: &str, path: &Path, home: bool) -> bool {
+    fn use_cached(
+        &mut self,
+        module: &str,
+        entry: crate::cache::EntryMeta,
+        core_file: Option<PathBuf>,
+        own_hash: &str,
+        path: &Path,
+        home: bool,
+    ) -> bool {
         if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
             eprintln!("cache: {module} needs {:?}", entry.deps.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>());
         }
@@ -1420,11 +1492,12 @@ impl Driver {
         crate::cache::apply(&mut self.checker.env, &mut self.checker.kinds.tycons, entry.env);
         self.keys.insert(module.to_string(), self.completed_key(module, own_hash, &entry.deps, &entry.boot_key));
         self.insert_iface(module.to_string(), entry.iface);
-        if self.booted.contains(module) {
-            let names: HashSet<&str> = entry.binds.iter().map(|b| b.name.as_str()).collect();
-            self.binds.retain(|b| !names.contains(b.name.as_str()));
+        if let Some(core_path) = core_file {
+            self.pending_core.push(PendingCore::Cached {
+                path: core_path,
+                boot_replace: self.booted.contains(module),
+            });
         }
-        self.binds.extend(entry.binds);
         self.loaded.insert(module.to_string());
         self.sources.push((module.to_string(), path.to_path_buf(), home));
         for warning in entry.warnings {
@@ -1576,6 +1649,7 @@ impl Driver {
         let lookup_data = crate::rename::splice_scope(m, before, exts, &self.ifaces);
         let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(before, &m.name, &imported), &lookup_data, first);
         let smod = crate::th::decl_splices_module(m, before.to_vec(), splices, table, setup, &path.display().to_string());
+        self.materialize_binds()?;
         let mark = self.binds.len();
         let user_module = self.checker.user_module;
         let saved_env = self.checker.env.clone();
@@ -2127,6 +2201,7 @@ impl Driver {
             self.expand_expr_splices(&mut smod, exts, path, 0, None, None)?;
         }
         let user_module = self.checker.user_module;
+        self.materialize_binds()?;
         let mark = self.binds.len();
         let saved_env = self.checker.env.clone();
         let saved_kinds = self.checker.kinds.clone();
@@ -2176,6 +2251,14 @@ impl Driver {
     fn compile_module(
         &mut self, m: Module, exts: Extensions, path: &Path, source: Option<&str>, entry_name: Option<&str>,
     ) -> Result<Vec<String>, String> {
+        let (warnings, binds) = self.compile_module_binds(m, exts, path, source, entry_name)?;
+        self.push_binds(binds);
+        Ok(warnings)
+    }
+
+    fn compile_module_binds(
+        &mut self, m: Module, exts: Extensions, path: &Path, source: Option<&str>, entry_name: Option<&str>,
+    ) -> Result<(Vec<String>, Vec<TopBind>), String> {
         let name = m.name.clone();
         // HSC_PROGRESS: each module compiled, with the compiler's resident memory then.
         if std::env::var_os("HSC_PROGRESS").is_some() {
@@ -2274,9 +2357,8 @@ impl Driver {
             }
             warnings.extend(module_warnings);
         }
-        self.binds.extend(binds);
         self.insert_iface(name, iface);
-        Ok(warnings)
+        Ok((warnings, binds))
     }
 
     fn module_warnings(
@@ -2480,6 +2562,7 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
 /// packages, returning all its Core bindings. The main module's flags are `flags`.
 pub fn compile_with(d: &mut Driver, main_file: &Path, flags: &[String]) -> Result<Vec<TopBind>, String> {
     compile_sources(d, main_file, flags, true)?;
+    d.materialize_binds()?;
     let mut binds = std::mem::take(&mut d.binds);
     // HSC_DEBUG_BINDS=file: each binding's name and the size of its Core (to compare builds).
     if let Some(f) = std::env::var_os("HSC_DEBUG_BINDS") {
@@ -3106,27 +3189,27 @@ mod cache_tests {
             var_kinds: Vec::new(),
         });
         assert_ne!(d.boot_key("A"), before);
-        let entry = crate::cache::Entry {
+        let entry = crate::cache::EntryMeta {
             boot_key: None,
             deps: Vec::new(),
             iface: d.ifaces["A"].clone(),
-            binds: Vec::new(),
             env: crate::cache::EnvDelta::default(),
             explicit_sigs: Vec::new(),
             warnings: Vec::new(),
+            core_hash: String::new(),
         };
-        assert!(!d.use_cached("A", entry, "source", &s.0.join("A.hs"), true));
+        assert!(!d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true));
         assert!(!d.loaded.contains("A"));
-        let entry = crate::cache::Entry {
+        let entry = crate::cache::EntryMeta {
             boot_key: d.boot_key("A"),
             deps: Vec::new(),
             iface: d.ifaces["A"].clone(),
-            binds: Vec::new(),
             env: crate::cache::EnvDelta::default(),
             explicit_sigs: Vec::new(),
             warnings: Vec::new(),
+            core_hash: String::new(),
         };
-        assert!(d.use_cached("A", entry, "source", &s.0.join("A.hs"), true));
+        assert!(d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true));
     }
 
     #[test]
