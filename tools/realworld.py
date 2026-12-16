@@ -1467,12 +1467,12 @@ def check_link_time_regressions(results, max_link_seconds):
             continue
         prog = programs[name]
         bt_h = (prog.get("build_timing") or {}).get("hsc") or {}
-        final_ms = float(bt_h.get("final_total_ms", 0.0))
-        if final_ms > 0:
+        final_ms = float(bt_h.get("final_total_ms") or 0.0)
+        if math.isfinite(final_ms) and final_ms > 0:
             actual_s = final_ms / 1000.0
             metric = "hsc link"
         else:
-            actual_s = float((prog.get("build_seconds") or {}).get("hsc", 0.0))
+            actual_s = float((prog.get("build_seconds") or {}).get("hsc") or 0.0)
             metric = "hsc build"
         ok = actual_s <= limit_s
         entries.append({

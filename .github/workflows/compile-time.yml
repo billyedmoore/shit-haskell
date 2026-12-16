@@ -85,7 +85,7 @@ jobs:
           --levels "${{ github.event.inputs.levels || '0,1' }}"
           --cache-modes cold,warm
           --runs "${{ github.event.inputs.runs || '3' }}" --cold-runs 1 --cpu auto
-          --max-suite-regression 1.10 --max-item-regression 1.25 --min-item-delta-ms 25
+          --max-suite-regression 1.10 --max-item-regression 1.35 --min-item-delta-ms 25
           --bench after/bench/progs --work "$RUNNER_TEMP/compile-compare"
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save measurements

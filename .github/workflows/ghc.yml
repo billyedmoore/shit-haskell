@@ -76,6 +76,7 @@ jobs:
           key: ghc-hsc-v1-${{ hashFiles('libs/**') }}-${{ github.run_id }}
           restore-keys: ghc-hsc-v1-${{ hashFiles('libs/**') }}-
       - name: Build and time GHC parser (hsc against GHC)
+        id: run_bench
         env:
           HSC_LIBDIR: ${{ github.workspace }}/libs
         run: >-
@@ -84,7 +85,7 @@ jobs:
           --max-link-seconds ghc=45
           --summary "$GITHUB_STEP_SUMMARY"
       - name: Save GHC parser GHC build
-        if: success()
+        if: always() && steps.run_bench.outcome != 'skipped'
         uses: actions/cache/save@v4
         with:
           path: |

@@ -143,6 +143,7 @@ class RuntimeBenchEnv(unittest.TestCase):
                 "a": {"build_times": {"Before -O1": 1.0, "After -O1": 1.05, "GHC -O1": 2.0}},
                 "b": {"build_times": {"Before -O1": 1.0, "After -O1": 1.02, "GHC -O1": 2.0}},
                 "z": {"build_times": {"Before -O1": 0.0, "After -O1": 0.0, "GHC -O1": 2.0}},
+                "n": {"build_times": {"Before -O1": float("nan"), "After -O1": 1.0, "GHC -O1": 2.0}},
             }
         }
         disabled = runtimebench.check_compile_regressions(evidence, [1])
@@ -166,6 +167,19 @@ class RuntimeBenchEnv(unittest.TestCase):
         self.assertIn("Compile -O1 geomean", joined)
         self.assertIn("FAIL", "\n".join(runtimebench.format_compile_regression_section(bad)))
 
+        # Tiny absolute jitter (+20ms on 40ms build = 1.50x) suppressed by min_compile_delta_ms=50
+        jitter = {
+            "programs": {
+                "tiny": {"build_times": {"Before -O1": 0.04, "After -O1": 0.06, "GHC -O1": 0.1}},
+                "big": {"build_times": {"Before -O1": 1.0, "After -O1": 0.80, "GHC -O1": 1.0}},
+            }
+        }
+        suppressed = runtimebench.check_compile_regressions(
+            jitter, [1], max_compile_regression=1.10, max_compile_prog_regression=1.35, min_compile_delta_ms=50.0
+        )
+        self.assertEqual(suppressed["failures"], [])
+        self.assertIn("for >= +50ms", "\n".join(runtimebench.format_compile_regression_section(suppressed)))
+
     def test_cli_compile_regression_pass_and_fail(self):
         # Pass case with generous thresholds
         self.bench("--max-compile-regression", "50.0", "--max-compile-prog-regression", "50.0")
@@ -174,7 +188,7 @@ class RuntimeBenchEnv(unittest.TestCase):
         self.assertEqual(ev_ok["compile_regression_check"]["failures"], [])
         self.assertIn("PASS", (self.work / "chart.md").read_text())
 
-        # Fail case: slower After compiler
+        # Fail case: slower After compiler (distinct binary also gets isolated cache)
         slow_mock = self.root / "slow_mockc"
         slow_mock.write_text(
             "#!/usr/bin/env python3\n"
@@ -198,6 +212,10 @@ class RuntimeBenchEnv(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("compile-time regression check failed", proc.stderr)
         ev_bad = json.loads((self.work / "times.json").read_text())
+        self.assertNotEqual(
+            ev_bad["metadata"]["build_cache"]["before"],
+            ev_bad["metadata"]["build_cache"]["after"],
+        )
         self.assertTrue(ev_bad["compile_regression_check"]["checked"])
         self.assertTrue(ev_bad["compile_regression_check"]["failures"])
         for path in (self.work / "chart.md", summary):
@@ -213,6 +231,8 @@ class RuntimeBenchEnv(unittest.TestCase):
             ["--max-compile-regression", "inf"],
             ["--max-compile-prog-regression", "1.0"],
             ["--max-compile-prog-regression", "nan"],
+            ["--min-compile-delta-ms", "-1"],
+            ["--min-compile-delta-ms", "nan"],
         ):
             proc = self.bench(*bad, check=False)
             self.assertEqual(proc.returncode, 2, bad)

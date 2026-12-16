@@ -657,7 +657,7 @@ def check_regressions(evidence, max_suite_regression=None, max_item_regression=N
                 med = pdata["median_ms"]
                 before_ms = med.get("Before", 0.0)
                 after_ms = med.get("After", 0.0)
-                if before_ms <= 0 or after_ms <= 0:
+                if not (math.isfinite(before_ms) and math.isfinite(after_ms)) or before_ms <= 0 or after_ms <= 0:
                     continue
                 ratio = after_ms / before_ms
                 ratios.append(ratio)
@@ -685,7 +685,7 @@ def check_regressions(evidence, max_suite_regression=None, max_item_regression=N
             med = sdata["median_ms"]
             before_ms = med.get("Before", 0.0)
             after_ms = med.get("After", 0.0)
-            if before_ms <= 0 or after_ms <= 0:
+            if not (math.isfinite(before_ms) and math.isfinite(after_ms)) or before_ms <= 0 or after_ms <= 0:
                 continue
             ratio = after_ms / before_ms
             ratios.append(ratio)

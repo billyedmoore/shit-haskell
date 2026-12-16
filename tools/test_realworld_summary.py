@@ -413,10 +413,10 @@ class RealworldSummaryTests(unittest.TestCase):
         md_fail = realworld.format_link_time_guardrails(failed)
         self.assertIn("❌ FAIL", md_fail)
 
-        # Fallback to build_seconds when final_total_ms is absent/zero
+        # Fallback to build_seconds when final_total_ms is absent/zero/None
         no_timing = {
             "programs": {
-                "ghc": {"build_seconds": {"ghc": 10.0, "hsc": 50.0}, "build_timing": {"hsc": {"final_total_ms": 0.0}}}
+                "ghc": {"build_seconds": {"ghc": 10.0, "hsc": 50.0}, "build_timing": {"hsc": {"final_total_ms": None}}}
             }
         }
         fb = realworld.check_link_time_regressions(no_timing, {"ghc": 45.0})
