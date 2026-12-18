@@ -480,6 +480,10 @@ pub fn simplify_whole_program_with_packages(
                     if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
                         eprintln!("float: {n} constants floated (packages)");
                     }
+                    let n = float_loop_invariants_from(&mut pkg_work, 0);
+                    if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
+                        eprintln!("loop float: {n} calls floated (packages)");
+                    }
                 }
                 float_closed_dicts(&mut pkg_work, 0, &mut pkg_budget);
                 tie_dict_builder_knots(&mut pkg_work);
@@ -556,6 +560,10 @@ pub fn simplify_whole_program_with_packages(
         let n = float_closed_constants_from(&mut packages, own_start_pre);
         if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
             eprintln!("float: {n} constants floated (own)");
+        }
+        let n = float_loop_invariants_from(&mut packages, own_start_pre);
+        if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
+            eprintln!("loop float: {n} calls floated (own)");
         }
     }
     float_closed_dicts_from(&mut packages, 0, &mut float_budget, own_start_pre);
@@ -693,6 +701,10 @@ fn simplify_with_mode(binds: &mut Vec<TopBind>, whole_program: bool) {
         let n = float_closed_constants(binds);
         if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
             eprintln!("float: {n} constants floated");
+        }
+        let n = float_loop_invariants_from(binds, 0);
+        if std::env::var_os("HSC_DEBUG_FLOAT").is_some() {
+            eprintln!("loop float: {n} calls floated");
         }
         step("float_closed_constants", binds, &mut t0);
     }
@@ -3364,6 +3376,362 @@ fn float_closed_constants_from(binds: &mut Vec<TopBind>, start: usize) -> usize 
     let made = out.len();
     binds.extend(out);
     made
+}
+
+/// Full laziness for loop-invariant calls: in a local recursive function (`where go ... = case
+/// f bs of ...`), a call scrutinised by a `case` whose free variables are all bound outside the
+/// loop is let-bound just outside it (`let lv = f bs in letrec go = ... case lv of ...`), so it
+/// is evaluated once instead of on every iteration, as GHC's float-out does (aeson's benchmark
+/// loop re-decoded the same document every iteration).
+///
+/// Core is untyped, so only calls whose result is visibly an ordinary lifted value are floated:
+/// the `case` has a constructor alternative, every alternative is a constructor or default, and
+/// no constructor is a tuple (unboxed tuples share `Builtin.(,)`; IO results are such pairs) or
+/// an unboxed sum. Calls mentioning `realWorld#`, `runRW#` or the `unsafe*IO` family are left
+/// alone. The binding is lazy, so nothing is evaluated that was not before. Returns the number
+/// of calls floated. HSC_NO_LOOP_FLOAT: skip (to compare).
+fn float_loop_invariants_from(binds: &mut [TopBind], start: usize) -> usize {
+    if std::env::var_os("HSC_NO_LOOP_FLOAT").is_some() {
+        return 0;
+    }
+    struct Group {
+        /// Position in `binders` of the group's first name: a binder at or past it is inner.
+        start: usize,
+        floats: Vec<(String, Core)>,
+        /// Names of the group bound to a global or literal (dictionary aliases the desugarer
+        /// puts beside the loop, `d = $fNumInt`): a floated call mentioning one gets the value.
+        aliases: HashMap<String, Core>,
+        /// One past the position of the group's last name.
+        end: usize,
+    }
+    struct Ctx<'a> {
+        owner: &'a str,
+        n: usize,
+        binders: Vec<String>,
+        groups: Vec<Group>,
+        debug: bool,
+    }
+    fn denied_var(v: &str) -> bool {
+        let n = v.rsplit_once('.').map_or(v, |(_, n)| n);
+        let n = n.split('%').next().unwrap_or(n);
+        matches!(
+            n,
+            "realWorld#" | "runRW#" | "noDuplicate#" | "unsafePerformIO" | "unsafeDupablePerformIO"
+                | "unsafeInterleaveIO" | "unsafeDupableInterleaveIO" | "unsafeIOToST" | "unsafeSTToIO"
+                | "unsafeInterleaveST" | "unsafeDupableInterleaveST" | "unsafeIOToSTM"
+        )
+    }
+    /// The value of `v` if its innermost binder is an alias of an enclosing group (names can
+    /// repeat, so the binder's position decides, not the name alone).
+    fn alias_of<'c>(cx: &'c Ctx, v: &str) -> Option<&'c Core> {
+        let p = cx.binders.iter().rposition(|b| b == v)?;
+        let g = cx.groups.iter().find(|g| g.start <= p && p < g.end)?;
+        g.aliases.get(v)
+    }
+    /// The deepest position in `binders` of a free variable of `e` (`None`: none is bound
+    /// there), or `Err` for a denied variable. Group aliases count as globals.
+    fn deepest(e: &Core, cx: &Ctx, local: &mut Vec<String>, best: &mut Option<usize>) -> Result<(), ()> {
+        match e {
+            Core::Var(v) => {
+                if local.iter().any(|l| l == v) {
+                    return Ok(());
+                }
+                if denied_var(v) {
+                    return Err(());
+                }
+                if let Some(p) = cx.binders.iter().rposition(|b| b == v) {
+                    if alias_of(cx, v).is_none() {
+                        *best = Some(best.map_or(p, |b| b.max(p)));
+                    }
+                }
+                Ok(())
+            }
+            Core::Lit(_) | Core::Fail(_) => Ok(()),
+            Core::App(f, a) => {
+                deepest(f, cx, local, best)?;
+                deepest(a, cx, local, best)
+            }
+            Core::Lam(x, b) => {
+                local.push(x.clone());
+                let r = deepest(b, cx, local, best);
+                local.pop();
+                r
+            }
+            Core::Let(bs, body) => {
+                let depth = local.len();
+                local.extend(bs.iter().map(|(x, _)| x.clone()));
+                let mut r = Ok(());
+                for (_, rhs) in bs {
+                    if r.is_ok() {
+                        r = deepest(rhs, cx, local, best);
+                    }
+                }
+                if r.is_ok() {
+                    r = deepest(body, cx, local, best);
+                }
+                local.truncate(depth);
+                r
+            }
+            Core::Case(s, cb, alts) => {
+                deepest(s, cx, local, best)?;
+                local.push(cb.clone());
+                let mut r = Ok(());
+                for a in alts {
+                    if r.is_err() {
+                        break;
+                    }
+                    r = match a {
+                        Alt::Con(_, xs, b) => {
+                            let depth = local.len();
+                            local.extend(xs.iter().cloned());
+                            let r = deepest(b, cx, local, best);
+                            local.truncate(depth);
+                            r
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => deepest(b, cx, local, best),
+                    };
+                }
+                local.pop();
+                r
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    deepest(a, cx, local, best)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    /// Replaces each free group alias in a floated call by its value.
+    fn subst_aliases(e: &mut Core, cx: &Ctx, local: &mut Vec<String>) {
+        match e {
+            Core::Var(v) => {
+                if !local.iter().any(|l| l == v) {
+                    if let Some(val) = alias_of(cx, v) {
+                        *e = val.clone();
+                    }
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                subst_aliases(f, cx, local);
+                subst_aliases(a, cx, local);
+            }
+            Core::Lam(x, b) => {
+                local.push(x.clone());
+                subst_aliases(b, cx, local);
+                local.pop();
+            }
+            Core::Let(bs, body) => {
+                let depth = local.len();
+                local.extend(bs.iter().map(|(x, _)| x.clone()));
+                for (_, rhs) in bs.iter_mut() {
+                    subst_aliases(rhs, cx, local);
+                }
+                subst_aliases(body, cx, local);
+                local.truncate(depth);
+            }
+            Core::Case(s, cb, alts) => {
+                subst_aliases(s, cx, local);
+                local.push(cb.clone());
+                for a in alts.iter_mut() {
+                    match a {
+                        Alt::Con(_, xs, b) => {
+                            let depth = local.len();
+                            local.extend(xs.iter().cloned());
+                            subst_aliases(b, cx, local);
+                            local.truncate(depth);
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => subst_aliases(b, cx, local),
+                    }
+                }
+                local.pop();
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| subst_aliases(a, cx, local)),
+        }
+    }
+    fn lifted_alts(alts: &[Alt]) -> bool {
+        let mut con = false;
+        for a in alts {
+            match a {
+                Alt::Con(c, _, _) => {
+                    if c.starts_with("Builtin.(") || c.contains('#') {
+                        return false;
+                    }
+                    con = true;
+                }
+                Alt::Default(_) => {}
+                Alt::Lit(..) => return false,
+            }
+        }
+        con
+    }
+    fn is_call(e: &Core) -> bool {
+        let mut h = e;
+        let mut nargs = 0;
+        while let Core::App(f, _) = h {
+            nargs += 1;
+            h = f;
+        }
+        nargs > 0 && matches!(h, Core::Var(_))
+    }
+    /// A group with a recursive function: a lambda right-hand side mentioning a name of the
+    /// group (other bindings beside it, such as dictionary aliases, are allowed).
+    fn loop_group(bs: &[(String, Core)]) -> bool {
+        if !bs.iter().any(|(_, r)| matches!(r, Core::Lam(..))) {
+            return false;
+        }
+        let names: HashSet<&str> = bs.iter().map(|(x, _)| x.as_str()).collect();
+        bs.iter().any(|(_, r)| matches!(r, Core::Lam(..)) && mentions_any(r, &names))
+    }
+    /// The group's bindings that are, through other such bindings of the group, a variable not
+    /// bound around the group (a global) or a literal.
+    fn group_aliases(bs: &[(String, Core)], binders: &[String]) -> HashMap<String, Core> {
+        let rhs: HashMap<&str, &Core> = bs.iter().map(|(x, r)| (x.as_str(), r)).collect();
+        let mut out = HashMap::default();
+        for (x, r) in bs {
+            let mut cur = r;
+            for _ in 0..8 {
+                match cur {
+                    Core::Var(v) if rhs.contains_key(v.as_str()) => {
+                        cur = rhs[v.as_str()];
+                        continue;
+                    }
+                    Core::Var(v) if !binders.iter().any(|b| b == v) => {
+                        out.insert(x.clone(), cur.clone());
+                    }
+                    Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_)) => {
+                        out.insert(x.clone(), cur.clone());
+                    }
+                    _ => {}
+                }
+                break;
+            }
+        }
+        out
+    }
+    /// The outermost enclosing loop group that every free variable of `e` is bound outside of
+    /// (`None`: none, or `e` mentions a denied variable).
+    fn target_group(e: &Core, cx: &Ctx) -> Option<usize> {
+        let mut best = None;
+        deepest(e, cx, &mut Vec::new(), &mut best).ok()?;
+        cx.groups.iter().position(|g| best.map_or(true, |p| p < g.start))
+    }
+    fn float_to(gi: usize, name: String, mut call: Core, cx: &mut Ctx) {
+        subst_aliases(&mut call, cx, &mut Vec::new());
+        cx.n += 1;
+        if cx.debug {
+            let shown: String = super::pretty::show(&call).chars().take(200).collect();
+            eprintln!("loop float: {} {name} = {shown}", cx.owner);
+        }
+        cx.groups[gi].floats.push((name, call));
+    }
+    fn go(e: &mut Core, cx: &mut Ctx) {
+        match e {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                go(f, cx);
+                go(a, cx);
+            }
+            Core::Lam(x, b) => {
+                cx.binders.push(x.clone());
+                go(b, cx);
+                cx.binders.pop();
+            }
+            Core::Let(bs, body) => {
+                let depth = cx.binders.len();
+                let is_loop = loop_group(bs);
+                if is_loop {
+                    // Aliases resolve to variables bound outside the group, so look before
+                    // pushing the group's names.
+                    let aliases = group_aliases(bs, &cx.binders);
+                    cx.binders.extend(bs.iter().map(|(x, _)| x.clone()));
+                    cx.groups.push(Group { start: depth, floats: Vec::new(), aliases, end: depth + bs.len() });
+                } else {
+                    cx.binders.extend(bs.iter().map(|(x, _)| x.clone()));
+                    if !cx.groups.is_empty() {
+                        // A lazy `let x = f bs` inside a loop (the desugarer let-binds a `case`
+                        // scrutinee): a lazy binding is lifted, so the call moves out whole,
+                        // keeping its name. One mentioning a name of this `let` stays (its
+                        // position is inner).
+                        let mut i = 0;
+                        while i < bs.len() {
+                            // The float keeps its name, so it must be the only binder of that
+                            // name in scope (local names can repeat: dictionary abstraction
+                            // copies a group into each member) and not already floated. Pattern
+                            // bindings stay: one may be an unboxed tuple from token-threading
+                            // code (`let !(# s1, x #) = act s0`), whose effect must not be shared.
+                            let x = bs[i].0.as_str();
+                            let dup = cx.groups.iter().any(|g| g.floats.iter().any(|(y, _)| y == x))
+                                || cx.binders.iter().filter(|b| *b == x).count() != 1
+                                || x.starts_with("pb%")
+                                || x.starts_with("strict%");
+                            let target = if !dup && is_call(&bs[i].1) { target_group(&bs[i].1, cx) } else { None };
+                            if let Some(gi) = target {
+                                let (x, rhs) = bs.remove(i);
+                                float_to(gi, x, rhs, cx);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+                for (_, r) in bs.iter_mut() {
+                    go(r, cx);
+                }
+                let floats = if is_loop { cx.groups.pop().map(|g| g.floats).unwrap_or_default() } else { Vec::new() };
+                go(body, cx);
+                cx.binders.truncate(depth);
+                if bs.is_empty() {
+                    let inner = std::mem::replace(&mut **body, Core::Fail(String::new()));
+                    *e = inner;
+                }
+                if !floats.is_empty() {
+                    let mut out = std::mem::replace(e, Core::Fail(String::new()));
+                    for (x, rhs) in floats.into_iter().rev() {
+                        out = Core::Let(vec![(x, rhs)], Box::new(out));
+                    }
+                    *e = out;
+                }
+            }
+            Core::Case(s, cb, alts) => {
+                if !cx.groups.is_empty() && is_call(s) && lifted_alts(alts) {
+                    if let Some(gi) = target_group(s, cx) {
+                        let name = format!("{}%lv{}", cx.owner, cx.n + 1);
+                        let call = std::mem::replace(&mut **s, Core::Var(name.clone()));
+                        float_to(gi, name, call, cx);
+                    }
+                }
+                go(s, cx);
+                cx.binders.push(cb.clone());
+                for a in alts.iter_mut() {
+                    match a {
+                        Alt::Con(_, xs, b) => {
+                            let depth = cx.binders.len();
+                            cx.binders.extend(xs.iter().cloned());
+                            go(b, cx);
+                            cx.binders.truncate(depth);
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => go(b, cx),
+                    }
+                }
+                cx.binders.pop();
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => args.iter_mut().for_each(|a| go(a, cx)),
+        }
+    }
+    let debug = std::env::var_os("HSC_DEBUG_FLOAT").is_some();
+    let mut total = 0;
+    for b in binds[start..].iter_mut() {
+        if is_rule_binding(&b.name) {
+            continue;
+        }
+        let owner = b.name.clone();
+        let mut cx = Ctx { owner: &owner, n: 0, binders: Vec::new(), groups: Vec::new(), debug };
+        go(&mut b.body, &mut cx);
+        total += cx.n;
+    }
+    total
 }
 
 /// Floats closed, pure, multi-constructor constant trees (such as literal lists `["ka", "lo", ...]`)
@@ -20058,6 +20426,88 @@ mod rule_tests {
 
     fn app(f: Core, args: Vec<Core>) -> Core {
         args.into_iter().fold(f, |f, a| Core::App(Box::new(f), Box::new(a)))
+    }
+
+    fn lam(ps: &[&str], body: Core) -> Core {
+        ps.iter().rev().fold(body, |body, p| Core::Lam((*p).into(), Box::new(body)))
+    }
+
+    /// `\a -> let go = \k -> let s = <call> in case s of Left e -> e; _ -> go k; d = <dict>
+    /// in go a`
+    fn loop_with(call: Core, alt_con: &str) -> TopBind {
+        let body = Core::Let(
+            vec![(
+                "s".into(),
+                call,
+            )],
+            Box::new(Core::Case(
+                Box::new(v("s")),
+                "cb".into(),
+                vec![Alt::Con(alt_con.into(), vec!["e".into()], v("e")), Alt::Default(app(v("go"), vec![v("k")]))],
+            )),
+        );
+        TopBind {
+            name: "T.run".into(),
+            body: lam(
+                &["a"],
+                Core::Let(
+                    vec![("go".into(), lam(&["k"], body)), ("d".into(), v("T.$fDict"))],
+                    Box::new(app(v("go"), vec![v("a")])),
+                ),
+            ),
+        }
+    }
+
+    #[test]
+    fn loop_invariant_call_floats_out_of_recursive_group() {
+        let mut binds = vec![loop_with(app(v("T.expensive"), vec![v("d"), v("a")]), "T.Left")];
+        assert_eq!(float_loop_invariants_from(&mut binds, 0), 1);
+        let Core::Lam(_, body) = &binds[0].body else { panic!("lambda") };
+        let Core::Let(bs, inner) = &**body else { panic!("floated let: {}", crate::core::pretty::show(body)) };
+        assert_eq!(bs[0].0, "s");
+        // The group's dictionary alias is replaced by its global value.
+        assert_eq!(bs[0].1, app(v("T.expensive"), vec![v("T.$fDict"), v("a")]));
+        assert!(matches!(&**inner, Core::Let(g, _) if g[0].0 == "go"));
+    }
+
+    #[test]
+    fn loop_variant_tuple_and_state_calls_stay() {
+        // Mentions the loop parameter.
+        let mut binds = vec![loop_with(app(v("T.expensive"), vec![v("k")]), "T.Left")];
+        assert_eq!(float_loop_invariants_from(&mut binds, 0), 0);
+        // Mentions `realWorld#`.
+        let mut binds = vec![loop_with(app(v("T.io"), vec![v("a"), v("GHC.Prim.realWorld#")]), "T.Left")];
+        assert_eq!(float_loop_invariants_from(&mut binds, 0), 0);
+        // A non-recursive local function is not a loop.
+        let mut b = loop_with(app(v("T.expensive"), vec![v("a")]), "T.Left");
+        let Core::Lam(_, body) = &mut b.body else { unreachable!() };
+        let Core::Let(bs, _) = &mut **body else { unreachable!() };
+        let Core::Lam(_, gb) = &mut bs[0].1 else { unreachable!() };
+        let Core::Let(_, cs) = &mut **gb else { unreachable!() };
+        let Core::Case(_, _, alts) = &mut **cs else { unreachable!() };
+        alts[1] = Alt::Default(v("k"));
+        let mut binds = vec![b];
+        assert_eq!(float_loop_invariants_from(&mut binds, 0), 0);
+    }
+
+    #[test]
+    fn loop_invariant_case_scrutinee_needs_lifted_alternatives() {
+        let scrutinised = |con: &str| {
+            let body = Core::Case(
+                Box::new(app(v("T.expensive"), vec![v("a")])),
+                "cb".into(),
+                vec![Alt::Con(con.into(), vec!["x".into(), "y".into()], v("x")), Alt::Default(app(v("go"), vec![v("k")]))],
+            );
+            vec![TopBind {
+                name: "T.run".into(),
+                body: lam(&["a"], Core::Let(vec![("go".into(), lam(&["k"], body))], Box::new(app(v("go"), vec![v("a")])))),
+            }]
+        };
+        let mut binds = scrutinised("T.Pair");
+        assert_eq!(float_loop_invariants_from(&mut binds, 0), 1);
+        // Unboxed tuples share `Builtin.(,)`: never floated from a case.
+        let mut binds = scrutinised("Builtin.(,)");
+        assert_eq!(float_loop_invariants_from(&mut binds, 0), 0);
     }
 
     #[test]
