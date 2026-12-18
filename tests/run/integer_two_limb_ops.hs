@@ -21,8 +21,10 @@ vals =
         ]
     ]
 
+-- Not 2^63: `encodeFloat (minBound :: Int) e` hits a GHC quirk (intEncodeDouble negates minBound
+-- with overflow and returns the wrong sign).
 exact :: [Integer]
-exact = concat [[v, negate v] | v <- [2 ^ (63 :: Int), 2 ^ (64 :: Int), 2 ^ (63 :: Int) + 2 ^ (11 :: Int), 2 ^ (100 :: Int) + 2 ^ (60 :: Int), 2 ^ (127 :: Int)]]
+exact = concat [[v, negate v] | v <- [2 ^ (64 :: Int), 2 ^ (63 :: Int) + 2 ^ (11 :: Int), 2 ^ (100 :: Int) + 2 ^ (60 :: Int), 2 ^ (127 :: Int)]]
 
 main :: IO ()
 main = do
