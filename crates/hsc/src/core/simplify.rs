@@ -3401,6 +3401,8 @@ fn float_loop_invariants_from(binds: &mut [TopBind], start: usize) -> usize {
         /// Names of the group bound to a global or literal (dictionary aliases the desugarer
         /// puts beside the loop, `d = $fNumInt`): a floated call mentioning one gets the value.
         aliases: HashMap<String, Core>,
+        /// One past the position of the group's last name.
+        end: usize,
     }
     struct Ctx<'a> {
         owner: &'a str,
@@ -3419,8 +3421,12 @@ fn float_loop_invariants_from(binds: &mut [TopBind], start: usize) -> usize {
                 | "unsafeInterleaveST" | "unsafeDupableInterleaveST" | "unsafeIOToSTM"
         )
     }
+    /// The value of `v` if its innermost binder is an alias of an enclosing group (names can
+    /// repeat, so the binder's position decides, not the name alone).
     fn alias_of<'c>(cx: &'c Ctx, v: &str) -> Option<&'c Core> {
-        cx.groups.iter().rev().find_map(|g| g.aliases.get(v))
+        let p = cx.binders.iter().rposition(|b| b == v)?;
+        let g = cx.groups.iter().find(|g| g.start <= p && p < g.end)?;
+        g.aliases.get(v)
     }
     /// The deepest position in `binders` of a free variable of `e` (`None`: none is bound
     /// there), or `Err` for a denied variable. Group aliases count as globals.
@@ -3640,7 +3646,7 @@ fn float_loop_invariants_from(binds: &mut [TopBind], start: usize) -> usize {
                     // pushing the group's names.
                     let aliases = group_aliases(bs, &cx.binders);
                     cx.binders.extend(bs.iter().map(|(x, _)| x.clone()));
-                    cx.groups.push(Group { start: depth, floats: Vec::new(), aliases });
+                    cx.groups.push(Group { start: depth, floats: Vec::new(), aliases, end: depth + bs.len() });
                 } else {
                     cx.binders.extend(bs.iter().map(|(x, _)| x.clone()));
                     if !cx.groups.is_empty() {
@@ -3650,7 +3656,16 @@ fn float_loop_invariants_from(binds: &mut [TopBind], start: usize) -> usize {
                         // position is inner).
                         let mut i = 0;
                         while i < bs.len() {
-                            let dup = cx.groups.iter().any(|g| g.floats.iter().any(|(y, _)| *y == bs[i].0));
+                            // The float keeps its name, so it must be the only binder of that
+                            // name in scope (local names can repeat: dictionary abstraction
+                            // copies a group into each member) and not already floated. Pattern
+                            // bindings stay: one may be an unboxed tuple from token-threading
+                            // code (`let !(# s1, x #) = act s0`), whose effect must not be shared.
+                            let x = bs[i].0.as_str();
+                            let dup = cx.groups.iter().any(|g| g.floats.iter().any(|(y, _)| y == x))
+                                || cx.binders.iter().filter(|b| *b == x).count() != 1
+                                || x.starts_with("pb%")
+                                || x.starts_with("strict%");
                             let target = if !dup && is_call(&bs[i].1) { target_group(&bs[i].1, cx) } else { None };
                             if let Some(gi) = target {
                                 let (x, rhs) = bs.remove(i);

@@ -57,6 +57,19 @@ throwing iters = go iters []
       go (k - 1) (s : acc)
     boom m = if m > 0 then throw DivideByZero else m
 
+divE :: Int -> Int -> Either String Int
+divE a b = Right (a `div` b)
+{-# NOINLINE divE #-}
+
+-- The floated call itself throws: every iteration forces the shared thunk again.
+throwingFloat :: Int -> IO [String]
+throwingFloat d = go (3 :: Int) []
+  where
+    go 0 acc = pure acc
+    go k acc = do
+      r <- try (evaluate (case divE 100 d of Right v -> v; Left _ -> -1))
+      go (k - 1) (either (\e -> show (e :: ArithException)) show r : acc)
+
 -- A let-bound invariant used lazily on only some iterations.
 lazyInv :: Int -> [Int] -> [Int]
 lazyInv x = go
@@ -73,5 +86,7 @@ main = do
   print (sumInv 0 100 0)
   print (nested 30)
   throwing 3 >>= mapM_ putStrLn
+  throwingFloat 0 >>= print
+  throwingFloat 5 >>= print
   print (lazyInv 27 [1 .. 10])
   print (take 3 (lazyInv undefined [1, 3, 5, 7]))
