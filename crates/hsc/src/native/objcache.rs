@@ -20,8 +20,19 @@ use super::codegen::{self, ProgramGlobalInfo};
 use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SGlobal, SLit, SProgram};
 
 /// Bump whenever the `.meta` binary format or unit-object ABI changes.
-const CACHE_FORMAT_VERSION: u32 = 8;
-const META_MAGIC: &[u8; 8] = b"HSCM0008";
+const CACHE_FORMAT_VERSION: u32 = 9;
+const META_MAGIC: &[u8; 8] = b"HSCM0009";
+
+/// Static constructor jump-table metadata emitted by a unit and materialized in `glue.s` `.rodata`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConSwitchMeta {
+    /// Symbol prefix `hs_sw_<tag>_<idx>` (defines `_min`, `_span`, `_jt` in `glue.s`).
+    pub prefix: String,
+    /// Exported symbol in the unit's `.text` for the default/fail branch.
+    pub default_sym: String,
+    /// `(con_name, target_sym)` pairs in alternative order.
+    pub entries: Vec<(String, String)>,
+}
 
 /// Metadata sidecar saved alongside each cached unit `.o` file so `glue.s` can assemble
 /// whole-program tables (`hsc_body_table`, `hsc_caf_*`, `hsc_selectors`, `hsc_con_names`,
@@ -43,6 +54,8 @@ pub(crate) struct UnitMeta {
     pub nullary_cons: Vec<String>,
     /// Primitive names referenced by this unit (for `hsc_prim_names` and `hs_p_*`).
     pub prims: Vec<String>,
+    /// Constructor jump tables (`>= 8` alts) materialized in `glue.s` `.rodata`.
+    pub con_switches: Vec<ConSwitchMeta>,
 }
 
 // ----- canonical symbol mangling -----------------------------------------------------------
@@ -175,6 +188,16 @@ impl UnitMeta {
         for s in &self.prims {
             w.str(s);
         }
+        w.u32(self.con_switches.len() as u32);
+        for sw in &self.con_switches {
+            w.str(&sw.prefix);
+            w.str(&sw.default_sym);
+            w.u32(sw.entries.len() as u32);
+            for (con, sym) in &sw.entries {
+                w.str(con);
+                w.str(sym);
+            }
+        }
         w.0
     }
 
@@ -228,10 +251,24 @@ impl UnitMeta {
         for _ in 0..n_prims {
             prims.push(r.str()?);
         }
+        let n_sw = r.u32()? as usize;
+        let mut con_switches = Vec::with_capacity(n_sw.min(1 << 16));
+        for _ in 0..n_sw {
+            let prefix = r.str()?;
+            let default_sym = r.str()?;
+            let n_entries = r.u32()? as usize;
+            let mut entries = Vec::with_capacity(n_entries.min(1 << 16));
+            for _ in 0..n_entries {
+                let con = r.str()?;
+                let sym = r.str()?;
+                entries.push((con, sym));
+            }
+            con_switches.push(ConSwitchMeta { prefix, default_sym, entries });
+        }
         if r.pos != rest.len() {
             return None;
         }
-        Some(Self { global_names, bodies, rets, selectors, cons, nullary_cons, prims })
+        Some(Self { global_names, bodies, rets, selectors, cons, nullary_cons, prims, con_switches })
     }
 }
 
@@ -1045,7 +1082,7 @@ mod tests {
             .enumerate()
             .map(|(i, g)| (g.name.clone(), i as u32))
             .collect();
-        SProgram { globals, index, con_raw, con_tags: HashMap::default() }
+        SProgram { globals, index, con_raw, con_tags: HashMap::default(), con_groups: Vec::new() }
     }
 
     #[test]
@@ -1061,6 +1098,11 @@ mod tests {
             cons: vec!["Builtin.(,)".into(), "Main.Box".into()],
             nullary_cons: vec!["Builtin.[]".into()],
             prims: vec!["+#".into(), "error#".into()],
+            con_switches: vec![ConSwitchMeta {
+                prefix: "hs_sw_aaa_0".into(),
+                default_sym: "hs_sw_aaa_0_d".into(),
+                entries: vec![("Main.C0".into(), "hs_sw_aaa_0_a0".into())],
+            }],
         };
         let bytes = meta.encode();
         let decoded = UnitMeta::decode(&bytes).expect("valid meta decodes");
@@ -1071,6 +1113,7 @@ mod tests {
         assert_eq!(decoded.cons, meta.cons);
         assert_eq!(decoded.nullary_cons, meta.nullary_cons);
         assert_eq!(decoded.prims, meta.prims);
+        assert_eq!(decoded.con_switches, meta.con_switches);
 
         // Reject truncated, wrong magic, wrong version, and trailing garbage.
         assert!(UnitMeta::decode(&bytes[..bytes.len() - 1]).is_none());

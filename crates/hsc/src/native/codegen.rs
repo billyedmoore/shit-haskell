@@ -113,6 +113,10 @@ pub mod frame {
     /// mask word (at -24 from the return address) hold pointers; the others may be garbage (slots
     /// not written yet), so they need not be cleared before the call.
     pub const BODY_MAP: u64 = 7;
+    /// A large body's frame (up to 256 pointer words) with a multi-word liveness mask: as
+    /// `BODY_MAP`, with `nwords = ceil((words - raw) / 64)` mask words at `-(24 + 8*w)` from the
+    /// return address, where bit `b` of mask word `w` corresponds to stack word `raw + 64*w + b`.
+    pub const BODY_MAP256: u64 = 8;
 }
 
 /// Machine record offsets (`machine::Machine` is `#[repr(C)]` with these fields).
@@ -314,6 +318,10 @@ pub struct Gen<'a> {
     /// Loop-varying or hoisted loop-invariant boxed stack parameter slots (`1 <= slot <= arity`)
     /// kept in `CACHE_REGS` across a self-loop's `.Lloop` back-edge: `(slot, reg, invariant)`.
     self_reg_ptr_args: Vec<(u32, &'static str, bool)>,
+    /// Spilled stack raw parameter slots `(arg_slot, raw_slot)` (`arg_slot != 0`) in a
+    /// self-looping closure: moved once into `f.off(raw_slot)` in the pre-header and updated
+    /// directly in `f.off(raw_slot)` on the `.Lloop` back-edge.
+    self_spilled_raw_args: Vec<(u32, u32)>,
     /// Static objects (label, header, payload: a number or a label).
     statics: Vec<(String, u64, String)>,
     /// Multi-field static constructor objects emitted in `.data.rel.ro`: `(label, header, fields)`.
@@ -418,8 +426,6 @@ pub struct Gen<'a> {
     static_null_addr: Option<String>,
     /// PC-relative 32-bit `.rodata` lookup/jump tables `(label, entries)`.
     rodata_tables: Vec<(String, Vec<String>)>,
-    /// 8-byte zero-initialized pointer slots in `.bss` (lazy unit-mode constructor jump tables).
-    bss_ptrs: Vec<String>,
     /// Out-of-line cold stubs (yield, GC, slow paths, failures) flushed after each closure body.
     cold_out: String,
     /// True when emitting an independent linkable unit `.o` file rather than a monolithic program.
@@ -440,6 +446,17 @@ pub struct Gen<'a> {
     unit_bodies: Vec<(String, String, Vec<u32>)>,
     /// Candidate SRT return points in unit mode: `(sym, body_idx, unfiltered_srt_global_indices)`.
     unit_rets: Vec<(String, u32, Vec<u32>)>,
+    /// Static `>= 8`-alt constructor jump tables materialized in `glue.s` `.rodata`.
+    unit_con_switches: Vec<super::objcache::ConSwitchMeta>,
+}
+
+/// Compact GC liveness bitmap for a call return frame (`frame::BODY_MAP` or `frame::BODY_MAP256`).
+#[derive(Clone, Copy)]
+enum FrameMask {
+    /// Fast 1-word bitmap for frames with `<= 64` total words (`frame::BODY_MAP`).
+    Map64(u64),
+    /// Multi-word bitmap (`1..=4` words) for frames with up to 256 pointer words (`frame::BODY_MAP256`).
+    Map256(usize, [u64; 4]),
 }
 
 /// Known static property of a boxed frame slot on the current control-flow path.
@@ -1165,6 +1182,7 @@ impl<'g> Gen<'g> {
             self_dead_state_params: 0,
             loop_known_kinds: Vec::new(),
             self_reg_ptr_args: Vec::new(),
+            self_spilled_raw_args: Vec::new(),
             statics: Vec::new(),
             rel_cons: Vec::new(),
             static_cons: HashMap::default(),
@@ -1216,7 +1234,6 @@ impl<'g> Gen<'g> {
             uses_islike: false,
             static_null_addr: None,
             rodata_tables: Vec::new(),
-            bss_ptrs: Vec::new(),
             cold_out: String::new(),
             unit_mode: false,
             unit_tag: String::new(),
@@ -1227,6 +1244,7 @@ impl<'g> Gen<'g> {
             unit_lit_aliases: Vec::new(),
             unit_bodies: Vec::new(),
             unit_rets: Vec::new(),
+            unit_con_switches: Vec::new(),
         }
     }
 
@@ -1307,9 +1325,9 @@ impl<'g> Gen<'g> {
         }
     }
 
-    /// Whether `e` unconditionally diverges via a pattern failure, `raise#`, or saturated call to
-    /// a known error function (`error`, `indexError`, `patError`, etc.).
-    fn is_cold_error(&self, e: &SExpr) -> bool {
+    /// Whether `e` is a terminal error leaf (`Fail`, `raise#`, or saturated call to a known
+    /// error function), without ignoring `Case` scrutinees. Safe for preemption elision.
+    fn is_terminal_cold_error(&self, e: &SExpr) -> bool {
         match e {
             SExpr::Fail(_) => true,
             SExpr::Prim(p, args) => p == "raise#" && args.len() == 1,
@@ -1321,6 +1339,17 @@ impl<'g> Gen<'g> {
                 .get(*g as usize)
                 .and_then(|x| *x)
                 .is_some_and(|min| args.len() >= min),
+            _ => false,
+        }
+    }
+
+    /// Whether `e` unconditionally diverges via a pattern failure, `raise#`, or saturated call to
+    /// a known error function (`error`, `indexError`, `patError`, etc.).
+    fn is_cold_error(&self, e: &SExpr) -> bool {
+        if self.is_terminal_cold_error(e) {
+            return true;
+        }
+        match e {
             SExpr::Let(_, body) | SExpr::Join(_, _, _, body) => self.is_cold_error(body),
             SExpr::Case(scrut, _, alts) => {
                 self.is_cold_error(scrut)
@@ -1704,7 +1733,7 @@ impl<'g> Gen<'g> {
                 && c.raw_args.iter().all(|(a, _)| *a == 0)
                 && c.raw_free.is_empty()
                 && gp_raw_n + c.arity as usize <= CACHE_REGS.len()
-                && c.nslots <= 64
+                && c.nslots <= 256
         };
         let mut global_labels = Vec::with_capacity(prog.globals.len());
         for (gi, gl) in prog.globals.iter().enumerate() {
@@ -2168,25 +2197,58 @@ impl<'g> Gen<'g> {
 
     /// Zeroes any local pointer slots not yet guaranteed initialized on this path, right before
     /// a GC-capable point (collection, yield, runtime call, or pushing a case return address).
-    /// The liveness mask of this body's frame (`frame::BODY_MAP`) at a call: every pointer word
-    /// except the local slots not written yet (`safe_slots`) and, when `dead_ok_live` is `Some`
-    /// (guaranteed no subsequent full-frame `BODY` GC point), any pointer slot dead in the
-    /// continuation. Returns `None` for a nested position or a frame of more than 64 words.
-    fn frame_mask(&self, p: Pos, dead_ok_live: Option<&crate::fx::FxHashSet<u32>>) -> Option<u64> {
-        if p.pushed != 0 || self.cur_nslots > 64 {
+    /// The liveness mask of this body's frame (`frame::BODY_MAP` or `frame::BODY_MAP256`) at a
+    /// call: every pointer word except the local slots not written yet (`safe_slots`) and, when
+    /// `dead_ok_live` is `Some` (guaranteed no subsequent full-frame `BODY` GC point), any pointer
+    /// slot dead in the continuation. Returns `None` for a nested position or a frame exceeding
+    /// 256 pointer words.
+    fn frame_mask(&self, p: Pos, dead_ok_live: Option<&crate::fx::FxHashSet<u32>>) -> Option<FrameMask> {
+        if p.pushed != 0 || self.cur_nslots > 256 {
             return None;
         }
         let size = p.f.size_word();
         let (words, raw) = (frame::words(size), frame::raw(size));
-        if words > 64 || words == 0 {
+        if words == 0 || words <= raw {
             return None;
         }
-        let mut mask: u64 = if words == 64 { u64::MAX } else { (1u64 << words) - 1 };
-        mask &= !((1u64 << raw) - 1);
+        if words <= 64 && self.cur_nslots <= 64 {
+            let mut mask: u64 = if words == 64 { u64::MAX } else { (1u64 << words) - 1 };
+            mask &= !((1u64 << raw) - 1);
+            for k in (p.f.a + 1)..self.cur_nslots {
+                if !self.safe_slots.get(k) {
+                    let w = p.f.off(k) / 8;
+                    mask &= !(1u64 << w);
+                }
+            }
+            if let Some(live) = dead_ok_live {
+                if !live.contains(&ALL_LIVE) {
+                    for k in 0..self.cur_nslots {
+                        if k == 0 && !p.f.has_closure {
+                            continue;
+                        }
+                        if !live.contains(&k) {
+                            let w = p.f.off(k) / 8;
+                            mask &= !(1u64 << w);
+                        }
+                    }
+                }
+            }
+            return Some(FrameMask::Map64(mask));
+        }
+        let ptr_words = words.saturating_sub(raw);
+        if ptr_words == 0 || ptr_words > 256 {
+            return None;
+        }
+        let nwords = ptr_words.div_ceil(64) as usize;
+        let mut masks = [0u64; 4];
+        for w in 0..nwords {
+            let rem = ptr_words - (w as u64) * 64;
+            masks[w] = if rem >= 64 { u64::MAX } else { (1u64 << rem) - 1 };
+        }
         for k in (p.f.a + 1)..self.cur_nslots {
             if !self.safe_slots.get(k) {
-                let w = p.f.off(k) / 8;
-                mask &= !(1u64 << w);
+                let pw = (p.f.off(k) / 8) as u64 - raw;
+                masks[(pw / 64) as usize] &= !(1u64 << (pw % 64));
             }
         }
         if let Some(live) = dead_ok_live {
@@ -2196,13 +2258,13 @@ impl<'g> Gen<'g> {
                         continue;
                     }
                     if !live.contains(&k) {
-                        let w = p.f.off(k) / 8;
-                        mask &= !(1u64 << w);
+                        let pw = (p.f.off(k) / 8) as u64 - raw;
+                        masks[(pw / 64) as usize] &= !(1u64 << (pw % 64));
                     }
                 }
             }
         }
-        Some(mask)
+        Some(FrameMask::Map256(nwords, masks))
     }
 
     fn zero_unsafe_slots(&mut self, p: Pos, mark_safe: bool) {
@@ -2662,11 +2724,16 @@ impl<'g> Gen<'g> {
     /// (`readMutVar#`/`writeMutVar#`) on every non-error path from entry, so their heap-tag
     /// check can be hoisted once into the pre-header before `.Lloop`.
     fn find_hoistable_loop_kinds(&self, entry_label: &str, c: &SClosure) -> Vec<(u32, u8)> {
-        if c.arity == 0 || c.nslots > 64 {
+        if c.arity == 0 || c.nslots > 256 {
             return Vec::new();
         }
         let cap = c.arity.min(63);
         let mut written = 0u64;
+        for &(arg, _) in &c.raw_args {
+            if arg >= 1 && arg <= cap {
+                written |= 1u64 << arg;
+            }
+        }
         fn collect_writes(e: &SExpr, cap: u32, written: &mut u64) {
             fn mark(s: u32, cap: u32, written: &mut u64) {
                 if s != UNUSED_SLOT && s & RAW == 0 && s >= 1 && s <= cap {
@@ -2849,7 +2916,7 @@ impl<'g> Gen<'g> {
         c: &SClosure,
         hoisted: &[(u32, u8)],
     ) -> Vec<(u32, &'static str, bool)> {
-        if c.arity == 0 || c.nslots > 64 || !c.raw_args.iter().all(|(a, _)| *a == 0) {
+        if c.arity == 0 || c.nslots > 256 {
             return Vec::new();
         }
         let (reg_raw_n, _) = count_reg_raw_args(&c.raw_args);
@@ -2859,6 +2926,11 @@ impl<'g> Gen<'g> {
         }
         let cap = c.arity.min(63);
         let mut written = 0u64;
+        for &(arg, _) in &c.raw_args {
+            if arg >= 1 && arg <= cap {
+                written |= 1u64 << arg;
+            }
+        }
         fn collect_writes(e: &SExpr, cap: u32, written: &mut u64) {
             fn mark(s: u32, cap: u32, written: &mut u64) {
                 if s != UNUSED_SLOT && s & RAW == 0 && s >= 1 && s <= cap {
@@ -4283,9 +4355,13 @@ impl<'g> Gen<'g> {
     }
 
     /// Rule A for preemption elision: `!reaches_self` and call-free, non-looping WHNF-returning leaf
-    /// (cannot call any function, enter any thunk, or loop).
+    /// (cannot call any function, enter any thunk, or loop; cold error branches such as `panic`/`error`
+    /// diverge immediately and never loop).
     fn is_call_free_whnf_leaf(&self, e: &SExpr) -> bool {
         fn walk(g: &Gen, e: &SExpr, in_scrut: bool) -> bool {
+            if g.is_terminal_cold_error(e) {
+                return true;
+            }
             let static_atom = |a: &Atom| !matches!(a, Atom::Lit(l) if !is_static_slit(l));
             match e {
                 SExpr::Con(_, args) | SExpr::SumRet(_, args) => args.iter().all(static_atom),
@@ -4367,6 +4443,7 @@ impl<'g> Gen<'g> {
                             {
                                 local_static.insert(*slot, String::new());
                             }
+                            SBind::BoxRaw(raw) if raw & RAW_DOUBLE == 0 => {}
                             _ => {
                                 allocs = true;
                                 break;
@@ -4386,13 +4463,14 @@ impl<'g> Gen<'g> {
                 }
                 SExpr::Case(scrut, bslot, alts) => {
                     if *bslot & RAW == 0 {
-                        if let SExpr::Prim(name, _) = scrut.as_ref() {
+                        if let SExpr::Prim(name, args) = scrut.as_ref() {
                             // Boxed integer ops may return static `hsc_intlike` cells without
-                            // touching `%r12`, so only unconditional `DOUBLE` allocations guarantee
-                            // periodic heap-limit preemption checks.
-                            let boxed_dbl_alloc = double_op(name)
+                            // touching `%r12`, so only unconditional `DOUBLE` allocations on
+                            // raw/literal operands guarantee periodic heap-limit preemption checks.
+                            let boxed_dbl_alloc = (double_op(name)
                                 .is_some_and(|d| d.out_kind() == DOUBLE)
-                                || libm_op(name).is_some();
+                                || libm_op(name).is_some())
+                                && args.iter().all(|a| is_raw(a) || matches!(a, Atom::Lit(_)));
                             if boxed_dbl_alloc {
                                 return true;
                             }
@@ -4409,6 +4487,102 @@ impl<'g> Gen<'g> {
         }
         let mut joins = HashMap::default();
         walk(self, entry_label, self_arity, body, &mut joins)
+    }
+
+    /// Generalized Rule B for preemption elision on non-self-looping functions (`!reaches_self`):
+    /// returns true if every path from entry either executes at least one guaranteed heap `alloc`
+    /// (which hits `hsc_gc` -> `conc::safe_point` on nursery overflow) before reaching any call
+    /// (`App`/`CallWorker`/`catch#`) or recursive `Join`, or returns/errors without calling.
+    fn always_allocs_before_call(&self, body: &SExpr) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum State {
+            AlwaysAllocs,
+            CallFree,
+            CallsBeforeAlloc,
+        }
+        fn walk(g: &Gen, e: &SExpr, joins: &mut HashMap<u32, State>) -> State {
+            if g.is_terminal_cold_error(e) {
+                return State::CallFree;
+            }
+            match e {
+                SExpr::App(..) | SExpr::CallWorker(..) => State::CallsBeforeAlloc,
+                SExpr::Closure(_) => State::AlwaysAllocs,
+                SExpr::Con(..) | SExpr::SumRet(..) | SExpr::Atom(_) | SExpr::Fail(_) => State::CallFree,
+                SExpr::Prim(name, args) => {
+                    if total_raw_op(name, args)
+                        || (name == "tagToEnum#" && args.len() == 1 && is_raw(&args[0]))
+                    {
+                        State::CallFree
+                    } else {
+                        State::CallsBeforeAlloc
+                    }
+                }
+                SExpr::Jump(id, _) => joins.get(id).copied().unwrap_or(State::CallsBeforeAlloc),
+                SExpr::Let(binds, body) => {
+                    let mut local_static: HashMap<u32, String> = HashMap::default();
+                    for (slot, b) in binds {
+                        match b {
+                            SBind::Con(name, args)
+                                if args.is_empty()
+                                    || g.is_static_con_args(name, args, &local_static) =>
+                            {
+                                local_static.insert(*slot, String::new());
+                            }
+                            SBind::BoxRaw(raw) if raw & RAW_DOUBLE == 0 => {}
+                            _ => return State::AlwaysAllocs,
+                        }
+                    }
+                    walk(g, body, joins)
+                }
+                SExpr::Join(id, _, code, body) => {
+                    let st = if count_jumps(code, *id) == 0 {
+                        walk(g, code, joins)
+                    } else {
+                        State::CallsBeforeAlloc
+                    };
+                    joins.insert(*id, st);
+                    walk(g, body, joins)
+                }
+                SExpr::Case(scrut, bslot, alts) => {
+                    let scrut_st = if *bslot & RAW == 0 {
+                        if let SExpr::Prim(name, args) = scrut.as_ref() {
+                            let boxed_dbl_alloc = (double_op(name)
+                                .is_some_and(|d| d.out_kind() == DOUBLE)
+                                || libm_op(name).is_some())
+                                && args.iter().all(|a| is_raw(a) || matches!(a, Atom::Lit(_)));
+                            if boxed_dbl_alloc {
+                                State::AlwaysAllocs
+                            } else {
+                                walk(g, scrut, joins)
+                            }
+                        } else {
+                            walk(g, scrut, joins)
+                        }
+                    } else {
+                        walk(g, scrut, joins)
+                    };
+                    match scrut_st {
+                        State::AlwaysAllocs => return State::AlwaysAllocs,
+                        State::CallsBeforeAlloc => return State::CallsBeforeAlloc,
+                        State::CallFree => {}
+                    }
+                    let mut all_alloc = !alts.is_empty();
+                    for a in alts {
+                        let b = match a {
+                            SAlt::Con(_, _, b) | SAlt::SumTag(_, _, b) | SAlt::Lit(_, b) | SAlt::Default(b) => b,
+                        };
+                        match walk(g, b, joins) {
+                            State::CallsBeforeAlloc => return State::CallsBeforeAlloc,
+                            State::CallFree => all_alloc = false,
+                            State::AlwaysAllocs => {}
+                        }
+                    }
+                    if all_alloc { State::AlwaysAllocs } else { State::CallFree }
+                }
+            }
+        }
+        let mut joins = HashMap::default();
+        walk(self, body, &mut joins) != State::CallsBeforeAlloc
     }
 
     /// Whether `body` can execute completely frameless (`f.s == f.a`, `f.r == 0`, `!has_closure`)
@@ -4694,6 +4868,7 @@ impl<'g> Gen<'g> {
         self.self_dead_state_params = 0;
         self.loop_known_kinds.clear();
         self.self_reg_ptr_args.clear();
+        self.self_spilled_raw_args.clear();
         let sel_info = self.selector_info(c);
         if let Some((ref con_name, con_id, _, field_word)) = sel_info {
             if self.unit_mode {
@@ -4718,16 +4893,22 @@ impl<'g> Gen<'g> {
         self.ret_tuple = c.ret_tuple.clone();
         self.ret_sum = c.ret_sum.clone();
         let has_params = c.arity > 0 || !c.raw_args.is_empty();
-        let (reaches_self, loop_written, loop_has_hot_zero) =
-            if has_params && c.raw_args.iter().all(|(a, _)| *a == 0) {
-                self.analyze_self_loop(eff_label, c.arity, &c.body)
-            } else {
-                (false, 0, false)
-            };
+        let (reaches_self, loop_written, loop_has_hot_zero) = if has_params {
+            self.analyze_self_loop(eff_label, c.arity, &c.body)
+        } else {
+            (false, SafeSlots::EMPTY, false)
+        };
         let loop_lbl = if reaches_self {
             let ll = self.label("loop");
             self.current_self = Some((eff_label.to_string(), ll.clone(), c.arity));
+            self.self_spilled_raw_args =
+                c.raw_args.iter().copied().filter(|&(a, _)| a != 0).collect();
             self.self_dead_state_params = Self::find_dead_state_params(&c.body, c.arity);
+            for &(arg, _) in &self.self_spilled_raw_args {
+                if arg < 64 {
+                    self.self_dead_state_params &= !(1u64 << arg);
+                }
+            }
             self.loop_known_kinds = self.find_hoistable_loop_kinds(eff_label, c);
             self.self_reg_ptr_args = self.find_self_reg_ptr_args(eff_label, c, &self.loop_known_kinds);
             Some(ll)
@@ -4800,6 +4981,7 @@ impl<'g> Gen<'g> {
         } else {
             (c.nslots == c.arity + 1 && c.nraw == 0 && !has_closure && Self::is_pure_leaf_case(body_to_emit))
                 || self.is_call_free_whnf_leaf(body_to_emit)
+                || self.always_allocs_before_call(body_to_emit)
         };
         // Frameless execution for closures whose hot body never touches local/raw stack slots
         // (e.g. raw-capture thunks tail-calling a worker, leaf thunks reading captures from `%r14`,
@@ -4850,6 +5032,13 @@ impl<'g> Gen<'g> {
                 let _ = writeln!(self.out, "    movq {off}(%r14), %rcx");
                 let _ = writeln!(self.out, "    movq %rcx, {}(%rbp)", f.off(raw));
             }
+            // Move spilled stack raw parameters into their raw slots once before `pre_eval` and
+            // `.Lloop`, clearing the incoming stack-arg slots so GC never sees raw integers there.
+            for &(arg, raw) in &self.self_spilled_raw_args {
+                let _ = writeln!(self.out, "    movq {}(%rbp), %rcx", f.off(arg));
+                let _ = writeln!(self.out, "    movq %rcx, {}(%rbp)", f.off(raw));
+                let _ = writeln!(self.out, "    movq $0, {}(%rbp)", f.off(arg));
+            }
         }
         let mut pre_safe = SafeSlots::EMPTY;
         let hoisted = self.loop_known_kinds.clone();
@@ -4871,10 +5060,9 @@ impl<'g> Gen<'g> {
             }
             // Hoist zeroing of cold local pointer slots never written on any path back to `.Lloop`
             // so loops with hot calls/GC points don't re-zero them on every iteration.
-            if c.nslots <= 64 && loop_has_hot_zero {
+            if c.nslots <= 256 && loop_has_hot_zero {
                 for k in (c.arity + 1)..c.nslots {
-                    let bit = 1u64 << k;
-                    if loop_written & bit == 0 {
+                    if !loop_written.get(k) {
                         let _ = writeln!(self.out, "    movq $0, {}(%rbp)", f.off(k));
                         pre_safe.set(k);
                     }
@@ -4896,7 +5084,10 @@ impl<'g> Gen<'g> {
                     g.put_label(&pre_eval);
                     let mut gp_i = 0usize;
                     let mut fp_i = 0usize;
-                    for &(_, raw) in raw_args {
+                    for &(arg, raw) in raw_args {
+                        if arg != 0 {
+                            continue;
+                        }
                         if is_fp_slot(raw) {
                             let _ = writeln!(g.out, "    movsd {}, {}(%rbp)", XMM_CACHE_REGS[fp_i], f.off(raw));
                             fp_i += 1;
@@ -4921,7 +5112,10 @@ impl<'g> Gen<'g> {
                     let _ = writeln!(g.out, "    movq %r14, {off}(%rbp)");
                     let mut gp_i = 0usize;
                     let mut fp_i = 0usize;
-                    for &(_, raw) in raw_args {
+                    for &(arg, raw) in raw_args {
+                        if arg != 0 {
+                            continue;
+                        }
                         if is_fp_slot(raw) {
                             let _ = writeln!(g.out, "    movsd {}(%rbp), {}", f.off(raw), XMM_CACHE_REGS[fp_i]);
                             fp_i += 1;
@@ -4962,7 +5156,8 @@ impl<'g> Gen<'g> {
         }
         // A worker's first `MAX_REG_RAW_ARGS` GP raw parameters arrive in `CACHE_REGS[0..]` and
         // first `MAX_REG_FP_ARGS` `Double#` parameters arrive in `XMM_CACHE_REGS[0..]` (`arg == 0`);
-        // any further ones arrive in stack argument slots and move to raw slots.
+        // any further ones arrive in stack argument slots and move to raw slots (already hoisted
+        // to the pre-header when `.Lloop` is active).
         self.cache.clear();
         let mut gp_reg_idx = 0usize;
         let mut fp_reg_idx = 0usize;
@@ -4975,7 +5170,7 @@ impl<'g> Gen<'g> {
                     self.cache_put(raw, CACHE_REGS[gp_reg_idx], true);
                     gp_reg_idx += 1;
                 }
-            } else {
+            } else if loop_lbl.is_none() {
                 let r = if is_fp_slot(raw) {
                     (self.fp_cache_len() < XMM_CACHE_REGS.len()).then(|| self.fresh_xmm_reg(p, &[]))
                 } else {
@@ -5043,8 +5238,8 @@ impl<'g> Gen<'g> {
         // A function's entry is a preemption point (inline arithmetic has none, and every loop
         // goes through one): at the end of a time slice another thread runs, and an exception
         // thrown to this one is raised. Yield stub is emitted out-of-line in `cold_out`.
-        // Call-free WHNF leaves (Rule A) and self-loops that allocate on every iteration before
-        // recursing (Rule B, checked inside `hsc_gc`) skip the check safely.
+        // Call-free WHNF leaves (Rule A) and functions that unconditionally allocate before any
+        // call/recursion (Rule B, checked inside `hsc_gc`) skip the check safely.
         if has_params && !skip_preempt {
             let yield_lbl = self.label("yield");
             let resume_lbl = self.label("resume");
@@ -5098,6 +5293,7 @@ impl<'g> Gen<'g> {
         self.self_dead_state_params = 0;
         self.loop_known_kinds.clear();
         self.self_reg_ptr_args.clear();
+        self.self_spilled_raw_args.clear();
     }
 
     /// Leaves a WHNF value in R1 as the result of the expression.
@@ -11613,6 +11809,13 @@ impl<'g> Gen<'g> {
             }
             SExpr::Prim(name, args) => self.prim(name, args, p),
             SExpr::Let(binds, body) => {
+                // Reused dead pointer slots may still carry stale `KnownVal` entries from an
+                // earlier disjoint binding; clear all LHS slots before `is_static_con_args` so a
+                // recursive `letrec` cannot observe a stale `StaticCon`.
+                for (slot, _) in binds {
+                    self.known_kind.remove(slot);
+                    self.set_known_min(*slot, None);
+                }
                 let non_alloc = |a: &Atom| match a {
                     Atom::Lit(l) => is_static_slit(l),
                     _ => true,
@@ -12237,6 +12440,7 @@ impl<'g> Gen<'g> {
                             let ins = if is_xmm_reg(reg) { "movsd" } else { "movq" };
                             let _ = writeln!(self.out, "    {ins} 7(%r14), {reg}");
                             self.cache_put(*bslot, reg, true);
+                            self.set_known_min(*bslot, None);
                             let [SAlt::Default(body)] = &alts[..] else {
                                 panic!("internal: raw binder with alternatives")
                             };
@@ -12621,12 +12825,6 @@ impl<'g> Gen<'g> {
                                                         let defer_state = !skip_state
                                                             && p.mode == Mode::Tail
                                                             && !expr_contains_jump(body);
-                                                        if !skip_state && !defer_state {
-                                                            let _ = writeln!(self.out, "    movq $0, {}(%rbp)", p.slot_off(slots[0]));
-                                                            self.evict_slot(slots[0]);
-                                                        } else if defer_state {
-                                                            self.evict_slot(slots[0]);
-                                                        }
                                                         let idx_str = if let Some(r) = idx_cached {
                                                             r
                                                         } else {
@@ -12668,6 +12866,14 @@ impl<'g> Gen<'g> {
                                                             };
                                                             op.emit_load_from(self, arr_reg, idx_str, reg);
                                                         }
+                                                        // Store State# token AFTER loading `args[0]`/`args[1]` because
+                                                        // slot compaction can overlay `slots[0]` onto a dead `arr`/`idx` slot.
+                                                        if !skip_state && !defer_state {
+                                                            let _ = writeln!(self.out, "    movq $0, {}(%rbp)", p.slot_off(slots[0]));
+                                                            self.evict_slot(slots[0]);
+                                                        } else if defer_state {
+                                                            self.evict_slot(slots[0]);
+                                                        }
                                                         self.cache_put(val_slot, reg, true);
                                                         self.known_kind = fast_kind;
                                                         if defer_state {
@@ -12688,9 +12894,6 @@ impl<'g> Gen<'g> {
                                                             .iter()
                                                             .copied()
                                                             .find(|r| !read_post_cache.iter().any(|c| c.reg == *r));
-                                                        if !skip_state {
-                                                            let _ = writeln!(self.out, "    movq $0, {}(%rbp)", p.slot_off(slots[0]));
-                                                        }
                                                         let idx_str = if let Some(r) = idx_cached {
                                                             r
                                                         } else {
@@ -12708,6 +12911,11 @@ impl<'g> Gen<'g> {
                                                         } else {
                                                             op.emit_load(self, idx_str, "%rcx");
                                                             let _ = writeln!(self.out, "    movq %rcx, {}", p.slot(val_slot));
+                                                        }
+                                                        // Store State# token AFTER loading `args[0]`/`args[1]` because
+                                                        // slot compaction can overlay `slots[0]` onto a dead `arr`/`idx` slot.
+                                                        if !skip_state {
+                                                            let _ = writeln!(self.out, "    movq $0, {}(%rbp)", p.slot_off(slots[0]));
                                                         }
                                                         reg
                                                     }
@@ -12874,6 +13082,8 @@ impl<'g> Gen<'g> {
                                                 if val_slot != UNUSED_SLOT && !val_is_raw {
                                                     self.mark_slot_safe(val_slot);
                                                     self.known_kind.insert(val_slot, KnownVal::Kind(op.val_kind));
+                                                } else if val_slot != UNUSED_SLOT && val_is_raw {
+                                                    self.set_known_min(val_slot, None);
                                                 }
                                                 self.expr(body, p);
                                                 return;
@@ -13226,6 +13436,7 @@ impl<'g> Gen<'g> {
                                 }
                             }
                             if raw_binder {
+                                self.set_known_min(*bslot, None);
                                 let [SAlt::Default(body)] = &alts[..] else {
                                     panic!("internal: raw binder with alternatives")
                                 };
@@ -13371,10 +13582,22 @@ impl<'g> Gen<'g> {
                 // at -8. Control reaches the label only by a return, never by falling through. A case
                 // in a scrutinee (nested) has the outer case's return address above it, not the
                 // frame: its own frame is empty (the collector reads the outer one's next).
-                if let Some(mask) = mask {
-                    let _ = writeln!(self.out, "    .quad {mask}, {}, {}", frame::BODY_MAP, size);
-                } else {
-                    let _ = writeln!(self.out, "    .quad {}, {}", frame::BODY, size);
+                match mask {
+                    Some(FrameMask::Map64(m)) => {
+                        let _ = writeln!(self.out, "    .quad {m}, {}, {}", frame::BODY_MAP, size);
+                    }
+                    Some(FrameMask::Map256(nwords, masks)) => {
+                        // Emit masks[nwords - 1], ..., masks[0] before BODY_MAP256 and size so
+                        // `frame_word(ret, 24 + 8 * w)` reads `masks[w]`.
+                        let _ = write!(self.out, "    .quad ");
+                        for w in (0..nwords).rev() {
+                            let _ = write!(self.out, "{}, ", masks[w]);
+                        }
+                        let _ = writeln!(self.out, "{}, {}", frame::BODY_MAP256, size);
+                    }
+                    None => {
+                        let _ = writeln!(self.out, "    .quad {}, {}", frame::BODY, size);
+                    }
                 }
                 self.caf_ret(&cont, alts);
                 self.put_label(&cont);
@@ -13787,6 +14010,23 @@ impl<'g> Gen<'g> {
             SExpr::Jump(id, args) => {
                 if args.is_empty() {
                     if let Some(code) = self.inline_joins.get(id).cloned() {
+                        if let Some(uses) = self.join_uses.get(id) {
+                            if !uses.contains(&ALL_LIVE) {
+                                self.cache.retain(|c| {
+                                    if c.slot & RAW != 0 {
+                                        let si = raw_idx(c.slot);
+                                        uses.iter().any(|&u| u & RAW != 0 && raw_idx(u) == si)
+                                    } else {
+                                        uses.contains(&c.slot)
+                                    }
+                                });
+                                self.known_kind.retain(|s, _| uses.contains(s));
+                                // `known_min` stores untagged `raw_idx(slot)` entries.
+                                self.known_min.retain(|&(si, _)| {
+                                    uses.iter().any(|&u| u & RAW != 0 && raw_idx(u) == si)
+                                });
+                            }
+                        }
                         self.expr(&code, p);
                         return;
                     }
@@ -13874,6 +14114,7 @@ impl<'g> Gen<'g> {
         enum ConGuard {
             Tag(u8),
             Id(String),
+            Tag7Id(String),
         }
         let mut fallthrough_idx: Option<usize> = None;
         let mut other_con_guard: Option<(usize, String, ConGuard, String)> = None;
@@ -14000,78 +14241,35 @@ impl<'g> Gen<'g> {
             self.emit("andq $-8, %r14");
             r14_untagged = true;
             if self.unit_mode {
-                // Constructor IDs are linker-assigned symbols (`hs_c_*`) in unit mode: emit a
-                // compact `.rodata` descriptor and lazily build an O(1) dense jump table once via
-                // `hsc_con_switch_init` into a `.bss` pointer slot.
-                let sw_ptr = self.label("swptr");
-                let sw_desc = self.label("swdesc");
-                let sw_init = self.label("swinit");
-                let sw_go = self.label("swgo");
-                let jtb = self.label("jtb");
-                let mut desc = Vec::with_capacity(2 + end * 2);
-                desc.push(end.to_string());
-                desc.push(format!("{def_lbl} - {jtb}"));
+                // Materialize an O(1) PC-relative `.rodata` jump table statically in `glue.s`
+                // using contiguous per-TyCon constructor IDs (`{prefix}_min`, `{prefix}_span`,
+                // `{prefix}_jt`), eliminating per-execution `.bss` lazy-init checks and heap
+                // table allocation.
+                let sw_id = self.next_id();
+                let prefix = format!("hs_sw_{}_{sw_id}", self.unit_tag);
+                let def_sym = format!("{prefix}_d");
+                self.unit_ret_aliases.push((def_sym.clone(), def_lbl.clone()));
+                let mut entries = Vec::with_capacity(end);
                 for (idx, a) in alts[..end].iter().enumerate() {
                     let SAlt::Con(name, _, _) = a else { unreachable!() };
-                    desc.push(self.con_id_imm(name));
-                    desc.push(format!("{} - {jtb}", labels[idx]));
+                    self.con_id(name);
+                    let alt_sym = format!("{prefix}_a{idx}");
+                    self.unit_ret_aliases.push((alt_sym.clone(), labels[idx].clone()));
+                    entries.push((name.clone(), alt_sym));
                 }
-                self.rodata_tables.push((sw_desc.clone(), desc));
-                self.bss_ptrs.push(sw_ptr.clone());
-                let _ = writeln!(self.out, "    movq {sw_ptr}(%rip), %rdx");
-                self.emit("testq %rdx, %rdx");
-                let _ = writeln!(self.out, "    jz {sw_init}");
-                self.put_label(&sw_go);
+                self.unit_con_switches.push(super::objcache::ConSwitchMeta {
+                    prefix: prefix.clone(),
+                    default_sym: def_sym,
+                    entries,
+                });
                 self.emit("movl 4(%r14), %eax");
-                self.emit("subl 0(%rdx), %eax");
-                self.emit("cmpl 4(%rdx), %eax");
+                let _ = writeln!(self.out, "    subl ${prefix}_min, %eax");
+                let _ = writeln!(self.out, "    cmpl ${prefix}_span, %eax");
                 let _ = writeln!(self.out, "    jae {def_lbl}");
-                self.emit("movslq 8(%rdx,%rax,4), %rcx");
-                self.put_label(&jtb);
-                let _ = writeln!(self.out, "    leaq {jtb}(%rip), %rdx");
+                let _ = writeln!(self.out, "    leaq {prefix}_jt(%rip), %rdx");
+                self.emit("movslq (%rdx,%rax,4), %rcx");
                 self.emit("addq %rcx, %rdx");
                 self.emit("jmp *%rdx");
-                self.emit_cold(|g| {
-                    g.put_label(&sw_init);
-                    g.emit("pushq %rsi");
-                    g.emit("pushq %rdi");
-                    g.emit("pushq %r8");
-                    g.emit("pushq %r9");
-                    g.emit("pushq %r10");
-                    g.emit("pushq %r11");
-                    let live_xmms: Vec<&'static str> = g
-                        .cache
-                        .iter()
-                        .map(|c| c.reg)
-                        .filter(|r| is_xmm_reg(r))
-                        .collect();
-                    if !live_xmms.is_empty() {
-                        let _ = writeln!(g.out, "    subq ${}, %rsp", 8 * live_xmms.len());
-                        for (i, &r) in live_xmms.iter().enumerate() {
-                            let _ = writeln!(g.out, "    movsd {r}, {}(%rsp)", 8 * i);
-                        }
-                    }
-                    g.emit("movq %rsp, %r15");
-                    g.emit("andq $-16, %rsp");
-                    let _ = writeln!(g.out, "    leaq {sw_desc}(%rip), %rdi");
-                    let _ = writeln!(g.out, "    leaq {sw_ptr}(%rip), %rsi");
-                    g.emit("call hsc_con_switch_init");
-                    g.emit("movq %r15, %rsp");
-                    if !live_xmms.is_empty() {
-                        for (i, &r) in live_xmms.iter().enumerate() {
-                            let _ = writeln!(g.out, "    movsd {}(%rsp), {r}", 8 * i);
-                        }
-                        let _ = writeln!(g.out, "    addq ${}, %rsp", 8 * live_xmms.len());
-                    }
-                    g.emit("popq %r11");
-                    g.emit("popq %r10");
-                    g.emit("popq %r9");
-                    g.emit("popq %r8");
-                    g.emit("popq %rdi");
-                    g.emit("popq %rsi");
-                    g.emit("movq %rax, %rdx");
-                    let _ = writeln!(g.out, "    jmp {sw_go}");
-                });
             } else {
                 let mut seen = crate::fx::set_with_capacity(end);
                 let mut entries: Vec<(u32, usize)> = Vec::with_capacity(end);
@@ -14261,6 +14459,14 @@ impl<'g> Gen<'g> {
                         let _ = writeln!(self.out, "    jne {chk_other}");
                         fallthrough_idx = Some(hot_idx);
                         other_con_guard = Some((other_idx, chk_other, ConGuard::Tag(other_tag), fail_target));
+                    } else if self.con_tag_is_unique(hot_name) && other_total != u32::MAX && other_tag == 7 {
+                        self.emit("movl %r14d, %eax");
+                        self.emit("andl $7, %eax");
+                        let _ = writeln!(self.out, "    cmpl ${hot_tag}, %eax");
+                        let _ = writeln!(self.out, "    jne {chk_other}");
+                        fallthrough_idx = Some(hot_idx);
+                        let other_id = self.con_id_imm(other_name);
+                        other_con_guard = Some((other_idx, chk_other, ConGuard::Tag7Id(other_id), fail_target));
                     } else {
                         self.emit("andq $-8, %r14");
                         r14_untagged = true;
@@ -14316,163 +14522,227 @@ impl<'g> Gen<'g> {
                     SAlt::Default(_) => true,
                     _ => false,
                 });
-            // Check if all constructors of a small ADT (3..=7 cons) are exhaustively matched.
-            let exhaustive_unique_last: Option<usize> = if all_con_unique && con_count == alts.len() && con_count <= 7 {
-                let mut mask = 0u8;
-                let mut total_opt: Option<u32> = None;
-                let mut ok = true;
-                for a in alts {
-                    if let SAlt::Con(n, _, _) = a {
+            let mixed_con_tags = !has_lit
+                && !all_con_unique
+                && con_count >= 2
+                && alts[..end].iter().any(|a| match a {
+                    SAlt::Con(n, _, _) => self.con_tag_is_unique(n),
+                    _ => false,
+                })
+                && alts[..end].iter().all(|a| match a {
+                    SAlt::Con(n, _, _) => {
                         let (tag, total) = self.con_tag_info(n);
-                        if total as usize != con_count || (mask & (1u8 << tag)) != 0 {
-                            ok = false;
-                            break;
-                        }
-                        if let Some(prev) = total_opt {
-                            if prev != total {
+                        self.con_tag_is_unique(n) || (total != u32::MAX && tag == 7)
+                    }
+                    _ => false,
+                });
+            if mixed_con_tags {
+                // Dispatch unique 3-bit pointer tags (1..=6) in register before touching memory,
+                // then only load `-3(%r14)` (`4(%r14 - 7)`) when the pointer tag is 7.
+                self.emit("movl %r14d, %ecx");
+                self.emit("andl $7, %ecx");
+                let mut tag7_alts: Vec<(usize, &str)> = Vec::new();
+                for (idx, (a, l)) in alts[..end].iter().zip(&labels[..end]).enumerate() {
+                    let SAlt::Con(name, _, _) = a else { unreachable!() };
+                    if self.con_tag_is_unique(name) {
+                        let tag = self.con_tag(name);
+                        let _ = writeln!(self.out, "    cmpl ${tag}, %ecx");
+                        let _ = writeln!(self.out, "    je {l}");
+                    } else {
+                        tag7_alts.push((idx, name.as_str()));
+                    }
+                }
+                let has_def = end < alts.len();
+                let miss_lbl = if has_def {
+                    labels[end].clone()
+                } else {
+                    let fl = self.label("fail");
+                    fail_lbl = Some(fl.clone());
+                    fl
+                };
+                self.emit("cmpl $7, %ecx");
+                let _ = writeln!(self.out, "    jne {miss_lbl}");
+                if tag7_alts.len() >= 2 {
+                    self.emit("movl -3(%r14), %ecx");
+                }
+                for (idx, name) in &tag7_alts {
+                    let id = self.con_id_imm(name);
+                    if tag7_alts.len() >= 2 {
+                        let _ = writeln!(self.out, "    cmpl ${id}, %ecx");
+                    } else {
+                        let _ = writeln!(self.out, "    cmpl ${id}, -3(%r14)");
+                    }
+                    let _ = writeln!(self.out, "    je {}", labels[*idx]);
+                }
+                if has_def {
+                    let SAlt::Default(def_body) = &alts[end] else { unreachable!() };
+                    if !matches!(def_body, SExpr::Fail(_)) && !self.is_cold_error(def_body) {
+                        fallthrough_idx = Some(end);
+                    } else {
+                        let _ = writeln!(self.out, "    jmp {miss_lbl}");
+                    }
+                } else {
+                    let _ = writeln!(self.out, "    jmp {miss_lbl}");
+                }
+            } else {
+                // Check if all constructors of a small ADT (3..=7 cons) are exhaustively matched.
+                let exhaustive_unique_last: Option<usize> = if all_con_unique && con_count == alts.len() && con_count <= 7 {
+                    let mut mask = 0u8;
+                    let mut total_opt: Option<u32> = None;
+                    let mut ok = true;
+                    for a in alts {
+                        if let SAlt::Con(n, _, _) = a {
+                            let (tag, total) = self.con_tag_info(n);
+                            if total as usize != con_count || (mask & (1u8 << tag)) != 0 {
                                 ok = false;
                                 break;
                             }
-                        } else {
-                            total_opt = Some(total);
-                        }
-                        mask |= 1u8 << tag;
-                    }
-                }
-                if ok { Some(alts.len() - 1) } else { None }
-            } else {
-                None
-            };
-            let load_con_tag = !has_lit && !all_con_unique && con_count >= 2;
-            let small_all_char = con_count == 0
-                && end >= 1
-                && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Char(_), _)));
-            let small_all_int = !small_all_char
-                && con_count == 0
-                && end >= 1
-                && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Int(_), _)));
-            let hoisted_char = small_all_char && end >= 2;
-            let hoisted_int = small_all_int && end >= 2;
-            if all_con_unique {
-                self.emit("movl %r14d, %ecx");
-                self.emit("andl $7, %ecx");
-            } else if !has_lit && con_count > 0 {
-                self.emit("andq $-8, %r14");
-                r14_untagged = true;
-                if load_con_tag {
-                    self.emit("movl 4(%r14), %ecx");
-                }
-            } else if hoisted_char {
-                self.emit("movl 7(%r14), %eax");
-            } else if hoisted_int {
-                self.emit("movq 7(%r14), %rax");
-            }
-            for (idx, (a, l)) in alts.iter().zip(&labels).enumerate() {
-                match a {
-                    SAlt::Con(name, _, _) => {
-                        if all_con_unique {
-                            if exhaustive_unique_last == Some(idx) {
-                                fallthrough_idx = Some(idx);
-                                has_default = true;
-                                break;
-                            }
-                            let tag = self.con_tag(name);
-                            let _ = writeln!(self.out, "    cmpl ${tag}, %ecx");
-                            let _ = writeln!(self.out, "    je {l}");
-                        } else if has_lit {
-                            let next = self.label("con");
-                            let id = self.con_id_imm(name);
-                            self.emit("movq %r14, %rax");
-                            self.emit("andq $-8, %rax");
-                            let _ = writeln!(self.out, "    cmpb ${CON}, (%rax)");
-                            let _ = writeln!(self.out, "    jne {next}");
-                            let _ = writeln!(self.out, "    cmpl ${id}, 4(%rax)");
-                            let _ = writeln!(self.out, "    je {l}");
-                            self.put_label(&next);
-                        } else {
-                            let id = self.con_id_imm(name);
-                            if load_con_tag {
-                                let _ = writeln!(self.out, "    cmpl ${id}, %ecx");
+                            if let Some(prev) = total_opt {
+                                if prev != total {
+                                    ok = false;
+                                    break;
+                                }
                             } else {
-                                let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
+                                total_opt = Some(total);
+                            }
+                            mask |= 1u8 << tag;
+                        }
+                    }
+                    if ok { Some(alts.len() - 1) } else { None }
+                } else {
+                    None
+                };
+                let load_con_tag = !has_lit && !all_con_unique && con_count >= 2;
+                let small_all_char = con_count == 0
+                    && end >= 1
+                    && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Char(_), _)));
+                let small_all_int = !small_all_char
+                    && con_count == 0
+                    && end >= 1
+                    && alts[..end].iter().all(|a| matches!(a, SAlt::Lit(Lit::Int(_), _)));
+                let hoisted_char = small_all_char && end >= 2;
+                let hoisted_int = small_all_int && end >= 2;
+                if all_con_unique {
+                    self.emit("movl %r14d, %ecx");
+                    self.emit("andl $7, %ecx");
+                } else if !has_lit && con_count > 0 {
+                    self.emit("andq $-8, %r14");
+                    r14_untagged = true;
+                    if load_con_tag {
+                        self.emit("movl 4(%r14), %ecx");
+                    }
+                } else if hoisted_char {
+                    self.emit("movl 7(%r14), %eax");
+                } else if hoisted_int {
+                    self.emit("movq 7(%r14), %rax");
+                }
+                for (idx, (a, l)) in alts.iter().zip(&labels).enumerate() {
+                    match a {
+                        SAlt::Con(name, _, _) => {
+                            if all_con_unique {
+                                if exhaustive_unique_last == Some(idx) {
+                                    fallthrough_idx = Some(idx);
+                                    has_default = true;
+                                    break;
+                                }
+                                let tag = self.con_tag(name);
+                                let _ = writeln!(self.out, "    cmpl ${tag}, %ecx");
+                                let _ = writeln!(self.out, "    je {l}");
+                            } else if has_lit {
+                                let next = self.label("con");
+                                let id = self.con_id_imm(name);
+                                self.emit("movq %r14, %rax");
+                                self.emit("andq $-8, %rax");
+                                let _ = writeln!(self.out, "    cmpb ${CON}, (%rax)");
+                                let _ = writeln!(self.out, "    jne {next}");
+                                let _ = writeln!(self.out, "    cmpl ${id}, 4(%rax)");
+                                let _ = writeln!(self.out, "    je {l}");
+                                self.put_label(&next);
+                            } else {
+                                let id = self.con_id_imm(name);
+                                if load_con_tag {
+                                    let _ = writeln!(self.out, "    cmpl ${id}, %ecx");
+                                } else {
+                                    let _ = writeln!(self.out, "    cmpl ${id}, 4(%r14)");
+                                }
+                                let _ = writeln!(self.out, "    je {l}");
+                            }
+                        }
+                        SAlt::Lit(Lit::Char(c), _) if small_all_char => {
+                            let code = crate::syntax::lexer::char_code(*c);
+                            if hoisted_char {
+                                let _ = writeln!(self.out, "    cmpl ${code}, %eax");
+                            } else {
+                                let _ = writeln!(self.out, "    cmpl ${code}, 7(%r14)");
                             }
                             let _ = writeln!(self.out, "    je {l}");
                         }
-                    }
-                    SAlt::Lit(Lit::Char(c), _) if small_all_char => {
-                        let code = crate::syntax::lexer::char_code(*c);
-                        if hoisted_char {
-                            let _ = writeln!(self.out, "    cmpl ${code}, %eax");
-                        } else {
-                            let _ = writeln!(self.out, "    cmpl ${code}, 7(%r14)");
-                        }
-                        let _ = writeln!(self.out, "    je {l}");
-                    }
-                    SAlt::Lit(Lit::Int(i), _) if small_all_int => {
-                        if hoisted_int {
-                            if let Ok(imm) = i32::try_from(*i) {
-                                let _ = writeln!(self.out, "    cmpq ${imm}, %rax");
+                        SAlt::Lit(Lit::Int(i), _) if small_all_int => {
+                            if hoisted_int {
+                                if let Ok(imm) = i32::try_from(*i) {
+                                    let _ = writeln!(self.out, "    cmpq ${imm}, %rax");
+                                } else {
+                                    let _ = writeln!(self.out, "    movabsq ${}, %rcx", *i as u64);
+                                    self.emit("cmpq %rcx, %rax");
+                                }
+                            } else if let Ok(imm) = i32::try_from(*i) {
+                                let _ = writeln!(self.out, "    cmpq ${imm}, 7(%r14)");
                             } else {
                                 let _ = writeln!(self.out, "    movabsq ${}, %rcx", *i as u64);
-                                self.emit("cmpq %rcx, %rax");
+                                self.emit("cmpq %rcx, 7(%r14)");
                             }
-                        } else if let Ok(imm) = i32::try_from(*i) {
-                            let _ = writeln!(self.out, "    cmpq ${imm}, 7(%r14)");
-                        } else {
-                            let _ = writeln!(self.out, "    movabsq ${}, %rcx", *i as u64);
-                            self.emit("cmpq %rcx, 7(%r14)");
+                            let _ = writeln!(self.out, "    je {l}");
                         }
-                        let _ = writeln!(self.out, "    je {l}");
-                    }
-                    SAlt::Lit(lit @ (Lit::Int(_) | Lit::Char(_) | Lit::Double(_)), _) => {
-                        // A number or character: its kind and payload are compared inline.
-                        let next = self.label("lit");
-                        let (kind, payload, cmp) = match lit {
-                            Lit::Int(i) => (INT, *i as u64, "cmpq %rcx, 7(%r14)"),
-                            Lit::Char(c) => (CHAR, crate::syntax::lexer::char_code(*c) as u64, "cmpl %ecx, 7(%r14)"),
-                            Lit::Double(d) => (DOUBLE, d.to_bits(), "cmpq %rcx, 7(%r14)"),
-                            _ => unreachable!(),
-                        };
-                        if con_count > 0 {
-                            self.emit_tag1_kind_check("%r14", kind, &next, &next);
+                        SAlt::Lit(lit @ (Lit::Int(_) | Lit::Char(_) | Lit::Double(_)), _) => {
+                            // A number or character: its kind and payload are compared inline.
+                            let next = self.label("lit");
+                            let (kind, payload, cmp) = match lit {
+                                Lit::Int(i) => (INT, *i as u64, "cmpq %rcx, 7(%r14)"),
+                                Lit::Char(c) => (CHAR, crate::syntax::lexer::char_code(*c) as u64, "cmpl %ecx, 7(%r14)"),
+                                Lit::Double(d) => (DOUBLE, d.to_bits(), "cmpq %rcx, 7(%r14)"),
+                                _ => unreachable!(),
+                            };
+                            if con_count > 0 {
+                                self.emit_tag1_kind_check("%r14", kind, &next, &next);
+                            }
+                            let _ = writeln!(self.out, "    movabsq ${payload}, %rcx");
+                            self.emit(cmp);
+                            let _ = writeln!(self.out, "    je {l}");
+                            if con_count > 0 {
+                                self.put_label(&next);
+                            }
                         }
-                        let _ = writeln!(self.out, "    movabsq ${payload}, %rcx");
-                        self.emit(cmp);
-                        let _ = writeln!(self.out, "    je {l}");
-                        if con_count > 0 {
-                            self.put_label(&next);
+                        SAlt::Lit(lit, _) => {
+                            // The runtime compares the scrutinee with the literal's text (no allocation).
+                            self.flush(p);
+                            self.zero_unsafe_slots(p, true);
+                            let (kind, text) = lit_text(lit);
+                            let t = self.string_label(text.as_bytes());
+                            let _ = writeln!(self.out, "    movq {}(%rbp), %rsi", p.slot_off(bslot));
+                            let _ = writeln!(self.out, "    leaq {t}(%rip), %rdx");
+                            let _ = writeln!(self.out, "    movl ${}, %ecx", text.len());
+                            let _ = writeln!(self.out, "    movl ${kind}, %r8d");
+                            self.rt_call("hsc_lit_matches", p, 4);
+                            self.emit("testl %eax, %eax");
+                            let _ = writeln!(self.out, "    jnz {l}");
                         }
-                    }
-                    SAlt::Lit(lit, _) => {
-                        // The runtime compares the scrutinee with the literal's text (no allocation).
-                        self.flush(p);
-                        self.zero_unsafe_slots(p, true);
-                        let (kind, text) = lit_text(lit);
-                        let t = self.string_label(text.as_bytes());
-                        let _ = writeln!(self.out, "    movq {}(%rbp), %rsi", p.slot_off(bslot));
-                        let _ = writeln!(self.out, "    leaq {t}(%rip), %rdx");
-                        let _ = writeln!(self.out, "    movl ${}, %ecx", text.len());
-                        let _ = writeln!(self.out, "    movl ${kind}, %r8d");
-                        self.rt_call("hsc_lit_matches", p, 4);
-                        self.emit("testl %eax, %eax");
-                        let _ = writeln!(self.out, "    jnz {l}");
-                    }
-                    SAlt::SumTag(..) => panic!("internal: SumTag in non-SumRet case"),
-                    SAlt::Default(def_body) => {
-                        if !matches!(def_body, SExpr::Fail(_)) && !self.is_cold_error(def_body) {
-                            fallthrough_idx = Some(idx);
-                        } else {
-                            let _ = writeln!(self.out, "    jmp {l}");
+                        SAlt::SumTag(..) => panic!("internal: SumTag in non-SumRet case"),
+                        SAlt::Default(def_body) => {
+                            if !matches!(def_body, SExpr::Fail(_)) && !self.is_cold_error(def_body) {
+                                fallthrough_idx = Some(idx);
+                            } else {
+                                let _ = writeln!(self.out, "    jmp {l}");
+                            }
+                            has_default = true;
+                            break;
                         }
-                        has_default = true;
-                        break;
                     }
                 }
-            }
-            if !has_default {
-                let fl = self.label("fail");
-                let _ = writeln!(self.out, "    jmp {fl}");
-                fail_lbl = Some(fl);
+                if !has_default {
+                    let fl = self.label("fail");
+                    let _ = writeln!(self.out, "    jmp {fl}");
+                    fail_lbl = Some(fl);
+                }
             }
         }
         let alt_cache = self.cache.clone();
@@ -14549,12 +14819,19 @@ impl<'g> Gen<'g> {
                         match guard {
                             ConGuard::Tag(other_tag) => {
                                 let _ = writeln!(g.out, "    cmpl ${other_tag}, %eax");
+                                let _ = writeln!(g.out, "    jne {fail_target}");
                             }
                             ConGuard::Id(other_id) => {
                                 let _ = writeln!(g.out, "    cmpl ${other_id}, 4(%r14)");
+                                let _ = writeln!(g.out, "    jne {fail_target}");
+                            }
+                            ConGuard::Tag7Id(other_id) => {
+                                g.emit("cmpl $7, %eax");
+                                let _ = writeln!(g.out, "    jne {fail_target}");
+                                let _ = writeln!(g.out, "    cmpl ${other_id}, -3(%r14)");
+                                let _ = writeln!(g.out, "    jne {fail_target}");
                             }
                         }
-                        let _ = writeln!(g.out, "    jne {fail_target}");
                     }
                 }
                 match a {
@@ -16537,7 +16814,12 @@ impl<'g> Gen<'g> {
                     continue;
                 }
                 let dst = if is_self_loop {
-                    p.slot((i + 1) as u32)
+                    let arg = (i + 1) as u32;
+                    if let Some(&(_, raw)) = self.self_spilled_raw_args.iter().find(|&&(a, _)| a == arg) {
+                        p.slot(raw)
+                    } else {
+                        p.slot(arg)
+                    }
                 } else {
                     format!("{}(%rbp)", 8 * (base + i as i64))
                 };
@@ -17044,7 +17326,12 @@ impl<'g> Gen<'g> {
         };
         let dst_off = |i: usize| -> i64 {
             if is_self_loop {
-                p.f.off((i + 1) as u32)
+                let arg = (i + 1) as u32;
+                if let Some(&(_, raw)) = self.self_spilled_raw_args.iter().find(|&&(a, _)| a == arg) {
+                    p.f.off(raw)
+                } else {
+                    p.f.off(arg)
+                }
             } else {
                 8 * (s - n + i as i64)
             }
@@ -18391,9 +18678,9 @@ impl<'g> Gen<'g> {
 
     /// Whether a tail-position expression can never trigger a full-frame `frame::BODY` GC
     /// (neither via heap allocation nor via a cold thunk/prim slow path) before popping the
-    /// current frame. Inner `Case(App/CallWorker)` continuations in frames of `<= 64` words
-    /// use `frame::BODY_MAP` with their own live-slot bitmap, so dead pointer slots from an
-    /// enclosing `Case` are never retained even without `clear_dead`.
+    /// current frame. Inner `Case(App/CallWorker)` continuations in frames of `<= 256` pointer
+    /// slots use `frame::BODY_MAP` / `frame::BODY_MAP256` with their own live-slot bitmap, so dead
+    /// pointer slots from an enclosing `Case` are never retained even without `clear_dead`.
     fn expr_no_full_gc(&self, e: &SExpr, p: Pos) -> bool {
         let static_atom = |a: &Atom| !matches!(a, Atom::Lit(l) if !is_static_slit(l));
         match e {
@@ -18420,7 +18707,9 @@ impl<'g> Gen<'g> {
             SExpr::Case(scrut, bslot, alts) => {
                 let scrut_ok = match scrut.as_ref() {
                     SExpr::App(_, args) | SExpr::CallWorker(_, args) => {
-                        p.f.s <= 64 && args.iter().all(static_atom)
+                        self.cur_nslots <= 256
+                            && p.f.s.saturating_sub(p.f.r) <= 256
+                            && args.iter().all(static_atom)
                     }
                     SExpr::Atom(Atom::Slot(s)) => *s & RAW != 0,
                     SExpr::Prim(name, args) => {
@@ -18598,52 +18887,49 @@ impl<'g> Gen<'g> {
     }
 
     /// Analyzes whether `body` can tail-loop back to `entry_label` (with `self_arity` stack args),
-    /// returning `(reaches_self, written_ptr_slot_mask, loop_has_hot_zero)`:
+    /// returning `(reaches_self, written_ptr_slots, loop_has_hot_zero)`:
     /// - `reaches_self`: at least one tail self-call exists.
-    /// - `written_ptr_slot_mask`: bitmask of local pointer slots (< 64) written on any path that
-    ///   can reach a tail self-call.
+    /// - `written_ptr_slots`: bitset of local pointer slots (`< SAFE_SLOTS_MAX`) written on any
+    ///   path that can reach a tail self-call.
     /// - `loop_has_hot_zero`: at least one path to a tail self-call hits a hot `zero_unsafe_slots`
     ///   (e.g. a non-inline `Case` scrutinee call), making pre-loop hoisting worthwhile.
-    fn analyze_self_loop(&self, entry_label: &str, self_arity: u32, body: &SExpr) -> (bool, u64, bool) {
-        fn slot_bit(k: u32) -> u64 {
-            if k != UNUSED_SLOT && k & RAW == 0 && k < 64 {
-                1u64 << k
-            } else {
-                0
+    fn analyze_self_loop(&self, entry_label: &str, self_arity: u32, body: &SExpr) -> (bool, SafeSlots, bool) {
+        fn mark_slot(w: &mut SafeSlots, k: u32) {
+            if k != UNUSED_SLOT && k & RAW == 0 {
+                w.set(k);
             }
         }
-        fn all_ptr_writes(e: &SExpr) -> u64 {
+        fn all_ptr_writes(e: &SExpr, w: &mut SafeSlots) {
             match e {
                 SExpr::Let(binds, body) => {
-                    let mut m = all_ptr_writes(body);
                     for (s, _) in binds {
-                        m |= slot_bit(*s);
+                        mark_slot(w, *s);
                     }
-                    m
+                    all_ptr_writes(body, w);
                 }
                 SExpr::Case(scrut, bslot, alts) => {
-                    let mut m = slot_bit(*bslot) | all_ptr_writes(scrut);
+                    mark_slot(w, *bslot);
+                    all_ptr_writes(scrut, w);
                     for a in alts {
                         match a {
                             SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => {
                                 for s in slots {
-                                    m |= slot_bit(*s);
+                                    mark_slot(w, *s);
                                 }
-                                m |= all_ptr_writes(b);
+                                all_ptr_writes(b, w);
                             }
-                            SAlt::Lit(_, b) | SAlt::Default(b) => m |= all_ptr_writes(b),
+                            SAlt::Lit(_, b) | SAlt::Default(b) => all_ptr_writes(b, w),
                         }
                     }
-                    m
                 }
                 SExpr::Join(_, params, code, body) => {
-                    let mut m = all_ptr_writes(code) | all_ptr_writes(body);
                     for p in params {
-                        m |= slot_bit(*p);
+                        mark_slot(w, *p);
                     }
-                    m
+                    all_ptr_writes(code, w);
+                    all_ptr_writes(body, w);
                 }
-                _ => 0,
+                _ => {}
             }
         }
         fn is_non_static_slit(l: &SLit) -> bool {
@@ -18654,16 +18940,16 @@ impl<'g> Gen<'g> {
             entry_label: &str,
             self_arity: u32,
             e: &SExpr,
-            joins: &mut HashMap<u32, (bool, u64, bool)>,
-        ) -> (bool, u64, bool) {
+            joins: &mut HashMap<u32, (bool, SafeSlots, bool)>,
+        ) -> (bool, SafeSlots, bool) {
             match e {
                 SExpr::App(func, args) => {
                     if g.known_global_entry(func, args.len()).is_some_and(|(l, _, _)| l == entry_label)
                         && args.len() == self_arity as usize
                     {
-                        (true, 0, false)
+                        (true, SafeSlots::EMPTY, false)
                     } else {
-                        (false, 0, false)
+                        (false, SafeSlots::EMPTY, false)
                     }
                 }
                 SExpr::CallWorker(w, args) => {
@@ -18679,17 +18965,17 @@ impl<'g> Gen<'g> {
                             }
                         }
                         if l == entry_label && stack_n == self_arity {
-                            return (true, 0, false);
+                            return (true, SafeSlots::EMPTY, false);
                         }
                     }
-                    (false, 0, false)
+                    (false, SafeSlots::EMPTY, false)
                 }
-                SExpr::Jump(id, _) => joins.get(id).copied().unwrap_or((false, 0, false)),
+                SExpr::Jump(id, _) => joins.get(id).copied().unwrap_or((false, SafeSlots::EMPTY, false)),
                 SExpr::Let(binds, body) => {
                     let (r, mut w, mut z) = walk(g, entry_label, self_arity, body, joins);
                     if r {
                         for (s, b) in binds {
-                            w |= slot_bit(*s);
+                            mark_slot(&mut w, *s);
                             for a in b.atoms() {
                                 if let Atom::Lit(l) = a {
                                     if is_non_static_slit(l) {
@@ -18700,17 +18986,17 @@ impl<'g> Gen<'g> {
                         }
                         (true, w, z)
                     } else {
-                        (false, 0, false)
+                        (false, SafeSlots::EMPTY, false)
                     }
                 }
                 SExpr::Join(id, params, code, body) => {
                     let (cr, mut cw, cz) = walk(g, entry_label, self_arity, code, joins);
                     if cr {
                         for p in params {
-                            cw |= slot_bit(*p);
+                            mark_slot(&mut cw, *p);
                         }
                         if count_jumps(code, *id) > 0 {
-                            cw |= all_ptr_writes(code);
+                            all_ptr_writes(code, &mut cw);
                         }
                     }
                     joins.insert(*id, (cr, cw, cz));
@@ -18718,7 +19004,7 @@ impl<'g> Gen<'g> {
                 }
                 SExpr::Case(scrut, bslot, alts) => {
                     let mut reaches = false;
-                    let mut written = 0u64;
+                    let mut written = SafeSlots::EMPTY;
                     let mut hot_zero = false;
                     for a in alts {
                         let (ar, aw, az) = match a {
@@ -18726,7 +19012,7 @@ impl<'g> Gen<'g> {
                                 let (ar, mut aw, az) = walk(g, entry_label, self_arity, b, joins);
                                 if ar {
                                     for s in slots {
-                                        aw |= slot_bit(*s);
+                                        mark_slot(&mut aw, *s);
                                     }
                                 }
                                 (ar, aw, az)
@@ -18743,12 +19029,13 @@ impl<'g> Gen<'g> {
                         };
                         if ar {
                             reaches = true;
-                            written |= aw;
+                            written.union_assign(aw);
                             hot_zero |= az;
                         }
                     }
                     if reaches {
-                        written |= slot_bit(*bslot) | all_ptr_writes(scrut);
+                        mark_slot(&mut written, *bslot);
+                        all_ptr_writes(scrut, &mut written);
                         let scrut_hot = match scrut.as_ref() {
                             SExpr::App(..)
                             | SExpr::CallWorker(..)
@@ -18760,10 +19047,10 @@ impl<'g> Gen<'g> {
                         };
                         (true, written, hot_zero || scrut_hot)
                     } else {
-                        (false, 0, false)
+                        (false, SafeSlots::EMPTY, false)
                     }
                 }
-                _ => (false, 0, false),
+                _ => (false, SafeSlots::EMPTY, false),
             }
         }
         let mut joins = HashMap::default();
@@ -19137,7 +19424,7 @@ fn can_reg_ptr(c: &SClosure) -> bool {
         && c.raw_args.iter().all(|(a, _)| *a == 0)
         && c.raw_free.is_empty()
         && gp_raw_n + c.arity as usize <= CACHE_REGS.len()
-        && c.nslots <= 64
+        && c.nslots <= 256
 }
 
 /// Canonical cross-unit label for a zero-arity global whose body is a static literal, plus an
@@ -19501,13 +19788,6 @@ pub(crate) fn gen_unit(
             }
         }
     }
-    let bss_ptrs = std::mem::take(&mut g.bss_ptrs);
-    if !bss_ptrs.is_empty() {
-        g.out.push_str("    .section .bss\n    .p2align 3\n");
-        for lbl in bss_ptrs {
-            let _ = writeln!(g.out, "{lbl}:\n    .quad 0");
-        }
-    }
     for (sym, target) in std::mem::take(&mut g.unit_lit_aliases) {
         let _ = writeln!(g.out, "    .globl {sym}\n    .set {sym}, {target}");
     }
@@ -19556,6 +19836,7 @@ pub(crate) fn gen_unit(
         cons,
         nullary_cons,
         prims: std::mem::take(&mut g.prim_names),
+        con_switches: std::mem::take(&mut g.unit_con_switches),
     };
     (g.out, meta)
 }
@@ -19575,6 +19856,28 @@ pub(crate) fn gen_glue(
     out.push_str("    .text\n    .globl hsc_code_end\nhsc_code_end:\n    nop\n");
 
     // Assign whole-program constructor IDs (with `RTS_CONS` fixed at `0..RTS_CONS.len()`).
+    // Intern referenced constructors in `prog.con_groups` order first so every ADT's constructors
+    // get contiguous IDs and static `>= 8`-alt jump tables stay compact in `.rodata`.
+    let mut referenced: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
+    for c in &info.nullary_cons {
+        referenced.insert(c.as_str());
+    }
+    for meta in metas {
+        for c in &meta.cons {
+            referenced.insert(c.as_str());
+        }
+        for c in &meta.nullary_cons {
+            referenced.insert(c.as_str());
+        }
+        for (_, c, _) in &meta.selectors {
+            referenced.insert(c.as_str());
+        }
+        for sw in &meta.con_switches {
+            for (c, _) in &sw.entries {
+                referenced.insert(c.as_str());
+            }
+        }
+    }
     let mut con_ids: HashMap<String, u32> = HashMap::default();
     let mut cons: Vec<String> = Vec::new();
     let mut intern_con = |name: &str| -> u32 {
@@ -19588,6 +19891,20 @@ pub(crate) fn gen_glue(
     };
     for &c in super::RTS_CONS {
         intern_con(c);
+    }
+    for group in &prog.con_groups {
+        for c in group {
+            if referenced.contains(c.as_str()) {
+                intern_con(c);
+            }
+        }
+    }
+    for meta in metas {
+        for sw in &meta.con_switches {
+            for (c, _) in &sw.entries {
+                intern_con(c);
+            }
+        }
     }
     let mut all_nullary_cons: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for c in &info.nullary_cons {
@@ -19805,6 +20122,35 @@ pub(crate) fn gen_glue(
             let cid = con_ids[con_name];
             let _ = writeln!(out, "    .long {sym} - hsc_selectors, {cid}, {field_word}");
             selector_count += 1;
+        }
+    }
+
+    // Static PC-relative `.rodata` jump tables for `>= 8`-alt constructor switches across units.
+    for meta in metas {
+        for sw in &meta.con_switches {
+            if sw.entries.is_empty() {
+                continue;
+            }
+            let mut min_id = u32::MAX;
+            let mut max_id = 0u32;
+            for (cname, _) in &sw.entries {
+                let id = con_ids[cname];
+                min_id = min_id.min(id);
+                max_id = max_id.max(id);
+            }
+            let span = (max_id - min_id) as usize + 1;
+            let _ = writeln!(out, "    .globl {0}_min\n    .set {0}_min, {min_id}", sw.prefix);
+            let _ = writeln!(out, "    .globl {0}_span\n    .set {0}_span, {span}", sw.prefix);
+            let mut table = vec![sw.default_sym.as_str(); span];
+            // Fill in reverse so earlier alternatives win on duplicate constructors.
+            for (cname, alt_sym) in sw.entries.iter().rev() {
+                let id = con_ids[cname];
+                table[(id - min_id) as usize] = alt_sym.as_str();
+            }
+            let _ = writeln!(out, "    .p2align 2\n    .globl {0}_jt\n{0}_jt:", sw.prefix);
+            for target in table {
+                let _ = writeln!(out, "    .long {target} - {0}_jt", sw.prefix);
+            }
         }
     }
 
@@ -20769,7 +21115,7 @@ mod known_global_call_tests {
             SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, single_entry: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
         ];
         let index = [("Main.main".to_string(), 0), ("Test.other".to_string(), 1)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default(), con_groups: Vec::new() });
         let table = asm.split_once("hsc_globals:\n").unwrap().1;
         for row in table.lines().take(2) {
             let label = row.rsplit_once(',').unwrap().1.split_whitespace().next().unwrap();
@@ -20820,7 +21166,7 @@ mod known_global_call_tests {
             worker: Some((worker_closure, vec![true, true])),
         }];
         let index = [("Test.swap".to_string(), 0)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default(), con_groups: Vec::new() });
         // Swaps %rsi and %rdi via %rax and jumps directly to .Lloop without stack ops.
         assert!(asm.contains("movq %rdi, %rax\n    movq %rsi, %rdi\n    movq %rax, %rsi\n"), "{asm}");
         assert!(asm.contains("jmp .Lloop"), "{asm}");
@@ -20862,7 +21208,7 @@ mod known_global_call_tests {
             worker: Some((worker_closure, vec![true])),
         }];
         let index = [("Test.unused_worker".to_string(), 0)].into_iter().collect();
-        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() });
+        let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default(), con_groups: Vec::new() });
         assert!(!asm.contains("999"), "unreferenced worker body should not be emitted:\n{asm}");
     }
 
@@ -21111,7 +21457,7 @@ mod sprint6_codegen_tests {
             .enumerate()
             .map(|(i, g)| (g.name.clone(), i as u32))
             .collect();
-        SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default() }
+        SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default(), con_groups: Vec::new() }
     }
 
     #[test]
@@ -24341,7 +24687,362 @@ mod sprint6_codegen_tests {
             "hsc_enter_thunk must fast-path THUNK_ONCE without blackholing or update frame"
         );
     }
+
+    #[test]
+    fn wave5e4_large_frame_256_uses_body_map256_and_reg_ptr() {
+        let callee = simple_closure(1, 2, 0, SExpr::Atom(Atom::Slot(1)));
+        let large = simple_closure(
+            1,
+            100,
+            0,
+            SExpr::Case(
+                Box::new(SExpr::App(Atom::Global(0), vec![Atom::Slot(1)])),
+                75,
+                vec![SAlt::Default(SExpr::Atom(Atom::Slot(75)))],
+            ),
+        );
+        let prog = make_prog(vec![
+            SGlobal { name: "Test.callee".into(), closure: callee, worker: None },
+            SGlobal { name: "Test.large".into(), closure: large, worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        assert!(can_reg_ptr(&prog.globals[1].closure), "nslots=100 must qualify for RegPtrMode");
+        assert!(
+            asm.contains(&format!(", {}, ", frame::BODY_MAP256)),
+            "nslots=100 call continuation must emit BODY_MAP256:\n{asm}"
+        );
+        assert!(!asm.contains("rep stosq"), "nslots=100 must not eagerly loop-zero slots:\n{asm}");
+    }
+
+    #[test]
+    fn wave5e4_unit_mode_static_con_switch_jump_table() {
+        let con_names: Vec<String> = (0..10).map(|i| format!("Test.C{i}")).collect();
+        let alts: Vec<SAlt> = con_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| SAlt::Con(name.clone(), Vec::new(), SExpr::Atom(Atom::Lit(SLit::Int(i as i64)))))
+            .collect();
+        let body = SExpr::Case(Box::new(SExpr::Atom(Atom::Slot(1))), 2, alts);
+        let mut prog = make_prog(vec![SGlobal {
+            name: "Main.main".into(),
+            closure: simple_closure(1, 3, 0, body),
+            worker: None,
+        }]);
+        for (i, name) in con_names.iter().enumerate() {
+            let tag = ((i + 1).min(7)) as u8;
+            prog.con_tags.insert(name.clone(), (tag, con_names.len() as u32));
+        }
+        prog.con_groups = vec![con_names.clone()];
+        let info = analyze_program_globals(&prog);
+        let (unit_asm, meta) = gen_unit(&prog, &info, &[0], "u0", false);
+        assert!(
+            !unit_asm.contains("hsc_con_switch_init"),
+            "unit_mode >=8-alt switch must not emit lazy hsc_con_switch_init:\n{unit_asm}"
+        );
+        assert!(
+            !unit_asm.contains(".section .bss"),
+            "unit_mode >=8-alt switch must not emit .bss switch pointer:\n{unit_asm}"
+        );
+        assert!(
+            unit_asm.contains("_min, %eax") && unit_asm.contains("_jt(%rip), %rdx"),
+            "unit_mode switch must dispatch via static glue.s symbols:\n{unit_asm}"
+        );
+        assert_eq!(meta.con_switches.len(), 1);
+        let glue_asm = gen_glue(&prog, &info, &[meta]);
+        let sw_prefix = unit_asm
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("leaq ")?.strip_suffix("_jt(%rip), %rdx"))
+            .expect("expected static _jt reference");
+        assert!(
+            glue_asm.contains(&format!(".set {sw_prefix}_span, 10")),
+            "contiguous con_groups IDs should give exact span=10:\n{glue_asm}"
+        );
+        assert!(
+            glue_asm.contains(&format!("{sw_prefix}_jt:")),
+            "glue.s must emit static jump table:\n{glue_asm}"
+        );
+    }
+
+    #[test]
+    fn wave5e4_mixed_large_adt_uses_unique_3bit_tags_before_tag7() {
+        let mut prog = make_prog(vec![SGlobal {
+            name: "Main.matchMixed".into(),
+            closure: simple_closure(
+                1,
+                3,
+                0,
+                SExpr::Case(
+                    Box::new(SExpr::Atom(Atom::Slot(1))),
+                    2,
+                    vec![
+                        SAlt::Con("Test.Big1".into(), Vec::new(), SExpr::Atom(Atom::Lit(SLit::Int(1)))),
+                        SAlt::Con("Test.Big2".into(), Vec::new(), SExpr::Atom(Atom::Lit(SLit::Int(2)))),
+                        SAlt::Con("Test.Big8".into(), Vec::new(), SExpr::Atom(Atom::Lit(SLit::Int(8)))),
+                        SAlt::Default(SExpr::Atom(Atom::Lit(SLit::Int(0)))),
+                    ],
+                ),
+            ),
+            worker: None,
+        }]);
+        prog.con_tags.insert("Test.Big1".into(), (1, 10));
+        prog.con_tags.insert("Test.Big2".into(), (2, 10));
+        prog.con_tags.insert("Test.Big8".into(), (7, 10));
+        let asm = Gen::program(&prog);
+        let body_asm = asm
+            .split_once(".Lg1:\n")
+            .and_then(|(_, rest)| rest.split_once("hsc_code_end:"))
+            .map(|(b, _)| b)
+            .expect("expected .Lg1 body");
+        assert!(body_asm.contains("andl $7, %ecx"), "mixed large-ADT match should inspect 3-bit tag:\n{body_asm}");
+        assert!(body_asm.contains("cmpl $1, %ecx"), "unique tag 1 should match in register:\n{body_asm}");
+        assert!(body_asm.contains("cmpl $2, %ecx"), "unique tag 2 should match in register:\n{body_asm}");
+        assert!(body_asm.contains("cmpl $7, %ecx"), "tag 7 should guard memory load:\n{body_asm}");
+        assert!(body_asm.contains("-3(%r14)"), "tag 7 header check should read -3(%r14) without untagging:\n{body_asm}");
+        assert!(!body_asm.contains("4(%r14)"), "mixed dispatch should not unconditionally load 4(%r14):\n{body_asm}");
+    }
+
+    #[test]
+    fn wave5e4_preemption_elided_on_allocating_non_self_function() {
+        let alloc_then_call = simple_closure(
+            1,
+            3,
+            0,
+            SExpr::Let(
+                vec![(2, SBind::Con("Test.Pair".into(), vec![Atom::Slot(1), Atom::Slot(1)]))],
+                Box::new(SExpr::App(Atom::Global(1), vec![Atom::Slot(2)])),
+            ),
+        );
+        let no_alloc_call = simple_closure(
+            1,
+            2,
+            0,
+            SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]),
+        );
+        let prog = make_prog(vec![
+            SGlobal { name: "Test.alloc_call".into(), closure: alloc_then_call, worker: None },
+            SGlobal { name: "Test.no_alloc_call".into(), closure: no_alloc_call, worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        let parts: Vec<&str> = asm.split("cmpb $0, hsc_preempt(%rip)").collect();
+        assert_eq!(
+            parts.len(),
+            2,
+            "exactly one function (no_alloc_call) should emit hsc_preempt check:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn wave5e4_preemption_elided_on_cold_error_leaf_getter() {
+        let err_global = simple_closure(2, 3, 0, SExpr::Fail("boom".into()));
+        let getter = simple_closure(
+            1,
+            4,
+            0,
+            SExpr::Case(
+                Box::new(SExpr::Atom(Atom::Slot(1))),
+                2,
+                vec![
+                    SAlt::Con("Test.Id".into(), vec![3], SExpr::Atom(Atom::Slot(3))),
+                    SAlt::Default(SExpr::App(Atom::Global(0), vec![Atom::Slot(1), Atom::Slot(1)])),
+                ],
+            ),
+        );
+        let prog = make_prog(vec![
+            SGlobal { name: "GHC.Err.error".into(), closure: err_global, worker: None },
+            SGlobal { name: "Test.idInfo".into(), closure: getter, worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        assert!(
+            !asm.contains("cmpb $0, hsc_preempt(%rip)"),
+            "leaf getter with only cold-error default must elide hsc_preempt:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn wave5e4_self_loop_allows_spilled_raw_args() {
+        // 7 GP raw args: 6 arrive in CACHE_REGS (arg == 0) and 1 arrives in stack arg slot 1.
+        let r: Vec<u32> = (0..7).map(|i| RAW | i).collect();
+        let worker_closure = SClosure {
+            arity: 1,
+            captures: Vec::new(),
+            raw_captures: 0,
+            nslots: 2,
+            nraw: 7,
+            raw_args: vec![
+                (0, r[0]),
+                (0, r[1]),
+                (0, r[2]),
+                (0, r[3]),
+                (0, r[4]),
+                (0, r[5]),
+                (1, r[6]),
+            ],
+            raw_free: Vec::new(),
+            ret_raw: true,
+            ret_tuple: None,
+            ret_sum: None,
+            uses_closure: false,
+            single_entry: false,
+            body: SExpr::CallWorker(
+                0,
+                vec![
+                    Atom::Slot(r[0]),
+                    Atom::Slot(r[1]),
+                    Atom::Slot(r[2]),
+                    Atom::Slot(r[3]),
+                    Atom::Slot(r[4]),
+                    Atom::Slot(r[5]),
+                    Atom::Slot(r[6]),
+                ],
+            ),
+        };
+        let wrapper = simple_closure(
+            7,
+            8,
+            0,
+            SExpr::CallWorker(
+                0,
+                vec![
+                    Atom::Lit(SLit::Int(0)),
+                    Atom::Lit(SLit::Int(1)),
+                    Atom::Lit(SLit::Int(2)),
+                    Atom::Lit(SLit::Int(3)),
+                    Atom::Lit(SLit::Int(4)),
+                    Atom::Lit(SLit::Int(5)),
+                    Atom::Lit(SLit::Int(6)),
+                ],
+            ),
+        );
+        let prog = make_prog(vec![SGlobal {
+            name: "Test.seven_raw".into(),
+            closure: wrapper,
+            worker: Some((worker_closure, vec![true; 7])),
+        }]);
+        let asm = Gen::program(&prog);
+        assert!(asm.contains("jmp .Lloop"), "7-GP-raw-arg self-loop must emit .Lloop:\n{asm}");
+    }
+
+    #[test]
+    fn wave5e4_frame_mask_64_raw_words_no_overflow() {
+        // 64 raw words, 0 pointer words (uses_closure=false, arity=0, nslots=1, nraw=64):
+        // frame_mask must return None rather than executing `1u64 << 64` or emitting raw words as GC roots.
+        let r0 = RAW | 0;
+        let worker = SClosure {
+            arity: 0,
+            captures: Vec::new(),
+            raw_captures: 0,
+            nslots: 1,
+            nraw: 64,
+            raw_args: vec![(0, r0)],
+            raw_free: Vec::new(),
+            ret_raw: false,
+            ret_tuple: None,
+            ret_sum: None,
+            uses_closure: false,
+            single_entry: false,
+            body: SExpr::Case(
+                Box::new(SExpr::App(Atom::Global(1), vec![Atom::Lit(SLit::Int(1))])),
+                UNUSED_SLOT,
+                vec![SAlt::Default(SExpr::Atom(Atom::Lit(SLit::Int(2))))],
+            ),
+        };
+        let wrapper = simple_closure(1, 2, 0, SExpr::CallWorker(0, vec![Atom::Lit(SLit::Int(0))]));
+        let callee = simple_closure(1, 2, 0, SExpr::Atom(Atom::Slot(1)));
+        let prog = make_prog(vec![
+            SGlobal {
+                name: "Test.raw64".into(),
+                closure: wrapper,
+                worker: Some((worker, vec![true])),
+            },
+            SGlobal {
+                name: "Test.callee".into(),
+                closure: callee,
+                worker: None,
+            },
+        ]);
+        let asm = Gen::program(&prog);
+        assert!(
+            !asm.contains("movabsq $-1"),
+            "64-word all-raw frame must not emit all-ones BODY_MAP mask:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn wave5e4_preemption_kept_on_non_tail_call_before_cold_error() {
+        // `spin x = case spin x of _ -> error "boom"` has a non-tail recursive call in the
+        // Case scrutinee; preemption must NOT be elided even though every alt is a cold error.
+        let err_global = simple_closure(1, 2, 0, SExpr::Fail("boom".into()));
+        let spin = simple_closure(
+            1,
+            3,
+            0,
+            SExpr::Case(
+                Box::new(SExpr::App(Atom::Global(1), vec![Atom::Slot(1)])),
+                2,
+                vec![SAlt::Default(SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]))],
+            ),
+        );
+        let prog = make_prog(vec![
+            SGlobal { name: "GHC.Err.error".into(), closure: err_global, worker: None },
+            SGlobal { name: "Test.spin".into(), closure: spin, worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        assert!(
+            asm.contains("cmpb $0, hsc_preempt(%rip)"),
+            "non-tail recursive call before cold error must keep hsc_preempt check:\n{asm}"
+        );
+    }
+
+    #[test]
+    fn wave5e4_fused_read_array_state_slot_aliases_arr_reads_before_zeroing() {
+        // Reproduces the Wave 5E-4 ghc-compiler SIGSEGV: compact_ptr_slots aliases `slots[0]`
+        // (returned State# token) onto `args[0]` (`arr`, dead after read) in a fused
+        // `readWord8Array#` with raw value binder (`val_is_raw == true`, `!skip_state`).
+        // The generated code MUST read `arr` before writing `$0` to the aliased slot.
+        let sink = simple_closure(2, 3, 0, SExpr::Atom(Atom::Slot(1)));
+        let raw_val = RAW | 0;
+        let reader = simple_closure(
+            3, // slot 1 = arr, slot 2 = idx, slot 3 = state
+            4,
+            1,
+            SExpr::Case(
+                Box::new(SExpr::Prim(
+                    "readWord8Array#".into(),
+                    vec![Atom::Slot(1), Atom::Slot(2), Atom::Slot(3)],
+                )),
+                UNUSED_SLOT,
+                vec![SAlt::Con(
+                    "Builtin.(,)".into(),
+                    vec![1, raw_val], // State# output aliases slot 1 (arr)!
+                    SExpr::App(Atom::Global(0), vec![Atom::Slot(1), Atom::Slot(raw_val)]),
+                )],
+            ),
+        );
+        let prog = make_prog(vec![
+            SGlobal { name: "Test.sink".into(), closure: sink, worker: None },
+            SGlobal { name: "Test.readAlias".into(), closure: reader, worker: None },
+        ]);
+        let asm = Gen::program(&prog);
+        let body = asm
+            .split_once(".Lresume")
+            .and_then(|(_, rest)| rest.split_once(".Lba_body"))
+            .map(|(b, _)| b)
+            .unwrap_or_else(|| panic!("expected .Lresume..Lba_body fast path in:\n{asm}"));
+        // After the slow-path checks, the fast path must load the byte (`movzbq`) BEFORE storing `$0` into slot 1.
+        let load_pos = body
+            .find("movzbq ")
+            .unwrap_or_else(|| panic!("expected fused readWord8Array# byte load in:\n{body}"));
+        let zero_pos = body[load_pos..].find("movq $0, ");
+        let early_zero = body[..load_pos].rfind("movq $0, ");
+        // Make sure no `movq $0, <arr_slot>(%rbp)` precedes the byte load.
+        if let Some(ez) = early_zero {
+            let line = body[ez..].lines().next().unwrap_or("");
+            panic!("State# slot zero `{line}` emitted BEFORE readWord8Array# load:\n{body}");
+        }
+        assert!(zero_pos.is_some(), "expected State# slot zero AFTER readWord8Array# load:\n{body}");
+    }
 }
+
 
 
 

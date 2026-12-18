@@ -409,6 +409,7 @@ mod tests {
             index: HashMap::default(),
             con_raw: HashMap::default(),
             con_tags: HashMap::default(),
+            con_groups: Vec::new(),
         }
     }
 

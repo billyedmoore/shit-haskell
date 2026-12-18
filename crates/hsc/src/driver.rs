@@ -3979,8 +3979,13 @@ fn numeric_params_iter<'a>(
         }
     }
     let mut out = crate::native::stg::NumericParams::default();
-    for info in env.tycons.values() {
+    let mut tycon_entries: Vec<(&String, &crate::tc::env::TyConInfo)> = env.tycons.iter().collect();
+    tycon_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (_, info) in tycon_entries {
         let total = info.cons.len() as u32;
+        if total >= 2 {
+            out.con_groups.push(info.cons.clone());
+        }
         for (i, cname) in info.cons.iter().enumerate() {
             let tag = ((i + 1).min(7)) as u8;
             out.con_tags.insert(cname.clone(), (tag, total));
