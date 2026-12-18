@@ -14,7 +14,7 @@ use super::prims::{
 };
 use super::Machine;
 use crate::interp::bigint::{
-    bitwise, limb64, limb64_count, shift_left, shift_right, test_bit, BigInt,
+    bitwise, limb64, limb64_count, shift_left, shift_right, BigInt,
 };
 
 /// Pre-classified hot `Integer` primitives dispatched directly from `hsc_prim`.
@@ -1320,6 +1320,9 @@ fn op_quotrem(m: &mut Machine, is_divmod: bool) -> Option<Word> {
         }
         (IntView::Big { neg: an, bp: abp, len: alen }, IntView::Big { neg: bn, bp: bbp, len: blen }) => {
             let (a_limbs, b_limbs) = unsafe { (limbs_of(abp, alen), limbs_of(bbp, blen)) };
+            if alen <= 2 && blen <= 2 {
+                return Some(quotrem_u128(m, an, mag_u128(a_limbs), bn, mag_u128(b_limbs), is_divmod));
+            }
             if blen >= 2 && alen + 1 <= 512 && cmp_mag64(a_limbs, b_limbs) != Ordering::Less {
                 let mut un = [std::mem::MaybeUninit::<u64>::uninit(); 512];
                 let mut vn = [std::mem::MaybeUninit::<u64>::uninit(); 512];
@@ -1453,6 +1456,31 @@ fn finish_quotrem(
         (m.args[0], rv)
     };
     m.args[0] = qv;
+    m.args[1] = rv;
+    m.reserve(3);
+    super::prims_num::con_pair(m, m.args[0], m.args[1])
+}
+
+/// `quotRem` / `divMod` of sign-magnitude values with non-zero 128-bit divisor: returns
+/// `((q_neg, q_mag), (r_neg, r_mag))` with the same sign rules as `finish_quotrem`.
+#[inline]
+fn quotrem_u128_parts(an: bool, am: u128, bn: bool, bm: u128, is_divmod: bool) -> ((bool, u128), (bool, u128)) {
+    let q_neg = an != bn;
+    let (q, r) = (am / bm, am % bm);
+    if is_divmod && r != 0 && q_neg {
+        // |q| < 2^128 / 2^63 here (|b| >= 2^63 for a big divisor), so `q + 1` cannot overflow.
+        ((true, q + 1), (bn, bm - r))
+    } else {
+        ((q_neg, q), (an, r))
+    }
+}
+
+/// `quotRem` / `divMod` of two `Integer`s of at most two limbs each, as a `Builtin.(,)` pair.
+fn quotrem_u128(m: &mut Machine, an: bool, am: u128, bn: bool, bm: u128, is_divmod: bool) -> Word {
+    let ((qn, qm), (rn, rm)) = quotrem_u128_parts(an, am, bn, bm, is_divmod);
+    let qv = encode_u128(m, qn, qm);
+    m.args[0] = qv;
+    let rv = encode_u128(m, rn, rm);
     m.args[1] = rv;
     m.reserve(3);
     super::prims_num::con_pair(m, m.args[0], m.args[1])
@@ -1602,6 +1630,21 @@ fn op_shift_l(m: &mut Machine) -> Option<Word> {
                 return Some(is_value(m, r));
             }
         }
+        // The result fits in 128 bits: no BigInt.
+        let (neg, mag) = small_sign_mag(x);
+        let mag = mag as u128;
+        if n < mag.leading_zeros() as usize {
+            return Some(encode_u128(m, neg, mag << n));
+        }
+    }
+    if let IntView::Big { neg, bp, len } = a {
+        if len <= 2 {
+            // SAFETY: `bp` is forced with `len` limbs; read before any allocation.
+            let mag = mag_u128(unsafe { limbs_of(bp, len) });
+            if n < mag.leading_zeros() as usize {
+                return Some(encode_u128(m, neg, mag << n));
+            }
+        }
     }
     let ba = view_to_bigint(a);
     Some(integer_value(m, shift_left(&ba, n)))
@@ -1620,6 +1663,14 @@ fn op_shift_r(m: &mut Machine) -> Option<Word> {
         };
         return Some(is_value(m, r));
     }
+    if let IntView::Big { neg, bp, len } = a {
+        if len <= 2 {
+            // SAFETY: `bp` is forced with `len` limbs; read before any allocation.
+            let mag = mag_u128(unsafe { limbs_of(bp, len) });
+            let (rn, rm) = shift_right_u128(neg, mag, n);
+            return Some(encode_u128(m, rn, rm));
+        }
+    }
     let ba = view_to_bigint(a);
     Some(integer_value(m, shift_right(&ba, n)))
 }
@@ -1629,12 +1680,58 @@ fn op_test_bit(m: &mut Machine) -> Option<Word> {
     let _ = force_integer_arg(m, 0)?;
     let n = int_of_arg(m, 1)?.max(0) as usize;
     let a = view_forced(m, m.args[0]);
-    if let IntView::Small(x) = a {
-        let b = if n >= 63 { x < 0 } else { ((x >> (n as u32)) & 1) != 0 };
-        return Some(bool_value(b));
+    Some(bool_value(match a {
+        IntView::Small(x) => {
+            if n >= 63 { x < 0 } else { ((x >> (n as u32)) & 1) != 0 }
+        }
+        // SAFETY: `bp` is forced with `len` limbs and nothing allocates here.
+        IntView::Big { neg, bp, len } => test_bit_mag64(neg, unsafe { limbs_of(bp, len) }, n),
+    }))
+}
+
+/// The magnitude of at most two 64-bit limbs.
+#[inline(always)]
+fn mag_u128(limbs: &[u64]) -> u128 {
+    debug_assert!(limbs.len() <= 2);
+    let lo = limbs.first().copied().unwrap_or(0) as u128;
+    let hi = limbs.get(1).copied().unwrap_or(0) as u128;
+    lo | (hi << 64)
+}
+
+/// `value >> n` rounding toward negative infinity (as `bigint::shift_right`), for a sign and a
+/// non-zero 128-bit magnitude: returns the result's sign and magnitude.
+#[inline]
+fn shift_right_u128(neg: bool, mag: u128, n: usize) -> (bool, u128) {
+    let bits = 128 - mag.leading_zeros() as usize;
+    if n >= bits {
+        return if neg { (true, 1) } else { (false, 0) };
     }
-    let ba = view_to_bigint(a);
-    Some(bool_value(test_bit(&ba, n)))
+    let q = mag >> n;
+    let low = n > 0 && mag & ((1u128 << n) - 1) != 0;
+    (neg, if neg && low { q + 1 } else { q })
+}
+
+/// Bit `n` of the two's-complement form of a sign-magnitude value (as `bigint::test_bit`).
+#[inline]
+fn test_bit_mag64(neg: bool, limbs: &[u64], n: usize) -> bool {
+    let i = n / 64;
+    if i >= limbs.len() {
+        return neg;
+    }
+    let sh = n % 64;
+    let b = (limbs[i] >> sh) & 1 != 0;
+    if !neg {
+        return b;
+    }
+    let low = limbs[..i].iter().any(|&l| l != 0) || (sh > 0 && limbs[i] & ((1u64 << sh) - 1) != 0);
+    if low { !b } else { b }
+}
+
+/// The nearest `f64` (ties to even, as `BigInt::to_f64`) of an `Integer` of at most two limbs.
+#[inline(always)]
+fn small_big_to_f64(neg: bool, limbs: &[u64]) -> f64 {
+    let f = mag_u128(limbs) as f64;
+    if neg { -f } else { f }
 }
 
 #[inline]
@@ -1676,6 +1773,8 @@ fn op_to_double(m: &mut Machine) -> Option<Word> {
     let v = force_integer_arg(m, 0)?;
     let x = match view_forced(m, v) {
         IntView::Small(n) => n as f64,
+        // SAFETY: `bp` is forced with `len` limbs and nothing allocates here.
+        IntView::Big { neg, bp, len } if len <= 2 => small_big_to_f64(neg, unsafe { limbs_of(bp, len) }),
         other => view_to_bigint(other).to_f64(),
     };
     Some(super::prims_num::double_value(m, x))
@@ -1749,6 +1848,10 @@ fn op_encode_double(m: &mut Machine) -> Option<Word> {
     let e = int_of_arg(m, 1)?;
     let x = match view_forced(m, m.args[0]) {
         IntView::Small(n) => crate::interp::bigint::ldexp(n as f64, e),
+        // SAFETY: `bp` is forced with `len` limbs and nothing allocates here.
+        IntView::Big { neg, bp, len } if len <= 2 => {
+            crate::interp::bigint::ldexp(small_big_to_f64(neg, unsafe { limbs_of(bp, len) }), e)
+        }
         other => crate::interp::bigint::ldexp(view_to_bigint(other).to_f64(), e),
     };
     Some(super::prims_num::double_value(m, x))
@@ -1824,6 +1927,77 @@ mod tests {
 
     fn from_bigint(b: &BigInt) -> Vec<u64> {
         (0..limb64_count(b)).map(|i| limb64(b, i)).collect()
+    }
+
+    /// Sign/magnitude pairs of up to two limbs, including rounding-boundary values for `f64`.
+    fn two_limb_cases() -> Vec<(bool, Vec<u64>)> {
+        let mags: &[&[u64]] = &[
+            &[1u64 << 63],
+            &[(1u64 << 63) + 1],
+            &[u64::MAX],
+            &[0, 1],
+            &[1, 1],
+            &[u64::MAX, u64::MAX],
+            &[0, 1u64 << 63],
+            &[0x8000_0000_0000_0400, 0], // 2^63 + 2^10: an exact tie at 53 bits
+            &[0x8000_0000_0000_0401, 0],
+            &[0x8000_0000_0000_0c00, 0], // tie, odd kept mantissa: rounds up
+            &[0, 0x0020_0000_0000_0001], // 2^117 + 2^64: sticky bits only in the low limb
+            &[1, 0x0020_0000_0000_0000],
+            &[0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321],
+        ];
+        let mut v = Vec::new();
+        for m in mags {
+            let mut limbs = m.to_vec();
+            while limbs.last() == Some(&0) {
+                limbs.pop();
+            }
+            v.push((false, limbs.clone()));
+            v.push((true, limbs));
+        }
+        v
+    }
+
+    #[test]
+    fn two_limb_bit_ops_match_bigint() {
+        for (neg, limbs) in two_limb_cases() {
+            let b = BigInt::from_u64_limbs(neg, &limbs);
+            let mag = mag_u128(&limbs);
+            for n in [0usize, 1, 2, 5, 10, 31, 32, 62, 63, 64, 65, 100, 116, 117, 118, 127, 128, 129, 200] {
+                assert_eq!(
+                    test_bit_mag64(neg, &limbs, n),
+                    crate::interp::bigint::test_bit(&b, n),
+                    "testBit {neg} {limbs:x?} {n}"
+                );
+                let (rn, rm) = shift_right_u128(neg, mag, n);
+                let expect = shift_right(&b, n);
+                assert_eq!(
+                    BigInt::from_u64_limbs(rn, &[rm as u64, (rm >> 64) as u64]).cmp_value(&expect),
+                    Ordering::Equal,
+                    "shiftR {neg} {limbs:x?} {n}"
+                );
+            }
+            assert_eq!(small_big_to_f64(neg, &limbs).to_bits(), b.to_f64().to_bits(), "toDouble {neg} {limbs:x?}");
+        }
+    }
+
+    #[test]
+    fn two_limb_quotrem_matches_bigint() {
+        let cases = two_limb_cases();
+        for (an, al) in &cases {
+            let a = BigInt::from_u64_limbs(*an, al);
+            for (bn, bl) in &cases {
+                let b = BigInt::from_u64_limbs(*bn, bl);
+                for is_divmod in [false, true] {
+                    let ((qn, qm), (rn, rm)) = quotrem_u128_parts(*an, mag_u128(al), *bn, mag_u128(bl), is_divmod);
+                    let (eq, er) = if is_divmod { a.div_mod(&b) } else { a.quot_rem(&b) };
+                    let q = BigInt::from_u64_limbs(qn, &[qm as u64, (qm >> 64) as u64]);
+                    let r = BigInt::from_u64_limbs(rn, &[rm as u64, (rm >> 64) as u64]);
+                    assert_eq!(q.cmp_value(&eq), Ordering::Equal, "q {an} {al:x?} / {bn} {bl:x?} divmod={is_divmod}");
+                    assert_eq!(r.cmp_value(&er), Ordering::Equal, "r {an} {al:x?} / {bn} {bl:x?} divmod={is_divmod}");
+                }
+            }
+        }
     }
 
     #[test]
