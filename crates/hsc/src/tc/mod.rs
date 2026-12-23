@@ -14,6 +14,7 @@ pub mod env;
 pub mod families;
 pub mod expr;
 pub mod kinds;
+pub mod patcheck;
 pub mod solve;
 pub mod types;
 
@@ -200,6 +201,10 @@ pub struct Checker {
     /// True during speculative checks (rewrite rules, superclass probes) whose failures are
     /// discarded rather than recorded in `self.errors`.
     pub(super) speculative: bool,
+    /// Active warning flags for the module being checked.
+    pub(crate) warning_options: crate::diagnostic::WarningOptions,
+    /// Suppresses pattern exhaustiveness/redundancy warnings (e.g. library modules, derived code).
+    pub(crate) suppress_pat_warnings: bool,
 }
 
 /// The module name of built-in syntax.
@@ -286,6 +291,8 @@ impl Checker {
             poisoned_vars: std::collections::HashSet::new(),
             bad_sig_names: std::collections::HashSet::new(),
             speculative: false,
+            warning_options: crate::diagnostic::WarningOptions::default(),
+            suppress_pat_warnings: false,
         };
         c.install_builtins();
         c

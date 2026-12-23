@@ -1,0 +1,3 @@
+error: [-Wincomplete-patterns]
+Pattern match(es) are non-exhaustive
+In an equation for ‘pick’: Patterns of type ‘Color’ not matched: Blue

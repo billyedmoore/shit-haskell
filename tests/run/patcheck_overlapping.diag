@@ -1,0 +1,5 @@
+warning: [-Woverlapping-patterns]
+Pattern match is redundant
+In an equation for ‘overlapFun’
+In a case alternative
+In an equation for ‘overlapLit’

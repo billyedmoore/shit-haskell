@@ -2010,7 +2010,12 @@ impl Checker {
         // GADT refinements made inside the declaration end with it.
         let refinements = self.metas.skol_binds.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_suppress = self.suppress_pat_warnings;
+        if super::derive::is_derived(id) {
+            self.suppress_pat_warnings = true;
+        }
         let r = self.with_application_scope(|tc| tc.instance_body_body(id));
+        self.suppress_pat_warnings = saved_suppress;
         self.metas.skol_binds = refinements;
         self.skol_kinds = saved_skol_kinds;
         r

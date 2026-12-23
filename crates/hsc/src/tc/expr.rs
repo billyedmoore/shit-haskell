@@ -59,6 +59,13 @@ impl Checker {
                 let (cs, ts) = self.infer(scrut)?;
                 let s = self.fresh_name("scrut");
                 let rows = self.alt_rows(alts, &ts, ty)?;
+                if !super::patcheck::is_synthetic_case_scrut(scrut) {
+                    self.check_case_exhaustiveness(alts, &ts, *loc, super::patcheck::CaseContext::Case);
+                } else if super::patcheck::is_do_or_comp_scrut(scrut) {
+                    if let Some(first) = alts.first() {
+                        self.check_nested_lazy_pats(&first.pat, &ts);
+                    }
+                }
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let matched = compile_rows(
                     std::slice::from_ref(&s),
@@ -76,6 +83,7 @@ impl Checker {
                 let (a, r) = zt.as_fun().map(|(a, r)| (a.clone(), r.clone())).expect("a function type");
                 let x = self.fresh_name("lc");
                 let rows = self.alt_rows(alts, &a, &r)?;
+                self.check_case_exhaustiveness(alts, &a, *loc, super::patcheck::CaseContext::LamCase);
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let matched = compile_rows(
                     std::slice::from_ref(&x),
@@ -313,6 +321,7 @@ impl Checker {
                 compile_body(&other, Core::Fail("guard".into()), &mut fresh)
             }
         };
+        self.check_uni_patterns(pats, &arg_tys, loc, super::patcheck::UniContext::Lambda);
         let scruts: Vec<String> = pats.iter().map(|_| self.fresh_name("arg")).collect();
         let rows = vec![Row {
             pats: cpats,
@@ -776,6 +785,7 @@ impl Checker {
                 self.loc = *loc;
                 let r = self.meta();
                 let cgs = self.guard_alts(alts, &r)?;
+                self.check_multi_if(alts, *loc);
                 let body = CBody::Guards(cgs);
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let core = compile_body(&body, Core::Fail("Non-exhaustive guards in multi-way if".into()), &mut fresh);
@@ -787,6 +797,13 @@ impl Checker {
                 let r = self.meta();
                 let s = self.fresh_name("scrut");
                 let rows = self.alt_rows(alts, &ts, &r)?;
+                if !super::patcheck::is_synthetic_case_scrut(scrut) {
+                    self.check_case_exhaustiveness(alts, &ts, *loc, super::patcheck::CaseContext::Case);
+                } else if super::patcheck::is_do_or_comp_scrut(scrut) {
+                    if let Some(first) = alts.first() {
+                        self.check_nested_lazy_pats(&first.pat, &ts);
+                    }
+                }
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let matched = compile_rows(
                     std::slice::from_ref(&s),
@@ -802,6 +819,7 @@ impl Checker {
                 let r = self.meta();
                 let x = self.fresh_name("lc");
                 let rows = self.alt_rows(alts, &a, &r)?;
+                self.check_case_exhaustiveness(alts, &a, *loc, super::patcheck::CaseContext::LamCase);
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let matched = compile_rows(
                     std::slice::from_ref(&x),
@@ -958,8 +976,7 @@ impl Checker {
             }
             Expr::RecUpd(e, fields, loc) => {
                 self.loc = *loc;
-                let desugared = self.desugar_rec_upd(e, fields, *loc)?;
-                self.infer(&desugared)
+                self.infer_rec_upd(e, fields, *loc)
             }
             Expr::Sig(e, t, loc) => {
                 self.loc = *loc;
@@ -2004,7 +2021,7 @@ impl Checker {
                 let lam = if self.irrefutable(pat) {
                     lam1(pat.clone(), r, *loc)
                 } else {
-                    let x = self.fresh_name("dox");
+                    let x = self.fresh_name("$dox");
                     let msg = format!("Pattern match failure in `do' block at {}:{}", loc.line, loc.col);
                     let fail_call = app(prelude("fail", *loc), Expr::Lit(Lit::Str(msg), *loc));
                     let case = Expr::Case(
@@ -2136,7 +2153,7 @@ impl Checker {
             }
             Stmt::Bind { pat, expr, loc: l } => {
                 // A fresh name for each (a comprehension in another's qualifiers has its own).
-                let x = self.fresh_name("lcx");
+                let x = self.fresh_name("$lcx");
                 let acc = self.fresh_name("lcacc");
                 let tail = self.comp_fold(body, more, cons, var(&acc, *l), loc);
                 let case = Expr::Case(
@@ -2153,7 +2170,7 @@ impl Checker {
         }
     }
 
-    fn desugar_rec_upd(&mut self, e: &Expr, fields: &[(QName, Option<Expr>)], loc: Loc) -> TR<Expr> {
+    fn infer_rec_upd(&mut self, e: &Expr, fields: &[(QName, Option<Expr>)], loc: Loc) -> TR<(Core, Ty)> {
         // Constructors that have every updated field.
         let mut cons: Option<Vec<String>> = None;
         for (f, _) in fields {
@@ -2205,7 +2222,20 @@ impl Checker {
                 loc,
             });
         }
-        Ok(Expr::Case(Box::new(e.clone()), alts, loc))
+        self.loc = loc;
+        let (cs, ts) = self.infer(e)?;
+        let r = self.meta();
+        let s = self.fresh_name("scrut");
+        let rows = self.alt_rows(&alts, &ts, &r)?;
+        self.check_rec_upd(&ts, &cons, loc);
+        let mut fresh = |b: &str| self.fresh_name(b);
+        let matched = compile_rows(
+            std::slice::from_ref(&s),
+            &rows,
+            Core::Fail("Non-exhaustive patterns in record update".into()),
+            &mut fresh,
+        );
+        Ok((self.bind_scrutinee(&ts, s, cs, matched), r))
     }
 
     fn infer_rec_con(&mut self, con: &QName, fields: &[(QName, Option<Expr>)], loc: Loc) -> TR<(Core, Ty)> {
@@ -2317,7 +2347,13 @@ impl Checker {
                     // ghcPass @p of ..`): checked as a `\case`-like lambda over its clauses.
                     let arity = clauses.first()?.pats.len();
                     if arity > 0 && clauses.iter().all(|c| c.pats.len() == arity) && self.clauses_not_closed(name, clauses) {
-                        return Some(Deferred::Var(name.clone(), clauses_lambda(clauses, *loc), Ty::Con(String::new())));
+                        return Some(Deferred::Fun {
+                            name: name.clone(),
+                            expr: clauses_lambda(clauses, *loc),
+                            clauses: clauses.clone(),
+                            ty: Ty::Con(String::new()),
+                            loc: *loc,
+                        });
                     }
                     None
                 }
@@ -2340,6 +2376,7 @@ impl Checker {
         let defined = |x: &Deferred| -> Vec<String> {
             match x {
                 Deferred::Var(n, ..) => vec![n.clone()],
+                Deferred::Fun { name, .. } => vec![name.clone()],
                 Deferred::Pat { vars, .. } => vars.iter().map(|(v, _)| v.clone()).collect(),
             }
         };
@@ -2365,6 +2402,10 @@ impl Checker {
                 Deferred::Var(n, _, t) => {
                     *t = self.meta();
                     self.vars.insert(n.clone(), Scheme::mono(t.clone()));
+                }
+                Deferred::Fun { name, ty, .. } => {
+                    *ty = self.meta();
+                    self.vars.insert(name.clone(), Scheme::mono(ty.clone()));
                 }
                 Deferred::Pat { vars, .. } => {
                     for (v, t) in vars.iter_mut() {
@@ -2429,6 +2470,31 @@ impl Checker {
                     let core = self.check(&e, &t)?;
                     out.push((n, core));
                 }
+                Deferred::Fun { name, expr, clauses, ty, loc } => {
+                    self.loc = loc;
+                    let core = self.check(&expr, &ty)?;
+                    let arity = clauses.first().map_or(0, |c| c.pats.len());
+                    let mut arg_tys = Vec::with_capacity(arity);
+                    let mut cur = self.metas.zonk(&ty);
+                    for _ in 0..arity {
+                        loop {
+                            match cur {
+                                Ty::Forall(_, _, body) | Ty::Qual(_, body) => cur = (*body).clone(),
+                                _ => break,
+                            }
+                        }
+                        if let Some((a, r)) = cur.as_fun() {
+                            arg_tys.push(a.clone());
+                            cur = r.clone();
+                        } else {
+                            break;
+                        }
+                    }
+                    if arg_tys.len() == arity {
+                        self.check_clauses_exhaustiveness(&clauses, &arg_tys, &name);
+                    }
+                    out.push((name, core));
+                }
                 Deferred::Pat { pat, rhs, vars, loc } => {
                     self.loc = loc;
                     // The pattern first, its variables at their types, then the right-hand side
@@ -2440,6 +2506,7 @@ impl Checker {
                         self.unify_at(&bound, vt)?;
                     }
                     let body = self.rhs_body(&rhs, &t)?;
+                    self.check_pat_bind(&pat, &rhs, &t, loc);
                     let s = self.fresh_name("pb");
                     let mut fresh = |b: &str| self.fresh_name(b);
                     let rhs_core = compile_body(&body, Core::Fail("Non-exhaustive guards in pattern binding".into()), &mut fresh);
@@ -2630,7 +2697,7 @@ pub(super) fn rhs_mentions_scoped(r: &Rhs, scoped: &[String]) -> bool {
 /// argument: no tuple).
 fn clauses_lambda(clauses: &[Clause], loc: Loc) -> Expr {
     let n = clauses[0].pats.len();
-    let names: Vec<String> = (0..n).map(|i| format!("dfx%{i}")).collect();
+    let names: Vec<String> = (0..n).map(|i| format!("$dfx%{i}")).collect();
     let scrut = if n == 1 {
         var(&names[0], loc)
     } else {
@@ -2649,8 +2716,10 @@ fn clauses_lambda(clauses: &[Clause], loc: Loc) -> Expr {
 
 /// A binding deferred until its use has given its type (see `infer_local_deferring`).
 pub enum Deferred {
-    /// A variable (or a function, as a lambda) and the type its uses gave it.
+    /// A variable and the type its uses gave it.
     Var(String, Expr, Ty),
+    /// A multi-clause local function checked as a lambda over its clauses.
+    Fun { name: String, expr: Expr, clauses: Vec<Clause>, ty: Ty, loc: Loc },
     /// A pattern binding, with its variables' types.
     Pat { pat: Pat, rhs: Rhs, vars: Vec<(String, Ty)>, loc: Loc },
 }

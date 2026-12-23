@@ -1,0 +1,7 @@
+warning: [-Wincomplete-patterns]
+In an equation for ‘colorCode’: Patterns of type ‘Color’ not matched: Blue
+In a case alternative: Patterns of type ‘Color’ not matched: Green
+In a \case alternative: Patterns of type ‘Color’ not matched: Red
+Just (Just False)
+((_:_:_), True)
+...

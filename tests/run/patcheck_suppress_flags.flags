@@ -1,0 +1,1 @@
+-Wall -Wno-incomplete-patterns -Wno-incomplete-uni-patterns -Wno-overlapping-patterns -Wno-incomplete-record-updates -Wno-unused-top-binds -Werror
