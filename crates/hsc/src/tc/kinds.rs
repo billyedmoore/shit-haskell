@@ -1601,31 +1601,44 @@ impl Checker {
             // Pass 2: check bodies of Data, TypeSyn, Class, and closed TypeFamily declarations in this SCC.
             for mut pd in pending_data {
                 for ctx in &pd.dd.context {
-                    self.expect_constraint(ctx, &mut pd.vars, &mut pd.kvars, &local_cons, pd.dd.loc)?;
+                    if let Err(err) = self.expect_constraint(ctx, &mut pd.vars, &mut pd.kvars, &local_cons, pd.dd.loc) {
+                        self.record_error(err);
+                    }
                 }
-                if pd.has_sig {
+                let res = if pd.has_sig {
                     // For a datatype with a standalone/complete kind signature, constructors see
                     // fresh copies of header parameters if H98; GADT constructors bind their own.
                     let mut h98_vars = pd.vars.clone();
                     for tv in &pd.dd.tyvars {
                         h98_vars.entry(tv.name.clone()).or_insert_with(|| self.kinds.fresh());
                     }
-                    self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons)?;
+                    self.check_data_fields(pd.dd, &mut h98_vars, &mut pd.kvars, &local_cons)
                 } else {
-                    self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons)?;
+                    self.check_data_fields(pd.dd, &mut pd.vars, &mut pd.kvars, &local_cons)
+                };
+                if let Err(err) = res {
+                    self.record_error(err);
                 }
             }
             for mut ps in pending_syns {
-                let kr = self.kind_of(ps.rhs, &mut ps.vars, &mut ps.kvars, &local_cons, ps.loc)?;
-                if !ps.has_sig {
-                    let _ = self.kinds.unify(&kr, &ps.res_k);
+                match self.kind_of(ps.rhs, &mut ps.vars, &mut ps.kvars, &local_cons, ps.loc) {
+                    Ok(kr) => {
+                        if !ps.has_sig {
+                            let _ = self.kinds.unify(&kr, &ps.res_k);
+                        }
+                    }
+                    Err(err) => self.record_error(err),
                 }
             }
             for mut pc in pending_classes {
-                self.check_class_kinds(pc.cd, &mut pc.vars, &mut pc.kvars, &local_cons)?;
+                if let Err(err) = self.check_class_kinds(pc.cd, &mut pc.vars, &mut pc.kvars, &local_cons) {
+                    self.record_error(err);
+                }
             }
             for pf in pending_families {
-                self.check_family_equations(&pf.full, pf.equations, pf.has_sig, &local_cons)?;
+                if let Err(err) = self.check_family_equations(&pf.full, pf.equations, pf.has_sig, &local_cons) {
+                    self.record_error(err);
+                }
             }
 
             // Pass 3: generalise (PolyKinds) or default to `*` (NoPolyKinds) this SCC's inferred kinds.
@@ -1643,10 +1656,13 @@ impl Checker {
 
         // Pass 4: top-level value signatures must have a type kind (`Type` or `TYPE r`).
         for d in decls {
-            if let Decl::Sig { ty, loc, .. } = d {
+            if let Decl::Sig { names, ty, loc } = d {
                 let mut vars: TyVars = HashMap::new();
                 let mut kvars: TyVars = HashMap::new();
-                self.expect_type(ty, &mut vars, &mut kvars, &local_cons, *loc)?;
+                if let Err(err) = self.expect_type(ty, &mut vars, &mut kvars, &local_cons, *loc) {
+                    self.record_error(err);
+                    self.bad_sig_names.extend(names.iter().cloned());
+                }
             }
         }
         Ok(())

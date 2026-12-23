@@ -46,9 +46,20 @@ impl Checker {
             }
         };
 
+        let recover = top && !self.speculative;
+
         // Signatures, by occurrence name.
         let mut sigs: HashMap<String, Scheme> = HashMap::new();
         let mut sig_types: HashMap<String, crate::syntax::ast::Type> = HashMap::new();
+        let mut bad_sigs: HashSet<String> = HashSet::new();
+        if recover && !self.bad_sig_names.is_empty() {
+            for n in self.bad_sig_names.iter().cloned().collect::<Vec<_>>() {
+                let key = key_of(&n);
+                self.vars.insert(key.clone(), Scheme::error());
+                self.poisoned_vars.insert(key);
+                bad_sigs.insert(n);
+            }
+        }
         for d in decls {
             if let Decl::Sig { names, ty, .. } = d {
                 for n in names {
@@ -58,8 +69,27 @@ impl Checker {
         }
         for d in decls {
             if let Decl::Sig { names, ty, loc } = d {
+                if recover && names.iter().all(|n| bad_sigs.contains(n)) {
+                    continue;
+                }
                 self.loc = *loc;
-                let scheme = self.sig_scheme(ty, &[])?;
+                let scheme = if recover {
+                    match self.with_recovery_scope(|tc| tc.sig_scheme(ty, &[])) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.record_error(err);
+                            for n in names {
+                                let key = key_of(n);
+                                self.vars.insert(key.clone(), Scheme::error());
+                                self.poisoned_vars.insert(key);
+                                bad_sigs.insert(n.clone());
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    self.sig_scheme(ty, &[])?
+                };
                 let mut kvs = Vec::new();
                 kind_vars_of(ty, false, &mut kvs);
                 // A local binding with a closed signature (one not mentioning an enclosing scoped
@@ -68,6 +98,9 @@ impl Checker {
                     self.closed_locals.extend(names.iter().cloned());
                 }
                 for n in names {
+                    if bad_sigs.contains(n) {
+                        continue;
+                    }
                     self.sig_kind_vars.insert(if top { format!("{module}.{n}") } else { n.clone() }, kvs.clone());
                     sigs.insert(n.clone(), scheme.clone());
                 }
@@ -77,13 +110,18 @@ impl Checker {
         let mut items: Vec<Item> = Vec::new();
         for d in decls {
             match d {
-                Decl::Fun { name, clauses, loc } => items.push(Item {
-                    keys: vec![key_of(name)],
-                    occ: name.clone(),
-                    kind: Kind::Fun(clauses),
-                    loc: *loc,
-                    signed: sigs.contains_key(name),
-                }),
+                Decl::Fun { name, clauses, loc } => {
+                    if recover && bad_sigs.contains(name) {
+                        continue;
+                    }
+                    items.push(Item {
+                        keys: vec![key_of(name)],
+                        occ: name.clone(),
+                        kind: Kind::Fun(clauses),
+                        loc: *loc,
+                        signed: sigs.contains_key(name),
+                    });
+                }
                 Decl::PatBind { pat, rhs, loc } => {
                     // A variable of the pattern with a monomorphic signature (`w :: Word; !w = e`)
                     // gets its type there.
@@ -157,18 +195,48 @@ impl Checker {
                 self.overloaded_strings = false;
                 self.overloaded_lists = false;
             }
-            let res = self.infer_scc(&group);
+            let res = if recover {
+                self.with_recovery_scope(|tc| tc.infer_scc(&group))
+            } else {
+                self.infer_scc(&group)
+            };
             if synthetic_th {
                 self.overloaded_strings = saved.0;
                 self.overloaded_lists = saved.1;
             }
-            out.extend(res?);
+            match res {
+                Ok(binds) => out.extend(binds),
+                Err(err) if recover => {
+                    self.record_error(err);
+                    // Poison every binder in the failed unsigned group with `forall a. a` so
+                    // downstream bindings using them do not suffer cascading type errors.
+                    for it in &group {
+                        for k in &it.keys {
+                            self.vars.insert(k.clone(), Scheme::error());
+                            self.poisoned_vars.insert(k.clone());
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
         }
         for it in &items {
             if let (true, Kind::Fun(clauses)) = (it.signed, &it.kind) {
                 let scheme = sigs[&it.occ].clone();
                 let scoped_binders = explicit_binders(&sig_types[&it.occ]);
-                out.extend(self.check_signed(&it.keys[0], clauses, &scheme, it.loc, scoped_binders)?);
+                let res = if recover {
+                    self.with_recovery_scope(|tc| tc.check_signed(&it.keys[0], clauses, &scheme, it.loc, scoped_binders))
+                } else {
+                    self.check_signed(&it.keys[0], clauses, &scheme, it.loc, scoped_binders)
+                };
+                match res {
+                    Ok(binds) => out.extend(binds),
+                    Err(err) if recover => {
+                        // Declared Scheme already remains in `self.vars`; just record the error.
+                        self.record_error(err);
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         Ok(out)
@@ -277,8 +345,18 @@ impl Checker {
         let (mut ev_binds, residual) = solved?;
         // Implications still waiting for the types of this group's own variables give their
         // heads back as ordinary constraints, to be generalised (or defaulted) as before.
-        let (released, residual) = self.release_waiting(residual, Some(outer_level));
+        let (released, mut residual) = self.release_waiting(residual, Some(outer_level));
         ev_binds.extend(released);
+        if !self.metas.poisoned_metas.is_empty() {
+            residual.retain(|w| {
+                if self.pred_mentions_poisoned_meta(&w.pred) {
+                    ev_binds.push((w.ev.clone(), Core::Fail("poisoned".into())));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
 
         // (With NoMonomorphismRestriction a variable binding is generalised too.)
         let restricted = not_closed
@@ -435,7 +513,10 @@ impl Checker {
             names.push(name);
         }
         let debug_groups = std::env::var_os("HSC_DEBUG_GROUPS").is_some();
+        let group_poisoned = !self.metas.poisoned_metas.is_empty()
+            && qmetas.iter().any(|m| self.metas.poisoned_metas.contains(m));
         for (k, t) in &mono {
+            let is_poisoned = group_poisoned || self.metas.has_poisoned_meta(t);
             let ty = gen(t, &self.metas);
             if debug_groups {
                 eprintln!("group {:?}: {k} :: {} (quantified {})", mono.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), self.show(&self.metas.zonk(t)), qmetas.len());
@@ -457,6 +538,9 @@ impl Checker {
                     ty,
                 },
             );
+            if is_poisoned {
+                self.poisoned_vars.insert(k.clone());
+            }
         }
 
         let mut ev_binds = ev_binds;
@@ -631,16 +715,20 @@ impl Checker {
             ev_binds.extend(more);
             residual = rest;
         }
+        let mut skolem_errs = Vec::new();
         for w in residual {
             let p = self.metas_zonk_pred(&w.pred);
             if p.class == "GHC.Types.Coercible" {
                 ev_binds.push((w.ev, Core::Con("Builtin.()".into(), vec![])));
                 continue;
             }
+            if self.pred_mentions_poisoned_meta(&p) {
+                ev_binds.push((w.ev, Core::Fail("poisoned".into())));
+                continue;
+            }
             let mentions_skolem = p.args.iter().any(|a| mentions(a, &skolems));
             if mentions_skolem {
-                self.givens.truncate(givens_len);
-                return Err(super::TcError {
+                skolem_errs.push(super::TcError {
                     loc: w.loc,
                     msg: format!(
                         "Could not deduce ‘{}’ {}\nfrom the context of the type signature for ‘{}’",
@@ -649,10 +737,19 @@ impl Checker {
                         super::types::unqualify(key)
                     ),
                 });
+                continue;
             }
             self.wanted.push(w);
         }
         self.givens.truncate(givens_len);
+        if !skolem_errs.is_empty() {
+            let mut it = skolem_errs.into_iter();
+            let first = it.next().unwrap();
+            for e in it {
+                self.record_error(e);
+            }
+            return Err(first);
+        }
 
         let inner = wrap_let(ev_binds, body);
         let core = dparams.into_iter().rev().fold(inner, |acc, d| Core::Lam(d, Box::new(acc)));

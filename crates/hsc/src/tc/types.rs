@@ -133,6 +133,18 @@ impl Scheme {
             ty,
         }
     }
+
+    /// Polymorphic error scheme (`forall a. a`) assigned to failed unsigned bindings so
+    /// downstream uses do not trigger cascading secondary type errors.
+    pub fn error() -> Scheme {
+        Scheme {
+            nvars: 1,
+            names: vec!["a".into()],
+            visible: Vec::new(),
+            preds: Vec::new(),
+            ty: Ty::Gen(0),
+        }
+    }
 }
 
 /// Substitutes `Gen(i)` by `args[i]` throughout a type.
@@ -228,6 +240,9 @@ pub struct Metas {
     pub bound_names: HashMap<u32, String>,
     /// The global names of the type families in scope (see `unify_refine`).
     pub families: std::collections::HashSet<String>,
+    /// Unification variables originating from instantiating a failed (poisoned) binding's error
+    /// scheme; used to suppress cascading ambiguity errors on downstream constraints.
+    pub poisoned_metas: HashSet<u32>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -498,6 +513,9 @@ impl Metas {
             return Err(UnifyError::Occurs(i, t.clone()));
         }
         let level = self.levels[i as usize];
+        if !self.poisoned_metas.is_empty() && self.poisoned_metas.contains(&i) {
+            self.poisoned_metas.extend(metas.iter().copied());
+        }
         for m in metas {
             if self.levels[m as usize] > level {
                 self.levels[m as usize] = level;
@@ -511,6 +529,22 @@ impl Metas {
         }
         self.subst[i as usize] = Some(t.clone());
         Ok(())
+    }
+
+    /// Whether `t` mentions any unsolved unification variable originating from a failed binding.
+    pub fn has_poisoned_meta(&self, t: &Ty) -> bool {
+        if self.poisoned_metas.is_empty() {
+            return false;
+        }
+        match self.prune(t) {
+            Ty::Meta(m) => self.poisoned_metas.contains(&m),
+            Ty::App(f, a) => self.has_poisoned_meta(&f) || self.has_poisoned_meta(&a),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                self.has_poisoned_meta(&b)
+                    || ps.iter().any(|p| p.args.iter().any(|a| self.has_poisoned_meta(a)))
+            }
+            _ => false,
+        }
     }
 
     /// Instantiates a scheme's quantified variables with fresh metas at `level`.

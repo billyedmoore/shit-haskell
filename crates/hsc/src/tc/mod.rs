@@ -24,11 +24,23 @@ use crate::syntax::ast::Loc;
 use env::{ClassInfo, DataCon, Env, TyConInfo};
 use types::{Metas, Pred, Scheme, Ty, LIST};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TcError {
     pub loc: Loc,
     pub msg: String,
 }
+
+#[derive(Debug, Clone)]
+pub struct TcErrors(pub Vec<TcError>);
+
+impl From<TcError> for TcErrors {
+    fn from(err: TcError) -> Self {
+        Self(vec![err])
+    }
+}
+
+/// Cap on accumulated typechecker errors per module to avoid runaway cascades.
+pub const MAX_ERRORS: usize = 50;
 
 pub type TR<T> = Result<T, TcError>;
 
@@ -179,6 +191,15 @@ pub struct Checker {
     pub skol_kinds: HashMap<u32, String>,
     /// PolyKinds is on in the module being checked: unsolved declaration kind metas are generalised.
     pub poly_kinds: bool,
+    /// Accumulated typechecker errors for multi-error reporting.
+    pub errors: Vec<TcError>,
+    /// Qualified variable names whose bindings failed and were given the polymorphic error scheme.
+    pub(super) poisoned_vars: std::collections::HashSet<String>,
+    /// Top-level occurrence names whose type signatures failed kind checking.
+    pub(super) bad_sig_names: std::collections::HashSet<String>,
+    /// True during speculative checks (rewrite rules, superclass probes) whose failures are
+    /// discarded rather than recorded in `self.errors`.
+    pub(super) speculative: bool,
 }
 
 /// The module name of built-in syntax.
@@ -261,9 +282,103 @@ impl Checker {
             given_wait: None,
             skol_kinds: HashMap::new(),
             poly_kinds: true,
+            errors: Vec::new(),
+            poisoned_vars: std::collections::HashSet::new(),
+            bad_sig_names: std::collections::HashSet::new(),
+            speculative: false,
         };
         c.install_builtins();
         c
+    }
+
+    /// Records a typechecker error, deduplicating identical `(loc, msg)` pairs and capping
+    /// accumulated errors at `MAX_ERRORS`. Ignored during speculative checks.
+    pub fn record_error(&mut self, err: TcError) {
+        if self.speculative || self.errors.len() >= MAX_ERRORS {
+            return;
+        }
+        if self.errors.iter().any(|e| e.loc == err.loc && e.msg == err.msg) {
+            return;
+        }
+        self.errors.push(err);
+    }
+
+    /// Takes all accumulated errors, stably ordered by source location (unlocated errors last).
+    pub fn take_errors(&mut self) -> Vec<TcError> {
+        let mut errs = std::mem::take(&mut self.errors);
+        errs.sort_by_key(|e| (e.loc.line == 0, e.loc.line, e.loc.col));
+        errs
+    }
+
+    /// Whether a predicate mentions an unsolved unification variable from a failed binding.
+    pub(super) fn pred_mentions_poisoned_meta(&self, p: &Pred) -> bool {
+        if self.metas.poisoned_metas.is_empty() {
+            return false;
+        }
+        p.args.iter().any(|a| self.metas.has_poisoned_meta(a))
+    }
+
+    /// Runs `f` in speculative mode so any errors encountered are not recorded in `self.errors`.
+    pub(super) fn with_speculative<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.speculative;
+        self.speculative = true;
+        let res = f(self);
+        self.speculative = prev;
+        res
+    }
+
+    /// Runs an independent typechecking unit (binding group, signed binding, instance body,
+    /// method, or declaration) with isolated transient state. On `Ok`, newly floated wanteds,
+    /// callsites, and Typeable kind hints merge back into the outer state. On `Err`, all
+    /// transient state added by the failed unit is rolled back so it cannot leak into subsequent
+    /// units, while `self.errors` is preserved.
+    pub(super) fn with_recovery_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> TR<T>) -> TR<T> {
+        let mut saved_wanted = std::mem::take(&mut self.wanted);
+        let mut saved_callsites = std::mem::take(&mut self.callsites);
+        let mut saved_hints = std::mem::take(&mut self.typeable_kind_hints);
+        let saved_level = self.level;
+        let saved_givens_len = self.givens.len();
+        let saved_scoped_len = self.scoped.len();
+        let saved_pat_bound_len = self.pat_bound.len();
+        let saved_quote_monads_len = self.quote_monads.len();
+        let saved_bound_scope_len = self.bound_scope.len();
+        let saved_given_wait = self.given_wait;
+        let saved_flex_kinds = self.flex_kinds.clone();
+        let saved_skol_apps = self.skol_apps.clone();
+        let saved_skol_binds = self.metas.skol_binds.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_deferred_eqs = self.deferred_eqs.clone();
+        let saved_coercions = self.coercions.clone();
+        let saved_loc = self.loc;
+
+        let res = f(self);
+        if res.is_ok() {
+            saved_wanted.extend(self.wanted.drain(..));
+            self.wanted = saved_wanted;
+            saved_callsites.extend(self.callsites.drain());
+            self.callsites = saved_callsites;
+            saved_hints.extend(self.typeable_kind_hints.drain());
+            self.typeable_kind_hints = saved_hints;
+        } else {
+            self.wanted = saved_wanted;
+            self.callsites = saved_callsites;
+            self.typeable_kind_hints = saved_hints;
+            self.level = saved_level;
+            self.givens.truncate(saved_givens_len);
+            self.scoped.truncate(saved_scoped_len);
+            self.pat_bound.truncate(saved_pat_bound_len);
+            self.quote_monads.truncate(saved_quote_monads_len);
+            self.bound_scope.truncate(saved_bound_scope_len);
+            self.given_wait = saved_given_wait;
+            self.flex_kinds = saved_flex_kinds;
+            self.skol_apps = saved_skol_apps;
+            self.metas.skol_binds = saved_skol_binds;
+            self.skol_kinds = saved_skol_kinds;
+            self.deferred_eqs = saved_deferred_eqs;
+            self.coercions = saved_coercions;
+            self.loc = saved_loc;
+        }
+        res
     }
 
     pub fn fresh_name(&mut self, base: &str) -> String {

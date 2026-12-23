@@ -1191,6 +1191,13 @@ impl Checker {
                 _ => self.metas.fresh(self.level),
             })
             .collect();
+        if !self.poisoned_vars.is_empty() && self.poisoned_vars.contains(name) {
+            for arg in &args {
+                if let Ty::Meta(m) = arg {
+                    self.metas.poisoned_metas.insert(*m);
+                }
+            }
+        }
         for (&index, ty) in scheme.visible.iter().zip(explicit) {
             args[index as usize] = ty.clone();
         }

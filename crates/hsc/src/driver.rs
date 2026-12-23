@@ -2335,7 +2335,9 @@ impl Driver {
                 Some(e) => Some((format!("{}.{}", e.global.module, e.global.name), entry_name, loc.unwrap_or(renamed.loc))),
                 None => {
                     // Report errors in the module itself before a missing entry point.
-                    self.checker.check_module(&renamed).map_err(|e| located(e.loc, &e.msg))?;
+                    self.checker
+                        .check_module(&renamed)
+                        .map_err(|errors| errors.0.iter().map(|e| located(e.loc, &e.msg)).collect::<Vec<_>>().join("\n\n"))?;
                     let problem = if loc.is_some() || self.checker.env.values.contains_key(&format!("{name}.{entry_name}")) {
                         "exported by"
                     } else {
@@ -2347,8 +2349,9 @@ impl Driver {
         } else {
             None
         };
-        let binds = self.checker.check_module_with_main(&renamed, entry.as_ref().map(|(key, name, loc)| (key.as_str(), *name, *loc)))
-            .map_err(|e| located(e.loc, &e.msg))?;
+        let binds = self.checker
+            .check_module_with_main(&renamed, entry.as_ref().map(|(key, name, loc)| (key.as_str(), *name, *loc)))
+            .map_err(|errors| errors.0.iter().map(|e| located(e.loc, &e.msg)).collect::<Vec<_>>().join("\n\n"))?;
         timing::add("typecheck", t);
         if source.is_some() {
             let module_warnings = self.module_warnings(&renamed, &broad_imports, &rename_warnings, &exts, path, source)?;
