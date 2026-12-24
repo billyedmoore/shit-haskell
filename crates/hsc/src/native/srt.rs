@@ -6,10 +6,65 @@
 use crate::fx::FxHashMap as HashMap;
 use std::rc::Rc;
 
-use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SProgram};
+use super::stg::{Atom, SAlt, SBind, SClosure, SExpr, SGlobal, SProgram};
 
 /// A set of global indices, sorted, without repeats.
 pub type Set = Rc<[u32]>;
+
+/// Deduplicated, sorted global indices mentioned anywhere in `gl` (closure or worker).
+pub(crate) fn global_mentions(gl: &SGlobal) -> Vec<u32> {
+    let mut refs = Vec::new();
+    closure_mentions(&gl.closure, &mut refs);
+    if let Some((w, _)) = &gl.worker {
+        closure_mentions(w, &mut refs);
+    }
+    refs.sort_unstable();
+    refs.dedup();
+    refs
+}
+
+/// Core graph reachability for `collectable`, parameterized by per-global arities and
+/// deduplicated mention lists so the fast-path unit cache can compute identical collectability
+/// without materializing `SGlobal`s for cache-hit units.
+pub(crate) fn collectable_from_mentions(
+    n: usize,
+    arities: &[u32],
+    all_refs: &[Vec<u32>],
+    is_static: impl Fn(u32) -> bool,
+    permanent: &[u32],
+) -> Vec<bool> {
+    let mut is_perm = vec![false; n];
+    for &p in permanent {
+        if (p as usize) < n {
+            is_perm[p as usize] = true;
+        }
+    }
+    let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut out = vec![false; n];
+    let mut work = Vec::new();
+    for gi in 0..n {
+        for &r in &all_refs[gi] {
+            if (r as usize) < n {
+                users[r as usize].push(gi as u32);
+            }
+        }
+        let caf = arities[gi] == 0 && !is_static(gi as u32);
+        if caf && !is_perm[gi] {
+            out[gi] = true;
+            work.push(gi as u32);
+        }
+    }
+    while let Some(g) = work.pop() {
+        for &u in &users[g as usize] {
+            let ui = u as usize;
+            if !out[ui] && !is_perm[ui] {
+                out[ui] = true;
+                work.push(u);
+            }
+        }
+    }
+    out
+}
 
 /// The globals whose slots the collector may reset: CAFs (arity-0 globals that are not static
 /// cells, `is_static`) and the functions whose code mentions a collectable global, directly or
@@ -17,37 +72,18 @@ pub type Set = Rc<[u32]>;
 /// never collectable and reaching them needs no table entry.
 pub fn collectable(prog: &SProgram, is_static: impl Fn(u32) -> bool, permanent: &[u32]) -> Vec<bool> {
     let n = prog.globals.len();
-    let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
-    let mut out = vec![false; n];
-    let mut work = Vec::new();
-    for (gi, gl) in prog.globals.iter().enumerate() {
-        let mut refs = Vec::new();
-        closure_mentions(&gl.closure, &mut refs);
-        if let Some((w, _)) = &gl.worker {
-            closure_mentions(w, &mut refs);
-        }
-        refs.sort_unstable();
-        refs.dedup();
-        for r in refs {
-            if (r as usize) < n {
-                users[r as usize].push(gi as u32);
-            }
-        }
-        let caf = gl.closure.arity == 0 && !is_static(gi as u32);
-        if caf && !permanent.contains(&(gi as u32)) {
-            out[gi] = true;
-            work.push(gi as u32);
-        }
-    }
-    while let Some(g) = work.pop() {
-        for &u in &users[g as usize] {
-            if !out[u as usize] && !permanent.contains(&u) {
-                out[u as usize] = true;
-                work.push(u);
-            }
-        }
-    }
-    out
+    let all_refs: Vec<Vec<u32>> = if n >= 512 && crate::pool::max_threads() > 1 {
+        crate::pool::par_map_chunks(&prog.globals, 64, 256, |_, chunk| {
+            chunk.iter().map(global_mentions).collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        prog.globals.iter().map(global_mentions).collect()
+    };
+    let arities: Vec<u32> = prog.globals.iter().map(|gl| gl.closure.arity).collect();
+    collectable_from_mentions(n, &arities, &all_refs, is_static, permanent)
 }
 
 /// Every global a closure mentions, nested closures included.

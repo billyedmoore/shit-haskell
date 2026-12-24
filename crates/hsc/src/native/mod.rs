@@ -6,6 +6,7 @@
 //! Core) to `hsc_native_main`.
 
 pub mod codegen;
+pub mod glue_elf;
 pub mod lift;
 pub mod objcache;
 pub mod srt;
@@ -160,6 +161,36 @@ pub(crate) fn reachable_mask(binds: &[TopBind], roots: &[&str]) -> Vec<bool> {
                 work.push(i);
             }
         }
+    }
+    if n >= 512 && crate::pool::max_threads() > 1 {
+        let adj: Vec<Vec<usize>> = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            let mut names = Vec::new();
+            for b in chunk {
+                names.clear();
+                mentions(&b.body, &mut names);
+                let mut edges = Vec::new();
+                for &name in &names {
+                    if let Some(&j) = index.get(name) {
+                        edges.push(j);
+                    }
+                }
+                out.push(edges);
+            }
+            out
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+        while let Some(i) = work.pop() {
+            for &j in &adj[i] {
+                if !keep[j] {
+                    keep[j] = true;
+                    work.push(j);
+                }
+            }
+        }
+        return keep;
     }
     let mut names = Vec::new();
     while let Some(i) = work.pop() {
