@@ -27,6 +27,28 @@ fn cell_of(v: Value) -> Cell {
     new_cell(Thunk::Done(v))
 }
 
+/// Pointer equality on two interpreter cells without forcing thunks.
+/// Values are frequently copied into fresh `Cell`s (e.g., on `case` binders), so two cells can
+/// hold the same underlying `Con`, `Fun`, `Ref` (`MutVar#`), `Vec` (`MutableArray#`), `Bytes`
+/// (`MutableByteArray#`), `MVar`, or `Addr`.
+pub(super) fn cells_ptr_eq(x: &Cell, y: &Cell) -> bool {
+    Rc::ptr_eq(x, y)
+        || match (&*x.borrow(), &*y.borrow()) {
+            (Thunk::Done(Value::Con(a)), Thunk::Done(Value::Con(b))) => {
+                Rc::ptr_eq(a, b) || (a.args.is_empty() && b.args.is_empty() && a.name == b.name)
+            }
+            (Thunk::Done(Value::Fun(a)), Thunk::Done(Value::Fun(b))) => Rc::ptr_eq(a, b),
+            (Thunk::Done(Value::Ref(a)), Thunk::Done(Value::Ref(b))) => Rc::ptr_eq(a, b),
+            (Thunk::Done(Value::Vec(a)), Thunk::Done(Value::Vec(b))) => Rc::ptr_eq(a, b),
+            (Thunk::Done(Value::Bytes(a)), Thunk::Done(Value::Bytes(b))) => Rc::ptr_eq(&a.data, &b.data),
+            (Thunk::Done(Value::MVar(a)), Thunk::Done(Value::MVar(b))) => Rc::ptr_eq(a, b),
+            (Thunk::Done(Value::Addr(a, ao)), Thunk::Done(Value::Addr(b, bo))) => {
+                Rc::ptr_eq(a, b) && ao == bo
+            }
+            _ => false,
+        }
+}
+
 /// Runs an IO action (a state-passing function) on the state token.
 fn run_io(rt: &Runtime, io: &Cell, state: &Cell) -> RR {
     let f = rt.force(io)?;
@@ -483,15 +505,11 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "gtWord#" => word(rt, &args[0]).and_then(|a| Ok(b(a > word(rt, &args[1])?))),
         "geWord#" => word(rt, &args[0]).and_then(|a| Ok(b(a >= word(rt, &args[1])?))),
         n if bit_op(n, 0).is_some() => word(rt, &args[0]).map(|a| Value::Int(bit_op(n, a).unwrap_or(0))),
-        // The same cell, or the same evaluated object: a hint, so "different" is always a safe answer.
+        // The same cell or the same underlying heap object (needed for `sameMutVar#`,
+        // `sameMutableArray#`, `sameMutableByteArray#`, `sameMVar#`, etc., which alias
+        // `unsafePtrEquality#` -> `reallyUnsafePtrEquality#`).
         "reallyUnsafePtrEquality#" | "reallyUnsafePtrEquality" | "unsafePtrEquality#" => {
-            let same = std::rc::Rc::ptr_eq(&args[0], &args[1])
-                || match (&*args[0].borrow(), &*args[1].borrow()) {
-                    (Thunk::Done(Value::Con(a)), Thunk::Done(Value::Con(b))) => std::rc::Rc::ptr_eq(a, b),
-                    (Thunk::Done(Value::Fun(a)), Thunk::Done(Value::Fun(b))) => std::rc::Rc::ptr_eq(a, b),
-                    _ => false,
-                };
-            Ok(Value::Int(same as i64))
+            Ok(Value::Int(cells_ptr_eq(&args[0], &args[1]) as i64))
         }
         "popCnt#" | "popCnt64#" => word(rt, &args[0]).map(|a| Value::Int(a.count_ones() as i64)),
         "clz#" | "clz64#" => word(rt, &args[0]).map(|a| Value::Int(a.leading_zeros() as i64)),
@@ -695,21 +713,7 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         "casMutVar#" => match rt.force(&args[0]) {
             Ok(Value::Ref(r)) => {
                 let cur: Cell = r.borrow().clone();
-                let same = Rc::ptr_eq(&cur, &args[1])
-                    || match (&*cur.borrow(), &*args[1].borrow()) {
-                        (Thunk::Done(Value::Con(a)), Thunk::Done(Value::Con(b))) => {
-                            Rc::ptr_eq(a, b) || (a.args.is_empty() && b.args.is_empty() && a.name == b.name)
-                        }
-                        (Thunk::Done(Value::Fun(a)), Thunk::Done(Value::Fun(b))) => Rc::ptr_eq(a, b),
-                        (Thunk::Done(Value::Ref(a)), Thunk::Done(Value::Ref(b))) => Rc::ptr_eq(a, b),
-                        (Thunk::Done(Value::Vec(a)), Thunk::Done(Value::Vec(b))) => Rc::ptr_eq(a, b),
-                        (Thunk::Done(Value::Bytes(a)), Thunk::Done(Value::Bytes(b))) => Rc::ptr_eq(&a.data, &b.data),
-                        (Thunk::Done(Value::MVar(a)), Thunk::Done(Value::MVar(b))) => Rc::ptr_eq(a, b),
-                        (Thunk::Done(Value::Addr(a, ao)), Thunk::Done(Value::Addr(b, bo))) => {
-                            Rc::ptr_eq(a, b) && ao == bo
-                        }
-                        _ => false,
-                    };
+                let same = cells_ptr_eq(&cur, &args[1]);
                 let (flag, out) = if same {
                     *r.borrow_mut() = args[2].clone();
                     (0, args[2].clone())

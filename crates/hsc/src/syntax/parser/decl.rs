@@ -613,6 +613,7 @@ impl Parser {
                 }
                 return Ok(Decl::Data(DataDecl {
                     newtype: false,
+                    type_data: false,
                     context,
                     name,
                     tyvars,
@@ -643,6 +644,7 @@ impl Parser {
                 }
                 return Ok(Decl::Data(DataDecl {
                     newtype: false,
+                    type_data: false,
                     context,
                     name,
                     tyvars,
@@ -689,6 +691,7 @@ impl Parser {
         let deriving = self.deriving_clauses()?;
         Ok(Decl::Data(DataDecl {
             newtype,
+            type_data: false,
             context,
             name,
             tyvars,
@@ -702,6 +705,28 @@ impl Parser {
 
     fn type_decl(&mut self, loc: Loc, module: &str) -> PResult<Decl> {
         self.expect_kw(Kw::Type)?;
+        if self.at_kw(Kw::Data) {
+            if !self.exts.is_on("TypeData") {
+                return self.err("Type-level data declarations require TypeData");
+            }
+            self.bump();
+            let prev = self.in_type_data;
+            self.in_type_data = true;
+            let decl = self.data_decl(false, loc);
+            self.in_type_data = prev;
+            let mut decl = decl?;
+            if let Decl::Data(ref mut dd) = decl {
+                dd.type_data = true;
+                if let Err((eloc, msg)) = dd.validate_type_data() {
+                    return Err(super::ParseError {
+                        line: eloc.line,
+                        col: eloc.col,
+                        msg,
+                    });
+                }
+            }
+            return Ok(decl);
+        }
         if self.at_varid("family") {
             self.require_type_families()?;
             self.bump();
@@ -1307,6 +1332,9 @@ impl Parser {
             });
         }
         if self.at_res(ROp::Tilde) {
+            if self.in_type_data {
+                return self.err("Illegal laziness annotation in ‘type data’ declaration");
+            }
             self.bump();
             return Ok(Field {
                 ty: self.atype()?,
@@ -1701,7 +1729,7 @@ impl Parser {
         }
         let mut p = Parser {
             toks, pos: 0, ctx: Vec::new(), semi_done: None, exts: self.exts.clone(),
-            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
+            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false,
         };
         if p.at_eof() {
             return Ok(Minimal::All(Vec::new()));

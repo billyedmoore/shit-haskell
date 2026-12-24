@@ -58,6 +58,47 @@ fn scrut_var_key(e: &Expr) -> Option<String> {
 impl Checker {
     /// Checks an expression against a known type.
     pub fn check(&mut self, e: &Expr, ty: &Ty) -> TR<Core> {
+        let mut cur = self.metas.prune(ty);
+        let mut all_preds = Vec::new();
+        let mut peeled = false;
+        let mut recorded_skols = Vec::new();
+        loop {
+            match cur {
+                Ty::Forall(ids, preds, body) => {
+                    peeled = true;
+                    let sk = self.metas.skolemise_bound(&ids);
+                    for p in &preds {
+                        let ps = super::types::subst_bound_pred(p, &ids, &sk);
+                        for a in &ps.args {
+                            self.record_skol_kind_sigs(a, &mut recorded_skols);
+                        }
+                        all_preds.push(ps);
+                    }
+                    cur = self.metas.prune(&super::types::subst_bound(&body, &ids, &sk));
+                    self.record_skol_kind_sigs(&cur, &mut recorded_skols);
+                }
+                Ty::Qual(preds, body) => {
+                    peeled = true;
+                    all_preds.extend(preds);
+                    cur = self.metas.prune(&body);
+                }
+                other => {
+                    cur = other;
+                    break;
+                }
+            }
+        }
+        if peeled {
+            let res = self.check_qual_arg(e, &all_preds, &cur);
+            for id in &recorded_skols {
+                self.skol_kind_tys.remove(id);
+                if res.is_err() {
+                    self.skol_kinds.remove(id);
+                }
+            }
+            return res;
+        }
+        let ty = &cur;
         // The expected type reaches the alternatives, so that a GADT match can refine it there.
         match e {
             Expr::Wild(loc) => self.report_hole("_", *loc, Some(ty)),
@@ -101,6 +142,16 @@ impl Checker {
                 self.unify_at(ty, &t)?;
                 Ok(core)
             }
+            Expr::RecUpd(e, fields, loc) => {
+                self.loc = *loc;
+                let (core, t) = self.infer_rec_upd_at(e, fields, *loc, Some(ty))?;
+                if self.deep_subsumption {
+                    self.subsume(core, &t, ty)
+                } else {
+                    self.unify_at(&t, ty)?;
+                    Ok(core)
+                }
+            }
             // A comprehension or do-block is checked at its expected type, so that the refinement
             // of a generator's/bind's GADT pattern reaches the rest of the block.
             Expr::ListComp(body, branches, loc) if branches.len() == 1 => {
@@ -121,8 +172,12 @@ impl Checker {
             Expr::Lam(pats, body, loc) => Ok(self.lambda(pats, body, *loc, Some(ty))?.0),
             _ => {
                 let (c, t) = self.infer(e)?;
-                self.unify_at(&t, ty)?;
-                Ok(c)
+                if self.deep_subsumption {
+                    self.subsume(c, &t, ty)
+                } else {
+                    self.unify_at(&t, ty)?;
+                    Ok(c)
+                }
             }
         }
     }
@@ -216,6 +271,161 @@ impl Checker {
         let (cb, tb) = self.infer(body)?;
         binds.extend(self.finish_deferred(deferred)?);
         Ok((self.wrap_let_forcing(binds, cb), tb))
+    }
+
+    fn type_has_poly(&self, ty: &Ty) -> bool {
+        match self.metas.prune(ty) {
+            Ty::Forall(..) | Ty::Qual(..) => true,
+            Ty::App(f, a) => self.type_has_poly(&f) || self.type_has_poly(&a),
+            _ => false,
+        }
+    }
+
+    fn needs_deep_subsumption(&self, actual: &Ty, expected: &Ty) -> bool {
+        let act = self.metas.prune(actual);
+        let exp = self.metas.prune(expected);
+        if matches!(act, Ty::Forall(..) | Ty::Qual(..)) || matches!(exp, Ty::Forall(..) | Ty::Qual(..)) {
+            return true;
+        }
+        if let Some((et1, et2)) = exp.as_fun() {
+            if self.type_has_poly(et1) || self.type_has_poly(et2) {
+                return true;
+            }
+            if let Some((at1, at2)) = act.as_fun() {
+                return self.type_has_poly(at1) || self.type_has_poly(at2);
+            }
+        }
+        false
+    }
+
+    /// Deep subsumption (Haskell2010 / `DeepSubsumption`): eta-expands functions when either
+    /// side has higher-rank polymorphism or constraints, instantiating/skolemising as needed.
+    fn subsume(&mut self, core: Core, actual: &Ty, expected: &Ty) -> TR<Core> {
+        let exp = self.metas.prune(expected);
+        if matches!(exp, Ty::Forall(..) | Ty::Qual(..)) {
+            let mut cur = exp;
+            let mut all_preds = Vec::new();
+            let mut recorded_skols = Vec::new();
+            loop {
+                match cur {
+                    Ty::Forall(ids, preds, body) => {
+                        let sk = self.metas.skolemise_bound(&ids);
+                        for p in &preds {
+                            let ps = super::types::subst_bound_pred(p, &ids, &sk);
+                            for a in &ps.args {
+                                self.record_skol_kind_sigs(a, &mut recorded_skols);
+                            }
+                            all_preds.push(ps);
+                        }
+                        cur = self.metas.prune(&super::types::subst_bound(&body, &ids, &sk));
+                        self.record_skol_kind_sigs(&cur, &mut recorded_skols);
+                    }
+                    Ty::Qual(preds, body) => {
+                        all_preds.extend(preds);
+                        cur = self.metas.prune(&body);
+                    }
+                    other => {
+                        cur = other;
+                        break;
+                    }
+                }
+            }
+            let dparams: Vec<String> = all_preds.iter().map(|_| self.fresh_name("dq")).collect();
+            let givens_len = self.givens.len();
+            for (p, d) in all_preds.iter().zip(&dparams) {
+                self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
+            }
+            let outer = std::mem::take(&mut self.wanted);
+            let res = self.subsume(core, actual, &cur);
+            let inner = std::mem::replace(&mut self.wanted, outer);
+            let inner_core = match res {
+                Ok(c) => c,
+                Err(e) => {
+                    self.givens.truncate(givens_len);
+                    for id in &recorded_skols {
+                        self.skol_kind_tys.remove(id);
+                        self.skol_kinds.remove(id);
+                    }
+                    return Err(e);
+                }
+            };
+            let under: Vec<(Pred, Core)> = all_preds
+                .iter()
+                .cloned()
+                .zip(dparams.iter().map(|d| Core::Var(d.clone())))
+                .collect();
+            let (inner, deferred) = self.defer_under(inner, &under, false);
+            let solved = self.solve(inner);
+            self.givens.truncate(givens_len);
+            for id in &recorded_skols {
+                self.skol_kind_tys.remove(id);
+                if solved.is_err() {
+                    self.skol_kinds.remove(id);
+                }
+            }
+            let (mut binds, residual) = solved?;
+            binds.extend(deferred);
+            self.wanted.extend(residual);
+            let wrapped = wrap_let(binds, inner_core);
+            return Ok(dparams.into_iter().rev().fold(wrapped, |b, d| Core::Lam(d, Box::new(b))));
+        }
+        let act = self.metas.prune(actual);
+        if matches!(act, Ty::Forall(..) | Ty::Qual(..)) {
+            let mut cur = act;
+            let mut c = core;
+            let loc = self.loc;
+            loop {
+                match cur {
+                    Ty::Forall(ids, preds, body) => {
+                        let ms: Vec<Ty> = ids.iter().map(|_| self.metas.fresh(self.level)).collect();
+                        let ps: Vec<Pred> = preds.iter().map(|p| super::types::subst_bound_pred(p, &ids, &ms)).collect();
+                        c = self.apply_dicts(c, ps, loc);
+                        cur = self.metas.prune(&super::types::subst_bound(&body, &ids, &ms));
+                    }
+                    Ty::Qual(preds, body) => {
+                        c = self.apply_dicts(c, preds, loc);
+                        cur = self.metas.prune(&body);
+                    }
+                    other => {
+                        cur = other;
+                        break;
+                    }
+                }
+            }
+            return self.subsume(c, &cur, &exp);
+        }
+        if let Some((et1, et2)) = exp.as_fun() {
+            let et1 = et1.clone();
+            let et2 = et2.clone();
+            if let Some((at1, at2)) = act.as_fun() {
+                let at1 = at1.clone();
+                let at2 = at2.clone();
+                if self.type_has_poly(&et1)
+                    || self.type_has_poly(&et2)
+                    || self.type_has_poly(&at1)
+                    || self.type_has_poly(&at2)
+                {
+                    let x = self.fresh_name("ds");
+                    let arg = self.subsume(Core::Var(x.clone()), &et1, &at1)?;
+                    let applied = Core::App(Box::new(core), Box::new(arg));
+                    let body = self.subsume(applied, &at2, &et2)?;
+                    return Ok(Core::Lam(x, Box::new(body)));
+                }
+            } else if matches!(act, Ty::Meta(_))
+                && (self.type_has_poly(&et1) || self.type_has_poly(&et2))
+            {
+                let at1 = self.metas.fresh(self.level);
+                let at2 = self.metas.fresh(self.level);
+                self.unify_at(&act, &Ty::fun(at1.clone(), at2.clone()))?;
+                let x = self.fresh_name("ds");
+                let arg = self.subsume(Core::Var(x.clone()), &et1, &at1)?;
+                let applied = Core::App(Box::new(core), Box::new(arg));
+                let body = self.subsume(applied, &at2, &et2)?;
+                return Ok(Core::Lam(x, Box::new(body)));
+            }
+        }
+        self.unify_at(&act, &exp)?;
+        Ok(core)
     }
 
     /// A `let`: the bindings of an unlifted type (`s2 = poke p w s1 :: State# s`) are evaluated
@@ -321,10 +531,25 @@ impl Checker {
     /// A lambda. With an expected type its parameters and body are checked against the parts of
     /// that type, so that a GADT pattern refines the known types rather than fixing new ones.
     fn lambda(&mut self, pats: &[Pat], body: &Expr, loc: Loc, expected: Option<&Ty>) -> TR<(Core, Ty)> {
-        self.with_application_scope(|tc| tc.lambda_body(pats, body, loc, expected))
+        let mut recorded_skols = Vec::new();
+        let res = self.with_application_scope(|tc| tc.lambda_body(pats, body, loc, expected, &mut recorded_skols));
+        for id in &recorded_skols {
+            self.skol_kind_tys.remove(id);
+            if res.is_err() {
+                self.skol_kinds.remove(id);
+            }
+        }
+        res
     }
 
-    fn lambda_body(&mut self, pats: &[Pat], body: &Expr, loc: Loc, expected: Option<&Ty>) -> TR<(Core, Ty)> {
+    fn lambda_body(
+        &mut self,
+        pats: &[Pat],
+        body: &Expr,
+        loc: Loc,
+        expected: Option<&Ty>,
+        recorded_skols: &mut Vec<u32>,
+    ) -> TR<(Core, Ty)> {
         self.loc = loc;
         let mark = self.alt_begin();
         let mut arg_tys: Vec<Ty> = Vec::with_capacity(pats.len());
@@ -341,7 +566,7 @@ impl Checker {
                 if let Some(t) = rest.take() {
                     let before = dict_names.len();
                     let mut names = Vec::new();
-                    let t = self.peel_polymorphic(t, &mut names, &mut given_dicts);
+                    let t = self.peel_polymorphic(t, &mut names, &mut given_dicts, recorded_skols);
                     dict_names.extend(names);
                     for _ in before..dict_names.len() {
                         binders.push(None);
@@ -378,7 +603,7 @@ impl Checker {
             if let Some(t) = rest.take() {
                 let before = dict_names.len();
                 let mut names = Vec::new();
-                let t = self.peel_polymorphic(t, &mut names, &mut given_dicts);
+                let t = self.peel_polymorphic(t, &mut names, &mut given_dicts, recorded_skols);
                 dict_names.extend(names);
                 for _ in before..dict_names.len() {
                     binders.push(None);
@@ -619,8 +844,12 @@ impl Checker {
                 _ => break,
             }
         }
+        let defer_subsume = self.deep_subsumption
+            && expected.is_some_and(|ty| self.needs_deep_subsumption(&tf, ty));
         if let Some(ty) = expected {
-            self.unify_at(&tf, ty)?;
+            if !defer_subsume {
+                self.unify_at(&tf, ty)?;
+            }
         }
         // Lambdas are checked after the other arguments: their parameter types are often fixed
         // by those, and a GADT pattern in a lambda must not fix them first.
@@ -744,6 +973,12 @@ impl Checker {
         }
         let loc = self.loc;
         let core = self.apply_dicts(core, pending_dicts, loc);
+        if defer_subsume {
+            if let Some(ty) = expected {
+                let core = self.subsume(core, &tf, ty)?;
+                return Ok((core, ty.clone()));
+            }
+        }
         Ok((core, tf))
     }
 
@@ -756,31 +991,6 @@ impl Checker {
     /// Checks an argument against its parameter type. A polymorphic or constrained parameter
     /// is checked under its rigid variables and dictionaries.
     fn check_arg(&mut self, a: &Expr, arg: &Ty) -> TR<Core> {
-        let mut cur = self.metas.prune(arg);
-        let mut all_preds = Vec::new();
-        let mut peeled = false;
-        loop {
-            match cur {
-                Ty::Forall(ids, preds, body) => {
-                    peeled = true;
-                    let sk = self.metas.skolemise_bound(&ids);
-                    all_preds.extend(preds.iter().map(|p| super::types::subst_bound_pred(p, &ids, &sk)));
-                    cur = self.metas.prune(&super::types::subst_bound(&body, &ids, &sk));
-                }
-                Ty::Qual(preds, body) => {
-                    peeled = true;
-                    all_preds.extend(preds);
-                    cur = self.metas.prune(&body);
-                }
-                other => {
-                    cur = other;
-                    break;
-                }
-            }
-        }
-        if peeled {
-            return self.check_qual_arg(a, &all_preds, &cur);
-        }
         self.check(a, arg)
     }
 
@@ -1276,7 +1486,7 @@ impl Checker {
             }
             Expr::RecUpd(e, fields, loc) => {
                 self.loc = *loc;
-                self.infer_rec_upd(e, fields, *loc)
+                self.infer_rec_upd_at(e, fields, *loc, None)
             }
             Expr::Sig(e, t, loc) => {
                 self.loc = *loc;
@@ -1358,54 +1568,128 @@ impl Checker {
     fn check_qual_arg_body(&mut self, a: &Expr, preds: &[Pred], body: &Ty) -> TR<Core> {
         let dparams: Vec<String> = preds.iter().map(|_| self.fresh_name("dq")).collect();
         let givens_len = self.givens.len();
-        for (p, d) in preds.iter().zip(&dparams) {
-            self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
-        }
-        let outer = std::mem::take(&mut self.wanted);
-        // Checked against the parameter type (a lambda takes its argument types from it).
-        let result = self.check(a, body);
-        let inner = std::mem::replace(&mut self.wanted, outer);
-        let ca = match result {
-            Ok(ca) => ca,
-            Err(e) => {
-                self.givens.truncate(givens_len);
-                return Err(e);
+        let saved_skol_binds = self.metas.skol_binds.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
+        let outer_deferred = std::mem::take(&mut self.deferred_eqs);
+        let outer_wanted = std::mem::take(&mut self.wanted);
+
+        let result = (|| -> TR<Core> {
+            for (p, d) in preds.iter().zip(&dparams) {
+                self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
             }
-        };
-        // A dictionary whose type is not known yet (`tryChecked $ tryChecked $ act`, its exception
-        // types fixed by later uses of the result): the wanteds it may solve wait, as implications
-        // `preds => wanted` solved with the enclosing binding's (see `defer_under`).
-        let under: Vec<(Pred, Core)> = preds.iter().cloned().zip(dparams.iter().map(|d| Core::Var(d.clone()))).collect();
-        let (inner, deferred) = self.defer_under(inner, &under, false);
-        let (mut binds, residual) = self.solve(inner)?;
-        binds.extend(deferred);
-        // A wanted whose type is not known yet that one of these givens about a rigid variable
-        // might solve (`Read t0` under `Read (f a)`, `t0` fixed by a later use of the result:
-        // dependent-sum's `has'`) waits as the implication `preds => wanted`: once its type is
-        // known, the given solves it, not an instance outside (where `a` is not in scope).
-        for w in residual {
-            let local_given = w.pred.class != super::solve::QUANTIFIED_CLASS
-                && self.pred_has_metas(&w.pred)
-                && preds.iter().any(|g| {
-                    g.args.iter().any(|t| super::bind::mentions_skolem(&self.metas.zonk(t))) && self.pred_could_unify(g, &w.pred)
-                });
-            if !local_given {
-                self.wanted.push(w);
-                continue;
+            let local_eq_givens: Vec<Pred> = self.givens[givens_len..]
+                .iter()
+                .filter(|g| super::solve::is_eq_class(&g.pred.class) && g.pred.args.len() == 2)
+                .map(|g| g.pred.clone())
+                .collect();
+            // Checked against the parameter type (a lambda takes its argument types from it).
+            // When the expected type is an unsolved meta under local equality givens (e.g.
+            // `trial r1 l \\ apSingleHas` or `flip (trial \\ apSingleHas) l`), check into a fresh
+            // meta and normalise it while the local givens are in scope, flattening any still-stuck
+            // meta-bearing family applications into scoped deferred equalities.
+            let body_is_meta = !local_eq_givens.is_empty() && matches!(self.metas.prune(body), Ty::Meta(_));
+            let ca = if body_is_meta {
+                let inner_ty = self.meta();
+                let ca = self.check(a, &inner_ty)?;
+                let norm = self.normalize(&inner_ty);
+                let flattened = self.flatten_meta_families(&norm, &local_eq_givens, a.loc());
+                self.unify_at(&flattened, body)?;
+                ca
+            } else {
+                self.check(a, body)?
+            };
+            let inner = std::mem::take(&mut self.wanted);
+            // A dictionary whose type is not known yet (`tryChecked $ tryChecked $ act`, its exception
+            // types fixed by later uses of the result): the wanteds it may solve wait, as implications
+            // `preds => wanted` solved with the enclosing binding's (see `defer_under`).
+            let under: Vec<(Pred, Core)> = preds.iter().cloned().zip(dparams.iter().map(|d| Core::Var(d.clone()))).collect();
+            let (inner, deferred) = self.defer_under(inner, &under, false);
+            let (mut binds, residual) = self.solve(inner)?;
+            binds.extend(deferred);
+            // A wanted whose type is not known yet that one of these givens about a rigid variable
+            // might solve (`Read t0` under `Read (f a)`, `t0` fixed by a later use of the result:
+            // dependent-sum's `has'`) waits as the implication `preds => wanted`: once its type is
+            // known, the given solves it, not an instance outside (where `a` is not in scope).
+            for w in residual {
+                let local_given = w.pred.class != super::solve::QUANTIFIED_CLASS
+                    && self.pred_has_metas(&w.pred)
+                    && preds.iter().any(|g| {
+                        g.args.iter().any(|t| super::bind::mentions_skolem(&self.metas.zonk(t))) && self.pred_could_unify(g, &w.pred)
+                    });
+                if !local_given {
+                    self.wanted.push(w);
+                    continue;
+                }
+                let head = Ty::apps(Ty::con(&w.pred.class), w.pred.args.clone());
+                let ev = self.fresh_name("qd");
+                let pred = Pred { class: super::solve::QUANTIFIED_CLASS.into(), args: vec![Ty::Forall(Vec::new(), preds.to_vec(), std::rc::Rc::new(head))] };
+                self.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc, origin: w.origin });
+                let applied = dparams.iter().fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
+                binds.push((w.ev, applied));
             }
-            let head = Ty::apps(Ty::con(&w.pred.class), w.pred.args.clone());
-            let ev = self.fresh_name("qd");
-            let pred = Pred { class: super::solve::QUANTIFIED_CLASS.into(), args: vec![Ty::Forall(Vec::new(), preds.to_vec(), std::rc::Rc::new(head))] };
-            self.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc, origin: w.origin });
-            let applied = dparams.iter().fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
-            binds.push((w.ev, applied));
-        }
+            if !local_eq_givens.is_empty() && !self.deferred_eqs.is_empty() {
+                for eq in &mut self.deferred_eqs {
+                    if eq.givens.is_empty() {
+                        eq.givens = local_eq_givens.clone();
+                    } else {
+                        for p in &local_eq_givens {
+                            if !eq.givens.contains(p) {
+                                eq.givens.push(p.clone());
+                            }
+                        }
+                    }
+                }
+                self.retry_deferred()?;
+            }
+            let mut core = wrap_let(binds, ca);
+            for d in dparams.into_iter().rev() {
+                core = Core::Lam(d, Box::new(core));
+            }
+            Ok(core)
+        })();
+
         self.givens.truncate(givens_len);
-        let mut core = wrap_let(binds, ca);
-        for d in dparams.into_iter().rev() {
-            core = Core::Lam(d, Box::new(core));
+        self.metas.skol_binds = saved_skol_binds;
+        self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
+        let inner_wanted = std::mem::replace(&mut self.wanted, outer_wanted);
+        let inner_deferred = std::mem::replace(&mut self.deferred_eqs, outer_deferred);
+        if result.is_ok() {
+            self.wanted.extend(inner_wanted);
+            self.deferred_eqs.extend(inner_deferred);
         }
-        Ok(core)
+        result
+    }
+
+    /// Replaces stuck family applications that still contain unsolved metas (or are equated to
+    /// another family application by `givens`) with fresh metas paired with scoped deferred
+    /// equalities under `givens`, so outer applications can fix the metas and discharge the family
+    /// equalities under the local givens later.
+    fn flatten_meta_families(&mut self, t: &Ty, givens: &[Pred], loc: Loc) -> Ty {
+        let in_local_eq = self.family_app(t).is_some()
+            && givens.iter().any(|p| {
+                p.args.len() == 2
+                    && (self.metas.zonk(&p.args[0]) == *t || self.metas.zonk(&p.args[1]) == *t)
+            });
+        match t {
+            Ty::App(..) if self.family_app(t).is_some() && (self.has_metas(t) || in_local_eq) => {
+                let m = self.meta();
+                self.deferred_eqs.push(super::DeferredEq {
+                    lhs: t.clone(),
+                    rhs: m.clone(),
+                    loc,
+                    givens: givens.to_vec(),
+                });
+                m
+            }
+            Ty::App(f, a) => {
+                let f2 = self.flatten_meta_families(f, givens, loc);
+                let a2 = self.flatten_meta_families(a, givens, loc);
+                Ty::app(f2, a2)
+            }
+            other => other.clone(),
+        }
     }
 
     /// The wanteds of an argument checked under dictionaries `preds` (evidence in `under`) that
@@ -2020,14 +2304,15 @@ impl Checker {
         let (cur_n, ty_n) = if families { (self.normalize(&cur), self.normalize(ty)) } else { (cur.clone(), ty.clone()) };
         let refinements = self.metas.skol_binds.len();
         let mut fam_eqs = Vec::new();
-        let refined = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs);
-        // A refinement can make a family given reduce to more equalities.
-        if self.metas.skol_binds.len() != refinements {
-            self.refine_family_givens();
+        if let Err(err) = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs) {
+            return Err(self.format_unify_error(&cur, ty, err));
         }
-        match refined {
-            Ok(()) => {}
-            Err(err) => return Err(self.format_unify_error(&cur, ty, err)),
+        let mut kind_refined = false;
+        self.refine_gadt_skol_kinds(&cur_n, &ty_n, &mut kind_refined)?;
+        // A refinement can make a family given reduce to more equalities.
+        if self.metas.skol_binds.len() != refinements || kind_refined {
+            self.attach_skol_kind_sigs()?;
+            self.refine_family_givens();
         }
         // A scrutinee type stuck on a family of unknowns (`XRec pass (HsType pass)` in a local
         // function without a signature) is not refined: its equality with the pattern's type
@@ -2039,9 +2324,9 @@ impl Checker {
         // Variables that do not occur in the scrutinee type are existential: rigid.
         let mut scrut_metas = Vec::new();
         self.metas.free_metas(&self.metas.zonk(ty), &mut scrut_metas);
-        for (a, b, _) in self.deferred_eqs[deferred_from..].to_vec() {
-            self.metas.free_metas(&self.metas.zonk(&a), &mut scrut_metas);
-            self.metas.free_metas(&self.metas.zonk(&b), &mut scrut_metas);
+        for eq in self.deferred_eqs[deferred_from..].to_vec() {
+            self.metas.free_metas(&self.metas.zonk(&eq.lhs), &mut scrut_metas);
+            self.metas.free_metas(&self.metas.zonk(&eq.rhs), &mut scrut_metas);
         }
         for (idx, v) in vars.iter().enumerate() {
             if let Ty::Meta(m) = self.metas.prune(v) {
@@ -2186,35 +2471,163 @@ impl Checker {
         Ok(CPat::Test(test))
     }
 
-    /// Returns the argument positions of the scrutinee's type constructor that a top-level GADT
-    /// constructor pattern refines (non-variable index or repeated type variable), or `None` if
-    /// the pattern does not perform GADT index refinement.
-    fn gadt_refined_positions(&self, pat: &Pat) -> Option<Vec<usize>> {
-        fn head_con(p: &Pat) -> Option<&QName> {
-            match p {
-                Pat::Con(q, _, _) | Pat::Rec { con: q, .. } => Some(q),
-                Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) => head_con(s),
-                _ => None,
-            }
-        }
-        let q = head_con(pat)?;
+    /// Splits a constructor's scheme into its field types and result type arguments, returning the
+    /// indices of result arguments that perform GADT refinement (non-variable index, kind-sig
+    /// index, or repeated type variable).
+    fn con_gadt_info<'a>(&'a self, q: &QName) -> Option<(Vec<&'a Ty>, Vec<&'a Ty>, Vec<usize>, &'a [String])> {
         let key = self.resolve_key(&qkey(q));
         let con = self.env.datacons.get(&key)?;
         let mut cur = &con.scheme.ty;
+        let mut field_tys = Vec::with_capacity(con.arity);
         for _ in 0..con.arity {
-            let (_, r) = cur.as_fun()?;
+            let (a, r) = cur.as_fun()?;
+            field_tys.push(a);
             cur = r;
         }
         let (_, args) = cur.split_apps();
-        let mut seen_gen = Vec::new();
+        let mut gen_counts: HashMap<u32, usize> = HashMap::new();
+        for arg in &args {
+            if let Ty::Gen(g) = arg {
+                *gen_counts.entry(*g).or_insert(0) += 1;
+            }
+        }
         let mut refined = Vec::new();
         for (i, arg) in args.iter().enumerate() {
             match arg {
-                Ty::Gen(g) if !seen_gen.contains(g) => seen_gen.push(*g),
+                Ty::Gen(g) if gen_counts.get(g).copied().unwrap_or(0) == 1 => {}
                 _ => refined.push(i),
             }
         }
-        if refined.is_empty() { None } else { Some(refined) }
+        Some((field_tys, args, refined, &con.fields))
+    }
+
+    /// Whether `pat` (or any nested sub-pattern) matches a GADT-refining constructor.
+    fn pat_has_gadt_refinement(&self, pat: &Pat) -> bool {
+        match pat {
+            Pat::Con(q, args, _) => {
+                self.con_gadt_info(q).is_some_and(|(_, _, r, _)| !r.is_empty())
+                    || args.iter().any(|a| self.pat_has_gadt_refinement(a))
+            }
+            Pat::Rec { con, fields, .. } => {
+                self.con_gadt_info(con).is_some_and(|(_, _, r, _)| !r.is_empty())
+                    || fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_has_gadt_refinement(p)))
+            }
+            Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().any(|p| self.pat_has_gadt_refinement(p)),
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) => {
+                self.pat_has_gadt_refinement(s)
+            }
+            _ => false,
+        }
+    }
+
+    /// Collects unbound metas in `scrut_ty` at argument positions refined by GADT constructors in
+    /// `pat` (including inside tuples, lists, constructors, and records).
+    fn collect_gadt_refined_metas(&self, pat: &Pat, scrut_ty: &Ty, out: &mut Vec<u32>) {
+        fn subst_gens(t: &Ty, map: &HashMap<u32, Ty>) -> Ty {
+            match t {
+                Ty::Gen(g) => map.get(g).cloned().unwrap_or_else(|| t.clone()),
+                Ty::App(f, a) => Ty::app(subst_gens(f, map), subst_gens(a, map)),
+                Ty::Qual(ps, b) => Ty::Qual(
+                    ps.iter()
+                        .map(|p| Pred {
+                            class: p.class.clone(),
+                            args: p.args.iter().map(|a| subst_gens(a, map)).collect(),
+                        })
+                        .collect(),
+                    std::rc::Rc::new(subst_gens(b, map)),
+                ),
+                Ty::Forall(ids, ps, b) => Ty::Forall(
+                    ids.clone(),
+                    ps.iter()
+                        .map(|p| Pred {
+                            class: p.class.clone(),
+                            args: p.args.iter().map(|a| subst_gens(a, map)).collect(),
+                        })
+                        .collect(),
+                    std::rc::Rc::new(subst_gens(b, map)),
+                ),
+                _ => t.clone(),
+            }
+        }
+        let zscrut = self.metas.zonk(scrut_ty);
+        let zscrut_stripped = zscrut.strip_kind_sig();
+        match pat {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) => {
+                self.collect_gadt_refined_metas(s, &zscrut, out);
+            }
+            Pat::Tuple(ps, _) => {
+                let (head, s_args) = zscrut_stripped.split_apps();
+                if matches!(head, Ty::Con(c) if c == &Ty::tuple_con(ps.len())) && s_args.len() == ps.len() {
+                    for (p, t) in ps.iter().zip(s_args) {
+                        self.collect_gadt_refined_metas(p, t, out);
+                    }
+                }
+            }
+            Pat::List(ps, _) => {
+                let (head, s_args) = zscrut_stripped.split_apps();
+                if matches!(head, Ty::Con(c) if c == "Builtin.[]") && s_args.len() == 1 {
+                    for p in ps {
+                        self.collect_gadt_refined_metas(p, s_args[0], out);
+                    }
+                }
+            }
+            Pat::Con(q, args, _) => {
+                if let Some((field_tys, res_args, refined, _)) = self.con_gadt_info(q) {
+                    let (_, s_args) = zscrut_stripped.split_apps();
+                    for pos in refined {
+                        if let Some(Ty::Meta(m)) = s_args.get(pos).map(|t| t.strip_kind_sig()) {
+                            if !out.contains(m) {
+                                out.push(*m);
+                            }
+                        }
+                    }
+                    if !args.is_empty() && args.len() == field_tys.len() && res_args.len() == s_args.len() {
+                        let mut gen_map = HashMap::new();
+                        for (ra, sa) in res_args.iter().zip(s_args) {
+                            if let Ty::Gen(g) = ra.strip_kind_sig() {
+                                gen_map.insert(*g, sa.clone());
+                            }
+                        }
+                        for (sub_p, ft) in args.iter().zip(field_tys) {
+                            let inst_ft = subst_gens(ft, &gen_map);
+                            self.collect_gadt_refined_metas(sub_p, &inst_ft, out);
+                        }
+                    }
+                }
+            }
+            Pat::Rec { con, fields, .. } => {
+                if let Some((field_tys, res_args, refined, con_fields)) = self.con_gadt_info(con) {
+                    let (_, s_args) = zscrut_stripped.split_apps();
+                    for pos in refined {
+                        if let Some(Ty::Meta(m)) = s_args.get(pos).map(|t| t.strip_kind_sig()) {
+                            if !out.contains(m) {
+                                out.push(*m);
+                            }
+                        }
+                    }
+                    if res_args.len() == s_args.len() {
+                        let mut gen_map = HashMap::new();
+                        for (ra, sa) in res_args.iter().zip(s_args) {
+                            if let Ty::Gen(g) = ra.strip_kind_sig() {
+                                gen_map.insert(*g, sa.clone());
+                            }
+                        }
+                        for (fname, sub_pat) in fields {
+                            if let Some(sub_p) = sub_pat {
+                                let fkey = qkey(fname);
+                                if let Some(idx) = con_fields.iter().position(|cf| cf == &fkey || cf.ends_with(&format!(".{}", fname.name))) {
+                                    if let Some(ft) = field_tys.get(idx) {
+                                        let inst_ft = subst_gens(ft, &gen_map);
+                                        self.collect_gadt_refined_metas(sub_p, &inst_ft, out);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Checks the alternatives of a `case`, returning one row per alternative.
@@ -2273,17 +2686,18 @@ impl Checker {
             self.improve(p)?;
         }
         // When a `case`/`\case` mixes GADT-refining and non-refining alternatives (e.g.
-        // `GNil`, `GUnit`, `GMany` in GHC's `detRenameGraph`), check non-refining branches
-        // first so they establish the polymorphic scrutinee and result types, and temporarily
-        // skolemize unbound metas at GADT-refined index positions so refinement stays local.
-        let refined: Vec<Option<Vec<usize>>> =
-            alts.iter().map(|a| self.gadt_refined_positions(&a.pat)).collect();
-        let has_refined = refined.iter().any(|r| r.is_some());
-        let has_plain = refined.iter().any(|r| r.is_none());
+        // `GNil`, `GUnit`, `GMany` in GHC's `detRenameGraph`, or `(IsClientNot, SMethod_Exit)`
+        // with `_ -> False` in `lsp`'s `allowedMethod`), check non-refining branches first so they
+        // establish the polymorphic scrutinee and result types, and temporarily skolemize unbound
+        // metas at GADT-refined index positions so refinement stays local.
+        let is_refined: Vec<bool> =
+            alts.iter().map(|a| self.pat_has_gadt_refinement(&a.pat)).collect();
+        let has_refined = is_refined.iter().any(|&r| r);
+        let has_plain = is_refined.iter().any(|&r| !r);
         let order: Vec<usize> = if has_refined && has_plain {
             (0..alts.len())
-                .filter(|&i| refined[i].is_none())
-                .chain((0..alts.len()).filter(|&i| refined[i].is_some()))
+                .filter(|&i| !is_refined[i])
+                .chain((0..alts.len()).filter(|&i| is_refined[i]))
                 .collect()
         } else {
             (0..alts.len()).collect()
@@ -2298,17 +2712,15 @@ impl Checker {
             let mut temp_skols: Vec<(u32, u32)> = Vec::new();
             let subst_before = self.metas.subst.len();
             let wanted_before = self.wanted.len();
-            if let Some(ref positions) = refined[idx] {
-                let zscrut = self.metas.zonk(scrut_ty);
-                let (_, s_args) = zscrut.split_apps();
-                for &pos in positions {
-                    if let Some(Ty::Meta(m)) = s_args.get(pos) {
-                        if !temp_skols.iter().any(|&(k, _)| k == *m) {
-                            let sk_ty = self.metas.fresh_skolem("g");
-                            if let Ty::Skol(sk_id, _) = sk_ty {
-                                self.metas.set_subst(*m, Some(sk_ty));
-                                temp_skols.push((*m, sk_id));
-                            }
+            if is_refined[idx] {
+                let mut metas = Vec::new();
+                self.collect_gadt_refined_metas(&a.pat, scrut_ty, &mut metas);
+                for m in metas {
+                    if !temp_skols.iter().any(|&(k, _)| k == m) {
+                        let sk_ty = self.metas.fresh_skolem("g");
+                        if let Ty::Skol(sk_id, _) = sk_ty {
+                            self.metas.set_subst(m, Some(sk_ty));
+                            temp_skols.push((m, sk_id));
                         }
                     }
                 }
@@ -2790,6 +3202,82 @@ impl Checker {
                 let step = Expr::Lam(vec![Pat::Var(x, *l), Pat::Var(acc, *l)], Box::new(case), *l);
                 app(app(app(prelude("foldr", *l), step), rest), expr.clone())
             }
+        }
+    }
+
+    fn infer_rec_upd_at(
+        &mut self,
+        e: &Expr,
+        fields: &[(QName, Option<Expr>)],
+        loc: Loc,
+        expected: Option<&Ty>,
+    ) -> TR<(Core, Ty)> {
+        if !fields.iter().any(|(f, _)| f.qual.as_deref() == Some("%Ambig")) {
+            return self.infer_rec_upd(e, fields, loc);
+        }
+        let tycon_of = |tc: &Checker, t: &Ty| -> Option<String> {
+            let norm = tc.normalize(t);
+            match norm.split_apps().0 {
+                Ty::Con(c) => Some(c.clone()),
+                _ => None,
+            }
+        };
+        let mut pre: Option<(String, Core)> = None;
+        let tycon = match expected.and_then(|t| tycon_of(self, t)) {
+            Some(tc) => tc,
+            None => {
+                let (ce, te) = self.infer(e)?;
+                let Some(tc) = tycon_of(self, &te) else {
+                    return self.err("Ambiguous record update: unable to determine the record type from context");
+                };
+                let tmp = self.fresh_name("ru");
+                self.vars.insert(tmp.clone(), Scheme::mono(te));
+                pre = Some((tmp, ce));
+                tc
+            }
+        };
+        let mut resolved: Vec<(QName, Option<Expr>)> = Vec::with_capacity(fields.len());
+        for (f, v) in fields {
+            if f.qual.as_deref() == Some("%Ambig") {
+                let mut found: Option<QName> = None;
+                for cand in f.name.split('\x1f') {
+                    let belongs = self.env.fields.get(cand).is_some_and(|owners| {
+                        owners
+                            .iter()
+                            .any(|(con_key, _)| self.env.datacons.get(con_key).is_some_and(|dc| dc.tycon == tycon))
+                    });
+                    if belongs {
+                        if found.is_some() {
+                            if let Some((tmp, _)) = &pre {
+                                self.vars.remove(tmp);
+                            }
+                            return self.err("Ambiguous record update field");
+                        }
+                        found = Some(split_qualified(cand));
+                    }
+                }
+                let Some(q) = found else {
+                    if let Some((tmp, _)) = &pre {
+                        self.vars.remove(tmp);
+                    }
+                    return self.err(format!("No constructor of ‘{tycon}’ has all these fields"));
+                };
+                resolved.push((q, v.clone()));
+            } else {
+                resolved.push((f.clone(), v.clone()));
+            }
+        }
+        let target = match &pre {
+            Some((tmp, _)) => var(tmp, loc),
+            None => e.clone(),
+        };
+        let res = self.infer_rec_upd(&target, &resolved, loc);
+        if let Some((tmp, ce)) = pre {
+            self.vars.remove(&tmp);
+            let (core, ty) = res?;
+            Ok((Core::Let(vec![(tmp, ce)], Box::new(core)), ty))
+        } else {
+            res
         }
     }
 

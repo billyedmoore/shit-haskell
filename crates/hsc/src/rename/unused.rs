@@ -868,12 +868,17 @@ pub(super) fn register_top_decls(tracker: &mut UnusedTracker, decls: &[crate::sy
                 }
                 let mut seen_fields: HashSet<String> = HashSet::default();
                 for c in &dd.cons {
-                    let con_node = (c.name.clone(), true);
+                    let (is_value, kind) = if dd.type_data {
+                        (false, TopBindKind::Type)
+                    } else {
+                        (true, TopBindKind::DataCon)
+                    };
+                    let con_node = (c.name.clone(), is_value);
                     tracker.register_top_bind(
                         c.name.clone(),
                         c.name.clone(),
-                        true,
-                        TopBindKind::DataCon,
+                        is_value,
+                        kind,
                         c.loc,
                     );
                     tracker.add_top_edge(con_node.clone(), ty_node.clone());
@@ -1154,6 +1159,7 @@ mod tests {
             &[],
             None,
             true,
+            None,
         )
         .unwrap_or_else(|e| panic!("rename failed: {:?}", e.0));
         let mut out: Vec<(u32, Warning, String)> = warnings
@@ -1452,6 +1458,7 @@ main = pure ()
             &refs,
             None,
             true,
+            None,
         )
         .unwrap_or_else(|e| panic!("rename failed: {:?}", e.0));
         assert!(
@@ -1647,5 +1654,98 @@ main = pure f
 ";
         assert!(run_unused(ip_src, &["-Wunused-local-binds"]).is_empty());
     }
+
+    #[test]
+    fn type_data_constructors_unused_top_binds() {
+        let src = "\
+{-# LANGUAGE TypeData, DataKinds, KindSignatures #-}
+type data Mode = Fast | Slow
+data Proxy (a :: Mode) = Proxy
+useFast :: Proxy Fast -> Int
+useFast Proxy = 1
+main = pure (useFast Proxy)
+";
+        assert_eq!(
+            run_unused(src, &["-Wunused-top-binds"]),
+            vec![(
+                2,
+                Warning::UnusedTopBinds,
+                "Defined but not used: type constructor or class ‘Slow’".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn duplicate_record_fields_ambig_rec_upd_unused() {
+        // Local DuplicateRecordFields records sharing `shared` updated via type-disambiguated
+        // record update (%Ambig sentinel): neither field should be falsely flagged unused.
+        let local_src = "\
+{-# LANGUAGE DuplicateRecordFields #-}
+data R1 = MkR1 { shared :: Int }
+data R2 = MkR2 { shared :: Int }
+upd1 :: R1 -> R1
+upd1 r = r { shared = 1 }
+upd2 :: R2 -> R2
+upd2 r = r { shared = 2 }
+main = pure (upd1 (MkR1 0), upd2 (MkR2 0))
+";
+        assert!(
+            run_unused(local_src, &["-Wunused-top-binds"]).is_empty(),
+            "expected no false unused-top-binds for DuplicateRecordFields %Ambig update, got: {:?}",
+            run_unused(local_src, &["-Wunused-top-binds"])
+        );
+
+        // Imported DuplicateRecordFields records: updating an ambiguous field must credit
+        // the import so -Wunused-imports does not falsely flag it.
+        let mut ifaces = base_ifaces();
+        let mod_rec_src = "\
+{-# LANGUAGE DuplicateRecordFields #-}
+module ModRec (RA(MkRA, shared), RB(MkRB, shared)) where
+data RA = MkRA { shared :: Int }
+data RB = MkRB { shared :: Int }
+";
+        let (mod_rec_m, mod_rec_exts) = crate::syntax::parse_module_source(mod_rec_src, &[])
+            .unwrap_or_else(|e| panic!("parse ModRec failed: {e:?}"));
+        let (_, mod_rec_iface, _) = rename_module_with_index_full(
+            mod_rec_m,
+            &ifaces,
+            &RenameIndex::from_ifaces(&ifaces),
+            &mod_rec_exts,
+            false,
+            &[],
+            None,
+            false,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("rename ModRec failed: {:?}", e.0));
+        ifaces.insert("ModRec".into(), mod_rec_iface);
+        let imp_src = "\
+{-# LANGUAGE DuplicateRecordFields #-}
+import ModRec (RA(MkRA, shared), RB(shared))
+upd :: RA -> RA
+upd r = r { shared = 1 }
+main = pure (upd (MkRA 0))
+";
+        let (module, exts) = crate::syntax::parse_module_source(imp_src, &["-Wunused-imports".into()])
+            .unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+        let index = RenameIndex::from_ifaces(&ifaces);
+        let (_, _, warnings) = rename_module_with_index_full(
+            module,
+            &ifaces,
+            &index,
+            &exts,
+            false,
+            &[],
+            None,
+            true,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("rename failed: {:?}", e.0));
+        assert!(
+            warnings.is_empty(),
+            "expected zero unused-imports warnings for %Ambig record update, got: {warnings:?}"
+        );
+    }
 }
+
 

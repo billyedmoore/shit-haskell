@@ -104,6 +104,8 @@ impl Checker {
                 };
                 let mut kvs = Vec::new();
                 kind_vars_of(ty, false, &mut kvs);
+                let mut vks = Vec::new();
+                sig_var_kinds_of(ty, &mut vks);
                 // A local binding with a closed signature (one not mentioning an enclosing scoped
                 // type variable) is closed (MonoLocalBinds).
                 if !top && !mentions_skolem(&scheme.ty) && !scheme.preds.iter().any(|p| p.args.iter().any(mentions_skolem)) {
@@ -113,7 +115,11 @@ impl Checker {
                     if bad_sigs.contains(n) {
                         continue;
                     }
-                    self.sig_kind_vars.insert(if top { format!("{module}.{n}") } else { n.clone() }, kvs.clone());
+                    let key = if top { format!("{module}.{n}") } else { n.clone() };
+                    self.sig_kind_vars.insert(key.clone(), kvs.clone());
+                    if !vks.is_empty() {
+                        self.sig_var_kinds.insert(key, vks.clone());
+                    }
                     sigs.insert(n.clone(), scheme.clone());
                 }
             }
@@ -557,9 +563,9 @@ impl Checker {
             if not_closed {
                 pinned.extend(qmetas.iter().copied());
             }
-            for (a, b, _) in &self.deferred_eqs {
-                self.metas.free_metas(&self.metas.zonk(a), &mut pinned);
-                self.metas.free_metas(&self.metas.zonk(b), &mut pinned);
+            for eq in &self.deferred_eqs {
+                self.metas.free_metas(&self.metas.zonk(&eq.lhs), &mut pinned);
+                self.metas.free_metas(&self.metas.zonk(&eq.rhs), &mut pinned);
             }
             for m in pinned {
                 if qmetas.contains(&m) {
@@ -783,10 +789,14 @@ impl Checker {
     ) -> TR<Vec<(String, Core)>> {
         // GADT refinements made by the binding's patterns end with it.
         let refinements = self.metas.skol_binds.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         let outer_flex = std::mem::take(&mut self.flex_kinds);
         let r = self.with_application_scope(|tc| tc.check_signed_body(key, clauses, scheme, loc, scoped_binders));
         self.flex_kinds = outer_flex;
         self.metas.skol_binds = refinements;
+        self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
         r
     }
 
@@ -807,6 +817,32 @@ impl Checker {
                 _ => false,
             }
         }
+        fn has_gen_outside_kind_erased(t: &Ty, i: u32, inside_erased: bool) -> bool {
+            match t {
+                Ty::Gen(j) => *j == i && !inside_erased,
+                Ty::App(..) => {
+                    let (head, args) = t.split_apps();
+                    let erased_head = matches!(
+                        head,
+                        Ty::Con(c)
+                            if matches!(
+                                super::types::unqualify(c),
+                                "TypeRep" | "TYPE" | "CONSTRAINT"
+                            )
+                    );
+                    if has_gen_outside_kind_erased(head, i, inside_erased) {
+                        return true;
+                    }
+                    args.iter().any(|a| has_gen_outside_kind_erased(a, i, inside_erased || erased_head))
+                }
+                Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                    has_gen_outside_kind_erased(b, i, inside_erased)
+                        || ps.iter().any(|p| p.args.iter().any(|a| has_gen_outside_kind_erased(a, i, inside_erased)))
+                }
+                _ => false,
+            }
+        }
+        let is_ghc_internal = !self.user_module && self.module.starts_with("GHC.");
         let skolems: Vec<Ty> = scheme
             .names
             .iter()
@@ -814,10 +850,21 @@ impl Checker {
             .enumerate()
             .map(|(i, n)| {
                 let used = has_gen(&scheme.ty, i as u32) || scheme.preds.iter().any(|p| p.args.iter().any(|a| has_gen(a, i as u32)));
-                // Without a recorded signature, a variable the type uses is a type variable: a class
-                // default's or an instance method's `k` (hashtables' `mutate :: h s k v -> k -> ..`).
+                // Signature variables — including kind-only index variables such as `d` in
+                // `forall (d :: Dir) (m :: Method d). SMethod m -> ...` — are rigid skolems so
+                // GADT refinements go through `skol_binds` and cannot escape as unbound metas.
+                // Only GHC.* internal library definitions (e.g. `typeRepKind :: TypeRep (a :: k) -> TypeRep k`
+                // in `GHC.Internal.Data.Typeable.Internal`, where `TypeRep`'s invisible kind argument is
+                // erased) get flexible kind metas for conventionally named kind variables that never appear
+                // outside `TypeRep`/`TYPE`/`CONSTRAINT` arguments.
                 let in_kind = self.sig_kind_vars.get(key).is_some_and(|kv| kv.contains(n));
-                if is_kind_var_name(n) && (!used || in_kind) {
+                let outside_erased = used
+                    && (has_gen_outside_kind_erased(&scheme.ty, i as u32, false)
+                        || scheme
+                            .preds
+                            .iter()
+                            .any(|p| p.args.iter().any(|a| has_gen_outside_kind_erased(a, i as u32, false))));
+                if is_ghc_internal && is_kind_var_name(n) && (!used || (in_kind && !outside_erased)) {
                     let m = self.metas.fresh_named(self.level, n);
                     if let Ty::Meta(i) = m {
                         self.flex_kinds.push(i);
@@ -828,6 +875,35 @@ impl Checker {
                 }
             })
             .collect();
+        if let Some(vks) = self.sig_var_kinds.get(key).cloned() {
+            let mut tvs: Vec<String> = scheme.names.iter().take(scheme.nvars as usize).cloned().collect();
+            let mut vals = skolems.clone();
+            for (var_name, k_ast) in vks {
+                let Some(sk_id) = scheme
+                    .names
+                    .iter()
+                    .take(scheme.nvars as usize)
+                    .zip(&skolems)
+                    .find_map(|(n, s)| match s {
+                        Ty::Skol(id, _) if n == &var_name => Some(*id),
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                if let Ok(k_raw) = self.convert_type(&k_ast, &mut tvs) {
+                    while vals.len() < tvs.len() {
+                        let name = &tvs[vals.len()];
+                        vals.push(self.metas.fresh_skolem(name));
+                    }
+                    let k_ty = subst_gen(&k_raw, &vals);
+                    self.skol_kinds.insert(sk_id, self.ty_to_kind_tag(&k_ty));
+                    if super::convert::is_applied_data_kind(&k_ast) {
+                        self.skol_kind_tys.insert(sk_id, k_ty);
+                    }
+                }
+            }
+        }
         let ty = subst_gen(&scheme.ty, &skolems);
         let preds: Vec<Pred> = scheme
             .preds
@@ -922,11 +998,18 @@ impl Checker {
         }
         self.retry_deferred()?;
         let mut remaining_deferred = Vec::new();
-        for (a, b, eq_loc) in std::mem::take(&mut self.deferred_eqs) {
-            let a = self.normalize(&a);
-            let b = self.normalize(&b);
+        for eq in std::mem::take(&mut self.deferred_eqs) {
+            let a = self.normalize(&eq.lhs);
+            let b = self.normalize(&eq.rhs);
             if a == b {
                 continue;
+            }
+            if !eq.givens.is_empty() {
+                if let Ty::Meta(m) = self.metas.prune(&b) {
+                    if self.metas.unify(&Ty::Meta(m), &a).is_ok() {
+                        continue;
+                    }
+                }
             }
             if !self.has_insoluble_given()
                 && !self.metas.has_poisoned_meta(&a)
@@ -936,12 +1019,12 @@ impl Checker {
             {
                 let (sa, sb) = self.show_type_pair(&a, &b);
                 skolem_errs.push(super::TcError {
-                    loc: eq_loc,
+                    loc: eq.loc,
                     msg: format!("Couldn't match type ‘{sa}’ with ‘{sb}’"),
                 });
                 continue;
             }
-            remaining_deferred.push((a, b, eq_loc));
+            remaining_deferred.push(super::DeferredEq { lhs: a, rhs: b, loc: eq.loc, givens: eq.givens });
         }
         self.deferred_eqs = remaining_deferred;
         self.givens.truncate(givens_len);
@@ -980,17 +1063,28 @@ impl Checker {
     /// Peels the quantifiers and contexts off a type: each variable becomes rigid and each
     /// predicate a dictionary parameter (appended to `binders`, its predicate to `given_dicts`).
     /// Answers the type under them.
-    pub(super) fn peel_polymorphic(&mut self, mut cur: Ty, binders: &mut Vec<String>, given_dicts: &mut Vec<(Pred, String)>) -> Ty {
+    pub(super) fn peel_polymorphic(
+        &mut self,
+        mut cur: Ty,
+        binders: &mut Vec<String>,
+        given_dicts: &mut Vec<(Pred, String)>,
+        recorded: &mut Vec<u32>,
+    ) -> Ty {
         loop {
             match self.metas.prune(&cur) {
                 Ty::Forall(ids, preds, body) => {
                     let sk = self.metas.skolemise_bound(&ids);
                     for p in &preds {
                         let d = self.fresh_name("dq");
-                        given_dicts.push((super::types::subst_bound_pred(p, &ids, &sk), d.clone()));
+                        let ps = super::types::subst_bound_pred(p, &ids, &sk);
+                        for a in &ps.args {
+                            self.record_skol_kind_sigs(a, recorded);
+                        }
+                        given_dicts.push((ps, d.clone()));
                         binders.push(d);
                     }
                     cur = super::types::subst_bound(&body, &ids, &sk);
+                    self.record_skol_kind_sigs(&cur, recorded);
                 }
                 Ty::Qual(preds, body) => {
                     for p in &preds {
@@ -1007,7 +1101,15 @@ impl Checker {
 
     pub fn fun_clauses(&mut self, clauses: &[Clause], ty: &Ty, name: &str) -> TR<Core> {
         let err_mark = self.errors.len();
-        match self.with_application_scope(|tc| tc.fun_clauses_body(clauses, ty, name)) {
+        let mut recorded_skols = Vec::new();
+        let res = self.with_application_scope(|tc| tc.fun_clauses_body(clauses, ty, name, &mut recorded_skols));
+        for id in &recorded_skols {
+            self.skol_kind_tys.remove(id);
+            if res.is_err() {
+                self.skol_kinds.remove(id);
+            }
+        }
+        match res {
             Ok(core) => Ok(core),
             Err(mut err) => {
                 let name = super::types::unqualify(name).split('%').next().unwrap_or(name);
@@ -1033,7 +1135,13 @@ impl Checker {
         }
     }
 
-    fn fun_clauses_body(&mut self, clauses: &[Clause], ty: &Ty, name: &str) -> TR<Core> {
+    fn fun_clauses_body(
+        &mut self,
+        clauses: &[Clause],
+        ty: &Ty,
+        name: &str,
+        recorded_skols: &mut Vec<u32>,
+    ) -> TR<Core> {
         let arity = clauses.first().map(|c| c.pats.len()).unwrap_or(0);
         if arity == 0 {
             let clause = clauses.first().expect("at least one clause");
@@ -1042,7 +1150,7 @@ impl Checker {
             // synonym): the body is checked at its rigid instance, with its dictionaries given.
             let mut binders = Vec::new();
             let mut given_dicts = Vec::new();
-            let ty = self.peel_polymorphic(ty.clone(), &mut binders, &mut given_dicts);
+            let ty = self.peel_polymorphic(ty.clone(), &mut binders, &mut given_dicts, recorded_skols);
             let givens_len = self.givens.len();
             for (p, d) in &given_dicts {
                 self.add_given(Given { pred: p.clone(), ev: Core::Var(d.clone()) });
@@ -1075,7 +1183,7 @@ impl Checker {
         let mut binders: Vec<String> = Vec::with_capacity(arity);
         let mut given_dicts: Vec<(Pred, String)> = Vec::new();
         for k in 0..arity {
-            cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts);
+            cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols);
             binders.push(scruts[k].clone());
             let split = self
                 .metas
@@ -1097,7 +1205,7 @@ impl Checker {
         }
         // A polymorphic or constrained result after the arguments: the same (the body is checked at
         // its rigid instance, with its dictionaries given).
-        cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts);
+        cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols);
         let res = cur;
         let givens_len = self.givens.len();
         for (p, d) in &given_dicts {
@@ -1507,6 +1615,61 @@ pub(super) fn kind_vars_of(t: &crate::syntax::ast::Type, in_kind: bool, out: &mu
             for it in items {
                 if let TypeOpItem::Operand(x) = it {
                     kind_vars_of(x, in_kind, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects explicit variable kind annotations (`forall (m :: Method f t)` or `(m :: Method f t)`)
+/// from a signature type.
+pub(super) fn sig_var_kinds_of(t: &crate::syntax::ast::Type, out: &mut Vec<(String, crate::syntax::ast::Type)>) {
+    use crate::syntax::ast::{Type, TypeOpItem};
+    match t {
+        Type::Forall { binders, body, .. } => {
+            for b in binders {
+                if let Some(k) = &b.kind {
+                    if !out.iter().any(|(n, _)| n == &b.name) {
+                        out.push((b.name.clone(), k.clone()));
+                    }
+                }
+            }
+            sig_var_kinds_of(body, out);
+        }
+        Type::Qual(ctx, body) => {
+            for x in ctx {
+                sig_var_kinds_of(x, out);
+            }
+            sig_var_kinds_of(body, out);
+        }
+        Type::Sig(inner, k) => {
+            if let Type::Var(v, _) = inner.as_ref() {
+                if !out.iter().any(|(n, _)| n == v) {
+                    out.push((v.clone(), k.as_ref().clone()));
+                }
+            }
+            sig_var_kinds_of(inner, out);
+        }
+        Type::App(f, x) => {
+            sig_var_kinds_of(f, out);
+            sig_var_kinds_of(x, out);
+        }
+        Type::Fun(a, b) => {
+            sig_var_kinds_of(a, out);
+            sig_var_kinds_of(b, out);
+        }
+        Type::MultFun(m, a, b) => {
+            sig_var_kinds_of(m, out);
+            sig_var_kinds_of(a, out);
+            sig_var_kinds_of(b, out);
+        }
+        Type::List(e, _) => sig_var_kinds_of(e, out),
+        Type::Tuple(ts, _) => ts.iter().for_each(|x| sig_var_kinds_of(x, out)),
+        Type::OpChain(items, _) => {
+            for it in items {
+                if let TypeOpItem::Operand(x) = it {
+                    sig_var_kinds_of(x, out);
                 }
             }
         }

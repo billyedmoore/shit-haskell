@@ -109,3 +109,18 @@ __attribute__((weak)) spEntry *stable_ptr_table = 0;
 __attribute__((weak)) StgStablePtr getStablePtr(StgPtr p) { (void)p; return 0; }
 __attribute__((weak)) void freeHaskellFunctionPtr(void *ptr) { (void)ptr; }
 
+/* Stack/message RTS internals referenced by ghc-heap's cbits/Stack.c. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+__attribute__((weak)) void errorBelch(const char *s, ...) {
+    va_list ap;
+    flockfile(stderr);
+    va_start(ap, s);
+    vfprintf(stderr, s, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+    funlockfile(stderr);
+}
+__attribute__((weak)) void stg_exit(int n) { exit(n); }
+__attribute__((weak)) const StgWord stg_arg_bitmaps[64] = {0};

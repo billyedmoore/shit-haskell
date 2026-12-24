@@ -174,7 +174,7 @@ impl InstInfo {
 /// Instances in registration order, indexed by class. Keeping the index here ensures that
 /// Returns the spine head constructor name of a type (unwinding `Ty::App`), if concrete.
 fn inst_head_con(ty: &Ty) -> Option<&str> {
-    let mut cur = ty;
+    let mut cur = ty.strip_kind_sig();
     while let Ty::App(f, _) = cur {
         cur = f;
     }

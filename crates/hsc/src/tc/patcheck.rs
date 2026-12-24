@@ -2521,6 +2521,7 @@ mod tests {
                 "M".into(),
                 DataDecl {
                     newtype: false,
+                    type_data: false,
                     context: vec![],
                     name: "Void".into(),
                     tyvars: vec![],
@@ -2791,6 +2792,7 @@ mod tests {
                 "M".into(),
                 DataDecl {
                     newtype: false,
+                    type_data: false,
                     context: vec![],
                     name: "BootAbs".into(),
                     tyvars: vec![],

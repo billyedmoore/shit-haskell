@@ -655,6 +655,7 @@ fn is_wired_in_kind(full: &str) -> bool {
             | "GHC.Types.CONSTRAINT"
             | "GHC.Prim.FUN"
             | "GHC.Prim.Proxy#"
+            | "GHC.Prim.State#"
             | "GHC.Prim.Int#"
             | "GHC.Prim.Word#"
             | "GHC.Prim.Int8#"
@@ -879,7 +880,13 @@ impl Checker {
                 return Some(vars.into_iter().rev().fold(res, |acc, v| arr(v, acc)));
             }
         }
-        let value_key = strip_promoted_tick(name)?;
+        let value_key = match strip_promoted_tick(name) {
+            Some(k) => k,
+            None => match local_cons.get(name).copied() {
+                Some((dd, _)) if dd.type_data => name.to_string(),
+                _ => return None,
+            },
+        };
         if let Some(dc) = self.env.datacons.get(&value_key).cloned() {
             let mut gen_args = Vec::new();
             return Some(self.kind_from_ty(&dc.scheme.ty, &mut gen_args));
@@ -1303,6 +1310,9 @@ impl Checker {
                     for c in &dd.cons {
                         local_cons.insert(format!("{}.{}", self.module, c.name), (dd, c));
                         name_to_node.insert(format!("'{}", c.name), node);
+                        if dd.type_data {
+                            name_to_node.insert(c.name.clone(), node);
+                        }
                     }
                 }
                 Decl::TypeSyn { name, .. } | Decl::TypeFamily { name, .. } => {
@@ -1639,6 +1649,19 @@ impl Checker {
                 if let Err(err) = res {
                     self.record_error(err);
                 }
+                if pd.dd.type_data {
+                    for c in &pd.dd.cons {
+                        let full_con = format!("{}.{}", self.module, c.name);
+                        if let Some(ck) = self.promoted_con_kind(&full_con, &local_cons) {
+                            let general = if self.poly_kinds {
+                                self.kinds.generalise(&ck, &mut Vec::new())
+                            } else {
+                                self.kinds.resolve(&ck)
+                            };
+                            self.kinds.tycons.insert(full_con, general);
+                        }
+                    }
+                }
             }
             for mut ps in pending_syns {
                 match self.kind_of(ps.rhs, &mut ps.vars, &mut ps.kvars, &local_cons, ps.loc) {
@@ -1790,10 +1813,39 @@ impl Checker {
         None
     }
 
+    pub(super) fn ty_to_kind(&self, ty: &Ty) -> Option<Kind> {
+        let ty = self.metas.zonk(ty);
+        if let Some((inner, _)) = ty.as_kind_sig() {
+            return self.ty_to_kind(inner);
+        }
+        if let Some((a, b)) = ty.as_fun() {
+            return Some(arr(self.ty_to_kind(a)?, self.ty_to_kind(b)?));
+        }
+        match &ty {
+            Ty::Con(c) => {
+                if matches!(c.as_str(), "*" | "Type" | "GHC.Types.Type" | "Data.Kind.Type" | "GHC.Types.*") {
+                    Some(Kind::Star)
+                } else {
+                    Some(Kind::Con(c.clone()))
+                }
+            }
+            Ty::App(f, a) => Some(Kind::App(Rc::new(self.ty_to_kind(f)?), Rc::new(self.ty_to_kind(a)?))),
+            _ => None,
+        }
+    }
+
     /// Infers the kind of a checker `Ty`, instantiating poly-kinded constructors and unifying
     /// across applications. Used when generating kind arguments for `Typeable` evidence.
     pub(super) fn infer_ty_kind(&mut self, ty: &Ty, skol_kinds: &mut HashMap<u32, Kind>) -> Kind {
         let ty = self.metas.zonk(ty);
+        if let Some((inner, k)) = ty.as_kind_sig() {
+            let inferred = self.infer_ty_kind(inner, skol_kinds);
+            if let Some(explicit) = self.ty_to_kind(k) {
+                let _ = self.kinds.unify(&inferred, &explicit);
+                return self.kinds.zonk(&inferred);
+            }
+            return inferred;
+        }
         match &ty {
             Ty::Con(c) => {
                 if let Some(rest) = c.strip_prefix('#') {

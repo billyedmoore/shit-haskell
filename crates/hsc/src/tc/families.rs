@@ -22,31 +22,51 @@ pub(super) fn match_pat(pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>) -> Match {
 /// `match_pat`, with the parts of `t` that `stuck` says may still reduce (type family
 /// applications) neither matching nor apart from a pattern other than a variable.
 pub(super) fn match_pat_with(pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>, stuck: &dyn Fn(&Ty) -> bool) -> Match {
-    if !matches!(pat, Ty::Gen(_)) && stuck(t) {
+    if !matches!(pat, Ty::Gen(_)) && stuck(t.strip_kind_sig()) {
         return Match::Stuck;
     }
-    match (pat, t) {
-        (Ty::Gen(i), _) => {
-            let i = *i as usize;
-            match &sub[i] {
-                Some(prev) => {
-                    if prev == t {
-                        Match::Yes
-                    } else if is_rigid_ground(prev) && is_rigid_ground(t) {
-                        // A repeated variable bound to two different types without variables
-                        // (`a == a` at 'User and 'System): the equation does not match.
-                        Match::No
-                    } else {
-                        Match::Stuck
-                    }
-                }
-                None => {
-                    sub[i] = Some(t.clone());
+    if let Ty::Gen(i) = pat {
+        let i = *i as usize;
+        return match &sub[i] {
+            Some(prev) => {
+                let p0 = prev.strip_kind_sig();
+                let t0 = t.strip_kind_sig();
+                if p0 == t0 {
                     Match::Yes
+                } else if is_rigid_ground(p0, stuck) && is_rigid_ground(t0, stuck) {
+                    // A repeated variable bound to two different types without variables or
+                    // unreduced type family applications (`a == a` at 'User and 'System):
+                    // the equation does not match.
+                    Match::No
+                } else {
+                    Match::Stuck
                 }
             }
+            None => {
+                sub[i] = Some(t.clone());
+                Match::Yes
+            }
+        };
+    }
+    match (pat.as_kind_sig(), t.as_kind_sig()) {
+        (Some((p, kp)), Some((a, ka))) => {
+            let r1 = match_pat_with(p, a, sub, stuck);
+            if r1 == Match::No {
+                return Match::No;
+            }
+            let r2 = match_pat_with(kp, ka, sub, stuck);
+            return match (r1, r2) {
+                (_, Match::No) => Match::No,
+                (Match::Yes, Match::Yes) => Match::Yes,
+                _ => Match::Stuck,
+            };
         }
-        (_, Ty::Meta(_)) | (_, Ty::Skol(..)) => Match::Stuck,
+        (Some((p, _)), None) => return match_pat_with(p, t, sub, stuck),
+        (None, Some((a, _))) => return match_pat_with(pat, a, sub, stuck),
+        (None, None) => {}
+    }
+    match (pat, t) {
+        (_, Ty::Meta(_)) | (_, Ty::Skol(..)) | (_, Ty::Gen(_)) => Match::Stuck,
         (Ty::Con(a), Ty::Con(b)) => {
             if a == b {
                 Match::Yes
@@ -101,11 +121,15 @@ fn name_wildcards(t: &Type, n: &mut usize) -> Type {
     }
 }
 
-/// A type with no unification or rigid variables: two different ones never become equal.
-fn is_rigid_ground(t: &Ty) -> bool {
+/// A type with no unification variables, rigid variables, or unreduced type family applications:
+/// two different ones never become equal.
+fn is_rigid_ground(t: &Ty, stuck: &dyn Fn(&Ty) -> bool) -> bool {
+    if stuck(t) {
+        return false;
+    }
     match t {
         Ty::Con(_) => true,
-        Ty::App(f, a) => is_rigid_ground(f) && is_rigid_ground(a),
+        Ty::App(f, a) => is_rigid_ground(f, stuck) && is_rigid_ground(a, stuck),
         _ => false,
     }
 }
@@ -295,6 +319,9 @@ impl Checker {
     /// a class's Constraint/arrow kind, or a type constructor's Type/arrow kind.
     pub(super) fn kind_name_of(&self, t: &Ty) -> Option<String> {
         let t = self.metas.zonk(t);
+        if let Some((_, k)) = t.as_kind_sig() {
+            return Some(self.ty_to_kind_tag(k));
+        }
         let (head, args) = t.split_apps();
         if let Ty::Skol(id, _) = head {
             let mut k = self.skol_kinds.get(id)?.as_str();
@@ -309,7 +336,27 @@ impl Checker {
         }
         if let Some((m, occ)) = c.rsplit_once('.') {
             if let Some(con) = occ.strip_prefix('\'') {
-                return self.env.datacons.get(&format!("{m}.{con}")).map(|d| d.tycon.clone());
+                let d = self.env.datacons.get(&format!("{m}.{con}"))?;
+                let mut ty = &d.scheme.ty;
+                while let Ty::Forall(_, _, b) | Ty::Qual(_, b) = ty {
+                    ty = b;
+                }
+                let mut consumed = 0usize;
+                while consumed < d.arity {
+                    if let Some((_, res)) = ty.as_fun() {
+                        ty = res;
+                        consumed += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut k = self.ty_to_kind_tag(ty);
+                if args.len() < consumed {
+                    for _ in 0..(consumed - args.len()) {
+                        k = format!("->:{k}");
+                    }
+                }
+                return Some(k);
             }
         }
         if self.env.families.contains_key(c) {
@@ -373,7 +420,8 @@ impl Checker {
         // it is stuck there rather than apart (a later equation would be chosen wrongly).
         let args: Vec<Ty> = args.iter().map(|a| self.metas.zonk(a)).collect();
         let type_family_app = |t: &Ty| {
-            matches!(t.split_apps().0, Ty::Con(c) if self.env.families.get(c).is_some_and(|f| !f.data) && !self.is_data_family(c))
+            let (head, args) = t.split_apps();
+            matches!(head, Ty::Con(c) if self.env.families.get(c).is_some_and(|f| !f.data && args.len() <= f.arity) && !self.is_data_family(c))
         };
         // A class's defaults come after the instances' own equations, and only when none of
         // those might still match: an argument not known yet, a type variable (its instance may
@@ -402,15 +450,18 @@ impl Checker {
                 // A pattern annotated with a kind matches arguments of that kind only.
                 if let Some(Some(want)) = kinds.get(k) {
                     match self.kind_name_of(a) {
-                        Some(have) if !same_kind(&have, want) => {
-                            result = Match::No;
-                            break;
-                        }
-                        Some(_) => {}
+                        Some(have) => match match_kind(&have, want) {
+                            Match::Yes => {}
+                            Match::No => {
+                                result = Match::No;
+                                break;
+                            }
+                            Match::Stuck => result = Match::Stuck,
+                        },
                         None => result = Match::Stuck,
                     }
                 }
-                let r = if info.closed { match_pat_with(p, a, &mut sub, &type_family_app) } else { match_pat(p, a, &mut sub) };
+                let r = match_pat_with(p, a, &mut sub, &type_family_app);
                 match r {
                     Match::Yes => {}
                     Match::No => {
@@ -638,37 +689,111 @@ impl Checker {
         Ok(())
     }
 
+    /// Normalises the arguments of an equality given's side under the current givens without
+    /// rewriting the root application by a given equality (so `G1: F (G a) ~ b` rewrites to
+    /// `F (H a) ~ b` under `G2: G a ~ H a`, rather than collapsing `G1` into `b ~ b`).
+    pub(super) fn normalize_eq_side(&self, t: &Ty) -> Ty {
+        let z = self.metas.zonk(t);
+        let (head, args) = z.split_apps();
+        if args.is_empty() {
+            return z;
+        }
+        let head2 = match head {
+            Ty::Con(_) => head.clone(),
+            other => self.normalize_zonked(other, 0),
+        };
+        let args2: Vec<Ty> = args.into_iter().map(|a| self.normalize_zonked(a, 0)).collect();
+        let rebuilt = Ty::apps(head2, args2);
+        if self.family_headed(&rebuilt) {
+            if let Some(r) = self.reduce_head(&rebuilt) {
+                return self.normalize_zonked(&self.metas.zonk(&r), 0);
+            }
+        }
+        rebuilt
+    }
+
     /// Retries deferred equalities, accumulating any unification errors into `errs` instead of
     /// stopping at the first failure.
     pub(super) fn retry_deferred_collecting(&mut self, errs: &mut Vec<super::TcError>) {
         if self.deferred_eqs.is_empty() {
             return;
         }
-        let pending = std::mem::take(&mut self.deferred_eqs);
-        for (a, b, loc) in pending {
-            let a2 = self.normalize(&a);
-            let b2 = self.normalize(&b);
-            if a2 == b2 {
-                continue;
+        for _ in 0..8 {
+            if self.deferred_eqs.is_empty() {
+                break;
             }
-            if std::env::var_os("HSC_DEBUG_DEFER").is_some() {
-                eprintln!("deferred: {} ~ {}  now  {} ~ {}", self.show(&a), self.show(&b), self.show(&a2), self.show(&b2));
+            let pending = std::mem::take(&mut self.deferred_eqs);
+            let mut progress = false;
+            for eq in pending {
+                let has_local = !eq.givens.is_empty();
+                let givens_mark = self.givens.len();
+                let saved_skol = if has_local {
+                    Some((
+                        self.metas.skol_binds.clone(),
+                        self.skol_kinds.clone(),
+                        self.skol_kind_tys.clone(),
+                    ))
+                } else {
+                    None
+                };
+                if has_local {
+                    for p in &eq.givens {
+                        self.add_given(super::Given {
+                            pred: p.clone(),
+                            ev: crate::core::Core::Con("Builtin.()".into(), vec![]),
+                        });
+                    }
+                }
+                let a2 = self.normalize(&eq.lhs);
+                let b2 = self.normalize(&eq.rhs);
+                if a2 == b2 {
+                    progress = true;
+                } else {
+                    if std::env::var_os("HSC_DEBUG_DEFER").is_some() {
+                        eprintln!(
+                            "deferred: {} ~ {}  now  {} ~ {}",
+                            self.show(&eq.lhs),
+                            self.show(&eq.rhs),
+                            self.show(&a2),
+                            self.show(&b2)
+                        );
+                    }
+                    // Unchanged since it was deferred: still stuck (only new information can help).
+                    if a2 == eq.lhs && b2 == eq.rhs {
+                        self.deferred_eqs.push(eq);
+                    } else {
+                        self.loc = eq.loc;
+                        let before_len = self.deferred_eqs.len();
+                        let res = if self.has_family(&a2) || self.has_family(&b2) {
+                            // Still stuck, but an injective family can improve it (`SyntaxExprGhc t ~
+                            // SyntaxExprGhc p` gives `t ~ p`); what stays stuck is deferred again.
+                            self.unify_fam(&a2, &b2)
+                        } else {
+                            self.unify_at_raw(&a2, &b2)
+                        };
+                        if has_local {
+                            for d in &mut self.deferred_eqs[before_len..] {
+                                if d.givens.is_empty() {
+                                    d.givens = eq.givens.clone();
+                                }
+                            }
+                        }
+                        if let Err(err) = res {
+                            errs.push(err);
+                        } else if self.deferred_eqs.len() == before_len {
+                            progress = true;
+                        }
+                    }
+                }
+                if let Some((skol_binds, skol_kinds, skol_kind_tys)) = saved_skol {
+                    self.givens.truncate(givens_mark);
+                    self.metas.skol_binds = skol_binds;
+                    self.skol_kinds = skol_kinds;
+                    self.skol_kind_tys = skol_kind_tys;
+                }
             }
-            // Unchanged since it was deferred: still stuck (only new information can help).
-            if a2 == a && b2 == b {
-                self.deferred_eqs.push((a, b, loc));
-                continue;
-            }
-            self.loc = loc;
-            let res = if self.has_family(&a2) || self.has_family(&b2) {
-                // Still stuck, but an injective family can improve it (`SyntaxExprGhc t ~
-                // SyntaxExprGhc p` gives `t ~ p`); what stays stuck is deferred again.
-                self.unify_fam(&a2, &b2)
-            } else {
-                self.unify_at_raw(&a2, &b2)
-            };
-            if let Err(err) = res {
-                errs.push(err);
+            if !progress {
+                break;
             }
         }
     }
@@ -803,7 +928,7 @@ impl Checker {
         let args: Vec<Type> = args.iter().map(|a| name_wildcards(a, &mut wild)).collect();
         for a in &args {
             pats.push(self.convert_type(a, &mut tvs)?);
-            kinds.push(annotated_kind_name(a));
+            kinds.push(self.annotated_kind_name(a));
         }
         let mut rhs_ty = self.convert_type(rhs, &mut tvs)?;
         let data_instance = matches!(rhs_ty.split_apps().0, Ty::Con(c) if super::types::unqualify(c).starts_with("R:"));
@@ -847,8 +972,45 @@ impl Checker {
             kinds.pop();
             rhs_ty = (*f).clone();
         }
-        let var_kinds: Vec<Option<String>> = tvs.iter().map(|v| var_kinds.get(v).cloned()).collect();
+        let var_kinds: Vec<Option<String>> = tvs
+            .iter()
+            .map(|v| {
+                var_kinds.get(v).and_then(|k| {
+                    let s = self.sanitize_kind_tag(k);
+                    (s != "_").then_some(s)
+                })
+            })
+            .collect();
         let var_kinds = if var_kinds.iter().any(Option::is_some) { var_kinds } else { Vec::new() };
+        let pat_kinds_compatible = |existing: &FamEqn, subst: &std::collections::HashMap<u32, Ty>| -> bool {
+            let mut gen_kinds: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+            let pairs = existing
+                .var_kinds
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (i as u32, k))
+                .chain(var_kinds.iter().enumerate().map(|(i, k)| (existing.nvars + i as u32, k)));
+            for (var, want) in pairs {
+                let Some(want) = want.as_deref() else { continue };
+                let want = self.sanitize_kind_tag(want);
+                if want == "_" {
+                    continue;
+                }
+                let bound = apply_pat_subst(&Ty::Gen(var), subst);
+                if let Ty::Gen(root) = bound {
+                    if let Some(prev) = gen_kinds.get(&root) {
+                        if !same_kind(prev, &want) {
+                            return false;
+                        }
+                    } else {
+                        gen_kinds.insert(root, want);
+                    }
+                } else if self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, &want)) {
+                    return false;
+                }
+            }
+            true
+        };
         if let Some(info) = self.env.families.get(name) {
             if data {
                 let new_rep = rhs_rep_head(&rhs_ty);
@@ -856,8 +1018,10 @@ impl Checker {
                     if new_rep.is_some() && new_rep == rhs_rep_head(&existing.rhs) {
                         continue;
                     }
-                    if patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds).is_some() {
-                        return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
+                    if let Some(subst) = self.patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
+                        if pat_kinds_compatible(existing, &subst) {
+                            return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
+                        }
                     }
                 }
             } else if !info.closed && !default {
@@ -865,17 +1029,8 @@ impl Checker {
                     if existing.default {
                         continue;
                     }
-                    if let Some(subst) = patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
-                        let kinds_ok = existing.var_kinds.iter().enumerate().all(|(idx, want)| {
-                            let Some(want) = want else { return true };
-                            let bound = apply_pat_subst(&Ty::Gen(idx as u32), &subst);
-                            !self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, want))
-                        }) && var_kinds.iter().enumerate().all(|(idx, want)| {
-                            let Some(want) = want else { return true };
-                            let bound = apply_pat_subst(&Ty::Gen(existing.nvars + idx as u32), &subst);
-                            !self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, want))
-                        });
-                        if !kinds_ok {
+                    if let Some(subst) = self.patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
+                        if !pat_kinds_compatible(existing, &subst) {
                             continue;
                         }
                         let old_rhs = apply_pat_subst(&existing.rhs, &subst);
@@ -1001,32 +1156,251 @@ fn unify_pat(a: &Ty, b: &Ty, subst: &mut std::collections::HashMap<u32, Ty>) -> 
     }
 }
 
-fn patterns_unifier(
-    old_args: &[Ty],
-    old_kinds: &[Option<String>],
-    old_nvars: u32,
-    new_args: &[Ty],
-    new_kinds: &[Option<String>],
-) -> Option<std::collections::HashMap<u32, Ty>> {
-    let n = old_args.len().min(new_args.len());
-    for i in 0..n {
-        if let (Some(k1), Some(k2)) = (
-            old_kinds.get(i).and_then(|k| k.as_deref()),
-            new_kinds.get(i).and_then(|k| k.as_deref()),
-        ) {
-            if !same_kind(k1, k2) {
+impl Checker {
+    fn patterns_unifier(
+        &self,
+        old_args: &[Ty],
+        old_kinds: &[Option<String>],
+        old_nvars: u32,
+        new_args: &[Ty],
+        new_kinds: &[Option<String>],
+    ) -> Option<std::collections::HashMap<u32, Ty>> {
+        let n = old_args.len().min(new_args.len());
+        for i in 0..n {
+            if let (Some(k1), Some(k2)) = (
+                old_kinds.get(i).and_then(|k| k.as_deref()),
+                new_kinds.get(i).and_then(|k| k.as_deref()),
+            ) {
+                let k1 = self.sanitize_kind_tag(k1);
+                let k2 = self.sanitize_kind_tag(k2);
+                if !same_kind(&k1, &k2) {
+                    return None;
+                }
+            }
+        }
+        let mut subst = std::collections::HashMap::new();
+        for i in 0..n {
+            let shifted = shift_gen(&new_args[i], old_nvars);
+            if !unify_pat(&old_args[i], &shifted, &mut subst) {
                 return None;
             }
         }
+        Some(subst)
     }
-    let mut subst = std::collections::HashMap::new();
-    for i in 0..n {
-        let shifted = shift_gen(&new_args[i], old_nvars);
-        if !unify_pat(&old_args[i], &shifted, &mut subst) {
+
+    /// Converts a kind constructor name to a generative kind tag, returning `None` for type
+    /// families, unexpanded type synonyms, and raw arrow constructors (which are not generative
+    /// standalone kind tags).
+    pub(super) fn generative_kind_con(&self, c: &str) -> Option<String> {
+        if self.env.families.contains_key(c) {
             return None;
         }
+        let norm = normalize_kind_con(c);
+        if norm == "Type" || norm == "GHC.Types.Constraint" {
+            return Some(norm);
+        }
+        if is_arrow_con(c) || is_fun_con(c) || self.env.synonyms.contains_key(c) {
+            return None;
+        }
+        Some(norm)
     }
-    Some(subst)
+
+    /// Replaces any non-generative kind constructor (type family or unexpanded synonym) inside a
+    /// structural kind tag with `"_"`.
+    pub(super) fn sanitize_kind_tag(&self, tag: &str) -> String {
+        if tag == "_" || tag == "->" {
+            return tag.to_string();
+        }
+        if let Some(tail) = tag.strip_prefix("->:") {
+            return format!("->:{}", self.sanitize_kind_tag(tail));
+        }
+        if let Some(parts) = split_kind_app(tag) {
+            let h = self.sanitize_kind_tag(parts[0]);
+            if h == "_" {
+                return "_".into();
+            }
+            let args: Vec<String> = parts[1..].iter().map(|p| self.sanitize_kind_tag(p)).collect();
+            return flatten_kind_app(h, args, false).unwrap_or_else(|| "_".into());
+        }
+        self.generative_kind_con(tag).unwrap_or_else(|| "_".into())
+    }
+
+    /// A structural kind tag from an explicit kind annotation `(p :: k)`: concrete generative
+    /// constructors keep their global name (`GHC.Types.Constraint`), arrow kinds encode their
+    /// spine (`k -> Constraint` is `"->:GHC.Types.Constraint"`, `k1 -> k2 -> k3` is `"->:->:_"`),
+    /// and applied kinds encode head and arguments (`Method f Request` is `"@(Method _ 'Request)"`).
+    /// Type families and unexpanded synonyms yield `None` (or `"_"` inside compound tags).
+    pub(super) fn annotated_kind_name(&self, t: &Type) -> Option<String> {
+        let Type::Sig(_, k) = t else { return None };
+        fn go(tc: &Checker, k: &Type, allow_partial_arrow: bool) -> Option<String> {
+            match k {
+                Type::Con(q, _) => {
+                    let name = super::convert::global_tycon_name(q);
+                    if tc.env.families.contains_key(&name) {
+                        return None;
+                    }
+                    let norm = normalize_kind_con(&name);
+                    if norm == "Type" || norm == "GHC.Types.Constraint" {
+                        return Some(norm);
+                    }
+                    if is_arrow_con(&name) {
+                        return allow_partial_arrow.then(|| super::types::ARROW.to_string());
+                    }
+                    if is_fun_con(&name) {
+                        return allow_partial_arrow.then(|| super::types::FUN.to_string());
+                    }
+                    if let Some(syn) = tc.env.synonyms.get(&name) {
+                        if syn.nparams == 0 {
+                            let tag = tc.ty_to_kind_tag_inner(&syn.rhs, allow_partial_arrow);
+                            return (tag != "_").then_some(tag);
+                        }
+                        return None;
+                    }
+                    Some(norm)
+                }
+                Type::Fun(_, res) | Type::MultFun(_, _, res) => {
+                    let tail = go(tc, res, false).unwrap_or_else(|| "_".into());
+                    Some(format!("->:{tail}"))
+                }
+                Type::App(..) => {
+                    let mut cur = k;
+                    let mut args = Vec::new();
+                    loop {
+                        match cur {
+                            Type::App(f, a) => {
+                                args.push(a.as_ref());
+                                cur = f.as_ref();
+                            }
+                            Type::Sig(inner, _) => cur = inner.as_ref(),
+                            _ => break,
+                        }
+                    }
+                    args.reverse();
+                    let h = go(tc, cur, true)?;
+                    let rendered: Vec<String> = args
+                        .into_iter()
+                        .map(|a| go(tc, a, false).unwrap_or_else(|| "_".into()))
+                        .collect();
+                    flatten_kind_app(h, rendered, allow_partial_arrow)
+                }
+                Type::List(e, _) => {
+                    Some(format!("@(Builtin.[] {})", go(tc, e, false).unwrap_or_else(|| "_".into())))
+                }
+                Type::Tuple(ts, _) if !ts.is_empty() => {
+                    let con = format!("Builtin.({})", ",".repeat(ts.len() - 1));
+                    let rendered: Vec<String> = ts
+                        .iter()
+                        .map(|a| go(tc, a, false).unwrap_or_else(|| "_".into()))
+                        .collect();
+                    Some(format!("@({con} {})", rendered.join(" ")))
+                }
+                Type::Sig(inner, _) => go(tc, inner, allow_partial_arrow),
+                _ => None,
+            }
+        }
+        go(self, k, false)
+    }
+
+    fn ty_to_kind_tag_inner(&self, t: &Ty, allow_partial_arrow: bool) -> String {
+        let mut cur = t;
+        let mut args = Vec::new();
+        loop {
+            match cur {
+                Ty::Forall(_, _, b) | Ty::Qual(_, b) => cur = b.as_ref(),
+                _ => {
+                    if let Some((inner, _)) = cur.as_kind_sig() {
+                        cur = inner;
+                    } else if args.is_empty() && cur.as_fun().is_some() {
+                        let (_, res) = cur.as_fun().unwrap();
+                        return format!("->:{}", self.ty_to_kind_tag(res));
+                    } else if let Ty::App(f, a) = cur {
+                        args.push(a.as_ref());
+                        cur = f.as_ref();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        args.reverse();
+        let head_tag = match cur {
+            Ty::Con(c) => {
+                if (allow_partial_arrow || !args.is_empty()) && is_arrow_con(c) {
+                    super::types::ARROW.to_string()
+                } else if (allow_partial_arrow || !args.is_empty()) && is_fun_con(c) {
+                    super::types::FUN.to_string()
+                } else {
+                    self.generative_kind_con(c).unwrap_or_else(|| "_".into())
+                }
+            }
+            _ => "_".into(),
+        };
+        if args.is_empty() {
+            head_tag
+        } else if head_tag == "_" {
+            "_".into()
+        } else {
+            let rendered: Vec<String> = args.into_iter().map(|a| self.ty_to_kind_tag(a)).collect();
+            flatten_kind_app(head_tag, rendered, allow_partial_arrow).unwrap_or_else(|| "_".into())
+        }
+    }
+
+    pub(super) fn ty_to_kind_tag(&self, t: &Ty) -> String {
+        self.ty_to_kind_tag_inner(t, false)
+    }
+}
+
+fn is_arrow_con(name: &str) -> bool {
+    name == super::types::ARROW || name == "GHC.Types.->" || name == "->"
+}
+
+fn is_fun_con(name: &str) -> bool {
+    name == super::types::FUN || name == "Builtin.FUN"
+}
+
+fn flatten_kind_app(h: String, rendered: Vec<String>, allow_partial_arrow: bool) -> Option<String> {
+    let mut head = h;
+    let mut all_args = Vec::new();
+    while let Some(parts) = split_kind_app(&head) {
+        let new_head = parts[0].to_string();
+        let mut rest: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
+        rest.extend(all_args);
+        all_args = rest;
+        head = new_head;
+    }
+    all_args.extend(rendered);
+    if head == "_" || head.starts_with("->:") {
+        return None;
+    }
+    if is_arrow_con(&head) {
+        if all_args.len() == 2 {
+            return Some(format!("->:{}", all_args.last().unwrap()));
+        }
+        return (allow_partial_arrow && all_args.len() < 2).then(|| {
+            if all_args.is_empty() {
+                super::types::ARROW.to_string()
+            } else {
+                format!("@({} {})", super::types::ARROW, all_args.join(" "))
+            }
+        });
+    }
+    if is_fun_con(&head) {
+        if all_args.len() == 3 {
+            return Some(format!("->:{}", all_args.last().unwrap()));
+        }
+        return (allow_partial_arrow && all_args.len() < 3).then(|| {
+            if all_args.is_empty() {
+                super::types::FUN.to_string()
+            } else {
+                format!("@({} {})", super::types::FUN, all_args.join(" "))
+            }
+        });
+    }
+    if all_args.is_empty() {
+        Some(head)
+    } else {
+        Some(format!("@({head} {})", all_args.join(" ")))
+    }
 }
 
 fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
@@ -1063,31 +1437,67 @@ fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
     }
 }
 
-/// A structural kind tag from an explicit kind annotation `(p :: k)`: concrete constructors keep
-/// their global name (`GHC.Types.Constraint`), and arrow kinds encode their spine
-/// (`k -> Constraint` is `"->:GHC.Types.Constraint"`, `k1 -> k2 -> k3` is `"->:->:_"`).
-pub(super) fn annotated_kind_name(t: &Type) -> Option<String> {
-    let Type::Sig(_, k) = t else { return None };
-    fn go(k: &Type) -> Option<String> {
-        match k {
-            Type::Con(q, _) => {
-                let name = super::convert::global_tycon_name(q);
-                if name == "Constraint" || name.ends_with(".Constraint") {
-                    Some("GHC.Types.Constraint".into())
-                } else if name == "Type" || name.ends_with(".Type") || name.ends_with(".*") || name == "*" {
-                    Some("Type".into())
-                } else {
-                    Some(name)
+fn is_builtin_type_kind_con(name: &str) -> bool {
+    matches!(
+        name,
+        "Type"
+            | "*"
+            | "★"
+            | "GHC.Types.Type"
+            | "Data.Kind.Type"
+            | "GHC.Types.*"
+            | "Builtin.Type"
+            | "Builtin.*"
+            | "GHC.Exts.Type"
+            | "GHC.Internal.Types.Type"
+            | "GHC.Internal.Types.*"
+    )
+}
+
+fn is_builtin_constraint_kind_con(name: &str) -> bool {
+    matches!(
+        name,
+        "Constraint"
+            | "GHC.Types.Constraint"
+            | "Data.Kind.Constraint"
+            | "Builtin.Constraint"
+            | "GHC.Exts.Constraint"
+            | "GHC.Internal.Types.Constraint"
+    )
+}
+
+fn normalize_kind_con(name: &str) -> String {
+    if is_builtin_constraint_kind_con(name) {
+        "GHC.Types.Constraint".into()
+    } else if is_builtin_type_kind_con(name) {
+        "Type".into()
+    } else {
+        name.to_string()
+    }
+}
+
+fn split_kind_app(s: &str) -> Option<Vec<&str>> {
+    let inner = s.strip_prefix("@(")?.strip_suffix(')')?;
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ' ' if depth == 0 => {
+                if i > start {
+                    parts.push(&inner[start..i]);
                 }
+                start = i + 1;
             }
-            Type::Fun(_, res) | Type::MultFun(_, _, res) => {
-                let tail = go(res).unwrap_or_else(|| "_".into());
-                Some(format!("->:{tail}"))
-            }
-            _ => None,
+            _ => {}
         }
     }
-    go(k)
+    if start < inner.len() {
+        parts.push(&inner[start..]);
+    }
+    (!parts.is_empty()).then_some(parts)
 }
 
 /// Whether a type mentions the quantified variable `Gen(i)`.
@@ -1108,8 +1518,49 @@ fn zonk_with(m: &Metas, t: &Ty) -> Ty {
     m.zonk(t)
 }
 
-/// Whether two kind tags are compatible (Type is named in several modules, and arrow spines
-/// `"->:..."` match componentwise with `"_"` standing for a polymorphic kind variable).
+/// Whether two kind tags are compatible (Type is named in several modules, arrow spines
+/// `"->:..."` and applied kinds `"@(K a1 ...)"` match componentwise with `"_"` standing for a
+/// polymorphic kind variable).
+/// Three-way directional kind matching for type family patterns: a wildcard `_` in `want`
+/// matches anything, whereas `_` in `have` against a concrete `want` is `Match::Stuck`
+/// (not `Match::Yes`, so an earlier closed-family equation does not fire prematurely).
+pub(super) fn match_kind(have: &str, want: &str) -> Match {
+    if want == "_" {
+        return Match::Yes;
+    }
+    if have == "_" {
+        return Match::Stuck;
+    }
+    if let (Some(ta), Some(tb)) = (have.strip_prefix("->:"), want.strip_prefix("->:")) {
+        return match_kind(ta, tb);
+    }
+    if (have == "->" && want.starts_with("->:")) || (want == "->" && have.starts_with("->:")) {
+        return Match::Yes;
+    }
+    if have.starts_with("->:") || want.starts_with("->:") {
+        return Match::No;
+    }
+    match (split_kind_app(have), split_kind_app(want)) {
+        (Some(pa), Some(pb)) => {
+            if pa.len() != pb.len() {
+                return Match::No;
+            }
+            let mut res = Match::Yes;
+            for (x, y) in pa.iter().zip(pb) {
+                match match_kind(x, y) {
+                    Match::Yes => {}
+                    Match::No => return Match::No,
+                    Match::Stuck => res = Match::Stuck,
+                }
+            }
+            return res;
+        }
+        (Some(_), None) | (None, Some(_)) => return Match::No,
+        (None, None) => {}
+    }
+    if same_kind(have, want) { Match::Yes } else { Match::No }
+}
+
 pub(super) fn same_kind(a: &str, b: &str) -> bool {
     if b == "_" || a == "_" {
         return true;
@@ -1126,13 +1577,18 @@ pub(super) fn same_kind(a: &str, b: &str) -> bool {
     if a.starts_with("->:") || b.starts_with("->:") {
         return false;
     }
-    let is_type = |k: &str| k == "Type" || k.ends_with(".Type") || k.ends_with(".*") || k == "*";
-    if is_type(a) || is_type(b) {
-        return is_type(a) && is_type(b);
+    match (split_kind_app(a), split_kind_app(b)) {
+        (Some(pa), Some(pb)) => {
+            return pa.len() == pb.len() && pa.iter().zip(pb).all(|(x, y)| same_kind(x, y));
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
     }
-    let is_constraint = |k: &str| k == "Constraint" || k.ends_with(".Constraint");
-    if is_constraint(a) || is_constraint(b) {
-        return is_constraint(a) && is_constraint(b);
+    if is_builtin_type_kind_con(a) || is_builtin_type_kind_con(b) {
+        return is_builtin_type_kind_con(a) && is_builtin_type_kind_con(b);
+    }
+    if is_builtin_constraint_kind_con(a) || is_builtin_constraint_kind_con(b) {
+        return is_builtin_constraint_kind_con(a) && is_builtin_constraint_kind_con(b);
     }
     let base = |k: &str| k.rsplit('.').next().unwrap_or(k).to_string();
     // Natural is also written Nat; literals answer the short names.

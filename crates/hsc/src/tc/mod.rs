@@ -100,6 +100,22 @@ pub struct Given {
     pub ev: Core,
 }
 
+/// A deferred equality involving stuck type families, optionally scoped under local equality
+/// givens (e.g. from `Data.Constraint.(\\)`) that must stay available when the equality is retried.
+#[derive(Clone, Debug)]
+pub struct DeferredEq {
+    pub lhs: Ty,
+    pub rhs: Ty,
+    pub loc: Loc,
+    pub givens: Vec<Pred>,
+}
+
+impl DeferredEq {
+    pub fn plain(lhs: Ty, rhs: Ty, loc: Loc) -> Self {
+        Self { lhs, rhs, loc, givens: Vec::new() }
+    }
+}
+
 pub struct Checker {
     /// MonoLocalBinds: local bindings that are not closed are not generalised.
     pub mono_local_binds: bool,
@@ -147,8 +163,9 @@ pub struct Checker {
     pub typeable_kind_hints: HashMap<String, kinds::Kind>,
     /// Checking a `.hs-boot` file: its signatures are the module's values, without bindings.
     pub boot: bool,
-    /// Variables bound by nested `forall`s in the type being converted (innermost last).
-    pub bound_scope: Vec<(String, u32)>,
+    /// Variables bound by nested `forall`s in the type being converted (innermost last),
+    /// with an optional converted applied-data-kind annotation (`forall (a :: Method f Request).`).
+    pub bound_scope: Vec<(String, u32, Option<Ty>)>,
     /// The next id for a variable bound by a nested `forall`.
     pub bound_counter: u32,
     /// Kinds of type constructors.
@@ -161,6 +178,8 @@ pub struct Checker {
     /// The variables a signature uses in kinds (`(a :: k)`, `TYPE r`), by binding key: they stay
     /// flexible when the binding is checked (kinds are not inferred).
     pub sig_kind_vars: HashMap<String, Vec<String>>,
+    /// Explicit binder kind annotations (`forall (m :: Method f t)`) from signatures, by binding key.
+    pub sig_var_kinds: HashMap<String, Vec<(String, crate::syntax::ast::Type)>>,
     /// OverloadedStrings is on in the module being checked: string literals are `fromString`.
     pub overloaded_strings: bool,
     pub flexible_instances: bool,
@@ -183,7 +202,7 @@ pub struct Checker {
     /// sees them afresh, as it would the rigid kind variables of a signature.
     pub flex_kinds: Vec<u32>,
     /// Equalities involving type families that cannot be decided yet.
-    pub deferred_eqs: Vec<(Ty, Ty, Loc)>,
+    pub deferred_eqs: Vec<DeferredEq>,
     /// While an unsigned binding group's wanteds are solved: the number of givens in scope then.
     /// A wanted with unknowns that one of them might match waits for the enclosing scope rather
     /// than take an instance (see `given_could_match`); nested scopes with givens of their own do
@@ -191,6 +210,8 @@ pub struct Checker {
     pub given_wait: Option<usize>,
     /// Annotated kinds of skolem variables in scope (e.g. from kind-annotated instance heads).
     pub skol_kinds: HashMap<u32, String>,
+    /// Concrete applied data-kind `Ty` for skolem variables in scope (e.g. `Method ServerToClient Notification`).
+    pub skol_kind_tys: HashMap<u32, Ty>,
     /// PolyKinds is on in the module being checked: unsolved declaration kind metas are generalised.
     pub poly_kinds: bool,
     /// Accumulated typechecker errors for multi-error reporting.
@@ -226,6 +247,12 @@ pub struct Checker {
     /// Multiplicity unification variables created for DataCon wrappers, lambdas, and spines;
     /// unsolved ones default to `'Many` at binding boundaries.
     pub(super) mult_metas: Vec<u32>,
+    /// DeepSubsumption is on (explicitly or via Haskell98/Haskell2010): eta-expand higher-rank functions.
+    pub deep_subsumption: bool,
+    /// Real module name -> internal disambiguated module keys (`M_pkg_<hash>`, `M_home`), so
+    /// Template Haskell `%G:M.x` references (including unexported helpers) resolve to the loaded
+    /// renamed module that defines `x`.
+    pub renamed_modules: HashMap<String, Vec<String>>,
 }
 
 /// The module name of built-in syntax.
@@ -291,6 +318,7 @@ impl Checker {
             named_wildcards: true,
             impredicative_types: false,
             sig_kind_vars: HashMap::new(),
+            sig_var_kinds: HashMap::new(),
             overloaded_strings: false,
             flexible_instances: true,
             type_synonym_instances: true,
@@ -307,6 +335,7 @@ impl Checker {
             deferred_eqs: Vec::new(),
             given_wait: None,
             skol_kinds: HashMap::new(),
+            skol_kind_tys: HashMap::new(),
             poly_kinds: true,
             errors: Vec::new(),
             poisoned_vars: std::collections::HashSet::new(),
@@ -322,6 +351,8 @@ impl Checker {
             usage_depth: 0,
             cur_usage: usage::UsageEnv::empty(),
             mult_metas: Vec::new(),
+            deep_subsumption: false,
+            renamed_modules: HashMap::new(),
         };
         c.install_builtins();
         c
@@ -389,6 +420,7 @@ impl Checker {
         let saved_skol_apps = self.skol_apps.clone();
         let saved_skol_binds = self.metas.skol_binds.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         let saved_loc = self.loc;
         let saved_usage_depth = self.usage_depth;
         let mut saved_cur_usage = std::mem::take(&mut self.cur_usage);
@@ -433,6 +465,7 @@ impl Checker {
             self.skol_apps = saved_skol_apps;
             self.metas.skol_binds = saved_skol_binds;
             self.skol_kinds = saved_skol_kinds;
+            self.skol_kind_tys = saved_skol_kind_tys;
             self.loc = saved_loc;
             self.usage_depth = saved_usage_depth;
             self.cur_usage = saved_cur_usage;
@@ -504,22 +537,34 @@ impl Checker {
         if self.vars.contains_key(key) {
             return key.to_string();
         }
-        let Some(occ) = key.strip_prefix("Base.") else {
+        if let Some(occ) = key.strip_prefix("Base.") {
+            // A definition of the module being checked (a class method included) comes first, for the
+            // GHC library modules that define these names themselves; elsewhere a module's own `foldr`
+            // (Data.ByteString's) is not the one desugaring means.
+            let own = format!("{}.{occ}", self.module);
+            if !self.user_module && self.module.starts_with("GHC.") && (self.vars.contains_key(&own) || self.env.values.contains_key(&own)) {
+                return own;
+            }
+            // The real library's definition is preferred when it is loaded: a name written `Base.x`
+            // stands for it, so that its classes are the ones the program's instances are for.
+            for m in WIRED_MODULES {
+                let candidate = format!("{m}.{occ}");
+                if self.env.values.contains_key(&candidate) {
+                    return candidate;
+                }
+            }
             return key.to_string();
-        };
-        // A definition of the module being checked (a class method included) comes first, for the
-        // GHC library modules that define these names themselves; elsewhere a module's own `foldr`
-        // (Data.ByteString's) is not the one desugaring means.
-        let own = format!("{}.{occ}", self.module);
-        if !self.user_module && self.module.starts_with("GHC.") && (self.vars.contains_key(&own) || self.env.values.contains_key(&own)) {
-            return own;
         }
-        // The real library's definition is preferred when it is loaded: a name written `Base.x`
-        // stands for it, so that its classes are the ones the program's instances are for.
-        for m in WIRED_MODULES {
-            let candidate = format!("{m}.{occ}");
-            if self.env.values.contains_key(&candidate) {
-                return candidate;
+        if !self.env.values.contains_key(key) && !self.env.datacons.contains_key(key) {
+            if let Some((m, occ)) = key.rsplit_once('.') {
+                if let Some(alts) = self.renamed_modules.get(m) {
+                    for alt in alts {
+                        let candidate = format!("{alt}.{occ}");
+                        if self.env.values.contains_key(&candidate) || self.env.datacons.contains_key(&candidate) {
+                            return candidate;
+                        }
+                    }
+                }
             }
         }
         key.to_string()
@@ -530,17 +575,36 @@ impl Checker {
         if self.env.tycons.contains_key(key) {
             return key.to_string();
         }
-        let Some(occ) = key.strip_prefix("Base.") else {
+        if let Some(occ) = key.strip_prefix("Base.") {
+            let own = format!("{}.{occ}", self.module);
+            if self.env.tycons.contains_key(&own) {
+                return own;
+            }
+            for m in WIRED_MODULES {
+                let candidate = format!("{m}.{occ}");
+                if self.env.tycons.contains_key(&candidate) {
+                    return candidate;
+                }
+            }
             return key.to_string();
-        };
-        let own = format!("{}.{occ}", self.module);
-        if self.env.tycons.contains_key(&own) {
-            return own;
         }
-        for m in WIRED_MODULES {
-            let candidate = format!("{m}.{occ}");
-            if self.env.tycons.contains_key(&candidate) {
-                return candidate;
+        if !self.env.synonyms.contains_key(key)
+            && !self.env.families.contains_key(key)
+            && !self.env.classes.contains_key(key)
+        {
+            if let Some((m, occ)) = key.rsplit_once('.') {
+                if let Some(alts) = self.renamed_modules.get(m) {
+                    for alt in alts {
+                        let candidate = format!("{alt}.{occ}");
+                        if self.env.tycons.contains_key(&candidate)
+                            || self.env.synonyms.contains_key(&candidate)
+                            || self.env.families.contains_key(&candidate)
+                            || self.env.classes.contains_key(&candidate)
+                        {
+                            return candidate;
+                        }
+                    }
+                }
             }
         }
         key.to_string()
@@ -640,7 +704,7 @@ impl Checker {
                     let mut free = Vec::new();
                     self.metas.free_metas(other, &mut free);
                     if free.contains(&i) {
-                        self.deferred_eqs.push((a.clone(), e.clone(), self.loc));
+                        self.deferred_eqs.push(DeferredEq::plain(a.clone(), e.clone(), self.loc));
                         return Ok(());
                     }
                 }
@@ -656,6 +720,15 @@ impl Checker {
             }
             return r;
         }
+        match (a.as_kind_sig(), e.as_kind_sig()) {
+            (Some((x, k1)), Some((y, k2))) => {
+                self.unify_fam(x, y)?;
+                return self.unify_fam(k1, k2);
+            }
+            (Some((x, _)), None) => return self.unify_fam(x, &e),
+            (None, Some((y, _))) => return self.unify_fam(&a, y),
+            (None, None) => {}
+        }
         // A data family is injective: `F t1 .. tn ~ R u1 ..` with `R` the representation of the
         // instance `F p1 .. pn` fixes the arguments to that instance's patterns.
         if let Some(r) = self.data_family_injection(&a, &e).or_else(|| self.data_family_injection(&e, &a)) {
@@ -665,7 +738,7 @@ impl Checker {
         // has that constructor fixes the injective arguments; the equation itself is checked later.
         if let Some(r) = self.injective_improvement(&a, &e).or_else(|| self.injective_improvement(&e, &a)) {
             r?;
-            self.deferred_eqs.push((a, e, self.loc));
+            self.deferred_eqs.push(DeferredEq::plain(a, e, self.loc));
             return Ok(());
         }
         // `F as ~ F bs` for a data family: the arguments are equal.
@@ -693,7 +766,7 @@ impl Checker {
         }
         // A family applied to exactly its arity is stuck; extra arguments decompose as applications.
         if self.saturated_family(&a) || self.saturated_family(&e) {
-            self.deferred_eqs.push((a, e, self.loc));
+            self.deferred_eqs.push(DeferredEq::plain(a, e, self.loc));
             return Ok(());
         }
         match (self.metas.prune(&a), self.metas.prune(&e)) {
@@ -728,7 +801,7 @@ impl Checker {
                 self.unify_fam(&b1, &b2)
             }
             _ => {
-                self.deferred_eqs.push((a, e, self.loc));
+                self.deferred_eqs.push(DeferredEq::plain(a, e, self.loc));
                 Ok(())
             }
         }
@@ -1059,7 +1132,8 @@ Expected: {e}
             "GHC.Prim.FUN".into(),
             arr(multiplicity, arr(app(type_con.clone(), Kind::Gen(0)), arr(app(type_con.clone(), Kind::Gen(1)), star.clone()))),
         );
-        self.kinds.tycons.insert("GHC.Prim.Proxy#".into(), arr(Kind::Gen(0), zero_bit_type));
+        self.kinds.tycons.insert("GHC.Prim.Proxy#".into(), arr(Kind::Gen(0), zero_bit_type.clone()));
+        self.kinds.tycons.insert("GHC.Prim.State#".into(), arr(star.clone(), zero_bit_type));
         for (prim, rep) in [
             ("GHC.Prim.Int#", "GHC.Types.'IntRep"),
             ("GHC.Prim.Word#", "GHC.Types.'WordRep"),
@@ -1320,6 +1394,7 @@ pub struct AltMark {
     skol: std::collections::HashMap<u32, Ty>,
     apps: HashMap<u32, (String, Ty)>,
     skol_kinds: HashMap<u32, String>,
+    skol_kind_tys: HashMap<u32, Ty>,
     outer: Vec<Wanted>,
     scoped: usize,
     known_cons: usize,
@@ -1333,6 +1408,164 @@ impl Checker {
             .rev()
             .find(|(v, _)| v == var)
             .map(|(_, c)| c.as_str())
+    }
+
+    /// Infers the kind (as a `Ty`) of a promoted data constructor, `type data` constructor, or
+    /// skolem with a known kind, e.g. `'Method_TextDocumentImplementation` ->
+    /// `Method 'ClientToServer 'Request`.
+    fn infer_promoted_kind_ty(&mut self, ty: &Ty) -> Option<Ty> {
+        let stripped = ty.strip_kind_sig();
+        if let Ty::Skol(id, _) = stripped {
+            return self.skol_kind_tys.get(id).cloned();
+        }
+        let mut head = stripped;
+        let mut arg_count = 0usize;
+        while let Ty::App(f, _) = head {
+            head = f;
+            arg_count += 1;
+        }
+        let Ty::Con(name) = head else {
+            return None;
+        };
+        let value_key = match name.rfind('.') {
+            Some(i) => name[i + 1..].strip_prefix('\'').map(|bare| format!("{}.{bare}", &name[..i])),
+            None => name.strip_prefix('\'').map(str::to_string),
+        };
+        if let Some(key) = value_key {
+            if let Some(dc) = self.env.datacons.get(&key).cloned() {
+                let (mut cur, _, _) = self.metas.instantiate(&dc.scheme, self.level);
+                for _ in 0..arg_count {
+                    match cur.as_fun() {
+                        Some((_, res)) => cur = res.clone(),
+                        None => return None,
+                    }
+                }
+                return Some(cur);
+            }
+        }
+        if let Some(k) = self.kinds.tycons.get(name).cloned() {
+            let mut gen_metas = Vec::new();
+            let mut cur_k = &k;
+            for _ in 0..arg_count {
+                match cur_k {
+                    kinds::Kind::Arr(_, res) => cur_k = res,
+                    _ => return None,
+                }
+            }
+            if !matches!(cur_k, kinds::Kind::Star | kinds::Kind::Arr(..)) {
+                return self.kind_to_ty(cur_k, &mut gen_metas);
+            }
+        }
+        None
+    }
+
+    fn kind_to_ty(&mut self, k: &kinds::Kind, gen_metas: &mut Vec<Option<Ty>>) -> Option<Ty> {
+        match k {
+            kinds::Kind::Con(c) => Some(Ty::Con(c.clone())),
+            kinds::Kind::App(f, a) => {
+                Some(Ty::app(self.kind_to_ty(f, gen_metas)?, self.kind_to_ty(a, gen_metas)?))
+            }
+            kinds::Kind::Gen(i) => {
+                let i = *i as usize;
+                if gen_metas.len() <= i {
+                    gen_metas.resize(i + 1, None);
+                }
+                if gen_metas[i].is_none() {
+                    gen_metas[i] = Some(self.metas.fresh(self.level));
+                }
+                gen_metas[i].clone()
+            }
+            _ => None,
+        }
+    }
+
+    /// Preserves a refined skolem's applied data-kind annotation on its GADT refinement
+    /// (e.g. `m :: Method ServerToClient Notification` refined to `Method_CustomMethod s`
+    /// keeps `(Method_CustomMethod s :: Method ServerToClient Notification)` so kind-indexed
+    /// type families and GADT constructors see the concrete direction/kind), and refines
+    /// kind-index skolems when a skolem is bound to a promoted constructor whose kind fixes
+    /// them (e.g. `m :: Method f t` refined to `'Method_TextDocumentImplementation` refines
+    /// `f ~ 'ClientToServer`, `t ~ 'Request`).
+    pub(super) fn attach_skol_kind_sigs(&mut self) -> TR<()> {
+        if self.skol_kind_tys.is_empty() || self.metas.skol_binds.is_empty() {
+            return Ok(());
+        }
+        for _ in 0..4 {
+            let before = self.metas.skol_binds.len();
+            let pairs: Vec<(u32, Ty)> =
+                self.metas.skol_binds.iter().map(|(&id, rhs)| (id, rhs.clone())).collect();
+            for (id, rhs) in pairs {
+                let Some(existing_k) = self.skol_kind_tys.get(&id).cloned() else {
+                    continue;
+                };
+                let mut rhs_kinds = Vec::new();
+                if let Some((_, k)) = rhs.as_kind_sig() {
+                    rhs_kinds.push(k.clone());
+                }
+                if let Some(k) = self.infer_promoted_kind_ty(&rhs) {
+                    rhs_kinds.push(k);
+                }
+                if rhs_kinds.is_empty() {
+                    continue;
+                }
+                let mut cur_k = existing_k;
+                for rhs_k in rhs_kinds {
+                    let existing_n = self.normalize(&self.metas.zonk(&cur_k));
+                    let rhs_n = self.normalize(&self.metas.zonk(&rhs_k));
+                    if let Err(err) = self.metas.unify_refine(&rhs_n, &existing_n) {
+                        return Err(self.format_unify_error(&rhs_n, &existing_n, err));
+                    }
+                    cur_k = self.metas.zonk(&existing_n);
+                }
+                let tag = self.ty_to_kind_tag(&cur_k);
+                self.skol_kinds.insert(id, tag);
+                self.skol_kind_tys.insert(id, cur_k);
+            }
+            if self.metas.skol_binds.len() == before {
+                break;
+            }
+        }
+        for (&id, rhs) in self.metas.skol_binds.iter_mut() {
+            if rhs.as_kind_sig().is_none() {
+                if let Some(k_ty) = self.skol_kind_tys.get(&id) {
+                    *rhs = Ty::kind_sig(rhs.clone(), k_ty.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records kind tags and kind types for any freshly skolemised `(sk :: k)` wrappers
+    /// carried from a nested `forall (a :: K ...).` type into `skol_kinds` and `skol_kind_tys`.
+    pub(super) fn record_skol_kind_sigs(&mut self, t: &Ty, recorded: &mut Vec<u32>) {
+        if let Some((inner, k)) = t.as_kind_sig() {
+            if let Ty::Skol(id, _) = inner {
+                if !self.skol_kinds.contains_key(id) {
+                    let k_z = self.metas.zonk(k);
+                    self.skol_kinds.insert(*id, self.ty_to_kind_tag(&k_z));
+                    self.skol_kind_tys.insert(*id, k_z);
+                    recorded.push(*id);
+                }
+            }
+            self.record_skol_kind_sigs(inner, recorded);
+            self.record_skol_kind_sigs(k, recorded);
+            return;
+        }
+        match t {
+            Ty::App(f, a) => {
+                self.record_skol_kind_sigs(f, recorded);
+                self.record_skol_kind_sigs(a, recorded);
+            }
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                for p in ps {
+                    for a in &p.args {
+                        self.record_skol_kind_sigs(a, recorded);
+                    }
+                }
+                self.record_skol_kind_sigs(b, recorded);
+            }
+            _ => {}
+        }
     }
 
     /// Application forms come from givens. Keep those of the enclosing scope,
@@ -1350,6 +1583,7 @@ impl Checker {
             skol: self.metas.skol_binds.clone(),
             apps: self.skol_apps.clone(),
             skol_kinds: self.skol_kinds.clone(),
+            skol_kind_tys: self.skol_kind_tys.clone(),
             outer: std::mem::take(&mut self.wanted),
             scoped: self.scoped.len(),
             known_cons: self.known_cons.len(),
@@ -1385,9 +1619,77 @@ impl Checker {
         self.wanted.extend(inner);
     }
 
+    /// Refines skolem kinds when a GADT constructor result carries an applied data-kind
+    /// annotation (e.g. `IsClientNot :: ClientNotOrReq (m :: Method ClientToServer Notification)`
+    /// matched against `ClientNotOrReq m`, or `SML :: SMethod ('ML :: Method 'L)` matched
+    /// against `SMethod m`).
+    pub(super) fn refine_gadt_skol_kinds(&mut self, pat: &Ty, scrut: &Ty, changed: &mut bool) -> TR<()> {
+        let pat_p = self.metas.prune(pat);
+        let scrut_m = self.metas.prune_metas(scrut);
+        if let Some((_, k_ty)) = pat_p.as_kind_sig() {
+            let k_pat = self.normalize(&self.metas.zonk(k_ty));
+            let inner_scrut = self.metas.prune_metas(scrut_m.strip_kind_sig());
+            if let Ty::Skol(id, _) = inner_scrut {
+                let mut check_ids = vec![id];
+                let mut cur_id = id;
+                for _ in 0..8 {
+                    match self.metas.skol_binds.get(&cur_id) {
+                        Some(next) => match next.strip_kind_sig() {
+                            Ty::Skol(next_id, _) if !check_ids.contains(next_id) => {
+                                check_ids.push(*next_id);
+                                cur_id = *next_id;
+                            }
+                            _ => break,
+                        },
+                        None => break,
+                    }
+                }
+                for cid in &check_ids {
+                    if let Some(existing_k) = self.skol_kind_tys.get(cid).cloned() {
+                        let k_existing = self.normalize(&self.metas.zonk(&existing_k));
+                        let k_pat_cur = self.normalize(&self.metas.zonk(&k_pat));
+                        if let Err(err) = self.metas.unify_refine(&k_pat_cur, &k_existing) {
+                            return Err(self.format_unify_error(&k_pat_cur, &k_existing, err));
+                        }
+                    }
+                }
+                let k_final = self.metas.zonk(&k_pat);
+                let tag = self.ty_to_kind_tag(&k_final);
+                if self.skol_kinds.get(&id).map(String::as_str) != Some(tag.as_str()) {
+                    *changed = true;
+                }
+                self.skol_kinds.insert(id, tag);
+                self.skol_kind_tys.insert(id, k_final);
+                return Ok(());
+            }
+            let scrut_p = self.metas.prune(&inner_scrut);
+            if let Some(scrut_k) = scrut_p
+                .as_kind_sig()
+                .map(|(_, k)| k.clone())
+                .or_else(|| self.infer_promoted_kind_ty(&scrut_p))
+            {
+                let k_scrut = self.normalize(&self.metas.zonk(&scrut_k));
+                if let Err(err) = self.metas.unify_refine(&k_pat, &k_scrut) {
+                    return Err(self.format_unify_error(&k_pat, &k_scrut, err));
+                }
+            }
+            return Ok(());
+        }
+        let scrut_p = self.metas.prune(&scrut_m);
+        if let (Ty::App(pf, pa), Ty::App(sf, sa)) = (pat_p.strip_kind_sig(), scrut_p.strip_kind_sig()) {
+            self.refine_gadt_skol_kinds(pf, sf, changed)?;
+            self.refine_gadt_skol_kinds(pa, sa, changed)?;
+        }
+        Ok(())
+    }
+
     /// Whether the scope begun at `mark` has introduced givens or refinements so far.
     pub fn alt_introduced(&self, mark: &AltMark) -> bool {
-        self.givens.len() > mark.givens || self.metas.skol_binds.len() != mark.skol.len() || self.skol_apps != mark.apps
+        self.givens.len() > mark.givens
+            || self.metas.skol_binds.len() != mark.skol.len()
+            || self.skol_apps != mark.apps
+            || self.skol_kinds != mark.skol_kinds
+            || self.skol_kind_tys != mark.skol_kind_tys
     }
 
     /// Ends an alternative, answering the evidence bindings of the constraints solved in it (to
@@ -1435,6 +1737,7 @@ impl Checker {
         self.metas.skol_binds = mark.skol;
         self.skol_apps = mark.apps;
         self.skol_kinds = mark.skol_kinds;
+        self.skol_kind_tys = mark.skol_kind_tys;
         // Type variables that a pattern signature bound are in scope in its alternative only.
         self.scoped.truncate(mark.scoped);
         self.known_cons.truncate(mark.known_cons);
@@ -1510,6 +1813,773 @@ mod application_scope_tests {
         assert_eq!(tc.skol_apps, initial);
         assert!(tc.metas.skol_binds.is_empty());
         assert!(tc.givens.is_empty());
+    }
+
+    #[test]
+    fn recovery_scope_restores_skol_kind_tys_on_error() {
+        let mut tc = Checker::new();
+        tc.skol_kind_tys.insert(1, Ty::con("OuterKind"));
+        let initial = tc.skol_kind_tys.clone();
+        let res: TR<()> = tc.with_recovery_scope(|tc| {
+            tc.skol_kind_tys.insert(1, Ty::con("InnerKind"));
+            tc.skol_kind_tys.insert(2, Ty::con("FreshKind"));
+            tc.err("boom")
+        });
+        assert!(res.is_err());
+        assert_eq!(tc.skol_kind_tys, initial);
+    }
+}
+
+#[cfg(test)]
+mod kind_soundness_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn check_source(pragmas: &str, body: &str) -> Result<Vec<TopBind>, Vec<TcError>> {
+        let full = format!("{{-# LANGUAGE NoImplicitPrelude, {pragmas} #-}}\nmodule Test where\n{body}\n");
+        let (parsed, exts) = crate::syntax::parse_module_source(&full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
+        tc.check_module(&renamed).map_err(|es| es.0)
+    }
+
+    #[test]
+    fn rejects_escaped_kind_only_sig_var_after_gadt_branch() {
+        for var in ["d", "k"] {
+            let body = format!(
+                r#"
+data Dir = L | R
+data Method ({var} :: Dir) = ML | MR
+data EqDir (a :: Dir) (b :: Dir) where
+  ReflDir :: EqDir a a
+type SMethod :: forall ({var} :: Dir). Method {var} -> *
+data SMethod m where
+  SML :: SMethod ('ML :: Method 'L)
+  SMR :: SMethod ('MR :: Method 'R)
+
+forgeLR :: forall ({var} :: Dir) (m :: Method {var}). SMethod m -> EqDir 'L 'R
+forgeLR sm =
+  let eqL = (case sm of SML -> ReflDir) :: EqDir 'L {var}
+  in eqL
+"#
+            );
+            let errs = check_source(
+                "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
+                &body,
+            )
+            .expect_err(&format!("expected forgeLR with kind variable `{var}` to be rejected"));
+            let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(
+                rendered.contains("Couldn't match type") && rendered.contains(&format!("‘{var}’")),
+                "expected rigid skolem mismatch on `{var}`, got:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_kind_named_value_level_sig_vars() {
+        let bad1 = r#"
+data I = MkI
+data Proxy (a :: k) = Proxy
+bad :: forall k (x :: Proxy k). k -> I -> k
+bad _ n = n
+"#;
+        let errs1 = check_source(
+            "AllowAmbiguousTypes, DataKinds, KindSignatures, PolyKinds, ScopedTypeVariables",
+            bad1,
+        )
+        .expect_err("expected `bad :: forall k (x :: Proxy k). k -> I -> k` to be rejected");
+        assert!(
+            errs1.iter().any(|e| e.msg.contains("Couldn't match expected type ‘k’")),
+            "expected rigid mismatch on `k`, got: {errs1:?}"
+        );
+
+        let bad2 = r#"
+data B = T | F
+data Proxy (a :: k) = Proxy
+bad2 :: forall k (x :: Proxy k). k -> k
+bad2 _ = T
+"#;
+        let errs2 = check_source(
+            "AllowAmbiguousTypes, DataKinds, KindSignatures, PolyKinds, ScopedTypeVariables",
+            bad2,
+        )
+        .expect_err("expected `bad2 :: forall k (x :: Proxy k). k -> k` to be rejected");
+        assert!(
+            errs2.iter().any(|e| e.msg.contains("Couldn't match expected type ‘k’")),
+            "expected rigid mismatch on `k`, got: {errs2:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_gadt_kind_index_mismatch_both_sig_and_promoted() {
+        // Explicit kind signature mismatch (`refine_gadt_skol_kinds`).
+        let sig_mismatch = r#"
+data Dir = L | R
+data Method (d :: Dir) = ML | MR
+data U = U
+type SMethod :: forall (d :: Dir). Method d -> *
+data SMethod m where
+  SML :: SMethod ('ML :: Method 'L)
+  SMR :: SMethod ('MR :: Method 'R)
+
+impossible :: forall (m :: Method 'R). SMethod m -> U
+impossible SML = U
+impossible SMR = U
+"#;
+        let errs1 = check_source(
+            "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
+            sig_mismatch,
+        )
+        .expect_err("expected SML matched against Method 'R to be rejected");
+        assert!(
+            errs1.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
+            "expected `'L` vs `'R` mismatch, got: {errs1:?}"
+        );
+
+        // Promoted GADT constructor kind mismatch (`attach_skol_kind_sigs`).
+        let promoted_mismatch = r#"
+data Dir = L | R
+data Method2 (d :: Dir) where
+  M2L :: Method2 'L
+  M2R :: Method2 'R
+data U = U
+type SMethod2 :: forall (d :: Dir). Method2 d -> *
+data SMethod2 m where
+  SM2L :: SMethod2 'M2L
+  SM2R :: SMethod2 'M2R
+
+impossible2 :: forall (m :: Method2 'R). SMethod2 m -> U
+impossible2 SM2L = U
+impossible2 SM2R = U
+"#;
+        let errs2 = check_source(
+            "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
+            promoted_mismatch,
+        )
+        .expect_err("expected SM2L matched against Method2 'R to be rejected");
+        assert!(
+            errs2.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
+            "expected `'L` vs `'R` mismatch, got: {errs2:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_positive_kind_only_gadt_refinement_with_scoped_annotations() {
+        let positive = r#"
+data Dir = L | R
+data Method (d :: Dir) = ML | MR
+data Method2 (d :: Dir) where
+  M2L :: Method2 'L
+  M2R :: Method2 'R
+data SDir (d :: Dir) where
+  SL :: SDir 'L
+  SR :: SDir 'R
+type SMethod :: forall (d :: Dir). Method d -> *
+data SMethod m where
+  SML :: SMethod ('ML :: Method 'L)
+  SMR :: SMethod ('MR :: Method 'R)
+type SMethod2 :: forall (d :: Dir). Method2 d -> *
+data SMethod2 m where
+  SM2L :: SMethod2 'M2L
+  SM2R :: SMethod2 'M2R
+
+useScoped1 :: forall (d :: Dir) (m :: Method d). SMethod m -> Dir
+useScoped1 sm = case sm of
+  SML -> case (SL :: SDir d) of SL -> L
+  SMR -> case (SR :: SDir d) of SR -> R
+
+useScoped2 :: forall (d :: Dir) (m :: Method2 d). SMethod2 m -> Dir
+useScoped2 sm = case sm of
+  SM2L -> case (SL :: SDir d) of SL -> L
+  SM2R -> case (SR :: SDir d) of SR -> R
+"#;
+        let res = check_source(
+            "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
+            positive,
+        );
+        assert!(res.is_ok(), "expected positive GADT kind-index refinement to pass, got: {res:?}");
+    }
+
+    #[test]
+    fn rejects_pattern_guard_skol_kind_tys_leak() {
+        let exploit = r#"
+data Dir = L | R
+data Method (d :: Dir) = ML | MR
+data EqDir (a :: Dir) (b :: Dir) where
+  ReflDir :: EqDir a a
+data U = U
+data B = BTrue | BFalse
+
+type family OpenF (d :: Dir) :: Dir where
+  OpenF 'L = 'L
+  OpenF 'R = 'R
+
+type SMethodO :: forall (d :: Dir). Method d -> *
+data SMethodO m where
+  IsOpen :: forall (d :: Dir) (m :: Method (OpenF d)). SMethodO m
+  SMLO   :: SMethodO ('ML :: Method 'L)
+
+exploit :: forall (d1 :: Dir) (m :: Method (OpenF d1)).
+           B -> SMethodO m -> SMethodO m -> EqDir d1 'R -> U
+exploit b sm1 sm2 eq
+  | IsOpen <- sm1, BFalse <- b = U
+  | ReflDir <- eq, SMLO <- sm2 = U
+"#;
+        let errs = check_source(
+            "DataKinds, GADTs, KindSignatures, PatternGuards, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType, TypeFamilies",
+            exploit,
+        )
+        .expect_err("expected pattern guard skol_kind_tys leak repro to be rejected");
+        assert!(
+            errs.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
+            "expected `'L` vs `'R` mismatch, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rolls_back_partial_given_eq_skol_kind_tys_refinement() {
+        let given_rollback = r#"
+data Dir = L | R
+data Method2 (d :: Dir) where
+  M2L :: Method2 'L
+  M2R :: Method2 'R
+data U = U
+type SMethod2 :: forall (d :: Dir). Method2 d -> *
+data SMethod2 m where
+  SM2L :: SMethod2 'M2L
+  SM2R :: SMethod2 'M2R
+data Pair (a :: k1) (b :: k2) = Pair
+
+testGiven :: forall (d :: Dir) (m1 :: Method2 d) (m2 :: Method2 'R).
+             (Pair m1 m2 ~ Pair 'M2L 'M2L) => SMethod2 m1 -> U
+testGiven SM2R = U
+testGiven SM2L = U
+"#;
+        let res = check_source(
+            "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType, TypeOperators",
+            given_rollback,
+        );
+        assert!(
+            res.is_ok(),
+            "expected partial refine_given_eq failure to roll back skol_kind_tys cleanly, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn transitive_family_eq_givens_in_local_dict() {
+        let src = r#"
+data Proxy a = Proxy
+data Dict c where
+  Dict :: c => Dict c
+
+(\\) :: (c => r) -> Dict c -> r
+r \\ Dict = r
+
+type family Ext l t r
+type family MapF (f :: * -> *) r
+type family Lookup r l
+
+data Rec r = Rec
+data Box a = Box a
+
+extMapDict :: Proxy l -> Proxy f -> Proxy t -> Proxy r -> Dict (Ext l (f t) (MapF f r) ~ MapF f (Ext l t r))
+extMapDict _ _ _ _ = extMapDict Proxy Proxy Proxy Proxy
+
+extLookupDict :: Proxy l -> Proxy a -> Proxy r -> Dict (Lookup (Ext l a r) l ~ a)
+extLookupDict _ _ _ = extLookupDict Proxy Proxy Proxy
+
+mkRec :: Proxy l -> a -> Rec r -> Rec (Ext l a r)
+mkRec _ _ _ = Rec
+
+getField :: Rec r -> Proxy l -> Lookup r l
+getField _ _ = getField Rec Proxy
+
+fmapRec :: forall l f t r. Proxy l -> f t -> Rec (MapF f r) -> Box (Lookup (MapF f (Ext l t r)) l)
+fmapRec l ft mr =
+  (Box (getField (mkRec l ft mr) l)
+    \\ extLookupDict l (Proxy :: Proxy (f t)) (Proxy :: Proxy (MapF f r)))
+    \\ extMapDict l (Proxy :: Proxy f) (Proxy :: Proxy t) (Proxy :: Proxy r)
+"#;
+        let res = check_source(
+            "ConstraintKinds, FlexibleContexts, GADTs, KindSignatures, PolyKinds, RankNTypes, ScopedTypeVariables, StarIsType, TypeFamilies, TypeOperators",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected transitive family eq givens under local Dict to pass, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn given_fd_improvement_precedes_polymorphic_instance() {
+        let src = r#"
+data Proxy a = Proxy
+data Rec r = Rec
+data Var v = Var
+
+type family Lookup r l
+
+class HasType l t r | l r -> t where
+  getField :: Rec r -> Proxy l -> t
+
+class AppliesTo r f x | r x -> f, f r -> x where
+  applyTo :: f -> x -> r
+
+instance AppliesTo r (x -> r) x where
+  applyTo f x = f x
+
+data Pair a b = Pair a b
+
+doUncons :: forall l f t phi rho x.
+            (AppliesTo x f t, HasType l f phi, HasType l t rho, Lookup phi l ~ f, Lookup rho l ~ t)
+         => Proxy l -> Rec phi -> (Lookup rho l) -> Pair (Lookup phi l) x
+doUncons l r v = Pair (getField r l) (applyTo (getField r l) v)
+"#;
+        let res = check_source(
+            "FlexibleContexts, FlexibleInstances, FunctionalDependencies, MultiParamTypeClasses, PolyKinds, ScopedTypeVariables, TypeFamilies, TypeOperators, UndecidableInstances",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected given FD improvement to take precedence over polymorphic instance, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn assoc_type_instances_disjoint_by_var_kind() {
+        let src = r#"
+data Sym = S
+data (a :: k) :> (b :: *) = Path
+data A = A
+data B = B
+
+class HasLink endpoint where
+  type MkLink endpoint a
+
+instance HasLink ((s :: Sym) :> sub) where
+  type MkLink (s :> sub) a = A
+
+instance HasLink ((arr :: k1 -> k2) :> sub) where
+  type MkLink (arr :> sub) a = B
+
+data Fix (f :: * -> *) = Fix (f (Fix f))
+data TypeF t = TypeF t
+type MyType = Fix TypeF
+data UType = UType
+
+class Trav (f :: * -> *) where
+  trav :: f a -> f a
+
+class WithU (t :: *) where
+  type U t :: *
+
+instance WithU MyType where
+  type U MyType = UType
+
+instance (WithU t, Trav f) => WithU (f t) where
+  type U (f t) = f (U t)
+"#;
+        let res = check_source(
+            "DataKinds, FlexibleInstances, KindSignatures, PolyKinds, StarIsType, TypeFamilies, TypeOperators",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected associated type instances with disjoint variable kinds not to conflict, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn rank2_forall_applied_data_kind_reduces_closed_family() {
+        let src = r#"
+data Dir = Client | Server
+data Kind = Req | Notif
+data Method (d :: Dir) (k :: Kind) = M
+data ReqMsg (m :: Method d 'Req) = ReqMsg
+data NotifMsg (m :: Method d 'Notif) = NotifMsg
+data SMethodMap (v :: Method d k -> *) = SMethodMap
+newtype ClientMessageHandler (f :: * -> *) (t :: Kind) (m :: Method 'Client t) = ClientMessageHandler (Handler f m)
+data Handlers (f :: * -> *) = Handlers (SMethodMap (ClientMessageHandler f 'Req)) (SMethodMap (ClientMessageHandler f 'Notif))
+data Iso m n = Iso { fwd :: forall a. m a -> n a, bwd :: forall a. n a -> m a }
+data Unit = Unit
+
+type family Handler (f :: * -> *) (m :: Method d k) :: * where
+  Handler f (m :: Method d 'Req) = ReqMsg m -> (Unit -> f Unit) -> f Unit
+  Handler f (m :: Method d 'Notif) = NotifMsg m -> f Unit
+
+smap :: (forall (a :: Method d k). v1 a -> v2 a) -> SMethodMap v1 -> SMethodMap v2
+smap _ _ = SMethodMap
+
+mapHandlers
+  :: (forall (a :: Method 'Client 'Req). Handler m a -> Handler n a)
+  -> (forall (a :: Method 'Client 'Notif). Handler m a -> Handler n a)
+  -> Handlers m
+  -> Handlers n
+mapHandlers mapReq mapNot (Handlers reqs nots) = Handlers reqs' nots'
+  where
+    reqs' = smap (\(ClientMessageHandler i) -> ClientMessageHandler (mapReq i)) reqs
+    nots' = smap (\(ClientMessageHandler i) -> ClientMessageHandler (mapNot i)) nots
+
+transmuteHandlers :: Iso m n -> Handlers m -> Handlers n
+transmuteHandlers nat =
+  mapHandlers
+    (\i m k -> fwd nat (i m (\r -> bwd nat (k r))))
+    (\i m -> fwd nat (i m))
+"#;
+        let res = check_source(
+            "DataKinds, KindSignatures, PolyKinds, RankNTypes, ScopedTypeVariables, StarIsType, TypeFamilies",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected rank-2 forall applied data kind to reduce closed type family Handler, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_local_eq_given_leaked_to_outer_deferred_eq() {
+        let src = r#"
+data I = MkI
+data B = T | F
+data Unit = Unit
+data Proxy a = Proxy
+
+type family F1 a where
+  F1 I = I
+  F1 a = a
+
+type family F2 a where
+  F2 I = I
+  F2 a = a
+
+type family Gate x a b where
+  Gate Unit a b = (a, b)
+
+ignore :: forall c r. (c => r) -> r -> r
+ignore _ y = y
+
+mkGate :: Proxy x -> a -> b -> Gate x a b
+mkGate px a b = mkGate px a b
+
+idF1 :: Proxy m -> F1 m -> F1 m
+idF1 _ x = x
+
+idF2 :: Proxy m -> F2 m -> F2 m
+idF2 _ x = x
+
+keepSecond :: a -> b -> b
+keepSecond _ y = y
+
+pairSnd :: (a, b) -> b
+pairSnd (_, y) = y
+
+coerceStolen :: forall a. F1 a -> F2 a -> B
+coerceStolen x1 x2 =
+  let go = \px pm y1 y2 ->
+        let g :: (F1 a, B)
+            g = mkGate px (idF1 pm y1) (idF2 pm y2)
+            step2 :: Proxy Unit
+            step2 = ignore @(F2 a ~ B) px (Proxy :: Proxy Unit)
+        in keepSecond step2 g
+  in pairSnd (go Proxy (Proxy :: Proxy a) x1 x2)
+"#;
+        let errs = check_source(
+            "AllowAmbiguousTypes, ConstraintKinds, FlexibleContexts, RankNTypes, ScopedTypeVariables, TypeApplications, TypeFamilies, TypeOperators",
+            src,
+        )
+        .expect_err("expected coerceStolen (outer deferred eq stealing local eq given) to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Couldn't match") || rendered.contains("match"),
+            "expected type mismatch rejecting stolen local eq given, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn rejects_indirect_applied_data_kind_mismatch_through_meta() {
+        let src = r#"
+data I = MkI
+data Dir = Client | Server
+data Method (d :: Dir) = MC | MS
+data Proxy (a :: k) = Proxy
+
+appP :: forall k (x :: k) y. (Proxy x -> y) -> Proxy x -> y
+appP f p = f p
+
+indirectBad :: (forall (a :: Method 'Server). Proxy a -> I) -> I
+indirectBad g = appP g (Proxy :: Proxy ('MC :: Method 'Client))
+"#;
+        let errs = check_source(
+            "DataKinds, KindSignatures, PolyKinds, RankNTypes, ScopedTypeVariables, TypeFamilies",
+            src,
+        )
+        .expect_err("expected indirectBad (applied data-kind mismatch via appP meta) to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Couldn't match") || rendered.contains("Server") || rendered.contains("Client"),
+            "expected kind mismatch error for indirectBad, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_family_instances_with_type_family_kind() {
+        let assoc_src = r#"
+data B = T | F
+data I = MkI
+data C = MkC
+type family MyKind :: *
+type instance MyKind = B
+data Proxy (a :: k) = Proxy
+
+class C2 (a :: k) where
+  type F2 a :: *
+  mkF2 :: Proxy a -> F2 a
+
+instance C2 (a :: MyKind) where
+  type F2 a = I
+  mkF2 _ = MkI
+
+instance C2 (a :: B) where
+  type F2 a = C
+  mkF2 _ = MkC
+"#;
+        let errs = check_source(
+            "DataKinds, FlexibleInstances, KindSignatures, PolyKinds, ScopedTypeVariables, StarIsType, TypeFamilies",
+            assoc_src,
+        )
+        .expect_err("expected conflicting associated type instances under type-family kind to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error, got:\n{rendered}"
+        );
+
+        let standalone_src = r#"
+data B = T | F
+data I = MkI
+data C = MkC
+type family MyKind :: *
+type instance MyKind = B
+type MyKindSyn = MyKind
+
+type family G (a :: k) :: *
+type instance G (a :: MyKindSyn) = I
+type instance G (a :: B) = C
+"#;
+        let errs2 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            standalone_src,
+        )
+        .expect_err("expected conflicting standalone type family instances under synonym-to-family kind to be rejected");
+        let rendered2: String = errs2.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered2.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for standalone family, got:\n{rendered2}"
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_family_instances_with_partial_app_and_arrow_kind_synonyms() {
+        // 1. Nullary partial-application kind synonym `PairInt = Pair I` vs `Pair I B`
+        let pair_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+data Pair a b = MkPair a b
+type PairI = Pair I
+
+type family G (a :: k) :: *
+type instance G (a :: PairI B) = I
+type instance G (a :: Pair I B) = C
+"#;
+        let errs = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            pair_src,
+        )
+        .expect_err("expected conflicting family instances via PairI partial-app kind synonym to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for PairI, got:\n{rendered}"
+        );
+
+        // 2. Prefix arrow synonym `type Arrow = (->)` and `(->) I B` vs `I -> B`
+        let arrow_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type Arrow = (->)
+
+type family G (a :: k) :: *
+type instance G (a :: Arrow I B) = I
+type instance G (a :: I -> B) = C
+"#;
+        let errs2 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            arrow_syn_src,
+        )
+        .expect_err("expected conflicting family instances via Arrow synonym vs (->) to be rejected");
+        let rendered2: String = errs2.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered2.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for Arrow synonym, got:\n{rendered2}"
+        );
+
+        let prefix_arrow_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+
+type family G (a :: k) :: *
+type instance G (a :: (->) I B) = I
+type instance G (a :: I -> B) = C
+"#;
+        let errs3 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            prefix_arrow_src,
+        )
+        .expect_err("expected conflicting family instances via prefix (->) vs infix (->) to be rejected");
+        let rendered3: String = errs3.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered3.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for prefix arrow, got:\n{rendered3}"
+        );
+
+        // 3. Partial arrow synonym `type ArrowI = (->) I` vs `I -> B`
+        let partial_arrow_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type ArrowI = (->) I
+
+type family G (a :: k) :: *
+type instance G (a :: ArrowI B) = I
+type instance G (a :: I -> B) = C
+"#;
+        let errs4 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            partial_arrow_syn_src,
+        )
+        .expect_err("expected conflicting family instances via ArrowI partial arrow synonym to be rejected");
+        let rendered4: String = errs4.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered4.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for ArrowI, got:\n{rendered4}"
+        );
+
+        // 4. Kind signature inside Type::App spine: ((Pair :: * -> * -> *) I :: * -> *) B vs Pair I B
+        let sig_spine_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+data Pair a b = MkPair a b
+
+type family G (a :: k) :: *
+type instance G (a :: ((Pair :: * -> * -> *) I :: * -> *) B) = I
+type instance G (a :: Pair I B) = C
+"#;
+        let errs5 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            sig_spine_src,
+        )
+        .expect_err("expected conflicting family instances with Type::Sig in Type::App spine to be rejected");
+        let rendered5: String = errs5.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered5.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for Type::Sig in spine, got:\n{rendered5}"
+        );
+
+        // 5. User-defined `type family Type :: *` must not be mistaken for `Data.Kind.Type`
+        let user_type_fam_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type family Type :: *
+type instance Type = B
+
+type family G (a :: k) :: *
+type instance G (a :: Type) = I
+type instance G (a :: B) = C
+"#;
+        let errs6 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            user_type_fam_src,
+        )
+        .expect_err("expected conflicting family instances under user-defined `type family Type` to be rejected");
+        let rendered6: String = errs6.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered6.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for user-defined type family Type, got:\n{rendered6}"
+        );
+
+        // 6. User-defined `type Type = B` synonym must reach `env.synonyms` instead of normalizing to Data.Kind.Type
+        let user_type_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type Type = B
+
+type family G (a :: k) :: *
+type instance G (a :: Type) = I
+type instance G (a :: B) = C
+"#;
+        let errs7 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            user_type_syn_src,
+        )
+        .expect_err("expected conflicting family instances under user-defined `type Type = B` to be rejected");
+        let rendered7: String = errs7.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered7.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for user-defined type Type = B, got:\n{rendered7}"
+        );
+
+        // 7. User-defined `type Constraint = B` synonym must reach `env.synonyms` instead of normalizing to GHC.Types.Constraint
+        let user_constraint_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type Constraint = B
+
+type family G (a :: k) :: *
+type instance G (a :: Constraint) = I
+type instance G (a :: B) = C
+"#;
+        let errs8 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            user_constraint_syn_src,
+        )
+        .expect_err("expected conflicting family instances under user-defined `type Constraint = B` to be rejected");
+        let rendered8: String = errs8.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered8.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for user-defined type Constraint = B, got:\n{rendered8}"
+        );
+
+        // 8. User-defined parameterized `type Type a = B` synonym must not normalize to Data.Kind.Type
+        let user_param_type_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type Type a = B
+
+type family G (a :: k) :: *
+type instance G (a :: Type I) = I
+type instance G (a :: B) = C
+"#;
+        let errs9 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            user_param_type_syn_src,
+        )
+        .expect_err("expected conflicting family instances under user-defined `type Type a = B` to be rejected");
+        let rendered9: String = errs9.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered9.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for user-defined type Type a = B, got:\n{rendered9}"
+        );
     }
 }
 

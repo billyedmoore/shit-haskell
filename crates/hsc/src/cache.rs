@@ -418,7 +418,34 @@ bin_enum!(ConFields { 0 => Positional(a), 1 => Record(a) });
 bin_struct!(ConDecl { name, exist, context, fields, gadt_result, gadt_forall, infix, loc });
 bin_enum!(Strategy { 0 => Stock, 1 => Newtype, 2 => Anyclass });
 bin_struct!(Deriving { loc, strategy, classes, via });
-bin_struct!(DataDecl { newtype, context, name, tyvars, kind_sig, erased_kind_variables, cons, deriving, loc });
+impl Bin for DataDecl {
+    fn put(&self, w: &mut W) {
+        w.u8((self.newtype as u8) | ((self.type_data as u8) << 1));
+        self.context.put(w);
+        self.name.put(w);
+        self.tyvars.put(w);
+        self.kind_sig.put(w);
+        self.erased_kind_variables.put(w);
+        self.cons.put(w);
+        self.deriving.put(w);
+        self.loc.put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        let flags = r.u8()?;
+        Some(Self {
+            newtype: (flags & 1) != 0,
+            type_data: (flags & 2) != 0,
+            context: Bin::get(r)?,
+            name: Bin::get(r)?,
+            tyvars: Bin::get(r)?,
+            kind_sig: Bin::get(r)?,
+            erased_kind_variables: Bin::get(r)?,
+            cons: Bin::get(r)?,
+            deriving: Bin::get(r)?,
+            loc: Bin::get(r)?,
+        })
+    }
+}
 bin_enum!(Assoc { 0 => Left, 1 => Right, 2 => None });
 
 bin_struct!(GName { module, name });
@@ -584,7 +611,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 22";
+const MAGIC: &str = "hsc-module-cache 23";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1214,6 +1241,45 @@ mod tests {
         assert_eq!(loaded.env.values[1].1.ty, poly_arrow);
         assert_eq!(loaded.env.datacons[0].1.field_mults, dc.field_mults);
         assert_eq!(loaded.env.datacons[0].1.scheme.ty, dc.scheme.ty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_env_preserves_type_data_decl_flag() {
+        let dir = std::env::temp_dir().join(format!("hsc-type-data-cache-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_decl = |name: &str, newtype: bool, type_data: bool| DataDecl {
+            newtype,
+            type_data,
+            context: Vec::new(),
+            name: name.into(),
+            tyvars: Vec::new(),
+            kind_sig: None,
+            erased_kind_variables: Vec::new(),
+            cons: Vec::new(),
+            deriving: Vec::new(),
+            loc: Loc::default(),
+        };
+        let mut env = EnvDelta::default();
+        env.data_decls.push(("TD.KindOnly".into(), ("TD".into(), make_decl("KindOnly", false, true))));
+        env.data_decls.push(("TD.Wrapped".into(), ("TD".into(), make_decl("Wrapped", true, false))));
+        env.data_decls.push(("TD.Plain".into(), ("TD".into(), make_decl("Plain", false, false))));
+        let mut entry = EntryMeta {
+            boot_key: None,
+            deps: Vec::new(),
+            iface: Iface { module: "TD".into(), ..Iface::default() },
+            env,
+            explicit_sigs: Vec::new(),
+            warnings: Vec::new(),
+            core_hash: String::new(),
+        };
+        let path = dir.join("type_data.bin");
+        save_split(&path, &mut entry, &[]);
+        let loaded = load_meta(&path).expect("cached metadata loads");
+        assert_eq!(loaded.env.data_decls.len(), 3);
+        assert!(!loaded.env.data_decls[0].1.1.newtype && loaded.env.data_decls[0].1.1.type_data);
+        assert!(loaded.env.data_decls[1].1.1.newtype && !loaded.env.data_decls[1].1.1.type_data);
+        assert!(!loaded.env.data_decls[2].1.1.newtype && !loaded.env.data_decls[2].1.1.type_data);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -57,17 +57,20 @@ impl Checker {
         }
         let preds = std::iter::once((class, head)).chain(ctx.iter().map(|p| (p.class.as_str(), p.args.as_slice())));
         for (cls, args) in preds {
-            if !self.env.classes.contains_key(cls) {
-                continue;
+            if self.env.classes.contains_key(cls) || self.kinds.tycons.contains_key(cls) {
+                let t = args.iter().fold(Ty::con(cls), |f, a| Ty::app(f, super::types::subst_gen(a, &skolems)));
+                let _ = self.infer_ty_kind(&t, &mut skol_kinds);
+            } else {
+                for a in args {
+                    let _ = self.infer_ty_kind(&super::types::subst_gen(a, &skolems), &mut skol_kinds);
+                }
             }
-            let t = args.iter().fold(Ty::con(cls), |f, a| Ty::app(f, super::types::subst_gen(a, &skolems)));
-            let _ = self.infer_ty_kind(&t, &mut skol_kinds);
         }
-        fn name(k: &Kind) -> Option<String> {
+        fn name(tc: &Checker, k: &Kind) -> Option<String> {
             match k {
                 Kind::Star => Some("Type".into()),
-                Kind::Con(c) => Some(c.clone()),
-                Kind::Arr(_, b) => Some(format!("->:{}", name(b).unwrap_or_else(|| "_".into()))),
+                Kind::Con(c) => tc.generative_kind_con(c),
+                Kind::Arr(_, b) => Some(format!("->:{}", name(tc, b).unwrap_or_else(|| "_".into()))),
                 _ => None,
             }
         }
@@ -134,12 +137,13 @@ impl Checker {
         head.iter().chain(ctx.iter().flat_map(|p| p.args.iter())).for_each(|t| arrow_args(t, &mut lifted));
         for i in lifted {
             if let Some(m) = metas.get(i as usize) {
-                if name(&self.kinds.zonk(m)).is_none() {
+                let z = self.kinds.zonk(m);
+                if name(self, &z).is_none() {
                     let _ = self.kinds.unify(m, &Kind::Star);
                 }
             }
         }
-        metas.iter().map(|k| name(&self.kinds.zonk(k))).collect()
+        metas.iter().map(|k| name(self, &self.kinds.zonk(k))).collect()
     }
 
     fn instance_reps(&self, head: &[Ty], kinds: &[Option<String>]) -> Vec<Option<String>> {
@@ -294,6 +298,7 @@ impl Checker {
         self.deferred_eqs.clear();
         self.closed_locals.clear();
         self.known_cons.clear();
+        self.vars.retain(|k, _| k.contains('.') || !k.contains('%'));
         self.dict_counter = 0;
         self.counter = crate::core::module_name_base(&m.name, self.boot) + (1 << 23);
         self.numeric_defaults = None;
@@ -382,15 +387,32 @@ impl Checker {
         self.warn_kind_constructors(&m.kind_annotations);
         for d in decls {
             if let Decl::Data(dd) = d {
-                let cons: Vec<String> = dd.cons.iter().map(|c| format!("{}.{}", self.module, c.name)).collect();
-                self.env.tycons.insert(
-                    format!("{}.{}", self.module, dd.name),
-                    TyConInfo {
-                        arity: dd.tyvars.len(),
-                        is_boot_abstract: self.boot && cons.is_empty(),
-                        cons,
-                    },
-                );
+                if dd.type_data {
+                    self.env.tycons.insert(
+                        format!("{}.{}", self.module, dd.name),
+                        TyConInfo { arity: dd.tyvars.len(), is_boot_abstract: false, cons: vec![] },
+                    );
+                    for c in &dd.cons {
+                        let arity = match &c.fields {
+                            ConFields::Positional(fs) => fs.len(),
+                            ConFields::Record(gs) => gs.iter().map(|(ns, _)| ns.len()).sum(),
+                        };
+                        self.env.tycons.insert(
+                            format!("{}.{}", self.module, c.name),
+                            TyConInfo { arity, is_boot_abstract: false, cons: vec![] },
+                        );
+                    }
+                } else {
+                    let cons: Vec<String> = dd.cons.iter().map(|c| format!("{}.{}", self.module, c.name)).collect();
+                    self.env.tycons.insert(
+                        format!("{}.{}", self.module, dd.name),
+                        TyConInfo {
+                            arity: dd.tyvars.len(),
+                            is_boot_abstract: self.boot && cons.is_empty(),
+                            cons,
+                        },
+                    );
+                }
             }
         }
 
@@ -456,6 +478,12 @@ impl Checker {
         let mut derived_from: Vec<DataDecl> = Vec::new();
         for d in decls {
             if let Decl::Data(dd) = d {
+                if dd.type_data {
+                    if let Err((loc, msg)) = dd.validate_type_data() {
+                        self.record_error(TcError { loc, msg });
+                    }
+                    continue;
+                }
                 if let Err(e) = self.data_decl(dd) {
                     self.record_error(e);
                     continue;
@@ -498,7 +526,7 @@ impl Checker {
         let mut pending_newtypes = Vec::new();
         for d in decls {
             if let Decl::Data(dd) = d {
-                if !self.env.data_decls.contains_key(&format!("{}.{}", self.module, dd.name)) {
+                if dd.type_data || !self.env.data_decls.contains_key(&format!("{}.{}", self.module, dd.name)) {
                     continue;
                 }
                 if let Err(e) = self.register_newtype_deriving(dd, None, &mut instance_locs, &mut pending_newtypes) {
@@ -812,14 +840,33 @@ impl Checker {
         let tycon = format!("{}.{}", self.module, dd.name);
         let tvs: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).collect();
         let n = tvs.len() as u32;
-        let result_head = Ty::apps(Ty::Con(tycon.clone()), (0..n).map(Ty::Gen).collect());
+        let mut head_tvs = tvs.clone();
+        let mut head_args: Vec<Ty> = Vec::with_capacity(dd.tyvars.len());
+        for (i, tv) in dd.tyvars.iter().enumerate() {
+            let arg = Ty::Gen(i as u32);
+            let arg = match &tv.kind {
+                Some(k) if super::convert::is_applied_data_kind(k) => {
+                    let before = head_tvs.len();
+                    let k_ty = self.convert_type(k, &mut head_tvs)?;
+                    if head_tvs.len() == before {
+                        Ty::kind_sig(arg, k_ty)
+                    } else {
+                        head_tvs.truncate(before);
+                        arg
+                    }
+                }
+                _ => arg,
+            };
+            head_args.push(arg);
+        }
+        let result_head = Ty::apps(Ty::Con(tycon.clone()), head_args);
 
         // Field types per constructor, with occurrence names of record fields and field multiplicities.
         let mut per_con: Vec<(String, Vec<String>, Vec<Ty>, Scheme, Vec<Ty>)> = Vec::new();
         let mut record_fields = HashMap::new();
         for (tag, c) in dd.cons.iter().enumerate() {
             self.loc = c.loc;
-            let mut vars = tvs.clone();
+            let mut vars = head_tvs.clone();
             for e in &c.exist {
                 tvar_index(&mut vars, &e.name);
             }
@@ -890,8 +937,8 @@ impl Checker {
             }
             let res = match &c.gadt_result {
                 Some(t) => {
-                    let result = self.convert_type(t, &mut vars)?;
-                    let (head, _) = result.split_apps();
+                    let mut result = self.convert_type(t, &mut vars)?;
+                    let (head, args) = result.split_apps();
                     // A data-family instance has a synthetic representation name. Its
                     // constructor returns the public family application instead.
                     if !dd.name.starts_with("R:") && !matches!(head, Ty::Con(name) if name == &tycon) {
@@ -910,6 +957,35 @@ impl Checker {
                                 c.name
                             ),
                         });
+                    }
+                    let mut gadt_vks: Vec<(String, Type)> = Vec::new();
+                    for b in &c.exist {
+                        if let Some(k) = &b.kind {
+                            if !gadt_vks.iter().any(|(n, _)| n == &b.name) {
+                                gadt_vks.push((b.name.clone(), k.clone()));
+                            }
+                        }
+                    }
+                    super::bind::sig_var_kinds_of(t, &mut gadt_vks);
+                    gadt_vks.retain(|(_, k)| super::convert::is_applied_data_kind(k));
+                    if !gadt_vks.is_empty() && !args.is_empty() {
+                        let head_owned = head.clone();
+                        let mut new_args: Vec<Ty> = args.into_iter().cloned().collect();
+                        let mut changed = false;
+                        for (vname, k_ast) in gadt_vks {
+                            if let Some(gen_idx) = vars.iter().position(|v| v == &vname) {
+                                let k_ty = self.convert_type(&k_ast, &mut vars)?;
+                                for a in &mut new_args {
+                                    if matches!(a, Ty::Gen(i) if *i == gen_idx as u32) {
+                                        *a = Ty::kind_sig(a.clone(), k_ty.clone());
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            result = Ty::apps(head_owned, new_args);
+                        }
                     }
                     result
                 }
@@ -1004,8 +1080,8 @@ impl Checker {
                     }
                 } else {
                     Scheme {
-                        nvars: n,
-                        names: tvs.clone(),
+                        nvars: head_tvs.len() as u32,
+                        names: head_tvs.clone(),
                         visible: (0..n).collect(),
                         preds: Vec::new(),
                         ty: Ty::fun(result_head.clone(), field_ty),
@@ -1110,6 +1186,11 @@ impl Checker {
         };
 
         let class_scope = crate::syntax::ast::TyVarBind::declaration_scope(&cd.tyvars, &cd.erased_kind_variables);
+        let class_kind_vars: Vec<String> = class_scope
+            .iter()
+            .filter(|v| !class_vars.contains(v))
+            .cloned()
+            .collect();
         let mut methods: Vec<(String, Scheme)> = Vec::new();
         for d in &cd.decls {
             if let Decl::Sig { names, ty, loc } = d {
@@ -1117,15 +1198,25 @@ impl Checker {
                 self.check_signature_scope(ty, &class_scope)?;
                 for name in names {
                     let mut mtvs = class_vars.clone();
+                    let kind_start = mtvs.len();
+                    mtvs.extend(class_kind_vars.iter().cloned());
+                    let fixed_count = mtvs.len();
                     let (own_preds, mty) = self.sig_parts(ty, &mut mtvs)?;
                     let mut preds = vec![class_pred.clone()];
                     preds.extend(own_preds);
+                    let mut visible: Vec<u32> = (kind_start..fixed_count).map(|i| i as u32).collect();
+                    visible.extend(0..nparams);
+                    visible.extend(
+                        visible_signature_vars(ty, &mtvs, fixed_count)
+                            .into_iter()
+                            .filter(|&i| i as usize >= fixed_count),
+                    );
                     let key = format!("{}.{name}", self.module);
                     methods.push((
                         key,
                         Scheme {
                             nvars: mtvs.len() as u32,
-                            visible: visible_signature_vars(ty, &mtvs, nparams as usize),
+                            visible,
                             names: mtvs,
                             preds,
                             ty: mty,
@@ -1221,14 +1312,24 @@ impl Checker {
                 self.check_signature_scope(ty, &class_scope)?;
                 for name in names {
                     let mut mtvs = class_vars.clone();
+                    let kind_start = mtvs.len();
+                    mtvs.extend(class_kind_vars.iter().cloned());
+                    let fixed_count = mtvs.len();
                     let (own_preds, mty) = self.sig_parts(ty, &mut mtvs)?;
                     let mut preds = vec![class_pred.clone()];
                     preds.extend(own_preds);
+                    let mut visible: Vec<u32> = (kind_start..fixed_count).map(|i| i as u32).collect();
+                    visible.extend(0..nparams);
+                    visible.extend(
+                        visible_signature_vars(ty, &mtvs, fixed_count)
+                            .into_iter()
+                            .filter(|&i| i as usize >= fixed_count),
+                    );
                     default_schemes.insert(
                         format!("{}.{name}", self.module),
                         Scheme {
                             nvars: mtvs.len() as u32,
-                            visible: visible_signature_vars(ty, &mtvs, nparams as usize),
+                            visible,
                             names: mtvs,
                             preds,
                             ty: mty,
@@ -1264,6 +1365,12 @@ impl Checker {
     fn class_defaults_body(&mut self, cd: &ClassDecl) -> TR<()> {
         let class_key = format!("{}.{}", self.module, cd.name);
         let info = self.class(&class_key).cloned().expect("class registered");
+        let class_scope = crate::syntax::ast::TyVarBind::declaration_scope(&cd.tyvars, &cd.erased_kind_variables);
+        let class_kind_vars: Vec<String> = class_scope
+            .iter()
+            .filter(|v| !cd.tyvars.iter().any(|tv| &tv.name == *v))
+            .cloned()
+            .collect();
         for d in &cd.decls {
             if let Decl::Fun { name, clauses, loc } = d {
                 if let Err(e) = self.with_recovery_scope(|tc| {
@@ -1288,12 +1395,19 @@ impl Checker {
                         Decl::Sig { names, ty, .. } if !has_default_signature && names.contains(name) => Some(ty),
                         _ => None,
                     });
-                    // The class parameters and the chosen signature's explicit binders are in scope.
-                    let scoped_binders = info.nparams as usize + signature.map_or(0, explicit_binders);
+                    // The class parameters, class kind variables, and the chosen signature's explicit binders are in scope.
+                    let scoped_binders = info.nparams as usize + class_kind_vars.len() + signature.map_or(0, explicit_binders);
+                    let mut kvs = class_kind_vars.clone();
+                    let mut vks = Vec::new();
                     if let Some(sig) = signature {
-                        let mut kvs = Vec::new();
                         super::bind::kind_vars_of(sig, false, &mut kvs);
+                        super::bind::sig_var_kinds_of(sig, &mut vks);
+                    }
+                    if !kvs.is_empty() {
                         tc.sig_kind_vars.insert(dm.clone(), kvs);
+                    }
+                    if !vks.is_empty() {
+                        tc.sig_var_kinds.insert(dm.clone(), vks);
                     }
                     let core = tc.check_method(clauses, &scheme, &dm, *loc, scoped_binders)?;
                     tc.out.push(TopBind { name: dm.clone(), body: core });
@@ -1770,7 +1884,7 @@ impl Checker {
         }
         // A module can be registered twice (first as a boot file, then for real): the same instance
         // keeps its dictionary name, so that what was compiled against the first still refers to it.
-        let kinds = head_arg_kinds(&args);
+        let kinds = self.head_arg_kinds(&args);
         let var_kinds = self.instance_var_kinds(&class, &head, &ctx, tvs.len(), &args, &id.binders, &tvs);
         // Unboxed tuples share the internal representation of boxed tuples. Their
         // erased types do not establish that two source instance heads are equal.
@@ -1985,6 +2099,9 @@ impl Checker {
         if depth > 40 {
             return None;
         }
+        if super::solve::is_eq_class(&p.class) && p.args.len() == 2 && p.args[0] == p.args[1] {
+            return Some(());
+        }
         let head_is_var = |t: &Ty| {
             let mut h = t;
             while let Ty::App(f, _) = h {
@@ -2000,6 +2117,11 @@ impl Checker {
         }
         // An instance being derived needs nothing more of itself (a recursive type).
         if stack.contains(&p) {
+            return Some(());
+        }
+        // Built-in literal classes (`KnownNat 5`, `KnownSymbol "foo"`, `KnownChar 'a'`) have
+        // compiler-synthesized evidence and need no context.
+        if self.known_literal_evidence(&p).is_some() {
             return Some(());
         }
         // `Typeable` has no instances to look up (the solver builds its evidence): an application
@@ -2043,6 +2165,7 @@ impl Checker {
         let givens = self.givens.len();
         let refinements = self.metas.skol_binds.clone();
         let kinds = self.skol_kinds.clone();
+        let kind_tys = self.skol_kind_tys.clone();
         let coercions = self.coercions.len();
         let deferred = std::mem::take(&mut self.deferred_eqs);
         let result = self.with_speculative(|tc| tc.with_application_scope(|tc| {
@@ -2065,8 +2188,8 @@ impl Checker {
                 return tc.err(format!("Could not deduce ‘{}’ from the class method and instance contexts", tc.show_pred(&pred)));
             }
             tc.retry_deferred()?;
-            if let Some((a, b, _)) = tc.deferred_eqs.first() {
-                let (a, b) = tc.show_type_pair(a, b);
+            if let Some(eq) = tc.deferred_eqs.first() {
+                let (a, b) = tc.show_type_pair(&eq.lhs, &eq.rhs);
                 return tc.err(format!("Could not establish the type equality ‘{a} ~ {b}’"));
             }
             Ok((params, evidence, args))
@@ -2074,6 +2197,7 @@ impl Checker {
         self.givens.truncate(givens);
         self.metas.skol_binds = refinements;
         self.skol_kinds = kinds;
+        self.skol_kind_tys = kind_tys;
         self.coercions.truncate(coercions);
         self.deferred_eqs = deferred;
         let (params, evidence, args) = result.map_err(|error| {
@@ -2118,10 +2242,12 @@ impl Checker {
         if super::derive::is_derived(id) {
             self.suppress_pat_warnings = true;
         }
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         let r = self.with_application_scope(|tc| tc.instance_body_body(id));
         self.suppress_pat_warnings = saved_suppress;
         self.metas.skol_binds = refinements;
         self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
         r
     }
 
@@ -2145,7 +2271,7 @@ impl Checker {
         // instances share an erased head).
         let mut tvs: Vec<_> = id.binders.iter().map(|binder| binder.name.clone()).collect();
         let mut head_check = Vec::new();
-        let kinds = head_arg_kinds(&args);
+        let kinds = self.head_arg_kinds(&args);
         for a in &args {
             let converted = self.convert_type(a, &mut tvs)?;
             head_check.push(self.normalize(&converted));
@@ -2206,12 +2332,13 @@ impl Checker {
         let saved_skol_binds = self.metas.skol_binds.clone();
         let saved_skol_apps = self.skol_apps.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         let names: Vec<String> =
             (0..inst.nvars as usize).map(|i| tvs.get(i).cloned().unwrap_or_else(|| format!("i{i}"))).collect();
         let skolems: Vec<Ty> = names.iter().map(|n| self.metas.fresh_skolem(n)).collect();
         let head: Vec<Ty> = inst.head.iter().map(|t| subst_gen(t, &skolems)).collect();
         for (a, h) in args.iter().zip(&head) {
-            if let (Some(kname), Ty::Skol(id, _)) = (super::families::annotated_kind_name(a), h) {
+            if let (Some(kname), Ty::Skol(id, _)) = (self.annotated_kind_name(a), h) {
                 self.skol_kinds.insert(*id, kname);
             }
         }
@@ -2309,11 +2436,19 @@ impl Checker {
                             let mut kvs = Vec::new();
                             super::bind::kind_vars_of(sig_ty, false, &mut kvs);
                             tc.sig_kind_vars.insert(method_key.clone(), kvs);
+                            let mut vks = Vec::new();
+                            super::bind::sig_var_kinds_of(sig_ty, &mut vks);
+                            if vks.is_empty() {
+                                tc.sig_var_kinds.remove(&method_key);
+                            } else {
+                                tc.sig_var_kinds.insert(method_key.clone(), vks);
+                            }
                             let adapt = tc.instance_signature_adapter(&occ, &inst_sch, &sch, &tvs, sig_ty.loc())?;
                             adapt(tc.check_method(clauses, &inst_sch, &method_key, loc, explicit_binders(sig_ty))?)
                         } else {
                             // The key is shared by every instance of the method in this module.
                             tc.sig_kind_vars.remove(&method_key);
+                            tc.sig_var_kinds.remove(&method_key);
                             tc.check_method(clauses, &sch, &method_key, loc, 0)?
                         };
                         let name = tc.fresh_name("mi");
@@ -2453,6 +2588,7 @@ impl Checker {
         self.metas.skol_binds = saved_skol_binds;
         self.skol_apps = saved_skol_apps;
         self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
         self.scoped.truncate(scope_len);
         self.givens.truncate(givens_len);
 
@@ -3077,6 +3213,7 @@ impl Checker {
                 };
                 let synthetic = DataDecl {
                     newtype: false,
+                    type_data: false,
                     context: Vec::new(),
                     name: "[]".to_string(),
                     tyvars: vec![TyVarBind { name: "a".into(), kind: None, inferred: false }],
@@ -3099,7 +3236,17 @@ impl Checker {
                 let here = std::mem::replace(&mut self.module, "Builtin".to_string());
                 let derived = self.derive_instances(&synthetic);
                 self.module = here;
-                return derived;
+                return Ok(derived?
+                    .into_iter()
+                    .map(|d| match d {
+                        Decl::Instance(mut id) => {
+                            id.context = sd.context.clone();
+                            id.head = sd.head.clone();
+                            Decl::Instance(id)
+                        }
+                        other => other,
+                    })
+                    .collect());
             }
             if !(occ == "()" || occ.starts_with("(,")) {
                 return Ok(Vec::new());
@@ -3117,6 +3264,7 @@ impl Checker {
                 .collect();
             let synthetic = DataDecl {
                 newtype: false,
+                type_data: false,
                 context: Vec::new(),
                 name: occ.to_string(),
                 tyvars,
@@ -3132,13 +3280,28 @@ impl Checker {
                     infix: false,
                     loc: Loc { line: 0, col: 0 },
                 }],
-                deriving: vec![Deriving { loc: sd.loc, strategy: sd.strategy.clone(), classes: vec![cls], via: None }],
+                deriving: vec![Deriving { loc: sd.loc, strategy: sd.strategy.clone(), classes: vec![cls], via: sd.via.clone() }],
                 loc: sd.loc,
             };
+            let via_newtype = if sd.via.is_some() {
+                self.register_newtype_deriving(&synthetic, Some((&arg, &sd.context, "Builtin")), declared, pending)
+            } else {
+                Ok(())
+            };
             let here = std::mem::replace(&mut self.module, "Builtin".to_string());
-            let derived = self.derive_instances(&synthetic);
+            let derived = via_newtype.and_then(|_| self.derive_instances(&synthetic));
             self.module = here;
-            return derived;
+            return Ok(derived?
+                .into_iter()
+                .map(|d| match d {
+                    Decl::Instance(mut id) => {
+                        id.context = sd.context.clone();
+                        id.head = sd.head.clone();
+                        Decl::Instance(id)
+                    }
+                    other => other,
+                })
+                .collect());
         }
         // A data family instance: the declaration is the representation type the family reduces to.
         let tycon = if self.env.data_decls.contains_key(&tycon) {
@@ -3435,47 +3598,49 @@ enum FfiResult {
     Box(String),
 }
 
-/// The runtime representation or structural kind a kind annotation names (`(a :: TYPE 'IntRep)`,
-/// `(a :: Type)`, `(p :: Constraint)`, `(p :: k -> Constraint)`).
-/// `annotated_rep` of each instance head argument, except kinds annotated on a bare
-/// variable (`(s :: Name)`): `InstInfo::var_kinds` holds those, with synonyms expanded.
-fn head_arg_kinds(args: &[&Type]) -> Vec<Option<String>> {
-    args.iter()
-        .map(|a| {
-            let rep = annotated_rep(a)?;
-            let bare_var = matches!(a, Type::Sig(v, _) if matches!(v.as_ref(), Type::Var(..)));
-            if bare_var && rep.starts_with("kind:") {
-                None
-            } else {
-                Some(rep)
-            }
-        })
-        .collect()
-}
-
-fn annotated_rep(t: &Type) -> Option<String> {
-    let Type::Sig(_, k) = t else { return None };
-    fn last(q: &QName) -> String {
-        q.name.trim_start_matches('\'').to_string()
+impl Checker {
+    /// The runtime representation or structural kind a kind annotation names (`(a :: TYPE 'IntRep)`,
+    /// `(a :: Type)`, `(p :: Constraint)`, `(p :: k -> Constraint)`).
+    /// `annotated_rep` of each instance head argument, except kinds annotated on a bare
+    /// variable (`(s :: Name)`): `InstInfo::var_kinds` holds those, with synonyms expanded.
+    fn head_arg_kinds(&self, args: &[&Type]) -> Vec<Option<String>> {
+        args.iter()
+            .map(|a| {
+                let rep = self.annotated_rep(a)?;
+                let bare_var = matches!(a, Type::Sig(v, _) if matches!(v.as_ref(), Type::Var(..)));
+                if bare_var && rep.starts_with("kind:") {
+                    None
+                } else {
+                    Some(rep)
+                }
+            })
+            .collect()
     }
-    let rep = match k.as_ref() {
-        Type::Con(q, _) if last(q) == "Type" || q.name == "*" => Some("BoxedRep Lifted".into()),
-        Type::Con(q, _) if last(q) == "UnliftedType" => Some("BoxedRep Unlifted".into()),
-        Type::App(f, r) if matches!(f.as_ref(), Type::Con(q, _) if last(q) == "TYPE") => match r.as_ref() {
-            Type::Con(q, _) => Some(match last(q).as_str() {
-                "LiftedRep" => "BoxedRep Lifted".to_string(),
-                "UnliftedRep" => "BoxedRep Unlifted".to_string(),
-                other => other.to_string(),
-            }),
-            Type::App(b, l) => match (b.as_ref(), l.as_ref()) {
-                (Type::Con(b, _), Type::Con(l, _)) if last(b) == "BoxedRep" => Some(format!("BoxedRep {}", last(l))),
+
+    fn annotated_rep(&self, t: &Type) -> Option<String> {
+        let Type::Sig(_, k) = t else { return None };
+        fn last(q: &QName) -> String {
+            q.name.trim_start_matches('\'').to_string()
+        }
+        let rep = match k.as_ref() {
+            Type::Con(q, _) if last(q) == "Type" || q.name == "*" => Some("BoxedRep Lifted".into()),
+            Type::Con(q, _) if last(q) == "UnliftedType" => Some("BoxedRep Unlifted".into()),
+            Type::App(f, r) if matches!(f.as_ref(), Type::Con(q, _) if last(q) == "TYPE") => match r.as_ref() {
+                Type::Con(q, _) => Some(match last(q).as_str() {
+                    "LiftedRep" => "BoxedRep Lifted".to_string(),
+                    "UnliftedRep" => "BoxedRep Unlifted".to_string(),
+                    other => other.to_string(),
+                }),
+                Type::App(b, l) => match (b.as_ref(), l.as_ref()) {
+                    (Type::Con(b, _), Type::Con(l, _)) if last(b) == "BoxedRep" => Some(format!("BoxedRep {}", last(l))),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
-        },
-        _ => None,
-    };
-    rep.or_else(|| super::families::annotated_kind_name(t).map(|kn| format!("kind:{kn}")))
+        };
+        rep.or_else(|| self.annotated_kind_name(t).map(|kn| format!("kind:{kn}")))
+    }
 }
 
 #[cfg(test)]

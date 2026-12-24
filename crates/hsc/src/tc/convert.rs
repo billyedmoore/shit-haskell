@@ -18,7 +18,7 @@ impl Checker {
         let mut wildcards = Vec::new();
         if let Some((name, loc)) = arg.first_unbound_variable(|name, _| {
             if self.scoped.iter().any(|(binder, _)| binder == name)
-                || self.bound_scope.iter().any(|(binder, _)| binder == name)
+                || self.bound_scope.iter().any(|(binder, _, _)| binder == name)
             {
                 return true;
             }
@@ -63,8 +63,11 @@ impl Checker {
     pub fn convert_type(&mut self, t: &Type, tvs: &mut Vec<String>) -> TR<Ty> {
         Ok(match t {
             Type::Var(name, _) => {
-                if let Some((_, id)) = self.bound_scope.iter().rev().find(|(n, _)| n == name) {
-                    return Ok(Ty::Bound(*id));
+                if let Some((_, id, kind)) = self.bound_scope.iter().rev().find(|(n, _, _)| n == name) {
+                    return Ok(match kind {
+                        Some(k) => Ty::kind_sig(Ty::Bound(*id), k.clone()),
+                        None => Ty::Bound(*id),
+                    });
                 }
                 if let Some((_, t)) = self.scoped.iter().rev().find(|(n, _)| n == name) {
                     return Ok(t.clone());
@@ -126,7 +129,15 @@ impl Checker {
                 }
                 Ty::tuple(elems)
             }
-            Type::Sig(t, _kind) => self.convert_type(t, tvs)?,
+            Type::Sig(t, kind) => {
+                let inner = self.convert_type(t, tvs)?;
+                if !matches!(t.as_ref(), Type::Var(..)) && is_applied_data_kind(kind) {
+                    let k = self.convert_type(kind, tvs)?;
+                    Ty::kind_sig(inner, k)
+                } else {
+                    inner
+                }
+            }
             Type::Lit(l, _) => Ty::Con(match l {
                 Lit::Int(s) => format!("#{s}"),
                 Lit::Str(s) => format!("#{s:?}"),
@@ -143,10 +154,20 @@ impl Checker {
                 let mut ids = Vec::with_capacity(binders.len());
                 let mark = self.bound_scope.len();
                 for b in binders {
+                    let kind_ty = match &b.kind {
+                        Some(k) if is_applied_data_kind(k) => match self.convert_type(k, tvs) {
+                            Ok(kt) => Some(kt),
+                            Err(e) => {
+                                self.bound_scope.truncate(mark);
+                                return Err(e);
+                            }
+                        },
+                        _ => None,
+                    };
                     self.bound_counter += 1;
                     ids.push(self.bound_counter);
                     self.metas.bound_names.insert(self.bound_counter, b.name.clone());
-                    self.bound_scope.push((b.name.clone(), self.bound_counter));
+                    self.bound_scope.push((b.name.clone(), self.bound_counter, kind_ty));
                 }
                 let inner = self.convert_type(body, tvs);
                 self.bound_scope.truncate(mark);
@@ -373,7 +394,7 @@ impl Checker {
             let in_scope = |name: &str, outer_binder_kind: bool| {
                 fixed.iter().any(|binder| binder == name)
                     || self.scoped.iter().any(|(binder, _)| binder == name)
-                    || self.bound_scope.iter().any(|(binder, _)| binder == name)
+                    || self.bound_scope.iter().any(|(binder, _, _)| binder == name)
                     || (self.named_wildcards && !outer_binder_kind && name.starts_with('_'))
             };
             if let Some((name, loc)) = t.first_unbound_variable(in_scope) {
@@ -456,3 +477,13 @@ pub fn ty_to_preds(t: &Ty) -> Vec<Pred> {
 
 /// The class name of a predicate that is a constraint variable (see `convert_pred`).
 pub const CONSTRAINT_VAR: &str = "%constraint";
+
+/// Whether `k` is a concrete applied data kind (e.g. `Method f Request`), excluding `TYPE r`.
+pub(super) fn is_applied_data_kind(k: &Type) -> bool {
+    let Type::App(..) = k else { return false };
+    let mut cur = k;
+    while let Type::App(f, _) = cur {
+        cur = f;
+    }
+    matches!(cur, Type::Con(q, _) if !matches!(q.name.as_str(), "TYPE" | "CONSTRAINT" | "Type" | "Constraint"))
+}

@@ -638,9 +638,10 @@ fn collect_needs(
     if vars.is_empty() {
         return;
     }
+    let expanded = expand_synonyms(checker, t, 0);
     // Lists and tuples are instances of the class at their elements: a list needs what its
     // element needs (`[a]` needs `Show a`), a tuple what each component needs.
-    match t {
+    match &expanded {
         Type::Sig(inner, _) => return collect_needs(checker, class_key, inner, last, visited, add),
         Type::List(e, _) => return collect_needs(checker, class_key, e, last, visited, add),
         // A function field (`s -> m (a, s)`): what its argument and result need.
@@ -656,7 +657,6 @@ fn collect_needs(
         }
         _ => {}
     }
-    let expanded = expand_synonyms(checker, t, 0);
     let (head, args) = spine(&expanded);
     match (last, head) {
         // Constructor classes: the head variable applied to the last parameter.
