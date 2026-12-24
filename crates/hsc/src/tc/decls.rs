@@ -6,7 +6,7 @@ use super::bind::explicit_binders;
 use super::convert::{global_tycon_name, tvar_index, visible_signature_vars};
 use super::env::{ClassInfo, InstInfo, Synonym, TyConInfo};
 use super::types::{subst_gen, subst_gen_pred, Pred, Scheme, Ty};
-use super::{count_args, Checker, Given, TcError, Wanted, TR};
+use super::{count_args, Checker, Given, TcError, TcErrors, Wanted, TR};
 use crate::core::{Alt, Core, TopBind};
 use crate::syntax::ast::{ClassDecl, ConFields, DataDecl, Decl, InstDecl, Loc, Minimal, Module, QName, Type};
 
@@ -278,11 +278,11 @@ impl Checker {
 
     /// Checks a renamed module and returns its Core bindings. The environment is
     /// extended with everything the module defines.
-    pub fn check_module(&mut self, m: &Module) -> TR<Vec<TopBind>> {
+    pub fn check_module(&mut self, m: &Module) -> Result<Vec<TopBind>, TcErrors> {
         self.check_module_with_main(m, None)
     }
 
-    pub(crate) fn check_module_with_main(&mut self, m: &Module, main: Option<(&str, &str, Loc)>) -> TR<Vec<TopBind>> {
+    pub(crate) fn check_module_with_main(&mut self, m: &Module, main: Option<(&str, &str, Loc)>) -> Result<Vec<TopBind>, TcErrors> {
         self.module = m.name.clone();
         self.coercions.clear();
         // Equalities a previous module left stuck are of no use to this one.
@@ -292,11 +292,16 @@ impl Checker {
         self.counter = crate::core::module_name_base(&m.name, self.boot) + (1 << 23);
         self.numeric_defaults = None;
         self.warnings.clear();
+        self.errors.clear();
+        self.poisoned_vars.clear();
+        self.bad_sig_names.clear();
+        self.metas.clear_poisoned();
+        self.out.clear();
         let decls = &m.decls;
 
         // 0. Check synonym cycles, register families and synonyms so kind checking can expand
         // type synonyms in kind annotations (`Type`, `LiftedRep`, `Nat`, `UnliftedType`, ...).
-        check_type_synonym_cycles(&m.name, decls)?;
+        check_type_synonym_cycles(&m.name, decls).map_err(TcErrors::from)?;
 
         // Type families: declared first, so that equations and uses can refer to them.
         let mut family_decls: Vec<(&Decl, Option<&ClassDecl>)> = Vec::new();
@@ -333,14 +338,25 @@ impl Checker {
         // right-hand sides are converted again until nothing changes (a chain has at most one
         // link per synonym).
         let synonym_decls: Vec<&Decl> = decls.iter().filter(|d| matches!(d, Decl::TypeSyn { .. })).collect();
+        let mut failed_syns: HashSet<String> = HashSet::new();
         for _ in 0..=synonym_decls.len() {
             let mut changed = false;
             for d in &synonym_decls {
                 if let Decl::TypeSyn { name, tyvars, rhs, loc, .. } = d {
+                    let key = format!("{}.{name}", self.module);
+                    if failed_syns.contains(&key) {
+                        continue;
+                    }
                     self.loc = *loc;
                     let mut tvs: Vec<String> = tyvars.iter().map(|t| t.name.clone()).collect();
-                    let rhs_ty = self.convert_type(rhs, &mut tvs)?;
-                    let key = format!("{}.{name}", self.module);
+                    let rhs_ty = match self.convert_type(rhs, &mut tvs) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            failed_syns.insert(key);
+                            self.record_error(e);
+                            continue;
+                        }
+                    };
                     let syn = Synonym { nparams: tyvars.len() as u32, rhs: rhs_ty };
                     let same = self.env.synonyms.get(&key).is_some_and(|old| old.rhs == syn.rhs && old.nparams == syn.nparams);
                     if !same {
@@ -353,7 +369,9 @@ impl Checker {
                 break;
             }
         }
-        self.check_kinds(decls)?;
+        if let Err(e) = self.check_kinds(decls) {
+            self.record_error(e);
+        }
         self.warn_kind_constructors(&m.kind_annotations);
         for d in decls {
             if let Decl::Data(dd) = d {
@@ -375,7 +393,9 @@ impl Checker {
                 for e in eqs {
                     // A closed family's equations are written with its own name.
                     let _ = name;
-                    self.add_family_equation(&key, &e.args, &e.rhs, e.loc)?;
+                    if let Err(err) = self.add_family_equation(&key, &e.args, &e.rhs, e.loc) {
+                        self.record_error(err);
+                    }
                 }
             }
         }
@@ -397,22 +417,28 @@ impl Checker {
             if let Decl::TypeInstance { name, equation, .. } = d {
                 let key = global_tycon_name(name);
                 if self.env.families.get(&key).is_some_and(|family| family.closed) {
-                    return Err(TcError {
+                    self.record_error(TcError {
                         loc: equation.loc,
                         msg: format!(
                             "Closed type family ‘{}’ cannot have a separate instance\nPut the equation inside the family’s ‘where’ block.",
                             name.name,
                         ),
                     });
+                    continue;
                 }
                 let inst_parts = inst.and_then(|id| instance_head_parts(&id.head).map(|(_, args)| (id.binders.as_slice(), args)));
                 let inst_ref = inst_parts.as_ref().map(|(bs, args)| (*bs, args.as_slice()));
-                self.check_assoc_instance_head(&key, inst_ref, &equation.args, default, equation.loc)?;
+                if let Err(e) = self.check_assoc_instance_head(&key, inst_ref, &equation.args, default, equation.loc) {
+                    self.record_error(e);
+                    continue;
+                }
                 let var_kinds = match inst {
                     Some(id) => self.assoc_var_kinds(id),
                     None => HashMap::new(),
                 };
-                self.add_family_equation_kinded(&key, &equation.args, &equation.rhs, equation.loc, default, &var_kinds)?;
+                if let Err(e) = self.add_family_equation_kinded(&key, &equation.args, &equation.rhs, equation.loc, default, &var_kinds) {
+                    self.record_error(e);
+                }
             }
         }
 
@@ -422,47 +448,71 @@ impl Checker {
         let mut derived_from: Vec<DataDecl> = Vec::new();
         for d in decls {
             if let Decl::Data(dd) = d {
-                self.data_decl(dd)?;
+                if let Err(e) = self.data_decl(dd) {
+                    self.record_error(e);
+                    continue;
+                }
                 self.env.data_decls.insert(
                     format!("{}.{}", self.module, dd.name),
                     (self.module.clone(), dd.clone()),
                 );
-                let insts = self.derive_instances(dd)?;
-                derived_from.extend(insts.iter().map(|_| dd.clone()));
-                derived.extend(insts);
+                match self.derive_instances(dd) {
+                    Ok(insts) => {
+                        derived_from.extend(insts.iter().map(|_| dd.clone()));
+                        derived.extend(insts);
+                    }
+                    Err(e) => self.record_error(e),
+                }
             }
         }
 
         // 3. Classes: dictionary layout, selectors, and default-method names.
         let mut class_decls: Vec<&ClassDecl> = Vec::new();
+        let mut failed_classes: HashSet<String> = HashSet::new();
         for d in decls {
             if let Decl::Class(cd) = d {
-                self.class_header(cd)?;
-                class_decls.push(cd);
+                match self.class_header(cd) {
+                    Ok(()) => class_decls.push(cd),
+                    Err(e) => {
+                        failed_classes.insert(format!("{}.{}", self.module, cd.name));
+                        self.record_error(e);
+                    }
+                }
             }
         }
         if !self.undecidable_superclasses {
-            self.check_superclass_cycles(&class_decls)?;
+            if let Err(e) = self.check_superclass_cycles(&class_decls) {
+                self.record_error(e);
+            }
         }
         // Newtype deriving and standalone deriving, once this module's classes are known.
         let mut instance_locs = HashMap::new();
         let mut pending_newtypes = Vec::new();
         for d in decls {
             if let Decl::Data(dd) = d {
-                self.register_newtype_deriving(dd, None, &mut instance_locs, &mut pending_newtypes)?;
+                if !self.env.data_decls.contains_key(&format!("{}.{}", self.module, dd.name)) {
+                    continue;
+                }
+                if let Err(e) = self.register_newtype_deriving(dd, None, &mut instance_locs, &mut pending_newtypes) {
+                    self.record_error(e);
+                }
             }
         }
         for d in decls {
             if let Decl::Deriving(sd) = d {
                 self.loc = sd.loc;
-                let mut instances = self.standalone_derive(sd, &mut instance_locs, &mut pending_newtypes)?;
-                for decl in &mut instances {
-                    if let Decl::Instance(id) = decl {
-                        id.unboxed_head = sd.unboxed_head;
-                        id.loc = sd.loc;
+                match self.standalone_derive(sd, &mut instance_locs, &mut pending_newtypes) {
+                    Ok(mut instances) => {
+                        for decl in &mut instances {
+                            if let Decl::Instance(id) = decl {
+                                id.unboxed_head = sd.unboxed_head;
+                                id.loc = sd.loc;
+                            }
+                        }
+                        derived.extend(instances);
                     }
+                    Err(e) => self.record_error(e),
                 }
-                derived.extend(instances);
             }
         }
         // The associated type equations of derived instances (`Rep T` of a derived Generic).
@@ -470,7 +520,9 @@ impl Checker {
             if let Decl::Instance(id) = d {
                 for x in &id.decls {
                     if let Decl::TypeInstance { name, equation, .. } = x {
-                        self.add_family_equation(&global_tycon_name(name), &equation.args, &equation.rhs, equation.loc)?;
+                        if let Err(e) = self.add_family_equation(&global_tycon_name(name), &equation.args, &equation.rhs, equation.loc) {
+                            self.record_error(e);
+                        }
                     }
                 }
             }
@@ -480,7 +532,12 @@ impl Checker {
         for d in decls {
             if let Decl::Foreign { import: true, prim, entity, name, ty, loc } = d {
                 self.loc = *loc;
-                self.foreign_import(name, entity.as_deref(), ty, *prim)?;
+                if let Err(e) = self.foreign_import(name, entity.as_deref(), ty, *prim) {
+                    self.record_error(e);
+                    let key = format!("{}.{name}", self.module);
+                    self.vars.insert(key.clone(), Scheme::error());
+                    self.poisoned_vars.insert(key);
+                }
             }
         }
 
@@ -489,24 +546,42 @@ impl Checker {
         let mut derived_insts: Vec<(usize, DataDecl, bool)> = Vec::new();
         for d in decls {
             if let Decl::Instance(id) = d {
-                self.instance_header(id, &mut instance_locs)?;
-                all_insts.push(id.clone());
+                if let Some((Type::Con(q, _), _)) = instance_head_parts(&id.head) {
+                    if failed_classes.contains(&global_tycon_name(q)) {
+                        continue;
+                    }
+                }
+                match self.instance_header(id, &mut instance_locs) {
+                    Ok(()) => all_insts.push(id.clone()),
+                    Err(e) => self.record_error(e),
+                }
             }
         }
         for (i, d) in derived.iter().enumerate() {
             if let Decl::Instance(id) = d {
+                if let Some((Type::Con(q, _), _)) = instance_head_parts(&id.head) {
+                    if failed_classes.contains(&global_tycon_name(q)) {
+                        continue;
+                    }
+                }
                 let before = self.env.instances.len();
-                self.instance_header(id, &mut instance_locs)?;
-                all_insts.push(id.clone());
-                if let Some(dd) = derived_from.get(i).filter(|_| self.env.instances.len() > before) {
-                    let anyclass = id.overlap.as_deref() == Some(super::derive::DERIVED_ANYCLASS_MARK);
-                    derived_insts.push((self.env.instances.len() - 1, dd.clone(), anyclass));
+                match self.instance_header(id, &mut instance_locs) {
+                    Ok(()) => {
+                        all_insts.push(id.clone());
+                        if let Some(dd) = derived_from.get(i).filter(|_| self.env.instances.len() > before) {
+                            let anyclass = id.overlap.as_deref() == Some(super::derive::DERIVED_ANYCLASS_MARK);
+                            derived_insts.push((self.env.instances.len() - 1, dd.clone(), anyclass));
+                        }
+                    }
+                    Err(e) => self.record_error(e),
                 }
             }
         }
         self.reduce_derived_contexts(&derived_insts);
         if let Some(Decl::Default { types, loc }) = decls.iter().find(|d| matches!(d, Decl::Default { .. })) {
-            self.check_default_types(types, *loc)?;
+            if let Err(e) = self.check_default_types(types, *loc) {
+                self.record_error(e);
+            }
         }
         // 6. Top-level values.
         let is_rule = |d: &Decl| matches!(d, Decl::Fun { name, .. } if name.starts_with(crate::rename::RULE_PREFIX));
@@ -520,34 +595,57 @@ impl Checker {
             // A boot file declares types only: each signature is the value's scheme.
             for d in &value_decls {
                 if let Decl::Sig { names, ty, loc } = d {
+                    if names.iter().all(|n| self.bad_sig_names.contains(n)) {
+                        continue;
+                    }
                     self.loc = *loc;
-                    let scheme = self.sig_scheme(ty, &[])?;
-                    for n in names {
-                        self.env.values.insert(format!("{}.{n}", self.module), scheme.clone());
+                    match self.sig_scheme(ty, &[]) {
+                        Ok(scheme) => {
+                            for n in names {
+                                if !self.bad_sig_names.contains(n) {
+                                    self.env.values.insert(format!("{}.{n}", self.module), scheme.clone());
+                                }
+                            }
+                        }
+                        Err(e) => self.record_error(e),
                     }
                 }
             }
         } else {
             let t_binds = std::time::Instant::now();
-            let mut binds = self.infer_binds(&value_decls, true)?;
+            let mut binds = match self.infer_binds(&value_decls, true) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.record_error(e);
+                    Vec::new()
+                }
+            };
             // Rewrite rules, each on its own: one that does not check (or leaves constraints to
             // the module's) is left out, as GHC would reject it but no result depends on it.
             for d in &rule_decls {
-                let wanted = self.wanted.clone();
                 let loc = self.loc;
-                match self.infer_binds(std::slice::from_ref(d), true) {
-                    Ok(b) if self.wanted.len() == wanted.len() => binds.extend(b),
-                    other => {
-                        if std::env::var_os("HSC_DEBUG_RULES").is_some() {
-                            let why = match &other { Err(e) => e.msg.clone(), Ok(_) => "constraints left".into() };
-                            if let Decl::Fun { name, .. } = d {
-                                eprintln!("rule {} in {} not checked: {why}", name, self.module);
+                let res = self.with_speculative(|tc| {
+                    tc.with_recovery_scope(|tc| {
+                        let b = tc.infer_binds(std::slice::from_ref(d), true)?;
+                        if tc.wanted.is_empty() {
+                            Ok(b)
+                        } else {
+                            Err(TcError { loc, msg: "constraints left".into() })
+                        }
+                    })
+                });
+                match res {
+                    Ok(b) => binds.extend(b),
+                    Err(e) => {
+                        if let Decl::Fun { name, .. } = d {
+                            self.vars.remove(&format!("{}.{name}", self.module));
+                            if std::env::var_os("HSC_DEBUG_RULES").is_some() {
+                                eprintln!("rule {} in {} not checked: {}", name, self.module, e.msg);
                             }
                         }
-                        self.wanted = wanted;
-                        self.loc = loc;
                     }
                 }
+                self.loc = loc;
             }
             if std::env::var_os("HSC_TIME_TC").is_some() && t_binds.elapsed().as_millis() >= 200 {
                 eprintln!("tc {}: top-level values: {} ms", self.module, t_binds.elapsed().as_millis());
@@ -579,15 +677,21 @@ impl Checker {
         // 7. Class default methods and 8. instance bodies: a boot file has none.
         if !self.boot {
             for cd in &class_decls {
-                self.class_defaults(cd)?;
+                if let Err(e) = self.with_recovery_scope(|tc| tc.class_defaults(cd)) {
+                    self.record_error(e);
+                }
             }
             for pending in pending_newtypes {
-                self.standalone_newtype_body(pending)?;
+                if let Err(e) = self.with_recovery_scope(|tc| tc.standalone_newtype_body(pending)) {
+                    self.record_error(e);
+                }
             }
             let slow = std::env::var_os("HSC_TIME_TC").is_some();
             for id in &all_insts {
                 let t = std::time::Instant::now();
-                self.instance_body(id)?;
+                if let Err(e) = self.with_recovery_scope(|tc| tc.instance_body(id)) {
+                    self.record_error(e);
+                }
                 if slow && t.elapsed().as_millis() >= 200 {
                     eprintln!("tc {}: instance {:?}: {} ms", self.module, id.head, t.elapsed().as_millis());
                 }
@@ -601,7 +705,9 @@ impl Checker {
             for d in decls {
                 if let Decl::Foreign { import: false, entity, name, ty, loc, .. } = d {
                     self.loc = *loc;
-                    self.foreign_export(name, entity.as_deref(), ty)?;
+                    if let Err(e) = self.with_recovery_scope(|tc| tc.foreign_export(name, entity.as_deref(), ty)) {
+                        self.record_error(e);
+                    }
                 }
             }
         }
@@ -610,27 +716,62 @@ impl Checker {
         // `main = pure ()` fixes its applicative to IO.
         if let Some((key, name, loc)) = main {
             self.loc = loc;
-            let Some(scheme) = self.lookup_var(key) else {
-                return self.err(format!("The IO action ‘{name}’ is not defined in module ‘{}’", m.name));
-            };
-            let (body, ty) = self.inst_var(key, &scheme, loc);
-            let expected = Ty::app(Ty::con("GHC.Types.IO"), self.meta());
-            self.unify_at(&ty, &expected).map_err(|mut err| {
-                err.msg.push_str(&format!("\nWhen checking the type of the IO action ‘{name}’"));
-                err
-            })?;
-            if key != "Main.main" || !scheme.preds.is_empty() {
-                self.out.push(TopBind { name: crate::core::MAIN_ENTRY.into(), body });
+            if !self.poisoned_vars.contains(key) {
+                match self.lookup_var(key) {
+                    None => {
+                        self.record_error(TcError {
+                            loc,
+                            msg: format!("The IO action ‘{name}’ is not defined in module ‘{}’", m.name),
+                        });
+                    }
+                    Some(scheme) => {
+                        let (body, ty) = self.inst_var(key, &scheme, loc);
+                        let expected = Ty::app(Ty::con("GHC.Types.IO"), self.meta());
+                        match self.unify_at(&ty, &expected) {
+                            Ok(()) => {
+                                if key != "Main.main" || !scheme.preds.is_empty() {
+                                    self.out.push(TopBind { name: crate::core::MAIN_ENTRY.into(), body });
+                                }
+                            }
+                            Err(mut err) => {
+                                err.msg.push_str(&format!("\nWhen checking the type of the IO action ‘{name}’"));
+                                self.record_error(err);
+                            }
+                        }
+                    }
+                }
             }
         }
 
         // 9. Remaining constraints at top level: defaulting, then error.
         let wanted = std::mem::take(&mut self.wanted);
-        let (binds, residual) = self.solve(wanted)?;
-        self.top_binds_from_evidence(binds);
-        let residual = self.default_residual(residual)?;
-        if let Some(w) = residual.first() {
-            return self.ambiguity_error(w);
+        let wanted: Vec<_> = wanted
+            .into_iter()
+            .filter(|w| !self.pred_mentions_poisoned_meta(&w.pred))
+            .collect();
+        match self.solve(wanted) {
+            Ok((binds, residual)) => {
+                self.top_binds_from_evidence(binds);
+                match self.default_residual(residual) {
+                    Ok(residual) => {
+                        for w in &residual {
+                            if self.pred_mentions_poisoned_meta(&w.pred) {
+                                continue;
+                            }
+                            if let Err(e) = self.ambiguity_error::<()>(w) {
+                                self.record_error(e);
+                            }
+                        }
+                    }
+                    Err(e) => self.record_error(e),
+                }
+            }
+            Err(e) => self.record_error(e),
+        }
+
+        if !self.errors.is_empty() {
+            self.out.clear();
+            return Err(TcErrors(self.take_errors()));
         }
 
         // 10. Publish this module's schemes to the global environment.
@@ -1086,36 +1227,41 @@ impl Checker {
         let info = self.class(&class_key).cloned().expect("class registered");
         for d in &cd.decls {
             if let Decl::Fun { name, clauses, loc } = d {
-                self.loc = *loc;
-                let mkey = format!("{}.{name}", self.module);
-                let scheme = match info.default_schemes.get(&mkey) {
-                    Some(s) => s.clone(),
-                    None => info
-                        .methods
-                        .iter()
-                        .find(|(k, _)| *k == mkey)
-                        .map(|(_, s)| s.clone())
-                        .ok_or_else(|| TcError {
-                            loc: *loc,
-                            msg: format!("‘{name}’ is not a method of class ‘{}’", cd.name),
-                        })?,
-                };
-                let dm = format!("{}.$dm{name}", self.module);
-                let has_default_signature = info.default_schemes.contains_key(&mkey);
-                let signature = cd.decls.iter().find_map(|decl| match decl {
-                    Decl::DefaultSig { names, ty, .. } if has_default_signature && names.contains(name) => Some(ty),
-                    Decl::Sig { names, ty, .. } if !has_default_signature && names.contains(name) => Some(ty),
-                    _ => None,
-                });
-                // The class parameters and the chosen signature's explicit binders are in scope.
-                let scoped_binders = info.nparams as usize + signature.map_or(0, explicit_binders);
-                if let Some(sig) = signature {
-                    let mut kvs = Vec::new();
-                    super::bind::kind_vars_of(sig, false, &mut kvs);
-                    self.sig_kind_vars.insert(dm.clone(), kvs);
+                if let Err(e) = self.with_recovery_scope(|tc| {
+                    tc.loc = *loc;
+                    let mkey = format!("{}.{name}", tc.module);
+                    let scheme = match info.default_schemes.get(&mkey) {
+                        Some(s) => s.clone(),
+                        None => info
+                            .methods
+                            .iter()
+                            .find(|(k, _)| *k == mkey)
+                            .map(|(_, s)| s.clone())
+                            .ok_or_else(|| TcError {
+                                loc: *loc,
+                                msg: format!("‘{name}’ is not a method of class ‘{}’", cd.name),
+                            })?,
+                    };
+                    let dm = format!("{}.$dm{name}", tc.module);
+                    let has_default_signature = info.default_schemes.contains_key(&mkey);
+                    let signature = cd.decls.iter().find_map(|decl| match decl {
+                        Decl::DefaultSig { names, ty, .. } if has_default_signature && names.contains(name) => Some(ty),
+                        Decl::Sig { names, ty, .. } if !has_default_signature && names.contains(name) => Some(ty),
+                        _ => None,
+                    });
+                    // The class parameters and the chosen signature's explicit binders are in scope.
+                    let scoped_binders = info.nparams as usize + signature.map_or(0, explicit_binders);
+                    if let Some(sig) = signature {
+                        let mut kvs = Vec::new();
+                        super::bind::kind_vars_of(sig, false, &mut kvs);
+                        tc.sig_kind_vars.insert(dm.clone(), kvs);
+                    }
+                    let core = tc.check_method(clauses, &scheme, &dm, *loc, scoped_binders)?;
+                    tc.out.push(TopBind { name: dm, body: core });
+                    Ok(())
+                }) {
+                    self.record_error(e);
                 }
-                let core = self.check_method(clauses, &scheme, &dm, *loc, scoped_binders)?;
-                self.out.push(TopBind { name: dm, body: core });
             }
         }
         Ok(())
@@ -1795,7 +1941,7 @@ impl Checker {
         let kinds = self.skol_kinds.clone();
         let coercions = self.coercions.len();
         let deferred = std::mem::take(&mut self.deferred_eqs);
-        let result = self.with_application_scope(|tc| {
+        let result = self.with_speculative(|tc| tc.with_application_scope(|tc| {
             tc.loc = loc;
             let skolems: Vec<_> = class_names.iter().map(|name| tc.metas.fresh_skolem(name)).collect();
             let expected = subst_gen(&required.ty, &skolems);
@@ -1820,7 +1966,7 @@ impl Checker {
                 return tc.err(format!("Could not establish the type equality ‘{a} ~ {b}’"));
             }
             Ok((params, evidence, args))
-        });
+        }));
         self.givens.truncate(givens);
         self.metas.skol_binds = refinements;
         self.skol_kinds = kinds;
@@ -1948,6 +2094,9 @@ impl Checker {
         }
 
         // Skolemise the instance variables (named as in the source); the context is given.
+        let saved_skol_binds = self.metas.skol_binds.clone();
+        let saved_skol_apps = self.skol_apps.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
         let names: Vec<String> =
             (0..inst.nvars as usize).map(|i| tvs.get(i).cloned().unwrap_or_else(|| format!("i{i}"))).collect();
         let skolems: Vec<Ty> = names.iter().map(|n| self.metas.fresh_skolem(n)).collect();
@@ -1998,12 +2147,17 @@ impl Checker {
             super_vars.push(Core::Var(ev));
         }
         let super_wanted = std::mem::replace(&mut self.wanted, outer_wanted);
-        let (sb, residual) = self.solve(super_wanted)?;
+        let (sb, residual) = match self.solve(super_wanted) {
+            Ok(res) => res,
+            Err(e) => {
+                self.record_error(e);
+                (Vec::new(), Vec::new())
+            }
+        };
         super_binds.extend(sb);
-        if let Some(w) = residual.first() {
+        for w in &residual {
             let p = self.metas_zonk_pred(&w.pred);
-            self.givens.truncate(givens_len);
-            return Err(TcError {
+            self.record_error(TcError {
                 loc: w.loc,
                 msg: format!("No instance for ‘{}’ arising from the superclasses of an instance declaration", self.show_pred(&p)),
             });
@@ -2025,145 +2179,171 @@ impl Checker {
                 Decl::Sig { names, ty, .. } if names.iter().any(|n| n == &occ) => Some(ty),
                 _ => None,
             });
-            let field = match impl_decl {
-                Some((clauses, loc)) => {
-                    let sch = instantiate_method(mscheme, info.nparams, &head);
-                    let method_key = format!("{}.{occ}@inst", self.module);
-                    let core = if let Some(sig_ty) = inst_sig {
-                        // The instance head's variables scope over an instance signature even
-                        // without ScopedTypeVariables (tasty-discover, Haskell2010).
-                        let sig_scope = self.scoped.len();
-                        if !self.scoped_type_variables {
-                            for (n, sk) in tvs.iter().zip(&skolems) {
-                                self.scoped.push((n.clone(), sk.clone()));
+            let field_idx = fields.len();
+            let field_res = self.with_recovery_scope(|tc| -> TR<Core> {
+                match impl_decl {
+                    Some((clauses, loc)) => {
+                        let sch = instantiate_method(mscheme, info.nparams, &head);
+                        let method_key = format!("{}.{occ}@inst", tc.module);
+                        let core = if let Some(sig_ty) = inst_sig {
+                            // The instance head's variables scope over an instance signature even
+                            // without ScopedTypeVariables (tasty-discover, Haskell2010).
+                            let sig_scope = tc.scoped.len();
+                            if !tc.scoped_type_variables {
+                                for (n, sk) in tvs.iter().zip(&skolems) {
+                                    tc.scoped.push((n.clone(), sk.clone()));
+                                }
                             }
-                        }
-                        let inst_sch = self.sig_scheme(sig_ty, &[]);
-                        self.scoped.truncate(sig_scope);
-                        let inst_sch = inst_sch?;
-                        let mut kvs = Vec::new();
-                        super::bind::kind_vars_of(sig_ty, false, &mut kvs);
-                        self.sig_kind_vars.insert(method_key.clone(), kvs);
-                        let adapt = self.instance_signature_adapter(&occ, &inst_sch, &sch, &tvs, sig_ty.loc())?;
-                        adapt(self.check_method(clauses, &inst_sch, &method_key, loc, explicit_binders(sig_ty))?)
-                    } else {
-                        // The key is shared by every instance of the method in this module.
-                        self.sig_kind_vars.remove(&method_key);
-                        self.check_method(clauses, &sch, &method_key, loc, 0)?
-                    };
-                    let name = self.fresh_name("mi");
-                    if let Some(p) = id.inlines.iter().find(|p| p.name.qual.is_none() && p.name.name == occ) {
-                        method_inlines.push((fields.len(), name.clone(), p, clauses[0].pats.len()));
-                    }
-                    method_binds.push((name.clone(), core));
-                    Core::Var(name)
-                }
-                None => match info.defaults.get(mkey) {
-                    Some(dm) => {
-                        // A default with its own context gets those dictionaries at this instance.
-                        let mut core = Core::App(Box::new(Core::Var(dm.clone())), Box::new(Core::Var(this.clone())));
-                        // The method's own dictionaries (`Monad f` of `m1 :: Monad f => ..`) are
-                        // parameters of the dictionary field, passed on to the default.
-                        let own: Vec<String> = mscheme.preds.iter().skip(1).map(|_| self.fresh_name("dm")).collect();
-                        if let Some(ds) = info.default_schemes.get(mkey) {
-                            // The default's own context is solved at the method's type: its
-                            // variables rigid, its own dictionaries given (basement's `default
-                            // scale :: (Enum n, IsNatural n) => ..` for `scale :: IsNatural n =>
-                            // ..`: `Enum n` is a superclass of the given `IsNatural n`).
-                            let mut margs: Vec<Ty> = head.clone();
-                            for i in info.nparams..mscheme.nvars {
-                                let name = mscheme.names.get(i as usize).cloned().unwrap_or_else(|| "m".into());
-                                margs.push(self.metas.fresh_skolem(&name));
-                            }
-                            let mark = self.givens.len();
-                            for (q, d) in mscheme.preds.iter().skip(1).zip(&own) {
-                                let pred = super::types::subst_gen_pred(q, &margs);
-                                self.add_given(super::Given { pred, ev: Core::Var(d.clone()) });
-                            }
-                            let mut dargs: Vec<Ty> = head.clone();
-                            while dargs.len() < ds.nvars as usize {
-                                dargs.push(self.metas.fresh(self.level));
-                            }
-                            let mty = super::types::subst_gen(&mscheme.ty, &margs);
-                            let dty = super::types::subst_gen(&ds.ty, &dargs);
-                            if let Err(e) = self.unify_at(&dty, &mty) {
-                                self.givens.truncate(mark);
-                                return Err(e);
-                            }
-                            let mut wanted = Vec::new();
-                            for p in ds.preds.iter().skip(1) {
-                                let pred = super::types::subst_gen_pred(p, &dargs);
-                                let ev = self.fresh_name("dd");
-                                wanted.push(super::Wanted { pred, ev: ev.clone(), loc: id.loc, origin: super::WantedOrigin::UseOf(occ.clone()) });
-                                core = Core::App(Box::new(core), Box::new(Core::Var(ev)));
-                            }
-                            let solved = self.solve(wanted);
-                            self.givens.truncate(mark);
-                            let (binds, residual) = solved?;
-                            // What the method's context does not give is the instance's to give.
-                            self.wanted.extend(residual);
-                            core = super::expr::wrap_let(binds, core);
-                        }
-                        if own.is_empty() || !info.default_schemes.contains_key(mkey) {
-                            // A default without its own signature takes the method's dictionaries itself.
-                            core
+                            let inst_sch = tc.sig_scheme(sig_ty, &[]);
+                            tc.scoped.truncate(sig_scope);
+                            let inst_sch = inst_sch?;
+                            let mut kvs = Vec::new();
+                            super::bind::kind_vars_of(sig_ty, false, &mut kvs);
+                            tc.sig_kind_vars.insert(method_key.clone(), kvs);
+                            let adapt = tc.instance_signature_adapter(&occ, &inst_sch, &sch, &tvs, sig_ty.loc())?;
+                            adapt(tc.check_method(clauses, &inst_sch, &method_key, loc, explicit_binders(sig_ty))?)
                         } else {
-                            own.into_iter().rev().fold(core, |acc, d| Core::Lam(d, Box::new(acc)))
+                            // The key is shared by every instance of the method in this module.
+                            tc.sig_kind_vars.remove(&method_key);
+                            tc.check_method(clauses, &sch, &method_key, loc, 0)?
+                        };
+                        let name = tc.fresh_name("mi");
+                        if let Some(p) = id.inlines.iter().find(|p| p.name.qual.is_none() && p.name.name == occ) {
+                            method_inlines.push((field_idx, name.clone(), p, clauses[0].pats.len()));
                         }
+                        method_binds.push((name.clone(), core));
+                        Ok(Core::Var(name))
                     }
-                    // Exception types are identified by their type name, which stands in for Typeable.
-                    None if occ == "exceptionTypeTag" => {
-                        let name = inst.head.first().map(head_name).unwrap_or_default();
-                        Core::Lam(
-                            "tag%".into(),
-                            Box::new(Core::Lit(crate::core::Lit::Str(name))),
-                        )
-                    }
-                    None => Core::Fail(format!(
-                        "No instance nor default method for class operation {occ}"
-                    )),
-                },
+                    None => match info.defaults.get(mkey) {
+                        Some(dm) => {
+                            // A default with its own context gets those dictionaries at this instance.
+                            let mut core = Core::App(Box::new(Core::Var(dm.clone())), Box::new(Core::Var(this.clone())));
+                            // The method's own dictionaries (`Monad f` of `m1 :: Monad f => ..`) are
+                            // parameters of the dictionary field, passed on to the default.
+                            let own: Vec<String> = mscheme.preds.iter().skip(1).map(|_| tc.fresh_name("dm")).collect();
+                            if let Some(ds) = info.default_schemes.get(mkey) {
+                                // The default's own context is solved at the method's type: its
+                                // variables rigid, its own dictionaries given (basement's `default
+                                // scale :: (Enum n, IsNatural n) => ..` for `scale :: IsNatural n =>
+                                // ..`: `Enum n` is a superclass of the given `IsNatural n`).
+                                let mut margs: Vec<Ty> = head.clone();
+                                for i in info.nparams..mscheme.nvars {
+                                    let name = mscheme.names.get(i as usize).cloned().unwrap_or_else(|| "m".into());
+                                    margs.push(tc.metas.fresh_skolem(&name));
+                                }
+                                let mark = tc.givens.len();
+                                for (q, d) in mscheme.preds.iter().skip(1).zip(&own) {
+                                    let pred = super::types::subst_gen_pred(q, &margs);
+                                    tc.add_given(super::Given { pred, ev: Core::Var(d.clone()) });
+                                }
+                                let mut dargs: Vec<Ty> = head.clone();
+                                while dargs.len() < ds.nvars as usize {
+                                    dargs.push(tc.metas.fresh(tc.level));
+                                }
+                                let mty = super::types::subst_gen(&mscheme.ty, &margs);
+                                let dty = super::types::subst_gen(&ds.ty, &dargs);
+                                if let Err(e) = tc.unify_at(&dty, &mty) {
+                                    tc.givens.truncate(mark);
+                                    return Err(e);
+                                }
+                                let mut wanted = Vec::new();
+                                for p in ds.preds.iter().skip(1) {
+                                    let pred = super::types::subst_gen_pred(p, &dargs);
+                                    let ev = tc.fresh_name("dd");
+                                    wanted.push(super::Wanted { pred, ev: ev.clone(), loc: id.loc, origin: super::WantedOrigin::UseOf(occ.clone()) });
+                                    core = Core::App(Box::new(core), Box::new(Core::Var(ev)));
+                                }
+                                let solved = tc.solve(wanted);
+                                tc.givens.truncate(mark);
+                                let (binds, residual) = solved?;
+                                // What the method's context does not give is the instance's to give.
+                                tc.wanted.extend(residual);
+                                core = super::expr::wrap_let(binds, core);
+                            }
+                            if own.is_empty() || !info.default_schemes.contains_key(mkey) {
+                                // A default without its own signature takes the method's dictionaries itself.
+                                Ok(core)
+                            } else {
+                                Ok(own.into_iter().rev().fold(core, |acc, d| Core::Lam(d, Box::new(acc))))
+                            }
+                        }
+                        // Exception types are identified by their type name, which stands in for Typeable.
+                        None if occ == "exceptionTypeTag" => {
+                            let name = inst.head.first().map(head_name).unwrap_or_default();
+                            Ok(Core::Lam(
+                                "tag%".into(),
+                                Box::new(Core::Lit(crate::core::Lit::Str(name))),
+                            ))
+                        }
+                        None => Ok(Core::Fail(format!(
+                            "No instance nor default method for class operation {occ}"
+                        ))),
+                    },
+                }
+            });
+            let field = match field_res {
+                Ok(f) => f,
+                Err(e) => {
+                    self.record_error(e);
+                    Core::Fail(format!("Type error in instance method {occ}"))
+                }
             };
             fields.push(field);
         }
         let default_wanted = std::mem::replace(&mut self.wanted, outer_wanted);
-        let (mut db, mut residual) = self.solve(default_wanted)?;
-        // A variable that a coercion relates to an instance skolem is that type, solved while
-        // the instance's context is still given (containers' `sconcat = coerce intersections`).
-        if !residual.is_empty() && !self.coercions.is_empty() {
-            fn mentions_skolem(t: &Ty, skolems: &[Ty]) -> bool {
-                match t {
-                    Ty::Skol(..) => skolems.contains(t),
-                    Ty::App(f, a) => mentions_skolem(f, skolems) || mentions_skolem(a, skolems),
-                    _ => false,
-                }
-            }
-            let mut fixed = false;
-            for w in &residual {
-                let p = self.metas_zonk_pred(&w.pred);
-                let mut ms = Vec::new();
-                for a in &p.args {
-                    self.metas.free_metas(a, &mut ms);
-                }
-                for m in ms {
-                    if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
-                        if let Some(t) = self.coercible_partner(m) {
-                            if mentions_skolem(&t, &skolems) {
-                                self.metas.subst[m as usize] = Some(t);
-                                fixed = true;
+        match self.solve(default_wanted) {
+            Ok((mut db, mut residual)) => {
+                // A variable that a coercion relates to an instance skolem is that type, solved while
+                // the instance's context is still given (containers' `sconcat = coerce intersections`).
+                if !residual.is_empty() && !self.coercions.is_empty() {
+                    fn mentions_skolem(t: &Ty, skolems: &[Ty]) -> bool {
+                        match t {
+                            Ty::Skol(..) => skolems.contains(t),
+                            Ty::App(f, a) => mentions_skolem(f, skolems) || mentions_skolem(a, skolems),
+                            _ => false,
+                        }
+                    }
+                    let mut fixed = false;
+                    for w in &residual {
+                        let p = self.metas_zonk_pred(&w.pred);
+                        let mut ms = Vec::new();
+                        for a in &p.args {
+                            self.metas.free_metas(a, &mut ms);
+                        }
+                        for m in ms {
+                            if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
+                                if let Some(t) = self.coercible_partner(m) {
+                                    if mentions_skolem(&t, &skolems) {
+                                        self.metas.set_subst(m, Some(t));
+                                        fixed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if fixed {
+                        match self.solve(residual) {
+                            Ok((more, rest)) => {
+                                db.extend(more);
+                                residual = rest;
+                            }
+                            Err(e) => {
+                                self.record_error(e);
+                                residual = Vec::new();
                             }
                         }
                     }
                 }
+                method_binds.extend(db);
+                self.wanted.extend(residual);
             }
-            if fixed {
-                let (more, rest) = self.solve(residual)?;
-                db.extend(more);
-                residual = rest;
+            Err(e) => {
+                self.record_error(e);
             }
         }
-        method_binds.extend(db);
-        self.wanted.extend(residual);
+        self.metas.skol_binds = saved_skol_binds;
+        self.skol_apps = saved_skol_apps;
+        self.skol_kinds = saved_skol_kinds;
         self.scoped.truncate(scope_len);
         self.givens.truncate(givens_len);
 
@@ -2616,7 +2796,13 @@ impl Checker {
             origin: super::WantedOrigin::Other,
         }]);
         self.wanted = outer_wanted;
-        let (binds, residual) = solved?;
+        let (binds, residual) = match solved {
+            Ok(res) => res,
+            Err(e) => {
+                self.givens.truncate(givens_len);
+                return Err(e);
+            }
+        };
         if let Some(w) = residual.first() {
             self.givens.truncate(givens_len);
             let p = self.metas_zonk_pred(&w.pred);
@@ -2641,19 +2827,26 @@ impl Checker {
                 for (sup_idx, sup) in info.supers.iter().enumerate() {
                     let sup_pred = super::types::subst_gen_pred(sup, &head_skolems);
                     let sup_ev = self.fresh_name("nsup");
-                    let outer_w = std::mem::take(&mut self.wanted);
-                    let sup_res = self.solve(vec![Wanted {
-                        pred: sup_pred,
-                        ev: sup_ev.clone(),
-                        loc: pending.loc,
-                        origin: super::WantedOrigin::Other,
-                    }]);
-                    self.wanted = outer_w;
+                    let sup_res = self.with_speculative(|tc| {
+                        tc.with_recovery_scope(|tc| {
+                            let (sup_binds, sup_res_list) = tc.solve(vec![Wanted {
+                                pred: sup_pred,
+                                ev: sup_ev.clone(),
+                                loc: pending.loc,
+                                origin: super::WantedOrigin::Other,
+                            }])?;
+                            if sup_res_list.is_empty() {
+                                Ok(sup_binds)
+                            } else {
+                                Err(TcError { loc: pending.loc, msg: String::new() })
+                            }
+                        })
+                    });
                     match sup_res {
-                        Ok((sup_binds, sup_res_list)) if sup_res_list.is_empty() => {
+                        Ok(sup_binds) => {
                             fields.push(super::expr::wrap_let(sup_binds, Core::Var(sup_ev)));
                         }
-                        _ => {
+                        Err(_) => {
                             let mut fresh = || self.fresh_name("ns");
                             fields.push(super::select_field(
                                 Core::Var(ev.clone()),
@@ -3188,3 +3381,270 @@ mod boot_dictionary_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod multi_error_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn check_source(src: &str) -> Result<Vec<TopBind>, Vec<TcError>> {
+        let full = format!("{{-# LANGUAGE NoImplicitPrelude #-}}\nmodule Test where\n{src}\n");
+        let (parsed, exts) = crate::syntax::parse_module_source(&full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.check_module(&renamed).map_err(|es| es.0)
+    }
+
+    #[test]
+    fn reports_three_independent_top_level_type_mismatches() {
+        let errs = check_source(
+            r#"
+data A = A
+data B = B
+data C = C
+f :: A
+f = B
+g :: B
+g = C
+h :: C
+h = A
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 3, "expected 3 errors, got: {errs:#?}");
+        assert!(errs[0].msg.contains("‘f’"), "first error should mention f: {}", errs[0].msg);
+        assert!(errs[1].msg.contains("‘g’"), "second error should mention g: {}", errs[1].msg);
+        assert!(errs[2].msg.contains("‘h’"), "third error should mention h: {}", errs[2].msg);
+        assert!(errs[0].loc.line < errs[1].loc.line && errs[1].loc.line < errs[2].loc.line);
+    }
+
+    #[test]
+    fn reports_two_independent_missing_instances_in_one_binding_and_across_bindings() {
+        let errs = check_source(
+            r#"
+data A = A
+data B = B
+data Pair x y = Pair x y
+class Cls a where
+  op :: a -> a
+both :: Pair A B
+both = Pair (op A) (op B)
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 2, "expected 2 missing-instance errors in one binding, got: {errs:#?}");
+        assert!(errs.iter().any(|e| e.msg.contains("Cls A")), "missing Cls A: {errs:#?}");
+        assert!(errs.iter().any(|e| e.msg.contains("Cls B")), "missing Cls B: {errs:#?}");
+
+        let errs_sep = check_source(
+            r#"
+data A = A
+data B = B
+class Cls a where
+  op :: a -> a
+x :: A
+x = op A
+y :: B
+y = op B
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs_sep.len(), 2, "expected 2 missing-instance errors across bindings, got: {errs_sep:#?}");
+        assert!(errs_sep[0].msg.contains("Cls A"));
+        assert!(errs_sep[1].msg.contains("Cls B"));
+    }
+
+    #[test]
+    fn signed_binding_error_does_not_cascade_to_valid_downstream_binding() {
+        let errs = check_source(
+            r#"
+data A = A
+data B = B
+idA :: A -> A
+idA x = x
+bad :: A
+bad = B
+good :: A
+good = idA bad
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 1, "expected exactly 1 error (no cascade), got: {errs:#?}");
+        assert!(errs[0].msg.contains("‘bad’"), "unexpected error: {}", errs[0].msg);
+    }
+
+    #[test]
+    fn unsigned_binding_error_does_not_cascade_to_valid_downstream_bindings() {
+        let errs = check_source(
+            r#"
+data A = A
+data B = B
+class Cls a where
+  op :: a -> A
+takesA :: A -> A
+takesA x = x
+takesB :: B -> B
+takesB x = x
+bad = takesA B
+good1 :: A
+good1 = takesA bad
+good2 :: B
+good2 = takesB bad
+good3 = op bad
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 1, "expected exactly 1 error (no cascade from unsigned bad), got: {errs:#?}");
+        assert!(errs[0].msg.contains("‘bad’") || errs[0].msg.contains("Couldn't match"), "unexpected error: {}", errs[0].msg);
+    }
+
+    #[test]
+    fn reports_multiple_bad_instances_and_multiple_bad_methods_in_one_instance() {
+        let errs = check_source(
+            r#"
+data A = A
+data B = B
+class Two a where
+  m1 :: a -> A
+  m2 :: a -> B
+instance Two A where
+  m1 _ = B
+  m2 _ = A
+instance Two B where
+  m1 _ = B
+  m2 _ = B
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 3, "expected 3 method errors across 2 instances, got: {errs:#?}");
+        assert!(errs[0].msg.contains("‘m1’"));
+        assert!(errs[1].msg.contains("‘m2’"));
+        assert!(errs[2].msg.contains("‘m1’"));
+    }
+
+    #[test]
+    fn reports_missing_superclass_and_bad_method_in_same_instance() {
+        let errs = check_source(
+            r#"
+data A = A
+data B = B
+class Sup a where
+  supOp :: a -> a
+class Sup a => Sub a where
+  subOp :: a -> A
+instance Sub A where
+  subOp _ = B
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 2, "expected superclass error + method error, got: {errs:#?}");
+        assert!(errs.iter().any(|e| e.msg.contains("Sup A")), "missing Sup A error: {errs:#?}");
+        assert!(errs.iter().any(|e| e.msg.contains("‘subOp’")), "missing subOp error: {errs:#?}");
+    }
+
+    #[test]
+    fn valid_module_succeeds_with_zero_errors() {
+        let binds = check_source(
+            r#"
+data A = A
+data B = B
+class Cls a where
+  op :: a -> A
+  op _ = A
+instance Cls A where
+  op x = x
+instance Cls B
+good1 :: A
+good1 = op A
+good2 = op B
+"#,
+        )
+        .expect("valid module should succeed with 0 errors");
+        assert!(!binds.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_and_caps_errors() {
+        let mut tc = Checker::new();
+        let dup = TcError { loc: Loc { line: 3, col: 5 }, msg: "same".into() };
+        tc.record_error(dup.clone());
+        tc.record_error(dup);
+        assert_eq!(tc.errors.len(), 1);
+        for i in 0..(super::super::MAX_ERRORS + 20) {
+            tc.record_error(TcError { loc: Loc { line: i as u32 + 10, col: 1 }, msg: format!("err {i}") });
+        }
+        assert_eq!(tc.errors.len(), super::super::MAX_ERRORS);
+    }
+
+    fn check_source_with_checker(src: &str) -> (Checker, Result<Vec<TopBind>, Vec<TcError>>) {
+        let full = format!("{{-# LANGUAGE NoImplicitPrelude #-}}\nmodule Test where\n{src}\n");
+        let (parsed, exts) = crate::syntax::parse_module_source(&full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        let res = tc.check_module(&renamed).map_err(|es| es.0);
+        (tc, res)
+    }
+
+    #[test]
+    fn failed_speculative_rule_does_not_corrupt_monomorphic_binding_or_leak_env_values() {
+        let (tc, res) = check_source_with_checker(
+            r#"
+data A = A
+data B = B
+class Cls a where
+  mk :: a
+instance Cls A where
+  mk = A
+takesB :: B -> B
+takesB b = b
+x = mk
+{-# RULES "bad" takesB x = A #-}
+class Use a where
+  use :: a -> A
+instance Use A where
+  use _ = x
+"#,
+        );
+        let binds = res.expect("discarded RULES pragma must not corrupt a valid module");
+        assert!(!binds.is_empty());
+        assert!(
+            tc.env.values.keys().all(|k| !k.contains(crate::rename::RULE_PREFIX)),
+            "discarded rule leaked into env.values: {:?}",
+            tc.env.values.keys().collect::<Vec<_>>(),
+        );
+        assert!(
+            tc.warnings.is_empty(),
+            "discarded rule should not leak warnings: {:?}",
+            tc.warnings,
+        );
+    }
+
+    #[test]
+    fn failed_binding_unifying_outer_monomorphic_meta_does_not_cascade() {
+        let errs = check_source(
+            r#"
+data A = A
+data B = B
+class Cls a where
+  mk :: a
+instance Cls A where
+  mk = A
+takesA :: A -> A
+takesA a = a
+takesB :: B -> B
+takesB b = b
+x = mk
+bad :: A
+bad = takesB x
+good :: A
+good = takesA x
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 1, "expected exactly 1 error (no cascade to good), got: {errs:#?}");
+        assert!(errs[0].msg.contains("‘bad’"), "unexpected error: {}", errs[0].msg);
+    }
+}
+

@@ -133,6 +133,18 @@ impl Scheme {
             ty,
         }
     }
+
+    /// Polymorphic error scheme (`forall a. a`) assigned to failed unsigned bindings so
+    /// downstream uses do not trigger cascading secondary type errors.
+    pub fn error() -> Scheme {
+        Scheme {
+            nvars: 1,
+            names: vec!["a".into()],
+            visible: Vec::new(),
+            preds: Vec::new(),
+            ty: Ty::Gen(0),
+        }
+    }
 }
 
 /// Substitutes `Gen(i)` by `args[i]` throughout a type.
@@ -214,6 +226,20 @@ pub fn subst_gen_pred(p: &Pred, args: &[Ty]) -> Pred {
     out
 }
 
+/// Undo record for mutations to outer metas made while a recovery scope is active.
+enum MetaUndo {
+    Subst(u32, Option<Ty>),
+    Level(u32, u32),
+    Name(u32),
+    Poison(u32),
+}
+
+/// Snapshot of `Metas` lengths and undo trail position for a recovery scope.
+pub struct MetasCheckpoint {
+    metas_len: usize,
+    trail_len: usize,
+}
+
 /// The unification variables of the checker, with their levels. Rigid variables can
 /// be bound locally (`skol_binds`) while checking a GADT alternative, which refines them.
 #[derive(Default)]
@@ -228,6 +254,14 @@ pub struct Metas {
     pub bound_names: HashMap<u32, String>,
     /// The global names of the type families in scope (see `unify_refine`).
     pub families: std::collections::HashSet<String>,
+    /// Unification variables originating from instantiating a failed (poisoned) binding's error
+    /// scheme; used to suppress cascading ambiguity errors on downstream constraints.
+    pub poisoned_metas: HashSet<u32>,
+    /// Lightweight undo trail active only while one or more recovery scopes are open.
+    trail: Vec<MetaUndo>,
+    /// Stack of `subst.len()` marks for active recovery scopes; only mutations to metas
+    /// below the innermost mark need undo records because newer metas are truncated on rollback.
+    trail_marks: Vec<usize>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -491,6 +525,80 @@ impl Metas {
         matches!(t.split_apps().0, Ty::Con(c) if self.families.contains(c))
     }
 
+    pub fn checkpoint(&mut self) -> MetasCheckpoint {
+        let metas_len = self.subst.len();
+        self.trail_marks.push(metas_len);
+        MetasCheckpoint {
+            metas_len,
+            trail_len: self.trail.len(),
+        }
+    }
+
+    pub fn commit(&mut self, cp: MetasCheckpoint) {
+        let popped = self.trail_marks.pop();
+        debug_assert_eq!(popped, Some(cp.metas_len));
+        if self.trail_marks.is_empty() {
+            self.trail.clear();
+        }
+    }
+
+    pub fn rollback(&mut self, cp: MetasCheckpoint) {
+        let popped = self.trail_marks.pop();
+        debug_assert_eq!(popped, Some(cp.metas_len));
+        while self.trail.len() > cp.trail_len {
+            match self.trail.pop().unwrap() {
+                MetaUndo::Subst(i, prev) => self.subst[i as usize] = prev,
+                MetaUndo::Level(i, prev) => self.levels[i as usize] = prev,
+                MetaUndo::Name(i) => self.names[i as usize] = None,
+                MetaUndo::Poison(i) => {
+                    self.poisoned_metas.remove(&i);
+                }
+            }
+        }
+        self.subst.truncate(cp.metas_len);
+        self.levels.truncate(cp.metas_len);
+        self.names.truncate(cp.metas_len);
+        if !self.poisoned_metas.is_empty() {
+            self.poisoned_metas.retain(|&m| (m as usize) < cp.metas_len);
+        }
+    }
+
+    pub fn set_subst(&mut self, i: u32, val: Option<Ty>) {
+        let prev = std::mem::replace(&mut self.subst[i as usize], val);
+        if let Some(&limit) = self.trail_marks.last() {
+            if (i as usize) < limit {
+                self.trail.push(MetaUndo::Subst(i, prev));
+            }
+        }
+    }
+
+    pub fn set_level(&mut self, i: u32, level: u32) {
+        let prev = std::mem::replace(&mut self.levels[i as usize], level);
+        if prev != level {
+            if let Some(&limit) = self.trail_marks.last() {
+                if (i as usize) < limit {
+                    self.trail.push(MetaUndo::Level(i, prev));
+                }
+            }
+        }
+    }
+
+    pub fn poison(&mut self, i: u32) {
+        if self.poisoned_metas.insert(i) {
+            if let Some(&limit) = self.trail_marks.last() {
+                if (i as usize) < limit {
+                    self.trail.push(MetaUndo::Poison(i));
+                }
+            }
+        }
+    }
+
+    pub fn clear_poisoned(&mut self) {
+        self.poisoned_metas.clear();
+        self.trail.clear();
+        self.trail_marks.clear();
+    }
+
     fn bind(&mut self, i: u32, t: &Ty) -> Result<(), UnifyError> {
         let mut metas = Vec::new();
         self.free_metas(t, &mut metas);
@@ -498,19 +606,47 @@ impl Metas {
             return Err(UnifyError::Occurs(i, t.clone()));
         }
         let level = self.levels[i as usize];
+        if !self.poisoned_metas.is_empty() && self.poisoned_metas.contains(&i) {
+            for &m in &metas {
+                self.poison(m);
+            }
+        }
         for m in metas {
             if self.levels[m as usize] > level {
-                self.levels[m as usize] = level;
+                self.set_level(m, level);
             }
         }
         // Preserve a user-written name hint when unifying a named meta with an unnamed one.
         if let Ty::Meta(j) = t {
             if self.names[*j as usize].is_none() {
-                self.names[*j as usize] = self.names[i as usize].clone();
+                if let Some(name) = self.names[i as usize].clone() {
+                    self.names[*j as usize] = Some(name);
+                    if let Some(&limit) = self.trail_marks.last() {
+                        if (*j as usize) < limit {
+                            self.trail.push(MetaUndo::Name(*j));
+                        }
+                    }
+                }
             }
         }
-        self.subst[i as usize] = Some(t.clone());
+        self.set_subst(i, Some(t.clone()));
         Ok(())
+    }
+
+    /// Whether `t` mentions any unsolved unification variable originating from a failed binding.
+    pub fn has_poisoned_meta(&self, t: &Ty) -> bool {
+        if self.poisoned_metas.is_empty() {
+            return false;
+        }
+        match self.prune(t) {
+            Ty::Meta(m) => self.poisoned_metas.contains(&m),
+            Ty::App(f, a) => self.has_poisoned_meta(&f) || self.has_poisoned_meta(&a),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                self.has_poisoned_meta(&b)
+                    || ps.iter().any(|p| p.args.iter().any(|a| self.has_poisoned_meta(a)))
+            }
+            _ => false,
+        }
     }
 
     /// Instantiates a scheme's quantified variables with fresh metas at `level`.
@@ -1037,5 +1173,60 @@ mod diagnostic_pretty_tests {
             ty: Ty::fun(Ty::Gen(0), Ty::con("GHC.Types.Int")),
         };
         assert_eq!(show_scheme(&metas, &s), "Box item => item -> Int");
+    }
+
+    #[test]
+    fn metas_undo_trail_nested_rollback_and_commit() {
+        let mut metas = Metas::default();
+        let m0 = metas.fresh(2);
+        let m1 = metas.fresh(3);
+        let (Ty::Meta(id0), Ty::Meta(id1)) = (&m0, &m1) else { unreachable!() };
+        let (id0, id1) = (*id0, *id1);
+        metas.poison(id1);
+
+        let outer = metas.checkpoint();
+        let m_outer = metas.fresh(1);
+        let Ty::Meta(id_outer) = m_outer else { unreachable!() };
+        // Mutating a meta created inside outer should not push to trail.
+        metas.set_subst(id_outer, Some(Ty::con("A")));
+        assert!(metas.trail.is_empty());
+
+        // Inner scope commits: mutations to outer metas stay on trail until outer finishes.
+        let inner_ok = metas.checkpoint();
+        metas.unify(&m0, &Ty::con("Int")).unwrap();
+        metas.set_level(id0, 0);
+        metas.poison(id0);
+        let m_inner_ok = metas.fresh(2);
+        let Ty::Meta(id_inner_ok) = m_inner_ok else { unreachable!() };
+        metas.poison(id_inner_ok);
+        metas.commit(inner_ok);
+        assert_eq!(metas.prune(&m0), Ty::con("Int"));
+        assert!(metas.poisoned_metas.contains(&id0));
+        assert!(metas.poisoned_metas.contains(&id_inner_ok));
+
+        // Second inner scope rolls back: restores state to post-inner_ok.
+        let inner_err = metas.checkpoint();
+        metas.set_subst(id0, Some(Ty::con("Bool")));
+        metas.set_subst(id_outer, Some(Ty::con("B")));
+        let m_inner_err = metas.fresh(2);
+        let Ty::Meta(id_inner_err) = m_inner_err else { unreachable!() };
+        metas.poison(id_inner_err);
+        metas.rollback(inner_err);
+        assert_eq!(metas.prune(&m0), Ty::con("Int"));
+        assert_eq!(metas.prune(&m_outer), Ty::con("A"));
+        assert_eq!(metas.subst.len(), id_inner_ok as usize + 1);
+        assert!(!metas.poisoned_metas.contains(&id_inner_err));
+        assert!(metas.poisoned_metas.contains(&id1));
+
+        // Outer rollback restores everything to before outer.
+        metas.rollback(outer);
+        assert_eq!(metas.subst.len(), 2);
+        assert_eq!(metas.levels[id0 as usize], 2);
+        assert_eq!(metas.subst[id0 as usize], None);
+        assert!(!metas.poisoned_metas.contains(&id0));
+        assert!(metas.poisoned_metas.contains(&id1));
+        assert!(!metas.poisoned_metas.contains(&id_inner_ok));
+        assert!(metas.trail.is_empty());
+        assert!(metas.trail_marks.is_empty());
     }
 }

@@ -594,8 +594,24 @@ impl Checker {
 
     /// Retries deferred equalities whose families can now reduce.
     pub fn retry_deferred(&mut self) -> TR<()> {
+        let mut errs = Vec::new();
+        self.retry_deferred_collecting(&mut errs);
+        if !errs.is_empty() {
+            let mut it = errs.into_iter();
+            let first = it.next().unwrap();
+            for e in it {
+                self.record_error(e);
+            }
+            return Err(first);
+        }
+        Ok(())
+    }
+
+    /// Retries deferred equalities, accumulating any unification errors into `errs` instead of
+    /// stopping at the first failure.
+    pub(super) fn retry_deferred_collecting(&mut self, errs: &mut Vec<super::TcError>) {
         if self.deferred_eqs.is_empty() {
-            return Ok(());
+            return;
         }
         let pending = std::mem::take(&mut self.deferred_eqs);
         for (a, b, loc) in pending {
@@ -612,17 +628,18 @@ impl Checker {
                 self.deferred_eqs.push((a, b, loc));
                 continue;
             }
-            if self.has_family(&a2) || self.has_family(&b2) {
+            self.loc = loc;
+            let res = if self.has_family(&a2) || self.has_family(&b2) {
                 // Still stuck, but an injective family can improve it (`SyntaxExprGhc t ~
                 // SyntaxExprGhc p` gives `t ~ p`); what stays stuck is deferred again.
-                self.loc = loc;
-                self.unify_fam(&a2, &b2)?;
+                self.unify_fam(&a2, &b2)
             } else {
-                self.loc = loc;
-                self.unify_at_raw(&a2, &b2)?;
+                self.unify_at_raw(&a2, &b2)
+            };
+            if let Err(err) = res {
+                errs.push(err);
             }
         }
-        Ok(())
     }
 
     /// Registers a family from its declaration.

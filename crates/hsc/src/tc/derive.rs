@@ -162,157 +162,164 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
         .max(gadt_arity);
     for d in &dd.deriving {
         for cls in &d.classes {
-            let mut inner_cls = cls;
-            loop {
-                match inner_cls {
-                    Type::Sig(t, _) | Type::Forall { body: t, .. } => inner_cls = t,
-                    _ => break,
+            let res: TR<Option<Decl>> = (|| {
+                let mut inner_cls = cls;
+                loop {
+                    match inner_cls {
+                        Type::Sig(t, _) | Type::Forall { body: t, .. } => inner_cls = t,
+                        _ => break,
+                    }
                 }
-            }
-            let mut extra_args = Vec::new();
-            let mut head_cls = inner_cls;
-            while let Type::App(f, a) = head_cls {
-                extra_args.push(a.as_ref().clone());
-                head_cls = f;
-            }
-            extra_args.reverse();
-            let class_qname = match head_cls {
-                Type::Con(q, _) => q.clone(),
-                _ => {
+                let mut extra_args = Vec::new();
+                let mut head_cls = inner_cls;
+                while let Type::App(f, a) = head_cls {
+                    extra_args.push(a.as_ref().clone());
+                    head_cls = f;
+                }
+                extra_args.reverse();
+                let class_qname = match head_cls {
+                    Type::Con(q, _) => q.clone(),
+                    _ => {
+                        return Err(super::TcError {
+                            loc: dd.loc,
+                            msg: "Cannot derive instance for non-class type".into(),
+                        });
+                    }
+                };
+                let name = class_qname.name.clone();
+                let cls_key = resolve_class_key(checker, &class_qname);
+                if checker.env.synonyms.contains_key(&cls_key) {
                     return Err(super::TcError {
                         loc: dd.loc,
-                        msg: "Cannot derive instance for non-class type".into(),
+                        msg: format!("Cannot derive instance for type synonym ‘{}’", name),
                     });
                 }
-            };
-            let name = class_qname.name.clone();
-            let cls_key = resolve_class_key(checker, &class_qname);
-            if checker.env.synonyms.contains_key(&cls_key) {
-                return Err(super::TcError {
-                    loc: dd.loc,
-                    msg: format!("Cannot derive instance for type synonym ‘{}’", name),
-                });
-            }
-            if matches!(name.as_str(), "~" | "~~" | "Coercible") {
-                return Err(super::TcError {
-                    loc: dd.loc,
-                    msg: format!("Cannot derive instance for ‘{}’", name),
-                });
-            }
-            // Typeable instances are built directly by the constraint solver for every type
-            // constructor; explicit stock/default `deriving Typeable` clauses are no-ops.
-            if is_typeable_qname(&checker.module, &class_qname)
-                && matches!(d.strategy, None | Some(Strategy::Stock))
-                && d.via.is_none()
-            {
-                continue;
-            }
-            // Determine class parameter arity and how many trailing type parameters of `dd`
-            // must be eta-dropped (e.g. 1 for Functor/Eq1/Monad, 2 for Bifunctor).
-            let mut kind_drop = None;
-            if let Some(ck) = checker.kinds.tycons.get(&cls_key) {
-                let (params, res) = super::kinds::split_arrows(ck);
-                if !matches!(
-                    res,
-                    super::kinds::Kind::Meta(_) | super::kinds::Kind::Gen(_) | super::kinds::Kind::Bound(_)
-                ) && extra_args.len() + 1 != params.len()
+                if matches!(name.as_str(), "~" | "~~" | "Coercible") {
+                    return Err(super::TcError {
+                        loc: dd.loc,
+                        msg: format!("Cannot derive instance for ‘{}’", name),
+                    });
+                }
+                // Typeable instances are built directly by the constraint solver for every type
+                // constructor; explicit stock/default `deriving Typeable` clauses are no-ops.
+                if is_typeable_qname(&checker.module, &class_qname)
+                    && matches!(d.strategy, None | Some(Strategy::Stock))
+                    && d.via.is_none()
                 {
+                    return Ok(None);
+                }
+                // Determine class parameter arity and how many trailing type parameters of `dd`
+                // must be eta-dropped (e.g. 1 for Functor/Eq1/Monad, 2 for Bifunctor).
+                let mut kind_drop = None;
+                if let Some(ck) = checker.kinds.tycons.get(&cls_key) {
+                    let (params, res) = super::kinds::split_arrows(ck);
+                    if !matches!(
+                        res,
+                        super::kinds::Kind::Meta(_) | super::kinds::Kind::Gen(_) | super::kinds::Kind::Bound(_)
+                    ) && extra_args.len() + 1 != params.len()
+                    {
+                        return Err(super::TcError {
+                            loc: dd.loc,
+                            msg: format!("Cannot derive instance for ‘{}’: wrong number of class arguments", name),
+                        });
+                    }
+                    if let Some(target_param) = params.get(extra_args.len()) {
+                        kind_drop = Some(super::kinds::split_arrows(target_param).0.len());
+                    }
+                }
+                let stock_drop = if matches!(name.as_str(), "Functor" | "Foldable" | "Traversable" | "Generic1") {
+                    1
+                } else {
+                    0
+                };
+                let drop_count = kind_drop.unwrap_or(stock_drop);
+                if drop_count > data_arity {
                     return Err(super::TcError {
                         loc: dd.loc,
-                        msg: format!("Cannot derive instance for ‘{}’: wrong number of class arguments", name),
+                        msg: format!("Cannot derive ‘{}’ for ‘{}’: too few type parameters", name, dd.name),
                     });
                 }
-                if let Some(target_param) = params.get(extra_args.len()) {
-                    kind_drop = Some(super::kinds::split_arrows(target_param).0.len());
+                // Newtype deriving is handled by the dictionary alias in the checker.
+                // Generic, Data and Lift are derived the stock way for newtypes too.
+                let stock_for_newtype = stock_for_newtype(checker.newtype_deriving, &name, dd);
+                if d.via.is_some() {
+                    return Ok(None);
                 }
-            }
-            let stock_drop = if matches!(name.as_str(), "Functor" | "Foldable" | "Traversable" | "Generic1") {
-                1
-            } else {
-                0
-            };
-            let drop_count = kind_drop.unwrap_or(stock_drop);
-            if drop_count > data_arity {
-                return Err(super::TcError {
-                    loc: dd.loc,
-                    msg: format!("Cannot derive ‘{}’ for ‘{}’: too few type parameters", name, dd.name),
-                });
-            }
-            // Newtype deriving is handled by the dictionary alias in the checker.
-            // Generic, Data and Lift are derived the stock way for newtypes too.
-            let stock_for_newtype = stock_for_newtype(checker.newtype_deriving, &name, dd);
-            if d.via.is_some() {
-                continue;
-            }
-            let use_newtype = d.strategy == Some(Strategy::Newtype)
-                || (dd.newtype && !stock_for_newtype && d.strategy.is_none());
-            if use_newtype {
-                if !dd.newtype {
+                let use_newtype = d.strategy == Some(Strategy::Newtype)
+                    || (dd.newtype && !stock_for_newtype && d.strategy.is_none());
+                if use_newtype {
+                    if !dd.newtype {
+                        return Err(super::TcError {
+                            loc: dd.loc,
+                            msg: format!("Cannot use ‘newtype’ deriving strategy for non-newtype ‘{}’", dd.name),
+                        });
+                    }
+                    if drop_count > 0 && !newtype_eta_reducible(checker, dd, drop_count) {
+                        return Err(super::TcError {
+                            loc: dd.loc,
+                            msg: format!(
+                                "Cannot make a derived instance of ‘{} {}’ via GeneralizedNewtypeDeriving: last type parameter cannot be eta-reduced",
+                                name, dd.name
+                            ),
+                        });
+                    }
+                    return Ok(None);
+                }
+                if d.strategy == Some(Strategy::Stock) && !is_stock_class(&name) {
                     return Err(super::TcError {
                         loc: dd.loc,
-                        msg: format!("Cannot use ‘newtype’ deriving strategy for non-newtype ‘{}’", dd.name),
+                        msg: format!("Cannot derive stock instance for ‘{}’", name),
                     });
                 }
-                if drop_count > 0 && !newtype_eta_reducible(checker, dd, drop_count) {
+                let derived = match name.as_str() {
+                    _ if d.strategy == Some(Strategy::Anyclass) => None,
+                    "Eq" => Some(derive_eq(checker, dd)),
+                    "Ord" => Some(derive_ord(checker, dd)),
+                    "Show" => Some(derive_show(checker, dd)),
+                    "Enum" => Some(derive_enum(checker, dd)?),
+                    "Bounded" => Some(derive_bounded(checker, dd)?),
+                    "Ix" => Some(derive_ix(checker, dd, &class_qname)?),
+                    "Read" => Some(derive_read(checker, dd)),
+                    "Functor" => Some(derive_functor(checker, dd)?),
+                    "Foldable" => Some(derive_foldable(checker, dd)?),
+                    "Traversable" => Some(derive_traversable(checker, dd)?),
+                    "Lift" => Some(derive_lift(checker, dd)),
+                    "Data" => Some(derive_data(checker, dd)),
+                    "Generic" => Some(derive_generic(checker, dd, false)),
+                    "Generic1" => Some(derive_generic(checker, dd, true)),
+                    _ => None,
+                };
+                if derived.is_none() && d.strategy.is_none() && !checker.derive_anyclass && checker.module != "Builtin" {
                     return Err(super::TcError {
                         loc: dd.loc,
                         msg: format!(
-                            "Cannot make a derived instance of ‘{} {}’ via GeneralizedNewtypeDeriving: last type parameter cannot be eta-reduced",
-                            name, dd.name
+                            "Can't make a derived instance of ‘{} {}’: ‘{}’ is not a stock derivable class",
+                            name, dd.name, name
                         ),
                     });
                 }
-                continue;
+                let inferred_anyclass = d.strategy.is_none() && checker.derive_anyclass
+                    && derived.is_none()
+                    && !matches!(
+                        (name.as_str(), class_qname.qual.as_deref()),
+                        ("Ix", Some("GHC.Internal.Ix")) | ("Typeable", Some("GHC.Internal.Data.Typeable.Internal"))
+                    );
+                let origin = if d.strategy == Some(Strategy::Anyclass) || inferred_anyclass {
+                    DERIVED_ANYCLASS_MARK
+                } else {
+                    DERIVED_MARK
+                };
+                let mut inst = instance(checker, dd, &class_qname, &extra_args, derived.unwrap_or_default(), drop_count);
+                if let Decl::Instance(id) = &mut inst {
+                    id.overlap = Some(origin.into());
+                }
+                Ok(Some(inst))
+            })();
+            match res {
+                Ok(Some(inst)) => out.push(inst),
+                Ok(None) => {}
+                Err(err) => checker.record_error(err),
             }
-            if d.strategy == Some(Strategy::Stock) && !is_stock_class(&name) {
-                return Err(super::TcError {
-                    loc: dd.loc,
-                    msg: format!("Cannot derive stock instance for ‘{}’", name),
-                });
-            }
-            let derived = match name.as_str() {
-                _ if d.strategy == Some(Strategy::Anyclass) => None,
-                "Eq" => Some(derive_eq(checker, dd)),
-                "Ord" => Some(derive_ord(checker, dd)),
-                "Show" => Some(derive_show(checker, dd)),
-                "Enum" => Some(derive_enum(checker, dd)?),
-                "Bounded" => Some(derive_bounded(checker, dd)?),
-                "Ix" => Some(derive_ix(checker, dd, &class_qname)?),
-                "Read" => Some(derive_read(checker, dd)),
-                "Functor" => Some(derive_functor(checker, dd)?),
-                "Foldable" => Some(derive_foldable(checker, dd)?),
-                "Traversable" => Some(derive_traversable(checker, dd)?),
-                "Lift" => Some(derive_lift(checker, dd)),
-                "Data" => Some(derive_data(checker, dd)),
-                "Generic" => Some(derive_generic(checker, dd, false)),
-                "Generic1" => Some(derive_generic(checker, dd, true)),
-                _ => None,
-            };
-            if derived.is_none() && d.strategy.is_none() && !checker.derive_anyclass && checker.module != "Builtin" {
-                return Err(super::TcError {
-                    loc: dd.loc,
-                    msg: format!(
-                        "Can't make a derived instance of ‘{} {}’: ‘{}’ is not a stock derivable class",
-                        name, dd.name, name
-                    ),
-                });
-            }
-            let inferred_anyclass = d.strategy.is_none() && checker.derive_anyclass
-                && derived.is_none()
-                && !matches!(
-                    (name.as_str(), class_qname.qual.as_deref()),
-                    ("Ix", Some("GHC.Internal.Ix")) | ("Typeable", Some("GHC.Internal.Data.Typeable.Internal"))
-                );
-            let origin = if d.strategy == Some(Strategy::Anyclass) || inferred_anyclass {
-                DERIVED_ANYCLASS_MARK
-            } else {
-                DERIVED_MARK
-            };
-            let mut inst = instance(checker, dd, &class_qname, &extra_args, derived.unwrap_or_default(), drop_count);
-            if let Decl::Instance(id) = &mut inst {
-                id.overlap = Some(origin.into());
-            }
-            out.push(inst);
         }
     }
     Ok(out)

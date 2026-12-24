@@ -1044,14 +1044,15 @@ impl Checker {
     }
 
     fn solve_constraints(&mut self, wanteds: Vec<Wanted>, keep_unsolved: bool) -> TR<(Vec<(String, Core)>, Vec<Wanted>)> {
-        self.retry_deferred()?;
+        let mut errs = Vec::new();
+        self.retry_deferred_collecting(&mut errs);
         let mut binds = Vec::new();
         let mut pending = wanteds;
         // Constraints set aside on unknown types are tried again when solving others (a fundep
         // improvement, an equality) has made their types known.
         for _round in 0..64 {
             let before: Vec<Pred> = pending.iter().map(|w| self.metas_zonk_pred(&w.pred)).collect();
-            let (b, residual) = self.solve_round(std::mem::take(&mut pending), keep_unsolved)?;
+            let (b, residual) = self.solve_round(std::mem::take(&mut pending), keep_unsolved, &mut errs);
             binds.extend(b);
             let progressed = residual.len() != before.len()
                 || residual.iter().zip(&before).any(|(w, p)| self.metas_zonk_pred(&w.pred) != *p);
@@ -1060,11 +1061,21 @@ impl Checker {
                 break;
             }
         }
+        if !errs.is_empty() {
+            let mut it = errs.into_iter();
+            let first = it.next().unwrap();
+            for e in it {
+                self.record_error(e);
+            }
+            return Err(first);
+        }
         Ok((binds, pending))
     }
 
     /// One pass of the solver over a list of wanteds.
-    fn solve_round(&mut self, wanteds: Vec<Wanted>, keep_unsolved: bool) -> TR<(Vec<(String, Core)>, Vec<Wanted>)> {
+    fn solve_round(
+        &mut self, wanteds: Vec<Wanted>, keep_unsolved: bool, errs: &mut Vec<super::TcError>,
+    ) -> (Vec<(String, Core)>, Vec<Wanted>) {
         let mut work = wanteds;
         let mut binds = Vec::new();
         let mut residual = Vec::new();
@@ -1079,20 +1090,25 @@ impl Checker {
         while let Some(w) = work.pop() {
             let depth = depths.get(&w.ev).copied().unwrap_or(0);
             steps += 1;
-            self.improve(&w.pred)?;
+            if let Err(e) = self.improve(&w.pred) {
+                errs.push(e);
+                binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                continue;
+            }
             let mut pred = self.metas_zonk_pred(&w.pred);
             // An application a rigid variable equals (`Body b GhcPs` for `b`) is that variable.
             if !self.skol_apps.is_empty() {
                 pred.args = pred.args.iter().map(|a| self.contract_skol_apps(a)).collect();
             }
             if depth >= MAX_REDUCTION_DEPTH || steps > MAX_REDUCTION_STEPS {
-                return Err(super::TcError {
+                errs.push(super::TcError {
                     loc: w.loc,
                     msg: format!(
                         "Reduction stack overflow; size = {depth}\nWhen simplifying the following type: {}",
                         self.show_pred(&pred)
                     ),
                 });
+                break;
             }
             if let Some((_, ev)) = solving.iter().find(|(p, _)| *p == pred) {
                 binds.push((w.ev.clone(), Core::Var(ev.clone())));
@@ -1112,11 +1128,16 @@ impl Checker {
                 continue;
             }
             if is_eq_class(&pred.class) && pred.args.len() == 2 {
+                let saved_loc = self.loc;
+                if w.loc.line != 0 {
+                    self.loc = w.loc;
+                }
                 if let Err(e) = self.unify_at(&pred.args[0], &pred.args[1]) {
                     if !self.has_insoluble_given() {
-                        return Err(e);
+                        errs.push(e);
                     }
                 }
+                self.loc = saved_loc;
                 binds.push((w.ev.clone(), Core::Con("Builtin.()".into(), vec![])));
                 continue;
             }
@@ -1168,15 +1189,28 @@ impl Checker {
             }
             // Typeable is solved by the compiler: a representation built from the type's structure.
             if pred.class == TYPEABLE_CLASS && pred.args.len() == 1 {
-                if let Some(ev) = self.typeable_evidence(&pred, &w.ev, &mut work, w.loc)? {
-                    binds.push((w.ev.clone(), ev));
-                    continue;
+                match self.typeable_evidence(&pred, &w.ev, &mut work, w.loc) {
+                    Ok(Some(ev)) => {
+                        binds.push((w.ev.clone(), ev));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        errs.push(e);
+                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        continue;
+                    }
                 }
             }
             // `withDict @C m k`: the compiler solves `WithDict C meth` for a single-method class.
             if pred.class == WITH_DICT_CLASS && pred.args.len() == 2 {
-                let ev = self.with_dict_evidence(&pred)?;
-                binds.push((w.ev.clone(), ev));
+                match self.with_dict_evidence(&pred) {
+                    Ok(ev) => binds.push((w.ev.clone(), ev)),
+                    Err(e) => {
+                        errs.push(e);
+                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                    }
+                }
                 continue;
             }
             // Representational equality is not checked (coercions are erased), so it always holds.
@@ -1203,7 +1237,11 @@ impl Checker {
                 let given = self.givens.iter().rev().find(|g| g.pred.class == pred.class).cloned();
                 match given {
                     Some(g) => {
-                        self.unify_at(&g.pred.args[0], &pred.args[0])?;
+                        if let Err(e) = self.unify_at(&g.pred.args[0], &pred.args[0]) {
+                            errs.push(e);
+                            binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                            continue;
+                        }
                         let ev = match site {
                             Some((f, l)) => self.push_call_frame(&f, l, g.ev.clone()),
                             None => g.ev.clone(),
@@ -1216,7 +1254,11 @@ impl Checker {
                         || matches!(self.metas.zonk(&pred.args[0]), Ty::Con(c) if c == "GHC.Internal.Stack.Types.CallStack"))
                         && self.env.values.contains_key("GHC.Internal.Stack.Types.emptyCallStack") =>
                     {
-                        self.unify_at(&Ty::con("GHC.Internal.Stack.Types.CallStack"), &pred.args[0])?;
+                        if let Err(e) = self.unify_at(&Ty::con("GHC.Internal.Stack.Types.CallStack"), &pred.args[0]) {
+                            errs.push(e);
+                            binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                            continue;
+                        }
                         let empty = Core::Var("GHC.Internal.Stack.Types.emptyCallStack".into());
                         let ev = match site {
                             Some((f, l)) => self.push_call_frame(&f, l, empty),
@@ -1229,7 +1271,11 @@ impl Checker {
                     None if pred.class == "?exceptionContext"
                         && self.env.values.contains_key("GHC.Internal.Exception.Context.emptyExceptionContext") =>
                     {
-                        self.unify_at(&Ty::con("GHC.Internal.Exception.Context.ExceptionContext"), &pred.args[0])?;
+                        if let Err(e) = self.unify_at(&Ty::con("GHC.Internal.Exception.Context.ExceptionContext"), &pred.args[0]) {
+                            errs.push(e);
+                            binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                            continue;
+                        }
                         binds.push((w.ev.clone(), Core::Var("GHC.Internal.Exception.Context.emptyExceptionContext".into())));
                     }
                     None => residual.push(Wanted { pred, ..w }),
@@ -1251,15 +1297,24 @@ impl Checker {
                 // `Checker::defer_under`) waits for them, unless its head fixes them through a
                 // functional dependency (`IP name a0 => IP name a`: `a0 := a`).
                 if self.quantified_waits(&pred) {
-                    self.improve_quantified(&pred)?;
+                    if let Err(e) = self.improve_quantified(&pred) {
+                        errs.push(e);
+                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        continue;
+                    }
                 }
                 let pred = self.metas_zonk_pred(&pred);
                 if self.quantified_waits(&pred) {
                     residual.push(Wanted { pred, ..w });
                     continue;
                 }
-                let ev = self.solve_quantified(&pred, w.loc)?;
-                binds.push((w.ev.clone(), ev));
+                match self.solve_quantified(&pred, w.loc) {
+                    Ok(ev) => binds.push((w.ev.clone(), ev)),
+                    Err(e) => {
+                        errs.push(e);
+                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                    }
+                }
                 continue;
             }
             if let Some(ev) = self.find_given(&pred) {
@@ -1295,9 +1350,17 @@ impl Checker {
             }
             // HasField "field" (T args) a for record types: the compiler builds the selector dictionary.
             if pred.class == HAS_FIELD_CLASS && pred.args.len() == 3 {
-                if let Some(ev) = self.has_field_evidence(&pred)? {
-                    binds.push((w.ev.clone(), ev));
-                    continue;
+                match self.has_field_evidence(&pred) {
+                    Ok(Some(ev)) => {
+                        binds.push((w.ev.clone(), ev));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        errs.push(e);
+                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        continue;
+                    }
                 }
             }
             // A quantified given whose head (or a superclass of it) matches: a local instance.
@@ -1360,12 +1423,13 @@ impl Checker {
                         } else {
                             format!("No instance for ‘{pred_str}’ {arising}")
                         };
-                        return Err(super::TcError { loc: w.loc, msg });
+                        errs.push(super::TcError { loc: w.loc, msg });
+                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                     }
                 }
             }
         }
-        Ok((binds, residual))
+        (binds, residual)
     }
 
     /// Best-effort improvement unification for derived equalities: unifies family-free terms
@@ -2447,14 +2511,14 @@ impl Checker {
                 // role of a parameter (`coerce Set.intersection :: ModuleSet -> ...`, Set's
                 // parameter being nominal) makes it in GHC.
                 if let Some(t) = self.coercible_partner(m) {
-                    self.metas.subst[m as usize] = Some(t);
+                    self.metas.set_subst(m, Some(t));
                     progress = true;
                     continue;
                 }
                 // A type that only `Typeable` constrains is a kind argument this checker does not
                 // track (kinds are not inferred for signatures); it is taken as unit.
                 if preds_on_m.iter().all(|p| p.class == TYPEABLE_CLASS) && !preds_on_m.is_empty() {
-                    self.metas.subst[m as usize] = Some(Ty::con("Builtin.()"));
+                    self.metas.set_subst(m, Some(Ty::con("Builtin.()")));
                     progress = true;
                     continue;
                 }
@@ -2489,7 +2553,7 @@ impl Checker {
                         .is_some()
                     });
                     if ok {
-                        self.metas.subst[m as usize] = Some(cand_ty);
+                        self.metas.set_subst(m, Some(cand_ty));
                         progress = true;
                         break;
                     }
