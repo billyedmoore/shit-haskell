@@ -518,7 +518,7 @@ impl Parser {
     fn datatype_context(&mut self) -> PResult<Vec<Type>> {
         let start = self.pos;
         let loc = self.loc();
-        let context = self.without_erased_kind_wildcards("a datatype context", |p| Ok(p.try_context()))?;
+        let context = self.without_erased_kind_wildcards("a datatype context", |p| p.try_context())?;
         if self.pos != start && !self.exts.is_on("DatatypeContexts") {
             return Err(super::ParseError {
                 line: loc.line,
@@ -1128,7 +1128,7 @@ impl Parser {
     fn constr(&mut self) -> PResult<ConDecl> {
         let loc = self.loc();
         let exist = if self.at_varid("forall") { self.quantified_binders()? } else { Vec::new() };
-        let context = self.try_context();
+        let context = self.try_context()?;
 
         // Prefix operator constructor: `(:+:) a b` or `(:+:) { ... }`.
         if self.at_special('(') && matches!(self.peek_raw(1), Tok::ConSym(_)) && *self.peek_raw(2) == Tok::Special(')') {
@@ -1335,6 +1335,9 @@ impl Parser {
             if self.in_type_data {
                 return self.err("Illegal laziness annotation in ‘type data’ declaration");
             }
+            if !self.exts.is_on("StrictData") {
+                return self.err("Lazy field annotations (~) require StrictData");
+            }
             self.bump();
             return Ok(Field {
                 ty: self.atype()?,
@@ -1361,6 +1364,12 @@ impl Parser {
             });
         }
         if self.at_res(ROp::Tilde) {
+            if self.in_type_data {
+                return self.err("Illegal laziness annotation in ‘type data’ declaration");
+            }
+            if !self.exts.is_on("StrictData") {
+                return self.err("Lazy field annotations (~) require StrictData");
+            }
             self.bump();
         }
         Ok(Field {
@@ -1401,7 +1410,7 @@ impl Parser {
             let saved = self.pos_state();
             let quantified = self.at_varid("forall");
             let vars = if quantified { self.forall_binders()? } else { Vec::new() };
-            let ctx = if !self.at_special('{') { self.try_context() } else { Vec::new() };
+            let ctx = if !self.at_special('{') { self.try_context()? } else { Vec::new() };
             if self.at_special('{') {
                 record_exist = vars;
                 record_forall = quantified;
@@ -1435,7 +1444,18 @@ impl Parser {
                 }
                 self.expect_res(ROp::DColon)?;
                 let strict = self.at_varsym("!");
-                if strict || self.at_res(ROp::Tilde) {
+                if strict {
+                    if self.in_type_data {
+                        return self.err("Illegal strictness annotation in ‘type data’ declaration");
+                    }
+                    self.bump();
+                } else if self.at_res(ROp::Tilde) {
+                    if self.in_type_data {
+                        return self.err("Illegal laziness annotation in ‘type data’ declaration");
+                    }
+                    if !self.exts.is_on("StrictData") {
+                        return self.err("Lazy field annotations (~) require StrictData");
+                    }
                     self.bump();
                 }
                 let fty = self.sigtype()?;
@@ -1641,7 +1661,7 @@ impl Parser {
 
     fn class_decl(&mut self, loc: Loc) -> PResult<Decl> {
         self.expect_kw(Kw::Class)?;
-        let context = self.try_context();
+        let context = self.try_context()?;
         let (head, arguments) = self.head_with_kind_arguments()?;
         let head_loc = head.loc();
         let (name, tyvars, invisible_binders) = self.decl_head(head, &arguments)?;
@@ -1947,7 +1967,7 @@ impl Parser {
     fn instance_signature(&mut self, outer: &[&str]) -> PResult<(Vec<TyVarBind>, Vec<Type>, Type, bool)> {
         let binders = if self.at_varid("forall") { Some(self.forall_binders()?) } else { None };
         let ((context, (head, unboxed_head)), arguments) = self.with_kind_arguments(|p| {
-            Ok((p.try_context(), p.instance_head()?))
+            Ok((p.try_context()?, p.instance_head()?))
         })?;
         if let Some(binders) = &binders {
             check_instance_binders(outer, binders, &context, &head, &arguments)?;

@@ -32,7 +32,7 @@ impl Parser {
         let loc = self.loc();
         let mut items = Vec::new();
         loop {
-            if self.at_varsym("-") && !self.at_neg_lit() {
+            if self.at_varsym("-") && !self.at_neg_lit() && !self.exts.is_on("LexicalNegation") {
                 // A minus directly before a primitive literal is part of the literal (`-1#`).
                 if !self.raw().space_after {
                     if let Tok::Prim(p) = self.peek_raw(1).clone() {
@@ -81,6 +81,7 @@ impl Parser {
                 if (s == "!" && self.is_prefix_occurrence())
                     || self.at_splice()
                     || self.at_neg_lit()
+                    || self.at_lexical_neg()
                     || self.at_overloaded_label().is_some()
                 {
                     return None;
@@ -183,6 +184,19 @@ impl Parser {
             && self.at_varsym("-")
             && self.is_prefix_occurrence()
             && matches!(self.peek_raw(1), Tok::Int(_) | Tok::Float(_) | Tok::Prim(_))
+    }
+
+    /// LexicalNegation: a tight prefix `-` (preceded by whitespace or opening delimiter, not
+    /// followed by whitespace or closing delimiter) negates the immediately following atom.
+    fn at_lexical_neg(&self) -> bool {
+        self.real()
+            && self.exts.is_on("LexicalNegation")
+            && self.at_varsym("-")
+            && self.is_prefix_occurrence()
+            && !matches!(
+                self.peek_raw(1),
+                Tok::Special(')' | ']' | '}' | ',' | ';') | Tok::Eof
+            )
     }
 
     fn is_prefix_occurrence(&self) -> bool {
@@ -391,6 +405,7 @@ impl Parser {
                     || self.at_overloaded_label().is_some()
                     || self.at_splice()
                     || self.at_neg_lit()
+                    || self.at_lexical_neg()
             }
             Tok::QuoteOpen(_) => true,
             Tok::Special('\'') => self.th_quotes(),
@@ -516,11 +531,21 @@ impl Parser {
             return Ok(self.mk_from_label(label, loc));
         }
         match self.tok().clone() {
-            Tok::VarSym(_) if self.at_neg_lit() => {
+            Tok::VarSym(_) if self.at_neg_lit() || self.at_lexical_neg() => {
+                let lexical = self.at_lexical_neg();
                 self.bump();
-                match self.aexp()? {
+                let inner = if lexical {
+                    if self.real() && self.starts_block_argument() {
+                        self.lexp()?
+                    } else {
+                        self.aexp_postfix()?
+                    }
+                } else {
+                    self.aexp()?
+                };
+                match inner {
                     Expr::Lit(Lit::Prim(p), _) => Ok(Expr::Lit(Lit::Prim(negate_prim(p)), loc)),
-                    lit => Ok(Expr::OpChain(vec![OpItem::Neg(loc), OpItem::Operand(lit)], loc)),
+                    expr => Ok(Expr::OpChain(vec![OpItem::Neg(loc), OpItem::Operand(expr)], loc)),
                 }
             }
             Tok::VarSym(s) if self.at_splice() => {
@@ -835,9 +860,12 @@ impl Parser {
     /// Parenthesised expressions: unit, operators, sections, tuples, plain parens.
     fn paren_expr(&mut self, loc: Loc) -> PResult<Expr> {
         self.bump();
-        // UnboxedTuples: `(##)` is the unboxed unit, lexed as one symbol. Without the extension,
-        // `(##)` is the ordinary operator `##` in parentheses.
-        if self.exts.is_on("UnboxedTuples") && self.at_varsym("##") && *self.peek_raw(1) == Tok::Special(')') {
+        // UnboxedTuples / UnboxedSums: `(##)` is the unboxed unit, lexed as one symbol. Without
+        // either extension, `(##)` is the ordinary operator `##` in parentheses.
+        if (self.exts.is_on("UnboxedTuples") || self.exts.is_on("UnboxedSums"))
+            && self.at_varsym("##")
+            && *self.peek_raw(1) == Tok::Special(')')
+        {
             self.bump();
             self.bump();
             return Ok(Expr::Con(QName::unqual("()"), loc));
@@ -930,9 +958,11 @@ impl Parser {
             return self.tuple_rest(vec![None], loc);
         }
         // `(op)` names an operator; `(op e)` is a right section.
-        // `(!x)` is a bang pattern, `($x)`/`($(e))` a splice, and `(#foo)` an overloaded label.
+        // `(!x)` is a bang pattern, `($x)`/`($(e))` a splice, `(-5)` under LexicalNegation a
+        // negated atom, and `(#foo)` an overloaded label.
         let bang_pattern = (self.at_varsym("!") && self.is_prefix_occurrence())
             || self.at_splice()
+            || self.at_lexical_neg()
             || self.at_overloaded_label().is_some();
         if let Some((op, oloc)) = self.peek_operator_token().filter(|_| !bang_pattern) {
             let is_minus = op.name == "-" && op.qual.is_none();
@@ -947,7 +977,7 @@ impl Parser {
                     Expr::Var(op, oloc)
                 });
             }
-            if !is_minus {
+            if !is_minus || self.exts.is_on("LexicalNegation") {
                 for _ in 0..self.operator_width() {
                     self.bump();
                 }

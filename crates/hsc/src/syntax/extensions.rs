@@ -370,6 +370,7 @@ fn implied_by(name: &str) -> &'static [&'static str] {
         "TemplateHaskell" => &["TemplateHaskellQuotes"],
         "DerivingVia" => &["DerivingStrategies"],
         "UnliftedDatatypes" => &["DataKinds", "StandaloneKindSignatures"],
+        "UnboxedTuples" => &["UnboxedSums"],
         "Strict" => &["StrictData"],
         _ => &[],
     }
@@ -453,6 +454,25 @@ mod safe_haskell_tests {
         let mut no_gnd = Extensions::default();
         no_gnd.apply("NoGeneralizedNewtypeDeriving").unwrap();
         assert!(!no_gnd.has_unsafe_extensions());
+    }
+
+    #[test]
+    fn unboxed_tuples_implies_unboxed_sums_but_not_vice_versa() {
+        let mut sums_only = Extensions::default();
+        sums_only.apply("UnboxedSums").unwrap();
+        assert!(sums_only.is_on("UnboxedSums"));
+        assert!(!sums_only.is_on("UnboxedTuples"));
+
+        let mut tuples = Extensions::default();
+        tuples.apply("UnboxedTuples").unwrap();
+        assert!(tuples.is_on("UnboxedTuples"));
+        assert!(tuples.is_on("UnboxedSums"));
+
+        let mut tuples_no_sums = Extensions::default();
+        tuples_no_sums.apply("UnboxedTuples").unwrap();
+        tuples_no_sums.apply("NoUnboxedSums").unwrap();
+        assert!(tuples_no_sums.is_on("UnboxedTuples"));
+        assert!(!tuples_no_sums.is_on("UnboxedSums"));
     }
 }
 
