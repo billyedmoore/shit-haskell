@@ -881,7 +881,8 @@ impl Parser {
         };
         let mut item_locs = Vec::new();
         let items = if self.at_special('(') {
-            Some(self.ie_list(false, Some(&mut item_locs))?)
+            let locs = self.exts.warnings.any_unused().then_some(&mut item_locs);
+            Some(self.ie_list(false, locs)?)
         } else {
             None
         };

@@ -188,7 +188,6 @@ pub struct Renamer<'a> {
     field_selectors: bool,
     own_no_selectors: HashSet<GName>,
     warn_duplicate_exports: bool,
-    overloaded_record_dot: bool,
     /// Optional `-Wunused-*` tracker; `None` when no unused warnings are enabled (zero overhead).
     unused: Option<Box<unused::UnusedTracker>>,
     /// Renaming a `.hs-boot` file: signatures declare values without bindings.
@@ -367,7 +366,6 @@ pub(crate) fn rename_module_with_index_full(
         field_selectors,
         own_no_selectors: HashSet::default(),
         warn_duplicate_exports: extensions.warnings.level(crate::diagnostic::Warning::DuplicateExports).is_some(),
-        overloaded_record_dot: extensions.is_on("OverloadedRecordDot"),
         unused,
         boot,
         safe_mode: extensions.safe_mode,
@@ -723,10 +721,12 @@ impl<'a> Renamer<'a> {
         // Some headers discard their result kind after parsing. Resolve those saved expressions
         // for diagnostics without changing the declarations checked below.
         let kind_annotations = m.kind_annotations.into_iter().filter_map(|kind| self.ty(kind).ok()).collect();
-        if self.unused.is_some() {
+        if self.unused.as_ref().is_some_and(|u| u.warn_imports || u.warn_top_binds) {
+            let prev_unticked = std::mem::replace(&mut self.report_unticked_promotions, false);
             for ty in m.erased_types {
                 let _ = self.ty(ty);
             }
+            self.report_unticked_promotions = prev_unticked;
         }
 
         // Constructors of local `data instance` declarations (standalone or associated) belong to
@@ -1240,9 +1240,40 @@ impl<'a> Renamer<'a> {
         matched
     }
 
+    /// Resolves the qualifier under which a record field reference should be attributed for
+    /// `-Wunused-imports`: an explicit field qualifier wins; otherwise an unqualified field under
+    /// a qualified constructor (`M.C { f = x }` / `M.C { .. }`) attributes to `M` when `M` brings
+    /// the field into scope, falling back to unqualified (`None`).
+    fn record_field_used_qual<'b>(
+        &self,
+        con_mod: &str,
+        field_name: &str,
+        label: &str,
+        f_qual: Option<&'b str>,
+        con_qual: Option<&'b str>,
+    ) -> Option<&'b str> {
+        if f_qual.is_some() {
+            return f_qual;
+        }
+        con_qual.filter(|q| {
+            self.qvals
+                .get(&((*q).to_string(), label.to_string()))
+                .is_some_and(|es| {
+                    es.iter()
+                        .any(|e| e.global.module == con_mod && e.global.name == field_name)
+                })
+        })
+    }
+
     /// A field of a record construction or pattern: an unqualified name the constructor has is
     /// its field, in scope or not (DisambiguateRecordFields; `M.C { f = x }` with `M` qualified).
-    fn con_field_ref(&mut self, con: &Entity, f: &QName, loc: Loc) -> RR<QName> {
+    fn con_field_ref(
+        &mut self,
+        con: &Entity,
+        f: &QName,
+        con_qual: Option<&str>,
+        loc: Loc,
+    ) -> RR<QName> {
         // A qualified name (`M.f`, a duplicate field of the module `M` names) is the
         // constructor's field when that is in scope under the qualifier.
         if let Some(x) = con.fields.iter().find(|x| iface::field_label(x) == f.name) {
@@ -1255,8 +1286,21 @@ impl<'a> Renamer<'a> {
                     .is_some_and(|es| es.iter().any(|e| e.global.module == con.global.module && e.global.name == *x)),
             };
             if visible {
-                if let Some(u) = &mut self.unused {
-                    u.record_global_ref(&GName::new(&con.global.module, x), true, f.qual.as_deref());
+                if self.unused.is_some() {
+                    let used_qual = if self.unused.as_ref().is_some_and(|u| u.warn_imports) {
+                        self.record_field_used_qual(
+                            &con.global.module,
+                            x,
+                            &f.name,
+                            f.qual.as_deref(),
+                            con_qual,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(u) = &mut self.unused {
+                        u.record_global_ref(&GName::new(&con.global.module, x), true, used_qual);
+                    }
                 }
                 return Ok(global);
             }
@@ -1868,7 +1912,13 @@ impl<'a> Renamer<'a> {
                             }
                         }
                         Decl::PatBind { pat, .. } => {
-                            pat_vars(pat).into_iter().map(|(v, _)| (v, true)).collect()
+                            let vars: Vec<_> =
+                                pat_vars(pat).into_iter().map(|(v, _)| (v, true)).collect();
+                            if vars.is_empty() {
+                                vec![("$wild_patbind%".to_string(), true)]
+                            } else {
+                                vars
+                            }
                         }
                         _ => Vec::new(),
                     };
@@ -2113,12 +2163,16 @@ impl<'a> Renamer<'a> {
                         if let Decl::TypeInstance { name, equation, loc } = &d {
                             if name.qual.is_none() {
                                 if let Some(g) = class.as_ref().and_then(|g| self.class_assoc(g, &name.name)) {
-                                    if self.unused.as_ref().is_some_and(|u| u.warn_imports) {
+                                    if self.unused.is_some() {
                                         if let Some(m) = &g.qual {
                                             let gn = GName::new(m.clone(), g.name.clone());
-                                            let used_qual = self.import_qual_for_global(&gn, &name.name, false);
+                                            let used_qual = if self.unused.as_ref().is_some_and(|u| u.warn_imports) {
+                                                self.import_qual_for_global(&gn, &name.name, false)
+                                            } else {
+                                                None
+                                            };
                                             if let Some(u) = &mut self.unused {
-                                                u.record_import_only_ref(&gn, false, used_qual.as_deref());
+                                                u.record_global_ref(&gn, false, used_qual.as_deref());
                                             }
                                         }
                                     }
@@ -2445,14 +2499,15 @@ impl<'a> Renamer<'a> {
         }
         let track_local = self.in_quote == 0
             && self.unused.as_ref().is_some_and(|u| u.warn_local_binds && u.suppress_binders == 0);
-        let mut wildcard_vars: HashSet<String> = HashSet::default();
+        let mut wildcard_vars: Option<HashSet<String>> = track_local.then(HashSet::default);
         // `T{..}` binds the fields it does not name: spelled out, so that they are in scope in
         // the whole group.
         for d in decls.iter_mut() {
             if let Decl::PatBind { pat, .. } = d {
-                self.expand_wildcards(pat, &mut wildcard_vars);
+                self.expand_wildcards(pat, wildcard_vars.as_mut());
             }
         }
+        let mut group_uniques: HashSet<String> = HashSet::default();
         for d in &decls {
             match d {
                 Decl::Fun { name, loc, .. } => {
@@ -2463,6 +2518,9 @@ impl<'a> Renamer<'a> {
                         });
                     }
                     let u = self.fresh(name);
+                    if track_local {
+                        group_uniques.insert(u.clone());
+                    }
                     self.locals.last_mut().expect("scope").insert(name.clone(), u);
                 }
                 Decl::PatBind { pat, .. } => {
@@ -2474,6 +2532,9 @@ impl<'a> Renamer<'a> {
                             });
                         }
                         let u = self.fresh(&v);
+                        if track_local {
+                            group_uniques.insert(u.clone());
+                        }
                         self.locals.last_mut().expect("scope").insert(v, u);
                     }
                 }
@@ -2498,11 +2559,44 @@ impl<'a> Renamer<'a> {
                 }
             }
         }
+        let extract_intra_uses = |rhs_uses: &HashSet<String>, group_uniques: &HashSet<String>| {
+            let mut intra = Vec::new();
+            if rhs_uses.len() <= group_uniques.len() {
+                for u in rhs_uses {
+                    if group_uniques.contains(u) {
+                        intra.push(u.clone());
+                    }
+                }
+            } else {
+                for u in group_uniques {
+                    if rhs_uses.contains(u) {
+                        intra.push(u.clone());
+                    }
+                }
+            }
+            intra
+        };
         let mut out = Vec::with_capacity(decls.len());
         let mut local_bindings: Vec<unused::LocalBinding> = Vec::new();
+        let mut extra_roots: Vec<String> = Vec::new();
         for d in decls {
             out.push(match d {
-                Decl::IPBind { name, expr, loc } => Decl::IPBind { name, expr: self.expr(expr)?, loc },
+                Decl::IPBind { name, expr, loc } => {
+                    if track_local {
+                        if let Some(tracker) = &mut self.unused {
+                            tracker.push_use_frame();
+                        }
+                    }
+                    let expr = self.expr(expr)?;
+                    if track_local {
+                        if let Some(tracker) = &mut self.unused {
+                            let rhs_uses = tracker.pop_use_frame();
+                            extra_roots.extend(extract_intra_uses(&rhs_uses, &group_uniques));
+                            tracker.propagate_uses_owned(rhs_uses);
+                        }
+                    }
+                    Decl::IPBind { name, expr, loc }
+                }
                 Decl::Fun { name, clauses, loc } => {
                     check_arities(&name, &clauses, loc)?;
                     let u = self.lookup_local(&name).expect("bound above");
@@ -2518,10 +2612,11 @@ impl<'a> Renamer<'a> {
                     if track_local {
                         if let Some(tracker) = &mut self.unused {
                             let rhs_uses = tracker.pop_use_frame();
-                            tracker.propagate_uses(&rhs_uses);
+                            let intra_uses = extract_intra_uses(&rhs_uses, &group_uniques);
+                            tracker.propagate_uses_owned(rhs_uses);
                             local_bindings.push(unused::LocalBinding {
                                 binders: vec![(u.clone(), name, loc, false)],
-                                rhs_uses,
+                                rhs_uses: intra_uses,
                             });
                         }
                     }
@@ -2537,7 +2632,8 @@ impl<'a> Renamer<'a> {
                             .into_iter()
                             .filter_map(|(v, vl)| {
                                 let u = self.locals.last().and_then(|s| s.get(&v)).cloned()?;
-                                let ignored = wildcard_vars.contains(&v);
+                                let ignored =
+                                    wildcard_vars.as_ref().is_some_and(|wv| wv.contains(&v));
                                 Some((u, v, vl, ignored))
                             })
                             .collect()
@@ -2554,10 +2650,14 @@ impl<'a> Renamer<'a> {
                     if track_local {
                         if let Some(tracker) = &mut self.unused {
                             let rhs_uses = tracker.pop_use_frame();
-                            tracker.propagate_uses(&rhs_uses);
                             if !binders.is_empty() {
-                                local_bindings.push(unused::LocalBinding { binders, rhs_uses });
+                                let intra_uses = extract_intra_uses(&rhs_uses, &group_uniques);
+                                local_bindings.push(unused::LocalBinding {
+                                    binders,
+                                    rhs_uses: intra_uses,
+                                });
                             }
+                            tracker.propagate_uses_owned(rhs_uses);
                         }
                     }
                     Decl::PatBind {
@@ -2596,6 +2696,7 @@ impl<'a> Renamer<'a> {
         }
         let group = (!local_bindings.is_empty()).then_some(unused::LocalGroup {
             bindings: local_bindings,
+            extra_roots,
         });
         Ok((out, group))
     }
@@ -3009,7 +3110,7 @@ impl<'a> Renamer<'a> {
                 let mut given: HashSet<String> = HashSet::default();
                 for (f, v) in fields {
                     given.insert(f.name.clone());
-                    let fq = self.con_field_ref(&entity, &f, loc)?;
+                    let fq = self.con_field_ref(&entity, &f, con.qual.as_deref(), loc)?;
                     let v = match v {
                         Some(x) => Some(self.expr(x)?),
                         None => Some(self.expr(Expr::Var(QName::unqual(f.name.clone()), loc))?),
@@ -3020,8 +3121,26 @@ impl<'a> Renamer<'a> {
                     for f in &entity.fields {
                         let label = iface::field_label(f).to_string();
                         if !given.contains(&label) {
-                            if let Some(u) = &mut self.unused {
-                                u.record_global_ref(&GName::new(&entity.global.module, f), true, None);
+                            if self.unused.is_some() {
+                                let used_qual =
+                                    if self.unused.as_ref().is_some_and(|u| u.warn_imports) {
+                                        self.record_field_used_qual(
+                                            &entity.global.module,
+                                            f,
+                                            &label,
+                                            None,
+                                            con.qual.as_deref(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                if let Some(u) = &mut self.unused {
+                                    u.record_global_ref(
+                                        &GName::new(&entity.global.module, f),
+                                        true,
+                                        used_qual,
+                                    );
+                                }
                             }
                             let fq = QName { qual: Some(entity.global.module.clone()), name: f.clone() };
                             let v = self.expr(Expr::Var(QName::unqual(label), loc))?;
@@ -3255,7 +3374,7 @@ impl<'a> Renamer<'a> {
                 let mut given: HashSet<String> = HashSet::default();
                 for (f, p) in fields {
                     given.insert(f.name.clone());
-                    let fq = self.con_field_ref(&entity, &f, loc)?;
+                    let fq = self.con_field_ref(&entity, &f, con.qual.as_deref(), loc)?;
                     let p = match p {
                         Some(p) => Some(self.pat(p, mode)?),
                         None => Some(Pat::Var(self.bind(&f.name, loc, mode)?, loc)),
@@ -3270,8 +3389,26 @@ impl<'a> Renamer<'a> {
                         for f in &entity.fields {
                             let label = iface::field_label(f).to_string();
                             if !given.contains(&label) {
-                                if let Some(u) = &mut self.unused {
-                                    u.record_global_ref(&GName::new(&entity.global.module, f), true, None);
+                                if self.unused.is_some() {
+                                    let used_qual =
+                                        if self.unused.as_ref().is_some_and(|u| u.warn_imports) {
+                                            self.record_field_used_qual(
+                                                &entity.global.module,
+                                                f,
+                                                &label,
+                                                None,
+                                                con.qual.as_deref(),
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                    if let Some(u) = &mut self.unused {
+                                        u.record_global_ref(
+                                            &GName::new(&entity.global.module, f),
+                                            true,
+                                            used_qual,
+                                        );
+                                    }
                                 }
                                 let fq = QName { qual: Some(entity.global.module.clone()), name: f.clone() };
                                 let v = Pat::Var(self.bind(&label, loc, mode)?, loc);
@@ -3421,21 +3558,9 @@ impl<'a> Renamer<'a> {
                 })?
             }
             Type::Lit(l, loc) => {
-                if self.overloaded_record_dot {
-                    if let Lit::Str(s) = &l {
-                        if let Some(u) = &mut self.unused {
-                            if u.warn_top_binds {
-                                for e in &self.own {
-                                    for sub in &e.subs {
-                                        if sub.kind == EntKind::Field
-                                            && iface::field_label(&sub.global.name) == s
-                                        {
-                                            u.record_top_ref((sub.global.name.clone(), true));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                if let Lit::Str(s) = &l {
+                    if let Some(u) = &mut self.unused {
+                        u.record_field_label_ref(s);
                     }
                 }
                 Type::Lit(l, loc)
@@ -3482,12 +3607,12 @@ impl<'a> Renamer<'a> {
     /// Record wildcards (of constructors and record pattern synonyms) as named field puns.
     /// Records wildcard-expanded binder names in `wildcard_vars` so `-Wunused-local-binds`
     /// never warns on them.
-    fn expand_wildcards(&mut self, p: &mut Pat, wildcard_vars: &mut HashSet<String>) {
+    fn expand_wildcards(&mut self, p: &mut Pat, mut wildcard_vars: Option<&mut HashSet<String>>) {
         match p {
             Pat::Rec { con, fields, dotdot, loc } => {
                 for (_, sub) in fields.iter_mut() {
                     if let Some(s) = sub {
-                        self.expand_wildcards(s, wildcard_vars);
+                        self.expand_wildcards(s, wildcard_vars.as_deref_mut());
                     }
                 }
                 if !*dotdot {
@@ -3503,7 +3628,9 @@ impl<'a> Renamer<'a> {
                 };
                 for label in labels {
                     if !fields.iter().any(|(q, _)| q.name == label) {
-                        wildcard_vars.insert(label.clone());
+                        if let Some(wv) = wildcard_vars.as_deref_mut() {
+                            wv.insert(label.clone());
+                        }
                         fields.push((QName::unqual(label), None));
                     }
                 }
@@ -3512,11 +3639,15 @@ impl<'a> Renamer<'a> {
             Pat::View(_, inner, _) | Pat::As(_, inner, _) | Pat::Lazy(inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => {
                 self.expand_wildcards(inner, wildcard_vars)
             }
-            Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter_mut().for_each(|x| self.expand_wildcards(x, wildcard_vars)),
+            Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+                for x in ps {
+                    self.expand_wildcards(x, wildcard_vars.as_deref_mut());
+                }
+            }
             Pat::OpChain(items, _) => {
                 for it in items {
                     if let PatOpItem::Operand(x) = it {
-                        self.expand_wildcards(x, wildcard_vars);
+                        self.expand_wildcards(x, wildcard_vars.as_deref_mut());
                     }
                 }
             }
@@ -4652,7 +4783,6 @@ pub fn splice_scope(
         stage: 0,
         quote_locals: HashMap::default(),
         own_patsyns: HashMap::default(),
-        overloaded_record_dot: false,
         unused: None,
     };
     let explicit_prelude = m.imports.iter().any(|i| i.module == PRELUDE);

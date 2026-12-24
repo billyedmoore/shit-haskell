@@ -14,6 +14,11 @@ deadA = 1
 deadB :: Int
 deadB = deadA + 1
 
+wildHelper :: Int
+wildHelper = 7
+
+_ = wildHelper
+
 _ignoredTop :: Int
 _ignoredTop = 99
 

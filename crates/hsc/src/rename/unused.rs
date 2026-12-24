@@ -89,12 +89,13 @@ struct TopBind {
 #[derive(Debug)]
 pub(super) struct LocalBinding {
     pub(super) binders: Vec<(String, String, Loc, bool)>,
-    pub(super) rhs_uses: HashSet<String>,
+    pub(super) rhs_uses: Vec<String>,
 }
 
 #[derive(Debug)]
 pub(super) struct LocalGroup {
     pub(super) bindings: Vec<LocalBinding>,
+    pub(super) extra_roots: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -120,6 +121,7 @@ pub(super) struct UnusedTracker {
     top_edges: HashMap<TopNode, Vec<TopNode>>,
     top_roots: HashSet<TopNode>,
     current_top_owners: Vec<TopNode>,
+    own_fields_by_label: HashMap<String, Vec<String>>,
     /// True while renaming declarations nested inside `class` or `instance` bodies.
     pub(super) in_class_or_instance: bool,
 
@@ -156,6 +158,7 @@ impl UnusedTracker {
             top_edges: HashMap::default(),
             top_roots: HashSet::default(),
             current_top_owners: Vec::new(),
+            own_fields_by_label: HashMap::default(),
             in_class_or_instance: false,
             use_frames: Vec::new(),
             pending_lets: Vec::new(),
@@ -308,7 +311,7 @@ impl UnusedTracker {
             return;
         }
         for imp in &mut self.imports {
-            if !imp.qualified && imp.qualifier == export_mod {
+            if imp.qualifier == export_mod {
                 for key in exported {
                     if imp.provided.contains(key) {
                         imp.reexported_keys.insert(key.clone());
@@ -318,6 +321,9 @@ impl UnusedTracker {
                     imp.reexported_whole = true;
                 }
             }
+        }
+        for key in exported {
+            self.used_refs.insert((key.clone(), None));
         }
     }
 
@@ -358,6 +364,29 @@ impl UnusedTracker {
                     .entry(owner.clone())
                     .or_default()
                     .push(node.clone());
+            }
+        }
+    }
+
+    /// O(1) lookup for type-level string literals referencing local record fields
+    /// (e.g. `OverloadedRecordDot` or `GHC.Records.getField @"foo"`).
+    pub(super) fn record_field_label_ref(&mut self, label: &str) {
+        if !self.warn_top_binds {
+            return;
+        }
+        let Some(fields) = self.own_fields_by_label.get(label) else {
+            return;
+        };
+        if self.current_top_owners.is_empty() {
+            for f in fields {
+                self.top_roots.insert((f.clone(), true));
+            }
+        } else {
+            for owner in &self.current_top_owners {
+                let edges = self.top_edges.entry(owner.clone()).or_default();
+                for f in fields {
+                    edges.push((f.clone(), true));
+                }
             }
         }
     }
@@ -416,10 +445,14 @@ impl UnusedTracker {
         }
     }
 
-    pub(super) fn propagate_uses(&mut self, uses: &HashSet<String>) {
+    /// Moves `uses` into the enclosing use-frame via small-to-large union (zero string clones).
+    pub(super) fn propagate_uses_owned(&mut self, mut uses: HashSet<String>) {
         if self.warn_local_binds {
             if let Some(parent) = self.use_frames.last_mut() {
-                parent.extend(uses.iter().cloned());
+                if uses.len() > parent.len() {
+                    std::mem::swap(parent, &mut uses);
+                }
+                parent.extend(uses);
             }
         }
     }
@@ -456,7 +489,7 @@ impl UnusedTracker {
             let group = self.pending_lets.pop().expect("pending let");
             let body_uses = self.pop_use_frame();
             self.check_local_group(&group, &body_uses);
-            self.propagate_uses(&body_uses);
+            self.propagate_uses_owned(body_uses);
         }
     }
 
@@ -464,36 +497,55 @@ impl UnusedTracker {
         if !self.warn_local_binds || group.bindings.is_empty() {
             return;
         }
-        let mut all_bound: HashSet<&str> = HashSet::default();
-        for b in &group.bindings {
+        let mut binder_owner: HashMap<&str, usize> =
+            HashMap::with_capacity_and_hasher(group.bindings.len(), Default::default());
+        for (i, b) in group.bindings.iter().enumerate() {
             for (u, ..) in &b.binders {
-                all_bound.insert(u.as_str());
+                binder_owner.insert(u.as_str(), i);
             }
         }
         let mut live: HashSet<&str> = HashSet::default();
-        for u in body_uses {
-            if all_bound.contains(u.as_str()) {
-                live.insert(u.as_str());
-            }
-        }
         let mut activated = vec![false; group.bindings.len()];
-        loop {
-            let mut progress = false;
-            for (i, b) in group.bindings.iter().enumerate() {
-                if activated[i] {
-                    continue;
-                }
-                if b.binders.iter().any(|(u, ..)| live.contains(u.as_str())) {
-                    activated[i] = true;
-                    for used in &b.rhs_uses {
-                        if all_bound.contains(used.as_str()) && live.insert(used.as_str()) {
-                            progress = true;
-                        }
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        if binder_owner.len() <= body_uses.len() {
+            for (&u, &owner_idx) in &binder_owner {
+                if body_uses.contains(u) {
+                    live.insert(u);
+                    if !activated[owner_idx] {
+                        activated[owner_idx] = true;
+                        queue.push_back(owner_idx);
                     }
                 }
             }
-            if !progress {
-                break;
+        } else {
+            for u in body_uses {
+                if let Some(&owner_idx) = binder_owner.get(u.as_str()) {
+                    live.insert(u.as_str());
+                    if !activated[owner_idx] {
+                        activated[owner_idx] = true;
+                        queue.push_back(owner_idx);
+                    }
+                }
+            }
+        }
+        for u in &group.extra_roots {
+            if let Some(&owner_idx) = binder_owner.get(u.as_str()) {
+                live.insert(u.as_str());
+                if !activated[owner_idx] {
+                    activated[owner_idx] = true;
+                    queue.push_back(owner_idx);
+                }
+            }
+        }
+        while let Some(i) = queue.pop_front() {
+            for used in &group.bindings[i].rhs_uses {
+                if let Some(&owner_idx) = binder_owner.get(used.as_str()) {
+                    live.insert(used.as_str());
+                    if !activated[owner_idx] {
+                        activated[owner_idx] = true;
+                        queue.push_back(owner_idx);
+                    }
+                }
             }
         }
         for b in &group.bindings {
@@ -562,34 +614,60 @@ impl UnusedTracker {
             .map(|imp| imp.reexported_keys.clone())
             .collect();
 
-        // Sort used_refs deterministically so attribution is reproducible.
-        let mut refs: Vec<&(EntityKey, Option<String>)> = self.used_refs.iter().collect();
-        refs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
         // GHC `bestImport` priority (lowest tuple wins):
         // 1. Implicit import (implicit Prelude)
         // 2. Whole-module or `hiding` import (`explicit_specs.is_none()`) over explicit import list
         // 3. Earlier source position (`idx`)
-        for (key, used_qual) in refs {
+        let mut order: Vec<usize> = (0..self.imports.len()).collect();
+        order.sort_by_key(|&idx| {
+            let imp = &self.imports[idx];
+            (!imp.implicit, imp.explicit_specs.is_some(), idx)
+        });
+
+        let unqual_order: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&idx| !self.imports[idx].qualified)
+            .collect();
+        let best_unqual: Option<HashMap<&EntityKey, usize>> = (unqual_order.len() > 4).then(|| {
+            let mut map: HashMap<&EntityKey, usize> = HashMap::default();
+            for &idx in &unqual_order {
+                for key in &self.imports[idx].provided {
+                    map.entry(key).or_insert(idx);
+                }
+            }
+            map
+        });
+
+        let mut imports_by_qual: HashMap<&str, Vec<usize>> = HashMap::default();
+        for &idx in &order {
+            imports_by_qual
+                .entry(self.imports[idx].qualifier.as_str())
+                .or_default()
+                .push(idx);
+        }
+
+        for (key, used_qual) in &self.used_refs {
             let local_def = own_keys.contains(key)
                 && (used_qual.is_none() || used_qual.as_deref() == Some(self.module.as_str()));
             if local_def {
                 continue;
             }
-            let best = self
-                .imports
-                .iter()
-                .enumerate()
-                .filter(|(_, imp)| {
-                    imp.provided.contains(key)
-                        && match used_qual {
-                            None => !imp.qualified,
-                            Some(q) => imp.qualifier == *q,
-                        }
-                })
-                .min_by_key(|(idx, imp)| (!imp.implicit, imp.explicit_specs.is_some(), *idx))
-                .map(|(idx, _)| idx);
-            if let Some(chosen) = best {
+            let chosen = match used_qual {
+                None => match &best_unqual {
+                    Some(map) => map.get(key).copied(),
+                    None => unqual_order
+                        .iter()
+                        .copied()
+                        .find(|&idx| self.imports[idx].provided.contains(key)),
+                },
+                Some(q) => imports_by_qual.get(q.as_str()).and_then(|idxs| {
+                    idxs.iter()
+                        .copied()
+                        .find(|&idx| self.imports[idx].provided.contains(key))
+                }),
+            };
+            if let Some(chosen) = chosen {
                 attributed[chosen].insert(key.clone());
             }
         }
@@ -660,10 +738,15 @@ impl UnusedTracker {
                         imp.loc
                     };
                     let names: Vec<&str> = unused_items.iter().map(|(n, _)| n.as_str()).collect();
+                    let kind = if imp.qualified {
+                        "The qualified import"
+                    } else {
+                        "The import"
+                    };
                     out.push((
                         loc,
                         format!(
-                            "The import of ‘{}’ from module ‘{}’ is redundant",
+                            "{kind} of ‘{}’ from module ‘{}’ is redundant",
                             names.join(", "),
                             imp.display_module
                         ),
@@ -803,6 +886,11 @@ pub(super) fn register_top_decls(tracker: &mut UnusedTracker, decls: &[crate::sy
                                 let label = iface::field_label(f).to_string();
                                 let field_node = (f.clone(), true);
                                 if seen_fields.insert(f.clone()) {
+                                    tracker
+                                        .own_fields_by_label
+                                        .entry(label.clone())
+                                        .or_default()
+                                        .push(f.clone());
                                     tracker.register_top_bind(
                                         f.clone(),
                                         label,
@@ -1006,6 +1094,23 @@ mod tests {
                     ],
                     vec![],
                 ),
+                ent(
+                    EntKind::TyCon,
+                    "ModA",
+                    "RecA",
+                    vec![
+                        ent(
+                            EntKind::Con,
+                            "ModA",
+                            "MkRecA",
+                            vec![],
+                            vec!["rf1".to_string(), "rf2".to_string()],
+                        ),
+                        ent(EntKind::Field, "ModA", "rf1", vec![], vec![]),
+                        ent(EntKind::Field, "ModA", "rf2", vec![], vec![]),
+                    ],
+                    vec![],
+                ),
             ],
         );
         let mod_b = mk_iface(
@@ -1015,13 +1120,26 @@ mod tests {
                 ent(EntKind::Var, "ModB", "b1", vec![], vec![]),
             ],
         );
+        let mod_q = mk_iface(
+            "ModQ",
+            vec![
+                ent(EntKind::Var, "ModQ", "q", vec![], vec![]),
+                ent(EntKind::Var, "ModQ", "q2", vec![], vec![]),
+            ],
+        );
+        let ghc_records = mk_iface(
+            "GHC.Records",
+            vec![ent(EntKind::Var, "GHC.Records", "getField", vec![], vec![])],
+        );
         map.insert("Prelude".into(), prelude);
         map.insert("ModA".into(), mod_a);
         map.insert("ModB".into(), mod_b);
+        map.insert("ModQ".into(), mod_q);
+        map.insert("GHC.Records".into(), ghc_records);
         map
     }
 
-    fn run_unused(src: &str, flags: &[&str]) -> Vec<(u32, Warning, String)> {
+    fn run_all_warnings(src: &str, flags: &[&str]) -> Vec<(u32, Warning, String)> {
         let flag_vec: Vec<String> = flags.iter().map(|s| (*s).to_string()).collect();
         let (module, exts) = crate::syntax::parse_module_source(src, &flag_vec)
             .unwrap_or_else(|e| panic!("parse failed: {e:?}"));
@@ -1040,7 +1158,16 @@ mod tests {
         .unwrap_or_else(|e| panic!("rename failed: {:?}", e.0));
         let mut out: Vec<(u32, Warning, String)> = warnings
             .into_iter()
-            .filter(|(_, _, w)| {
+            .map(|(loc, msg, w)| (loc.line, w, msg))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+        out
+    }
+
+    fn run_unused(src: &str, flags: &[&str]) -> Vec<(u32, Warning, String)> {
+        run_all_warnings(src, flags)
+            .into_iter()
+            .filter(|(_, w, _)| {
                 matches!(
                     w,
                     Warning::UnusedImports
@@ -1049,10 +1176,7 @@ mod tests {
                         | Warning::UnusedMatches
                 )
             })
-            .map(|(loc, msg, w)| (loc.line, w, msg))
-            .collect();
-        out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
-        out
+            .collect()
     }
 
     #[test]
@@ -1286,6 +1410,242 @@ main = pure f
         assert_eq!(run_unused(src2, &["-Wextra"]).len(), 4);
         assert_eq!(run_unused(src2, &["-Wall"]).len(), 4);
         assert!(run_unused(src2, &["-Wall", "-w"]).is_empty());
+    }
+
+    #[test]
+    fn blocker1_expression_quasiquotes_and_quote_pat_refs() {
+        let src = "\
+{-# LANGUAGE QuasiQuotes, TemplateHaskell #-}
+import ModQ (q)
+import qualified ModQ as MQ (q2)
+import ModA (ATy(AC1))
+main = pure ([q|hello|], [MQ.q2|world|], $([p| AC1 |]))
+";
+        let (mut m, exts) = crate::syntax::parse_module_source(src, &["-Wunused-imports".into()])
+            .unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+        let refs = crate::th::collect_splice_refs(&mut m);
+        assert!(refs.iter().any(|(qn, is_ty)| !is_ty && qn.qual.is_none() && qn.name == "q"));
+        assert!(
+            refs.iter()
+                .any(|(qn, is_ty)| !is_ty && qn.qual.as_deref() == Some("MQ") && qn.name == "q2")
+        );
+        assert!(refs.iter().any(|(qn, is_ty)| !is_ty && qn.qual.is_none() && qn.name == "AC1"));
+
+        // Simulating splice expansion erasing the quasi-quotes and splice from `main`:
+        let expanded_src = "\
+import ModQ (q)
+import qualified ModQ as MQ (q2)
+import ModA (ATy(AC1))
+main = pure ()
+";
+        let (expanded_m, _) =
+            crate::syntax::parse_module_source(expanded_src, &["-Wunused-imports".into()])
+                .unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+        let ifaces = base_ifaces();
+        let index = RenameIndex::default();
+        let (_, _, warnings) = rename_module_with_index_full(
+            expanded_m,
+            &ifaces,
+            &index,
+            &exts,
+            false,
+            &refs,
+            None,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("rename failed: {:?}", e.0));
+        assert!(
+            warnings.is_empty(),
+            "expected zero unused-import warnings after passing splice refs, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn blocker2_module_reexport_qualified_and_paired_unqualified() {
+        // Qualified re-export overlapping Prelude (`map`) -> zero warnings.
+        let qual_only = "\
+module M (module L) where
+import qualified ModA as L
+";
+        assert!(run_unused(qual_only, &["-Wunused-imports"]).is_empty());
+
+        // Qualified re-export with NoImplicitPrelude (no unqualified overlap) -> warns redundant.
+        let qual_noprelude = "\
+{-# LANGUAGE NoImplicitPrelude #-}
+module M (module L) where
+import qualified ModB as L
+";
+        assert_eq!(run_unused(qual_noprelude, &["-Wunused-imports"]).len(), 1);
+
+        // Paired unqualified + qualified re-export -> neither warns.
+        let paired = "\
+module M (module L, main) where
+import ModA (a0)
+import qualified ModA as L
+main = pure ()
+";
+        assert!(run_unused(paired, &["-Wunused-imports"]).is_empty());
+
+        // Paired with extra unused item on unqualified import -> warns only `a2`.
+        let paired_extra_unqual = "\
+module M (module L, main) where
+import ModA (a0, a2)
+import qualified ModA as L (a0)
+main = pure ()
+";
+        assert_eq!(
+            run_unused(paired_extra_unqual, &["-Wunused-imports"]),
+            vec![(
+                2,
+                Warning::UnusedImports,
+                "The import of ‘a2’ from module ‘ModA’ is redundant".to_string()
+            )]
+        );
+
+        // Paired with extra unused item on qualified import -> warns qualified `a2`.
+        let paired_extra_qual = "\
+module M (module L, main) where
+import ModA (a0)
+import qualified ModA as L (a0, a2)
+main = pure ()
+";
+        assert_eq!(
+            run_unused(paired_extra_qual, &["-Wunused-imports"]),
+            vec![(
+                3,
+                Warning::UnusedImports,
+                "The qualified import of ‘a2’ from module ‘ModA’ is redundant".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn blocker3_qualified_record_wildcards_and_disambiguate() {
+        let src = "\
+{-# LANGUAGE DisambiguateRecordFields, RecordWildCards #-}
+module M (f, g, h, k) where
+import qualified ModA as QA (RecA(MkRecA, rf1, rf2))
+f (QA.MkRecA { rf1 = x, rf2 = y }) = (x, y)
+g (QA.MkRecA { .. }) = (rf1, rf2)
+h rf1 rf2 = QA.MkRecA { .. }
+k x = let QA.MkRecA { .. } = x in (rf1, rf2)
+";
+        assert!(run_unused(src, &["-Wunused-imports"]).is_empty());
+
+        // Split imports: field imported unqualified, constructor imported qualified.
+        let split_src = "\
+{-# LANGUAGE DisambiguateRecordFields #-}
+module M (f) where
+import ModA (RecA(rf1))
+import qualified ModA as QA (RecA(MkRecA))
+f (QA.MkRecA { rf1 = x }) = x
+";
+        assert!(run_unused(split_src, &["-Wunused-imports"]).is_empty());
+    }
+
+    #[test]
+    fn blocker4_local_associated_type_family_in_instance() {
+        let src = "\
+{-# LANGUAGE TypeFamilies #-}
+module Main (main) where
+class C a where
+  type AssocT a
+  c :: a -> Int
+instance C Int where
+  type AssocT Int = Bool
+  c _ = 1
+main = pure (c (1 :: Int))
+";
+        assert!(run_unused(src, &["-Wunused-top-binds"]).is_empty());
+        assert!(run_unused(src, &["-Wall"]).is_empty());
+    }
+
+    #[test]
+    fn blocker5_no_duplicate_unticked_promoted_constructors_under_weverything() {
+        let src = "\
+{-# LANGUAGE DataKinds, KindSignatures, StandaloneKindSignatures #-}
+module M (Proxy(..), K(..), T) where
+data K = A
+data Proxy (a :: K) = Proxy
+type T :: Proxy A -> Proxy A
+type T x = x
+";
+        let w = run_all_warnings(src, &["-Weverything"]);
+        let unticked: Vec<_> = w
+            .into_iter()
+            .filter(|(_, warn, _)| *warn == Warning::UntickedPromotedConstructors)
+            .collect();
+        // `Proxy A -> Proxy A` has two unticked `A` occurrences on line 5; erased_types must NOT double them to 4.
+        assert_eq!(unticked.len(), 2, "unexpected unticked warnings: {unticked:?}");
+    }
+
+    #[test]
+    fn blocker6_getfield_without_overloaded_record_dot_and_large_local_group() {
+        // `getField @"foo"` without `OverloadedRecordDot` must mark `foo` used and warn only `bar`.
+        let src = "\
+{-# LANGUAGE DataKinds, TypeApplications #-}
+import GHC.Records (getField)
+data R = R { foo :: Int, bar :: Int }
+main = pure (getField @\"foo\" (R 1 2))
+";
+        assert_eq!(
+            run_unused(src, &["-Wunused-top-binds", "-Wunused-imports"]),
+            vec![(
+                3,
+                Warning::UnusedTopBinds,
+                "Defined but not used: record field of R ‘bar’".to_string()
+            )]
+        );
+
+        // Large chained local group (verifies O(N+E) worklist BFS).
+        let mut big = String::from("main =\n  let\n    v0 = 1 :: Int\n");
+        for i in 1..300 {
+            big.push_str(&format!("    v{i} = v{}\n", i - 1));
+        }
+        big.push_str("    dead = 0 :: Int\n  in pure v299\n");
+        assert_eq!(
+            run_unused(&big, &["-Wunused-local-binds"]),
+            vec![(
+                303,
+                Warning::UnusedLocalBinds,
+                "Defined but not used: ‘dead’".to_string()
+            )]
+        );
+
+        // Deep `do`-block of 100 `let` statements (verifies small-to-large `propagate_uses_owned`).
+        let mut nested = String::from("main = do\n");
+        for i in 0..100 {
+            nested.push_str(&format!("  let x{i} = {i} :: Int\n"));
+        }
+        nested.push_str("  pure (x0, x50, x99)\n");
+        let w = run_unused(&nested, &["-Wunused-local-binds"]);
+        assert_eq!(w.len(), 97);
+    }
+
+    #[test]
+    fn top_level_wildcard_patbind_and_mixed_ipbind_in_local_decls() {
+        // `_ = helper` at top level must NOT mark `helper` live.
+        let wild_top = "\
+helper = 1 :: Int
+_ = helper
+main = pure ()
+";
+        assert_eq!(
+            run_unused(wild_top, &["-Wunused-top-binds"]),
+            vec![(
+                1,
+                Warning::UnusedTopBinds,
+                "Defined but not used: ‘helper’".to_string()
+            )]
+        );
+
+        // Mixed `Decl::IPBind` in a local `let` group must credit `y` as used.
+        let ip_src = "\
+{-# LANGUAGE ImplicitParams #-}
+f = let y = 1 :: Int; ?x = y in ?x
+main = pure f
+";
+        assert!(run_unused(ip_src, &["-Wunused-local-binds"]).is_empty());
     }
 }
 

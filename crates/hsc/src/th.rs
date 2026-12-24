@@ -515,8 +515,9 @@ fn push_decl_binders(ds: &[Decl], out: &mut Vec<String>) {
     }
 }
 
-/// Collects global names referenced inside Template Haskell splices before splice expansion
-/// removes them from the AST, so `-Wunused-imports` and `-Wunused-top-binds` treat them as used.
+/// Collects global names referenced inside Template Haskell splices and quasi-quotations
+/// before expansion removes them from the AST, so `-Wunused-imports` and `-Wunused-top-binds`
+/// treat them as used.
 pub(crate) fn collect_splice_refs(m: &mut Module) -> Vec<(QName, bool)> {
     let mut out = Vec::new();
     for d in &m.decls {
@@ -526,9 +527,25 @@ pub(crate) fn collect_splice_refs(m: &mut Module) -> Vec<(QName, bool)> {
     }
     let mut locals = Vec::new();
     walk_decls(&mut m.decls, &mut locals, &mut |node, _| match node {
+        // Splices inside quotations remain in the AST and are renamed normally.
+        WalkNode::Expr(
+            Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..),
+        ) => true,
         WalkNode::Expr(Expr::Splice(_, body, _)) => {
             collect_expr_refs(body, &mut out);
             true
+        }
+        // Expression quasi-quotation: `hsc'quasiquote quoter "text"`.
+        WalkNode::Expr(Expr::App(f, _)) => {
+            if let Expr::App(g, quoter) = f.as_ref() {
+                if let Expr::Var(q, _) = g.as_ref() {
+                    if q.qual.is_none() && q.name == QUASI_QUOTE {
+                        collect_expr_refs(quoter, &mut out);
+                        return true;
+                    }
+                }
+            }
+            false
         }
         WalkNode::Pat(Pat::Splice(body, _)) => {
             collect_expr_refs(body, &mut out);
@@ -560,7 +577,13 @@ fn collect_expr_refs(e: &Expr, out: &mut Vec<(QName, bool)>) {
                 }
             }
         }
-        Expr::Lam(_, b, _) | Expr::Splice(_, b, _) => collect_expr_refs(b, out),
+        Expr::Lam(ps, b, _) => {
+            for p in ps {
+                collect_pat_refs(p, out);
+            }
+            collect_expr_refs(b, out);
+        }
+        Expr::Splice(_, b, _) => collect_expr_refs(b, out),
         Expr::Let(ds, b, _) => {
             for d in ds {
                 collect_decl_refs(d, out);
@@ -583,11 +606,13 @@ fn collect_expr_refs(e: &Expr, out: &mut Vec<(QName, bool)>) {
         Expr::Case(s, alts, _) => {
             collect_expr_refs(s, out);
             for a in alts {
+                collect_pat_refs(&a.pat, out);
                 collect_rhs_refs(&a.rhs, out);
             }
         }
         Expr::LamCase(alts, _) => {
             for a in alts {
+                collect_pat_refs(&a.pat, out);
                 collect_rhs_refs(&a.rhs, out);
             }
         }
@@ -647,6 +672,7 @@ fn collect_expr_refs(e: &Expr, out: &mut Vec<(QName, bool)>) {
         }
         Expr::Quote(_, Some(b), _) => collect_expr_refs(b, out),
         Expr::QuoteType(t, _) => collect_type_refs(t, out),
+        Expr::QuotePat(p, _) => collect_pat_refs(p, out),
         Expr::QuoteDecls(ds, _) => {
             for d in ds {
                 collect_decl_refs(d, out);
@@ -656,14 +682,64 @@ fn collect_expr_refs(e: &Expr, out: &mut Vec<(QName, bool)>) {
     }
 }
 
+fn collect_pat_refs(p: &Pat, out: &mut Vec<(QName, bool)>) {
+    match p {
+        Pat::Con(q, ps, _) => {
+            out.push((q.clone(), false));
+            for x in ps {
+                collect_pat_refs(x, out);
+            }
+        }
+        Pat::Rec { con, fields, .. } => {
+            out.push((con.clone(), false));
+            for (f, fp) in fields {
+                out.push((f.clone(), false));
+                if let Some(x) = fp {
+                    collect_pat_refs(x, out);
+                }
+            }
+        }
+        Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            for x in ps {
+                collect_pat_refs(x, out);
+            }
+        }
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) => collect_pat_refs(x, out),
+        Pat::Sig(x, t, _) => {
+            collect_pat_refs(x, out);
+            collect_type_refs(t, out);
+        }
+        Pat::View(e, x, _) => {
+            collect_expr_refs(e, out);
+            collect_pat_refs(x, out);
+        }
+        Pat::OpChain(items, _) => {
+            for it in items {
+                match it {
+                    PatOpItem::Operand(x) => collect_pat_refs(x, out),
+                    PatOpItem::Op(q, _) => out.push((q.clone(), false)),
+                }
+            }
+        }
+        Pat::Splice(e, _) => collect_expr_refs(e, out),
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) => {}
+    }
+}
+
 fn collect_decl_refs(d: &Decl, out: &mut Vec<(QName, bool)>) {
     match d {
         Decl::Fun { clauses, .. } => {
             for c in clauses {
+                for p in &c.pats {
+                    collect_pat_refs(p, out);
+                }
                 collect_rhs_refs(&c.rhs, out);
             }
         }
-        Decl::PatBind { rhs, .. } => collect_rhs_refs(rhs, out),
+        Decl::PatBind { pat, rhs, .. } => {
+            collect_pat_refs(pat, out);
+            collect_rhs_refs(rhs, out);
+        }
         Decl::Sig { ty, .. } => collect_type_refs(ty, out),
         Decl::IPBind { expr, .. } | Decl::Splice(expr, _) => collect_expr_refs(expr, out),
         Decl::Many(ds) => ds.iter().for_each(|x| collect_decl_refs(x, out)),
@@ -690,7 +766,11 @@ fn collect_rhs_refs(r: &Rhs, out: &mut Vec<(QName, bool)>) {
 
 fn collect_stmt_refs(s: &Stmt, out: &mut Vec<(QName, bool)>) {
     match s {
-        Stmt::Bind { expr, .. } | Stmt::Expr { expr, .. } => collect_expr_refs(expr, out),
+        Stmt::Bind { pat, expr, .. } => {
+            collect_pat_refs(pat, out);
+            collect_expr_refs(expr, out);
+        }
+        Stmt::Expr { expr, .. } => collect_expr_refs(expr, out),
         Stmt::Let { decls, .. } => decls.iter().for_each(|d| collect_decl_refs(d, out)),
     }
 }
