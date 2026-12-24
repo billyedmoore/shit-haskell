@@ -30,9 +30,12 @@ letSignedLinear x =
       g y = y
   in g x
 
--- Recursive non-annotated let using linear variable once, plus constructor apps in let.
-repeatOnce :: a %1 -> [a]
-repeatOnce x = let xs = x : xs in xs
+-- Recursive non-annotated let: allowed on unrestricted args or when not capturing linear args.
+repeatUnr :: a -> [a]
+repeatUnr x = let xs = x : xs in xs
+
+repeatNoCapture :: a %1 -> (a, [Int])
+repeatNoCapture x = let xs = 1 : xs in (x, xs)
 
 letJust :: a %1 -> Maybe a
 letJust x = let y = Just x in y
@@ -78,7 +81,8 @@ main = do
   print (letStrictPat (1 :: Int, "two"))
   print (letLinearStrictPat ('a', True))
   print (letSignedLinear (42 :: Int))
-  print (take 3 (repeatOnce (7 :: Int)))
+  print (take 3 (repeatUnr (7 :: Int)))
+  case repeatNoCapture (7 :: Int) of (n, xs) -> print (n, take 3 xs)
   print (letJust (11 :: Int))
   print (letSignedJust (12 :: Int))
   print (captureLinear ("cap" :: String))

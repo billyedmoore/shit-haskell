@@ -612,23 +612,17 @@ impl Checker {
         body_usage: &mut UsageEnv,
     ) -> TR<()> {
         while !pending.is_empty() {
-            // Resolve a sink group first (one whose binders are not mentioned in any other
-            // pending group's RHS usage), so transitive usages propagate accurately.
-            let idx = pending
-                .iter()
-                .rposition(|g| {
-                    !pending.iter().any(|other| {
-                        !std::ptr::eq(g, other)
-                            && g.binders.iter().any(|b| other.rhs_usage.map.contains_key(b))
-                    })
-                })
-                .unwrap_or(pending.len() - 1);
-            let mut g = pending.remove(idx);
+            let mut g = take_next_local_group(&mut pending);
 
             if g.lazy_pat {
                 // Lazy non-variable pattern binding `let (x, y) = rhs`: always demands `Many`.
                 body_usage.remove_vars(&g.binders);
-                if let Some(m) = &g.mult {
+                g.rhs_usage.remove_vars(&g.binders);
+                if !g.binder_mults.is_empty() {
+                    for (b, m, loc) in &g.binder_mults {
+                        self.check_sub_usage(Some(Usage::Many), m, *loc, Some(b))?;
+                    }
+                } else if let Some(m) = &g.mult {
                     self.check_sub_usage(Some(Usage::Many), m, g.loc, None)?;
                 }
                 g.rhs_usage.scale_by(&Usage::Many);
@@ -638,10 +632,17 @@ impl Checker {
 
             if let Some(pat_tree) = &g.pat_tree {
                 // Strict pattern binding (`let !pat = rhs` or `let %m !pat = rhs`).
+                let is_self_rec = g
+                    .binders
+                    .iter()
+                    .fold(false, |acc, b| g.rhs_usage.map.remove(b).is_some() || acc);
                 let pat_u = pat_tree.consume(body_usage, &self.metas);
                 if let Some(m) = &g.mult {
-                    self.check_sub_usage(pat_u, m, g.loc, pat_tree.binder_name())?;
+                    let total_u = if is_self_rec { Some(Usage::Many) } else { pat_u };
+                    self.check_sub_usage(total_u, m, g.loc, pat_tree.binder_name())?;
                     g.rhs_usage.scale_by_ty(&self.metas, m);
+                } else if is_self_rec {
+                    g.rhs_usage.scale_by(&Usage::Many);
                 } else {
                     let factor = match pat_u {
                         None => Usage::one(),
@@ -667,6 +668,10 @@ impl Checker {
                     };
                     self.check_sub_usage(total_u, m, g.loc, Some(v))?;
                     g.rhs_usage.scale_by_ty(&self.metas, m);
+                } else if u_self.is_some() {
+                    // Self-recursive bindings can force their RHS arbitrarily many times, so
+                    // any captured free linear variable is used at multiplicity `Many`.
+                    g.rhs_usage.scale_by(&Usage::Many);
                 } else {
                     let factor = u_body.unwrap_or(Usage::Zero);
                     g.rhs_usage.scale_by(&factor);
@@ -692,6 +697,7 @@ impl Checker {
                 }
                 body_uses.insert(b.clone(), u_body);
             }
+            let is_recursive = !scc_uses.is_empty();
             for (b, m, loc) in &g.binder_mults {
                 let u_body = body_uses.get(b).cloned().flatten();
                 let total_u = if scc_uses.contains_key(b) {
@@ -702,7 +708,21 @@ impl Checker {
                 };
                 self.check_sub_usage(total_u, m, *loc, Some(b))?;
             }
-            if !g.binder_mults.is_empty() {
+            if is_recursive {
+                // Any mutually recursive SCC can force its RHSes arbitrarily many times, so
+                // captured free linear variables are used at multiplicity `Many`.
+                if g.binder_mults.is_empty() {
+                    if let Some(m) = &g.mult {
+                        self.check_sub_usage(
+                            Some(Usage::Many),
+                            m,
+                            g.loc,
+                            g.binders.first().map(String::as_str),
+                        )?;
+                    }
+                }
+                g.rhs_usage.scale_by(&Usage::Many);
+            } else if !g.binder_mults.is_empty() {
                 if g.binder_mults.iter().any(|(_, m, _)| self.is_mult_many_pruned(m)) {
                     g.rhs_usage.scale_by(&Usage::Many);
                 } else if let Some((_, m, _)) = g.binder_mults.first() {
@@ -718,6 +738,143 @@ impl Checker {
         }
         Ok(())
     }
+}
+
+/// Returns indices of a sink SCC in `used_by` (no edge from any node in the returned SCC
+/// leaves the SCC, so no outside pending group references any binder in the returned SCC).
+fn find_sink_scc(used_by: &[Vec<usize>]) -> Vec<usize> {
+    struct State<'a> {
+        adj: &'a [Vec<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        first_scc: Option<Vec<usize>>,
+    }
+
+    fn dfs(v: usize, st: &mut State<'_>) {
+        let idx = st.index;
+        st.index += 1;
+        st.indices[v] = Some(idx);
+        st.lowlink[v] = idx;
+        st.stack.push(v);
+        st.on_stack[v] = true;
+
+        for &w in &st.adj[v] {
+            if st.first_scc.is_some() {
+                return;
+            }
+            if st.indices[w].is_none() {
+                dfs(w, st);
+                if st.first_scc.is_some() {
+                    return;
+                }
+                st.lowlink[v] = st.lowlink[v].min(st.lowlink[w]);
+            } else if st.on_stack[w] {
+                st.lowlink[v] = st.lowlink[v].min(st.indices[w].unwrap());
+            }
+        }
+
+        if st.lowlink[v] == idx {
+            let mut scc = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack[w] = false;
+                scc.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            st.first_scc = Some(scc);
+        }
+    }
+
+    let n = used_by.len();
+    let mut st = State {
+        adj: used_by,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        first_scc: None,
+    };
+    for v in 0..n {
+        if st.indices[v].is_none() {
+            dfs(v, &mut st);
+            if let Some(scc) = st.first_scc {
+                return scc;
+            }
+        }
+    }
+    unreachable!("non-empty graph always has a sink SCC")
+}
+
+/// Removes and returns the next local binding group to resolve:
+/// - Prefer any sink group (one whose binders are not mentioned in any other pending group's RHS).
+/// - Otherwise, `pending` has a cycle (e.g. mutual recursion involving a signed local binding);
+///   extract a sink SCC in the `used_by` graph (no group outside the SCC references any binder in
+///   the SCC) and merge its members into a single cyclic `LocalGroupUsage`.
+fn take_next_local_group(pending: &mut Vec<LocalGroupUsage>) -> LocalGroupUsage {
+    if let Some(idx) = pending.iter().rposition(|g| {
+        !pending.iter().any(|other| {
+            !std::ptr::eq(g, other)
+                && g.binders.iter().any(|b| other.rhs_usage.map.contains_key(b))
+        })
+    }) {
+        return pending.remove(idx);
+    }
+
+    let n = pending.len();
+    let mut used_by: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for j in 0..n {
+        for i in 0..n {
+            if i != j
+                && pending[j]
+                    .binders
+                    .iter()
+                    .any(|b| pending[i].rhs_usage.map.contains_key(b))
+            {
+                used_by[j].push(i);
+            }
+        }
+    }
+    let mut scc = find_sink_scc(&used_by);
+    scc.sort_unstable();
+    let mut parts: Vec<LocalGroupUsage> = scc
+        .into_iter()
+        .rev()
+        .map(|i| pending.remove(i))
+        .collect();
+    parts.reverse();
+
+    let mut iter = parts.into_iter();
+    let first = iter.next().expect("non-empty SCC");
+    let mut merged = LocalGroupUsage {
+        binders: Vec::new(),
+        mult: None,
+        binder_mults: Vec::new(),
+        pat_tree: None,
+        lazy_pat: false,
+        rhs_usage: UsageEnv::empty(),
+        loc: first.loc,
+    };
+    for part in std::iter::once(first).chain(iter) {
+        if !part.binder_mults.is_empty() {
+            merged.binder_mults.extend(part.binder_mults);
+        } else if let Some(m) = &part.mult {
+            for b in &part.binders {
+                merged.binder_mults.push((b.clone(), m.clone(), part.loc));
+            }
+        }
+        if merged.mult.is_none() {
+            merged.mult = part.mult;
+        }
+        merged.lazy_pat |= part.lazy_pat;
+        merged.binders.extend(part.binders);
+        merged.rhs_usage.add_assign(part.rhs_usage);
+    }
+    merged
 }
 
 /// Recorded usage info for one local binding group inside a `let` or `where`.
@@ -849,5 +1006,164 @@ mod tests {
         let p = tc.fresh_mult_meta();
         assert!(tc.check_sub_usage(Some(Usage::Join(vec![p.clone()])), &one, loc, Some("x")).is_ok());
         assert!(tc.metas.prune(&p).is_mult_one());
+    }
+
+    #[test]
+    fn resolve_local_usages_recursive_and_signed_cycles() {
+        let loc = Loc::default();
+        let one = Ty::con(MULT_ONE);
+
+        // Blocker A (1-binder): `let xs = x : xs in xs` scales `x` to `Many`.
+        {
+            let mut tc = Checker::new();
+            let mut rhs = UsageEnv::empty();
+            rhs.add_one("x%1");
+            rhs.add_one("xs%2");
+            let mut body = UsageEnv::empty();
+            body.add_one("xs%2");
+            let pending = vec![LocalGroupUsage {
+                binders: vec!["xs%2".into()],
+                mult: None,
+                binder_mults: Vec::new(),
+                pat_tree: None,
+                lazy_pat: false,
+                rhs_usage: rhs,
+                loc,
+            }];
+            tc.resolve_local_usages(pending, &mut body).unwrap();
+            assert_eq!(body.map.get("x%1"), Some(&Usage::Many));
+        }
+
+        // Blocker A (multi-binder): `let a = x : b; b = a in a` scales `x` to `Many`.
+        {
+            let mut tc = Checker::new();
+            let mut rhs = UsageEnv::empty();
+            rhs.add_one("x%1");
+            rhs.add_one("a%2");
+            rhs.add_one("b%3");
+            let mut body = UsageEnv::empty();
+            body.add_one("a%2");
+            let pending = vec![LocalGroupUsage {
+                binders: vec!["a%2".into(), "b%3".into()],
+                mult: None,
+                binder_mults: Vec::new(),
+                pat_tree: None,
+                lazy_pat: false,
+                rhs_usage: rhs,
+                loc,
+            }];
+            tc.resolve_local_usages(pending, &mut body).unwrap();
+            assert_eq!(body.map.get("x%1"), Some(&Usage::Many));
+        }
+
+        // Blocker B (%1 cycle with signed binding): `let %1 y = g (); g () = y in y` rejected.
+        {
+            let mut tc = Checker::new();
+            let mut rhs_y = UsageEnv::empty();
+            rhs_y.add_one("g%2");
+            let mut rhs_g = UsageEnv::empty();
+            rhs_g.add_one("y%1");
+            let mut body = UsageEnv::empty();
+            body.add_one("y%1");
+            let pending = vec![
+                LocalGroupUsage {
+                    binders: vec!["y%1".into()],
+                    mult: Some(one.clone()),
+                    binder_mults: vec![("y%1".into(), one.clone(), loc)],
+                    pat_tree: None,
+                    lazy_pat: false,
+                    rhs_usage: rhs_y,
+                    loc,
+                },
+                LocalGroupUsage {
+                    binders: vec!["g%2".into()],
+                    mult: None,
+                    binder_mults: Vec::new(),
+                    pat_tree: None,
+                    lazy_pat: false,
+                    rhs_usage: rhs_g,
+                    loc,
+                },
+            ];
+            assert!(tc.resolve_local_usages(pending, &mut body).is_err());
+        }
+
+        // Blocker B (unsigned + signed cycle capturing `x`, with transitive non-recursive helper):
+        // `let h () = x; y = g (); g () = y `seq` h () in y` scales `x` to `Many`.
+        {
+            let mut tc = Checker::new();
+            let mut rhs_h = UsageEnv::empty();
+            rhs_h.add_one("x%1");
+            let mut rhs_y = UsageEnv::empty();
+            rhs_y.add_one("g%3");
+            let mut rhs_g = UsageEnv::empty();
+            rhs_g.add_one("y%2");
+            rhs_g.add_one("h%4");
+            let mut body = UsageEnv::empty();
+            body.add_one("y%2");
+            let pending = vec![
+                LocalGroupUsage {
+                    binders: vec!["h%4".into()],
+                    mult: None,
+                    binder_mults: Vec::new(),
+                    pat_tree: None,
+                    lazy_pat: false,
+                    rhs_usage: rhs_h,
+                    loc,
+                },
+                LocalGroupUsage {
+                    binders: vec!["y%2".into()],
+                    mult: None,
+                    binder_mults: Vec::new(),
+                    pat_tree: None,
+                    lazy_pat: false,
+                    rhs_usage: rhs_y,
+                    loc,
+                },
+                LocalGroupUsage {
+                    binders: vec!["g%3".into()],
+                    mult: None,
+                    binder_mults: Vec::new(),
+                    pat_tree: None,
+                    lazy_pat: false,
+                    rhs_usage: rhs_g,
+                    loc,
+                },
+            ];
+            tc.resolve_local_usages(pending, &mut body).unwrap();
+            assert_eq!(body.map.get("x%1"), Some(&Usage::Many));
+        }
+
+        // Blocker B (lazy_pat merged with signed `%1` binding in a cycle): rejects `%1`.
+        {
+            let mut tc = Checker::new();
+            let mut rhs_pat = UsageEnv::empty();
+            rhs_pat.add_one("g%3");
+            let mut rhs_g = UsageEnv::empty();
+            rhs_g.add_one("a%1");
+            let mut body = UsageEnv::empty();
+            body.add_one("a%1");
+            let pending = vec![
+                LocalGroupUsage {
+                    binders: vec!["a%1".into(), "b%2".into()],
+                    mult: None,
+                    binder_mults: Vec::new(),
+                    pat_tree: None,
+                    lazy_pat: true,
+                    rhs_usage: rhs_pat,
+                    loc,
+                },
+                LocalGroupUsage {
+                    binders: vec!["g%3".into()],
+                    mult: Some(one.clone()),
+                    binder_mults: vec![("g%3".into(), one.clone(), loc)],
+                    pat_tree: None,
+                    lazy_pat: false,
+                    rhs_usage: rhs_g,
+                    loc,
+                },
+            ];
+            assert!(tc.resolve_local_usages(pending, &mut body).is_err());
+        }
     }
 }
