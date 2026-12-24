@@ -15,6 +15,7 @@ pub mod prims_integer;
 pub mod prims_misc;
 pub mod prims_mem;
 pub mod prims_num;
+pub mod smp;
 
 use std::cell::Cell as StdCell;
 
@@ -146,6 +147,12 @@ pub struct Machine {
     pub(super) big_cstack: Option<conc::CStack>,
     /// Whether thread 1 is currently executing on `big_cstack`.
     pub(super) on_big_cstack: bool,
+    /// Capability index (0 in single-core mode, 0..N-1 in SMP mode).
+    pub cap_id: usize,
+    /// Read-set `(tvar, observed_val)` for optimistic STM transactions in SMP mode.
+    pub stm_reads: Vec<(Word, Word)>,
+    /// Set when an SMP STM transaction detected a read-set conflict during `readTVar#`.
+    pub stm_abort: bool,
 }
 
 /// Cached dispatch target for one program-local primitive ID (classified on first call).
@@ -163,6 +170,7 @@ pub(super) enum PrimDispatch {
 
 /// The tables the generated program provides (see `native::codegen`).
 /// Name tables are read directly from `.rodata` on demand so startup does zero decoding.
+#[derive(Clone, Copy)]
 pub struct Program {
     pub nglobals: usize,
     pub con_names: *const [u32; 2],
@@ -302,11 +310,102 @@ impl Machine {
             new_large: Vec::new(),
             big_cstack: None,
             on_big_cstack: false,
+            cap_id: 0,
+            stm_reads: Vec::new(),
+            stm_abort: false,
         });
         m.stack = stack;
         m.sp = m.stack.as_mut_ptr() as Word + (STACK_WORDS as Word) * 8;
         set_current(&mut *m);
         m
+    }
+
+    /// Creates a worker capability `Machine` sharing Cap 0's immutable tables, global slots, and
+    /// heap address space, with its own private remembered-set buffer and zero-cost empty `Heap`.
+    pub fn new_worker(cap0: &Machine, cap_id: usize) -> Box<Machine> {
+        let mut rem_buf: Vec<Word> = vec![0; REM_WORDS];
+        let rem_ptr = rem_buf.as_mut_ptr() as Word + 8;
+        let rem_end = rem_buf.as_ptr() as Word + (REM_WORDS as Word) * 8;
+        let mut empty_heap = Heap::empty();
+        empty_heap.generational = cap0.heap.generational;
+        let nprims = cap0.prog.nprims;
+        Box::new(Machine {
+            hp: 0,
+            hplim: 0,
+            sp: 0,
+            top: 0,
+            globals: cap0.globals,
+            r1: 0,
+            nargs: 0,
+            code: 0,
+            args: [0; ARG_SLOTS],
+            nursery_lo: cap0.nursery_lo,
+            nursery_len: cap0.nursery_len,
+            rem_ptr,
+            rem_end,
+            clean_slot: 0,
+            clean_ret: 0,
+            resume: 0,
+            resume_stack: Vec::new(),
+            cafs: caf::Cafs::default(),
+            force_major: false,
+            rem_buf,
+            heap: empty_heap,
+            stack: Vec::new(),
+            exc: 0,
+            prog: cap0.prog,
+            con_ids: None,
+            stable: Vec::new(),
+            weaks: Vec::new(),
+            tid: 0,
+            conc: conc::Conc::new(),
+            prim_nargs: 0,
+            stm_log: Vec::new(),
+            stm_depth: 0,
+            stm_retry: false,
+            named: None,
+            global_vec: Vec::new(),
+            rts_raw: cap0.rts_raw,
+            prog_name: None,
+            saved_args: Vec::new(),
+            prim_failed: false,
+            prim_dispatch: vec![PrimDispatch::Unclassified; nprims],
+            ccall_plans: Vec::new(),
+            selectors: gc::SelectorTable::default(),
+            selectors_raw: cap0.selectors_raw,
+            selectors_loaded: true,
+            root_buf: Vec::new(),
+            still_young_buf: Vec::new(),
+            bodies: cap0.bodies,
+            resv: 0,
+            new_large: Vec::new(),
+            big_cstack: None,
+            on_big_cstack: false,
+            cap_id,
+            stm_reads: Vec::new(),
+            stm_abort: false,
+        })
+    }
+
+    /// Clears all per-thread GC-root fields on this `Machine` (used in SMP mode when a thread
+    /// exits or a capability transitions to idle so stale pre-GC pointers are never retained).
+    pub fn clear_thread_roots(&mut self) {
+        self.r1 = 0;
+        self.exc = 0;
+        self.args = [0; ARG_SLOTS];
+        self.prim_nargs = 0;
+        self.saved_args.clear();
+        self.stm_log.clear();
+        self.stm_reads.clear();
+        self.stm_depth = 0;
+        self.stm_retry = false;
+        self.stm_abort = false;
+        self.prim_failed = false;
+        self.resume = 0;
+        self.resume_stack.clear();
+        self.sp = 0;
+        self.top = 0;
+        self.stable.clear();
     }
 
     /// Lazily resolves the executable's basename for runtime error messages.
@@ -384,12 +483,39 @@ impl Machine {
         self.rem_ptr = self.rem_buf.as_ptr() as Word + ((n + 1) as Word) * 8;
     }
 
+    /// Write barrier helper for an already-written pointer field `v` inside `obj`.
+    #[inline(always)]
+    pub fn maybe_remember(&mut self, obj: Word, v: Word) {
+        let obj = heap::untag(obj);
+        if obj.wrapping_sub(self.nursery_lo) >= self.nursery_len
+            && v.wrapping_sub(self.nursery_lo) < self.nursery_len
+        {
+            self.remember(obj);
+        }
+    }
+
     /// Writes pointer field `i` of object `obj`, which may be an old object (a mutation, not
     /// the initialisation of a new object): the write barrier remembers it when `v` is young.
     pub fn heap_write(&mut self, obj: Word, i: usize, v: Word) {
         let obj = heap::untag(obj);
         // SAFETY: callers pass live objects and a field index within them.
         unsafe { *((obj as *mut Word).add(i)) = v };
+        if obj.wrapping_sub(self.nursery_lo) >= self.nursery_len
+            && v.wrapping_sub(self.nursery_lo) < self.nursery_len
+        {
+            self.remember(obj);
+        }
+    }
+
+    /// Atomically writes pointer field `i` of `obj` with Release ordering and runs the write barrier.
+    #[inline(always)]
+    pub fn heap_write_release(&mut self, obj: Word, i: usize, v: Word) {
+        let obj = heap::untag(obj);
+        // SAFETY: callers pass live 8-byte aligned heap objects and a valid field index.
+        unsafe {
+            let slot = &*((obj as *const std::sync::atomic::AtomicU64).add(i));
+            slot.store(v, std::sync::atomic::Ordering::Release);
+        }
         if obj.wrapping_sub(self.nursery_lo) >= self.nursery_len
             && v.wrapping_sub(self.nursery_lo) < self.nursery_len
         {
@@ -407,6 +533,16 @@ impl Machine {
     pub fn heap_get(&self, p: Word, i: usize) -> Word {
         // SAFETY: callers pass addresses of objects in the current heap space.
         unsafe { *((heap::untag(p) as *const Word).add(i)) }
+    }
+
+    /// Atomically reads word `i` of the object at `p` with Acquire ordering.
+    #[inline(always)]
+    pub fn heap_get_acquire(&self, p: Word, i: usize) -> Word {
+        // SAFETY: callers pass live 8-byte aligned heap objects and a valid field index.
+        unsafe {
+            let slot = &*((heap::untag(p) as *const std::sync::atomic::AtomicU64).add(i));
+            slot.load(std::sync::atomic::Ordering::Acquire)
+        }
     }
 
     /// Reads a stack word at an address.
@@ -527,6 +663,9 @@ impl Machine {
         if words <= heap::LARGE_WORDS {
             return self.alloc(words);
         }
+        if smp::is_active() {
+            return smp::alloc_large(self, words, may_hold_young);
+        }
         let p = self.heap.alloc_large(words, 0);
         if may_hold_young {
             self.remember(p);
@@ -553,6 +692,9 @@ impl Machine {
     /// (zeroed), reporting itself pinned or not (`pinned`); a collection is due when many such
     /// bytes were allocated since the last.
     pub fn alloc_pinned_bytes(&mut self, n: usize, align: usize, pinned: bool) -> Word {
+        if smp::is_active() {
+            return smp::alloc_pinned_bytes(self, n, align, pinned);
+        }
         let budget = (self.heap.old_target * 8).max(64 << 20);
         if self.heap.pinned_since_gc > budget {
             self.collect(0);
@@ -569,6 +711,10 @@ impl Machine {
 
     /// Collects the heap, with every root the machine holds.
     pub fn collect(&mut self, need: usize) {
+        if smp::is_active() {
+            smp::collect(self, need);
+            return;
+        }
         if !self.selectors_loaded {
             self.selectors_loaded = true;
             let (raw, count) = self.selectors_raw;

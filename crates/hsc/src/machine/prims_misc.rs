@@ -124,12 +124,16 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         // StablePtr# has AddrRep (identical layout to Addr# so castStablePtrToPtr and
         // read/writeStablePtrOffAddr# work without conversion). Slot 0 is reserved for NULL.
         "makeStablePtr#" => {
-            if m.stable.is_empty() {
-                m.stable.push(0);
-            }
             let v = m.args[0];
-            m.stable.push(v);
-            let idx = (m.stable.len() - 1) as Word;
+            let idx = if super::smp::is_active() {
+                super::smp::make_stable_ptr(v) as Word
+            } else {
+                if m.stable.is_empty() {
+                    m.stable.push(0);
+                }
+                m.stable.push(v);
+                (m.stable.len() - 1) as Word
+            };
             let a = m.alloc(3);
             m.heap_set(a, heap::header(kind::ADDR, 2, 0));
             m.heap_set(a + 8, 0);
@@ -139,7 +143,13 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         "deRefStablePtr#" => {
             let p = force_arg(m, 0)?;
             let idx = stable_ptr_index(m, p);
-            let v = if idx == 0 { 0 } else { m.stable.get(idx).copied().unwrap_or(0) };
+            let v = if idx == 0 {
+                0
+            } else if super::smp::is_active() {
+                super::smp::deref_stable_ptr(idx)
+            } else {
+                m.stable.get(idx).copied().unwrap_or(0)
+            };
             if v == 0 {
                 m.exc = m.error_value("deRefStablePtr: freed");
                 return Some(0);
@@ -162,10 +172,15 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         // Weak pointers are never collected here, so a finalizer runs only when the program
         // finalizes the pointer (`finalizeWeak#`, as `finalizeForeignPtr` does). A weak object is
         // REF-shaped: its value and its Haskell finalizer (0 for none), the index of its state
-        // (`Machine::weaks`) in the header.
+        // (`Machine::weaks` or `smp::SharedMeta::weaks`) in the header.
         "mkWeakNoFinalizer#" | "mkWeak#" => {
-            let id = m.weaks.len() as u32;
-            m.weaks.push(Default::default());
+            let id = if super::smp::is_active() {
+                super::smp::alloc_weak()
+            } else {
+                let id = m.weaks.len() as u32;
+                m.weaks.push(Default::default());
+                id
+            };
             let w = m.alloc(3);
             let (v, fin) = (m.args[1], if name == "mkWeak#" { m.args[2] } else { 0 });
             m.heap_set(w, heap::header(kind::REF, 2, id));
@@ -176,7 +191,12 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         "deRefWeak#" => {
             let Some(_) = force_arg(m, 0) else { return Some(0) };
             let w = m.args[0];
-            if weak_state(m, w).is_some_and(|s| s.dead) {
+            let dead = if super::smp::is_active() {
+                super::smp::is_weak_dead(m, w)
+            } else {
+                weak_state(m, w).is_some_and(|s| s.dead)
+            };
+            if dead {
                 let u = unit(m);
                 let t = int_value(m, 0);
                 return Some(con_value(m, "Builtin.(,,)", 3, &[0, t, u]));
@@ -199,12 +219,16 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
                 has_env,
                 super::prims_ffi::raw(eb, eo) as u64,
             );
-            let added = match weak_index(m, w) {
-                Some(i) if !m.weaks[i].dead => {
-                    m.weaks[i].c_finalizers.push(entry);
-                    1
+            let added = if super::smp::is_active() {
+                super::smp::add_weak_c_finalizer(m, w, entry)
+            } else {
+                match weak_index(m, w) {
+                    Some(i) if !m.weaks[i].dead => {
+                        m.weaks[i].c_finalizers.push(entry);
+                        1
+                    }
+                    _ => 0,
                 }
-                _ => 0,
             };
             let n = int_value(m, added);
             state_pair_rooted(m, n)
@@ -212,7 +236,11 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         "finalizeWeak#" => {
             let _ = force_arg(m, 0)?;
             let w = m.args[0];
-            let fins = weak_index(m, w).and_then(|i| m.weaks[i].finalize());
+            let fins = if super::smp::is_active() {
+                super::smp::finalize_weak(m, w)
+            } else {
+                weak_index(m, w).and_then(|i| m.weaks[i].finalize())
+            };
             let alive = fins.is_some();
             crate::ccall::run_c_finalizers(fins.unwrap_or_default());
             let fin = m.heap_get(w, 2);

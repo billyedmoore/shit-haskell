@@ -4039,7 +4039,24 @@ fn numeric_params_iter<'a>(
 }
 
 /// As `write_native`, with the C sources of the program's packages compiled and linked in.
-pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &[(PathBuf, Vec<String>)], numeric: &crate::native::stg::NumericParams) -> Result<(), String> {
+pub fn write_native_with(
+    out: &str,
+    binds: &[crate::core::TopBind],
+    c_sources: &[(PathBuf, Vec<String>)],
+    numeric: &crate::native::stg::NumericParams,
+) -> Result<(), String> {
+    write_native_with_rts(out, binds, c_sources, numeric, false, None)
+}
+
+/// As `write_native_with`, with `-threaded` and `-with-rtsopts=...` baked into the executable.
+pub fn write_native_with_rts(
+    out: &str,
+    binds: &[crate::core::TopBind],
+    c_sources: &[(PathBuf, Vec<String>)],
+    numeric: &crate::native::stg::NumericParams,
+    threaded: bool,
+    with_rtsopts: Option<&str>,
+) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let runtime = exe.parent().map(|d| d.join("libhsc.a")).unwrap_or_default();
     if !runtime.is_file() {
@@ -4152,6 +4169,39 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
             let t_c = std::time::Instant::now();
             let c_objs = compile_c_sources(c_sources, &dir)?;
             timing::add("link: C sources", t_c);
+            let rts_cfg_obj: Option<String> = if threaded || with_rtsopts.is_some() {
+                let cfg_asm = dir.join("rts_cfg.s");
+                let cfg_obj = dir.join("rts_cfg.o");
+                let mut asm = String::from(
+                    ".section .rodata.hsc_rts_threaded,\"a\",@progbits\n\
+                     .globl hsc_rts_threaded\n\
+                     hsc_rts_threaded:\n",
+                );
+                asm.push_str(if threaded { "  .byte 1\n" } else { "  .byte 0\n" });
+                asm.push_str(
+                    ".section .rodata.hsc_rts_default_opts,\"a\",@progbits\n\
+                     .globl hsc_rts_default_opts\n\
+                     hsc_rts_default_opts:\n",
+                );
+                for b in with_rtsopts.unwrap_or("").as_bytes() {
+                    if *b != 0 {
+                        asm.push_str(&format!("  .byte {b}\n"));
+                    }
+                }
+                asm.push_str("  .byte 0\n");
+                asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+                std::fs::write(&cfg_asm, &asm).map_err(|e| e.to_string())?;
+                let cfg_asm_str = cfg_asm.display().to_string();
+                let cfg_obj_str = cfg_obj.display().to_string();
+                match std::process::Command::new("as").args(["-o", &cfg_obj_str, &cfg_asm_str]).status() {
+                    Ok(st) if st.success() => {}
+                    Ok(_) => return Err(format!("as -o {cfg_obj_str} {cfg_asm_str} failed")),
+                    Err(_) => run(&["-c", &cfg_asm_str, "-o", &cfg_obj_str])?,
+                }
+                Some(cfg_obj_str)
+            } else {
+                None
+            };
             let c_objs: Vec<String> = c_objs.iter().map(|p| p.display().to_string()).collect();
             let obj_strs: Vec<String> = objs.iter().map(|p| p.display().to_string()).collect();
             let runtime_link = cached_rts_archive(&runtime, debug).unwrap_or_else(|| runtime.clone());
@@ -4186,6 +4236,9 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
                 for s in &obj_strs {
                     args.push(s.as_str());
                 }
+            }
+            if let Some(ref cfg_obj) = rts_cfg_obj {
+                args.push(cfg_obj.as_str());
             }
             let mut deferred_libs: Vec<&str> = Vec::new();
             for item in &c_objs {
@@ -4292,7 +4345,7 @@ pub fn write_native_with(out: &str, binds: &[crate::core::TopBind], c_sources: &
     result
 }
 
-/// Pre-links the 23 runtime entry points out of `libhsc.a` with GNU `ld -r --gc-sections -S`
+/// Pre-links the runtime entry points out of `libhsc.a` with GNU `ld -r --gc-sections -S`
 /// and wraps the resulting stripped object in a single-member cached archive (`librts-<key>.a`).
 /// This drops the compiler frontend/optimizer/codegen (~150 MB of sections + DWARF) once per
 /// compiler build so every subsequent native link reads ~12 MB instead of ~161 MB.
@@ -4306,6 +4359,11 @@ fn cached_rts_archive(runtime: &Path, debug: bool) -> Option<PathBuf> {
     const RTS_EXPORT_SYMS: &[&str] = &[
         "hsc_fexport_call",
         "hsc_preempt",
+        "hsc_smp_active",
+        "hsc_bh_waiters",
+        "hsc_blackhole_wake",
+        "hsc_rts_threaded",
+        "hsc_rts_default_opts",
         "hsc_blackhole",
         "hsc_mask_restore",
         "hsc_take_mvar",
@@ -4330,7 +4388,7 @@ fn cached_rts_archive(runtime: &Path, debug: bool) -> Option<PathBuf> {
     ];
     let md = std::fs::metadata(runtime).ok()?;
     let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    let key = md5_hex(format!("rts-v1:{}:{}:{}", runtime.display(), md.len(), mtime).as_bytes());
+    let key = md5_hex(format!("rts-v3:{}:{}:{}", runtime.display(), md.len(), mtime).as_bytes());
     let cache_dir = crate::cache::sub_dir("rts")?;
     let archive_path = cache_dir.join(format!("librts-{key}.a"));
     if archive_path.is_file() {

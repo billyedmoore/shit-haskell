@@ -67,6 +67,10 @@ pub struct Opts {
     pub link_opts: Vec<String>,
     /// `-package-env`: a file, or `-` for none (None: look for one, as GHC does).
     pub package_env: Option<String>,
+    /// `-threaded`: link with the threaded SMP runtime (`rts_isThreaded == 1`).
+    pub threaded: bool,
+    /// `-with-rtsopts=...`: default RTS options baked into the native executable.
+    pub with_rtsopts: Option<String>,
 }
 
 /// Flags whose value is the next argument.
@@ -204,6 +208,19 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
                 o.main_is = Some((module.into(), name.into()));
             }
             "-shared" => o.shared = true,
+            "-threaded" => o.threaded = true,
+            "-with-rtsopts" => {
+                let opt = value(&mut i)?;
+                match &mut o.with_rtsopts {
+                    Some(existing) => {
+                        if !existing.is_empty() && !opt.is_empty() {
+                            existing.push(' ');
+                        }
+                        existing.push_str(&opt);
+                    }
+                    None => o.with_rtsopts = Some(opt),
+                }
+            }
             "-dynamic-too" => o.dynamic_too = true,
             "-o" => o.output = Some(value(&mut i)?),
             "-odir" => o.odir = Some(PathBuf::from(value(&mut i)?)),
@@ -282,6 +299,18 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
             _ if a.starts_with("-optc") => o.c_opts.push(drop_eq(&a[5..]).to_string()),
             _ if a.starts_with("-optl") => o.link_opts.push(drop_eq(&a[5..]).to_string()),
             _ if a.starts_with("-l") || a.starts_with("-L") => o.link_opts.push(a.to_string()),
+            _ if a.starts_with("-with-rtsopts=") => {
+                let opt = &a["-with-rtsopts=".len()..];
+                match &mut o.with_rtsopts {
+                    Some(existing) => {
+                        if !existing.is_empty() && !opt.is_empty() {
+                            existing.push(' ');
+                        }
+                        existing.push_str(opt);
+                    }
+                    None => o.with_rtsopts = Some(opt.to_string()),
+                }
+            }
             _ if a.starts_with("-package-env=") => o.package_env = Some(a["-package-env=".len()..].to_string()),
             _ if a.starts_with("-package-db=") => o.package_dbs.push(absolute(&a["-package-db=".len()..])),
             // Warnings, optimisation, code generation and debugging flags change nothing here.
@@ -361,8 +390,8 @@ pub fn info(what: &str) -> String {
                 ("Use inplace MinGW toolchain", "NO".into()),
                 ("target RTS linker only supports shared libraries", "NO".into()),
                 ("Use interpreter", "NO".into()),
-                ("Support SMP", "NO".into()),
-                ("RTS ways", "v".into()),
+                ("Support SMP", "YES".into()),
+                ("RTS ways", "v thr".into()),
                 ("Tables next to code", "YES".into()),
                 ("Leading underscore", "NO".into()),
                 ("Use LibFFI", "NO".into()),
@@ -1120,10 +1149,12 @@ fn build_program(
     };
     // HSC_DEBUG builds keep symbols: a different executable.
     let mut key = format!(
-        "hsc {VERSION}\ncompat {GHC_COMPAT_VERSION}\nnative {}\nopt {}\ndebug {}\n",
+        "hsc {VERSION}\ncompat {GHC_COMPAT_VERSION}\nnative {}\nopt {}\ndebug {}\nthreaded {}\nrtsopts {}\n",
         o.native,
         o.opt_level,
-        std::env::var_os("HSC_DEBUG").is_some()
+        std::env::var_os("HSC_DEBUG").is_some(),
+        o.threaded,
+        o.with_rtsopts.as_deref().unwrap_or("")
     );
     for f in &o.flags {
         key.push_str(&format!("flag {f}\n"));
@@ -1188,7 +1219,14 @@ fn build_program(
     let out = exe.display().to_string();
     let c_sources = d.program_c_code(&binds, &o.link_opts)?;
     let written = if o.native {
-        driver::write_native_with(&out, &binds, &c_sources, &driver::numeric_params_for(&d.checker.env, &binds))
+        driver::write_native_with_rts(
+            &out,
+            &binds,
+            &c_sources,
+            &driver::numeric_params_for(&d.checker.env, &binds),
+            o.threaded,
+            o.with_rtsopts.as_deref(),
+        )
     } else {
         // The interpreter loads the C sources as a shared library named in the program.
         let mut binds = binds;

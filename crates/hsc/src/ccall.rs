@@ -249,6 +249,7 @@ pub fn is_rts_override_sym(sym: &str) -> bool {
             | "ghc_unique_inc"
             | "n_capabilities"
             | "enabled_capabilities"
+            | "setNumCapabilities"
             | "rts_IOManagerIsWin32Native"
             | "nocldstop"
             | "genSym"
@@ -519,15 +520,43 @@ pub fn lookup(sym: &str) -> Option<*mut c_void> {
         .or_else(|| rts_fallback(sym))
 }
 
+static N_CAPABILITIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+static ENABLED_CAPABILITIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn store_c_u32_global(name: &std::ffi::CStr, val: u32) {
+    // SAFETY: `dlsym` resolves the optional `hsc-rts-shim.c` `uint32_t` global if linked.
+    let p = unsafe { dlsym(RTLD_DEFAULT, name.as_ptr()) };
+    if !p.is_null() {
+        // SAFETY: `n_capabilities` / `enabled_capabilities` are 4-byte aligned `uint32_t` globals.
+        unsafe { (*(p as *const std::sync::atomic::AtomicU32)).store(val, std::sync::atomic::Ordering::Release) };
+    }
+}
+
+/// Updates GHC RTS capability count globals (`n_capabilities` and `enabled_capabilities`).
+pub fn set_num_capabilities_globals(n: u32) {
+    let n = n.max(1);
+    N_CAPABILITIES.store(n, std::sync::atomic::Ordering::Release);
+    ENABLED_CAPABILITIES.store(n, std::sync::atomic::Ordering::Release);
+    store_c_u32_global(c"n_capabilities", n);
+    store_c_u32_global(c"enabled_capabilities", n);
+}
+
+/// Updates `enabled_capabilities` (and raises `n_capabilities` if needed).
+pub fn set_enabled_capabilities_global(n: u32) {
+    let n = n.max(1);
+    let prev = N_CAPABILITIES.fetch_max(n, std::sync::atomic::Ordering::AcqRel);
+    ENABLED_CAPABILITIES.store(n, std::sync::atomic::Ordering::Release);
+    store_c_u32_global(c"n_capabilities", prev.max(n));
+    store_c_u32_global(c"enabled_capabilities", n);
+}
+
 /// GHC RTS global variables (`rts/Globals.h`, `rts/Threads.h`) and helpers that Haskell code
 /// imports via `&sym` or `ccall` when no linked C object exports them via `dlsym`.
 fn rts_fallback(sym: &str) -> Option<*mut c_void> {
-    use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 
     static GHC_UNIQUE_COUNTER64: AtomicU64 = AtomicU64::new(0);
     static GHC_UNIQUE_INC: AtomicI64 = AtomicI64::new(1);
-    static N_CAPABILITIES: AtomicU32 = AtomicU32::new(1);
-    static ENABLED_CAPABILITIES: AtomicU32 = AtomicU32::new(1);
     static RTS_IOMANAGER_IS_WIN32_NATIVE: AtomicI32 = AtomicI32::new(0);
     static NOCLDSTOP: AtomicI64 = AtomicI64::new(0);
 
@@ -539,8 +568,8 @@ fn rts_fallback(sym: &str) -> Option<*mut c_void> {
     match sym {
         "ghc_unique_counter64" => Some((&GHC_UNIQUE_COUNTER64 as *const AtomicU64) as *mut c_void),
         "ghc_unique_inc" => Some((&GHC_UNIQUE_INC as *const AtomicI64) as *mut c_void),
-        "n_capabilities" => Some((&N_CAPABILITIES as *const AtomicU32) as *mut c_void),
-        "enabled_capabilities" => Some((&ENABLED_CAPABILITIES as *const AtomicU32) as *mut c_void),
+        "n_capabilities" => Some((&N_CAPABILITIES as *const std::sync::atomic::AtomicU32) as *mut c_void),
+        "enabled_capabilities" => Some((&ENABLED_CAPABILITIES as *const std::sync::atomic::AtomicU32) as *mut c_void),
         "rts_IOManagerIsWin32Native" => Some((&RTS_IOMANAGER_IS_WIN32_NATIVE as *const AtomicI32) as *mut c_void),
         "nocldstop" => Some((&NOCLDSTOP as *const AtomicI64) as *mut c_void),
         "genSym" => Some(hsc_gen_sym as *mut c_void),
@@ -700,6 +729,11 @@ fn make_argv(args: Vec<Vec<u8>>) -> ProgArgv {
 /// Sets the program's arguments (its name first), for a program the interpreter runs.
 pub fn set_program_args(args: Vec<String>) {
     *PROG_ARGV.lock().unwrap() = Some(make_argv(args.into_iter().map(String::into_bytes).collect()));
+}
+
+/// Sets the program's raw byte arguments (its name first), used after stripping `+RTS ... -RTS`.
+pub fn set_program_args_raw(args: Vec<Vec<u8>>) {
+    *PROG_ARGV.lock().unwrap() = Some(make_argv(args));
 }
 
 /// `getProgArgv(int *argc, char ***argv)`: the process's arguments unless they were set.

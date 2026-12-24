@@ -547,10 +547,33 @@ impl Region {
     pub fn touched_blocks(&self) -> usize {
         self.top as usize
     }
+
+    /// An empty placeholder region (zero address space mapped) for SMP worker `Machine`s that
+    /// share Cap 0's `Heap`.
+    pub fn empty() -> Region {
+        let flags = Arc::new(Vec::new());
+        let flags_ptr = FlagsPtr(flags.as_ptr());
+        Region {
+            base: 0,
+            bytes: 0,
+            flags,
+            flags_ptr,
+            used: Vec::new(),
+            pin: Vec::new(),
+            free: std::collections::BTreeMap::new(),
+            free_blocks: 0,
+            top: 0,
+            chunks: 0,
+            map: (0, 0),
+        }
+    }
 }
 
 impl Drop for Region {
     fn drop(&mut self) {
+        if self.map.1 == 0 {
+            return;
+        }
         #[cfg(unix)]
         // SAFETY: the mapping made in `new`, which nothing refers to any more.
         unsafe {
@@ -645,6 +668,39 @@ impl Heap {
             large_blocks: 0,
             old_target: words,
             min_old: words,
+            collections: 0,
+            pinned_blocks: Vec::new(),
+            pinned_cur: [(0, 0); 2],
+            pinned_since_gc: 0,
+            last_live: 0,
+            generational: true,
+            nursery: 0,
+            young_words: 0,
+            minor_collections: 0,
+            nursery_words: 0,
+            surv_cur: 0,
+            surv_used: 0,
+            last_minor_work: 0,
+            direct_left: 0,
+            nursery_max: 0,
+            rem_promoted_since_major: 0,
+            nepotism_threshold: 1 << 18,
+            nepotism_major: false,
+        }
+    }
+
+    /// A placeholder heap with no mapped region, used by SMP worker capabilities whose
+    /// allocations come from Cap 0's shared heap.
+    pub fn empty() -> Heap {
+        Heap {
+            region: Region::empty(),
+            old: Vec::new(),
+            old_free: 0,
+            old_lim: 0,
+            large: Vec::new(),
+            large_blocks: 0,
+            old_target: 0,
+            min_old: 0,
             collections: 0,
             pinned_blocks: Vec::new(),
             pinned_cur: [(0, 0); 2],

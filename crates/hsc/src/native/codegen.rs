@@ -20281,11 +20281,24 @@ hsc_eval:
 hsc_enter_thunk:
     testb $0x40, 3(%r14)
     jnz .Lthunk_once
+    cmpb $0, hsc_smp_active(%rip)
+    jne .Lthunk_smp
     cmpl $0, 4(%r14)
     jne .Leval_loop
     movq 8(%r14), %rdx
     movl 192(%rbx), %eax
     movl %eax, 4(%r14)
+    subq $16, %rbp
+    leaq hsc_upd_ret(%rip), %rcx
+    movq %rcx, (%rbp)
+    movq %r14, 8(%rbp)
+    jmp *%rdx
+.Lthunk_smp:
+    xorl %eax, %eax
+    movl 192(%rbx), %ecx
+    lock cmpxchgl %ecx, 4(%r14)
+    jne .Leval_loop
+    movq 8(%r14), %rdx
     subq $16, %rbp
     leaq hsc_upd_ret(%rip), %rcx
     movq %rcx, (%rbp)
@@ -20317,18 +20330,30 @@ hsc_enter_thunk:
 hsc_upd_ret:
     movq 8(%rbp), %rcx
     movq 16(%rbp), %rdx
-    movb $9, (%rcx)
     movq %r14, 8(%rcx)
+    movb $9, (%rcx)
     movq %rcx, %rax
     subq 200(%rbx), %rax
     cmpq 208(%rbx), %rax
     jae .Lupd_old
+    cmpq $0, hsc_bh_waiters(%rip)
+    jne .Lupd_bh_wake
     addq $16, %rbp
     jmp *%rdx
 .Lupd_old:
     movq %rcx, %rax
     movq %r14, %rcx
     call hsc_wb_slow
+    cmpq $0, hsc_bh_waiters(%rip)
+    jne .Lupd_bh_wake
+    addq $16, %rbp
+    jmp *(%rbp)
+.Lupd_bh_wake:
+    movq 8(%rbp), %rdi
+    movq %rsp, %r15
+    andq $-16, %rsp
+    call hsc_blackhole_wake
+    movq %r15, %rsp
     addq $16, %rbp
     jmp *(%rbp)
 

@@ -33,8 +33,8 @@ use crate::sched::{IntMap, Tid, PREEMPT};
 // `Machine`); the heap inside it is never touched from assembly.
 #[allow(improper_ctypes)]
 extern "C" {
-    fn hsc_enter(m: *mut Machine, closure: Word) -> i32;
-    fn hsc_stop_ret();
+    pub(super) fn hsc_enter(m: *mut Machine, closure: Word) -> i32;
+    pub(super) fn hsc_stop_ret();
     fn hsc_mask_ret();
 }
 
@@ -71,8 +71,8 @@ std::arch::global_asm!(
 );
 
 extern "C" {
-    fn hsc_coro_swap(save: *mut usize, to: usize);
-    fn hsc_coro_start();
+    pub(super) fn hsc_coro_swap(save: *mut usize, to: usize);
+    pub(super) fn hsc_coro_start();
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(addr: *mut u8, len: usize) -> i32;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
@@ -118,9 +118,9 @@ impl Drop for CStack {
 const INLINE_WAITS: usize = 1024;
 
 const WAIT_NONE: u8 = 0;
-const WAIT_TAKER: u8 = 1;
-const WAIT_READER: u8 = 2;
-const WAIT_PUTTER: u8 = 3;
+pub(super) const WAIT_TAKER: u8 = 1;
+pub(super) const WAIT_READER: u8 = 2;
+pub(super) const WAIT_PUTTER: u8 = 3;
 
 /// Compact 16-byte front waiter slot for low `MVar` keys (`tid == 0` means empty).
 #[derive(Clone, Copy)]
@@ -137,33 +137,35 @@ impl FastWaiter {
 
 /// Overflow waiter entry for multi-waiter queues or high `MVar` keys.
 #[derive(Clone, Copy)]
-struct Waiter {
-    tid: Tid,
-    kind: u8,
-    value: Word,
+pub(super) struct Waiter {
+    pub(super) tid: Tid,
+    pub(super) kind: u8,
+    pub(super) value: Word,
 }
 
 /// What a blocked thread waits for.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Why {
+pub(super) enum Why {
     MVar(u64),
     MVarRead(u64),
     Stm,
     Delay,
     Throw(Tid),
     Foreign,
+    Blackhole,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum State {
+pub(super) enum State {
     Ready,
     Blocked(Why),
 }
 
-enum Interrupt {
+pub(super) enum Interrupt {
     Exception(Word),
     BlockedOnMVar,
     BlockedOnSTM,
+    NonTermination,
 }
 
 /// Unified thread + coroutine record (boxed for stable `sp` address across `hsc_coro_swap`).
@@ -209,6 +211,19 @@ impl ThreadCoro {
 }
 
 static TICKER: Once = Once::new();
+
+pub(super) fn ensure_ticker() {
+    TICKER.call_once(|| {
+        let slice = Duration::from_millis(SLICE_MS);
+        let builder = std::thread::Builder::new().name("hsc-ticker".into());
+        let _ = crate::signals::with_all_blocked(|| {
+            builder.spawn(move || loop {
+                std::thread::sleep(slice);
+                PREEMPT.store(true, Ordering::Relaxed);
+            })
+        });
+    });
+}
 
 /// Unified coroutine + thread scheduler for the native runtime.
 /// Starts with zero heap allocations for single-threaded programs.
@@ -288,17 +303,22 @@ impl Conc {
     }
 
     #[inline(always)]
-    fn multi(&self) -> bool {
+    pub(super) fn multi(&self) -> bool {
         self.live_threads > 1
     }
 
     #[inline(always)]
-    fn mask(&self) -> u8 {
+    pub(super) fn mask(&self) -> u8 {
         if self.threads.is_empty() {
             self.main_mask
         } else {
             self.thread_ref(self.cur).map_or(0, |t| t.mask)
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn next_key(&self) -> u64 {
+        self.next_key
     }
 
     #[inline(always)]
@@ -369,6 +389,31 @@ impl Conc {
         self.live_threads += 1;
         self.push_ready(id);
         id
+    }
+
+    /// Resets single-core scheduler state in a forked child process transitioning out of SMP mode.
+    pub(super) fn reset_for_fork_child(&mut self, cur: Tid, mask: u8, next_key: u64) {
+        self.cur = cur;
+        self.next_id = cur.saturating_add(1).max(2);
+        self.live_threads = 1;
+        self.main_mask = mask;
+        self.next_ready = 0;
+        self.runq.clear();
+        self.threads.clear();
+        if cur != 1 {
+            let idx = cur as usize;
+            self.threads.resize_with(idx + 1, || None);
+            self.threads[idx] = Some(Box::new(ThreadCoro::new(0, None, mask)));
+        }
+        self.dead.clear();
+        self.next_key = next_key.max(1);
+        self.inline_waits.clear();
+        self.extra_waits.clear();
+        self.sleepers.clear();
+        self.stm_waiters.clear();
+        self.in_foreign = 0;
+        self.returned = None;
+        self.signal_wake = false;
     }
 
     fn only_current(&mut self) {
@@ -632,6 +677,7 @@ impl Conc {
                     th.pending.retain(|(_, from)| *from != Some(t));
                 }
             }
+            Why::Blackhole => {}
         }
         if let Some(th) = self.thread_mut(t) {
             th.state = State::Ready;
@@ -693,10 +739,10 @@ impl Conc {
             t.handoff = 0;
             t.has_handoff = false;
             t.has_interrupt_state = !t.pending.is_empty();
-            return Some(if why == Why::Stm {
-                Interrupt::BlockedOnSTM
-            } else {
-                Interrupt::BlockedOnMVar
+            return Some(match why {
+                Why::Stm => Interrupt::BlockedOnSTM,
+                Why::Blackhole => Interrupt::NonTermination,
+                _ => Interrupt::BlockedOnMVar,
             });
         }
         let forced = std::mem::take(&mut t.interrupted);
@@ -736,6 +782,7 @@ impl Conc {
             Some(State::Blocked(Why::Delay)) => 5,
             Some(State::Blocked(Why::Throw(_))) => 12,
             Some(State::Blocked(Why::Foreign)) => 10,
+            Some(State::Blocked(Why::Blackhole)) => 2,
         }
     }
 
@@ -1000,14 +1047,14 @@ extern "C" fn coro_main(arg: usize) {
 }
 
 /// A job for a worker: a function of two words, and where to say it is done.
-struct Job {
-    run: unsafe fn(usize, usize),
-    a: usize,
-    b: usize,
-    tid: Tid,
-    errno: *mut i32,
-    interruptible: bool,
-    returned: Arc<(Mutex<Vec<Tid>>, Condvar)>,
+pub(super) struct Job {
+    pub(super) run: unsafe fn(usize, usize),
+    pub(super) a: usize,
+    pub(super) b: usize,
+    pub(super) tid: Tid,
+    pub(super) errno: *mut i32,
+    pub(super) interruptible: bool,
+    pub(super) returned: Arc<(Mutex<Vec<Tid>>, Condvar)>,
 }
 
 // SAFETY: the words point into the stack of a coroutine blocked until the job is done.
@@ -1015,9 +1062,9 @@ unsafe impl Send for Job {}
 
 /// An idle worker OS thread for safe foreign calls.
 #[derive(Clone)]
-struct Worker {
-    jobs: std::sync::mpsc::Sender<Job>,
-    os_thread: u64,
+pub(super) struct Worker {
+    pub(super) jobs: std::sync::mpsc::Sender<Job>,
+    pub(super) os_thread: u64,
 }
 
 static WORKERS: Mutex<Vec<Worker>> = Mutex::new(Vec::new());
@@ -1028,6 +1075,20 @@ fn worker() -> Option<Worker> {
         return Some(w);
     }
     new_worker()
+}
+
+pub(super) fn take_worker() -> Option<Worker> {
+    worker()
+}
+
+pub(super) fn kill_foreign_os_thread(os_thread: u64) {
+    // SAFETY: the OS thread exists while its Haskell thread is in the foreign call.
+    unsafe { pthread_kill(os_thread, crate::signals::SIGPIPE) };
+}
+
+pub(super) fn set_errno(errno: i32) {
+    // SAFETY: `__errno_location` returns the calling thread's errno slot.
+    unsafe { *__errno_location() = errno };
 }
 
 fn new_worker() -> Option<Worker> {
@@ -1060,6 +1121,9 @@ fn new_worker() -> Option<Worker> {
                 let (list, cv) = &*job.returned;
                 list.lock().unwrap_or_else(|e| e.into_inner()).push(job.tid);
                 cv.notify_all();
+                if super::smp::is_active() {
+                    super::smp::notify_foreign_done();
+                }
                 WORKERS.lock().unwrap_or_else(|e| e.into_inner()).push(back.clone());
             }
         })
@@ -1071,8 +1135,25 @@ fn new_worker() -> Option<Worker> {
 
 /// In the child of a `fork`: only the running thread exists, and no worker OS thread.
 pub fn after_fork(m: &mut Machine) {
+    super::smp::after_fork(m);
     m.conc.only_current();
+    clear_workers_after_fork();
+}
+
+/// Clears the foreign-call OS worker pool in a forked child process.
+pub fn clear_workers_after_fork() {
     WORKERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Holds the `WORKERS` pool lock across `fork()` so no foreign worker thread holds it in the child,
+/// and clears stale worker handles if `f()` returns `0` (child process).
+pub(super) fn lock_workers_for_fork(f: impl FnOnce() -> i32) -> i32 {
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = f();
+    if pid == 0 {
+        workers.clear();
+    }
+    pid
 }
 
 /// Runs the call in `*a` (an `Option<F>`) and leaves its result in `*b` (an `Option<R>`).
@@ -1082,35 +1163,37 @@ unsafe fn run_call<F: FnOnce() -> R, R>(a: usize, b: usize) {
 }
 
 /// Words of the Haskell stack of a forked thread (reserved; the kernel commits it on use).
-const FORK_STACK_WORDS: usize = 1 << 26;
+pub(super) const FORK_STACK_WORDS: usize = 1 << 26;
 /// The C stack of a forked thread: nested evaluations of the runtime use it.
-const FORK_C_STACK: usize = 512 << 20;
+pub(super) const FORK_C_STACK: usize = 512 << 20;
 /// The time slice of the native threads, in milliseconds.
 pub const SLICE_MS: u64 = 20;
 
 /// The registers of a thread that waits for its turn.
-struct Ctx {
-    sp: Word,
-    top: Word,
-    r1: Word,
-    nargs: Word,
-    code: Word,
-    args: [Word; ARG_SLOTS],
-    args_len: usize,
-    exc: Word,
-    saved_args: Vec<[Word; ARG_SLOTS]>,
-    prim_failed: bool,
-    stm_log: Vec<(Word, Word)>,
-    stm_depth: u32,
-    stm_retry: bool,
+pub(super) struct Ctx {
+    pub(super) sp: Word,
+    pub(super) top: Word,
+    pub(super) r1: Word,
+    pub(super) nargs: Word,
+    pub(super) code: Word,
+    pub(super) args: [Word; ARG_SLOTS],
+    pub(super) args_len: usize,
+    pub(super) exc: Word,
+    pub(super) saved_args: Vec<[Word; ARG_SLOTS]>,
+    pub(super) prim_failed: bool,
+    pub(super) stm_log: Vec<(Word, Word)>,
+    pub(super) stm_reads: Vec<(Word, Word)>,
+    pub(super) stm_depth: u32,
+    pub(super) stm_retry: bool,
+    pub(super) stm_abort: bool,
     /// Where the thread's generated code resumes, and the outer resume addresses of its nested
     /// runs (code that can still run, for `caf`).
-    resume: Word,
-    resume_stack: Vec<Word>,
+    pub(super) resume: Word,
+    pub(super) resume_stack: Vec<Word>,
 }
 
 impl Ctx {
-    fn empty() -> Ctx {
+    pub(super) fn empty() -> Ctx {
         Ctx {
             sp: 0,
             top: 0,
@@ -1123,15 +1206,17 @@ impl Ctx {
             saved_args: Vec::new(),
             prim_failed: false,
             stm_log: Vec::new(),
+            stm_reads: Vec::new(),
             stm_depth: 0,
             stm_retry: false,
+            stm_abort: false,
             resume: 0,
             resume_stack: Vec::new(),
         }
     }
 
     #[inline(always)]
-    fn save_into(&mut self, m: &mut Machine) {
+    pub(super) fn save_into(&mut self, m: &mut Machine) {
         // The barrier is the running thread's: other threads' stacks are walked whole.
         if m.clean_slot != 0 {
             m.disarm_clean();
@@ -1145,11 +1230,12 @@ impl Ctx {
         self.prim_failed = m.prim_failed;
         self.stm_depth = m.stm_depth;
         self.stm_retry = m.stm_retry;
+        self.stm_abort = m.stm_abort;
         self.resume = m.resume;
         if !m.resume_stack.is_empty() || !self.resume_stack.is_empty() {
             std::mem::swap(&mut self.resume_stack, &mut m.resume_stack);
         }
-        if !m.saved_args.is_empty() {
+        if !m.saved_args.is_empty() || !self.saved_args.is_empty() {
             std::mem::swap(&mut self.saved_args, &mut m.saved_args);
             self.args_len = ARG_SLOTS;
             self.args = m.args;
@@ -1171,13 +1257,23 @@ impl Ctx {
                 _ => self.args[..k].copy_from_slice(&m.args[..k]),
             }
         }
-        if !m.stm_log.is_empty() {
+        if !m.stm_log.is_empty() || !self.stm_log.is_empty() {
             std::mem::swap(&mut self.stm_log, &mut m.stm_log);
         }
+        if !m.stm_reads.is_empty() || !self.stm_reads.is_empty() {
+            std::mem::swap(&mut self.stm_reads, &mut m.stm_reads);
+        }
+        // Clear root fields left in `m` so an idle capability skipped by STW GC cannot retain
+        // stale pre-GC pointers across a later restore of a thread with smaller `args_len`.
+        m.args = [0; ARG_SLOTS];
+        m.prim_nargs = 0;
+        m.r1 = 0;
+        m.exc = 0;
+        m.resume = 0;
     }
 
     #[inline(always)]
-    fn restore_from(&mut self, m: &mut Machine, tid: Tid) {
+    pub(super) fn restore_from(&mut self, m: &mut Machine, tid: Tid) {
         m.sp = self.sp;
         m.top = self.top;
         m.r1 = self.r1;
@@ -1187,6 +1283,7 @@ impl Ctx {
         m.prim_failed = self.prim_failed;
         m.stm_depth = self.stm_depth;
         m.stm_retry = self.stm_retry;
+        m.stm_abort = self.stm_abort;
         m.resume = self.resume;
         if !self.resume_stack.is_empty() || !m.resume_stack.is_empty() {
             std::mem::swap(&mut m.resume_stack, &mut self.resume_stack);
@@ -1208,17 +1305,23 @@ impl Ctx {
             }
             _ => m.args[..k].copy_from_slice(&self.args[..k]),
         }
-        if !self.saved_args.is_empty() {
+        if k < ARG_SLOTS {
+            m.args[k..].fill(0);
+        }
+        if !self.saved_args.is_empty() || !m.saved_args.is_empty() {
             std::mem::swap(&mut m.saved_args, &mut self.saved_args);
         }
-        if !self.stm_log.is_empty() {
+        if !self.stm_log.is_empty() || !m.stm_log.is_empty() {
             std::mem::swap(&mut m.stm_log, &mut self.stm_log);
+        }
+        if !self.stm_reads.is_empty() || !m.stm_reads.is_empty() {
+            std::mem::swap(&mut m.stm_reads, &mut self.stm_reads);
         }
     }
 
     /// The heap pointers of the context, for the collector (and, with `codes`, the code
     /// addresses it can resume at: its frames' return addresses and resume addresses).
-    fn roots(&mut self, out: &mut Vec<*mut Word>, codes: Option<&mut Vec<Word>>) {
+    pub(super) fn roots(&mut self, out: &mut Vec<*mut Word>, codes: Option<&mut Vec<Word>>) {
         if let Some(c) = codes {
             c.push(self.resume);
             c.extend_from_slice(&self.resume_stack);
@@ -1240,12 +1343,19 @@ impl Ctx {
             out.push(t);
             out.push(v);
         }
+        for (t, v) in self.stm_reads.iter_mut() {
+            out.push(t);
+            out.push(v);
+        }
     }
 }
 
 /// Runs a safe foreign call: when other threads exist, on a worker OS thread while this one is
 /// blocked and the others run (errno comes back with the result).
 pub fn foreign_call<R>(m: &mut Machine, interruptible: bool, call: impl FnOnce() -> R) -> R {
+    if super::smp::is_active() {
+        return super::smp::foreign_call(m, interruptible, call);
+    }
     // C code that calls a foreign export must run on the machine's thread.
     if !m.conc.multi() || super::entry::HAS_FOREIGN_EXPORTS.load(std::sync::atomic::Ordering::Relaxed) {
         return call();
@@ -1278,7 +1388,7 @@ pub fn foreign_call<R>(m: &mut Machine, interruptible: bool, call: impl FnOnce()
 }
 
 /// `run_call` for the types of these two places.
-fn run_call_of<F: FnOnce() -> R, R>(_: &Option<F>, _: &Option<R>) -> unsafe fn(usize, usize) {
+pub(super) fn run_call_of<F: FnOnce() -> R, R>(_: &Option<F>, _: &Option<R>) -> unsafe fn(usize, usize) {
     run_call::<F, R>
 }
 
@@ -1314,6 +1424,10 @@ unsafe fn swap_coro(mp: *mut Machine, me: Tid, next: Tid) {
 /// The machine is only reached through the pointer: other threads change it meanwhile.
 #[inline(never)]
 pub fn switch(mp: *mut Machine) {
+    if super::smp::is_active() {
+        super::smp::switch(mp);
+        return;
+    }
     // SAFETY: the caller holds the baton; the machine outlives every thread.
     unsafe {
         (*mp).conc.ensure_main();
@@ -1335,6 +1449,10 @@ pub fn switch(mp: *mut Machine) {
 
 /// Signals have arrived: a thread runs their Haskell handlers (`hscRunPendingSignals`).
 pub fn start_signal_handlers(m: &mut Machine) {
+    if super::smp::is_active() {
+        super::smp::spawn_signal_handlers(m);
+        return;
+    }
     if !crate::signals::pending() {
         return;
     }
@@ -1347,7 +1465,7 @@ pub fn start_signal_handlers(m: &mut Machine) {
 
 /// The exception for what the scheduler tells this thread to raise.
 #[cold]
-fn interrupt_value(m: &mut Machine, i: Interrupt) -> Word {
+pub(super) fn interrupt_value(m: &mut Machine, i: Interrupt) -> Word {
     let library = |m: &mut Machine, name: &str, text: &str| {
         if let Some(g) = m.rts_global(name) {
             if let Some(v) = m.force(g) {
@@ -1369,12 +1487,16 @@ fn interrupt_value(m: &mut Machine, i: Interrupt) -> Word {
             "GHC.Internal.IO.Exception.blockedIndefinitelyOnSTM",
             "thread blocked indefinitely in an STM transaction",
         ),
+        Interrupt::NonTermination => m.error_value("<<loop>>"),
     }
 }
 
 /// Raises in `exc` what waits for this thread, if anything; answers whether it did.
 #[inline(always)]
 pub fn check(m: &mut Machine) -> bool {
+    if super::smp::is_active() {
+        return super::smp::check(m);
+    }
     match m.conc.interrupt() {
         Some(i) => {
             m.exc = interrupt_value(m, i);
@@ -1396,6 +1518,9 @@ pub fn safe_point(mp: *mut Machine) -> bool {
 
 #[cold]
 fn safe_point_slow(mp: *mut Machine) -> bool {
+    if super::smp::is_active() {
+        return super::smp::safe_point_slow(mp);
+    }
     // SAFETY: the caller passes the machine; no reference to it is held across `switch`.
     unsafe {
         if (*mp).stm_depth > 0 {
@@ -1415,6 +1540,9 @@ fn safe_point_slow(mp: *mut Machine) -> bool {
 /// to evaluate `r1` again, 1 with the exception in `exc`.
 #[no_mangle]
 pub extern "C" fn hsc_blackhole(mp: *mut Machine) -> i32 {
+    if super::smp::is_active() {
+        return super::smp::blackhole(mp);
+    }
     loop {
         // SAFETY: generated code passes the machine; the reference ends before `switch`.
         let (owner, me) = unsafe {
@@ -1444,18 +1572,31 @@ pub extern "C" fn hsc_blackhole(mp: *mut Machine) -> i32 {
 /// Runs `f` on the state token with a masking state, and puts the state back afterwards (an
 /// exception that waited for the thread to unmask is raised at once).
 fn with_mask(m: &mut Machine, state: u8) -> Option<Word> {
-    let old = m.conc.mask();
+    let smp = super::smp::is_active();
+    let old = if smp { super::smp::mask(m) } else { m.conc.mask() };
     let f = m.args[0];
     if old == state {
         return m.apply_nested(f, &[0]);
     }
-    m.conc.set_mask(state);
+    if smp {
+        super::smp::set_mask(m, state);
+    } else {
+        m.conc.set_mask(state);
+    }
     if state == 0 && check(m) {
-        m.conc.set_mask(old);
+        if smp {
+            super::smp::set_mask(m, old);
+        } else {
+            m.conc.set_mask(old);
+        }
         return Some(0);
     }
     let r = m.apply_nested(f, &[0]);
-    m.conc.set_mask(old);
+    if smp {
+        super::smp::set_mask(m, old);
+    } else {
+        m.conc.set_mask(old);
+    }
     if old == 0 && r.is_some() && check(m) {
         return Some(0);
     }
@@ -1472,7 +1613,11 @@ pub extern "C" fn hsc_mask_restore(mp: *mut Machine) -> i32 {
     let saved = m.stack_load(m.sp + 8) as u8;
     m.sp += 16;
     m.top = 0;
-    m.conc.set_mask(saved);
+    if super::smp::is_active() {
+        super::smp::set_mask(m, saved);
+    } else {
+        m.conc.set_mask(saved);
+    }
     (saved == 0 && check(m)) as i32
 }
 
@@ -1480,10 +1625,16 @@ pub extern "C" fn hsc_mask_restore(mp: *mut Machine) -> i32 {
 /// frame takes the catch frame's place and puts the state back when the handler returns; answers
 /// whether it did (the handler's arguments then go below it).
 pub fn mask_for_handler(m: &mut Machine, frame_at: Word) -> bool {
-    if m.conc.mask() != 0 {
+    let smp = super::smp::is_active();
+    let cur = if smp { super::smp::mask(m) } else { m.conc.mask() };
+    if cur != 0 {
         return false;
     }
-    m.conc.set_mask(2);
+    if smp {
+        super::smp::set_mask(m, 2);
+    } else {
+        m.conc.set_mask(2);
+    }
     m.stack_store(frame_at, hsc_mask_ret as usize as Word);
     m.stack_store(frame_at + 8, 0);
     true
@@ -1491,7 +1642,11 @@ pub fn mask_for_handler(m: &mut Machine, frame_at: Word) -> bool {
 
 /// The mask frame's saved state, when unwinding passes it.
 pub fn unwind_mask(m: &mut Machine, saved: Word) {
-    m.conc.set_mask(saved as u8);
+    if super::smp::is_active() {
+        super::smp::set_mask(m, saved as u8);
+    } else {
+        m.conc.set_mask(saved as u8);
+    }
 }
 
 /// Starts a Haskell thread: a coroutine that runs when the scheduler gives it the turn.
@@ -1696,7 +1851,7 @@ fn wait(mp: *mut Machine, kind_: u8, value: Word) -> Option<Word> {
 /// with an exception raised in `m.exc`.
 #[no_mangle]
 pub extern "C" fn hsc_take_mvar(mp: *mut Machine, mv: Word) -> Word {
-    if !PREEMPT.load(Ordering::Relaxed) {
+    if !PREEMPT.load(Ordering::Relaxed) && !super::smp::is_active() {
         // SAFETY: machine is owned by the running thread until `wait_key` switches.
         let m = unsafe { &mut *mp };
         if mv != 0 {
@@ -1716,7 +1871,7 @@ pub extern "C" fn hsc_take_mvar(mp: *mut Machine, mv: Word) -> Word {
 
 #[cold]
 fn hsc_take_mvar_slow(mp: *mut Machine, mv: Word) -> Word {
-    // Preemption pending or `mv` is a thunk/indirection: root `mv` in `m.args[0]`.
+    // Preemption pending, SMP active, or `mv` is a thunk/indirection: root `mv` in `m.args[0]`.
     let (saved0, prev_nargs) = unsafe {
         let m = &mut *mp;
         let s0 = m.args[0];
@@ -1733,12 +1888,16 @@ fn hsc_take_mvar_slow(mp: *mut Machine, mv: Word) -> Word {
         match force_mvar(m) {
             None => 0,
             Some(mv_now) => {
-                let v = m.heap_get(mv_now, 1);
-                let key = key_of(m, mv_now);
-                if v != 0 {
-                    take_full_mv(m, mv_now, key)
+                if super::smp::is_active() {
+                    super::smp::take_mvar_val(mp, mv_now).unwrap_or(0)
                 } else {
-                    wait_key(mp, key, WAIT_TAKER, 0).unwrap_or(0)
+                    let v = m.heap_get(mv_now, 1);
+                    let key = key_of(m, mv_now);
+                    if v != 0 {
+                        take_full_mv(m, mv_now, key)
+                    } else {
+                        wait_key(mp, key, WAIT_TAKER, 0).unwrap_or(0)
+                    }
                 }
             }
         }
@@ -1756,7 +1915,7 @@ fn hsc_take_mvar_slow(mp: *mut Machine, mv: Word) -> Word {
 /// returns 1 on success, or 0 with an exception raised in `m.exc`.
 #[no_mangle]
 pub extern "C" fn hsc_put_mvar(mp: *mut Machine, mv: Word, val: Word) -> Word {
-    if !PREEMPT.load(Ordering::Relaxed) {
+    if !PREEMPT.load(Ordering::Relaxed) && !super::smp::is_active() {
         // SAFETY: machine is owned by the running thread until `wait_key` switches.
         let m = unsafe { &mut *mp };
         if mv != 0 {
@@ -1776,7 +1935,7 @@ pub extern "C" fn hsc_put_mvar(mp: *mut Machine, mv: Word, val: Word) -> Word {
 
 #[cold]
 fn hsc_put_mvar_slow(mp: *mut Machine, mv: Word, val: Word) -> Word {
-    // Preemption pending or `mv` is a thunk/indirection: root `mv` and `val` in `m.args[0..2]`.
+    // Preemption pending, SMP active, or `mv` is a thunk/indirection: root `mv` and `val` in `m.args[0..2]`.
     let (saved0, saved1, prev_nargs) = unsafe {
         let m = &mut *mp;
         let s0 = m.args[0];
@@ -1796,12 +1955,16 @@ fn hsc_put_mvar_slow(mp: *mut Machine, mv: Word, val: Word) -> Word {
             None => false,
             Some(mv_now) => {
                 let v = m.args[1];
-                let key = key_of(m, mv_now);
-                if m.heap_get(mv_now, 1) == 0 {
-                    put_empty_mv(m, mv_now, key, v);
-                    true
+                if super::smp::is_active() {
+                    super::smp::put_mvar_ok(mp, mv_now, v)
                 } else {
-                    wait_key(mp, key, WAIT_PUTTER, v).is_some()
+                    let key = key_of(m, mv_now);
+                    if m.heap_get(mv_now, 1) == 0 {
+                        put_empty_mv(m, mv_now, key, v);
+                        true
+                    } else {
+                        wait_key(mp, key, WAIT_PUTTER, v).is_some()
+                    }
                 }
             }
         }
@@ -1823,6 +1986,9 @@ fn triple(m: &mut Machine, flag: i64, v: Word) -> Word {
 
 /// `throwTo`: raises an exception in another thread; waits for it when the target is masked.
 fn throw_to(mp: *mut Machine) -> Word {
+    if super::smp::is_active() {
+        return super::smp::throw_to(mp);
+    }
     // SAFETY: the reference ends before `switch`.
     let blocked = unsafe {
         let m = &mut *mp;
@@ -1848,6 +2014,10 @@ fn throw_to(mp: *mut Machine) -> Word {
 
 /// Undoes the writes of the running transaction made after a mark.
 fn rollback(m: &mut Machine, mark: usize) {
+    if super::smp::is_active() {
+        m.stm_log.truncate(mark);
+        return;
+    }
     while m.stm_log.len() > mark {
         if let Some((tv, old)) = m.stm_log.pop() {
             m.heap_write(tv, 1, old);
@@ -1868,6 +2038,9 @@ fn take_retry(m: &mut Machine) -> bool {
 
 /// `atomically#`: runs a transaction until it commits.
 fn atomically(mp: *mut Machine) -> Option<Word> {
+    if super::smp::is_active() {
+        return super::smp::atomically(mp);
+    }
     loop {
         // SAFETY: the reference ends before `switch`.
         let blocked = unsafe {
@@ -1926,7 +2099,7 @@ pub enum ConcOp {
 #[inline(always)]
 fn force_mvar(m: &mut Machine) -> Option<Word> {
     let mv = m.args[0];
-    if mv != 0 && heap::kind_of(m.heap_get(mv, 0)) == kind::MVAR {
+    if mv != 0 && heap::kind_of(m.heap_get_acquire(mv, 0)) == kind::MVAR {
         return Some(mv);
     }
     force_arg(m, 0)
@@ -1948,17 +2121,25 @@ impl ConcOp {
     pub fn run_fast(self, mp: *mut Machine) -> Word {
         // SAFETY: machine is owned by the running thread until `wait` switches.
         let m = unsafe { &mut *mp };
+        let smp = super::smp::is_active();
         match self {
             Self::TakeMVar => {
                 let Some(mv) = force_mvar(m) else { return 0 };
-                let v = m.heap_get(mv, 1);
-                let v = if v != 0 {
-                    let key = key_of(m, mv);
-                    take_full_mv(m, mv, key)
-                } else {
-                    match wait(mp, WAIT_TAKER, 0) {
+                let v = if smp {
+                    match super::smp::take_mvar_val(mp, mv) {
                         Some(v) => v,
                         None => return 0,
+                    }
+                } else {
+                    let v = m.heap_get(mv, 1);
+                    if v != 0 {
+                        let key = key_of(m, mv);
+                        take_full_mv(m, mv, key)
+                    } else {
+                        match wait(mp, WAIT_TAKER, 0) {
+                            Some(v) => v,
+                            None => return 0,
+                        }
                     }
                 };
                 // SAFETY: this thread has the turn.
@@ -1968,13 +2149,19 @@ impl ConcOp {
             Self::PutMVar => {
                 let Some(mv) = force_mvar(m) else { return 0 };
                 let v = m.args[1];
-                let key = key_of(m, mv);
-                if m.heap_get(mv, 1) != 0 {
-                    if wait_key(mp, key, WAIT_PUTTER, v).is_none() {
+                if smp {
+                    if !super::smp::put_mvar_ok(mp, mv, v) {
                         return 0;
                     }
                 } else {
-                    put_empty_mv(m, mv, key, v);
+                    let key = key_of(m, mv);
+                    if m.heap_get(mv, 1) != 0 {
+                        if wait_key(mp, key, WAIT_PUTTER, v).is_none() {
+                            return 0;
+                        }
+                    } else {
+                        put_empty_mv(m, mv, key, v);
+                    }
                 }
                 // SAFETY: this thread has the turn.
                 let m = unsafe { &mut *mp };
@@ -1982,12 +2169,19 @@ impl ConcOp {
             }
             Self::ReadMVar => {
                 let Some(mv) = force_mvar(m) else { return 0 };
-                let v = match m.heap_get(mv, 1) {
-                    0 => match wait(mp, WAIT_READER, 0) {
+                let v = if smp {
+                    match super::smp::read_mvar_val(mp, mv) {
                         Some(v) => v,
                         None => return 0,
-                    },
-                    v => v,
+                    }
+                } else {
+                    match m.heap_get(mv, 1) {
+                        0 => match wait(mp, WAIT_READER, 0) {
+                            Some(v) => v,
+                            None => return 0,
+                        },
+                        v => v,
+                    }
                 };
                 // SAFETY: this thread has the turn.
                 let m = unsafe { &mut *mp };
@@ -1995,8 +2189,9 @@ impl ConcOp {
             }
             Self::TryTakeMVar => {
                 m.reserve(16);
-                let Some(_) = force_mvar(m) else { return 0 };
-                match take_full(m) {
+                let Some(mv) = force_mvar(m) else { return 0 };
+                let res = if smp { super::smp::try_take_mvar(m, mv) } else { take_full(m) };
+                match res {
                     Some(v) => triple(m, 1, v),
                     None => triple(m, 0, 0),
                 }
@@ -2004,11 +2199,17 @@ impl ConcOp {
             Self::TryPutMVar => {
                 m.reserve(16);
                 let Some(mv) = force_mvar(m) else { return 0 };
-                let ok = m.heap_get(mv, 1) == 0;
-                if ok {
+                let ok = if smp {
                     let v = m.args[1];
-                    put_empty(m, v);
-                }
+                    super::smp::try_put_mvar(m, mv, v)
+                } else {
+                    let ok = m.heap_get(mv, 1) == 0;
+                    if ok {
+                        let v = m.args[1];
+                        put_empty(m, v);
+                    }
+                    ok
+                };
                 let f = int_value(m, ok as i64);
                 state_pair(m, f)
             }
@@ -2019,15 +2220,26 @@ impl ConcOp {
 /// Runs a primitive of this family, if `name` is one.
 pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
     let mp = m as *mut Machine;
+    let smp = super::smp::is_active();
     let r = match name {
         // ----- threads (a ThreadId# is the thread's number) -----
         "fork#" => {
-            let f = m.args[0];
-            fork(m, f)
+            if smp {
+                super::smp::fork(m, 0, None)
+            } else {
+                let f = m.args[0];
+                fork(m, f)
+            }
         }
         "forkOn#" => {
-            let f = m.args[1];
-            fork(m, f)
+            if smp {
+                let cap_v = force_arg(m, 0)?;
+                let cap = int_of(m, cap_v).max(0) as usize;
+                super::smp::fork(m, 1, Some(cap))
+            } else {
+                let f = m.args[1];
+                fork(m, f)
+            }
         }
         "myThreadId#" => {
             let me = m.tid as i64;
@@ -2035,27 +2247,35 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             state_pair(m, t)
         }
         "yield#" => {
-            m.conc.yield_cur();
-            switch(mp);
-            // SAFETY: this thread has the turn again.
-            let m = unsafe { &mut *mp };
-            if check(m) {
-                return Some(0);
+            if smp {
+                super::smp::yield_cur(mp)
+            } else {
+                m.conc.yield_cur();
+                switch(mp);
+                // SAFETY: this thread has the turn again.
+                let m = unsafe { &mut *mp };
+                if check(m) {
+                    return Some(0);
+                }
+                unit(m)
             }
-            unit(m)
         }
         "delay#" => {
             let t = force_arg(m, 0)?;
             let micros = int_of(m, t).max(0) as u64;
-            if m.conc.sleep_cur(micros) {
-                switch(mp);
+            if smp {
+                super::smp::delay(mp, micros)
+            } else {
+                if m.conc.sleep_cur(micros) {
+                    switch(mp);
+                }
+                // SAFETY: this thread has the turn again.
+                let m = unsafe { &mut *mp };
+                if check(m) {
+                    return Some(0);
+                }
+                unit(m)
             }
-            // SAFETY: this thread has the turn again.
-            let m = unsafe { &mut *mp };
-            if check(m) {
-                return Some(0);
-            }
-            unit(m)
         }
         "killThread#" => throw_to(mp),
         "waitRead#" | "waitWrite#" => {
@@ -2068,12 +2288,18 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 if crate::sched::fd_ready(fd, write) {
                     break;
                 }
-                if m.conc.sleep_cur(1000) {
-                    switch(mp);
-                }
-                // SAFETY: as above.
-                if check(unsafe { &mut *mp }) {
-                    return Some(0);
+                if smp {
+                    if super::smp::delay(mp, 1000) == 0 {
+                        return Some(0);
+                    }
+                } else {
+                    if m.conc.sleep_cur(1000) {
+                        switch(mp);
+                    }
+                    // SAFETY: as above.
+                    if check(unsafe { &mut *mp }) {
+                        return Some(0);
+                    }
                 }
             }
             // SAFETY: as above.
@@ -2081,11 +2307,16 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         }
         "threadStatus#" => {
             let t = force_arg(m, 0)?;
-            let status = m.conc.status(int_of(m, t) as Tid);
-            m.reserve(16);
-            let s = int_value(m, status);
-            let z = int_value(m, 0);
-            super::prims::con_value(m, "Builtin.(,,,)", 4, &[0, s, z, z])
+            let tid = int_of(m, t) as Tid;
+            if smp {
+                super::smp::thread_status(m, tid)
+            } else {
+                let status = m.conc.status(tid);
+                m.reserve(16);
+                let s = int_value(m, status);
+                let z = int_value(m, 0);
+                super::prims::con_value(m, "Builtin.(,,,)", 4, &[0, s, z, z])
+            }
         }
         "isCurrentThreadBound#" => {
             let z = int_value(m, 0);
@@ -2097,27 +2328,34 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "maskUninterruptible#" => with_mask(m, 1)?,
         "unmaskAsyncExceptions#" => with_mask(m, 0)?,
         "getMaskingState#" => {
-            let state = m.conc.mask() as i64;
+            let state = if smp { super::smp::mask(m) as i64 } else { m.conc.mask() as i64 };
             let v = int_value(m, state);
             state_pair(m, v)
         }
 
         // ----- MVar# (the header's aux is the key of its queue in the scheduler) -----
         "newMVar#" => {
-            let key = m.conc.key();
+            let key = if smp { super::smp::next_mvar_key() } else { m.conc.key() as u32 };
             let r = m.alloc(2);
-            m.heap_set(r, heap::header(kind::MVAR, 1, key as u32));
+            m.heap_set(r, heap::header(kind::MVAR, 1, key));
             m.heap_set(r + 8, 0);
             state_pair(m, heap::tag_ptr(r, 1))
         }
         "takeMVar#" => {
-            force_arg(m, 0)?;
-            let v = match take_full(m) {
-                Some(v) => v,
-                None => match wait(mp, WAIT_TAKER, 0) {
+            let mv = force_arg(m, 0)?;
+            let v = if smp {
+                match super::smp::take_mvar_val(mp, mv) {
                     Some(v) => v,
                     None => return Some(0),
-                },
+                }
+            } else {
+                match take_full(m) {
+                    Some(v) => v,
+                    None => match wait(mp, WAIT_TAKER, 0) {
+                        Some(v) => v,
+                        None => return Some(0),
+                    },
+                }
             };
             // SAFETY: this thread has the turn.
             let m = unsafe { &mut *mp };
@@ -2126,12 +2364,19 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         }
         "readMVar#" => {
             let mv = force_arg(m, 0)?;
-            let v = match m.heap_get(mv, 1) {
-                0 => match wait(mp, WAIT_READER, 0) {
+            let v = if smp {
+                match super::smp::read_mvar_val(mp, mv) {
                     Some(v) => v,
                     None => return Some(0),
-                },
-                v => v,
+                }
+            } else {
+                match m.heap_get(mv, 1) {
+                    0 => match wait(mp, WAIT_READER, 0) {
+                        Some(v) => v,
+                        None => return Some(0),
+                    },
+                    v => v,
+                }
             };
             // SAFETY: this thread has the turn.
             let m = unsafe { &mut *mp };
@@ -2141,7 +2386,11 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         "putMVar#" => {
             let mv = force_arg(m, 0)?;
             let v = m.args[1];
-            if m.heap_get(mv, 1) != 0 {
+            if smp {
+                if !super::smp::put_mvar_ok(mp, mv, v) {
+                    return Some(0);
+                }
+            } else if m.heap_get(mv, 1) != 0 {
                 if wait(mp, WAIT_PUTTER, v).is_none() {
                     return Some(0);
                 }
@@ -2153,32 +2402,41 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             unit(m)
         }
         "tryTakeMVar#" => {
-            force_arg(m, 0)?;
-            match take_full(m) {
+            let mv = force_arg(m, 0)?;
+            let res = if smp { super::smp::try_take_mvar(m, mv) } else { take_full(m) };
+            match res {
                 Some(v) => triple(m, 1, v),
                 None => triple(m, 0, 0),
             }
         }
         "tryReadMVar#" => {
             let mv = force_arg(m, 0)?;
-            match m.heap_get(mv, 1) {
+            let v = if smp { m.heap_get_acquire(mv, 1) } else { m.heap_get(mv, 1) };
+            match v {
                 0 => triple(m, 0, 0),
                 v => triple(m, 1, v),
             }
         }
         "tryPutMVar#" => {
             let mv = force_arg(m, 0)?;
-            let ok = m.heap_get(mv, 1) == 0;
-            if ok {
+            let ok = if smp {
                 let v = m.args[1];
-                put_empty(m, v);
-            }
+                super::smp::try_put_mvar(m, mv, v)
+            } else {
+                let ok = m.heap_get(mv, 1) == 0;
+                if ok {
+                    let v = m.args[1];
+                    put_empty(m, v);
+                }
+                ok
+            };
             let f = int_value(m, ok as i64);
             state_pair(m, f)
         }
         "isEmptyMVar#" => {
             let mv = force_arg(m, 0)?;
-            let empty = (m.heap_get(mv, 1) == 0) as i64;
+            let v = if smp { m.heap_get_acquire(mv, 1) } else { m.heap_get(mv, 1) };
+            let empty = (v == 0) as i64;
             let v = int_value(m, empty);
             state_pair(m, v)
         }
@@ -2191,20 +2449,33 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             m.heap_set(r + 8, v);
             state_pair(m, heap::tag_ptr(r, 1))
         }
-        "readTVar#" | "readTVarIO#" => {
+        "readTVar#" => {
             let tv = force_arg(m, 0)?;
-            let v = m.heap_get(tv, 1);
+            if smp {
+                super::smp::read_tvar(m, tv)
+            } else {
+                let v = m.heap_get(tv, 1);
+                state_pair(m, v)
+            }
+        }
+        "readTVarIO#" => {
+            let tv = force_arg(m, 0)?;
+            let v = if smp { m.heap_get_acquire(tv, 1) } else { m.heap_get(tv, 1) };
             state_pair(m, v)
         }
         "writeTVar#" => {
             let tv = force_arg(m, 0)?;
-            let old = m.heap_get(tv, 1);
-            if m.stm_depth > 0 {
-                m.stm_log.push((tv, old));
-            }
             let v = m.args[1];
-            m.heap_write(tv, 1, v);
-            unit(m)
+            if smp {
+                super::smp::write_tvar(m, tv, v)
+            } else {
+                let old = m.heap_get(tv, 1);
+                if m.stm_depth > 0 {
+                    m.stm_log.push((tv, old));
+                }
+                m.heap_write(tv, 1, v);
+                unit(m)
+            }
         }
         "atomically#" => atomically(mp)?,
         "retry#" => {
@@ -2219,8 +2490,14 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let a = m.args[0];
             match m.apply_nested(a, &[0]) {
                 Some(v) => v,
+                None if m.stm_abort => return None,
                 None if take_retry(m) => {
                     rollback(m, mark);
+                    if smp && !super::smp::validate_stm_reads(m) {
+                        m.stm_abort = true;
+                        m.prim_failed = true;
+                        return None;
+                    }
                     let b = m.args[1];
                     m.apply_nested(b, &[0])?
                 }
@@ -2233,9 +2510,15 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
             let a = m.args[0];
             match m.apply_nested(a, &[0]) {
                 Some(v) => v,
-                None if m.stm_retry => return None,
+                None if m.stm_retry || m.stm_abort => return None,
                 None => {
                     rollback(m, mark);
+                    if smp && !super::smp::validate_stm_reads(m) {
+                        m.exc = 0;
+                        m.stm_abort = true;
+                        m.prim_failed = true;
+                        return None;
+                    }
                     let exc = std::mem::replace(&mut m.exc, 0);
                     m.prim_failed = false;
                     let h = m.args[1];

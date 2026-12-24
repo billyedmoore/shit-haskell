@@ -111,17 +111,17 @@ pub fn force_arg(m: &mut Machine, i: usize) -> Option<Word> {
     if v == 0 || heap::is_tagged(v) {
         return Some(v);
     }
-    let mut k = heap::kind_of(m.heap_get(v, 0));
+    let mut k = heap::kind_of(m.heap_get_acquire(v, 0));
     if k.wrapping_sub(kind::THUNK) > 1 {
         return Some(v);
     }
     while k == kind::IND {
-        v = m.heap_get(v, 1);
+        v = m.heap_get_acquire(v, 1);
         if v == 0 || heap::is_tagged(v) {
             m.args[i] = v;
             return Some(v);
         }
-        k = heap::kind_of(m.heap_get(v, 0));
+        k = heap::kind_of(m.heap_get_acquire(v, 0));
     }
     if k == kind::THUNK {
         v = m.force(v)?;
