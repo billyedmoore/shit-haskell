@@ -1629,7 +1629,7 @@ impl NumOp {
             Self::RunRW => {
                 let Some(f) = force_fast(m, 0) else { return 0 };
                 let Some(r) = m.apply_nested(f, &[0]) else { return 0 };
-                if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
+                if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get_acquire(r, 0)), kind::THUNK | kind::IND) {
                     m.force(r).unwrap_or(0)
                 } else {
                     r
@@ -1638,7 +1638,7 @@ impl NumOp {
             Self::KeepAlive => {
                 let f = m.args[2];
                 let Some(r) = m.apply_nested(f, &[0]) else { return 0 };
-                if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
+                if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get_acquire(r, 0)), kind::THUNK | kind::IND) {
                     m.force(r).unwrap_or(0)
                 } else {
                     r

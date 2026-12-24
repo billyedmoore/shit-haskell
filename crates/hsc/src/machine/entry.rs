@@ -268,7 +268,7 @@ pub extern "C" fn hsc_native_main(table: *const NativeTable) -> i32 {
 }
 
 /// The program's machine, for C code calling a foreign export.
-static PROGRAM_MACHINE: std::sync::atomic::AtomicPtr<Machine> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+pub(super) static PROGRAM_MACHINE: std::sync::atomic::AtomicPtr<Machine> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
 /// Whether the program has foreign exports: then its safe C calls run on the machine's thread, as
 /// C may call back into Haskell from them (see `conc::foreign_call`).
@@ -395,9 +395,9 @@ impl Machine {
             if v == 0 || heap::is_tagged(v) {
                 return Some(v);
             }
-            let h = self.heap_get(v, 0);
+            let h = self.heap_get_acquire(v, 0);
             match heap::kind_of(h) {
-                kind::IND => v = self.heap_get(v, 1),
+                kind::IND => v = self.heap_get_acquire(v, 1),
                 kind::THUNK => break,
                 _ => return Some(v),
             }
@@ -425,7 +425,10 @@ impl Machine {
         if status == 0 {
             let r = self.r1;
             self.r1 = 0;
-            if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(self.heap_get(r, 0)), kind::THUNK | kind::IND) {
+            if r != 0
+                && !heap::is_tagged(r)
+                && matches!(heap::kind_of(self.heap_get_acquire(r, 0)), kind::THUNK | kind::IND)
+            {
                 return self.force(r);
             }
             Some(r)
@@ -586,7 +589,10 @@ pub extern "C" fn hsc_prim(mp: *mut Machine, id: u64, nargs: u64) -> Word {
     m.prim_nargs = prev_nargs;
     // Generated code takes a primitive's result as a value: a thunk (a result that is a variable of
     // the program, not yet evaluated) is evaluated here first.
-    if r != 0 && !heap::is_tagged(r) && matches!(heap::kind_of(m.heap_get(r, 0)), kind::THUNK | kind::IND) {
+    if r != 0
+        && !heap::is_tagged(r)
+        && matches!(heap::kind_of(m.heap_get_acquire(r, 0)), kind::THUNK | kind::IND)
+    {
         return m.force(r).unwrap_or(0);
     }
     r
@@ -603,7 +609,7 @@ pub extern "C" fn hsc_apply_slow(m: *mut Machine) -> i32 {
     let m = unsafe { &mut *m };
     let n = m.nargs as usize;
     let f = m.r1;
-    let h = m.heap_get(f, 0);
+    let h = m.heap_get_acquire(f, 0);
     match heap::kind_of(h) {
         kind::FUN => {
             let arity = heap::aux_of(h) as usize;
@@ -699,6 +705,9 @@ pub extern "C" fn hsc_unwind(m: *mut Machine) -> i32 {
                         let aux = &*((super::heap::untag(t) as usize + 4)
                             as *const std::sync::atomic::AtomicU32);
                         aux.store(0, std::sync::atomic::Ordering::Release);
+                    }
+                    if super::smp::BH_WAITERS.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                        super::smp::wake_blackhole_waiters(t);
                     }
                 } else {
                     let h = m.heap_get(t, 0);

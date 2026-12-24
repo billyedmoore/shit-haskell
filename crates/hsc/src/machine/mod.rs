@@ -387,6 +387,27 @@ impl Machine {
         })
     }
 
+    /// Clears all per-thread GC-root fields on this `Machine` (used in SMP mode when a thread
+    /// exits or a capability transitions to idle so stale pre-GC pointers are never retained).
+    pub fn clear_thread_roots(&mut self) {
+        self.r1 = 0;
+        self.exc = 0;
+        self.args = [0; ARG_SLOTS];
+        self.prim_nargs = 0;
+        self.saved_args.clear();
+        self.stm_log.clear();
+        self.stm_reads.clear();
+        self.stm_depth = 0;
+        self.stm_retry = false;
+        self.stm_abort = false;
+        self.prim_failed = false;
+        self.resume = 0;
+        self.resume_stack.clear();
+        self.sp = 0;
+        self.top = 0;
+        self.stable.clear();
+    }
+
     /// Lazily resolves the executable's basename for runtime error messages.
     pub fn prog_name(&mut self) -> &str {
         self.prog_name.get_or_insert_with(|| {

@@ -4353,6 +4353,8 @@ fn cached_rts_archive(runtime: &Path, debug: bool) -> Option<PathBuf> {
         "hsc_fexport_call",
         "hsc_preempt",
         "hsc_smp_active",
+        "hsc_bh_waiters",
+        "hsc_blackhole_wake",
         "hsc_rts_threaded",
         "hsc_rts_default_opts",
         "hsc_blackhole",
@@ -4379,7 +4381,7 @@ fn cached_rts_archive(runtime: &Path, debug: bool) -> Option<PathBuf> {
     ];
     let md = std::fs::metadata(runtime).ok()?;
     let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
-    let key = md5_hex(format!("rts-v2:{}:{}:{}", runtime.display(), md.len(), mtime).as_bytes());
+    let key = md5_hex(format!("rts-v3:{}:{}:{}", runtime.display(), md.len(), mtime).as_bytes());
     let cache_dir = crate::cache::sub_dir("rts")?;
     let archive_path = cache_dir.join(format!("librts-{key}.a"));
     if archive_path.is_file() {

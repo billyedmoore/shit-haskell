@@ -151,7 +151,7 @@ fn force_fast(m: &mut Machine, k: usize) -> Option<Word> {
     if v == 0 || heap::is_tagged(v) {
         return Some(v);
     }
-    if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+    if matches!(heap::kind_of(m.heap_get_acquire(v, 0)), kind::THUNK | kind::IND) {
         force_arg(m, k)
     } else {
         Some(v)
@@ -292,13 +292,17 @@ impl MemOp {
             }
             Self::ReadMutVar => {
                 let Some(r) = force_fast(m, 0) else { return 0 };
-                let v = m.heap_get(r, 1);
+                let v = if super::smp::is_active() { m.heap_get_acquire(r, 1) } else { m.heap_get(r, 1) };
                 state_pair_rooted(m, v)
             }
             Self::WriteMutVar => {
                 let Some(r) = force_fast(m, 0) else { return 0 };
                 let v = m.args[1];
-                m.heap_write(r, 1, v);
+                if super::smp::is_active() {
+                    m.heap_write_release(r, 1, v);
+                } else {
+                    m.heap_write(r, 1, v);
+                }
                 unit(m)
             }
             Self::AtomicSwapMutVar => {
@@ -381,7 +385,11 @@ impl MemOp {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let a = m.args[0];
-                let v = m.heap_get(a, 1 + i as usize);
+                let v = if super::smp::is_active() {
+                    m.heap_get_acquire(a, 1 + i as usize)
+                } else {
+                    m.heap_get(a, 1 + i as usize)
+                };
                 state_pair_rooted(m, v)
             }
             Self::WriteArray => {
@@ -389,15 +397,23 @@ impl MemOp {
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let a = m.args[0];
                 let v = m.args[2];
-                m.heap_write(a, 1 + i as usize, v);
+                if super::smp::is_active() {
+                    m.heap_write_release(a, 1 + i as usize, v);
+                } else {
+                    m.heap_write(a, 1 + i as usize, v);
+                }
                 unit(m)
             }
             Self::IndexArray => {
                 let Some(_) = force_fast(m, 0) else { return 0 };
                 let Some(i) = int_arg_fast(m, 1) else { return 0 };
                 let a = m.args[0];
-                let v = m.heap_get(a, 1 + i as usize);
-                if v != 0 && !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+                let v = if super::smp::is_active() {
+                    m.heap_get_acquire(a, 1 + i as usize)
+                } else {
+                    m.heap_get(a, 1 + i as usize)
+                };
+                if v != 0 && !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get_acquire(v, 0)), kind::THUNK | kind::IND) {
                     m.force(v).unwrap_or(0)
                 } else {
                     v
@@ -418,22 +434,37 @@ impl MemOp {
                 let so = so as usize;
                 let dof = dof as usize;
                 if count > 0 {
+                    let smp = super::smp::is_active();
                     let dst_old = dst.wrapping_sub(m.nursery_lo) >= m.nursery_len;
                     let mut saw_young = false;
                     if src == dst && dof > so {
                         for i in (0..count).rev() {
-                            let v = m.heap_get(src, 1 + so + i);
+                            let v = if smp { m.heap_get_acquire(src, 1 + so + i) } else { m.heap_get(src, 1 + so + i) };
                             // SAFETY: caller ensures indices lie within `dst`.
-                            unsafe { *((dst as *mut Word).add(1 + dof + i)) = v };
+                            unsafe {
+                                if smp {
+                                    let slot = &*((dst as *const std::sync::atomic::AtomicU64).add(1 + dof + i));
+                                    slot.store(v, std::sync::atomic::Ordering::Release);
+                                } else {
+                                    *((dst as *mut Word).add(1 + dof + i)) = v;
+                                }
+                            }
                             if dst_old && v.wrapping_sub(m.nursery_lo) < m.nursery_len {
                                 saw_young = true;
                             }
                         }
                     } else {
                         for i in 0..count {
-                            let v = m.heap_get(src, 1 + so + i);
+                            let v = if smp { m.heap_get_acquire(src, 1 + so + i) } else { m.heap_get(src, 1 + so + i) };
                             // SAFETY: caller ensures indices lie within `dst`.
-                            unsafe { *((dst as *mut Word).add(1 + dof + i)) = v };
+                            unsafe {
+                                if smp {
+                                    let slot = &*((dst as *const std::sync::atomic::AtomicU64).add(1 + dof + i));
+                                    slot.store(v, std::sync::atomic::Ordering::Release);
+                                } else {
+                                    *((dst as *mut Word).add(1 + dof + i)) = v;
+                                }
+                            }
                             if dst_old && v.wrapping_sub(m.nursery_lo) < m.nursery_len {
                                 saw_young = true;
                             }
@@ -457,13 +488,20 @@ impl MemOp {
                 m.heap_set(a, heap::header(kind::ARRAY, n as u32, 0));
                 let src = heap::untag(m.args[0]);
                 if n > 0 {
-                    // SAFETY: `a` is freshly allocated (`alloc_object` already remembers large arrays).
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            (src as *const Word).add(1 + off),
-                            (a as *mut Word).add(1),
-                            n,
-                        );
+                    if super::smp::is_active() {
+                        for i in 0..n {
+                            let v = m.heap_get_acquire(src, 1 + off + i);
+                            m.heap_set(a + 8 + 8 * i as Word, v);
+                        }
+                    } else {
+                        // SAFETY: `a` is freshly allocated (`alloc_object` already remembers large arrays).
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (src as *const Word).add(1 + off),
+                                (a as *mut Word).add(1),
+                                n,
+                            );
+                        }
                     }
                 }
                 let a = heap::tag_ptr(a, 1);
@@ -1024,13 +1062,17 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         }
         "readMutVar#" => {
             let Some(r) = force_arg(m, 0) else { return Some(0) };
-            let v = m.heap_get(r, 1);
+            let v = if super::smp::is_active() { m.heap_get_acquire(r, 1) } else { m.heap_get(r, 1) };
             state_pair(m, v)
         }
         "writeMutVar#" => {
             let Some(r) = force_arg(m, 0) else { return Some(0) };
             let v = m.args[1];
-            m.heap_write(r, 1, v);
+            if super::smp::is_active() {
+                m.heap_write_release(r, 1, v);
+            } else {
+                m.heap_write(r, 1, v);
+            }
             unit(m)
         }
         "atomicModifyMutVar2#" => {

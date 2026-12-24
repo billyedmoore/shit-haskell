@@ -67,7 +67,7 @@ pub struct Opts {
     pub link_opts: Vec<String>,
     /// `-package-env`: a file, or `-` for none (None: look for one, as GHC does).
     pub package_env: Option<String>,
-    /// `-threaded`: link with the threaded SMP runtime (`rtsSupportsBoundThreads == True`).
+    /// `-threaded`: link with the threaded SMP runtime (`rts_isThreaded == 1`).
     pub threaded: bool,
     /// `-with-rtsopts=...`: default RTS options baked into the native executable.
     pub with_rtsopts: Option<String>,

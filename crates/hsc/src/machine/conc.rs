@@ -152,6 +152,7 @@ pub(super) enum Why {
     Delay,
     Throw(Tid),
     Foreign,
+    Blackhole,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -164,6 +165,7 @@ pub(super) enum Interrupt {
     Exception(Word),
     BlockedOnMVar,
     BlockedOnSTM,
+    NonTermination,
 }
 
 /// Unified thread + coroutine record (boxed for stable `sp` address across `hsc_coro_swap`).
@@ -306,12 +308,17 @@ impl Conc {
     }
 
     #[inline(always)]
-    fn mask(&self) -> u8 {
+    pub(super) fn mask(&self) -> u8 {
         if self.threads.is_empty() {
             self.main_mask
         } else {
             self.thread_ref(self.cur).map_or(0, |t| t.mask)
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn next_key(&self) -> u64 {
+        self.next_key
     }
 
     #[inline(always)]
@@ -382,6 +389,31 @@ impl Conc {
         self.live_threads += 1;
         self.push_ready(id);
         id
+    }
+
+    /// Resets single-core scheduler state in a forked child process transitioning out of SMP mode.
+    pub(super) fn reset_for_fork_child(&mut self, cur: Tid, mask: u8, next_key: u64) {
+        self.cur = cur;
+        self.next_id = cur.saturating_add(1).max(2);
+        self.live_threads = 1;
+        self.main_mask = mask;
+        self.next_ready = 0;
+        self.runq.clear();
+        self.threads.clear();
+        if cur != 1 {
+            let idx = cur as usize;
+            self.threads.resize_with(idx + 1, || None);
+            self.threads[idx] = Some(Box::new(ThreadCoro::new(0, None, mask)));
+        }
+        self.dead.clear();
+        self.next_key = next_key.max(1);
+        self.inline_waits.clear();
+        self.extra_waits.clear();
+        self.sleepers.clear();
+        self.stm_waiters.clear();
+        self.in_foreign = 0;
+        self.returned = None;
+        self.signal_wake = false;
     }
 
     fn only_current(&mut self) {
@@ -645,6 +677,7 @@ impl Conc {
                     th.pending.retain(|(_, from)| *from != Some(t));
                 }
             }
+            Why::Blackhole => {}
         }
         if let Some(th) = self.thread_mut(t) {
             th.state = State::Ready;
@@ -706,10 +739,10 @@ impl Conc {
             t.handoff = 0;
             t.has_handoff = false;
             t.has_interrupt_state = !t.pending.is_empty();
-            return Some(if why == Why::Stm {
-                Interrupt::BlockedOnSTM
-            } else {
-                Interrupt::BlockedOnMVar
+            return Some(match why {
+                Why::Stm => Interrupt::BlockedOnSTM,
+                Why::Blackhole => Interrupt::NonTermination,
+                _ => Interrupt::BlockedOnMVar,
             });
         }
         let forced = std::mem::take(&mut t.interrupted);
@@ -749,6 +782,7 @@ impl Conc {
             Some(State::Blocked(Why::Delay)) => 5,
             Some(State::Blocked(Why::Throw(_))) => 12,
             Some(State::Blocked(Why::Foreign)) => 10,
+            Some(State::Blocked(Why::Blackhole)) => 2,
         }
     }
 
@@ -1103,7 +1137,23 @@ fn new_worker() -> Option<Worker> {
 pub fn after_fork(m: &mut Machine) {
     super::smp::after_fork(m);
     m.conc.only_current();
+    clear_workers_after_fork();
+}
+
+/// Clears the foreign-call OS worker pool in a forked child process.
+pub fn clear_workers_after_fork() {
     WORKERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Holds the `WORKERS` pool lock across `fork()` so no foreign worker thread holds it in the child,
+/// and clears stale worker handles if `f()` returns `0` (child process).
+pub(super) fn lock_workers_for_fork(f: impl FnOnce() -> i32) -> i32 {
+    let mut workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+    let pid = f();
+    if pid == 0 {
+        workers.clear();
+    }
+    pid
 }
 
 /// Runs the call in `*a` (an `Option<F>`) and leaves its result in `*b` (an `Option<R>`).
@@ -1185,7 +1235,7 @@ impl Ctx {
         if !m.resume_stack.is_empty() || !self.resume_stack.is_empty() {
             std::mem::swap(&mut self.resume_stack, &mut m.resume_stack);
         }
-        if !m.saved_args.is_empty() {
+        if !m.saved_args.is_empty() || !self.saved_args.is_empty() {
             std::mem::swap(&mut self.saved_args, &mut m.saved_args);
             self.args_len = ARG_SLOTS;
             self.args = m.args;
@@ -1213,6 +1263,13 @@ impl Ctx {
         if !m.stm_reads.is_empty() || !self.stm_reads.is_empty() {
             std::mem::swap(&mut self.stm_reads, &mut m.stm_reads);
         }
+        // Clear root fields left in `m` so an idle capability skipped by STW GC cannot retain
+        // stale pre-GC pointers across a later restore of a thread with smaller `args_len`.
+        m.args = [0; ARG_SLOTS];
+        m.prim_nargs = 0;
+        m.r1 = 0;
+        m.exc = 0;
+        m.resume = 0;
     }
 
     #[inline(always)]
@@ -1248,7 +1305,10 @@ impl Ctx {
             }
             _ => m.args[..k].copy_from_slice(&self.args[..k]),
         }
-        if !self.saved_args.is_empty() {
+        if k < ARG_SLOTS {
+            m.args[k..].fill(0);
+        }
+        if !self.saved_args.is_empty() || !m.saved_args.is_empty() {
             std::mem::swap(&mut m.saved_args, &mut self.saved_args);
         }
         if !self.stm_log.is_empty() || !m.stm_log.is_empty() {
@@ -1389,23 +1449,17 @@ pub fn switch(mp: *mut Machine) {
 
 /// Signals have arrived: a thread runs their Haskell handlers (`hscRunPendingSignals`).
 pub fn start_signal_handlers(m: &mut Machine) {
+    if super::smp::is_active() {
+        super::smp::spawn_signal_handlers(m);
+        return;
+    }
     if !crate::signals::pending() {
         return;
     }
     crate::signals::taken();
     let Some(g) = m.rts_global("GHC.Internal.Conc.Signal.hscRunPendingSignals") else { return };
     if let Some(action) = m.force(g) {
-        if super::smp::is_active() {
-            let saved0 = m.args[0];
-            let prev_nargs = m.prim_nargs;
-            m.args[0] = action;
-            m.prim_nargs = prev_nargs.max(1);
-            let _ = super::smp::fork(m, 0, None);
-            m.args[0] = saved0;
-            m.prim_nargs = prev_nargs;
-        } else {
-            fork(m, action);
-        }
+        fork(m, action);
     }
 }
 
@@ -1433,6 +1487,7 @@ pub(super) fn interrupt_value(m: &mut Machine, i: Interrupt) -> Word {
             "GHC.Internal.IO.Exception.blockedIndefinitelyOnSTM",
             "thread blocked indefinitely in an STM transaction",
         ),
+        Interrupt::NonTermination => m.error_value("<<loop>>"),
     }
 }
 
@@ -2044,7 +2099,7 @@ pub enum ConcOp {
 #[inline(always)]
 fn force_mvar(m: &mut Machine) -> Option<Word> {
     let mv = m.args[0];
-    if mv != 0 && heap::kind_of(m.heap_get(mv, 0)) == kind::MVAR {
+    if mv != 0 && heap::kind_of(m.heap_get_acquire(mv, 0)) == kind::MVAR {
         return Some(mv);
     }
     force_arg(m, 0)
@@ -2438,6 +2493,11 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 None if m.stm_abort => return None,
                 None if take_retry(m) => {
                     rollback(m, mark);
+                    if smp && !super::smp::validate_stm_reads(m) {
+                        m.stm_abort = true;
+                        m.prim_failed = true;
+                        return None;
+                    }
                     let b = m.args[1];
                     m.apply_nested(b, &[0])?
                 }
@@ -2453,6 +2513,12 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
                 None if m.stm_retry || m.stm_abort => return None,
                 None => {
                     rollback(m, mark);
+                    if smp && !super::smp::validate_stm_reads(m) {
+                        m.exc = 0;
+                        m.stm_abort = true;
+                        m.prim_failed = true;
+                        return None;
+                    }
                     let exc = std::mem::replace(&mut m.exc, 0);
                     m.prim_failed = false;
                     let h = m.args[1];

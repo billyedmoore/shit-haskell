@@ -123,7 +123,7 @@ fn force_fast(m: &mut Machine, k: usize) -> Option<Word> {
     if v == 0 || heap::is_tagged(v) {
         return Some(v);
     }
-    if matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+    if matches!(heap::kind_of(m.heap_get_acquire(v, 0)), kind::THUNK | kind::IND) {
         force_arg(m, k)
     } else {
         Some(v)
@@ -540,18 +540,32 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let v = force_arg(m, 0)?;
             let v = unbox(m, v)?;
             let idx = super::prims_misc::stable_ptr_index(m, v);
+            let smp_was_active = super::smp::is_active();
             let action = if idx == 0 {
                 0
-            } else if super::smp::is_active() {
+            } else if smp_was_active {
                 super::smp::deref_stable_ptr(idx)
             } else {
                 m.stable.get(idx).copied().unwrap_or(0)
             };
-            // SAFETY: fork has no arguments; the child continues on this thread alone.
-            let pid = unsafe { fork() };
+            let pid = if smp_was_active {
+                super::smp::fork_process(m)
+            } else {
+                // SAFETY: fork has no arguments; the child continues on this thread alone.
+                unsafe { fork() }
+            };
             if pid == 0 {
-                super::conc::after_fork(m);
-                let _ = m.apply_nested(action, &[0]);
+                if !smp_was_active {
+                    super::conc::after_fork(m);
+                } else {
+                    super::conc::clear_workers_after_fork();
+                }
+                let child_action = if idx == 0 {
+                    action
+                } else {
+                    m.stable.get(idx).copied().unwrap_or(action)
+                };
+                let _ = m.apply_nested(child_action, &[0]);
                 if let Some(g) = m.rts_global("GHC.Internal.TopHandler.flushStdHandles") {
                     if let Some(f) = m.force(g) {
                         let _ = m.apply_nested(f, &[0]);
@@ -653,7 +667,13 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let fd = int_arg(m, 0)?;
             ret_int(m, crate::filelock::unlock_file(fd))
         }
-        "rtsSupportsBoundThreads" | "rts_isThreaded" => {
+        "rtsSupportsBoundThreads" => {
+            // hsc does not yet implement OS bound threads (`forkOS_createThread`) or GHC's
+            // `Event.TimerManager`; keep `rtsSupportsBoundThreads` False so `System.Timeout.timeout`
+            // uses the portable `forkIO`/`threadDelay` path and `forkOS`/`runInBoundThread` fail cleanly.
+            ret_int(m, 0)
+        }
+        "rts_isThreaded" => {
             ret_int(m, i64::from(super::smp::is_threaded()))
         }
         "setNumCapabilities" => {

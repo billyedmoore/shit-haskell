@@ -151,11 +151,11 @@ enum CmpKind {
 #[inline(always)]
 fn force_integer_arg(m: &mut Machine, k: usize) -> Option<Word> {
     let mut v = m.args[k];
-    if !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get(v, 0)), kind::THUNK | kind::IND) {
+    if !heap::is_tagged(v) && matches!(heap::kind_of(m.heap_get_acquire(v, 0)), kind::THUNK | kind::IND) {
         v = force_arg(m, k)?;
     }
-    let field = m.heap_get(v, 1);
-    if !heap::is_tagged(field) && matches!(heap::kind_of(m.heap_get(field, 0)), kind::THUNK | kind::IND) {
+    let field = m.heap_get_acquire(v, 1);
+    if !heap::is_tagged(field) && matches!(heap::kind_of(m.heap_get_acquire(field, 0)), kind::THUNK | kind::IND) {
         // Forcing the inner thunk updates it in place with an IND (and may move `v` via GC).
         let _ = m.force(field)?;
         v = m.args[k];
@@ -165,8 +165,8 @@ fn force_integer_arg(m: &mut Machine, k: usize) -> Option<Word> {
 
 #[inline(always)]
 fn follow_ind(m: &Machine, mut p: Word) -> Word {
-    while !heap::is_tagged(p) && heap::kind_of(m.heap_get(p, 0)) == kind::IND {
-        p = m.heap_get(p, 1);
+    while !heap::is_tagged(p) && heap::kind_of(m.heap_get_acquire(p, 0)) == kind::IND {
+        p = m.heap_get_acquire(p, 1);
     }
     p
 }

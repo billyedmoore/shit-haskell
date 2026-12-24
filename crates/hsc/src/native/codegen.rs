@@ -20336,12 +20336,24 @@ hsc_upd_ret:
     subq 200(%rbx), %rax
     cmpq 208(%rbx), %rax
     jae .Lupd_old
+    cmpq $0, hsc_bh_waiters(%rip)
+    jne .Lupd_bh_wake
     addq $16, %rbp
     jmp *%rdx
 .Lupd_old:
     movq %rcx, %rax
     movq %r14, %rcx
     call hsc_wb_slow
+    cmpq $0, hsc_bh_waiters(%rip)
+    jne .Lupd_bh_wake
+    addq $16, %rbp
+    jmp *(%rbp)
+.Lupd_bh_wake:
+    movq 8(%rbp), %rdi
+    movq %rsp, %r15
+    andq $-16, %rsp
+    call hsc_blackhole_wake
+    movq %r15, %rsp
     addq $16, %rbp
     jmp *(%rbp)
 
