@@ -358,6 +358,8 @@ impl Checker {
         let saved_quote_monads_len = self.quote_monads.len();
         let saved_bound_scope_len = self.bound_scope.len();
         let saved_warnings_len = self.warnings.len();
+        let saved_known_cons_len = self.known_cons.len();
+        let saved_suppress_pat_warnings = self.suppress_pat_warnings;
         let saved_given_wait = self.given_wait;
         let saved_flex_kinds = self.flex_kinds.clone();
         let saved_skol_apps = self.skol_apps.clone();
@@ -392,6 +394,8 @@ impl Checker {
             self.quote_monads.truncate(saved_quote_monads_len);
             self.bound_scope.truncate(saved_bound_scope_len);
             self.warnings.truncate(saved_warnings_len);
+            self.known_cons.truncate(saved_known_cons_len);
+            self.suppress_pat_warnings = saved_suppress_pat_warnings;
             self.given_wait = saved_given_wait;
             self.flex_kinds = saved_flex_kinds;
             self.skol_apps = saved_skol_apps;

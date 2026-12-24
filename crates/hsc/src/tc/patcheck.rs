@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::expr::{boxing_types, is_boxing_con, qkey};
-use super::types::{subst_gen, unqualify, Ty, ARROW, LIST};
+use super::types::{subst_gen, unqualify, Metas, Ty, ARROW, LIST};
 use super::Checker;
 use crate::diagnostic::Warning;
 use crate::syntax::ast::{Alt as AstAlt, Body, Clause, Expr, Lit, Loc, Pat, Rhs, Stmt};
@@ -23,6 +23,34 @@ const MAX_INHABIT_DEPTH: usize = 4;
 /// Per-match total step budget shared across `is_useful`, `uncovered`, `type_shape`,
 /// and `is_uninhabited_type`, bailing out conservatively if exhausted.
 const MAX_MATCH_STEPS: usize = 8_192;
+
+/// Whether `t` mentions any unification variable originating from a failed (poisoned) binding,
+/// checked before pruning so even metas later unified via `Scheme::error()` are recognised.
+pub(crate) fn touches_poisoned_meta(metas: &Metas, t: &Ty) -> bool {
+    if metas.poisoned_metas.is_empty() {
+        return false;
+    }
+    match t {
+        Ty::Meta(m) => {
+            if metas.poisoned_metas.contains(m) {
+                return true;
+            }
+            if let Some(sub) = metas.subst.get(*m as usize).and_then(|s| s.as_ref()) {
+                touches_poisoned_meta(metas, sub)
+            } else {
+                false
+            }
+        }
+        Ty::App(f, a) => touches_poisoned_meta(metas, f) || touches_poisoned_meta(metas, a),
+        Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+            touches_poisoned_meta(metas, b)
+                || ps
+                    .iter()
+                    .any(|p| p.args.iter().any(|a| touches_poisoned_meta(metas, a)))
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaseContext {
@@ -695,7 +723,13 @@ impl<'a> PatChecker<'a> {
     }
 
     fn is_uninhabited_type(&mut self, ty: &Ty, refs: &HashMap<u32, Ty>, inhabit_depth: usize) -> bool {
+        if touches_poisoned_meta(&self.checker.metas, ty) {
+            return false;
+        }
         let resolved = self.resolve_ty(ty, refs);
+        if touches_poisoned_meta(&self.checker.metas, &resolved) {
+            return false;
+        }
         let inner = strip_poly_wrappers(&resolved);
         let cache_key = (inner.clone(), inhabit_depth);
         if let Some(&cached) = self.uninhabited_cache.get(&cache_key) {
@@ -725,6 +759,10 @@ impl<'a> PatChecker<'a> {
         let cons = info.cons.clone();
         let mut any_inhabited = false;
         for ck in &cons {
+            if ck != "Builtin.(1)" && !self.checker.env.datacons.contains_key(ck) {
+                // Data declaration failed earlier during multi-error recovery: assume inhabited.
+                return false;
+            }
             if !self.consume_step() {
                 // Conservative bailout on budget exhaustion: assume inhabited.
                 return false;
@@ -751,7 +789,13 @@ impl<'a> PatChecker<'a> {
         refs: &HashMap<u32, Ty>,
         col_con_key: Option<&str>,
     ) -> TypeShape {
+        if touches_poisoned_meta(&self.checker.metas, ty) {
+            return TypeShape::Infinite;
+        }
         let resolved = self.resolve_ty(ty, refs);
+        if touches_poisoned_meta(&self.checker.metas, &resolved) {
+            return TypeShape::Infinite;
+        }
         let inner = strip_poly_wrappers(&resolved);
         let (head, _) = inner.split_apps();
         if let Ty::Con(tc_name) = head {
@@ -780,6 +824,10 @@ impl<'a> PatChecker<'a> {
                     let cons = info.cons.clone();
                     let mut inhabited = Vec::with_capacity(cons.len());
                     for con_key in &cons {
+                        if con_key != "Builtin.(1)" && !self.checker.env.datacons.contains_key(con_key) {
+                            // Data declaration failed earlier during multi-error recovery: bail out.
+                            return TypeShape::Infinite;
+                        }
                         if !self.consume_step() {
                             // Never return a partial constructor list on budget exhaustion.
                             return TypeShape::Infinite;
@@ -1198,9 +1246,11 @@ impl<'a> PatChecker<'a> {
             return Vec::new();
         }
         // Conservative: when column 0 contains an Opaque pattern (view pattern, COMPLETE
-        // view-pattern synonym, or OverloadedLists on a non-list type), we cannot prove
-        // that column 0 leaves any value uncovered.
-        if matrix.iter().any(|r| matches!(&r[0], MPat::Opaque)) {
+        // view-pattern synonym, or OverloadedLists on a non-list type), or its type comes
+        // from a failed/poisoned binding, we cannot prove that column 0 leaves values uncovered.
+        if matrix.iter().any(|r| matches!(&r[0], MPat::Opaque))
+            || touches_poisoned_meta(&self.checker.metas, &tys[0])
+        {
             return Vec::new();
         }
 
@@ -1987,9 +2037,18 @@ pub(crate) fn is_do_or_comp_scrut(scrut: &Expr) -> bool {
 }
 
 impl Checker {
+    #[inline]
+    fn pat_warnings_suppressed(&self) -> bool {
+        self.suppress_pat_warnings || self.speculative
+    }
+
     /// Checks exhaustiveness and redundancy of function equations (`fun_clauses`).
     pub(crate) fn check_clauses_exhaustiveness(&mut self, clauses: &[Clause], arg_tys: &[Ty], name: &str) {
-        if self.suppress_pat_warnings || clauses.is_empty() || is_patsyn_selector(clauses) {
+        if self.pat_warnings_suppressed()
+            || clauses.is_empty()
+            || is_patsyn_selector(clauses)
+            || arg_tys.iter().any(|t| touches_poisoned_meta(&self.metas, t))
+        {
             return;
         }
         let check_overlap = self
@@ -2050,7 +2109,10 @@ impl Checker {
         loc: Loc,
         ctx: CaseContext,
     ) {
-        if self.suppress_pat_warnings || loc.line == 0 {
+        if self.pat_warnings_suppressed()
+            || loc.line == 0
+            || touches_poisoned_meta(&self.metas, scrut_ty)
+        {
             return;
         }
         let check_overlap = self
@@ -2103,7 +2165,10 @@ impl Checker {
         scrut_ty: &Ty,
         loc: Loc,
     ) {
-        if self.suppress_pat_warnings || loc.line == 0 {
+        if self.pat_warnings_suppressed()
+            || loc.line == 0
+            || touches_poisoned_meta(&self.metas, scrut_ty)
+        {
             return;
         }
         if self
@@ -2149,9 +2214,10 @@ impl Checker {
     /// Checks nested `~p` irrefutable patterns inside a pattern whose outer match is synthetic
     /// (such as a `do`-block or list-comprehension generator).
     pub(crate) fn check_nested_lazy_pats(&mut self, pat: &Pat, ty: &Ty) {
-        if self.suppress_pat_warnings
+        if self.pat_warnings_suppressed()
             || self.warning_options.level(Warning::IncompleteUniPatterns).is_none()
             || !pat_has_lazy(pat)
+            || touches_poisoned_meta(&self.metas, ty)
         {
             return;
         }
@@ -2163,7 +2229,11 @@ impl Checker {
 
     /// Checks a lambda's parameter patterns (`-Wincomplete-uni-patterns`).
     pub(crate) fn check_uni_patterns(&mut self, pats: &[Pat], arg_tys: &[Ty], loc: Loc, ctx: UniContext) {
-        if self.suppress_pat_warnings || loc.line == 0 || pats.is_empty() {
+        if self.pat_warnings_suppressed()
+            || loc.line == 0
+            || pats.is_empty()
+            || arg_tys.iter().any(|t| touches_poisoned_meta(&self.metas, t))
+        {
             return;
         }
         if self.warning_options.level(Warning::IncompleteUniPatterns).is_none() {
@@ -2192,7 +2262,10 @@ impl Checker {
 
     /// Checks a pattern binding (`let p = e` / top-level `p = e`).
     pub(crate) fn check_pat_bind(&mut self, pat: &Pat, rhs: &Rhs, ty: &Ty, loc: Loc) {
-        if self.suppress_pat_warnings || loc.line == 0 {
+        if self.pat_warnings_suppressed()
+            || loc.line == 0
+            || touches_poisoned_meta(&self.metas, ty)
+        {
             return;
         }
         let check_overlap = self
@@ -2223,7 +2296,7 @@ impl Checker {
 
     /// Checks a multi-way `if` expression for redundant and non-exhaustive guards.
     pub(crate) fn check_multi_if(&mut self, alts: &[(Vec<Stmt>, Expr)], loc: Loc) {
-        if self.suppress_pat_warnings || loc.line == 0 {
+        if self.pat_warnings_suppressed() || loc.line == 0 {
             return;
         }
         let check_overlap = self
@@ -2272,7 +2345,10 @@ impl Checker {
         scrut_var: Option<&str>,
         loc: Loc,
     ) {
-        if self.suppress_pat_warnings || loc.line == 0 {
+        if self.pat_warnings_suppressed()
+            || loc.line == 0
+            || touches_poisoned_meta(&self.metas, scrut_ty)
+        {
             return;
         }
         if self
@@ -2946,5 +3022,101 @@ mod tests {
         }];
         tc.check_case_exhaustiveness(&alts, &Ty::con("M.Color"), loc(1), CaseContext::Case);
         assert!(tc.warnings.is_empty(), "expected warning suppressed: {:?}", tc.warnings);
+    }
+
+    #[test]
+    fn poisoned_meta_bails_out_without_warnings() {
+        let mut tc = setup_checker();
+        let m_unsolved = tc.metas.fresh(0);
+        let Ty::Meta(id_unsolved) = m_unsolved else { unreachable!() };
+        tc.metas.poison(id_unsolved);
+
+        let m_unified = tc.metas.fresh(0);
+        let Ty::Meta(id_unified) = m_unified else { unreachable!() };
+        tc.metas.poison(id_unified);
+        tc.metas.unify(&m_unified, &Ty::con("M.Color")).unwrap();
+
+        let refs = HashMap::new();
+        {
+            let mut pc = PatChecker::new(&tc);
+            assert!(matches!(
+                pc.type_shape(&m_unsolved, &refs, Some("M.Red")),
+                TypeShape::Infinite
+            ));
+            assert!(matches!(
+                pc.type_shape(&m_unified, &refs, Some("M.Red")),
+                TypeShape::Infinite
+            ));
+            assert!(!pc.is_uninhabited_type(&m_unsolved, &refs, 0));
+            assert!(!pc.is_uninhabited_type(&m_unified, &refs, 0));
+        }
+
+        let alts = vec![AstAlt {
+            pat: Pat::Con(q("M", "Red"), vec![], loc(2)),
+            rhs: plain_rhs(),
+            loc: loc(2),
+        }];
+        tc.check_case_exhaustiveness(&alts, &m_unsolved, loc(1), CaseContext::Case);
+        tc.check_case_exhaustiveness(&alts, &m_unified, loc(1), CaseContext::Case);
+        tc.check_case_exhaustiveness(&[], &m_unsolved, loc(1), CaseContext::Case);
+        tc.check_rec_upd(&m_unified, &["M.RA".to_string()], None, loc(3));
+        tc.check_uni_patterns(
+            &[Pat::Con(q("M", "Red"), vec![], loc(4))],
+            &[m_unified],
+            loc(4),
+            UniContext::Lambda,
+        );
+        assert!(
+            tc.warnings.is_empty(),
+            "poisoned metas should not emit bogus pattern warnings: {:?}",
+            tc.warnings
+        );
+    }
+
+    #[test]
+    fn speculative_mode_suppresses_pattern_warnings() {
+        let mut tc = setup_checker();
+        let alts = vec![AstAlt {
+            pat: Pat::Con(q("M", "Red"), vec![], loc(2)),
+            rhs: plain_rhs(),
+            loc: loc(2),
+        }];
+        tc.with_speculative(|tc| {
+            tc.check_case_exhaustiveness(&alts, &Ty::con("M.Color"), loc(1), CaseContext::Case);
+        });
+        assert!(tc.warnings.is_empty(), "speculative checks should not emit warnings: {:?}", tc.warnings);
+    }
+
+    #[test]
+    fn failed_data_decl_missing_datacons_treated_as_infinite_not_empty() {
+        let mut tc = setup_checker();
+        tc.env.tycons.insert(
+            "M.Broken".into(),
+            crate::tc::env::TyConInfo {
+                arity: 0,
+                cons: vec!["M.BrokenCon".into()],
+                is_boot_abstract: false,
+            },
+        );
+        let broken_ty = Ty::con("M.Broken");
+        let refs = HashMap::new();
+        let mut pc = PatChecker::new(&tc);
+        assert!(matches!(pc.type_shape(&broken_ty, &refs, None), TypeShape::Infinite));
+        assert!(!pc.is_uninhabited_type(&broken_ty, &refs, 0));
+    }
+
+    #[test]
+    fn recovery_scope_rolls_back_known_cons_and_warnings() {
+        let mut tc = setup_checker();
+        tc.known_cons.push(("outer%1".into(), "M.RA".into()));
+        let res: crate::tc::TR<()> = tc.with_recovery_scope(|tc| {
+            tc.known_cons.push(("inner%2".into(), "M.RA".into()));
+            tc.check_rec_upd(&Ty::con("M.Rec"), &["M.RA".to_string()], None, loc(5));
+            assert_eq!(tc.warnings.len(), 1);
+            tc.err("boom")
+        });
+        assert!(res.is_err());
+        assert_eq!(tc.known_cons, vec![("outer%1".to_string(), "M.RA".to_string())]);
+        assert!(tc.warnings.is_empty(), "warnings from failed recovery scope should roll back");
     }
 }

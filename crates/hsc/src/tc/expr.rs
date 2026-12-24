@@ -2512,25 +2512,27 @@ impl Checker {
                 Deferred::Fun { name, expr, clauses, ty, loc } => {
                     self.loc = loc;
                     let core = self.check(&expr, &ty)?;
-                    let arity = clauses.first().map_or(0, |c| c.pats.len());
-                    let mut arg_tys = Vec::with_capacity(arity);
-                    let mut cur = self.metas.zonk(&ty);
-                    for _ in 0..arity {
-                        loop {
-                            match cur {
-                                Ty::Forall(_, _, body) | Ty::Qual(_, body) => cur = (*body).clone(),
-                                _ => break,
+                    if !super::patcheck::touches_poisoned_meta(&self.metas, &ty) {
+                        let arity = clauses.first().map_or(0, |c| c.pats.len());
+                        let mut arg_tys = Vec::with_capacity(arity);
+                        let mut cur = self.metas.zonk(&ty);
+                        for _ in 0..arity {
+                            loop {
+                                match cur {
+                                    Ty::Forall(_, _, body) | Ty::Qual(_, body) => cur = (*body).clone(),
+                                    _ => break,
+                                }
+                            }
+                            if let Some((a, r)) = cur.as_fun() {
+                                arg_tys.push(a.clone());
+                                cur = r.clone();
+                            } else {
+                                break;
                             }
                         }
-                        if let Some((a, r)) = cur.as_fun() {
-                            arg_tys.push(a.clone());
-                            cur = r.clone();
-                        } else {
-                            break;
+                        if arg_tys.len() == arity {
+                            self.check_clauses_exhaustiveness(&clauses, &arg_tys, &name);
                         }
-                    }
-                    if arg_tys.len() == arity {
-                        self.check_clauses_exhaustiveness(&clauses, &arg_tys, &name);
                     }
                     out.push((name, core));
                 }
