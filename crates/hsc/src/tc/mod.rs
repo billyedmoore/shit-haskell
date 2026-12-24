@@ -100,6 +100,22 @@ pub struct Given {
     pub ev: Core,
 }
 
+/// A deferred equality involving stuck type families, optionally scoped under local equality
+/// givens (e.g. from `Data.Constraint.(\\)`) that must stay available when the equality is retried.
+#[derive(Clone, Debug)]
+pub struct DeferredEq {
+    pub lhs: Ty,
+    pub rhs: Ty,
+    pub loc: Loc,
+    pub givens: Vec<Pred>,
+}
+
+impl DeferredEq {
+    pub fn plain(lhs: Ty, rhs: Ty, loc: Loc) -> Self {
+        Self { lhs, rhs, loc, givens: Vec::new() }
+    }
+}
+
 pub struct Checker {
     /// MonoLocalBinds: local bindings that are not closed are not generalised.
     pub mono_local_binds: bool,
@@ -147,8 +163,9 @@ pub struct Checker {
     pub typeable_kind_hints: HashMap<String, kinds::Kind>,
     /// Checking a `.hs-boot` file: its signatures are the module's values, without bindings.
     pub boot: bool,
-    /// Variables bound by nested `forall`s in the type being converted (innermost last).
-    pub bound_scope: Vec<(String, u32)>,
+    /// Variables bound by nested `forall`s in the type being converted (innermost last),
+    /// with an optional converted applied-data-kind annotation (`forall (a :: Method f Request).`).
+    pub bound_scope: Vec<(String, u32, Option<Ty>)>,
     /// The next id for a variable bound by a nested `forall`.
     pub bound_counter: u32,
     /// Kinds of type constructors.
@@ -185,7 +202,7 @@ pub struct Checker {
     /// sees them afresh, as it would the rigid kind variables of a signature.
     pub flex_kinds: Vec<u32>,
     /// Equalities involving type families that cannot be decided yet.
-    pub deferred_eqs: Vec<(Ty, Ty, Loc)>,
+    pub deferred_eqs: Vec<DeferredEq>,
     /// While an unsigned binding group's wanteds are solved: the number of givens in scope then.
     /// A wanted with unknowns that one of them might match waits for the enclosing scope rather
     /// than take an instance (see `given_could_match`); nested scopes with givens of their own do
@@ -687,7 +704,7 @@ impl Checker {
                     let mut free = Vec::new();
                     self.metas.free_metas(other, &mut free);
                     if free.contains(&i) {
-                        self.deferred_eqs.push((a.clone(), e.clone(), self.loc));
+                        self.deferred_eqs.push(DeferredEq::plain(a.clone(), e.clone(), self.loc));
                         return Ok(());
                     }
                 }
@@ -703,6 +720,15 @@ impl Checker {
             }
             return r;
         }
+        match (a.as_kind_sig(), e.as_kind_sig()) {
+            (Some((x, k1)), Some((y, k2))) => {
+                self.unify_fam(x, y)?;
+                return self.unify_fam(k1, k2);
+            }
+            (Some((x, _)), None) => return self.unify_fam(x, &e),
+            (None, Some((y, _))) => return self.unify_fam(&a, y),
+            (None, None) => {}
+        }
         // A data family is injective: `F t1 .. tn ~ R u1 ..` with `R` the representation of the
         // instance `F p1 .. pn` fixes the arguments to that instance's patterns.
         if let Some(r) = self.data_family_injection(&a, &e).or_else(|| self.data_family_injection(&e, &a)) {
@@ -712,7 +738,7 @@ impl Checker {
         // has that constructor fixes the injective arguments; the equation itself is checked later.
         if let Some(r) = self.injective_improvement(&a, &e).or_else(|| self.injective_improvement(&e, &a)) {
             r?;
-            self.deferred_eqs.push((a, e, self.loc));
+            self.deferred_eqs.push(DeferredEq::plain(a, e, self.loc));
             return Ok(());
         }
         // `F as ~ F bs` for a data family: the arguments are equal.
@@ -740,7 +766,7 @@ impl Checker {
         }
         // A family applied to exactly its arity is stuck; extra arguments decompose as applications.
         if self.saturated_family(&a) || self.saturated_family(&e) {
-            self.deferred_eqs.push((a, e, self.loc));
+            self.deferred_eqs.push(DeferredEq::plain(a, e, self.loc));
             return Ok(());
         }
         match (self.metas.prune(&a), self.metas.prune(&e)) {
@@ -775,7 +801,7 @@ impl Checker {
                 self.unify_fam(&b1, &b2)
             }
             _ => {
-                self.deferred_eqs.push((a, e, self.loc));
+                self.deferred_eqs.push(DeferredEq::plain(a, e, self.loc));
                 Ok(())
             }
         }
@@ -1509,6 +1535,39 @@ impl Checker {
         Ok(())
     }
 
+    /// Records kind tags and kind types for any freshly skolemised `(sk :: k)` wrappers
+    /// carried from a nested `forall (a :: K ...).` type into `skol_kinds` and `skol_kind_tys`.
+    pub(super) fn record_skol_kind_sigs(&mut self, t: &Ty, recorded: &mut Vec<u32>) {
+        if let Some((inner, k)) = t.as_kind_sig() {
+            if let Ty::Skol(id, _) = inner {
+                if !self.skol_kinds.contains_key(id) {
+                    let k_z = self.metas.zonk(k);
+                    self.skol_kinds.insert(*id, families::ty_to_kind_tag(&k_z));
+                    self.skol_kind_tys.insert(*id, k_z);
+                    recorded.push(*id);
+                }
+            }
+            self.record_skol_kind_sigs(inner, recorded);
+            self.record_skol_kind_sigs(k, recorded);
+            return;
+        }
+        match t {
+            Ty::App(f, a) => {
+                self.record_skol_kind_sigs(f, recorded);
+                self.record_skol_kind_sigs(a, recorded);
+            }
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                for p in ps {
+                    for a in &p.args {
+                        self.record_skol_kind_sigs(a, recorded);
+                    }
+                }
+                self.record_skol_kind_sigs(b, recorded);
+            }
+            _ => {}
+        }
+    }
+
     /// Application forms come from givens. Keep those of the enclosing scope,
     /// including when checking the inner scope reports an error.
     fn with_application_scope<T>(&mut self, body: impl FnOnce(&mut Self) -> TR<T>) -> TR<T> {
@@ -2006,6 +2065,177 @@ testGiven SM2L = U
         assert!(
             res.is_ok(),
             "expected partial refine_given_eq failure to roll back skol_kind_tys cleanly, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn transitive_family_eq_givens_in_local_dict() {
+        let src = r#"
+data Proxy a = Proxy
+data Dict c where
+  Dict :: c => Dict c
+
+(\\) :: (c => r) -> Dict c -> r
+r \\ Dict = r
+
+type family Ext l t r
+type family MapF (f :: * -> *) r
+type family Lookup r l
+
+data Rec r = Rec
+data Box a = Box a
+
+extMapDict :: Proxy l -> Proxy f -> Proxy t -> Proxy r -> Dict (Ext l (f t) (MapF f r) ~ MapF f (Ext l t r))
+extMapDict _ _ _ _ = extMapDict Proxy Proxy Proxy Proxy
+
+extLookupDict :: Proxy l -> Proxy a -> Proxy r -> Dict (Lookup (Ext l a r) l ~ a)
+extLookupDict _ _ _ = extLookupDict Proxy Proxy Proxy
+
+mkRec :: Proxy l -> a -> Rec r -> Rec (Ext l a r)
+mkRec _ _ _ = Rec
+
+getField :: Rec r -> Proxy l -> Lookup r l
+getField _ _ = getField Rec Proxy
+
+fmapRec :: forall l f t r. Proxy l -> f t -> Rec (MapF f r) -> Box (Lookup (MapF f (Ext l t r)) l)
+fmapRec l ft mr =
+  (Box (getField (mkRec l ft mr) l)
+    \\ extLookupDict l (Proxy :: Proxy (f t)) (Proxy :: Proxy (MapF f r)))
+    \\ extMapDict l (Proxy :: Proxy f) (Proxy :: Proxy t) (Proxy :: Proxy r)
+"#;
+        let res = check_source(
+            "ConstraintKinds, FlexibleContexts, GADTs, KindSignatures, PolyKinds, RankNTypes, ScopedTypeVariables, StarIsType, TypeFamilies, TypeOperators",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected transitive family eq givens under local Dict to pass, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn given_fd_improvement_precedes_polymorphic_instance() {
+        let src = r#"
+data Proxy a = Proxy
+data Rec r = Rec
+data Var v = Var
+
+type family Lookup r l
+
+class HasType l t r | l r -> t where
+  getField :: Rec r -> Proxy l -> t
+
+class AppliesTo r f x | r x -> f, f r -> x where
+  applyTo :: f -> x -> r
+
+instance AppliesTo r (x -> r) x where
+  applyTo f x = f x
+
+data Pair a b = Pair a b
+
+doUncons :: forall l f t phi rho x.
+            (AppliesTo x f t, HasType l f phi, HasType l t rho, Lookup phi l ~ f, Lookup rho l ~ t)
+         => Proxy l -> Rec phi -> (Lookup rho l) -> Pair (Lookup phi l) x
+doUncons l r v = Pair (getField r l) (applyTo (getField r l) v)
+"#;
+        let res = check_source(
+            "FlexibleContexts, FlexibleInstances, FunctionalDependencies, MultiParamTypeClasses, PolyKinds, ScopedTypeVariables, TypeFamilies, TypeOperators, UndecidableInstances",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected given FD improvement to take precedence over polymorphic instance, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn assoc_type_instances_disjoint_by_var_kind() {
+        let src = r#"
+data Sym = S
+data (a :: k) :> (b :: *) = Path
+data A = A
+data B = B
+
+class HasLink endpoint where
+  type MkLink endpoint a
+
+instance HasLink ((s :: Sym) :> sub) where
+  type MkLink (s :> sub) a = A
+
+instance HasLink ((arr :: k1 -> k2) :> sub) where
+  type MkLink (arr :> sub) a = B
+
+data Fix (f :: * -> *) = Fix (f (Fix f))
+data TypeF t = TypeF t
+type MyType = Fix TypeF
+data UType = UType
+
+class Trav (f :: * -> *) where
+  trav :: f a -> f a
+
+class WithU (t :: *) where
+  type U t :: *
+
+instance WithU MyType where
+  type U MyType = UType
+
+instance (WithU t, Trav f) => WithU (f t) where
+  type U (f t) = f (U t)
+"#;
+        let res = check_source(
+            "DataKinds, FlexibleInstances, KindSignatures, PolyKinds, StarIsType, TypeFamilies, TypeOperators",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected associated type instances with disjoint variable kinds not to conflict, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn rank2_forall_applied_data_kind_reduces_closed_family() {
+        let src = r#"
+data Dir = Client | Server
+data Kind = Req | Notif
+data Method (d :: Dir) (k :: Kind) = M
+data ReqMsg (m :: Method d 'Req) = ReqMsg
+data NotifMsg (m :: Method d 'Notif) = NotifMsg
+data SMethodMap (v :: Method d k -> *) = SMethodMap
+newtype ClientMessageHandler (f :: * -> *) (t :: Kind) (m :: Method 'Client t) = ClientMessageHandler (Handler f m)
+data Handlers (f :: * -> *) = Handlers (SMethodMap (ClientMessageHandler f 'Req)) (SMethodMap (ClientMessageHandler f 'Notif))
+data Iso m n = Iso { fwd :: forall a. m a -> n a, bwd :: forall a. n a -> m a }
+data Unit = Unit
+
+type family Handler (f :: * -> *) (m :: Method d k) :: * where
+  Handler f (m :: Method d 'Req) = ReqMsg m -> (Unit -> f Unit) -> f Unit
+  Handler f (m :: Method d 'Notif) = NotifMsg m -> f Unit
+
+smap :: (forall (a :: Method d k). v1 a -> v2 a) -> SMethodMap v1 -> SMethodMap v2
+smap _ _ = SMethodMap
+
+mapHandlers
+  :: (forall (a :: Method 'Client 'Req). Handler m a -> Handler n a)
+  -> (forall (a :: Method 'Client 'Notif). Handler m a -> Handler n a)
+  -> Handlers m
+  -> Handlers n
+mapHandlers mapReq mapNot (Handlers reqs nots) = Handlers reqs' nots'
+  where
+    reqs' = smap (\(ClientMessageHandler i) -> ClientMessageHandler (mapReq i)) reqs
+    nots' = smap (\(ClientMessageHandler i) -> ClientMessageHandler (mapNot i)) nots
+
+transmuteHandlers :: Iso m n -> Handlers m -> Handlers n
+transmuteHandlers nat =
+  mapHandlers
+    (\i m k -> fwd nat (i m (\r -> bwd nat (k r))))
+    (\i m -> fwd nat (i m))
+"#;
+        let res = check_source(
+            "DataKinds, KindSignatures, PolyKinds, RankNTypes, ScopedTypeVariables, StarIsType, TypeFamilies",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected rank-2 forall applied data kind to reduce closed type family Handler, got: {res:?}"
         );
     }
 }

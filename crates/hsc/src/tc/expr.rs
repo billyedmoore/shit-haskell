@@ -61,13 +61,21 @@ impl Checker {
         let mut cur = self.metas.prune(ty);
         let mut all_preds = Vec::new();
         let mut peeled = false;
+        let mut recorded_skols = Vec::new();
         loop {
             match cur {
                 Ty::Forall(ids, preds, body) => {
                     peeled = true;
                     let sk = self.metas.skolemise_bound(&ids);
-                    all_preds.extend(preds.iter().map(|p| super::types::subst_bound_pred(p, &ids, &sk)));
+                    for p in &preds {
+                        let ps = super::types::subst_bound_pred(p, &ids, &sk);
+                        for a in &ps.args {
+                            self.record_skol_kind_sigs(a, &mut recorded_skols);
+                        }
+                        all_preds.push(ps);
+                    }
                     cur = self.metas.prune(&super::types::subst_bound(&body, &ids, &sk));
+                    self.record_skol_kind_sigs(&cur, &mut recorded_skols);
                 }
                 Ty::Qual(preds, body) => {
                     peeled = true;
@@ -81,7 +89,14 @@ impl Checker {
             }
         }
         if peeled {
-            return self.check_qual_arg(e, &all_preds, &cur);
+            let res = self.check_qual_arg(e, &all_preds, &cur);
+            for id in &recorded_skols {
+                self.skol_kind_tys.remove(id);
+                if res.is_err() {
+                    self.skol_kinds.remove(id);
+                }
+            }
+            return res;
         }
         let ty = &cur;
         // The expected type reaches the alternatives, so that a GADT match can refine it there.
@@ -290,12 +305,20 @@ impl Checker {
         if matches!(exp, Ty::Forall(..) | Ty::Qual(..)) {
             let mut cur = exp;
             let mut all_preds = Vec::new();
+            let mut recorded_skols = Vec::new();
             loop {
                 match cur {
                     Ty::Forall(ids, preds, body) => {
                         let sk = self.metas.skolemise_bound(&ids);
-                        all_preds.extend(preds.iter().map(|p| super::types::subst_bound_pred(p, &ids, &sk)));
+                        for p in &preds {
+                            let ps = super::types::subst_bound_pred(p, &ids, &sk);
+                            for a in &ps.args {
+                                self.record_skol_kind_sigs(a, &mut recorded_skols);
+                            }
+                            all_preds.push(ps);
+                        }
                         cur = self.metas.prune(&super::types::subst_bound(&body, &ids, &sk));
+                        self.record_skol_kind_sigs(&cur, &mut recorded_skols);
                     }
                     Ty::Qual(preds, body) => {
                         all_preds.extend(preds);
@@ -319,6 +342,10 @@ impl Checker {
                 Ok(c) => c,
                 Err(e) => {
                     self.givens.truncate(givens_len);
+                    for id in &recorded_skols {
+                        self.skol_kind_tys.remove(id);
+                        self.skol_kinds.remove(id);
+                    }
                     return Err(e);
                 }
             };
@@ -330,6 +357,12 @@ impl Checker {
             let (inner, deferred) = self.defer_under(inner, &under, false);
             let solved = self.solve(inner);
             self.givens.truncate(givens_len);
+            for id in &recorded_skols {
+                self.skol_kind_tys.remove(id);
+                if solved.is_err() {
+                    self.skol_kinds.remove(id);
+                }
+            }
             let (mut binds, residual) = solved?;
             binds.extend(deferred);
             self.wanted.extend(residual);
@@ -1523,9 +1556,30 @@ impl Checker {
         for (p, d) in preds.iter().zip(&dparams) {
             self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
         }
+        let local_eq_givens: Vec<Pred> = self.givens[givens_len..]
+            .iter()
+            .filter(|g| super::solve::is_eq_class(&g.pred.class) && g.pred.args.len() == 2)
+            .map(|g| g.pred.clone())
+            .collect();
+        let deferred_mark = self.deferred_eqs.len();
         let outer = std::mem::take(&mut self.wanted);
         // Checked against the parameter type (a lambda takes its argument types from it).
-        let result = self.check(a, body);
+        // When the expected type is an unsolved meta under local equality givens (e.g.
+        // `trial r1 l \\ apSingleHas` or `flip (trial \\ apSingleHas) l`), check into a fresh
+        // meta and normalise it while the local givens are in scope, flattening any still-stuck
+        // meta-bearing family applications into scoped deferred equalities.
+        let body_is_meta = !local_eq_givens.is_empty() && matches!(self.metas.prune(body), Ty::Meta(_));
+        let result = if body_is_meta {
+            let inner_ty = self.meta();
+            self.check(a, &inner_ty).and_then(|ca| {
+                let norm = self.normalize(&inner_ty);
+                let flattened = self.flatten_meta_families(&norm, &local_eq_givens, a.loc());
+                self.unify_at(&flattened, body)?;
+                Ok(ca)
+            })
+        } else {
+            self.check(a, body)
+        };
         let inner = std::mem::replace(&mut self.wanted, outer);
         let ca = match result {
             Ok(ca) => ca,
@@ -1562,12 +1616,59 @@ impl Checker {
             let applied = dparams.iter().fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
             binds.push((w.ev, applied));
         }
-        self.givens.truncate(givens_len);
+        if !local_eq_givens.is_empty() && self.deferred_eqs.len() > deferred_mark {
+            for eq in &mut self.deferred_eqs[deferred_mark..] {
+                if eq.givens.is_empty() {
+                    eq.givens = local_eq_givens.clone();
+                } else {
+                    for p in &local_eq_givens {
+                        if !eq.givens.contains(p) {
+                            eq.givens.push(p.clone());
+                        }
+                    }
+                }
+            }
+            let retry_res = self.retry_deferred();
+            self.givens.truncate(givens_len);
+            retry_res?;
+        } else {
+            self.givens.truncate(givens_len);
+        }
         let mut core = wrap_let(binds, ca);
         for d in dparams.into_iter().rev() {
             core = Core::Lam(d, Box::new(core));
         }
         Ok(core)
+    }
+
+    /// Replaces stuck family applications that still contain unsolved metas (or are equated to
+    /// another family application by `givens`) with fresh metas paired with scoped deferred
+    /// equalities under `givens`, so outer applications can fix the metas and discharge the family
+    /// equalities under the local givens later.
+    fn flatten_meta_families(&mut self, t: &Ty, givens: &[Pred], loc: Loc) -> Ty {
+        let in_local_eq = self.family_app(t).is_some()
+            && givens.iter().any(|p| {
+                p.args.len() == 2
+                    && (self.metas.zonk(&p.args[0]) == *t || self.metas.zonk(&p.args[1]) == *t)
+            });
+        match t {
+            Ty::App(..) if self.family_app(t).is_some() && (self.has_metas(t) || in_local_eq) => {
+                let m = self.meta();
+                self.deferred_eqs.push(super::DeferredEq {
+                    lhs: t.clone(),
+                    rhs: m.clone(),
+                    loc,
+                    givens: givens.to_vec(),
+                });
+                m
+            }
+            Ty::App(f, a) => {
+                let f2 = self.flatten_meta_families(f, givens, loc);
+                let a2 = self.flatten_meta_families(a, givens, loc);
+                Ty::app(f2, a2)
+            }
+            other => other.clone(),
+        }
     }
 
     /// The wanteds of an argument checked under dictionaries `preds` (evidence in `under`) that
@@ -2202,9 +2303,9 @@ impl Checker {
         // Variables that do not occur in the scrutinee type are existential: rigid.
         let mut scrut_metas = Vec::new();
         self.metas.free_metas(&self.metas.zonk(ty), &mut scrut_metas);
-        for (a, b, _) in self.deferred_eqs[deferred_from..].to_vec() {
-            self.metas.free_metas(&self.metas.zonk(&a), &mut scrut_metas);
-            self.metas.free_metas(&self.metas.zonk(&b), &mut scrut_metas);
+        for eq in self.deferred_eqs[deferred_from..].to_vec() {
+            self.metas.free_metas(&self.metas.zonk(&eq.lhs), &mut scrut_metas);
+            self.metas.free_metas(&self.metas.zonk(&eq.rhs), &mut scrut_metas);
         }
         for (idx, v) in vars.iter().enumerate() {
             if let Ty::Meta(m) = self.metas.prune(v) {

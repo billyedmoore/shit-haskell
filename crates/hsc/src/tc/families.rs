@@ -689,37 +689,111 @@ impl Checker {
         Ok(())
     }
 
+    /// Normalises the arguments of an equality given's side under the current givens without
+    /// rewriting the root application by a given equality (so `G1: F (G a) ~ b` rewrites to
+    /// `F (H a) ~ b` under `G2: G a ~ H a`, rather than collapsing `G1` into `b ~ b`).
+    pub(super) fn normalize_eq_side(&self, t: &Ty) -> Ty {
+        let z = self.metas.zonk(t);
+        let (head, args) = z.split_apps();
+        if args.is_empty() {
+            return z;
+        }
+        let head2 = match head {
+            Ty::Con(_) => head.clone(),
+            other => self.normalize_zonked(other, 0),
+        };
+        let args2: Vec<Ty> = args.into_iter().map(|a| self.normalize_zonked(a, 0)).collect();
+        let rebuilt = Ty::apps(head2, args2);
+        if self.family_headed(&rebuilt) {
+            if let Some(r) = self.reduce_head(&rebuilt) {
+                return self.normalize_zonked(&self.metas.zonk(&r), 0);
+            }
+        }
+        rebuilt
+    }
+
     /// Retries deferred equalities, accumulating any unification errors into `errs` instead of
     /// stopping at the first failure.
     pub(super) fn retry_deferred_collecting(&mut self, errs: &mut Vec<super::TcError>) {
         if self.deferred_eqs.is_empty() {
             return;
         }
-        let pending = std::mem::take(&mut self.deferred_eqs);
-        for (a, b, loc) in pending {
-            let a2 = self.normalize(&a);
-            let b2 = self.normalize(&b);
-            if a2 == b2 {
-                continue;
+        for _ in 0..8 {
+            if self.deferred_eqs.is_empty() {
+                break;
             }
-            if std::env::var_os("HSC_DEBUG_DEFER").is_some() {
-                eprintln!("deferred: {} ~ {}  now  {} ~ {}", self.show(&a), self.show(&b), self.show(&a2), self.show(&b2));
+            let pending = std::mem::take(&mut self.deferred_eqs);
+            let mut progress = false;
+            for eq in pending {
+                let has_local = !eq.givens.is_empty();
+                let givens_mark = self.givens.len();
+                let saved_skol = if has_local {
+                    Some((
+                        self.metas.skol_binds.clone(),
+                        self.skol_kinds.clone(),
+                        self.skol_kind_tys.clone(),
+                    ))
+                } else {
+                    None
+                };
+                if has_local {
+                    for p in &eq.givens {
+                        self.add_given(super::Given {
+                            pred: p.clone(),
+                            ev: crate::core::Core::Con("Builtin.()".into(), vec![]),
+                        });
+                    }
+                }
+                let a2 = self.normalize(&eq.lhs);
+                let b2 = self.normalize(&eq.rhs);
+                if a2 == b2 {
+                    progress = true;
+                } else {
+                    if std::env::var_os("HSC_DEBUG_DEFER").is_some() {
+                        eprintln!(
+                            "deferred: {} ~ {}  now  {} ~ {}",
+                            self.show(&eq.lhs),
+                            self.show(&eq.rhs),
+                            self.show(&a2),
+                            self.show(&b2)
+                        );
+                    }
+                    // Unchanged since it was deferred: still stuck (only new information can help).
+                    if a2 == eq.lhs && b2 == eq.rhs {
+                        self.deferred_eqs.push(eq);
+                    } else {
+                        self.loc = eq.loc;
+                        let before_len = self.deferred_eqs.len();
+                        let res = if self.has_family(&a2) || self.has_family(&b2) {
+                            // Still stuck, but an injective family can improve it (`SyntaxExprGhc t ~
+                            // SyntaxExprGhc p` gives `t ~ p`); what stays stuck is deferred again.
+                            self.unify_fam(&a2, &b2)
+                        } else {
+                            self.unify_at_raw(&a2, &b2)
+                        };
+                        if has_local {
+                            for d in &mut self.deferred_eqs[before_len..] {
+                                if d.givens.is_empty() {
+                                    d.givens = eq.givens.clone();
+                                }
+                            }
+                        }
+                        if let Err(err) = res {
+                            errs.push(err);
+                        } else if self.deferred_eqs.len() == before_len {
+                            progress = true;
+                        }
+                    }
+                }
+                if let Some((skol_binds, skol_kinds, skol_kind_tys)) = saved_skol {
+                    self.givens.truncate(givens_mark);
+                    self.metas.skol_binds = skol_binds;
+                    self.skol_kinds = skol_kinds;
+                    self.skol_kind_tys = skol_kind_tys;
+                }
             }
-            // Unchanged since it was deferred: still stuck (only new information can help).
-            if a2 == a && b2 == b {
-                self.deferred_eqs.push((a, b, loc));
-                continue;
-            }
-            self.loc = loc;
-            let res = if self.has_family(&a2) || self.has_family(&b2) {
-                // Still stuck, but an injective family can improve it (`SyntaxExprGhc t ~
-                // SyntaxExprGhc p` gives `t ~ p`); what stays stuck is deferred again.
-                self.unify_fam(&a2, &b2)
-            } else {
-                self.unify_at_raw(&a2, &b2)
-            };
-            if let Err(err) = res {
-                errs.push(err);
+            if !progress {
+                break;
             }
         }
     }
@@ -900,6 +974,31 @@ impl Checker {
         }
         let var_kinds: Vec<Option<String>> = tvs.iter().map(|v| var_kinds.get(v).cloned()).collect();
         let var_kinds = if var_kinds.iter().any(Option::is_some) { var_kinds } else { Vec::new() };
+        let pat_kinds_compatible = |existing: &FamEqn, subst: &std::collections::HashMap<u32, Ty>| -> bool {
+            let mut gen_kinds: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
+            let pairs = existing
+                .var_kinds
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (i as u32, k))
+                .chain(var_kinds.iter().enumerate().map(|(i, k)| (existing.nvars + i as u32, k)));
+            for (var, want) in pairs {
+                let Some(want) = want.as_deref() else { continue };
+                let bound = apply_pat_subst(&Ty::Gen(var), subst);
+                if let Ty::Gen(root) = bound {
+                    if let Some(prev) = gen_kinds.get(&root) {
+                        if !same_kind(prev, want) {
+                            return false;
+                        }
+                    } else {
+                        gen_kinds.insert(root, want);
+                    }
+                } else if self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, want)) {
+                    return false;
+                }
+            }
+            true
+        };
         if let Some(info) = self.env.families.get(name) {
             if data {
                 let new_rep = rhs_rep_head(&rhs_ty);
@@ -907,8 +1006,10 @@ impl Checker {
                     if new_rep.is_some() && new_rep == rhs_rep_head(&existing.rhs) {
                         continue;
                     }
-                    if patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds).is_some() {
-                        return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
+                    if let Some(subst) = patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
+                        if pat_kinds_compatible(existing, &subst) {
+                            return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
+                        }
                     }
                 }
             } else if !info.closed && !default {
@@ -917,16 +1018,7 @@ impl Checker {
                         continue;
                     }
                     if let Some(subst) = patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
-                        let kinds_ok = existing.var_kinds.iter().enumerate().all(|(idx, want)| {
-                            let Some(want) = want else { return true };
-                            let bound = apply_pat_subst(&Ty::Gen(idx as u32), &subst);
-                            !self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, want))
-                        }) && var_kinds.iter().enumerate().all(|(idx, want)| {
-                            let Some(want) = want else { return true };
-                            let bound = apply_pat_subst(&Ty::Gen(existing.nvars + idx as u32), &subst);
-                            !self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, want))
-                        });
-                        if !kinds_ok {
+                        if !pat_kinds_compatible(existing, &subst) {
                             continue;
                         }
                         let old_rhs = apply_pat_subst(&existing.rhs, &subst);

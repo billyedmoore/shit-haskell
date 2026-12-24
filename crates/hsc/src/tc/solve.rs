@@ -901,10 +901,14 @@ impl Checker {
                 return;
             }
         }
+        let mut added_fam_eq = false;
         if is_eq_class(&g.pred.class) && g.pred.args.len() == 2 {
             let (a, b) = (g.pred.args[0].clone(), g.pred.args[1].clone());
             if self.refine_given_eq(&a, &b) {
                 self.decompose_given_eq(&a, &b);
+            }
+            if self.family_app(&a).is_some() || self.family_app(&b).is_some() {
+                added_fam_eq = true;
             }
         }
         // The superclass equalities of a class given (transitively): one equating a rigid variable
@@ -933,6 +937,7 @@ impl Checker {
                 if self.family_app(&args[0]).is_some() || self.family_app(&args[1]).is_some() {
                     let ev = Core::Con("Builtin.()".into(), vec![]);
                     self.givens.push(Given { pred: Pred { class: sp.class.clone(), args }, ev });
+                    added_fam_eq = true;
                 }
             }
         }
@@ -948,8 +953,52 @@ impl Checker {
             }
         }
         self.givens.push(g);
+        if added_fam_eq {
+            self.propagate_family_eq_givens();
+        }
         if family {
             self.refine_family_givens();
+        }
+    }
+
+    /// Rewrites arguments of in-scope family equality givens using other equality givens so
+    /// transitive chains (`Extend l (f t) (Map f r) .! l ~ f t` together with
+    /// `Extend l (f t) (Map f r) ~ Map f (Extend l t r)`) yield `Map f (Extend l t r) .! l ~ f t`
+    /// within the current given scope.
+    fn propagate_family_eq_givens(&mut self) {
+        let mut derived: Vec<(Ty, Ty)> = Vec::new();
+        for g in &self.givens {
+            if !is_eq_class(&g.pred.class) || g.pred.args.len() != 2 {
+                continue;
+            }
+            let x = self.metas.zonk(&g.pred.args[0]);
+            let y = self.metas.zonk(&g.pred.args[1]);
+            if self.family_app(&x).is_none() && self.family_app(&y).is_none() {
+                continue;
+            }
+            let nx = self.normalize_eq_side(&x);
+            let ny = self.normalize_eq_side(&y);
+            if (nx == x && ny == y) || nx == ny {
+                continue;
+            }
+            let exists = self.givens.iter().any(|eg| {
+                is_eq_class(&eg.pred.class)
+                    && eg.pred.args.len() == 2
+                    && ((eg.pred.args[0] == nx && eg.pred.args[1] == ny)
+                        || (eg.pred.args[0] == ny && eg.pred.args[1] == nx))
+            }) || derived.iter().any(|(a, b)| (*a == nx && *b == ny) || (*a == ny && *b == nx));
+            if !exists {
+                derived.push((nx, ny));
+                if derived.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        for (a, b) in derived {
+            self.givens.push(Given {
+                pred: Pred { class: EQ_CLASS.into(), args: vec![a, b] },
+                ev: Core::Con("Builtin.()".into(), vec![]),
+            });
         }
     }
 
@@ -1672,9 +1721,9 @@ impl Checker {
                     }
                     if !rules.is_empty() {
                         let deferred = self.deferred_eqs.clone();
-                        for (lhs, rhs, _) in deferred {
-                            let lhs = self.normalize(&self.metas.zonk(&lhs));
-                            let rhs = self.normalize(&self.metas.zonk(&rhs));
+                        for eq in deferred {
+                            let lhs = self.normalize(&self.metas.zonk(&eq.lhs));
+                            let rhs = self.normalize(&self.metas.zonk(&eq.rhs));
                             for &(from, to) in &rules {
                                 let lhs2 = ty_replace(&lhs, from, to);
                                 let rhs2 = ty_replace(&rhs, from, to);
@@ -1745,15 +1794,20 @@ impl Checker {
                 tc.normalize(t)
             }
         };
-        for (from, to) in fundeps {
+        let mut available: Vec<Pred> = Vec::new();
+        for g in self.givens.iter().rev() {
+            self.superclass_closure(&g.pred, &mut available, 0);
+        }
+        // Pass 1: given FD improvements across ALL fundeps first. A class with multiple
+        // fundeps (e.g. `AppliesTo r f x | r x -> f, f r -> x`) may have a given matching
+        // a later fundep that determines the unknowns of an earlier fundep; firing a
+        // polymorphic instance on the earlier fundep before checking all givens would
+        // prematurely commit to the instance (`f ~ (x -> r)`) instead of the given.
+        for (from, to) in &fundeps {
             // A given whose determining arguments are the wanted's fixes the others (`MonadReader r m`
             // given and `MonadReader ?r m` wanted: `?r := r`).
             // The givens' superclasses count too (`RegexOptions r c e` of a given `RegexMaker r c e s`).
             let zonked: Vec<Ty> = p.args.iter().map(|t| norm(self, t)).collect();
-            let mut available: Vec<Pred> = Vec::new();
-            for g in self.givens.iter().rev() {
-                self.superclass_closure(&g.pred, &mut available, 0);
-            }
             let given_match: Option<Vec<Ty>> = available.iter().find_map(|g| {
                 if g.class != p.class || g.args.len() != zonked.len() {
                     return None;
@@ -1762,12 +1816,28 @@ impl Checker {
                 from.iter().all(|&i| gz[i] == zonked[i]).then_some(gz)
             });
             if let Some(gz) = given_match {
-                for &j in &to {
+                for &j in to {
                     self.unify_at(&p.args[j], &gz[j])?;
                 }
+            }
+        }
+        // Pass 2: instance FD improvements, skipped whenever a given already matches `from`
+        // (including after Pass 1) or when `from` still contains metas and a given could
+        // unify with the wanted.
+        for (from, to) in &fundeps {
+            let zonked: Vec<Ty> = p.args.iter().map(|t| norm(self, t)).collect();
+            let from_has_metas = from.iter().any(|&i| self.has_metas(&zonked[i]));
+            let covered_by_given = available.iter().any(|g| {
+                if g.class != p.class || g.args.len() != zonked.len() {
+                    return false;
+                }
+                let gz: Vec<Ty> = g.args.iter().map(|t| norm(self, t)).collect();
+                from.iter().all(|&i| gz[i] == zonked[i])
+                    || (from_has_metas && gz.iter().zip(&zonked).all(|(a, b)| self.could_unify(a, b)))
+            });
+            if covered_by_given {
                 continue;
             }
-            let zonked: Vec<Ty> = p.args.iter().map(|t| norm(self, t)).collect();
             let head0 = from.contains(&0).then(|| zonked.first()).flatten();
             let mut matches: Vec<(usize, Vec<Option<Ty>>)> = Vec::new();
             for idx in self.env.instances.for_class_head_indices(&p.class, head0) {

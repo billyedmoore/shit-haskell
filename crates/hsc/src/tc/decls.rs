@@ -57,11 +57,14 @@ impl Checker {
         }
         let preds = std::iter::once((class, head)).chain(ctx.iter().map(|p| (p.class.as_str(), p.args.as_slice())));
         for (cls, args) in preds {
-            if !self.env.classes.contains_key(cls) {
-                continue;
+            if self.env.classes.contains_key(cls) || self.kinds.tycons.contains_key(cls) {
+                let t = args.iter().fold(Ty::con(cls), |f, a| Ty::app(f, super::types::subst_gen(a, &skolems)));
+                let _ = self.infer_ty_kind(&t, &mut skol_kinds);
+            } else {
+                for a in args {
+                    let _ = self.infer_ty_kind(&super::types::subst_gen(a, &skolems), &mut skol_kinds);
+                }
             }
-            let t = args.iter().fold(Ty::con(cls), |f, a| Ty::app(f, super::types::subst_gen(a, &skolems)));
-            let _ = self.infer_ty_kind(&t, &mut skol_kinds);
         }
         fn name(k: &Kind) -> Option<String> {
             match k {
@@ -836,14 +839,33 @@ impl Checker {
         let tycon = format!("{}.{}", self.module, dd.name);
         let tvs: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).collect();
         let n = tvs.len() as u32;
-        let result_head = Ty::apps(Ty::Con(tycon.clone()), (0..n).map(Ty::Gen).collect());
+        let mut head_tvs = tvs.clone();
+        let mut head_args: Vec<Ty> = Vec::with_capacity(dd.tyvars.len());
+        for (i, tv) in dd.tyvars.iter().enumerate() {
+            let arg = Ty::Gen(i as u32);
+            let arg = match &tv.kind {
+                Some(k) if super::convert::is_applied_data_kind(k) => {
+                    let before = head_tvs.len();
+                    let k_ty = self.convert_type(k, &mut head_tvs)?;
+                    if head_tvs.len() == before {
+                        Ty::kind_sig(arg, k_ty)
+                    } else {
+                        head_tvs.truncate(before);
+                        arg
+                    }
+                }
+                _ => arg,
+            };
+            head_args.push(arg);
+        }
+        let result_head = Ty::apps(Ty::Con(tycon.clone()), head_args);
 
         // Field types per constructor, with occurrence names of record fields and field multiplicities.
         let mut per_con: Vec<(String, Vec<String>, Vec<Ty>, Scheme, Vec<Ty>)> = Vec::new();
         let mut record_fields = HashMap::new();
         for (tag, c) in dd.cons.iter().enumerate() {
             self.loc = c.loc;
-            let mut vars = tvs.clone();
+            let mut vars = head_tvs.clone();
             for e in &c.exist {
                 tvar_index(&mut vars, &e.name);
             }
@@ -1057,8 +1079,8 @@ impl Checker {
                     }
                 } else {
                     Scheme {
-                        nvars: n,
-                        names: tvs.clone(),
+                        nvars: head_tvs.len() as u32,
+                        names: head_tvs.clone(),
                         visible: (0..n).collect(),
                         preds: Vec::new(),
                         ty: Ty::fun(result_head.clone(), field_ty),
@@ -2165,8 +2187,8 @@ impl Checker {
                 return tc.err(format!("Could not deduce ‘{}’ from the class method and instance contexts", tc.show_pred(&pred)));
             }
             tc.retry_deferred()?;
-            if let Some((a, b, _)) = tc.deferred_eqs.first() {
-                let (a, b) = tc.show_type_pair(a, b);
+            if let Some(eq) = tc.deferred_eqs.first() {
+                let (a, b) = tc.show_type_pair(&eq.lhs, &eq.rhs);
                 return tc.err(format!("Could not establish the type equality ‘{a} ~ {b}’"));
             }
             Ok((params, evidence, args))

@@ -563,9 +563,9 @@ impl Checker {
             if not_closed {
                 pinned.extend(qmetas.iter().copied());
             }
-            for (a, b, _) in &self.deferred_eqs {
-                self.metas.free_metas(&self.metas.zonk(a), &mut pinned);
-                self.metas.free_metas(&self.metas.zonk(b), &mut pinned);
+            for eq in &self.deferred_eqs {
+                self.metas.free_metas(&self.metas.zonk(&eq.lhs), &mut pinned);
+                self.metas.free_metas(&self.metas.zonk(&eq.rhs), &mut pinned);
             }
             for m in pinned {
                 if qmetas.contains(&m) {
@@ -998,11 +998,18 @@ impl Checker {
         }
         self.retry_deferred()?;
         let mut remaining_deferred = Vec::new();
-        for (a, b, eq_loc) in std::mem::take(&mut self.deferred_eqs) {
-            let a = self.normalize(&a);
-            let b = self.normalize(&b);
+        for eq in std::mem::take(&mut self.deferred_eqs) {
+            let a = self.normalize(&eq.lhs);
+            let b = self.normalize(&eq.rhs);
             if a == b {
                 continue;
+            }
+            if !eq.givens.is_empty() {
+                if let Ty::Meta(m) = self.metas.prune(&b) {
+                    if self.metas.unify(&Ty::Meta(m), &a).is_ok() {
+                        continue;
+                    }
+                }
             }
             if !self.has_insoluble_given()
                 && !self.metas.has_poisoned_meta(&a)
@@ -1012,12 +1019,12 @@ impl Checker {
             {
                 let (sa, sb) = self.show_type_pair(&a, &b);
                 skolem_errs.push(super::TcError {
-                    loc: eq_loc,
+                    loc: eq.loc,
                     msg: format!("Couldn't match type ‘{sa}’ with ‘{sb}’"),
                 });
                 continue;
             }
-            remaining_deferred.push((a, b, eq_loc));
+            remaining_deferred.push(super::DeferredEq { lhs: a, rhs: b, loc: eq.loc, givens: eq.givens });
         }
         self.deferred_eqs = remaining_deferred;
         self.givens.truncate(givens_len);
@@ -1061,12 +1068,18 @@ impl Checker {
             match self.metas.prune(&cur) {
                 Ty::Forall(ids, preds, body) => {
                     let sk = self.metas.skolemise_bound(&ids);
+                    let mut recorded = Vec::new();
                     for p in &preds {
                         let d = self.fresh_name("dq");
-                        given_dicts.push((super::types::subst_bound_pred(p, &ids, &sk), d.clone()));
+                        let ps = super::types::subst_bound_pred(p, &ids, &sk);
+                        for a in &ps.args {
+                            self.record_skol_kind_sigs(a, &mut recorded);
+                        }
+                        given_dicts.push((ps, d.clone()));
                         binders.push(d);
                     }
                     cur = super::types::subst_bound(&body, &ids, &sk);
+                    self.record_skol_kind_sigs(&cur, &mut recorded);
                 }
                 Ty::Qual(preds, body) => {
                     for p in &preds {

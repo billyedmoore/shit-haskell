@@ -535,7 +535,14 @@ impl Metas {
         let b = self.prune(b);
         match (&a, &b) {
             (Ty::Meta(i), Ty::Meta(j)) if i == j => return Ok(()),
-            (Ty::Meta(i), t) | (t, Ty::Meta(i)) => return self.bind(*i, t),
+            (Ty::Meta(i), t) | (t, Ty::Meta(i)) => {
+                if let Some((inner, _)) = t.as_kind_sig() {
+                    if matches!(self.prune(inner), Ty::Meta(_)) {
+                        return self.unify(&Ty::Meta(*i), inner);
+                    }
+                }
+                return self.bind(*i, t);
+            }
             _ => {}
         }
         match (a.as_kind_sig(), b.as_kind_sig()) {
