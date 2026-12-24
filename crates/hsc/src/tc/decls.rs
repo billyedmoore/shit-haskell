@@ -86,6 +86,11 @@ impl Checker {
                     annotated(f, tvs, out);
                     annotated(a, tvs, out);
                 }
+                Type::MultFun(m, f, a) => {
+                    annotated(m, tvs, out);
+                    annotated(f, tvs, out);
+                    annotated(a, tvs, out);
+                }
                 Type::List(e, _) => annotated(e, tvs, out),
                 Type::Tuple(ts, _) => ts.iter().for_each(|t| annotated(t, tvs, out)),
                 Type::OpChain(items, _) => items.iter().for_each(|i| {
@@ -809,8 +814,8 @@ impl Checker {
         let n = tvs.len() as u32;
         let result_head = Ty::apps(Ty::Con(tycon.clone()), (0..n).map(Ty::Gen).collect());
 
-        // Field types per constructor, with occurrence names of record fields.
-        let mut per_con: Vec<(String, Vec<String>, Vec<Ty>, Scheme)> = Vec::new();
+        // Field types per constructor, with occurrence names of record fields and field multiplicities.
+        let mut per_con: Vec<(String, Vec<String>, Vec<Ty>, Scheme, Vec<Ty>)> = Vec::new();
         let mut record_fields = HashMap::new();
         for (tag, c) in dd.cons.iter().enumerate() {
             self.loc = c.loc;
@@ -819,16 +824,33 @@ impl Checker {
                 tvar_index(&mut vars, &e.name);
             }
             let mut field_tys = Vec::new();
+            let mut field_mults = Vec::new();
+            let mut has_non_one_mult = false;
             let mut occs = Vec::new();
             match &c.fields {
                 ConFields::Positional(fs) => {
                     for f in fs {
                         field_tys.push(self.convert_type(&f.ty, &mut vars)?);
+                        let m = match &f.mult {
+                            Some(mt) => self.convert_type(mt, &mut vars)?,
+                            None => Ty::con(super::types::MULT_ONE),
+                        };
+                        if !m.is_mult_one() {
+                            has_non_one_mult = true;
+                        }
+                        field_mults.push(m);
                     }
                 }
                 ConFields::Record(groups) => {
                     for (names, f) in groups {
                         let t = self.convert_type(&f.ty, &mut vars)?;
+                        let m = match &f.mult {
+                            Some(mt) => self.convert_type(mt, &mut vars)?,
+                            None => Ty::con(super::types::MULT_ONE),
+                        };
+                        if !m.is_mult_one() {
+                            has_non_one_mult = true;
+                        }
                         for nm in names {
                             // In an ordinary datatype the constructors share the header's
                             // type variables. Repeated field labels must give the same type.
@@ -849,9 +871,13 @@ impl Checker {
                             }
                             occs.push(nm.clone());
                             field_tys.push(t.clone());
+                            field_mults.push(m.clone());
                         }
                     }
                 }
+            }
+            if !has_non_one_mult {
+                field_mults.clear();
             }
             let res = match &c.gadt_result {
                 Some(t) => {
@@ -897,13 +923,13 @@ impl Checker {
                 preds,
                 ty: Ty::funs(field_tys.clone(), res),
             };
-            per_con.push((name, occs, field_tys, scheme));
+            per_con.push((name, occs, field_tys, scheme, field_mults));
             let _ = tag;
         }
 
-        for (tag, (name, occs, _, scheme)) in per_con.iter().enumerate() {
+        for (tag, (name, occs, _, scheme, field_mults)) in per_con.iter().enumerate() {
             let strict = strict_flags(dd, tag);
-            self.add_con(name, &tycon, tag, scheme.clone(), occs.clone(), dd.newtype, strict);
+            self.add_con_with_mults(name, &tycon, tag, scheme.clone(), occs.clone(), dd.newtype, strict, field_mults.clone());
             for (pos, f) in occs.iter().enumerate() {
                 let key = format!("{}.{f}", self.module);
                 self.env.fields.get_or_insert_default(key).push((name.clone(), pos));
@@ -912,7 +938,7 @@ impl Checker {
 
         // Field selectors: one per distinct field name.
         let mut seen: Vec<String> = Vec::new();
-        for (_, occs, _, _) in &per_con {
+        for (_, occs, _, _, _) in &per_con {
             for (pos, f) in occs.iter().enumerate() {
                 if seen.contains(f) {
                     continue;
@@ -922,7 +948,7 @@ impl Checker {
                 let r = self.fresh_name("rec");
                 let b = self.fresh_name("rb");
                 let mut alts = Vec::new();
-                for (cname, cocc, _, cscheme) in per_con.iter() {
+                for (cname, cocc, _, cscheme, _) in per_con.iter() {
                     if let Some(p) = cocc.iter().position(|o| o == f) {
                         // The constructor's context dictionaries come before its fields.
                         let ndicts = cscheme.preds.len();
@@ -946,9 +972,9 @@ impl Checker {
                 let (ci, field_ty) = per_con
                     .iter()
                     .enumerate()
-                    .find_map(|(ci, (_, occs, tys, _))| occs.iter().position(|o| o == f).map(|p| (ci, tys[p].clone())))
+                    .find_map(|(ci, (_, occs, tys, _, _))| occs.iter().position(|o| o == f).map(|p| (ci, tys[p].clone())))
                     .expect("field occurs in some constructor");
-                let owners = per_con.iter().filter(|(_, occs, _, _)| occs.contains(f)).count();
+                let owners = per_con.iter().filter(|(_, occs, _, _, _)| occs.contains(f)).count();
                 let scheme = if dd.cons[ci].gadt_result.is_some() && owners == 1 {
                     // A field of one GADT constructor is over that constructor's own variables, and
                     // its argument is that constructor's result (dejafu's `wsSetup :: Program (WithSetup x) n a -> ModelConc n x`).
@@ -3039,8 +3065,8 @@ impl Checker {
                         con(
                             ":",
                             vec![
-                                Field { ty: a.clone(), strict: false },
-                                Field { ty: crate::syntax::ast::Type::List(Box::new(a), at), strict: false },
+                                Field { ty: a.clone(), strict: false, mult: None },
+                                Field { ty: crate::syntax::ast::Type::List(Box::new(a), at), strict: false, mult: None },
                             ],
                             true,
                         ),
@@ -3064,6 +3090,7 @@ impl Checker {
                 .map(|i| Field {
                     ty: crate::syntax::ast::Type::Var(format!("t{i}"), Loc { line: 0, col: 0 }),
                     strict: false,
+                    mult: None,
                 })
                 .collect();
             let synthetic = DataDecl {
@@ -3155,6 +3182,11 @@ fn check_type_synonym_cycles(module: &str, decls: &[Decl]) -> TR<()> {
                 }
             }
             Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+                add(a);
+                add(b);
+            }
+            Type::MultFun(m, a, b) => {
+                add(m);
                 add(a);
                 add(b);
             }

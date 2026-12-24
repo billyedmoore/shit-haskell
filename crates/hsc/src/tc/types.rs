@@ -6,6 +6,9 @@ use std::rc::Rc;
 
 pub const ARROW: &str = "Builtin.->";
 pub const LIST: &str = "Builtin.[]";
+pub const FUN: &str = "GHC.Prim.FUN";
+pub const MULT_ONE: &str = "GHC.Types.'One";
+pub const MULT_MANY: &str = "GHC.Types.'Many";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Ty {
@@ -57,6 +60,24 @@ impl Ty {
         Ty::app(Ty::app(Ty::con(ARROW), a), b)
     }
 
+    /// Function arrow with explicit multiplicity `a %m -> b`.
+    /// Canonicalises `'Many` to the built-in `ARROW` for zero overhead on unrestricted code.
+    pub fn mult_fun(m: Ty, a: Ty, b: Ty) -> Ty {
+        if m.is_mult_many() {
+            Ty::fun(a, b)
+        } else {
+            Ty::app(Ty::app(Ty::app(Ty::con(FUN), m), a), b)
+        }
+    }
+
+    pub fn is_mult_one(&self) -> bool {
+        matches!(self, Ty::Con(c) if c == MULT_ONE)
+    }
+
+    pub fn is_mult_many(&self) -> bool {
+        matches!(self, Ty::Con(c) if c == MULT_MANY)
+    }
+
     pub fn funs(args: Vec<Ty>, res: Ty) -> Ty {
         args.into_iter().rev().fold(res, |acc, a| Ty::fun(a, acc))
     }
@@ -81,12 +102,42 @@ impl Ty {
         Ty::apps(Ty::Con(Ty::tuple_con(n)), elems)
     }
 
-    /// Splits `a -> b`.
+    /// Splits `a -> b` or `a %m -> b`.
     pub fn as_fun(&self) -> Option<(&Ty, &Ty)> {
         if let Ty::App(f, b) = self {
             if let Ty::App(arrow, a) = f.as_ref() {
-                if **arrow == Ty::con(ARROW) {
+                if matches!(arrow.as_ref(), Ty::Con(c) if c == ARROW) {
                     return Some((a, b));
+                }
+                if let Ty::App(fun_con, _) = arrow.as_ref() {
+                    if matches!(fun_con.as_ref(), Ty::Con(c) if c == FUN) {
+                        return Some((a, b));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Splits `a -> b` (multiplicity `'Many`) or `a %m -> b` (multiplicity `m`).
+    pub fn as_fun_mult(&self) -> Option<(Ty, &Ty, &Ty)> {
+        let (m, a, b) = self.as_fun_mult_opt()?;
+        Some((m.cloned().unwrap_or_else(|| Ty::con(MULT_MANY)), a, b))
+    }
+
+    /// Zero-allocation variant of `as_fun_mult`: returns `None` for standard `->` (`'Many`)
+    /// and `Some(m)` for an explicit `FUN m a b` arrow.
+    #[inline]
+    pub fn as_fun_mult_opt(&self) -> Option<(Option<&Ty>, &Ty, &Ty)> {
+        if let Ty::App(f, b) = self {
+            if let Ty::App(arrow, a) = f.as_ref() {
+                if matches!(arrow.as_ref(), Ty::Con(c) if c == ARROW) {
+                    return Some((None, a, b));
+                }
+                if let Ty::App(fun_con, m) = arrow.as_ref() {
+                    if matches!(fun_con.as_ref(), Ty::Con(c) if c == FUN) {
+                        return Some((Some(m.as_ref()), a, b));
+                    }
                 }
             }
         }
@@ -346,7 +397,14 @@ impl Metas {
                 Some(s) => self.zonk(s),
                 None => t.clone(),
             },
-            Ty::App(f, a) => Ty::App(self.zonk_rc(f), self.zonk_rc(a)),
+            Ty::App(f, a) => {
+                let (f2, a2) = (self.zonk_rc(f), self.zonk_rc(a));
+                if matches!(f2.as_ref(), Ty::Con(c) if c == FUN) && a2.is_mult_many() {
+                    Ty::con(ARROW)
+                } else {
+                    Ty::App(f2, a2)
+                }
+            }
             Ty::Qual(ps, b) => Ty::Qual(ps.iter().map(|p| self.zonk_pred(p)).collect(), Rc::new(self.zonk(b))),
             Ty::Forall(ids, ps, b) => Ty::Forall(
                 ids.clone(),
@@ -368,6 +426,8 @@ impl Metas {
                 let (f2, a2) = (self.zonk_rc(f), self.zonk_rc(a));
                 if Rc::ptr_eq(&f2, f) && Rc::ptr_eq(&a2, a) {
                     t.clone()
+                } else if matches!(f2.as_ref(), Ty::Con(c) if c == FUN) && a2.is_mult_many() {
+                    Rc::new(Ty::con(ARROW))
                 } else {
                     Rc::new(Ty::App(f2, a2))
                 }
@@ -421,6 +481,11 @@ impl Metas {
             (Ty::App(f1, a1), Ty::App(f2, a2)) => {
                 self.unify(f1, f2)?;
                 self.unify(a1, a2)
+            }
+            (Ty::Con(c), Ty::App(f, m)) | (Ty::App(f, m), Ty::Con(c))
+                if c == ARROW && matches!(self.prune(f), Ty::Con(fc) if fc == FUN) =>
+            {
+                self.unify(m, &Ty::con(MULT_MANY))
             }
             (Ty::Forall(i1, p1, b1), Ty::Forall(i2, p2, b2)) if i1.len() == i2.len() && p1.len() == p2.len() => {
                 // Alpha-equivalence: both bodies over the same fresh rigid variables.
@@ -497,6 +562,11 @@ impl Metas {
             (Ty::App(f1, a1), Ty::App(f2, a2)) => {
                 self.unify_refine_collecting(f1, f2, fam_eqs)?;
                 self.unify_refine_collecting(a1, a2, fam_eqs)
+            }
+            (Ty::Con(c), Ty::App(f, m)) | (Ty::App(f, m), Ty::Con(c))
+                if c == ARROW && matches!(self.prune(f), Ty::Con(fc) if fc == FUN) =>
+            {
+                self.unify_refine_collecting(m, &Ty::con(MULT_MANY), fam_eqs)
             }
             _ => self.unify(&a, &b),
         }
@@ -846,8 +916,16 @@ impl TyNamer {
             }
             _ => {}
         }
-        if let Some((a, b)) = t.as_fun() {
-            let s = format!("{} -> {}", self.show_ty_prec(m, a, 1, qualified), self.show_ty_prec(m, b, 0, qualified));
+        if let Some((mult, a, b)) = t.as_fun_mult() {
+            let mult = m.prune(&mult);
+            let arrow = if mult.is_mult_many() {
+                "->".to_string()
+            } else if mult.is_mult_one() {
+                "%1 ->".to_string()
+            } else {
+                format!("%{} ->", self.show_ty_prec(m, &mult, 2, qualified))
+            };
+            let s = format!("{} {} {}", self.show_ty_prec(m, a, 1, qualified), arrow, self.show_ty_prec(m, b, 0, qualified));
             return if prec > 0 { format!("({s})") } else { s };
         }
         let (head, args) = t.split_apps();

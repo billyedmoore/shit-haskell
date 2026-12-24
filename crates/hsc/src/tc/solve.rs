@@ -599,6 +599,13 @@ impl Checker {
                 let rb = wanted_rep(self, args[1].clone(), work);
                 Core::App(Box::new(Core::App(Box::new(Core::App(Box::new(mk), Box::new(many))), Box::new(ra))), Box::new(rb))
             }
+            Ty::Con(c) if c == super::types::FUN && args.len() == 3 => {
+                let mk = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrFun".into());
+                let rm = wanted_rep(self, args[0].clone(), work);
+                let ra = wanted_rep(self, args[1].clone(), work);
+                let rb = wanted_rep(self, args[2].clone(), work);
+                Core::App(Box::new(Core::App(Box::new(Core::App(Box::new(mk), Box::new(rm))), Box::new(ra))), Box::new(rb))
+            }
             // An arrow applied to fewer than two arguments: FUN's representation applied to them.
             Ty::Con(c) if c == super::types::ARROW => {
                 let mut rep = Core::Var("GHC.Internal.Data.Typeable.Internal.trArrow#".into());
@@ -2171,6 +2178,7 @@ impl Checker {
             Ty::Skol(..) => self.kind_name_of(&t),
             Ty::Con(c) if c.starts_with('#') => self.kind_name_of(&t),
             Ty::Con(c) if c == super::types::ARROW => (args.len() == 2).then(|| "Type".into()),
+            Ty::Con(c) if c == super::types::FUN => (args.len() == 3).then(|| "Type".into()),
             // A promoted constructor of a type without parameters (`'True :: Bool`).
             Ty::Con(c) if c.rsplit_once('.').is_some_and(|(_, occ)| occ.starts_with('\'')) => {
                 let (m, occ) = c.rsplit_once('.')?;
@@ -2318,7 +2326,7 @@ impl Checker {
         if c.starts_with("Builtin.(#") || self.env.families.contains_key(c) {
             return None;
         }
-        let known = c == super::types::LIST || c == super::types::ARROW || c.starts_with("Builtin.(") || self.env.tycons.contains_key(c);
+        let known = c == super::types::LIST || c == super::types::ARROW || c == super::types::FUN || c.starts_with("Builtin.(") || self.env.tycons.contains_key(c);
         known.then(|| "BoxedRep Lifted".to_string())
     }
 
@@ -2501,6 +2509,16 @@ impl Checker {
             }
             (Ty::Con(a), Ty::Con(b)) => a == b,
             (Ty::App(f1, a1), Ty::App(f2, a2)) => self.match_ty(f1, f2, sub) && self.match_ty(a1, a2, sub),
+            (Ty::Con(a), Ty::App(f, m))
+                if a == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
+            {
+                m.is_mult_many()
+            }
+            (Ty::App(f, m), Ty::Con(b))
+                if b == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
+            {
+                self.match_ty(m, &Ty::con(super::types::MULT_MANY), sub)
+            }
             // A rigid variable (in a quantified given's head) matches only itself.
             (Ty::Skol(..), _) => pat == t,
             _ => false,

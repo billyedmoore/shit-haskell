@@ -388,6 +388,10 @@ fn desugar_top_app(t: &Type) -> Type {
             let arrow = Type::Con(QName { qual: Some("Builtin".into()), name: "->".into() }, Loc::default());
             Type::App(Box::new(Type::App(Box::new(arrow), a.clone())), r.clone())
         }
+        Type::MultFun(m, a, r) => {
+            let fun = Type::Con(QName { qual: Some("GHC.Prim".into()), name: "FUN".into() }, Loc::default());
+            Type::App(Box::new(Type::App(Box::new(Type::App(Box::new(fun), m.clone())), a.clone())), r.clone())
+        }
         Type::Tuple(ts, l) if ts.len() >= 2 => {
             let con = Type::Con(
                 QName { qual: Some("Builtin".into()), name: format!("({})", ",".repeat(ts.len() - 1)) },
@@ -584,6 +588,11 @@ fn subst_ast_type(t: &Type, map: &[(&str, &Type)]) -> Type {
             .unwrap_or_else(|| t.clone()),
         Type::App(f, a) => Type::App(Box::new(subst_ast_type(f, map)), Box::new(subst_ast_type(a, map))),
         Type::Fun(a, b) => Type::Fun(Box::new(subst_ast_type(a, map)), Box::new(subst_ast_type(b, map))),
+        Type::MultFun(m, a, b) => Type::MultFun(
+            Box::new(subst_ast_type(m, map)),
+            Box::new(subst_ast_type(a, map)),
+            Box::new(subst_ast_type(b, map)),
+        ),
         Type::List(e, l) => Type::List(Box::new(subst_ast_type(e, map)), *l),
         Type::Tuple(ts, l) => Type::Tuple(ts.iter().map(|x| subst_ast_type(x, map)).collect(), *l),
         Type::Sig(x, k) => Type::Sig(Box::new(subst_ast_type(x, map)), k.clone()),
@@ -635,7 +644,7 @@ fn collect_needs(
         Type::Sig(inner, _) => return collect_needs(checker, class_key, inner, last, visited, add),
         Type::List(e, _) => return collect_needs(checker, class_key, e, last, visited, add),
         // A function field (`s -> m (a, s)`): what its argument and result need.
-        Type::Fun(a, b) => {
+        Type::Fun(a, b) | Type::MultFun(_, a, b) => {
             collect_needs(checker, class_key, a, last, visited, add);
             return collect_needs(checker, class_key, b, last, visited, add);
         }
@@ -760,11 +769,17 @@ pub(crate) fn con_free_vars(c: &crate::syntax::ast::ConDecl) -> Vec<String> {
         ConFields::Positional(fs) => {
             for f in fs {
                 type_vars(&f.ty, &mut vs);
+                if let Some(m) = &f.mult {
+                    type_vars(m, &mut vs);
+                }
             }
         }
         ConFields::Record(groups) => {
             for (_, f) in groups {
                 type_vars(&f.ty, &mut vs);
+                if let Some(m) = &f.mult {
+                    type_vars(m, &mut vs);
+                }
             }
         }
     }
@@ -785,6 +800,11 @@ pub fn type_vars(t: &Type, out: &mut Vec<String>) {
         Type::Sig(t, _) => type_vars(t, out),
         Type::App(f, a) | Type::Fun(f, a) => {
             type_vars(f, out);
+            type_vars(a, out);
+        }
+        Type::MultFun(m, f, a) => {
+            type_vars(f, out);
+            type_vars(m, out);
             type_vars(a, out);
         }
         Type::List(e, _) => type_vars(e, out),
@@ -2200,6 +2220,7 @@ pub(super) fn expand_synonyms(checker: &Checker, t: &Type, depth: usize) -> Type
     match t {
         Type::App(f, x) => Type::App(go(f), go(x)),
         Type::Fun(a, b) => Type::Fun(go(a), go(b)),
+        Type::MultFun(m, a, b) => Type::MultFun(go(m), go(a), go(b)),
         Type::List(e, l) => Type::List(go(e), *l),
         Type::Tuple(ts, l) => Type::Tuple(ts.iter().map(|x| expand_synonyms(checker, x, depth + 1)).collect(), *l),
         Type::Sig(x, k) => Type::Sig(go(x), k.clone()),
@@ -2217,6 +2238,13 @@ fn ty_to_ast(t: &Ty, params: &[Type]) -> Option<Type> {
         Ty::Gen(i) => params.get(*i as usize)?.clone(),
         Ty::Con(c) if c == super::types::ARROW && args.len() == 2 => {
             return Some(Type::Fun(Box::new(args[0].clone()), Box::new(args[1].clone())));
+        }
+        Ty::Con(c) if c == super::types::FUN && args.len() == 3 => {
+            return Some(Type::MultFun(
+                Box::new(args[0].clone()),
+                Box::new(args[1].clone()),
+                Box::new(args[2].clone()),
+            ));
         }
         Ty::Con(c) if c == super::types::LIST && args.len() == 1 => return Some(Type::List(Box::new(args[0].clone()), loc)),
         Ty::Con(c) if c.starts_with("Builtin.(,") && c.len() - "Builtin.()".len() + 1 == args.len() => {
@@ -2253,6 +2281,7 @@ fn mentions(t: &Type, v: &str) -> bool {
     match t {
         Type::Var(n, _) => n == v,
         Type::App(f, a) | Type::Fun(f, a) => mentions(f, v) || mentions(a, v),
+        Type::MultFun(m, f, a) => mentions(m, v) || mentions(f, v) || mentions(a, v),
         Type::List(e, _) => mentions(e, v),
         Type::Tuple(ts, _) => ts.iter().any(|x| mentions(x, v)),
         Type::Sig(x, _) => mentions(x, v),
@@ -2332,7 +2361,7 @@ fn map_fn(checker: &mut Checker, t: &Type, last: &str, f: &str, loc: Loc) -> TR<
         }
         // A function: its argument mapped back (`co_map_fn`), its result forward. The parameter
         // in an argument's argument (`(a -> f b) -> f t`, profunctors' `Baz`) is covariant again.
-        Type::Fun(a, b) => {
+        Type::Fun(a, b) | Type::MultFun(_, a, b) => {
             let g = checker.fresh_name("g");
             let x = checker.fresh_name("x");
             let arg = match co_map_fn(checker, a, last, f, loc)? {
@@ -2377,7 +2406,7 @@ fn co_map_fn(checker: &mut Checker, t: &Type, last: &str, f: &str, loc: Loc) -> 
         }),
         Type::Forall { body, .. } | Type::Qual(_, body) => co_map_fn(checker, body, last, f, loc),
         // `h :: A[b] -> B[b]` becomes `\x -> co_B (h (map_A x)) :: A[a] -> B[a]`.
-        Type::Fun(a, b) => {
+        Type::Fun(a, b) | Type::MultFun(_, a, b) => {
             let h = checker.fresh_name("h");
             let x = checker.fresh_name("x");
             let arg = match map_fn(checker, a, last, f, loc)? {

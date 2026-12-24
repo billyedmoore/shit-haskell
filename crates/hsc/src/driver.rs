@@ -1884,6 +1884,11 @@ impl Driver {
                     names(f, out);
                     names(a, out);
                 }
+                Type::MultFun(m, f, a) => {
+                    names(m, out);
+                    names(f, out);
+                    names(a, out);
+                }
                 Type::List(e, _) => names(e, out),
                 Type::Tuple(ts, _) => ts.iter().for_each(|x| names(x, out)),
                 Type::Forall { body: b, .. } | Type::Qual(_, b) => names(b, out),
@@ -2378,6 +2383,7 @@ impl Driver {
         self.checker.newtype_deriving = exts.is_on("GeneralizedNewtypeDeriving");
         self.checker.derive_anyclass = exts.is_on("DeriveAnyClass");
         self.checker.poly_kinds = exts.is_on("PolyKinds");
+        self.checker.linear_types = exts.is_on("LinearTypes");
         self.checker.warning_options = exts.warnings.clone();
         self.checker.suppress_pat_warnings = source.is_none();
         self.checker.safe_mode = exts.safe_mode;
@@ -3012,7 +3018,7 @@ fn check_boot_declarations(m: &mut Module) -> Result<(), (Loc, &'static str)> {
     }
     for d in &mut m.decls {
         match d {
-            Decl::Fun { loc, .. } | Decl::PatBind { loc, .. } | Decl::IPBind { loc, .. } => {
+            Decl::Fun { loc, .. } | Decl::PatBind { loc, .. } | Decl::MultBind { loc, .. } | Decl::IPBind { loc, .. } => {
                 return Err((*loc, "Value bindings are not allowed in an hs-boot file. Use a type signature here."));
             }
             Decl::TypeInstance { loc, .. } => {
@@ -3032,7 +3038,7 @@ fn check_boot_declarations(m: &mut Module) -> Result<(), (Loc, &'static str)> {
             Decl::Instance(id) => {
                 for declaration in &id.decls {
                     match declaration {
-                        Decl::Fun { loc, .. } | Decl::PatBind { loc, .. } | Decl::IPBind { loc, .. } => {
+                        Decl::Fun { loc, .. } | Decl::PatBind { loc, .. } | Decl::MultBind { loc, .. } | Decl::IPBind { loc, .. } => {
                             return Err((*loc, "An instance in an hs-boot file cannot define methods. Put the binding in the implementing module."));
                         }
                         Decl::Sig { loc, .. } => {

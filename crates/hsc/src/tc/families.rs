@@ -79,6 +79,11 @@ fn name_wildcards(t: &Type, n: &mut usize) -> Type {
         }
         Type::App(f, a) => Type::App(Box::new(name_wildcards(f, n)), Box::new(name_wildcards(a, n))),
         Type::Fun(f, a) => Type::Fun(Box::new(name_wildcards(f, n)), Box::new(name_wildcards(a, n))),
+        Type::MultFun(m, f, a) => Type::MultFun(
+            Box::new(name_wildcards(m, n)),
+            Box::new(name_wildcards(f, n)),
+            Box::new(name_wildcards(a, n)),
+        ),
         Type::List(e, l) => Type::List(Box::new(name_wildcards(e, n)), *l),
         Type::Tuple(ts, l) => Type::Tuple(ts.iter().map(|x| name_wildcards(x, n)).collect(), *l),
         Type::Sig(x, k) => Type::Sig(Box::new(name_wildcards(x, n)), k.clone()),
@@ -984,7 +989,7 @@ pub(super) fn annotated_kind_name(t: &Type) -> Option<String> {
                     Some(name)
                 }
             }
-            Type::Fun(_, res) => {
+            Type::Fun(_, res) | Type::MultFun(_, _, res) => {
                 let tail = go(res).unwrap_or_else(|| "_".into());
                 Some(format!("->:{tail}"))
             }

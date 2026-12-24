@@ -679,6 +679,11 @@ fn kind_constructor_locations(ty: &Type, locations: &mut Vec<(String, Loc)>) {
             kind_constructor_locations(f, locations);
             kind_constructor_locations(a, locations);
         }
+        Type::MultFun(m, f, a) => {
+            kind_constructor_locations(m, locations);
+            kind_constructor_locations(f, locations);
+            kind_constructor_locations(a, locations);
+        }
         Type::Sig(body, _) | Type::Forall { body, .. } | Type::Qual(_, body) => {
             kind_constructor_locations(body, locations);
         }
@@ -743,7 +748,7 @@ fn split_type_arrows(mut t: &Type) -> (Vec<&TyVarBind>, Vec<&Type>, &Type) {
         t = body;
     }
     let mut args = Vec::new();
-    while let Type::Fun(a, b) = t {
+    while let Type::Fun(a, b) | Type::MultFun(_, a, b) = t {
         args.push(a.as_ref());
         t = b;
     }
@@ -970,6 +975,21 @@ impl Checker {
                 self.expect_type(b, vars, kvars, local_cons, loc)?;
                 Ok(Kind::Star)
             }
+            Type::MultFun(m, a, b) => {
+                let km = self.kind_of(m, vars, kvars, local_cons, loc)?;
+                let mult_k = Kind::Con("GHC.Types.Multiplicity".into());
+                if self.kinds.unify(&km, &mult_k).is_err() {
+                    let shown = show(&self.kinds.zonk(&km));
+                    let head = type_head_name(m);
+                    return self.kind_err(
+                        loc,
+                        format!("Expected kind ‘Multiplicity’, but ‘{head}’ has kind ‘{shown}’"),
+                    );
+                }
+                self.expect_type(a, vars, kvars, local_cons, loc)?;
+                self.expect_type(b, vars, kvars, local_cons, loc)?;
+                Ok(Kind::Star)
+            }
             Type::List(e, _) => {
                 self.expect_type(e, vars, kvars, local_cons, loc)?;
                 Ok(Kind::Star)
@@ -1185,7 +1205,7 @@ impl Checker {
                     Kind::Forall(ids, Rc::new(inner))
                 }
             }
-            Type::Fun(a, b) => {
+            Type::Fun(a, b) | Type::MultFun(_, a, b) => {
                 let ka = self.kind_from_type_full(a, kvars, bound, false, explicit_order);
                 let kb = self.kind_from_type_full(b, kvars, bound, false, explicit_order);
                 arr(ka, kb)
@@ -1686,11 +1706,35 @@ impl Checker {
             match &c.fields {
                 ConFields::Positional(fs) => {
                     for f in fs {
+                        if let Some(m) = &f.mult {
+                            let km = self.kind_of(m, &mut cvars, &mut ckvars, local_cons, c.loc)?;
+                            let mult_k = Kind::Con("GHC.Types.Multiplicity".into());
+                            if self.kinds.unify(&km, &mult_k).is_err() {
+                                let shown = show(&self.kinds.zonk(&km));
+                                let head = type_head_name(m);
+                                return self.kind_err(
+                                    c.loc,
+                                    format!("Expected kind ‘Multiplicity’, but ‘{head}’ has kind ‘{shown}’"),
+                                );
+                            }
+                        }
                         self.expect_type(&f.ty, &mut cvars, &mut ckvars, local_cons, c.loc)?;
                     }
                 }
                 ConFields::Record(groups) => {
                     for (_, f) in groups {
+                        if let Some(m) = &f.mult {
+                            let km = self.kind_of(m, &mut cvars, &mut ckvars, local_cons, c.loc)?;
+                            let mult_k = Kind::Con("GHC.Types.Multiplicity".into());
+                            if self.kinds.unify(&km, &mult_k).is_err() {
+                                let shown = show(&self.kinds.zonk(&km));
+                                let head = type_head_name(m);
+                                return self.kind_err(
+                                    c.loc,
+                                    format!("Expected kind ‘Multiplicity’, but ‘{head}’ has kind ‘{shown}’"),
+                                );
+                            }
+                        }
                         self.expect_type(&f.ty, &mut cvars, &mut ckvars, local_cons, c.loc)?;
                     }
                 }
@@ -1826,6 +1870,7 @@ impl Checker {
             match t {
                 Type::Sig(..) => true,
                 Type::App(f, a) | Type::Fun(f, a) => has_sig(f) || has_sig(a),
+                Type::MultFun(m, f, a) => has_sig(m) || has_sig(f) || has_sig(a),
                 Type::List(e, _) => has_sig(e),
                 Type::Tuple(ts, _) => ts.iter().any(has_sig),
                 Type::Forall { body, .. } | Type::Qual(_, body) => has_sig(body),
@@ -1897,6 +1942,11 @@ fn collect_type_deps(
             }
         }
         Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+            collect_type_deps(a, module, name_to_node, deps);
+            collect_type_deps(b, module, name_to_node, deps);
+        }
+        Type::MultFun(m, a, b) => {
+            collect_type_deps(m, module, name_to_node, deps);
             collect_type_deps(a, module, name_to_node, deps);
             collect_type_deps(b, module, name_to_node, deps);
         }

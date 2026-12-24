@@ -95,9 +95,14 @@ impl Checker {
                     return Ok(Ty::apps(h, arg_tys));
                 }
                 match head {
-                    // GHC's arrow `FUN m a b` is the built-in arrow: its multiplicity is dropped.
-                    Type::Con(q, _) if global_tycon_name(q) == "GHC.Prim.FUN" && (1..=3).contains(&arg_tys.len()) => {
-                        Ty::apps(Ty::con(super::types::ARROW), arg_tys[1..].to_vec())
+                    // GHC's arrow `FUN m a b`: canonicalise `FUN 'Many` to `ARROW`, preserving
+                    // non-`Many` multiplicities (`'One`, multiplicity variables, etc.).
+                    Type::Con(q, _) if global_tycon_name(q) == super::types::FUN && !arg_tys.is_empty() => {
+                        if arg_tys[0].is_mult_many() {
+                            Ty::apps(Ty::con(super::types::ARROW), arg_tys[1..].to_vec())
+                        } else {
+                            Ty::apps(Ty::con(super::types::FUN), arg_tys)
+                        }
                     }
                     Type::Con(q, _) => self.apply_synonym(&global_tycon_name(q), &arg_tys, tvs)?,
                     other => {
@@ -107,6 +112,12 @@ impl Checker {
                 }
             }
             Type::Fun(a, b) => Ty::fun(self.convert_type(a, tvs)?, self.convert_type(b, tvs)?),
+            Type::MultFun(m, a, b) => {
+                let a = self.convert_type(a, tvs)?;
+                let m = self.convert_type(m, tvs)?;
+                let b = self.convert_type(b, tvs)?;
+                Ty::mult_fun(m, a, b)
+            }
             Type::List(e, _) => Ty::list(self.convert_type(e, tvs)?),
             Type::Tuple(ts, _) => {
                 let mut elems = Vec::with_capacity(ts.len());

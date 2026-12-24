@@ -509,6 +509,7 @@ fn push_decl_binders(ds: &[Decl], out: &mut Vec<String>) {
         match d {
             Decl::Fun { name, .. } => out.push(name.clone()),
             Decl::PatBind { pat, .. } => push_pat_vars(pat, out),
+            Decl::MultBind { decl, .. } => push_decl_binders(std::slice::from_ref(decl.as_ref()), out),
             Decl::Many(inner) => push_decl_binders(inner, out),
             _ => {}
         }
@@ -834,6 +835,7 @@ fn walk_decl(d: &mut Decl, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<
             walk_pat(pat, locals, f);
             walk_rhs(rhs, locals, f);
         }
+        Decl::MultBind { decl, .. } => walk_decl(decl, locals, f),
         Decl::IPBind { expr, .. } => walk_expr(expr, locals, f),
         Decl::Instance(id) => walk_decls(&mut id.decls, locals, f),
         Decl::Class(cd) => walk_decls(&mut cd.decls, locals, f),
@@ -2135,7 +2137,7 @@ impl Conv<'_> {
             while let Type::Forall { body, .. } = rest {
                 rest = body;
             }
-            while let Type::Fun(arg, result) = rest {
+            while let Type::Fun(arg, result) | Type::MultFun(_, arg, result) = rest {
                 tyvars.push(TyVarBind { name: format!("k%{}", tyvars.len()), kind: Some((**arg).clone()), inferred: false });
                 rest = result;
             }
@@ -2168,7 +2170,7 @@ impl Conv<'_> {
         let (_, pa) = self.con(c)?;
         let (_, bang) = self.con(&pa[0])?;
         let strict = self.con(&bang[1])?.0 == "SourceStrict";
-        Ok(Field { ty: self.ty(&pa[1])?, strict })
+        Ok(Field { ty: self.ty(&pa[1])?, strict, mult: None })
     }
 
     fn rec_fields(&self, c: &crate::interp::Cell) -> CR<Vec<(Vec<String>, Field)>> {
@@ -2178,7 +2180,7 @@ impl Conv<'_> {
             let (_, fa) = self.con(&f)?;
             let (_, bang) = self.con(&fa[1])?;
             let strict = self.con(&bang[1])?.0 == "SourceStrict";
-            groups.push((vec![self.binder(&fa[0])?], Field { ty: self.ty(&fa[2])?, strict }));
+            groups.push((vec![self.binder(&fa[0])?], Field { ty: self.ty(&fa[2])?, strict, mult: None }));
         }
         Ok(groups)
     }
@@ -2610,7 +2612,7 @@ impl Reify {
         let appt = |f: Expr, a: Expr| app(app(self.syn("AppT"), f), a);
         match t {
             Type::Con(q, _) if q.name == "*" || q.name == "Type" => self.syn("StarT"),
-            Type::Fun(a, b) => appt(appt(self.syn("ArrowT"), self.kind_ty(a)), self.kind_ty(b)),
+            Type::Fun(a, b) | Type::MultFun(_, a, b) => appt(appt(self.syn("ArrowT"), self.kind_ty(a)), self.kind_ty(b)),
             Type::App(f, a) => appt(self.kind_ty(f), self.kind_ty(a)),
             Type::Sig(x, _) | Type::Forall { body: x, .. } | Type::Qual(_, x) => self.kind_ty(x),
             _ => self.ty(t),
@@ -2784,6 +2786,7 @@ impl Reify {
         let here = if matches!(head, Type::Var(name, _) if name == v) { n } else { 0 };
         let inner = match t {
             Type::App(f, a) | Type::Fun(f, a) => Self::ast_var_arity(f, v).max(Self::ast_var_arity(a, v)),
+            Type::MultFun(m, f, a) => Self::ast_var_arity(m, v).max(Self::ast_var_arity(f, v)).max(Self::ast_var_arity(a, v)),
             Type::List(e, _) | Type::Sig(e, _) => Self::ast_var_arity(e, v),
             Type::Tuple(ts, _) => ts.iter().map(|x| Self::ast_var_arity(x, v)).max().unwrap_or(0),
             Type::Forall { binders: bs, body: b, .. } => {
@@ -2923,6 +2926,7 @@ impl Reify {
             },
             Type::App(f, a) => appt(self.ty(f), self.ty(a)),
             Type::Fun(a, b) => appt(appt(self.syn("ArrowT"), self.ty(a)), self.ty(b)),
+            Type::MultFun(m, a, b) => appt(appt(appt(self.syn("MulArrowT"), self.ty(m)), self.ty(a)), self.ty(b)),
             Type::List(e, _) => appt(self.syn("ListT"), self.ty(e)),
             Type::Tuple(ts, _) => ts.iter().fold(tuple(ts.len()), |acc, x| appt(acc, self.ty(x))),
             Type::Sig(x, _) | Type::Forall { body: x, .. } | Type::Qual(_, x) => self.ty(x),

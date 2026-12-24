@@ -549,6 +549,10 @@ fn unique_pat_vars(p: &Pat) -> Vec<String> {
 fn decl_binders(decls: &[Decl]) -> Vec<String> {
     let mut out = Vec::new();
     for d in decls {
+        let d = match d {
+            Decl::MultBind { decl, .. } => decl.as_ref(),
+            other => other,
+        };
         match d {
             Decl::Fun { name, .. } => {
                 if !out.contains(name) {
@@ -935,6 +939,7 @@ impl UsedVars {
                 self.visit_pat(pat);
                 self.visit_rhs(rhs);
             }
+            Decl::MultBind { decl, .. } => self.visit_decl(decl),
             Decl::IPBind { expr, .. } => self.visit_expr(expr),
             Decl::Many(ds) => {
                 for sub in ds {

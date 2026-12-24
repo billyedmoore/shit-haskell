@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use super::types::{subst_gen, subst_gen_pred, Pred, Scheme, Ty};
+use super::types::{subst_gen, subst_gen_pred, Pred, Scheme, Ty, MULT_MANY, MULT_ONE};
+use super::usage::{PatUsageTree, Usage, UsageEnv};
 use super::{Checker, TR, Wanted};
 use crate::core::matcher::{compile_body, compile_rows, CBody, CGuard, CPat, Row};
 use crate::core::{Alt, Core, Lit as CLit};
@@ -62,38 +63,18 @@ impl Checker {
             Expr::Wild(loc) => self.report_hole("_", *loc, Some(ty)),
             Expr::Var(q, loc) if q.qual.as_deref() == Some(crate::rename::EXPR_HOLE) =>
                 self.report_hole(&q.name, *loc, Some(ty)),
-            Expr::Case(scrut, alts, loc) => {
-                self.loc = *loc;
-                let (cs, ts) = self.infer(scrut)?;
-                let s = self.fresh_name("scrut");
-                let sv = scrut_var_key(scrut);
-                let rows = self.alt_rows(alts, &ts, ty, sv.as_deref())?;
-                if super::patcheck::is_patsyn_update_case(alts) {
-                    self.check_patsyn_update(sv.as_deref(), alts, &ts, *loc);
-                } else if !super::patcheck::is_synthetic_case_scrut(scrut) {
-                    self.check_case_exhaustiveness(alts, &ts, *loc, super::patcheck::CaseContext::Case);
-                } else if super::patcheck::is_do_or_comp_scrut(scrut) {
-                    if let Some(first) = alts.first() {
-                        self.check_nested_lazy_pats(&first.pat, &ts);
-                    }
-                }
-                let mut fresh = |b: &str| self.fresh_name(b);
-                let matched = compile_rows(
-                    std::slice::from_ref(&s),
-                    &rows,
-                    Core::Fail("Non-exhaustive patterns in case".into()),
-                    &mut fresh,
-                );
-                Ok(self.bind_scrutinee(&ts, s, cs, matched))
-            }
+            Expr::Case(scrut, alts, loc) => self.check_case(scrut, alts, ty, *loc),
             // `\case` against a function type: its argument and result types reach the
             // alternatives (a GADT or data-family pattern needs them).
             Expr::LamCase(alts, loc) if self.metas.zonk(ty).as_fun().is_some() => {
                 self.loc = *loc;
                 let zt = self.metas.zonk(ty);
-                let (a, r) = zt.as_fun().map(|(a, r)| (a.clone(), r.clone())).expect("a function type");
+                let (mult, a, r) = zt
+                    .as_fun_mult()
+                    .map(|(m, a, r)| (m, a.clone(), r.clone()))
+                    .expect("a function type");
                 let x = self.fresh_name("lc");
-                let rows = self.alt_rows(alts, &a, &r, None)?;
+                let rows = self.check_lam_case_rows(alts, &a, &r, &mult)?;
                 self.check_case_exhaustiveness(alts, &a, *loc, super::patcheck::CaseContext::LamCase);
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let matched = compile_rows(
@@ -107,12 +88,7 @@ impl Checker {
             Expr::Let(decls, body, loc) if !decls.iter().any(|d| matches!(d, Decl::IPBind { .. })) => {
                 self.loc = *loc;
                 let known_mark = self.known_cons.len();
-                let res = (|| -> TR<Core> {
-                    let (mut binds, deferred) = self.infer_local_deferring(decls)?;
-                    let cb = self.check(body, ty)?;
-                    binds.extend(self.finish_deferred(deferred)?);
-                    Ok(self.wrap_let_forcing(binds, cb))
-                })();
+                let res = self.check_let(decls, body, ty);
                 self.known_cons.truncate(known_mark);
                 res
             }
@@ -149,6 +125,95 @@ impl Checker {
                 Ok(c)
             }
         }
+    }
+
+    fn check_case(&mut self, scrut: &Expr, alts: &[AstAlt], res_ty: &Ty, loc: Loc) -> TR<Core> {
+        self.loc = loc;
+        let sv = scrut_var_key(scrut);
+        let (cs, ts, rows) = if self.usage_depth > 0 {
+            let ((cs, ts), mut u_scrut) = self.with_usage_scope(|tc| tc.infer(scrut))?;
+            let (rows, alts_usage, scrut_use) = self.alt_rows_usage(alts, &ts, res_ty, sv.as_deref(), None)?;
+            u_scrut.scale_by(&scrut_use);
+            self.cur_usage.add_assign(u_scrut);
+            self.cur_usage.add_assign(alts_usage);
+            (cs, ts, rows)
+        } else {
+            let (cs, ts) = self.infer(scrut)?;
+            let rows = self.alt_rows(alts, &ts, res_ty, sv.as_deref())?;
+            (cs, ts, rows)
+        };
+        let s = self.fresh_name("scrut");
+        if super::patcheck::is_patsyn_update_case(alts) {
+            self.check_patsyn_update(sv.as_deref(), alts, &ts, loc);
+        } else if !super::patcheck::is_synthetic_case_scrut(scrut) {
+            self.check_case_exhaustiveness(alts, &ts, loc, super::patcheck::CaseContext::Case);
+        } else if super::patcheck::is_do_or_comp_scrut(scrut) {
+            if let Some(first) = alts.first() {
+                self.check_nested_lazy_pats(&first.pat, &ts);
+            }
+        }
+        let mut fresh = |b: &str| self.fresh_name(b);
+        let matched = compile_rows(
+            std::slice::from_ref(&s),
+            &rows,
+            Core::Fail("Non-exhaustive patterns in case".into()),
+            &mut fresh,
+        );
+        Ok(self.bind_scrutinee(&ts, s, cs, matched))
+    }
+
+    fn check_lam_case_rows(&mut self, alts: &[AstAlt], arg_ty: &Ty, res_ty: &Ty, mult: &Ty) -> TR<Vec<Row>> {
+        let track = !self.is_mult_many_pruned(mult);
+        if !track && self.usage_depth == 0 {
+            return self.alt_rows(alts, arg_ty, res_ty, None);
+        }
+        let ((rows, alts_usage, _), _) = self.with_tracking_usage(track, |tc| {
+            tc.alt_rows_usage(alts, arg_ty, res_ty, None, Some(mult))
+        })?;
+        if self.usage_depth > 0 {
+            self.cur_usage.add_assign(alts_usage);
+        }
+        Ok(rows)
+    }
+
+    fn check_let(&mut self, decls: &[Decl], body: &Expr, ty: &Ty) -> TR<Core> {
+        let has_mult = decls.iter().any(|d| matches!(d, Decl::MultBind { .. }));
+        if self.usage_depth > 0 || has_mult {
+            let (binds, local_usages) = self.infer_binds_usage(decls, false)?;
+            let track_mult = local_usages
+                .iter()
+                .any(|g| g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
+            let (cb, mut body_u) = self.with_tracking_usage(track_mult, |tc| tc.check(body, ty))?;
+            self.resolve_local_usages(local_usages, &mut body_u)?;
+            if self.usage_depth > 0 {
+                self.cur_usage.add_assign(body_u);
+            }
+            return Ok(self.wrap_let_forcing(binds, cb));
+        }
+        let (mut binds, deferred) = self.infer_local_deferring(decls)?;
+        let cb = self.check(body, ty)?;
+        binds.extend(self.finish_deferred(deferred)?);
+        Ok(self.wrap_let_forcing(binds, cb))
+    }
+
+    fn infer_let(&mut self, decls: &[Decl], body: &Expr) -> TR<(Core, Ty)> {
+        let has_mult = decls.iter().any(|d| matches!(d, Decl::MultBind { .. }));
+        if self.usage_depth > 0 || has_mult {
+            let (binds, local_usages) = self.infer_binds_usage(decls, false)?;
+            let track_mult = local_usages
+                .iter()
+                .any(|g| g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
+            let ((cb, tb), mut body_u) = self.with_tracking_usage(track_mult, |tc| tc.infer(body))?;
+            self.resolve_local_usages(local_usages, &mut body_u)?;
+            if self.usage_depth > 0 {
+                self.cur_usage.add_assign(body_u);
+            }
+            return Ok((self.wrap_let_forcing(binds, cb), tb));
+        }
+        let (mut binds, deferred) = self.infer_local_deferring(decls)?;
+        let (cb, tb) = self.infer(body)?;
+        binds.extend(self.finish_deferred(deferred)?);
+        Ok((self.wrap_let_forcing(binds, cb), tb))
     }
 
     /// A `let`: the bindings of an unlifted type (`s2 = poke p w s1 :: State# s`) are evaluated
@@ -261,6 +326,7 @@ impl Checker {
         self.loc = loc;
         let mark = self.alt_begin();
         let mut arg_tys: Vec<Ty> = Vec::with_capacity(pats.len());
+        let mut arg_mults: Vec<Ty> = Vec::with_capacity(pats.len());
         let mut rest: Option<Ty> = expected.cloned();
         // A polymorphic or constrained type between the parameters (`\a b -> ..` at
         // `a -> forall b. C b => b -> r`): its variables are rigid in the body and its dictionaries
@@ -282,18 +348,26 @@ impl Checker {
                 }
             }
             binders.push(Some(k));
-            let split = rest.as_ref().and_then(|t| self.metas.prune(t).as_fun().map(|(x, y)| (x.clone(), y.clone())));
-            let (a, r) = match split {
+            let split = rest.as_ref().and_then(|t| {
+                self.metas.prune(t).as_fun_mult().map(|(m, x, y)| (m, x.clone(), y.clone()))
+            });
+            let (m, a, r) = match split {
                 Some(p) => p,
                 None => {
+                    let m = if self.linear_types || self.usage_depth > 0 {
+                        self.fresh_mult_meta()
+                    } else {
+                        Ty::con(MULT_MANY)
+                    };
                     let x = self.meta();
                     let y = self.meta();
                     if let Some(t) = &rest {
-                        self.unify_at(t, &Ty::fun(x.clone(), y.clone()))?;
+                        self.unify_at(t, &Ty::mult_fun(m.clone(), x.clone(), y.clone()))?;
                     }
-                    (x, y)
+                    (m, x, y)
                 }
             };
+            arg_mults.push(m);
             arg_tys.push(a);
             rest = Some(r);
         }
@@ -310,26 +384,56 @@ impl Checker {
                 rest = Some(t);
             }
         }
-        let mut cpats = self.check_pats(pats, &arg_tys)?;
-        let givens_len = self.givens.len();
-        for (p, d) in &given_dicts {
-            self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
-        }
-        let outer = if given_dicts.is_empty() { None } else { Some(std::mem::take(&mut self.wanted)) };
-        let (cbody, tbody) = match &rest {
-            Some(r) => (self.check(body, r)?, r.clone()),
-            None => self.infer(body)?,
-        };
-        let cbody = match outer {
-            Some(outer) => {
-                let inner = std::mem::replace(&mut self.wanted, outer);
-                let (binds, residual) = self.solve(inner)?;
-                self.wanted.extend(residual);
-                wrap_let(binds, cbody)
+        let track_args = arg_mults.iter().any(|m| !self.is_mult_many_pruned(m));
+        let ((mut cpats, pat_trees, cbody, tbody), mut body_usage) =
+            self.with_tracking_usage(track_args, |tc| {
+                let (cpats, pat_trees) = tc.check_pats_usage(pats, &arg_tys, track_args || tc.usage_depth > 0)?;
+                let givens_len = tc.givens.len();
+                for (p, d) in &given_dicts {
+                    tc.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
+                }
+                let outer = if given_dicts.is_empty() { None } else { Some(std::mem::take(&mut tc.wanted)) };
+                let body_res = match &rest {
+                    Some(r) => tc.check(body, r).map(|c| (c, r.clone())),
+                    None => tc.infer(body),
+                };
+                let (cbody, tbody) = match body_res {
+                    Ok(x) => x,
+                    Err(e) => {
+                        if let Some(outer) = outer {
+                            tc.wanted = outer;
+                        }
+                        tc.givens.truncate(givens_len);
+                        return Err(e);
+                    }
+                };
+                let cbody = match outer {
+                    Some(outer) => {
+                        let inner = std::mem::replace(&mut tc.wanted, outer);
+                        let (binds, residual) = tc.solve(inner)?;
+                        tc.wanted.extend(residual);
+                        wrap_let(binds, cbody)
+                    }
+                    None => cbody,
+                };
+                tc.givens.truncate(givens_len);
+                Ok((cpats, pat_trees, cbody, tbody))
+            })?;
+        if track_args || self.usage_depth > 0 {
+            for (pt, m) in pat_trees.iter().zip(&arg_mults).rev() {
+                if !self.is_mult_many_pruned(m) {
+                    let actual = pt.consume(&mut body_usage, &self.metas);
+                    self.check_sub_usage(actual, m, pt.loc(), pt.binder_name())?;
+                } else {
+                    let mut bound = Vec::new();
+                    pt.collect_bound(&mut bound);
+                    body_usage.remove_vars(&bound);
+                }
             }
-            None => cbody,
-        };
-        self.givens.truncate(givens_len);
+            if self.usage_depth > 0 {
+                self.cur_usage.add_assign(body_usage);
+            }
+        }
         let cbody = match self.alt_end_pats(mark, &mut cpats, CBody::Expr(cbody))? {
             CBody::Expr(c) => c,
             other => {
@@ -355,7 +459,12 @@ impl Checker {
             };
             core = Core::Lam(name, Box::new(core));
         }
-        Ok((core, Ty::funs(arg_tys, tbody)))
+        let fn_ty = arg_mults
+            .into_iter()
+            .zip(arg_tys)
+            .rev()
+            .fold(tbody, |acc, (m, a)| Ty::mult_fun(m, a, acc));
+        Ok((core, fn_ty))
     }
 
     /// An application spine `f a1 .. an`: the head is inferred and each argument is checked
@@ -363,6 +472,10 @@ impl Checker {
     /// the arguments are checked, so that their constraints are solved at the known type.
     /// Returns the Core and the result type.
     fn infer_spine(&mut self, e: &Expr, expected: Option<&Ty>) -> TR<(Core, Ty)> {
+        self.infer_spine_inner(e, expected, false)
+    }
+
+    fn infer_spine_inner(&mut self, e: &Expr, expected: Option<&Ty>, force_first_many: bool) -> TR<(Core, Ty)> {
         let mut spine: Vec<&Expr> = Vec::new();
         let mut head = e;
         while let Expr::App(f, a) = head {
@@ -371,22 +484,30 @@ impl Checker {
         }
         spine.reverse();
         // `f $ x` is `f x`, as GHC types and desugars it: no thunk for the argument of `$`, and
-        // `f` may be polymorphic (`runST $ do ..`).
+        // `f` may be polymorphic (`runST $ do ..`). Under `LinearTypes`, `($) :: (a -> b) -> a -> b`
+        // requires `f`'s first arrow to have multiplicity `Many` and scales both `f` and `x` by `Many`.
         if let Expr::Var(q, _) = head {
             if spine.len() >= 2 && qkey(q) == "GHC.Internal.Base.$" {
                 let mut direct = Expr::App(Box::new(spine[0].clone()), Box::new(spine[1].clone()));
                 for a in &spine[2..] {
                     direct = Expr::App(Box::new(direct), Box::new((*a).clone()));
                 }
-                return self.infer_spine(&direct, expected);
+                let force = self.linear_types || self.usage_depth > 0;
+                return self.infer_spine_inner(&direct, expected, force);
             }
         }
-        let (mut core, mut tf) = self.infer(head)?;
+        let track_usage = self.usage_depth > 0;
+        let ((mut core, mut tf), mut u_head) = if track_usage {
+            self.with_usage_scope(|tc| tc.infer(head))?
+        } else {
+            (self.infer(head)?, UsageEnv::empty())
+        };
         let mut params = Vec::with_capacity(spine.len());
+        let mut mults: Vec<Option<Ty>> = if track_usage { Vec::with_capacity(spine.len()) } else { Vec::new() };
         // Dictionaries of polymorphic results met in the middle of the spine: (number of arguments
         // applied before them, predicates).
         let mut mid_dicts: Vec<(usize, Vec<Pred>)> = Vec::new();
-        for _ in &spine {
+        for arg_idx in 0..spine.len() {
             // A polymorphic result applied to further arguments (`unPut p k` with a rank-N field) is
             // instantiated first.
             let mut found: Vec<Pred> = Vec::new();
@@ -409,12 +530,28 @@ impl Checker {
             if !found.is_empty() {
                 mid_dicts.push((params.len(), found));
             }
-            let (arg, res) = match self.metas.prune(&tf).as_fun() {
-                Some((x, y)) => (x.clone(), y.clone()),
+            let force_many = force_first_many && arg_idx == 0;
+            let (mult, arg, res) = match self.metas.prune(&tf).as_fun_mult_opt() {
+                Some((m, x, y)) => {
+                    if force_many {
+                        if let Some(m) = m {
+                            self.unify_at(m, &Ty::con(MULT_MANY))?;
+                        }
+                    }
+                    let m_owned = if track_usage { m.cloned() } else { None };
+                    (m_owned, x.clone(), y.clone())
+                }
                 None => {
                     let x = self.meta();
                     let y = self.meta();
-                    if let Err(err) = self.unify_at(&tf, &Ty::fun(x.clone(), y.clone())) {
+                    let (m_owned, expected_fun) = if (self.linear_types || track_usage) && !force_many {
+                        let m = self.fresh_mult_meta();
+                        let f = Ty::mult_fun(m.clone(), x.clone(), y.clone());
+                        (if track_usage { Some(m) } else { None }, f)
+                    } else {
+                        (None, Ty::fun(x.clone(), y.clone()))
+                    };
+                    if let Err(err) = self.unify_at(&tf, &expected_fun) {
                         let result = self.normalize(&tf);
                         if matches!(result.split_apps().0, Ty::Con(c) if !self.env.families.contains_key(c)) {
                             if let Expr::Var(q, _) | Expr::Con(q, _) = head {
@@ -430,9 +567,12 @@ impl Checker {
                         }
                         return Err(err);
                     }
-                    (x, y)
+                    (m_owned, x, y)
                 }
             };
+            if track_usage {
+                mults.push(mult);
+            }
             params.push(arg);
             tf = res;
         }
@@ -475,6 +615,11 @@ impl Checker {
             }
         };
         let mut checked: Vec<Option<Core>> = (0..spine.len()).map(|_| None).collect();
+        let mut arg_usages: Vec<Option<UsageEnv>> = if track_usage {
+            (0..spine.len()).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
         for pass in 0..3 {
             if pass == 2 {
                 // Functional dependencies from earlier arguments (`Dict \\ f \\ g` where
@@ -488,15 +633,39 @@ impl Checker {
             for (i, (a, p)) in spine.iter().zip(&params).enumerate() {
                 let rank = if constrained(self, p) { 2 } else if matches!(a, Expr::Lam(..)) { 1 } else { 0 };
                 if rank == pass && checked[i].is_none() {
-                    checked[i] = Some(self.check_arg(a, p).map_err(|mut err| {
-                        if let Expr::Var(q, _) | Expr::Con(q, _) = head {
-                            let name = q.name.split('%').next().unwrap_or(&q.name);
-                            if !name.starts_with('$') {
-                                err.msg.push_str(&format!("\nIn argument {} of ‘{name}’", i + 1));
+                    let check_one = |tc: &mut Self| {
+                        tc.check_arg(a, p).map_err(|mut err| {
+                            if let Expr::Var(q, _) | Expr::Con(q, _) = head {
+                                let name = q.name.split('%').next().unwrap_or(&q.name);
+                                if !name.starts_with('$') {
+                                    err.msg.push_str(&format!("\nIn argument {} of ‘{name}’", i + 1));
+                                }
                             }
-                        }
-                        err
-                    })?);
+                            err
+                        })
+                    };
+                    if track_usage {
+                        let (c, u) = self.with_usage_scope(check_one)?;
+                        checked[i] = Some(c);
+                        arg_usages[i] = Some(u);
+                    } else {
+                        checked[i] = Some(check_one(self)?);
+                    }
+                }
+            }
+        }
+        if track_usage {
+            if force_first_many {
+                u_head.scale_by(&Usage::Many);
+            }
+            self.cur_usage.add_assign(u_head);
+            for (u_opt, mult) in arg_usages.into_iter().zip(&mults) {
+                if let Some(mut u_arg) = u_opt {
+                    match mult {
+                        Some(m) => u_arg.scale_by_ty(&self.metas, m),
+                        None => u_arg.scale_by(&Usage::Many),
+                    }
+                    self.cur_usage.add_assign(u_arg);
                 }
             }
         }
@@ -587,7 +756,12 @@ impl Checker {
                 if let Some((prim, boxed)) = boxing_types(&key) {
                     // I#, D#, C#: boxing is the identity on the runtime representation.
                     let f = Core::Lam("box%".into(), Box::new(Core::Var("box%".into())));
-                    return Ok((f, Ty::fun(Ty::con(prim), Ty::con(boxed))));
+                    let m = if self.linear_types || self.usage_depth > 0 {
+                        self.fresh_mult_meta()
+                    } else {
+                        Ty::con(MULT_MANY)
+                    };
+                    return Ok((f, Ty::mult_fun(m, Ty::con(prim), Ty::con(boxed))));
                 }
                 let scheme = self.lookup_var(&key).ok_or_else(|| super::TcError {
                     loc: *loc,
@@ -774,21 +948,26 @@ impl Checker {
             Expr::Let(decls, body, loc) => {
                 self.loc = *loc;
                 let known_mark = self.known_cons.len();
-                let res = (|| -> TR<(Core, Ty)> {
-                    let (mut binds, deferred) = self.infer_local_deferring(decls)?;
-                    let (cb, tb) = self.infer(body)?;
-                    binds.extend(self.finish_deferred(deferred)?);
-                    Ok((self.wrap_let_forcing(binds, cb), tb))
-                })();
+                let res = self.infer_let(decls, body);
                 self.known_cons.truncate(known_mark);
                 res
             }
             Expr::If(c, t, f, loc) => {
                 self.loc = *loc;
                 let bool_ty = self.bool_ty();
-                let cc = self.check(c, &bool_ty)?;
-                let (ct, tt) = self.infer(t)?;
-                let cf = self.check(f, &tt)?;
+                let (cc, ct, tt, cf) = if self.usage_depth > 0 {
+                    let (cc, u_c) = self.with_usage_scope(|tc| tc.check(c, &bool_ty))?;
+                    let ((ct, tt), u_t) = self.with_usage_scope(|tc| tc.infer(t))?;
+                    let (cf, u_f) = self.with_usage_scope(|tc| tc.check(f, &tt))?;
+                    self.cur_usage.add_assign(u_c);
+                    self.cur_usage.add_assign(UsageEnv::sup(u_t, u_f));
+                    (cc, ct, tt, cf)
+                } else {
+                    let cc = self.check(c, &bool_ty)?;
+                    let (ct, tt) = self.infer(t)?;
+                    let cf = self.check(f, &tt)?;
+                    (cc, ct, tt, cf)
+                };
                 let b = self.fresh_name("if");
                 Ok((
                     Core::Case(
@@ -813,36 +992,21 @@ impl Checker {
                 Ok((core, r))
             }
             Expr::Case(scrut, alts, loc) => {
-                self.loc = *loc;
-                let (cs, ts) = self.infer(scrut)?;
                 let r = self.meta();
-                let s = self.fresh_name("scrut");
-                let sv = scrut_var_key(scrut);
-                let rows = self.alt_rows(alts, &ts, &r, sv.as_deref())?;
-                if super::patcheck::is_patsyn_update_case(alts) {
-                    self.check_patsyn_update(sv.as_deref(), alts, &ts, *loc);
-                } else if !super::patcheck::is_synthetic_case_scrut(scrut) {
-                    self.check_case_exhaustiveness(alts, &ts, *loc, super::patcheck::CaseContext::Case);
-                } else if super::patcheck::is_do_or_comp_scrut(scrut) {
-                    if let Some(first) = alts.first() {
-                        self.check_nested_lazy_pats(&first.pat, &ts);
-                    }
-                }
-                let mut fresh = |b: &str| self.fresh_name(b);
-                let matched = compile_rows(
-                    std::slice::from_ref(&s),
-                    &rows,
-                    Core::Fail("Non-exhaustive patterns in case".into()),
-                    &mut fresh,
-                );
-                Ok((self.bind_scrutinee(&ts, s, cs, matched), r))
+                let core = self.check_case(scrut, alts, &r, *loc)?;
+                Ok((core, r))
             }
             Expr::LamCase(alts, loc) => {
                 self.loc = *loc;
+                let mult = if self.linear_types || self.usage_depth > 0 {
+                    self.fresh_mult_meta()
+                } else {
+                    Ty::con(MULT_MANY)
+                };
                 let a = self.meta();
                 let r = self.meta();
                 let x = self.fresh_name("lc");
-                let rows = self.alt_rows(alts, &a, &r, None)?;
+                let rows = self.check_lam_case_rows(alts, &a, &r, &mult)?;
                 self.check_case_exhaustiveness(alts, &a, *loc, super::patcheck::CaseContext::LamCase);
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let matched = compile_rows(
@@ -851,7 +1015,7 @@ impl Checker {
                     Core::Fail("Non-exhaustive patterns in \\case".into()),
                     &mut fresh,
                 );
-                Ok((Core::Lam(x, Box::new(matched)), Ty::fun(a, r)))
+                Ok((Core::Lam(x, Box::new(matched)), Ty::mult_fun(mult, a, r)))
             }
             Expr::Do(stmts, loc) => {
                 self.loc = *loc;
@@ -965,19 +1129,58 @@ impl Checker {
             }
             Expr::LeftSection(e, op, loc) => {
                 self.loc = *loc;
+                let r = self.meta();
+                if self.usage_depth > 0 {
+                    let ((cf, tf), u_f) = self.with_usage_scope(|tc| tc.infer_op(op, *loc))?;
+                    let ((ca, ta), mut u_a) = self.with_usage_scope(|tc| tc.infer(e))?;
+                    let m = self.fresh_mult_meta();
+                    self.unify_at(&tf, &Ty::mult_fun(m.clone(), ta, r.clone()))?;
+                    u_a.scale_by_ty(&self.metas, &m);
+                    self.cur_usage.add_assign(u_f);
+                    self.cur_usage.add_assign(u_a);
+                    return Ok((Core::App(Box::new(cf), Box::new(ca)), r));
+                }
                 let (cf, tf) = self.infer_op(op, *loc)?;
                 let (ca, ta) = self.infer(e)?;
-                let r = self.meta();
-                self.unify_at(&tf, &Ty::fun(ta, r.clone()))?;
+                let m = if self.linear_types {
+                    self.fresh_mult_meta()
+                } else {
+                    Ty::con(MULT_MANY)
+                };
+                self.unify_at(&tf, &Ty::mult_fun(m, ta, r.clone()))?;
                 Ok((Core::App(Box::new(cf), Box::new(ca)), r))
             }
             Expr::RightSection(op, e, loc) => {
                 self.loc = *loc;
-                let (cf, tf) = self.infer_op(op, *loc)?;
-                let (ce, te) = self.infer(e)?;
                 let x = self.meta();
                 let r = self.meta();
-                self.unify_at(&tf, &Ty::fun(x.clone(), Ty::fun(te, r.clone())))?;
+                let (cf, ce, m1) = if self.usage_depth > 0 {
+                    let ((cf, tf), u_f) = self.with_usage_scope(|tc| tc.infer_op(op, *loc))?;
+                    let ((ce, te), mut u_e) = self.with_usage_scope(|tc| tc.infer(e))?;
+                    let m1 = self.fresh_mult_meta();
+                    let m2 = self.fresh_mult_meta();
+                    self.unify_at(
+                        &tf,
+                        &Ty::mult_fun(m1.clone(), x.clone(), Ty::mult_fun(m2.clone(), te, r.clone())),
+                    )?;
+                    u_e.scale_by_ty(&self.metas, &m2);
+                    self.cur_usage.add_assign(u_f);
+                    self.cur_usage.add_assign(u_e);
+                    (cf, ce, m1)
+                } else {
+                    let (cf, tf) = self.infer_op(op, *loc)?;
+                    let (ce, te) = self.infer(e)?;
+                    let (m1, m2) = if self.linear_types {
+                        (self.fresh_mult_meta(), self.fresh_mult_meta())
+                    } else {
+                        (Ty::con(MULT_MANY), Ty::con(MULT_MANY))
+                    };
+                    self.unify_at(
+                        &tf,
+                        &Ty::mult_fun(m1.clone(), x.clone(), Ty::mult_fun(m2, te, r.clone())),
+                    )?;
+                    (cf, ce, m1)
+                };
                 let xv = self.fresh_name("sx");
                 let ev = self.fresh_name("se");
                 let body = Core::App(
@@ -986,7 +1189,7 @@ impl Checker {
                 );
                 Ok((
                     Core::Let(vec![(ev, ce)], Box::new(Core::Lam(xv, Box::new(body)))),
-                    Ty::fun(x, r),
+                    Ty::mult_fun(m1, x, r),
                 ))
             }
             Expr::RecCon {
@@ -1226,6 +1429,7 @@ impl Checker {
     fn inst_var_with_origin(
         &mut self, name: &str, scheme: &Scheme, loc: Loc, explicit: &[Ty], origin: super::WantedOrigin,
     ) -> (Core, Ty) {
+        self.record_var_usage(name);
         let mut args: Vec<Ty> = (0..scheme.nvars)
             .map(|i| match scheme.names.get(i as usize) {
                 Some(n) if !n.is_empty() => self.metas.fresh_named(self.level, n),
@@ -1244,6 +1448,11 @@ impl Checker {
         }
         let mut inner_explicit = explicit.get(scheme.visible.len()..).unwrap_or(&[]);
         let ty = subst_gen(&scheme.ty, &args);
+        let ty = if self.env.datacons.contains_key(name) {
+            self.wrap_datacon_mults(name, ty, &args)
+        } else {
+            ty
+        };
         // `coerce :: a -> b` (a primitive, its `Coercible a b` not checked): the two types are
         // kept to resolve a variable otherwise ambiguous (see `coercible_partner`).
         if name == "GHC.Prim.coerce" {
@@ -1376,6 +1585,20 @@ impl Checker {
         Ok(out)
     }
 
+    /// Checks a list of patterns and, when `track` is true, builds their `PatUsageTree`s.
+    pub fn check_pats_usage(&mut self, pats: &[Pat], tys: &[Ty], track: bool) -> TR<(Vec<CPat>, Vec<PatUsageTree>)> {
+        let mut out = Vec::with_capacity(pats.len());
+        let mut trees = if track { Vec::with_capacity(pats.len()) } else { Vec::new() };
+        for (p, t) in pats.iter().zip(tys) {
+            let (cp, tree) = self.check_pat_usage(p, t, track)?;
+            out.push(cp);
+            if let Some(tr) = tree {
+                trees.push(tr);
+            }
+        }
+        Ok((out, trees))
+    }
+
     /// Builds the view function `\qp -> qp d1 .. dn` that instantiates a constrained value before
     /// an inner pattern matches on it, solving its dictionaries immediately so they are bound in
     /// the view rather than after the pattern's existential givens.
@@ -1393,6 +1616,11 @@ impl Checker {
 
     /// Checks a pattern against a type, binding its variables with monomorphic types.
     pub fn check_pat(&mut self, p: &Pat, ty: &Ty) -> TR<CPat> {
+        Ok(self.check_pat_usage(p, ty, false)?.0)
+    }
+
+    /// Checks a pattern against a type, optionally building a `PatUsageTree` for linear usage checking.
+    pub fn check_pat_usage(&mut self, p: &Pat, ty: &Ty, track: bool) -> TR<(CPat, Option<PatUsageTree>)> {
         // A structured pattern against a polymorphic or constrained type instantiates it
         // (`runST (ST s) = ..`, `rnf (Sub Dict) = ()`).
         if !matches!(p, Pat::Var(..) | Pat::Wild(_)) {
@@ -1401,50 +1629,76 @@ impl Checker {
                     let args = self.metas.instantiate_bound(&ids, self.level);
                     let inst = super::types::subst_bound(&body, &ids, &args);
                     if preds.is_empty() {
-                        return self.check_pat(p, &inst);
+                        return self.check_pat_usage(p, &inst, track);
                     }
                     let ps: Vec<Pred> = preds.iter().map(|q| super::types::subst_bound_pred(q, &ids, &args)).collect();
                     let view = self.constrained_pat_view(ps)?;
-                    let inner = self.check_pat(p, &inst)?;
-                    return Ok(CPat::View(view, Box::new(inner)));
+                    let (inner, tree) = self.check_pat_usage(p, &inst, track)?;
+                    return Ok((CPat::View(view, Box::new(inner)), tree));
                 }
                 Ty::Qual(preds, body) => {
                     let view = self.constrained_pat_view(preds)?;
-                    let inner = self.check_pat(p, &body)?;
-                    return Ok(CPat::View(view, Box::new(inner)));
+                    let (inner, tree) = self.check_pat_usage(p, &body, track)?;
+                    return Ok((CPat::View(view, Box::new(inner)), tree));
                 }
                 _ => {}
             }
         }
         match p {
-            Pat::Var(name, _) => {
+            Pat::Var(name, loc) => {
                 self.vars.insert(name.clone(), Scheme::mono(ty.clone()));
-                Ok(CPat::Var(name.clone()))
+                let tree = track.then(|| PatUsageTree::Var {
+                    name: name.clone(),
+                    loc: *loc,
+                });
+                Ok((CPat::Var(name.clone()), tree))
             }
-            Pat::Wild(_) => Ok(CPat::Wild),
+            Pat::Wild(loc) => {
+                let tree = track.then_some(PatUsageTree::Wild { loc: *loc });
+                Ok((CPat::Wild, tree))
+            }
             Pat::Lit(l, loc) => {
                 self.loc = *loc;
-                self.lit_pat(l, false, ty)
+                let cp = self.lit_pat(l, false, ty)?;
+                let tree = track.then(|| PatUsageTree::Many {
+                    bound: Vec::new(),
+                    loc: *loc,
+                });
+                Ok((cp, tree))
             }
             Pat::NegLit(l, loc) => {
                 self.loc = *loc;
-                self.lit_pat(l, true, ty)
+                let cp = self.lit_pat(l, true, ty)?;
+                let tree = track.then(|| PatUsageTree::Many {
+                    bound: Vec::new(),
+                    loc: *loc,
+                });
+                Ok((cp, tree))
             }
             Pat::Con(q, args, loc) => {
                 self.loc = *loc;
                 let key = self.resolve_key(&qkey(q));
                 if let (Some((prim, boxed)), 1) = (boxing_types(&key), args.len()) {
                     self.unify_at(ty, &Ty::con(boxed))?;
-                    let inner = self.check_pat(&args[0], &Ty::con(prim))?;
-                    return Ok(CPat::Bang(Box::new(inner)));
+                    let (inner, inner_tree) = self.check_pat_usage(&args[0], &Ty::con(prim), track)?;
+                    let tree = inner_tree.map(|t| PatUsageTree::Con {
+                        fields: vec![(Ty::con(MULT_ONE), t)],
+                        loc: *loc,
+                    });
+                    return Ok((CPat::Bang(Box::new(inner)), tree));
                 }
-                let (arg_tys, dict_pats) = self.con_pattern_types(&key, args.len(), ty)?;
+                let (arg_tys, dict_pats, field_mults) = self.con_pattern_types(&key, args.len(), ty)?;
                 let has_dicts = !dict_pats.is_empty();
                 let newtype = self.env.datacons.get(&key).is_some_and(|d| d.newtype);
                 let w_start = self.wanted.len();
                 let mut arg_pats = Vec::with_capacity(args.len());
+                let mut arg_trees = if track { Vec::with_capacity(args.len()) } else { Vec::new() };
                 for (a, t) in args.iter().zip(&arg_tys) {
-                    arg_pats.push(self.check_pat(a, t)?);
+                    let (ap, at) = self.check_pat_usage(a, t, track)?;
+                    arg_pats.push(ap);
+                    if let Some(tr) = at {
+                        arg_trees.push(tr);
+                    }
                 }
                 if has_dicts && self.wanted.len() > w_start {
                     let pat_wanted = self.wanted.split_off(w_start);
@@ -1456,13 +1710,21 @@ impl Checker {
                         }
                     }
                 }
+                let tree = if track {
+                    Some(PatUsageTree::Con {
+                        fields: field_mults.into_iter().zip(arg_trees).collect(),
+                        loc: *loc,
+                    })
+                } else {
+                    None
+                };
                 let mut subs = dict_pats;
                 subs.extend(arg_pats);
                 if newtype {
                     // Newtypes are erased: matching the constructor matches its field.
-                    return Ok(subs.pop().expect("newtype has one field"));
+                    return Ok((subs.pop().expect("newtype has one field"), tree));
                 }
-                Ok(CPat::Con(key, subs))
+                Ok((CPat::Con(key, subs), tree))
             }
             Pat::Rec { con, fields, loc, .. } => {
                 self.loc = *loc;
@@ -1497,22 +1759,36 @@ impl Checker {
                     };
                     order.push(pos + ndicts);
                 }
-                let checked = self.check_pat(&Pat::Con(con.clone(), args, *loc), ty)?;
+                let (checked, tree) = self.check_pat_usage(&Pat::Con(con.clone(), args, *loc), ty, track)?;
                 // Matching follows the order in which the fields are written.
-                Ok(match checked {
+                let cpat = match checked {
                     CPat::Con(name, subs) => CPat::Ordered(name, subs, order),
                     other => other,
-                })
+                };
+                Ok((cpat, tree))
             }
             Pat::Tuple(ps, loc) => {
                 self.loc = *loc;
                 let tys: Vec<Ty> = ps.iter().map(|_| self.meta()).collect();
                 self.unify_at(&Ty::tuple(tys.clone()), ty)?;
                 let mut subs = Vec::with_capacity(ps.len());
+                let mut sub_trees = if track { Vec::with_capacity(ps.len()) } else { Vec::new() };
                 for (p, t) in ps.iter().zip(&tys) {
-                    subs.push(self.check_pat(p, t)?);
+                    let (cp, tr) = self.check_pat_usage(p, t, track)?;
+                    subs.push(cp);
+                    if let Some(tr) = tr {
+                        sub_trees.push(tr);
+                    }
                 }
-                Ok(CPat::Con(Ty::tuple_con(ps.len()), subs))
+                let tree = if track {
+                    Some(PatUsageTree::Con {
+                        fields: sub_trees.into_iter().map(|t| (Ty::con(MULT_ONE), t)).collect(),
+                        loc: *loc,
+                    })
+                } else {
+                    None
+                };
+                Ok((CPat::Con(Ty::tuple_con(ps.len()), subs), tree))
             }
             Pat::List(ps, loc) => {
                 self.loc = *loc;
@@ -1531,29 +1807,65 @@ impl Checker {
                     for s in subs.into_iter().rev() {
                         core = CPat::Con("Builtin.:".into(), vec![s, core]);
                     }
-                    return Ok(CPat::View(f, Box::new(core)));
+                    let tree = track.then(|| PatUsageTree::Many {
+                        bound: crate::rename::pat_vars(p).into_iter().map(|(v, _)| v).collect(),
+                        loc: *loc,
+                    });
+                    return Ok((CPat::View(f, Box::new(core)), tree));
                 }
                 self.unify_at(&Ty::list(elem.clone()), ty)?;
                 let mut subs = Vec::with_capacity(ps.len());
+                let mut sub_trees = if track { Vec::with_capacity(ps.len()) } else { Vec::new() };
                 for p in ps {
-                    subs.push(self.check_pat(p, &elem)?);
+                    let (cp, tr) = self.check_pat_usage(p, &elem, track)?;
+                    subs.push(cp);
+                    if let Some(tr) = tr {
+                        sub_trees.push(tr);
+                    }
                 }
                 let mut core = CPat::Con("Builtin.[]".into(), vec![]);
                 for s in subs.into_iter().rev() {
                     core = CPat::Con("Builtin.:".into(), vec![s, core]);
                 }
-                Ok(core)
+                let tree = if track {
+                    Some(PatUsageTree::Con {
+                        fields: sub_trees.into_iter().map(|t| (Ty::con(MULT_ONE), t)).collect(),
+                        loc: *loc,
+                    })
+                } else {
+                    None
+                };
+                Ok((core, tree))
             }
-            Pat::As(name, sub, _) => {
+            Pat::As(name, sub, loc) => {
                 self.vars.insert(name.clone(), Scheme::mono(ty.clone()));
                 if let Some(con_key) = super::patcheck::pat_head_con(self, sub) {
                     self.known_cons.push((name.clone(), con_key));
                 }
                 let inner = self.check_pat(sub, ty)?;
-                Ok(CPat::As(name.clone(), Box::new(inner)))
+                let tree = track.then(|| {
+                    let mut bound = vec![name.clone()];
+                    bound.extend(crate::rename::pat_vars(sub).into_iter().map(|(v, _)| v));
+                    PatUsageTree::Many { bound, loc: *loc }
+                });
+                Ok((CPat::As(name.clone(), Box::new(inner)), tree))
             }
-            Pat::Lazy(sub, _) => Ok(CPat::Lazy(Box::new(self.check_pat(sub, ty)?))),
-            Pat::Bang(sub, _) => Ok(CPat::Bang(Box::new(self.check_pat(sub, ty)?))),
+            Pat::Lazy(sub, loc) => {
+                let inner = self.check_pat(sub, ty)?;
+                let tree = track.then(|| PatUsageTree::Many {
+                    bound: crate::rename::pat_vars(sub).into_iter().map(|(v, _)| v).collect(),
+                    loc: *loc,
+                });
+                Ok((CPat::Lazy(Box::new(inner)), tree))
+            }
+            Pat::Bang(sub, loc) => {
+                let (inner, inner_tree) = self.check_pat_usage(sub, ty, track)?;
+                let tree = inner_tree.map(|t| PatUsageTree::Bang {
+                    inner: Box::new(t),
+                    loc: *loc,
+                });
+                Ok((CPat::Bang(Box::new(inner)), tree))
+            }
             Pat::Sig(sub, t, loc) => {
                 self.loc = *loc;
                 // ScopedTypeVariables: a type variable the pattern signature mentions for the
@@ -1568,23 +1880,34 @@ impl Checker {
                 let scheme = self.sig_scheme(t, &[])?;
                 let (sty, _, _) = self.metas.instantiate(&scheme, self.level);
                 self.unify_at(&sty, ty)?;
-                self.check_pat(sub, ty)
+                self.check_pat_usage(sub, ty, track)
             }
             Pat::View(e, sub, loc) => {
                 self.loc = *loc;
+                let m = if self.linear_types || self.usage_depth > 0 {
+                    self.fresh_mult_meta()
+                } else {
+                    Ty::con(MULT_MANY)
+                };
                 let r = self.meta();
-                let ce = self.check(e, &Ty::fun(ty.clone(), r.clone()))?;
-                Ok(CPat::View(ce, Box::new(self.check_pat(sub, &r)?)))
+                let ce = self.check(e, &Ty::mult_fun(m.clone(), ty.clone(), r.clone()))?;
+                let (inner, inner_tree) = self.check_pat_usage(sub, &r, track)?;
+                let tree = inner_tree.map(|t| PatUsageTree::View {
+                    mult: m,
+                    inner: Box::new(t),
+                    loc: *loc,
+                });
+                Ok((CPat::View(ce, Box::new(inner)), tree))
             }
             Pat::OpChain(..) => self.err("internal: unresolved pattern operator"),
             Pat::Splice(..) => self.err("internal: unexpanded pattern splice"),
         }
     }
 
-    /// The field types of a constructor pattern, after unifying its result type with the
-    /// scrutinee type. Variables the scrutinee does not determine are existential: they
-    /// become rigid. Context dictionaries are bound by pattern variables and become givens.
-    fn con_pattern_types(&mut self, key: &str, n: usize, ty: &Ty) -> TR<(Vec<Ty>, Vec<CPat>)> {
+    /// The field types and field multiplicities of a constructor pattern, after unifying its result
+    /// type with the scrutinee type. Variables the scrutinee does not determine are existential:
+    /// they become rigid. Context dictionaries are bound by pattern variables and become givens.
+    fn con_pattern_types(&mut self, key: &str, n: usize, ty: &Ty) -> TR<(Vec<Ty>, Vec<CPat>, Vec<Ty>)> {
         let con = self.env.datacons.get(key).cloned().ok_or_else(|| super::TcError {
             loc: self.loc,
             msg: format!("Data constructor not in scope: {}", super::types::unqualify(key)),
@@ -1693,7 +2016,12 @@ impl Checker {
             });
             dict_pats.push(CPat::Var(dv));
         }
-        Ok((arg_tys, dict_pats))
+        let field_mults = if con.field_mults.len() == n {
+            con.field_mults.iter().map(|m| subst_gen(m, &vars)).collect()
+        } else {
+            vec![Ty::con(MULT_ONE); n]
+        };
+        Ok((arg_tys, dict_pats, field_mults))
     }
 
     /// A literal pattern: a predicate `\x -> x == lit` used as a test.
@@ -1818,6 +2146,22 @@ impl Checker {
 
     /// Checks the alternatives of a `case`, returning one row per alternative.
     fn alt_rows(&mut self, alts: &[AstAlt], scrut_ty: &Ty, res: &Ty, scrut_var: Option<&str>) -> TR<Vec<Row>> {
+        Ok(self.alt_rows_usage(alts, scrut_ty, res, scrut_var, None)?.0)
+    }
+
+    /// Checks the alternatives of a `case` or `\case`, returning rows along with the merged
+    /// free-variable usage environment and scrutinee usage when `self.usage_depth > 0`.
+    fn alt_rows_usage(
+        &mut self,
+        alts: &[AstAlt],
+        scrut_ty: &Ty,
+        res: &Ty,
+        scrut_var: Option<&str>,
+        lam_mult: Option<&Ty>,
+    ) -> TR<(Vec<Row>, UsageEnv, Usage)> {
+        if alts.is_empty() {
+            return Ok((Vec::new(), UsageEnv::bottom(), Usage::one()));
+        }
         fn unskolemize_ty(t: &Ty, map: &[(u32, u32)]) -> Ty {
             match t {
                 Ty::Skol(id, _) => map
@@ -1871,7 +2215,10 @@ impl Checker {
         } else {
             (0..alts.len()).collect()
         };
+        let track = self.usage_depth > 0;
         let mut rows: Vec<Option<Row>> = vec![None; alts.len()];
+        let mut merged_usage: Option<UsageEnv> = None;
+        let mut merged_scrut: Option<Usage> = None;
         for idx in order {
             let a = &alts[idx];
             self.loc = a.loc;
@@ -1893,21 +2240,50 @@ impl Checker {
                     }
                 }
             }
-            let row_res = (|| -> TR<Row> {
-                let mark = self.alt_begin();
-                let mut pat = self.check_pat(&a.pat, scrut_ty)?;
-                if let Some(sv) = scrut_var {
-                    if let Some(con_key) = super::patcheck::pat_head_con(self, &a.pat) {
-                        self.known_cons.push((sv.to_string(), con_key));
+            let row_res = if track {
+                self.with_usage_scope(|tc| {
+                    let mark = tc.alt_begin();
+                    let (mut pat, pat_tree) = tc.check_pat_usage(&a.pat, scrut_ty, true)?;
+                    if let Some(sv) = scrut_var {
+                        if let Some(con_key) = super::patcheck::pat_head_con(tc, &a.pat) {
+                            tc.known_cons.push((sv.to_string(), con_key));
+                        }
                     }
-                }
-                let body = self.rhs_body(&a.rhs, res)?;
-                let body = self.alt_end_pats(mark, std::slice::from_mut(&mut pat), body)?;
-                Ok(Row {
-                    pats: vec![pat],
-                    body,
+                    let body = tc.rhs_body(&a.rhs, res)?;
+                    let su = if let Some(pt) = pat_tree {
+                        if let Some(m) = lam_mult {
+                            if !tc.is_mult_many_pruned(m) {
+                                let actual = pt.consume(&mut tc.cur_usage, &tc.metas);
+                                tc.check_sub_usage(actual, m, pt.loc(), pt.binder_name())?;
+                            } else {
+                                let mut bound = Vec::new();
+                                pt.collect_bound(&mut bound);
+                                tc.cur_usage.remove_vars(&bound);
+                            }
+                            Usage::one()
+                        } else {
+                            pt.consume_case_scrut(&mut tc.cur_usage, &tc.metas)
+                        }
+                    } else {
+                        Usage::one()
+                    };
+                    let body = tc.alt_end_pats(mark, std::slice::from_mut(&mut pat), body)?;
+                    Ok((Row { pats: vec![pat], body }, su))
                 })
-            })();
+            } else {
+                (|| -> TR<((Row, Usage), UsageEnv)> {
+                    let mark = self.alt_begin();
+                    let mut pat = self.check_pat(&a.pat, scrut_ty)?;
+                    if let Some(sv) = scrut_var {
+                        if let Some(con_key) = super::patcheck::pat_head_con(self, &a.pat) {
+                            self.known_cons.push((sv.to_string(), con_key));
+                        }
+                    }
+                    let body = self.rhs_body(&a.rhs, res)?;
+                    let body = self.alt_end_pats(mark, std::slice::from_mut(&mut pat), body)?;
+                    Ok(((Row { pats: vec![pat], body }, Usage::one()), UsageEnv::empty()))
+                })()
+            };
             if !temp_skols.is_empty() {
                 for &(m, _) in &temp_skols {
                     self.metas.set_subst(m, None);
@@ -1924,9 +2300,24 @@ impl Checker {
                     }
                 }
             }
-            rows[idx] = Some(row_res?);
+            let ((row, su), alt_u) = row_res?;
+            rows[idx] = Some(row);
+            if track {
+                merged_usage = Some(match merged_usage {
+                    None => alt_u,
+                    Some(prev) => UsageEnv::sup(prev, alt_u),
+                });
+                merged_scrut = Some(match merged_scrut {
+                    None => su,
+                    Some(prev) => Usage::sup(prev, su),
+                });
+            }
         }
-        Ok(rows.into_iter().map(|r| r.expect("every alt checked")).collect())
+        Ok((
+            rows.into_iter().map(|r| r.expect("every alt checked")).collect(),
+            merged_usage.unwrap_or_else(UsageEnv::empty),
+            merged_scrut.unwrap_or_else(Usage::one),
+        ))
     }
 
     /// Checks a right-hand side. `where` bindings scope over guards and bodies.
@@ -1952,6 +2343,26 @@ impl Checker {
             let body = self.alt_end(mark, inner)?;
             return Ok(CBody::Where(binds, Box::new(body)));
         }
+        let has_mult = rhs.wheres.iter().any(|d| matches!(d, Decl::MultBind { .. }));
+        if !rhs.wheres.is_empty() && (self.usage_depth > 0 || has_mult) {
+            let (wheres, local_usages) = self.infer_binds_usage(&rhs.wheres, false)?;
+            let track_mult = local_usages
+                .iter()
+                .any(|g| g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
+            let (body, mut body_u) = self.with_tracking_usage(track_mult, |tc| match &rhs.body {
+                Body::Plain(e) => Ok(CBody::Expr(tc.check(e, ty)?)),
+                Body::Guarded(alts) => Ok(CBody::Guards(tc.guard_alts(alts, ty)?)),
+            })?;
+            self.resolve_local_usages(local_usages, &mut body_u)?;
+            if self.usage_depth > 0 {
+                self.cur_usage.add_assign(body_u);
+            }
+            return Ok(if wheres.is_empty() {
+                body
+            } else {
+                CBody::Where(wheres, Box::new(body))
+            });
+        }
         let (mut wheres, deferred) = if rhs.wheres.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -1970,39 +2381,133 @@ impl Checker {
     }
 
     fn guard_alts(&mut self, alts: &[(Vec<Stmt>, Expr)], ty: &Ty) -> TR<Vec<(Vec<CGuard>, Core)>> {
+        let has_mult_let = alts.iter().any(|(conds, _)| {
+            conds.iter().any(|s| {
+                matches!(s, Stmt::Let { decls, .. } if decls.iter().any(|d| matches!(d, Decl::MultBind { .. })))
+            })
+        });
+        let track = self.usage_depth > 0 || has_mult_let;
+        if !track {
+            let mut out = Vec::with_capacity(alts.len());
+            for (conds, e) in alts {
+                let mut gs = Vec::with_capacity(conds.len());
+                // A pattern guard whose pattern gives constraints (`| Dict <- d`) scopes them over
+                // the guards after it and the body: their evidence is bound right after it.
+                let mut scopes: Vec<(super::AltMark, usize)> = Vec::new();
+                for s in conds {
+                    if let Stmt::Bind { pat, expr, loc } = s {
+                        self.loc = *loc;
+                        let (ce, te) = self.infer(expr)?;
+                        let mark = self.alt_begin();
+                        let cp = self.check_pat(pat, &te)?;
+                        gs.push(CGuard::Pat(cp, ce));
+                        if self.alt_introduced(&mark) {
+                            scopes.push((mark, gs.len()));
+                        } else {
+                            self.alt_merge(mark);
+                        }
+                        continue;
+                    }
+                    gs.push(self.guard(s)?);
+                }
+                let c = self.check(e, ty)?;
+                while let Some((mark, pos)) = scopes.pop() {
+                    let binds = self.alt_end_binds(mark)?;
+                    if !binds.is_empty() {
+                        if let CGuard::Pat(cp, _) = &mut gs[pos - 1] {
+                            wrap_cpat_needed_binds(cp, &binds);
+                        }
+                        gs.insert(pos, CGuard::Let(binds));
+                    }
+                }
+                out.push((gs, c));
+            }
+            return Ok(out);
+        }
+
+        enum GuardUsage {
+            Bool(UsageEnv),
+            Bind { bound: Vec<String>, expr_u: UsageEnv },
+            Let(Vec<super::usage::LocalGroupUsage>),
+        }
+
         let mut out = Vec::with_capacity(alts.len());
+        let mut merged_usage: Option<UsageEnv> = None;
         for (conds, e) in alts {
-            let mut gs = Vec::with_capacity(conds.len());
-            // A pattern guard whose pattern gives constraints (`| Dict <- d`) scopes them over
-            // the guards after it and the body: their evidence is bound right after it.
-            let mut scopes: Vec<(super::AltMark, usize)> = Vec::new();
-            for s in conds {
-                if let Stmt::Bind { pat, expr, loc } = s {
-                    self.loc = *loc;
-                    let (ce, te) = self.infer(expr)?;
-                    let mark = self.alt_begin();
-                    let cp = self.check_pat(pat, &te)?;
-                    gs.push(CGuard::Pat(cp, ce));
-                    if self.alt_introduced(&mark) {
-                        scopes.push((mark, gs.len()));
-                    } else {
-                        self.alt_merge(mark);
+            let ((gs, c), alt_u) = self.with_tracking_usage(has_mult_let, |tc| {
+                let mut gs = Vec::with_capacity(conds.len());
+                let mut scopes: Vec<(super::AltMark, usize)> = Vec::new();
+                let mut g_usages: Vec<GuardUsage> = Vec::with_capacity(conds.len());
+                for s in conds {
+                    match s {
+                        Stmt::Bind { pat, expr, loc } => {
+                            tc.loc = *loc;
+                            let ((ce, te), mut u_e) = tc.with_usage_scope(|tc| tc.infer(expr))?;
+                            // Pattern guards always scale their scrutinee by `Many` in GHC 9.12.2.
+                            u_e.scale_by(&Usage::Many);
+                            let mark = tc.alt_begin();
+                            let cp = tc.check_pat(pat, &te)?;
+                            gs.push(CGuard::Pat(cp, ce));
+                            if tc.alt_introduced(&mark) {
+                                scopes.push((mark, gs.len()));
+                            } else {
+                                tc.alt_merge(mark);
+                            }
+                            let bound = crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v).collect();
+                            g_usages.push(GuardUsage::Bind { bound, expr_u: u_e });
+                        }
+                        Stmt::Expr { expr, loc } => {
+                            tc.loc = *loc;
+                            let b = tc.bool_ty();
+                            let (cb, mut u_b) = tc.with_usage_scope(|tc| tc.check(expr, &b))?;
+                            // Boolean guards always scale their condition by `Many` in GHC 9.12.2.
+                            u_b.scale_by(&Usage::Many);
+                            gs.push(CGuard::Bool(cb));
+                            g_usages.push(GuardUsage::Bool(u_b));
+                        }
+                        Stmt::Let { decls, loc } => {
+                            tc.loc = *loc;
+                            let (binds, local_usages) = tc.infer_binds_usage(decls, false)?;
+                            gs.push(CGuard::Let(binds));
+                            g_usages.push(GuardUsage::Let(local_usages));
+                        }
                     }
-                    continue;
                 }
-                gs.push(self.guard(s)?);
-            }
-            let c = self.check(e, ty)?;
-            while let Some((mark, pos)) = scopes.pop() {
-                let binds = self.alt_end_binds(mark)?;
-                if !binds.is_empty() {
-                    if let CGuard::Pat(cp, _) = &mut gs[pos - 1] {
-                        wrap_cpat_needed_binds(cp, &binds);
+                let (c, mut body_u) = tc.with_usage_scope(|tc| tc.check(e, ty))?;
+                for gu in g_usages.into_iter().rev() {
+                    match gu {
+                        GuardUsage::Bool(u) => body_u.add_assign(u),
+                        GuardUsage::Bind { bound, expr_u } => {
+                            body_u.remove_vars(&bound);
+                            body_u.add_assign(expr_u);
+                        }
+                        GuardUsage::Let(local_usages) => {
+                            tc.resolve_local_usages(local_usages, &mut body_u)?;
+                        }
                     }
-                    gs.insert(pos, CGuard::Let(binds));
                 }
-            }
+                while let Some((mark, pos)) = scopes.pop() {
+                    let binds = tc.alt_end_binds(mark)?;
+                    if !binds.is_empty() {
+                        if let CGuard::Pat(cp, _) = &mut gs[pos - 1] {
+                            wrap_cpat_needed_binds(cp, &binds);
+                        }
+                        gs.insert(pos, CGuard::Let(binds));
+                    }
+                }
+                tc.cur_usage.add_assign(body_u);
+                Ok((gs, c))
+            })?;
             out.push((gs, c));
+            merged_usage = Some(match merged_usage {
+                None => alt_u,
+                Some(prev) => UsageEnv::sup(prev, alt_u),
+            });
+        }
+        if self.usage_depth > 0 {
+            if let Some(u) = merged_usage {
+                self.cur_usage.add_assign(u);
+            }
         }
         Ok(out)
     }
@@ -2126,9 +2631,15 @@ impl Checker {
                     Stmt::Bind { pat, .. } => vars.extend(crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v)),
                     Stmt::Let { decls, .. } => {
                         for d in decls {
-                            match d {
+                            let inner = match d {
+                                Decl::MultBind { decl, .. } => decl.as_ref(),
+                                other => other,
+                            };
+                            match inner {
                                 Decl::Fun { name, .. } => vars.push(name.clone()),
-                                Decl::PatBind { pat, .. } => vars.extend(crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v)),
+                                Decl::PatBind { pat, .. } => {
+                                    vars.extend(crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v))
+                                }
                                 _ => {}
                             }
                         }
@@ -2261,10 +2772,21 @@ impl Checker {
             });
         }
         self.loc = loc;
-        let (cs, ts) = self.infer(e)?;
         let r = self.meta();
         let s = self.fresh_name("scrut");
-        let rows = self.alt_rows(&alts, &ts, &r, None)?;
+        let (cs, ts, rows) = if self.usage_depth > 0 {
+            let ((cs, ts), mut u_rec) = self.with_usage_scope(|tc| tc.infer(e))?;
+            // Record updates always consume the updated record at multiplicity `Many` in GHC 9.12.2.
+            u_rec.scale_by(&Usage::Many);
+            let (rows, alts_usage, _) = self.alt_rows_usage(&alts, &ts, &r, None, None)?;
+            self.cur_usage.add_assign(u_rec);
+            self.cur_usage.add_assign(alts_usage);
+            (cs, ts, rows)
+        } else {
+            let (cs, ts) = self.infer(e)?;
+            let rows = self.alt_rows(&alts, &ts, &r, None)?;
+            (cs, ts, rows)
+        };
         let sv = scrut_var_key(e);
         self.check_rec_upd(&ts, &cons, sv.as_deref(), loc);
         let mut fresh = |b: &str| self.fresh_name(b);
@@ -2291,12 +2813,14 @@ impl Checker {
         // dictionaries are passed (as wanteds) ahead of the fields, as the wrapper expects.
         let (con_core, cty) = self.inst_var(&key, &info.scheme, loc);
         let mut arg_tys = Vec::new();
+        let mut arg_mults = Vec::new();
         let mut cur = cty;
         for _ in 0..info.arity {
-            let (a, r) = match cur.as_fun() {
-                Some((a, r)) => (a.clone(), r.clone()),
+            let (m, a, r) = match self.metas.prune(&cur).as_fun_mult() {
+                Some((m, a, r)) => (m, a.clone(), r.clone()),
                 None => return self.err("internal: constructor type"),
             };
+            arg_mults.push(m);
             arg_tys.push(a);
             cur = r;
         }
@@ -2314,7 +2838,14 @@ impl Checker {
                 None => var(&f.name, loc),
             };
             // A field of a rank-N type is checked like a constructor argument of that type.
-            args[pos] = Some(self.check_arg(&value, &arg_tys[pos])?);
+            if self.usage_depth > 0 {
+                let (c, mut u_f) = self.with_usage_scope(|tc| tc.check_arg(&value, &arg_tys[pos]))?;
+                u_f.scale_by_ty(&self.metas, &arg_mults[pos]);
+                self.cur_usage.add_assign(u_f);
+                args[pos] = Some(c);
+            } else {
+                args[pos] = Some(self.check_arg(&value, &arg_tys[pos])?);
+            }
         }
         let missing_fields = args.iter().enumerate().filter_map(|(i, arg)| arg.is_none().then_some(i));
         let field_name = |i: usize| info.fields.get(i).map_or_else(
@@ -2666,26 +3197,32 @@ pub fn prim_lit(p: &crate::syntax::token::PrimLit, negative: bool) -> (Core, &'s
 /// Whether an expression has a scoped type variable (one of `scoped`, in scope from an
 /// enclosing signature) in a visible type application or an annotation, anywhere inside it:
 /// the binding is then not closed. Variables a nested `forall` binds are not scoped ones.
-fn mentions_type_var(e: &Expr, scoped: &[String]) -> bool {
-    fn ty_has_var(t: &Type, scoped: &[String], bound: &mut Vec<String>) -> bool {
-        match t {
-            Type::Var(v, _) => scoped.contains(v) && !bound.contains(v),
-            Type::App(a, b) | Type::Fun(a, b) => ty_has_var(a, scoped, bound) || ty_has_var(b, scoped, bound),
-            Type::List(a, _) => ty_has_var(a, scoped, bound),
-            Type::Tuple(ts, _) => ts.iter().any(|x| ty_has_var(x, scoped, bound)),
-            Type::Forall { binders: bs, body: b, .. } => {
-                let mark = bound.len();
-                bound.extend(bs.iter().map(|x| x.name.clone()));
-                let r = ty_has_var(b, scoped, bound);
-                bound.truncate(mark);
-                r
-            }
-            Type::Qual(ctx, b) => ctx.iter().any(|c| ty_has_var(c, scoped, bound)) || ty_has_var(b, scoped, bound),
-            Type::Sig(a, _) => ty_has_var(a, scoped, bound),
-            _ => false,
+fn ty_has_var_scoped(t: &Type, scoped: &[String], bound: &mut Vec<String>) -> bool {
+    match t {
+        Type::Var(v, _) => scoped.contains(v) && !bound.contains(v),
+        Type::App(a, b) | Type::Fun(a, b) => ty_has_var_scoped(a, scoped, bound) || ty_has_var_scoped(b, scoped, bound),
+        Type::MultFun(m, a, b) => {
+            ty_has_var_scoped(m, scoped, bound)
+                || ty_has_var_scoped(a, scoped, bound)
+                || ty_has_var_scoped(b, scoped, bound)
         }
+        Type::List(a, _) => ty_has_var_scoped(a, scoped, bound),
+        Type::Tuple(ts, _) => ts.iter().any(|x| ty_has_var_scoped(x, scoped, bound)),
+        Type::Forall { binders: bs, body: b, .. } => {
+            let mark = bound.len();
+            bound.extend(bs.iter().map(|x| x.name.clone()));
+            let r = ty_has_var_scoped(b, scoped, bound);
+            bound.truncate(mark);
+            r
+        }
+        Type::Qual(ctx, b) => ctx.iter().any(|c| ty_has_var_scoped(c, scoped, bound)) || ty_has_var_scoped(b, scoped, bound),
+        Type::Sig(a, _) => ty_has_var_scoped(a, scoped, bound),
+        _ => false,
     }
-    let ty = |t: &Type| ty_has_var(t, scoped, &mut Vec::new());
+}
+
+fn mentions_type_var(e: &Expr, scoped: &[String]) -> bool {
+    let ty = |t: &Type| ty_has_var_scoped(t, scoped, &mut Vec::new());
     let ex = |x: &Expr| mentions_type_var(x, scoped);
     let stmt = |s: &Stmt| match s {
         Stmt::Bind { expr, .. } | Stmt::Expr { expr, .. } => ex(expr),
@@ -2716,6 +3253,9 @@ fn decl_mentions_type_var(d: &Decl, scoped: &[String]) -> bool {
     match d {
         Decl::Fun { clauses, .. } => clauses.iter().any(|c| rhs_mentions_scoped(&c.rhs, scoped)),
         Decl::PatBind { rhs, .. } => rhs_mentions_scoped(rhs, scoped),
+        Decl::MultBind { mult, decl, .. } => {
+            ty_has_var_scoped(mult, scoped, &mut Vec::new()) || decl_mentions_type_var(decl, scoped)
+        }
         _ => false,
     }
 }
