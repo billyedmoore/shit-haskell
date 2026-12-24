@@ -303,21 +303,57 @@ impl MemOp {
             }
             Self::AtomicSwapMutVar => {
                 let Some(r) = force_fast(m, 0) else { return 0 };
-                let old = m.heap_get(r, 1);
                 let v = m.args[1];
-                m.heap_write(r, 1, v);
+                let old = if super::smp::is_active() {
+                    // SAFETY: `r` is a live 8-byte aligned MutVar#; field 1 is its value slot.
+                    let old = unsafe {
+                        let slot = &*((heap::untag(r) as usize + 8) as *const std::sync::atomic::AtomicU64);
+                        slot.swap(v, std::sync::atomic::Ordering::AcqRel)
+                    };
+                    m.maybe_remember(r, v);
+                    old
+                } else {
+                    let old = m.heap_get(r, 1);
+                    m.heap_write(r, 1, v);
+                    old
+                };
                 state_pair_rooted(m, old)
             }
             Self::CasMutVar => {
                 let Some(r) = force_fast(m, 0) else { return 0 };
-                let old = m.heap_get(r, 1);
                 let expected = m.args[1];
-                let (flag, out) = if heap::untag(old) == heap::untag(expected) {
+                let (flag, out) = if super::smp::is_active() {
                     let new = m.args[2];
-                    m.heap_write(r, 1, new);
-                    (0i64, new)
+                    // SAFETY: `r` is a live 8-byte aligned MutVar#; field 1 is its value slot.
+                    let slot = unsafe { &*((heap::untag(r) as usize + 8) as *const std::sync::atomic::AtomicU64) };
+                    let mut cur = slot.load(std::sync::atomic::Ordering::Acquire);
+                    loop {
+                        if heap::untag(cur) == heap::untag(expected) {
+                            match slot.compare_exchange_weak(
+                                cur,
+                                new,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    m.maybe_remember(r, new);
+                                    break (0i64, new);
+                                }
+                                Err(actual) => cur = actual,
+                            }
+                        } else {
+                            break (1i64, cur);
+                        }
+                    }
                 } else {
-                    (1i64, old)
+                    let old = m.heap_get(r, 1);
+                    if heap::untag(old) == heap::untag(expected) {
+                        let new = m.args[2];
+                        m.heap_write(r, 1, new);
+                        (0i64, new)
+                    } else {
+                        (1i64, old)
+                    }
                 };
                 let slot = super::ARG_SLOTS - 1;
                 m.args[slot] = out;
@@ -1283,7 +1319,11 @@ pub fn run(m: &mut Machine, name: &str) -> Option<Word> {
         }
         "isByteArrayPinned#" | "isMutableByteArrayPinned#" => {
             let Some(b) = force_arg(m, 0) else { return Some(0) };
-            let pinned = m.heap.is_pinned(heap::untag(b));
+            let pinned = if super::smp::is_active() {
+                super::smp::is_pinned(heap::untag(b))
+            } else {
+                m.heap.is_pinned(heap::untag(b))
+            };
             int_value(m, pinned as i64)
         }
         "copyArray#" | "copyMutableArray#" => {

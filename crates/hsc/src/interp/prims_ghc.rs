@@ -642,16 +642,20 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         // answer is (# s, old, f old #).
         "atomicModifyMutVar2#" => match rt.force(&args[0]) {
             Ok(Value::Ref(r)) => (|| {
-                let old: Cell = r.borrow().clone();
                 let f = rt.force(&args[1])?;
-                let res = rt.apply(f, old.clone())?;
-                let new_contents = match &res {
-                    Value::Con(c) if c.args.len() == 2 => c.args[0].clone(),
-                    _ => return Err(RtError::Fail("internal: atomicModifyMutVar2# of a non-pair".into())),
-                };
-                *r.borrow_mut() = new_contents;
-                let res_cell = new_cell(Thunk::Done(res));
-                Ok(Value::Con(Rc::new(ConVal { name: "Builtin.(,,)", args: vec![unit_cell(), old, res_cell] })))
+                loop {
+                    let old: Cell = r.borrow().clone();
+                    let res = rt.apply(f.clone(), old.clone())?;
+                    let new_contents = match &res {
+                        Value::Con(c) if c.args.len() == 2 => c.args[0].clone(),
+                        _ => return Err(RtError::Fail("internal: atomicModifyMutVar2# of a non-pair".into())),
+                    };
+                    if Rc::ptr_eq(&*r.borrow(), &old) {
+                        *r.borrow_mut() = new_contents;
+                        let res_cell = new_cell(Thunk::Done(res));
+                        return Ok(Value::Con(Rc::new(ConVal { name: "Builtin.(,,)", args: vec![unit_cell(), old, res_cell] })));
+                    }
+                }
             })(),
             Ok(_) => Err(RtError::Fail("internal: atomicModifyMutVar2# of a non-variable".into())),
             Err(e) => Err(e),
@@ -659,11 +663,15 @@ fn call_state(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
         // atomicModifyMutVar_# mv f: the contents become `f old`; the answer is (# s, old, new #).
         "atomicModifyMutVar_#" => match rt.force(&args[0]) {
             Ok(Value::Ref(r)) => (|| {
-                let old: Cell = r.borrow().clone();
                 let f = rt.force(&args[1])?;
-                let new = new_cell(Thunk::Done(rt.apply(f, old.clone())?));
-                *r.borrow_mut() = new.clone();
-                Ok(Value::Con(Rc::new(ConVal { name: "Builtin.(,,)", args: vec![unit_cell(), old, new] })))
+                loop {
+                    let old: Cell = r.borrow().clone();
+                    let new = new_cell(Thunk::Done(rt.apply(f.clone(), old.clone())?));
+                    if Rc::ptr_eq(&*r.borrow(), &old) {
+                        *r.borrow_mut() = new.clone();
+                        return Ok(Value::Con(Rc::new(ConVal { name: "Builtin.(,,)", args: vec![unit_cell(), old, new] })));
+                    }
+                }
             })(),
             Ok(_) => Err(RtError::Fail("internal: atomicModifyMutVar_# of a non-variable".into())),
             Err(e) => Err(e),

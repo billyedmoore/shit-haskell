@@ -1,0 +1,1 @@
+-threaded -rtsopts -with-rtsopts=-N4

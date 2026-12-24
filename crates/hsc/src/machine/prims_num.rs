@@ -1168,18 +1168,32 @@ impl NumOp {
                     return 0;
                 }
                 let p = (heap::untag(m.args[0]).wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *mut u64;
-                // SAFETY: caller ensures valid memory at element offset `idx`.
-                let old = unsafe { p.read_unaligned() };
                 let vu = v as u64;
-                let new = match self {
-                    Self::FetchAddIntArray => old.wrapping_add(vu),
-                    Self::FetchSubIntArray => old.wrapping_sub(vu),
-                    Self::FetchAndIntArray => old & vu,
-                    Self::FetchNandIntArray => !(old & vu),
-                    Self::FetchOrIntArray => old | vu,
-                    _ => old ^ vu,
+                let old = if super::smp::is_active() && (p as usize) % 8 == 0 {
+                    // SAFETY: `p` is 8-byte aligned and valid per caller contract.
+                    let a = unsafe { &*(p as *const std::sync::atomic::AtomicU64) };
+                    match self {
+                        Self::FetchAddIntArray => a.fetch_add(vu, std::sync::atomic::Ordering::SeqCst),
+                        Self::FetchSubIntArray => a.fetch_sub(vu, std::sync::atomic::Ordering::SeqCst),
+                        Self::FetchAndIntArray => a.fetch_and(vu, std::sync::atomic::Ordering::SeqCst),
+                        Self::FetchNandIntArray => a.fetch_nand(vu, std::sync::atomic::Ordering::SeqCst),
+                        Self::FetchOrIntArray => a.fetch_or(vu, std::sync::atomic::Ordering::SeqCst),
+                        _ => a.fetch_xor(vu, std::sync::atomic::Ordering::SeqCst),
+                    }
+                } else {
+                    // SAFETY: caller ensures valid memory at element offset `idx`.
+                    let old = unsafe { p.read_unaligned() };
+                    let new = match self {
+                        Self::FetchAddIntArray => old.wrapping_add(vu),
+                        Self::FetchSubIntArray => old.wrapping_sub(vu),
+                        Self::FetchAndIntArray => old & vu,
+                        Self::FetchNandIntArray => !(old & vu),
+                        Self::FetchOrIntArray => old | vu,
+                        _ => old ^ vu,
+                    };
+                    unsafe { p.write_unaligned(new) };
+                    old
                 };
-                unsafe { p.write_unaligned(new) };
                 if m.hp + 40 > m.hplim {
                     m.reserve(5);
                 }
@@ -1193,18 +1207,32 @@ impl NumOp {
                     return 0;
                 }
                 let p = raw_addr_forced(m, m.args[0]) as *mut u64;
-                // SAFETY: caller ensures valid memory at `p`.
-                let old = unsafe { p.read_unaligned() };
                 let vu = v as u64;
-                let new = match self {
-                    Self::FetchAddWordAddr => old.wrapping_add(vu),
-                    Self::FetchSubWordAddr => old.wrapping_sub(vu),
-                    Self::FetchAndWordAddr => old & vu,
-                    Self::FetchNandWordAddr => !(old & vu),
-                    Self::FetchOrWordAddr => old | vu,
-                    _ => old ^ vu,
+                let old = if super::smp::is_active() && (p as usize) % 8 == 0 {
+                    // SAFETY: `p` is 8-byte aligned and valid per caller contract.
+                    let a = unsafe { &*(p as *const std::sync::atomic::AtomicU64) };
+                    match self {
+                        Self::FetchAddWordAddr => a.fetch_add(vu, std::sync::atomic::Ordering::SeqCst),
+                        Self::FetchSubWordAddr => a.fetch_sub(vu, std::sync::atomic::Ordering::SeqCst),
+                        Self::FetchAndWordAddr => a.fetch_and(vu, std::sync::atomic::Ordering::SeqCst),
+                        Self::FetchNandWordAddr => a.fetch_nand(vu, std::sync::atomic::Ordering::SeqCst),
+                        Self::FetchOrWordAddr => a.fetch_or(vu, std::sync::atomic::Ordering::SeqCst),
+                        _ => a.fetch_xor(vu, std::sync::atomic::Ordering::SeqCst),
+                    }
+                } else {
+                    // SAFETY: caller ensures valid memory at `p`.
+                    let old = unsafe { p.read_unaligned() };
+                    let new = match self {
+                        Self::FetchAddWordAddr => old.wrapping_add(vu),
+                        Self::FetchSubWordAddr => old.wrapping_sub(vu),
+                        Self::FetchAndWordAddr => old & vu,
+                        Self::FetchNandWordAddr => !(old & vu),
+                        Self::FetchOrWordAddr => old | vu,
+                        _ => old ^ vu,
+                    };
+                    unsafe { p.write_unaligned(new) };
+                    old
                 };
-                unsafe { p.write_unaligned(new) };
                 if m.hp + 40 > m.hplim {
                     m.reserve(5);
                 }
@@ -1217,8 +1245,12 @@ impl NumOp {
                     return 0;
                 }
                 let p = (heap::untag(m.args[0]).wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *const i64;
-                // SAFETY: caller ensures valid memory at element offset `idx`.
-                let old = unsafe { p.read_unaligned() };
+                let old = if super::smp::is_active() && (p as usize) % 8 == 0 {
+                    unsafe { (*(p as *const std::sync::atomic::AtomicI64)).load(std::sync::atomic::Ordering::SeqCst) }
+                } else {
+                    // SAFETY: caller ensures valid memory at element offset `idx`.
+                    unsafe { p.read_unaligned() }
+                };
                 if m.hp + 40 > m.hplim {
                     m.reserve(5);
                 }
@@ -1232,8 +1264,12 @@ impl NumOp {
                     return 0;
                 }
                 let p = (heap::untag(m.args[0]).wrapping_add(8).wrapping_add((idx.wrapping_mul(8)) as Word)) as *mut i64;
-                // SAFETY: caller ensures valid memory at element offset `idx`.
-                unsafe { p.write_unaligned(v) };
+                if super::smp::is_active() && (p as usize) % 8 == 0 {
+                    unsafe { (*(p as *const std::sync::atomic::AtomicI64)).store(v, std::sync::atomic::Ordering::SeqCst) };
+                } else {
+                    // SAFETY: caller ensures valid memory at element offset `idx`.
+                    unsafe { p.write_unaligned(v) };
+                }
                 super::prims_mem::unit(m)
             }
             Self::AtomicReadWordAddr => {
@@ -1241,7 +1277,11 @@ impl NumOp {
                     return 0;
                 }
                 let p = raw_addr_forced(m, m.args[0]) as *const i64;
-                let old = unsafe { p.read_unaligned() };
+                let old = if super::smp::is_active() && (p as usize) % 8 == 0 {
+                    unsafe { (*(p as *const std::sync::atomic::AtomicI64)).load(std::sync::atomic::Ordering::SeqCst) }
+                } else {
+                    unsafe { p.read_unaligned() }
+                };
                 if m.hp + 40 > m.hplim {
                     m.reserve(5);
                 }
@@ -1254,7 +1294,11 @@ impl NumOp {
                     return 0;
                 }
                 let p = raw_addr_forced(m, m.args[0]) as *mut i64;
-                unsafe { p.write_unaligned(v) };
+                if super::smp::is_active() && (p as usize) % 8 == 0 {
+                    unsafe { (*(p as *const std::sync::atomic::AtomicI64)).store(v, std::sync::atomic::Ordering::SeqCst) };
+                } else {
+                    unsafe { p.write_unaligned(v) };
+                }
                 super::prims_mem::unit(m)
             }
             Self::AtomicExchangeWordAddr => {
@@ -1263,8 +1307,13 @@ impl NumOp {
                     return 0;
                 }
                 let p = raw_addr_forced(m, m.args[0]) as *mut i64;
-                let old = unsafe { p.read_unaligned() };
-                unsafe { p.write_unaligned(v) };
+                let old = if super::smp::is_active() && (p as usize) % 8 == 0 {
+                    unsafe { (*(p as *const std::sync::atomic::AtomicI64)).swap(v, std::sync::atomic::Ordering::SeqCst) }
+                } else {
+                    let old = unsafe { p.read_unaligned() };
+                    unsafe { p.write_unaligned(v) };
+                    old
+                };
                 if m.hp + 40 > m.hplim {
                     m.reserve(5);
                 }
@@ -1291,35 +1340,90 @@ impl NumOp {
                     raw_addr_forced(m, m.args[0])
                 };
                 let (old, new) = (old as u64, new as u64);
-                let prev = unsafe {
-                    match width {
-                        1 => {
-                            let cur = *p;
-                            if cur == old as u8 {
-                                *p = new as u8;
+                let prev = if super::smp::is_active() && (p as usize) % width == 0 {
+                    unsafe {
+                        match width {
+                            1 => {
+                                let a = &*(p as *const std::sync::atomic::AtomicU8);
+                                let cur = match a.compare_exchange(
+                                    old as u8,
+                                    new as u8,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                ) {
+                                    Ok(v) | Err(v) => v,
+                                };
+                                if indexed { cur as i8 as i64 } else { cur as i64 }
                             }
-                            if indexed { cur as i8 as i64 } else { cur as i64 }
+                            2 => {
+                                let a = &*(p as *const std::sync::atomic::AtomicU16);
+                                let cur = match a.compare_exchange(
+                                    old as u16,
+                                    new as u16,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                ) {
+                                    Ok(v) | Err(v) => v,
+                                };
+                                if indexed { cur as i16 as i64 } else { cur as i64 }
+                            }
+                            4 => {
+                                let a = &*(p as *const std::sync::atomic::AtomicU32);
+                                let cur = match a.compare_exchange(
+                                    old as u32,
+                                    new as u32,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                ) {
+                                    Ok(v) | Err(v) => v,
+                                };
+                                if indexed { cur as i32 as i64 } else { cur as i64 }
+                            }
+                            _ => {
+                                let a = &*(p as *const std::sync::atomic::AtomicU64);
+                                let cur = match a.compare_exchange(
+                                    old,
+                                    new,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                ) {
+                                    Ok(v) | Err(v) => v,
+                                };
+                                cur as i64
+                            }
                         }
-                        2 => {
-                            let cur = (p as *const u16).read_unaligned();
-                            if cur == old as u16 {
-                                (p as *mut u16).write_unaligned(new as u16);
+                    }
+                } else {
+                    unsafe {
+                        match width {
+                            1 => {
+                                let cur = *p;
+                                if cur == old as u8 {
+                                    *p = new as u8;
+                                }
+                                if indexed { cur as i8 as i64 } else { cur as i64 }
                             }
-                            if indexed { cur as i16 as i64 } else { cur as i64 }
-                        }
-                        4 => {
-                            let cur = (p as *const u32).read_unaligned();
-                            if cur == old as u32 {
-                                (p as *mut u32).write_unaligned(new as u32);
+                            2 => {
+                                let cur = (p as *const u16).read_unaligned();
+                                if cur == old as u16 {
+                                    (p as *mut u16).write_unaligned(new as u16);
+                                }
+                                if indexed { cur as i16 as i64 } else { cur as i64 }
                             }
-                            if indexed { cur as i32 as i64 } else { cur as i64 }
-                        }
-                        _ => {
-                            let cur = (p as *const u64).read_unaligned();
-                            if cur == old {
-                                (p as *mut u64).write_unaligned(new);
+                            4 => {
+                                let cur = (p as *const u32).read_unaligned();
+                                if cur == old as u32 {
+                                    (p as *mut u32).write_unaligned(new as u32);
+                                }
+                                if indexed { cur as i32 as i64 } else { cur as i64 }
                             }
-                            cur as i64
+                            _ => {
+                                let cur = (p as *const u64).read_unaligned();
+                                if cur == old {
+                                    (p as *mut u64).write_unaligned(new);
+                                }
+                                cur as i64
+                            }
                         }
                     }
                 };
@@ -1339,13 +1443,40 @@ impl NumOp {
                 }
                 let (a, old, new) = (m.args[0], m.args[2], m.args[3]);
                 let idx = i as usize;
-                let cur = m.heap_get(a, 1 + idx);
-                let failed = heap::untag(cur) != heap::untag(old);
-                let v = if !failed {
-                    m.heap_write(a, 1 + idx, new);
-                    new
+                let (failed, v) = if super::smp::is_active() {
+                    // SAFETY: `a` is a live 8-byte aligned mutable array; `1 + idx` is in bounds.
+                    let slot = unsafe {
+                        &*((heap::untag(a) as usize + 8 * (1 + idx)) as *const std::sync::atomic::AtomicU64)
+                    };
+                    let mut cur = slot.load(std::sync::atomic::Ordering::Acquire);
+                    loop {
+                        if heap::untag(cur) == heap::untag(old) {
+                            match slot.compare_exchange_weak(
+                                cur,
+                                new,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    m.maybe_remember(a, new);
+                                    break (false, new);
+                                }
+                                Err(actual) => cur = actual,
+                            }
+                        } else {
+                            break (true, cur);
+                        }
+                    }
                 } else {
-                    cur
+                    let cur = m.heap_get(a, 1 + idx);
+                    let failed = heap::untag(cur) != heap::untag(old);
+                    let v = if !failed {
+                        m.heap_write(a, 1 + idx, new);
+                        new
+                    } else {
+                        cur
+                    };
+                    (failed, v)
                 };
                 let f = int_value(m, failed as i64);
                 super::prims::con3_id(m, super::prims::CON_TRIPLE, 0, f, v)
@@ -1354,50 +1485,132 @@ impl NumOp {
                 if force_fast(m, 0).is_none() {
                     return 0;
                 }
-                let r = m.args[0];
-                let old = m.heap_get(r, 1);
-                m.args[2] = old;
-                let f = m.args[1];
-                let Some(res) = m.apply_nested(f, &[old]) else {
-                    m.args[2] = 0;
-                    return 0;
-                };
-                m.args[3] = res;
-                if m.hp + 32 > m.hplim {
-                    m.reserve(4);
+                if super::smp::is_active() {
+                    loop {
+                        let r = m.args[0];
+                        let old = m.heap_get_acquire(r, 1);
+                        m.args[2] = old;
+                        let f = m.args[1];
+                        let Some(res) = m.apply_nested(f, &[old]) else {
+                            m.args[2] = 0;
+                            return 0;
+                        };
+                        m.args[3] = res;
+                        if m.hp + 32 > m.hplim {
+                            m.reserve(4);
+                        }
+                        let (r, old, res) = (m.args[0], m.args[2], m.args[3]);
+                        let new_contents = m.heap_get(res, 1);
+                        let slot = unsafe { &*((heap::untag(r) as usize + 8) as *const std::sync::atomic::AtomicU64) };
+                        if slot
+                            .compare_exchange(
+                                old,
+                                new_contents,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            m.maybe_remember(r, new_contents);
+                            m.args[2] = 0;
+                            m.args[3] = 0;
+                            return super::prims::con3_id(m, super::prims::CON_TRIPLE, 0, old, res);
+                        }
+                        m.args[2] = 0;
+                        m.args[3] = 0;
+                    }
                 }
-                let (r, old, res) = (m.args[0], m.args[2], m.args[3]);
-                m.args[2] = 0;
-                m.args[3] = 0;
-                let new_contents = m.heap_get(res, 1);
-                m.heap_write(r, 1, new_contents);
-                super::prims::con3_id(m, super::prims::CON_TRIPLE, 0, old, res)
+                loop {
+                    let r = m.args[0];
+                    let old = m.heap_get(r, 1);
+                    m.args[2] = old;
+                    let f = m.args[1];
+                    let Some(res) = m.apply_nested(f, &[old]) else {
+                        m.args[2] = 0;
+                        return 0;
+                    };
+                    m.args[3] = res;
+                    if m.hp + 32 > m.hplim {
+                        m.reserve(4);
+                    }
+                    let (r, old, res) = (m.args[0], m.args[2], m.args[3]);
+                    m.args[2] = 0;
+                    m.args[3] = 0;
+                    if m.heap_get(r, 1) == old {
+                        let new_contents = m.heap_get(res, 1);
+                        m.heap_write(r, 1, new_contents);
+                        break super::prims::con3_id(m, super::prims::CON_TRIPLE, 0, old, res);
+                    }
+                }
             }
             Self::AtomicModifyMutVar_ => {
                 if force_fast(m, 0).is_none() {
                     return 0;
                 }
-                let r = m.args[0];
-                let old = m.heap_get(r, 1);
-                m.args[2] = old;
-                let f = m.args[1];
-                let Some(new) = m.apply_nested(f, &[old]) else {
-                    m.args[2] = 0;
-                    return 0;
-                };
-                m.args[3] = new;
-                if m.hp + 32 > m.hplim {
-                    m.reserve(4);
+                if super::smp::is_active() {
+                    loop {
+                        let r = m.args[0];
+                        let old = m.heap_get_acquire(r, 1);
+                        m.args[2] = old;
+                        let f = m.args[1];
+                        let Some(new) = m.apply_nested(f, &[old]) else {
+                            m.args[2] = 0;
+                            return 0;
+                        };
+                        m.args[3] = new;
+                        if m.hp + 32 > m.hplim {
+                            m.reserve(4);
+                        }
+                        let (r, old, new) = (m.args[0], m.args[2], m.args[3]);
+                        let slot = unsafe { &*((heap::untag(r) as usize + 8) as *const std::sync::atomic::AtomicU64) };
+                        if slot
+                            .compare_exchange(
+                                old,
+                                new,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            )
+                            .is_ok()
+                        {
+                            m.maybe_remember(r, new);
+                            m.args[2] = 0;
+                            m.args[3] = 0;
+                            return super::prims::con3_id(m, super::prims::CON_TRIPLE, 0, old, new);
+                        }
+                        m.args[2] = 0;
+                        m.args[3] = 0;
+                    }
                 }
-                let (r, old, new) = (m.args[0], m.args[2], m.args[3]);
-                m.args[2] = 0;
-                m.args[3] = 0;
-                m.heap_write(r, 1, new);
-                super::prims::con3_id(m, super::prims::CON_TRIPLE, 0, old, new)
+                loop {
+                    let r = m.args[0];
+                    let old = m.heap_get(r, 1);
+                    m.args[2] = old;
+                    let f = m.args[1];
+                    let Some(new) = m.apply_nested(f, &[old]) else {
+                        m.args[2] = 0;
+                        return 0;
+                    };
+                    m.args[3] = new;
+                    if m.hp + 32 > m.hplim {
+                        m.reserve(4);
+                    }
+                    let (r, old, new) = (m.args[0], m.args[2], m.args[3]);
+                    m.args[2] = 0;
+                    m.args[3] = 0;
+                    if m.heap_get(r, 1) == old {
+                        m.heap_write(r, 1, new);
+                        break super::prims::con3_id(m, super::prims::CON_TRIPLE, 0, old, new);
+                    }
+                }
             }
             Self::IsByteArrayPinned => {
                 let Some(b) = force_fast(m, 0) else { return 0 };
-                int_value(m, m.heap.is_pinned(b) as i64)
+                let pinned = if super::smp::is_active() {
+                    super::smp::is_pinned(heap::untag(b))
+                } else {
+                    m.heap.is_pinned(b)
+                };
+                int_value(m, pinned as i64)
             }
             Self::SetAddrRange => {
                 let (Some(n), Some(c)) = (i_fast(m, 1), i_fast(m, 2)) else { return 0 };

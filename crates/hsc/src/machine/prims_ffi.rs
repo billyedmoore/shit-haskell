@@ -540,7 +540,13 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let v = force_arg(m, 0)?;
             let v = unbox(m, v)?;
             let idx = super::prims_misc::stable_ptr_index(m, v);
-            let action = if idx == 0 { 0 } else { m.stable.get(idx).copied().unwrap_or(0) };
+            let action = if idx == 0 {
+                0
+            } else if super::smp::is_active() {
+                super::smp::deref_stable_ptr(idx)
+            } else {
+                m.stable.get(idx).copied().unwrap_or(0)
+            };
             // SAFETY: fork has no arguments; the child continues on this thread alone.
             let pid = unsafe { fork() };
             if pid == 0 {
@@ -647,7 +653,14 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let fd = int_arg(m, 0)?;
             ret_int(m, crate::filelock::unlock_file(fd))
         }
-        "rtsSupportsBoundThreads" | "rts_isThreaded" => ret_int(m, 0),
+        "rtsSupportsBoundThreads" | "rts_isThreaded" => {
+            ret_int(m, i64::from(super::smp::is_threaded()))
+        }
+        "setNumCapabilities" => {
+            let n = int_arg(m, 0)?.max(1) as usize;
+            super::smp::set_num_capabilities(m, n);
+            ret_unit(m)
+        }
         "memcpy" | "memmove" => return run_fast(OwnOp::Memmove, m),
         "memset" => return run_fast(OwnOp::Memset, m),
         "memcmp" => return run_fast(OwnOp::Memcmp, m),
@@ -768,7 +781,9 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             let v = unbox(m, v)?;
             let i = super::prims_misc::stable_ptr_index(m, v);
             if i != 0 {
-                if let Some(s) = m.stable.get_mut(i) {
+                if super::smp::is_active() {
+                    super::smp::free_stable_ptr(i);
+                } else if let Some(s) = m.stable.get_mut(i) {
                     *s = 0;
                 }
             }
@@ -779,13 +794,17 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             // typechecker boxes again by the declared result type.
             let v = force_arg(m, 0)?;
             let given = unbox(m, v)?;
-            let named = m.named.get_or_insert_with(std::collections::HashMap::new);
-            let stored = named.get(name).copied().unwrap_or(0);
-            let result = if stored == 0 {
-                named.insert(name.to_string(), given);
-                given
+            let result = if super::smp::is_active() {
+                super::smp::get_or_set_named(name, given)
             } else {
-                stored
+                let named = m.named.get_or_insert_with(std::collections::HashMap::new);
+                let stored = named.get(name).copied().unwrap_or(0);
+                if stored == 0 {
+                    named.insert(name.to_string(), given);
+                    given
+                } else {
+                    stored
+                }
             };
             super::prims_mem::state_pair_rooted(m, result)
         }
