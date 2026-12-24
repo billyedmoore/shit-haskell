@@ -152,6 +152,20 @@ pub struct InstInfo {
     /// `HasPosition i s => HasAny i s` and `HasField f s => HasAny f s`, `i :: Nat`,
     /// `f :: Symbol`). `None` for a variable of unknown or polymorphic kind.
     pub var_kinds: Vec<Option<String>>,
+    /// Whether this instance was compiled in a Safe (or SafeInferred) module: under Safe Haskell
+    /// (`[GHC-36705]`), such an instance may only overlap instances from the same module unless
+    /// the overlapped instance is marked overlappable.
+    pub is_safe_compiled: bool,
+    /// Whether this instance explicitly allows being overlapped (`OVERLAPPABLE`, `OVERLAPS`,
+    /// `INCOHERENT`, or `-XOverlappingInstances`/`-XIncoherentInstances`).
+    pub is_overlappable: bool,
+}
+
+impl InstInfo {
+    /// The module that defined this instance (extracted from its dictionary name).
+    pub fn defining_module(&self) -> Option<&str> {
+        module_of_dict(&self.dict)
+    }
 }
 
 /// Instances in registration order, indexed by class. Keeping the index here ensures that
@@ -350,6 +364,15 @@ impl Instances {
         self.entries[index].ctx = ctx;
     }
 
+    /// Marks all instances owned by `module` as compiled in a Safe (or SafeInferred) module.
+    pub fn mark_module_safe(&mut self, module: &str) {
+        if let Some(indices) = self.by_module.get(module) {
+            for &i in indices {
+                self.entries[i].is_safe_compiled = true;
+            }
+        }
+    }
+
     pub fn position(&self, class: &str, matches: impl Fn(&InstInfo) -> bool) -> Option<usize> {
         self.by_class.get(class)?.all.iter().copied().find(|&i| matches(&self.entries[i]))
     }
@@ -384,6 +407,8 @@ mod tests {
             dict: dict.into(),
             kinds: Vec::new(),
             var_kinds: Vec::new(),
+            is_safe_compiled: false,
+            is_overlappable: false,
         }
     }
 
@@ -396,6 +421,8 @@ mod tests {
             dict: dict.into(),
             kinds: Vec::new(),
             var_kinds: Vec::new(),
+            is_safe_compiled: false,
+            is_overlappable: false,
         }
     }
 

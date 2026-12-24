@@ -87,6 +87,27 @@ pub struct PatSynDef {
     pub arg_types: Vec<Option<crate::syntax::ast::Type>>,
 }
 
+/// Safe Haskell classification of a compiled module, stored in its interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Trust {
+    /// Explicitly compiled with `-XSafe` and verified safe.
+    Safe,
+    /// Explicitly compiled with `-XTrustworthy`.
+    Trustworthy,
+    /// Compiled without an explicit Safe Haskell flag and inferred safe.
+    #[default]
+    SafeInferred,
+    /// Explicitly compiled with `-XUnsafe`, inferred unsafe, or inherently unsafe (`GHC.Prim`).
+    Unsafe,
+}
+
+impl Trust {
+    /// Whether a `-XSafe` module may import a module with this safety classification.
+    pub fn is_safe_to_import(self) -> bool {
+        !matches!(self, Trust::Unsafe)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Iface {
     pub module: String,
@@ -96,4 +117,6 @@ pub struct Iface {
     /// The module's record fields declared under NoFieldSelectors: not selector functions in
     /// any module that imports them, so they never clash with a value of the same name.
     pub no_selectors: Vec<GName>,
+    /// Safe Haskell classification of this module.
+    pub trust: Trust,
 }

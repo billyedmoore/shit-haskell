@@ -86,6 +86,11 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
             _ => {}
         }
     }
+    let mut safe_warnings: Vec<(Loc, String, Warning)> = exts
+        .disable_unsafe_for_safe()
+        .into_iter()
+        .map(|(loc, msg)| (loc, msg, Warning::SafeHaskell))
+        .collect();
     match exts.warnings.level(Warning::DeprecatedFlags) {
         Some(true) if !exts.deprecated_flags.is_empty() => {
             return Err(SyntaxError::DeprecatedFlags { flags: exts.deprecated_flags, parse_error: None });
@@ -151,19 +156,44 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
         .map_err(|e| at(e.line, e.col, e.msg))?;
     exts.syntax_warnings = syntax_warnings;
     // Rewrite rules: each pragma's body is lexed on its own, at the pragma's lines.
+    module.has_rules = !rule_pragmas.is_empty();
     for p in rule_pragmas {
-        let Ok(lexed) = lexer::lex_for_module(&p.body, &exts) else { continue };
-        let tokens: Vec<token::Token> = lexed
-            .tokens
-            .into_iter()
-            .map(|mut t| {
-                t.line += p.line - 1;
-                t.end_line += p.line - 1;
-                t
-            })
-            .collect();
-        module.rules.extend(parser::parse_rules(tokens, &exts));
+        let parsed_rules = match lexer::lex_for_module(&p.body, &exts) {
+            Ok(lexed) => {
+                let tokens: Vec<token::Token> = lexed
+                    .tokens
+                    .into_iter()
+                    .map(|mut t| {
+                        t.line += p.line - 1;
+                        t.end_line += p.line - 1;
+                        t
+                    })
+                    .collect();
+                parser::parse_rules(tokens, &exts)
+            }
+            Err(_) => Vec::new(),
+        };
+        if exts.safe_mode == extensions::SafeMode::Safe {
+            if parsed_rules.is_empty() {
+                safe_warnings.push((
+                    Loc { line: p.line, col: p.col },
+                    "Rule ignored\nDefining user rules is disabled under Safe Haskell".into(),
+                    Warning::SafeHaskell,
+                ));
+            } else {
+                for r in parsed_rules {
+                    safe_warnings.push((
+                        r.loc,
+                        format!("Rule \"{}\" ignored\nDefining user rules is disabled under Safe Haskell", r.name),
+                        Warning::SafeHaskell,
+                    ));
+                }
+            }
+        } else {
+            module.rules.extend(parsed_rules);
+        }
     }
+    exts.syntax_warnings.extend(safe_warnings);
     let parse_inline_pragma = |p: &lexer::Pragma| -> Option<ast::InlinePragma> {
         let lexed = lexer::lex_for_module(&p.body, &exts).ok()?;
         let tokens: Vec<token::Token> = lexed.tokens.into_iter().map(|mut t| {

@@ -138,6 +138,8 @@ pub enum Tok {
     QuoteClose(bool),
     /// The body of a MINIMAL pragma and the position of its first token.
     Minimal(String, super::ast::Loc),
+    /// An instance overlap pragma (`OVERLAPPABLE`, `OVERLAPPING`, `OVERLAPS`, `INCOHERENT`).
+    Overlap(String),
     Eof,
 }
 
@@ -161,6 +163,7 @@ impl Tok {
             Tok::QuoteOpen(k) => format!("[{k}|"),
             Tok::QuoteClose(typed) => if *typed { "||]" } else { "|]" }.to_string(),
             Tok::Minimal(..) => "MINIMAL pragma".to_string(),
+            Tok::Overlap(mode) => format!("{mode} pragma"),
             Tok::Eof => "end of input".to_string(),
         }
     }

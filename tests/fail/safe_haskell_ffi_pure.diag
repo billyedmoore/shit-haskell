@@ -1,0 +1,2 @@
+Unacceptable result type in foreign declaration
+Safe Haskell is on, all FFI imports must be in the IO monad.

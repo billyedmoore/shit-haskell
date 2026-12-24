@@ -718,6 +718,7 @@ impl Driver {
                 m.imports.insert(0, crate::syntax::ast::Import {
                     module: "Prelude".into(),
                     package: None,
+                    safe: false,
                     qualified: false,
                     alias: None,
                     hiding: false,
@@ -1218,8 +1219,9 @@ impl Driver {
             }
         }
         self.loading.pop();
-        let has_splices = (exts.is_on("TemplateHaskell") || exts.is_on("QuasiQuotes"))
-            && (parsed.decls.iter().any(|d| matches!(d, Decl::Splice(..))) || crate::th::has_splices(&parsed));
+        let allow_th = exts.is_on("TemplateHaskell");
+        let has_splices = (allow_th && parsed.decls.iter().any(|d| matches!(d, Decl::Splice(..))))
+            || ((allow_th || exts.is_on("QuasiQuotes")) && crate::th::has_splices(&parsed, allow_th));
         // A module from an interface is shown by the name its package's build gave it (in call
         // stacks and messages, as GHC shows it). Template Haskell's `location` also reads the file
         // it names, so its splices see that name only when the file is there, and otherwise the
@@ -1253,6 +1255,7 @@ impl Driver {
                 }
             }
         }
+        self.check_import_safety(&parsed, &exts, &shown, Some(&src))?;
         self.expand_splices(&mut parsed, &exts, &splice_path, replay)?;
         // What the module adds is saved when it can be loaded back on its own: no splices
         // (their results depend on more than the source).
@@ -1334,6 +1337,14 @@ impl Driver {
         let (warnings, mut new_binds) = self.compile_module_binds(parsed, exts, &shown, Some(&src), None)?;
         if completing_boot {
             if let (Some(boot), Some(full)) = (&boot_iface, self.ifaces.get(module)) {
+                if matches!(boot.trust, crate::rename::iface::Trust::Safe | crate::rename::iface::Trust::Trustworthy)
+                    && !full.trust.is_safe_to_import()
+                {
+                    return Err(crate::diagnostic::error(&shown, Some(&src), module_loc, &format!(
+                        "Module ‘{}’ has incompatible Safe Haskell mode with its hs-boot file",
+                        self.real_name(module)
+                    )));
+                }
                 let exports: HashSet<_> = full.exports.iter()
                     .flat_map(|e| std::iter::once(e).chain(&e.subs))
                     .map(|e| (&e.global, e.kind.is_value()))
@@ -1512,6 +1523,49 @@ impl Driver {
         true
     }
 
+    /// Validates Safe Haskell import trust before splice expansion so that a `-XSafe` (or
+    /// `import safe`) module cannot execute compile-time `IO` from an `Unsafe` quoter before
+    /// the renamer rejects the unsafe import.
+    fn check_import_safety(
+        &self,
+        m: &Module,
+        exts: &Extensions,
+        path: &Path,
+        source: Option<&str>,
+    ) -> Result<(), String> {
+        let safe_mode = exts.safe_mode;
+        if safe_mode != crate::syntax::extensions::SafeMode::Safe
+            && !m.imports.iter().any(|imp| imp.safe)
+        {
+            return Ok(());
+        }
+        let check_one = |module: &str, loc: crate::syntax::ast::Loc| -> Result<(), String> {
+            let Some(iface) = self.ifaces.get(module) else { return Ok(()) };
+            if !iface.trust.is_safe_to_import() {
+                let shown = self.real_name(module);
+                let msg = format!(
+                    "{shown}: Can't be safely imported!\nThe module itself isn't safe."
+                );
+                return Err(crate::diagnostic::error(path, source, loc, &msg));
+            }
+            Ok(())
+        };
+        let has_explicit_prelude = m.imports.iter().any(|imp| self.real_name(&imp.module) == "Prelude");
+        if safe_mode == crate::syntax::extensions::SafeMode::Safe
+            && exts.is_on("ImplicitPrelude")
+            && self.real_name(&m.name) != "Prelude"
+            && !has_explicit_prelude
+        {
+            check_one("Prelude", m.loc)?;
+        }
+        for imp in &m.imports {
+            if safe_mode == crate::syntax::extensions::SafeMode::Safe || imp.safe {
+                check_one(&imp.module, imp.loc)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs the Template Haskell splices and quasi-quotations of a module, whose imports are
     /// loaded, and puts what they produce in their place (see `crate::th`). When `replay` is
     /// provided (from an `.hi` interface), replays those pre-recorded splice outputs instead of
@@ -1549,6 +1603,9 @@ impl Driver {
         recorded: &mut Option<Vec<(char, String)>>,
         mut replay: Option<&mut VecDeque<(char, String)>>,
     ) -> Result<usize, String> {
+        if !exts.is_on("TemplateHaskell") {
+            return Ok(0);
+        }
         let mut groups_end = 0;
         while let Some(i) = m.decls.iter().position(|d| matches!(d, Decl::Splice(..))) {
             // The declarations before the splice(s) may have expression splices of their own
@@ -1656,7 +1713,9 @@ impl Driver {
         let saved_kinds = self.checker.kinds.clone();
         let saved_families = self.checker.metas.families.clone();
         let run = (|| -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
-            self.compile_module(smod, exts.clone(), path, None, None)?;
+            let mut sex = exts.clone();
+            sex.safe_mode = crate::syntax::extensions::SafeMode::None;
+            self.compile_module(smod, sex, path, None, None)?;
             let pre = self.reify_values(&m.name, exts, path, first)?;
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
             match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[]), &m.name, locs.clone(), pre) {
@@ -1781,6 +1840,7 @@ impl Driver {
         let refs: Vec<(String, &crate::tc::types::Scheme)> = values.iter().map(|(n, s)| (n.clone(), s)).collect();
         let vm = crate::th::reify_values_module(&refs, module, &name, loc);
         let mut exts = exts.clone();
+        exts.safe_mode = crate::syntax::extensions::SafeMode::None;
         exts.apply("NoImplicitPrelude")?;
         self.compile_module(vm, exts, path, None, None)?;
         self.remove_iface(&name);
@@ -2132,13 +2192,14 @@ impl Driver {
         mut recorded: Option<&mut Option<Vec<(char, String)>>>,
         replay: Option<&mut VecDeque<(char, String)>>,
     ) -> Result<(), String> {
-        if !(exts.is_on("TemplateHaskell") || exts.is_on("QuasiQuotes")) || !crate::th::has_splices(m) {
+        let allow_th = exts.is_on("TemplateHaskell");
+        if !(allow_th || exts.is_on("QuasiQuotes")) || !crate::th::has_splices(m, allow_th) {
             return Ok(());
         }
         let groups_end = groups_end.min(m.decls.len());
         // The splices of the declarations after the last group; those before it have run.
         let mut later = Module { decls: m.decls.split_off(groups_end), ..m.clone() };
-        let splices = crate::th::take_splices(&mut later);
+        let splices = crate::th::take_splices(&mut later, allow_th);
         let earlier = m.decls.clone();
         m.decls.extend(later.decls);
         if splices.is_empty() {
@@ -2197,7 +2258,7 @@ impl Driver {
         smod.decls.splice(0..0, earlier);
         // Splices and quasi-quotations inside a splice's body run first, as in GHC (path's
         // `$(TH.lift ([OsPath.pstr|.|] <> ..))`).
-        if crate::th::has_splices(&smod) {
+        if crate::th::has_splices(&smod, allow_th) {
             self.expand_expr_splices(&mut smod, exts, path, 0, None, None)?;
         }
         let user_module = self.checker.user_module;
@@ -2207,7 +2268,9 @@ impl Driver {
         let saved_kinds = self.checker.kinds.clone();
         let saved_families = self.checker.metas.families.clone();
         let results = (|| -> Result<(Vec<crate::th::SpliceResult>, Vec<Decl>, Option<Vec<String>>), String> {
-            self.compile_module(smod, exts.clone(), path, None, None)?;
+            let mut sex = exts.clone();
+            sex.safe_mode = crate::syntax::extensions::SafeMode::None;
+            self.compile_module(smod, sex, path, None, None)?;
             let pre = if own { self.reify_values(&m.name, exts, path, first)? } else { None };
             if timing {
                 eprintln!("splices compiled: {:?}", t0.elapsed());
@@ -2306,6 +2369,9 @@ impl Driver {
         self.checker.poly_kinds = exts.is_on("PolyKinds");
         self.checker.warning_options = exts.warnings.clone();
         self.checker.suppress_pat_warnings = source.is_none();
+        self.checker.safe_mode = exts.safe_mode;
+        self.checker.overlapping_instances =
+            exts.is_on("OverlappingInstances") || exts.is_on("IncoherentInstances");
         // The renamer also adds the implicit Prelude import. Keep only the
         // broad imports that appear in the source for the import-list warning.
         let broad_imports: Vec<_> = if source.is_some()
@@ -2319,7 +2385,7 @@ impl Driver {
             Vec::new()
         };
         let t = std::time::Instant::now();
-        let (renamed, iface, rename_warnings) = crate::rename::rename_module_with_index(m, &self.ifaces, &self.rename_index, &exts, boot)
+        let (renamed, mut iface, rename_warnings) = crate::rename::rename_module_with_index(m, &self.ifaces, &self.rename_index, &exts, boot)
             .map_err(|errors| errors.0.iter().map(|e| located(e.loc, &e.msg)).collect::<Vec<_>>().join("\n\n"))?;
         timing::add("rename", t);
         let t = std::time::Instant::now();
@@ -2355,6 +2421,12 @@ impl Driver {
             .check_module_with_main(&renamed, entry.as_ref().map(|(key, name, loc)| (key.as_str(), *name, *loc)))
             .map_err(|errors| errors.0.iter().map(|e| located(e.loc, &e.msg)).collect::<Vec<_>>().join("\n\n"))?;
         timing::add("typecheck", t);
+        if exts.safe_mode == crate::syntax::extensions::SafeMode::None && self.checker.inferred_unsafe {
+            iface.trust = crate::rename::iface::Trust::Unsafe;
+        }
+        if iface.trust == crate::rename::iface::Trust::SafeInferred {
+            self.checker.env.instances.mark_module_safe(&name);
+        }
         if source.is_some() {
             let module_warnings = self.module_warnings(&renamed, &broad_imports, &rename_warnings, &exts, path, source)?;
             for warning in &module_warnings {
@@ -2550,6 +2622,7 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     }
     let name = parsed.name.clone();
     let mut parsed = parsed;
+    d.check_import_safety(&parsed, &exts, main_file, Some(&src))?;
     d.expand_splices(&mut parsed, &exts, main_file, None)?;
     let entry = (name == d.entry_module).then(|| d.entry_name.clone());
     d.compile_module(parsed, exts, main_file, Some(&src), entry.as_deref())?;
@@ -3194,6 +3267,8 @@ mod cache_tests {
             dict: "A.$fOrphan".into(),
             kinds: Vec::new(),
             var_kinds: Vec::new(),
+            is_safe_compiled: false,
+            is_overlappable: false,
         });
         assert_ne!(d.boot_key("A"), before);
         let entry = crate::cache::EntryMeta {

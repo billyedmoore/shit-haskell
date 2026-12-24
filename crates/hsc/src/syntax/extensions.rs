@@ -109,10 +109,47 @@ pub const KNOWN: &[&str] = &[
     "Trustworthy", "Unsafe", "ExtendedLiterals",
 ];
 
+/// Explicit Safe Haskell mode requested by flags or language pragmas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SafeMode {
+    #[default]
+    None,
+    Safe,
+    Trustworthy,
+    Unsafe,
+}
+
+impl SafeMode {
+    pub fn is_enabled(self) -> bool {
+        self != SafeMode::None
+    }
+}
+
+impl std::fmt::Display for SafeMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SafeMode::None => write!(f, "None"),
+            SafeMode::Safe => write!(f, "Safe"),
+            SafeMode::Trustworthy => write!(f, "Trustworthy"),
+            SafeMode::Unsafe => write!(f, "Unsafe"),
+        }
+    }
+}
+
+/// Extensions that are disallowed in `-XSafe` (ignored with a warning) and cause
+/// Safe Inference to mark a module unsafe (matching GHC 9.12.2).
+pub const UNSAFE_EXTENSIONS: &[&str] = &[
+    "GeneralizedNewtypeDeriving",
+    "DerivingVia",
+    "TemplateHaskell",
+];
+
 #[derive(Clone, Debug)]
 pub struct Extensions {
     on: BTreeSet<String>,
     overrides: BTreeMap<String, bool>,
+    pub safe_mode: SafeMode,
+    pub(crate) unsafe_ext_locs: BTreeMap<String, crate::syntax::ast::Loc>,
     pub(crate) warnings: crate::diagnostic::WarningOptions,
     pub(crate) tabs: Option<(crate::syntax::ast::Loc, usize)>,
     pub(crate) unknown_pragmas: Vec<(crate::syntax::ast::Loc, String)>,
@@ -131,6 +168,8 @@ impl Extensions {
         Extensions {
             on: GHC2021.iter().map(|s| s.to_string()).collect(),
             overrides: BTreeMap::new(),
+            safe_mode: SafeMode::None,
+            unsafe_ext_locs: BTreeMap::new(),
             warnings: Default::default(),
             tabs: None,
             unknown_pragmas: Vec::new(),
@@ -141,6 +180,29 @@ impl Extensions {
 
     pub fn is_on(&self, name: &str) -> bool {
         self.on.contains(name)
+    }
+
+    /// Whether any extension disallowed in Safe Haskell is currently enabled.
+    pub fn has_unsafe_extensions(&self) -> bool {
+        UNSAFE_EXTENSIONS.iter().any(|ext| self.is_on(ext))
+    }
+
+    /// Under `-XSafe`, disables any enabled unsafe extensions (keeping any safe extensions
+    /// they already implied, such as `TemplateHaskellQuotes` or `DerivingStrategies`) and
+    /// returns the corresponding warnings.
+    pub(crate) fn disable_unsafe_for_safe(&mut self) -> Vec<(crate::syntax::ast::Loc, String)> {
+        if self.safe_mode != SafeMode::Safe {
+            return Vec::new();
+        }
+        let mut warnings = Vec::new();
+        for &ext in UNSAFE_EXTENSIONS {
+            if self.on.remove(ext) {
+                self.overrides.insert(ext.to_string(), false);
+                let loc = self.unsafe_ext_locs.get(ext).copied().unwrap_or_default();
+                warnings.push((loc, format!("-X{ext} is not allowed in Safe Haskell; ignoring -X{ext}")));
+            }
+        }
+        warnings
     }
 
     /// The extensions on, by name.
@@ -175,6 +237,24 @@ impl Extensions {
                 }
             }
             self.on = defaults;
+            return Ok(());
+        }
+        // Safe Haskell modes cannot be negated (`NoSafe`, `NoTrustworthy`, `NoUnsafe` are unsupported)
+        // and different modes are mutually exclusive.
+        if matches!(item, "NoSafe" | "NoTrustworthy" | "NoUnsafe") {
+            return Err(format!("Unsupported extension: {item}"));
+        }
+        if let Some(mode) = match item {
+            "Safe" => Some(SafeMode::Safe),
+            "Trustworthy" => Some(SafeMode::Trustworthy),
+            "Unsafe" => Some(SafeMode::Unsafe),
+            _ => None,
+        } {
+            if self.safe_mode != SafeMode::None && self.safe_mode != mode {
+                return Err(format!("Incompatible Safe Haskell flags! ({}, {mode})", self.safe_mode));
+            }
+            self.safe_mode = mode;
+            self.set_extension(item, true);
             return Ok(());
         }
         // Old names of extensions.
@@ -214,6 +294,18 @@ impl Extensions {
 
     pub(super) fn apply_source_flag(&mut self, item: &str, loc: crate::syntax::ast::Loc) -> Result<(), String> {
         self.apply(item)?;
+        let item = item.trim();
+        let canonical = match item.strip_prefix("No").unwrap_or(item) {
+            "GeneralisedNewtypeDeriving" => "GeneralizedNewtypeDeriving",
+            other => other,
+        };
+        if UNSAFE_EXTENSIONS.contains(&canonical) {
+            if item.starts_with("No") {
+                self.unsafe_ext_locs.remove(canonical);
+            } else {
+                self.unsafe_ext_locs.insert(canonical.to_string(), loc);
+            }
+        }
         if let Some(message) = deprecated_extension(item) {
             self.deprecated_flags.push((loc, message));
         }
@@ -287,3 +379,79 @@ fn implied_by(name: &str) -> &'static [&'static str] {
 pub fn supported_languages() -> Vec<String> {
     include_str!("languages.txt").lines().map(String::from).collect()
 }
+
+#[cfg(test)]
+mod safe_haskell_tests {
+    use super::*;
+
+    #[test]
+    fn safe_mode_conflicts_and_negations_are_rejected() {
+        let mut exts = Extensions::default();
+        assert_eq!(exts.safe_mode, SafeMode::None);
+        exts.apply("Safe").unwrap();
+        assert_eq!(exts.safe_mode, SafeMode::Safe);
+        // Repeating the same Safe Haskell mode is allowed.
+        exts.apply("Safe").unwrap();
+        // Conflicting modes are rejected.
+        let err = exts.apply("Unsafe").unwrap_err();
+        assert!(err.contains("Incompatible Safe Haskell flags!"), "got: {err}");
+        let err = exts.apply("Trustworthy").unwrap_err();
+        assert!(err.contains("Incompatible Safe Haskell flags!"), "got: {err}");
+
+        let mut tw = Extensions::default();
+        tw.apply("Trustworthy").unwrap();
+        let err = tw.apply("Unsafe").unwrap_err();
+        assert!(err.contains("Incompatible Safe Haskell flags!"), "got: {err}");
+
+        for neg in ["NoSafe", "NoTrustworthy", "NoUnsafe"] {
+            let mut e = Extensions::default();
+            let err = e.apply(neg).unwrap_err();
+            assert!(err.contains("Unsupported extension"), "expected unsupported for {neg}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn safe_mode_disables_only_ghc_unsafe_extensions() {
+        let mut exts = Extensions::default();
+        exts.apply("TemplateHaskell").unwrap();
+        exts.apply("DerivingVia").unwrap();
+        exts.apply("OverlappingInstances").unwrap();
+        exts.apply("QuasiQuotes").unwrap();
+        exts.apply("Safe").unwrap();
+        assert!(exts.has_unsafe_extensions());
+
+        let warnings = exts.disable_unsafe_for_safe();
+        assert!(!exts.has_unsafe_extensions());
+        assert!(!exts.is_on("GeneralizedNewtypeDeriving"));
+        assert!(!exts.is_on("DerivingVia"));
+        assert!(!exts.is_on("TemplateHaskell"));
+        // Implied safe extensions stay enabled, as in GHC 9.12.2.
+        assert!(exts.is_on("TemplateHaskellQuotes"));
+        assert!(exts.is_on("DerivingStrategies"));
+        // Safe-compatible extensions stay enabled.
+        assert!(exts.is_on("OverlappingInstances"));
+        assert!(exts.is_on("QuasiQuotes"));
+        assert_eq!(warnings.len(), 3);
+        // Overrides stay in sync if an edition is applied afterwards.
+        exts.apply("GHC2021").unwrap();
+        assert!(!exts.is_on("GeneralizedNewtypeDeriving"));
+        assert!(!exts.is_on("DerivingVia"));
+        assert!(!exts.is_on("TemplateHaskell"));
+    }
+
+    #[test]
+    fn safe_inference_extension_check_respects_editions() {
+        // Default GHC2021 enables GeneralizedNewtypeDeriving.
+        let ghc2021 = Extensions::default();
+        assert!(ghc2021.has_unsafe_extensions());
+
+        let mut h2010 = Extensions::default();
+        h2010.apply("Haskell2010").unwrap();
+        assert!(!h2010.has_unsafe_extensions());
+
+        let mut no_gnd = Extensions::default();
+        no_gnd.apply("NoGeneralizedNewtypeDeriving").unwrap();
+        assert!(!no_gnd.has_unsafe_extensions());
+    }
+}
+

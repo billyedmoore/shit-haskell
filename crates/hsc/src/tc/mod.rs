@@ -209,6 +209,13 @@ pub struct Checker {
     /// (e.g. `r@(RA{})` or `case r of RA{} -> ...`), used to suppress false
     /// `-Wincomplete-record-updates` warnings.
     pub(crate) known_cons: Vec<(String, String)>,
+    /// Explicit Safe Haskell mode for the module being checked.
+    pub safe_mode: crate::syntax::extensions::SafeMode,
+    /// Set by the typechecker when a module with no explicit Safe Haskell mode uses an unsafe
+    /// construct (such as a non-IO foreign import or unsafe overlapping instance).
+    pub inferred_unsafe: bool,
+    /// Whether `-XOverlappingInstances` or `-XIncoherentInstances` is enabled for this module.
+    pub overlapping_instances: bool,
 }
 
 /// The module name of built-in syntax.
@@ -298,6 +305,9 @@ impl Checker {
             warning_options: crate::diagnostic::WarningOptions::default(),
             suppress_pat_warnings: false,
             known_cons: Vec::new(),
+            safe_mode: crate::syntax::extensions::SafeMode::None,
+            inferred_unsafe: false,
+            overlapping_instances: false,
         };
         c.install_builtins();
         c

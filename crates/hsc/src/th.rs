@@ -66,23 +66,25 @@ fn app(f: Expr, a: Expr) -> Expr {
 
 /// Takes the expression and pattern splices out of a module (those not inside a quotation, which
 /// belong to the quotation), leaving placeholders; quasi-quotations are splices of their quoter.
-pub fn take_splices(m: &mut Module) -> Vec<Splice> {
+/// When `allow_th` is false (e.g. `QuasiQuotes` is on under `-XSafe` with `TemplateHaskell`
+/// disabled), only quasi-quotations are taken and raw TH splices are left for the renamer to reject.
+pub fn take_splices(m: &mut Module, allow_th: bool) -> Vec<Splice> {
     let mut out = Vec::new();
     let mut locals = Vec::new();
     walk_decls(&mut m.decls, &mut locals, &mut |node, ls| match node {
-        WalkNode::Expr(e) => take_one_expr(e, ls, &mut out),
-        WalkNode::Pat(p) => take_one_pat(p, ls, &mut out),
+        WalkNode::Expr(e) => take_one_expr(e, ls, &mut out, allow_th),
+        WalkNode::Pat(p) => take_one_pat(p, ls, &mut out, allow_th),
     });
     out
 }
 
-fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>) -> bool {
+fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>, allow_th: bool) -> bool {
     match e {
         // A quotation's splices are part of it.
         Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..) => true,
         // A typed splice already taken (below).
         Expr::App(f, code) if matches!(code.as_ref(), Expr::Splice(true, ..)) && is_typed_splice_marker(f) => true,
-        Expr::Splice(typed, body, loc) => {
+        Expr::Splice(typed, body, loc) if allow_th => {
             let loc = *loc;
             let inner = std::mem::replace(body.as_mut(), Expr::Wild(loc));
             let typed = *typed;
@@ -140,8 +142,20 @@ fn localise_name_quotes(mut body: Expr, site: &[String]) -> Expr {
     body
 }
 
-fn take_one_pat(p: &mut Pat, locals: &[String], out: &mut Vec<Splice>) -> bool {
+fn is_pat_quasiquote(e: &Expr) -> bool {
+    let Expr::App(f, _) = e else { return false };
+    let Expr::App(g, _) = f.as_ref() else { return false };
+    matches!(
+        g.as_ref(),
+        Expr::Var(QName { qual: Some(q), name }, _) if q == "%G:GHC.Internal.TH.Quote" && name == "quotePat"
+    )
+}
+
+fn take_one_pat(p: &mut Pat, locals: &[String], out: &mut Vec<Splice>, allow_th: bool) -> bool {
     if let Pat::Splice(body, loc) = p {
+        if !allow_th && !is_pat_quasiquote(body) {
+            return false;
+        }
         let loc = *loc;
         let inner = localise_name_quotes(std::mem::replace(body.as_mut(), Expr::Wild(loc)), locals);
         out.push(Splice { kind: SpliceKind::Pat, body: inner, loc, locals: locals.to_vec() });
@@ -453,7 +467,7 @@ fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice],
         PRINT_TOP_DECLS,
         Expr::Sig(Box::new(th_var("GHC.Internal.TH.Syntax", "hscPrintTopDecls", module_loc)), io_unit, module_loc),
     ));
-    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports, decls, kind_annotations: Vec::new(), loc: module_loc, rules: Vec::new(), inlines: Vec::new() }
+    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports, decls, kind_annotations: Vec::new(), loc: module_loc, rules: Vec::new(), has_rules: false, inlines: Vec::new() }
 }
 
 // ----- walking the expressions and patterns of a module ----------------------------------
@@ -744,15 +758,15 @@ fn walk_expr(e: &mut Expr, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<
 }
 
 /// Whether a module has expression/pattern splices or quasi-quotations to run.
-pub fn has_splices(m: &Module) -> bool {
+pub fn has_splices(m: &Module, allow_th: bool) -> bool {
     let mut m = m.clone();
     let mut found = false;
     let mut locals = Vec::new();
     walk_decls(&mut m.decls, &mut locals, &mut |node, ls| {
         let mut sink = Vec::new();
         let hit = match node {
-            WalkNode::Expr(e) => take_one_expr(e, ls, &mut sink),
-            WalkNode::Pat(p) => take_one_pat(p, ls, &mut sink),
+            WalkNode::Expr(e) => take_one_expr(e, ls, &mut sink, allow_th),
+            WalkNode::Pat(p) => take_one_pat(p, ls, &mut sink, allow_th),
         };
         if hit && !sink.is_empty() {
             found = true;
@@ -2854,7 +2868,7 @@ pub fn reify_values_module(values: &[(String, &crate::tc::types::Scheme)], modul
         loc,
     };
     let decls = vec![fun(REIFY_VALUES, body), fun(REIFY_VALUES_IO, Expr::Sig(Box::new(set), io_unit, loc))];
-    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports: Vec::new(), decls, kind_annotations: Vec::new(), loc, rules: Vec::new(), inlines: Vec::new() }
+    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports: Vec::new(), decls, kind_annotations: Vec::new(), loc, rules: Vec::new(), has_rules: false, inlines: Vec::new() }
 }
 
 /// The binding of `reify_values_module`.

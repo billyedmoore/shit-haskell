@@ -17,9 +17,9 @@ use std::collections::BTreeMap;
 
 use crate::diagnostic::one_edit_apart;
 use crate::syntax::ast::*;
-use crate::syntax::extensions::Extensions;
+use crate::syntax::extensions::{Extensions, SafeMode};
 use fixity::{resolve, Tk};
-use iface::{EntKind, Entity, GName, Iface, PatSynDef};
+use iface::{EntKind, Entity, GName, Iface, PatSynDef, Trust};
 
 /// The module users import implicitly.
 pub const PRELUDE: &str = "Prelude";
@@ -27,6 +27,12 @@ pub const PRELUDE: &str = "Prelude";
 pub const BASE: &str = "Base";
 /// Pseudo-module qualifying built-in syntax.
 pub const BUILTIN: &str = "Builtin";
+
+/// Strips internal driver package/home suffixes (`_pkg_...`, `_home`) for user-facing messages.
+pub(crate) fn display_module_name(name: &str) -> &str {
+    let name = name.split_once("_pkg_").map_or(name, |(base, _)| base);
+    name.strip_suffix("_home").unwrap_or(name)
+}
 
 #[derive(Debug, Clone)]
 pub struct RnError {
@@ -183,6 +189,12 @@ pub struct Renamer<'a> {
     warn_duplicate_exports: bool,
     /// Renaming a `.hs-boot` file: signatures declare values without bindings.
     boot: bool,
+    /// Explicit Safe Haskell mode for this module.
+    safe_mode: SafeMode,
+    /// Whether full TemplateHaskell (not just TemplateHaskellQuotes) is active.
+    template_haskell: bool,
+    /// Set when a module with no explicit Safe Haskell mode uses an unsafe feature or import.
+    inferred_unsafe: bool,
 }
 
 /// Renames a module against the interfaces of its imports.
@@ -334,6 +346,9 @@ pub(crate) fn rename_module_with_index(
         own_no_selectors: HashSet::default(),
         warn_duplicate_exports: extensions.warnings.level(crate::diagnostic::Warning::DuplicateExports).is_some(),
         boot,
+        safe_mode: extensions.safe_mode,
+        template_haskell: extensions.is_on("TemplateHaskell"),
+        inferred_unsafe: extensions.safe_mode == SafeMode::None && extensions.has_unsafe_extensions(),
         in_quote: 0,
         stage: 0,
         quote_locals: HashMap::default(),
@@ -346,6 +361,9 @@ impl<'a> Renamer<'a> {
     fn run(
         &mut self, m: Module, implicit_prelude: bool,
     ) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
+        if self.safe_mode == SafeMode::None && (m.has_rules || !m.rules.is_empty()) {
+            self.inferred_unsafe = true;
+        }
         // Imports, including the implicit Prelude import.
         let explicit_prelude = m.imports.iter().any(|i| i.module == PRELUDE);
         let mut imports = m.imports.clone();
@@ -355,6 +373,7 @@ impl<'a> Renamer<'a> {
                 Import {
                     module: PRELUDE.to_string(),
                     package: None,
+                    safe: false,
                     qualified: false,
                     alias: None,
                     hiding: false,
@@ -650,12 +669,32 @@ impl<'a> Renamer<'a> {
             .collect();
         let mut no_selectors: Vec<GName> = self.own_no_selectors.iter().filter(|g| g.module == self.module).cloned().collect();
         no_selectors.sort();
+        let is_ghc_prim = self.module == "GHC.Prim"
+            || self.module.starts_with("GHC.Prim_pkg_")
+            || self.module.ends_with(":GHC.Prim");
+        let trust = if is_ghc_prim {
+            Trust::Unsafe
+        } else {
+            match self.safe_mode {
+                SafeMode::Safe => Trust::Safe,
+                SafeMode::Trustworthy => Trust::Trustworthy,
+                SafeMode::Unsafe => Trust::Unsafe,
+                SafeMode::None => {
+                    if self.inferred_unsafe {
+                        Trust::Unsafe
+                    } else {
+                        Trust::SafeInferred
+                    }
+                }
+            }
+        };
         let iface = Iface {
             module: self.module.clone(),
             exports,
             fixities,
             patsyns,
             no_selectors,
+            trust,
         };
         let module = Module {
             name: m.name,
@@ -667,6 +706,7 @@ impl<'a> Renamer<'a> {
             loc: m.loc,
             // Rules are among the declarations now (`rule_binding`).
             rules: Vec::new(),
+            has_rules: m.has_rules,
             inlines: Vec::new(),
         };
         Ok((module, iface, warnings))
@@ -708,6 +748,20 @@ impl<'a> Renamer<'a> {
                 imp.module
             ),
         })?;
+        if !iface.trust.is_safe_to_import() {
+            if self.safe_mode == SafeMode::Safe || imp.safe {
+                return Err(RnError {
+                    loc: imp.loc,
+                    msg: format!(
+                        "{}: Can't be safely imported!\nThe module itself isn't safe.",
+                        display_module_name(&imp.module)
+                    ),
+                });
+            }
+            if self.safe_mode == SafeMode::None {
+                self.inferred_unsafe = true;
+            }
+        }
         let qualifier = imp.alias.clone().unwrap_or_else(|| imp.module.clone());
 
         let selected: Vec<Entity> = match &imp.items {
@@ -2274,6 +2328,12 @@ impl<'a> Renamer<'a> {
                 }
             }
             Expr::Splice(typed, e, loc) => {
+                if self.in_quote == 0 && !self.template_haskell {
+                    return Err(RnError {
+                        loc,
+                        msg: "Syntax error on splice: TemplateHaskell is required".into(),
+                    });
+                }
                 self.stage -= 1;
                 let e = self.expr(*e);
                 self.stage += 1;
@@ -2915,7 +2975,15 @@ impl<'a> Renamer<'a> {
             }
             Type::Lit(l, loc) => Type::Lit(l, loc),
             Type::Wild(loc) => Type::Wild(loc),
-            Type::Splice(e, loc) => Type::Splice(Box::new(self.expr(*e)?), loc),
+            Type::Splice(e, loc) => {
+                if self.in_quote == 0 && !self.template_haskell {
+                    return Err(RnError {
+                        loc,
+                        msg: "A type splice needs TemplateHaskell".into(),
+                    });
+                }
+                Type::Splice(Box::new(self.expr(*e)?), loc)
+            }
         })
     }
 
@@ -4073,6 +4141,9 @@ pub fn splice_scope(
         own_no_selectors: HashSet::default(),
         warn_duplicate_exports: false,
         boot: false,
+        safe_mode: SafeMode::None,
+        template_haskell: true,
+        inferred_unsafe: false,
         in_quote: 0,
         stage: 0,
         quote_locals: HashMap::default(),
@@ -4086,6 +4157,7 @@ pub fn splice_scope(
             Import {
                 module: PRELUDE.to_string(),
                 package: None,
+                safe: false,
                 qualified: false,
                 alias: None,
                 hiding: false,
@@ -4135,4 +4207,131 @@ pub fn splice_scope(
     }
     lines.sort();
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod safe_haskell_rename_tests {
+    use super::*;
+
+    fn mk_ifaces() -> BTreeMap<String, Iface> {
+        let mut ifaces = BTreeMap::new();
+        for (name, trust) in [
+            ("Prelude", Trust::Safe),
+            ("SafeMod", Trust::Safe),
+            ("TrustworthyMod", Trust::Trustworthy),
+            ("InferredSafeMod", Trust::SafeInferred),
+            ("UnsafeMod", Trust::Unsafe),
+        ] {
+            ifaces.insert(name.to_string(), Iface { module: name.to_string(), trust, ..Iface::default() });
+        }
+        ifaces
+    }
+
+    #[test]
+    fn safe_module_accepts_safe_trustworthy_inferred_and_rejects_unsafe() {
+        let ifaces = mk_ifaces();
+        let index = RenameIndex::default();
+
+        let ok_src = "{-# LANGUAGE Safe #-}\nmodule M where\nimport SafeMod\nimport TrustworthyMod\nimport InferredSafeMod\nx = ()\n";
+        let (m, exts) = crate::syntax::parse_module_source(ok_src, &[]).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        assert_eq!(iface.trust, Trust::Safe);
+
+        let bad_src = "{-# LANGUAGE Safe #-}\nmodule M where\nimport UnsafeMod\nx = ()\n";
+        let (m, exts) = crate::syntax::parse_module_source(bad_src, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap_err();
+        assert!(errs.0.iter().any(|e| e.msg.contains("Can't be safely imported!")), "got: {:?}", errs.0);
+    }
+
+    #[test]
+    fn safe_inference_tracks_imports_rules_and_extensions() {
+        let ifaces = mk_ifaces();
+        let index = RenameIndex::default();
+
+        let safe_inferred = "{-# LANGUAGE Haskell2010 #-}\nmodule M where\nimport SafeMod\nx = ()\n";
+        let (m, exts) = crate::syntax::parse_module_source(safe_inferred, &[]).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        assert_eq!(iface.trust, Trust::SafeInferred);
+
+        let unsafe_imp = "{-# LANGUAGE Haskell2010 #-}\nmodule M where\nimport UnsafeMod\nx = ()\n";
+        let (m, exts) = crate::syntax::parse_module_source(unsafe_imp, &[]).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        assert_eq!(iface.trust, Trust::Unsafe);
+
+        let unsafe_rules = "{-# LANGUAGE Haskell2010 #-}\nmodule M where\nx = ()\n{-# RULES \"r\" x = x #-}\n";
+        let (m, exts) = crate::syntax::parse_module_source(unsafe_rules, &[]).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        assert_eq!(iface.trust, Trust::Unsafe);
+
+        let unsafe_gnd = "{-# LANGUAGE Haskell2010, GeneralizedNewtypeDeriving #-}\nmodule M where\nx = ()\n";
+        let (m, exts) = crate::syntax::parse_module_source(unsafe_gnd, &[]).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        assert_eq!(iface.trust, Trust::Unsafe);
+
+        let ghc_prim = "{-# LANGUAGE Haskell2010, NoImplicitPrelude #-}\nmodule GHC.Prim where\n";
+        let (m, exts) = crate::syntax::parse_module_source(ghc_prim, &[]).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        assert_eq!(iface.trust, Trust::Unsafe);
+    }
+
+    #[test]
+    fn import_safe_requires_safe_haskell_enabled() {
+        let src = "module M where\nimport safe Prelude\n";
+        let err = crate::syntax::parse_module_source(src, &[]).unwrap_err();
+        let rendered = err.render(std::path::Path::new("M.hs"), src);
+        assert!(rendered.contains("safe import can't be used as Safe Haskell isn't on!"), "got: {rendered}");
+
+        let (m, _) = crate::syntax::parse_module_source("{-# LANGUAGE Safe #-}\nmodule M where\nimport safe Prelude\n", &[]).unwrap();
+        assert!(m.imports[0].safe);
+    }
+
+    #[test]
+    fn import_safe_enforces_safety_in_trustworthy_and_unsafe_modes() {
+        let ifaces = mk_ifaces();
+        let index = RenameIndex::default();
+
+        for mode in ["Trustworthy", "Unsafe"] {
+            let ok_plain = format!("{{-# LANGUAGE {mode} #-}}\nmodule M where\nimport UnsafeMod\nx = ()\n");
+            let (m, exts) = crate::syntax::parse_module_source(&ok_plain, &[]).unwrap();
+            rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+
+            let ok_safe = format!("{{-# LANGUAGE {mode} #-}}\nmodule M where\nimport safe SafeMod\nx = ()\n");
+            let (m, exts) = crate::syntax::parse_module_source(&ok_safe, &[]).unwrap();
+            rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+
+            let bad_safe = format!("{{-# LANGUAGE {mode} #-}}\nmodule M where\nimport safe UnsafeMod\nx = ()\n");
+            let (m, exts) = crate::syntax::parse_module_source(&bad_safe, &[]).unwrap();
+            let errs = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap_err();
+            assert!(
+                errs.0.iter().any(|e| e.msg.contains("Can't be safely imported!")),
+                "mode={mode}: {:?}",
+                errs.0
+            );
+        }
+    }
+
+    #[test]
+    fn import_safety_error_strips_internal_package_suffix() {
+        let mut ifaces = mk_ifaces();
+        ifaces.insert(
+            "Data.Unsafe_pkg_abc12345".into(),
+            Iface {
+                module: "Data.Unsafe_pkg_abc12345".into(),
+                exports: Vec::new(),
+                fixities: BTreeMap::new(),
+                patsyns: BTreeMap::new(),
+                no_selectors: Vec::new(),
+                trust: Trust::Unsafe,
+            },
+        );
+        let index = RenameIndex::default();
+        let (mut m, exts) = crate::syntax::parse_module_source(
+            "{-# LANGUAGE Safe #-}\nmodule M where\nimport Data.Unsafe\nx = ()\n",
+            &[],
+        )
+        .unwrap();
+        m.imports[0].module = "Data.Unsafe_pkg_abc12345".into();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap_err();
+        assert!(errs.0[0].msg.starts_with("Data.Unsafe: Can't be safely imported!"), "got: {}", errs.0[0].msg);
+    }
 }
