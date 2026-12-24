@@ -1074,8 +1074,23 @@ fn inline_calls(c: &mut Core, wrappers: &HashMap<String, (usize, String)>) {
 /// Returns the names of top-level bindings that were rewritten so the caller can run a targeted
 /// cleanup pass (dropping dead branches and alias `case`s).
 pub(crate) fn elim_redundant_int_checks(binds: &mut [TopBind]) -> HashSet<String> {
+    elim_redundant_int_checks_filtered(binds, None)
+}
+
+pub(crate) fn elim_redundant_int_checks_filtered(
+    binds: &mut [TopBind],
+    only: Option<&HashSet<String>>,
+) -> HashSet<String> {
+    if let Some(filter) = only {
+        if filter.is_empty() {
+            return HashSet::default();
+        }
+    }
     let run_bind = |bind: &mut TopBind| -> bool {
-        if !has_prim(&bind.body) {
+        if bind.name.contains(".$rule%")
+            || only.is_some_and(|f| !f.contains(&bind.name))
+            || !has_prim(&bind.body)
+        {
             return false;
         }
         let (shadowed, rec_prim_loops) = analyze_bind(&bind.body);
@@ -3257,11 +3272,26 @@ fn infer_loop_invariants<'a>(
 /// and exception ordering even when a loop exits on iteration 0), then hands off all subsequent
 /// iterations to `f~luN` with zero repeated unpacking.
 pub(crate) fn specialize_loop_unpacks(binds: &mut [TopBind]) -> HashSet<String> {
+    specialize_loop_unpacks_filtered(binds, None)
+}
+
+pub(crate) fn specialize_loop_unpacks_filtered(
+    binds: &mut [TopBind],
+    only: Option<&HashSet<String>>,
+) -> HashSet<String> {
     const BIND_LU_STRIDE: u64 = 1 << 16;
+    if let Some(filter) = only {
+        if filter.is_empty() {
+            return HashSet::default();
+        }
+    }
     let base = super::simplify::reserve_fresh_range((binds.len() as u64).saturating_mul(BIND_LU_STRIDE));
     let per_chunk = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |chunk_start, chunk| {
         let mut local = Vec::new();
         for (offset, bind) in chunk.iter_mut().enumerate() {
+            if bind.name.contains(".$rule%") || only.is_some_and(|f| !f.contains(&bind.name)) {
+                continue;
+            }
             let mut next_id = base + ((chunk_start + offset) as u64) * BIND_LU_STRIDE;
             let id_limit = next_id + BIND_LU_STRIDE;
             let mut changed = false;
@@ -3981,6 +4011,930 @@ fn specialize_loop_unpacks_expr(e: &mut Core, next_id: &mut u64, id_limit: u64, 
             }
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum KcaLit {
+    Int(i64),
+    Char(char),
+    Double(u64),
+}
+
+impl KcaLit {
+    fn from_core(l: &Lit) -> Option<Self> {
+        match l {
+            Lit::Int(n) => Some(Self::Int(*n)),
+            Lit::Char(c) => Some(Self::Char(*c)),
+            Lit::Double(d) => Some(Self::Double(d.to_bits())),
+            _ => None,
+        }
+    }
+
+    fn to_core(&self) -> Core {
+        match *self {
+            Self::Int(n) => Core::Lit(Lit::Int(n)),
+            Self::Char(c) => Core::Lit(Lit::Char(c)),
+            Self::Double(bits) => Core::Lit(Lit::Double(f64::from_bits(bits))),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum KcaAtom {
+    Var(String, u32),
+    Lit(Lit),
+}
+
+impl KcaAtom {
+    fn to_core(&self) -> Core {
+        match self {
+            Self::Var(v, _) => Core::Var(v.clone()),
+            Self::Lit(l) => Core::Lit(l.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum KcaArg {
+    KnownCon(String, Vec<KcaAtom>),
+    Var(String, u32),
+    Lit(Lit),
+    Other,
+}
+
+#[derive(Clone, Debug)]
+enum KcaParamPlan {
+    Keep,
+    Unpack(String, usize),
+}
+
+#[derive(Clone, Debug)]
+enum KcaFlatAction {
+    Keep(String),
+    ConstLit(KcaLit),
+    SameAs(usize), // index into `kept_params`
+}
+
+struct KcaPlan {
+    orig_arity: usize,
+    params: Vec<KcaParamPlan>,
+    flat: Vec<KcaFlatAction>,
+    kept_params: Vec<String>,
+}
+
+fn kca_is_dict_con(con: &str) -> bool {
+    con.rsplit('.').next().is_some_and(|s| s.starts_with("D:"))
+}
+
+fn kca_is_atom(e: &Core) -> bool {
+    matches!(e, Core::Var(_) | Core::Lit(_))
+}
+
+fn kca_collect_scrutinized_cons(e: &Core, params: &[String], out: &mut HashMap<String, HashSet<(String, usize)>>) {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(f, a) => {
+            kca_collect_scrutinized_cons(f, params, out);
+            kca_collect_scrutinized_cons(a, params, out);
+        }
+        Core::Lam(x, b) => {
+            if !params.iter().any(|p| p == x) {
+                kca_collect_scrutinized_cons(b, params, out);
+            }
+        }
+        Core::Let(bs, body) => {
+            let shadowed = bs.iter().any(|(x, _)| params.iter().any(|p| p == x));
+            if !shadowed {
+                for (_, r) in bs {
+                    kca_collect_scrutinized_cons(r, params, out);
+                }
+                kca_collect_scrutinized_cons(body, params, out);
+            }
+        }
+        Core::Case(s, binder, alts) => {
+            kca_collect_scrutinized_cons(s, params, out);
+            if let Core::Var(v) = &**s {
+                if params.iter().any(|p| p == v) {
+                    for alt in alts {
+                        if let Alt::Con(con, xs, _) = alt {
+                            if !kca_is_dict_con(con) && !xs.is_empty() && xs.len() <= 8 {
+                                out.entry(v.clone()).or_default().insert((con.clone(), xs.len()));
+                            }
+                        }
+                    }
+                }
+            }
+            if !params.iter().any(|p| p == binder) {
+                for alt in alts {
+                    match alt {
+                        Alt::Con(_, xs, b) => {
+                            if !xs.iter().any(|x| params.iter().any(|p| p == x)) {
+                                kca_collect_scrutinized_cons(b, params, out);
+                            }
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => kca_collect_scrutinized_cons(b, params, out),
+                    }
+                }
+            }
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                kca_collect_scrutinized_cons(a, params, out);
+            }
+        }
+    }
+}
+
+fn kca_mentions_var(e: &Core, name: &str) -> bool {
+    match e {
+        Core::Var(v) => v == name,
+        Core::Lit(_) | Core::Fail(_) => false,
+        Core::App(f, a) => kca_mentions_var(f, name) || kca_mentions_var(a, name),
+        Core::Lam(x, b) => x != name && kca_mentions_var(b, name),
+        Core::Let(bs, body) => {
+            if bs.iter().any(|(x, _)| x == name) {
+                return false;
+            }
+            bs.iter().any(|(_, r)| kca_mentions_var(r, name)) || kca_mentions_var(body, name)
+        }
+        Core::Case(s, binder, alts) => {
+            kca_mentions_var(s, name)
+                || (binder != name
+                    && alts.iter().any(|alt| match alt {
+                        Alt::Con(_, xs, b) => !xs.iter().any(|x| x == name) && kca_mentions_var(b, name),
+                        Alt::Lit(_, b) | Alt::Default(b) => kca_mentions_var(b, name),
+                    }))
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| kca_mentions_var(a, name)),
+    }
+}
+
+struct KcaEnv {
+    scope_ver: HashMap<String, u32>,
+    con_env: HashMap<String, (u32, String, Vec<KcaAtom>)>,
+}
+
+impl KcaEnv {
+    fn new(binds: &[TopBind]) -> Self {
+        let mut env = Self {
+            scope_ver: HashMap::default(),
+            con_env: HashMap::default(),
+        };
+        for b in binds {
+            if b.name.contains(".$rule%") {
+                continue;
+            }
+            if let Core::Con(con, fields) = &b.body {
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom)
+                    && !fields.iter().any(|f| matches!(f, Core::Var(v) if v == &b.name))
+                {
+                    let atoms = fields
+                        .iter()
+                        .map(|f| match f {
+                            Core::Var(v) => KcaAtom::Var(v.clone(), 0),
+                            Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    env.con_env.insert(b.name.clone(), (0, con.clone(), atoms));
+                }
+            }
+        }
+        env
+    }
+
+    fn ver(&self, name: &str) -> u32 {
+        self.scope_ver.get(name).copied().unwrap_or(0)
+    }
+
+    fn push_binder(&mut self, name: &str) -> (u32, Option<(u32, String, Vec<KcaAtom>)>) {
+        let old_ver = self.ver(name);
+        self.scope_ver.insert(name.to_string(), old_ver + 1);
+        let old_con = self.con_env.remove(name);
+        (old_ver, old_con)
+    }
+
+    fn pop_binder(&mut self, name: &str, saved: (u32, Option<(u32, String, Vec<KcaAtom>)>)) {
+        let (old_ver, old_con) = saved;
+        if old_ver == 0 {
+            self.scope_ver.remove(name);
+        } else {
+            self.scope_ver.insert(name.to_string(), old_ver);
+        }
+        if let Some(c) = old_con {
+            self.con_env.insert(name.to_string(), c);
+        } else {
+            self.con_env.remove(name);
+        }
+    }
+
+    fn resolve_arg(&self, a: &Core) -> KcaArg {
+        match a {
+            Core::Con(con, fields)
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom) =>
+            {
+                let atoms = fields
+                    .iter()
+                    .map(|f| match f {
+                        Core::Var(v) => KcaAtom::Var(v.clone(), self.ver(v)),
+                        Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                KcaArg::KnownCon(con.clone(), atoms)
+            }
+            Core::Var(v) => {
+                let v_ver = self.ver(v);
+                if let Some((b_ver, con, atoms)) = self.con_env.get(v) {
+                    if *b_ver == v_ver
+                        && atoms.iter().all(|at| match at {
+                            KcaAtom::Var(fv, fv_ver) => self.ver(fv) == *fv_ver,
+                            KcaAtom::Lit(_) => true,
+                        })
+                    {
+                        return KcaArg::KnownCon(con.clone(), atoms.clone());
+                    }
+                }
+                KcaArg::Var(v.clone(), v_ver)
+            }
+            Core::Lit(l) => KcaArg::Lit(l.clone()),
+            _ => KcaArg::Other,
+        }
+    }
+
+    fn bind_let_cons(&mut self, bs: &[(String, Core)]) {
+        for (x, r) in bs {
+            if let Core::Con(con, fields) = r {
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom)
+                    && !fields
+                        .iter()
+                        .any(|f| matches!(f, Core::Var(w) if bs.iter().any(|(bx, _)| bx == w)))
+                {
+                    let atoms = fields
+                        .iter()
+                        .map(|f| match f {
+                            Core::Var(v) => KcaAtom::Var(v.clone(), self.ver(v)),
+                            Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let x_ver = self.ver(x);
+                    self.con_env.insert(x.clone(), (x_ver, con.clone(), atoms));
+                }
+            }
+        }
+    }
+}
+
+struct KcaCand {
+    bind_idx: usize,
+    params: Vec<String>,
+    scrutinized: HashMap<String, HashSet<(String, usize)>>,
+    calls: Vec<(usize, Vec<KcaArg>)>,
+    escaped: bool,
+}
+
+struct KcaScanEnv<'a> {
+    top_cons: &'a HashMap<&'a str, (&'a str, Vec<KcaAtom>)>,
+    scope_ver: HashMap<&'a str, u32>,
+    local_cons: HashMap<&'a str, (u32, &'a str, Vec<KcaAtom>)>,
+}
+
+impl<'a> KcaScanEnv<'a> {
+    fn new(top_cons: &'a HashMap<&'a str, (&'a str, Vec<KcaAtom>)>) -> Self {
+        Self {
+            top_cons,
+            scope_ver: HashMap::default(),
+            local_cons: HashMap::default(),
+        }
+    }
+
+    fn ver(&self, name: &str) -> u32 {
+        self.scope_ver.get(name).copied().unwrap_or(0)
+    }
+
+    fn push_binder(&mut self, name: &'a str) -> (u32, Option<(u32, &'a str, Vec<KcaAtom>)>) {
+        let old_ver = self.ver(name);
+        self.scope_ver.insert(name, old_ver + 1);
+        let old_con = self.local_cons.remove(name);
+        (old_ver, old_con)
+    }
+
+    fn pop_binder(&mut self, name: &'a str, saved: (u32, Option<(u32, &'a str, Vec<KcaAtom>)>)) {
+        let (old_ver, old_con) = saved;
+        if old_ver == 0 {
+            self.scope_ver.remove(name);
+        } else {
+            self.scope_ver.insert(name, old_ver);
+        }
+        if let Some(c) = old_con {
+            self.local_cons.insert(name, c);
+        } else {
+            self.local_cons.remove(name);
+        }
+    }
+
+    fn resolve_arg(&self, a: &Core) -> KcaArg {
+        match a {
+            Core::Con(con, fields)
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom) =>
+            {
+                let atoms = fields
+                    .iter()
+                    .map(|f| match f {
+                        Core::Var(v) => KcaAtom::Var(v.clone(), self.ver(v)),
+                        Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                KcaArg::KnownCon(con.clone(), atoms)
+            }
+            Core::Var(v) => {
+                let v_ver = self.ver(v);
+                if v_ver == 0 {
+                    if let Some((con, atoms)) = self.top_cons.get(v.as_str()) {
+                        if atoms.iter().all(|at| match at {
+                            KcaAtom::Var(fv, fv_ver) => self.ver(fv) == *fv_ver,
+                            KcaAtom::Lit(_) => true,
+                        }) {
+                            return KcaArg::KnownCon((*con).to_string(), atoms.clone());
+                        }
+                    }
+                } else if let Some((b_ver, con, atoms)) = self.local_cons.get(v.as_str()) {
+                    if *b_ver == v_ver
+                        && atoms.iter().all(|at| match at {
+                            KcaAtom::Var(fv, fv_ver) => self.ver(fv) == *fv_ver,
+                            KcaAtom::Lit(_) => true,
+                        })
+                    {
+                        return KcaArg::KnownCon((*con).to_string(), atoms.clone());
+                    }
+                }
+                KcaArg::Var(v.clone(), v_ver)
+            }
+            Core::Lit(l) => KcaArg::Lit(l.clone()),
+            _ => KcaArg::Other,
+        }
+    }
+
+    fn bind_let_cons(&mut self, bs: &'a [(String, Core)]) {
+        for (x, r) in bs {
+            if let Core::Con(con, fields) = r {
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom)
+                    && !fields
+                        .iter()
+                        .any(|f| matches!(f, Core::Var(w) if bs.iter().any(|(bx, _)| bx == w)))
+                {
+                    let atoms = fields
+                        .iter()
+                        .map(|f| match f {
+                            Core::Var(v) => KcaAtom::Var(v.clone(), self.ver(v)),
+                            Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let x_ver = self.ver(x);
+                    self.local_cons.insert(x.as_str(), (x_ver, con.as_str(), atoms));
+                }
+            }
+        }
+    }
+}
+
+struct KcaScanChunk {
+    escaped: HashSet<usize>,
+    calls: Vec<(usize, usize, Vec<KcaArg>)>,
+}
+
+fn kca_scan_expr<'a>(
+    e: &'a Core,
+    cur_bind: usize,
+    env: &mut KcaScanEnv<'a>,
+    cand_info: &HashMap<&'a str, (usize, usize)>,
+    out: &mut KcaScanChunk,
+) {
+    match e {
+        Core::Var(v) => {
+            if env.ver(v) == 0 {
+                if let Some(&(cid, _)) = cand_info.get(v.as_str()) {
+                    out.escaped.insert(cid);
+                }
+            }
+        }
+        Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(..) => {
+            let mut args: Vec<&'a Core> = Vec::new();
+            let mut head = e;
+            while let Core::App(f, a) = head {
+                args.push(a);
+                head = f;
+            }
+            args.reverse();
+            for a in &args {
+                kca_scan_expr(a, cur_bind, env, cand_info, out);
+            }
+            if let Core::Var(v) = head {
+                if env.ver(v) == 0 {
+                    if let Some(&(cid, arity)) = cand_info.get(v.as_str()) {
+                        if args.len() < arity {
+                            out.escaped.insert(cid);
+                        } else if !out.escaped.contains(&cid) {
+                            let resolved = args[..arity]
+                                .iter()
+                                .map(|a| env.resolve_arg(a))
+                                .collect();
+                            out.calls.push((cid, cur_bind, resolved));
+                        }
+                        return;
+                    }
+                }
+            }
+            kca_scan_expr(head, cur_bind, env, cand_info, out);
+        }
+        Core::Lam(x, b) => {
+            let saved = env.push_binder(x.as_str());
+            kca_scan_expr(b, cur_bind, env, cand_info, out);
+            env.pop_binder(x.as_str(), saved);
+        }
+        Core::Let(bs, body) => {
+            let saved: Vec<_> = bs.iter().map(|(x, _)| (x.as_str(), env.push_binder(x.as_str()))).collect();
+            for (_, r) in bs {
+                kca_scan_expr(r, cur_bind, env, cand_info, out);
+            }
+            env.bind_let_cons(bs);
+            kca_scan_expr(body, cur_bind, env, cand_info, out);
+            for (x, s) in saved.into_iter().rev() {
+                env.pop_binder(x, s);
+            }
+        }
+        Core::Case(s, binder, alts) => {
+            kca_scan_expr(s, cur_bind, env, cand_info, out);
+            let saved_b = env.push_binder(binder.as_str());
+            for alt in alts {
+                match alt {
+                    Alt::Con(_, xs, b) => {
+                        let saved_xs: Vec<_> = xs.iter().map(|x| (x.as_str(), env.push_binder(x.as_str()))).collect();
+                        kca_scan_expr(b, cur_bind, env, cand_info, out);
+                        for (x, sv) in saved_xs.into_iter().rev() {
+                            env.pop_binder(x, sv);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => kca_scan_expr(b, cur_bind, env, cand_info, out),
+                }
+            }
+            env.pop_binder(binder.as_str(), saved_b);
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                kca_scan_expr(a, cur_bind, env, cand_info, out);
+            }
+        }
+    }
+}
+
+fn kca_rewrite_calls_expr(
+    e: &mut Core,
+    env: &mut KcaEnv,
+    plans: &HashMap<String, KcaPlan>,
+    rewrote: &mut bool,
+) {
+    match e {
+        Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+        Core::App(..) => {
+            let mut is_target = false;
+            {
+                let mut head: &Core = e;
+                while let Core::App(f, _) = head {
+                    head = f;
+                }
+                if let Core::Var(v) = head {
+                    if env.ver(v) == 0 && plans.contains_key(v) {
+                        is_target = true;
+                    }
+                }
+            }
+            if is_target {
+                let mut args: Vec<Core> = Vec::new();
+                let mut cur = std::mem::replace(e, Core::Fail(String::new()));
+                while let Core::App(f, a) = cur {
+                    args.push(*a);
+                    cur = *f;
+                }
+                args.reverse();
+                for a in &mut args {
+                    kca_rewrite_calls_expr(a, env, plans, rewrote);
+                }
+                let Core::Var(fname) = cur else { unreachable!() };
+                let plan = &plans[&fname];
+                debug_assert!(args.len() >= plan.orig_arity);
+                let mut flat_args: Vec<Core> = Vec::with_capacity(plan.flat.len());
+                for (a, pp) in args[..plan.orig_arity].iter().zip(&plan.params) {
+                    match pp {
+                        KcaParamPlan::Keep => flat_args.push(a.clone()),
+                        KcaParamPlan::Unpack(con, arity) => match env.resolve_arg(a) {
+                            KcaArg::KnownCon(c, atoms) if c == *con && atoms.len() == *arity => {
+                                for at in atoms {
+                                    flat_args.push(at.to_core());
+                                }
+                            }
+                            other => panic!("internal: unpack_known_con_args expected {con}/{arity}, got {other:?}"),
+                        },
+                    }
+                }
+                let mut rebuilt = Core::Var(fname);
+                for (fa, act) in flat_args.into_iter().zip(&plan.flat) {
+                    if matches!(act, KcaFlatAction::Keep(_)) {
+                        rebuilt = Core::App(Box::new(rebuilt), Box::new(fa));
+                    }
+                }
+                for extra in args.into_iter().skip(plan.orig_arity) {
+                    rebuilt = Core::App(Box::new(rebuilt), Box::new(extra));
+                }
+                *e = rebuilt;
+                *rewrote = true;
+                return;
+            }
+            let Core::App(f, a) = e else { unreachable!() };
+            kca_rewrite_calls_expr(f, env, plans, rewrote);
+            kca_rewrite_calls_expr(a, env, plans, rewrote);
+        }
+        Core::Lam(x, b) => {
+            let saved = env.push_binder(x);
+            kca_rewrite_calls_expr(b, env, plans, rewrote);
+            env.pop_binder(x, saved);
+        }
+        Core::Let(bs, body) => {
+            let saved: Vec<_> = bs.iter().map(|(x, _)| (x.clone(), env.push_binder(x))).collect();
+            for (_, r) in bs.iter_mut() {
+                kca_rewrite_calls_expr(r, env, plans, rewrote);
+            }
+            env.bind_let_cons(bs);
+            kca_rewrite_calls_expr(body, env, plans, rewrote);
+            for (x, s) in saved.into_iter().rev() {
+                env.pop_binder(&x, s);
+            }
+        }
+        Core::Case(s, binder, alts) => {
+            kca_rewrite_calls_expr(s, env, plans, rewrote);
+            let saved_b = env.push_binder(binder);
+            for alt in alts {
+                match alt {
+                    Alt::Con(_, xs, b) => {
+                        let saved_xs: Vec<_> = xs.iter().map(|x| (x.clone(), env.push_binder(x))).collect();
+                        kca_rewrite_calls_expr(b, env, plans, rewrote);
+                        for (x, sv) in saved_xs.into_iter().rev() {
+                            env.pop_binder(&x, sv);
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => kca_rewrite_calls_expr(b, env, plans, rewrote),
+                }
+            }
+            env.pop_binder(binder, saved_b);
+        }
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            for a in args {
+                kca_rewrite_calls_expr(a, env, plans, rewrote);
+            }
+        }
+    }
+}
+
+/// Whole-program known-constructor argument unpacking (worker-wrapper).
+///
+/// When a non-escaping, non-recursive top-level function `f` scrutinizes parameter `p_i` as a
+/// constructor `C` and EVERY call site of `f` passes a known `C` constructor whose fields are
+/// atoms in scope (e.g. `Main.fftInPlace` receiving `STUArray 0# hi n mba` from `Main.runFFT`),
+/// replace `p_i` with its field arguments and bind `let p_i = C ...` at the top of `f`'s body.
+/// Identical literal fields (such as `lo = 0#`) and unpacked fields identical to an earlier
+/// parameter at every call site (such as `re_n == n`, `im_hi == re_hi`) are folded directly,
+/// eliminating redundant parameters, constructor unpacking, and duplicate bounds checks across
+/// all inner loops.
+pub(crate) fn unpack_known_con_args(binds: &mut [TopBind], own_start: usize) -> HashSet<String> {
+    const MAX_NEW_PARAMS: usize = 20;
+    const KCA_ID_BUDGET: u64 = 1 << 16;
+    let mut cands: Vec<(String, KcaCand)> = Vec::new();
+    for (idx, b) in binds.iter().enumerate().skip(own_start) {
+        if b.name.contains(".$rule%")
+            || b.name == "GHC.Magic.noinline"
+            || super::simplify::is_external_entry(&b.name)
+        {
+            continue;
+        }
+        let mut params = Vec::new();
+        let mut cur = &b.body;
+        while let Core::Lam(p, inner) = cur {
+            params.push(p.clone());
+            cur = inner;
+        }
+        if params.is_empty() || kca_mentions_var(cur, &b.name) {
+            continue;
+        }
+        let mut distinct = HashSet::default();
+        if !params.iter().all(|p| distinct.insert(p.as_str())) {
+            continue;
+        }
+        let mut scrutinized = HashMap::default();
+        kca_collect_scrutinized_cons(cur, &params, &mut scrutinized);
+        if scrutinized.is_empty() {
+            continue;
+        }
+        cands.push((
+            b.name.clone(),
+            KcaCand {
+                bind_idx: idx,
+                params,
+                scrutinized,
+                calls: Vec::new(),
+                escaped: false,
+            },
+        ));
+    }
+    if cands.is_empty() {
+        return HashSet::default();
+    }
+
+    {
+        let mut top_cons: HashMap<&str, (&str, Vec<KcaAtom>)> = HashMap::default();
+        for b in binds.iter() {
+            if b.name.contains(".$rule%") {
+                continue;
+            }
+            if let Core::Con(con, fields) = &b.body {
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom)
+                    && !fields.iter().any(|f| matches!(f, Core::Var(v) if v == &b.name))
+                {
+                    let atoms = fields
+                        .iter()
+                        .map(|f| match f {
+                            Core::Var(v) => KcaAtom::Var(v.clone(), 0),
+                            Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    top_cons.insert(b.name.as_str(), (con.as_str(), atoms));
+                }
+            }
+        }
+        let cand_info: HashMap<&str, (usize, usize)> = cands
+            .iter()
+            .enumerate()
+            .map(|(cid, (name, cand))| (name.as_str(), (cid, cand.params.len())))
+            .collect();
+        let chunks = crate::pool::par_map_chunks(binds, 32, 64, |chunk_start, chunk| {
+            let mut env = KcaScanEnv::new(&top_cons);
+            let mut out = KcaScanChunk {
+                escaped: HashSet::default(),
+                calls: Vec::new(),
+            };
+            for (offset, b) in chunk.iter().enumerate() {
+                if b.name.contains(".$rule%") {
+                    continue;
+                }
+                kca_scan_expr(&b.body, chunk_start + offset, &mut env, &cand_info, &mut out);
+            }
+            out
+        });
+        for chunk in chunks {
+            for cid in chunk.escaped {
+                cands[cid].1.escaped = true;
+            }
+            for (cid, caller_idx, args) in chunk.calls {
+                if !cands[cid].1.escaped {
+                    cands[cid].1.calls.push((caller_idx, args));
+                }
+            }
+        }
+    }
+
+    let mut next_id = super::simplify::reserve_fresh_range(KCA_ID_BUDGET);
+    let id_limit = next_id.saturating_add(KCA_ID_BUDGET);
+    let mut plans: HashMap<String, KcaPlan> = HashMap::default();
+    let mut plan_bind_indices: Vec<(String, usize)> = Vec::new();
+    let mut caller_bind_indices: HashSet<usize> = HashSet::default();
+
+    for (fname, cand) in &cands {
+        if cand.escaped || cand.calls.is_empty() {
+            continue;
+        }
+        let mut param_plans = Vec::with_capacity(cand.params.len());
+        let mut any_unpack = false;
+        for (pi, pname) in cand.params.iter().enumerate() {
+            let mut chosen: Option<(String, usize)> = None;
+            if let Some(cons) = cand.scrutinized.get(pname) {
+                if let KcaArg::KnownCon(c0, fs0) = &cand.calls[0].1[pi] {
+                    if cons.contains(&(c0.clone(), fs0.len()))
+                        && cand.calls.iter().all(|(_, args)| {
+                            matches!(&args[pi], KcaArg::KnownCon(c, fs) if c == c0 && fs.len() == fs0.len())
+                        })
+                    {
+                        chosen = Some((c0.clone(), fs0.len()));
+                    }
+                }
+            }
+            if let Some((con, arity)) = chosen {
+                any_unpack = true;
+                param_plans.push(KcaParamPlan::Unpack(con, arity));
+            } else {
+                param_plans.push(KcaParamPlan::Keep);
+            }
+        }
+        if !any_unpack {
+            continue;
+        }
+
+        // Flatten every call site's arguments according to `param_plans`.
+        let mut is_unpacked_flat: Vec<bool> = Vec::new();
+        let mut orig_name_flat: Vec<Option<String>> = Vec::new();
+        for (pi, pp) in param_plans.iter().enumerate() {
+            match pp {
+                KcaParamPlan::Keep => {
+                    is_unpacked_flat.push(false);
+                    orig_name_flat.push(Some(cand.params[pi].clone()));
+                }
+                KcaParamPlan::Unpack(_, arity) => {
+                    for _ in 0..*arity {
+                        is_unpacked_flat.push(true);
+                        orig_name_flat.push(None);
+                    }
+                }
+            }
+        }
+        let flat_len = is_unpacked_flat.len();
+        let mut flat_calls: Vec<Vec<KcaArg>> = Vec::with_capacity(cand.calls.len());
+        for (_, args) in &cand.calls {
+            let mut row = Vec::with_capacity(flat_len);
+            for (a, pp) in args.iter().zip(&param_plans) {
+                match pp {
+                    KcaParamPlan::Keep => row.push(a.clone()),
+                    KcaParamPlan::Unpack(_, _) => {
+                        let KcaArg::KnownCon(_, atoms) = a else { unreachable!() };
+                        for at in atoms {
+                            match at {
+                                KcaAtom::Var(v, ver) => row.push(KcaArg::Var(v.clone(), *ver)),
+                                KcaAtom::Lit(l) => row.push(KcaArg::Lit(l.clone())),
+                            }
+                        }
+                    }
+                }
+            }
+            flat_calls.push(row);
+        }
+
+        let mut flat_actions: Vec<KcaFlatAction> = Vec::with_capacity(flat_len);
+        let mut kept_params: Vec<String> = Vec::new();
+        let mut kept_flat_indices: Vec<usize> = Vec::new();
+        let mut cand_next_id = next_id;
+        let mut budget_exhausted = false;
+
+        for fi in 0..flat_len {
+            if !is_unpacked_flat[fi] {
+                let pname = orig_name_flat[fi].clone().unwrap();
+                kept_params.push(pname.clone());
+                kept_flat_indices.push(fi);
+                flat_actions.push(KcaFlatAction::Keep(pname));
+                continue;
+            }
+            // Fold unpacked fields that are the exact same primitive literal at every call site.
+            if let KcaArg::Lit(l0) = &flat_calls[0][fi] {
+                if let Some(kl0) = KcaLit::from_core(l0) {
+                    if flat_calls
+                        .iter()
+                        .all(|row| matches!(&row[fi], KcaArg::Lit(l) if KcaLit::from_core(l).as_ref() == Some(&kl0)))
+                    {
+                        flat_actions.push(KcaFlatAction::ConstLit(kl0));
+                        continue;
+                    }
+                }
+            }
+            // Deduplicate unpacked fields that receive the exact same in-scope variable as an
+            // earlier kept parameter at every call site (e.g. `re_n == n`, `im_hi == re_hi`).
+            let same_as = kept_flat_indices.iter().enumerate().find_map(|(ki, &prev_fi)| {
+                let all_same = flat_calls.iter().all(|row| {
+                    matches!(
+                        (&row[fi], &row[prev_fi]),
+                        (KcaArg::Var(v1, ver1), KcaArg::Var(v2, ver2)) if v1 == v2 && ver1 == ver2
+                    )
+                });
+                all_same.then_some(ki)
+            });
+            if let Some(ki) = same_as {
+                flat_actions.push(KcaFlatAction::SameAs(ki));
+                continue;
+            }
+            if cand_next_id >= id_limit {
+                budget_exhausted = true;
+                break;
+            }
+            let fresh_id = cand_next_id;
+            cand_next_id += 1;
+            let fresh = format!("ku%{fresh_id}");
+            kept_params.push(fresh.clone());
+            kept_flat_indices.push(fi);
+            flat_actions.push(KcaFlatAction::Keep(fresh));
+        }
+
+        if budget_exhausted {
+            break;
+        }
+        if kept_params.len() > MAX_NEW_PARAMS {
+            continue;
+        }
+        next_id = cand_next_id;
+        for &(caller_idx, _) in &cand.calls {
+            caller_bind_indices.insert(caller_idx);
+        }
+        plan_bind_indices.push((fname.clone(), cand.bind_idx));
+        plans.insert(
+            fname.clone(),
+            KcaPlan {
+                orig_arity: cand.params.len(),
+                params: param_plans,
+                flat: flat_actions,
+                kept_params,
+            },
+        );
+    }
+
+    if plans.is_empty() {
+        return HashSet::default();
+    }
+
+    let mut changed = HashSet::default();
+    // Phase 1: rewrite all call sites while original parameter scopes are intact.
+    let mut rewrite_env = KcaEnv::new(binds);
+    let mut caller_list: Vec<usize> = caller_bind_indices.into_iter().collect();
+    caller_list.sort_unstable();
+    for idx in caller_list {
+        let mut rewrote = false;
+        kca_rewrite_calls_expr(&mut binds[idx].body, &mut rewrite_env, &plans, &mut rewrote);
+        if rewrote {
+            changed.insert(binds[idx].name.clone());
+        }
+    }
+
+    // Phase 2: rewrite each planned function definition to take its unpacked parameters and
+    // reconstruct the original `p_i = Con(C, fields)` locally so case-of-known-constructor
+    // eliminates every unpack inside the body.
+    for (fname, bind_idx) in plan_bind_indices {
+        let plan = &plans[&fname];
+        let mut orig_params = Vec::with_capacity(plan.orig_arity);
+        let mut body = std::mem::replace(&mut binds[bind_idx].body, Core::Fail(String::new()));
+        for _ in 0..plan.orig_arity {
+            let Core::Lam(p, inner) = body else { unreachable!() };
+            orig_params.push(p);
+            body = *inner;
+        }
+        let mut flat_pos = 0usize;
+        let mut let_binds = Vec::new();
+        for (pname, pp) in orig_params.into_iter().zip(&plan.params) {
+            match pp {
+                KcaParamPlan::Keep => {
+                    flat_pos += 1;
+                }
+                KcaParamPlan::Unpack(con, arity) => {
+                    let mut fields = Vec::with_capacity(*arity);
+                    for _ in 0..*arity {
+                        let expr = match &plan.flat[flat_pos] {
+                            KcaFlatAction::Keep(kp) => Core::Var(kp.clone()),
+                            KcaFlatAction::ConstLit(kl) => kl.to_core(),
+                            KcaFlatAction::SameAs(ki) => Core::Var(plan.kept_params[*ki].clone()),
+                        };
+                        fields.push(expr);
+                        flat_pos += 1;
+                    }
+                    let_binds.push((pname, Core::Con(con.clone(), fields)));
+                }
+            }
+        }
+        if !let_binds.is_empty() {
+            body = Core::Let(let_binds, Box::new(body));
+        }
+        for kp in plan.kept_params.iter().rev() {
+            body = Core::Lam(kp.clone(), Box::new(body));
+        }
+        binds[bind_idx].body = body;
+        changed.insert(fname);
+    }
+
+    changed
 }
 
 #[cfg(test)]
@@ -5203,6 +6157,104 @@ mod int_checks_tests {
             &Core::Lit(Lit::Int(0)),
             "redundant `i <# 5#` scrutinee must fold to 0#, got {scrut:?}"
         );
+    }
+
+    #[test]
+    fn unpack_known_con_args_unpacks_folds_lits_and_dedups() {
+        // Test.f n a b scrutinizes both `a` and `b` as `Test.Arr lo hi mba`.
+        // Caller passes `a = Test.Arr 0# n m1` and `b = Test.Arr 0# n m2`:
+        // `lo = 0#` must fold to a constant literal and `hi = n` must deduplicate against `n`,
+        // leaving only `(n, m1, m2)` as parameters of `Test.f`.
+        let f_body = Core::Lam(
+            "n".into(),
+            Box::new(Core::Lam(
+                "a".into(),
+                Box::new(Core::Lam(
+                    "b".into(),
+                    Box::new(Core::Case(
+                        Box::new(var("a")),
+                        "ca".into(),
+                        vec![Alt::Con(
+                            "Test.Arr".into(),
+                            vec!["lo1".into(), "hi1".into(), "m1".into()],
+                            Core::Case(
+                                Box::new(var("b")),
+                                "cb".into(),
+                                vec![Alt::Con(
+                                    "Test.Arr".into(),
+                                    vec!["lo2".into(), "hi2".into(), "m2".into()],
+                                    Core::Prim(
+                                        "+#".into(),
+                                        vec![var("lo1"), Core::Prim("+#".into(), vec![var("hi1"), var("hi2")])],
+                                    ),
+                                )],
+                            ),
+                        )],
+                    )),
+                )),
+            )),
+        );
+        let caller_body = Core::Lam(
+            "sz".into(),
+            Box::new(Core::Lam(
+                "buf1".into(),
+                Box::new(Core::Lam(
+                    "buf2".into(),
+                    Box::new(Core::Let(
+                        vec![
+                            ("arr1".into(), Core::Con("Test.Arr".into(), vec![Core::Lit(Lit::Int(0)), var("sz"), var("buf1")])),
+                            ("arr2".into(), Core::Con("Test.Arr".into(), vec![Core::Lit(Lit::Int(0)), var("sz"), var("buf2")])),
+                        ],
+                        Box::new(app(app(app(var("Test.f"), var("sz")), var("arr1")), var("arr2"))),
+                    )),
+                )),
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "Test.f".into(), body: f_body },
+            TopBind { name: "Test.caller".into(), body: caller_body },
+        ];
+        let changed = unpack_known_con_args(&mut binds, 0);
+        assert!(changed.contains("Test.f") && changed.contains("Test.caller"));
+        let mut arity = 0usize;
+        let mut cur = &binds[0].body;
+        while let Core::Lam(_, inner) = cur {
+            arity += 1;
+            cur = inner;
+        }
+        assert_eq!(arity, 3, "expected (n, m1, m2) after folding 0# and deduping hi==n, got {arity}");
+        let Core::Let(bs, _) = cur else { panic!("expected local reconstruction Let, got {cur:?}") };
+        assert_eq!(bs.len(), 2);
+        // Both reconstructed constructors should fold lo to 0# and reuse `n` for hi.
+        for (_, rhs) in bs {
+            let Core::Con(con, fields) = rhs else { panic!("expected Con, got {rhs:?}") };
+            assert_eq!(con, "Test.Arr");
+            assert_eq!(fields[0], Core::Lit(Lit::Int(0)));
+            assert_eq!(fields[1], Core::Var("n".into()));
+        }
+    }
+
+    #[test]
+    fn unpack_known_con_args_skips_escaping_or_mismatched() {
+        let f_body = Core::Lam(
+            "a".into(),
+            Box::new(Core::Case(
+                Box::new(var("a")),
+                "ca".into(),
+                vec![Alt::Con("Test.Box".into(), vec!["x".into()], var("x"))],
+            )),
+        );
+        // Caller 1 passes Test.Box, Caller 2 escapes Test.f as an unapplied value.
+        let mut binds = vec![
+            TopBind { name: "Test.f".into(), body: f_body },
+            TopBind {
+                name: "Test.c1".into(),
+                body: Core::Lam("v".into(), Box::new(app(var("Test.f"), Core::Con("Test.Box".into(), vec![var("v")])))),
+            },
+            TopBind { name: "Test.esc".into(), body: Core::Con("Test.Hold".into(), vec![var("Test.f")]) },
+        ];
+        let changed = unpack_known_con_args(&mut binds, 0);
+        assert!(changed.is_empty(), "escaping function must not be unpacked, got {changed:?}");
     }
 }
 

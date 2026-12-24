@@ -739,6 +739,14 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             };
             ret_int(i64::from(r))
         })(),
+        "rintDouble" => (|| {
+            let d = super::prims::double_of(rt, &args[0])?;
+            Ok(io_result_of(Value::Double(d.round_ties_even())))
+        })(),
+        "rintFloat" => (|| {
+            let d = super::prims::double_of(rt, &args[0])?;
+            Ok(io_result_of(Value::Double((d as f32).round_ties_even() as f64)))
+        })(),
         "fdReady" => (|| {
             // The RTS's readiness test: a write is always ready here; a read waits up to msecs.
             let fd = int_of(rt, &args[0])? as i32;

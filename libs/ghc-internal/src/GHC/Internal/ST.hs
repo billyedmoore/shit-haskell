@@ -54,28 +54,34 @@ type STRep s a = State# s -> (# State# s, a #)
 
 -- | @since base-2.01
 instance Functor (ST s) where
-    fmap f (ST m) = ST $ \ s ->
+    {-# INLINE fmap #-}
+    fmap f (ST m) = ST (oneShot (\ s ->
       case (m s) of { (# new_s, r #) ->
-      (# new_s, f r #) }
+      (# new_s, f r #) }))
 
 -- | @since base-4.4.0.0
 instance Applicative (ST s) where
     {-# INLINE pure #-}
     {-# INLINE (*>)   #-}
-    pure x = ST (\ s -> (# s, x #))
-    m *> k = m >>= \ _ -> k
+    pure x = ST (oneShot (\ s -> (# s, x #)))
+    (ST m) *> k
+      = ST (oneShot (\ s ->
+        case (m s) of { (# new_s, _ #) ->
+        case k of { ST k2 ->
+        (k2 new_s) }}))
     (<*>) = ap
     liftA2 = liftM2
 
 -- | @since base-2.01
 instance Monad (ST s) where
     {-# INLINE (>>=)  #-}
+    {-# INLINE (>>)   #-}
     (>>) = (*>)
     (ST m) >>= k
-      = ST (\ s ->
+      = ST (oneShot (\ s ->
         case (m s) of { (# new_s, r #) ->
         case (k r) of { ST k2 ->
-        (k2 new_s) }})
+        (k2 new_s) }}))
 
 -- | @since base-4.11.0.0
 instance Semigroup a => Semigroup (ST s a) where

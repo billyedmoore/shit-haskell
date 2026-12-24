@@ -227,8 +227,10 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
             .max_by_key(|&(line, i)| (line, i))
             .map(|(_, i)| i);
         if let Some(i) = owner {
-            if let ast::Decl::Instance(inst) = &mut module.decls[i] {
-                inst.inlines.extend(parse_inline_pragma(&p));
+            match &mut module.decls[i] {
+                ast::Decl::Instance(inst) => inst.inlines.extend(parse_inline_pragma(&p)),
+                ast::Decl::Class(cd) => cd.inlines.extend(parse_inline_pragma(&p)),
+                _ => {}
             }
         }
     }
@@ -537,5 +539,31 @@ instance C Int where
         assert_eq!(inst.inlines[1].name.name, ">>=");
         assert!(!inst.inlines[1].inline);
         assert_eq!(inst.inlines[1].activation, Activation::From(1));
+    }
+
+    #[test]
+    fn class_default_inline_pragmas_attach_to_class() {
+        let src = r#"module M where
+class MArr a where
+  newArr :: a -> a
+  {-# INLINE newArr #-}
+  newArr x = x
+  {-# NOINLINE [1] helper #-}
+  helper :: a -> a
+  helper x = x
+"#;
+        let (m, _) = super::parse_module_source(src, &[]).expect("parses");
+        assert!(m.inlines.is_empty());
+        let cls = m.decls.iter().find_map(|d| match d {
+            super::ast::Decl::Class(cd) => Some(cd),
+            _ => None,
+        }).expect("class decl");
+        assert_eq!(cls.inlines.len(), 2);
+        assert_eq!(cls.inlines[0].name.name, "newArr");
+        assert!(cls.inlines[0].inline);
+        assert_eq!(cls.inlines[0].activation, Activation::Always);
+        assert_eq!(cls.inlines[1].name.name, "helper");
+        assert!(!cls.inlines[1].inline);
+        assert_eq!(cls.inlines[1].activation, Activation::From(1));
     }
 }

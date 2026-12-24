@@ -334,6 +334,7 @@ unsafe fn collect_major(
     // that are given back.
     heap.region.trim(heap.old_target / BLOCK_WORDS);
     heap.collections += 1;
+    heap.enable_nursery_thp();
     // HSC_GC_STATS: one line per collection.
     if let Some(start) = start {
         eprintln!(
@@ -462,6 +463,7 @@ unsafe fn collect_minor_with_workers(
     });
     heap.last_minor_work = surv + old_words(heap).saturating_sub(old_before);
     heap.minor_collections += 1;
+    heap.enable_nursery_thp();
     if remembered.len() >= 256 {
         heap.rem_promoted_since_major = heap.rem_promoted_since_major.saturating_add(rem_promoted);
         if heap.rem_promoted_since_major >= heap.nepotism_threshold {

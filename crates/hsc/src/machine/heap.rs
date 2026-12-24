@@ -174,7 +174,7 @@ pub const BLOCK_WORDS: usize = BLOCK_BYTES / 8;
 pub const LARGE_WORDS: usize = 1024;
 /// Blocks of a chunk (2 MB, a huge page): fresh memory is handed out a chunk at a time.
 const CHUNK_BLOCKS: u32 = 64;
-const CHUNK_BYTES: usize = CHUNK_BLOCKS as usize * BLOCK_BYTES;
+pub(super) const CHUNK_BYTES: usize = CHUNK_BLOCKS as usize * BLOCK_BYTES;
 /// The address space reserved for the heap: inaccessible until a chunk of it is handed out, so
 /// it costs no memory or commit charge. Where the system refuses that much (`ulimit -v`, no
 /// overcommit), the reservation is halved until it succeeds, down to `MIN_RESERVE_BYTES`.
@@ -257,6 +257,7 @@ fn advise(lo: Word, hi: Word, advice: i32) {
     #[cfg(not(target_os = "linux"))]
     let _ = (lo, hi, advice);
 }
+const MADV_DONTNEED: i32 = 4;
 const MADV_FREE: i32 = 8;
 const MADV_HUGEPAGE: i32 = 14;
 
@@ -291,6 +292,9 @@ pub struct Region {
     top: u32,
     /// The fresh single chunks handed out so far (the first stays on small pages).
     chunks: u32,
+    /// End block index of the first small-paged chunk (0 if none yet); old-gen growth skips below
+    /// this so promoted heap data gets 2 MB huge pages instead of 4 KB page faults / dTLB misses.
+    pub(super) small_chunk_end: u32,
     /// The mapping, to unmap on drop.
     map: (usize, usize),
 }
@@ -347,6 +351,7 @@ impl Region {
                     free_blocks: 0,
                     top: 0,
                     chunks: 0,
+                    small_chunk_end: 0,
                     map: (p, len),
                 };
             }
@@ -440,12 +445,57 @@ impl Region {
     /// Like `alloc`, optionally skipping default `MADV_HUGEPAGE` advice when the caller advises
     /// subspaces individually.
     pub fn alloc_with_thp(&mut self, n: u32, flag: u8, thp: bool) -> u32 {
-        let found = if n == 1 {
-            self.free.first_key_value().map(|(&s, _)| s)
+        self.alloc_from_with_thp(n, flag, 0, thp)
+    }
+
+    /// Allocates `n` contiguous blocks starting at or above `min_block`, falling back to fresh
+    /// THP-advised chunks when no free run at or above `min_block` fits.
+    pub fn alloc_from(&mut self, n: u32, flag: u8, min_block: u32) -> u32 {
+        self.alloc_from_with_thp(n, flag, min_block, true)
+    }
+
+    fn alloc_from_with_thp(&mut self, n: u32, flag: u8, min_block: u32, thp: bool) -> u32 {
+        let b = if min_block > 0 {
+            if let Some((&ps, &pl)) = self.free.range(..min_block).next_back() {
+                let end = ps + pl;
+                if end >= min_block + n {
+                    // Split the straddling run so blocks below `min_block` stay free and the
+                    // lowest fit at or above `min_block` is reused rather than allocating fresh
+                    // chunks.
+                    self.free.insert(ps, min_block - ps);
+                    let tail = end - (min_block + n);
+                    if tail > 0 {
+                        self.free.insert(min_block + n, tail);
+                    }
+                    self.free_blocks -= n as usize;
+                    min_block
+                } else {
+                    self.alloc_from_range(n, min_block, thp)
+                }
+            } else {
+                self.alloc_from_range(n, min_block, thp)
+            }
         } else {
-            self.free.iter().find(|&(_, &l)| l >= n).map(|(&s, _)| s)
+            self.alloc_from_range(n, 0, thp)
         };
-        let b = match found {
+        self.set_flags(b, n, flag);
+        self.used[b as usize] = n;
+        b
+    }
+
+    fn alloc_from_range(&mut self, n: u32, min_block: u32, thp: bool) -> u32 {
+        let found = if min_block == 0 {
+            if n == 1 {
+                self.free.first_key_value().map(|(&s, _)| s)
+            } else {
+                self.free.iter().find(|&(_, &l)| l >= n).map(|(&s, _)| s)
+            }
+        } else if n == 1 {
+            self.free.range(min_block..).next().map(|(&s, _)| s)
+        } else {
+            self.free.range(min_block..).find(|&(_, &l)| l >= n).map(|(&s, _)| s)
+        };
+        match found {
             Some(s) => {
                 let l = self.free.remove(&s).expect("free run");
                 if l > n {
@@ -455,10 +505,7 @@ impl Region {
                 s
             }
             None => self.fresh(n, thp),
-        };
-        self.set_flags(b, n, flag);
-        self.used[b as usize] = n;
-        b
+        }
     }
 
     /// `n` blocks never handed out before, from whole chunks (the rest of the last chunk is free).
@@ -473,10 +520,15 @@ impl Region {
         self.pin.resize(self.top as usize, 0);
         let (lo, hi) = (self.addr(b), self.addr(b + take));
         Self::commit(lo, hi);
-        // Huge pages: allocation, copying, and large arrays stream through chunks; with 4 KB
-        // pages the first pass is mostly page faults and large arrays thrash L1 dTLB.
+        // Huge pages: streaming through multiple chunks or large multi-chunk allocations benefits
+        // from 2 MB THPs, but advising the very first 2 MB chunk inflates RSS by ~2 MB and adds
+        // 2 MB zero-page fault cost for small-heap programs.
         if thp {
-            advise(lo, hi, MADV_HUGEPAGE);
+            if take > CHUNK_BLOCKS || self.chunks > 0 {
+                advise(lo, hi, MADV_HUGEPAGE);
+            } else {
+                self.small_chunk_end = b + take;
+            }
             if take <= CHUNK_BLOCKS {
                 self.chunks += 1;
             }
@@ -564,6 +616,7 @@ impl Region {
             free_blocks: 0,
             top: 0,
             chunks: 0,
+            small_chunk_end: 0,
             map: (0, 0),
         }
     }
@@ -653,6 +706,16 @@ pub struct Heap {
     pub nepotism_threshold: usize,
     /// Set when remembered-set-only promotions suggest generational nepotism from dead old objects.
     pub nepotism_major: bool,
+    /// Whether the leading 2 MB of the young generation has been advised `MADV_HUGEPAGE`.
+    /// Deferred until the first collection so low-allocation programs keep 4 KB pages.
+    pub nursery_thp: bool,
+    /// Whether the initial nursery size was capped below `NURSERY_WORDS` until the first GC
+    /// upgrades the leading 2 MB to a huge page (limits startup 4 KB minor faults to ~32 pages).
+    pub nursery_soft_start: bool,
+    /// Temporary 2 MB nursery tail (`nursery + usual * 8`) touched when soft-start jumps `hp`
+    /// to `nursery + 2 MB` for a full `usual`-word first cycle; dropped via `MADV_DONTNEED` on
+    /// the first GC so `[0, 2 MB)` and `[usual, usual + 2 MB)` are never resident simultaneously.
+    pub nursery_tail_trim: Word,
 }
 
 impl Heap {
@@ -686,6 +749,9 @@ impl Heap {
             rem_promoted_since_major: 0,
             nepotism_threshold: 1 << 18,
             nepotism_major: false,
+            nursery_thp: false,
+            nursery_soft_start: false,
+            nursery_tail_trim: 0,
         }
     }
 
@@ -719,6 +785,9 @@ impl Heap {
             rem_promoted_since_major: 0,
             nepotism_threshold: 1 << 18,
             nepotism_major: false,
+            nursery_thp: false,
+            nursery_soft_start: false,
+            nursery_tail_trim: 0,
         }
     }
 
@@ -805,10 +874,22 @@ impl Heap {
         self.region.set_flags(b + 2 * per, per, space::SURV1);
         let base = self.region.addr(b);
         let sub_bytes = (max as Word) * 8;
-        if sub_bytes >= CHUNK_BYTES as Word {
-            // Huge pages across nursery, surv0, and surv1 eliminate 4 KB page-fault storms and
-            // keep a 2 MB nursery resident in a single L1 dTLB entry.
-            advise(base, base + 3 * sub_bytes, MADV_HUGEPAGE);
+        let chunk = CHUNK_BYTES as Word;
+        if sub_bytes >= chunk {
+            if self.minor_collections > 0 || self.collections > 0 {
+                advise(base, base + 3 * sub_bytes, MADV_HUGEPAGE);
+                self.nursery_thp = true;
+            } else {
+                // Keep only the leading 2 MB of the nursery on 4 KB pages until the first minor
+                // collection so low-allocation programs avoid 2 MB zero-page faults and RSS bloat.
+                // Both survivor spaces and any nursery tail above 2 MB get MADV_HUGEPAGE upfront:
+                // untouched survivor pages cost 0 RSS, and programs that reach GC get instant 2 MB
+                // THPs without 4 KB page-fault storms.
+                advise(base + chunk, base + 3 * sub_bytes, MADV_HUGEPAGE);
+                self.nursery_thp = false;
+            }
+        } else {
+            self.nursery_thp = false;
         }
         self.nursery = base;
         self.young_words = 3 * max;
@@ -816,6 +897,48 @@ impl Heap {
         self.nursery_words = words.min(max);
         self.surv_cur = 0;
         self.surv_used = 0;
+        self.nursery_tail_trim = 0;
+    }
+
+    /// Promotes the evacuated leading 2 MB of the nursery from 4 KB pages to a 2 MB huge page
+    /// right after the first collection: on Linux, `MADV_DONTNEED` leaves the leaf PTE page table
+    /// installed in the PMD (blocking `do_huge_pmd_anonymous_page`), so we atomically replace the
+    /// dead 2 MB VMA via `mmap(MAP_FIXED)` to free the PMD table before advising `MADV_HUGEPAGE`.
+    /// Also drops the temporary 2 MB nursery tail (`nursery_tail_trim`) touched by the soft-start
+    /// first cycle so Peak RSS never counts both `[0, 2 MB)` and `[usual, usual + 2 MB)`.
+    pub fn enable_nursery_thp(&mut self) {
+        if self.nursery_thp || self.nursery == 0 {
+            return;
+        }
+        let chunk = CHUNK_BYTES as Word;
+        let sub_bytes = (self.nursery_max as Word) * 8;
+        if sub_bytes >= chunk {
+            let mut promoted = true;
+            #[cfg(target_os = "linux")]
+            {
+                const PROT_RW: i32 = 3;
+                const MAP_PRIVATE_ANON_FIXED: i32 = 2 | 0x20 | 0x10;
+                const MAP_FAILED: *mut u8 = !0usize as *mut u8;
+                // SAFETY: the nursery has just been completely evacuated at a GC safepoint,
+                // `[self.nursery, self.nursery + chunk)` is 2 MB-aligned within the region's
+                // mapping, and `Drop for Region` unmaps the full reservation regardless of splits.
+                let mapped = unsafe {
+                    mmap(self.nursery as *mut u8, CHUNK_BYTES, PROT_RW, MAP_PRIVATE_ANON_FIXED, -1, 0)
+                };
+                if mapped == MAP_FAILED {
+                    promoted = false;
+                }
+            }
+            if promoted {
+                advise(self.nursery, self.nursery + chunk, MADV_HUGEPAGE);
+            }
+            if self.nursery_tail_trim != 0 {
+                let tail = self.nursery_tail_trim;
+                self.nursery_tail_trim = 0;
+                advise(tail, tail + chunk, MADV_DONTNEED);
+            }
+            self.nursery_thp = true;
+        }
     }
 
     /// The base address of survivor space `k`.
@@ -865,7 +988,16 @@ impl Heap {
         if let Some(&cur) = self.old.last() {
             self.region.used[cur as usize] = ((self.old_free - self.region.addr(cur)) / 8) as u32;
         }
-        let b = self.region.alloc(1, space::OLD);
+        // Keep the very first startup old block (globals) in the small-paged chunk so
+        // zero-GC programs pay no 2 MB THP RSS, while promoted old-gen blocks after startup or
+        // collection allocate from 2 MB THP-advised chunks to avoid 4 KB page-fault storms and
+        // L1 dTLB misses.
+        let b = if !self.old.is_empty() || self.minor_collections > 0 || self.collections > 0 {
+            let min_block = self.region.small_chunk_end;
+            self.region.alloc_from(1, space::OLD, min_block)
+        } else {
+            self.region.alloc(1, space::OLD)
+        };
         self.old.push(b);
         self.old_free = self.region.addr(b);
         self.old_lim = self.old_free + BLOCK_BYTES as Word;
@@ -1079,5 +1211,31 @@ mod tests {
         let big = heap.try_alloc(LARGE_WORDS + 1, header(kind::ARRAY, LARGE_WORDS as u32, 0)).unwrap();
         assert_eq!(heap.region.flag(big), space::LARGE);
         assert_eq!(heap.old_words(), 4 * BLOCK_WORDS);
+    }
+
+    #[test]
+    fn alloc_from_splits_coalesced_run_straddling_min_block() {
+        let mut r = Region::with_reserve(MIN_RESERVE_BYTES);
+        // Chunk 0 (blocks 0..CHUNK_BLOCKS) is small-paged; chunk 1 (CHUNK_BLOCKS..2*CHUNK_BLOCKS) is THP.
+        let b0 = r.alloc(1, space::OLD);
+        assert_eq!(b0, 0);
+        let min_b = r.small_chunk_end;
+        assert_eq!(min_b, CHUNK_BLOCKS);
+        let b1 = r.alloc_from(4, space::OLD, min_b);
+        assert_eq!(b1, CHUNK_BLOCKS);
+        let touched = r.touched_blocks();
+        assert_eq!(touched, 2 * CHUNK_BLOCKS as usize);
+        // Releasing b1 coalesces with the tail of chunk 0 into a single run starting at 1 < min_b.
+        r.release(b1, 4);
+        assert_eq!(r.free.get(&1), Some(&(2 * CHUNK_BLOCKS - 1)));
+        // Allocating at or above min_b must split the straddling run instead of committing a 3rd chunk.
+        let b2 = r.alloc_from(1, space::OLD, min_b);
+        assert_eq!(b2, min_b);
+        assert_eq!(r.touched_blocks(), touched);
+        let b3 = r.alloc_from(3, space::OLD, min_b);
+        assert_eq!(b3, min_b + 1);
+        assert_eq!(r.touched_blocks(), touched);
+        // Blocks below min_b remain free and reusable by unconstrained allocations.
+        assert_eq!(r.alloc(1, space::OLD), 1);
     }
 }

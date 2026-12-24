@@ -1621,6 +1621,7 @@ impl Parser {
             erased_kind_variables,
             fundeps,
             decls,
+            inlines: Vec::new(),
             minimal,
             loc,
         }))

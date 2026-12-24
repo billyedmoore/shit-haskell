@@ -622,7 +622,8 @@ impl Worker<'_, '_> {
         self.old.share_pending(self.shared, true);
         let mut heap = self.shared.heap.lock().unwrap();
         self.seal_block_locked(&mut heap);
-        self.block = heap.region.alloc(1, space::OLD);
+        let min_block = heap.region.small_chunk_end;
+        self.block = heap.region.alloc_from(1, space::OLD, min_block);
         let start = heap.region.addr(self.block);
         self.old = Range::new(start, start + heap::BLOCK_BYTES as Word);
     }

@@ -347,13 +347,24 @@ impl Checker {
         let mut fresh = |b: &str| self.fresh_name(b);
         let matched = compile_rows(&scruts, &rows, fail, &mut fresh);
         let mut core = matched;
+        let has_one_shot = self.module != "GHC.Magic" && self.vars.contains_key("GHC.Magic.oneShot");
         let mut dicts = dict_names.iter().rev();
         for b in binders.iter().rev() {
-            let name = match b {
-                Some(k) => scruts[*k].clone(),
-                None => dicts.next().cloned().unwrap_or_default(),
+            let (name, is_state) = match b {
+                Some(k) => (
+                    scruts[*k].clone(),
+                    has_one_shot
+                        && matches!(
+                            self.metas.zonk(&arg_tys[*k]).split_apps().0,
+                            Ty::Con(c) if c == "GHC.Prim.State#"
+                        ),
+                ),
+                None => (dicts.next().cloned().unwrap_or_default(), false),
             };
             core = Core::Lam(name, Box::new(core));
+            if is_state {
+                core = Core::App(Box::new(Core::Var("GHC.Magic.oneShot".into())), Box::new(core));
+            }
         }
         Ok((core, Ty::funs(arg_tys, tbody)))
     }

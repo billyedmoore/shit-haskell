@@ -1261,7 +1261,20 @@ impl Checker {
                         tc.sig_kind_vars.insert(dm.clone(), kvs);
                     }
                     let core = tc.check_method(clauses, &scheme, &dm, *loc, scoped_binders)?;
-                    tc.out.push(TopBind { name: dm, body: core });
+                    tc.out.push(TopBind { name: dm.clone(), body: core });
+                    if let Some(p) = cd.inlines.iter().find(|p| p.name.qual.is_none() && p.name.name == *name) {
+                        let marker = crate::rename::inline_marker_name(
+                            tc.out.len(),
+                            &dm,
+                            p.inline,
+                            p.activation,
+                            Some(clauses[0].pats.len()),
+                        );
+                        tc.out.push(TopBind {
+                            name: format!("{}.{marker}", tc.module),
+                            body: Core::Lit(crate::core::Lit::Char('i')),
+                        });
+                    }
                     Ok(())
                 }) {
                     self.record_error(e);

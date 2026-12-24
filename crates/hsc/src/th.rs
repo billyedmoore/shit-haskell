@@ -1998,6 +1998,7 @@ impl Conv<'_> {
                         erased_kind_variables: Vec::new(),
                         fundeps,
                         decls,
+                        inlines: Vec::new(),
                         minimal: None,
                         loc,
                     }));

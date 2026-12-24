@@ -705,6 +705,7 @@ pub struct ClassDecl {
     pub erased_kind_variables: Vec<String>,
     pub fundeps: Vec<(Vec<String>, Vec<String>)>,
     pub decls: Vec<Decl>,
+    pub inlines: Vec<InlinePragma>,
     pub minimal: Option<(Minimal, Loc)>,
     pub loc: Loc,
 }

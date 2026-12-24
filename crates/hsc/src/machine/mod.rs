@@ -232,12 +232,20 @@ impl Machine {
         // HSC_NURSERY_WORDS: the nursery (0: not generational, every collection is major and
         // the nursery, of the heap's size, is only where objects are allocated). New objects
         // are allocated there; a minor collection promotes the survivors into the old generation.
-        let nursery = std::env::var("HSC_NURSERY_WORDS").ok().and_then(|v| v.parse().ok()).unwrap_or(NURSERY_WORDS);
+        let nursery_env: Option<usize> = std::env::var("HSC_NURSERY_WORDS").ok().and_then(|v| v.parse().ok());
+        let nursery = nursery_env.unwrap_or(NURSERY_WORDS);
         heap.generational = nursery > 0;
         if heap.generational {
             // Room for the global closures (allocated before the first collection).
-            let n = nursery.max(4 * prog.nglobals + (1 << 14));
-            heap.set_nursery(n, n.max(NURSERY_MAX_WORDS));
+            let floor = 4 * prog.nglobals + (1 << 14);
+            let n = nursery.max(floor);
+            // When using the default nursery, soft-start at `floor` (~128 KB = ~32 x 4 KB pages):
+            // low-allocation programs never touch a 2 MB THP, while allocating programs jump `hp`
+            // directly into the THP-advised nursery tail (`nursery + 2 MB`) without an extra GC.
+            let soft = floor.min(n);
+            let initial = if nursery_env.is_none() && !alloc_census::on() { soft } else { n };
+            heap.set_nursery(initial, n.max(NURSERY_MAX_WORDS));
+            heap.nursery_soft_start = initial < n;
         } else {
             heap.set_nursery(words, words);
         }
@@ -715,6 +723,31 @@ impl Machine {
             smp::collect(self, need);
             return;
         }
+        // Soft-start fast path: when the default nursery started capped at ~128 KB on 4 KB pages
+        // and the program allocates past that without needing a real GC, jump `hp` directly to
+        // `nursery + 2 MB` (already `MADV_HUGEPAGE`-advised) and restore the full 8 MB nursery
+        // budget. All earlier objects in `[nursery, nursery + 144 KB)` remain valid `space::NURSERY`
+        // objects evacuated on the first real collection, avoiding premature minor GCs and
+        // premature old-gen promotion.
+        let generational = self.heap.generational;
+        let budget = (self.heap.old_target * 8).max(64 << 20);
+        if self.heap.nursery_soft_start
+            && generational
+            && !self.force_major
+            && !self.heap.nepotism_major
+            && self.heap.pinned_since_gc <= budget
+        {
+            let chunk_words = heap::CHUNK_BYTES / 8;
+            let usual = NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14));
+            if chunk_words + usual <= self.heap.nursery_max && need <= usual {
+                self.heap.nursery_soft_start = false;
+                self.heap.nursery_words = usual;
+                self.heap.nursery_tail_trim = self.heap.nursery + (usual as Word) * 8;
+                self.hp = self.heap.nursery + (chunk_words as Word) * 8;
+                self.hplim = self.hp + (usual as Word) * 8;
+                return;
+            }
+        }
         if !self.selectors_loaded {
             self.selectors_loaded = true;
             let (raw, count) = self.selectors_raw;
@@ -731,9 +764,7 @@ impl Machine {
                 self.selectors = gc::SelectorTable::new(&entries);
             }
         }
-        let generational = self.heap.generational;
         let used = ((self.hp - self.heap.nursery) / 8) as usize;
-        let budget = (self.heap.old_target * 8).max(64 << 20);
         // A major collection when the old generation may outgrow its target with this one's
         // promotions, when much was pinned (only a major collection frees pinned objects), and
         // for a request larger than the nursery (which empties the survivors too, so that the
@@ -849,7 +880,11 @@ impl Machine {
             self.heap.surv_cur = 1 - cur;
             self.heap.surv_used = surv;
             let floor = NURSERY_MIN_WORDS.max(4 * self.prog.nglobals + (1 << 14));
-            if 4 * surv > words && 2 * words <= self.heap.nursery_max {
+            if self.heap.nursery_soft_start {
+                self.heap.nursery_soft_start = false;
+                let usual = NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14));
+                self.heap.nursery_words = usual.min(self.heap.nursery_max);
+            } else if 4 * surv > words && 2 * words <= self.heap.nursery_max {
                 self.heap.nursery_words = 2 * words;
             } else if 32 * surv < words && words / 2 >= floor {
                 self.heap.nursery_words = words / 2;
@@ -877,6 +912,11 @@ impl Machine {
                 for &(g, code) in t {
                     eprintln!("caf keep {} via {} ({code:#x})", self.body_name(self.cafs.global_code(g)), self.body_name(code));
                 }
+            }
+            if self.heap.nursery_soft_start {
+                self.heap.nursery_soft_start = false;
+                let usual = NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14));
+                self.heap.nursery_words = usual.min(self.heap.nursery_max);
             }
             self.heap.surv_used = 0;
             still_young.clear();
