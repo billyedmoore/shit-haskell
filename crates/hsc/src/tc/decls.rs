@@ -298,6 +298,7 @@ impl Checker {
         self.bad_sig_names.clear();
         self.metas.clear_poisoned();
         self.out.clear();
+        self.inferred_unsafe = false;
         let decls = &m.decls;
 
         // 0. Check synonym cycles, register families and synonyms so kind checking can expand
@@ -1480,6 +1481,51 @@ impl Checker {
             }
         }
         let io = matches!(result.split_apps().0, Ty::Con(c) if c == "GHC.Types.IO");
+        // Safe Haskell FFI check: only IO-returning imports, `&addr :: Ptr/FunPtr`, and
+        // `wrapper` with an IO callback are allowed in Safe mode (and keep Safe Inference safe).
+        let norm_body = self.normalize(&body);
+        let mut norm_result = norm_body.clone();
+        while let Some((_, r)) = norm_result.as_fun() {
+            norm_result = self.normalize(r);
+        }
+        let norm_io = matches!(norm_result.split_apps().0, Ty::Con(c) if c == "GHC.Types.IO");
+        let is_wrapper = entity.is_some_and(|e| {
+            e.split_whitespace().filter(|w| !w.starts_with('%')).eq(["wrapper"])
+        });
+        let ffi_safe = if is_prim {
+            false
+        } else if prim.starts_with('&') {
+            matches!(norm_body.split_apps().0, Ty::Con(c) if c == "GHC.Internal.Ptr.Ptr" || c == "GHC.Internal.Ptr.FunPtr")
+        } else if is_wrapper {
+            if !norm_io {
+                false
+            } else if let Some((cb, _)) = norm_body.as_fun() {
+                let mut cb_res = self.normalize(cb);
+                while let Some((_, r)) = cb_res.as_fun() {
+                    cb_res = self.normalize(r);
+                }
+                matches!(cb_res.split_apps().0, Ty::Con(c) if c == "GHC.Types.IO")
+            } else {
+                false
+            }
+        } else {
+            norm_io
+        };
+        if !ffi_safe {
+            match self.safe_mode {
+                crate::syntax::extensions::SafeMode::Safe => {
+                    self.loc = ty.loc();
+                    return self.err(
+                        "Unacceptable result type in foreign declaration\nSafe Haskell is on, all FFI imports must be in the IO monad."
+                    );
+                }
+                crate::syntax::extensions::SafeMode::None => {
+                    self.inferred_unsafe = true;
+                }
+                crate::syntax::extensions::SafeMode::Trustworthy
+                | crate::syntax::extensions::SafeMode::Unsafe => {}
+            }
+        }
         let total = arity + usize::from(io);
         let params: Vec<String> = (0..total).map(|_| self.fresh_name("fa")).collect();
         let args: Vec<Core> = params.iter().map(|p| Core::Var(p.clone())).collect();
@@ -1700,6 +1746,11 @@ impl Checker {
         if !id.unboxed_head {
             declared.insert(dict.clone(), id.loc);
         }
+        let is_overlappable = match id.overlap.as_deref() {
+            Some("OVERLAPPABLE" | "OVERLAPS" | "INCOHERENT") => true,
+            Some("OVERLAPPING") => false,
+            _ => self.overlapping_instances,
+        };
         self.env.instances.push(InstInfo {
             class,
             nvars: tvs.len() as u32,
@@ -1708,6 +1759,8 @@ impl Checker {
             dict,
             kinds,
             var_kinds,
+            is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
+            is_overlappable,
         });
         Ok(())
     }
@@ -2524,6 +2577,8 @@ impl Checker {
                         dict: dict.clone(),
                         kinds: Vec::new(),
                         var_kinds: Vec::new(),
+                        is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
+                        is_overlappable: self.overlapping_instances,
                     });
                     let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                     self.derive_assoc_types(&cls_name, &head, &rep_args, tvs_len as u32);
@@ -2694,6 +2749,8 @@ impl Checker {
                     dict: dict.clone(),
                     kinds: Vec::new(),
                     var_kinds: Vec::new(),
+                    is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
+                    is_overlappable: self.overlapping_instances,
                 });
                 let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                 self.derive_assoc_types(&cls_name, &heads, &rep_args, tvs_len as u32);
@@ -3382,6 +3439,7 @@ mod boot_dictionary_tests {
             tc.env.instances.push(InstInfo {
                 class: format!("A.{strategy}Score"), nvars: 0, ctx: Vec::new(),
                 head: vec![Ty::con("A.N")], dict: reserved.clone(), kinds: Vec::new(), var_kinds: Vec::new(),
+                is_safe_compiled: false, is_overlappable: false,
             });
             let fresh = tc.fresh_derived_dict(strategy, "A.Score", "N");
             assert_eq!(fresh, format!("A.$f{strategy}ScoreN_2"));

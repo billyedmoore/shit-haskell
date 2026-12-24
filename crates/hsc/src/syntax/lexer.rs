@@ -417,6 +417,9 @@ impl Lexer {
             "OPTIONS" => "OPTIONS_GHC".into(),
             _ => name,
         };
+        if matches!(name.as_str(), "OVERLAPPABLE" | "OVERLAPPING" | "OVERLAPS" | "INCOHERENT") {
+            return Ok((nl, Some(Tok::Overlap(name)), false));
+        }
         if ["LANGUAGE", "OPTIONS_GHC", "RULES", "INLINE", "NOINLINE", "MINIMAL"].contains(&name.as_str()) {
             let body_start = body.len() - body.trim_start().len() + name_len;
             let after_name = &body[body_start..];

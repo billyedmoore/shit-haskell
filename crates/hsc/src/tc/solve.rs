@@ -1389,8 +1389,30 @@ impl Checker {
                 residual.push(Wanted { pred, ..w });
                 continue;
             }
-            match self.find_instance(&pred) {
-                Some((inst_dict, ctx)) => {
+            match self.find_instance_checked(&pred) {
+                Some((inst_dict, ctx, unsafe_overlap_with)) => {
+                    if let Some(other_mod) = unsafe_overlap_with {
+                        match self.safe_mode {
+                            crate::syntax::extensions::SafeMode::Safe => {
+                                let pred_str = self.show_pred(&pred);
+                                let arising = w.origin.describe();
+                                let shown_mod = crate::rename::display_module_name(&other_mod);
+                                let msg = format!(
+                                    "Unsafe overlapping instances for ‘{pred_str}’ {arising}\n  The matching instance is compiled in a Safe module and as such can only\n  overlap instances from the same module, however it overlaps an instance\n  defined in ‘{shown_mod}’."
+                                );
+                                errs.push(super::TcError { loc: w.loc, msg });
+                                binds.push((w.ev.clone(), Core::Fail("unsafe overlapping instance".into())));
+                                continue;
+                            }
+                            crate::syntax::extensions::SafeMode::None => {
+                                if !self.speculative {
+                                    self.inferred_unsafe = true;
+                                }
+                            }
+                            crate::syntax::extensions::SafeMode::Trustworthy
+                            | crate::syntax::extensions::SafeMode::Unsafe => {}
+                        }
+                    }
                     let ctx = self.instantiate_unbound(ctx);
                     if !self.pred_has_metas(&pred) {
                         solving.push((pred.clone(), w.ev.clone()));
@@ -2302,6 +2324,13 @@ impl Checker {
 
     /// Finds an instance for a predicate, returning its dictionary name and instantiated context.
     pub fn find_instance(&self, want: &Pred) -> Option<(String, Vec<Pred>)> {
+        self.find_instance_checked(want).map(|(dict, ctx, _)| (dict, ctx))
+    }
+
+    /// Finds an instance for a predicate, also reporting the defining module of an overlapped
+    /// instance when the chosen instance was compiled in a Safe (or SafeInferred) module and
+    /// overlaps a non-overlappable instance from a different module (`[GHC-36705]`).
+    pub(super) fn find_instance_checked(&self, want: &Pred) -> Option<(String, Vec<Pred>, Option<String>)> {
         // Matching never changes the substitution. Resolve the wanted once, rather than
         // traversing its types again for every candidate (large derived Generic types in
         // particular). Kind annotations inspect these same resolved arguments.
@@ -2339,7 +2368,7 @@ impl Checker {
         if matches.is_empty() {
             let args: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
             if args != want.args {
-                return self.find_instance(&Pred { class: want.class.clone(), args });
+                return self.find_instance_checked(&Pred { class: want.class.clone(), args });
             }
         }
         let rigid_vars: std::cell::OnceCell<Vec<Ty>> = std::cell::OnceCell::new();
@@ -2376,6 +2405,23 @@ impl Checker {
             }
         }
         if let Some(i) = best.or(if matches.is_empty() { None } else { Some(0) }) {
+            let chosen = matches[i].0;
+            let unsafe_overlap_with = if matches.len() > 1 && chosen.is_safe_compiled {
+                let chosen_mod = chosen.defining_module();
+                matches.iter().enumerate().find_map(|(j, (other, _))| {
+                    if j == i || other.is_overlappable {
+                        return None;
+                    }
+                    let other_mod = other.defining_module();
+                    if other_mod != chosen_mod {
+                        Some(other_mod.unwrap_or("<unknown>").to_string())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             let (inst, sub) = matches.swap_remove(i);
             {
                 // A variable only the context mentions (`coh` of `(coh ~ F o) => C o`) is a
@@ -2393,7 +2439,7 @@ impl Checker {
                         args: p.args.iter().map(|t| subst_gen(t, &args)).collect(),
                     })
                     .collect();
-                return Some((inst.dict.clone(), ctx));
+                return Some((inst.dict.clone(), ctx, unsafe_overlap_with));
             }
         }
         None

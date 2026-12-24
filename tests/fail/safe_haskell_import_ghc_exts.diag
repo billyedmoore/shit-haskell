@@ -1,0 +1,2 @@
+GHC.Exts: Can't be safely imported!
+The module itself isn't safe.

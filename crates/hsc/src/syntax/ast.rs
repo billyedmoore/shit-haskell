@@ -64,6 +64,8 @@ pub struct Module {
     pub loc: Loc,
     /// The module's rewrite rules (`{-# RULES #-}`): optimisations only, never needed for meaning.
     pub rules: Vec<Rule>,
+    /// Whether the module contained any `{-# RULES #-}` pragmas (used by Safe Inference).
+    pub has_rules: bool,
     /// Its top-level `{-# INLINE #-}` and `{-# NOINLINE #-}` pragmas (optimisations too).
     pub inlines: Vec<InlinePragma>,
 }
@@ -106,6 +108,8 @@ pub struct Import {
     pub module: String,
     /// The package of a package-qualified import (`import "pkg" M`).
     pub package: Option<String>,
+    /// Whether this is an explicit `import safe M`.
+    pub safe: bool,
     pub qualified: bool,
     pub alias: Option<String>,
     pub hiding: bool,

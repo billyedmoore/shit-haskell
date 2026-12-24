@@ -766,6 +766,7 @@ impl Parser {
             kind_annotations: std::mem::take(&mut self.kind_annotations),
             loc,
             rules: Vec::new(),
+            has_rules: false,
             inlines: Vec::new(),
         })
     }
@@ -830,9 +831,19 @@ impl Parser {
     fn import_decl(&mut self) -> PResult<Import> {
         let loc = self.loc();
         self.expect_kw(Kw::Import)?;
+        let mut safe = false;
         let mut qualified = false;
         if self.at_varid("safe") {
+            let safe_loc = self.loc();
             self.bump();
+            if !self.exts.safe_mode.is_enabled() {
+                return Err(ParseError {
+                    line: safe_loc.line,
+                    col: safe_loc.col,
+                    msg: "safe import can't be used as Safe Haskell isn't on!\nEnable Safe Haskell through either Safe, Trustworthy or Unsafe.".into(),
+                });
+            }
+            safe = true;
         }
         if self.at_varid("qualified") {
             self.bump();
@@ -873,6 +884,7 @@ impl Parser {
         Ok(Import {
             module,
             package,
+            safe,
             qualified,
             alias,
             hiding,

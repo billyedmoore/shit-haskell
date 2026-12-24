@@ -22,16 +22,17 @@ pub(crate) enum Warning {
     IncompleteUniPatterns,
     OverlappingPatterns,
     IncompleteRecordUpdates,
+    SafeHaskell,
 }
 
 impl Warning {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Tabs, Self::MissingSignatures, Self::MissingFields, Self::UnrecognisedPragmas,
         Self::MissingDerivingStrategies, Self::MissingMethods, Self::MissingExportLists,
         Self::MissingImportLists, Self::DuplicateExports, Self::DeprecatedFlags,
         Self::UntickedPromotedConstructors, Self::DataKindsTypeConstructors, Self::IncompleteMinimal,
         Self::IncompletePatterns, Self::IncompleteUniPatterns, Self::OverlappingPatterns,
-        Self::IncompleteRecordUpdates,
+        Self::IncompleteRecordUpdates, Self::SafeHaskell,
     ];
 
     fn name(self) -> Option<&'static str> {
@@ -48,7 +49,7 @@ impl Warning {
             Self::DeprecatedFlags => "deprecated-flags",
             Self::UntickedPromotedConstructors => "unticked-promoted-constructors",
             Self::DataKindsTypeConstructors => "data-kinds-tc",
-            Self::IncompleteMinimal => return None,
+            Self::IncompleteMinimal | Self::SafeHaskell => return None,
             Self::IncompletePatterns => "incomplete-patterns",
             Self::IncompleteUniPatterns => "incomplete-uni-patterns",
             Self::OverlappingPatterns => "overlapping-patterns",
@@ -68,6 +69,7 @@ impl Warning {
                 | Self::DataKindsTypeConstructors
                 | Self::IncompleteMinimal
                 | Self::OverlappingPatterns
+                | Self::SafeHaskell
         )
     }
 

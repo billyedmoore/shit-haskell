@@ -1872,6 +1872,12 @@ impl Parser {
 
     fn instance_decl(&mut self, loc: Loc) -> PResult<Decl> {
         self.expect_kw(Kw::Instance)?;
+        let overlap = if let Tok::Overlap(mode) = self.tok().clone() {
+            self.bump();
+            Some(mode)
+        } else {
+            None
+        };
         let (binders, context, head, unboxed_head) = self.instance_signature(&[])?;
         let mut outer = Vec::new();
         for b in &binders {
@@ -1907,7 +1913,7 @@ impl Parser {
             Vec::new()
         };
         let inst = Decl::Instance(InstDecl {
-            overlap: None,
+            overlap,
             binders,
             context,
             head,
@@ -1938,6 +1944,9 @@ impl Parser {
         let strategy_loc = self.loc();
         let strategy = if via.is_some() { None } else { self.deriving_strategy()? };
         self.expect_kw(Kw::Instance)?;
+        if matches!(self.tok(), Tok::Overlap(_)) {
+            self.bump();
+        }
         let mut outer = Vec::new();
         if let Some(v) = &via {
             collect_via_scope(v, &mut outer);
