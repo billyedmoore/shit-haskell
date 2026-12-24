@@ -2182,17 +2182,15 @@ impl Checker {
         let (cur_n, ty_n) = if families { (self.normalize(&cur), self.normalize(ty)) } else { (cur.clone(), ty.clone()) };
         let refinements = self.metas.skol_binds.len();
         let mut fam_eqs = Vec::new();
-        let refined = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs);
+        if let Err(err) = self.metas.unify_refine_collecting(&cur_n, &ty_n, &mut fam_eqs) {
+            return Err(self.format_unify_error(&cur, ty, err));
+        }
         let mut kind_refined = false;
         self.refine_gadt_skol_kinds(&cur_n, &ty_n, &mut kind_refined)?;
         // A refinement can make a family given reduce to more equalities.
         if self.metas.skol_binds.len() != refinements || kind_refined {
-            self.attach_skol_kind_sigs();
+            self.attach_skol_kind_sigs()?;
             self.refine_family_givens();
-        }
-        match refined {
-            Ok(()) => {}
-            Err(err) => return Err(self.format_unify_error(&cur, ty, err)),
         }
         // A scrutinee type stuck on a family of unknowns (`XRec pass (HsType pass)` in a local
         // function without a signature) is not refined: its equality with the pattern's type

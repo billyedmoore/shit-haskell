@@ -1005,9 +1005,11 @@ impl Checker {
                 }
             }
         }
-        let before = self.metas.skol_binds.len();
-        if self.metas.unify_refine(a, b).is_ok() && self.metas.skol_binds.len() != before {
-            self.attach_skol_kind_sigs();
+        let saved_binds = self.metas.skol_binds.clone();
+        if self.metas.unify_refine(a, b).is_ok() && self.metas.skol_binds.len() != saved_binds.len() {
+            if self.attach_skol_kind_sigs().is_err() {
+                self.metas.skol_binds = saved_binds;
+            }
             return;
         }
         let za = self.normalize(&self.metas.zonk(a));
@@ -1020,8 +1022,12 @@ impl Checker {
             }
             let mut fsks: Vec<(Ty, Ty)> = Vec::new();
             let flat = self.flatten_skol_fams(rhs, *id, &mut fsks);
+            let saved_binds = self.metas.skol_binds.clone();
             if !fsks.is_empty() && !skol_occurs(*id, &flat) && self.metas.unify_refine(v, &flat).is_ok() {
-                self.attach_skol_kind_sigs();
+                if self.attach_skol_kind_sigs().is_err() {
+                    self.metas.skol_binds = saved_binds;
+                    return;
+                }
                 for (orig, fsk) in fsks {
                     let reduced = self.normalize(&self.metas.zonk(&orig));
                     if reduced != fsk {

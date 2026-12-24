@@ -430,6 +430,18 @@ impl Metas {
         cur
     }
 
+    /// Resolves only the outermost meta chain, leaving `Ty::Skol` intact even when locally refined.
+    pub fn prune_metas(&self, t: &Ty) -> Ty {
+        let mut cur = t.clone();
+        while let Ty::Meta(i) = &cur {
+            match &self.subst[*i as usize] {
+                Some(next) => cur = next.clone(),
+                None => break,
+            }
+        }
+        cur
+    }
+
     /// Fully substitutes all solved metas and refined rigid variables.
     pub fn zonk(&self, t: &Ty) -> Ty {
         self.zonk_inner(t)

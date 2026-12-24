@@ -817,6 +817,32 @@ impl Checker {
                 _ => false,
             }
         }
+        fn has_gen_outside_kind_erased(t: &Ty, i: u32, inside_erased: bool) -> bool {
+            match t {
+                Ty::Gen(j) => *j == i && !inside_erased,
+                Ty::App(..) => {
+                    let (head, args) = t.split_apps();
+                    let erased_head = matches!(
+                        head,
+                        Ty::Con(c)
+                            if matches!(
+                                super::types::unqualify(c),
+                                "TypeRep" | "TYPE" | "CONSTRAINT"
+                            )
+                    );
+                    if has_gen_outside_kind_erased(head, i, inside_erased) {
+                        return true;
+                    }
+                    args.iter().any(|a| has_gen_outside_kind_erased(a, i, inside_erased || erased_head))
+                }
+                Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                    has_gen_outside_kind_erased(b, i, inside_erased)
+                        || ps.iter().any(|p| p.args.iter().any(|a| has_gen_outside_kind_erased(a, i, inside_erased)))
+                }
+                _ => false,
+            }
+        }
+        let is_ghc_internal = !self.user_module && self.module.starts_with("GHC.");
         let skolems: Vec<Ty> = scheme
             .names
             .iter()
@@ -824,15 +850,21 @@ impl Checker {
             .enumerate()
             .map(|(i, n)| {
                 let used = has_gen(&scheme.ty, i as u32) || scheme.preds.iter().any(|p| p.args.iter().any(|a| has_gen(a, i as u32)));
-                // Kind-only variables (not mentioned in the type or context, e.g.
-                // `forall f t (m :: Method f t)` where `f` and `t` only appear in `m`'s kind
-                // annotation) are flexible metas here rather than rigid skolems, as are
-                // conventionally named kind variables (`k`, `k1`, `rep`, ...) that appear in a
-                // kind annotation (needed for kind-erased poly-kinded signatures in base such as
-                // `typeRepKind :: TypeRep (a :: k) -> TypeRep k`). Other variables used in the
-                // type or context stay rigid skolems so they cannot unify with arbitrary types.
+                // Signature variables — including kind-only index variables such as `d` in
+                // `forall (d :: Dir) (m :: Method d). SMethod m -> ...` — are rigid skolems so
+                // GADT refinements go through `skol_binds` and cannot escape as unbound metas.
+                // Only GHC.* internal library definitions (e.g. `typeRepKind :: TypeRep (a :: k) -> TypeRep k`
+                // in `GHC.Internal.Data.Typeable.Internal`, where `TypeRep`'s invisible kind argument is
+                // erased) get flexible kind metas for conventionally named kind variables that never appear
+                // outside `TypeRep`/`TYPE`/`CONSTRAINT` arguments.
                 let in_kind = self.sig_kind_vars.get(key).is_some_and(|kv| kv.contains(n));
-                if (!used && in_kind) || (is_kind_var_name(n) && (!used || in_kind)) {
+                let outside_erased = used
+                    && (has_gen_outside_kind_erased(&scheme.ty, i as u32, false)
+                        || scheme
+                            .preds
+                            .iter()
+                            .any(|p| p.args.iter().any(|a| has_gen_outside_kind_erased(a, i as u32, false))));
+                if is_ghc_internal && is_kind_var_name(n) && (!used || (in_kind && !outside_erased)) {
                     let m = self.metas.fresh_named(self.level, n);
                     if let Ty::Meta(i) = m {
                         self.flex_kinds.push(i);
@@ -844,6 +876,8 @@ impl Checker {
             })
             .collect();
         if let Some(vks) = self.sig_var_kinds.get(key).cloned() {
+            let mut tvs: Vec<String> = scheme.names.iter().take(scheme.nvars as usize).cloned().collect();
+            let mut vals = skolems.clone();
             for (var_name, k_ast) in vks {
                 let Some(sk_id) = scheme
                     .names
@@ -857,16 +891,10 @@ impl Checker {
                 else {
                     continue;
                 };
-                let mut tvs: Vec<String> = scheme.names.iter().take(scheme.nvars as usize).cloned().collect();
                 if let Ok(k_raw) = self.convert_type(&k_ast, &mut tvs) {
-                    let mut vals = skolems.clone();
                     while vals.len() < tvs.len() {
                         let name = &tvs[vals.len()];
-                        let m = self.metas.fresh_named(self.level, name);
-                        if let Ty::Meta(mi) = m {
-                            self.flex_kinds.push(mi);
-                        }
-                        vals.push(m);
+                        vals.push(self.metas.fresh_skolem(name));
                     }
                     let k_ty = subst_gen(&k_raw, &vals);
                     self.skol_kinds.insert(sk_id, super::families::ty_to_kind_tag(&k_ty));

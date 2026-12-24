@@ -1367,7 +1367,6 @@ pub struct AltMark {
     apps: HashMap<u32, (String, Ty)>,
     skol_kinds: HashMap<u32, String>,
     skol_kind_tys: HashMap<u32, Ty>,
-    flex_subst: Vec<(u32, Option<Ty>)>,
     outer: Vec<Wanted>,
     scoped: usize,
     known_cons: usize,
@@ -1459,9 +1458,9 @@ impl Checker {
     /// kind-index skolems when a skolem is bound to a promoted constructor whose kind fixes
     /// them (e.g. `m :: Method f t` refined to `'Method_TextDocumentImplementation` refines
     /// `f ~ 'ClientToServer`, `t ~ 'Request`).
-    pub(super) fn attach_skol_kind_sigs(&mut self) {
+    pub(super) fn attach_skol_kind_sigs(&mut self) -> TR<()> {
         if self.skol_kind_tys.is_empty() || self.metas.skol_binds.is_empty() {
-            return;
+            return Ok(());
         }
         for _ in 0..4 {
             let before = self.metas.skol_binds.len();
@@ -1471,19 +1470,28 @@ impl Checker {
                 let Some(existing_k) = self.skol_kind_tys.get(&id).cloned() else {
                     continue;
                 };
-                let rhs_k = self
-                    .infer_promoted_kind_ty(&rhs)
-                    .or_else(|| rhs.as_kind_sig().map(|(_, k)| k.clone()));
-                let Some(rhs_k) = rhs_k else {
+                let mut rhs_kinds = Vec::new();
+                if let Some((_, k)) = rhs.as_kind_sig() {
+                    rhs_kinds.push(k.clone());
+                }
+                if let Some(k) = self.infer_promoted_kind_ty(&rhs) {
+                    rhs_kinds.push(k);
+                }
+                if rhs_kinds.is_empty() {
                     continue;
-                };
-                let existing_z = self.metas.zonk(&existing_k);
-                let rhs_z = self.metas.zonk(&rhs_k);
-                let _ = self.metas.unify_refine(&rhs_z, &existing_z);
-                let k_final = self.metas.zonk(&existing_z);
-                let tag = families::ty_to_kind_tag(&k_final);
+                }
+                let mut cur_k = existing_k;
+                for rhs_k in rhs_kinds {
+                    let existing_n = self.normalize(&self.metas.zonk(&cur_k));
+                    let rhs_n = self.normalize(&self.metas.zonk(&rhs_k));
+                    if let Err(err) = self.metas.unify_refine(&rhs_n, &existing_n) {
+                        return Err(self.format_unify_error(&rhs_n, &existing_n, err));
+                    }
+                    cur_k = self.metas.zonk(&existing_n);
+                }
+                let tag = families::ty_to_kind_tag(&cur_k);
                 self.skol_kinds.insert(id, tag);
-                self.skol_kind_tys.insert(id, k_final);
+                self.skol_kind_tys.insert(id, cur_k);
             }
             if self.metas.skol_binds.len() == before {
                 break;
@@ -1496,6 +1504,7 @@ impl Checker {
                 }
             }
         }
+        Ok(())
     }
 
     /// Application forms come from givens. Keep those of the enclosing scope,
@@ -1508,18 +1517,12 @@ impl Checker {
     }
 
     pub fn alt_begin(&mut self) -> AltMark {
-        let flex_subst = self
-            .flex_kinds
-            .iter()
-            .map(|&m| (m, self.metas.subst.get(m as usize).and_then(|s| s.clone())))
-            .collect();
         AltMark {
             givens: self.givens.len(),
             skol: self.metas.skol_binds.clone(),
             apps: self.skol_apps.clone(),
             skol_kinds: self.skol_kinds.clone(),
             skol_kind_tys: self.skol_kind_tys.clone(),
-            flex_subst,
             outer: std::mem::take(&mut self.wanted),
             scoped: self.scoped.len(),
             known_cons: self.known_cons.len(),
@@ -1557,18 +1560,39 @@ impl Checker {
 
     /// Refines skolem kinds when a GADT constructor result carries an applied data-kind
     /// annotation (e.g. `IsClientNot :: ClientNotOrReq (m :: Method ClientToServer Notification)`
-    /// matched against `ClientNotOrReq m`).
+    /// matched against `ClientNotOrReq m`, or `SML :: SMethod ('ML :: Method 'L)` matched
+    /// against `SMethod m`).
     pub(super) fn refine_gadt_skol_kinds(&mut self, pat: &Ty, scrut: &Ty, changed: &mut bool) -> TR<()> {
-        let pat = self.metas.prune(pat);
-        let scrut = self.metas.prune(scrut);
-        if let Some((_, k_ty)) = pat.as_kind_sig() {
-            let inner_scrut = self.metas.prune(scrut.strip_kind_sig());
+        let pat_p = self.metas.prune(pat);
+        let scrut_m = self.metas.prune_metas(scrut);
+        if let Some((_, k_ty)) = pat_p.as_kind_sig() {
+            let k_pat = self.normalize(&self.metas.zonk(k_ty));
+            let inner_scrut = self.metas.prune_metas(scrut_m.strip_kind_sig());
             if let Ty::Skol(id, _) = inner_scrut {
-                let k_zonked = self.metas.zonk(k_ty);
-                if let Some(existing_k) = self.skol_kind_tys.get(&id).cloned() {
-                    let _ = self.metas.unify_refine(&k_zonked, &existing_k);
+                let mut check_ids = vec![id];
+                let mut cur_id = id;
+                for _ in 0..8 {
+                    match self.metas.skol_binds.get(&cur_id) {
+                        Some(next) => match next.strip_kind_sig() {
+                            Ty::Skol(next_id, _) if !check_ids.contains(next_id) => {
+                                check_ids.push(*next_id);
+                                cur_id = *next_id;
+                            }
+                            _ => break,
+                        },
+                        None => break,
+                    }
                 }
-                let k_final = self.metas.zonk(&k_zonked);
+                for cid in &check_ids {
+                    if let Some(existing_k) = self.skol_kind_tys.get(cid).cloned() {
+                        let k_existing = self.normalize(&self.metas.zonk(&existing_k));
+                        let k_pat_cur = self.normalize(&self.metas.zonk(&k_pat));
+                        if let Err(err) = self.metas.unify_refine(&k_pat_cur, &k_existing) {
+                            return Err(self.format_unify_error(&k_pat_cur, &k_existing, err));
+                        }
+                    }
+                }
+                let k_final = self.metas.zonk(&k_pat);
                 let tag = families::ty_to_kind_tag(&k_final);
                 if self.skol_kinds.get(&id).map(String::as_str) != Some(tag.as_str()) {
                     *changed = true;
@@ -1577,8 +1601,21 @@ impl Checker {
                 self.skol_kind_tys.insert(id, k_final);
                 return Ok(());
             }
+            let scrut_p = self.metas.prune(&inner_scrut);
+            if let Some(scrut_k) = scrut_p
+                .as_kind_sig()
+                .map(|(_, k)| k.clone())
+                .or_else(|| self.infer_promoted_kind_ty(&scrut_p))
+            {
+                let k_scrut = self.normalize(&self.metas.zonk(&scrut_k));
+                if let Err(err) = self.metas.unify_refine(&k_pat, &k_scrut) {
+                    return Err(self.format_unify_error(&k_pat, &k_scrut, err));
+                }
+            }
+            return Ok(());
         }
-        if let (Ty::App(pf, pa), Ty::App(sf, sa)) = (pat.strip_kind_sig(), scrut.strip_kind_sig()) {
+        let scrut_p = self.metas.prune(&scrut_m);
+        if let (Ty::App(pf, pa), Ty::App(sf, sa)) = (pat_p.strip_kind_sig(), scrut_p.strip_kind_sig()) {
             self.refine_gadt_skol_kinds(pf, sf, changed)?;
             self.refine_gadt_skol_kinds(pa, sa, changed)?;
         }
@@ -1591,10 +1628,6 @@ impl Checker {
             || self.metas.skol_binds.len() != mark.skol.len()
             || self.skol_apps != mark.apps
             || self.skol_kinds != mark.skol_kinds
-            || mark
-                .flex_subst
-                .iter()
-                .any(|(m, old)| self.metas.subst.get(*m as usize) != Some(old))
     }
 
     /// Ends an alternative, answering the evidence bindings of the constraints solved in it (to
@@ -1643,13 +1676,6 @@ impl Checker {
         self.skol_apps = mark.apps;
         self.skol_kinds = mark.skol_kinds;
         self.skol_kind_tys = mark.skol_kind_tys;
-        if introduced {
-            for (m, old) in mark.flex_subst {
-                if let Some(slot) = self.metas.subst.get_mut(m as usize) {
-                    *slot = old;
-                }
-            }
-        }
         // Type variables that a pattern signature bound are in scope in its alternative only.
         self.scoped.truncate(mark.scoped);
         self.known_cons.truncate(mark.known_cons);
@@ -1725,6 +1751,180 @@ mod application_scope_tests {
         assert_eq!(tc.skol_apps, initial);
         assert!(tc.metas.skol_binds.is_empty());
         assert!(tc.givens.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod kind_soundness_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn check_source(pragmas: &str, body: &str) -> Result<Vec<TopBind>, Vec<TcError>> {
+        let full = format!("{{-# LANGUAGE NoImplicitPrelude, {pragmas} #-}}\nmodule Test where\n{body}\n");
+        let (parsed, exts) = crate::syntax::parse_module_source(&full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
+        tc.check_module(&renamed).map_err(|es| es.0)
+    }
+
+    #[test]
+    fn rejects_escaped_kind_only_sig_var_after_gadt_branch() {
+        for var in ["d", "k"] {
+            let body = format!(
+                r#"
+data Dir = L | R
+data Method ({var} :: Dir) = ML | MR
+data EqDir (a :: Dir) (b :: Dir) where
+  ReflDir :: EqDir a a
+type SMethod :: forall ({var} :: Dir). Method {var} -> *
+data SMethod m where
+  SML :: SMethod ('ML :: Method 'L)
+  SMR :: SMethod ('MR :: Method 'R)
+
+forgeLR :: forall ({var} :: Dir) (m :: Method {var}). SMethod m -> EqDir 'L 'R
+forgeLR sm =
+  let eqL = (case sm of SML -> ReflDir) :: EqDir 'L {var}
+  in eqL
+"#
+            );
+            let errs = check_source(
+                "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
+                &body,
+            )
+            .expect_err(&format!("expected forgeLR with kind variable `{var}` to be rejected"));
+            let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(
+                rendered.contains("Couldn't match type") && rendered.contains(&format!("‘{var}’")),
+                "expected rigid skolem mismatch on `{var}`, got:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_kind_named_value_level_sig_vars() {
+        let bad1 = r#"
+data I = MkI
+data Proxy (a :: k) = Proxy
+bad :: forall k (x :: Proxy k). k -> I -> k
+bad _ n = n
+"#;
+        let errs1 = check_source(
+            "AllowAmbiguousTypes, DataKinds, KindSignatures, PolyKinds, ScopedTypeVariables",
+            bad1,
+        )
+        .expect_err("expected `bad :: forall k (x :: Proxy k). k -> I -> k` to be rejected");
+        assert!(
+            errs1.iter().any(|e| e.msg.contains("Couldn't match expected type ‘k’")),
+            "expected rigid mismatch on `k`, got: {errs1:?}"
+        );
+
+        let bad2 = r#"
+data B = T | F
+data Proxy (a :: k) = Proxy
+bad2 :: forall k (x :: Proxy k). k -> k
+bad2 _ = T
+"#;
+        let errs2 = check_source(
+            "AllowAmbiguousTypes, DataKinds, KindSignatures, PolyKinds, ScopedTypeVariables",
+            bad2,
+        )
+        .expect_err("expected `bad2 :: forall k (x :: Proxy k). k -> k` to be rejected");
+        assert!(
+            errs2.iter().any(|e| e.msg.contains("Couldn't match expected type ‘k’")),
+            "expected rigid mismatch on `k`, got: {errs2:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_gadt_kind_index_mismatch_both_sig_and_promoted() {
+        // Explicit kind signature mismatch (`refine_gadt_skol_kinds`).
+        let sig_mismatch = r#"
+data Dir = L | R
+data Method (d :: Dir) = ML | MR
+data U = U
+type SMethod :: forall (d :: Dir). Method d -> *
+data SMethod m where
+  SML :: SMethod ('ML :: Method 'L)
+  SMR :: SMethod ('MR :: Method 'R)
+
+impossible :: forall (m :: Method 'R). SMethod m -> U
+impossible SML = U
+impossible SMR = U
+"#;
+        let errs1 = check_source(
+            "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
+            sig_mismatch,
+        )
+        .expect_err("expected SML matched against Method 'R to be rejected");
+        assert!(
+            errs1.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
+            "expected `'L` vs `'R` mismatch, got: {errs1:?}"
+        );
+
+        // Promoted GADT constructor kind mismatch (`attach_skol_kind_sigs`).
+        let promoted_mismatch = r#"
+data Dir = L | R
+data Method2 (d :: Dir) where
+  M2L :: Method2 'L
+  M2R :: Method2 'R
+data U = U
+type SMethod2 :: forall (d :: Dir). Method2 d -> *
+data SMethod2 m where
+  SM2L :: SMethod2 'M2L
+  SM2R :: SMethod2 'M2R
+
+impossible2 :: forall (m :: Method2 'R). SMethod2 m -> U
+impossible2 SM2L = U
+impossible2 SM2R = U
+"#;
+        let errs2 = check_source(
+            "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
+            promoted_mismatch,
+        )
+        .expect_err("expected SM2L matched against Method2 'R to be rejected");
+        assert!(
+            errs2.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
+            "expected `'L` vs `'R` mismatch, got: {errs2:?}"
+        );
+    }
+
+    #[test]
+    fn accepts_positive_kind_only_gadt_refinement_with_scoped_annotations() {
+        let positive = r#"
+data Dir = L | R
+data Method (d :: Dir) = ML | MR
+data Method2 (d :: Dir) where
+  M2L :: Method2 'L
+  M2R :: Method2 'R
+data SDir (d :: Dir) where
+  SL :: SDir 'L
+  SR :: SDir 'R
+type SMethod :: forall (d :: Dir). Method d -> *
+data SMethod m where
+  SML :: SMethod ('ML :: Method 'L)
+  SMR :: SMethod ('MR :: Method 'R)
+type SMethod2 :: forall (d :: Dir). Method2 d -> *
+data SMethod2 m where
+  SM2L :: SMethod2 'M2L
+  SM2R :: SMethod2 'M2R
+
+useScoped1 :: forall (d :: Dir) (m :: Method d). SMethod m -> Dir
+useScoped1 sm = case sm of
+  SML -> case (SL :: SDir d) of SL -> L
+  SMR -> case (SR :: SDir d) of SR -> R
+
+useScoped2 :: forall (d :: Dir) (m :: Method2 d). SMethod2 m -> Dir
+useScoped2 sm = case sm of
+  SM2L -> case (SL :: SDir d) of SL -> L
+  SM2R -> case (SR :: SDir d) of SR -> R
+"#;
+        let res = check_source(
+            "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType",
+            positive,
+        );
+        assert!(res.is_ok(), "expected positive GADT kind-index refinement to pass, got: {res:?}");
     }
 }
 

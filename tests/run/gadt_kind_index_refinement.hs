@@ -45,6 +45,23 @@ showDir SL = "L"
 showDir SR = "R"
 showDir SBoth = "Both"
 
+-- Kind-only (`!used && in_kind`) variable `d` refined inside GADT branches and
+-- used in scoped type annotations within each branch.
+scopedKindOnly :: forall (d :: Dir) (m :: Method d). SMethod m -> String
+scopedKindOnly sm = case sm of
+  SML ->
+    let t = TagL 7 :: Tag d
+    in case t of TagL n -> "scoped-L:" ++ show n
+  SMR ->
+    let t = TagR "hi" :: Tag d
+    in case t of TagR s -> "scoped-R:" ++ s
+
+scopedKindOnly2 :: forall (d :: Dir) (m :: Method2 d). SMethod2 m -> String
+scopedKindOnly2 sm = case sm of
+  SM2L -> showDir (SL :: SDir d)
+  SM2R -> showDir (SR :: SDir d)
+  SM2Any -> showDir (SBoth :: SDir d)
+
 main :: IO ()
 main = do
   putStrLn (useRefined SML (TagL 42))
@@ -52,3 +69,8 @@ main = do
   putStrLn (showDir (dirOf SM2L))
   putStrLn (showDir (dirOf SM2R))
   putStrLn (showDir (dirOf (SM2Any :: SMethod2 ('M2Any :: Method2 'L))))
+  putStrLn (scopedKindOnly SML)
+  putStrLn (scopedKindOnly SMR)
+  putStrLn (scopedKindOnly2 SM2L)
+  putStrLn (scopedKindOnly2 SM2R)
+  putStrLn (scopedKindOnly2 (SM2Any :: SMethod2 ('M2Any :: Method2 'L)))
