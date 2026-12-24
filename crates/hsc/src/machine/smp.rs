@@ -798,6 +798,7 @@ pub fn init(cap0: &mut Machine, num_caps: usize) {
     let min_nursery = (num_caps * TLAB_WORDS * 4).min(cap0.heap.nursery_max);
     if cap0.heap.nursery_words < min_nursery {
         cap0.heap.nursery_words = min_nursery;
+        cap0.heap.nursery_soft_start = false;
     }
 
     // Move Cap 0's `stable`, `weaks`, `named` into shared metadata.
@@ -1383,7 +1384,11 @@ fn smp_collect(rt: &SmpRuntime, leader_cap: usize, need: usize, force_major: boo
         let floor = NURSERY_MIN_WORDS
             .max(4 * cap0.prog.nglobals + (1 << 14))
             .max((num_caps * TLAB_WORDS * 2).min(cap0.heap.nursery_max));
-        if 4 * surv > words && 2 * words <= cap0.heap.nursery_max {
+        if cap0.heap.nursery_soft_start {
+            cap0.heap.nursery_soft_start = false;
+            let usual = NURSERY_WORDS.max(floor);
+            cap0.heap.nursery_words = usual.min(cap0.heap.nursery_max);
+        } else if 4 * surv > words && 2 * words <= cap0.heap.nursery_max {
             cap0.heap.nursery_words = 2 * words;
         } else if 32 * surv < words && words / 2 >= floor {
             cap0.heap.nursery_words = words / 2;
@@ -1397,6 +1402,11 @@ fn smp_collect(rt: &SmpRuntime, leader_cap: usize, need: usize, force_major: boo
         // SAFETY: world is stopped; all roots are gathered.
         unsafe {
             super::gc::collect_with_selectors(&mut cap0.heap, &locs, need, used, &cap0.selectors, caf);
+        }
+        if cap0.heap.nursery_soft_start {
+            cap0.heap.nursery_soft_start = false;
+            let usual = NURSERY_WORDS.max(4 * cap0.prog.nglobals + (1 << 14));
+            cap0.heap.nursery_words = usual.min(cap0.heap.nursery_max);
         }
         cap0.heap.surv_used = 0;
         still_young.clear();

@@ -2833,32 +2833,37 @@ impl<'g> Gen<'g> {
         if invariant == 0 {
             return Vec::new();
         }
+        fn prim_demands(g: &Gen, scrut: &SExpr, slot: u32, kind: u8) -> bool {
+            let SExpr::Prim(name, args) = scrut else {
+                return false;
+            };
+            if matches!(args.first(), Some(Atom::Slot(s)) if *s == slot) {
+                let is_bytes_or_addr = (kind == BYTES || kind == ADDR)
+                    && ((name.strip_prefix("read").and_then(bytes_elem_ops).is_some_and(|op| op.base_kind() == kind) && args.len() == 3)
+                        || (name.strip_prefix("write").and_then(bytes_elem_ops).is_some_and(|op| op.base_kind() == kind) && args.len() == 4)
+                        || (name.strip_prefix("index").and_then(bytes_elem_ops).is_some_and(|op| op.base_kind() == kind) && args.len() == 2)
+                        || (kind == ADDR && name == "plusAddr#" && args.len() == 2));
+                let is_ref = kind == REF
+                    && ((name == "readMutVar#" && args.len() == 2)
+                        || (name == "writeMutVar#" && args.len() == 3));
+                if is_bytes_or_addr || is_ref {
+                    return true;
+                }
+            }
+            if kind == INT && int_op(name).is_some_and(|op| !matches!(op, K::Ord | K::CharCmp(_))) {
+                if let Some(pos) = args.iter().position(|a| matches!(a, Atom::Slot(s) if *s == slot)) {
+                    if args[..pos].iter().all(|a| is_raw(a) || g.atom_lit(a).is_some()) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
         fn strictly_demands(g: &Gen, e: &SExpr, slot: u32, kind: u8) -> bool {
             match e {
                 SExpr::Case(scrut, bslot, alts) => {
-                    if let SExpr::Prim(name, args) = scrut.as_ref() {
-                        if matches!(args.first(), Some(Atom::Slot(s)) if *s == slot) {
-                            let is_bytes_or_addr = (kind == BYTES || kind == ADDR)
-                                && ((name.strip_prefix("read").and_then(bytes_elem_ops).is_some_and(|op| op.base_kind() == kind) && args.len() == 3)
-                                    || (name.strip_prefix("write").and_then(bytes_elem_ops).is_some_and(|op| op.base_kind() == kind) && args.len() == 4)
-                                    || (name.strip_prefix("index").and_then(bytes_elem_ops).is_some_and(|op| op.base_kind() == kind) && args.len() == 2)
-                                    || (kind == ADDR && name == "plusAddr#" && args.len() == 2));
-                            let is_ref = kind == REF
-                                && ((name == "readMutVar#" && args.len() == 2)
-                                    || (name == "writeMutVar#" && args.len() == 3));
-                            if is_bytes_or_addr || is_ref {
-                                return true;
-                            }
-                        }
-                        if kind == INT
-                            && int_op(name).is_some_and(|op| !matches!(op, K::Ord | K::CharCmp(_)))
-                        {
-                            if let Some(pos) = args.iter().position(|a| matches!(a, Atom::Slot(s) if *s == slot)) {
-                                if args[..pos].iter().all(|a| is_raw(a) || g.atom_lit(a).is_some()) {
-                                    return true;
-                                }
-                            }
-                        }
+                    if prim_demands(g, scrut.as_ref(), slot, kind) {
+                        return true;
                     }
                     if *bslot == slot
                         || !matches!(scrut.as_ref(), SExpr::Prim(..) | SExpr::Atom(_) | SExpr::Con(..))
@@ -2888,18 +2893,50 @@ impl<'g> Gen<'g> {
                 _ => false,
             }
         }
+        fn demands_on_any_path(g: &Gen, e: &SExpr, slot: u32, kind: u8) -> bool {
+            match e {
+                SExpr::Case(scrut, bslot, alts) => {
+                    if prim_demands(g, scrut.as_ref(), slot, kind) {
+                        return true;
+                    }
+                    if *bslot == slot {
+                        return false;
+                    }
+                    alts.iter().any(|a| {
+                        let (shadowed, body) = match a {
+                            SAlt::Con(_, slots, b) | SAlt::SumTag(_, slots, b) => (slots.contains(&slot), b),
+                            SAlt::Lit(_, b) | SAlt::Default(b) => (false, b),
+                        };
+                        !shadowed && !g.is_cold_error(body) && demands_on_any_path(g, body, slot, kind)
+                    })
+                }
+                SExpr::Let(binds, body) => {
+                    !binds.iter().any(|(s, _)| *s == slot) && demands_on_any_path(g, body, slot, kind)
+                }
+                SExpr::Join(_, params, code, body) => {
+                    (!params.contains(&slot) && demands_on_any_path(g, code, slot, kind))
+                        || demands_on_any_path(g, body, slot, kind)
+                }
+                _ => false,
+            }
+        }
         let mut out = Vec::new();
         for k in 1..=cap {
             if invariant & (1u64 << k) == 0 {
                 continue;
             }
-            if strictly_demands(self, &c.body, k, BYTES) {
+            let is_whnf = (c.whnf_params & (1u64 << k)) != 0;
+            let check = |kind: u8| {
+                strictly_demands(self, &c.body, k, kind)
+                    || (is_whnf && demands_on_any_path(self, &c.body, k, kind))
+            };
+            if check(BYTES) {
                 out.push((k, BYTES));
-            } else if strictly_demands(self, &c.body, k, ADDR) {
+            } else if check(ADDR) {
                 out.push((k, ADDR));
-            } else if strictly_demands(self, &c.body, k, REF) {
+            } else if check(REF) {
                 out.push((k, REF));
-            } else if strictly_demands(self, &c.body, k, INT) {
+            } else if check(INT) {
                 out.push((k, INT));
             }
         }
@@ -6922,7 +6959,11 @@ impl<'g> Gen<'g> {
         }
         if slots[1] != UNUSED_SLOT {
             let reg = val_reg.expect("val_reg required when slots[1] is used");
-            let _ = writeln!(self.out, "    movq {reg}, {}(%rbp)", p.slot_off(slots[1]));
+            if is_xmm_reg(reg) {
+                let _ = writeln!(self.out, "    movsd {reg}, {}(%rbp)", p.slot_off(slots[1]));
+            } else {
+                let _ = writeln!(self.out, "    movq {reg}, {}(%rbp)", p.slot_off(slots[1]));
+            }
         }
         let mut pair_post_cache = saved_cache.to_vec();
         if !skip_state {
@@ -6971,6 +7012,9 @@ impl<'g> Gen<'g> {
                 }
                 if slots[1] != UNUSED_SLOT {
                     let _ = writeln!(g.out, "    movq {}(%r14), %rax", 16 - pair_tag);
+                    if slots[1] & RAW != 0 {
+                        g.emit("movq 7(%rax), %rax");
+                    }
                     let _ = writeln!(g.out, "    movq %rax, {}(%rbp)", p.slot_off(slots[1]));
                 }
                 let _ = writeln!(g.out, "    jmp {body_lbl}");
@@ -6993,6 +7037,7 @@ impl<'g> Gen<'g> {
         }
         if slots[1] != UNUSED_SLOT {
             self.mark_slot_safe(slots[1]);
+            self.set_known_min(slots[1], None);
             if let Some(kv) = val_known_kind {
                 self.known_kind.insert(slots[1], kv);
             } else {
@@ -7146,9 +7191,9 @@ impl<'g> Gen<'g> {
             if c == "Builtin.(,)"
                 && slots.len() == 2
                 && slots[0] & RAW == 0
-                && slots[1] & RAW == 0
                 && !matches!(body, SExpr::Fail(_))
             {
+                let val_raw = slots[1] != UNUSED_SLOT && slots[1] & RAW != 0;
                 let mut uses = crate::fx::FxHashSet::default();
                 self.slot_uses(body, &mut uses);
                 if !uses.contains(&bslot) {
@@ -7156,7 +7201,8 @@ impl<'g> Gen<'g> {
                         && (args.iter().any(|a| matches!(a, Atom::Free(_))) || Self::expr_uses_free(body));
 
                     // 1a. `readArray#` / `readSmallArray#`
-                    if matches!(name, "readArray#" | "readSmallArray#")
+                    if !val_raw
+                        && matches!(name, "readArray#" | "readSmallArray#")
                         && args.len() == 3
                         && !is_raw(&args[0])
                         && !matches!(args[0], Atom::Lit(_))
@@ -7234,7 +7280,8 @@ impl<'g> Gen<'g> {
                     }
 
                     // 1b. `unsafeFreeze*#` / `unsafeThaw*#`
-                    if matches!(
+                    if !val_raw
+                        && matches!(
                         name,
                         "unsafeFreezeByteArray#"
                             | "unsafeThawByteArray#"
@@ -7289,7 +7336,7 @@ impl<'g> Gen<'g> {
                     }
 
                     // 1c. `seq#`
-                    if name == "seq#" && args.len() == 2 && non_alloc(&args[0]) {
+                    if !val_raw && name == "seq#" && args.len() == 2 && non_alloc(&args[0]) {
                         let already_whnf = matches!(args[0], Atom::Lit(_))
                             || matches!(&args[0], Atom::Slot(s) if saved_kind.contains_key(s));
                         let slow = (!already_whnf).then(|| self.label("slow"));
@@ -7340,7 +7387,7 @@ impl<'g> Gen<'g> {
                     }
 
                     // 1d. `newMutVar#` (no slow path needed)
-                    if name == "newMutVar#" && args.len() == 2 && non_alloc(&args[0]) && !free_blocked {
+                    if !val_raw && name == "newMutVar#" && args.len() == 2 && non_alloc(&args[0]) && !free_blocked {
                         let skip_state =
                             slots[0] == UNUSED_SLOT || self.state_slot_unused(slots[0], body, None, p);
                         let val_reg = if slots[1] != UNUSED_SLOT {
@@ -7377,7 +7424,7 @@ impl<'g> Gen<'g> {
                     }
 
                     // 1e. `newByteArray#` (0..=256 bytes: inline nursery bump-alloc)
-                    if name == "newByteArray#" && args.len() == 2 && int_ok(&args[0]) && !free_blocked {
+                    if !val_raw && name == "newByteArray#" && args.len() == 2 && int_ok(&args[0]) && !free_blocked {
                         if let Atom::Lit(SLit::Int(n)) = args[0] {
                             if (0..=256).contains(&n) {
                                 let n = n as usize;
@@ -7504,7 +7551,8 @@ impl<'g> Gen<'g> {
                     }
 
                     // 1f. `newArray#` / `newSmallArray#` (0..=64 elements: inline nursery bump-alloc)
-                    if matches!(name, "newArray#" | "newSmallArray#")
+                    if !val_raw
+                        && matches!(name, "newArray#" | "newSmallArray#")
                         && args.len() == 3
                         && int_ok(&args[0])
                         && non_alloc(&args[1])
@@ -7641,7 +7689,8 @@ impl<'g> Gen<'g> {
                             // Inline IEEE-754 predicates intercepted in `prims_ffi.rs`:
                             // `isDoubleNaN`, `isDoubleInfinite`, `isDoubleDenormalized`,
                             // `isDoubleNegativeZero`, `isDoubleFinite`, and `isFloat*`.
-                            if matches!(
+                            if !val_raw
+                                && matches!(
                                 sym,
                                 "isDoubleNaN"
                                     | "isFloatNaN"
@@ -7760,7 +7809,7 @@ impl<'g> Gen<'g> {
                                     ca.header.is_empty() || ca.header == "string.h"
                                 });
                             let no_fp =
-                                string_hdr_ok && sig.bytes().all(|b| b != b'd' && b != b'f');
+                                !val_raw && string_hdr_ok && sig.bytes().all(|b| b != b'd' && b != b'f');
                             let ptr_ok = |a: &Atom| {
                                 !is_raw(a) && !matches!(a, Atom::Lit(l) if !matches!(l, SLit::Addr(_)))
                             };
@@ -8137,27 +8186,18 @@ impl<'g> Gen<'g> {
                             // Generic inline unsafe C call for non-value `capi:` (calling its
                             // generated `hsc_capi_*` wrapper) and curated standard `libc`/`libm`
                             // `ccall:` symbols (calling `{sym}@PLT`), up to 6 GP + 8 FP args.
-                            let target_sym: Option<String> = if crate::ccall::is_rts_override_sym(sym)
-                                || sym.starts_with('&')
-                                || sym == "dynamic"
-                                || sym == "wrapper"
-                            {
-                                None
-                            } else if let Some(ca) = crate::ccall::parse_capi(name) {
-                                (!ca.value && !ca.symbol.starts_with('&'))
-                                    .then(|| crate::ccall::capi_wrapper_for(&ca))
-                            } else if crate::ccall::direct_libc_sym(sym) {
-                                Some(sym.to_string())
-                            } else {
-                                None
-                            };
+                            let target_sym = crate::ccall::inline_direct_sym(name);
                             if let Some(c_sym) = target_sym {
                                 let n_gp = sig.bytes().filter(|b| !matches!(b, b'd' | b'f')).count();
                                 let n_fp = sig.len() - n_gp;
-                                let ret_ok = matches!(
-                                    ret,
-                                    'v' | 'b' | 'B' | 'h' | 'H' | 'w' | 'W' | 'i' | 'p' | 'd' | 'f'
-                                );
+                                let ret_ok = if val_raw {
+                                    matches!(ret, 'b' | 'B' | 'h' | 'H' | 'w' | 'W' | 'i' | 'd' | 'f')
+                                } else {
+                                    matches!(
+                                        ret,
+                                        'v' | 'b' | 'B' | 'h' | 'H' | 'w' | 'W' | 'i' | 'p' | 'd' | 'f'
+                                    )
+                                };
                                 let args_ok = (args.len() == sig.len() || args.len() == sig.len() + 1)
                                     && args[..sig.len()].iter().zip(sig.bytes()).all(|(a, cls)| {
                                         if matches!(cls, b'd' | b'f') {
@@ -8173,7 +8213,7 @@ impl<'g> Gen<'g> {
                                         || self.state_slot_unused(slots[0], body, None, p);
                                     // Pre-check nursery space BEFORE calling C so no GC can run
                                     // after C returns.
-                                    let need_bytes: u64 = if slots[1] == UNUSED_SLOT {
+                                    let need_bytes: u64 = if slots[1] == UNUSED_SLOT || val_raw {
                                         0
                                     } else {
                                         match ret {
@@ -8302,11 +8342,15 @@ impl<'g> Gen<'g> {
                                                 if ret == 'f' {
                                                     self.emit("cvtss2sd %xmm0, %xmm0");
                                                 }
-                                                self.emit(&format!("movq ${}, (%r12)", header(DOUBLE, 1, 0)));
-                                                self.emit("movsd %xmm0, 8(%r12)");
-                                                self.emit("leaq 1(%r12), %r14");
-                                                self.emit("addq $16, %r12");
-                                                (Some("%r14"), Some(KnownVal::Kind(DOUBLE)))
+                                                if val_raw {
+                                                    (Some("%xmm0"), None)
+                                                } else {
+                                                    self.emit(&format!("movq ${}, (%r12)", header(DOUBLE, 1, 0)));
+                                                    self.emit("movsd %xmm0, 8(%r12)");
+                                                    self.emit("leaq 1(%r12), %r14");
+                                                    self.emit("addq $16, %r12");
+                                                    (Some("%r14"), Some(KnownVal::Kind(DOUBLE)))
+                                                }
                                             }
                                             'p' => {
                                                 let non_null = self.label("ccp_nn");
@@ -8336,23 +8380,27 @@ impl<'g> Gen<'g> {
                                                     'W' => self.emit("movl %eax, %ecx"),
                                                     _ => self.emit("movq %rax, %rcx"),
                                                 }
-                                                self.uses_intlike = true;
-                                                let al = self.label("cci_a");
-                                                let dn = self.label("cci_d");
-                                                self.emit(&format!("leaq {}(%rcx), %rdx", -INTLIKE_LO));
-                                                self.emit(&format!("cmpq ${INTLIKE_LEN}, %rdx"));
-                                                let _ = writeln!(self.out, "    jae {al}");
-                                                self.emit("shlq $4, %rdx");
-                                                self.emit("leaq hsc_intlike+1(%rip), %r14");
-                                                self.emit("addq %rdx, %r14");
-                                                let _ = writeln!(self.out, "    jmp {dn}");
-                                                self.put_label(&al);
-                                                self.emit(&format!("movq ${}, (%r12)", header(INT, 1, 0)));
-                                                self.emit("movq %rcx, 8(%r12)");
-                                                self.emit("leaq 1(%r12), %r14");
-                                                self.emit("addq $16, %r12");
-                                                self.put_label(&dn);
-                                                (Some("%r14"), Some(KnownVal::Kind(INT)))
+                                                if val_raw {
+                                                    (Some("%rcx"), None)
+                                                } else {
+                                                    self.uses_intlike = true;
+                                                    let al = self.label("cci_a");
+                                                    let dn = self.label("cci_d");
+                                                    self.emit(&format!("leaq {}(%rcx), %rdx", -INTLIKE_LO));
+                                                    self.emit(&format!("cmpq ${INTLIKE_LEN}, %rdx"));
+                                                    let _ = writeln!(self.out, "    jae {al}");
+                                                    self.emit("shlq $4, %rdx");
+                                                    self.emit("leaq hsc_intlike+1(%rip), %r14");
+                                                    self.emit("addq %rdx, %r14");
+                                                    let _ = writeln!(self.out, "    jmp {dn}");
+                                                    self.put_label(&al);
+                                                    self.emit(&format!("movq ${}, (%r12)", header(INT, 1, 0)));
+                                                    self.emit("movq %rcx, 8(%r12)");
+                                                    self.emit("leaq 1(%r12), %r14");
+                                                    self.emit("addq $16, %r12");
+                                                    self.put_label(&dn);
+                                                    (Some("%r14"), Some(KnownVal::Kind(INT)))
+                                                }
                                             }
                                         }
                                     } else {
@@ -8385,7 +8433,8 @@ impl<'g> Gen<'g> {
                     }
 
                     // 1h. `getSizeofSmallMutableArray#` / `getSizeofMutableByteArray#`
-                    if matches!(name, "getSizeofSmallMutableArray#" | "getSizeofMutableByteArray#")
+                    if !val_raw
+                        && matches!(name, "getSizeofSmallMutableArray#" | "getSizeofMutableByteArray#")
                         && args.len() == 2
                         && !is_raw(&args[0])
                         && !matches!(args[0], Atom::Lit(_))
@@ -8442,7 +8491,8 @@ impl<'g> Gen<'g> {
                     }
 
                     // 1i. `clone[Small]MutableArray#` / `freeze[Small]Array#` / `thaw[Small]Array#` (n <= 64)
-                    if matches!(
+                    if !val_raw
+                        && matches!(
                         name,
                         "cloneMutableArray#"
                             | "cloneSmallMutableArray#"
@@ -21100,8 +21150,8 @@ mod known_global_call_tests {
     #[test]
     fn forward_and_mutual_entries_are_registered_before_body_generation() {
         let globals = vec![
-            SGlobal { name: "Main.main".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, single_entry: false, body: SExpr::App(Atom::Global(1), vec![Atom::Slot(1)]) }, worker: None },
-            SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, single_entry: false, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
+            SGlobal { name: "Main.main".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, single_entry: false, whnf_params: 0, body: SExpr::App(Atom::Global(1), vec![Atom::Slot(1)]) }, worker: None },
+            SGlobal { name: "Test.other".into(), closure: SClosure { arity: 1, captures: Vec::new(), raw_captures: 0, nslots: 2, nraw: 0, raw_args: Vec::new(), raw_free: Vec::new(), ret_raw: false, ret_tuple: None, ret_sum: None, uses_closure: false, single_entry: false, whnf_params: 0, body: SExpr::App(Atom::Global(0), vec![Atom::Slot(1)]) }, worker: None },
         ];
         let index = [("Main.main".to_string(), 0), ("Test.other".to_string(), 1)].into_iter().collect();
         let asm = Gen::program(&SProgram { globals, index, con_raw: HashMap::default(), con_tags: HashMap::default(), con_groups: Vec::new() });
@@ -21133,7 +21183,7 @@ mod known_global_call_tests {
             ret_raw: true,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
             body: SExpr::CallWorker(0, vec![Atom::Slot(r1), Atom::Slot(r0)]),
         };
         let globals = vec![SGlobal {
@@ -21149,7 +21199,7 @@ mod known_global_call_tests {
                 ret_raw: false,
                 ret_tuple: None, ret_sum: None,
                 uses_closure: false,
-                single_entry: false,
+                single_entry: false, whnf_params: 0,
                 body: SExpr::Atom(Atom::Slot(1)),
             },
             worker: Some((worker_closure, vec![true, true])),
@@ -21175,7 +21225,7 @@ mod known_global_call_tests {
             ret_raw: false,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
             body: SExpr::Atom(Atom::Lit(SLit::Int(999))),
         };
         let globals = vec![SGlobal {
@@ -21191,7 +21241,7 @@ mod known_global_call_tests {
                 ret_raw: false,
                 ret_tuple: None, ret_sum: None,
                 uses_closure: false,
-                single_entry: false,
+                single_entry: false, whnf_params: 0,
                 body: SExpr::Atom(Atom::Slot(1)),
             },
             worker: Some((worker_closure, vec![true])),
@@ -21261,7 +21311,7 @@ mod known_global_call_tests {
             ret_raw: false,
             ret_tuple: None, ret_sum: None,
             uses_closure: true,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
             body: SExpr::App(Atom::Global(0), vec![Atom::Free(0), Atom::Free(1)]),
         };
         let mut g = Gen::new();
@@ -21296,7 +21346,7 @@ mod known_global_call_tests {
             ret_raw: false,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
             body: SExpr::Atom(Atom::Slot(1)),
         };
         let mut g_leaf = Gen::new();
@@ -21436,7 +21486,7 @@ mod sprint6_codegen_tests {
             ret_raw: false,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
         }
     }
 
@@ -24328,7 +24378,7 @@ mod sprint6_codegen_tests {
             ret_raw: true,
             ret_tuple: None, ret_sum: None,
             uses_closure: false,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
             body: SExpr::Case(
                 Box::new(SExpr::Prim("quotWord#".into(), vec![Atom::Slot(r0), Atom::Slot(r1)])),
                 r2,
@@ -24573,7 +24623,7 @@ mod sprint6_codegen_tests {
             ret_tuple: None,
             ret_sum: Some(vec![vec![false], vec![true, false]]),
             uses_closure: false,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
             body: SExpr::Case(
                 Box::new(SExpr::Atom(Atom::Slot(r_tag_in))),
                 UNUSED_SLOT,
@@ -24639,6 +24689,7 @@ mod sprint6_codegen_tests {
             ret_sum: None,
             uses_closure: true,
             single_entry: true,
+            whnf_params: 0,
             body: SExpr::Atom(Atom::Free(0)),
         };
         let normal_thunk = SClosure { single_entry: false, ..once_thunk.clone() };
@@ -24871,7 +24922,7 @@ mod sprint6_codegen_tests {
             ret_tuple: None,
             ret_sum: None,
             uses_closure: false,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
             body: SExpr::CallWorker(
                 0,
                 vec![
@@ -24928,7 +24979,7 @@ mod sprint6_codegen_tests {
             ret_tuple: None,
             ret_sum: None,
             uses_closure: false,
-            single_entry: false,
+            single_entry: false, whnf_params: 0,
             body: SExpr::Case(
                 Box::new(SExpr::App(Atom::Global(1), vec![Atom::Lit(SLit::Int(1))])),
                 UNUSED_SLOT,

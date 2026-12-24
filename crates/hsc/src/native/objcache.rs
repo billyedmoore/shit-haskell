@@ -24,8 +24,8 @@ const CACHE_FORMAT_VERSION: u32 = 9;
 const META_MAGIC: &[u8; 8] = b"HSCM0009";
 
 /// Bump whenever the Core-level fast unit summary (`f-*.bin`) format or hashing inputs change.
-const FAST_CACHE_FORMAT_VERSION: u32 = 1;
-const FAST_MAGIC: &[u8; 8] = b"HSCF0001";
+const FAST_CACHE_FORMAT_VERSION: u32 = 2;
+const FAST_MAGIC: &[u8; 8] = b"HSCF0002";
 
 /// Implicit RTS/primop constructors whose `(tag, total)` and unboxed layout affect codegen even
 /// when not syntactically mentioned in a unit's body.
@@ -999,6 +999,7 @@ fn hash_closure(
     }
     h.bool(c.uses_closure);
     h.bool(c.single_entry);
+    h.u64(c.whnf_params);
     hash_expr(h, &c.body, global_names, refs_globals, refs_cons);
 }
 
@@ -1512,6 +1513,16 @@ fn core_unit_key(
             }
         }
         match env.worker_strict.get(v) {
+            None => h.u8(0),
+            Some(ws) => {
+                h.u8(1);
+                h.u32(ws.len() as u32);
+                for &b in ws {
+                    h.bool(b);
+                }
+            }
+        }
+        match env.whnf_params_map.get(v) {
             None => h.u8(0),
             Some(ws) => {
                 h.u8(1);
@@ -2461,6 +2472,7 @@ mod tests {
             ret_sum: None,
             uses_closure: false,
             single_entry: false,
+            whnf_params: 0,
             body,
         }
     }

@@ -779,6 +779,23 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
             };
             ret_int(m, r as i64)
         }
+        "rintDouble" | "rintFloat" => {
+            let v = force_arg(m, 0)?;
+            let x = f64::from_bits(c_word(m, v, 'd')?);
+            let r = if name == "rintFloat" {
+                (x as f32).round_ties_even() as f64
+            } else {
+                x.round_ties_even()
+            };
+            if m.hp + 48 > m.hplim {
+                m.reserve(8);
+            }
+            let p = m.alloc(2);
+            m.heap_set(p, heap::header(kind::DOUBLE, 1, 0));
+            m.heap_set(p + 8, r.to_bits());
+            let dv = heap::tag_ptr(p, 1);
+            state_pair(m, dv)
+        }
         "errorBelch2" => {
             let _ = addr_arg(m, 0)?;
             let _ = addr_arg(m, 1)?;

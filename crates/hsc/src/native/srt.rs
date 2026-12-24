@@ -435,6 +435,7 @@ mod tests {
             ret_sum: None,
             uses_closure: false,
             single_entry: false,
+            whnf_params: 0,
             body,
         }
     }

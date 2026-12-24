@@ -147,6 +147,59 @@ pub fn capi_wrapper_for(c: &Capi<'_>) -> String {
     format!("hsc_capi_{safe_sym}_{h:016x}")
 }
 
+/// Returns the C symbol name (`{sym}` for `@PLT` or `hsc_capi_*` wrapper) when `name` is an
+/// unsafe `ccall:`/`capi:` primitive lowered via the generic direct-call fast path in native
+/// codegen (up to 6 GP + 8 FP arguments, excluding bespoke inline special-cases).
+pub fn inline_direct_sym(name: &str) -> Option<String> {
+    if is_safe(name) {
+        return None;
+    }
+    if !(name.starts_with("ccall:") || parse_capi(name).is_some_and(|ca| !ca.value)) {
+        return None;
+    }
+    let (sig, ret, sym) = parse(name)?;
+    if matches!(
+        sym,
+        "memcmp"
+            | "strlen"
+            | "memcpy"
+            | "memmove"
+            | "memset"
+            | "memchr"
+            | "isDoubleNaN"
+            | "isDoubleInfinite"
+            | "isDoubleDenormalized"
+            | "isDoubleNegativeZero"
+            | "isDoubleFinite"
+            | "isFloatNaN"
+            | "isFloatInfinite"
+            | "isFloatDenormalized"
+            | "isFloatNegativeZero"
+            | "isFloatFinite"
+    ) {
+        return None;
+    }
+    let n_gp = sig.bytes().filter(|b| !matches!(b, b'd' | b'f')).count();
+    let n_fp = sig.len() - n_gp;
+    let ret_ok = matches!(ret, 'v' | 'b' | 'B' | 'h' | 'H' | 'w' | 'W' | 'i' | 'p' | 'd' | 'f');
+    if n_gp > 6 || n_fp > 8 || !ret_ok {
+        return None;
+    }
+    if sym == "rintDouble" {
+        Some("rint".to_string())
+    } else if sym == "rintFloat" {
+        Some("rintf".to_string())
+    } else if is_rts_override_sym(sym) || sym.starts_with('&') || sym == "dynamic" || sym == "wrapper" {
+        None
+    } else if let Some(ca) = parse_capi(name) {
+        (!ca.value && !ca.symbol.starts_with('&')).then(|| capi_wrapper_for(&ca))
+    } else if direct_libc_sym(sym) {
+        Some(sym.to_string())
+    } else {
+        None
+    }
+}
+
 /// Returns true for foreign symbol names intercepted by `machine::prims_ffi::run` or
 /// `ccall::lookup`/`rts_fallback`. Native codegen MUST NOT bypass the RTS for these symbols.
 pub fn is_rts_override_sym(sym: &str) -> bool {
@@ -235,6 +288,8 @@ pub fn is_rts_override_sym(sym: &str) -> bool {
             | "isFloatNegativeZero"
             | "isDoubleFinite"
             | "isFloatFinite"
+            | "rintDouble"
+            | "rintFloat"
             | "errorBelch2"
             | "shutdownHaskellAndExit"
             | "shutdownHaskellAndSignal"
