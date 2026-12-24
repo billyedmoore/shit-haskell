@@ -31,6 +31,15 @@ The differential tester compares acceptance with GHC. A test can also supply a
 `.diag` sidecar with one required fragment of hsc's diagnostics per line.
 Use `-v` to see both compilers' diagnostics when a case fails.
 
+For deterministic differential fuzzing against GHC (both batched runtime cases
+and `-fno-code` front-end/type-system edge cases):
+
+```sh
+cargo build --release -p hsfuzz
+./target/release/hsfuzz --hsc target/release/hsc --count 500 --seed 1 --out target/hsfuzz
+./target/release/hsfuzz --hsc target/release/hsc --duration 30m --seed 1 --out target/hsfuzz
+```
+
 ## CHURCH (`church`) — Drop-In `cabal` Replacement
 
 **CHURCH** (**C**abal **H**ates **U**s **R**unning **C**ustom **H**askell) is a standalone Rust
