@@ -1760,6 +1760,24 @@ impl Checker {
         Ok(())
     }
 
+    /// Kind-checks a multiplicity annotation (from `let %m ...`) against `GHC.Types.Multiplicity`.
+    pub(super) fn check_mult_kind(&mut self, m: &Type, loc: Loc) -> TR<()> {
+        let mut vars = HashMap::new();
+        let mut kvars = HashMap::new();
+        let local_cons = HashMap::new();
+        let km = self.kind_of(m, &mut vars, &mut kvars, &local_cons, loc)?;
+        let mult_k = Kind::Con("GHC.Types.Multiplicity".into());
+        if self.kinds.unify(&km, &mult_k).is_err() {
+            let shown = show(&self.kinds.zonk(&km));
+            let head = type_head_name(m);
+            return self.kind_err(
+                loc,
+                format!("Expected kind ‘Multiplicity’, but ‘{head}’ has kind ‘{shown}’"),
+            );
+        }
+        Ok(())
+    }
+
     /// Looks up the polymorphic kind of a type constructor or promoted data constructor.
     pub(super) fn lookup_tycon_kind(&mut self, c: &str) -> Option<Kind> {
         if let Some(k) = self.kinds.tycons.get(c).cloned() {

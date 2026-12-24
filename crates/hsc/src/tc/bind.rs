@@ -124,8 +124,8 @@ impl Checker {
             let (inner, mult_opt) = match d {
                 Decl::MultBind { mult, decl, loc } => {
                     self.loc = *loc;
-                    let sc = self.sig_scheme(mult, &[])?;
-                    let (mty, _, _) = self.metas.instantiate(&sc, self.level);
+                    let mty = self.visible_type_argument(mult)?;
+                    self.check_mult_kind(mult, *loc)?;
                     (decl.as_ref(), Some(mty))
                 }
                 other => (other, None),
@@ -278,7 +278,7 @@ impl Checker {
                             .map(|b| (b, super::usage::UsageEnv::empty()))
                     })
                 } else if track_local {
-                    self.with_usage_scope(|tc| {
+                    self.with_tracking_usage(true, |tc| {
                         tc.check_signed(&it.keys[0], clauses, &scheme, it.loc, scoped_binders)
                     })
                 } else {
@@ -289,9 +289,15 @@ impl Checker {
                     Ok((binds, rhs_usage)) => {
                         out.extend(binds);
                         if track_local {
+                            let binder_mults = it
+                                .mult
+                                .as_ref()
+                                .map(|m| it.keys.iter().map(|k| (k.clone(), m.clone(), it.loc)).collect())
+                                .unwrap_or_default();
                             local_usages.push(super::usage::LocalGroupUsage {
                                 binders: it.keys.clone(),
                                 mult: it.mult.clone(),
+                                binder_mults,
                                 pat_tree: None,
                                 lazy_pat: false,
                                 rhs_usage,
@@ -363,7 +369,7 @@ impl Checker {
 
         let mut single_pat_tree: Option<super::usage::PatUsageTree> = None;
         let mut single_lazy_pat = false;
-        let (cores, rhs_usage) = self.with_usage_scope(|tc| {
+        let (cores, rhs_usage) = self.with_tracking_usage(track_local, |tc| {
             let mut cores: Vec<(String, Core)> = Vec::new();
             for it in items {
                 tc.loc = it.loc;
@@ -422,9 +428,18 @@ impl Checker {
             Ok(cores)
         })?;
         let local_usage = if track_local {
+            let mut binder_mults = Vec::new();
+            for it in items {
+                if let Some(m) = &it.mult {
+                    for k in &it.keys {
+                        binder_mults.push((k.clone(), m.clone(), it.loc));
+                    }
+                }
+            }
             Some(super::usage::LocalGroupUsage {
                 binders: items.iter().flat_map(|it| it.keys.iter().cloned()).collect(),
                 mult: items.iter().find_map(|it| it.mult.clone()),
+                binder_mults,
                 pat_tree: single_pat_tree,
                 lazy_pat: single_lazy_pat,
                 rhs_usage,
@@ -868,6 +883,30 @@ impl Checker {
             }
             self.wanted.push(w);
         }
+        self.retry_deferred()?;
+        let mut remaining_deferred = Vec::new();
+        for (a, b, eq_loc) in std::mem::take(&mut self.deferred_eqs) {
+            let a = self.normalize(&a);
+            let b = self.normalize(&b);
+            if a == b {
+                continue;
+            }
+            if !self.has_insoluble_given()
+                && !self.metas.has_poisoned_meta(&a)
+                && !self.metas.has_poisoned_meta(&b)
+                && (self.has_closed_family(&a) || self.has_closed_family(&b))
+                && (mentions(&a, &skolems) || mentions(&b, &skolems))
+            {
+                let (sa, sb) = self.show_type_pair(&a, &b);
+                skolem_errs.push(super::TcError {
+                    loc: eq_loc,
+                    msg: format!("Couldn't match type ‘{sa}’ with ‘{sb}’"),
+                });
+                continue;
+            }
+            remaining_deferred.push((a, b, eq_loc));
+        }
+        self.deferred_eqs = remaining_deferred;
         self.givens.truncate(givens_len);
         if !skolem_errs.is_empty() {
             let mut it = skolem_errs.into_iter();

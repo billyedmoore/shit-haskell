@@ -66,6 +66,16 @@ pub(super) fn match_pat_with(pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>, stuck:
                 _ => Match::Stuck,
             }
         }
+        (Ty::Con(a), Ty::App(f, m))
+            if a == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
+        {
+            match_pat_with(&Ty::con(super::types::MULT_MANY), m, sub, stuck)
+        }
+        (Ty::App(f, m), Ty::Con(b))
+            if b == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
+        {
+            match_pat_with(m, &Ty::con(super::types::MULT_MANY), sub, stuck)
+        }
         _ => Match::No,
     }
 }
@@ -597,6 +607,22 @@ impl Checker {
         }
     }
 
+    /// Whether a (normalised) type still contains a stuck closed type family application.
+    pub(super) fn has_closed_family(&self, t: &Ty) -> bool {
+        if let Some((name, _)) = self.family_app(t) {
+            if self.env.families.get(&name).is_some_and(|f| f.closed && !f.data) {
+                return true;
+            }
+        }
+        match t {
+            Ty::App(f, a) => self.has_closed_family(f) || self.has_closed_family(a),
+            Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
+                self.has_closed_family(b) || ps.iter().any(|p| p.args.iter().any(|a| self.has_closed_family(a)))
+            }
+            _ => false,
+        }
+    }
+
     /// Retries deferred equalities whose families can now reduce.
     pub fn retry_deferred(&mut self) -> TR<()> {
         let mut errs = Vec::new();
@@ -821,21 +847,46 @@ impl Checker {
             kinds.pop();
             rhs_ty = (*f).clone();
         }
-        if data {
-            if let Some(info) = self.env.families.get(name) {
+        let var_kinds: Vec<Option<String>> = tvs.iter().map(|v| var_kinds.get(v).cloned()).collect();
+        let var_kinds = if var_kinds.iter().any(Option::is_some) { var_kinds } else { Vec::new() };
+        if let Some(info) = self.env.families.get(name) {
+            if data {
                 let new_rep = rhs_rep_head(&rhs_ty);
                 for existing in &info.equations {
                     if new_rep.is_some() && new_rep == rhs_rep_head(&existing.rhs) {
                         continue;
                     }
-                    if data_patterns_overlap(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
+                    if patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds).is_some() {
                         return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
+                    }
+                }
+            } else if !info.closed && !default {
+                for existing in &info.equations {
+                    if existing.default {
+                        continue;
+                    }
+                    if let Some(subst) = patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
+                        let kinds_ok = existing.var_kinds.iter().enumerate().all(|(idx, want)| {
+                            let Some(want) = want else { return true };
+                            let bound = apply_pat_subst(&Ty::Gen(idx as u32), &subst);
+                            !self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, want))
+                        }) && var_kinds.iter().enumerate().all(|(idx, want)| {
+                            let Some(want) = want else { return true };
+                            let bound = apply_pat_subst(&Ty::Gen(existing.nvars + idx as u32), &subst);
+                            !self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, want))
+                        });
+                        if !kinds_ok {
+                            continue;
+                        }
+                        let old_rhs = apply_pat_subst(&existing.rhs, &subst);
+                        let new_rhs = apply_pat_subst(&shift_gen(&rhs_ty, existing.nvars), &subst);
+                        if old_rhs != new_rhs {
+                            return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
+                        }
                     }
                 }
             }
         }
-        let var_kinds: Vec<Option<String>> = tvs.iter().map(|v| var_kinds.get(v).cloned()).collect();
-        let var_kinds = if var_kinds.iter().any(Option::is_some) { var_kinds } else { Vec::new() };
         let eqn = FamEqn {
             nvars: tvs.len() as u32,
             args: pats,
@@ -940,17 +991,23 @@ fn unify_pat(a: &Ty, b: &Ty, subst: &mut std::collections::HashMap<u32, Ty>) -> 
         }
         (Ty::App(f1, a1), Ty::App(f2, a2)) => unify_pat(f1, f2, subst) && unify_pat(a1, a2, subst),
         (Ty::Con(c1), Ty::Con(c2)) => c1 == c2,
+        (Ty::Con(c), Ty::App(f, m)) | (Ty::App(f, m), Ty::Con(c))
+            if c == super::types::ARROW
+                && matches!(deref_pat(f, subst), Ty::Con(fc) if fc == super::types::FUN) =>
+        {
+            unify_pat(m, &Ty::con(super::types::MULT_MANY), subst)
+        }
         _ => false,
     }
 }
 
-fn data_patterns_overlap(
+fn patterns_unifier(
     old_args: &[Ty],
     old_kinds: &[Option<String>],
     old_nvars: u32,
     new_args: &[Ty],
     new_kinds: &[Option<String>],
-) -> bool {
+) -> Option<std::collections::HashMap<u32, Ty>> {
     let n = old_args.len().min(new_args.len());
     for i in 0..n {
         if let (Some(k1), Some(k2)) = (
@@ -958,7 +1015,7 @@ fn data_patterns_overlap(
             new_kinds.get(i).and_then(|k| k.as_deref()),
         ) {
             if !same_kind(k1, k2) {
-                return false;
+                return None;
             }
         }
     }
@@ -966,10 +1023,44 @@ fn data_patterns_overlap(
     for i in 0..n {
         let shifted = shift_gen(&new_args[i], old_nvars);
         if !unify_pat(&old_args[i], &shifted, &mut subst) {
-            return false;
+            return None;
         }
     }
-    true
+    Some(subst)
+}
+
+fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
+    match deref_pat(t, subst) {
+        Ty::App(f, a) => {
+            let f = apply_pat_subst(&f, subst);
+            let a = apply_pat_subst(&a, subst);
+            if matches!(&f, Ty::Con(c) if c == super::types::FUN) && a.is_mult_many() {
+                Ty::con(super::types::ARROW)
+            } else {
+                Ty::app(f, a)
+            }
+        }
+        Ty::Qual(ps, b) => Ty::Qual(
+            ps.iter()
+                .map(|p| super::types::Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| apply_pat_subst(a, subst)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(apply_pat_subst(&b, subst)),
+        ),
+        Ty::Forall(vs, ps, b) => Ty::Forall(
+            vs,
+            ps.iter()
+                .map(|p| super::types::Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| apply_pat_subst(a, subst)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(apply_pat_subst(&b, subst)),
+        ),
+        other => other,
+    }
 }
 
 /// A structural kind tag from an explicit kind annotation `(p :: k)`: concrete constructors keep

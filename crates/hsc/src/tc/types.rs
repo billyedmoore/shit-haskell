@@ -202,7 +202,14 @@ impl Scheme {
 pub fn subst_gen(t: &Ty, args: &[Ty]) -> Ty {
     match t {
         Ty::Gen(i) => args.get(*i as usize).cloned().unwrap_or(Ty::Gen(*i)),
-        Ty::App(f, a) => Ty::App(subst_gen_rc(f, args), subst_gen_rc(a, args)),
+        Ty::App(f, a) => {
+            let (f2, a2) = (subst_gen_rc(f, args), subst_gen_rc(a, args));
+            if matches!(f2.as_ref(), Ty::Con(c) if c == FUN) && a2.is_mult_many() {
+                Ty::con(ARROW)
+            } else {
+                Ty::App(f2, a2)
+            }
+        }
         Ty::Qual(ps, b) => Ty::Qual(ps.iter().map(|p| subst_gen_pred(p, args)).collect(), subst_gen_rc(b, args)),
         Ty::Forall(ids, ps, b) => Ty::Forall(
             ids.clone(),
@@ -221,8 +228,13 @@ fn subst_gen_rc(t: &Rc<Ty>, args: &[Ty]) -> Rc<Ty> {
         Ty::Gen(i) if args.get(*i as usize).is_none() => t.clone(),
         Ty::App(f, a) => {
             let (f2, a2) = (subst_gen_rc(f, args), subst_gen_rc(a, args));
-            if Rc::ptr_eq(f, &f2) && Rc::ptr_eq(a, &a2) { t.clone() }
-            else { Rc::new(Ty::App(f2, a2)) }
+            if matches!(f2.as_ref(), Ty::Con(c) if c == FUN) && a2.is_mult_many() {
+                Rc::new(Ty::con(ARROW))
+            } else if Rc::ptr_eq(f, &f2) && Rc::ptr_eq(a, &a2) {
+                t.clone()
+            } else {
+                Rc::new(Ty::App(f2, a2))
+            }
         }
         _ => Rc::new(subst_gen(t, args)),
     }
@@ -235,7 +247,15 @@ pub fn subst_bound(t: &Ty, ids: &[u32], tys: &[Ty]) -> Ty {
             Some(k) => tys[k].clone(),
             None => t.clone(),
         },
-        Ty::App(f, a) => Ty::app(subst_bound(f, ids, tys), subst_bound(a, ids, tys)),
+        Ty::App(f, a) => {
+            let f2 = subst_bound(f, ids, tys);
+            let a2 = subst_bound(a, ids, tys);
+            if matches!(&f2, Ty::Con(c) if c == FUN) && a2.is_mult_many() {
+                Ty::con(ARROW)
+            } else {
+                Ty::app(f2, a2)
+            }
+        }
         Ty::Qual(ps, b) => Ty::Qual(ps.iter().map(|p| subst_bound_pred(p, ids, tys)).collect(), Rc::new(subst_bound(b, ids, tys))),
         Ty::Forall(is, ps, b) => {
             // An inner quantifier of the same variable shadows it (a synonym's `forall`, expanded
@@ -424,10 +444,10 @@ impl Metas {
             Ty::Skol(id, _) if !self.skol_binds.contains_key(id) => t.clone(),
             Ty::App(f, a) => {
                 let (f2, a2) = (self.zonk_rc(f), self.zonk_rc(a));
-                if Rc::ptr_eq(&f2, f) && Rc::ptr_eq(&a2, a) {
-                    t.clone()
-                } else if matches!(f2.as_ref(), Ty::Con(c) if c == FUN) && a2.is_mult_many() {
+                if matches!(f2.as_ref(), Ty::Con(c) if c == FUN) && a2.is_mult_many() {
                     Rc::new(Ty::con(ARROW))
+                } else if Rc::ptr_eq(&f2, f) && Rc::ptr_eq(&a2, a) {
+                    t.clone()
                 } else {
                     Rc::new(Ty::App(f2, a2))
                 }

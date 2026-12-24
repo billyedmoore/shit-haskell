@@ -3203,6 +3203,7 @@ impl Reify {
         match t {
             Ty::Con(c) => match c.as_str() {
                 crate::tc::types::ARROW => self.syn("ArrowT"),
+                crate::tc::types::FUN => self.syn("MulArrowT"),
                 crate::tc::types::LIST => self.syn("ListT"),
                 "Builtin.()" => app(self.syn("TupleT"), Expr::Lit(Lit::Int("0".into()), loc)),
                 n if n.starts_with("Builtin.(,") => app(self.syn("TupleT"), Expr::Lit(Lit::Int((n.len() - "Builtin.(".len()).to_string()), loc)),

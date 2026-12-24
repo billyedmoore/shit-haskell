@@ -564,13 +564,13 @@ impl Checker {
         if !self.linear_types && self.usage_depth == 0 && !has_explicit {
             return ty;
         }
-        let field_mults: Vec<Ty> = if has_explicit {
+        let field_mults: Vec<(bool, Ty)> = if has_explicit {
             dc.field_mults
                 .iter()
-                .map(|m| super::types::subst_gen(m, inst_args))
+                .map(|m| (m.is_mult_one(), super::types::subst_gen(m, inst_args)))
                 .collect()
         } else {
-            vec![Ty::con(MULT_ONE); arity]
+            vec![(true, Ty::con(MULT_ONE)); arity]
         };
         if field_mults.len() != arity {
             return ty;
@@ -587,9 +587,9 @@ impl Checker {
             cur = r.clone();
         }
         let mut result = cur;
-        for (a, fm) in params.into_iter().zip(field_mults).rev() {
+        for (a, (raw_is_one, fm)) in params.into_iter().zip(field_mults).rev() {
             let p = self.metas.prune(&fm);
-            let m = if p.is_mult_one() {
+            let m = if raw_is_one && p.is_mult_one() {
                 if self.linear_types || self.usage_depth > 0 {
                     self.fresh_mult_meta()
                 } else {
@@ -659,10 +659,11 @@ impl Checker {
                 let u_body = body_usage.take_var(v);
                 let u_self = g.rhs_usage.map.remove(v);
                 if let Some(m) = &g.mult {
-                    let total_u = match (u_body, u_self) {
-                        (Some(ub), Some(us)) => Some(Usage::add(ub, us)),
-                        (None, Some(us)) => Some(us),
-                        (u, None) => u,
+                    let total_u = if u_self.is_some() {
+                        // Any self-recursive binding demands `Many` in GHC 9.12.2.
+                        Some(Usage::Many)
+                    } else {
+                        u_body
                     };
                     self.check_sub_usage(total_u, m, g.loc, Some(v))?;
                     g.rhs_usage.scale_by_ty(&self.metas, m);
@@ -674,17 +675,40 @@ impl Checker {
                 continue;
             }
 
-            // Mutually recursive multi-binder SCC.
+            // Mutually recursive multi-binder SCC: preserve internal SCC usages before removing
+            // internal binders so explicit `%m` annotations on any binder in the SCC are enforced.
+            let mut scc_uses: HashMap<String, Usage> = HashMap::new();
             for b in &g.binders {
-                g.rhs_usage.map.remove(b);
-            }
-            let mut combined = Usage::Zero;
-            for b in &g.binders {
-                if let Some(u) = body_usage.take_var(b) {
-                    combined = Usage::add(combined, u);
+                if let Some(u) = g.rhs_usage.map.remove(b) {
+                    scc_uses.insert(b.clone(), u);
                 }
             }
-            if let Some(m) = &g.mult {
+            let mut combined = Usage::Zero;
+            let mut body_uses: HashMap<String, Option<Usage>> = HashMap::new();
+            for b in &g.binders {
+                let u_body = body_usage.take_var(b);
+                if let Some(u) = &u_body {
+                    combined = Usage::add(combined, u.clone());
+                }
+                body_uses.insert(b.clone(), u_body);
+            }
+            for (b, m, loc) in &g.binder_mults {
+                let u_body = body_uses.get(b).cloned().flatten();
+                let total_u = if scc_uses.contains_key(b) {
+                    // Any binder participating in a recursive cycle demands `Many` in GHC 9.12.2.
+                    Some(Usage::Many)
+                } else {
+                    u_body
+                };
+                self.check_sub_usage(total_u, m, *loc, Some(b))?;
+            }
+            if !g.binder_mults.is_empty() {
+                if g.binder_mults.iter().any(|(_, m, _)| self.is_mult_many_pruned(m)) {
+                    g.rhs_usage.scale_by(&Usage::Many);
+                } else if let Some((_, m, _)) = g.binder_mults.first() {
+                    g.rhs_usage.scale_by_ty(&self.metas, m);
+                }
+            } else if let Some(m) = &g.mult {
                 self.check_sub_usage(Some(combined), m, g.loc, g.binders.first().map(String::as_str))?;
                 g.rhs_usage.scale_by_ty(&self.metas, m);
             } else {
@@ -703,6 +727,8 @@ pub struct LocalGroupUsage {
     pub binders: Vec<String>,
     /// Explicit multiplicity annotation from `let %m ...`, if any.
     pub mult: Option<Ty>,
+    /// Per-binder explicit multiplicity annotations `(binder_key, mult, loc)` across the SCC.
+    pub binder_mults: Vec<(String, Ty, Loc)>,
     /// Pattern usage tree for strict pattern bindings (`let !pat = rhs`).
     pub pat_tree: Option<PatUsageTree>,
     /// True for lazy non-variable pattern bindings (`let (x, y) = rhs`), which always scale by `Many`.

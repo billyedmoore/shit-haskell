@@ -876,6 +876,15 @@ impl Checker {
                     }
                 }
             }
+            if dd.newtype && has_non_one_mult {
+                return Err(TcError {
+                    loc: c.loc,
+                    msg: format!(
+                        "A newtype constructor must be linear\nIn the definition of data constructor ‘{}’",
+                        c.name
+                    ),
+                });
+            }
             if !has_non_one_mult {
                 field_mults.clear();
             }

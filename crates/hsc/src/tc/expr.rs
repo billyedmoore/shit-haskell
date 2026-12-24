@@ -180,9 +180,10 @@ impl Checker {
         let has_mult = decls.iter().any(|d| matches!(d, Decl::MultBind { .. }));
         if self.usage_depth > 0 || has_mult {
             let (binds, local_usages) = self.infer_binds_usage(decls, false)?;
-            let track_mult = local_usages
-                .iter()
-                .any(|g| g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
+            let track_mult = local_usages.iter().any(|g| {
+                g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m))
+                    || g.binder_mults.iter().any(|(_, m, _)| !self.is_mult_many_pruned(m))
+            });
             let (cb, mut body_u) = self.with_tracking_usage(track_mult, |tc| tc.check(body, ty))?;
             self.resolve_local_usages(local_usages, &mut body_u)?;
             if self.usage_depth > 0 {
@@ -200,9 +201,10 @@ impl Checker {
         let has_mult = decls.iter().any(|d| matches!(d, Decl::MultBind { .. }));
         if self.usage_depth > 0 || has_mult {
             let (binds, local_usages) = self.infer_binds_usage(decls, false)?;
-            let track_mult = local_usages
-                .iter()
-                .any(|g| g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
+            let track_mult = local_usages.iter().any(|g| {
+                g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m))
+                    || g.binder_mults.iter().any(|(_, m, _)| !self.is_mult_many_pruned(m))
+            });
             let ((cb, tb), mut body_u) = self.with_tracking_usage(track_mult, |tc| tc.infer(body))?;
             self.resolve_local_usages(local_usages, &mut body_u)?;
             if self.usage_depth > 0 {
@@ -472,10 +474,6 @@ impl Checker {
     /// the arguments are checked, so that their constraints are solved at the known type.
     /// Returns the Core and the result type.
     fn infer_spine(&mut self, e: &Expr, expected: Option<&Ty>) -> TR<(Core, Ty)> {
-        self.infer_spine_inner(e, expected, false)
-    }
-
-    fn infer_spine_inner(&mut self, e: &Expr, expected: Option<&Ty>, force_first_many: bool) -> TR<(Core, Ty)> {
         let mut spine: Vec<&Expr> = Vec::new();
         let mut head = e;
         while let Expr::App(f, a) = head {
@@ -485,19 +483,37 @@ impl Checker {
         spine.reverse();
         // `f $ x` is `f x`, as GHC types and desugars it: no thunk for the argument of `$`, and
         // `f` may be polymorphic (`runST $ do ..`). Under `LinearTypes`, `($) :: (a -> b) -> a -> b`
-        // requires `f`'s first arrow to have multiplicity `Many` and scales both `f` and `x` by `Many`.
+        // requires the arrow taking `spine[1]` (at index `dollar_idx`) to have multiplicity `Many`,
+        // and scales both the entire `spine[0]` expression and `spine[1]` by `Many`.
+        let mut dollar_idx: Option<usize> = None;
         if let Expr::Var(q, _) = head {
             if spine.len() >= 2 && qkey(q) == "GHC.Internal.Base.$" {
-                let mut direct = Expr::App(Box::new(spine[0].clone()), Box::new(spine[1].clone()));
-                for a in &spine[2..] {
-                    direct = Expr::App(Box::new(direct), Box::new((*a).clone()));
+                let fn_expr = spine.remove(0);
+                // Peel `fn_expr` unless it is itself a `$` application (so nested `(f $ a) $ b`
+                // preserves the inner `$` boundary).
+                let mut fn_args: Vec<&Expr> = Vec::new();
+                let mut fn_head = fn_expr;
+                while let Expr::App(f, a) = fn_head {
+                    fn_args.push(a.as_ref());
+                    fn_head = f.as_ref();
                 }
+                let inner_is_dollar = matches!(fn_head, Expr::Var(q2, _) if fn_args.len() >= 2 && qkey(q2) == "GHC.Internal.Base.$");
                 let force = self.linear_types || self.usage_depth > 0;
-                return self.infer_spine_inner(&direct, expected, force);
+                if inner_is_dollar {
+                    head = fn_expr;
+                    dollar_idx = force.then_some(0);
+                } else {
+                    fn_args.reverse();
+                    let k = fn_args.len();
+                    fn_args.extend(spine);
+                    head = fn_head;
+                    spine = fn_args;
+                    dollar_idx = force.then_some(k);
+                }
             }
         }
         let track_usage = self.usage_depth > 0;
-        let ((mut core, mut tf), mut u_head) = if track_usage {
+        let ((mut core, mut tf), u_head) = if track_usage {
             self.with_usage_scope(|tc| tc.infer(head))?
         } else {
             (self.infer(head)?, UsageEnv::empty())
@@ -530,7 +546,7 @@ impl Checker {
             if !found.is_empty() {
                 mid_dicts.push((params.len(), found));
             }
-            let force_many = force_first_many && arg_idx == 0;
+            let force_many = dollar_idx == Some(arg_idx);
             let (mult, arg, res) = match self.metas.prune(&tf).as_fun_mult_opt() {
                 Some((m, x, y)) => {
                     if force_many {
@@ -655,17 +671,42 @@ impl Checker {
             }
         }
         if track_usage {
-            if force_first_many {
-                u_head.scale_by(&Usage::Many);
-            }
-            self.cur_usage.add_assign(u_head);
-            for (u_opt, mult) in arg_usages.into_iter().zip(&mults) {
-                if let Some(mut u_arg) = u_opt {
-                    match mult {
-                        Some(m) => u_arg.scale_by_ty(&self.metas, m),
-                        None => u_arg.scale_by(&Usage::Many),
+            if let Some(didx) = dollar_idx {
+                let mut fn_usage = u_head;
+                for (u_opt, mult) in arg_usages.iter_mut().take(didx).zip(&mults) {
+                    if let Some(mut u_arg) = u_opt.take() {
+                        match mult {
+                            Some(m) => u_arg.scale_by_ty(&self.metas, m),
+                            None => u_arg.scale_by(&Usage::Many),
+                        }
+                        fn_usage.add_assign(u_arg);
                     }
-                    self.cur_usage.add_assign(u_arg);
+                }
+                fn_usage.scale_by(&Usage::Many);
+                self.cur_usage.add_assign(fn_usage);
+                for (i, (u_opt, mult)) in arg_usages.into_iter().zip(&mults).enumerate().skip(didx) {
+                    if let Some(mut u_arg) = u_opt {
+                        if i == didx {
+                            u_arg.scale_by(&Usage::Many);
+                        } else {
+                            match mult {
+                                Some(m) => u_arg.scale_by_ty(&self.metas, m),
+                                None => u_arg.scale_by(&Usage::Many),
+                            }
+                        }
+                        self.cur_usage.add_assign(u_arg);
+                    }
+                }
+            } else {
+                self.cur_usage.add_assign(u_head);
+                for (u_opt, mult) in arg_usages.into_iter().zip(&mults) {
+                    if let Some(mut u_arg) = u_opt {
+                        match mult {
+                            Some(m) => u_arg.scale_by_ty(&self.metas, m),
+                            None => u_arg.scale_by(&Usage::Many),
+                        }
+                        self.cur_usage.add_assign(u_arg);
+                    }
                 }
             }
         }
@@ -1074,10 +1115,24 @@ impl Checker {
             Expr::List(elems, loc) => {
                 self.loc = *loc;
                 let elem = self.meta();
-                let mut cores = Vec::with_capacity(elems.len());
-                for e in elems {
-                    cores.push(self.check(e, &elem)?);
-                }
+                let cores = if self.overloaded_lists && self.usage_depth > 0 {
+                    let (cs, mut u_elems) = self.with_usage_scope(|tc| {
+                        let mut cs = Vec::with_capacity(elems.len());
+                        for e in elems {
+                            cs.push(tc.check(e, &elem)?);
+                        }
+                        Ok(cs)
+                    })?;
+                    u_elems.scale_by(&Usage::Many);
+                    self.cur_usage.add_assign(u_elems);
+                    cs
+                } else {
+                    let mut cs = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        cs.push(self.check(e, &elem)?);
+                    }
+                    cs
+                };
                 let n = cores.len();
                 let mut core = Core::Con("Builtin.[]".into(), vec![]);
                 for c in cores.into_iter().rev() {
@@ -1110,7 +1165,14 @@ impl Checker {
                 };
                 let call = args.into_iter().fold(prelude(name, *loc), app);
                 if self.overloaded_lists {
-                    let (seq, seq_ty) = self.infer(&call)?;
+                    let (seq, seq_ty) = if self.usage_depth > 0 {
+                        let (res, mut u_seq) = self.with_usage_scope(|tc| tc.infer(&call))?;
+                        u_seq.scale_by(&Usage::Many);
+                        self.cur_usage.add_assign(u_seq);
+                        res
+                    } else {
+                        self.infer(&call)?
+                    };
                     let (f, fty) = self.lookup_inst("GHC.Internal.IsList.fromList")?;
                     let (list_ty, res) = split_fun_ty(&fty);
                     self.unify_at(&list_ty, &seq_ty)?;
@@ -2346,9 +2408,10 @@ impl Checker {
         let has_mult = rhs.wheres.iter().any(|d| matches!(d, Decl::MultBind { .. }));
         if !rhs.wheres.is_empty() && (self.usage_depth > 0 || has_mult) {
             let (wheres, local_usages) = self.infer_binds_usage(&rhs.wheres, false)?;
-            let track_mult = local_usages
-                .iter()
-                .any(|g| g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
+            let track_mult = local_usages.iter().any(|g| {
+                g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m))
+                    || g.binder_mults.iter().any(|(_, m, _)| !self.is_mult_many_pruned(m))
+            });
             let (body, mut body_u) = self.with_tracking_usage(track_mult, |tc| match &rhs.body {
                 Body::Plain(e) => Ok(CBody::Expr(tc.check(e, ty)?)),
                 Body::Guarded(alts) => Ok(CBody::Guards(tc.guard_alts(alts, ty)?)),

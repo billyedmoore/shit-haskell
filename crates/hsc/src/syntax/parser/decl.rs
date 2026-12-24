@@ -1470,10 +1470,12 @@ impl Parser {
                     fields.push(Field {
                         ty: *arg,
                         strict: false,
-                        mult: Some(Type::Con(
-                            QName { qual: Some("%G:GHC.Types".into()), name: "'Many".into() },
-                            mult_loc,
-                        )),
+                        mult: self.exts.is_on("LinearTypes").then(|| {
+                            Type::Con(
+                                QName { qual: Some("%G:GHC.Types".into()), name: "'Many".into() },
+                                mult_loc,
+                            )
+                        }),
                     });
                     ty = *res;
                 }

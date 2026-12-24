@@ -862,6 +862,7 @@ impl Checker {
         if is_eq_class(&g.pred.class) && g.pred.args.len() == 2 {
             let (a, b) = (g.pred.args[0].clone(), g.pred.args[1].clone());
             self.refine_given_eq(&a, &b);
+            self.decompose_given_eq(&a, &b);
         }
         // The superclass equalities of a class given (transitively): one equating a rigid variable
         // to an application that mentions it (`b ~ (Body b) GhcPs`) is kept as that variable's
@@ -908,6 +909,43 @@ impl Checker {
         if family {
             self.refine_family_givens();
         }
+    }
+
+    /// Decomposes a given equality between applications of the same generative constructor
+    /// (`(i -> Curry xs (Curry ys i)) ~ (i -> Curry ks i)`) so inner family equalities become
+    /// direct givens for normalization.
+    fn decompose_given_eq(&mut self, a: &Ty, b: &Ty) {
+        fn go(tc: &mut Checker, a: &Ty, b: &Ty, depth: usize) {
+            if depth > 16 {
+                return;
+            }
+            let za = tc.normalize(&tc.metas.zonk(a));
+            let zb = tc.normalize(&tc.metas.zonk(b));
+            let (h1, a1) = za.split_apps();
+            let (h2, a2) = zb.split_apps();
+            if let (Ty::Con(c1), Ty::Con(c2)) = (h1, h2) {
+                if c1 == c2
+                    && a1.len() == a2.len()
+                    && !a1.is_empty()
+                    && (!tc.env.families.contains_key(c1) || tc.is_data_family(c1))
+                {
+                    let pairs: Vec<(Ty, Ty)> = a1.into_iter().zip(a2).map(|(x, y)| (x.clone(), y.clone())).collect();
+                    for (x, y) in pairs {
+                        if x != y {
+                            tc.refine_given_eq(&x, &y);
+                            if tc.family_app(&x).is_some() || tc.family_app(&y).is_some() {
+                                tc.givens.push(Given {
+                                    pred: Pred { class: EQ_CLASS.into(), args: vec![x.clone(), y.clone()] },
+                                    ev: Core::Con("Builtin.()".into(), vec![]),
+                                });
+                            }
+                            go(tc, &x, &y, depth + 1);
+                        }
+                    }
+                }
+            }
+        }
+        go(self, a, b, 0);
     }
 
     /// Refines rigid variables from a given equality `a ~ b`, flattening self-mentioning family
@@ -978,7 +1016,7 @@ impl Checker {
     /// Whether the current givens are contradictory (`TypeError ...` or an equality between two
     /// demonstrably distinct constructors such as `'[] ~ (x ': xs)`), making wanted equalities
     /// in this scope vacuously satisfied.
-    fn has_insoluble_given(&self) -> bool {
+    pub(super) fn has_insoluble_given(&self) -> bool {
         self.givens.iter().any(|g| {
             if g.pred.class == "TypeError" || g.pred.class.ends_with(".TypeError") {
                 return true;
@@ -2120,6 +2158,7 @@ impl Checker {
                 if self.env.tycons.contains_key(c)
                     || c == super::types::LIST
                     || c == super::types::ARROW
+                    || c == super::types::FUN
                     || c.starts_with("Builtin.(")
                     || c.starts_with("GHC.Prim.")
                 {
@@ -2473,23 +2512,35 @@ impl Checker {
     /// Whether an instance head pattern could match a zonked type once its unknowns are known
     /// (they, and family applications, may become anything).
     fn could_match(&self, pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>) -> bool {
-        if matches!(t, Ty::Meta(_)) || self.family_app(t).is_some() {
+        let t = self.metas.prune(t);
+        if matches!(t, Ty::Meta(_)) || self.family_app(&t).is_some() {
             return true;
         }
-        match (pat, t) {
+        match (pat, &t) {
             (Ty::Gen(i), _) => {
                 let i = *i as usize;
                 match &sub[i] {
-                    Some(prev) => *prev == *t || self.has_metas(prev) || self.has_metas(t),
+                    Some(prev) => *prev == t || self.has_metas(prev) || self.has_metas(&t),
                     None => {
-                        sub[i] = Some(t.clone());
+                        sub[i] = Some(t);
                         true
                     }
                 }
             }
             (Ty::Con(a), Ty::Con(b)) => a == b,
             (Ty::App(f1, a1), Ty::App(f2, a2)) => self.could_match(f1, f2, sub) && self.could_match(a1, a2, sub),
-            (Ty::Skol(..), _) => pat == t,
+            (Ty::Con(a), Ty::App(f, m))
+                if a == super::types::ARROW
+                    && matches!(self.metas.prune(f), Ty::Con(fc) if fc == super::types::FUN) =>
+            {
+                self.could_match(&Ty::con(super::types::MULT_MANY), m, sub)
+            }
+            (Ty::App(f, m), Ty::Con(b))
+                if b == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
+            {
+                self.could_match(m, &Ty::con(super::types::MULT_MANY), sub)
+            }
+            (Ty::Skol(..), _) => pat == &t,
             _ => false,
         }
     }
@@ -2510,9 +2561,10 @@ impl Checker {
             (Ty::Con(a), Ty::Con(b)) => a == b,
             (Ty::App(f1, a1), Ty::App(f2, a2)) => self.match_ty(f1, f2, sub) && self.match_ty(a1, a2, sub),
             (Ty::Con(a), Ty::App(f, m))
-                if a == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
+                if a == super::types::ARROW
+                    && matches!(self.metas.prune(f), Ty::Con(fc) if fc == super::types::FUN) =>
             {
-                m.is_mult_many()
+                self.metas.prune(m).is_mult_many()
             }
             (Ty::App(f, m), Ty::Con(b))
                 if b == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
