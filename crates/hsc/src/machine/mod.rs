@@ -25,9 +25,9 @@ use heap::{kind, Heap, Word};
 const STACK_WORDS: usize = 1 << 26;
 /// Words of the old generation at start (the first major collection comes when it is full).
 const HEAP_WORDS: usize = 1 << 22;
-/// Words of the starting nursery (8 MB); grows up to `NURSERY_MAX_WORDS` under survival and
+/// Words of the starting nursery (4 MB); grows up to `NURSERY_MAX_WORDS` under survival and
 /// shrinks down to `NURSERY_MIN_WORDS` (2 MB, cache-resident) when survival is very low.
-const NURSERY_WORDS: usize = 1 << 20;
+const NURSERY_WORDS: usize = 1 << 19;
 const NURSERY_MIN_WORDS: usize = 1 << 18;
 /// The nursery grows up to this while many of its objects survive (a program building a large
 /// structure), so that it is not copied in small steps; it shrinks back when few survive.
@@ -725,7 +725,7 @@ impl Machine {
         }
         // Soft-start fast path: when the default nursery started capped at ~128 KB on 4 KB pages
         // and the program allocates past that without needing a real GC, jump `hp` directly to
-        // `nursery + 2 MB` (already `MADV_HUGEPAGE`-advised) and restore the full 8 MB nursery
+        // `nursery + 2 MB` (already `MADV_HUGEPAGE`-advised) and restore the full default nursery
         // budget. All earlier objects in `[nursery, nursery + 144 KB)` remain valid `space::NURSERY`
         // objects evacuated on the first real collection, avoiding premature minor GCs and
         // premature old-gen promotion.
@@ -853,7 +853,6 @@ impl Machine {
         let to_surv = (self.heap.surv_base(1 - cur), self.heap.nursery_max);
         let mut still_young = std::mem::take(&mut self.still_young_buf);
         still_young.clear();
-        let words = self.heap.nursery_words;
         if !major {
             // The mutator is stopped and the buffer is rebuilt only after collection returns.
             let rem_end = self.rem_count();
@@ -884,10 +883,8 @@ impl Machine {
                 self.heap.nursery_soft_start = false;
                 let usual = NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14));
                 self.heap.nursery_words = usual.min(self.heap.nursery_max);
-            } else if 4 * surv > words && 2 * words <= self.heap.nursery_max {
-                self.heap.nursery_words = 2 * words;
-            } else if 32 * surv < words && words / 2 >= floor {
-                self.heap.nursery_words = words / 2;
+            } else {
+                self.heap.adjust_nursery(surv, floor);
             }
             // The young objects are the survivors now (the nursery is empty): the slots
             // from `first` to the stack's end (deepest last) refer to none of them. Only

@@ -691,6 +691,8 @@ pub struct Heap {
     pub surv_cur: usize,
     /// Live words in the active survivor space. Workers may leave gaps between their chunks.
     pub surv_used: usize,
+    /// Cumulative nursery words allocated into the current unpromoted survivor cohort.
+    pub surv_age_words: usize,
     /// Estimated evacuation work from the previous minor collection.
     pub last_minor_work: usize,
     /// Minor collections left that promote the nursery's survivors directly into the old space
@@ -743,6 +745,7 @@ impl Heap {
             nursery_words: 0,
             surv_cur: 0,
             surv_used: 0,
+            surv_age_words: 0,
             last_minor_work: 0,
             direct_left: 0,
             nursery_max: 0,
@@ -779,6 +782,7 @@ impl Heap {
             nursery_words: 0,
             surv_cur: 0,
             surv_used: 0,
+            surv_age_words: 0,
             last_minor_work: 0,
             direct_left: 0,
             nursery_max: 0,
@@ -898,6 +902,7 @@ impl Heap {
         self.surv_cur = 0;
         self.surv_used = 0;
         self.nursery_tail_trim = 0;
+        self.surv_age_words = 0;
     }
 
     /// Promotes the evacuated leading 2 MB of the nursery from 4 KB pages to a 2 MB huge page
@@ -938,6 +943,23 @@ impl Heap {
                 advise(tail, tail + chunk, MADV_DONTNEED);
             }
             self.nursery_thp = true;
+        }
+    }
+
+    /// Resizes the active nursery after a minor collection that retained `surv` words, keeping it
+    /// within `[floor, nursery_max]`. Under high survival (`> 25%` of the cohort allocation
+    /// window), grows to at least `2×` the current nursery and `5×` the survivor volume (rounded
+    /// up to 2 MB chunks) so a large working set reaches <= 20% survival in one step; shrinks
+    /// toward `floor` when survival is very low (`< 3.125%`).
+    pub fn adjust_nursery(&mut self, surv: usize, floor: usize) {
+        const CHUNK_WORDS: usize = CHUNK_BYTES / 8;
+        let words = self.nursery_words;
+        let window = words.max(self.surv_age_words);
+        if 4 * surv > window && words < self.nursery_max {
+            let target = (5 * surv).next_multiple_of(CHUNK_WORDS).max(2 * words);
+            self.nursery_words = target.min(self.nursery_max);
+        } else if 32 * surv < words && words > floor {
+            self.nursery_words = (words / 2).max(floor);
         }
     }
 
@@ -1237,5 +1259,40 @@ mod tests {
         assert_eq!(r.touched_blocks(), touched);
         // Blocks below min_b remain free and reusable by unconstrained allocations.
         assert_eq!(r.alloc(1, space::OLD), 1);
+    }
+
+    #[test]
+    fn adjust_nursery_scales_with_survivors_and_cohort_window() {
+        let floor = 1 << 18; // 2 MB
+        let init = 1 << 19;  // 4 MB
+        let max = 1 << 21;   // 16 MB
+        let mut heap = Heap::new(init);
+        heap.set_nursery(init, max);
+
+        // High survival (250K / 512K ≈ 48%) scales to 5 * surv rounded up to 2 MB chunks (10 MB).
+        heap.surv_age_words = init;
+        heap.adjust_nursery(250_000, floor);
+        assert_eq!(heap.nursery_words, 5 * (CHUNK_BYTES / 8));
+
+        // Very low survival shrinks toward floor and clamps at floor.
+        heap.surv_age_words = 0;
+        for _ in 0..4 {
+            heap.adjust_nursery(0, floor);
+        }
+        assert_eq!(heap.nursery_words, floor);
+
+        // Cohort allocation window prevents spurious growth when surv spans multiple small GCs.
+        heap.nursery_words = init;
+        heap.surv_age_words = 2 * init;
+        heap.adjust_nursery(200_000, floor); // 4 * 200K = 800K <= 2 * 512K = 1024K
+        assert_eq!(heap.nursery_words, init);
+
+        // Moderate high survival (> 25% of window) at least doubles and never exceeds nursery_max.
+        heap.surv_age_words = init;
+        heap.adjust_nursery(150_000, floor); // 5 * 150K = 750K -> rounds to 4 * 256K = 8 MB
+        assert_eq!(heap.nursery_words, 1 << 20);
+        heap.surv_age_words = 1 << 20;
+        heap.adjust_nursery(800_000, floor);
+        assert_eq!(heap.nursery_words, max);
     }
 }

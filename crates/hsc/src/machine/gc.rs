@@ -130,10 +130,11 @@ pub(super) struct MinorRoute {
     young_end: Word,
     surv_from_off: Word,
     nursery_route: u8,
+    surv_route: u8,
 }
 
 impl MinorRoute {
-    pub(super) fn new(nursery: Word, span: Word, surv_cur: usize, direct: bool) -> Self {
+    pub(super) fn new(nursery: Word, span: Word, surv_cur: usize, direct: bool, promote_surv: bool) -> Self {
         let surv_from_off = if surv_cur == 0 { span } else { 2 * span };
         Self {
             nursery,
@@ -141,6 +142,7 @@ impl MinorRoute {
             young_end: surv_from_off + span,
             surv_from_off,
             nursery_route: if direct { R_OLD } else { R_SURV },
+            surv_route: if promote_surv { R_OLD } else { R_SURV },
         }
     }
 
@@ -153,12 +155,16 @@ impl MinorRoute {
         if y < self.span {
             self.nursery_route
         } else if y >= self.surv_from_off {
-            R_OLD
+            self.surv_route
         } else {
             R_NONE
         }
     }
 }
+
+/// Minimum nursery words a survivor cohort must age through before promotion to old space,
+/// preventing premature promotion when the starting nursery is smaller than 8 MB.
+const TENURE_WORDS: usize = 1 << 20;
 
 /// The old generation's size after a major collection, as a multiple of the live data
 /// (HSC_GC_FACTOR, default 3): the next major collection comes when it has grown past that.
@@ -323,6 +329,7 @@ unsafe fn collect_major(
     let was_nepotism = std::mem::take(&mut heap.nepotism_major);
     heap.last_live = live;
     heap.last_minor_work = 0;
+    heap.surv_age_words = 0;
     heap.rem_promoted_since_major = 0;
     heap.old_target = live.saturating_mul(factor()).max(heap.min_old);
     if was_nepotism && 2 * live >= old_before_major {
@@ -388,15 +395,28 @@ unsafe fn collect_minor_with_workers(
     workers: usize,
 ) -> usize {
     let direct = heap.direct_left > 0;
+    // When soft-start jumped `hp` to `nursery + 2 MB` to bypass 4 KB pages, `used` includes that
+    // skipped ~2 MB gap; measure actual allocation volume capped at `nursery_words`.
+    let alloc_words = if heap.nursery_tail_trim != 0 {
+        used.min(heap.nursery_words)
+    } else {
+        used
+    };
+    let promote_surv = direct
+        || heap.surv_used == 0
+        || alloc_words < (1 << 18)
+        || alloc_words >= TENURE_WORDS
+        || heap.surv_age_words >= TENURE_WORDS
+        || used.saturating_add(heap.surv_used) > heap.nursery_max;
     let cur = heap.surv_cur;
     let (cur_flag, to_flag) = if cur == 0 { (space::SURV0, space::SURV1) } else { (space::SURV1, space::SURV0) };
     let mut route = [R_NONE; 16];
     route[space::NURSERY as usize] = if direct { R_OLD } else { R_SURV };
-    route[cur_flag as usize] = R_OLD;
+    route[cur_flag as usize] = if promote_surv { R_OLD } else { R_SURV };
     route[to_flag as usize] = R_NONE;
     let to = heap.surv_base(1 - cur);
     let span = (heap.nursery_max as Word) * 8;
-    let minor = MinorRoute::new(heap.nursery, span, cur, direct);
+    let minor = MinorRoute::new(heap.nursery, span, cur, direct, promote_surv);
     let young = (heap.nursery, (heap.young_words as Word) * 8);
     let start = stats().then(std::time::Instant::now);
     let start_words = start.map_or(0, |_| heap.old_live_words());
@@ -464,6 +484,13 @@ unsafe fn collect_minor_with_workers(
     heap.last_minor_work = surv + old_words(heap).saturating_sub(old_before);
     heap.minor_collections += 1;
     heap.enable_nursery_thp();
+    heap.surv_age_words = if surv == 0 || direct {
+        0
+    } else if promote_surv {
+        alloc_words
+    } else {
+        heap.surv_age_words.saturating_add(alloc_words)
+    };
     if remembered.len() >= 256 {
         heap.rem_promoted_since_major = heap.rem_promoted_since_major.saturating_add(rem_promoted);
         if heap.rem_promoted_since_major >= heap.nepotism_threshold {
@@ -472,9 +499,10 @@ unsafe fn collect_minor_with_workers(
     }
     // When most of the nursery survives (a program building a large structure), ageing it in
     // the survivor space only copies it twice: the next collection promotes it directly.
+    let window = if promote_surv { alloc_words } else { heap.surv_age_words };
     if direct {
         heap.direct_left -= 1;
-    } else if 2 * surv > used && used >= (1 << 20) {
+    } else if 2 * surv > window && window >= (1 << 20) {
         heap.direct_left = 1;
     }
     if let Some(start) = start {
@@ -2084,19 +2112,77 @@ mod tests {
         let surv0 = heap.surv_base(0);
         let surv1 = heap.surv_base(1);
         let old = heap.try_alloc(2, heap::header(kind::INT, 1, 0)).unwrap();
-        for (surv_cur, direct) in [(0, false), (0, true), (1, false), (1, true)] {
-            let r = MinorRoute::new(nursery, span, surv_cur, direct);
+        for (surv_cur, direct, promote_surv) in [
+            (0, false, true),
+            (0, true, true),
+            (0, false, false),
+            (1, false, true),
+            (1, true, true),
+            (1, false, false),
+        ] {
+            let r = MinorRoute::new(nursery, span, surv_cur, direct, promote_surv);
             let want_nursery = if direct { R_OLD } else { R_SURV };
+            let want_surv = if promote_surv { R_OLD } else { R_SURV };
             assert_eq!(r.route(nursery), want_nursery);
             assert_eq!(r.route(nursery + span - 8), want_nursery);
-            assert_eq!(r.route(surv0), if surv_cur == 0 { R_OLD } else { R_NONE });
-            assert_eq!(r.route(surv0 + span - 8), if surv_cur == 0 { R_OLD } else { R_NONE });
-            assert_eq!(r.route(surv1), if surv_cur == 1 { R_OLD } else { R_NONE });
-            assert_eq!(r.route(surv1 + span - 8), if surv_cur == 1 { R_OLD } else { R_NONE });
+            assert_eq!(r.route(surv0), if surv_cur == 0 { want_surv } else { R_NONE });
+            assert_eq!(r.route(surv0 + span - 8), if surv_cur == 0 { want_surv } else { R_NONE });
+            assert_eq!(r.route(surv1), if surv_cur == 1 { want_surv } else { R_NONE });
+            assert_eq!(r.route(surv1 + span - 8), if surv_cur == 1 { want_surv } else { R_NONE });
             assert_eq!(r.route(old), R_NONE);
             assert_eq!(r.route(0), R_NONE);
             assert_eq!(r.route(nursery.wrapping_sub(8)), R_NONE);
             assert_eq!(r.route(surv1 + span), R_NONE);
+        }
+    }
+
+    #[test]
+    fn deferred_tenuring_keeps_young_cohort_until_tenure_words() {
+        for workers in [1, 4] {
+            let init = 1 << 19; // 4 MB
+            let max = 1 << 20;  // 8 MB
+            let mut heap = Heap::new(1 << 20);
+            heap.set_nursery(init, max);
+            let mut at = 0;
+            let cell = con_in(&heap, &mut at, 11, 22);
+            let mut roots = [cell];
+            let mut still = Vec::new();
+            let selectors = SelectorTable::default();
+
+            // GC 1 (4 MB allocated): cell moves from nursery to surv1; surv_age_words = 4 MB.
+            let surv1 = unsafe {
+                collect_minor_with_workers(&mut heap, init, &slots_of(&mut roots), &[], &mut still, &selectors, workers)
+            };
+            heap.surv_cur = 1;
+            heap.surv_used = surv1;
+            assert_eq!(surv1, 3);
+            assert_eq!(heap.surv_age_words, init);
+            assert!(!heap.contains(roots[0]), "cell stays young after first 4 MB GC");
+
+            // GC 2 (another 4 MB allocated): surv_age_words (4 MB) < TENURE_WORDS (8 MB),
+            // so cell stays in survivor space (surv0) instead of promoting prematurely.
+            let surv2 = unsafe {
+                collect_minor_with_workers(&mut heap, init, &slots_of(&mut roots), &[], &mut still, &selectors, workers)
+            };
+            heap.surv_cur = 0;
+            heap.surv_used = surv2;
+            assert_eq!(surv2, 3);
+            assert_eq!(heap.surv_age_words, 2 * init);
+            assert!(!heap.contains(roots[0]), "cell stays young until cohort reaches TENURE_WORDS");
+            assert_eq!(heap.word(roots[0], 1), 11);
+            assert_eq!(heap.word(roots[0], 2), 22);
+
+            // GC 3: surv_age_words (8 MB) >= TENURE_WORDS -> cell promotes to old space.
+            let surv3 = unsafe {
+                collect_minor_with_workers(&mut heap, init, &slots_of(&mut roots), &[], &mut still, &selectors, workers)
+            };
+            heap.surv_cur = 1;
+            heap.surv_used = surv3;
+            assert_eq!(surv3, 0);
+            assert_eq!(heap.surv_age_words, 0);
+            assert!(heap.contains(roots[0]), "cell promotes once cohort reaches TENURE_WORDS");
+            assert_eq!(heap.word(roots[0], 1), 11);
+            assert_eq!(heap.word(roots[0], 2), 22);
         }
     }
 

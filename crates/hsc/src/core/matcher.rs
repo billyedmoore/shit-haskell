@@ -54,40 +54,138 @@ pub type Fresh<'a> = &'a mut dyn FnMut(&str) -> String;
 /// Compiles rows matching the scrutinee variables `scruts`. `fail` is the expression
 /// evaluated when no row matches.
 pub fn compile_rows(scruts: &[String], rows: &[Row], fail: Core, fresh: Fresh) -> Core {
-    if let [s] = scruts {
-        let n = rows
-            .iter()
-            .take_while(|r| {
-                matches!(&r.pats[..], [CPat::Lit(Lit::Int(_) | Lit::Char(_))]) && !body_has_guards(&r.body)
-            })
-            .count();
-        if n >= 2 {
-            #[derive(Eq, Hash, PartialEq)]
-            enum LitKey {
-                Int(i64),
-                Char(char),
-            }
-            let rest_code = compile_rows(scruts, &rows[n..], fail, fresh);
-            let mut alts = Vec::with_capacity(n + 1);
-            let mut seen = std::collections::HashSet::with_capacity(n);
-            for r in &rows[..n] {
-                let [CPat::Lit(l)] = &r.pats[..] else { unreachable!() };
-                let key = match l {
-                    Lit::Int(i) => LitKey::Int(*i),
-                    Lit::Char(c) => LitKey::Char(*c),
-                    _ => unreachable!(),
-                };
-                if !seen.insert(key) {
-                    continue;
-                }
-                let body = compile_body(&r.body, Core::Fail(String::new()), fresh);
-                alts.push(Alt::Lit(l.clone(), body));
-            }
-            alts.push(Alt::Default(rest_code));
-            let b = fresh("lb");
-            return Core::Case(Box::new(Core::Var(s.clone())), b, alts);
-        }
+    if rows.is_empty() {
+        return fail;
     }
+    if scruts.is_empty() {
+        let (row, rest) = rows.split_first().unwrap();
+        if rest.is_empty() || !body_has_guards(&row.body) {
+            return compile_body(&row.body, fail, fresh);
+        }
+        let k = fresh("k");
+        let u = fresh("u");
+        let rest_code = compile_rows(scruts, rest, fail, fresh);
+        let fallthrough = Core::App(
+            Box::new(Core::Var(k.clone())),
+            Box::new(Core::Con("Builtin.()".into(), vec![])),
+        );
+        let code = compile_body(&row.body, fallthrough, fresh);
+        return Core::Let(vec![(k, Core::Lam(u, Box::new(rest_code)))], Box::new(code));
+    }
+    let s = &scruts[0];
+    let rest_scruts = &scruts[1..];
+
+    // Group consecutive primitive literal rows (`Int` or `Char`) on column 0 into a single
+    // multi-way `Case`, preserving row order within each literal group and sharing the fallback.
+    let lit_n = rows
+        .iter()
+        .take_while(|r| matches!(r.pats.first(), Some(CPat::Lit(Lit::Int(_) | Lit::Char(_)))))
+        .count();
+    if lit_n >= 2 {
+        #[derive(Eq, Hash, PartialEq)]
+        enum LitKey {
+            Int(i64),
+            Char(char),
+        }
+        let rest_code = compile_rows(scruts, &rows[lit_n..], fail, fresh);
+        let can_fail_in_arm = !rest_scruts.is_empty() || rows[..lit_n].iter().any(|r| body_has_guards(&r.body));
+        let (join, fallthrough) = share_fallthrough(rest_code, can_fail_in_arm, fresh);
+
+        let mut groups: Vec<(Lit, Vec<Row>)> = Vec::new();
+        let mut group_idx: std::collections::HashMap<LitKey, usize> = std::collections::HashMap::with_capacity(lit_n);
+        for r in &rows[..lit_n] {
+            let CPat::Lit(l) = &r.pats[0] else { unreachable!() };
+            let key = match l {
+                Lit::Int(i) => LitKey::Int(*i),
+                Lit::Char(c) => LitKey::Char(*c),
+                _ => unreachable!(),
+            };
+            let sub_row = Row {
+                pats: r.pats[1..].to_vec(),
+                body: r.body.clone(),
+            };
+            if let Some(&idx) = group_idx.get(&key) {
+                groups[idx].1.push(sub_row);
+            } else {
+                group_idx.insert(key, groups.len());
+                groups.push((l.clone(), vec![sub_row]));
+            }
+        }
+        let mut alts = Vec::with_capacity(groups.len() + 1);
+        for (l, sub_rows) in groups {
+            let body = compile_rows(rest_scruts, &sub_rows, fallthrough.clone(), fresh);
+            alts.push(Alt::Lit(l, body));
+        }
+        alts.push(Alt::Default(fallthrough));
+        let b = fresh("lb");
+        let case_expr = Core::Case(Box::new(Core::Var(s.clone())), b, alts);
+        return wrap_fallthrough(join, case_expr);
+    }
+
+    // Group consecutive constructor rows (`CPat::Con`, excluding `CPat::Ordered` whose field
+    // evaluation order can differ per row) on column 0 into a single `Case` on `scruts[0]`.
+    let con_n = {
+        let mut arities: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        let mut count = 0usize;
+        for r in rows {
+            match r.pats.first() {
+                Some(CPat::Con(c, subs)) => {
+                    if let Some(&arity) = arities.get(c.as_str()) {
+                        if arity != subs.len() {
+                            break;
+                        }
+                    } else {
+                        arities.insert(c.as_str(), subs.len());
+                    }
+                    count += 1;
+                }
+                _ => break,
+            }
+        }
+        count
+    };
+    if con_n >= 2 {
+        let rest_code = compile_rows(scruts, &rows[con_n..], fail, fresh);
+        let can_fail_in_arm = !rest_scruts.is_empty()
+            || rows[..con_n].iter().any(|r| {
+                body_has_guards(&r.body)
+                    || matches!(r.pats.first(), Some(CPat::Con(_, subs)) if subs.iter().any(pat_can_fail))
+            });
+        let (join, fallthrough) = share_fallthrough(rest_code, can_fail_in_arm, fresh);
+
+        let mut groups: Vec<(String, usize, Vec<Row>)> = Vec::new();
+        let mut group_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::with_capacity(con_n);
+        for r in &rows[..con_n] {
+            let CPat::Con(c, subs) = &r.pats[0] else { unreachable!() };
+            let mut sub_pats = Vec::with_capacity(subs.len() + rest_scruts.len());
+            sub_pats.extend(subs.iter().cloned());
+            sub_pats.extend(r.pats[1..].iter().cloned());
+            let sub_row = Row {
+                pats: sub_pats,
+                body: r.body.clone(),
+            };
+            if let Some(&idx) = group_idx.get(c.as_str()) {
+                groups[idx].2.push(sub_row);
+            } else {
+                group_idx.insert(c.clone(), groups.len());
+                groups.push((c.clone(), subs.len(), vec![sub_row]));
+            }
+        }
+        let mut alts = Vec::with_capacity(groups.len() + 1);
+        for (c, arity, sub_rows) in groups {
+            let field_vars: Vec<String> = (0..arity).map(|_| fresh("p")).collect();
+            let mut sub_scruts = Vec::with_capacity(arity + rest_scruts.len());
+            sub_scruts.extend(field_vars.iter().cloned());
+            sub_scruts.extend(rest_scruts.iter().cloned());
+            let body = compile_rows(&sub_scruts, &sub_rows, fallthrough.clone(), fresh);
+            alts.push(Alt::Con(c, field_vars, body));
+        }
+        alts.push(Alt::Default(fallthrough));
+        let b = fresh("cb");
+        let case_expr = Core::Case(Box::new(Core::Var(s.clone())), b, alts);
+        return wrap_fallthrough(join, case_expr);
+    }
+
     match rows.split_first() {
         None => fail,
         Some((row, [])) => row_code(scruts, row, fail, fresh),
@@ -104,6 +202,46 @@ pub fn compile_rows(scruts: &[String], rows: &[Row], fail: Core, fresh: Fresh) -
             let code = row_code(scruts, row, fallthrough, fresh);
             Core::Let(vec![(k, Core::Lam(u, Box::new(rest_code)))], Box::new(code))
         }
+    }
+}
+
+fn is_trivial_fallthrough(e: &Core) -> bool {
+    match e {
+        Core::Fail(_) | Core::Var(_) => true,
+        Core::App(f, a) => {
+            matches!(f.as_ref(), Core::Var(_))
+                && matches!(a.as_ref(), Core::Con(c, args) if c == "Builtin.()" && args.is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn share_fallthrough(rest_code: Core, can_fail_in_arm: bool, fresh: Fresh) -> (Option<(String, String, Core)>, Core) {
+    if !can_fail_in_arm || is_trivial_fallthrough(&rest_code) {
+        (None, rest_code)
+    } else {
+        let k = fresh("k");
+        let u = fresh("u");
+        let call = Core::App(
+            Box::new(Core::Var(k.clone())),
+            Box::new(Core::Con("Builtin.()".into(), vec![])),
+        );
+        (Some((k, u, rest_code)), call)
+    }
+}
+
+fn wrap_fallthrough(join: Option<(String, String, Core)>, body: Core) -> Core {
+    match join {
+        Some((k, u, rest_code)) => Core::Let(vec![(k, Core::Lam(u, Box::new(rest_code)))], Box::new(body)),
+        None => body,
+    }
+}
+
+fn pat_can_fail(p: &CPat) -> bool {
+    match p {
+        CPat::Wild | CPat::Var(_) | CPat::Lazy(_) => false,
+        CPat::As(_, sub) | CPat::Bang(sub) | CPat::View(_, sub) => pat_can_fail(sub),
+        CPat::Con(..) | CPat::Ordered(..) | CPat::Test(_) | CPat::Lit(_) => true,
     }
 }
 
@@ -400,6 +538,129 @@ mod tests {
         let core = compile_rows(&["x".into()], &rows, Core::Fail("no".into()), &mut fresh);
         assert_eq!(count_var_refs(&core, "Main.view"), 0);
         assert!(matches!(core, Core::Lit(Lit::Int(42))));
+    }
+
+    #[test]
+    fn contiguous_constructor_rows_compile_to_single_flat_case() {
+        let mut n = 0usize;
+        let mut fresh = |prefix: &str| {
+            n += 1;
+            format!("{prefix}{n}")
+        };
+        let rows = vec![
+            Row { pats: vec![CPat::Con("Main.JNull".into(), vec![])], body: CBody::Expr(Core::Lit(Lit::Int(0))) },
+            Row {
+                pats: vec![CPat::Con("Main.JBool".into(), vec![CPat::Con("GHC.Types.True".into(), vec![])])],
+                body: CBody::Expr(Core::Lit(Lit::Int(1))),
+            },
+            Row {
+                pats: vec![CPat::Con("Main.JBool".into(), vec![CPat::Con("GHC.Types.False".into(), vec![])])],
+                body: CBody::Expr(Core::Lit(Lit::Int(2))),
+            },
+            Row {
+                pats: vec![CPat::Con("Main.JInt".into(), vec![CPat::Var("v".into())])],
+                body: CBody::Expr(Core::Var("v".into())),
+            },
+        ];
+        let core = compile_rows(&["x".into()], &rows, Core::Fail("no".into()), &mut fresh);
+        let Core::Case(scrut, _, alts) = &core else { panic!("expected flat Case, got {core:?}") };
+        assert!(matches!(scrut.as_ref(), Core::Var(v) if v == "x"));
+        // JNull, JBool, JInt, Default
+        assert_eq!(alts.len(), 4);
+        assert!(matches!(&alts[0], Alt::Con(c, vs, Core::Lit(Lit::Int(0))) if c == "Main.JNull" && vs.is_empty()));
+        assert!(matches!(&alts[2], Alt::Con(c, vs, _) if c == "Main.JInt" && vs.len() == 1));
+        // JBool arm must itself be a single Case with True, False, Default.
+        let Alt::Con(c, vs, inner) = &alts[1] else { panic!("expected JBool alt") };
+        assert_eq!(c, "Main.JBool");
+        assert_eq!(vs.len(), 1);
+        let Core::Case(s2, _, inner_alts) = inner else { panic!("expected inner Bool Case, got {inner:?}") };
+        assert!(matches!(s2.as_ref(), Core::Var(v) if v == &vs[0]));
+        assert_eq!(inner_alts.len(), 3);
+        let prog = vec![TopBind { name: "Main.f".into(), body: Core::Lam("x".into(), Box::new(core)) }];
+        lint_program(&prog).expect("compiled constructor case failed Core Lint");
+    }
+
+    #[test]
+    fn list_prefix_rows_group_cons_and_char_and_share_fallback() {
+        let mut n = 0usize;
+        let mut fresh = |prefix: &str| {
+            n += 1;
+            format!("{prefix}{n}")
+        };
+        let cons = |ch: char, tail: CPat| CPat::Con("Builtin.:".into(), vec![CPat::Lit(Lit::Char(ch)), tail]);
+        let rows = vec![
+            Row {
+                pats: vec![cons('{', CPat::Var("cs".into()))],
+                body: CBody::Expr(Core::Lit(Lit::Int(1))),
+            },
+            Row {
+                pats: vec![cons('t', cons('r', CPat::Var("cs".into())))],
+                body: CBody::Expr(Core::Lit(Lit::Int(2))),
+            },
+            Row {
+                pats: vec![cons('f', cons('a', CPat::Var("cs".into())))],
+                body: CBody::Expr(Core::Lit(Lit::Int(3))),
+            },
+            Row {
+                pats: vec![CPat::Var("s".into())],
+                body: CBody::Expr(Core::App(Box::new(Core::Var("Main.parseInt".into())), Box::new(Core::Var("s".into())))),
+            },
+        ];
+        let core = compile_rows(&["inp".into()], &rows, Core::Fail("no".into()), &mut fresh);
+        // Fallback `Main.parseInt` must appear exactly once (shared via join point `k`).
+        assert_eq!(count_var_refs(&core, "Main.parseInt"), 1, "duplicated fallback: {core:?}");
+        // Must have a Let wrapping a single Case on `inp` -> Builtin.: -> single multiway Case on Char.
+        let Core::Let(_, outer_body) = &core else { panic!("expected shared join-point Let, got {core:?}") };
+        let Core::Case(scrut, _, alts) = outer_body.as_ref() else { panic!("expected outer Case") };
+        assert!(matches!(scrut.as_ref(), Core::Var(v) if v == "inp"));
+        assert_eq!(alts.len(), 2);
+        let Alt::Con(c, fields, char_case) = &alts[0] else { panic!("expected Builtin.: alt") };
+        assert_eq!(c, "Builtin.:");
+        assert_eq!(fields.len(), 2);
+        let Core::Case(ch_scrut, _, ch_alts) = char_case else { panic!("expected char Case, got {char_case:?}") };
+        assert!(matches!(ch_scrut.as_ref(), Core::Var(v) if v == &fields[0]));
+        assert_eq!(ch_alts.len(), 4); // '{', 't', 'f', Default
+        let prog = vec![
+            TopBind { name: "Main.parseInt".into(), body: Core::Lam("s".into(), Box::new(Core::Lit(Lit::Int(0)))) },
+            TopBind { name: "Main.f".into(), body: Core::Lam("inp".into(), Box::new(core)) },
+        ];
+        lint_program(&prog).expect("compiled list prefix case failed Core Lint");
+    }
+
+    #[test]
+    fn guarded_duplicate_literal_rows_preserve_fallthrough() {
+        let mut n = 0usize;
+        let mut fresh = |prefix: &str| {
+            n += 1;
+            format!("{prefix}{n}")
+        };
+        let rows = vec![
+            Row {
+                pats: vec![CPat::Lit(Lit::Int(0))],
+                body: CBody::Guards(vec![(vec![CGuard::Bool(Core::Var("Main.g".into()))], Core::Lit(Lit::Int(10)))]),
+            },
+            Row {
+                pats: vec![CPat::Lit(Lit::Int(0))],
+                body: CBody::Expr(Core::Lit(Lit::Int(20))),
+            },
+            Row {
+                pats: vec![CPat::Lit(Lit::Int(1))],
+                body: CBody::Expr(Core::Lit(Lit::Int(30))),
+            },
+            Row {
+                pats: vec![CPat::Wild],
+                body: CBody::Expr(Core::Lit(Lit::Int(99))),
+            },
+        ];
+        let core = compile_rows(&["x".into()], &rows, Core::Fail("no".into()), &mut fresh);
+        // Both guarded branch (10) and second 0-row (20) must be present and pass Core Lint.
+        let s = format!("{core:?}");
+        assert!(s.contains("Int(10)") && s.contains("Int(20)") && s.contains("Int(30)") && s.contains("Int(99)"));
+        let prog = vec![
+            TopBind { name: "Main.g".into(), body: Core::Con(TRUE.into(), vec![]) },
+            TopBind { name: "Main.f".into(), body: Core::Lam("x".into(), Box::new(core)) },
+        ];
+        lint_program(&prog).expect("guarded literal rows failed Core Lint");
     }
 }
 
