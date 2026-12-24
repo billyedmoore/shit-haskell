@@ -3329,17 +3329,43 @@ pub(crate) fn specialize_loop_unpacks_filtered(
 fn lu_is_pure_prim(p: &str) -> bool {
     (super::simplify::is_strict_prim(p)
         && !p.contains("OffAddr")
-        && !p.contains("ByteArrayContents"))
+        && !p.contains("ByteArrayContents")
+        && !p.contains("byteArrayContents"))
         || matches!(p, "seq" | "lazy" | "oneShot" | "inline" | "raise#")
+}
+
+/// Counts manifest outer `Core::Lam` binders on `e`.
+fn lu_lam_arity(mut e: &Core) -> usize {
+    let mut arity = 0;
+    while let Core::Lam(_, b) = e {
+        arity += 1;
+        e = b;
+    }
+    arity
+}
+
+/// Top-level bindings that must never be treated as pure callees by loop-unpack peeling.
+fn lu_is_excluded_global(name: &str) -> bool {
+    name.starts_with("$rule$")
+        || matches!(
+            name,
+            "GHC.Magic.noinline"
+                | "GHC.Magic.lazy"
+                | "GHC.Internal.Magic.noinline"
+                | "GHC.Internal.Magic.lazy"
+        )
 }
 
 /// Conservatively checks whether `e` performs no IO/mutable-state effects and collects any
 /// referenced global indices into `deps`. Local variables in `shadowed` may be referenced as
-/// values, but may only be called in application head position if present in `local_lams`.
+/// values, but may only be called in application head position if present in `local_lams` with
+/// `nargs <= arity`. Globals and direct `Core::Lam` heads likewise require `nargs <= arity`
+/// so over-application cannot invoke an unknown returned function (such as an `IO` action).
 fn lu_scan_purity<'a>(
     e: &'a Core,
     global_idx: &HashMap<&str, usize>,
-    local_lams: &mut HashSet<&'a str>,
+    global_arities: &[usize],
+    local_lams: &mut HashMap<&'a str, usize>,
     shadowed: &mut HashMap<&'a str, usize>,
     deps: &mut Vec<usize>,
 ) -> bool {
@@ -3359,7 +3385,11 @@ fn lu_scan_purity<'a>(
         }
         Core::Lam(p, b) => {
             *shadowed.entry(p.as_str()).or_default() += 1;
-            let ok = lu_scan_purity(b, global_idx, local_lams, shadowed, deps);
+            let prev = local_lams.remove(p.as_str());
+            let ok = lu_scan_purity(b, global_idx, global_arities, local_lams, shadowed, deps);
+            if let Some(a) = prev {
+                local_lams.insert(p.as_str(), a);
+            }
             *shadowed.get_mut(p.as_str()).unwrap() -= 1;
             ok
         }
@@ -3374,17 +3404,24 @@ fn lu_scan_purity<'a>(
                 Core::Fail(_) => true,
                 Core::Var(v) => {
                     if shadowed.get(v.as_str()).copied().unwrap_or(0) > 0 {
-                        local_lams.contains(v.as_str())
+                        local_lams.get(v.as_str()).is_some_and(|&arity| nargs <= arity)
                     } else if super::simplify::diverging_error_arity(v).is_some_and(|min| nargs >= min) {
                         true
                     } else if let Some(&idx) = global_idx.get(v.as_str()) {
-                        deps.push(idx);
-                        true
+                        if nargs <= global_arities[idx] {
+                            deps.push(idx);
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
                 }
-                Core::Lam(..) => lu_scan_purity(head, global_idx, local_lams, shadowed, deps),
+                Core::Lam(..) => {
+                    nargs <= lu_lam_arity(head)
+                        && lu_scan_purity(head, global_idx, global_arities, local_lams, shadowed, deps)
+                }
                 _ => false,
             };
             if !head_ok {
@@ -3392,7 +3429,7 @@ fn lu_scan_purity<'a>(
             }
             let mut cur = e;
             while let Core::App(f, a) = cur {
-                if !lu_scan_purity(a, global_idx, local_lams, shadowed, deps) {
+                if !lu_scan_purity(a, global_idx, global_arities, local_lams, shadowed, deps) {
                     return false;
                 }
                 cur = f;
@@ -3400,22 +3437,24 @@ fn lu_scan_purity<'a>(
             true
         }
         Core::Let(bs, body) => {
-            let mut saved_lams: Vec<(&'a str, bool)> = Vec::with_capacity(bs.len());
+            let mut saved_lams: Vec<(&'a str, Option<usize>)> = Vec::with_capacity(bs.len());
             for (n, rhs) in bs {
                 *shadowed.entry(n.as_str()).or_default() += 1;
-                let was_lam = local_lams.contains(n.as_str());
-                saved_lams.push((n.as_str(), was_lam));
-                if matches!(rhs, Core::Lam(..)) {
-                    local_lams.insert(n.as_str());
+                let arity = lu_lam_arity(rhs);
+                let prev = if arity > 0 {
+                    local_lams.insert(n.as_str(), arity)
                 } else {
-                    local_lams.remove(n.as_str());
-                }
+                    local_lams.remove(n.as_str())
+                };
+                saved_lams.push((n.as_str(), prev));
             }
-            let ok = bs.iter().all(|(_, r)| lu_scan_purity(r, global_idx, local_lams, shadowed, deps))
-                && lu_scan_purity(body, global_idx, local_lams, shadowed, deps);
-            for (n, was_lam) in saved_lams.into_iter().rev() {
-                if was_lam {
-                    local_lams.insert(n);
+            let ok = bs
+                .iter()
+                .all(|(_, r)| lu_scan_purity(r, global_idx, global_arities, local_lams, shadowed, deps))
+                && lu_scan_purity(body, global_idx, global_arities, local_lams, shadowed, deps);
+            for (n, prev) in saved_lams.into_iter().rev() {
+                if let Some(a) = prev {
+                    local_lams.insert(n, a);
                 } else {
                     local_lams.remove(n);
                 }
@@ -3424,51 +3463,57 @@ fn lu_scan_purity<'a>(
             ok
         }
         Core::Case(s, b, alts) => {
-            if !lu_scan_purity(s, global_idx, local_lams, shadowed, deps) {
+            if !lu_scan_purity(s, global_idx, global_arities, local_lams, shadowed, deps) {
                 return false;
             }
             *shadowed.entry(b.as_str()).or_default() += 1;
-            let b_was_lam = local_lams.remove(b.as_str());
+            let prev_b = local_lams.remove(b.as_str());
             let ok = alts.iter().all(|alt| match alt {
                 Alt::Con(_, vars, rhs) => {
-                    let mut saved_vars: Vec<(&'a str, bool)> = Vec::with_capacity(vars.len());
+                    let mut saved_vars: Vec<(&'a str, Option<usize>)> = Vec::with_capacity(vars.len());
                     for v in vars {
                         *shadowed.entry(v.as_str()).or_default() += 1;
                         saved_vars.push((v.as_str(), local_lams.remove(v.as_str())));
                     }
-                    let r = lu_scan_purity(rhs, global_idx, local_lams, shadowed, deps);
-                    for (v, was_lam) in saved_vars.into_iter().rev() {
-                        if was_lam {
-                            local_lams.insert(v);
+                    let r = lu_scan_purity(rhs, global_idx, global_arities, local_lams, shadowed, deps);
+                    for (v, prev) in saved_vars.into_iter().rev() {
+                        if let Some(a) = prev {
+                            local_lams.insert(v, a);
                         }
                         *shadowed.get_mut(v).unwrap() -= 1;
                     }
                     r
                 }
                 Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                    lu_scan_purity(rhs, global_idx, local_lams, shadowed, deps)
+                    lu_scan_purity(rhs, global_idx, global_arities, local_lams, shadowed, deps)
                 }
             });
-            if b_was_lam {
-                local_lams.insert(b.as_str());
+            if let Some(a) = prev_b {
+                local_lams.insert(b.as_str(), a);
             }
             *shadowed.get_mut(b.as_str()).unwrap() -= 1;
             ok
         }
-        Core::Con(_, args) => args.iter().all(|a| lu_scan_purity(a, global_idx, local_lams, shadowed, deps)),
+        Core::Con(_, args) => args
+            .iter()
+            .all(|a| lu_scan_purity(a, global_idx, global_arities, local_lams, shadowed, deps)),
         Core::Prim(p, args) => {
-            lu_is_pure_prim(p) && args.iter().all(|a| lu_scan_purity(a, global_idx, local_lams, shadowed, deps))
+            lu_is_pure_prim(p)
+                && args
+                    .iter()
+                    .all(|a| lu_scan_purity(a, global_idx, global_arities, local_lams, shadowed, deps))
         }
     }
 }
 
-/// Checks whether `e` is pure given a pre-verified set of `pure_globals` and in-scope local
-/// variable names `env_locals`.
-fn lu_expr_is_pure(e: &Core, pure_globals: &HashSet<String>, env_locals: &HashSet<String>) -> bool {
+/// Checks whether `e` is pure given a pre-verified map of `pure_globals` (mapping each pure
+/// global's name to its manifest outer `Core::Lam` arity) and in-scope local variable names
+/// `env_locals`.
+fn lu_expr_is_pure(e: &Core, pure_globals: &HashMap<String, usize>, env_locals: &HashSet<String>) -> bool {
     fn go<'a>(
         e: &'a Core,
-        pure_globals: &HashSet<String>,
-        local_lams: &mut HashSet<&'a str>,
+        pure_globals: &HashMap<String, usize>,
+        local_lams: &mut HashMap<&'a str, usize>,
         shadowed: &mut HashMap<&'a str, usize>,
     ) -> bool {
         match e {
@@ -3476,11 +3521,15 @@ fn lu_expr_is_pure(e: &Core, pure_globals: &HashSet<String>, env_locals: &HashSe
             Core::Var(v) => {
                 shadowed.get(v.as_str()).copied().unwrap_or(0) > 0
                     || super::simplify::diverging_error_arity(v).is_some()
-                    || pure_globals.contains(v.as_str())
+                    || pure_globals.contains_key(v.as_str())
             }
             Core::Lam(p, b) => {
                 *shadowed.entry(p.as_str()).or_default() += 1;
+                let prev = local_lams.remove(p.as_str());
                 let ok = go(b, pure_globals, local_lams, shadowed);
+                if let Some(a) = prev {
+                    local_lams.insert(p.as_str(), a);
+                }
                 *shadowed.get_mut(p.as_str()).unwrap() -= 1;
                 ok
             }
@@ -3495,13 +3544,13 @@ fn lu_expr_is_pure(e: &Core, pure_globals: &HashSet<String>, env_locals: &HashSe
                     Core::Fail(_) => true,
                     Core::Var(v) => {
                         if shadowed.get(v.as_str()).copied().unwrap_or(0) > 0 {
-                            local_lams.contains(v.as_str())
+                            local_lams.get(v.as_str()).is_some_and(|&arity| nargs <= arity)
                         } else {
                             super::simplify::diverging_error_arity(v).is_some_and(|min| nargs >= min)
-                                || pure_globals.contains(v.as_str())
+                                || pure_globals.get(v.as_str()).is_some_and(|&arity| nargs <= arity)
                         }
                     }
-                    Core::Lam(..) => go(head, pure_globals, local_lams, shadowed),
+                    Core::Lam(..) => nargs <= lu_lam_arity(head) && go(head, pure_globals, local_lams, shadowed),
                     _ => false,
                 };
                 if !head_ok {
@@ -3517,22 +3566,22 @@ fn lu_expr_is_pure(e: &Core, pure_globals: &HashSet<String>, env_locals: &HashSe
                 true
             }
             Core::Let(bs, body) => {
-                let mut saved_lams: Vec<(&'a str, bool)> = Vec::with_capacity(bs.len());
+                let mut saved_lams: Vec<(&'a str, Option<usize>)> = Vec::with_capacity(bs.len());
                 for (n, rhs) in bs {
                     *shadowed.entry(n.as_str()).or_default() += 1;
-                    let was_lam = local_lams.contains(n.as_str());
-                    saved_lams.push((n.as_str(), was_lam));
-                    if matches!(rhs, Core::Lam(..)) {
-                        local_lams.insert(n.as_str());
+                    let arity = lu_lam_arity(rhs);
+                    let prev = if arity > 0 {
+                        local_lams.insert(n.as_str(), arity)
                     } else {
-                        local_lams.remove(n.as_str());
-                    }
+                        local_lams.remove(n.as_str())
+                    };
+                    saved_lams.push((n.as_str(), prev));
                 }
                 let ok = bs.iter().all(|(_, r)| go(r, pure_globals, local_lams, shadowed))
                     && go(body, pure_globals, local_lams, shadowed);
-                for (n, was_lam) in saved_lams.into_iter().rev() {
-                    if was_lam {
-                        local_lams.insert(n);
+                for (n, prev) in saved_lams.into_iter().rev() {
+                    if let Some(a) = prev {
+                        local_lams.insert(n, a);
                     } else {
                         local_lams.remove(n);
                     }
@@ -3545,18 +3594,18 @@ fn lu_expr_is_pure(e: &Core, pure_globals: &HashSet<String>, env_locals: &HashSe
                     return false;
                 }
                 *shadowed.entry(b.as_str()).or_default() += 1;
-                let b_was_lam = local_lams.remove(b.as_str());
+                let prev_b = local_lams.remove(b.as_str());
                 let ok = alts.iter().all(|alt| match alt {
                     Alt::Con(_, vars, rhs) => {
-                        let mut saved_vars: Vec<(&'a str, bool)> = Vec::with_capacity(vars.len());
+                        let mut saved_vars: Vec<(&'a str, Option<usize>)> = Vec::with_capacity(vars.len());
                         for v in vars {
                             *shadowed.entry(v.as_str()).or_default() += 1;
                             saved_vars.push((v.as_str(), local_lams.remove(v.as_str())));
                         }
                         let r = go(rhs, pure_globals, local_lams, shadowed);
-                        for (v, was_lam) in saved_vars.into_iter().rev() {
-                            if was_lam {
-                                local_lams.insert(v);
+                        for (v, prev) in saved_vars.into_iter().rev() {
+                            if let Some(a) = prev {
+                                local_lams.insert(v, a);
                             }
                             *shadowed.get_mut(v).unwrap() -= 1;
                         }
@@ -3564,8 +3613,8 @@ fn lu_expr_is_pure(e: &Core, pure_globals: &HashSet<String>, env_locals: &HashSe
                     }
                     Alt::Lit(_, rhs) | Alt::Default(rhs) => go(rhs, pure_globals, local_lams, shadowed),
                 });
-                if b_was_lam {
-                    local_lams.insert(b.as_str());
+                if let Some(a) = prev_b {
+                    local_lams.insert(b.as_str(), a);
                 }
                 *shadowed.get_mut(b.as_str()).unwrap() -= 1;
                 ok
@@ -3574,18 +3623,19 @@ fn lu_expr_is_pure(e: &Core, pure_globals: &HashSet<String>, env_locals: &HashSe
             Core::Prim(p, args) => lu_is_pure_prim(p) && args.iter().all(|a| go(a, pure_globals, local_lams, shadowed)),
         }
     }
-    let mut local_lams = HashSet::default();
+    let mut local_lams = HashMap::default();
     let mut shadowed: HashMap<&str, usize> = env_locals.iter().map(|s| (s.as_str(), 1)).collect();
     go(e, pure_globals, &mut local_lams, &mut shadowed)
 }
 
 /// Scans `binds[own_start..]` for candidate self-recursive loops with dominating non-`Var`
-/// `Case` scrutinees, then verifies the transitive purity of ONLY those scrutinees' global callees.
+/// `Case` scrutinees, then verifies the transitive purity of ONLY those scrutinees' global callees,
+/// returning a map from each verified pure global's name to its manifest outer `Core::Lam` arity.
 fn collect_pure_loop_globals(
     binds: &[TopBind],
     own_start: usize,
     only: Option<&HashSet<String>>,
-) -> HashSet<String> {
+) -> HashMap<String, usize> {
     fn gather_from_loop<'a>(
         f: &str,
         rhs: &'a Core,
@@ -3760,19 +3810,25 @@ fn collect_pure_loop_globals(
         scan_expr(&b.body, &mut env_locals, &mut candidates);
     }
     if candidates.is_empty() {
-        return HashSet::default();
+        return HashMap::default();
     }
 
     const MAX_PURITY_VISIT: usize = 512;
-    let global_idx: HashMap<&str, usize> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let global_idx: HashMap<&str, usize> = binds
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !lu_is_excluded_global(&b.name))
+        .map(|(i, b)| (b.name.as_str(), i))
+        .collect();
+    let global_arities: Vec<usize> = binds.iter().map(|b| lu_lam_arity(&b.body)).collect();
     let mut finalized: HashMap<usize, bool> = HashMap::default();
-    let mut pure_globals: HashSet<String> = HashSet::default();
+    let mut pure_globals: HashMap<String, usize> = HashMap::default();
 
     for (scrut, locals) in candidates {
-        let mut local_lams = HashSet::default();
+        let mut local_lams = HashMap::default();
         let mut shadowed: HashMap<&str, usize> = locals.iter().map(|s| (s.as_str(), 1)).collect();
         let mut worklist = Vec::new();
-        if !lu_scan_purity(scrut, &global_idx, &mut local_lams, &mut shadowed, &mut worklist) {
+        if !lu_scan_purity(scrut, &global_idx, &global_arities, &mut local_lams, &mut shadowed, &mut worklist) {
             continue;
         }
         let mut visited: HashSet<usize> = HashSet::default();
@@ -3793,14 +3849,21 @@ fn collect_pure_loop_globals(
                 break;
             }
             let b = &binds[g];
-            if b.name.starts_with("$rule$") {
+            if lu_is_excluded_global(&b.name) {
                 finalized.insert(g, false);
                 ok = false;
                 break;
             }
-            let mut g_lams = HashSet::default();
+            let mut g_lams = HashMap::default();
             let mut g_shadow = HashMap::default();
-            if !lu_scan_purity(&b.body, &global_idx, &mut g_lams, &mut g_shadow, &mut worklist) {
+            if !lu_scan_purity(
+                &b.body,
+                &global_idx,
+                &global_arities,
+                &mut g_lams,
+                &mut g_shadow,
+                &mut worklist,
+            ) {
                 finalized.insert(g, false);
                 ok = false;
                 break;
@@ -3809,7 +3872,7 @@ fn collect_pure_loop_globals(
         if ok {
             for g in visited {
                 finalized.insert(g, true);
-                pure_globals.insert(binds[g].name.clone());
+                pure_globals.insert(binds[g].name.clone(), global_arities[g]);
             }
         }
     }
@@ -4314,7 +4377,7 @@ struct DomStep {
 fn try_specialize_loop_binding(
     f: &str,
     rhs: &mut Core,
-    pure_globals: &HashSet<String>,
+    pure_globals: &HashMap<String, usize>,
     env_locals: &HashSet<String>,
     next_id: &mut u64,
     id_limit: u64,
@@ -4638,7 +4701,7 @@ fn try_specialize_loop_binding(
 
 fn specialize_loop_unpacks_expr(
     e: &mut Core,
-    pure_globals: &HashSet<String>,
+    pure_globals: &HashMap<String, usize>,
     env_locals: &mut HashSet<String>,
     next_id: &mut u64,
     id_limit: u64,
@@ -7110,6 +7173,187 @@ mod int_checks_tests {
         let changed = specialize_loop_unpacks(&mut binds, 0);
         assert!(changed.is_empty(), "impure scrutinee call must NOT be peeled, got {changed:?}");
     }
+
+    fn make_loop_with_scrutinee(free_params: &[&str], scrut: Core) -> Core {
+        let go_rhs = Core::Lam(
+            "k".into(),
+            Box::new(Core::Case(
+                Box::new(Core::Prim("==#".into(), vec![var("k"), Core::Lit(Lit::Int(0))])),
+                "c0".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Case(
+                        Box::new(scrut),
+                        "cb".into(),
+                        vec![Alt::Con(
+                            "T.Box".into(),
+                            vec!["v".into()],
+                            app(var("go"), Core::Prim("-#".into(), vec![var("k"), var("v")])),
+                        )],
+                    )),
+                ],
+            )),
+        );
+        let mut body = Core::Let(
+            vec![("go".into(), go_rhs)],
+            Box::new(app(var("go"), Core::Lit(Lit::Int(10)))),
+        );
+        for &p in free_params.iter().rev() {
+            body = Core::Lam(p.into(), Box::new(body));
+        }
+        body
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_rejects_overapplied_and_magic_calls() {
+        let my_id = Core::Lam("x".into(), Box::new(var("x")));
+        let magic_id = Core::Lam("x".into(), Box::new(var("x")));
+
+        // 1. Over-applied pure global (`myId act s0`, arity 1 called with 2 args),
+        //    even when another loop calls `myId` legally with 1 arg so `myId` is in `pure_globals`.
+        let mut binds = vec![
+            TopBind { name: "T.myId".into(), body: my_id.clone() },
+            TopBind {
+                name: "T.okLoop".into(),
+                body: make_loop_with_scrutinee(&["box"], app(var("T.myId"), var("box"))),
+            },
+            TopBind {
+                name: "T.overappliedGlobal".into(),
+                body: make_loop_with_scrutinee(&["act", "s0"], app(app(var("T.myId"), var("act")), var("s0"))),
+            },
+        ];
+        let changed = specialize_loop_unpacks(&mut binds, 0);
+        assert!(changed.contains("T.okLoop"), "1-arg call to T.myId should peel");
+        assert!(
+            !changed.contains("T.overappliedGlobal"),
+            "over-applied global T.myId act s0 must NOT be peeled: {changed:?}"
+        );
+
+        // 2. Over-applied local lambda (`let h = \x -> x in h act s0`).
+        let local_over = Core::Let(
+            vec![("h".into(), Core::Lam("x".into(), Box::new(var("x"))))],
+            Box::new(app(app(var("h"), var("act")), var("s0"))),
+        );
+        let mut binds = vec![TopBind {
+            name: "T.overappliedLocal".into(),
+            body: make_loop_with_scrutinee(&["act", "s0"], local_over),
+        }];
+        assert!(
+            specialize_loop_unpacks(&mut binds, 0).is_empty(),
+            "over-applied local_lams call must NOT be peeled"
+        );
+
+        // 3. Over-applied direct Core::Lam (`(\x -> x) act s0`).
+        let direct_over = app(app(Core::Lam("x".into(), Box::new(var("x"))), var("act")), var("s0"));
+        let mut binds = vec![TopBind {
+            name: "T.overappliedLam".into(),
+            body: make_loop_with_scrutinee(&["act", "s0"], direct_over),
+        }];
+        assert!(
+            specialize_loop_unpacks(&mut binds, 0).is_empty(),
+            "over-applied direct Core::Lam call must NOT be peeled"
+        );
+
+        // 4. GHC.Magic.noinline / lazy (and GHC.Internal.Magic equivalents) excluded even for 1-arg calls.
+        for magic_name in [
+            "GHC.Magic.noinline",
+            "GHC.Magic.lazy",
+            "GHC.Internal.Magic.noinline",
+            "GHC.Internal.Magic.lazy",
+        ] {
+            let mut binds = vec![
+                TopBind { name: magic_name.into(), body: magic_id.clone() },
+                TopBind {
+                    name: "T.magic1".into(),
+                    body: make_loop_with_scrutinee(&["x"], app(var(magic_name), var("x"))),
+                },
+                TopBind {
+                    name: "T.magic2".into(),
+                    body: make_loop_with_scrutinee(&["f", "k"], app(app(var(magic_name), var("f")), var("k"))),
+                },
+            ];
+            let changed = specialize_loop_unpacks(&mut binds, 0);
+            assert!(
+                changed.is_empty(),
+                "{magic_name} must NEVER be peeled (1-arg or 2-arg), got {changed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_lam_shadows_local_lams() {
+        // `let h = \x -> x in (\h -> h arg)` — inner `h` shadows the local lambda `h` with an
+        // arbitrary lambda parameter, so calling `h arg` must NOT be treated as pure.
+        let shadowed_expr = Core::Let(
+            vec![("h".into(), Core::Lam("x".into(), Box::new(var("x"))))],
+            Box::new(Core::Lam("h".into(), Box::new(app(var("h"), var("arg"))))),
+        );
+        let env: HashSet<String> = ["arg".to_string()].into_iter().collect();
+        let pure_globals: HashMap<String, usize> = HashMap::default();
+        assert!(
+            !lu_expr_is_pure(&shadowed_expr, &pure_globals, &env),
+            "lu_expr_is_pure must reject Core::Lam shadowing a local_lams binder"
+        );
+
+        // Also check via `specialize_loop_unpacks` when applied to an opaque free variable `f`.
+        let applied_shadowed = Core::Let(
+            vec![("h".into(), Core::Lam("x".into(), Box::new(var("x"))))],
+            Box::new(app(
+                Core::Lam("h".into(), Box::new(app(var("h"), var("arg")))),
+                var("f"),
+            )),
+        );
+        let mut binds = vec![TopBind {
+            name: "T.lamShadow".into(),
+            body: make_loop_with_scrutinee(&["f", "arg"], applied_shadowed),
+        }];
+        let changed = specialize_loop_unpacks(&mut binds, 0);
+        assert!(
+            changed.is_empty(),
+            "Core::Lam shadowing local_lams must NOT be peeled, got {changed:?}"
+        );
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_rejects_byte_array_contents_prim() {
+        assert!(!lu_is_pure_prim("byteArrayContents#"));
+        assert!(!lu_is_pure_prim("mutableByteArrayContents#"));
+        assert!(!lu_is_pure_prim("indexWord8OffAddr#"));
+        assert!(lu_is_pure_prim("indexWord8Array#"));
+
+        let go_rhs = Core::Lam(
+            "k".into(),
+            Box::new(Core::Case(
+                Box::new(Core::Prim("==#".into(), vec![var("k"), Core::Lit(Lit::Int(0))])),
+                "c0".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Case(
+                        Box::new(Core::Prim("byteArrayContents#".into(), vec![var("ba")])),
+                        "addr".into(),
+                        vec![Alt::Lit(
+                            Lit::Int(0),
+                            app(var("go"), Core::Prim("-#".into(), vec![var("k"), Core::Lit(Lit::Int(1))])),
+                        )],
+                    )),
+                ],
+            )),
+        );
+        let caller = Core::Lam(
+            "ba".into(),
+            Box::new(Core::Let(
+                vec![("go".into(), go_rhs)],
+                Box::new(app(var("go"), Core::Lit(Lit::Int(10)))),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.main".into(), body: caller }];
+        let changed = specialize_loop_unpacks(&mut binds, 0);
+        assert!(
+            changed.is_empty(),
+            "byteArrayContents# scrutinee must NOT be peeled, got {changed:?}"
+        );
+    }
 }
+
 
 
