@@ -1,0 +1,1 @@
+-Wall -Wincomplete-record-updates -Werror -Wno-unused-top-binds

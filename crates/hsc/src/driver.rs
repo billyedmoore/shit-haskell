@@ -2454,7 +2454,9 @@ impl Driver {
             };
             for decl in &module.decls {
                 match decl {
-                    Decl::Fun { name, loc, .. } => report(name, *loc),
+                    Decl::Fun { name, clauses, loc } if !crate::tc::patcheck::is_patsyn_selector(clauses) => {
+                        report(name, *loc)
+                    }
                     Decl::PatBind { pat, .. } => {
                         for (name, loc) in crate::rename::pat_vars(pat) {
                             report(&name, loc);

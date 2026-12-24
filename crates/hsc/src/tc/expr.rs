@@ -46,6 +46,14 @@ fn lam1(p: Pat, body: Expr, loc: Loc) -> Expr {
     Expr::Lam(vec![p], Box::new(body), loc)
 }
 
+fn scrut_var_key(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Var(q, _) => Some(qkey(q)),
+        Expr::Sig(inner, _, _) => scrut_var_key(inner),
+        _ => None,
+    }
+}
+
 impl Checker {
     /// Checks an expression against a known type.
     pub fn check(&mut self, e: &Expr, ty: &Ty) -> TR<Core> {
@@ -58,8 +66,11 @@ impl Checker {
                 self.loc = *loc;
                 let (cs, ts) = self.infer(scrut)?;
                 let s = self.fresh_name("scrut");
-                let rows = self.alt_rows(alts, &ts, ty)?;
-                if !super::patcheck::is_synthetic_case_scrut(scrut) {
+                let sv = scrut_var_key(scrut);
+                let rows = self.alt_rows(alts, &ts, ty, sv.as_deref())?;
+                if super::patcheck::is_patsyn_update_case(alts) {
+                    self.check_patsyn_update(sv.as_deref(), alts, &ts, *loc);
+                } else if !super::patcheck::is_synthetic_case_scrut(scrut) {
                     self.check_case_exhaustiveness(alts, &ts, *loc, super::patcheck::CaseContext::Case);
                 } else if super::patcheck::is_do_or_comp_scrut(scrut) {
                     if let Some(first) = alts.first() {
@@ -82,7 +93,7 @@ impl Checker {
                 let zt = self.metas.zonk(ty);
                 let (a, r) = zt.as_fun().map(|(a, r)| (a.clone(), r.clone())).expect("a function type");
                 let x = self.fresh_name("lc");
-                let rows = self.alt_rows(alts, &a, &r)?;
+                let rows = self.alt_rows(alts, &a, &r, None)?;
                 self.check_case_exhaustiveness(alts, &a, *loc, super::patcheck::CaseContext::LamCase);
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let matched = compile_rows(
@@ -95,10 +106,15 @@ impl Checker {
             }
             Expr::Let(decls, body, loc) if !decls.iter().any(|d| matches!(d, Decl::IPBind { .. })) => {
                 self.loc = *loc;
-                let (mut binds, deferred) = self.infer_local_deferring(decls)?;
-                let cb = self.check(body, ty)?;
-                binds.extend(self.finish_deferred(deferred)?);
-                Ok(self.wrap_let_forcing(binds, cb))
+                let known_mark = self.known_cons.len();
+                let res = (|| -> TR<Core> {
+                    let (mut binds, deferred) = self.infer_local_deferring(decls)?;
+                    let cb = self.check(body, ty)?;
+                    binds.extend(self.finish_deferred(deferred)?);
+                    Ok(self.wrap_let_forcing(binds, cb))
+                })();
+                self.known_cons.truncate(known_mark);
+                res
             }
             Expr::App(..) => Ok(self.infer_spine(e, Some(ty))?.0),
             // A record construction against its expected type: the result type is known before
@@ -757,10 +773,15 @@ impl Checker {
             }
             Expr::Let(decls, body, loc) => {
                 self.loc = *loc;
-                let (mut binds, deferred) = self.infer_local_deferring(decls)?;
-                let (cb, tb) = self.infer(body)?;
-                binds.extend(self.finish_deferred(deferred)?);
-                Ok((self.wrap_let_forcing(binds, cb), tb))
+                let known_mark = self.known_cons.len();
+                let res = (|| -> TR<(Core, Ty)> {
+                    let (mut binds, deferred) = self.infer_local_deferring(decls)?;
+                    let (cb, tb) = self.infer(body)?;
+                    binds.extend(self.finish_deferred(deferred)?);
+                    Ok((self.wrap_let_forcing(binds, cb), tb))
+                })();
+                self.known_cons.truncate(known_mark);
+                res
             }
             Expr::If(c, t, f, loc) => {
                 self.loc = *loc;
@@ -796,8 +817,11 @@ impl Checker {
                 let (cs, ts) = self.infer(scrut)?;
                 let r = self.meta();
                 let s = self.fresh_name("scrut");
-                let rows = self.alt_rows(alts, &ts, &r)?;
-                if !super::patcheck::is_synthetic_case_scrut(scrut) {
+                let sv = scrut_var_key(scrut);
+                let rows = self.alt_rows(alts, &ts, &r, sv.as_deref())?;
+                if super::patcheck::is_patsyn_update_case(alts) {
+                    self.check_patsyn_update(sv.as_deref(), alts, &ts, *loc);
+                } else if !super::patcheck::is_synthetic_case_scrut(scrut) {
                     self.check_case_exhaustiveness(alts, &ts, *loc, super::patcheck::CaseContext::Case);
                 } else if super::patcheck::is_do_or_comp_scrut(scrut) {
                     if let Some(first) = alts.first() {
@@ -818,7 +842,7 @@ impl Checker {
                 let a = self.meta();
                 let r = self.meta();
                 let x = self.fresh_name("lc");
-                let rows = self.alt_rows(alts, &a, &r)?;
+                let rows = self.alt_rows(alts, &a, &r, None)?;
                 self.check_case_exhaustiveness(alts, &a, *loc, super::patcheck::CaseContext::LamCase);
                 let mut fresh = |b: &str| self.fresh_name(b);
                 let matched = compile_rows(
@@ -1522,6 +1546,9 @@ impl Checker {
             }
             Pat::As(name, sub, _) => {
                 self.vars.insert(name.clone(), Scheme::mono(ty.clone()));
+                if let Some(con_key) = super::patcheck::pat_head_con(self, sub) {
+                    self.known_cons.push((name.clone(), con_key));
+                }
                 let inner = self.check_pat(sub, ty)?;
                 Ok(CPat::As(name.clone(), Box::new(inner)))
             }
@@ -1790,7 +1817,7 @@ impl Checker {
     }
 
     /// Checks the alternatives of a `case`, returning one row per alternative.
-    fn alt_rows(&mut self, alts: &[AstAlt], scrut_ty: &Ty, res: &Ty) -> TR<Vec<Row>> {
+    fn alt_rows(&mut self, alts: &[AstAlt], scrut_ty: &Ty, res: &Ty, scrut_var: Option<&str>) -> TR<Vec<Row>> {
         fn unskolemize_ty(t: &Ty, map: &[(u32, u32)]) -> Ty {
             match t {
                 Ty::Skol(id, _) => map
@@ -1869,6 +1896,11 @@ impl Checker {
             let row_res = (|| -> TR<Row> {
                 let mark = self.alt_begin();
                 let mut pat = self.check_pat(&a.pat, scrut_ty)?;
+                if let Some(sv) = scrut_var {
+                    if let Some(con_key) = super::patcheck::pat_head_con(self, &a.pat) {
+                        self.known_cons.push((sv.to_string(), con_key));
+                    }
+                }
                 let body = self.rhs_body(&a.rhs, res)?;
                 let body = self.alt_end_pats(mark, std::slice::from_mut(&mut pat), body)?;
                 Ok(Row {
@@ -2057,12 +2089,18 @@ impl Checker {
             Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) => true,
             Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::As(_, sub, _) => self.irrefutable(sub),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.irrefutable(p)),
-            Pat::Rec { con, .. } => self
-                .env
-                .datacons
-                .get(&qkey(con))
-                .and_then(|d| self.env.tycons.get(&d.tycon))
-                .is_some_and(|t| t.cons.len() == 1),
+            Pat::Rec { con, fields, .. } => {
+                let single = self
+                    .env
+                    .datacons
+                    .get(&qkey(con))
+                    .and_then(|d| self.env.tycons.get(&d.tycon))
+                    .is_some_and(|t| t.cons.len() == 1);
+                single
+                    && fields
+                        .iter()
+                        .all(|(_, sub)| sub.as_ref().is_none_or(|p| self.irrefutable(p)))
+            }
             Pat::Con(q, args, _) => {
                 let single = self
                     .env
@@ -2226,8 +2264,9 @@ impl Checker {
         let (cs, ts) = self.infer(e)?;
         let r = self.meta();
         let s = self.fresh_name("scrut");
-        let rows = self.alt_rows(&alts, &ts, &r)?;
-        self.check_rec_upd(&ts, &cons, loc);
+        let rows = self.alt_rows(&alts, &ts, &r, None)?;
+        let sv = scrut_var_key(e);
+        self.check_rec_upd(&ts, &cons, sv.as_deref(), loc);
         let mut fresh = |b: &str| self.fresh_name(b);
         let matched = compile_rows(
             std::slice::from_ref(&s),

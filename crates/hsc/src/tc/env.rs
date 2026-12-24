@@ -76,6 +76,9 @@ pub struct TyConInfo {
     pub arity: usize,
     /// Global names of the constructors, in declaration order.
     pub cons: Vec<String>,
+    /// True for abstract `data T` declarations in `.hs-boot` files whose constructors are
+    /// hidden in the boot interface, as opposed to genuine empty ADTs like `data Void`.
+    pub is_boot_abstract: bool,
 }
 
 #[derive(Clone, Debug)]

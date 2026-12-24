@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::expr::{boxing_types, qkey};
+use super::expr::{boxing_types, is_boxing_con, qkey};
 use super::types::{subst_gen, unqualify, Ty, ARROW, LIST};
 use super::Checker;
 use crate::diagnostic::Warning;
@@ -20,6 +20,9 @@ const MAX_SHOWN_WITNESSES: usize = 4;
 const MAX_DEPTH: usize = 24;
 /// Maximum recursion depth for checking strict-field inhabitation.
 const MAX_INHABIT_DEPTH: usize = 4;
+/// Per-match total step budget shared across `is_useful`, `uncovered`, `type_shape`,
+/// and `is_uninhabited_type`, bailing out conservatively if exhausted.
+const MAX_MATCH_STEPS: usize = 8_192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaseContext {
@@ -127,12 +130,24 @@ impl<'a> PatUnifier<'a> {
         cur
     }
 
+    /// Peels a `Ty::App` spine iteratively, resolving variables at each head node.
+    fn peel_apps_shallow(&self, ty: &Ty) -> (Ty, Vec<Ty>) {
+        let mut args = Vec::new();
+        let mut cur = self.resolve_shallow(ty);
+        while let Ty::App(f, a) = cur {
+            args.push((*a).clone());
+            cur = self.resolve_shallow(&f);
+        }
+        args.reverse();
+        (cur, args)
+    }
+
     fn resolve_deep(&self, ty: &Ty, depth: usize) -> Ty {
         if depth > 64 {
             return ty.clone();
         }
-        match self.resolve_shallow(ty) {
-            Ty::App(f, a) => Ty::app(self.resolve_deep(&f, depth + 1), self.resolve_deep(&a, depth + 1)),
+        let (head, args) = self.peel_apps_shallow(ty);
+        let rhead = match head {
             Ty::Qual(ps, b) => Ty::Qual(
                 ps.iter()
                     .map(|p| super::types::Pred {
@@ -153,6 +168,12 @@ impl<'a> PatUnifier<'a> {
                 std::rc::Rc::new(self.resolve_deep(&b, depth + 1)),
             ),
             other => other,
+        };
+        if args.is_empty() {
+            rhead
+        } else {
+            let rargs = args.iter().map(|a| self.resolve_deep(a, depth + 1)).collect();
+            Ty::apps(rhead, rargs)
         }
     }
 
@@ -160,43 +181,64 @@ impl<'a> PatUnifier<'a> {
         if depth > 64 {
             return false;
         }
-        match self.resolve_shallow(ty) {
-            Ty::Gen(i) => i == target,
-            Ty::App(f, a) => self.gen_occurs(target, &f, depth + 1) || self.gen_occurs(target, &a, depth + 1),
-            _ => false,
+        let (head, args) = self.peel_apps_shallow(ty);
+        if matches!(head, Ty::Gen(i) if i == target) {
+            return true;
         }
+        args.iter().any(|a| self.gen_occurs(target, a, depth + 1))
     }
 
     fn skol_occurs(&self, target: u32, ty: &Ty, depth: usize) -> bool {
         if depth > 64 {
             return false;
         }
-        match self.resolve_shallow(ty) {
-            Ty::Skol(id, _) => id == target,
-            Ty::App(f, a) => self.skol_occurs(target, &f, depth + 1) || self.skol_occurs(target, &a, depth + 1),
-            _ => false,
+        let (head, args) = self.peel_apps_shallow(ty);
+        if matches!(head, Ty::Skol(id, _) if id == target) {
+            return true;
         }
+        args.iter().any(|a| self.skol_occurs(target, a, depth + 1))
     }
 
     fn meta_occurs(&self, target: u32, ty: &Ty, depth: usize) -> bool {
         if depth > 64 {
             return false;
         }
-        match self.resolve_shallow(ty) {
-            Ty::Meta(id) => id == target,
-            Ty::App(f, a) => self.meta_occurs(target, &f, depth + 1) || self.meta_occurs(target, &a, depth + 1),
-            _ => false,
+        let (head, args) = self.peel_apps_shallow(ty);
+        if matches!(head, Ty::Meta(id) if id == target) {
+            return true;
         }
+        args.iter().any(|a| self.meta_occurs(target, a, depth + 1))
     }
 
-    fn is_family_headed(&self, ty: &Ty) -> bool {
-        matches!(ty.split_apps().0, Ty::Con(c) if self.checker.env.families.contains_key(c))
-    }
-
-    fn normalize_ty(&self, ty: &Ty) -> Ty {
-        let deep = self.resolve_deep(ty, 0);
-        let norm = self.checker.normalize(&deep);
-        expand_head_synonym(self.checker, &norm, 0)
+    /// Weak-head normalizes `ty` and peels its application spine `(head, args)` in O(spine_len),
+    /// avoiding O(N^2) deep normalization on wide `Ty::App` spines.
+    fn whnf_spine(&self, ty: &Ty) -> (Ty, Vec<Ty>) {
+        let mut cur = ty.clone();
+        for _ in 0..32 {
+            let (head, args) = self.peel_apps_shallow(&cur);
+            if let Ty::Con(name) = &head {
+                if let Some(syn) = self.checker.env.synonyms.get(name) {
+                    let n = syn.nparams as usize;
+                    if args.len() >= n {
+                        let expanded = subst_gen(&syn.rhs, &args[..n]);
+                        cur = Ty::apps(expanded, args[n..].to_vec());
+                        continue;
+                    }
+                }
+                if self.checker.env.families.contains_key(name) {
+                    let resolved_args: Vec<Ty> = args.iter().map(|a| self.resolve_deep(a, 0)).collect();
+                    let rebuilt = Ty::apps(head, resolved_args);
+                    let reduced = self.checker.normalize(&rebuilt);
+                    if reduced != rebuilt {
+                        cur = reduced;
+                        continue;
+                    }
+                    return self.peel_apps_shallow(&rebuilt);
+                }
+            }
+            return (head, args);
+        }
+        self.peel_apps_shallow(&cur)
     }
 
     fn unify(&mut self, a: &Ty, b: &Ty) -> bool {
@@ -207,60 +249,152 @@ impl<'a> PatUnifier<'a> {
         if depth > 64 {
             return true;
         }
-        let a = self.normalize_ty(a);
-        let b = self.normalize_ty(b);
+        let (ha, args_a) = self.whnf_spine(a);
+        let (hb, args_b) = self.whnf_spine(b);
 
         // Stuck type-family applications are conservatively considered potentially unifiable.
-        if self.is_family_headed(&a) || self.is_family_headed(&b) {
+        if matches!(&ha, Ty::Con(c) if self.checker.env.families.contains_key(c))
+            || matches!(&hb, Ty::Con(c) if self.checker.env.families.contains_key(c))
+        {
             return true;
         }
 
-        match (&a, &b) {
-            (Ty::Gen(i), Ty::Gen(j)) if i == j => true,
-            (Ty::Gen(i), t) | (t, Ty::Gen(i)) if (*i as usize) < self.gen_subst.len() => {
-                if self.gen_occurs(*i, t, 0) {
-                    return false;
-                }
-                self.gen_subst[*i as usize] = Some(t.clone());
-                true
-            }
-            (Ty::Meta(i), Ty::Meta(j)) if i == j => true,
-            (Ty::Meta(i), t) | (t, Ty::Meta(i)) => {
-                if self.meta_occurs(*i, t, 0) {
-                    return false;
-                }
-                self.meta_refs.insert(*i, t.clone());
-                true
-            }
-            (Ty::Skol(x, _), Ty::Skol(y, _)) if x == y => true,
-            (Ty::Skol(x, _), Ty::Skol(y, _)) => {
-                let (from, to) = if x > y { (*x, b.clone()) } else { (*y, a.clone()) };
-                if self.skol_occurs(from, &to, 0) {
-                    return false;
-                }
-                self.skol_refs.insert(from, to);
-                true
-            }
-            (Ty::Skol(x, _), t) | (t, Ty::Skol(x, _)) => {
-                if self.skol_occurs(*x, t, 0) {
-                    return false;
-                }
-                self.skol_refs.insert(*x, t.clone());
-                true
-            }
-            (Ty::Con(x), Ty::Con(y)) => same_tycon_name(x, y),
-            (Ty::App(f1, a1), Ty::App(f2, a2)) => {
-                self.unify_depth(f1, f2, depth + 1) && self.unify_depth(a1, a2, depth + 1)
-            }
-            // Conservative for rank-N/polymorphic types so we never falsely prune a branch.
+        // Conservative for rank-N / polymorphic types so we never falsely prune a branch.
+        if matches!(
+            (&ha, &hb),
             (Ty::Forall(..), _)
-            | (_, Ty::Forall(..))
-            | (Ty::Qual(..), _)
-            | (_, Ty::Qual(..))
-            | (Ty::Bound(_), _)
-            | (_, Ty::Bound(_)) => true,
-            _ => false,
+                | (_, Ty::Forall(..))
+                | (Ty::Qual(..), _)
+                | (_, Ty::Qual(..))
+                | (Ty::Bound(_), _)
+                | (_, Ty::Bound(_))
+        ) {
+            return true;
         }
+
+        // Bare variable on left side.
+        if args_a.is_empty() {
+            match &ha {
+                Ty::Gen(i) if (*i as usize) < self.gen_subst.len() => {
+                    if args_b.is_empty() && matches!(&hb, Ty::Gen(j) if j == i) {
+                        return true;
+                    }
+                    let tb = if args_b.is_empty() { hb } else { Ty::apps(hb, args_b) };
+                    if self.gen_occurs(*i, &tb, 0) {
+                        return false;
+                    }
+                    self.gen_subst[*i as usize] = Some(tb);
+                    return true;
+                }
+                Ty::Meta(i) => {
+                    if args_b.is_empty() && matches!(&hb, Ty::Meta(j) if j == i) {
+                        return true;
+                    }
+                    let tb = if args_b.is_empty() { hb } else { Ty::apps(hb, args_b) };
+                    if self.meta_occurs(*i, &tb, 0) {
+                        return false;
+                    }
+                    self.meta_refs.insert(*i, tb);
+                    return true;
+                }
+                Ty::Skol(x, _) => {
+                    if args_b.is_empty() {
+                        if let Ty::Skol(y, _) = &hb {
+                            if x == y {
+                                return true;
+                            }
+                            let (from, to) = if x > y { (*x, hb) } else { (*y, ha) };
+                            if self.skol_occurs(from, &to, 0) {
+                                return false;
+                            }
+                            self.skol_refs.insert(from, to);
+                            return true;
+                        }
+                    }
+                    let tb = if args_b.is_empty() { hb } else { Ty::apps(hb, args_b) };
+                    if self.skol_occurs(*x, &tb, 0) {
+                        return false;
+                    }
+                    self.skol_refs.insert(*x, tb);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Bare variable on right side.
+        if args_b.is_empty() {
+            match &hb {
+                Ty::Gen(i) if (*i as usize) < self.gen_subst.len() => {
+                    let ta = if args_a.is_empty() { ha } else { Ty::apps(ha, args_a) };
+                    if self.gen_occurs(*i, &ta, 0) {
+                        return false;
+                    }
+                    self.gen_subst[*i as usize] = Some(ta);
+                    return true;
+                }
+                Ty::Meta(i) => {
+                    let ta = if args_a.is_empty() { ha } else { Ty::apps(ha, args_a) };
+                    if self.meta_occurs(*i, &ta, 0) {
+                        return false;
+                    }
+                    self.meta_refs.insert(*i, ta);
+                    return true;
+                }
+                Ty::Skol(x, _) => {
+                    let ta = if args_a.is_empty() { ha } else { Ty::apps(ha, args_a) };
+                    if self.skol_occurs(*x, &ta, 0) {
+                        return false;
+                    }
+                    self.skol_refs.insert(*x, ta);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // Equal-length spines: match heads, then pairwise arguments iteratively.
+        if args_a.len() == args_b.len() {
+            let head_ok = match (&ha, &hb) {
+                (Ty::Con(x), Ty::Con(y)) => same_tycon_name(x, y),
+                (Ty::Gen(i), Ty::Gen(j)) if i == j => true,
+                _ if !args_a.is_empty() => self.unify_depth(&ha, &hb, depth + 1),
+                _ => false,
+            };
+            if !head_ok {
+                return false;
+            }
+            for (x, y) in args_a.iter().zip(&args_b) {
+                if !self.unify_depth(x, y, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Different spine lengths (higher-kinded variable head, e.g. `f a ~ Either Int Bool`).
+        let (short_h, short_args, long_h, long_args) = if args_a.len() < args_b.len() {
+            (ha, args_a, hb, args_b)
+        } else {
+            (hb, args_b, ha, args_a)
+        };
+        let short_is_bindable = matches!(short_h, Ty::Gen(i) if (i as usize) < self.gen_subst.len())
+            || matches!(short_h, Ty::Meta(_) | Ty::Skol(..));
+        if short_is_bindable {
+            let split = long_args.len() - short_args.len();
+            let long_prefix = Ty::apps(long_h, long_args[..split].to_vec());
+            if !self.unify_depth(&short_h, &long_prefix, depth + 1) {
+                return false;
+            }
+            for (x, y) in short_args.iter().zip(&long_args[split..]) {
+                if !self.unify_depth(x, y, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        false
     }
 }
 
@@ -303,16 +437,18 @@ fn apply_skol_refs(checker: &Checker, ty: &Ty, refs: &HashMap<u32, Ty>, depth: u
     if depth > 64 {
         return ty.clone();
     }
-    let cur = checker.metas.prune(ty);
-    match cur {
+    let mut args = Vec::new();
+    let mut cur = checker.metas.prune(ty);
+    while let Ty::App(f, a) = cur {
+        args.push((*a).clone());
+        cur = checker.metas.prune(&f);
+    }
+    args.reverse();
+    let rhead = match cur {
         Ty::Skol(id, _) => match refs.get(&id) {
             Some(sub) => apply_skol_refs(checker, sub, refs, depth + 1),
             None => cur,
         },
-        Ty::App(f, a) => Ty::app(
-            apply_skol_refs(checker, &f, refs, depth + 1),
-            apply_skol_refs(checker, &a, refs, depth + 1),
-        ),
         Ty::Qual(ps, b) => Ty::Qual(
             ps.iter()
                 .map(|p| super::types::Pred {
@@ -333,6 +469,12 @@ fn apply_skol_refs(checker: &Checker, ty: &Ty, refs: &HashMap<u32, Ty>, depth: u
             std::rc::Rc::new(apply_skol_refs(checker, &b, refs, depth + 1)),
         ),
         other => other,
+    };
+    if args.is_empty() {
+        rhead
+    } else {
+        let rargs = args.iter().map(|a| apply_skol_refs(checker, a, refs, depth + 1)).collect();
+        Ty::apps(rhead, rargs)
     }
 }
 
@@ -388,6 +530,12 @@ struct PatChecker<'a> {
     checker: &'a Checker,
     /// Counter for synthetic existential skolem IDs (high range to avoid real skolems).
     exist_id: u32,
+    /// Remaining work budget for this match; once 0, algorithms bail out conservatively.
+    steps_left: usize,
+    /// Memoized results of `is_uninhabited_type` keyed by `(resolved_ty, inhabit_depth)`.
+    uninhabited_cache: HashMap<(Ty, usize), bool>,
+    /// Whether `-Wincomplete-uni-patterns` is enabled (needed to decide if nested `~p` need types).
+    check_uni: bool,
     /// Collected warnings to emit after checking finishes.
     out_warnings: Vec<(Loc, String, Warning)>,
 }
@@ -397,14 +545,66 @@ impl<'a> PatChecker<'a> {
         Self {
             checker,
             exist_id: checker.metas.skolems.saturating_add(1_000_000),
+            steps_left: MAX_MATCH_STEPS,
+            uninhabited_cache: HashMap::new(),
+            check_uni: checker
+                .warning_options
+                .level(Warning::IncompleteUniPatterns)
+                .is_some(),
             out_warnings: Vec::new(),
         }
     }
 
+    #[inline]
+    fn consume_step(&mut self) -> bool {
+        if self.steps_left == 0 {
+            return false;
+        }
+        self.steps_left -= 1;
+        true
+    }
+
     fn resolve_ty(&self, ty: &Ty, refs: &HashMap<u32, Ty>) -> Ty {
-        let with_refs = apply_skol_refs(self.checker, ty, refs, 0);
-        let norm = self.checker.normalize(&with_refs);
+        let base = if refs.is_empty() {
+            ty.clone()
+        } else {
+            apply_skol_refs(self.checker, ty, refs, 0)
+        };
+        let norm = self.checker.normalize(&base);
         expand_head_synonym(self.checker, &norm, 0)
+    }
+
+    /// Returns whether `ty` (under `refs`) resolves to `[Char]` (`String`).
+    fn is_string_ty(&self, ty: &Ty, refs: &HashMap<u32, Ty>) -> bool {
+        let resolved = self.resolve_ty(ty, refs);
+        let inner = strip_poly_wrappers(&resolved);
+        let (Ty::Con(c), args) = inner.split_apps() else {
+            return false;
+        };
+        if !same_tycon_name(c, LIST) || args.len() != 1 {
+            return false;
+        }
+        let elem = self.resolve_ty(args[0], refs);
+        matches!(
+            strip_poly_wrappers(&elem),
+            Ty::Con(ch) if matches!(ch.as_str(), "GHC.Types.Char" | "GHC.Internal.Types.Char")
+        )
+    }
+
+    /// Returns whether converting `pat` needs resolved field types for nested sub-patterns
+    /// (for nested `~p` under `-Wincomplete-uni-patterns`, or nested `Pat::List`/`Lit::Str`
+    /// under `OverloadedLists`/`OverloadedStrings`).
+    fn pat_needs_field_tys(&self, pat: &Pat) -> bool {
+        if self.check_uni && pat_has_lazy(pat) {
+            return true;
+        }
+        if self.checker.overloaded_lists && pat_has_list(pat) {
+            return true;
+        }
+        if self.checker.overloaded_strings && pat_has_str_lit(pat) {
+            return true;
+        }
+        false
     }
 
     /// Checks whether a constructor `con_key` can produce a value of `scrut_ty` under `refs`.
@@ -416,6 +616,32 @@ impl<'a> PatChecker<'a> {
         refs: &HashMap<u32, Ty>,
         inhabit_depth: usize,
     ) -> Option<InhabitedCon> {
+        // 1-element unboxed tuple `(# x #)` (`"Builtin.(1)"`) is absent from `env.datacons`.
+        if con_key == "Builtin.(1)" {
+            if matches!(scrut_ty, Ty::Con(c) if c.is_empty()) {
+                return Some(InhabitedCon {
+                    key: "Builtin.(1)".to_string(),
+                    arity: 1,
+                    field_tys: vec![Ty::Con(String::new())],
+                    next_refs: refs.clone(),
+                });
+            }
+            let res_ty = Ty::app(Ty::con("Builtin.(1)"), Ty::Gen(0));
+            let mut u = PatUnifier::new(self.checker, 1, refs);
+            if !u.unify(&res_ty, scrut_ty) {
+                return None;
+            }
+            let mut exist_map = HashMap::new();
+            let deep = u.resolve_deep(&Ty::Gen(0), 0);
+            let field_ty = skolemize_remaining_gens(&deep, &mut self.exist_id, &mut exist_map);
+            return Some(InhabitedCon {
+                key: "Builtin.(1)".to_string(),
+                arity: 1,
+                field_tys: vec![field_ty],
+                next_refs: u.skol_refs,
+            });
+        }
+
         let con = self.checker.env.datacons.get(con_key)?;
         let mut arg_tys = Vec::with_capacity(con.arity);
         let mut cur = &con.scheme.ty;
@@ -431,11 +657,7 @@ impl<'a> PatChecker<'a> {
             return None;
         }
         for pred in &con.scheme.preds {
-            if matches!(
-                pred.class.as_str(),
-                "Builtin.~" | "GHC.Types.~" | "Builtin.~~" | "GHC.Types.~~"
-            ) && pred.args.len() == 2
-            {
+            if is_eq_pred(&pred.class) && pred.args.len() == 2 {
                 if !u.unify(&pred.args[0], &pred.args[1]) {
                     return None;
                 }
@@ -475,21 +697,48 @@ impl<'a> PatChecker<'a> {
     fn is_uninhabited_type(&mut self, ty: &Ty, refs: &HashMap<u32, Ty>, inhabit_depth: usize) -> bool {
         let resolved = self.resolve_ty(ty, refs);
         let inner = strip_poly_wrappers(&resolved);
+        let cache_key = (inner.clone(), inhabit_depth);
+        if let Some(&cached) = self.uninhabited_cache.get(&cache_key) {
+            return cached;
+        }
+        if !self.consume_step() {
+            return false;
+        }
         let (head, _) = inner.split_apps();
-        let Ty::Con(tc_name) = head else { return false };
-        if is_opaque_tycon(self.checker, tc_name) {
+        let Ty::Con(tc_name) = head else {
+            self.uninhabited_cache.insert(cache_key, false);
+            return false;
+        };
+        if tc_name == "Builtin.(1)" || is_opaque_tycon(self.checker, tc_name) {
+            self.uninhabited_cache.insert(cache_key, false);
             return false;
         }
         let Some(info) = self.checker.env.tycons.get(tc_name) else {
+            self.uninhabited_cache.insert(cache_key, false);
             return false;
         };
         if info.cons.is_empty() {
-            return is_empty_adt(self.checker, tc_name);
+            let empty = is_empty_adt(self.checker, tc_name);
+            self.uninhabited_cache.insert(cache_key, empty);
+            return empty;
         }
         let cons = info.cons.clone();
-        !cons
-            .iter()
-            .any(|ck| self.con_inhabits(ck, inner, refs, inhabit_depth).is_some())
+        let mut any_inhabited = false;
+        for ck in &cons {
+            if !self.consume_step() {
+                // Conservative bailout on budget exhaustion: assume inhabited.
+                return false;
+            }
+            if self.con_inhabits(ck, inner, refs, inhabit_depth).is_some() {
+                any_inhabited = true;
+                break;
+            }
+        }
+        let res = !any_inhabited;
+        if self.steps_left > 0 {
+            self.uninhabited_cache.insert(cache_key, res);
+        }
+        res
     }
 
     /// Computes the `TypeShape` of `ty` for a pattern column.
@@ -506,6 +755,13 @@ impl<'a> PatChecker<'a> {
         let inner = strip_poly_wrappers(&resolved);
         let (head, _) = inner.split_apps();
         if let Ty::Con(tc_name) = head {
+            if tc_name == "Builtin.(1)" {
+                return TypeShape::Adt(
+                    self.con_inhabits("Builtin.(1)", inner, refs, 0)
+                        .into_iter()
+                        .collect(),
+                );
+            }
             if !tc_name.is_empty() && !is_opaque_tycon(self.checker, tc_name) {
                 if let Some(info) = self.checker.env.tycons.get(tc_name) {
                     if info.cons.is_empty() {
@@ -524,6 +780,10 @@ impl<'a> PatChecker<'a> {
                     let cons = info.cons.clone();
                     let mut inhabited = Vec::with_capacity(cons.len());
                     for con_key in &cons {
+                        if !self.consume_step() {
+                            // Never return a partial constructor list on budget exhaustion.
+                            return TypeShape::Infinite;
+                        }
                         if let Some(ic) = self.con_inhabits(con_key, inner, refs, 0) {
                             inhabited.push(ic);
                         }
@@ -535,6 +795,14 @@ impl<'a> PatChecker<'a> {
         // Fallback when `ty` is an unreduced type family (e.g. `XRec pass0 (Ty pass0)`) or
         // unknown view-pattern return type, yet column 0 matches a known constructor.
         if let Some(ck) = col_con_key {
+            if ck == "Builtin.(1)" {
+                return TypeShape::Adt(vec![InhabitedCon {
+                    key: "Builtin.(1)".to_string(),
+                    arity: 1,
+                    field_tys: vec![Ty::Con(String::new())],
+                    next_refs: refs.clone(),
+                }]);
+            }
             if let Some(dcon) = self.checker.env.datacons.get(ck) {
                 let tc_name = dcon.tycon.clone();
                 if !is_opaque_tycon(self.checker, &tc_name) {
@@ -575,7 +843,7 @@ impl<'a> PatChecker<'a> {
             return None;
         };
         let info = self.checker.env.tycons.get(tc_name)?;
-        if info.cons.len() == 1 && boxing_types(&info.cons[0]).is_some() {
+        if info.cons.len() == 1 && is_boxing_con(&info.cons[0]) {
             Some(info.cons[0].clone())
         } else {
             None
@@ -583,9 +851,11 @@ impl<'a> PatChecker<'a> {
     }
 
     fn canonical_con_key(&self, key: &str) -> String {
-        if let Some((_, boxed)) = boxing_types(key) {
-            if let Some(first) = self.checker.env.tycons.get(boxed).and_then(|t| t.cons.first()) {
-                return first.clone();
+        if is_boxing_con(key) {
+            if let Some((_, boxed)) = boxing_types(key) {
+                if let Some(first) = self.checker.env.tycons.get(boxed).and_then(|t| t.cons.first()) {
+                    return first.clone();
+                }
             }
         }
         key.to_string()
@@ -603,15 +873,18 @@ impl<'a> PatChecker<'a> {
                 self.check_lazy_inner(sub, ty, refs, *loc);
                 MPat::Wild
             }
-            Pat::Lit(lit, _) => self.convert_lit(lit, false),
-            Pat::NegLit(lit, _) => self.convert_lit(lit, true),
+            Pat::Lit(lit, _) => self.convert_lit(lit, false, ty, refs),
+            Pat::NegLit(lit, _) => self.convert_lit(lit, true, ty, refs),
             Pat::Tuple(ps, _) => {
                 let key = Ty::tuple_con(ps.len());
-                let resolved = self.resolve_ty(ty, refs);
-                let inner = strip_poly_wrappers(&resolved);
-                let field_tys = self
-                    .con_inhabits(&key, inner, refs, 0)
-                    .map(|ic| (ic.field_tys, ic.next_refs));
+                let field_tys = if self.pat_needs_field_tys(pat) {
+                    let resolved = self.resolve_ty(ty, refs);
+                    let inner = strip_poly_wrappers(&resolved);
+                    self.con_inhabits(&key, inner, refs, 0)
+                        .map(|ic| (ic.field_tys, ic.next_refs))
+                } else {
+                    None
+                };
                 let args = match field_tys {
                     Some((ftys, next_refs)) if ftys.len() == ps.len() => ps
                         .iter()
@@ -626,18 +899,24 @@ impl<'a> PatChecker<'a> {
                 MPat::Con { key, args }
             }
             Pat::List(ps, _) => {
-                if self.checker.overloaded_lists {
-                    // OverloadedLists desugars through `toList` (a view pattern).
+                let need_resolve = self.checker.overloaded_lists || self.pat_needs_field_tys(pat);
+                let std_list_elem = if need_resolve {
+                    let resolved = self.resolve_ty(ty, refs);
+                    let inner = strip_poly_wrappers(&resolved);
+                    match inner.split_apps() {
+                        (Ty::Con(c), args) if same_tycon_name(c, LIST) && args.len() == 1 => {
+                            Some(args[0].clone())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if self.checker.overloaded_lists && std_list_elem.is_none() {
+                    // OverloadedLists desugars through `toList` (a view pattern) on non-list types.
                     return MPat::Opaque;
                 }
-                let resolved = self.resolve_ty(ty, refs);
-                let inner = strip_poly_wrappers(&resolved);
-                let elem_ty = match inner.split_apps() {
-                    (Ty::Con(c), args) if same_tycon_name(c, LIST) && args.len() == 1 => {
-                        args[0].clone()
-                    }
-                    _ => Ty::Con(String::new()),
-                };
+                let elem_ty = std_list_elem.unwrap_or_else(|| Ty::Con(String::new()));
                 let mut acc = MPat::Con {
                     key: "Builtin.[]".to_string(),
                     args: Vec::new(),
@@ -654,9 +933,13 @@ impl<'a> PatChecker<'a> {
             Pat::Con(q, args, _) => {
                 let raw_key = self.checker.resolve_key(&qkey(q));
                 let key = self.canonical_con_key(&raw_key);
-                let resolved = self.resolve_ty(ty, refs);
-                let inner = strip_poly_wrappers(&resolved);
-                let info = self.con_inhabits(&key, inner, refs, 0);
+                let info = if self.pat_needs_field_tys(pat) {
+                    let resolved = self.resolve_ty(ty, refs);
+                    let inner = strip_poly_wrappers(&resolved);
+                    self.con_inhabits(&key, inner, refs, 0)
+                } else {
+                    None
+                };
                 let margs = match info {
                     Some(ic) if ic.field_tys.len() == args.len() => args
                         .iter()
@@ -678,9 +961,13 @@ impl<'a> PatChecker<'a> {
                 };
                 let arity = dcon.arity;
                 let field_names = dcon.fields.clone();
-                let resolved = self.resolve_ty(ty, refs);
-                let inner = strip_poly_wrappers(&resolved);
-                let info = self.con_inhabits(&key, inner, refs, 0);
+                let info = if self.pat_needs_field_tys(pat) {
+                    let resolved = self.resolve_ty(ty, refs);
+                    let inner = strip_poly_wrappers(&resolved);
+                    self.con_inhabits(&key, inner, refs, 0)
+                } else {
+                    None
+                };
                 let (ftys, next_refs) = match info {
                     Some(ic) if ic.field_tys.len() == arity => (ic.field_tys, ic.next_refs),
                     _ => (vec![Ty::Con(String::new()); arity], refs.clone()),
@@ -710,13 +997,15 @@ impl<'a> PatChecker<'a> {
         }
     }
 
-    fn convert_lit(&self, lit: &Lit, negative: bool) -> MPat {
+    fn convert_lit(&self, lit: &Lit, negative: bool, ty: &Ty, refs: &HashMap<u32, Ty>) -> MPat {
         match lit {
             Lit::Int(s) => MPat::Lit(LitKey::Int(canon_int_lit(s, negative))),
             Lit::Frac(s) => MPat::Lit(LitKey::Frac(canon_frac_lit(s, negative))),
             Lit::Char(c) => MPat::Lit(LitKey::Char(*c)),
             Lit::Str(s) => {
-                if !self.checker.overloaded_strings && s.chars().count() <= 16 {
+                let expand_as_list = s.chars().count() <= 16
+                    && (!self.checker.overloaded_strings || self.is_string_ty(ty, refs));
+                if expand_as_list {
                     let mut acc = MPat::Con {
                         key: "Builtin.[]".to_string(),
                         args: Vec::new(),
@@ -738,7 +1027,7 @@ impl<'a> PatChecker<'a> {
 
     fn check_lazy_inner(&mut self, sub: &Pat, ty: &Ty, refs: &HashMap<u32, Ty>, loc: Loc) {
         let mpat = self.convert_pat(sub, ty, refs);
-        if self.checker.warning_options.level(Warning::IncompleteUniPatterns).is_none() {
+        if !self.check_uni {
             return;
         }
         let matrix = vec![vec![mpat]];
@@ -762,20 +1051,35 @@ impl<'a> PatChecker<'a> {
         if q.is_empty() {
             return matrix.is_empty();
         }
-        if depth > MAX_DEPTH {
+        if matrix.is_empty() {
+            return true;
+        }
+        if depth > MAX_DEPTH || !self.consume_step() {
             return true;
         }
 
-        // If column 0 is a boxed primitive (`Int`/`I#`, etc.) and any row or `q`
-        // uses its boxing constructor, lift bare `Lit` patterns in column 0 to `Con(box_con, [Lit])`.
+        // Only query `single_boxing_con` (which resolves `tys[0]`) when column 0 actually
+        // mixes a boxing constructor (`I#`, `C#`, ...) with a bare `Lit`.
+        let has_box_con = matches!(&q[0], MPat::Con { key, .. } if is_boxing_con(key))
+            || matrix
+                .iter()
+                .any(|r| matches!(&r[0], MPat::Con { key, .. } if is_boxing_con(key)));
+        let has_lit = matches!(&q[0], MPat::Lit(_))
+            || matrix.iter().any(|r| matches!(&r[0], MPat::Lit(_)));
         let (matrix_owned, q_owned);
-        let (matrix, q) = if let Some(box_con) = self.single_boxing_con(&tys[0], refs) {
-            let uses_box = matches!(&q[0], MPat::Con { key, .. } if key == &box_con)
-                || matrix.iter().any(|r| matches!(&r[0], MPat::Con { key, .. } if key == &box_con));
-            if uses_box {
-                matrix_owned = lift_box_lits_matrix(matrix, &box_con);
-                q_owned = lift_box_lits_row(q, &box_con);
-                (matrix_owned.as_slice(), q_owned.as_slice())
+        let (matrix, q) = if has_box_con && has_lit {
+            if let Some(box_con) = self.single_boxing_con(&tys[0], refs) {
+                let uses_box = matches!(&q[0], MPat::Con { key, .. } if key == &box_con)
+                    || matrix
+                        .iter()
+                        .any(|r| matches!(&r[0], MPat::Con { key, .. } if key == &box_con));
+                if uses_box {
+                    matrix_owned = lift_box_lits_matrix(matrix, &box_con);
+                    q_owned = lift_box_lits_row(q, &box_con);
+                    (matrix_owned.as_slice(), q_owned.as_slice())
+                } else {
+                    (matrix, q)
+                }
             } else {
                 (matrix, q)
             }
@@ -785,6 +1089,10 @@ impl<'a> PatChecker<'a> {
 
         match &q[0] {
             MPat::Con { key, args } => {
+                let spec_p = specialize_con(matrix, key, args.len());
+                if spec_p.is_empty() {
+                    return true;
+                }
                 let resolved = self.resolve_ty(&tys[0], refs);
                 let inner = strip_poly_wrappers(&resolved);
                 let (field_tys, next_refs) = match self.con_inhabits(key, inner, refs, 0) {
@@ -793,7 +1101,6 @@ impl<'a> PatChecker<'a> {
                     // if we couldn't compute its field types.
                     _ => (vec![Ty::Con(String::new()); args.len()], refs.clone()),
                 };
-                let spec_p = specialize_con(matrix, key, args.len());
                 let mut spec_q = Vec::with_capacity(args.len() + q.len() - 1);
                 spec_q.extend(args.iter().cloned());
                 spec_q.extend(q[1..].iter().cloned());
@@ -815,6 +1122,12 @@ impl<'a> PatChecker<'a> {
                     MPat::Con { key, .. } => Some(key.as_str()),
                     _ => None,
                 });
+                // When no constructor appears in column 0, `seen` is empty so `complete` is
+                // guaranteed false; skip `type_shape` and go straight to `default_matrix`.
+                if col_con_key.is_none() {
+                    let def_p = default_matrix(matrix);
+                    return self.is_useful(&def_p, &q[1..], &tys[1..], refs, depth + 1);
+                }
                 match self.type_shape(&tys[0], refs, col_con_key) {
                     TypeShape::Adt(cons) if !cons.is_empty() => {
                         let seen: HashSet<&str> = matrix
@@ -874,16 +1187,40 @@ impl<'a> PatChecker<'a> {
                 Vec::new()
             };
         }
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !self.consume_step() {
+            return Vec::new();
+        }
+        // Short-circuit: an all-Wild row covers every value in all remaining columns.
+        if matrix
+            .iter()
+            .any(|r| r.iter().all(|p| matches!(p, MPat::Wild)))
+        {
+            return Vec::new();
+        }
+        // Conservative: when column 0 contains an Opaque pattern (view pattern, COMPLETE
+        // view-pattern synonym, or OverloadedLists on a non-list type), we cannot prove
+        // that column 0 leaves any value uncovered.
+        if matrix.iter().any(|r| matches!(&r[0], MPat::Opaque)) {
             return Vec::new();
         }
 
-        // Lift bare `Lit` patterns when column 0 also uses a single boxing constructor (`I#`).
+        // Lift bare `Lit` patterns only when column 0 has both a boxing constructor and a Lit.
+        let has_box_con = matrix
+            .iter()
+            .any(|r| matches!(&r[0], MPat::Con { key, .. } if is_boxing_con(key)));
+        let has_lit = matrix.iter().any(|r| matches!(&r[0], MPat::Lit(_)));
         let matrix_owned;
-        let matrix = if let Some(box_con) = self.single_boxing_con(&tys[0], refs) {
-            if matrix.iter().any(|r| matches!(&r[0], MPat::Con { key, .. } if key == &box_con)) {
-                matrix_owned = lift_box_lits_matrix(matrix, &box_con);
-                matrix_owned.as_slice()
+        let matrix = if has_box_con && has_lit {
+            if let Some(box_con) = self.single_boxing_con(&tys[0], refs) {
+                if matrix
+                    .iter()
+                    .any(|r| matches!(&r[0], MPat::Con { key, .. } if key == &box_con))
+                {
+                    matrix_owned = lift_box_lits_matrix(matrix, &box_con);
+                    matrix_owned.as_slice()
+                } else {
+                    matrix
+                }
             } else {
                 matrix
             }
@@ -896,6 +1233,21 @@ impl<'a> PatChecker<'a> {
             _ => None,
         });
         let col_has_con = col_con_key.is_some();
+
+        // Fast path: when matrix is non-empty and column 0 has no constructors (only Wild / Lit),
+        // avoid calling `type_shape` and go straight to `default_matrix` + recurse.
+        if !matrix.is_empty() && !col_has_con {
+            let def_p = default_matrix(matrix);
+            return self
+                .uncovered(&def_p, &tys[1..], refs, limit, depth + 1)
+                .into_iter()
+                .map(|mut w| {
+                    w.insert(0, Witness::Wild);
+                    w
+                })
+                .collect();
+        }
+
         match self.type_shape(&tys[0], refs, col_con_key) {
             TypeShape::Adt(cons) => {
                 if cons.is_empty() {
@@ -937,19 +1289,6 @@ impl<'a> PatChecker<'a> {
                     return vec![vec![Witness::Wild; tys.len()]];
                 }
 
-                if !col_has_con {
-                    // Column 0 contains only Wild / Lit / Opaque: don't spuriously split ADTs.
-                    let def_p = default_matrix(matrix);
-                    return self
-                        .uncovered(&def_p, &tys[1..], refs, limit, depth + 1)
-                        .into_iter()
-                        .map(|mut w| {
-                            w.insert(0, Witness::Wild);
-                            w
-                        })
-                        .collect();
-                }
-
                 let seen: HashSet<&str> = matrix
                     .iter()
                     .filter_map(|r| match &r[0] {
@@ -965,11 +1304,17 @@ impl<'a> PatChecker<'a> {
                     if out.len() >= limit {
                         break;
                     }
+                    if self.steps_left == 0 {
+                        return Vec::new();
+                    }
                     if seen.contains(c.key.as_str()) {
                         continue;
                     }
                     let rem = limit - out.len();
                     let tail_wits = self.uncovered(&def_p, &tys[1..], &c.next_refs, rem, depth + 1);
+                    if self.steps_left == 0 {
+                        return Vec::new();
+                    }
                     for tw in tail_wits {
                         let mut row = Vec::with_capacity(1 + tw.len());
                         row.push(Witness::Con {
@@ -989,6 +1334,9 @@ impl<'a> PatChecker<'a> {
                     if out.len() >= limit {
                         break;
                     }
+                    if self.steps_left == 0 {
+                        return Vec::new();
+                    }
                     if !seen.contains(c.key.as_str()) {
                         continue;
                     }
@@ -998,6 +1346,9 @@ impl<'a> PatChecker<'a> {
                     spec_tys.extend(c.field_tys.iter().cloned());
                     spec_tys.extend(tys[1..].iter().cloned());
                     let sub_wits = self.uncovered(&spec_p, &spec_tys, &c.next_refs, rem, depth + 1);
+                    if self.steps_left == 0 {
+                        return Vec::new();
+                    }
                     for sw in sub_wits {
                         let (field_wits, rest_wits) = sw.split_at(c.arity);
                         let mut row = Vec::with_capacity(1 + rest_wits.len());
@@ -1015,6 +1366,13 @@ impl<'a> PatChecker<'a> {
                 out
             }
             TypeShape::Infinite => {
+                // Conservative: if `type_shape` fell back to `Infinite` (e.g. an unreduced
+                // type family returning a GADT, or step budget exhaustion) while column 0
+                // matches concrete constructors, do NOT drop all `MPat::Con` rows and falsely
+                // claim `_` is unmatched.
+                if col_has_con {
+                    return Vec::new();
+                }
                 // Since `D(P) ⊆ S(l, P)` for every literal `l` and the domain is infinite,
                 // uncovered values are completely characterized by `D(P)` with `_` in column 0.
                 let def_p = default_matrix(matrix);
@@ -1171,6 +1529,14 @@ fn is_opaque_tycon(checker: &Checker, tc_name: &str) -> bool {
 }
 
 fn is_empty_adt(checker: &Checker, tc_name: &str) -> bool {
+    if checker
+        .env
+        .tycons
+        .get(tc_name)
+        .is_some_and(|t| t.is_boot_abstract)
+    {
+        return false;
+    }
     checker
         .env
         .data_decls
@@ -1179,12 +1545,13 @@ fn is_empty_adt(checker: &Checker, tc_name: &str) -> bool {
 }
 
 fn is_literal_backed_tycon(tc_name: &str, cons: &[String]) -> bool {
-    if cons.len() == 1 && boxing_types(&cons[0]).is_some() {
+    if cons.len() == 1 && is_boxing_con(&cons[0]) {
         return true;
     }
     matches!(
         tc_name,
         "GHC.Num.Integer.Integer"
+            | "GHC.Num.Integer.Natural"
             | "GHC.Num.Natural.Natural"
             | "GHC.Integer.Type.Integer"
             | "GHC.Natural.Natural"
@@ -1398,6 +1765,9 @@ fn format_witness(w: &Witness, need_parens: bool) -> String {
             if key == "Builtin.()" && args.is_empty() {
                 return "()".to_string();
             }
+            if key == "Builtin.(1)" && args.len() == 1 {
+                return format!("(# {} #)", format_witness(&args[0], false));
+            }
             if key == "Builtin.:" && args.len() == 2 {
                 // Collect a cons chain `a : b : ... : tail`.
                 let mut elems = vec![&args[0]];
@@ -1461,6 +1831,107 @@ fn format_witness(w: &Witness, need_parens: bool) -> String {
     }
 }
 
+fn pat_has_lazy(pat: &Pat) -> bool {
+    match pat {
+        Pat::Lazy(..) => true,
+        Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::View(_, sub, _) => {
+            pat_has_lazy(sub)
+        }
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) => ps.iter().any(pat_has_lazy),
+        Pat::Rec { fields, .. } => fields
+            .iter()
+            .any(|(_, sub)| sub.as_ref().is_some_and(pat_has_lazy)),
+        Pat::OpChain(items, _) => items.iter().any(|item| match item {
+            crate::syntax::ast::PatOpItem::Operand(p) => pat_has_lazy(p),
+            crate::syntax::ast::PatOpItem::Op(..) => false,
+        }),
+        _ => false,
+    }
+}
+
+fn pat_has_list(pat: &Pat) -> bool {
+    match pat {
+        Pat::List(..) => true,
+        Pat::As(_, sub, _)
+        | Pat::Bang(sub, _)
+        | Pat::Sig(sub, _, _)
+        | Pat::View(_, sub, _)
+        | Pat::Lazy(sub, _) => pat_has_list(sub),
+        Pat::Tuple(ps, _) | Pat::Con(_, ps, _) => ps.iter().any(pat_has_list),
+        Pat::Rec { fields, .. } => fields
+            .iter()
+            .any(|(_, sub)| sub.as_ref().is_some_and(pat_has_list)),
+        Pat::OpChain(items, _) => items.iter().any(|item| match item {
+            crate::syntax::ast::PatOpItem::Operand(p) => pat_has_list(p),
+            crate::syntax::ast::PatOpItem::Op(..) => false,
+        }),
+        _ => false,
+    }
+}
+
+fn pat_has_str_lit(pat: &Pat) -> bool {
+    match pat {
+        Pat::Lit(Lit::Str(_), _) | Pat::NegLit(Lit::Str(_), _) => true,
+        Pat::As(_, sub, _)
+        | Pat::Bang(sub, _)
+        | Pat::Sig(sub, _, _)
+        | Pat::View(_, sub, _)
+        | Pat::Lazy(sub, _) => pat_has_str_lit(sub),
+        Pat::Tuple(ps, _) | Pat::List(ps, _) | Pat::Con(_, ps, _) => {
+            ps.iter().any(pat_has_str_lit)
+        }
+        Pat::Rec { fields, .. } => fields
+            .iter()
+            .any(|(_, sub)| sub.as_ref().is_some_and(pat_has_str_lit)),
+        Pat::OpChain(items, _) => items.iter().any(|item| match item {
+            crate::syntax::ast::PatOpItem::Operand(p) => pat_has_str_lit(p),
+            crate::syntax::ast::PatOpItem::Op(..) => false,
+        }),
+        _ => false,
+    }
+}
+
+/// Extracts the outermost strict constructor key matched by `pat`, if any.
+/// Used to record lightweight `var -> constructor` facts for `-Wincomplete-record-updates`.
+pub(crate) fn pat_head_con(checker: &Checker, pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) => pat_head_con(checker, sub),
+        Pat::Con(q, _, _) => Some(checker.resolve_key(&qkey(q))),
+        Pat::Rec { con, .. } => Some(checker.resolve_key(&qkey(con))),
+        _ => None,
+    }
+}
+
+fn pat_subpats_irrefutable(checker: &Checker, pat: &Pat) -> bool {
+    match pat {
+        Pat::As(_, sub, _) | Pat::Bang(sub, _) | Pat::Sig(sub, _, _) => {
+            pat_subpats_irrefutable(checker, sub)
+        }
+        Pat::Con(_, args, _) => args.iter().all(|a| is_irrefutable_pat(checker, a)),
+        Pat::Rec { fields, .. } => fields
+            .iter()
+            .all(|(_, sub)| sub.as_ref().is_none_or(|p| is_irrefutable_pat(checker, p))),
+        _ => false,
+    }
+}
+
+/// Checks whether a `Decl::Fun` was synthesized by the parser as a field selector for a
+/// record pattern synonym (`pattern P { f } = ...`).
+pub(crate) fn is_patsyn_selector(clauses: &[Clause]) -> bool {
+    clauses.len() == 1
+        && matches!(
+            &clauses[0].rhs.body,
+            Body::Plain(Expr::Var(q, _)) if q.qual.is_none() && q.name.starts_with("sel%x")
+        )
+}
+
+/// Checks whether a `case` expression was synthesized by `rename::patsyn_update` for a
+/// bidirectional record pattern-synonym update.
+pub(crate) fn is_patsyn_update_case(alts: &[AstAlt]) -> bool {
+    alts.len() == 1
+        && matches!(&alts[0].pat, Pat::As(name, _, _) if name.starts_with("$psupd%"))
+}
+
 fn display_fun_name(name: &str) -> Option<String> {
     let short = unqualify(name).split('%').next().unwrap_or(name);
     if short == "$sig" {
@@ -1478,15 +1949,16 @@ fn display_fun_name(name: &str) -> Option<String> {
     Some(short.to_string())
 }
 
-/// Checks whether a `case` expression is compiler-generated by `do`, list comprehension,
-/// or deferred-clause desugaring.
+/// Checks whether a `case` expression is compiler-generated by `do`, `RebindableSyntax` `do`,
+/// list comprehension, or deferred-clause desugaring.
 pub(crate) fn is_synthetic_case_scrut(scrut: &Expr) -> bool {
     match scrut {
         Expr::Var(q, _) => {
             q.qual.is_none()
                 && (q.name.starts_with("$dox%")
                     || q.name.starts_with("$lcx%")
-                    || q.name.starts_with("$dfx%"))
+                    || q.name.starts_with("$dfx%")
+                    || q.name.starts_with("do%"))
         }
         Expr::Tuple(elems, _) => {
             !elems.is_empty()
@@ -1506,14 +1978,40 @@ pub(crate) fn is_synthetic_case_scrut(scrut: &Expr) -> bool {
 pub(crate) fn is_do_or_comp_scrut(scrut: &Expr) -> bool {
     matches!(
         scrut,
-        Expr::Var(q, _) if q.qual.is_none() && (q.name.starts_with("$dox%") || q.name.starts_with("$lcx%"))
+        Expr::Var(q, _)
+            if q.qual.is_none()
+                && (q.name.starts_with("$dox%")
+                    || q.name.starts_with("$lcx%")
+                    || q.name.starts_with("do%"))
     )
 }
 
 impl Checker {
     /// Checks exhaustiveness and redundancy of function equations (`fun_clauses`).
     pub(crate) fn check_clauses_exhaustiveness(&mut self, clauses: &[Clause], arg_tys: &[Ty], name: &str) {
-        if self.suppress_pat_warnings || clauses.is_empty() {
+        if self.suppress_pat_warnings || clauses.is_empty() || is_patsyn_selector(clauses) {
+            return;
+        }
+        let check_overlap = self
+            .warning_options
+            .level(Warning::OverlappingPatterns)
+            .is_some();
+        let check_incomplete = self
+            .warning_options
+            .level(Warning::IncompletePatterns)
+            .is_some();
+        let check_uni = self
+            .warning_options
+            .level(Warning::IncompleteUniPatterns)
+            .is_some();
+        if !check_overlap && !check_incomplete && !check_uni {
+            return;
+        }
+        if !check_incomplete
+            && !check_uni
+            && clauses.len() == 1
+            && matches!(clauses[0].rhs.body, Body::Plain(_))
+        {
             return;
         }
         let Some(display) = display_fun_name(name) else {
@@ -1555,6 +2053,28 @@ impl Checker {
         if self.suppress_pat_warnings || loc.line == 0 {
             return;
         }
+        let check_overlap = self
+            .warning_options
+            .level(Warning::OverlappingPatterns)
+            .is_some();
+        let check_incomplete = self
+            .warning_options
+            .level(Warning::IncompletePatterns)
+            .is_some();
+        let check_uni = self
+            .warning_options
+            .level(Warning::IncompleteUniPatterns)
+            .is_some();
+        if !check_overlap && !check_incomplete && !check_uni {
+            return;
+        }
+        if !check_incomplete
+            && !check_uni
+            && alts.len() <= 1
+            && alts.first().is_none_or(|a| matches!(a.rhs.body, Body::Plain(_)))
+        {
+            return;
+        }
         let rows: Vec<(&[Pat], &Rhs, Loc)> = alts
             .iter()
             .map(|a| (std::slice::from_ref(&a.pat), &a.rhs, a.loc))
@@ -1574,11 +2094,64 @@ impl Checker {
         self.warnings.extend(pc.out_warnings);
     }
 
+    /// Checks a synthetic `case` generated from a bidirectional record pattern-synonym update,
+    /// classifying any non-exhaustiveness under `-Wincomplete-record-updates`.
+    pub(crate) fn check_patsyn_update(
+        &mut self,
+        scrut_var: Option<&str>,
+        alts: &[AstAlt],
+        scrut_ty: &Ty,
+        loc: Loc,
+    ) {
+        if self.suppress_pat_warnings || loc.line == 0 {
+            return;
+        }
+        if self
+            .warning_options
+            .level(Warning::IncompleteRecordUpdates)
+            .is_none()
+        {
+            return;
+        }
+        let Some(Pat::As(_, inner, _)) = alts.first().map(|a| &a.pat) else {
+            return;
+        };
+        if let Some(known) = scrut_var.and_then(|v| self.lookup_known_con(v)) {
+            if pat_head_con(self, inner).as_deref() == Some(known)
+                && pat_subpats_irrefutable(self, inner)
+            {
+                return;
+            }
+        }
+        let refs = HashMap::new();
+        let mut pc = PatChecker::new(self);
+        let mpat = pc.convert_pat(inner, scrut_ty, &refs);
+        let matrix = vec![vec![mpat]];
+        let witnesses = pc.uncovered(
+            &matrix,
+            std::slice::from_ref(scrut_ty),
+            &refs,
+            MAX_SHOWN_WITNESSES + 1,
+            0,
+        );
+        if !witnesses.is_empty() {
+            let msg = pc.format_incomplete(
+                std::slice::from_ref(scrut_ty),
+                &witnesses,
+                "a record update",
+            );
+            pc.out_warnings
+                .push((loc, msg, Warning::IncompleteRecordUpdates));
+        }
+        self.warnings.extend(pc.out_warnings);
+    }
+
     /// Checks nested `~p` irrefutable patterns inside a pattern whose outer match is synthetic
     /// (such as a `do`-block or list-comprehension generator).
     pub(crate) fn check_nested_lazy_pats(&mut self, pat: &Pat, ty: &Ty) {
         if self.suppress_pat_warnings
             || self.warning_options.level(Warning::IncompleteUniPatterns).is_none()
+            || !pat_has_lazy(pat)
         {
             return;
         }
@@ -1620,6 +2193,20 @@ impl Checker {
     /// Checks a pattern binding (`let p = e` / top-level `p = e`).
     pub(crate) fn check_pat_bind(&mut self, pat: &Pat, rhs: &Rhs, ty: &Ty, loc: Loc) {
         if self.suppress_pat_warnings || loc.line == 0 {
+            return;
+        }
+        let check_overlap = self
+            .warning_options
+            .level(Warning::OverlappingPatterns)
+            .is_some();
+        let check_uni = self
+            .warning_options
+            .level(Warning::IncompleteUniPatterns)
+            .is_some();
+        if !check_overlap && !check_uni {
+            return;
+        }
+        if !check_uni && matches!(rhs.body, Body::Plain(_)) {
             return;
         }
         let rows = vec![(std::slice::from_ref(pat), rhs, loc)];
@@ -1678,7 +2265,13 @@ impl Checker {
 
     /// Checks a record update `e { f = v }` for constructors missing the updated fields
     /// (`-Wincomplete-record-updates`).
-    pub(crate) fn check_rec_upd(&mut self, scrut_ty: &Ty, matched_cons: &[String], loc: Loc) {
+    pub(crate) fn check_rec_upd(
+        &mut self,
+        scrut_ty: &Ty,
+        matched_cons: &[String],
+        scrut_var: Option<&str>,
+        loc: Loc,
+    ) {
         if self.suppress_pat_warnings || loc.line == 0 {
             return;
         }
@@ -1688,6 +2281,11 @@ impl Checker {
             .is_none()
         {
             return;
+        }
+        if let Some(known) = scrut_var.and_then(|v| self.lookup_known_con(v)) {
+            if matched_cons.iter().any(|m| m == known) {
+                return;
+            }
         }
         let refs = HashMap::new();
         let mut pc = PatChecker::new(self);
@@ -1768,6 +2366,7 @@ mod tests {
             crate::tc::env::TyConInfo {
                 arity: 0,
                 cons: vec!["GHC.Types.False".into(), "GHC.Types.True".into()],
+                is_boot_abstract: false,
             },
         );
         tc.add_con("GHC.Types.False", "GHC.Types.Bool", 0, Scheme::mono(bool_ty.clone()), vec![], false, vec![]);
@@ -1779,6 +2378,7 @@ mod tests {
             crate::tc::env::TyConInfo {
                 arity: 0,
                 cons: vec!["GHC.Types.I#".into()],
+                is_boot_abstract: false,
             },
         );
         tc.add_con(
@@ -1798,6 +2398,7 @@ mod tests {
             crate::tc::env::TyConInfo {
                 arity: 0,
                 cons: vec!["M.Red".into(), "M.Green".into(), "M.Blue".into()],
+                is_boot_abstract: false,
             },
         );
         tc.add_con("M.Red", "M.Color", 0, Scheme::mono(color_ty.clone()), vec![], false, vec![]);
@@ -1811,6 +2412,7 @@ mod tests {
             crate::tc::env::TyConInfo {
                 arity: 1,
                 cons: vec!["M.Nothing".into(), "M.Just".into()],
+                is_boot_abstract: false,
             },
         );
         tc.add_con(
@@ -1835,7 +2437,7 @@ mod tests {
         // data Void
         tc.env.tycons.insert(
             "M.Void".into(),
-            crate::tc::env::TyConInfo { arity: 0, cons: vec![] },
+            crate::tc::env::TyConInfo { arity: 0, cons: vec![], is_boot_abstract: false },
         );
         tc.env.data_decls.insert(
             "M.Void".into(),
@@ -1861,6 +2463,7 @@ mod tests {
             crate::tc::env::TyConInfo {
                 arity: 1,
                 cons: vec!["M.EInt".into(), "M.EBool".into()],
+                is_boot_abstract: false,
             },
         );
         tc.add_con(
@@ -1889,6 +2492,7 @@ mod tests {
             crate::tc::env::TyConInfo {
                 arity: 0,
                 cons: vec!["M.RA".into(), "M.RB".into()],
+                is_boot_abstract: false,
             },
         );
         tc.add_con(
@@ -2009,10 +2613,16 @@ mod tests {
         assert!(tc.warnings[0].1.contains("Nothing"));
 
         tc.warnings.clear();
-        tc.check_rec_upd(&Ty::con("M.Rec"), &["M.RA".to_string()], loc(5));
+        tc.check_rec_upd(&Ty::con("M.Rec"), &["M.RA".to_string()], None, loc(5));
         assert_eq!(tc.warnings.len(), 1);
         assert_eq!(tc.warnings[0].2, Warning::IncompleteRecordUpdates);
         assert!(tc.warnings[0].1.contains("RB"));
+
+        // With known_con = M.RA, updating rx emits zero warnings.
+        tc.warnings.clear();
+        tc.known_cons.push(("r%1".to_string(), "M.RA".to_string()));
+        tc.check_rec_upd(&Ty::con("M.Rec"), &["M.RA".to_string()], Some("r%1"), loc(6));
+        assert!(tc.warnings.is_empty(), "expected known_con to suppress warning: {:?}", tc.warnings);
     }
 
     #[test]
@@ -2061,7 +2671,7 @@ mod tests {
         let ws_ty = Ty::con("M.WrapStrict");
         tc.env.tycons.insert(
             "M.WrapStrict".into(),
-            crate::tc::env::TyConInfo { arity: 0, cons: vec!["M.WS".into(), "M.SAlive".into()] },
+            crate::tc::env::TyConInfo { arity: 0, cons: vec!["M.WS".into(), "M.SAlive".into()], is_boot_abstract: false },
         );
         tc.add_con("M.WS", "M.WrapStrict", 0, Scheme::mono(Ty::fun(Ty::con("M.Void"), ws_ty.clone())), vec![], false, vec![true]);
         tc.add_con("M.SAlive", "M.WrapStrict", 1, Scheme::mono(Ty::fun(Ty::con("GHC.Types.Int"), ws_ty.clone())), vec![], false, vec![false]);
@@ -2077,7 +2687,7 @@ mod tests {
         let wl_ty = Ty::con("M.WrapLazy");
         tc.env.tycons.insert(
             "M.WrapLazy".into(),
-            crate::tc::env::TyConInfo { arity: 0, cons: vec!["M.WL".into(), "M.LAlive".into()] },
+            crate::tc::env::TyConInfo { arity: 0, cons: vec!["M.WL".into(), "M.LAlive".into()], is_boot_abstract: false },
         );
         tc.add_con("M.WL", "M.WrapLazy", 0, Scheme::mono(Ty::fun(Ty::con("M.Void"), wl_ty.clone())), vec![], false, vec![false]);
         tc.add_con("M.LAlive", "M.WrapLazy", 1, Scheme::mono(Ty::fun(Ty::con("GHC.Types.Int"), wl_ty.clone())), vec![], false, vec![false]);
@@ -2093,13 +2703,222 @@ mod tests {
     }
 
     #[test]
+    fn boot_abstract_data_in_strict_field_is_not_pruned() {
+        let mut tc = setup_checker();
+        tc.env.tycons.insert(
+            "M.BootAbs".into(),
+            crate::tc::env::TyConInfo { arity: 0, cons: vec![], is_boot_abstract: true },
+        );
+        tc.env.data_decls.insert(
+            "M.BootAbs".into(),
+            (
+                "M".into(),
+                DataDecl {
+                    newtype: false,
+                    context: vec![],
+                    name: "BootAbs".into(),
+                    tyvars: vec![],
+                    erased_kind_variables: vec![],
+                    kind_sig: None,
+                    cons: vec![],
+                    deriving: vec![],
+                    loc: loc(1),
+                },
+            ),
+        );
+        let bar_ty = Ty::con("M.Bar");
+        tc.env.tycons.insert(
+            "M.Bar".into(),
+            crate::tc::env::TyConInfo { arity: 0, cons: vec!["M.MkBar".into(), "M.MkOther".into()], is_boot_abstract: false },
+        );
+        tc.add_con("M.MkBar", "M.Bar", 0, Scheme::mono(Ty::fun(Ty::con("M.BootAbs"), bar_ty.clone())), vec![], false, vec![true]);
+        tc.add_con("M.MkOther", "M.Bar", 1, Scheme::mono(bar_ty.clone()), vec![], false, vec![]);
+
+        // Matching both MkBar and MkOther has zero warnings (MkBar is NOT flagged redundant).
+        let alts = vec![
+            AstAlt { pat: Pat::Con(q("M", "MkBar"), vec![Pat::Wild(loc(2))], loc(2)), rhs: plain_rhs(), loc: loc(2) },
+            AstAlt { pat: Pat::Con(q("M", "MkOther"), vec![], loc(3)), rhs: plain_rhs(), loc: loc(3) },
+        ];
+        tc.check_case_exhaustiveness(&alts, &bar_ty, loc(1), CaseContext::Case);
+        assert!(tc.warnings.is_empty(), "boot abstract strict field must not be pruned: {:?}", tc.warnings);
+
+        // Matching only MkOther reports MkBar _.
+        let alts2 = vec![AstAlt { pat: Pat::Con(q("M", "MkOther"), vec![], loc(3)), rhs: plain_rhs(), loc: loc(3) }];
+        tc.check_case_exhaustiveness(&alts2, &bar_ty, loc(1), CaseContext::Case);
+        assert_eq!(tc.warnings.len(), 1);
+        assert!(tc.warnings[0].1.contains("MkBar _"), "{}", tc.warnings[0].1);
+    }
+
+    #[test]
+    fn unboxed_singleton_tuple_is_exhaustive_and_checks_inner() {
+        let mut tc = setup_checker();
+        let u1_bool = Ty::tuple(vec![Ty::con("GHC.Types.Bool")]);
+
+        // (# x #) is exhaustive.
+        let alts = vec![AstAlt {
+            pat: Pat::Tuple(vec![Pat::Var("x".into(), loc(2))], loc(2)),
+            rhs: plain_rhs(),
+            loc: loc(2),
+        }];
+        tc.check_case_exhaustiveness(&alts, &u1_bool, loc(1), CaseContext::Case);
+        assert!(tc.warnings.is_empty(), "unexpected warnings for (# x #): {:?}", tc.warnings);
+
+        // (# True #) misses (# False #).
+        let alts2 = vec![AstAlt {
+            pat: Pat::Tuple(vec![Pat::Con(q("GHC.Types", "True"), vec![], loc(2))], loc(2)),
+            rhs: plain_rhs(),
+            loc: loc(2),
+        }];
+        tc.check_case_exhaustiveness(&alts2, &u1_bool, loc(1), CaseContext::Case);
+        assert_eq!(tc.warnings.len(), 1);
+        assert!(tc.warnings[0].1.contains("(# False #)"), "{}", tc.warnings[0].1);
+    }
+
+    #[test]
+    fn overloaded_lists_and_strings_keep_standard_list_and_string_precision() {
+        let mut tc = setup_checker();
+        tc.overloaded_lists = true;
+        tc.overloaded_strings = true;
+
+        // Standard [Int] under OverloadedLists: `[]` and `(_:_)` is exhaustive; `[x]` is incomplete.
+        let list_int = Ty::list(Ty::con("GHC.Types.Int"));
+        let clauses = vec![
+            Clause { pats: vec![Pat::List(vec![], loc(1))], rhs: plain_rhs(), loc: loc(1), end: loc(1) },
+            Clause {
+                pats: vec![Pat::Con(q("Builtin", ":"), vec![Pat::Wild(loc(2)), Pat::Wild(loc(2))], loc(2))],
+                rhs: plain_rhs(),
+                loc: loc(2),
+                end: loc(2),
+            },
+        ];
+        tc.check_clauses_exhaustiveness(&clauses, &[list_int.clone()], "M.f");
+        assert!(tc.warnings.is_empty(), "unexpected warnings: {:?}", tc.warnings);
+
+        // Non-list custom IsList type under OverloadedLists: Pat::List becomes Opaque -> no false warning.
+        let custom_seq = Ty::con("M.MySeq");
+        let clauses_custom = vec![Clause {
+            pats: vec![Pat::List(vec![Pat::Wild(loc(1))], loc(1))],
+            rhs: plain_rhs(),
+            loc: loc(1),
+            end: loc(1),
+        }];
+        tc.check_clauses_exhaustiveness(&clauses_custom, &[custom_seq], "M.g");
+        assert!(tc.warnings.is_empty(), "expected conservative Opaque handling: {:?}", tc.warnings);
+
+        // Standard [Char] under OverloadedStrings expands "" to Builtin.[], so "" + (_:_) is exhaustive.
+        let string_ty = Ty::list(Ty::con("GHC.Types.Char"));
+        let clauses_str = vec![
+            Clause { pats: vec![Pat::Lit(Lit::Str(String::new()), loc(1))], rhs: plain_rhs(), loc: loc(1), end: loc(1) },
+            Clause {
+                pats: vec![Pat::Con(q("Builtin", ":"), vec![Pat::Wild(loc(2)), Pat::Wild(loc(2))], loc(2))],
+                rhs: plain_rhs(),
+                loc: loc(2),
+                end: loc(2),
+            },
+        ];
+        tc.check_clauses_exhaustiveness(&clauses_str, &[string_ty], "M.h");
+        assert!(tc.warnings.is_empty(), "String under OverloadedStrings should expand: {:?}", tc.warnings);
+    }
+
+    #[test]
+    fn view_patterns_and_stuck_gadt_families_do_not_false_positive() {
+        let mut tc = setup_checker();
+
+        // View pattern in column 0 -> conservative, 0 false incomplete warnings.
+        let alts_view = vec![AstAlt {
+            pat: Pat::View(Box::new(Expr::Wild(loc(2))), Box::new(Pat::Con(q("M", "Just"), vec![Pat::Wild(loc(2))], loc(2))), loc(2)),
+            rhs: plain_rhs(),
+            loc: loc(2),
+        }];
+        tc.check_case_exhaustiveness(&alts_view, &Ty::con("GHC.Types.Int"), loc(1), CaseContext::Case);
+        assert!(tc.warnings.is_empty(), "view pattern should not false-positive: {:?}", tc.warnings);
+
+        // Stuck type family returning a GADT (Expr): type_shape falls back to Infinite,
+        // and column 0 has MPat::Con(EInt) -> do not claim `_` is unmatched.
+        tc.env.families.insert(
+            "M.StuckFam".into(),
+            crate::tc::env::FamilyInfo {
+                arity: 1,
+                data: false,
+                closed: false,
+                equations: Vec::new(),
+                injective: Vec::new(),
+                assoc_params: None,
+                assoc_class: None,
+            },
+        );
+        let stuck_ty = Ty::app(Ty::con("M.StuckFam"), tc.metas.fresh_skolem("k"));
+        let alts_fam = vec![AstAlt {
+            pat: Pat::Con(q("M", "EInt"), vec![Pat::Wild(loc(2))], loc(2)),
+            rhs: plain_rhs(),
+            loc: loc(2),
+        }];
+        tc.check_case_exhaustiveness(&alts_fam, &stuck_ty, loc(1), CaseContext::Case);
+        assert!(tc.warnings.is_empty(), "stuck type family returning GADT should not false-positive: {:?}", tc.warnings);
+    }
+
+    #[test]
+    fn large_adt_multi_column_hits_budget_without_false_positives_or_hang() {
+        let mut tc = setup_checker();
+        let big_ty = Ty::con("M.Big48");
+        let cons: Vec<String> = (1..=48).map(|i| format!("M.B{i}")).collect();
+        tc.env.tycons.insert(
+            "M.Big48".into(),
+            crate::tc::env::TyConInfo { arity: 0, cons: cons.clone(), is_boot_abstract: false },
+        );
+        for (i, c) in cons.iter().enumerate() {
+            tc.add_con(c, "M.Big48", i, Scheme::mono(big_ty.clone()), vec![], false, vec![]);
+        }
+        // 48 clauses matching diagonal (Bi, Bi, Bi) plus wildcard fallback: must finish fast with 0 warnings.
+        let mut clauses: Vec<Clause> = cons
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let cname = format!("B{}", i + 1);
+                Clause {
+                    pats: vec![
+                        Pat::Con(q("M", &cname), vec![], loc(i as u32 + 1)),
+                        Pat::Con(q("M", &cname), vec![], loc(i as u32 + 1)),
+                        Pat::Con(q("M", &cname), vec![], loc(i as u32 + 1)),
+                    ],
+                    rhs: plain_rhs(),
+                    loc: loc(i as u32 + 1),
+                    end: loc(i as u32 + 1),
+                }
+            })
+            .collect();
+        clauses.push(Clause {
+            pats: vec![Pat::Wild(loc(100)), Pat::Wild(loc(100)), Pat::Wild(loc(100))],
+            rhs: plain_rhs(),
+            loc: loc(100),
+            end: loc(100),
+        });
+        tc.check_clauses_exhaustiveness(&clauses, &[big_ty.clone(), big_ty.clone(), big_ty], "M.big");
+        assert!(tc.warnings.is_empty(), "large ADT should not emit false positives: {:?}", tc.warnings);
+    }
+
+    #[test]
+    fn wide_128_arg_type_spine_unifies_iteratively() {
+        let tc = setup_checker();
+        let mut lhs = Ty::con("M.Wide");
+        let mut rhs = Ty::con("M.Wide");
+        for i in 0..128 {
+            lhs = Ty::app(lhs, Ty::Gen(i));
+            rhs = Ty::app(rhs, Ty::con("GHC.Types.Int"));
+        }
+        let refs = HashMap::new();
+        let mut u = PatUnifier::new(&tc, 128, &refs);
+        assert!(u.unify(&lhs, &rhs), "128-arg spine should unify without hitting depth limit");
+    }
+
+    #[test]
     fn more_than_four_witnesses_truncates_with_ellipsis() {
         let mut tc = setup_checker();
         let big_ty = Ty::con("M.Six");
         let cons: Vec<String> = (1..=6).map(|i| format!("M.C{i}")).collect();
         tc.env.tycons.insert(
             "M.Six".into(),
-            crate::tc::env::TyConInfo { arity: 0, cons: cons.clone() },
+            crate::tc::env::TyConInfo { arity: 0, cons: cons.clone(), is_boot_abstract: false },
         );
         for (i, c) in cons.iter().enumerate() {
             tc.add_con(c, "M.Six", i, Scheme::mono(big_ty.clone()), vec![], false, vec![]);
