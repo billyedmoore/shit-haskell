@@ -2309,6 +2309,7 @@ impl Checker {
         let saved_skol_binds = self.metas.skol_binds.clone();
         let saved_skol_apps = self.skol_apps.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         let names: Vec<String> =
             (0..inst.nvars as usize).map(|i| tvs.get(i).cloned().unwrap_or_else(|| format!("i{i}"))).collect();
         let skolems: Vec<Ty> = names.iter().map(|n| self.metas.fresh_skolem(n)).collect();
@@ -2564,6 +2565,7 @@ impl Checker {
         self.metas.skol_binds = saved_skol_binds;
         self.skol_apps = saved_skol_apps;
         self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
         self.scoped.truncate(scope_len);
         self.givens.truncate(givens_len);
 

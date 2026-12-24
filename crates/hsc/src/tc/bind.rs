@@ -1627,6 +1627,11 @@ pub(super) fn sig_var_kinds_of(t: &crate::syntax::ast::Type, out: &mut Vec<(Stri
             sig_var_kinds_of(a, out);
             sig_var_kinds_of(b, out);
         }
+        Type::MultFun(m, a, b) => {
+            sig_var_kinds_of(m, out);
+            sig_var_kinds_of(a, out);
+            sig_var_kinds_of(b, out);
+        }
         Type::List(e, _) => sig_var_kinds_of(e, out),
         Type::Tuple(ts, _) => ts.iter().for_each(|x| sig_var_kinds_of(x, out)),
         Type::OpChain(items, _) => {

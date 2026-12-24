@@ -903,8 +903,9 @@ impl Checker {
         }
         if is_eq_class(&g.pred.class) && g.pred.args.len() == 2 {
             let (a, b) = (g.pred.args[0].clone(), g.pred.args[1].clone());
-            self.refine_given_eq(&a, &b);
-            self.decompose_given_eq(&a, &b);
+            if self.refine_given_eq(&a, &b) {
+                self.decompose_given_eq(&a, &b);
+            }
         }
         // The superclass equalities of a class given (transitively): one equating a rigid variable
         // to an application that mentions it (`b ~ (Body b) GhcPs`) is kept as that variable's
@@ -926,8 +927,7 @@ impl Checker {
                     }
                 }
             }
-            if !skol_form {
-                self.refine_given_eq(&args[0], &args[1]);
+            if !skol_form && self.refine_given_eq(&args[0], &args[1]) {
                 // One equating a family application (`Anno (GRHS GhcPs (LocatedA (Body b
                 // GhcPs))) ~ EpAnnCO` of `AnnoBody b`) is given, for that application to reduce.
                 if self.family_app(&args[0]).is_some() || self.family_app(&args[1]).is_some() {
@@ -974,14 +974,15 @@ impl Checker {
                     let pairs: Vec<(Ty, Ty)> = a1.into_iter().zip(a2).map(|(x, y)| (x.clone(), y.clone())).collect();
                     for (x, y) in pairs {
                         if x != y {
-                            tc.refine_given_eq(&x, &y);
-                            if tc.family_app(&x).is_some() || tc.family_app(&y).is_some() {
-                                tc.givens.push(Given {
-                                    pred: Pred { class: EQ_CLASS.into(), args: vec![x.clone(), y.clone()] },
-                                    ev: Core::Con("Builtin.()".into(), vec![]),
-                                });
+                            if tc.refine_given_eq(&x, &y) {
+                                if tc.family_app(&x).is_some() || tc.family_app(&y).is_some() {
+                                    tc.givens.push(Given {
+                                        pred: Pred { class: EQ_CLASS.into(), args: vec![x.clone(), y.clone()] },
+                                        ev: Core::Con("Builtin.()".into(), vec![]),
+                                    });
+                                }
+                                go(tc, &x, &y, depth + 1);
                             }
-                            go(tc, &x, &y, depth + 1);
                         }
                     }
                 }
@@ -992,10 +993,12 @@ impl Checker {
 
     /// Refines rigid variables from a given equality `a ~ b`, flattening self-mentioning family
     /// applications under a constructor head (`ys ~ (Head ys ': Tail ys)` becomes `ys ~ (s0 ': s1)`,
-    /// after which `Head ys` reduces to `s0` and `Tail ys` to `s1`).
-    fn refine_given_eq(&mut self, a: &Ty, b: &Ty) {
+    /// after which `Head ys` reduces to `s0` and `Tail ys` to `s1`). Returns `false` when the
+    /// equality is inconsistent and was rolled back.
+    fn refine_given_eq(&mut self, a: &Ty, b: &Ty) -> bool {
         let za0 = self.metas.zonk(a);
         let zb0 = self.metas.zonk(b);
+        let saved_skol_kinds = self.skol_kinds.clone();
         for (lhs, rhs) in [(&za0, &zb0), (&zb0, &za0)] {
             if let Ty::Skol(id, _) = lhs {
                 if !self.skol_kinds.contains_key(id) {
@@ -1005,12 +1008,28 @@ impl Checker {
                 }
             }
         }
+        let metas_cp = self.metas.checkpoint();
         let saved_binds = self.metas.skol_binds.clone();
-        if self.metas.unify_refine(a, b).is_ok() && self.metas.skol_binds.len() != saved_binds.len() {
-            if self.attach_skol_kind_sigs().is_err() {
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
+        if self.metas.unify_refine(a, b).is_ok() {
+            if self.metas.skol_binds.len() != saved_binds.len() {
+                if self.attach_skol_kind_sigs().is_ok() {
+                    self.metas.commit(metas_cp);
+                    return true;
+                }
+                self.metas.rollback(metas_cp);
                 self.metas.skol_binds = saved_binds;
+                self.skol_kinds = saved_skol_kinds;
+                self.skol_kind_tys = saved_skol_kind_tys;
+                return false;
             }
-            return;
+            self.metas.commit(metas_cp);
+        } else {
+            self.metas.rollback(metas_cp);
+            self.metas.skol_binds = saved_binds;
+            self.skol_kinds = saved_skol_kinds;
+            self.skol_kind_tys = saved_skol_kind_tys;
+            return false;
         }
         let za = self.normalize(&self.metas.zonk(a));
         let zb = self.normalize(&self.metas.zonk(b));
@@ -1022,24 +1041,31 @@ impl Checker {
             }
             let mut fsks: Vec<(Ty, Ty)> = Vec::new();
             let flat = self.flatten_skol_fams(rhs, *id, &mut fsks);
-            let saved_binds = self.metas.skol_binds.clone();
-            if !fsks.is_empty() && !skol_occurs(*id, &flat) && self.metas.unify_refine(v, &flat).is_ok() {
-                if self.attach_skol_kind_sigs().is_err() {
-                    self.metas.skol_binds = saved_binds;
-                    return;
-                }
-                for (orig, fsk) in fsks {
-                    let reduced = self.normalize(&self.metas.zonk(&orig));
-                    if reduced != fsk {
-                        self.givens.push(Given {
-                            pred: Pred { class: EQ_CLASS.into(), args: vec![orig, fsk] },
-                            ev: Core::Con("Builtin.()".into(), vec![]),
-                        });
+            if !fsks.is_empty() && !skol_occurs(*id, &flat) {
+                let metas_cp = self.metas.checkpoint();
+                let saved_binds = self.metas.skol_binds.clone();
+                let saved_skol_kind_tys = self.skol_kind_tys.clone();
+                if self.metas.unify_refine(v, &flat).is_ok() && self.attach_skol_kind_sigs().is_ok() {
+                    self.metas.commit(metas_cp);
+                    for (orig, fsk) in fsks {
+                        let reduced = self.normalize(&self.metas.zonk(&orig));
+                        if reduced != fsk {
+                            self.givens.push(Given {
+                                pred: Pred { class: EQ_CLASS.into(), args: vec![orig, fsk] },
+                                ev: Core::Con("Builtin.()".into(), vec![]),
+                            });
+                        }
                     }
+                    return true;
                 }
-                return;
+                self.metas.rollback(metas_cp);
+                self.metas.skol_binds = saved_binds;
+                self.skol_kinds = saved_skol_kinds;
+                self.skol_kind_tys = saved_skol_kind_tys;
+                return false;
             }
         }
+        true
     }
 
     /// Replaces maximal type-family applications inside `t` that mention skolem `id` with fresh

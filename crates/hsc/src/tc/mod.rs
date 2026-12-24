@@ -403,6 +403,7 @@ impl Checker {
         let saved_skol_apps = self.skol_apps.clone();
         let saved_skol_binds = self.metas.skol_binds.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         let saved_loc = self.loc;
         let saved_usage_depth = self.usage_depth;
         let mut saved_cur_usage = std::mem::take(&mut self.cur_usage);
@@ -447,6 +448,7 @@ impl Checker {
             self.skol_apps = saved_skol_apps;
             self.metas.skol_binds = saved_skol_binds;
             self.skol_kinds = saved_skol_kinds;
+            self.skol_kind_tys = saved_skol_kind_tys;
             self.loc = saved_loc;
             self.usage_depth = saved_usage_depth;
             self.cur_usage = saved_cur_usage;
@@ -1628,6 +1630,7 @@ impl Checker {
             || self.metas.skol_binds.len() != mark.skol.len()
             || self.skol_apps != mark.apps
             || self.skol_kinds != mark.skol_kinds
+            || self.skol_kind_tys != mark.skol_kind_tys
     }
 
     /// Ends an alternative, answering the evidence bindings of the constraints solved in it (to
@@ -1751,6 +1754,20 @@ mod application_scope_tests {
         assert_eq!(tc.skol_apps, initial);
         assert!(tc.metas.skol_binds.is_empty());
         assert!(tc.givens.is_empty());
+    }
+
+    #[test]
+    fn recovery_scope_restores_skol_kind_tys_on_error() {
+        let mut tc = Checker::new();
+        tc.skol_kind_tys.insert(1, Ty::con("OuterKind"));
+        let initial = tc.skol_kind_tys.clone();
+        let res: TR<()> = tc.with_recovery_scope(|tc| {
+            tc.skol_kind_tys.insert(1, Ty::con("InnerKind"));
+            tc.skol_kind_tys.insert(2, Ty::con("FreshKind"));
+            tc.err("boom")
+        });
+        assert!(res.is_err());
+        assert_eq!(tc.skol_kind_tys, initial);
     }
 }
 
@@ -1925,6 +1942,71 @@ useScoped2 sm = case sm of
             positive,
         );
         assert!(res.is_ok(), "expected positive GADT kind-index refinement to pass, got: {res:?}");
+    }
+
+    #[test]
+    fn rejects_pattern_guard_skol_kind_tys_leak() {
+        let exploit = r#"
+data Dir = L | R
+data Method (d :: Dir) = ML | MR
+data EqDir (a :: Dir) (b :: Dir) where
+  ReflDir :: EqDir a a
+data U = U
+data B = BTrue | BFalse
+
+type family OpenF (d :: Dir) :: Dir where
+  OpenF 'L = 'L
+  OpenF 'R = 'R
+
+type SMethodO :: forall (d :: Dir). Method d -> *
+data SMethodO m where
+  IsOpen :: forall (d :: Dir) (m :: Method (OpenF d)). SMethodO m
+  SMLO   :: SMethodO ('ML :: Method 'L)
+
+exploit :: forall (d1 :: Dir) (m :: Method (OpenF d1)).
+           B -> SMethodO m -> SMethodO m -> EqDir d1 'R -> U
+exploit b sm1 sm2 eq
+  | IsOpen <- sm1, BFalse <- b = U
+  | ReflDir <- eq, SMLO <- sm2 = U
+"#;
+        let errs = check_source(
+            "DataKinds, GADTs, KindSignatures, PatternGuards, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType, TypeFamilies",
+            exploit,
+        )
+        .expect_err("expected pattern guard skol_kind_tys leak repro to be rejected");
+        assert!(
+            errs.iter().any(|e| e.msg.contains("Couldn't match type") && e.msg.contains("'L") && e.msg.contains("'R")),
+            "expected `'L` vs `'R` mismatch, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn rolls_back_partial_given_eq_skol_kind_tys_refinement() {
+        let given_rollback = r#"
+data Dir = L | R
+data Method2 (d :: Dir) where
+  M2L :: Method2 'L
+  M2R :: Method2 'R
+data U = U
+type SMethod2 :: forall (d :: Dir). Method2 d -> *
+data SMethod2 m where
+  SM2L :: SMethod2 'M2L
+  SM2R :: SMethod2 'M2R
+data Pair (a :: k1) (b :: k2) = Pair
+
+testGiven :: forall (d :: Dir) (m1 :: Method2 d) (m2 :: Method2 'R).
+             (Pair m1 m2 ~ Pair 'M2L 'M2L) => SMethod2 m1 -> U
+testGiven SM2R = U
+testGiven SM2L = U
+"#;
+        let res = check_source(
+            "DataKinds, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StandaloneKindSignatures, StarIsType, TypeOperators",
+            given_rollback,
+        );
+        assert!(
+            res.is_ok(),
+            "expected partial refine_given_eq failure to roll back skol_kind_tys cleanly, got: {res:?}"
+        );
     }
 }
 

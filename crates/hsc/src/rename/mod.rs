@@ -4858,6 +4858,11 @@ fn wild_tyvars_in_type(t: &mut Type, vars: &[String], bound: &mut Vec<String>) {
             wild_tyvars_in_type(f, vars, bound);
             wild_tyvars_in_type(a, vars, bound);
         }
+        Type::MultFun(m, f, a) => {
+            wild_tyvars_in_type(m, vars, bound);
+            wild_tyvars_in_type(f, vars, bound);
+            wild_tyvars_in_type(a, vars, bound);
+        }
         Type::List(e, _) => wild_tyvars_in_type(e, vars, bound),
         Type::Tuple(ts, _) => ts.iter_mut().for_each(|x| wild_tyvars_in_type(x, vars, bound)),
         Type::Forall { binders, body, .. } => {

@@ -611,7 +611,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 22";
+const MAGIC: &str = "hsc-module-cache 23";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1241,6 +1241,45 @@ mod tests {
         assert_eq!(loaded.env.values[1].1.ty, poly_arrow);
         assert_eq!(loaded.env.datacons[0].1.field_mults, dc.field_mults);
         assert_eq!(loaded.env.datacons[0].1.scheme.ty, dc.scheme.ty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_env_preserves_type_data_decl_flag() {
+        let dir = std::env::temp_dir().join(format!("hsc-type-data-cache-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_decl = |name: &str, newtype: bool, type_data: bool| DataDecl {
+            newtype,
+            type_data,
+            context: Vec::new(),
+            name: name.into(),
+            tyvars: Vec::new(),
+            kind_sig: None,
+            erased_kind_variables: Vec::new(),
+            cons: Vec::new(),
+            deriving: Vec::new(),
+            loc: Loc::default(),
+        };
+        let mut env = EnvDelta::default();
+        env.data_decls.push(("TD.KindOnly".into(), ("TD".into(), make_decl("KindOnly", false, true))));
+        env.data_decls.push(("TD.Wrapped".into(), ("TD".into(), make_decl("Wrapped", true, false))));
+        env.data_decls.push(("TD.Plain".into(), ("TD".into(), make_decl("Plain", false, false))));
+        let mut entry = EntryMeta {
+            boot_key: None,
+            deps: Vec::new(),
+            iface: Iface { module: "TD".into(), ..Iface::default() },
+            env,
+            explicit_sigs: Vec::new(),
+            warnings: Vec::new(),
+            core_hash: String::new(),
+        };
+        let path = dir.join("type_data.bin");
+        save_split(&path, &mut entry, &[]);
+        let loaded = load_meta(&path).expect("cached metadata loads");
+        assert_eq!(loaded.env.data_decls.len(), 3);
+        assert!(!loaded.env.data_decls[0].1.1.newtype && loaded.env.data_decls[0].1.1.type_data);
+        assert!(loaded.env.data_decls[1].1.1.newtype && !loaded.env.data_decls[1].1.1.type_data);
+        assert!(!loaded.env.data_decls[2].1.1.newtype && !loaded.env.data_decls[2].1.1.type_data);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
