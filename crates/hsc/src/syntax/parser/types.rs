@@ -489,10 +489,16 @@ impl Parser {
             }
             // A strictness or laziness mark on a field type (`!t`, `~t`); strictness is not recorded for GADT fields.
             Tok::VarSym(s) if s == "!" && self.real() => {
+                if self.in_type_data {
+                    return self.err("Illegal strictness annotation in ‘type data’ declaration");
+                }
                 self.bump();
                 self.atype()
             }
             Tok::Res(ROp::Tilde) if self.real() => {
+                if self.in_type_data {
+                    return self.err("Illegal laziness annotation in ‘type data’ declaration");
+                }
                 self.bump();
                 self.atype()
             }

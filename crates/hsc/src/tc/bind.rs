@@ -824,11 +824,15 @@ impl Checker {
             .enumerate()
             .map(|(i, n)| {
                 let used = has_gen(&scheme.ty, i as u32) || scheme.preds.iter().any(|p| p.args.iter().any(|a| has_gen(a, i as u32)));
-                // A variable mentioned in a kind annotation of the signature (e.g. `forall f t (m :: Method f t)`)
-                // is a kind variable regardless of its name; without a recorded signature, a variable the
-                // type uses is a type variable (`mutate :: h s k v -> k -> ..`).
+                // Kind-only variables (not mentioned in the type or context, e.g.
+                // `forall f t (m :: Method f t)` where `f` and `t` only appear in `m`'s kind
+                // annotation) are flexible metas here rather than rigid skolems, as are
+                // conventionally named kind variables (`k`, `k1`, `rep`, ...) that appear in a
+                // kind annotation (needed for kind-erased poly-kinded signatures in base such as
+                // `typeRepKind :: TypeRep (a :: k) -> TypeRep k`). Other variables used in the
+                // type or context stay rigid skolems so they cannot unify with arbitrary types.
                 let in_kind = self.sig_kind_vars.get(key).is_some_and(|kv| kv.contains(n));
-                if in_kind || (is_kind_var_name(n) && !used) {
+                if (!used && in_kind) || (is_kind_var_name(n) && (!used || in_kind)) {
                     let m = self.metas.fresh_named(self.level, n);
                     if let Ty::Meta(i) = m {
                         self.flex_kinds.push(i);

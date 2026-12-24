@@ -52,6 +52,9 @@ pub struct Driver {
     /// Modules hidden by an installed package (`(pkg_dir, module_name)`): visible to the package's
     /// own modules, but not to home modules or other packages.
     pkg_hidden: std::collections::HashSet<(PathBuf, String)>,
+    /// Uncolliding hidden modules kept under their real module name, scoped strictly to their
+    /// owning package directory (`module_name -> owning_pkg_dir`). Never exposed via `find_module`.
+    hidden_owners: BTreeMap<String, PathBuf>,
     /// Serialised Template Haskell splice outputs recorded while compiling home modules, so
     /// `write_interface` can store them in `.hi` and downstream builds can replay them without
     /// re-running compile-time IO.
@@ -508,6 +511,7 @@ impl Driver {
             renamed: BTreeMap::new(),
             pkg_deps,
             pkg_hidden,
+            hidden_owners: BTreeMap::new(),
             keys: HashMap::new(),
             boot_deps: HashMap::new(),
             recorded_splices: HashMap::new(),
@@ -626,6 +630,36 @@ impl Driver {
     /// Whether `module` is listed in `hidden-modules` of the package at `dir`.
     fn is_hidden_in_pkg(&self, dir: &Path, module: &str) -> bool {
         !self.pkg_hidden.is_empty() && self.pkg_hidden.contains(&(dir.to_path_buf(), module.to_string()))
+    }
+
+    /// Whether any package directory other than `from_dir` contains a file for `stem`.
+    fn other_pkg_has_module(&self, from_dir: &Path, stem: &str) -> bool {
+        self.pkg_dirs.iter().any(|d| {
+            d != from_dir
+                && ["hi", "hs", "hsc", "lhs"]
+                    .iter()
+                    .any(|ext| d.join(format!("{stem}.{ext}")).is_file())
+        })
+    }
+
+    /// Finds a module on behalf of an importer belonging to `requester_pkg` (`None` for home
+    /// modules). Uncolliding hidden modules kept under their real name are only visible to their
+    /// owning package.
+    fn find_module_for(&self, module: &str, requester_pkg: Option<&Path>) -> Option<Found> {
+        if let Some(owner) = self.hidden_owners.get(module) {
+            return (requester_pkg == Some(owner.as_path()))
+                .then(|| self.find_in_package_dir(owner, &module.replace('.', "/")))
+                .flatten();
+        }
+        if let Some(dir) = requester_pkg {
+            if self.is_hidden_in_pkg(dir, module) {
+                let stem = module.replace('.', "/");
+                if self.find_module(module).is_none() && !self.other_pkg_has_module(dir, &stem) {
+                    return self.find_in_package_dir(dir, &stem);
+                }
+            }
+        }
+        self.find_module(module)
     }
 
     /// The import directory of ghc-internal, if it is among the packages.
@@ -930,20 +964,16 @@ impl Driver {
                 continue;
             }
             // A hidden module whose name is not claimed by any home module or other package
-            // keeps its real name (recorded in `self.renamed` so `find_module` locates it in
-            // `from_dir`) so cached interfaces and recorded TH splices agree on the module name,
-            // while hidden modules that collide with exposed/other modules (e.g. ekg-core's
-            // hidden `Data.Array` vs `array`'s exposed `Data.Array`) still get `_pkg_` names.
+            // keeps its real name (recorded in `self.hidden_owners`, NOT globally visible
+            // `self.renamed`, so only modules in `from_dir` may import it) so cached interfaces
+            // and recorded TH splices agree on the module name, while hidden modules that collide
+            // with exposed/other modules (e.g. ekg-core's hidden `Data.Array` vs `array`'s exposed
+            // `Data.Array`) still get `_pkg_` names.
             if found.is_none()
                 && self.is_hidden_in_pkg(&from_dir, &imp.module)
-                && !self.pkg_dirs.iter().any(|d| {
-                    d != &from_dir
-                        && ["hi", "hs", "hsc"]
-                            .iter()
-                            .any(|ext| d.join(format!("{stem}.{ext}")).is_file())
-                })
+                && !self.other_pkg_has_module(&from_dir, &stem)
             {
-                self.register_renamed(imp.module.clone(), imp.module.clone(), from_dir);
+                self.hidden_owners.insert(imp.module.clone(), from_dir);
                 continue;
             }
             let dtag: String = from_dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
@@ -974,10 +1004,27 @@ impl Driver {
 
     /// Loads the `.hs-boot` file of a module imported through `{-# SOURCE #-}`: its signatures
     /// stand for the module until the module itself is loaded (see `load_booted`).
+    #[cfg(test)]
     fn load_boot(&mut self, module: &str) -> Result<(), String> {
+        self.load_boot_for(module, None)
+    }
+
+    fn load_boot_for(&mut self, module: &str, requester_pkg: Option<&Path>) -> Result<(), String> {
+        if let Some(owner) = self.hidden_owners.get(module) {
+            if requester_pkg != Some(owner.as_path()) {
+                return Err(format!("Could not find module ‘{module}’ (no .hs-boot file for a SOURCE import)"));
+            }
+        }
         // Resolving a package interface reads and hashes its embedded source. Reuse
         // that result for its boot path and flags instead of resolving it again.
-        let found = self.find_module(module);
+        let found = self.find_module_for(module, requester_pkg);
+        if let Some(ref f) = found {
+            if let Some(ref d) = f.pkg_dir {
+                if self.is_hidden_in_pkg(d, module) {
+                    self.hidden_owners.insert(module.to_string(), d.clone());
+                }
+            }
+        }
         let path = self.find_boot(module, found.as_ref().map(|f| f.path.as_path()))
             .ok_or_else(|| format!("Could not find module ‘{module}’ (no .hs-boot file for a SOURCE import)"))?;
         if self.loaded.contains(module) {
@@ -987,6 +1034,7 @@ impl Driver {
             return Ok(());
         }
         let home = found.as_ref().is_some_and(|f| f.home);
+        let pkg_dir = found.as_ref().and_then(|f| f.pkg_dir.clone());
         let flags = found.map(|f| f.flags).unwrap_or_default();
         let src = read_source(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let src = preprocess_if_needed(src, &path, &flags)?;
@@ -998,6 +1046,9 @@ impl Driver {
         check_boot_declarations(&mut parsed)
             .map_err(|(loc, msg)| crate::diagnostic::error(&path, Some(&src), loc, msg))?;
         self.apply_mixins(&mut parsed, &mut exts, &flags)?;
+        if !home {
+            self.resolve_own_package_imports(&mut parsed, &path, pkg_dir.as_deref());
+        }
         let path_text = path.to_string_lossy();
         if ["/libs/ghc-internal/", "/libs/ghc-prim/", "/libs/ghc-bignum/", "/libs/base/"].iter().any(|p| path_text.contains(p)) {
             exts.apply("NoImplicitPrelude")?;
@@ -1009,7 +1060,7 @@ impl Driver {
             deps.insert(0, "Prelude".into());
         }
         for dep in deps {
-            self.load_dependency(&parsed, &dep, source.contains(&dep), &path, &src)?;
+            self.load_dependency(&parsed, &dep, source.contains(&dep), &path, &src, pkg_dir.as_deref())?;
             let name = if source.contains(&dep) { format!("{{boot}}{dep}") } else { dep };
             dep_names.push(name);
         }
@@ -1067,7 +1118,8 @@ impl Driver {
                 return Ok(());
             }
             for m in pending {
-                self.load(&m)?;
+                let owner = self.hidden_owners.get(&m).cloned();
+                self.load_for(&m, owner.as_deref())?;
             }
         }
     }
@@ -1115,14 +1167,30 @@ impl Driver {
 
     /// Loads a module by name, first loading its imports.
     pub fn load(&mut self, module: &str) -> Result<(), String> {
+        self.load_for(module, None)
+    }
+
+    fn load_for(&mut self, module: &str, requester_pkg: Option<&Path>) -> Result<(), String> {
+        if let Some(owner) = self.hidden_owners.get(module) {
+            if requester_pkg != Some(owner.as_path()) {
+                return Err(format!("Could not find module ‘{module}’"));
+            }
+        }
         if self.loaded.contains(module) {
             return Ok(());
         }
         if self.loading.iter().any(|m| m == module) {
             return Err(format!("Module imports form a cycle: {}", self.loading.join(" -> ")));
         }
-        let found = self.find_module(module).ok_or_else(|| format!("Could not find module ‘{module}’"))?;
+        let found = self
+            .find_module_for(module, requester_pkg)
+            .ok_or_else(|| format!("Could not find module ‘{module}’"))?;
         let (path, flags, home, pkg_dir) = (found.path, found.flags, found.home, found.pkg_dir);
+        if let Some(ref d) = pkg_dir {
+            if self.is_hidden_in_pkg(d, module) {
+                self.hidden_owners.insert(module.to_string(), d.clone());
+            }
+        }
         // A package module brings the package's C sources into the program.
         let c_flags: Vec<String> = flags.iter().filter(|f| f.starts_with("-I") || f.starts_with("-D") || f.starts_with("-cc-option=")).cloned().collect();
         for f in &c_flags {
@@ -1174,7 +1242,7 @@ impl Driver {
                 eprintln!("cache: {module}: entry {} does not decode or lacks content-addressed .core", cf.display());
             }
             if let Some((entry, core_file)) = loaded_entry {
-                if self.use_cached(module, entry, Some(core_file), &own_hash, &path, home) {
+                if self.use_cached(module, entry, Some(core_file), &own_hash, &path, home, pkg_dir.as_deref()) {
                     return Ok(());
                 }
             }
@@ -1269,7 +1337,7 @@ impl Driver {
             eprintln!("full: {module} needs {deps:?} (loading {:?})", self.loading);
         }
         for d in &deps {
-            if let Err(e) = self.load_dependency(&parsed, d, source.contains(d), &path, &src) {
+            if let Err(e) = self.load_dependency(&parsed, d, source.contains(d), &path, &src, pkg_dir.as_deref()) {
                 self.loading.pop();
                 return Err(e);
             }
@@ -1500,8 +1568,16 @@ impl Driver {
         Ok(())
     }
 
-    fn load_dependency(&mut self, module: &Module, dep: &str, boot: bool, path: &Path, source: &str) -> Result<(), String> {
-        let result = if boot { self.load_boot(dep) } else { self.load(dep) };
+    fn load_dependency(
+        &mut self,
+        module: &Module,
+        dep: &str,
+        boot: bool,
+        path: &Path,
+        source: &str,
+        requester_pkg: Option<&Path>,
+    ) -> Result<(), String> {
+        let result = if boot { self.load_boot_for(dep, requester_pkg) } else { self.load_for(dep, requester_pkg) };
         result.map_err(|err| {
             if err.starts_with(&format!("Could not find module ‘{dep}’")) {
                 let loc = module.imports.iter().find(|i| i.module == dep).map_or(module.loc, |i| i.loc);
@@ -1522,6 +1598,7 @@ impl Driver {
         own_hash: &str,
         path: &Path,
         home: bool,
+        pkg_dir: Option<&Path>,
     ) -> bool {
         if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
             eprintln!("cache: {module} needs {:?}", entry.deps.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>());
@@ -1529,8 +1606,8 @@ impl Driver {
         self.loading.push(module.to_string());
         for (dep, _) in &entry.deps {
             let loaded = match dep.strip_prefix("{boot}") {
-                Some(b) => self.load_boot(b),
-                None => self.load(dep),
+                Some(b) => self.load_boot_for(b, pkg_dir),
+                None => self.load_for(dep, pkg_dir),
             };
             if let Err(e) = loaded {
                 if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
@@ -3139,7 +3216,7 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     }
     let source = Driver::source_imports(&src);
     for dep in &deps {
-        d.load_dependency(&parsed, dep, source.contains(dep), main_file, &src)?;
+        d.load_dependency(&parsed, dep, source.contains(dep), main_file, &src, None)?;
     }
     // A program on the real base runs under its top handler, which GHC links into every program.
     let real_base = d.loaded.iter().any(|m| m.starts_with("GHC.Internal."));
@@ -3806,7 +3883,7 @@ mod cache_tests {
             warnings: Vec::new(),
             core_hash: String::new(),
         };
-        assert!(!d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true));
+        assert!(!d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true, None));
         assert!(!d.loaded.contains("A"));
         let entry = crate::cache::EntryMeta {
             boot_key: d.boot_key("A"),
@@ -3817,7 +3894,7 @@ mod cache_tests {
             warnings: Vec::new(),
             core_hash: String::new(),
         };
-        assert!(d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true));
+        assert!(d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true, None));
     }
 
     #[test]
@@ -3849,6 +3926,60 @@ mod cache_tests {
         let mut d = s.driver();
         assert!(d.load("A").is_err());
         assert!(d.loading.is_empty());
+    }
+
+    #[test]
+    fn hidden_module_not_leaked_after_owner_loads_it() {
+        // Package `pkg_p` exposes `P.Public` and `P.Public2` (both importing hidden `P.Secret`).
+        // Loading `P.Public` must NOT make `P.Secret` visible to home modules or to another
+        // package `pkg_q`, while `P.Public2` in `pkg_p` must still be able to import `P.Secret`.
+        let src = Sources::new();
+        let (pkg_p, pkg_q, home) = (Sources::new(), Sources::new(), Sources::new());
+        let iface = |pkg: &Sources, module: &str, text: &str| {
+            let rel = format!("{}.hs", module.replace('.', "/"));
+            let path = src.0.join(&rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, text).unwrap();
+            let hi = pkg.0.join(format!("{}.hi", module.replace('.', "/")));
+            if let Some(parent) = hi.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            write_interface(&hi, module, &path, &path, &["-XNoImplicitPrelude".into()]).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        };
+        iface(&pkg_p, "P.Secret", "module P.Secret (secretVal) where\ndata Secret = Secret\nsecretVal :: Secret\nsecretVal = Secret\n");
+        iface(&pkg_p, "P.Public", "module P.Public (pubVal) where\nimport P.Secret (secretVal)\npubVal = secretVal\n");
+        iface(&pkg_p, "P.Public2", "module P.Public2 (pubVal2) where\nimport P.Secret (secretVal)\npubVal2 = secretVal\n");
+        iface(&pkg_q, "Q.Steal", "module Q.Steal (stolen) where\nimport P.Public (pubVal)\nimport P.Secret (secretVal)\nstolen = (pubVal, secretVal)\n");
+        home.write("HomeSteal.hs", "{-# LANGUAGE NoImplicitPrelude #-}\nmodule HomeSteal where\nimport P.Public (pubVal)\nimport P.Secret (secretVal)\nsteal = secretVal\n");
+
+        let hidden_flag = format!("{HIDDEN_MOD_FLAG}{}=P.Secret", pkg_p.0.display());
+        let mut d = Driver::new(
+            vec![home.0.clone()],
+            vec![pkg_p.0.clone(), pkg_q.0.clone()],
+            vec![hidden_flag],
+        );
+
+        // Before loading anything, P.Secret is not visible.
+        assert!(d.find_module("P.Secret").is_none());
+        assert!(d.load("P.Secret").is_err());
+
+        // Loading P.Public succeeds (it legitimately loads its own package's P.Secret).
+        d.load("P.Public").unwrap();
+
+        // After P.Public loaded P.Secret, P.Secret must STILL not be visible globally.
+        assert!(d.find_module("P.Secret").is_none());
+        let err = d.load("P.Secret").expect_err("direct load of hidden P.Secret must fail");
+        assert!(err.contains("Could not find module ‘P.Secret’"), "unexpected error: {err}");
+        let err = d.load("HomeSteal").expect_err("home module importing hidden P.Secret must fail");
+        assert!(err.contains("Could not find module ‘P.Secret’"), "unexpected error: {err}");
+        let err = d.load("Q.Steal").expect_err("unrelated package importing hidden P.Secret must fail");
+        assert!(err.contains("Could not find module ‘P.Secret’"), "unexpected error: {err}");
+
+        // Another module in the owning package P must still be able to import P.Secret.
+        d.load("P.Public2").unwrap();
     }
 }
 

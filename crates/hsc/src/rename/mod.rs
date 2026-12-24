@@ -3300,7 +3300,15 @@ impl<'a> Renamer<'a> {
                     let fq = match disambiguated.as_ref().and_then(|ds| ds.get(idx)) {
                         Some(q) => {
                             if let (Some(u), Some(m)) = (&mut self.unused, &q.qual) {
-                                u.record_global_ref(&GName::new(m, &q.name), true, f.qual.as_deref());
+                                if m == "%Ambig" {
+                                    for cand in q.name.split('\x1f') {
+                                        if let Some((cm, cn)) = cand.rsplit_once('.') {
+                                            u.record_global_ref(&GName::new(cm, cn), true, f.qual.as_deref());
+                                        }
+                                    }
+                                } else {
+                                    u.record_global_ref(&GName::new(m, &q.name), true, f.qual.as_deref());
+                                }
                             }
                             q.clone()
                         }
@@ -4432,7 +4440,7 @@ fn select_item(exports: &[Entity], item: &IEItem) -> Option<Vec<Entity>> {
             kept.subs = match subs {
                 Subs::None => Vec::new(),
                 Subs::All | Subs::AllPlus(_) => t.subs.clone(),
-                Subs::Some(names) => t.subs.iter().filter(|s| names.contains(&s.global.name)).cloned().collect(),
+                Subs::Some(names) => t.subs.iter().filter(|s| names.iter().any(|n| n == s.occ())).cloned().collect(),
             };
             Some(vec![kept])
         }

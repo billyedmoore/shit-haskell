@@ -328,10 +328,11 @@ impl Checker {
                 .zip(dparams.iter().map(|d| Core::Var(d.clone())))
                 .collect();
             let (inner, deferred) = self.defer_under(inner, &under, false);
-            let (mut binds, residual) = self.solve(inner)?;
+            let solved = self.solve(inner);
+            self.givens.truncate(givens_len);
+            let (mut binds, residual) = solved?;
             binds.extend(deferred);
             self.wanted.extend(residual);
-            self.givens.truncate(givens_len);
             let wrapped = wrap_let(binds, inner_core);
             return Ok(dparams.into_iter().rev().fold(wrapped, |b, d| Core::Lam(d, Box::new(b))));
         }

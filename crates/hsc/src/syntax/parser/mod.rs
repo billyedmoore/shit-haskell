@@ -93,6 +93,8 @@ pub struct Parser {
     tlc_stop: bool,
     /// How many unboxed-tuple parentheses enclose the current point (for `#)` without the extension).
     in_unboxed: usize,
+    /// Inside a `type data` declaration, where strictness/laziness field annotations are forbidden.
+    in_type_data: bool,
 }
 
 pub fn parse_module(toks: Vec<Token>, exts: Extensions) -> PResult<Module> {
@@ -112,7 +114,7 @@ pub(super) fn parse_module_with_warnings(
         erased_types: Vec::new(),
         captured_kind_arguments: None,
         kind_signature_requirements: Vec::new(),
-        static_count: 0, tlc_stop: false, in_unboxed: 0,
+        static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false,
     };
     let mut m = p.module()?;
     mark_gadt_infix(&mut m);
@@ -276,7 +278,7 @@ fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax:
                         ty_toks.push(eof_after(&bs[close]));
                         let mut tp = Parser {
                             toks: ty_toks, pos: 0, ctx: Vec::new(), semi_done: None, exts: exts.clone(),
-                            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
+                            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false,
                         };
                         let t = tp.sigtype()?;
                         if !tp.at_eof() {
@@ -301,7 +303,7 @@ fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax:
         ts.push(eof_after(&last));
         let mut ep = Parser {
             toks: ts, pos: 0, ctx: Vec::new(), semi_done: None, exts: exts.clone(),
-            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
+            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0, in_type_data: false,
         };
         let e = ep.expr()?;
         if !ep.at_eof() {

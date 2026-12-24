@@ -714,6 +714,48 @@ pub struct DataDecl {
     pub loc: Loc,
 }
 
+impl DataDecl {
+    /// Enforces GHC 9.12 (`[GHC-67297]`) restrictions on `type data` declarations:
+    /// no deriving clauses, no datatype contexts, no record syntax, no strictness annotations,
+    /// and no constructor/existential constraints.
+    pub fn validate_type_data(&self) -> Result<(), (Loc, String)> {
+        if !self.type_data {
+            return Ok(());
+        }
+        if let Some(d) = self.deriving.first() {
+            return Err((d.loc, "Illegal ‘deriving’ clause on ‘type data’ declaration".into()));
+        }
+        if !self.context.is_empty() {
+            return Err((self.loc, "Illegal datatype context on ‘type data’ declaration".into()));
+        }
+        for c in &self.cons {
+            if !c.context.is_empty() {
+                return Err((
+                    c.loc,
+                    format!("Illegal constraint in ‘type data’ constructor ‘{}’", c.name),
+                ));
+            }
+            match &c.fields {
+                ConFields::Record(_) => {
+                    return Err((
+                        c.loc,
+                        format!("Illegal record syntax in ‘type data’ constructor ‘{}’", c.name),
+                    ));
+                }
+                ConFields::Positional(fields) => {
+                    if fields.iter().any(|f| f.strict) {
+                        return Err((
+                            c.loc,
+                            format!("Illegal strictness annotation in ‘type data’ constructor ‘{}’", c.name),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClassDecl {
     pub context: Vec<Type>,

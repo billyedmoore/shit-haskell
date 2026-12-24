@@ -1383,13 +1383,111 @@ impl Checker {
             .map(|(_, c)| c.as_str())
     }
 
+    /// Infers the kind (as a `Ty`) of a promoted data constructor, `type data` constructor, or
+    /// skolem with a known kind, e.g. `'Method_TextDocumentImplementation` ->
+    /// `Method 'ClientToServer 'Request`.
+    fn infer_promoted_kind_ty(&mut self, ty: &Ty) -> Option<Ty> {
+        let stripped = ty.strip_kind_sig();
+        if let Ty::Skol(id, _) = stripped {
+            return self.skol_kind_tys.get(id).cloned();
+        }
+        let mut head = stripped;
+        let mut arg_count = 0usize;
+        while let Ty::App(f, _) = head {
+            head = f;
+            arg_count += 1;
+        }
+        let Ty::Con(name) = head else {
+            return None;
+        };
+        let value_key = match name.rfind('.') {
+            Some(i) => name[i + 1..].strip_prefix('\'').map(|bare| format!("{}.{bare}", &name[..i])),
+            None => name.strip_prefix('\'').map(str::to_string),
+        };
+        if let Some(key) = value_key {
+            if let Some(dc) = self.env.datacons.get(&key).cloned() {
+                let (mut cur, _, _) = self.metas.instantiate(&dc.scheme, self.level);
+                for _ in 0..arg_count {
+                    match cur.as_fun() {
+                        Some((_, res)) => cur = res.clone(),
+                        None => return None,
+                    }
+                }
+                return Some(cur);
+            }
+        }
+        if let Some(k) = self.kinds.tycons.get(name).cloned() {
+            let mut gen_metas = Vec::new();
+            let mut cur_k = &k;
+            for _ in 0..arg_count {
+                match cur_k {
+                    kinds::Kind::Arr(_, res) => cur_k = res,
+                    _ => return None,
+                }
+            }
+            if !matches!(cur_k, kinds::Kind::Star | kinds::Kind::Arr(..)) {
+                return self.kind_to_ty(cur_k, &mut gen_metas);
+            }
+        }
+        None
+    }
+
+    fn kind_to_ty(&mut self, k: &kinds::Kind, gen_metas: &mut Vec<Option<Ty>>) -> Option<Ty> {
+        match k {
+            kinds::Kind::Con(c) => Some(Ty::Con(c.clone())),
+            kinds::Kind::App(f, a) => {
+                Some(Ty::app(self.kind_to_ty(f, gen_metas)?, self.kind_to_ty(a, gen_metas)?))
+            }
+            kinds::Kind::Gen(i) => {
+                let i = *i as usize;
+                if gen_metas.len() <= i {
+                    gen_metas.resize(i + 1, None);
+                }
+                if gen_metas[i].is_none() {
+                    gen_metas[i] = Some(self.metas.fresh(self.level));
+                }
+                gen_metas[i].clone()
+            }
+            _ => None,
+        }
+    }
+
     /// Preserves a refined skolem's applied data-kind annotation on its GADT refinement
     /// (e.g. `m :: Method ServerToClient Notification` refined to `Method_CustomMethod s`
     /// keeps `(Method_CustomMethod s :: Method ServerToClient Notification)` so kind-indexed
-    /// type families and GADT constructors see the concrete direction/kind).
+    /// type families and GADT constructors see the concrete direction/kind), and refines
+    /// kind-index skolems when a skolem is bound to a promoted constructor whose kind fixes
+    /// them (e.g. `m :: Method f t` refined to `'Method_TextDocumentImplementation` refines
+    /// `f ~ 'ClientToServer`, `t ~ 'Request`).
     pub(super) fn attach_skol_kind_sigs(&mut self) {
         if self.skol_kind_tys.is_empty() || self.metas.skol_binds.is_empty() {
             return;
+        }
+        for _ in 0..4 {
+            let before = self.metas.skol_binds.len();
+            let pairs: Vec<(u32, Ty)> =
+                self.metas.skol_binds.iter().map(|(&id, rhs)| (id, rhs.clone())).collect();
+            for (id, rhs) in pairs {
+                let Some(existing_k) = self.skol_kind_tys.get(&id).cloned() else {
+                    continue;
+                };
+                let rhs_k = self
+                    .infer_promoted_kind_ty(&rhs)
+                    .or_else(|| rhs.as_kind_sig().map(|(_, k)| k.clone()));
+                let Some(rhs_k) = rhs_k else {
+                    continue;
+                };
+                let existing_z = self.metas.zonk(&existing_k);
+                let rhs_z = self.metas.zonk(&rhs_k);
+                let _ = self.metas.unify_refine(&rhs_z, &existing_z);
+                let k_final = self.metas.zonk(&existing_z);
+                let tag = families::ty_to_kind_tag(&k_final);
+                self.skol_kinds.insert(id, tag);
+                self.skol_kind_tys.insert(id, k_final);
+            }
+            if self.metas.skol_binds.len() == before {
+                break;
+            }
         }
         for (&id, rhs) in self.metas.skol_binds.iter_mut() {
             if rhs.as_kind_sig().is_none() {
@@ -1468,7 +1566,7 @@ impl Checker {
             if let Ty::Skol(id, _) = inner_scrut {
                 let k_zonked = self.metas.zonk(k_ty);
                 if let Some(existing_k) = self.skol_kind_tys.get(&id).cloned() {
-                    let _ = self.unify_at(&existing_k, &k_zonked);
+                    let _ = self.metas.unify_refine(&k_zonked, &existing_k);
                 }
                 let k_final = self.metas.zonk(&k_zonked);
                 let tag = families::ty_to_kind_tag(&k_final);

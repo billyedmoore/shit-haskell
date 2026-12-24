@@ -475,6 +475,9 @@ impl Checker {
         for d in decls {
             if let Decl::Data(dd) = d {
                 if dd.type_data {
+                    if let Err((loc, msg)) = dd.validate_type_data() {
+                        self.record_error(TcError { loc, msg });
+                    }
                     continue;
                 }
                 if let Err(e) = self.data_decl(dd) {

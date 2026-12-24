@@ -3229,6 +3229,9 @@ impl Reify {
         use crate::tc::types::Ty;
         let loc = self.loc;
         let appt = |f: Expr, a: Expr| app(app(self.syn("AppT"), f), a);
+        if let Some((inner, kind)) = t.as_kind_sig() {
+            return app(app(self.syn("SigT"), self.tc_ty(inner, names)), self.tc_ty(kind, names));
+        }
         match t {
             Ty::Con(c) => match c.as_str() {
                 crate::tc::types::ARROW => self.syn("ArrowT"),
