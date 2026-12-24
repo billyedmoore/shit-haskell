@@ -897,7 +897,7 @@ impl Checker {
                         vals.push(self.metas.fresh_skolem(name));
                     }
                     let k_ty = subst_gen(&k_raw, &vals);
-                    self.skol_kinds.insert(sk_id, super::families::ty_to_kind_tag(&k_ty));
+                    self.skol_kinds.insert(sk_id, self.ty_to_kind_tag(&k_ty));
                     if super::convert::is_applied_data_kind(&k_ast) {
                         self.skol_kind_tys.insert(sk_id, k_ty);
                     }
@@ -1063,23 +1063,28 @@ impl Checker {
     /// Peels the quantifiers and contexts off a type: each variable becomes rigid and each
     /// predicate a dictionary parameter (appended to `binders`, its predicate to `given_dicts`).
     /// Answers the type under them.
-    pub(super) fn peel_polymorphic(&mut self, mut cur: Ty, binders: &mut Vec<String>, given_dicts: &mut Vec<(Pred, String)>) -> Ty {
+    pub(super) fn peel_polymorphic(
+        &mut self,
+        mut cur: Ty,
+        binders: &mut Vec<String>,
+        given_dicts: &mut Vec<(Pred, String)>,
+        recorded: &mut Vec<u32>,
+    ) -> Ty {
         loop {
             match self.metas.prune(&cur) {
                 Ty::Forall(ids, preds, body) => {
                     let sk = self.metas.skolemise_bound(&ids);
-                    let mut recorded = Vec::new();
                     for p in &preds {
                         let d = self.fresh_name("dq");
                         let ps = super::types::subst_bound_pred(p, &ids, &sk);
                         for a in &ps.args {
-                            self.record_skol_kind_sigs(a, &mut recorded);
+                            self.record_skol_kind_sigs(a, recorded);
                         }
                         given_dicts.push((ps, d.clone()));
                         binders.push(d);
                     }
                     cur = super::types::subst_bound(&body, &ids, &sk);
-                    self.record_skol_kind_sigs(&cur, &mut recorded);
+                    self.record_skol_kind_sigs(&cur, recorded);
                 }
                 Ty::Qual(preds, body) => {
                     for p in &preds {
@@ -1096,7 +1101,15 @@ impl Checker {
 
     pub fn fun_clauses(&mut self, clauses: &[Clause], ty: &Ty, name: &str) -> TR<Core> {
         let err_mark = self.errors.len();
-        match self.with_application_scope(|tc| tc.fun_clauses_body(clauses, ty, name)) {
+        let mut recorded_skols = Vec::new();
+        let res = self.with_application_scope(|tc| tc.fun_clauses_body(clauses, ty, name, &mut recorded_skols));
+        for id in &recorded_skols {
+            self.skol_kind_tys.remove(id);
+            if res.is_err() {
+                self.skol_kinds.remove(id);
+            }
+        }
+        match res {
             Ok(core) => Ok(core),
             Err(mut err) => {
                 let name = super::types::unqualify(name).split('%').next().unwrap_or(name);
@@ -1122,7 +1135,13 @@ impl Checker {
         }
     }
 
-    fn fun_clauses_body(&mut self, clauses: &[Clause], ty: &Ty, name: &str) -> TR<Core> {
+    fn fun_clauses_body(
+        &mut self,
+        clauses: &[Clause],
+        ty: &Ty,
+        name: &str,
+        recorded_skols: &mut Vec<u32>,
+    ) -> TR<Core> {
         let arity = clauses.first().map(|c| c.pats.len()).unwrap_or(0);
         if arity == 0 {
             let clause = clauses.first().expect("at least one clause");
@@ -1131,7 +1150,7 @@ impl Checker {
             // synonym): the body is checked at its rigid instance, with its dictionaries given.
             let mut binders = Vec::new();
             let mut given_dicts = Vec::new();
-            let ty = self.peel_polymorphic(ty.clone(), &mut binders, &mut given_dicts);
+            let ty = self.peel_polymorphic(ty.clone(), &mut binders, &mut given_dicts, recorded_skols);
             let givens_len = self.givens.len();
             for (p, d) in &given_dicts {
                 self.add_given(Given { pred: p.clone(), ev: Core::Var(d.clone()) });
@@ -1164,7 +1183,7 @@ impl Checker {
         let mut binders: Vec<String> = Vec::with_capacity(arity);
         let mut given_dicts: Vec<(Pred, String)> = Vec::new();
         for k in 0..arity {
-            cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts);
+            cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols);
             binders.push(scruts[k].clone());
             let split = self
                 .metas
@@ -1186,7 +1205,7 @@ impl Checker {
         }
         // A polymorphic or constrained result after the arguments: the same (the body is checked at
         // its rigid instance, with its dictionaries given).
-        cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts);
+        cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols);
         let res = cur;
         let givens_len = self.givens.len();
         for (p, d) in &given_dicts {

@@ -320,7 +320,7 @@ impl Checker {
     pub(super) fn kind_name_of(&self, t: &Ty) -> Option<String> {
         let t = self.metas.zonk(t);
         if let Some((_, k)) = t.as_kind_sig() {
-            return Some(ty_to_kind_tag(k));
+            return Some(self.ty_to_kind_tag(k));
         }
         let (head, args) = t.split_apps();
         if let Ty::Skol(id, _) = head {
@@ -350,7 +350,7 @@ impl Checker {
                         break;
                     }
                 }
-                let mut k = ty_to_kind_tag(ty);
+                let mut k = self.ty_to_kind_tag(ty);
                 if args.len() < consumed {
                     for _ in 0..(consumed - args.len()) {
                         k = format!("->:{k}");
@@ -928,7 +928,7 @@ impl Checker {
         let args: Vec<Type> = args.iter().map(|a| name_wildcards(a, &mut wild)).collect();
         for a in &args {
             pats.push(self.convert_type(a, &mut tvs)?);
-            kinds.push(annotated_kind_name(a));
+            kinds.push(self.annotated_kind_name(a));
         }
         let mut rhs_ty = self.convert_type(rhs, &mut tvs)?;
         let data_instance = matches!(rhs_ty.split_apps().0, Ty::Con(c) if super::types::unqualify(c).starts_with("R:"));
@@ -972,10 +972,18 @@ impl Checker {
             kinds.pop();
             rhs_ty = (*f).clone();
         }
-        let var_kinds: Vec<Option<String>> = tvs.iter().map(|v| var_kinds.get(v).cloned()).collect();
+        let var_kinds: Vec<Option<String>> = tvs
+            .iter()
+            .map(|v| {
+                var_kinds.get(v).and_then(|k| {
+                    let s = self.sanitize_kind_tag(k);
+                    (s != "_").then_some(s)
+                })
+            })
+            .collect();
         let var_kinds = if var_kinds.iter().any(Option::is_some) { var_kinds } else { Vec::new() };
         let pat_kinds_compatible = |existing: &FamEqn, subst: &std::collections::HashMap<u32, Ty>| -> bool {
-            let mut gen_kinds: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
+            let mut gen_kinds: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
             let pairs = existing
                 .var_kinds
                 .iter()
@@ -984,16 +992,20 @@ impl Checker {
                 .chain(var_kinds.iter().enumerate().map(|(i, k)| (existing.nvars + i as u32, k)));
             for (var, want) in pairs {
                 let Some(want) = want.as_deref() else { continue };
+                let want = self.sanitize_kind_tag(want);
+                if want == "_" {
+                    continue;
+                }
                 let bound = apply_pat_subst(&Ty::Gen(var), subst);
                 if let Ty::Gen(root) = bound {
                     if let Some(prev) = gen_kinds.get(&root) {
-                        if !same_kind(prev, want) {
+                        if !same_kind(prev, &want) {
                             return false;
                         }
                     } else {
                         gen_kinds.insert(root, want);
                     }
-                } else if self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, want)) {
+                } else if self.var_kind_name(&bound).is_some_and(|have| !same_kind(&have, &want)) {
                     return false;
                 }
             }
@@ -1006,7 +1018,7 @@ impl Checker {
                     if new_rep.is_some() && new_rep == rhs_rep_head(&existing.rhs) {
                         continue;
                     }
-                    if let Some(subst) = patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
+                    if let Some(subst) = self.patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
                         if pat_kinds_compatible(existing, &subst) {
                             return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
                         }
@@ -1017,7 +1029,7 @@ impl Checker {
                     if existing.default {
                         continue;
                     }
-                    if let Some(subst) = patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
+                    if let Some(subst) = self.patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
                         if !pat_kinds_compatible(existing, &subst) {
                             continue;
                         }
@@ -1144,32 +1156,153 @@ fn unify_pat(a: &Ty, b: &Ty, subst: &mut std::collections::HashMap<u32, Ty>) -> 
     }
 }
 
-fn patterns_unifier(
-    old_args: &[Ty],
-    old_kinds: &[Option<String>],
-    old_nvars: u32,
-    new_args: &[Ty],
-    new_kinds: &[Option<String>],
-) -> Option<std::collections::HashMap<u32, Ty>> {
-    let n = old_args.len().min(new_args.len());
-    for i in 0..n {
-        if let (Some(k1), Some(k2)) = (
-            old_kinds.get(i).and_then(|k| k.as_deref()),
-            new_kinds.get(i).and_then(|k| k.as_deref()),
-        ) {
-            if !same_kind(k1, k2) {
+impl Checker {
+    fn patterns_unifier(
+        &self,
+        old_args: &[Ty],
+        old_kinds: &[Option<String>],
+        old_nvars: u32,
+        new_args: &[Ty],
+        new_kinds: &[Option<String>],
+    ) -> Option<std::collections::HashMap<u32, Ty>> {
+        let n = old_args.len().min(new_args.len());
+        for i in 0..n {
+            if let (Some(k1), Some(k2)) = (
+                old_kinds.get(i).and_then(|k| k.as_deref()),
+                new_kinds.get(i).and_then(|k| k.as_deref()),
+            ) {
+                let k1 = self.sanitize_kind_tag(k1);
+                let k2 = self.sanitize_kind_tag(k2);
+                if !same_kind(&k1, &k2) {
+                    return None;
+                }
+            }
+        }
+        let mut subst = std::collections::HashMap::new();
+        for i in 0..n {
+            let shifted = shift_gen(&new_args[i], old_nvars);
+            if !unify_pat(&old_args[i], &shifted, &mut subst) {
                 return None;
             }
         }
+        Some(subst)
     }
-    let mut subst = std::collections::HashMap::new();
-    for i in 0..n {
-        let shifted = shift_gen(&new_args[i], old_nvars);
-        if !unify_pat(&old_args[i], &shifted, &mut subst) {
+
+    /// Converts a kind constructor name to a generative kind tag, returning `None` for type
+    /// families and unexpanded type synonyms (which are not generative and may reduce to another
+    /// kind).
+    pub(super) fn generative_kind_con(&self, c: &str) -> Option<String> {
+        let norm = normalize_kind_con(c);
+        if norm == "Type" || norm == "GHC.Types.Constraint" {
+            return Some(norm);
+        }
+        if self.env.families.contains_key(c) || self.env.synonyms.contains_key(c) {
             return None;
         }
+        Some(norm)
     }
-    Some(subst)
+
+    /// Replaces any non-generative kind constructor (type family or unexpanded synonym) inside a
+    /// structural kind tag with `"_"`.
+    pub(super) fn sanitize_kind_tag(&self, tag: &str) -> String {
+        if tag == "_" || tag == "->" {
+            return tag.to_string();
+        }
+        if let Some(tail) = tag.strip_prefix("->:") {
+            return format!("->:{}", self.sanitize_kind_tag(tail));
+        }
+        if let Some(parts) = split_kind_app(tag) {
+            let h = self.sanitize_kind_tag(parts[0]);
+            if h == "_" {
+                return "_".into();
+            }
+            let args: Vec<String> = parts[1..].iter().map(|p| self.sanitize_kind_tag(p)).collect();
+            return format!("@({h} {})", args.join(" "));
+        }
+        self.generative_kind_con(tag).unwrap_or_else(|| "_".into())
+    }
+
+    /// A structural kind tag from an explicit kind annotation `(p :: k)`: concrete generative
+    /// constructors keep their global name (`GHC.Types.Constraint`), arrow kinds encode their
+    /// spine (`k -> Constraint` is `"->:GHC.Types.Constraint"`, `k1 -> k2 -> k3` is `"->:->:_"`),
+    /// and applied kinds encode head and arguments (`Method f Request` is `"@(Method _ 'Request)"`).
+    /// Type families and unexpanded synonyms yield `None` (or `"_"` inside compound tags).
+    pub(super) fn annotated_kind_name(&self, t: &Type) -> Option<String> {
+        let Type::Sig(_, k) = t else { return None };
+        fn go(tc: &Checker, k: &Type) -> Option<String> {
+            match k {
+                Type::Con(q, _) => {
+                    let name = super::convert::global_tycon_name(q);
+                    let norm = normalize_kind_con(&name);
+                    if norm == "Type" || norm == "GHC.Types.Constraint" {
+                        return Some(norm);
+                    }
+                    if tc.env.families.contains_key(&name) {
+                        return None;
+                    }
+                    if let Some(syn) = tc.env.synonyms.get(&name) {
+                        if syn.nparams == 0 {
+                            let tag = tc.ty_to_kind_tag(&syn.rhs);
+                            return (tag != "_").then_some(tag);
+                        }
+                        return None;
+                    }
+                    Some(norm)
+                }
+                Type::Fun(_, res) | Type::MultFun(_, _, res) => {
+                    let tail = go(tc, res).unwrap_or_else(|| "_".into());
+                    Some(format!("->:{tail}"))
+                }
+                Type::App(..) => {
+                    let mut cur = k;
+                    let mut args = Vec::new();
+                    while let Type::App(f, a) = cur {
+                        args.push(a.as_ref());
+                        cur = f.as_ref();
+                    }
+                    args.reverse();
+                    let h = go(tc, cur)?;
+                    let rendered: Vec<String> = args.into_iter().map(|a| go(tc, a).unwrap_or_else(|| "_".into())).collect();
+                    Some(format!("@({h} {})", rendered.join(" ")))
+                }
+                Type::List(e, _) => Some(format!("@(Builtin.[] {})", go(tc, e).unwrap_or_else(|| "_".into()))),
+                Type::Tuple(ts, _) if !ts.is_empty() => {
+                    let con = format!("Builtin.({})", ",".repeat(ts.len() - 1));
+                    let rendered: Vec<String> = ts.iter().map(|a| go(tc, a).unwrap_or_else(|| "_".into())).collect();
+                    Some(format!("@({con} {})", rendered.join(" ")))
+                }
+                Type::Sig(inner, _) => go(tc, inner),
+                _ => None,
+            }
+        }
+        go(self, k)
+    }
+
+    pub(super) fn ty_to_kind_tag(&self, t: &Ty) -> String {
+        match t {
+            Ty::Forall(_, _, b) | Ty::Qual(_, b) => self.ty_to_kind_tag(b),
+            _ => {
+                if let Some((_, res)) = t.as_fun() {
+                    return format!("->:{}", self.ty_to_kind_tag(res));
+                }
+                let (head, args) = t.split_apps();
+                if args.is_empty() {
+                    match head {
+                        Ty::Con(c) => self.generative_kind_con(c).unwrap_or_else(|| "_".into()),
+                        _ => "_".into(),
+                    }
+                } else {
+                    let h = self.ty_to_kind_tag(head);
+                    if h == "_" {
+                        "_".into()
+                    } else {
+                        let rendered: Vec<String> = args.into_iter().map(|a| self.ty_to_kind_tag(a)).collect();
+                        format!("@({h} {})", rendered.join(" "))
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
@@ -1206,44 +1339,6 @@ fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
     }
 }
 
-/// A structural kind tag from an explicit kind annotation `(p :: k)`: concrete constructors keep
-/// their global name (`GHC.Types.Constraint`), arrow kinds encode their spine
-/// (`k -> Constraint` is `"->:GHC.Types.Constraint"`, `k1 -> k2 -> k3` is `"->:->:_"`), and
-/// applied kinds encode head and arguments (`Method f Request` is `"@(Method _ 'Request)"`).
-pub(super) fn annotated_kind_name(t: &Type) -> Option<String> {
-    let Type::Sig(_, k) = t else { return None };
-    fn go(k: &Type) -> Option<String> {
-        match k {
-            Type::Con(q, _) => Some(normalize_kind_con(&super::convert::global_tycon_name(q))),
-            Type::Fun(_, res) | Type::MultFun(_, _, res) => {
-                let tail = go(res).unwrap_or_else(|| "_".into());
-                Some(format!("->:{tail}"))
-            }
-            Type::App(..) => {
-                let mut cur = k;
-                let mut args = Vec::new();
-                while let Type::App(f, a) = cur {
-                    args.push(a.as_ref());
-                    cur = f.as_ref();
-                }
-                args.reverse();
-                let h = go(cur)?;
-                let rendered: Vec<String> = args.into_iter().map(|a| go(a).unwrap_or_else(|| "_".into())).collect();
-                Some(format!("@({h} {})", rendered.join(" ")))
-            }
-            Type::List(e, _) => Some(format!("@(Builtin.[] {})", go(e).unwrap_or_else(|| "_".into()))),
-            Type::Tuple(ts, _) if !ts.is_empty() => {
-                let con = format!("Builtin.({})", ",".repeat(ts.len() - 1));
-                let rendered: Vec<String> = ts.iter().map(|a| go(a).unwrap_or_else(|| "_".into())).collect();
-                Some(format!("@({con} {})", rendered.join(" ")))
-            }
-            Type::Sig(inner, _) => go(inner),
-            _ => None,
-        }
-    }
-    go(k)
-}
-
 fn normalize_kind_con(name: &str) -> String {
     if name == "Constraint" || name.ends_with(".Constraint") {
         "GHC.Types.Constraint".into()
@@ -1251,32 +1346,6 @@ fn normalize_kind_con(name: &str) -> String {
         "Type".into()
     } else {
         name.to_string()
-    }
-}
-
-pub(super) fn ty_to_kind_tag(t: &Ty) -> String {
-    match t {
-        Ty::Forall(_, _, b) | Ty::Qual(_, b) => ty_to_kind_tag(b),
-        _ => {
-            if let Some((_, res)) = t.as_fun() {
-                return format!("->:{}", ty_to_kind_tag(res));
-            }
-            let (head, args) = t.split_apps();
-            if args.is_empty() {
-                match head {
-                    Ty::Con(c) => normalize_kind_con(c),
-                    _ => "_".into(),
-                }
-            } else {
-                let h = ty_to_kind_tag(head);
-                if h == "_" {
-                    "_".into()
-                } else {
-                    let rendered: Vec<String> = args.into_iter().map(ty_to_kind_tag).collect();
-                    format!("@({h} {})", rendered.join(" "))
-                }
-            }
-        }
     }
 }
 

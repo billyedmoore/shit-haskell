@@ -1517,7 +1517,7 @@ impl Checker {
                     }
                     cur_k = self.metas.zonk(&existing_n);
                 }
-                let tag = families::ty_to_kind_tag(&cur_k);
+                let tag = self.ty_to_kind_tag(&cur_k);
                 self.skol_kinds.insert(id, tag);
                 self.skol_kind_tys.insert(id, cur_k);
             }
@@ -1542,7 +1542,7 @@ impl Checker {
             if let Ty::Skol(id, _) = inner {
                 if !self.skol_kinds.contains_key(id) {
                     let k_z = self.metas.zonk(k);
-                    self.skol_kinds.insert(*id, families::ty_to_kind_tag(&k_z));
+                    self.skol_kinds.insert(*id, self.ty_to_kind_tag(&k_z));
                     self.skol_kind_tys.insert(*id, k_z);
                     recorded.push(*id);
                 }
@@ -1654,7 +1654,7 @@ impl Checker {
                     }
                 }
                 let k_final = self.metas.zonk(&k_pat);
-                let tag = families::ty_to_kind_tag(&k_final);
+                let tag = self.ty_to_kind_tag(&k_final);
                 if self.skol_kinds.get(&id).map(String::as_str) != Some(tag.as_str()) {
                     *changed = true;
                 }
@@ -2236,6 +2236,148 @@ transmuteHandlers nat =
         assert!(
             res.is_ok(),
             "expected rank-2 forall applied data kind to reduce closed type family Handler, got: {res:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_local_eq_given_leaked_to_outer_deferred_eq() {
+        let src = r#"
+data I = MkI
+data B = T | F
+data Unit = Unit
+data Proxy a = Proxy
+
+type family F1 a where
+  F1 I = I
+  F1 a = a
+
+type family F2 a where
+  F2 I = I
+  F2 a = a
+
+type family Gate x a b where
+  Gate Unit a b = (a, b)
+
+ignore :: forall c r. (c => r) -> r -> r
+ignore _ y = y
+
+mkGate :: Proxy x -> a -> b -> Gate x a b
+mkGate px a b = mkGate px a b
+
+idF1 :: Proxy m -> F1 m -> F1 m
+idF1 _ x = x
+
+idF2 :: Proxy m -> F2 m -> F2 m
+idF2 _ x = x
+
+keepSecond :: a -> b -> b
+keepSecond _ y = y
+
+pairSnd :: (a, b) -> b
+pairSnd (_, y) = y
+
+coerceStolen :: forall a. F1 a -> F2 a -> B
+coerceStolen x1 x2 =
+  let go = \px pm y1 y2 ->
+        let g :: (F1 a, B)
+            g = mkGate px (idF1 pm y1) (idF2 pm y2)
+            step2 :: Proxy Unit
+            step2 = ignore @(F2 a ~ B) px (Proxy :: Proxy Unit)
+        in keepSecond step2 g
+  in pairSnd (go Proxy (Proxy :: Proxy a) x1 x2)
+"#;
+        let errs = check_source(
+            "AllowAmbiguousTypes, ConstraintKinds, FlexibleContexts, RankNTypes, ScopedTypeVariables, TypeApplications, TypeFamilies, TypeOperators",
+            src,
+        )
+        .expect_err("expected coerceStolen (outer deferred eq stealing local eq given) to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Couldn't match") || rendered.contains("match"),
+            "expected type mismatch rejecting stolen local eq given, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn rejects_indirect_applied_data_kind_mismatch_through_meta() {
+        let src = r#"
+data I = MkI
+data Dir = Client | Server
+data Method (d :: Dir) = MC | MS
+data Proxy (a :: k) = Proxy
+
+appP :: forall k (x :: k) y. (Proxy x -> y) -> Proxy x -> y
+appP f p = f p
+
+indirectBad :: (forall (a :: Method 'Server). Proxy a -> I) -> I
+indirectBad g = appP g (Proxy :: Proxy ('MC :: Method 'Client))
+"#;
+        let errs = check_source(
+            "DataKinds, KindSignatures, PolyKinds, RankNTypes, ScopedTypeVariables, TypeFamilies",
+            src,
+        )
+        .expect_err("expected indirectBad (applied data-kind mismatch via appP meta) to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Couldn't match") || rendered.contains("Server") || rendered.contains("Client"),
+            "expected kind mismatch error for indirectBad, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_family_instances_with_type_family_kind() {
+        let assoc_src = r#"
+data B = T | F
+data I = MkI
+data C = MkC
+type family MyKind :: *
+type instance MyKind = B
+data Proxy (a :: k) = Proxy
+
+class C2 (a :: k) where
+  type F2 a :: *
+  mkF2 :: Proxy a -> F2 a
+
+instance C2 (a :: MyKind) where
+  type F2 a = I
+  mkF2 _ = MkI
+
+instance C2 (a :: B) where
+  type F2 a = C
+  mkF2 _ = MkC
+"#;
+        let errs = check_source(
+            "DataKinds, FlexibleInstances, KindSignatures, PolyKinds, ScopedTypeVariables, StarIsType, TypeFamilies",
+            assoc_src,
+        )
+        .expect_err("expected conflicting associated type instances under type-family kind to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error, got:\n{rendered}"
+        );
+
+        let standalone_src = r#"
+data B = T | F
+data I = MkI
+data C = MkC
+type family MyKind :: *
+type instance MyKind = B
+type MyKindSyn = MyKind
+
+type family G (a :: k) :: *
+type instance G (a :: MyKindSyn) = I
+type instance G (a :: B) = C
+"#;
+        let errs2 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            standalone_src,
+        )
+        .expect_err("expected conflicting standalone type family instances under synonym-to-family kind to be rejected");
+        let rendered2: String = errs2.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered2.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for standalone family, got:\n{rendered2}"
         );
     }
 }

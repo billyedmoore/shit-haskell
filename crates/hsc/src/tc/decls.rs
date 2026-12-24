@@ -66,11 +66,11 @@ impl Checker {
                 }
             }
         }
-        fn name(k: &Kind) -> Option<String> {
+        fn name(tc: &Checker, k: &Kind) -> Option<String> {
             match k {
                 Kind::Star => Some("Type".into()),
-                Kind::Con(c) => Some(c.clone()),
-                Kind::Arr(_, b) => Some(format!("->:{}", name(b).unwrap_or_else(|| "_".into()))),
+                Kind::Con(c) => tc.generative_kind_con(c),
+                Kind::Arr(_, b) => Some(format!("->:{}", name(tc, b).unwrap_or_else(|| "_".into()))),
                 _ => None,
             }
         }
@@ -137,12 +137,13 @@ impl Checker {
         head.iter().chain(ctx.iter().flat_map(|p| p.args.iter())).for_each(|t| arrow_args(t, &mut lifted));
         for i in lifted {
             if let Some(m) = metas.get(i as usize) {
-                if name(&self.kinds.zonk(m)).is_none() {
+                let z = self.kinds.zonk(m);
+                if name(self, &z).is_none() {
                     let _ = self.kinds.unify(m, &Kind::Star);
                 }
             }
         }
-        metas.iter().map(|k| name(&self.kinds.zonk(k))).collect()
+        metas.iter().map(|k| name(self, &self.kinds.zonk(k))).collect()
     }
 
     fn instance_reps(&self, head: &[Ty], kinds: &[Option<String>]) -> Vec<Option<String>> {
@@ -1883,7 +1884,7 @@ impl Checker {
         }
         // A module can be registered twice (first as a boot file, then for real): the same instance
         // keeps its dictionary name, so that what was compiled against the first still refers to it.
-        let kinds = head_arg_kinds(&args);
+        let kinds = self.head_arg_kinds(&args);
         let var_kinds = self.instance_var_kinds(&class, &head, &ctx, tvs.len(), &args, &id.binders, &tvs);
         // Unboxed tuples share the internal representation of boxed tuples. Their
         // erased types do not establish that two source instance heads are equal.
@@ -2270,7 +2271,7 @@ impl Checker {
         // instances share an erased head).
         let mut tvs: Vec<_> = id.binders.iter().map(|binder| binder.name.clone()).collect();
         let mut head_check = Vec::new();
-        let kinds = head_arg_kinds(&args);
+        let kinds = self.head_arg_kinds(&args);
         for a in &args {
             let converted = self.convert_type(a, &mut tvs)?;
             head_check.push(self.normalize(&converted));
@@ -2337,7 +2338,7 @@ impl Checker {
         let skolems: Vec<Ty> = names.iter().map(|n| self.metas.fresh_skolem(n)).collect();
         let head: Vec<Ty> = inst.head.iter().map(|t| subst_gen(t, &skolems)).collect();
         for (a, h) in args.iter().zip(&head) {
-            if let (Some(kname), Ty::Skol(id, _)) = (super::families::annotated_kind_name(a), h) {
+            if let (Some(kname), Ty::Skol(id, _)) = (self.annotated_kind_name(a), h) {
                 self.skol_kinds.insert(*id, kname);
             }
         }
@@ -3597,47 +3598,49 @@ enum FfiResult {
     Box(String),
 }
 
-/// The runtime representation or structural kind a kind annotation names (`(a :: TYPE 'IntRep)`,
-/// `(a :: Type)`, `(p :: Constraint)`, `(p :: k -> Constraint)`).
-/// `annotated_rep` of each instance head argument, except kinds annotated on a bare
-/// variable (`(s :: Name)`): `InstInfo::var_kinds` holds those, with synonyms expanded.
-fn head_arg_kinds(args: &[&Type]) -> Vec<Option<String>> {
-    args.iter()
-        .map(|a| {
-            let rep = annotated_rep(a)?;
-            let bare_var = matches!(a, Type::Sig(v, _) if matches!(v.as_ref(), Type::Var(..)));
-            if bare_var && rep.starts_with("kind:") {
-                None
-            } else {
-                Some(rep)
-            }
-        })
-        .collect()
-}
-
-fn annotated_rep(t: &Type) -> Option<String> {
-    let Type::Sig(_, k) = t else { return None };
-    fn last(q: &QName) -> String {
-        q.name.trim_start_matches('\'').to_string()
+impl Checker {
+    /// The runtime representation or structural kind a kind annotation names (`(a :: TYPE 'IntRep)`,
+    /// `(a :: Type)`, `(p :: Constraint)`, `(p :: k -> Constraint)`).
+    /// `annotated_rep` of each instance head argument, except kinds annotated on a bare
+    /// variable (`(s :: Name)`): `InstInfo::var_kinds` holds those, with synonyms expanded.
+    fn head_arg_kinds(&self, args: &[&Type]) -> Vec<Option<String>> {
+        args.iter()
+            .map(|a| {
+                let rep = self.annotated_rep(a)?;
+                let bare_var = matches!(a, Type::Sig(v, _) if matches!(v.as_ref(), Type::Var(..)));
+                if bare_var && rep.starts_with("kind:") {
+                    None
+                } else {
+                    Some(rep)
+                }
+            })
+            .collect()
     }
-    let rep = match k.as_ref() {
-        Type::Con(q, _) if last(q) == "Type" || q.name == "*" => Some("BoxedRep Lifted".into()),
-        Type::Con(q, _) if last(q) == "UnliftedType" => Some("BoxedRep Unlifted".into()),
-        Type::App(f, r) if matches!(f.as_ref(), Type::Con(q, _) if last(q) == "TYPE") => match r.as_ref() {
-            Type::Con(q, _) => Some(match last(q).as_str() {
-                "LiftedRep" => "BoxedRep Lifted".to_string(),
-                "UnliftedRep" => "BoxedRep Unlifted".to_string(),
-                other => other.to_string(),
-            }),
-            Type::App(b, l) => match (b.as_ref(), l.as_ref()) {
-                (Type::Con(b, _), Type::Con(l, _)) if last(b) == "BoxedRep" => Some(format!("BoxedRep {}", last(l))),
+
+    fn annotated_rep(&self, t: &Type) -> Option<String> {
+        let Type::Sig(_, k) = t else { return None };
+        fn last(q: &QName) -> String {
+            q.name.trim_start_matches('\'').to_string()
+        }
+        let rep = match k.as_ref() {
+            Type::Con(q, _) if last(q) == "Type" || q.name == "*" => Some("BoxedRep Lifted".into()),
+            Type::Con(q, _) if last(q) == "UnliftedType" => Some("BoxedRep Unlifted".into()),
+            Type::App(f, r) if matches!(f.as_ref(), Type::Con(q, _) if last(q) == "TYPE") => match r.as_ref() {
+                Type::Con(q, _) => Some(match last(q).as_str() {
+                    "LiftedRep" => "BoxedRep Lifted".to_string(),
+                    "UnliftedRep" => "BoxedRep Unlifted".to_string(),
+                    other => other.to_string(),
+                }),
+                Type::App(b, l) => match (b.as_ref(), l.as_ref()) {
+                    (Type::Con(b, _), Type::Con(l, _)) if last(b) == "BoxedRep" => Some(format!("BoxedRep {}", last(l))),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
-        },
-        _ => None,
-    };
-    rep.or_else(|| super::families::annotated_kind_name(t).map(|kn| format!("kind:{kn}")))
+        };
+        rep.or_else(|| self.annotated_kind_name(t).map(|kn| format!("kind:{kn}")))
+    }
 }
 
 #[cfg(test)]

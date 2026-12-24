@@ -531,10 +531,25 @@ impl Checker {
     /// A lambda. With an expected type its parameters and body are checked against the parts of
     /// that type, so that a GADT pattern refines the known types rather than fixing new ones.
     fn lambda(&mut self, pats: &[Pat], body: &Expr, loc: Loc, expected: Option<&Ty>) -> TR<(Core, Ty)> {
-        self.with_application_scope(|tc| tc.lambda_body(pats, body, loc, expected))
+        let mut recorded_skols = Vec::new();
+        let res = self.with_application_scope(|tc| tc.lambda_body(pats, body, loc, expected, &mut recorded_skols));
+        for id in &recorded_skols {
+            self.skol_kind_tys.remove(id);
+            if res.is_err() {
+                self.skol_kinds.remove(id);
+            }
+        }
+        res
     }
 
-    fn lambda_body(&mut self, pats: &[Pat], body: &Expr, loc: Loc, expected: Option<&Ty>) -> TR<(Core, Ty)> {
+    fn lambda_body(
+        &mut self,
+        pats: &[Pat],
+        body: &Expr,
+        loc: Loc,
+        expected: Option<&Ty>,
+        recorded_skols: &mut Vec<u32>,
+    ) -> TR<(Core, Ty)> {
         self.loc = loc;
         let mark = self.alt_begin();
         let mut arg_tys: Vec<Ty> = Vec::with_capacity(pats.len());
@@ -551,7 +566,7 @@ impl Checker {
                 if let Some(t) = rest.take() {
                     let before = dict_names.len();
                     let mut names = Vec::new();
-                    let t = self.peel_polymorphic(t, &mut names, &mut given_dicts);
+                    let t = self.peel_polymorphic(t, &mut names, &mut given_dicts, recorded_skols);
                     dict_names.extend(names);
                     for _ in before..dict_names.len() {
                         binders.push(None);
@@ -588,7 +603,7 @@ impl Checker {
             if let Some(t) = rest.take() {
                 let before = dict_names.len();
                 let mut names = Vec::new();
-                let t = self.peel_polymorphic(t, &mut names, &mut given_dicts);
+                let t = self.peel_polymorphic(t, &mut names, &mut given_dicts, recorded_skols);
                 dict_names.extend(names);
                 for _ in before..dict_names.len() {
                     binders.push(None);
@@ -1553,92 +1568,98 @@ impl Checker {
     fn check_qual_arg_body(&mut self, a: &Expr, preds: &[Pred], body: &Ty) -> TR<Core> {
         let dparams: Vec<String> = preds.iter().map(|_| self.fresh_name("dq")).collect();
         let givens_len = self.givens.len();
-        for (p, d) in preds.iter().zip(&dparams) {
-            self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
-        }
-        let local_eq_givens: Vec<Pred> = self.givens[givens_len..]
-            .iter()
-            .filter(|g| super::solve::is_eq_class(&g.pred.class) && g.pred.args.len() == 2)
-            .map(|g| g.pred.clone())
-            .collect();
-        let deferred_mark = self.deferred_eqs.len();
-        let outer = std::mem::take(&mut self.wanted);
-        // Checked against the parameter type (a lambda takes its argument types from it).
-        // When the expected type is an unsolved meta under local equality givens (e.g.
-        // `trial r1 l \\ apSingleHas` or `flip (trial \\ apSingleHas) l`), check into a fresh
-        // meta and normalise it while the local givens are in scope, flattening any still-stuck
-        // meta-bearing family applications into scoped deferred equalities.
-        let body_is_meta = !local_eq_givens.is_empty() && matches!(self.metas.prune(body), Ty::Meta(_));
-        let result = if body_is_meta {
-            let inner_ty = self.meta();
-            self.check(a, &inner_ty).and_then(|ca| {
+        let saved_skol_binds = self.metas.skol_binds.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
+        let outer_deferred = std::mem::take(&mut self.deferred_eqs);
+        let outer_wanted = std::mem::take(&mut self.wanted);
+
+        let result = (|| -> TR<Core> {
+            for (p, d) in preds.iter().zip(&dparams) {
+                self.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
+            }
+            let local_eq_givens: Vec<Pred> = self.givens[givens_len..]
+                .iter()
+                .filter(|g| super::solve::is_eq_class(&g.pred.class) && g.pred.args.len() == 2)
+                .map(|g| g.pred.clone())
+                .collect();
+            // Checked against the parameter type (a lambda takes its argument types from it).
+            // When the expected type is an unsolved meta under local equality givens (e.g.
+            // `trial r1 l \\ apSingleHas` or `flip (trial \\ apSingleHas) l`), check into a fresh
+            // meta and normalise it while the local givens are in scope, flattening any still-stuck
+            // meta-bearing family applications into scoped deferred equalities.
+            let body_is_meta = !local_eq_givens.is_empty() && matches!(self.metas.prune(body), Ty::Meta(_));
+            let ca = if body_is_meta {
+                let inner_ty = self.meta();
+                let ca = self.check(a, &inner_ty)?;
                 let norm = self.normalize(&inner_ty);
                 let flattened = self.flatten_meta_families(&norm, &local_eq_givens, a.loc());
                 self.unify_at(&flattened, body)?;
-                Ok(ca)
-            })
-        } else {
-            self.check(a, body)
-        };
-        let inner = std::mem::replace(&mut self.wanted, outer);
-        let ca = match result {
-            Ok(ca) => ca,
-            Err(e) => {
-                self.givens.truncate(givens_len);
-                return Err(e);
+                ca
+            } else {
+                self.check(a, body)?
+            };
+            let inner = std::mem::take(&mut self.wanted);
+            // A dictionary whose type is not known yet (`tryChecked $ tryChecked $ act`, its exception
+            // types fixed by later uses of the result): the wanteds it may solve wait, as implications
+            // `preds => wanted` solved with the enclosing binding's (see `defer_under`).
+            let under: Vec<(Pred, Core)> = preds.iter().cloned().zip(dparams.iter().map(|d| Core::Var(d.clone()))).collect();
+            let (inner, deferred) = self.defer_under(inner, &under, false);
+            let (mut binds, residual) = self.solve(inner)?;
+            binds.extend(deferred);
+            // A wanted whose type is not known yet that one of these givens about a rigid variable
+            // might solve (`Read t0` under `Read (f a)`, `t0` fixed by a later use of the result:
+            // dependent-sum's `has'`) waits as the implication `preds => wanted`: once its type is
+            // known, the given solves it, not an instance outside (where `a` is not in scope).
+            for w in residual {
+                let local_given = w.pred.class != super::solve::QUANTIFIED_CLASS
+                    && self.pred_has_metas(&w.pred)
+                    && preds.iter().any(|g| {
+                        g.args.iter().any(|t| super::bind::mentions_skolem(&self.metas.zonk(t))) && self.pred_could_unify(g, &w.pred)
+                    });
+                if !local_given {
+                    self.wanted.push(w);
+                    continue;
+                }
+                let head = Ty::apps(Ty::con(&w.pred.class), w.pred.args.clone());
+                let ev = self.fresh_name("qd");
+                let pred = Pred { class: super::solve::QUANTIFIED_CLASS.into(), args: vec![Ty::Forall(Vec::new(), preds.to_vec(), std::rc::Rc::new(head))] };
+                self.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc, origin: w.origin });
+                let applied = dparams.iter().fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
+                binds.push((w.ev, applied));
             }
-        };
-        // A dictionary whose type is not known yet (`tryChecked $ tryChecked $ act`, its exception
-        // types fixed by later uses of the result): the wanteds it may solve wait, as implications
-        // `preds => wanted` solved with the enclosing binding's (see `defer_under`).
-        let under: Vec<(Pred, Core)> = preds.iter().cloned().zip(dparams.iter().map(|d| Core::Var(d.clone()))).collect();
-        let (inner, deferred) = self.defer_under(inner, &under, false);
-        let (mut binds, residual) = self.solve(inner)?;
-        binds.extend(deferred);
-        // A wanted whose type is not known yet that one of these givens about a rigid variable
-        // might solve (`Read t0` under `Read (f a)`, `t0` fixed by a later use of the result:
-        // dependent-sum's `has'`) waits as the implication `preds => wanted`: once its type is
-        // known, the given solves it, not an instance outside (where `a` is not in scope).
-        for w in residual {
-            let local_given = w.pred.class != super::solve::QUANTIFIED_CLASS
-                && self.pred_has_metas(&w.pred)
-                && preds.iter().any(|g| {
-                    g.args.iter().any(|t| super::bind::mentions_skolem(&self.metas.zonk(t))) && self.pred_could_unify(g, &w.pred)
-                });
-            if !local_given {
-                self.wanted.push(w);
-                continue;
-            }
-            let head = Ty::apps(Ty::con(&w.pred.class), w.pred.args.clone());
-            let ev = self.fresh_name("qd");
-            let pred = Pred { class: super::solve::QUANTIFIED_CLASS.into(), args: vec![Ty::Forall(Vec::new(), preds.to_vec(), std::rc::Rc::new(head))] };
-            self.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc, origin: w.origin });
-            let applied = dparams.iter().fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
-            binds.push((w.ev, applied));
-        }
-        if !local_eq_givens.is_empty() && self.deferred_eqs.len() > deferred_mark {
-            for eq in &mut self.deferred_eqs[deferred_mark..] {
-                if eq.givens.is_empty() {
-                    eq.givens = local_eq_givens.clone();
-                } else {
-                    for p in &local_eq_givens {
-                        if !eq.givens.contains(p) {
-                            eq.givens.push(p.clone());
+            if !local_eq_givens.is_empty() && !self.deferred_eqs.is_empty() {
+                for eq in &mut self.deferred_eqs {
+                    if eq.givens.is_empty() {
+                        eq.givens = local_eq_givens.clone();
+                    } else {
+                        for p in &local_eq_givens {
+                            if !eq.givens.contains(p) {
+                                eq.givens.push(p.clone());
+                            }
                         }
                     }
                 }
+                self.retry_deferred()?;
             }
-            let retry_res = self.retry_deferred();
-            self.givens.truncate(givens_len);
-            retry_res?;
-        } else {
-            self.givens.truncate(givens_len);
+            let mut core = wrap_let(binds, ca);
+            for d in dparams.into_iter().rev() {
+                core = Core::Lam(d, Box::new(core));
+            }
+            Ok(core)
+        })();
+
+        self.givens.truncate(givens_len);
+        self.metas.skol_binds = saved_skol_binds;
+        self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
+        let inner_wanted = std::mem::replace(&mut self.wanted, outer_wanted);
+        let inner_deferred = std::mem::replace(&mut self.deferred_eqs, outer_deferred);
+        if result.is_ok() {
+            self.wanted.extend(inner_wanted);
+            self.deferred_eqs.extend(inner_deferred);
         }
-        let mut core = wrap_let(binds, ca);
-        for d in dparams.into_iter().rev() {
-            core = Core::Lam(d, Box::new(core));
-        }
-        Ok(core)
+        result
     }
 
     /// Replaces stuck family applications that still contain unsolved metas (or are equated to

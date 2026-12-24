@@ -906,9 +906,9 @@ impl Checker {
             let (a, b) = (g.pred.args[0].clone(), g.pred.args[1].clone());
             if self.refine_given_eq(&a, &b) {
                 self.decompose_given_eq(&a, &b);
-            }
-            if self.family_app(&a).is_some() || self.family_app(&b).is_some() {
-                added_fam_eq = true;
+                if self.family_app(&a).is_some() || self.family_app(&b).is_some() {
+                    added_fam_eq = true;
+                }
             }
         }
         // The superclass equalities of a class given (transitively): one equating a rigid variable
@@ -2421,15 +2421,15 @@ impl Checker {
                         _ => return None,
                     };
                 }
-                fn name(k: &Kind) -> Option<String> {
+                fn name(tc: &Checker, k: &Kind) -> Option<String> {
                     match k {
                         Kind::Star => Some("Type".into()),
-                        Kind::Con(c) => Some(c.clone()),
-                        Kind::Arr(_, b) => Some(format!("->:{}", name(b).unwrap_or_else(|| "_".into()))),
+                        Kind::Con(c) => tc.generative_kind_con(c),
+                        Kind::Arr(_, b) => Some(format!("->:{}", name(tc, b).unwrap_or_else(|| "_".into()))),
                         _ => None,
                     }
                 }
-                name(&k)
+                name(self, &k)
             }
             _ => None,
         }
