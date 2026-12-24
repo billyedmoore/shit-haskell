@@ -9,6 +9,7 @@ pub const LIST: &str = "Builtin.[]";
 pub const FUN: &str = "GHC.Prim.FUN";
 pub const MULT_ONE: &str = "GHC.Types.'One";
 pub const MULT_MANY: &str = "GHC.Types.'Many";
+pub const KIND_SIG: &str = "Builtin.::";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Ty {
@@ -142,6 +143,33 @@ impl Ty {
             }
         }
         None
+    }
+
+    /// A kind-annotated type `(t :: k)`, used to preserve applied data-kind annotations
+    /// (e.g. `Method_CustomMethod s :: Method f t`) across type family reduction.
+    pub fn kind_sig(ty: Ty, kind: Ty) -> Ty {
+        Ty::app(Ty::app(Ty::con(KIND_SIG), ty), kind)
+    }
+
+    /// Splits a kind-annotated type `(t :: k)`.
+    pub fn as_kind_sig(&self) -> Option<(&Ty, &Ty)> {
+        if let Ty::App(f, k) = self {
+            if let Ty::App(tag, t) = f.as_ref() {
+                if **tag == Ty::con(KIND_SIG) {
+                    return Some((t, k));
+                }
+            }
+        }
+        None
+    }
+
+    /// Strips any outer `(t :: k)` kind-annotation wrappers.
+    pub fn strip_kind_sig(&self) -> &Ty {
+        let mut cur = self;
+        while let Some((inner, _)) = cur.as_kind_sig() {
+            cur = inner;
+        }
+        cur
     }
 
     /// Head and arguments of a type application chain.
@@ -494,8 +522,20 @@ impl Metas {
         let a = self.prune(a);
         let b = self.prune(b);
         match (&a, &b) {
-            (Ty::Meta(i), Ty::Meta(j)) if i == j => Ok(()),
-            (Ty::Meta(i), t) | (t, Ty::Meta(i)) => self.bind(*i, t),
+            (Ty::Meta(i), Ty::Meta(j)) if i == j => return Ok(()),
+            (Ty::Meta(i), t) | (t, Ty::Meta(i)) => return self.bind(*i, t),
+            _ => {}
+        }
+        match (a.as_kind_sig(), b.as_kind_sig()) {
+            (Some((x, k1)), Some((y, k2))) => {
+                self.unify(x, y)?;
+                return self.unify(k1, k2);
+            }
+            (Some((x, _)), None) => return self.unify(x, &b),
+            (None, Some((y, _))) => return self.unify(&a, y),
+            (None, None) => {}
+        }
+        match (&a, &b) {
             (Ty::Con(x), Ty::Con(y)) if x == y => Ok(()),
             (Ty::Skol(x, _), Ty::Skol(y, _)) if x == y => Ok(()),
             (Ty::App(f1, a1), Ty::App(f2, a2)) => {
@@ -538,6 +578,15 @@ impl Metas {
     pub fn unify_refine_collecting(&mut self, a: &Ty, b: &Ty, fam_eqs: &mut Vec<(Ty, Ty)>) -> Result<(), UnifyError> {
         let a = self.prune(a);
         let b = self.prune(b);
+        match (a.as_kind_sig(), b.as_kind_sig()) {
+            (Some((x, k1)), Some((y, k2))) => {
+                self.unify_refine_collecting(x, y, fam_eqs)?;
+                return self.unify_refine_collecting(k1, k2, fam_eqs);
+            }
+            (Some((x, _)), None) => return self.unify_refine_collecting(x, &b, fam_eqs),
+            (None, Some((y, _))) => return self.unify_refine_collecting(&a, y, fam_eqs),
+            (None, None) => {}
+        }
         // An unknown equal to a family application is that application (a pattern variable's
         // type `IdGhcP p` in a field `XRec (GhcPass p) (IdP (GhcPass p))`).
         if let (Ty::Meta(_), _) | (_, Ty::Meta(_)) = (&a, &b) {
@@ -561,7 +610,7 @@ impl Metas {
             return Ok(());
         }
         match (&a, &b) {
-            (Ty::Skol(x, _), Ty::Skol(y, _)) if x == y => Ok(()),
+            (Ty::Skol(x, _), Ty::Skol(y, _)) if x == y => return Ok(()),
             (Ty::Skol(x, _), Ty::Skol(y, _)) => {
                 // Refine the newer (inner/existential) skolem to the older (outer) one so
                 // an existential skolem from a pattern branch cannot escape to an outer type.
@@ -569,16 +618,19 @@ impl Metas {
                 if !self.skol_in(from, &to) {
                     self.skol_binds.insert(from, to);
                 }
-                Ok(())
+                return Ok(());
             }
             // An unknown type is determined by the other side, not refined around.
-            (Ty::Meta(_), _) | (_, Ty::Meta(_)) => self.unify(&a, &b),
+            (Ty::Meta(_), _) | (_, Ty::Meta(_)) => return self.unify(&a, &b),
             (Ty::Skol(x, _), t) | (t, Ty::Skol(x, _)) => {
                 if !self.skol_in(*x, t) {
                     self.skol_binds.insert(*x, t.clone());
                 }
-                Ok(())
+                return Ok(());
             }
+            _ => {}
+        }
+        match (&a, &b) {
             (Ty::App(f1, a1), Ty::App(f2, a2)) => {
                 self.unify_refine_collecting(f1, f2, fam_eqs)?;
                 self.unify_refine_collecting(a1, a2, fam_eqs)
@@ -916,6 +968,9 @@ impl TyNamer {
 
     fn show_ty_prec(&self, m: &Metas, t: &Ty, prec: u8, qualified: bool) -> String {
         let t = m.prune(t);
+        if let Some((inner, _)) = t.as_kind_sig() {
+            return self.show_ty_prec(m, inner, prec, qualified);
+        }
         match &t {
             Ty::Forall(ids, preds, body) => {
                 let mut s = String::new();
@@ -948,23 +1003,39 @@ impl TyNamer {
             let s = format!("{} {} {}", self.show_ty_prec(m, a, 1, qualified), arrow, self.show_ty_prec(m, b, 0, qualified));
             return if prec > 0 { format!("({s})") } else { s };
         }
-        let (head, args) = t.split_apps();
-        match head {
+        let mut app_args: Vec<Ty> = Vec::new();
+        let mut head = t;
+        loop {
+            head = m.prune(&head);
+            if let Some((inner, _)) = head.as_kind_sig() {
+                head = inner.clone();
+                continue;
+            }
+            if let Ty::App(f, a) = head {
+                app_args.push((*a).clone());
+                head = (*f).clone();
+            } else {
+                break;
+            }
+        }
+        app_args.reverse();
+        let args: Vec<&Ty> = app_args.iter().collect();
+        match &head {
             Ty::Con(c) if c == LIST && args.len() == 1 => format!("[{}]", self.show_ty_prec(m, args[0], 0, qualified)),
             Ty::Con(c) if tuple_arity(c) == Some(args.len()) && args.len() >= 2 => {
                 let parts: Vec<String> = args.iter().map(|a| self.show_ty_prec(m, a, 0, qualified)).collect();
                 format!("({})", parts.join(", "))
             }
             _ => {
-                let mut s = match head {
+                let mut s = match &head {
                     Ty::Con(c) if qualified && !c.starts_with("Builtin.") => c.clone(),
                     Ty::Con(c) => unqualify(c).to_string(),
                     Ty::Meta(i) => self.metas.get(i).cloned().unwrap_or_else(|| format!("t{i}")),
                     Ty::Skol(id, name) => self.skols.get(id).cloned().unwrap_or_else(|| name.clone()),
                     Ty::Gen(i) => self.gens.get(*i as usize).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| gen_name(*i)),
                     Ty::Bound(i) => self.bounds.get(i).cloned().unwrap_or_else(|| gen_name(*i)),
-                    Ty::Forall(..) | Ty::Qual(..) => self.show_ty_prec(m, head, 2, qualified),
-                    Ty::App(..) => unreachable!("split_apps returns a non-application head"),
+                    Ty::Forall(..) | Ty::Qual(..) => self.show_ty_prec(m, &head, 2, qualified),
+                    Ty::App(..) => unreachable!("loop peels all applications"),
                 };
                 for a in &args {
                     s.push(' ');

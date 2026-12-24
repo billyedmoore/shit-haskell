@@ -701,6 +701,7 @@ pub struct Deriving {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DataDecl {
     pub newtype: bool,
+    pub type_data: bool,
     pub context: Vec<Type>,
     pub name: String,
     pub tyvars: Vec<TyVarBind>,

@@ -49,6 +49,9 @@ pub struct Driver {
     renamed: BTreeMap<String, (String, PathBuf)>,
     /// Per-package direct dependency import directories (`pkg_dir -> dep_dirs`).
     pkg_deps: HashMap<PathBuf, Vec<PathBuf>>,
+    /// Modules hidden by an installed package (`(pkg_dir, module_name)`): visible to the package's
+    /// own modules, but not to home modules or other packages.
+    pkg_hidden: std::collections::HashSet<(PathBuf, String)>,
     /// Serialised Template Haskell splice outputs recorded while compiling home modules, so
     /// `write_interface` can store them in `.hi` and downstream builds can replay them without
     /// re-running compile-time IO.
@@ -188,6 +191,9 @@ pub const MIXIN_FLAG: &str = "-hsc-mixin=";
 
 /// The flag recording a package's direct dependency import directory: `-hsc-pkgdep=PKG_DIR=DEP_DIR`.
 pub const PKGDEP_FLAG: &str = "-hsc-pkgdep=";
+
+/// The flag recording a package's hidden (`other-modules`) module: `-hsc-hidden=PKG_DIR=MODULE`.
+pub const HIDDEN_MOD_FLAG: &str = "-hsc-hidden=";
 
 /// The flag naming an interface module's source as its package's build was given it.
 pub const SOURCE_NAME_FLAG: &str = "-hsc-source-name=";
@@ -404,7 +410,9 @@ pub fn write_interface_with_splices_cached(
             || f.starts_with("-hsc-libdir=") || f.starts_with("-hsc-ldopt=")
             || f == "-F" || f.starts_with("-pgmF=") || f.starts_with("-optF=")
             || f.starts_with(REEXPORT_FLAG)
-            || f.starts_with(PKGDEP_FLAG) || f.starts_with(SPLICES_FLAG);
+            || f.starts_with(PKGDEP_FLAG)
+            || f.starts_with(HIDDEN_MOD_FLAG)
+            || f.starts_with(SPLICES_FLAG);
         if !cpp {
             out.push_str(&format!("flag: {f}\n"));
         }
@@ -467,10 +475,15 @@ impl Driver {
         let mut checker = Checker::new();
         let builtin_binds = std::mem::take(&mut checker.out);
         let mut pkg_deps: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        let mut pkg_hidden: std::collections::HashSet<(PathBuf, String)> = std::collections::HashSet::new();
         for f in &flags {
             if let Some(rest) = f.strip_prefix(PKGDEP_FLAG) {
                 if let Some((pdir, ddir)) = rest.split_once('=') {
                     pkg_deps.entry(PathBuf::from(pdir)).or_default().push(PathBuf::from(ddir));
+                }
+            } else if let Some(rest) = f.strip_prefix(HIDDEN_MOD_FLAG) {
+                if let Some((pdir, m)) = rest.split_once('=') {
+                    pkg_hidden.insert((PathBuf::from(pdir), m.to_string()));
                 }
             }
         }
@@ -494,6 +507,7 @@ impl Driver {
             objects: Vec::new(),
             renamed: BTreeMap::new(),
             pkg_deps,
+            pkg_hidden,
             keys: HashMap::new(),
             boot_deps: HashMap::new(),
             recorded_splices: HashMap::new(),
@@ -601,7 +615,17 @@ impl Driver {
                 return Some(found);
             }
         }
-        self.pkg_dirs.iter().find_map(|d| self.find_in_package_dir(d, &stem))
+        self.pkg_dirs.iter().find_map(|d| {
+            if self.is_hidden_in_pkg(d, module) {
+                return None;
+            }
+            self.find_in_package_dir(d, &stem)
+        })
+    }
+
+    /// Whether `module` is listed in `hidden-modules` of the package at `dir`.
+    fn is_hidden_in_pkg(&self, dir: &Path, module: &str) -> bool {
+        !self.pkg_hidden.is_empty() && self.pkg_hidden.contains(&(dir.to_path_buf(), module.to_string()))
     }
 
     /// The import directory of ghc-internal, if it is among the packages.
@@ -644,6 +668,16 @@ impl Driver {
         }
     }
 
+    fn register_renamed(&mut self, key: String, real: String, dir: PathBuf) {
+        if key != real {
+            let entry = self.checker.renamed_modules.entry(real.clone()).or_default();
+            if !entry.contains(&key) {
+                entry.push(key.clone());
+            }
+        }
+        self.renamed.insert(key, (real, dir));
+    }
+
     /// The internal name a program's module named like one of ghc-internal's is loaded under
     /// (registering it), or None when the name is not such a module.
     pub fn home_wired_key(&mut self, module: &str) -> Option<String> {
@@ -651,7 +685,7 @@ impl Driver {
         let wired = self.wired_dir().cloned().and_then(|d| self.find_in_package_dir(&d, &stem))?;
         let dir = self.search.iter().find(|d| self.find_home_in(d, &stem).is_some_and(|f| f.path != wired.path))?.clone();
         let key = format!("{module}_home");
-        self.renamed.insert(key.clone(), (module.to_string(), dir));
+        self.register_renamed(key.clone(), module.to_string(), dir);
         Some(key)
     }
 
@@ -746,7 +780,7 @@ impl Driver {
             } else {
                 let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                 let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
-                self.renamed.insert(key.clone(), (real.clone(), dir.clone()));
+                self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
             if imp.alias.is_none() {
@@ -791,7 +825,7 @@ impl Driver {
             } else {
                 let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                 let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
-                self.renamed.insert(key.clone(), (real.clone(), dir.clone()));
+                self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
             if imp.alias.is_none() {
@@ -808,7 +842,7 @@ impl Driver {
             if let Some((dir, found)) = self
                 .pkg_dirs
                 .iter()
-                .filter(|d| Self::dir_of_package(d, &pkg))
+                .filter(|d| Self::dir_of_package(d, &pkg) && !self.is_hidden_in_pkg(d, &imp.module))
                 .find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
             {
                 let plain = self.find_module(&imp.module).map(|f| f.path);
@@ -816,7 +850,7 @@ impl Driver {
                     continue;
                 }
                 let key = format!("{}_pkg_{}", imp.module, pkg.replace('-', "_"));
-                self.renamed.insert(key.clone(), (imp.module.clone(), dir));
+                self.register_renamed(key.clone(), imp.module.clone(), dir);
                 if imp.alias.is_none() {
                     imp.alias = Some(imp.module.clone());
                 }
@@ -837,7 +871,7 @@ impl Driver {
             } else {
                 let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
                 let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
-                self.renamed.insert(key.clone(), (real.clone(), dir.clone()));
+                self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
             if imp.alias.is_none() {
@@ -873,11 +907,18 @@ impl Driver {
             let (from_dir, own) = match self.find_in_package_dir(&dir, &stem) {
                 Some(own) => (dir.clone(), own),
                 None => match self.pkg_deps.get(&dir).and_then(|deps| {
-                    deps.iter().find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
+                    deps.iter()
+                        .filter(|d| !self.is_hidden_in_pkg(d, &imp.module))
+                        .find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
                 }) {
                     Some(hit) => hit,
                     None if found.as_ref().is_some_and(|f| f.home) => {
-                        match self.pkg_dirs.iter().find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f))) {
+                        match self
+                            .pkg_dirs
+                            .iter()
+                            .filter(|d| !self.is_hidden_in_pkg(d, &imp.module))
+                            .find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
+                        {
                             Some(hit) => hit,
                             None => continue,
                         }
@@ -885,12 +926,29 @@ impl Driver {
                     None => continue,
                 },
             };
-            if found.map(|f| f.path) == Some(own.path) {
+            if found.as_ref().map(|f| &f.path) == Some(&own.path) {
+                continue;
+            }
+            // A hidden module whose name is not claimed by any home module or other package
+            // keeps its real name (recorded in `self.renamed` so `find_module` locates it in
+            // `from_dir`) so cached interfaces and recorded TH splices agree on the module name,
+            // while hidden modules that collide with exposed/other modules (e.g. ekg-core's
+            // hidden `Data.Array` vs `array`'s exposed `Data.Array`) still get `_pkg_` names.
+            if found.is_none()
+                && self.is_hidden_in_pkg(&from_dir, &imp.module)
+                && !self.pkg_dirs.iter().any(|d| {
+                    d != &from_dir
+                        && ["hi", "hs", "hsc"]
+                            .iter()
+                            .any(|ext| d.join(format!("{stem}.{ext}")).is_file())
+                })
+            {
+                self.register_renamed(imp.module.clone(), imp.module.clone(), from_dir);
                 continue;
             }
             let dtag: String = from_dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             let key = format!("{}_pkg_{}", imp.module, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
-            self.renamed.insert(key.clone(), (imp.module.clone(), from_dir.clone()));
+            self.register_renamed(key.clone(), imp.module.clone(), from_dir.clone());
             if imp.alias.is_none() {
                 imp.alias = Some(imp.module.clone());
             }
@@ -907,7 +965,11 @@ impl Driver {
                 return Some(p);
             }
         }
-        self.search.iter().chain(self.pkg_dirs.iter()).map(|d| d.join(&rel)).find(|p| p.is_file())
+        self.search
+            .iter()
+            .chain(self.pkg_dirs.iter().filter(|d| !self.is_hidden_in_pkg(d, module)))
+            .map(|d| d.join(&rel))
+            .find(|p| p.is_file())
     }
 
     /// Loads the `.hs-boot` file of a module imported through `{-# SOURCE #-}`: its signatures
@@ -1126,27 +1188,7 @@ impl Driver {
                 self.real_name(module), parsed.name
             )));
         }
-        if let Some((real, _)) = self.renamed.get(module) {
-            // Loaded under an internal name: `module M` of its own name in its export list (base's
-            // `module GHC.Internal.TH.Syntax`) is still the module itself.
-            let real = real.clone();
-            // An import aliased to the module's own name (`import Opt.Types as Opt`) also feeds
-            // `module Opt`; keep that half of the export under the real name.
-            let aliased = parsed.imports.iter().any(|i| i.alias.as_deref() == Some(real.as_str()));
-            if let Some(items) = &mut parsed.exports {
-                let mut extra = Vec::new();
-                for item in items.iter_mut() {
-                    if let crate::syntax::ast::IEItem::Module(m) = item {
-                        if *m == real {
-                            if aliased {
-                                extra.push(crate::syntax::ast::IEItem::Module(real.clone()));
-                            }
-                            *m = module.to_string();
-                        }
-                    }
-                }
-                items.extend(extra);
-            }
+        if self.renamed.contains_key(module) {
             parsed.name = module.to_string();
         }
         self.apply_mixins(&mut parsed, &mut exts, &flags)?;
@@ -1187,6 +1229,15 @@ impl Driver {
                 && !deps.iter().any(|d| d == "GHC.Internal.Records")
             {
                 deps.push("GHC.Internal.Records".into());
+            }
+        }
+        if exts.is_on("OverloadedLabels") && !is_core_lib {
+            if module != "GHC.Internal.OverloadedLabels"
+                && !self.loading.iter().any(|m| m == "GHC.Internal.OverloadedLabels")
+                && self.find_module("GHC.Internal.OverloadedLabels").is_some()
+                && !deps.iter().any(|d| d == "GHC.Internal.OverloadedLabels")
+            {
+                deps.push("GHC.Internal.OverloadedLabels".into());
             }
         }
         if (exts.is_on("TemplateHaskellQuotes") || exts.is_on("TemplateHaskell")) && !is_core_lib {
@@ -1617,7 +1668,52 @@ impl Driver {
         if !exts.is_on("TemplateHaskell") {
             return Ok(0);
         }
+        fn has_duplicate_decl_names(decls: &[Decl]) -> bool {
+            fn walk<'a>(
+                ds: &'a [Decl],
+                types: &mut std::collections::HashSet<&'a str>,
+                sigs: &mut std::collections::HashSet<&'a str>,
+            ) -> bool {
+                for d in ds {
+                    match d {
+                        Decl::Class(cd) => {
+                            if !types.insert(cd.name.as_str()) {
+                                return true;
+                            }
+                        }
+                        Decl::Data(dd) => {
+                            if !types.insert(dd.name.as_str()) {
+                                return true;
+                            }
+                        }
+                        Decl::TypeSyn { name, .. } | Decl::TypeFamily { name, .. } => {
+                            if !types.insert(name.as_str()) {
+                                return true;
+                            }
+                        }
+                        Decl::Sig { names, .. } => {
+                            for n in names {
+                                if !sigs.insert(n.as_str()) {
+                                    return true;
+                                }
+                            }
+                        }
+                        Decl::Many(inner) => {
+                            if walk(inner, types, sigs) {
+                                return true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            }
+            let mut types = std::collections::HashSet::new();
+            let mut sigs = std::collections::HashSet::new();
+            walk(decls, &mut types, &mut sigs)
+        }
         let mut groups_end = 0;
+        let mut skip_batch: usize = 0;
         while let Some(i) = m.decls.iter().position(|d| matches!(d, Decl::Splice(..))) {
             // The declarations before the splice(s) may have expression splices of their own
             // (which may also call `addTopDecls`, shifting the splice index).
@@ -1654,7 +1750,9 @@ impl Driver {
             // calls) can run in a single splice module and runtime when none quotes a class
             // (which could observe instances generated by an earlier splice in the run). If the
             // batch fails to compile or run (e.g. a later splice refers to a type generated by an
-            // earlier one), fall back to running just the first splice.
+            // earlier one) or emits duplicate declarations (e.g. consecutive `makeFields` calls
+            // whose `lookupTypeName` could not see classes generated by earlier splices in the
+            // batch), fall back to running the run one splice at a time.
             let mut j = i;
             let mut batch = Vec::new();
             while let Some(Decl::Splice(body, loc)) = m.decls.get(j) {
@@ -1666,23 +1764,27 @@ impl Driver {
                 });
                 j += 1;
             }
-            if batch.len() > 1 {
+            if batch.len() > 1 && skip_batch == 0 {
                 let bodies: Vec<&crate::syntax::ast::Expr> = batch.iter().map(|s| &s.body).collect();
                 if self.quoted_classes(&bodies, &[], "", &[]).is_empty() {
                     if let Ok((generated, recs)) = self.run_decl_splice_batch(m, &before.decls, &batch, exts, path) {
-                        if let Some(list) = recorded {
-                            if let Some(lines) = recs {
-                                list.extend(lines.into_iter().map(|s| ('D', s)));
-                            } else {
-                                *recorded = None;
+                        if !has_duplicate_decl_names(&generated) {
+                            if let Some(list) = recorded {
+                                if let Some(lines) = recs {
+                                    list.extend(lines.into_iter().map(|s| ('D', s)));
+                                } else {
+                                    *recorded = None;
+                                }
                             }
+                            groups_end = i + generated.len();
+                            m.decls.splice(i..j, generated);
+                            continue;
                         }
-                        groups_end = i + generated.len();
-                        m.decls.splice(i..j, generated);
-                        continue;
+                        skip_batch = batch.len();
                     }
                 }
             }
+            skip_batch = skip_batch.saturating_sub(1);
             let (generated, recs) = self.run_decl_splice_batch(m, &before.decls, &batch[..1], exts, path)?;
             if let Some(list) = recorded {
                 if let Some(lines) = recs {
@@ -1710,14 +1812,14 @@ impl Driver {
         let locs: Vec<crate::syntax::ast::Loc> = splices.iter().map(|s| s.loc).collect();
         let first = locs[0];
         let bodies: Vec<&crate::syntax::ast::Expr> = splices.iter().map(|s| &s.body).collect();
-        let (imported, reached) = self.quoted_types_closure(&bodies, &m.name, before);
+        self.materialize_binds()?;
+        let (imported, reached) = self.quoted_types_closure(&bodies, &m.imports, &m.name, before);
         let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, before);
         classes.extend(reached);
         let table = crate::th::reify_table(before, &m.name, &imported, classes, first);
         let lookup_data = crate::rename::splice_scope(m, before, exts, &self.ifaces);
         let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(before, &m.name, &imported), &lookup_data, first);
         let smod = crate::th::decl_splices_module(m, before.to_vec(), splices, table, setup, &path.display().to_string());
-        self.materialize_binds()?;
         let mark = self.binds.len();
         let user_module = self.checker.user_module;
         let saved_env = self.checker.env.clone();
@@ -1788,6 +1890,12 @@ impl Driver {
         let t = std::time::Instant::now();
         let mut binds = self.binds.clone();
         binds.push(crate::core::TopBind { name: "hsc$main".into(), body: crate::th::native_splice_main(module, count, pre_io) });
+        // Match `compile_with`: inline primop wrappers and eliminate alias thunks so pointer
+        // identity (`reallyUnsafePtrEquality#` / `sameMutVar#` / `casArray#`) is preserved in
+        // natively executed TH splices (e.g. `effectful-core`'s `requireInScopeSetup`).
+        crate::core::opt::inline_prim_wrappers(&mut binds);
+        crate::core::opt::base_sized_prims(&mut binds);
+        crate::core::opt::eliminate_alias_thunks(&mut binds);
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // In hsc's cache directory (a compilation killed while it runs leaves nothing in the
@@ -1865,9 +1973,350 @@ impl Driver {
     /// of other modules, and the `reify` entries of the synonyms and primitive types reached.
     /// Names are followed with their modules where known (a field of another module's type is
     /// renamed; `IntMap.Key` is not `IntSet.Key`).
+    /// Scans materialized Core bindings referenced by splice bodies (e.g. `structNames :: [TH.Name]`)
+    /// for embedded `mkNameG_tc` / `mkNameG_d` / `NameG` type or data-constructor quotes and seeds
+    /// them into the `reify` closure work list.
+    fn seed_th_names_from_binds(
+        &self,
+        bodies: &[&crate::syntax::ast::Expr],
+        imports: &[crate::syntax::ast::Import],
+        cons: &HashMap<&str, Vec<(&String, &str)>>,
+        work: &mut Vec<(Option<String>, String)>,
+    ) {
+        use crate::core::{Alt, Core, Lit};
+        use crate::syntax::ast::{Body, Expr, OpItem, QName, Stmt};
+
+        fn collect_vars(e: &Expr, out: &mut Vec<QName>) {
+            match e {
+                Expr::Var(q, _) => out.push(q.clone()),
+                Expr::App(f, a) | Expr::ViewPat(f, a, _) => {
+                    collect_vars(f, out);
+                    collect_vars(a, out);
+                }
+                Expr::OpChain(items, _) => {
+                    for it in items {
+                        match it {
+                            OpItem::Operand(x) => collect_vars(x, out),
+                            OpItem::Op(q, _) => out.push(q.clone()),
+                            OpItem::Neg(_) => {}
+                        }
+                    }
+                }
+                Expr::TyApp(x, _, _)
+                | Expr::Sig(x, _, _)
+                | Expr::AsPat(_, x, _)
+                | Expr::LazyPat(x, _)
+                | Expr::BangPat(x, _) => collect_vars(x, out),
+                Expr::Lam(_, b, _) => collect_vars(b, out),
+                Expr::Let(_, b, _) => collect_vars(b, out),
+                Expr::If(c, t, f, _) => {
+                    collect_vars(c, out);
+                    collect_vars(t, out);
+                    collect_vars(f, out);
+                }
+                Expr::MultiIf(gs, _) => {
+                    for (ss, x) in gs {
+                        collect_stmts(ss, out);
+                        collect_vars(x, out);
+                    }
+                }
+                Expr::Case(s, alts, _) => {
+                    collect_vars(s, out);
+                    for a in alts {
+                        match &a.rhs.body {
+                            Body::Plain(x) => collect_vars(x, out),
+                            Body::Guarded(gs) => {
+                                for (ss, x) in gs {
+                                    collect_stmts(ss, out);
+                                    collect_vars(x, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                Expr::LamCase(alts, _) => {
+                    for a in alts {
+                        match &a.rhs.body {
+                            Body::Plain(x) => collect_vars(x, out),
+                            Body::Guarded(gs) => {
+                                for (ss, x) in gs {
+                                    collect_stmts(ss, out);
+                                    collect_vars(x, out);
+                                }
+                            }
+                        }
+                    }
+                }
+                Expr::Do(ss, _) => collect_stmts(ss, out),
+                Expr::List(xs, _) => xs.iter().for_each(|x| collect_vars(x, out)),
+                Expr::Tuple(xs, _) => xs.iter().flatten().for_each(|x| collect_vars(x, out)),
+                Expr::ArithSeq { from, then, to, .. } => {
+                    collect_vars(from, out);
+                    if let Some(x) = then { collect_vars(x, out); }
+                    if let Some(x) = to { collect_vars(x, out); }
+                }
+                Expr::ListComp(b, branches, _) => {
+                    collect_vars(b, out);
+                    branches.iter().for_each(|ss| collect_stmts(ss, out));
+                }
+                Expr::LeftSection(x, op, _) | Expr::RightSection(op, x, _) => {
+                    out.push(op.clone());
+                    collect_vars(x, out);
+                }
+                Expr::RecCon { fields, .. } => {
+                    for (_, v) in fields {
+                        if let Some(x) = v { collect_vars(x, out); }
+                    }
+                }
+                Expr::RecUpd(r, fields, _) => {
+                    collect_vars(r, out);
+                    for (_, v) in fields {
+                        if let Some(x) = v { collect_vars(x, out); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn collect_stmts(ss: &[Stmt], out: &mut Vec<QName>) {
+            for s in ss {
+                match s {
+                    Stmt::Bind { expr, .. } | Stmt::Expr { expr, .. } => collect_vars(expr, out),
+                    Stmt::Let { .. } => {}
+                }
+            }
+        }
+
+        let mut refs = Vec::new();
+        for b in bodies {
+            collect_vars(b, &mut refs);
+        }
+        if refs.is_empty() || self.binds.is_empty() {
+            return;
+        }
+        let bind_map: HashMap<&str, &Core> = self.binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let mut queue: Vec<String> = Vec::new();
+        for q in &refs {
+            for imp in imports {
+                let alias = imp.alias.as_deref().unwrap_or(imp.module.as_str());
+                let matches_qual = match &q.qual {
+                    Some(qual) => qual == alias,
+                    None => !imp.qualified,
+                };
+                if !matches_qual {
+                    continue;
+                }
+                let Some(iface) = self.ifaces.get(&imp.module) else { continue };
+                for e in &iface.exports {
+                    if e.kind.is_value() && e.occ() == q.name {
+                        let key = format!("{}.{}", e.global.module, e.global.name);
+                        if bind_map.contains_key(key.as_str()) {
+                            queue.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        if queue.is_empty() {
+            return;
+        }
+
+        fn split_core_apps<'a>(mut c: &'a Core) -> (&'a Core, Vec<&'a Core>) {
+            let mut args = Vec::new();
+            while let Core::App(f, a) = c {
+                args.push(a.as_ref());
+                c = f.as_ref();
+            }
+            args.reverse();
+            (c, args)
+        }
+        fn core_str<'a>(
+            c: &'a Core,
+            locals: &HashMap<&'a str, &'a Core>,
+            binds: &HashMap<&'a str, &'a Core>,
+            depth: usize,
+        ) -> Option<String> {
+            if depth > 8 {
+                return None;
+            }
+            match c {
+                Core::Lit(Lit::Str(s) | Lit::Addr(s)) => Some(s.clone()),
+                Core::App(..) => {
+                    let (head, args) = split_core_apps(c);
+                    match (head, args.as_slice()) {
+                        (Core::Var(v), [a])
+                            if v.ends_with(".unpackCString#")
+                                || v.ends_with(".unpackCStringUtf8#")
+                                || v.ends_with(".fromString")
+                                || v.ends_with(".mkOccName")
+                                || v.ends_with(".mkModName")
+                                || v.ends_with(".mkPkgName") =>
+                        {
+                            core_str(a, locals, binds, depth + 1)
+                        }
+                        (Core::Var(v), [_, a]) if v.ends_with(".fromString") => {
+                            core_str(a, locals, binds, depth + 1)
+                        }
+                        _ => None,
+                    }
+                }
+                Core::Con(con, args)
+                    if args.len() == 1
+                        && (con.ends_with(".OccName")
+                            || con.ends_with(".ModName")
+                            || con.ends_with(".PkgName")) =>
+                {
+                    core_str(&args[0], locals, binds, depth + 1)
+                }
+                Core::Var(v) => {
+                    if let Some(rhs) = locals.get(v.as_str()).or_else(|| binds.get(v.as_str())) {
+                        core_str(rhs, locals, binds, depth + 1)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        fn ns_kind(c: &Core) -> Option<bool> {
+            match c {
+                Core::Con(n, _) | Core::Var(n) if n.ends_with(".TcClsName") => Some(true),
+                Core::Con(n, _) | Core::Var(n) if n.ends_with(".DataName") => Some(false),
+                _ => None,
+            }
+        }
+        fn is_stdlib_bind(name: &str) -> bool {
+            name.starts_with("GHC.")
+                || name.starts_with("Prelude.")
+                || name.starts_with("Data.List.")
+                || name.starts_with("Data.Maybe.")
+                || name.starts_with("Control.Monad.")
+                || name.starts_with("Builtin.")
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn scan_core<'a>(
+            c: &'a Core,
+            locals: &mut HashMap<&'a str, &'a Core>,
+            binds: &HashMap<&'a str, &'a Core>,
+            queue: &mut Vec<String>,
+            found: &mut Vec<(bool, String, String)>,
+        ) {
+            match c {
+                Core::App(..) => {
+                    let (head, args) = split_core_apps(c);
+                    if let Core::Var(f) = head {
+                        if args.len() == 3 && (f.ends_with(".mkNameG_tc") || f.ends_with(".mkNameG_d")) {
+                            if let (Some(m), Some(o)) = (
+                                core_str(args[1], locals, binds, 0),
+                                core_str(args[2], locals, binds, 0),
+                            ) {
+                                found.push((f.ends_with(".mkNameG_tc"), m, o));
+                                return;
+                            }
+                        } else if args.len() == 4 && f.ends_with(".mkNameG") {
+                            if let (Some(is_tc), Some(m), Some(o)) = (
+                                ns_kind(args[0]),
+                                core_str(args[2], locals, binds, 0),
+                                core_str(args[3], locals, binds, 0),
+                            ) {
+                                found.push((is_tc, m, o));
+                                return;
+                            }
+                        }
+                    }
+                    scan_core(head, locals, binds, queue, found);
+                    for a in args {
+                        scan_core(a, locals, binds, queue, found);
+                    }
+                }
+                Core::Con(con, args) => {
+                    if con.ends_with(".Name") && args.len() == 2 {
+                        let nameg = match &args[1] {
+                            Core::Var(v) => locals.get(v.as_str()).or_else(|| binds.get(v.as_str())).copied().unwrap_or(&args[1]),
+                            other => other,
+                        };
+                        if let Core::Con(ng, ng_args) = nameg {
+                            if ng.ends_with(".NameG") && ng_args.len() == 3 {
+                                if let (Some(is_tc), Some(m), Some(o)) = (
+                                    ns_kind(&ng_args[0]),
+                                    core_str(&ng_args[2], locals, binds, 0),
+                                    core_str(&args[0], locals, binds, 0),
+                                ) {
+                                    found.push((is_tc, m, o));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    for a in args {
+                        scan_core(a, locals, binds, queue, found);
+                    }
+                }
+                Core::Var(v) => {
+                    if !is_stdlib_bind(v) && binds.contains_key(v.as_str()) {
+                        queue.push(v.clone());
+                    }
+                }
+                Core::Lam(_, b) => scan_core(b, locals, binds, queue, found),
+                Core::Let(bs, b) => {
+                    let mut added = Vec::new();
+                    for (n, rhs) in bs {
+                        if !locals.contains_key(n.as_str()) {
+                            locals.insert(n.as_str(), rhs);
+                            added.push(n.as_str());
+                        }
+                    }
+                    for (_, rhs) in bs {
+                        scan_core(rhs, locals, binds, queue, found);
+                    }
+                    scan_core(b, locals, binds, queue, found);
+                    for n in added {
+                        locals.remove(n);
+                    }
+                }
+                Core::Case(s, _, alts) => {
+                    scan_core(s, locals, binds, queue, found);
+                    for a in alts {
+                        let body = match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
+                        };
+                        scan_core(body, locals, binds, queue, found);
+                    }
+                }
+                Core::Prim(_, args) => {
+                    for a in args {
+                        scan_core(a, locals, binds, queue, found);
+                    }
+                }
+                Core::Lit(_) | Core::Fail(_) => {}
+            }
+        }
+
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut found: Vec<(bool, String, String)> = Vec::new();
+        while let Some(name) = queue.pop() {
+            if visited.len() >= 4000 || !visited.insert(name.clone()) {
+                continue;
+            }
+            if let Some(body) = bind_map.get(name.as_str()) {
+                let mut locals = HashMap::new();
+                scan_core(body, &mut locals, &bind_map, &mut queue, &mut found);
+            }
+        }
+        for (is_tc, m, o) in found {
+            if is_tc {
+                work.push((Some(m), o));
+            } else if let Some(parents) = cons.get(o.as_str()) {
+                for (pm, tname) in parents {
+                    work.push((Some((*pm).clone()), (*tname).to_string()));
+                }
+            }
+        }
+    }
+
     fn quoted_types_closure(
         &self,
         bodies: &[&crate::syntax::ast::Expr],
+        imports: &[crate::syntax::ast::Import],
         current: &str,
         local_decls: &[Decl],
     ) -> (Vec<(String, crate::syntax::ast::DataDecl)>, Vec<crate::syntax::ast::Expr>) {
@@ -1964,11 +2413,26 @@ impl Driver {
         // import's alias). First in the work list, so taken last: splices quote many
         // constructors, and the quoted types come first within the closure's budget.
         let mut work: Vec<Want> = Vec::new();
+        // Local declarations before the splice may mention imported types that an imported TH
+        // macro looks up via `lookupTypeName` (e.g. lsp-types' `makeRegHelper`). Push them first
+        // so explicitly quoted types have priority within the closure budget.
+        fn seed_local(ds: &[Decl], cur: &str, work: &mut Vec<Want>) {
+            for d in ds {
+                match d {
+                    Decl::Data(dd) => work.push((Some(cur.to_string()), dd.name.clone())),
+                    Decl::TypeSyn { name, .. } => work.push((Some(cur.to_string()), name.clone())),
+                    Decl::Many(inner) => seed_local(inner, cur, work),
+                    _ => {}
+                }
+            }
+        }
+        seed_local(local_decls, &current_mod, &mut work);
         for q in crate::th::quoted_values(bodies) {
             for (m, tname) in cons.get(q.name.as_str()).into_iter().flatten() {
                 work.push((Some((*m).clone()), (*tname).to_string()));
             }
         }
+        self.seed_th_names_from_binds(bodies, imports, &cons, &mut work);
         work.extend(crate::th::quoted_types(bodies).into_iter().map(|q| (q.qual.map(|m| m.trim_start_matches("%G:").to_string()), q.name)));
         // The data families of other modules by occurrence, with their modules.
         let mut data_families: HashMap<String, Vec<(String, &crate::tc::env::FamilyInfo)>> = HashMap::new();
@@ -2019,6 +2483,19 @@ impl Driver {
                 continue;
             }
             let (module, n) = &want;
+            // A promoted data constructor (`'Method_...`) referenced in a GADT result or kind:
+            // pull in its owning data type so `reify` on the constructor succeeds.
+            if let Some(bare) = n.strip_prefix('\'') {
+                if let Some(parents) = cons.get(bare) {
+                    let in_named = module.as_deref().is_some_and(|w| parents.iter().any(|(m, _)| m.as_str() == w));
+                    for (m, tname) in parents {
+                        if !in_named || module.as_deref() == Some(m.as_str()) {
+                            work.push((Some((*m).clone()), (*tname).to_string()));
+                        }
+                    }
+                }
+                continue;
+            }
             // A data instance's representation type (`R:Nullary5_1`) stands for its family.
             if n.starts_with("R:") {
                 for (key, info) in self.checker.env.families.iter() {
@@ -2046,6 +2523,9 @@ impl Driver {
                                 ConFields::Positional(fs) => fs.iter().for_each(|f| names(&f.ty, &mut work)),
                                 ConFields::Record(groups) => groups.iter().for_each(|(_, f)| names(&f.ty, &mut work)),
                             }
+                            if let Some(res) = &c.gadt_result {
+                                names(res, &mut work);
+                            }
                         }
                         insts.push(((*dm).to_string(), q, *dd));
                     }
@@ -2066,11 +2546,20 @@ impl Driver {
             for (m, dd) in data.get(n.as_str()).into_iter().flatten().filter(|(m, _)| fits(m)) {
                 found = true;
                 let mut fields = Vec::new();
+                for tv in &dd.tyvars {
+                    if let Some(k) = &tv.kind {
+                        names(k, &mut fields);
+                    }
+                }
                 for c in &dd.cons {
                     match &c.fields {
                         ConFields::Positional(fs) => fs.iter().for_each(|f| names(&f.ty, &mut fields)),
                         ConFields::Record(groups) => groups.iter().for_each(|(_, f)| names(&f.ty, &mut fields)),
                     }
+                    if let Some(res) = &c.gadt_result {
+                        names(res, &mut fields);
+                    }
+                    c.context.iter().for_each(|p| names(p, &mut fields));
                 }
                 work.extend(fields);
                 if *m != current && !out.iter().any(|(om, d)| om == *m && d.name == dd.name) {
@@ -2265,7 +2754,8 @@ impl Driver {
         let name = if own { m.name.clone() } else { format!("HscSplice{n}") };
         let kinds: Vec<crate::th::SpliceKind> = splices.iter().map(|s| s.kind).collect();
         let bodies: Vec<&crate::syntax::ast::Expr> = splices.iter().map(|s| &s.body).collect();
-        let (imported, reached) = self.quoted_types_closure(&bodies, &m.name, &earlier);
+        self.materialize_binds()?;
+        let (imported, reached) = self.quoted_types_closure(&bodies, &m.imports, &m.name, &earlier);
         let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, &earlier);
         classes.extend(reached);
         let table = crate::th::reify_table(&earlier, &m.name, &imported, classes, first);
@@ -2278,7 +2768,6 @@ impl Driver {
             self.expand_expr_splices(&mut smod, exts, path, 0, None, None)?;
         }
         let user_module = self.checker.user_module;
-        self.materialize_binds()?;
         let mark = self.binds.len();
         let saved_env = self.checker.env.clone();
         let saved_kinds = self.checker.kinds.clone();
@@ -2379,6 +2868,7 @@ impl Driver {
         self.checker.scoped_type_variables = exts.is_on("ScopedTypeVariables");
         self.checker.named_wildcards = exts.is_on("NamedWildCards");
         self.checker.impredicative_types = exts.is_on("ImpredicativeTypes");
+        self.checker.deep_subsumption = exts.is_on("DeepSubsumption");
         self.checker.applicative_do = exts.is_on("ApplicativeDo");
         self.checker.newtype_deriving = exts.is_on("GeneralizedNewtypeDeriving");
         self.checker.derive_anyclass = exts.is_on("DeriveAnyClass");
@@ -2403,6 +2893,7 @@ impl Driver {
         };
         let t = std::time::Instant::now();
         let extra_refs = self.splice_refs.remove(&m.name).unwrap_or_default();
+        let real_name = self.real_name(&m.name).to_string();
         let (renamed, mut iface, rename_warnings) = crate::rename::rename_module_with_index_full(
             m,
             &self.ifaces,
@@ -2412,6 +2903,7 @@ impl Driver {
             &extra_refs,
             entry_name,
             source.is_some(),
+            Some(&real_name),
         )
             .map_err(|errors| errors.0.iter().map(|e| located(e.loc, &e.msg)).collect::<Vec<_>>().join("\n\n"))?;
         timing::add("rename", t);
@@ -2623,6 +3115,13 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
         && !deps.iter().any(|x| x == "GHC.Internal.Records")
     {
         deps.push("GHC.Internal.Records".into());
+    }
+    if exts.is_on("OverloadedLabels")
+        && parsed.name != "GHC.Internal.OverloadedLabels"
+        && d.find_module("GHC.Internal.OverloadedLabels").is_some()
+        && !deps.iter().any(|x| x == "GHC.Internal.OverloadedLabels")
+    {
+        deps.push("GHC.Internal.OverloadedLabels".into());
     }
     if exts.is_on("TemplateHaskellQuotes") || exts.is_on("TemplateHaskell") {
         for lib in ["GHC.Internal.TH.Syntax", "GHC.Internal.TH.Lib", "GHC.Internal.TH.Lift"] {

@@ -418,7 +418,34 @@ bin_enum!(ConFields { 0 => Positional(a), 1 => Record(a) });
 bin_struct!(ConDecl { name, exist, context, fields, gadt_result, gadt_forall, infix, loc });
 bin_enum!(Strategy { 0 => Stock, 1 => Newtype, 2 => Anyclass });
 bin_struct!(Deriving { loc, strategy, classes, via });
-bin_struct!(DataDecl { newtype, context, name, tyvars, kind_sig, erased_kind_variables, cons, deriving, loc });
+impl Bin for DataDecl {
+    fn put(&self, w: &mut W) {
+        w.u8((self.newtype as u8) | ((self.type_data as u8) << 1));
+        self.context.put(w);
+        self.name.put(w);
+        self.tyvars.put(w);
+        self.kind_sig.put(w);
+        self.erased_kind_variables.put(w);
+        self.cons.put(w);
+        self.deriving.put(w);
+        self.loc.put(w);
+    }
+    fn get(r: &mut R) -> Option<Self> {
+        let flags = r.u8()?;
+        Some(Self {
+            newtype: (flags & 1) != 0,
+            type_data: (flags & 2) != 0,
+            context: Bin::get(r)?,
+            name: Bin::get(r)?,
+            tyvars: Bin::get(r)?,
+            kind_sig: Bin::get(r)?,
+            erased_kind_variables: Bin::get(r)?,
+            cons: Bin::get(r)?,
+            deriving: Bin::get(r)?,
+            loc: Bin::get(r)?,
+        })
+    }
+}
 bin_enum!(Assoc { 0 => Left, 1 => Right, 2 => None });
 
 bin_struct!(GName { module, name });

@@ -126,7 +126,15 @@ impl Checker {
                 }
                 Ty::tuple(elems)
             }
-            Type::Sig(t, _kind) => self.convert_type(t, tvs)?,
+            Type::Sig(t, kind) => {
+                let inner = self.convert_type(t, tvs)?;
+                if !matches!(t.as_ref(), Type::Var(..)) && is_applied_data_kind(kind) {
+                    let k = self.convert_type(kind, tvs)?;
+                    Ty::kind_sig(inner, k)
+                } else {
+                    inner
+                }
+            }
             Type::Lit(l, _) => Ty::Con(match l {
                 Lit::Int(s) => format!("#{s}"),
                 Lit::Str(s) => format!("#{s:?}"),
@@ -456,3 +464,13 @@ pub fn ty_to_preds(t: &Ty) -> Vec<Pred> {
 
 /// The class name of a predicate that is a constraint variable (see `convert_pred`).
 pub const CONSTRAINT_VAR: &str = "%constraint";
+
+/// Whether `k` is a concrete applied data kind (e.g. `Method f Request`), excluding `TYPE r`.
+pub(super) fn is_applied_data_kind(k: &Type) -> bool {
+    let Type::App(..) = k else { return false };
+    let mut cur = k;
+    while let Type::App(f, _) = cur {
+        cur = f;
+    }
+    matches!(cur, Type::Con(q, _) if !matches!(q.name.as_str(), "TYPE" | "CONSTRAINT" | "Type" | "Constraint"))
+}

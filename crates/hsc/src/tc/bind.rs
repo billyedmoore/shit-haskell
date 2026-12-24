@@ -104,6 +104,8 @@ impl Checker {
                 };
                 let mut kvs = Vec::new();
                 kind_vars_of(ty, false, &mut kvs);
+                let mut vks = Vec::new();
+                sig_var_kinds_of(ty, &mut vks);
                 // A local binding with a closed signature (one not mentioning an enclosing scoped
                 // type variable) is closed (MonoLocalBinds).
                 if !top && !mentions_skolem(&scheme.ty) && !scheme.preds.iter().any(|p| p.args.iter().any(mentions_skolem)) {
@@ -113,7 +115,11 @@ impl Checker {
                     if bad_sigs.contains(n) {
                         continue;
                     }
-                    self.sig_kind_vars.insert(if top { format!("{module}.{n}") } else { n.clone() }, kvs.clone());
+                    let key = if top { format!("{module}.{n}") } else { n.clone() };
+                    self.sig_kind_vars.insert(key.clone(), kvs.clone());
+                    if !vks.is_empty() {
+                        self.sig_var_kinds.insert(key, vks.clone());
+                    }
                     sigs.insert(n.clone(), scheme.clone());
                 }
             }
@@ -783,10 +789,14 @@ impl Checker {
     ) -> TR<Vec<(String, Core)>> {
         // GADT refinements made by the binding's patterns end with it.
         let refinements = self.metas.skol_binds.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         let outer_flex = std::mem::take(&mut self.flex_kinds);
         let r = self.with_application_scope(|tc| tc.check_signed_body(key, clauses, scheme, loc, scoped_binders));
         self.flex_kinds = outer_flex;
         self.metas.skol_binds = refinements;
+        self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
         r
     }
 
@@ -814,10 +824,11 @@ impl Checker {
             .enumerate()
             .map(|(i, n)| {
                 let used = has_gen(&scheme.ty, i as u32) || scheme.preds.iter().any(|p| p.args.iter().any(|a| has_gen(a, i as u32)));
-                // Without a recorded signature, a variable the type uses is a type variable: a class
-                // default's or an instance method's `k` (hashtables' `mutate :: h s k v -> k -> ..`).
+                // A variable mentioned in a kind annotation of the signature (e.g. `forall f t (m :: Method f t)`)
+                // is a kind variable regardless of its name; without a recorded signature, a variable the
+                // type uses is a type variable (`mutate :: h s k v -> k -> ..`).
                 let in_kind = self.sig_kind_vars.get(key).is_some_and(|kv| kv.contains(n));
-                if is_kind_var_name(n) && (!used || in_kind) {
+                if in_kind || (is_kind_var_name(n) && !used) {
                     let m = self.metas.fresh_named(self.level, n);
                     if let Ty::Meta(i) = m {
                         self.flex_kinds.push(i);
@@ -828,6 +839,39 @@ impl Checker {
                 }
             })
             .collect();
+        if let Some(vks) = self.sig_var_kinds.get(key).cloned() {
+            for (var_name, k_ast) in vks {
+                let Some(sk_id) = scheme
+                    .names
+                    .iter()
+                    .take(scheme.nvars as usize)
+                    .zip(&skolems)
+                    .find_map(|(n, s)| match s {
+                        Ty::Skol(id, _) if n == &var_name => Some(*id),
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                let mut tvs: Vec<String> = scheme.names.iter().take(scheme.nvars as usize).cloned().collect();
+                if let Ok(k_raw) = self.convert_type(&k_ast, &mut tvs) {
+                    let mut vals = skolems.clone();
+                    while vals.len() < tvs.len() {
+                        let name = &tvs[vals.len()];
+                        let m = self.metas.fresh_named(self.level, name);
+                        if let Ty::Meta(mi) = m {
+                            self.flex_kinds.push(mi);
+                        }
+                        vals.push(m);
+                    }
+                    let k_ty = subst_gen(&k_raw, &vals);
+                    self.skol_kinds.insert(sk_id, super::families::ty_to_kind_tag(&k_ty));
+                    if super::convert::is_applied_data_kind(&k_ast) {
+                        self.skol_kind_tys.insert(sk_id, k_ty);
+                    }
+                }
+            }
+        }
         let ty = subst_gen(&scheme.ty, &skolems);
         let preds: Vec<Pred> = scheme
             .preds
@@ -1507,6 +1551,56 @@ pub(super) fn kind_vars_of(t: &crate::syntax::ast::Type, in_kind: bool, out: &mu
             for it in items {
                 if let TypeOpItem::Operand(x) = it {
                     kind_vars_of(x, in_kind, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects explicit variable kind annotations (`forall (m :: Method f t)` or `(m :: Method f t)`)
+/// from a signature type.
+pub(super) fn sig_var_kinds_of(t: &crate::syntax::ast::Type, out: &mut Vec<(String, crate::syntax::ast::Type)>) {
+    use crate::syntax::ast::{Type, TypeOpItem};
+    match t {
+        Type::Forall { binders, body, .. } => {
+            for b in binders {
+                if let Some(k) = &b.kind {
+                    if !out.iter().any(|(n, _)| n == &b.name) {
+                        out.push((b.name.clone(), k.clone()));
+                    }
+                }
+            }
+            sig_var_kinds_of(body, out);
+        }
+        Type::Qual(ctx, body) => {
+            for x in ctx {
+                sig_var_kinds_of(x, out);
+            }
+            sig_var_kinds_of(body, out);
+        }
+        Type::Sig(inner, k) => {
+            if let Type::Var(v, _) = inner.as_ref() {
+                if !out.iter().any(|(n, _)| n == v) {
+                    out.push((v.clone(), k.as_ref().clone()));
+                }
+            }
+            sig_var_kinds_of(inner, out);
+        }
+        Type::App(f, x) => {
+            sig_var_kinds_of(f, out);
+            sig_var_kinds_of(x, out);
+        }
+        Type::Fun(a, b) => {
+            sig_var_kinds_of(a, out);
+            sig_var_kinds_of(b, out);
+        }
+        Type::List(e, _) => sig_var_kinds_of(e, out),
+        Type::Tuple(ts, _) => ts.iter().for_each(|x| sig_var_kinds_of(x, out)),
+        Type::OpChain(items, _) => {
+            for it in items {
+                if let TypeOpItem::Operand(x) = it {
+                    sig_var_kinds_of(x, out);
                 }
             }
         }

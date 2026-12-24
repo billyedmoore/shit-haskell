@@ -535,16 +535,24 @@ impl Parser {
 
     /// Parses `{ item ; item ; ... }` with either explicit or layout braces.
     fn block<T>(&mut self, item: impl FnMut(&mut Parser) -> PResult<T>) -> PResult<Vec<T>> {
-        self.block_with(false, item)
+        self.block_with(false, false, item)
     }
 
     /// Parses a `do`/`mdo` layout block, which honors `NondecreasingIndentation`.
     fn do_block<T>(&mut self, item: impl FnMut(&mut Parser) -> PResult<T>) -> PResult<Vec<T>> {
-        self.block_with(true, item)
+        self.block_with(true, false, item)
+    }
+
+    /// Parses a `\cases` layout block, where `->` or `|` can begin a 0-pattern alternative.
+    fn cases_block<T>(&mut self, item: impl FnMut(&mut Parser) -> PResult<T>) -> PResult<Vec<T>> {
+        self.block_with(false, true, item)
     }
 
     fn block_with<T>(
-        &mut self, allow_nondecreasing: bool, mut item: impl FnMut(&mut Parser) -> PResult<T>,
+        &mut self,
+        allow_nondecreasing: bool,
+        allow_cases_start: bool,
+        mut item: impl FnMut(&mut Parser) -> PResult<T>,
     ) -> PResult<Vec<T>> {
         let kind = self.open_block(allow_nondecreasing)?;
         if kind == BlockKind::Empty {
@@ -565,7 +573,9 @@ impl Parser {
             } else if self.at_vrbrace() {
                 self.bump();
                 break;
-            } else if self.token_closes_block() {
+            } else if self.token_closes_block()
+                && !(allow_cases_start && (self.at_res(ROp::RArrow) || self.at_res(ROp::Bar)))
+            {
                 // parse-error(t): a token that cannot begin an item closes the block.
                 self.ctx.pop();
                 break;

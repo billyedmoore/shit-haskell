@@ -149,6 +149,8 @@ impl RenameIndex {
 
 pub struct Renamer<'a> {
     module: String,
+    /// Original source name of `module` before internal `_pkg_` disambiguation (equals `module` otherwise).
+    real_module: String,
     ifaces: &'a BTreeMap<String, Iface>,
     imported: &'a RenameIndex,
     own_fixities: HashMap<GName, (Assoc, u8)>,
@@ -307,7 +309,7 @@ pub(crate) fn rename_module_with_warnings(
     boot: bool,
 ) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
     let index = RenameIndex::from_ifaces(ifaces);
-    rename_module_with_index(m, ifaces, &index, extensions, boot)
+    rename_module_with_index(m, ifaces, &index, extensions, boot, None)
 }
 
 pub(crate) fn rename_module_with_index(
@@ -316,8 +318,9 @@ pub(crate) fn rename_module_with_index(
     index: &RenameIndex,
     extensions: &Extensions,
     boot: bool,
+    real_module: Option<&str>,
 ) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
-    rename_module_with_index_full(m, ifaces, index, extensions, boot, &[], None, !boot)
+    rename_module_with_index_full(m, ifaces, index, extensions, boot, &[], None, !boot, real_module)
 }
 
 pub(crate) fn rename_module_with_index_full(
@@ -329,6 +332,7 @@ pub(crate) fn rename_module_with_index_full(
     extra_refs: &[(QName, bool)],
     entry_name: Option<&str>,
     emit_unused: bool,
+    real_module: Option<&str>,
 ) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
     let duplicate_record_fields = extensions.is_on("DuplicateRecordFields");
     let field_selectors = extensions.is_on("FieldSelectors");
@@ -340,8 +344,10 @@ pub(crate) fn rename_module_with_index_full(
     } else {
         None
     };
+    let real_module = real_module.unwrap_or(&m.name).to_string();
     let mut rn = Renamer {
         module: m.name.clone(),
+        real_module,
         ifaces,
         imported: index,
         own_fixities: HashMap::default(),
@@ -393,7 +399,7 @@ impl<'a> Renamer<'a> {
         // Imports, including the implicit Prelude import.
         let explicit_prelude = m.imports.iter().any(|i| i.module == PRELUDE);
         let mut imports = m.imports.clone();
-        if implicit_prelude && !explicit_prelude && self.module != PRELUDE {
+        if implicit_prelude && !explicit_prelude && self.module != PRELUDE && self.real_module != PRELUDE {
             imports.insert(
                 0,
                 Import {
@@ -448,18 +454,29 @@ impl<'a> Renamer<'a> {
             }
         }
         let own = self.own.clone();
+        let module = self.module.clone();
+        let real_module = (self.real_module != self.module).then(|| self.real_module.clone());
         for e in &own {
-            self.add_entity(e.clone(), true, Some(&self.module.clone()));
+            self.add_entity(e.clone(), true, Some(&module));
+            if let Some(real) = &real_module {
+                self.add_entity(e.clone(), false, Some(real));
+            }
             for s in &e.subs {
                 if !self.field_selectors && s.kind == EntKind::Field {
                     self.own_no_selectors.insert(s.global.clone());
                 }
-                self.add_entity(s.clone(), true, Some(&self.module.clone()));
+                self.add_entity(s.clone(), true, Some(&module));
+                if let Some(real) = &real_module {
+                    self.add_entity(s.clone(), false, Some(real));
+                }
             }
         }
         for decl in &m.decls {
             let Decl::RoleAnnotation { name, roles, loc } = decl else { continue };
-            let local = if name.qual.is_none() || name.qual.as_deref() == Some(self.module.as_str()) {
+            let local = if name.qual.is_none()
+                || name.qual.as_deref() == Some(self.module.as_str())
+                || name.qual.as_deref() == Some(self.real_module.as_str())
+            {
                 self.own
                     .iter()
                     .find(|entity| !entity.kind.is_value() && entity.global.name == name.name)
@@ -578,6 +595,10 @@ impl<'a> Renamer<'a> {
                     }
                     if let Some(def) = self.own_patsyns.get_mut(&GName::new(self.module.clone(), name)) {
                         def.arg_types = renamed;
+                        let sig_vars = patsyn_sig_tyvars(&sig);
+                        if !sig_vars.is_empty() {
+                            wild_tyvars_in_pat(&mut def.pat, &sig_vars);
+                        }
                     }
                 }
                 let defs = builder_decls(name, args, pat, dir, *loc)?;
@@ -931,6 +952,20 @@ impl<'a> Renamer<'a> {
                     if let Some(list) = select_item(&iface.exports, item) {
                         hidden.extend(list);
                     }
+                    // A bare capitalized name in a hiding list (`hiding (Key)`) hides both any
+                    // type/class named `Key` and any value-namespace constructor or pattern
+                    // synonym named `Key` (even if defined by another datatype/module, as in
+                    // `Data.Aeson.Types` exporting both type `Key` and `JSONPathElement(Key)`).
+                    if let IEItem::Thing { name, subs: Subs::None } = item {
+                        hidden.extend(
+                            iface
+                                .exports
+                                .iter()
+                                .flat_map(|e| std::iter::once(e).chain(e.subs.iter()))
+                                .filter(|e| e.kind.is_value() && e.occ() == name.name)
+                                .cloned(),
+                        );
+                    }
                 }
                 // Hidden names are removed both from the exports and from their sub-entities,
                 // so that hiding a method does not bring in its class's other methods. Hiding a
@@ -1050,34 +1085,44 @@ fn collect_own_for(decls: &[Decl], module: &str, boot: bool) -> RR<Vec<Entity>> 
                 Decl::Data(dd) => {
                     add_type(&mut seen_types, &dd.name, dd.loc)?;
                     let mut subs = Vec::new();
-                    let mut fields_seen: Vec<String> = Vec::new();
-                    for c in &dd.cons {
-                        add_val(&c.name, c.loc, &mut seen_vals)?;
-                        let fields = match &c.fields {
-                            ConFields::Record(groups) => groups
-                                .iter()
-                                .flat_map(|(names, _)| names.iter().cloned())
-                                .collect::<Vec<_>>(),
-                            ConFields::Positional(_) => Vec::new(),
-                        };
-                        let mut constructor_fields = HashSet::default();
-                        for f in &fields {
-                            if !constructor_fields.insert(f) {
-                                let field = iface::field_label(f);
-                                return Err(RnError {
-                                    loc: c.loc,
-                                    msg: format!("Constructor ‘{}’ declares field ‘{field}’ more than once", c.name),
-                                });
-                            }
-                            if !fields_seen.contains(f) {
-                                fields_seen.push(f.clone());
-                                add_val(f, c.loc, &mut seen_vals)?;
-                                subs.push(entity(EntKind::Field, &module, f, vec![], vec![]));
-                            }
+                    if dd.type_data {
+                        for c in &dd.cons {
+                            add_type(&mut seen_types, &c.name, c.loc)?;
+                            let ent = entity(EntKind::TyCon, &module, &c.name, vec![], vec![]);
+                            own.push(ent.clone());
+                            subs.push(ent);
                         }
-                        subs.push(entity(EntKind::Con, &module, &c.name, vec![], fields));
+                        own.push(entity(EntKind::TyCon, &module, &dd.name, subs, vec![]));
+                    } else {
+                        let mut fields_seen: Vec<String> = Vec::new();
+                        for c in &dd.cons {
+                            add_val(&c.name, c.loc, &mut seen_vals)?;
+                            let fields = match &c.fields {
+                                ConFields::Record(groups) => groups
+                                    .iter()
+                                    .flat_map(|(names, _)| names.iter().cloned())
+                                    .collect::<Vec<_>>(),
+                                ConFields::Positional(_) => Vec::new(),
+                            };
+                            let mut constructor_fields = HashSet::default();
+                            for f in &fields {
+                                if !constructor_fields.insert(f) {
+                                    let field = iface::field_label(f);
+                                    return Err(RnError {
+                                        loc: c.loc,
+                                        msg: format!("Constructor ‘{}’ declares field ‘{field}’ more than once", c.name),
+                                    });
+                                }
+                                if !fields_seen.contains(f) {
+                                    fields_seen.push(f.clone());
+                                    add_val(f, c.loc, &mut seen_vals)?;
+                                    subs.push(entity(EntKind::Field, &module, f, vec![], vec![]));
+                                }
+                            }
+                            subs.push(entity(EntKind::Con, &module, &c.name, vec![], fields));
+                        }
+                        own.push(entity(EntKind::TyCon, &module, &dd.name, subs, vec![]));
                     }
-                    own.push(entity(EntKind::TyCon, &module, &dd.name, subs, vec![]));
                 }
                 Decl::TypeSyn { name, loc, .. } => {
                     add_type(&mut seen_types, name, *loc)?;
@@ -1203,7 +1248,7 @@ impl<'a> Renamer<'a> {
         if !any_ambiguous {
             return None;
         }
-        let mut matched: Option<Vec<QName>> = None;
+        let mut matches: Vec<Vec<QName>> = Vec::new();
         let mut seen_tycons: HashSet<GName> = HashSet::default();
         let all_tycons = self
             .own
@@ -1230,14 +1275,40 @@ impl<'a> Renamer<'a> {
                 }
             }
             if ok {
-                if matched.is_some() {
-                    // Still ambiguous across multiple data types.
-                    return None;
-                }
-                matched = Some(resolved);
+                matches.push(resolved);
             }
         }
-        matched
+        if matches.is_empty() {
+            return None;
+        }
+        if matches.len() == 1 {
+            return matches.pop();
+        }
+        // Multiple datatypes have all updated fields: defer disambiguation to the typechecker,
+        // which resolves the record type from the expression or expected type.
+        let mut out = Vec::with_capacity(fields.len());
+        for idx in 0..fields.len() {
+            let mut keys: Vec<String> = Vec::new();
+            for m in &matches {
+                let q = &m[idx];
+                let key = match &q.qual {
+                    Some(mod_name) => format!("{mod_name}.{}", q.name),
+                    None => q.name.clone(),
+                };
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            if keys.len() == 1 {
+                out.push(matches[0][idx].clone());
+            } else {
+                out.push(QName {
+                    qual: Some("%Ambig".to_string()),
+                    name: keys.join("\x1f"),
+                });
+            }
+        }
+        Some(out)
     }
 
     /// Resolves the qualifier under which a record field reference should be attributed for
@@ -1491,6 +1562,16 @@ impl<'a> Renamer<'a> {
         if let Some(m) = q.qual.as_deref().and_then(|x| x.strip_prefix("%G:")) {
             let found = self.ifaces.get(m).and_then(|i| {
                 i.exports.iter().flat_map(|e| std::iter::once(e).chain(e.subs.iter())).find(|e| e.global.name == q.name && e.global.module == m).cloned()
+            }).or_else(|| {
+                let pkg_prefix = format!("{m}_pkg_");
+                let home_key = format!("{m}_home");
+                self.ifaces.iter().find_map(|(k, i)| {
+                    if k.starts_with(&pkg_prefix) || k == &home_key {
+                        i.exports.iter().flat_map(|e| std::iter::once(e).chain(e.subs.iter())).find(|e| e.global.name == q.name).cloned()
+                    } else {
+                        None
+                    }
+                })
             });
             if let Some(e) = found {
                 return Ok(e);
@@ -2819,17 +2900,25 @@ impl<'a> Renamer<'a> {
                     // Unit and the tuple types/constructors, in GHC.Tuple.
                     (if is_type { "mkNameG_tc" } else { "mkNameG_d" }, Some(("GHC.Tuple".to_string(), q.name.clone())))
                 } else if is_type {
-                    let e = self.lookup_global(&q, Ns::Type).map_err(|c| {
-                        if c.is_empty() {
-                            self.unbound(&q, loc, Ns::Type, false)
-                        } else {
-                            self.ambiguous(&q, &c, loc)
+                    match self.lookup_global(&q, Ns::Type) {
+                        Ok(e) => {
+                            if let Some(u) = &mut self.unused {
+                                u.record_global_ref(&e.global, false, q.qual.as_deref());
+                            }
+                            ("mkNameG_tc", Some((e.global.module.clone(), e.global.name.clone())))
                         }
-                    })?;
-                    if let Some(u) = &mut self.unused {
-                        u.record_global_ref(&e.global, false, q.qual.as_deref());
+                        Err(c) if c.is_empty() && self.data_kinds => match self.lookup_global(&q, Ns::Value) {
+                            Ok(e) if e.kind == EntKind::Con => {
+                                if let Some(u) = &mut self.unused {
+                                    u.record_global_ref(&e.global, true, q.qual.as_deref());
+                                }
+                                ("mkNameG_d", Some((e.global.module.clone(), e.global.name.clone())))
+                            }
+                            _ => return Err(self.unbound(&q, loc, Ns::Type, false)),
+                        },
+                        Err(c) if c.is_empty() => return Err(self.unbound(&q, loc, Ns::Type, false)),
+                        Err(c) => return Err(self.ambiguous(&q, &c, loc)),
                     }
-                    ("mkNameG_tc", Some((e.global.module.clone(), e.global.name.clone())))
                 } else {
                     let con = q.name.starts_with(|c: char| c.is_uppercase() || c == ':') || q.name == "[]";
                     if !con && q.qual.is_none() {
@@ -3972,7 +4061,7 @@ impl<'a> Renamer<'a> {
                     push_export(&mut out, &mut errors, warnings, with_subs, item, loc);
                 }
                 IEItem::Module(m) => {
-                    if *m != self.module && !imports.iter().any(|import| {
+                    if *m != self.module && *m != self.real_module && !imports.iter().any(|import| {
                         import.alias.as_deref().unwrap_or(&import.module) == m
                     }) {
                         errors.push(RnError {
@@ -3984,7 +4073,7 @@ impl<'a> Renamer<'a> {
                     if self.warn_duplicate_exports && !exported_modules.insert(m) {
                         warnings.push((loc, format!("Module ‘{m}’ is exported more than once"), Warning::DuplicateExports));
                     }
-                    if *m == self.module {
+                    if *m == self.module || *m == self.real_module {
                         for e in &self.own {
                             push_export(&mut out, &mut errors, warnings, e.clone(), item, loc);
                         }
@@ -4727,6 +4816,194 @@ fn closed_arg_types(sig: &Type) -> Vec<Option<Type>> {
     out
 }
 
+/// Collects the type variables explicitly quantified by a pattern synonym signature's leading
+/// universal/existential `forall` binders.
+fn patsyn_sig_tyvars(sig: &Type) -> Vec<String> {
+    let mut vars = Vec::new();
+    let mut t = sig;
+    loop {
+        match t {
+            Type::Forall { binders, body, .. } => {
+                for b in binders {
+                    if !vars.contains(&b.name) {
+                        vars.push(b.name.clone());
+                    }
+                }
+                t = body;
+            }
+            Type::Qual(_, b) => t = b,
+            _ => break,
+        }
+    }
+    vars
+}
+
+fn wild_tyvars_in_type(t: &mut Type, vars: &[String], bound: &mut Vec<String>) {
+    match t {
+        Type::Var(v, loc) => {
+            if !bound.contains(v) && vars.contains(v) {
+                *t = Type::Wild(*loc);
+            }
+        }
+        Type::Con(..) | Type::Lit(..) | Type::Wild(_) => {}
+        Type::App(f, a) | Type::Fun(f, a) | Type::Sig(f, a) => {
+            wild_tyvars_in_type(f, vars, bound);
+            wild_tyvars_in_type(a, vars, bound);
+        }
+        Type::List(e, _) => wild_tyvars_in_type(e, vars, bound),
+        Type::Tuple(ts, _) => ts.iter_mut().for_each(|x| wild_tyvars_in_type(x, vars, bound)),
+        Type::Forall { binders, body, .. } => {
+            let saved = bound.len();
+            for b in binders {
+                if let Some(k) = &mut b.kind {
+                    wild_tyvars_in_type(k, vars, bound);
+                }
+                bound.push(b.name.clone());
+            }
+            wild_tyvars_in_type(body, vars, bound);
+            bound.truncate(saved);
+        }
+        Type::Qual(ctx, b) => {
+            ctx.iter_mut().for_each(|c| wild_tyvars_in_type(c, vars, bound));
+            wild_tyvars_in_type(b, vars, bound);
+        }
+        Type::OpChain(items, _) => {
+            for i in items {
+                if let TypeOpItem::Operand(x) = i {
+                    wild_tyvars_in_type(x, vars, bound);
+                }
+            }
+        }
+        Type::Splice(e, _) => wild_tyvars_in_expr(e, vars),
+    }
+}
+
+fn wild_tyvars_in_expr(e: &mut Expr, vars: &[String]) {
+    match e {
+        Expr::App(f, a) | Expr::ViewPat(f, a, _) => {
+            wild_tyvars_in_expr(f, vars);
+            wild_tyvars_in_expr(a, vars);
+        }
+        Expr::TyApp(f, t, _) | Expr::Sig(f, t, _) => {
+            wild_tyvars_in_expr(f, vars);
+            wild_tyvars_in_type(t, vars, &mut Vec::new());
+        }
+        Expr::Lam(ps, body, _) => {
+            ps.iter_mut().for_each(|p| wild_tyvars_in_pat(p, vars));
+            wild_tyvars_in_expr(body, vars);
+        }
+        Expr::Case(s, alts, _) => {
+            wild_tyvars_in_expr(s, vars);
+            for a in alts {
+                wild_tyvars_in_pat(&mut a.pat, vars);
+                match &mut a.rhs.body {
+                    Body::Plain(x) => wild_tyvars_in_expr(x, vars),
+                    Body::Guarded(gs) => {
+                        for (stmts, x) in gs {
+                            wild_tyvars_in_stmts(stmts, vars);
+                            wild_tyvars_in_expr(x, vars);
+                        }
+                    }
+                }
+            }
+        }
+        Expr::LamCase(alts, _) => {
+            for a in alts {
+                wild_tyvars_in_pat(&mut a.pat, vars);
+                match &mut a.rhs.body {
+                    Body::Plain(x) => wild_tyvars_in_expr(x, vars),
+                    Body::Guarded(gs) => {
+                        for (stmts, x) in gs {
+                            wild_tyvars_in_stmts(stmts, vars);
+                            wild_tyvars_in_expr(x, vars);
+                        }
+                    }
+                }
+            }
+        }
+        Expr::If(c, t, f, _) => {
+            wild_tyvars_in_expr(c, vars);
+            wild_tyvars_in_expr(t, vars);
+            wild_tyvars_in_expr(f, vars);
+        }
+        Expr::MultiIf(gs, _) => {
+            for (stmts, x) in gs {
+                wild_tyvars_in_stmts(stmts, vars);
+                wild_tyvars_in_expr(x, vars);
+            }
+        }
+        Expr::Do(stmts, _) => wild_tyvars_in_stmts(stmts, vars),
+        Expr::Tuple(xs, _) => xs.iter_mut().flatten().for_each(|x| wild_tyvars_in_expr(x, vars)),
+        Expr::List(xs, _) => xs.iter_mut().for_each(|x| wild_tyvars_in_expr(x, vars)),
+        Expr::ArithSeq { from, then, to, .. } => {
+            wild_tyvars_in_expr(from, vars);
+            if let Some(x) = then { wild_tyvars_in_expr(x, vars); }
+            if let Some(x) = to { wild_tyvars_in_expr(x, vars); }
+        }
+        Expr::ListComp(body, branches, _) => {
+            wild_tyvars_in_expr(body, vars);
+            branches.iter_mut().for_each(|ss| wild_tyvars_in_stmts(ss, vars));
+        }
+        Expr::LeftSection(x, _, _) | Expr::RightSection(_, x, _) => wild_tyvars_in_expr(x, vars),
+        Expr::RecCon { fields, .. } => {
+            for (_, v) in fields {
+                if let Some(x) = v { wild_tyvars_in_expr(x, vars); }
+            }
+        }
+        Expr::RecUpd(r, fields, _) => {
+            wild_tyvars_in_expr(r, vars);
+            for (_, v) in fields {
+                if let Some(x) = v { wild_tyvars_in_expr(x, vars); }
+            }
+        }
+        Expr::Let(_, body, _) => wild_tyvars_in_expr(body, vars),
+        _ => {}
+    }
+}
+
+fn wild_tyvars_in_stmts(stmts: &mut [Stmt], vars: &[String]) {
+    for s in stmts {
+        match s {
+            Stmt::Bind { pat, expr, .. } => {
+                wild_tyvars_in_pat(pat, vars);
+                wild_tyvars_in_expr(expr, vars);
+            }
+            Stmt::Expr { expr, .. } => wild_tyvars_in_expr(expr, vars),
+            Stmt::Let { .. } => {}
+        }
+    }
+}
+
+fn wild_tyvars_in_pat(p: &mut Pat, vars: &[String]) {
+    match p {
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            ps.iter_mut().for_each(|x| wild_tyvars_in_pat(x, vars));
+        }
+        Pat::Rec { fields, .. } => {
+            for (_, fp) in fields {
+                if let Some(x) = fp { wild_tyvars_in_pat(x, vars); }
+            }
+        }
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) => wild_tyvars_in_pat(x, vars),
+        Pat::Sig(x, t, _) => {
+            wild_tyvars_in_pat(x, vars);
+            wild_tyvars_in_type(t, vars, &mut Vec::new());
+        }
+        Pat::View(e, x, _) => {
+            wild_tyvars_in_expr(e, vars);
+            wild_tyvars_in_pat(x, vars);
+        }
+        Pat::OpChain(items, _) => {
+            for it in items {
+                if let crate::syntax::ast::PatOpItem::Operand(x) = it {
+                    wild_tyvars_in_pat(x, vars);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The arguments of a pattern synonym use, with the types its signature gives them.
 fn typed_args(args: Vec<Pat>, tys: &[Option<Type>], loc: Loc) -> Vec<Pat> {
     args.into_iter()
@@ -4796,6 +5073,7 @@ pub fn splice_scope(
     let empty_index = RenameIndex::default();
     let mut rn = Renamer {
         module: m.name.clone(),
+        real_module: m.name.clone(),
         ifaces,
         imported: &empty_index,
         own_fixities: HashMap::default(),
@@ -4852,7 +5130,20 @@ pub fn splice_scope(
     for imp in &imports {
         let _ = rn.process_import(imp);
     }
-    if let Ok(own) = collect_own_for(decls, &rn.module, false) {
+    let mut flat_decls = Vec::new();
+    fn flatten_decls(ds: &[Decl], out: &mut Vec<Decl>) {
+        for d in ds {
+            match d {
+                Decl::Many(inner) => flatten_decls(inner, out),
+                other => out.push(other.clone()),
+            }
+        }
+    }
+    flatten_decls(decls, &mut flat_decls);
+    if rn.duplicate_record_fields || !rn.field_selectors {
+        name_record_fields(&mut flat_decls, rn.duplicate_record_fields, !rn.field_selectors);
+    }
+    if let Ok(own) = collect_own_for(&flat_decls, &rn.module, false) {
         for e in &own {
             rn.add_entity(e.clone(), true, Some(&rn.module.clone()));
             for s in &e.subs {
@@ -4917,12 +5208,12 @@ mod safe_haskell_rename_tests {
 
         let ok_src = "{-# LANGUAGE Safe #-}\nmodule M where\nimport SafeMod\nimport TrustworthyMod\nimport InferredSafeMod\nx = ()\n";
         let (m, exts) = crate::syntax::parse_module_source(ok_src, &[]).unwrap();
-        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap();
         assert_eq!(iface.trust, Trust::Safe);
 
         let bad_src = "{-# LANGUAGE Safe #-}\nmodule M where\nimport UnsafeMod\nx = ()\n";
         let (m, exts) = crate::syntax::parse_module_source(bad_src, &[]).unwrap();
-        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap_err();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
         assert!(errs.0.iter().any(|e| e.msg.contains("Can't be safely imported!")), "got: {:?}", errs.0);
     }
 
@@ -4933,27 +5224,27 @@ mod safe_haskell_rename_tests {
 
         let safe_inferred = "{-# LANGUAGE Haskell2010 #-}\nmodule M where\nimport SafeMod\nx = ()\n";
         let (m, exts) = crate::syntax::parse_module_source(safe_inferred, &[]).unwrap();
-        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap();
         assert_eq!(iface.trust, Trust::SafeInferred);
 
         let unsafe_imp = "{-# LANGUAGE Haskell2010 #-}\nmodule M where\nimport UnsafeMod\nx = ()\n";
         let (m, exts) = crate::syntax::parse_module_source(unsafe_imp, &[]).unwrap();
-        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap();
         assert_eq!(iface.trust, Trust::Unsafe);
 
         let unsafe_rules = "{-# LANGUAGE Haskell2010 #-}\nmodule M where\nx = ()\n{-# RULES \"r\" x = x #-}\n";
         let (m, exts) = crate::syntax::parse_module_source(unsafe_rules, &[]).unwrap();
-        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap();
         assert_eq!(iface.trust, Trust::Unsafe);
 
         let unsafe_gnd = "{-# LANGUAGE Haskell2010, GeneralizedNewtypeDeriving #-}\nmodule M where\nx = ()\n";
         let (m, exts) = crate::syntax::parse_module_source(unsafe_gnd, &[]).unwrap();
-        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap();
         assert_eq!(iface.trust, Trust::Unsafe);
 
         let ghc_prim = "{-# LANGUAGE Haskell2010, NoImplicitPrelude #-}\nmodule GHC.Prim where\n";
         let (m, exts) = crate::syntax::parse_module_source(ghc_prim, &[]).unwrap();
-        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+        let (_, iface, _) = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap();
         assert_eq!(iface.trust, Trust::Unsafe);
     }
 
@@ -4976,15 +5267,15 @@ mod safe_haskell_rename_tests {
         for mode in ["Trustworthy", "Unsafe"] {
             let ok_plain = format!("{{-# LANGUAGE {mode} #-}}\nmodule M where\nimport UnsafeMod\nx = ()\n");
             let (m, exts) = crate::syntax::parse_module_source(&ok_plain, &[]).unwrap();
-            rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap();
 
             let ok_safe = format!("{{-# LANGUAGE {mode} #-}}\nmodule M where\nimport safe SafeMod\nx = ()\n");
             let (m, exts) = crate::syntax::parse_module_source(&ok_safe, &[]).unwrap();
-            rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap();
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap();
 
             let bad_safe = format!("{{-# LANGUAGE {mode} #-}}\nmodule M where\nimport safe UnsafeMod\nx = ()\n");
             let (m, exts) = crate::syntax::parse_module_source(&bad_safe, &[]).unwrap();
-            let errs = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap_err();
+            let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
             assert!(
                 errs.0.iter().any(|e| e.msg.contains("Can't be safely imported!")),
                 "mode={mode}: {:?}",
@@ -5014,7 +5305,7 @@ mod safe_haskell_rename_tests {
         )
         .unwrap();
         m.imports[0].module = "Data.Unsafe_pkg_abc12345".into();
-        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false).unwrap_err();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
         assert!(errs.0[0].msg.starts_with("Data.Unsafe: Can't be safely imported!"), "got: {}", errs.0[0].msg);
     }
 }

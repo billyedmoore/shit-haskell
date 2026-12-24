@@ -78,7 +78,11 @@ impl Parser {
         let loc = self.loc();
         let q = match self.tok().clone() {
             Tok::VarSym(s) => {
-                if (s == "!" && self.is_prefix_occurrence()) || self.at_splice() || self.at_neg_lit() {
+                if (s == "!" && self.is_prefix_occurrence())
+                    || self.at_splice()
+                    || self.at_neg_lit()
+                    || self.at_overloaded_label().is_some()
+                {
                     return None;
                 }
                 // `#)` closes an unboxed tuple.
@@ -140,6 +144,23 @@ impl Parser {
         }
     }
 
+    /// `#foo` / `#Foo` / `#"foo bar"` / `#123` (OverloadedLabels): a prefix `#` directly
+    /// followed by a label identifier, keyword, integer, or string literal.
+    fn at_overloaded_label(&self) -> Option<String> {
+        if !self.real()
+            || !self.exts.is_on("OverloadedLabels")
+            || !self.at_varsym("#")
+            || !self.is_prefix_occurrence()
+        {
+            return None;
+        }
+        match self.peek_raw(1) {
+            Tok::VarId(v) | Tok::ConId(v) | Tok::Str(v) | Tok::Int(v) => Some(v.clone()),
+            Tok::Kw(k) => Some(k.text().to_string()),
+            _ => None,
+        }
+    }
+
     /// Whether Template Haskell's quotation syntax is on.
     fn th_quotes(&self) -> bool {
         self.exts.is_on("TemplateHaskell") || self.exts.is_on("TemplateHaskellQuotes")
@@ -192,6 +213,10 @@ impl Parser {
                     self.bump();
                     let alts = self.case_alternatives(loc)?;
                     return Ok(Expr::LamCase(alts, loc));
+                }
+                if self.at_varid("cases") && self.exts.is_on("LambdaCase") {
+                    self.bump();
+                    return self.lam_cases(loc);
                 }
                 let mut pats = Vec::new();
                 while !self.at_res(ROp::RArrow) {
@@ -363,6 +388,7 @@ impl Parser {
             Tok::VarSym(s) => {
                 (s == "!" && self.is_prefix_occurrence())
                     || (s == "?" && self.at_implicit_param().is_some())
+                    || self.at_overloaded_label().is_some()
                     || self.at_splice()
                     || self.at_neg_lit()
             }
@@ -410,6 +436,17 @@ impl Parser {
             QName { qual: Some("%G:GHC.Internal.Records".into()), name: "getField".into() }
         };
         Expr::TyApp(Box::new(Expr::Var(get_field, loc)), Type::Lit(Lit::Str(field), loc), loc)
+    }
+
+    /// `OverloadedLabels`: `GHC.Internal.OverloadedLabels.fromLabel @"label"` (or unqualified
+    /// `fromLabel @"label"` under `RebindableSyntax`).
+    fn mk_from_label(&self, label: String, loc: Loc) -> Expr {
+        let from_label = if self.exts.is_on("RebindableSyntax") {
+            QName::unqual("fromLabel")
+        } else {
+            QName { qual: Some("%G:GHC.Internal.OverloadedLabels".into()), name: "fromLabel".into() }
+        };
+        Expr::TyApp(Box::new(Expr::Var(from_label, loc)), Type::Lit(Lit::Str(label), loc), loc)
     }
 
     /// `C { f = e, g, .. }` construction, or `e { f = e }` update.
@@ -472,6 +509,11 @@ impl Parser {
             self.bump();
             self.bump();
             return Ok(Expr::IPVar(name, loc));
+        }
+        if let Some(label) = self.at_overloaded_label() {
+            self.bump();
+            self.bump();
+            return Ok(self.mk_from_label(label, loc));
         }
         match self.tok().clone() {
             Tok::VarSym(_) if self.at_neg_lit() => {
@@ -810,9 +852,13 @@ impl Parser {
         // UnboxedTuples: `(# a, b #)` is an ordinary tuple here. With the extension on, `(#`
         // opens one even with no space after it (`(#q, r#)`). With UnboxedSums, `(#|a #)` lexes
         // `#|` as one symbol.
+        let adjacent_open_hash = self.pos > 0
+            && self.toks[self.pos - 1].end_line == self.raw().line
+            && self.toks[self.pos - 1].end_col + 1 == self.raw().col;
         let unboxed_open = match self.tok() {
             Tok::VarSym(s)
                 if s == "#"
+                    && !(self.at_overloaded_label().is_some() && !adjacent_open_hash)
                     && (self.exts.is_on("UnboxedTuples")
                         || self.exts.is_on("UnboxedSums")
                         || (self.raw().space_after && self.paren_closes_with_hash())) =>
@@ -884,8 +930,10 @@ impl Parser {
             return self.tuple_rest(vec![None], loc);
         }
         // `(op)` names an operator; `(op e)` is a right section.
-        // `(!x)` is a bang pattern and `($x)`, `($(e))` a splice, not sections.
-        let bang_pattern = (self.at_varsym("!") && self.is_prefix_occurrence()) || self.at_splice();
+        // `(!x)` is a bang pattern, `($x)`/`($(e))` a splice, and `(#foo)` an overloaded label.
+        let bang_pattern = (self.at_varsym("!") && self.is_prefix_occurrence())
+            || self.at_splice()
+            || self.at_overloaded_label().is_some();
         if let Some((op, oloc)) = self.peek_operator_token().filter(|_| !bang_pattern) {
             let is_minus = op.name == "-" && op.qual.is_none();
             if self.peek_raw(self.operator_width()) == &Tok::Special(')') {
@@ -1245,6 +1293,86 @@ impl Parser {
             });
         }
         Ok(alts)
+    }
+
+    /// Parses `\cases { p1 .. pn -> rhs; ... }` (GHC 9.4+ `LambdaCase`).
+    fn lam_cases(&mut self, loc: Loc) -> PResult<Expr> {
+        let rows = self.cases_block(|p| p.cases_alt())?;
+        let Some((first_pats, _, _)) = rows.first() else {
+            return Err(ParseError {
+                line: loc.line,
+                col: loc.col,
+                msg: "Empty list of alternatives is not allowed in \\cases expression".into(),
+            });
+        };
+        let arity = first_pats.len();
+        for (pats, _, alt_loc) in &rows {
+            if pats.len() != arity {
+                return Err(ParseError {
+                    line: alt_loc.line,
+                    col: alt_loc.col,
+                    msg: format!(
+                        "\\cases alternatives have differing numbers of arguments ({arity} vs {})",
+                        pats.len()
+                    ),
+                });
+            }
+        }
+        match arity {
+            0 => {
+                let alts = rows
+                    .into_iter()
+                    .map(|(_, rhs, l)| Alt {
+                        pat: Pat::Con(QName::unqual("()"), vec![], l),
+                        rhs,
+                        loc: l,
+                    })
+                    .collect();
+                Ok(Expr::Case(Box::new(Expr::Con(QName::unqual("()"), loc)), alts, loc))
+            }
+            1 => {
+                let alts = rows
+                    .into_iter()
+                    .map(|(mut pats, rhs, l)| Alt {
+                        pat: pats.pop().unwrap(),
+                        rhs,
+                        loc: l,
+                    })
+                    .collect();
+                Ok(Expr::LamCase(alts, loc))
+            }
+            _ => {
+                let names: Vec<String> = (0..arity)
+                    .map(|i| format!("_lcases'{i}'{}_{}", loc.line, loc.col))
+                    .collect();
+                let lam_pats = names.iter().map(|n| Pat::Var(n.clone(), loc)).collect();
+                let scrut_elems = names
+                    .iter()
+                    .map(|n| Some(Expr::Var(QName::unqual(n.clone()), loc)))
+                    .collect();
+                let alts = rows
+                    .into_iter()
+                    .map(|(pats, rhs, l)| Alt {
+                        pat: Pat::Tuple(pats, l),
+                        rhs,
+                        loc: l,
+                    })
+                    .collect();
+                let body = Expr::Case(Box::new(Expr::Tuple(scrut_elems, loc)), alts, loc);
+                Ok(Expr::Lam(lam_pats, Box::new(body), loc))
+            }
+        }
+    }
+
+    fn cases_alt(&mut self) -> PResult<(Vec<Pat>, Rhs, Loc)> {
+        let loc = self.loc();
+        let mut pats = Vec::new();
+        while !self.at_res(ROp::RArrow) && !self.at_res(ROp::Bar) {
+            let a = self.aexp_postfix()?;
+            pats.push(self.expr_to_pat(a)?);
+        }
+        let rhs = self.rhs(ROp::RArrow)?;
+        Ok((pats, rhs, loc))
     }
 
     pub(super) fn alt(&mut self) -> PResult<Alt> {

@@ -617,6 +617,12 @@ fn package_dirs(o: &Opts) -> Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<String>), S
                     }
                 }
             }
+            for hidden in p.list("hidden-modules") {
+                let flag = format!("{}{pdir}={hidden}", crate::driver::HIDDEN_MOD_FLAG);
+                if !visible.contains(&flag) {
+                    visible.push(flag);
+                }
+            }
         }
     }
     let mut dirs = Vec::new();

@@ -42,6 +42,26 @@ pub fn is_eq_class(class: &str) -> bool {
     class == EQ_CLASS || class == "Builtin.~~"
 }
 
+/// Pushes subgoals onto the LIFO solver work stack so equality constraints run first
+/// (in left-to-right order), followed by non-equality constraints in left-to-right order.
+fn push_subgoals(work: &mut Vec<Wanted>, subs: Vec<Wanted>) {
+    let mut eqs = Vec::new();
+    let mut non_eqs = Vec::new();
+    for w in subs {
+        if is_eq_class(&w.pred.class) {
+            eqs.push(w);
+        } else {
+            non_eqs.push(w);
+        }
+    }
+    for w in non_eqs.into_iter().rev() {
+        work.push(w);
+    }
+    for w in eqs.into_iter().rev() {
+        work.push(w);
+    }
+}
+
 /// The class of `dataToTag#` (GHC.Magic), whose instances the compiler builds.
 pub const DATA_TO_TAG_CLASS: &str = "GHC.Magic.DataToTag";
 
@@ -567,7 +587,15 @@ impl Checker {
         if let Some(ev) = self.find_given(pred) {
             return Ok(Some(ev));
         }
-        let t = self.metas.zonk(&pred.args[0]);
+        let raw_t = self.metas.zonk(&pred.args[0]);
+        if let Some((_, k)) = raw_t.as_kind_sig() {
+            if !self.typeable_kind_hints.contains_key(ev_name) {
+                if let Some(kind) = self.ty_to_kind(k) {
+                    self.typeable_kind_hints.insert(ev_name.to_string(), kind);
+                }
+            }
+        }
+        let t = raw_t.strip_kind_sig().clone();
         if Self::is_lifted_type_ty(&t) {
             let rep = Core::Var("GHC.Internal.Data.Typeable.Internal.mkTrType".into());
             return Ok(Some(Core::Con(class, vec![rep])));
@@ -824,7 +852,21 @@ impl Checker {
             Some(info) => info,
             None => return self.err(format!("withDict: ‘{cname}’ is not a class")),
         };
-        if !info.supers.is_empty() || info.methods.len() != 1 || info.methods[0].1.nvars as usize != info.nparams as usize {
+        fn mentions_gen_from(t: &Ty, min: u32) -> bool {
+            match t {
+                Ty::Gen(i) => *i >= min,
+                Ty::App(f, a) => mentions_gen_from(f, min) || mentions_gen_from(a, min),
+                Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                    ps.iter().any(|p| p.args.iter().any(|a| mentions_gen_from(a, min))) || mentions_gen_from(b, min)
+                }
+                _ => false,
+            }
+        }
+        if !info.supers.is_empty()
+            || info.methods.len() != 1
+            || info.methods[0].1.preds.len() != 1
+            || mentions_gen_from(&info.methods[0].1.ty, info.nparams)
+        {
             return self.err(format!("withDict: ‘{cname}’ must have a single method and no superclasses"));
         }
         let meth_ty = super::types::subst_gen(&info.methods[0].1.ty, &cargs);
@@ -965,6 +1007,7 @@ impl Checker {
         }
         let before = self.metas.skol_binds.len();
         if self.metas.unify_refine(a, b).is_ok() && self.metas.skol_binds.len() != before {
+            self.attach_skol_kind_sigs();
             return;
         }
         let za = self.normalize(&self.metas.zonk(a));
@@ -978,6 +1021,7 @@ impl Checker {
             let mut fsks: Vec<(Ty, Ty)> = Vec::new();
             let flat = self.flatten_skol_fams(rhs, *id, &mut fsks);
             if !fsks.is_empty() && !skol_occurs(*id, &flat) && self.metas.unify_refine(v, &flat).is_ok() {
+                self.attach_skol_kind_sigs();
                 for (orig, fsk) in fsks {
                     let reduced = self.normalize(&self.metas.zonk(&orig));
                     if reduced != fsk {
@@ -1128,6 +1172,8 @@ impl Checker {
         // met again (a cycle, `Eq (Fix p a)` needing `Eq (p (Fix p a) a)` needing itself through
         // `Eq2 p`) is the same dictionary, recursively, as GHC builds it.
         let mut solving: Vec<(Pred, String)> = Vec::new();
+        let mut ancestor_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut active_preds: std::collections::HashMap<String, Pred> = std::collections::HashMap::new();
         let mut depths: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         let mut steps: usize = 0;
         const MAX_REDUCTION_DEPTH: usize = 250;
@@ -1159,16 +1205,36 @@ impl Checker {
                 binds.push((w.ev.clone(), Core::Var(ev.clone())));
                 continue;
             }
+            // Direct recursive cycle to an ancestor goal (even when the predicate still contains
+            // unification variables, e.g. `optics-core`'s self-recursive `TypeInferenceLoop`).
+            let mut anc = ancestor_of.get(&w.ev);
+            let mut cycle_ev = None;
+            while let Some(a) = anc {
+                if let Some(ap) = active_preds.get(a) {
+                    if self.metas_zonk_pred(ap) == pred {
+                        cycle_ev = Some(a.clone());
+                        break;
+                    }
+                }
+                anc = ancestor_of.get(a);
+            }
+            if let Some(ev) = cycle_ev {
+                binds.push((w.ev.clone(), Core::Var(ev)));
+                continue;
+            }
             // A wanted tuple of constraints: each is wanted, the evidence is their tuple.
             if let Some(parts) = constraint_tuple_parts(&pred) {
                 let n = parts.len();
                 let mut evs = Vec::with_capacity(n);
+                let mut sub_wanteds = Vec::with_capacity(n);
                 for part in parts {
                     let ev = self.fresh_name("ctw");
                     depths.insert(ev.clone(), depth + 1);
+                    ancestor_of.insert(ev.clone(), w.ev.clone());
                     evs.push(Core::Var(ev.clone()));
-                    work.push(Wanted { pred: part, ev, loc: w.loc, origin: w.origin.clone() });
+                    sub_wanteds.push(Wanted { pred: part, ev, loc: w.loc, origin: w.origin.clone() });
                 }
+                push_subgoals(&mut work, sub_wanteds);
                 binds.push((w.ev.clone(), Core::Con(Ty::tuple_con(n), evs)));
                 continue;
             }
@@ -1193,12 +1259,15 @@ impl Checker {
                 // it provides them: `KnownConstructor con` gives `KnownNat (GhcDiagnosticCode con)`).
                 if let Some(parts) = self.constraint_family_parts(&pred.class, &pred.args) {
                     let mut evs = Vec::with_capacity(parts.len());
+                    let mut sub_wanteds = Vec::with_capacity(parts.len());
                     for p in parts {
                         let ev = self.fresh_name("cf");
                         depths.insert(ev.clone(), depth + 1);
+                        ancestor_of.insert(ev.clone(), w.ev.clone());
                         evs.push(Core::Var(ev.clone()));
-                        work.push(Wanted { pred: p, ev, loc: w.loc, origin: w.origin.clone() });
+                        sub_wanteds.push(Wanted { pred: p, ev, loc: w.loc, origin: w.origin.clone() });
                     }
+                    push_subgoals(&mut work, sub_wanteds);
                     let n = evs.len();
                     let ev = match n {
                         0 => Core::Con("Builtin.()".into(), vec![]),
@@ -1410,17 +1479,21 @@ impl Checker {
             }
             // A quantified given whose head (or a superclass of it) matches: a local instance.
             if let Some((ev, ctx)) = self.find_quantified_given(&pred) {
+                active_preds.insert(w.ev.clone(), pred.clone());
                 if !self.pred_has_metas(&pred) {
                     solving.push((pred.clone(), w.ev.clone()));
                 }
                 let mut core = ev;
                 let mut evs = Vec::new();
+                let mut sub_wanteds = Vec::with_capacity(ctx.len());
                 for p in ctx {
                     let e = self.fresh_name("qd");
                     depths.insert(e.clone(), depth + 1);
+                    ancestor_of.insert(e.clone(), w.ev.clone());
                     evs.push(e.clone());
-                    work.push(Wanted { pred: p, ev: e, loc: w.loc, origin: w.origin.clone() });
+                    sub_wanteds.push(Wanted { pred: p, ev: e, loc: w.loc, origin: w.origin.clone() });
                 }
+                push_subgoals(&mut work, sub_wanteds);
                 // The context's dictionaries go to the given; the superclass selection follows.
                 core = core_apply_base(core, &evs);
                 binds.push((w.ev.clone(), core));
@@ -1459,21 +1532,25 @@ impl Checker {
                         }
                     }
                     let ctx = self.instantiate_unbound(ctx);
+                    active_preds.insert(w.ev.clone(), pred.clone());
                     if !self.pred_has_metas(&pred) {
                         solving.push((pred.clone(), w.ev.clone()));
                     }
                     let mut args = Vec::with_capacity(ctx.len());
+                    let mut sub_wanteds = Vec::with_capacity(ctx.len());
                     for cp in ctx {
                         let ev = self.fresh_name("d");
                         depths.insert(ev.clone(), depth + 1);
+                        ancestor_of.insert(ev.clone(), w.ev.clone());
                         args.push(Core::Var(ev.clone()));
-                        work.push(Wanted {
+                        sub_wanteds.push(Wanted {
                             pred: cp,
                             ev,
                             loc: w.loc,
                             origin: w.origin.clone(),
                         });
                     }
+                    push_subgoals(&mut work, sub_wanteds);
                     let core = args
                         .into_iter()
                         .fold(Core::Var(inst_dict), |f, a| Core::App(Box::new(f), Box::new(a)));
@@ -2028,7 +2105,7 @@ impl Checker {
 
     /// The dictionary of `KnownNat 5`, `KnownSymbol "x"` or `KnownChar 'c'`: the class's one method
     /// is the literal's value (`SNat`, `SSymbol` and `SChar` are newtypes of it).
-    fn known_literal_evidence(&self, pred: &Pred) -> Option<Core> {
+    pub(super) fn known_literal_evidence(&self, pred: &Pred) -> Option<Core> {
         if pred.args.len() != 1 {
             return None;
         }
@@ -2401,11 +2478,7 @@ impl Checker {
                 continue;
             }
             let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
-            let ok = inst
-                .head
-                .iter()
-                .zip(&zonked)
-                .all(|(pat, t)| self.match_ty(pat, t, &mut sub));
+            let ok = self.match_head(&inst.head, &zonked, &mut sub);
             if ok && self.inst_ctx_kind_ok(inst, &sub) && self.inst_var_kinds_ok(inst, &sub) {
                 matches.push((inst, sub));
             }
@@ -2423,7 +2496,8 @@ impl Checker {
         let more_general = |a: &InstInfo, b: &InstInfo| -> bool {
             // a's head matches b's (with b's variables rigid): a is at least as general as b.
             let mut sub: Vec<Option<Ty>> = vec![None; a.nvars as usize];
-            a.head.iter().zip(&b.head).all(|(pa, pb)| self.match_ty(pa, &rigid(pb), &mut sub))
+            let b_rigid: Vec<Ty> = b.head.iter().map(&rigid).collect();
+            self.match_head(&a.head, &b_rigid, &mut sub)
                 && self.var_kinds_at_least_as_general(a, &sub, b)
         };
         let best = (0..matches.len()).find(|&i| (0..matches.len()).all(|j| j == i || !more_general(matches[i].0, matches[j].0) || more_general(matches[j].0, matches[i].0)));
@@ -2499,6 +2573,8 @@ impl Checker {
     }
 
     fn could_unify(&self, a: &Ty, b: &Ty) -> bool {
+        let a = a.strip_kind_sig();
+        let b = b.strip_kind_sig();
         if matches!(a, Ty::Meta(_)) || matches!(b, Ty::Meta(_)) || self.family_app(a).is_some() || self.family_app(b).is_some() {
             return true;
         }
@@ -2513,67 +2589,132 @@ impl Checker {
     /// (they, and family applications, may become anything).
     fn could_match(&self, pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>) -> bool {
         let t = self.metas.prune(t);
-        if matches!(t, Ty::Meta(_)) || self.family_app(&t).is_some() {
+        if matches!(t.strip_kind_sig(), Ty::Meta(_))
+            || self.family_app(t.strip_kind_sig()).is_some()
+            || self.family_app(pat.strip_kind_sig()).is_some()
+        {
             return true;
         }
-        match (pat, &t) {
-            (Ty::Gen(i), _) => {
-                let i = *i as usize;
-                match &sub[i] {
-                    Some(prev) => *prev == t || self.has_metas(prev) || self.has_metas(&t),
-                    None => {
-                        sub[i] = Some(t);
-                        true
-                    }
+        if let Ty::Gen(i) = pat {
+            let i = *i as usize;
+            return match &sub[i] {
+                Some(prev) => prev.strip_kind_sig() == t.strip_kind_sig() || self.has_metas(prev) || self.has_metas(&t),
+                None => {
+                    sub[i] = Some(t);
+                    true
                 }
-            }
-            (Ty::Con(a), Ty::Con(b)) => a == b,
-            (Ty::App(f1, a1), Ty::App(f2, a2)) => self.could_match(f1, f2, sub) && self.could_match(a1, a2, sub),
-            (Ty::Con(a), Ty::App(f, m))
-                if a == super::types::ARROW
-                    && matches!(self.metas.prune(f), Ty::Con(fc) if fc == super::types::FUN) =>
-            {
-                self.could_match(&Ty::con(super::types::MULT_MANY), m, sub)
-            }
-            (Ty::App(f, m), Ty::Con(b))
-                if b == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
-            {
-                self.could_match(m, &Ty::con(super::types::MULT_MANY), sub)
-            }
-            (Ty::Skol(..), _) => pat == &t,
+            };
+        }
+        match (pat.as_kind_sig(), t.as_kind_sig()) {
+            (Some((p, kp)), Some((a, ka))) => self.could_match(p, a, sub) && self.could_match(kp, ka, sub),
+            (Some((p, _)), None) => self.could_match(p, &t, sub),
+            (None, Some((a, _))) => self.could_match(pat, a, sub),
+            (None, None) => match (pat, &t) {
+                (Ty::Con(a), Ty::Con(b)) => a == b,
+                (Ty::App(f1, a1), Ty::App(f2, a2)) => self.could_match(f1, f2, sub) && self.could_match(a1, a2, sub),
+                (Ty::Con(a), Ty::App(f, m))
+                    if a == super::types::ARROW
+                        && matches!(self.metas.prune(f), Ty::Con(fc) if fc == super::types::FUN) =>
+                {
+                    self.could_match(&Ty::con(super::types::MULT_MANY), m, sub)
+                }
+                (Ty::App(f, m), Ty::Con(b))
+                    if b == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
+                {
+                    self.could_match(m, &Ty::con(super::types::MULT_MANY), sub)
+                }
+                (Ty::Skol(..), _) => pat == &t,
+                _ => false,
+            },
+        }
+    }
+
+    fn contains_family(&self, t: &Ty) -> bool {
+        if self.env.families.is_empty() {
+            return false;
+        }
+        if self.family_app(t.strip_kind_sig()).is_some() {
+            return true;
+        }
+        match t {
+            Ty::App(f, a) => self.contains_family(f) || self.contains_family(a),
+            Ty::Forall(_, _, body) => self.contains_family(body),
             _ => false,
         }
     }
 
+    /// Matches an instance head against zonked wanted arguments. Head arguments containing
+    /// type family applications (allowed under UndecidableInstances, e.g. `HasParams
+    /// (TNotificationMessage m) (MessageParams m)`) are matched after non-family arguments
+    /// bind their variables, substituting and normalizing the family pattern first.
+    fn match_head(&self, head: &[Ty], args: &[Ty], sub: &mut Vec<Option<Ty>>) -> bool {
+        if self.env.families.is_empty() || !head.iter().any(|p| self.contains_family(p)) {
+            return head.iter().zip(args).all(|(pat, t)| self.match_ty(pat, t, sub));
+        }
+        let mut deferred: Vec<usize> = Vec::new();
+        for (i, (pat, t)) in head.iter().zip(args).enumerate() {
+            if self.contains_family(pat) {
+                deferred.push(i);
+            } else if !self.match_ty(pat, t, sub) {
+                return false;
+            }
+        }
+        for i in deferred {
+            let pat = &head[i];
+            let t = &args[i];
+            let mut try_sub = sub.clone();
+            if self.match_ty(pat, t, &mut try_sub) {
+                *sub = try_sub;
+                continue;
+            }
+            let partial: Vec<Ty> = sub
+                .iter()
+                .enumerate()
+                .map(|(j, s)| s.clone().unwrap_or(Ty::Gen(j as u32)))
+                .collect();
+            let reduced = self.normalize(&subst_gen(pat, &partial));
+            let norm_t = self.normalize(t);
+            if !self.match_ty(&reduced, &norm_t, sub) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// One-way matching of an instance head pattern against a zonked type.
     fn match_ty(&self, pat: &Ty, t: &Ty, sub: &mut Vec<Option<Ty>>) -> bool {
-        match (pat, t) {
-            (Ty::Gen(i), _) => {
-                let i = *i as usize;
-                match &sub[i] {
-                    Some(prev) => *prev == *t,
-                    None => {
-                        sub[i] = Some(t.clone());
-                        true
-                    }
+        if let Ty::Gen(i) = pat {
+            let i = *i as usize;
+            return match &sub[i] {
+                Some(prev) => prev.strip_kind_sig() == t.strip_kind_sig(),
+                None => {
+                    sub[i] = Some(t.clone());
+                    true
                 }
-            }
-            (Ty::Con(a), Ty::Con(b)) => a == b,
-            (Ty::App(f1, a1), Ty::App(f2, a2)) => self.match_ty(f1, f2, sub) && self.match_ty(a1, a2, sub),
-            (Ty::Con(a), Ty::App(f, m))
-                if a == super::types::ARROW
-                    && matches!(self.metas.prune(f), Ty::Con(fc) if fc == super::types::FUN) =>
-            {
-                self.metas.prune(m).is_mult_many()
-            }
-            (Ty::App(f, m), Ty::Con(b))
-                if b == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
-            {
-                self.match_ty(m, &Ty::con(super::types::MULT_MANY), sub)
-            }
-            // A rigid variable (in a quantified given's head) matches only itself.
-            (Ty::Skol(..), _) => pat == t,
-            _ => false,
+            };
+        }
+        match (pat.as_kind_sig(), t.as_kind_sig()) {
+            (Some((p, kp)), Some((a, ka))) => self.match_ty(p, a, sub) && self.match_ty(kp, ka, sub),
+            (Some((p, _)), None) => self.match_ty(p, t, sub),
+            (None, Some((a, _))) => self.match_ty(pat, a, sub),
+            (None, None) => match (pat, t) {
+                (Ty::Con(a), Ty::Con(b)) => a == b,
+                (Ty::App(f1, a1), Ty::App(f2, a2)) => self.match_ty(f1, f2, sub) && self.match_ty(a1, a2, sub),
+                (Ty::Con(a), Ty::App(f, m))
+                    if a == super::types::ARROW
+                        && matches!(self.metas.prune(f), Ty::Con(fc) if fc == super::types::FUN) =>
+                {
+                    self.metas.prune(m).is_mult_many()
+                }
+                (Ty::App(f, m), Ty::Con(b))
+                    if b == super::types::ARROW && matches!(f.as_ref(), Ty::Con(fc) if fc == super::types::FUN) =>
+                {
+                    self.match_ty(m, &Ty::con(super::types::MULT_MANY), sub)
+                }
+                // A rigid variable (in a quantified given's head) matches only itself.
+                (Ty::Skol(..), _) => pat == t,
+                _ => false,
+            },
         }
     }
 

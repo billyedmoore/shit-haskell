@@ -1296,10 +1296,7 @@ fn write_element(bytes: &mut [u8], at: usize, size: usize, kind: &str, v: &Value
 /// Two cells holding the same evaluated constructor (values are copied between cells, so the
 /// cells may differ). Nothing is evaluated: GHC compares pointers.
 fn same_value(a: &Cell, b: &Cell) -> bool {
-    match (&*a.borrow(), &*b.borrow()) {
-        (Thunk::Done(Value::Con(x)), Thunk::Done(Value::Con(y))) => Rc::ptr_eq(x, y),
-        _ => false,
-    }
+    super::prims_ghc::cells_ptr_eq(a, b)
 }
 
 /// The element width (and whether the target is an indexed byte array) of an atomic primitive.

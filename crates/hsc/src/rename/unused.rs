@@ -1154,6 +1154,7 @@ mod tests {
             &[],
             None,
             true,
+            None,
         )
         .unwrap_or_else(|e| panic!("rename failed: {:?}", e.0));
         let mut out: Vec<(u32, Warning, String)> = warnings
@@ -1452,6 +1453,7 @@ main = pure ()
             &refs,
             None,
             true,
+            None,
         )
         .unwrap_or_else(|e| panic!("rename failed: {:?}", e.0));
         assert!(

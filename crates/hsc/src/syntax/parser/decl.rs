@@ -613,6 +613,7 @@ impl Parser {
                 }
                 return Ok(Decl::Data(DataDecl {
                     newtype: false,
+                    type_data: false,
                     context,
                     name,
                     tyvars,
@@ -643,6 +644,7 @@ impl Parser {
                 }
                 return Ok(Decl::Data(DataDecl {
                     newtype: false,
+                    type_data: false,
                     context,
                     name,
                     tyvars,
@@ -689,6 +691,7 @@ impl Parser {
         let deriving = self.deriving_clauses()?;
         Ok(Decl::Data(DataDecl {
             newtype,
+            type_data: false,
             context,
             name,
             tyvars,
@@ -702,6 +705,17 @@ impl Parser {
 
     fn type_decl(&mut self, loc: Loc, module: &str) -> PResult<Decl> {
         self.expect_kw(Kw::Type)?;
+        if self.at_kw(Kw::Data) {
+            if !self.exts.is_on("TypeData") {
+                return self.err("Type-level data declarations require TypeData");
+            }
+            self.bump();
+            let mut decl = self.data_decl(false, loc)?;
+            if let Decl::Data(ref mut dd) = decl {
+                dd.type_data = true;
+            }
+            return Ok(decl);
+        }
         if self.at_varid("family") {
             self.require_type_families()?;
             self.bump();

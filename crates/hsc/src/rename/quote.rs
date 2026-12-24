@@ -108,7 +108,9 @@ impl Q<'_, '_> {
     fn name(&self, q: &QName, kind: &str) -> Expr {
         match &q.qual {
             None => app(self.syn("mkName"), self.str(&q.name)),
-            Some(module) if module == super::LOCAL_IN_QUOTE => app(self.syn("mkName"), self.str(&q.name)),
+            Some(module) if module == super::LOCAL_IN_QUOTE || module == super::UNBOUND_IN_QUOTE => {
+                app(self.syn("mkName"), self.str(&q.name))
+            }
             Some(module) => {
                 let module = if module == "Builtin" { "GHC.Types".to_string() } else { module.clone() };
                 let pkg = package_of_module(&module, &self.rn.module);
@@ -135,6 +137,7 @@ impl Q<'_, '_> {
             Expr::Var(q, _) if q.qual.as_deref() == Some(super::UNBOUND_IN_QUOTE) => {
                 app(self.lib("unboundVarE"), app(self.syn("mkName"), self.str(&q.name)))
             }
+            Expr::Wild(_) => app(self.lib("unboundVarE"), app(self.syn("mkName"), self.str("_"))),
             Expr::Var(q, _) => match &q.qual {
                 // A variable of the enclosing code: its value, lifted.
                 None if !self.bound.contains(&q.name) => {

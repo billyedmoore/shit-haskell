@@ -1659,6 +1659,17 @@ impl Conv<'_> {
                     Expr::Lam(vec![Pat::Var(param, loc)], Box::new(body), loc)
                 }
             }
+            "LabelE" => {
+                let label = self.string(&a[0])?;
+                Expr::TyApp(
+                    Box::new(Expr::Var(
+                        QName { qual: Some("%G:GHC.Internal.OverloadedLabels".into()), name: "fromLabel".into() },
+                        loc,
+                    )),
+                    Type::Lit(Lit::Str(label), loc),
+                    loc,
+                )
+            }
             other => return Err(format!("Template Haskell expression {other} is not supported yet")),
         })
     }
@@ -1978,7 +1989,7 @@ impl Conv<'_> {
                         }
                     }
                     let deriving = self.deriv_clauses(&a[5])?;
-                    out.push(Decl::Data(DataDecl { newtype, context, name, tyvars, kind_sig: None, erased_kind_variables: Vec::new(), cons, deriving, loc }));
+                    out.push(Decl::Data(DataDecl { newtype, type_data: false, context, name, tyvars, kind_sig: None, erased_kind_variables: Vec::new(), cons, deriving, loc }));
                 }
                 "TySynD" => out.push(Decl::TypeSyn { name: self.binder(&a[0])?, tyvars: self.tyvar_binds(&a[1], false)?, erased_kind_variables: Vec::new(), rhs: self.ty(&a[2])?, loc }),
                 "ClassD" => {
@@ -2146,7 +2157,7 @@ impl Conv<'_> {
         let rhs = vars.iter().fold(Type::Con(QName::unqual(name.clone()), loc), |acc, v| {
             Type::App(Box::new(acc), Box::new(Type::Var(v.clone(), loc)))
         });
-        let data = Decl::Data(DataDecl { newtype, context, name, tyvars, kind_sig, erased_kind_variables: Vec::new(), cons, deriving, loc });
+        let data = Decl::Data(DataDecl { newtype, type_data: false, context, name, tyvars, kind_sig, erased_kind_variables: Vec::new(), cons, deriving, loc });
         Ok((data, Decl::TypeInstance { name: family, equation: TypeEquation { args, erased_kind_variables: Vec::new(), rhs, loc }, loc }))
     }
 
@@ -2500,7 +2511,7 @@ pub fn reify_table(local: &[Decl], module: &str, imported: &[(String, DataDecl)]
             data_insts.push((fam, args, dd.clone()));
         }
     }
-    let r_local = Reify { loc, global: None };
+    let r_local = Reify { loc, module: module.to_string(), renamed: false };
     for dd in locals {
         r_local.entries(&dd, module, &mut entries);
     }
@@ -2526,7 +2537,7 @@ pub fn reify_table(local: &[Decl], module: &str, imported: &[(String, DataDecl)]
         r_local.data_family_entries(fam_name, tvs, &insts, module, &mut entries);
     }
     for (m, dd) in imported {
-        Reify { loc, global: Some(m.clone()) }.entries(dd, m, &mut entries);
+        Reify { loc, module: m.clone(), renamed: true }.entries(dd, m, &mut entries);
     }
     Expr::List(entries, loc)
 }
@@ -2576,8 +2587,10 @@ fn collect_data(
 
 struct Reify {
     loc: Loc,
-    /// The module of a declaration given as renamed (its names are then global).
-    global: Option<String>,
+    /// The module declaring the entry being reified (used for `own` names).
+    module: String,
+    /// Whether the declaration has already been renamed (its referenced types carry global module names).
+    renamed: bool,
 }
 
 impl Reify {
@@ -2595,17 +2608,26 @@ impl Reify {
 
     /// The quoted name of a declaration's own type, constructor or field.
     fn own(&self, is_type: bool, name: &str) -> Expr {
-        let qual = self.global.as_ref().map(|m| format!("%G:{m}"));
-        Expr::NameQuote(is_type, QName { qual, name: name.into() }, self.loc)
+        Expr::NameQuote(is_type, QName { qual: Some(format!("%G:{}", self.module)), name: name.into() }, self.loc)
     }
 
     /// The quoted name of a type a field mentions.
     fn tycon(&self, q: &QName) -> Expr {
-        let qual = match (&self.global, &q.qual) {
-            (Some(_), Some(m)) if !m.starts_with("%G:") => Some(format!("%G:{m}")),
+        let qual = match (self.renamed, &q.qual) {
+            (true, Some(m)) if !m.starts_with("%G:") => Some(format!("%G:{m}")),
             _ => q.qual.clone(),
         };
         Expr::NameQuote(true, QName { qual, name: q.name.clone() }, self.loc)
+    }
+
+    /// The quoted name of a promoted data constructor (with its leading `'` stripped).
+    fn datacon(&self, q: &QName) -> Expr {
+        let bare = q.name.strip_prefix('\'').unwrap_or(&q.name);
+        let qual = match (self.renamed, &q.qual) {
+            (true, Some(m)) if !m.starts_with("%G:") => Some(format!("%G:{m}")),
+            _ => q.qual.clone(),
+        };
+        Expr::NameQuote(false, QName { qual, name: bare.into() }, self.loc)
     }
 
     /// A kind as a TH `Kind` value (`Type` and `*` both normalize to `StarT`, as in GHC).
@@ -2746,7 +2768,7 @@ impl Reify {
         let mut inst_decs = Vec::new();
         for (inst_module, args, dd) in insts {
             // The instance's constructors are named in its own module.
-            let r = Reify { loc, global: self.global.as_ref().map(|_| inst_module.clone()) };
+            let r = Reify { loc, module: inst_module.clone(), renamed: self.renamed };
             let entry = |occ: &str, info: Expr| Expr::Tuple(vec![Some(r.str(inst_module)), Some(r.str(occ)), Some(info)], loc);
             let inst_ty = args.iter().fold(app(self.syn("ConT"), self.own(true, fam_name)), |acc, a| app(app(self.syn("AppT"), acc), a.clone()));
             let cons: Vec<Expr> = dd.cons.iter().map(|c| r.con(c)).collect();
@@ -2914,6 +2936,7 @@ impl Reify {
         let loc = self.loc;
         let appt = |f: Expr, a: Expr| app(app(self.syn("AppT"), f), a);
         let tuple = |n: usize| app(self.syn("TupleT"), Expr::Lit(Lit::Int(n.to_string()), loc));
+        let promoted_tuple = |n: usize| app(self.syn("PromotedTupleT"), Expr::Lit(Lit::Int(n.to_string()), loc));
         match t {
             Type::Var(v, _) => app(self.syn("VarT"), self.mk_name(v)),
             Type::Con(q, _) => match q.name.as_str() {
@@ -2922,7 +2945,12 @@ impl Reify {
                 "->" => self.syn("ArrowT"),
                 "()" => tuple(0),
                 n if n.starts_with("(,") => tuple(n.len() - 1),
+                "'[]" => self.syn("PromotedNilT"),
+                "':" | ":" => self.syn("PromotedConsT"),
+                "'()" => promoted_tuple(0),
+                n if n.starts_with("'(,") => promoted_tuple(n.len() - 2),
                 _ if q.qual.as_deref() == Some("Builtin") => self.syn("WildCardT"),
+                _ if q.name.starts_with('\'') => app(self.syn("PromotedT"), self.datacon(q)),
                 _ => app(self.syn("ConT"), self.tycon(q)),
             },
             Type::App(f, a) => appt(self.ty(f), self.ty(a)),
@@ -2952,7 +2980,7 @@ pub fn class_entries(
 ) -> Vec<Expr> {
     classes
         .iter()
-        .map(|(module, info, insts)| Reify { loc, global: Some(module.clone()) }.class_entry(module, info, insts, local_insts))
+        .map(|(module, info, insts)| Reify { loc, module: module.clone(), renamed: true }.class_entry(module, info, insts, local_insts))
         .collect()
 }
 
@@ -2981,7 +3009,7 @@ impl Reify {
 
 /// The `reify` entry of a type synonym: `TyConI (TySynD name params rhs)`.
 pub fn synonym_entry(module: &str, occ: &str, syn: &crate::tc::env::Synonym, loc: Loc) -> Expr {
-    let r = Reify { loc, global: Some(module.to_string()) };
+    let r = Reify { loc, module: module.to_string(), renamed: true };
     let params: Vec<String> = (0..syn.nparams).map(|i| format!("a{i}")).collect();
     let tvs = params
         .iter()
@@ -2997,7 +3025,7 @@ pub fn synonym_entry(module: &str, occ: &str, syn: &crate::tc::env::Synonym, loc
 /// equation (`Fam args = R:rep vars`) and its representation type's declaration.
 pub fn imported_data_family_entries(module: &str, occ: &str, arity: usize, insts: &[(String, &crate::tc::env::FamEqn, &DataDecl)], loc: Loc) -> Vec<Expr> {
     use crate::tc::types::Ty;
-    let r = Reify { loc, global: Some(module.to_string()) };
+    let r = Reify { loc, module: module.to_string(), renamed: true };
     let tvs: Vec<Expr> = (0..arity)
         .map(|i| app(app(app(r.syn("KindedTV"), r.mk_name(&format!("a{i}"))), r.syn("BndrReq")), r.syn("StarT")))
         .collect();
@@ -3023,7 +3051,7 @@ pub fn imported_data_family_entries(module: &str, occ: &str, arity: usize, insts
 
 /// The `reify` entry of a primitive type (`Int#`): `PrimTyConI name 0 True`.
 pub fn prim_entry(occ: &str, loc: Loc) -> Expr {
-    let r = Reify { loc, global: Some("GHC.Prim".to_string()) };
+    let r = Reify { loc, module: "GHC.Prim".to_string(), renamed: true };
     let unlifted = Expr::Con(QName { qual: Some("%G:GHC.Types".into()), name: "True".into() }, loc);
     // The primitive types' parameters (GHC.Prim's declarations).
     let arity = match occ {
@@ -3115,7 +3143,7 @@ impl Reify {
             .collect();
         // Instances declared earlier in the same module (including by earlier declaration splices)
         // are not yet in `checker.env.instances`; include them so `reifyInstances` observes them.
-        let r_local = Reify { loc, global: None };
+        let r_local = Reify { loc, module: module.to_string(), renamed: false };
         for id in local_insts {
             let mut h = &id.head;
             let mut args = Vec::new();
@@ -3141,7 +3169,7 @@ impl Reify {
 pub fn reify_values_module(values: &[(String, &crate::tc::types::Scheme)], module: &str, name: &str, loc: Loc) -> Module {
     let mut entries = Vec::new();
     for (occ, scheme) in values {
-        let r = Reify { loc, global: Some(module.to_string()) };
+        let r = Reify { loc, module: module.to_string(), renamed: true };
         let ty = r.scheme(scheme);
         let nothing = Expr::Con(QName { qual: Some("%G:GHC.Internal.Maybe".into()), name: "Nothing".into() }, loc);
         let info = app(app(app(r.syn("VarI"), r.own(false, occ)), ty), nothing);
@@ -3208,7 +3236,21 @@ impl Reify {
                 crate::tc::types::LIST => self.syn("ListT"),
                 "Builtin.()" => app(self.syn("TupleT"), Expr::Lit(Lit::Int("0".into()), loc)),
                 n if n.starts_with("Builtin.(,") => app(self.syn("TupleT"), Expr::Lit(Lit::Int((n.len() - "Builtin.(".len()).to_string()), loc)),
-                n if n.contains('.') => app(self.syn("ConT"), self.global_name(true, n)),
+                "Builtin.'[]" => self.syn("PromotedNilT"),
+                "Builtin.':" => self.syn("PromotedConsT"),
+                "Builtin.'()" => app(self.syn("PromotedTupleT"), Expr::Lit(Lit::Int("0".into()), loc)),
+                n if n.starts_with("Builtin.'(,") => {
+                    app(self.syn("PromotedTupleT"), Expr::Lit(Lit::Int((n.len() - "Builtin.'(".len()).to_string()), loc))
+                }
+                n if n.contains('.') => {
+                    let occ = crate::tc::types::unqualify(n);
+                    if let Some(bare) = occ.strip_prefix('\'') {
+                        let module = n[..n.len() - occ.len()].trim_end_matches('.');
+                        app(self.syn("PromotedT"), Expr::NameQuote(false, QName { qual: Some(format!("%G:{module}")), name: bare.into() }, loc))
+                    } else {
+                        app(self.syn("ConT"), self.global_name(true, n))
+                    }
+                }
                 _ => self.syn("WildCardT"),
             },
             Ty::App(f, a) => appt(self.tc_ty(f, names), self.tc_ty(a, names)),

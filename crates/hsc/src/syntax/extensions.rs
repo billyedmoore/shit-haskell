@@ -63,6 +63,7 @@ const GHC2024_ADDITIONS: &[&str] = &[
 const HASKELL2010: &[&str] = &[
     "CUSKs",
     "DatatypeContexts",
+    "DeepSubsumption",
     "DoAndIfThenElse",
     "EmptyDataDecls",
     "FieldSelectors",

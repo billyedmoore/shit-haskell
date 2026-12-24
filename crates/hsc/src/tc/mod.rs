@@ -161,6 +161,8 @@ pub struct Checker {
     /// The variables a signature uses in kinds (`(a :: k)`, `TYPE r`), by binding key: they stay
     /// flexible when the binding is checked (kinds are not inferred).
     pub sig_kind_vars: HashMap<String, Vec<String>>,
+    /// Explicit binder kind annotations (`forall (m :: Method f t)`) from signatures, by binding key.
+    pub sig_var_kinds: HashMap<String, Vec<(String, crate::syntax::ast::Type)>>,
     /// OverloadedStrings is on in the module being checked: string literals are `fromString`.
     pub overloaded_strings: bool,
     pub flexible_instances: bool,
@@ -191,6 +193,8 @@ pub struct Checker {
     pub given_wait: Option<usize>,
     /// Annotated kinds of skolem variables in scope (e.g. from kind-annotated instance heads).
     pub skol_kinds: HashMap<u32, String>,
+    /// Concrete applied data-kind `Ty` for skolem variables in scope (e.g. `Method ServerToClient Notification`).
+    pub skol_kind_tys: HashMap<u32, Ty>,
     /// PolyKinds is on in the module being checked: unsolved declaration kind metas are generalised.
     pub poly_kinds: bool,
     /// Accumulated typechecker errors for multi-error reporting.
@@ -226,6 +230,12 @@ pub struct Checker {
     /// Multiplicity unification variables created for DataCon wrappers, lambdas, and spines;
     /// unsolved ones default to `'Many` at binding boundaries.
     pub(super) mult_metas: Vec<u32>,
+    /// DeepSubsumption is on (explicitly or via Haskell98/Haskell2010): eta-expand higher-rank functions.
+    pub deep_subsumption: bool,
+    /// Real module name -> internal disambiguated module keys (`M_pkg_<hash>`, `M_home`), so
+    /// Template Haskell `%G:M.x` references (including unexported helpers) resolve to the loaded
+    /// renamed module that defines `x`.
+    pub renamed_modules: HashMap<String, Vec<String>>,
 }
 
 /// The module name of built-in syntax.
@@ -291,6 +301,7 @@ impl Checker {
             named_wildcards: true,
             impredicative_types: false,
             sig_kind_vars: HashMap::new(),
+            sig_var_kinds: HashMap::new(),
             overloaded_strings: false,
             flexible_instances: true,
             type_synonym_instances: true,
@@ -307,6 +318,7 @@ impl Checker {
             deferred_eqs: Vec::new(),
             given_wait: None,
             skol_kinds: HashMap::new(),
+            skol_kind_tys: HashMap::new(),
             poly_kinds: true,
             errors: Vec::new(),
             poisoned_vars: std::collections::HashSet::new(),
@@ -322,6 +334,8 @@ impl Checker {
             usage_depth: 0,
             cur_usage: usage::UsageEnv::empty(),
             mult_metas: Vec::new(),
+            deep_subsumption: false,
+            renamed_modules: HashMap::new(),
         };
         c.install_builtins();
         c
@@ -504,22 +518,34 @@ impl Checker {
         if self.vars.contains_key(key) {
             return key.to_string();
         }
-        let Some(occ) = key.strip_prefix("Base.") else {
+        if let Some(occ) = key.strip_prefix("Base.") {
+            // A definition of the module being checked (a class method included) comes first, for the
+            // GHC library modules that define these names themselves; elsewhere a module's own `foldr`
+            // (Data.ByteString's) is not the one desugaring means.
+            let own = format!("{}.{occ}", self.module);
+            if !self.user_module && self.module.starts_with("GHC.") && (self.vars.contains_key(&own) || self.env.values.contains_key(&own)) {
+                return own;
+            }
+            // The real library's definition is preferred when it is loaded: a name written `Base.x`
+            // stands for it, so that its classes are the ones the program's instances are for.
+            for m in WIRED_MODULES {
+                let candidate = format!("{m}.{occ}");
+                if self.env.values.contains_key(&candidate) {
+                    return candidate;
+                }
+            }
             return key.to_string();
-        };
-        // A definition of the module being checked (a class method included) comes first, for the
-        // GHC library modules that define these names themselves; elsewhere a module's own `foldr`
-        // (Data.ByteString's) is not the one desugaring means.
-        let own = format!("{}.{occ}", self.module);
-        if !self.user_module && self.module.starts_with("GHC.") && (self.vars.contains_key(&own) || self.env.values.contains_key(&own)) {
-            return own;
         }
-        // The real library's definition is preferred when it is loaded: a name written `Base.x`
-        // stands for it, so that its classes are the ones the program's instances are for.
-        for m in WIRED_MODULES {
-            let candidate = format!("{m}.{occ}");
-            if self.env.values.contains_key(&candidate) {
-                return candidate;
+        if !self.env.values.contains_key(key) && !self.env.datacons.contains_key(key) {
+            if let Some((m, occ)) = key.rsplit_once('.') {
+                if let Some(alts) = self.renamed_modules.get(m) {
+                    for alt in alts {
+                        let candidate = format!("{alt}.{occ}");
+                        if self.env.values.contains_key(&candidate) || self.env.datacons.contains_key(&candidate) {
+                            return candidate;
+                        }
+                    }
+                }
             }
         }
         key.to_string()
@@ -530,17 +556,36 @@ impl Checker {
         if self.env.tycons.contains_key(key) {
             return key.to_string();
         }
-        let Some(occ) = key.strip_prefix("Base.") else {
+        if let Some(occ) = key.strip_prefix("Base.") {
+            let own = format!("{}.{occ}", self.module);
+            if self.env.tycons.contains_key(&own) {
+                return own;
+            }
+            for m in WIRED_MODULES {
+                let candidate = format!("{m}.{occ}");
+                if self.env.tycons.contains_key(&candidate) {
+                    return candidate;
+                }
+            }
             return key.to_string();
-        };
-        let own = format!("{}.{occ}", self.module);
-        if self.env.tycons.contains_key(&own) {
-            return own;
         }
-        for m in WIRED_MODULES {
-            let candidate = format!("{m}.{occ}");
-            if self.env.tycons.contains_key(&candidate) {
-                return candidate;
+        if !self.env.synonyms.contains_key(key)
+            && !self.env.families.contains_key(key)
+            && !self.env.classes.contains_key(key)
+        {
+            if let Some((m, occ)) = key.rsplit_once('.') {
+                if let Some(alts) = self.renamed_modules.get(m) {
+                    for alt in alts {
+                        let candidate = format!("{alt}.{occ}");
+                        if self.env.tycons.contains_key(&candidate)
+                            || self.env.synonyms.contains_key(&candidate)
+                            || self.env.families.contains_key(&candidate)
+                            || self.env.classes.contains_key(&candidate)
+                        {
+                            return candidate;
+                        }
+                    }
+                }
             }
         }
         key.to_string()
@@ -1059,7 +1104,8 @@ Expected: {e}
             "GHC.Prim.FUN".into(),
             arr(multiplicity, arr(app(type_con.clone(), Kind::Gen(0)), arr(app(type_con.clone(), Kind::Gen(1)), star.clone()))),
         );
-        self.kinds.tycons.insert("GHC.Prim.Proxy#".into(), arr(Kind::Gen(0), zero_bit_type));
+        self.kinds.tycons.insert("GHC.Prim.Proxy#".into(), arr(Kind::Gen(0), zero_bit_type.clone()));
+        self.kinds.tycons.insert("GHC.Prim.State#".into(), arr(star.clone(), zero_bit_type));
         for (prim, rep) in [
             ("GHC.Prim.Int#", "GHC.Types.'IntRep"),
             ("GHC.Prim.Word#", "GHC.Types.'WordRep"),
@@ -1320,6 +1366,8 @@ pub struct AltMark {
     skol: std::collections::HashMap<u32, Ty>,
     apps: HashMap<u32, (String, Ty)>,
     skol_kinds: HashMap<u32, String>,
+    skol_kind_tys: HashMap<u32, Ty>,
+    flex_subst: Vec<(u32, Option<Ty>)>,
     outer: Vec<Wanted>,
     scoped: usize,
     known_cons: usize,
@@ -1335,6 +1383,23 @@ impl Checker {
             .map(|(_, c)| c.as_str())
     }
 
+    /// Preserves a refined skolem's applied data-kind annotation on its GADT refinement
+    /// (e.g. `m :: Method ServerToClient Notification` refined to `Method_CustomMethod s`
+    /// keeps `(Method_CustomMethod s :: Method ServerToClient Notification)` so kind-indexed
+    /// type families and GADT constructors see the concrete direction/kind).
+    pub(super) fn attach_skol_kind_sigs(&mut self) {
+        if self.skol_kind_tys.is_empty() || self.metas.skol_binds.is_empty() {
+            return;
+        }
+        for (&id, rhs) in self.metas.skol_binds.iter_mut() {
+            if rhs.as_kind_sig().is_none() {
+                if let Some(k_ty) = self.skol_kind_tys.get(&id) {
+                    *rhs = Ty::kind_sig(rhs.clone(), k_ty.clone());
+                }
+            }
+        }
+    }
+
     /// Application forms come from givens. Keep those of the enclosing scope,
     /// including when checking the inner scope reports an error.
     fn with_application_scope<T>(&mut self, body: impl FnOnce(&mut Self) -> TR<T>) -> TR<T> {
@@ -1345,11 +1410,18 @@ impl Checker {
     }
 
     pub fn alt_begin(&mut self) -> AltMark {
+        let flex_subst = self
+            .flex_kinds
+            .iter()
+            .map(|&m| (m, self.metas.subst.get(m as usize).and_then(|s| s.clone())))
+            .collect();
         AltMark {
             givens: self.givens.len(),
             skol: self.metas.skol_binds.clone(),
             apps: self.skol_apps.clone(),
             skol_kinds: self.skol_kinds.clone(),
+            skol_kind_tys: self.skol_kind_tys.clone(),
+            flex_subst,
             outer: std::mem::take(&mut self.wanted),
             scoped: self.scoped.len(),
             known_cons: self.known_cons.len(),
@@ -1385,9 +1457,46 @@ impl Checker {
         self.wanted.extend(inner);
     }
 
+    /// Refines skolem kinds when a GADT constructor result carries an applied data-kind
+    /// annotation (e.g. `IsClientNot :: ClientNotOrReq (m :: Method ClientToServer Notification)`
+    /// matched against `ClientNotOrReq m`).
+    pub(super) fn refine_gadt_skol_kinds(&mut self, pat: &Ty, scrut: &Ty, changed: &mut bool) -> TR<()> {
+        let pat = self.metas.prune(pat);
+        let scrut = self.metas.prune(scrut);
+        if let Some((_, k_ty)) = pat.as_kind_sig() {
+            let inner_scrut = self.metas.prune(scrut.strip_kind_sig());
+            if let Ty::Skol(id, _) = inner_scrut {
+                let k_zonked = self.metas.zonk(k_ty);
+                if let Some(existing_k) = self.skol_kind_tys.get(&id).cloned() {
+                    let _ = self.unify_at(&existing_k, &k_zonked);
+                }
+                let k_final = self.metas.zonk(&k_zonked);
+                let tag = families::ty_to_kind_tag(&k_final);
+                if self.skol_kinds.get(&id).map(String::as_str) != Some(tag.as_str()) {
+                    *changed = true;
+                }
+                self.skol_kinds.insert(id, tag);
+                self.skol_kind_tys.insert(id, k_final);
+                return Ok(());
+            }
+        }
+        if let (Ty::App(pf, pa), Ty::App(sf, sa)) = (pat.strip_kind_sig(), scrut.strip_kind_sig()) {
+            self.refine_gadt_skol_kinds(pf, sf, changed)?;
+            self.refine_gadt_skol_kinds(pa, sa, changed)?;
+        }
+        Ok(())
+    }
+
     /// Whether the scope begun at `mark` has introduced givens or refinements so far.
     pub fn alt_introduced(&self, mark: &AltMark) -> bool {
-        self.givens.len() > mark.givens || self.metas.skol_binds.len() != mark.skol.len() || self.skol_apps != mark.apps
+        self.givens.len() > mark.givens
+            || self.metas.skol_binds.len() != mark.skol.len()
+            || self.skol_apps != mark.apps
+            || self.skol_kinds != mark.skol_kinds
+            || mark
+                .flex_subst
+                .iter()
+                .any(|(m, old)| self.metas.subst.get(*m as usize) != Some(old))
     }
 
     /// Ends an alternative, answering the evidence bindings of the constraints solved in it (to
@@ -1435,6 +1544,14 @@ impl Checker {
         self.metas.skol_binds = mark.skol;
         self.skol_apps = mark.apps;
         self.skol_kinds = mark.skol_kinds;
+        self.skol_kind_tys = mark.skol_kind_tys;
+        if introduced {
+            for (m, old) in mark.flex_subst {
+                if let Some(slot) = self.metas.subst.get_mut(m as usize) {
+                    *slot = old;
+                }
+            }
+        }
         // Type variables that a pattern signature bound are in scope in its alternative only.
         self.scoped.truncate(mark.scoped);
         self.known_cons.truncate(mark.known_cons);
