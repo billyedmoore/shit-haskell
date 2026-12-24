@@ -149,10 +149,10 @@ pub struct SumRet {
 /// A top-level zero-arity CAF binding whose RHS is a static/shared constructor application
 /// (optionally wrapping a 1-level static 2..=3-field product constructor).
 #[derive(Clone, Debug)]
-struct CafCon {
-    con: String,
-    args: Vec<Core>,
-    inner_con: Option<(String, Vec<Core>)>,
+pub(crate) struct CafCon {
+    pub(crate) con: String,
+    pub(crate) args: Vec<Core>,
+    pub(crate) inner_con: Option<(String, Vec<Core>)>,
 }
 
 /// A closure: a function of `arity` stack arguments, or a thunk (arity 0), with its captured atoms.
@@ -490,17 +490,17 @@ pub fn default_con_tag(name: &str) -> (u8, u32) {
 /// Physical heap layout for a data constructor whose strict primitive fields (`Int`/`Word`/`Char`/`Double`)
 /// are stored unboxed as trailing raw words after its boxed pointer fields.
 #[derive(Clone, Debug)]
-struct UnboxedCon {
-    arity: usize,
+pub(crate) struct UnboxedCon {
+    pub(crate) arity: usize,
     /// Per original Core field index: `0` if boxed pointer, else `NUM_INT`/`NUM_CHAR`/`NUM_DOUBLE`.
-    field_kinds: Vec<u8>,
+    pub(crate) field_kinds: Vec<u8>,
     /// Physical word index -> original Core field index (boxed fields first, then raw fields).
-    phys_to_core: Vec<usize>,
+    pub(crate) phys_to_core: Vec<usize>,
     /// Number of trailing raw words (`> 0`).
-    raw_count: u32,
+    pub(crate) raw_count: u32,
 }
 
-type UnboxedCons = HashMap<String, UnboxedCon>;
+pub(crate) type UnboxedCons = HashMap<String, UnboxedCon>;
 
 fn compute_unboxed_cons(binds: &[TopBind], numeric: &NumericParams) -> UnboxedCons {
     if std::env::var_os("HSC_NO_UNBOX_CON").is_some() {
@@ -630,15 +630,15 @@ fn is_total_raw_prim(p: &str) -> bool {
     )
 }
 
-fn is_whnf_or_total_prim(e: &Core, whnf: &crate::fx::FxHashSet<String>) -> bool {
+fn is_whnf_or_total_prim_ref(e: &Core, whnf: &crate::fx::FxHashSet<&str>) -> bool {
     match e {
         Core::Lit(_) | Core::Con(_, _) => true,
         Core::Var(v) => whnf.contains(v.as_str()),
         Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-            is_whnf_or_total_prim(&args[0], whnf)
+            is_whnf_or_total_prim_ref(&args[0], whnf)
         }
         Core::Prim(p, args) if is_total_raw_prim(p) => {
-            args.iter().all(|a| is_whnf_or_total_prim(a, whnf))
+            args.iter().all(|a| is_whnf_or_total_prim_ref(a, whnf))
         }
         _ => false,
     }
@@ -904,30 +904,33 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
         return;
     }
 
-    fn push_strict_con_whnf(
+    fn push_strict_con_whnf_ref<'a>(
         con: &str,
-        vars: &[String],
+        vars: &'a [String],
         numeric: &NumericParams,
         out: &UnboxedCons,
-        whnf: &mut HashSet<String>,
-    ) -> (Vec<String>, Vec<String>) {
-        let (removed, mut added) = push_con_alt_whnf(con, vars, out, whnf);
+        whnf: &mut HashSet<&'a str>,
+    ) -> (Vec<&'a str>, Vec<&'a str>) {
+        let (removed, mut added) = push_con_alt_whnf_ref(con, vars, out, whnf);
         if let Some(flags) = numeric.strict_cons.get(con).filter(|f| f.len() == vars.len()) {
             for (i, v) in vars.iter().enumerate() {
-                if flags[i] && !vars[i + 1..].iter().any(|u| u == v) && whnf.insert(v.clone()) {
-                    added.push(v.clone());
+                if flags[i] && !vars[i + 1..].iter().any(|u| u == v) && whnf.insert(v.as_str()) {
+                    added.push(v.as_str());
                 }
             }
         }
         if matches!(con, "GHC.Types.I#" | "GHC.Types.W#" | "GHC.Types.C#" | "GHC.Types.D#" | "GHC.Types.F#")
             && vars.len() == 1
         {
-            if whnf.insert(vars[0].clone()) {
-                added.push(vars[0].clone());
+            if whnf.insert(vars[0].as_str()) {
+                added.push(vars[0].as_str());
             }
         }
         (removed, added)
     }
+
+    let cand_idx: HashMap<&str, usize> =
+        cands.iter().enumerate().map(|(i, &(name, _))| (name, i)).collect();
 
     loop {
         let mut param_whnf: HashMap<&str, Vec<bool>> = HashMap::default();
@@ -946,6 +949,151 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
             }
         }
 
+        // Pass 1 (parallel): scan all bindings against initial all-true `param_whnf` to collect
+        // initial falsifications; Pass 2 then closes any shrunk callers to the exact greatest
+        // fixed point.
+        #[allow(clippy::too_many_arguments)]
+        fn check_calls_pass1<'a>(
+            e: &'a Core,
+            param_whnf_init: &HashMap<&'a str, Vec<bool>>,
+            numeric: &NumericParams,
+            out: &UnboxedCons,
+            shadowed: &mut HashMap<&'a str, usize>,
+            whnf: &mut HashSet<&'a str>,
+            local_bad: &mut HashMap<&'a str, Vec<bool>>,
+        ) {
+            match e {
+                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+                Core::App(_, _) => {
+                    let mut cur = e;
+                    let mut args = Vec::new();
+                    while let Core::App(f, a) = cur {
+                        args.push(a.as_ref());
+                        cur = f.as_ref();
+                    }
+                    args.reverse();
+                    if let Core::Var(g) = cur {
+                        if !shadowed.contains_key(g.as_str()) {
+                            if let Some((&gk, init_flags)) = param_whnf_init.get_key_value(g.as_str()) {
+                                if args.len() == init_flags.len() {
+                                    for (j, a) in args.iter().enumerate() {
+                                        let still_true = local_bad
+                                            .get(gk)
+                                            .map_or(true, |fs| fs[j]);
+                                        if still_true && !is_whnf_or_total_prim_ref(a, whnf) {
+                                            let fs = local_bad
+                                                .entry(gk)
+                                                .or_insert_with(|| vec![true; init_flags.len()]);
+                                            fs[j] = false;
+                                        }
+                                    }
+                                    for a in args {
+                                        check_calls_pass1(a, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    check_calls_pass1(cur, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    for a in args {
+                        check_calls_pass1(a, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    }
+                }
+                Core::Lam(p, body) => {
+                    let rem = push_shadow_whnf_ref(std::iter::once(p.as_str()), whnf);
+                    *shadowed.entry(p.as_str()).or_insert(0) += 1;
+                    check_calls_pass1(body, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    if let Some(c) = shadowed.get_mut(p.as_str()) {
+                        *c -= 1;
+                        if *c == 0 {
+                            shadowed.remove(p.as_str());
+                        }
+                    }
+                    pop_removed_whnf_ref(rem, whnf);
+                }
+                Core::Let(lbs, body) => {
+                    let rem = push_shadow_whnf_ref(lbs.iter().map(|(n, _)| n.as_str()), whnf);
+                    for (n, _) in lbs {
+                        *shadowed.entry(n.as_str()).or_insert(0) += 1;
+                    }
+                    for (_, r) in lbs {
+                        check_calls_pass1(r, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    }
+                    let mut added = Vec::new();
+                    for (n, r) in lbs {
+                        if !lbs.iter().any(|(_, rhs)| free_mentions(rhs, n))
+                            && is_whnf_or_total_prim_ref(r, whnf)
+                            && whnf.insert(n.as_str())
+                        {
+                            added.push(n.as_str());
+                        }
+                    }
+                    check_calls_pass1(body, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    pop_added_whnf_ref(added, whnf);
+                    for (n, _) in lbs {
+                        if let Some(c) = shadowed.get_mut(n.as_str()) {
+                            *c -= 1;
+                            if *c == 0 {
+                                shadowed.remove(n.as_str());
+                            }
+                        }
+                    }
+                    pop_removed_whnf_ref(rem, whnf);
+                }
+                Core::Case(s, b, alts) => {
+                    check_calls_pass1(s, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    let added = push_case_whnf_ref(s, b, whnf);
+                    *shadowed.entry(b.as_str()).or_insert(0) += 1;
+                    for alt in alts {
+                        match alt {
+                            Alt::Con(c, vars, body) => {
+                                let saved = push_strict_con_whnf_ref(c, vars, numeric, out, whnf);
+                                for v in vars {
+                                    *shadowed.entry(v.as_str()).or_insert(0) += 1;
+                                }
+                                check_calls_pass1(body, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                                for v in vars {
+                                    if let Some(cnt) = shadowed.get_mut(v.as_str()) {
+                                        *cnt -= 1;
+                                        if *cnt == 0 {
+                                            shadowed.remove(v.as_str());
+                                        }
+                                    }
+                                }
+                                pop_con_alt_whnf_ref(saved, whnf);
+                            }
+                            Alt::Lit(_, body) | Alt::Default(body) => {
+                                check_calls_pass1(body, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                            }
+                        }
+                    }
+                    if let Some(c) = shadowed.get_mut(b.as_str()) {
+                        *c -= 1;
+                        if *c == 0 {
+                            shadowed.remove(b.as_str());
+                        }
+                    }
+                    pop_added_whnf_ref(added, whnf);
+                }
+                Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+                    check_calls_pass1(&args[0], param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.as_str()));
+                    check_calls_pass1(&args[1], param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    if ins {
+                        if let Core::Var(v) = &args[0] {
+                            whnf.remove(v.as_str());
+                        }
+                    }
+                }
+                Core::Con(_, args) | Core::Prim(_, args) => {
+                    for a in args {
+                        check_calls_pass1(a, param_whnf_init, numeric, out, shadowed, whnf, local_bad);
+                    }
+                }
+            }
+        }
+
         // Greatest fixed point: shrink `param_whnf[g][j]` whenever any call passes a non-WHNF arg.
         // In `check_calls` for binding `b`, `whnf` only depends on `param_whnf[b]` (never on any
         // other function's `param_whnf`), so after pass 1 over all bindings we only need to
@@ -953,11 +1101,10 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
         #[allow(clippy::too_many_arguments)]
         fn check_calls<'a>(
             e: &'a Core,
-            arities: &HashMap<&'a str, usize>,
             numeric: &NumericParams,
             out: &UnboxedCons,
             shadowed: &mut HashMap<&'a str, usize>,
-            whnf: &mut HashSet<String>,
+            whnf: &mut HashSet<&'a str>,
             param_whnf: &mut HashMap<&'a str, Vec<bool>>,
             worklist: &mut std::collections::VecDeque<&'a str>,
             in_worklist: &mut HashSet<&'a str>,
@@ -979,7 +1126,7 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                                     let mut shrunk = false;
                                     let flags = param_whnf.get_mut(gk).unwrap();
                                     for (j, a) in args.iter().enumerate() {
-                                        if flags[j] && !is_whnf_or_total_prim(a, whnf) {
+                                        if flags[j] && !is_whnf_or_total_prim_ref(a, whnf) {
                                             flags[j] = false;
                                             shrunk = true;
                                         }
@@ -988,49 +1135,49 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                                         worklist.push_back(gk);
                                     }
                                     for a in args {
-                                        check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                                        check_calls(a, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                                     }
                                     return;
                                 }
                             }
                         }
                     }
-                    check_calls(cur, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    check_calls(cur, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                     for a in args {
-                        check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                        check_calls(a, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                     }
                 }
                 Core::Lam(p, body) => {
-                    let rem = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
+                    let rem = push_shadow_whnf_ref(std::iter::once(p.as_str()), whnf);
                     *shadowed.entry(p.as_str()).or_insert(0) += 1;
-                    check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    check_calls(body, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                     if let Some(c) = shadowed.get_mut(p.as_str()) {
                         *c -= 1;
                         if *c == 0 {
                             shadowed.remove(p.as_str());
                         }
                     }
-                    pop_removed_whnf(rem, whnf);
+                    pop_removed_whnf_ref(rem, whnf);
                 }
                 Core::Let(lbs, body) => {
-                    let rem = push_shadow_whnf(lbs.iter().map(|(n, _)| n.as_str()), whnf);
+                    let rem = push_shadow_whnf_ref(lbs.iter().map(|(n, _)| n.as_str()), whnf);
                     for (n, _) in lbs {
                         *shadowed.entry(n.as_str()).or_insert(0) += 1;
                     }
                     for (_, r) in lbs {
-                        check_calls(r, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                        check_calls(r, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                     }
                     let mut added = Vec::new();
                     for (n, r) in lbs {
                         if !lbs.iter().any(|(_, rhs)| free_mentions(rhs, n))
-                            && is_whnf_or_total_prim(r, whnf)
-                            && whnf.insert(n.clone())
+                            && is_whnf_or_total_prim_ref(r, whnf)
+                            && whnf.insert(n.as_str())
                         {
-                            added.push(n.clone());
+                            added.push(n.as_str());
                         }
                     }
-                    check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
-                    pop_added_whnf(added, whnf);
+                    check_calls(body, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    pop_added_whnf_ref(added, whnf);
                     for (n, _) in lbs {
                         if let Some(c) = shadowed.get_mut(n.as_str()) {
                             *c -= 1;
@@ -1039,20 +1186,20 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                             }
                         }
                     }
-                    pop_removed_whnf(rem, whnf);
+                    pop_removed_whnf_ref(rem, whnf);
                 }
                 Core::Case(s, b, alts) => {
-                    check_calls(s, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
-                    let added = push_case_whnf(s, b, whnf);
+                    check_calls(s, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    let added = push_case_whnf_ref(s, b, whnf);
                     *shadowed.entry(b.as_str()).or_insert(0) += 1;
                     for alt in alts {
                         match alt {
                             Alt::Con(c, vars, body) => {
-                                let saved = push_strict_con_whnf(c, vars, numeric, out, whnf);
+                                let saved = push_strict_con_whnf_ref(c, vars, numeric, out, whnf);
                                 for v in vars {
                                     *shadowed.entry(v.as_str()).or_insert(0) += 1;
                                 }
-                                check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                                check_calls(body, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                                 for v in vars {
                                     if let Some(cnt) = shadowed.get_mut(v.as_str()) {
                                         *cnt -= 1;
@@ -1061,10 +1208,10 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                                         }
                                     }
                                 }
-                                pop_con_alt_whnf(saved, whnf);
+                                pop_con_alt_whnf_ref(saved, whnf);
                             }
                             Alt::Lit(_, body) | Alt::Default(body) => {
-                                check_calls(body, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                                check_calls(body, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                             }
                         }
                     }
@@ -1074,12 +1221,12 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                             shadowed.remove(b.as_str());
                         }
                     }
-                    pop_added_whnf(added, whnf);
+                    pop_added_whnf_ref(added, whnf);
                 }
                 Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                    check_calls(&args[0], arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
-                    let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.clone()));
-                    check_calls(&args[1], arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    check_calls(&args[0], numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                    let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.as_str()));
+                    check_calls(&args[1], numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                     if ins {
                         if let Core::Var(v) = &args[0] {
                             whnf.remove(v.as_str());
@@ -1088,103 +1235,126 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                 }
                 Core::Con(_, args) | Core::Prim(_, args) => {
                     for a in args {
-                        check_calls(a, arities, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
+                        check_calls(a, numeric, out, shadowed, whnf, param_whnf, worklist, in_worklist);
                     }
                 }
             }
         }
+
+        let pass1_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+            let mut local_bad: HashMap<&str, Vec<bool>> = HashMap::default();
+            let mut shadowed: HashMap<&str, usize> = HashMap::default();
+            let mut whnf: HashSet<&str> = HashSet::default();
+            for b in chunk {
+                let (params, body) = &bodies[b.name.as_str()];
+                shadowed.clear();
+                whnf.clear();
+                let is_cand = param_whnf.contains_key(b.name.as_str());
+                for &p in params {
+                    *shadowed.entry(p).or_insert(0) += 1;
+                    if is_cand {
+                        whnf.insert(p);
+                    }
+                }
+                check_calls_pass1(body, &param_whnf, numeric, out, &mut shadowed, &mut whnf, &mut local_bad);
+            }
+            local_bad
+        });
         let mut worklist: std::collections::VecDeque<&str> = std::collections::VecDeque::new();
         let mut in_worklist: HashSet<&str> = HashSet::default();
-        let mut shadowed: HashMap<&str, usize> = HashMap::default();
-        let mut whnf: HashSet<String> = HashSet::default();
-        for b in binds {
-            let (params, body) = &bodies[b.name.as_str()];
-            shadowed.clear();
-            whnf.clear();
-            for (i, &p) in params.iter().enumerate() {
-                *shadowed.entry(p).or_insert(0) += 1;
-                if param_whnf.get(b.name.as_str()).is_some_and(|fs| fs[i]) {
-                    whnf.insert(p.to_string());
+        for part in pass1_parts {
+            for (gk, lflags) in part {
+                if let Some(flags) = param_whnf.get_mut(gk) {
+                    let mut shrunk = false;
+                    for (dst, src) in flags.iter_mut().zip(lflags) {
+                        if *dst && !src {
+                            *dst = false;
+                            shrunk = true;
+                        }
+                    }
+                    if shrunk && in_worklist.insert(gk) {
+                        worklist.push_back(gk);
+                    }
                 }
             }
-            check_calls(body, &arities, numeric, out, &mut shadowed, &mut whnf, &mut param_whnf, &mut worklist, &mut in_worklist);
         }
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
+        let mut whnf: HashSet<&str> = HashSet::default();
         while let Some(name) = worklist.pop_front() {
             in_worklist.remove(name);
             let (params, body) = &bodies[name];
             shadowed.clear();
             whnf.clear();
+            let pflags = param_whnf.get(name).map(Vec::as_slice);
             for (i, &p) in params.iter().enumerate() {
                 *shadowed.entry(p).or_insert(0) += 1;
-                if param_whnf.get(name).is_some_and(|fs| fs[i]) {
-                    whnf.insert(p.to_string());
+                if pflags.is_some_and(|fs| fs[i]) {
+                    whnf.insert(p);
                 }
             }
-            check_calls(body, &arities, numeric, out, &mut shadowed, &mut whnf, &mut param_whnf, &mut worklist, &mut in_worklist);
+            check_calls(body, numeric, out, &mut shadowed, &mut whnf, &mut param_whnf, &mut worklist, &mut in_worklist);
         }
 
-        // Check every `Core::Con(c, args)` for candidate constructors using the converged `param_whnf`.
-        let mut field_ok: HashMap<&str, Vec<bool>> = cands
-            .iter()
-            .map(|&(name, np)| (name, np.iter().map(|&k| k != 0).collect()))
-            .collect();
+        // Check every `Core::Con(c, args)` for candidate constructors in parallel using the
+        // converged `param_whnf`.
         fn check_cons<'a>(
             e: &'a Core,
             numeric: &NumericParams,
             out: &UnboxedCons,
-            whnf: &mut HashSet<String>,
-            field_ok: &mut HashMap<&'a str, Vec<bool>>,
+            cand_idx: &HashMap<&str, usize>,
+            whnf: &mut HashSet<&'a str>,
+            field_ok: &mut [Vec<bool>],
         ) {
             match e {
                 Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
                 Core::App(f, a) => {
-                    check_cons(f, numeric, out, whnf, field_ok);
-                    check_cons(a, numeric, out, whnf, field_ok);
+                    check_cons(f, numeric, out, cand_idx, whnf, field_ok);
+                    check_cons(a, numeric, out, cand_idx, whnf, field_ok);
                 }
                 Core::Lam(p, body) => {
-                    let rem = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
-                    check_cons(body, numeric, out, whnf, field_ok);
-                    pop_removed_whnf(rem, whnf);
+                    let rem = push_shadow_whnf_ref(std::iter::once(p.as_str()), whnf);
+                    check_cons(body, numeric, out, cand_idx, whnf, field_ok);
+                    pop_removed_whnf_ref(rem, whnf);
                 }
                 Core::Let(lbs, body) => {
-                    let rem = push_shadow_whnf(lbs.iter().map(|(n, _)| n.as_str()), whnf);
+                    let rem = push_shadow_whnf_ref(lbs.iter().map(|(n, _)| n.as_str()), whnf);
                     for (_, r) in lbs {
-                        check_cons(r, numeric, out, whnf, field_ok);
+                        check_cons(r, numeric, out, cand_idx, whnf, field_ok);
                     }
                     let mut added = Vec::new();
                     for (n, r) in lbs {
                         if !lbs.iter().any(|(_, rhs)| free_mentions(rhs, n))
-                            && is_whnf_or_total_prim(r, whnf)
-                            && whnf.insert(n.clone())
+                            && is_whnf_or_total_prim_ref(r, whnf)
+                            && whnf.insert(n.as_str())
                         {
-                            added.push(n.clone());
+                            added.push(n.as_str());
                         }
                     }
-                    check_cons(body, numeric, out, whnf, field_ok);
-                    pop_added_whnf(added, whnf);
-                    pop_removed_whnf(rem, whnf);
+                    check_cons(body, numeric, out, cand_idx, whnf, field_ok);
+                    pop_added_whnf_ref(added, whnf);
+                    pop_removed_whnf_ref(rem, whnf);
                 }
                 Core::Case(s, b, alts) => {
-                    check_cons(s, numeric, out, whnf, field_ok);
-                    let added = push_case_whnf(s, b, whnf);
+                    check_cons(s, numeric, out, cand_idx, whnf, field_ok);
+                    let added = push_case_whnf_ref(s, b, whnf);
                     for alt in alts {
                         match alt {
                             Alt::Con(c, vars, body) => {
-                                let saved = push_strict_con_whnf(c, vars, numeric, out, whnf);
-                                check_cons(body, numeric, out, whnf, field_ok);
-                                pop_con_alt_whnf(saved, whnf);
+                                let saved = push_strict_con_whnf_ref(c, vars, numeric, out, whnf);
+                                check_cons(body, numeric, out, cand_idx, whnf, field_ok);
+                                pop_con_alt_whnf_ref(saved, whnf);
                             }
                             Alt::Lit(_, body) | Alt::Default(body) => {
-                                check_cons(body, numeric, out, whnf, field_ok);
+                                check_cons(body, numeric, out, cand_idx, whnf, field_ok);
                             }
                         }
                     }
-                    pop_added_whnf(added, whnf);
+                    pop_added_whnf_ref(added, whnf);
                 }
                 Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
-                    check_cons(&args[0], numeric, out, whnf, field_ok);
-                    let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.clone()));
-                    check_cons(&args[1], numeric, out, whnf, field_ok);
+                    check_cons(&args[0], numeric, out, cand_idx, whnf, field_ok);
+                    let ins = matches!(&args[0], Core::Var(v) if whnf.insert(v.as_str()));
+                    check_cons(&args[1], numeric, out, cand_idx, whnf, field_ok);
                     if ins {
                         if let Core::Var(v) = &args[0] {
                             whnf.remove(v.as_str());
@@ -1192,10 +1362,11 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                     }
                 }
                 Core::Con(c, args) => {
-                    if let Some(ok) = field_ok.get_mut(c.as_str()) {
+                    if let Some(&idx) = cand_idx.get(c.as_str()) {
+                        let ok = &mut field_ok[idx];
                         if ok.len() == args.len() {
                             for (i, a) in args.iter().enumerate() {
-                                if ok[i] && !is_whnf_or_total_prim(a, whnf) {
+                                if ok[i] && !is_whnf_or_total_prim_ref(a, whnf) {
                                     ok[i] = false;
                                 }
                             }
@@ -1204,30 +1375,48 @@ fn infer_whnf_unboxed_cons(binds: &[TopBind], numeric: &NumericParams, out: &mut
                         }
                     }
                     for a in args {
-                        check_cons(a, numeric, out, whnf, field_ok);
+                        check_cons(a, numeric, out, cand_idx, whnf, field_ok);
                     }
                 }
                 Core::Prim(_, args) => {
                     for a in args {
-                        check_cons(a, numeric, out, whnf, field_ok);
+                        check_cons(a, numeric, out, cand_idx, whnf, field_ok);
                     }
                 }
             }
         }
-        for b in binds {
-            let (params, body) = &bodies[b.name.as_str()];
-            let mut whnf: HashSet<String> = HashSet::default();
-            for (i, &p) in params.iter().enumerate() {
-                if param_whnf.get(b.name.as_str()).is_some_and(|fs| fs[i]) {
-                    whnf.insert(p.to_string());
+
+        let cons_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+            let mut local_ok: Vec<Vec<bool>> =
+                cands.iter().map(|&(_, np)| np.iter().map(|&k| k != 0).collect()).collect();
+            let mut whnf: HashSet<&str> = HashSet::default();
+            for b in chunk {
+                let (params, body) = &bodies[b.name.as_str()];
+                whnf.clear();
+                if let Some(fs) = param_whnf.get(b.name.as_str()) {
+                    for (i, &p) in params.iter().enumerate() {
+                        if fs[i] {
+                            whnf.insert(p);
+                        }
+                    }
+                }
+                check_cons(body, numeric, out, &cand_idx, &mut whnf, &mut local_ok);
+            }
+            local_ok
+        });
+        let mut field_ok: Vec<Vec<bool>> =
+            cands.iter().map(|&(_, np)| np.iter().map(|&k| k != 0).collect()).collect();
+        for part in cons_parts {
+            for (dst, src) in field_ok.iter_mut().zip(part) {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d &= s;
                 }
             }
-            check_cons(body, numeric, out, &mut whnf, &mut field_ok);
         }
 
         let mut grew = false;
-        for &(name, np) in &cands {
-            let ok = &field_ok[name];
+        for (ci, &(name, np)) in cands.iter().enumerate() {
+            let ok = &field_ok[ci];
             let mut kinds = out
                 .get(name)
                 .map(|l| l.field_kinds.clone())
@@ -1537,6 +1726,121 @@ fn pop_con_alt_whnf(
 ) {
     pop_added_whnf(added, whnf);
     pop_removed_whnf(removed, whnf);
+}
+
+fn is_whnf_expr_ref(e: &Core, whnf: &crate::fx::FxHashSet<&str>) -> bool {
+    match e {
+        Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_) | Lit::Addr(_)) => true,
+        Core::Var(v) => whnf.contains(v.as_str()),
+        Core::Prim(p, args) if total_raw_prim(p) => args.iter().all(|a| is_whnf_expr_ref(a, whnf)),
+        Core::Prim(p, args) if matches!(p.as_str(), "lazy" | "oneShot" | "inline" | "noinline") && args.len() == 1 => {
+            is_whnf_expr_ref(&args[0], whnf)
+        }
+        _ => false,
+    }
+}
+
+fn push_case_whnf_ref<'a>(
+    scrut: &'a Core,
+    binder: &'a str,
+    whnf: &mut crate::fx::FxHashSet<&'a str>,
+) -> Vec<&'a str> {
+    let mut added = Vec::new();
+    if whnf.insert(binder) {
+        added.push(binder);
+    }
+    match scrut {
+        Core::Var(v) => {
+            if whnf.insert(v.as_str()) {
+                added.push(v.as_str());
+            }
+        }
+        Core::Prim(p, args) if is_raw_result_prim(p) && !is_ptr_eq_prim(p) => {
+            for a in args {
+                if let Core::Var(v) = a {
+                    if whnf.insert(v.as_str()) {
+                        added.push(v.as_str());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    added
+}
+
+fn push_shadow_whnf_ref<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    whnf: &mut crate::fx::FxHashSet<&'a str>,
+) -> Vec<&'a str> {
+    let mut removed = Vec::new();
+    for n in names {
+        if let Some(old) = whnf.take(n) {
+            removed.push(old);
+        }
+    }
+    removed
+}
+
+fn pop_added_whnf_ref<'a>(added: Vec<&'a str>, whnf: &mut crate::fx::FxHashSet<&'a str>) {
+    for n in added {
+        whnf.remove(n);
+    }
+}
+
+fn pop_removed_whnf_ref<'a>(removed: Vec<&'a str>, whnf: &mut crate::fx::FxHashSet<&'a str>) {
+    for n in removed {
+        whnf.insert(n);
+    }
+}
+
+fn push_con_alt_whnf_ref<'a>(
+    con: &str,
+    vars: &'a [String],
+    unboxed: &UnboxedCons,
+    whnf: &mut crate::fx::FxHashSet<&'a str>,
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let removed = push_shadow_whnf_ref(vars.iter().map(|v| v.as_str()), whnf);
+    let mut added = Vec::new();
+    if let Some(layout) = unboxed.get(con).filter(|l| l.arity == vars.len()) {
+        for (i, v) in vars.iter().enumerate() {
+            if layout.field_kinds[i] != 0 && !vars[i + 1..].iter().any(|u| u == v) {
+                if whnf.insert(v.as_str()) {
+                    added.push(v.as_str());
+                }
+            }
+        }
+    }
+    (removed, added)
+}
+
+fn pop_con_alt_whnf_ref<'a>(
+    (removed, added): (Vec<&'a str>, Vec<&'a str>),
+    whnf: &mut crate::fx::FxHashSet<&'a str>,
+) {
+    pop_added_whnf_ref(added, whnf);
+    pop_removed_whnf_ref(removed, whnf);
+}
+
+fn can_call_worker_or_arity_ref(
+    g: &str,
+    args: &[&Core],
+    arities: &HashMap<&str, usize>,
+    w: &Workers,
+    strict_map: &Workers,
+    whnf: &crate::fx::FxHashSet<&str>,
+) -> bool {
+    if let Some(raw) = w.get(g) {
+        if raw.len() != args.len() {
+            return false;
+        }
+        let strict = strict_map.get(g);
+        args.iter().enumerate().all(|(i, a)| {
+            !raw[i] || strict.and_then(|s| s.get(i)).copied().unwrap_or(false) || is_whnf_expr_ref(a, whnf)
+        })
+    } else {
+        arities.get(g).is_some_and(|&ar| ar == args.len())
+    }
 }
 
 /// Whether every use of `x` in `e` can take it raw: as an operand of an inline primitive, as the
@@ -2144,9 +2448,8 @@ fn tuple_returns(
     numeric: &NumericParams,
     unboxed: &UnboxedCons,
 ) -> HashMap<String, TupleRet> {
-    let mut w_all = w.clone();
-    let mut arities: HashMap<&str, usize> = HashMap::default();
-    let mut bodies: HashMap<&str, (&Core, Vec<&str>)> = HashMap::default();
+    let mut arities: HashMap<&str, usize> = crate::fx::map_with_capacity(binds.len());
+    let mut bodies: HashMap<&str, (&Core, Vec<&str>)> = crate::fx::map_with_capacity(binds.len());
     for b in binds {
         if raw_rets.contains_key(&b.name) {
             continue;
@@ -2161,7 +2464,6 @@ fn tuple_returns(
             continue;
         }
         arities.insert(b.name.as_str(), params.len());
-        w_all.entry(b.name.clone()).or_insert_with(|| vec![false; params.len()]);
         bodies.insert(b.name.as_str(), (cur, params));
     }
 
@@ -2174,11 +2476,11 @@ fn tuple_returns(
     fn collect_pair_exits<'a>(
         e: &'a Core,
         arities: &HashMap<&str, usize>,
-        w_all: &Workers,
+        w: &Workers,
         strict_map: &Workers,
         unboxed: &UnboxedCons,
-        whnf: &mut crate::fx::FxHashSet<String>,
-        shadowed: &mut HashMap<String, usize>,
+        whnf: &mut crate::fx::FxHashSet<&'a str>,
+        shadowed: &mut HashMap<&'a str, usize>,
         joins: &mut HashMap<&'a str, usize>,
         out: &mut Vec<PairExit>,
     ) -> bool {
@@ -2200,7 +2502,7 @@ fn tuple_returns(
                         if is_diverging_call(g.as_str(), args.len()) {
                             true
                         } else if arities.get(g.as_str()).is_some_and(|&ar| ar == args.len())
-                            && can_call_worker(g.as_str(), &args, w_all, strict_map, whnf)
+                            && can_call_worker_or_arity_ref(g.as_str(), &args, arities, w, strict_map, whnf)
                         {
                             out.push(PairExit::Call(g.clone()));
                             true
@@ -2213,18 +2515,18 @@ fn tuple_returns(
             }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
                 if let Core::Var(v) = &args[0] {
-                    let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
-                    let ok = collect_pair_exits(&args[1], arities, w_all, strict_map, unboxed, whnf, shadowed, joins, out);
+                    let inserted = whnf.insert(v.as_str());
+                    let ok = collect_pair_exits(&args[1], arities, w, strict_map, unboxed, whnf, shadowed, joins, out);
                     if inserted {
                         whnf.remove(v.as_str());
                     }
                     ok
                 } else {
-                    collect_pair_exits(&args[1], arities, w_all, strict_map, unboxed, whnf, shadowed, joins, out)
+                    collect_pair_exits(&args[1], arities, w, strict_map, unboxed, whnf, shadowed, joins, out)
                 }
             }
             Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
-                collect_pair_exits(&args[0], arities, w_all, strict_map, unboxed, whnf, shadowed, joins, out)
+                collect_pair_exits(&args[0], arities, w, strict_map, unboxed, whnf, shadowed, joins, out)
             }
             Core::Let(bs, body) => {
                 let join_info = if is_join(bs, body) {
@@ -2232,14 +2534,14 @@ fn tuple_returns(
                     let mut params = Vec::new();
                     while let Core::Lam(p, inner) = cur {
                         params.push(p.as_str());
-                        *shadowed.entry(p.clone()).or_default() += 1;
+                        *shadowed.entry(p.as_str()).or_default() += 1;
                         cur = inner;
                     }
                     let saved_j: Vec<(&str, Option<usize>)> =
                         params.iter().map(|&p| (p, joins.remove(p))).collect();
-                    let removed = push_shadow_whnf(params.iter().copied(), whnf);
-                    let ok = collect_pair_exits(cur, arities, w_all, strict_map, unboxed, whnf, shadowed, joins, out);
-                    pop_removed_whnf(removed, whnf);
+                    let removed = push_shadow_whnf_ref(params.iter().copied(), whnf);
+                    let ok = collect_pair_exits(cur, arities, w, strict_map, unboxed, whnf, shadowed, joins, out);
+                    pop_removed_whnf_ref(removed, whnf);
                     for (p, prev) in saved_j.into_iter().rev() {
                         if let Some(ar) = prev {
                             joins.insert(p, ar);
@@ -2261,11 +2563,11 @@ fn tuple_returns(
                     joins.insert(jname, jarity);
                 }
                 for (n, _) in bs {
-                    *shadowed.entry(n.clone()).or_default() += 1;
+                    *shadowed.entry(n.as_str()).or_default() += 1;
                 }
-                let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
-                let ok = collect_pair_exits(body, arities, w_all, strict_map, unboxed, whnf, shadowed, joins, out);
-                pop_removed_whnf(removed, whnf);
+                let removed = push_shadow_whnf_ref(bs.iter().map(|(n, _)| n.as_str()), whnf);
+                let ok = collect_pair_exits(body, arities, w, strict_map, unboxed, whnf, shadowed, joins, out);
+                pop_removed_whnf_ref(removed, whnf);
                 if let Some((jname, _)) = join_info {
                     joins.remove(jname);
                 }
@@ -2280,19 +2582,19 @@ fn tuple_returns(
                 ok
             }
             Core::Case(s, b, alts) => {
-                let added = push_case_whnf(s, b, whnf);
+                let added = push_case_whnf_ref(s, b, whnf);
                 let prev_b = joins.remove(b.as_str());
-                *shadowed.entry(b.clone()).or_default() += 1;
+                *shadowed.entry(b.as_str()).or_default() += 1;
                 let ok = alts.iter().all(|a| match a {
                     Alt::Con(con, vars, rhs) => {
                         let saved_j: Vec<(&str, Option<usize>)> =
                             vars.iter().map(|v| (v.as_str(), joins.remove(v.as_str()))).collect();
                         for v in vars {
-                            *shadowed.entry(v.clone()).or_default() += 1;
+                            *shadowed.entry(v.as_str()).or_default() += 1;
                         }
-                        let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
-                        let ok = collect_pair_exits(rhs, arities, w_all, strict_map, unboxed, whnf, shadowed, joins, out);
-                        pop_con_alt_whnf(saved, whnf);
+                        let saved = push_con_alt_whnf_ref(con, vars, unboxed, whnf);
+                        let ok = collect_pair_exits(rhs, arities, w, strict_map, unboxed, whnf, shadowed, joins, out);
+                        pop_con_alt_whnf_ref(saved, whnf);
                         for v in vars {
                             *shadowed.get_mut(v.as_str()).unwrap() -= 1;
                         }
@@ -2304,14 +2606,14 @@ fn tuple_returns(
                         ok
                     }
                     Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                        collect_pair_exits(rhs, arities, w_all, strict_map, unboxed, whnf, shadowed, joins, out)
+                        collect_pair_exits(rhs, arities, w, strict_map, unboxed, whnf, shadowed, joins, out)
                     }
                 });
                 *shadowed.get_mut(b.as_str()).unwrap() -= 1;
                 if let Some(ar) = prev_b {
                     joins.insert(b.as_str(), ar);
                 }
-                pop_added_whnf(added, whnf);
+                pop_added_whnf_ref(added, whnf);
                 ok
             }
             _ => false,
@@ -2323,24 +2625,24 @@ fn tuple_returns(
     let exit_parts = crate::pool::par_map_chunks(&body_entries, 64, 256, |_, chunk| {
         let mut local = Vec::new();
         let mut whnf = crate::fx::FxHashSet::default();
-        let mut shadowed: HashMap<String, usize> = HashMap::default();
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
         let mut joins = HashMap::default();
         for &(name, body, params) in chunk {
             whnf.clear();
             shadowed.clear();
             joins.clear();
-            for p in params {
-                *shadowed.entry((*p).to_string()).or_default() += 1;
+            for &p in params {
+                *shadowed.entry(p).or_default() += 1;
             }
             if let Some(raw) = w.get(name) {
-                for (p, r) in params.iter().zip(raw) {
-                    if *r {
-                        whnf.insert((*p).to_string());
+                for (&p, &r) in params.iter().zip(raw) {
+                    if r {
+                        whnf.insert(p);
                     }
                 }
             }
             let mut exits = Vec::new();
-            if !collect_pair_exits(body, &arities, &w_all, strict_map, unboxed, &mut whnf, &mut shadowed, &mut joins, &mut exits) {
+            if !collect_pair_exits(body, &arities, w, strict_map, unboxed, &mut whnf, &mut shadowed, &mut joins, &mut exits) {
                 continue;
             }
             let mut con: Option<(String, usize)> = None;
@@ -2426,15 +2728,16 @@ fn tuple_returns(
     let mut field_numeric_use: HashMap<String, Vec<bool>> = HashMap::default();
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_pair_calls(
-        e: &Core,
+    fn scan_pair_calls<'a>(
+        e: &'a Core,
         tail_fn: Option<&str>,
         pair_con: &HashMap<String, (String, usize)>,
-        w_all: &Workers,
+        arities: &HashMap<&str, usize>,
+        w: &Workers,
         strict_map: &Workers,
         unboxed: &UnboxedCons,
-        whnf: &mut crate::fx::FxHashSet<String>,
-        shadowed: &mut HashMap<String, usize>,
+        whnf: &mut crate::fx::FxHashSet<&'a str>,
+        shadowed: &mut HashMap<&'a str, usize>,
         unpack_callers: &mut HashMap<String, usize>,
         non_unpack_callers: &mut HashMap<String, usize>,
         field_numeric_use: &mut HashMap<String, Vec<bool>>,
@@ -2442,61 +2745,63 @@ fn tuple_returns(
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
             Core::Case(scrut, binder, alts) => {
-                let flat_alts = flatten_case_alts(scrut, binder, alts);
-                let eff_alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
+                let mut flat_alts: Option<Vec<Alt>> = None;
                 let mut handled = false;
                 if let Core::App(..) = &**scrut {
                     let (f, args) = spine(scrut);
                     if let Core::Var(g) = f {
                         if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 {
                             if let Some((con, arity)) = pair_con.get(g.as_str()) {
-                                if can_call_worker(g.as_str(), &args, w_all, strict_map, whnf)
-                                    && !alts_free_mention(eff_alts, binder)
-                                {
-                                    let mut matching = None;
-                                    for a in eff_alts {
-                                        match a {
-                                            Alt::Con(c, vars, rhs) if c == con && vars.len() == *arity => {
-                                                matching = Some((vars, rhs));
-                                                break;
-                                            }
-                                            Alt::Default(_) => break,
-                                            _ => {}
-                                        }
-                                    }
-                                    let others_ok = eff_alts.iter().all(|a| match a {
-                                        Alt::Con(c, vars, _) if c == con && vars.len() == *arity => true,
-                                        Alt::Con(c, _, _) if c != con => true,
-                                        Alt::Default(_) => true,
-                                        _ => false,
-                                    });
-                                    if let Some((vars, rhs)) = matching.filter(|_| others_ok) {
-                                        handled = true;
-                                        *unpack_callers.entry(g.clone()).or_default() += 1;
-                                        let entry = field_numeric_use
-                                            .entry(g.clone())
-                                            .or_insert_with(|| vec![false; *arity]);
-                                        for i in 0..*arity {
-                                            if vars[i + 1..].iter().all(|v| v != &vars[i])
-                                                && numeric_use(rhs, &vars[i], unboxed)
-                                            {
-                                                entry[i] = true;
+                                if can_call_worker_or_arity_ref(g.as_str(), &args, arities, w, strict_map, whnf) {
+                                    flat_alts = flatten_case_alts(scrut, binder, alts);
+                                    let eff_alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
+                                    if !alts_free_mention(eff_alts, binder) {
+                                        let mut matching = None;
+                                        for a in eff_alts {
+                                            match a {
+                                                Alt::Con(c, vars, rhs) if c == con && vars.len() == *arity => {
+                                                    matching = Some((vars, rhs));
+                                                    break;
+                                                }
+                                                Alt::Default(_) => break,
+                                                _ => {}
                                             }
                                         }
-                                        for a in args {
-                                            scan_pair_calls(
-                                                a,
-                                                None,
-                                                pair_con,
-                                                w_all,
-                                                strict_map,
-                                                unboxed,
-                                                whnf,
-                                                shadowed,
-                                                unpack_callers,
-                                                non_unpack_callers,
-                                                field_numeric_use,
-                                            );
+                                        let others_ok = eff_alts.iter().all(|a| match a {
+                                            Alt::Con(c, vars, _) if c == con && vars.len() == *arity => true,
+                                            Alt::Con(c, _, _) if c != con => true,
+                                            Alt::Default(_) => true,
+                                            _ => false,
+                                        });
+                                        if let Some((vars, rhs)) = matching.filter(|_| others_ok) {
+                                            handled = true;
+                                            *unpack_callers.entry(g.clone()).or_default() += 1;
+                                            let entry = field_numeric_use
+                                                .entry(g.clone())
+                                                .or_insert_with(|| vec![false; *arity]);
+                                            for i in 0..*arity {
+                                                if vars[i + 1..].iter().all(|v| v != &vars[i])
+                                                    && numeric_use(rhs, &vars[i], unboxed)
+                                                {
+                                                    entry[i] = true;
+                                                }
+                                            }
+                                            for a in args {
+                                                scan_pair_calls(
+                                                    a,
+                                                    None,
+                                                    pair_con,
+                                                    arities,
+                                                    w,
+                                                    strict_map,
+                                                    unboxed,
+                                                    whnf,
+                                                    shadowed,
+                                                    unpack_callers,
+                                                    non_unpack_callers,
+                                                    field_numeric_use,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -2509,7 +2814,8 @@ fn tuple_returns(
                         scrut,
                         None,
                         pair_con,
-                        w_all,
+                        arities,
+                        w,
                         strict_map,
                         unboxed,
                         whnf,
@@ -2519,52 +2825,104 @@ fn tuple_returns(
                         field_numeric_use,
                     );
                 }
-                let added = push_case_whnf(scrut, binder, whnf);
-                *shadowed.entry(binder.clone()).or_default() += 1;
-                for alt in eff_alts {
-                    match alt {
-                        Alt::Con(con, vars, rhs) => {
-                            for v in vars {
-                                *shadowed.entry(v.clone()).or_default() += 1;
+                let added = push_case_whnf_ref(scrut, binder, whnf);
+                *shadowed.entry(binder.as_str()).or_default() += 1;
+                if let Some(ref flat) = flat_alts {
+                    let mut sub_whnf: crate::fx::FxHashSet<&str> = whnf.iter().copied().collect();
+                    let mut sub_shadowed: HashMap<&str, usize> =
+                        shadowed.iter().map(|(&k, &v)| (k, v)).collect();
+                    for alt in flat {
+                        match alt {
+                            Alt::Con(con, vars, rhs) => {
+                                for v in vars {
+                                    *sub_shadowed.entry(v.as_str()).or_default() += 1;
+                                }
+                                let saved = push_con_alt_whnf_ref(con, vars, unboxed, &mut sub_whnf);
+                                scan_pair_calls(
+                                    rhs,
+                                    tail_fn,
+                                    pair_con,
+                                    arities,
+                                    w,
+                                    strict_map,
+                                    unboxed,
+                                    &mut sub_whnf,
+                                    &mut sub_shadowed,
+                                    unpack_callers,
+                                    non_unpack_callers,
+                                    field_numeric_use,
+                                );
+                                pop_con_alt_whnf_ref(saved, &mut sub_whnf);
+                                for v in vars {
+                                    *sub_shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                                }
                             }
-                            let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
-                            scan_pair_calls(
-                                rhs,
-                                tail_fn,
-                                pair_con,
-                                w_all,
-                                strict_map,
-                                unboxed,
-                                whnf,
-                                shadowed,
-                                unpack_callers,
-                                non_unpack_callers,
-                                field_numeric_use,
-                            );
-                            pop_con_alt_whnf(saved, whnf);
-                            for v in vars {
-                                *shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                            Alt::Lit(_, rhs) | Alt::Default(rhs) => {
+                                scan_pair_calls(
+                                    rhs,
+                                    tail_fn,
+                                    pair_con,
+                                    arities,
+                                    w,
+                                    strict_map,
+                                    unboxed,
+                                    &mut sub_whnf,
+                                    &mut sub_shadowed,
+                                    unpack_callers,
+                                    non_unpack_callers,
+                                    field_numeric_use,
+                                );
                             }
                         }
-                        Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                            scan_pair_calls(
-                                rhs,
-                                tail_fn,
-                                pair_con,
-                                w_all,
-                                strict_map,
-                                unboxed,
-                                whnf,
-                                shadowed,
-                                unpack_callers,
-                                non_unpack_callers,
-                                field_numeric_use,
-                            );
+                    }
+                } else {
+                    for alt in alts {
+                        match alt {
+                            Alt::Con(con, vars, rhs) => {
+                                for v in vars {
+                                    *shadowed.entry(v.as_str()).or_default() += 1;
+                                }
+                                let saved = push_con_alt_whnf_ref(con, vars, unboxed, whnf);
+                                scan_pair_calls(
+                                    rhs,
+                                    tail_fn,
+                                    pair_con,
+                                    arities,
+                                    w,
+                                    strict_map,
+                                    unboxed,
+                                    whnf,
+                                    shadowed,
+                                    unpack_callers,
+                                    non_unpack_callers,
+                                    field_numeric_use,
+                                );
+                                pop_con_alt_whnf_ref(saved, whnf);
+                                for v in vars {
+                                    *shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                                }
+                            }
+                            Alt::Lit(_, rhs) | Alt::Default(rhs) => {
+                                scan_pair_calls(
+                                    rhs,
+                                    tail_fn,
+                                    pair_con,
+                                    arities,
+                                    w,
+                                    strict_map,
+                                    unboxed,
+                                    whnf,
+                                    shadowed,
+                                    unpack_callers,
+                                    non_unpack_callers,
+                                    field_numeric_use,
+                                );
+                            }
                         }
                     }
                 }
                 *shadowed.get_mut(binder.as_str()).unwrap() -= 1;
-                pop_added_whnf(added, whnf);
+                pop_added_whnf_ref(added, whnf);
             }
             Core::App(..) => {
                 let (f, args) = spine(e);
@@ -2574,7 +2932,7 @@ fn tuple_returns(
                             let same_tail = tail_fn
                                 .and_then(|tf| pair_con.get(tf))
                                 .is_some_and(|tf_con| tf_con == g_con)
-                                && can_call_worker(g.as_str(), &args, w_all, strict_map, whnf);
+                                && can_call_worker_or_arity_ref(g.as_str(), &args, arities, w, strict_map, whnf);
                             if !same_tail {
                                 *non_unpack_callers.entry(g.clone()).or_default() += 1;
                             }
@@ -2585,7 +2943,8 @@ fn tuple_returns(
                         f,
                         None,
                         pair_con,
-                        w_all,
+                        arities,
+                        w,
                         strict_map,
                         unboxed,
                         whnf,
@@ -2600,7 +2959,8 @@ fn tuple_returns(
                         a,
                         None,
                         pair_con,
-                        w_all,
+                        arities,
+                        w,
                         strict_map,
                         unboxed,
                         whnf,
@@ -2612,13 +2972,14 @@ fn tuple_returns(
                 }
             }
             Core::Lam(p, body) => {
-                *shadowed.entry(p.clone()).or_default() += 1;
-                let removed = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
+                *shadowed.entry(p.as_str()).or_default() += 1;
+                let removed = push_shadow_whnf_ref(std::iter::once(p.as_str()), whnf);
                 scan_pair_calls(
                     body,
                     None,
                     pair_con,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -2627,30 +2988,31 @@ fn tuple_returns(
                     non_unpack_callers,
                     field_numeric_use,
                 );
-                pop_removed_whnf(removed, whnf);
+                pop_removed_whnf_ref(removed, whnf);
                 *shadowed.get_mut(p.as_str()).unwrap() -= 1;
             }
             Core::Let(bs, body) => {
                 let is_j = is_join(bs, body);
                 for (n, _) in bs {
-                    *shadowed.entry(n.clone()).or_default() += 1;
+                    *shadowed.entry(n.as_str()).or_default() += 1;
                 }
-                let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
+                let removed = push_shadow_whnf_ref(bs.iter().map(|(n, _)| n.as_str()), whnf);
                 for (_, rhs) in bs {
                     if is_j {
                         let mut cur = rhs;
                         let mut params = Vec::new();
                         while let Core::Lam(p, inner) = cur {
                             params.push(p.as_str());
-                            *shadowed.entry(p.clone()).or_default() += 1;
+                            *shadowed.entry(p.as_str()).or_default() += 1;
                             cur = inner;
                         }
-                        let prem = push_shadow_whnf(params.iter().copied(), whnf);
+                        let prem = push_shadow_whnf_ref(params.iter().copied(), whnf);
                         scan_pair_calls(
                             cur,
                             tail_fn,
                             pair_con,
-                            w_all,
+                            arities,
+                            w,
                             strict_map,
                             unboxed,
                             whnf,
@@ -2659,7 +3021,7 @@ fn tuple_returns(
                             non_unpack_callers,
                             field_numeric_use,
                         );
-                        pop_removed_whnf(prem, whnf);
+                        pop_removed_whnf_ref(prem, whnf);
                         for p in params {
                             *shadowed.get_mut(p).unwrap() -= 1;
                         }
@@ -2668,7 +3030,8 @@ fn tuple_returns(
                             rhs,
                             None,
                             pair_con,
-                            w_all,
+                            arities,
+                            w,
                             strict_map,
                             unboxed,
                             whnf,
@@ -2683,7 +3046,8 @@ fn tuple_returns(
                     body,
                     tail_fn,
                     pair_con,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -2692,7 +3056,7 @@ fn tuple_returns(
                     non_unpack_callers,
                     field_numeric_use,
                 );
-                pop_removed_whnf(removed, whnf);
+                pop_removed_whnf_ref(removed, whnf);
                 for (n, _) in bs {
                     *shadowed.get_mut(n.as_str()).unwrap() -= 1;
                 }
@@ -2702,7 +3066,8 @@ fn tuple_returns(
                     &args[0],
                     None,
                     pair_con,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -2711,12 +3076,13 @@ fn tuple_returns(
                     non_unpack_callers,
                     field_numeric_use,
                 );
-                let inserted = matches!(&args[0], Core::Var(v) if !whnf.contains(v.as_str()) && whnf.insert(v.clone()));
+                let inserted = matches!(&args[0], Core::Var(v) if whnf.insert(v.as_str()));
                 scan_pair_calls(
                     &args[1],
                     tail_fn,
                     pair_con,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -2736,7 +3102,8 @@ fn tuple_returns(
                     &args[0],
                     tail_fn,
                     pair_con,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -2752,7 +3119,8 @@ fn tuple_returns(
                         a,
                         None,
                         pair_con,
-                        w_all,
+                        arities,
+                        w,
                         strict_map,
                         unboxed,
                         whnf,
@@ -2771,7 +3139,7 @@ fn tuple_returns(
         let mut l_non_unpack: HashMap<String, usize> = HashMap::default();
         let mut l_field_num: HashMap<String, Vec<bool>> = HashMap::default();
         let mut whnf = crate::fx::FxHashSet::default();
-        let mut shadowed: HashMap<String, usize> = HashMap::default();
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
         let mut params = Vec::new();
         for b in chunk {
             whnf.clear();
@@ -2780,13 +3148,13 @@ fn tuple_returns(
             let mut cur = &b.body;
             while let Core::Lam(p, inner) = cur {
                 params.push(p.as_str());
-                *shadowed.entry(p.clone()).or_default() += 1;
+                *shadowed.entry(p.as_str()).or_default() += 1;
                 cur = inner;
             }
             if let Some(raw) = w.get(&b.name) {
-                for (p, r) in params.iter().zip(raw) {
-                    if *r {
-                        whnf.insert((*p).to_string());
+                for (&p, &r) in params.iter().zip(raw) {
+                    if r {
+                        whnf.insert(p);
                     }
                 }
             }
@@ -2795,7 +3163,8 @@ fn tuple_returns(
                 cur,
                 tf,
                 &pair_con,
-                &w_all,
+                &arities,
+                w,
                 strict_map,
                 unboxed,
                 &mut whnf,
@@ -3634,10 +4003,9 @@ fn sum_returns(
     if std::env::var_os("HSC_NO_SUM_RET").is_some() {
         return HashMap::default();
     }
-    let mut w_all = w.clone();
-    let mut arities: HashMap<&str, usize> = HashMap::default();
-    let mut all_arities: HashMap<&str, usize> = HashMap::default();
-    let mut bodies: HashMap<&str, (&Core, Vec<&str>)> = HashMap::default();
+    let mut arities: HashMap<&str, usize> = crate::fx::map_with_capacity(binds.len());
+    let mut all_arities: HashMap<&str, usize> = crate::fx::map_with_capacity(binds.len());
+    let mut bodies: HashMap<&str, (&Core, Vec<&str>)> = crate::fx::map_with_capacity(binds.len());
     for b in binds {
         let mut params = Vec::new();
         let mut cur = &b.body;
@@ -3655,7 +4023,6 @@ fn sum_returns(
             continue;
         }
         arities.insert(b.name.as_str(), params.len());
-        w_all.entry(b.name.clone()).or_insert_with(|| vec![false; params.len()]);
         bodies.insert(b.name.as_str(), (cur, params));
     }
 
@@ -3697,12 +4064,12 @@ fn sum_returns(
     fn collect_sum_exits<'a>(
         e: &'a Core,
         arities: &HashMap<&str, usize>,
-        w_all: &Workers,
+        w: &Workers,
         strict_map: &Workers,
         unboxed: &UnboxedCons,
         caf_cons: &HashMap<String, CafCon>,
-        whnf: &mut crate::fx::FxHashSet<String>,
-        shadowed: &mut HashMap<String, usize>,
+        whnf: &mut crate::fx::FxHashSet<&'a str>,
+        shadowed: &mut HashMap<&'a str, usize>,
         joins: &mut HashMap<&'a str, usize>,
         out: &mut Vec<SumExit>,
     ) -> bool {
@@ -3751,7 +4118,7 @@ fn sum_returns(
                         if is_diverging_call(g.as_str(), args.len()) {
                             true
                         } else if arities.get(g.as_str()).is_some_and(|&ar| ar == args.len())
-                            && can_call_worker(g.as_str(), &args, w_all, strict_map, whnf)
+                            && can_call_worker_or_arity_ref(g.as_str(), &args, arities, w, strict_map, whnf)
                         {
                             out.push(SumExit::Call(g.clone()));
                             true
@@ -3764,9 +4131,9 @@ fn sum_returns(
             }
             Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
                 if let Core::Var(v) = &args[0] {
-                    let inserted = !whnf.contains(v.as_str()) && whnf.insert(v.clone());
+                    let inserted = whnf.insert(v.as_str());
                     let ok = collect_sum_exits(
-                        &args[1], arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                        &args[1], arities, w, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
                     );
                     if inserted {
                         whnf.remove(v.as_str());
@@ -3774,13 +4141,13 @@ fn sum_returns(
                     ok
                 } else {
                     collect_sum_exits(
-                        &args[1], arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                        &args[1], arities, w, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
                     )
                 }
             }
             Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
                 collect_sum_exits(
-                    &args[0], arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                    &args[0], arities, w, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
                 )
             }
             Core::Let(bs, body) => {
@@ -3800,16 +4167,16 @@ fn sum_returns(
                     let mut params = Vec::new();
                     while let Core::Lam(p, inner) = cur {
                         params.push(p.as_str());
-                        *shadowed.entry(p.clone()).or_default() += 1;
+                        *shadowed.entry(p.as_str()).or_default() += 1;
                         cur = inner;
                     }
                     let saved_j: Vec<(&str, Option<usize>)> =
                         params.iter().map(|&p| (p, joins.remove(p))).collect();
-                    let removed = push_shadow_whnf(params.iter().copied(), whnf);
+                    let removed = push_shadow_whnf_ref(params.iter().copied(), whnf);
                     let ok = collect_sum_exits(
-                        cur, arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                        cur, arities, w, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
                     );
-                    pop_removed_whnf(removed, whnf);
+                    pop_removed_whnf_ref(removed, whnf);
                     for (p, prev) in saved_j.into_iter().rev() {
                         if let Some(ar) = prev {
                             joins.insert(p, ar);
@@ -3831,13 +4198,13 @@ fn sum_returns(
                     joins.insert(jname, jarity);
                 }
                 for (n, _) in bs {
-                    *shadowed.entry(n.clone()).or_default() += 1;
+                    *shadowed.entry(n.as_str()).or_default() += 1;
                 }
-                let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
+                let removed = push_shadow_whnf_ref(bs.iter().map(|(n, _)| n.as_str()), whnf);
                 let ok = collect_sum_exits(
-                    body, arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                    body, arities, w, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
                 );
-                pop_removed_whnf(removed, whnf);
+                pop_removed_whnf_ref(removed, whnf);
                 if let Some((jname, _)) = join_info {
                     joins.remove(jname);
                 }
@@ -3852,21 +4219,21 @@ fn sum_returns(
                 ok
             }
             Core::Case(s, b, alts) => {
-                let added = push_case_whnf(s, b, whnf);
+                let added = push_case_whnf_ref(s, b, whnf);
                 let prev_b = joins.remove(b.as_str());
-                *shadowed.entry(b.clone()).or_default() += 1;
+                *shadowed.entry(b.as_str()).or_default() += 1;
                 let ok = alts.iter().all(|a| match a {
                     Alt::Con(con, vars, rhs) => {
                         let saved_j: Vec<(&str, Option<usize>)> =
                             vars.iter().map(|v| (v.as_str(), joins.remove(v.as_str()))).collect();
                         for v in vars {
-                            *shadowed.entry(v.clone()).or_default() += 1;
+                            *shadowed.entry(v.as_str()).or_default() += 1;
                         }
-                        let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
+                        let saved = push_con_alt_whnf_ref(con, vars, unboxed, whnf);
                         let ok = collect_sum_exits(
-                            rhs, arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                            rhs, arities, w, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
                         );
-                        pop_con_alt_whnf(saved, whnf);
+                        pop_con_alt_whnf_ref(saved, whnf);
                         for v in vars {
                             *shadowed.get_mut(v.as_str()).unwrap() -= 1;
                         }
@@ -3878,14 +4245,14 @@ fn sum_returns(
                         ok
                     }
                     Alt::Lit(_, rhs) | Alt::Default(rhs) => collect_sum_exits(
-                        rhs, arities, w_all, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
+                        rhs, arities, w, strict_map, unboxed, caf_cons, whnf, shadowed, joins, out,
                     ),
                 });
                 *shadowed.get_mut(b.as_str()).unwrap() -= 1;
                 if let Some(ar) = prev_b {
                     joins.insert(b.as_str(), ar);
                 }
-                pop_added_whnf(added, whnf);
+                pop_added_whnf_ref(added, whnf);
                 ok
             }
             _ => false,
@@ -3917,20 +4284,20 @@ fn sum_returns(
         bodies.iter().map(|(&name, (body, params))| (name, *body, params.as_slice())).collect();
     let exit_parts = crate::pool::par_map_chunks(&body_entries, 64, 256, |_, chunk| {
         let mut local = Vec::new();
-        let mut whnf = crate::fx::FxHashSet::default();
-        let mut shadowed: HashMap<String, usize> = HashMap::default();
+        let mut whnf: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
         let mut joins = HashMap::default();
         for &(name, body, params) in chunk {
             whnf.clear();
             shadowed.clear();
             joins.clear();
-            for p in params {
-                *shadowed.entry((*p).to_string()).or_default() += 1;
+            for &p in params {
+                *shadowed.entry(p).or_default() += 1;
             }
             if let Some(raw) = w.get(name) {
-                for (p, r) in params.iter().zip(raw) {
+                for (&p, r) in params.iter().zip(raw) {
                     if *r {
-                        whnf.insert((*p).to_string());
+                        whnf.insert(p);
                     }
                 }
             }
@@ -3938,7 +4305,7 @@ fn sum_returns(
             if !collect_sum_exits(
                 body,
                 &arities,
-                &w_all,
+                w,
                 strict_map,
                 unboxed,
                 caf_cons,
@@ -4122,15 +4489,16 @@ fn sum_returns(
     let mut field_numeric_use: HashMap<(String, String), Vec<bool>> = HashMap::default();
 
     #[allow(clippy::too_many_arguments)]
-    fn scan_sum_calls(
-        e: &Core,
+    fn scan_sum_calls<'a>(
+        e: &'a Core,
         tail_fn: Option<&str>,
         sum_vars: &HashMap<String, Vec<CandVariant>>,
-        w_all: &Workers,
+        arities: &HashMap<&str, usize>,
+        w: &Workers,
         strict_map: &Workers,
         unboxed: &UnboxedCons,
-        whnf: &mut crate::fx::FxHashSet<String>,
-        shadowed: &mut HashMap<String, usize>,
+        whnf: &mut crate::fx::FxHashSet<&'a str>,
+        shadowed: &mut HashMap<&'a str, usize>,
         unpack_callers: &mut HashMap<String, usize>,
         non_unpack_callers: &mut HashMap<String, usize>,
         broken_inner: &mut HashSet<(String, String)>,
@@ -4139,107 +4507,109 @@ fn sum_returns(
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
             Core::Case(scrut, binder, alts) => {
-                let flat_alts = flatten_case_alts(scrut, binder, alts);
-                let eff_alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
                 let mut handled = false;
+                let mut flat_alts: Option<Vec<Alt>> = None;
                 if let Core::App(..) = &**scrut {
                     let (f, args) = spine(scrut);
                     if let Core::Var(g) = f {
                         if shadowed.get(g.as_str()).copied().unwrap_or(0) == 0 {
                             if let Some(g_vars) = sum_vars.get(g.as_str()) {
-                                if can_call_worker(g.as_str(), &args, w_all, strict_map, whnf)
-                                    && !alts_free_mention(eff_alts, binder)
-                                {
-                                    let mut valid = true;
-                                    let mut seen_tags = [false; MAX_SUM_VARIANTS];
-                                    let mut matched_any = false;
-                                    let mut matched_alts: Vec<(usize, &[String], &Core)> = Vec::new();
-                                    for a in eff_alts {
-                                        match a {
-                                            Alt::Con(c, vars, rhs) => {
-                                                if let Some((tag, cv)) = g_vars.iter().enumerate().find(|(_, v)| &v.con == c) {
-                                                    if vars.len() != cv.arity {
-                                                        valid = false;
-                                                        break;
-                                                    }
-                                                    if !seen_tags[tag] {
-                                                        seen_tags[tag] = true;
-                                                        matched_any = true;
-                                                        matched_alts.push((tag, vars.as_slice(), rhs));
+                                if can_call_worker_or_arity_ref(g.as_str(), &args, arities, w, strict_map, whnf) {
+                                    flat_alts = flatten_case_alts(scrut, binder, alts);
+                                    let eff_alts: &[Alt] = flat_alts.as_deref().unwrap_or(alts);
+                                    if !alts_free_mention(eff_alts, binder) {
+                                        let mut valid = true;
+                                        let mut seen_tags = [false; MAX_SUM_VARIANTS];
+                                        let mut matched_any = false;
+                                        let mut matched_alts: Vec<(usize, &[String], &Core)> = Vec::new();
+                                        for a in eff_alts {
+                                            match a {
+                                                Alt::Con(c, vars, rhs) => {
+                                                    if let Some((tag, cv)) = g_vars.iter().enumerate().find(|(_, v)| &v.con == c) {
+                                                        if vars.len() != cv.arity {
+                                                            valid = false;
+                                                            break;
+                                                        }
+                                                        if !seen_tags[tag] {
+                                                            seen_tags[tag] = true;
+                                                            matched_any = true;
+                                                            matched_alts.push((tag, vars.as_slice(), rhs));
+                                                        }
                                                     }
                                                 }
-                                            }
-                                            Alt::Default(_) => break,
-                                            Alt::Lit(..) => {
-                                                valid = false;
-                                                break;
+                                                Alt::Default(_) => break,
+                                                Alt::Lit(..) => {
+                                                    valid = false;
+                                                    break;
+                                                }
                                             }
                                         }
-                                    }
-                                    if valid && matched_any {
-                                        handled = true;
-                                        *unpack_callers.entry(g.clone()).or_default() += 1;
-                                        for (tag, vars, rhs) in matched_alts {
-                                            let cv = &g_vars[tag];
-                                            match &cv.inner {
-                                                InnerState::Flat(ic, iar) => {
-                                                    let outer_v = &vars[0];
-                                                    if !free_mentions(rhs, outer_v) {
-                                                        // Payload unused: compatible with flattening.
-                                                    } else if let Core::Case(is, ib, ialts) = peel_identity(rhs) {
-                                                        let iflat = flatten_case_alts(is, ib, ialts);
-                                                        let ieff: &[Alt] = iflat.as_deref().unwrap_or(ialts);
-                                                        if let Some((ivars, irhs)) =
-                                                            match_inner_case(is, ib, ieff, outer_v, ic, *iar)
-                                                        {
-                                                            let entry = field_numeric_use
-                                                                .entry((g.clone(), cv.con.clone()))
-                                                                .or_insert_with(|| vec![false; *iar]);
-                                                            for i in 0..*iar {
-                                                                if ivars[i + 1..].iter().all(|v| v != &ivars[i])
-                                                                    && numeric_use(irhs, &ivars[i], unboxed)
-                                                                {
-                                                                    entry[i] = true;
+                                        if valid && matched_any {
+                                            handled = true;
+                                            *unpack_callers.entry(g.clone()).or_default() += 1;
+                                            for (tag, vars, rhs) in matched_alts {
+                                                let cv = &g_vars[tag];
+                                                match &cv.inner {
+                                                    InnerState::Flat(ic, iar) => {
+                                                        let outer_v = &vars[0];
+                                                        if !free_mentions(rhs, outer_v) {
+                                                            // Payload unused: compatible with flattening.
+                                                        } else if let Core::Case(is, ib, ialts) = peel_identity(rhs) {
+                                                            let iflat = flatten_case_alts(is, ib, ialts);
+                                                            let ieff: &[Alt] = iflat.as_deref().unwrap_or(ialts);
+                                                            if let Some((ivars, irhs)) =
+                                                                match_inner_case(is, ib, ieff, outer_v, ic, *iar)
+                                                            {
+                                                                let entry = field_numeric_use
+                                                                    .entry((g.clone(), cv.con.clone()))
+                                                                    .or_insert_with(|| vec![false; *iar]);
+                                                                for i in 0..*iar {
+                                                                    if ivars[i + 1..].iter().all(|v| v != &ivars[i])
+                                                                        && numeric_use(irhs, &ivars[i], unboxed)
+                                                                    {
+                                                                        entry[i] = true;
+                                                                    }
                                                                 }
+                                                            } else {
+                                                                broken_inner.insert((g.clone(), cv.con.clone()));
                                                             }
                                                         } else {
                                                             broken_inner.insert((g.clone(), cv.con.clone()));
                                                         }
-                                                    } else {
-                                                        broken_inner.insert((g.clone(), cv.con.clone()));
                                                     }
-                                                }
-                                                InnerState::Boxed => {
-                                                    if !vars.is_empty() {
-                                                        let entry = field_numeric_use
-                                                            .entry((g.clone(), cv.con.clone()))
-                                                            .or_insert_with(|| vec![false; vars.len()]);
-                                                        for i in 0..vars.len() {
-                                                            if vars[i + 1..].iter().all(|v| v != &vars[i])
-                                                                && numeric_use(rhs, &vars[i], unboxed)
-                                                            {
-                                                                entry[i] = true;
+                                                    InnerState::Boxed => {
+                                                        if !vars.is_empty() {
+                                                            let entry = field_numeric_use
+                                                                .entry((g.clone(), cv.con.clone()))
+                                                                .or_insert_with(|| vec![false; vars.len()]);
+                                                            for i in 0..vars.len() {
+                                                                if vars[i + 1..].iter().all(|v| v != &vars[i])
+                                                                    && numeric_use(rhs, &vars[i], unboxed)
+                                                                {
+                                                                    entry[i] = true;
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
                                             }
-                                        }
-                                        for a in args {
-                                            scan_sum_calls(
-                                                a,
-                                                None,
-                                                sum_vars,
-                                                w_all,
-                                                strict_map,
-                                                unboxed,
-                                                whnf,
-                                                shadowed,
-                                                unpack_callers,
-                                                non_unpack_callers,
-                                                broken_inner,
-                                                field_numeric_use,
-                                            );
+                                            for a in args {
+                                                scan_sum_calls(
+                                                    a,
+                                                    None,
+                                                    sum_vars,
+                                                    arities,
+                                                    w,
+                                                    strict_map,
+                                                    unboxed,
+                                                    whnf,
+                                                    shadowed,
+                                                    unpack_callers,
+                                                    non_unpack_callers,
+                                                    broken_inner,
+                                                    field_numeric_use,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -4252,7 +4622,8 @@ fn sum_returns(
                         scrut,
                         None,
                         sum_vars,
-                        w_all,
+                        arities,
+                        w,
                         strict_map,
                         unboxed,
                         whnf,
@@ -4263,54 +4634,107 @@ fn sum_returns(
                         field_numeric_use,
                     );
                 }
-                let added = push_case_whnf(scrut, binder, whnf);
-                *shadowed.entry(binder.clone()).or_default() += 1;
-                for alt in eff_alts {
-                    match alt {
-                        Alt::Con(con, vars, rhs) => {
-                            for v in vars {
-                                *shadowed.entry(v.clone()).or_default() += 1;
+                let added = push_case_whnf_ref(scrut, binder, whnf);
+                *shadowed.entry(binder.as_str()).or_default() += 1;
+                if let Some(ref flat) = flat_alts {
+                    let mut sub_whnf: crate::fx::FxHashSet<&str> = whnf.iter().copied().collect();
+                    let mut sub_shadowed: HashMap<&str, usize> = shadowed.iter().map(|(&k, &v)| (k, v)).collect();
+                    for alt in flat {
+                        match alt {
+                            Alt::Con(con, vars, rhs) => {
+                                for v in vars {
+                                    *sub_shadowed.entry(v.as_str()).or_default() += 1;
+                                }
+                                let saved = push_con_alt_whnf_ref(con, vars, unboxed, &mut sub_whnf);
+                                scan_sum_calls(
+                                    rhs,
+                                    tail_fn,
+                                    sum_vars,
+                                    arities,
+                                    w,
+                                    strict_map,
+                                    unboxed,
+                                    &mut sub_whnf,
+                                    &mut sub_shadowed,
+                                    unpack_callers,
+                                    non_unpack_callers,
+                                    broken_inner,
+                                    field_numeric_use,
+                                );
+                                pop_con_alt_whnf_ref(saved, &mut sub_whnf);
+                                for v in vars {
+                                    *sub_shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                                }
                             }
-                            let saved = push_con_alt_whnf(con, vars, unboxed, whnf);
-                            scan_sum_calls(
-                                rhs,
-                                tail_fn,
-                                sum_vars,
-                                w_all,
-                                strict_map,
-                                unboxed,
-                                whnf,
-                                shadowed,
-                                unpack_callers,
-                                non_unpack_callers,
-                                broken_inner,
-                                field_numeric_use,
-                            );
-                            pop_con_alt_whnf(saved, whnf);
-                            for v in vars {
-                                *shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                            Alt::Lit(_, rhs) | Alt::Default(rhs) => {
+                                scan_sum_calls(
+                                    rhs,
+                                    tail_fn,
+                                    sum_vars,
+                                    arities,
+                                    w,
+                                    strict_map,
+                                    unboxed,
+                                    &mut sub_whnf,
+                                    &mut sub_shadowed,
+                                    unpack_callers,
+                                    non_unpack_callers,
+                                    broken_inner,
+                                    field_numeric_use,
+                                );
                             }
                         }
-                        Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                            scan_sum_calls(
-                                rhs,
-                                tail_fn,
-                                sum_vars,
-                                w_all,
-                                strict_map,
-                                unboxed,
-                                whnf,
-                                shadowed,
-                                unpack_callers,
-                                non_unpack_callers,
-                                broken_inner,
-                                field_numeric_use,
-                            );
+                    }
+                } else {
+                    for alt in alts {
+                        match alt {
+                            Alt::Con(con, vars, rhs) => {
+                                for v in vars {
+                                    *shadowed.entry(v.as_str()).or_default() += 1;
+                                }
+                                let saved = push_con_alt_whnf_ref(con, vars, unboxed, whnf);
+                                scan_sum_calls(
+                                    rhs,
+                                    tail_fn,
+                                    sum_vars,
+                                    arities,
+                                    w,
+                                    strict_map,
+                                    unboxed,
+                                    whnf,
+                                    shadowed,
+                                    unpack_callers,
+                                    non_unpack_callers,
+                                    broken_inner,
+                                    field_numeric_use,
+                                );
+                                pop_con_alt_whnf_ref(saved, whnf);
+                                for v in vars {
+                                    *shadowed.get_mut(v.as_str()).unwrap() -= 1;
+                                }
+                            }
+                            Alt::Lit(_, rhs) | Alt::Default(rhs) => {
+                                scan_sum_calls(
+                                    rhs,
+                                    tail_fn,
+                                    sum_vars,
+                                    arities,
+                                    w,
+                                    strict_map,
+                                    unboxed,
+                                    whnf,
+                                    shadowed,
+                                    unpack_callers,
+                                    non_unpack_callers,
+                                    broken_inner,
+                                    field_numeric_use,
+                                );
+                            }
                         }
                     }
                 }
                 *shadowed.get_mut(binder.as_str()).unwrap() -= 1;
-                pop_added_whnf(added, whnf);
+                pop_added_whnf_ref(added, whnf);
             }
             Core::App(..) => {
                 let (f, args) = spine(e);
@@ -4320,7 +4744,7 @@ fn sum_returns(
                             let same_tail = tail_fn
                                 .and_then(|tf| sum_vars.get(tf))
                                 .is_some_and(|tf_vars| tf_vars == g_vars)
-                                && can_call_worker(g.as_str(), &args, w_all, strict_map, whnf);
+                                && can_call_worker_or_arity_ref(g.as_str(), &args, arities, w, strict_map, whnf);
                             if !same_tail {
                                 *non_unpack_callers.entry(g.clone()).or_default() += 1;
                             }
@@ -4331,7 +4755,8 @@ fn sum_returns(
                         f,
                         None,
                         sum_vars,
-                        w_all,
+                        arities,
+                        w,
                         strict_map,
                         unboxed,
                         whnf,
@@ -4347,7 +4772,8 @@ fn sum_returns(
                         a,
                         None,
                         sum_vars,
-                        w_all,
+                        arities,
+                        w,
                         strict_map,
                         unboxed,
                         whnf,
@@ -4360,13 +4786,14 @@ fn sum_returns(
                 }
             }
             Core::Lam(p, body) => {
-                *shadowed.entry(p.clone()).or_default() += 1;
-                let removed = push_shadow_whnf(std::iter::once(p.as_str()), whnf);
+                *shadowed.entry(p.as_str()).or_default() += 1;
+                let removed = push_shadow_whnf_ref(std::iter::once(p.as_str()), whnf);
                 scan_sum_calls(
                     body,
                     None,
                     sum_vars,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -4376,30 +4803,31 @@ fn sum_returns(
                     broken_inner,
                     field_numeric_use,
                 );
-                pop_removed_whnf(removed, whnf);
+                pop_removed_whnf_ref(removed, whnf);
                 *shadowed.get_mut(p.as_str()).unwrap() -= 1;
             }
             Core::Let(bs, body) => {
                 let is_j = is_join(bs, body);
                 for (n, _) in bs {
-                    *shadowed.entry(n.clone()).or_default() += 1;
+                    *shadowed.entry(n.as_str()).or_default() += 1;
                 }
-                let removed = push_shadow_whnf(bs.iter().map(|(n, _)| n.as_str()), whnf);
+                let removed = push_shadow_whnf_ref(bs.iter().map(|(n, _)| n.as_str()), whnf);
                 for (_, rhs) in bs {
                     if is_j {
                         let mut cur = rhs;
                         let mut params = Vec::new();
                         while let Core::Lam(p, inner) = cur {
                             params.push(p.as_str());
-                            *shadowed.entry(p.clone()).or_default() += 1;
+                            *shadowed.entry(p.as_str()).or_default() += 1;
                             cur = inner;
                         }
-                        let prem = push_shadow_whnf(params.iter().copied(), whnf);
+                        let prem = push_shadow_whnf_ref(params.iter().copied(), whnf);
                         scan_sum_calls(
                             cur,
                             tail_fn,
                             sum_vars,
-                            w_all,
+                            arities,
+                            w,
                             strict_map,
                             unboxed,
                             whnf,
@@ -4409,7 +4837,7 @@ fn sum_returns(
                             broken_inner,
                             field_numeric_use,
                         );
-                        pop_removed_whnf(prem, whnf);
+                        pop_removed_whnf_ref(prem, whnf);
                         for p in params {
                             *shadowed.get_mut(p).unwrap() -= 1;
                         }
@@ -4418,7 +4846,8 @@ fn sum_returns(
                             rhs,
                             None,
                             sum_vars,
-                            w_all,
+                            arities,
+                            w,
                             strict_map,
                             unboxed,
                             whnf,
@@ -4434,7 +4863,8 @@ fn sum_returns(
                     body,
                     tail_fn,
                     sum_vars,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -4444,7 +4874,7 @@ fn sum_returns(
                     broken_inner,
                     field_numeric_use,
                 );
-                pop_removed_whnf(removed, whnf);
+                pop_removed_whnf_ref(removed, whnf);
                 for (n, _) in bs {
                     *shadowed.get_mut(n.as_str()).unwrap() -= 1;
                 }
@@ -4454,7 +4884,8 @@ fn sum_returns(
                     &args[0],
                     None,
                     sum_vars,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -4465,12 +4896,13 @@ fn sum_returns(
                     field_numeric_use,
                 );
                 let inserted =
-                    matches!(&args[0], Core::Var(v) if !whnf.contains(v.as_str()) && whnf.insert(v.clone()));
+                    matches!(&args[0], Core::Var(v) if whnf.insert(v.as_str()));
                 scan_sum_calls(
                     &args[1],
                     tail_fn,
                     sum_vars,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -4491,7 +4923,8 @@ fn sum_returns(
                     &args[0],
                     tail_fn,
                     sum_vars,
-                    w_all,
+                    arities,
+                    w,
                     strict_map,
                     unboxed,
                     whnf,
@@ -4508,7 +4941,8 @@ fn sum_returns(
                         a,
                         None,
                         sum_vars,
-                        w_all,
+                        arities,
+                        w,
                         strict_map,
                         unboxed,
                         whnf,
@@ -4528,8 +4962,8 @@ fn sum_returns(
         let mut l_non_unpack: HashMap<String, usize> = HashMap::default();
         let mut l_broken: HashSet<(String, String)> = HashSet::default();
         let mut l_field_num: HashMap<(String, String), Vec<bool>> = HashMap::default();
-        let mut whnf = crate::fx::FxHashSet::default();
-        let mut shadowed: HashMap<String, usize> = HashMap::default();
+        let mut whnf: crate::fx::FxHashSet<&str> = crate::fx::FxHashSet::default();
+        let mut shadowed: HashMap<&str, usize> = HashMap::default();
         let mut params = Vec::new();
         for b in chunk {
             whnf.clear();
@@ -4538,13 +4972,13 @@ fn sum_returns(
             let mut cur = &b.body;
             while let Core::Lam(p, inner) = cur {
                 params.push(p.as_str());
-                *shadowed.entry(p.clone()).or_default() += 1;
+                *shadowed.entry(p.as_str()).or_default() += 1;
                 cur = inner;
             }
             if let Some(raw) = w.get(&b.name) {
-                for (p, r) in params.iter().zip(raw) {
+                for (&p, r) in params.iter().zip(raw) {
                     if *r {
-                        whnf.insert((*p).to_string());
+                        whnf.insert(p);
                     }
                 }
             }
@@ -4553,7 +4987,8 @@ fn sum_returns(
                 cur,
                 tf,
                 &sum_vars,
-                &w_all,
+                &arities,
+                w,
                 strict_map,
                 unboxed,
                 &mut whnf,
@@ -5277,50 +5712,62 @@ fn workers_with_strict(
     let mut w: Workers = HashMap::default();
     let mut strict_map: Workers = HashMap::default();
     let mut bodies: HashMap<&str, (Vec<&str>, &Core)> = HashMap::default();
-    for b in binds {
-        let mut params = Vec::new();
-        let mut cur = &b.body;
-        while let Core::Lam(x, inner) = cur {
-            params.push(x.as_str());
-            cur = inner;
-        }
-        if params.is_empty() {
-            continue;
-        }
-        let evaluated = crate::core::simplify::certainly_evaluated(cur);
-        // Core is untyped: a parameter is known to be an Int#/Word#/Char# only when the body
-        // itself uses it as one (an identity like a newtype's constructor must stay boxed).
-        // Both the types (a GADT match can refine a parameter's type in one alternative only) and
-        // the body say it is a number.
-        let types = numeric.params.get(&b.name);
-        let strict_raw: Vec<bool> = params
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                types.and_then(|t| t.get(i)).is_some_and(|k| *k != 0)
-                    && evaluated.contains(*p)
-                    && numeric_use(cur, p, unboxed)
-            })
-            .collect();
-        let has_strict = strict_raw.iter().any(|r| *r);
-        if has_strict && !mentions(cur, &b.name) {
-            strict_map.insert(b.name.clone(), strict_raw.clone());
-            w.insert(b.name.clone(), strict_raw);
-            bodies.insert(b.name.as_str(), (params, cur));
-        } else {
-            // Allow WHNF-guarded raw parameters (e.g. `member`, `safe`, IO/ST loops like sieve's
-            // bounds/step params that sit behind an earlier branch), invoked only at call sites
-            // passing guaranteed-WHNF values for non-strict parameters.
-            let whnf_raw: Vec<bool> = params
+    let init_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+        let mut local = Vec::new();
+        for b in chunk {
+            let Some(types) = numeric.params.get(&b.name) else { continue };
+            let mut params = Vec::new();
+            let mut cur = &b.body;
+            while let Core::Lam(x, inner) = cur {
+                params.push(x.as_str());
+                cur = inner;
+            }
+            if params.is_empty() || !types.iter().take(params.len()).any(|k| *k != 0) {
+                continue;
+            }
+            let evaluated = crate::core::simplify::certainly_evaluated(cur);
+            // Core is untyped: a parameter is known to be an Int#/Word#/Char# only when the body
+            // itself uses it as one (an identity like a newtype's constructor must stay boxed).
+            // Both the types (a GADT match can refine a parameter's type in one alternative only) and
+            // the body say it is a number.
+            let strict_raw: Vec<bool> = params
                 .iter()
                 .enumerate()
-                .map(|(i, p)| types.and_then(|t| t.get(i)).is_some_and(|k| *k != 0) && numeric_use(cur, p, unboxed))
+                .map(|(i, p)| {
+                    types.get(i).is_some_and(|k| *k != 0)
+                        && evaluated.contains(*p)
+                        && numeric_use(cur, p, unboxed)
+                })
                 .collect();
-            if whnf_raw.iter().any(|r| *r) {
-                strict_map.insert(b.name.clone(), strict_raw);
-                w.insert(b.name.clone(), whnf_raw);
-                bodies.insert(b.name.as_str(), (params, cur));
+            let has_strict = strict_raw.iter().any(|r| *r);
+            if has_strict && !mentions(cur, &b.name) {
+                local.push((b.name.as_str(), strict_raw.clone(), strict_raw, params, cur));
+            } else {
+                // Allow WHNF-guarded raw parameters (e.g. `member`, `safe`, IO/ST loops like sieve's
+                // bounds/step params that sit behind an earlier branch), invoked only at call sites
+                // passing guaranteed-WHNF values for non-strict parameters.
+                let whnf_raw: Vec<bool> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        strict_raw[i]
+                            || (types.get(i).is_some_and(|k| *k != 0)
+                                && !evaluated.contains(*p)
+                                && numeric_use(cur, p, unboxed))
+                    })
+                    .collect();
+                if whnf_raw.iter().any(|r| *r) {
+                    local.push((b.name.as_str(), strict_raw, whnf_raw, params, cur));
+                }
             }
+        }
+        local
+    });
+    for part in init_parts {
+        for (name, strict_raw, raw, params, cur) in part {
+            strict_map.insert(name.to_string(), strict_raw);
+            w.insert(name.to_string(), raw);
+            bodies.insert(name, (params, cur));
         }
     }
     let mut callers: HashMap<&str, Vec<&str>> = HashMap::default();
@@ -5791,24 +6238,30 @@ enum Ctx {
 
 pub struct Lowering;
 
-struct LoweringEnv {
-    index: HashMap<String, u32>,
+pub(crate) struct LoweringEnv {
+    pub(crate) index: HashMap<String, u32>,
     /// The functions with workers (see `workers`).
-    workers: Workers,
+    pub(crate) workers: Workers,
     /// For each worker, which raw parameters are certainly evaluated (vs WHNF-guarded).
-    worker_strict: Workers,
+    pub(crate) worker_strict: Workers,
     /// The parameters the types say are numbers (see `NumericParams`).
-    numeric: NumericParams,
+    pub(crate) numeric: NumericParams,
     /// The workers that return their result raw, with its kind (see `raw_returns`).
-    raw_returns: HashMap<String, u8>,
+    pub(crate) raw_returns: HashMap<String, u8>,
     /// The workers that return a 2..=4-field constructor unboxed in `(%r14, %rax, %rdx, %rcx)` (see `tuple_returns`).
-    pair_returns: HashMap<String, TupleRet>,
+    pub(crate) pair_returns: HashMap<String, TupleRet>,
     /// The workers that return a 2..=4-variant sum unboxed in `(%r14 = tag, %rax, %rdx, %rcx)` (see `sum_returns`).
-    sum_returns: HashMap<String, SumRet>,
+    pub(crate) sum_returns: HashMap<String, SumRet>,
     /// Static zero-arity CAF constructor bindings eligible for unboxed `SumRet` exits.
-    caf_cons: HashMap<String, CafCon>,
+    pub(crate) caf_cons: HashMap<String, CafCon>,
     /// Data constructors with unboxed strict primitive fields.
-    unboxed_cons: UnboxedCons,
+    pub(crate) unboxed_cons: UnboxedCons,
+    /// Number of trailing raw words per unboxed constructor (`unboxed_cons` projection).
+    pub(crate) con_raw: HashMap<String, u32>,
+    /// Dynamic constructor pointer tags (`numeric.con_tags`).
+    pub(crate) con_tags: HashMap<String, (u8, u32)>,
+    /// Constructor sibling groups (`numeric.con_groups`).
+    pub(crate) con_groups: Vec<Vec<String>>,
 }
 
 struct LoweringCtx<'a> {
@@ -6224,7 +6677,8 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
         env: &mut HashMap<&'a str, u8>,
         numeric: &NumericParams,
         unboxed: &UnboxedCons,
-        cands: &mut HashMap<&'a str, Vec<Option<u8>>>,
+        cand_idx: &HashMap<&str, (usize, usize)>,
+        cands: &mut HashMap<usize, Vec<Option<u8>>>,
     ) {
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
@@ -6232,9 +6686,9 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 let (f, args) = spine(e);
                 if let Core::Var(g) = f {
                     if !env.contains_key(g.as_str()) {
-                        if let Some(kinds) = cands.get_mut(g.as_str()) {
-                            let ar = kinds.len();
+                        if let Some(&(cid, ar)) = cand_idx.get(g.as_str()) {
                             if args.len() >= ar {
+                                let kinds = cands.entry(cid).or_insert_with(|| vec![None; ar]);
                                 for (i, a) in args.iter().take(ar).enumerate() {
                                     if kinds[i] == Some(0) {
                                         continue;
@@ -6251,14 +6705,14 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         }
                     }
                 }
-                scan_call_kinds(f, caller, caller_params, env, numeric, unboxed, cands);
+                scan_call_kinds(f, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                 for a in args {
-                    scan_call_kinds(a, caller, caller_params, env, numeric, unboxed, cands);
+                    scan_call_kinds(a, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                 }
             }
             Core::Lam(x, b) => {
                 let prev = env.insert(x.as_str(), 0);
-                scan_call_kinds(b, caller, caller_params, env, numeric, unboxed, cands);
+                scan_call_kinds(b, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                 match prev {
                     Some(k) => { env.insert(x.as_str(), k); }
                     None => { env.remove(x.as_str()); }
@@ -6270,7 +6724,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                     saved.push((n.as_str(), env.insert(n.as_str(), 0)));
                 }
                 for (n, r) in bs {
-                    scan_call_kinds(r, caller, caller_params, env, numeric, unboxed, cands);
+                    scan_call_kinds(r, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                     if bs.len() == 1 && !mentions(r, n) {
                         let k = expr_kind(r, env, numeric);
                         if k != 0 {
@@ -6278,7 +6732,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                         }
                     }
                 }
-                scan_call_kinds(body, caller, caller_params, env, numeric, unboxed, cands);
+                scan_call_kinds(body, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                 for (n, prev) in saved.into_iter().rev() {
                     match prev {
                         Some(k) => { env.insert(n, k); }
@@ -6287,7 +6741,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                 }
             }
             Core::Case(s, b, alts) => {
-                scan_call_kinds(s, caller, caller_params, env, numeric, unboxed, cands);
+                scan_call_kinds(s, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                 let sk = expr_kind(s, env, numeric);
                 let prev_b = env.insert(b.as_str(), sk);
                 let br_kind = match s.as_ref() {
@@ -6309,7 +6763,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                                 };
                                 vs.push((v.as_str(), env.insert(v.as_str(), vk)));
                             }
-                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, cands);
+                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                             for (v, prev) in vs.into_iter().rev() {
                                 match prev {
                                     Some(k) => { env.insert(v, k); }
@@ -6318,7 +6772,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
                             }
                         }
                         Alt::Lit(_, rhs) | Alt::Default(rhs) => {
-                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, cands);
+                            scan_call_kinds(rhs, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                         }
                     }
                 }
@@ -6329,7 +6783,7 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             }
             Core::Con(_, args) | Core::Prim(_, args) => {
                 for a in args {
-                    scan_call_kinds(a, caller, caller_params, env, numeric, unboxed, cands);
+                    scan_call_kinds(a, caller, caller_params, env, numeric, unboxed, cand_idx, cands);
                 }
             }
         }
@@ -6338,34 +6792,41 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
     for _ in 0..2 {
         let mut grew = false;
         // 1. Infer missing/eta-expanded numeric results from tail exits.
-        let mut new_results: Vec<(String, (usize, u8))> = Vec::new();
-        for b in binds {
-            let (params, body) = &bodies[b.name.as_str()];
-            let arity = params.len();
-            if arity == 0 {
-                continue;
-            }
-            if numeric.results.get(&b.name).is_some_and(|&(n, _)| n == arity) {
-                continue;
-            }
+        let res_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+            let mut local = Vec::new();
             let mut env: HashMap<&str, u8> = HashMap::default();
-            let pks = numeric.params.get(&b.name);
-            for (i, &p) in params.iter().enumerate() {
-                env.insert(p, pks.and_then(|ks| ks.get(i).copied()).unwrap_or(0));
+            for b in chunk {
+                let (params, body) = &bodies[b.name.as_str()];
+                let arity = params.len();
+                if arity == 0 {
+                    continue;
+                }
+                if numeric.results.get(&b.name).is_some_and(|&(n, _)| n == arity) {
+                    continue;
+                }
+                env.clear();
+                let pks = numeric.params.get(&b.name);
+                for (i, &p) in params.iter().enumerate() {
+                    env.insert(p, pks.and_then(|ks| ks.get(i).copied()).unwrap_or(0));
+                }
+                let mut acc = None;
+                infer_ret_kind(body, b.name.as_str(), arity, &mut env, numeric, unboxed, &mut acc);
+                if let Some(k) = acc.filter(|&k| k != 0) {
+                    local.push((b.name.clone(), (arity, k)));
+                }
             }
-            let mut acc = None;
-            infer_ret_kind(body, b.name.as_str(), arity, &mut env, numeric, unboxed, &mut acc);
-            if let Some(k) = acc.filter(|&k| k != 0) {
-                new_results.push((b.name.clone(), (arity, k)));
+            local
+        });
+        for part in res_parts {
+            for (name, res) in part {
+                numeric.results.insert(name, res);
+                grew = true;
             }
-        }
-        for (name, res) in new_results {
-            numeric.results.insert(name, res);
-            grew = true;
         }
 
         // 2. Infer numeric params for non-escaping functions without full type entries.
-        let mut cands: HashMap<&str, Vec<Option<u8>>> = HashMap::default();
+        let mut cand_names: Vec<(&str, usize)> = Vec::new();
+        let mut cand_idx: HashMap<&str, (usize, usize)> = HashMap::default();
         for b in binds {
             let f = b.name.as_str();
             let arity = arities[f];
@@ -6383,19 +6844,47 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
             if existing_len >= arity {
                 continue;
             }
-            cands.insert(f, vec![None; arity]);
+            let cid = cand_names.len();
+            cand_names.push((f, arity));
+            cand_idx.insert(f, (cid, arity));
         }
-        if !cands.is_empty() {
-            for b in binds {
-                let (params, body) = &bodies[b.name.as_str()];
+        if !cand_names.is_empty() {
+            let call_parts = crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+                let mut local_cands: HashMap<usize, Vec<Option<u8>>> = HashMap::default();
                 let mut env: HashMap<&str, u8> = HashMap::default();
-                let pks = numeric.params.get(&b.name);
-                for (i, &p) in params.iter().enumerate() {
-                    env.insert(p, pks.and_then(|ks| ks.get(i).copied()).unwrap_or(0));
+                for b in chunk {
+                    let (params, body) = &bodies[b.name.as_str()];
+                    env.clear();
+                    let pks = numeric.params.get(&b.name);
+                    for (i, &p) in params.iter().enumerate() {
+                        env.insert(p, pks.and_then(|ks| ks.get(i).copied()).unwrap_or(0));
+                    }
+                    scan_call_kinds(
+                        body,
+                        b.name.as_str(),
+                        params,
+                        &mut env,
+                        numeric,
+                        unboxed,
+                        &cand_idx,
+                        &mut local_cands,
+                    );
                 }
-                scan_call_kinds(body, b.name.as_str(), params, &mut env, numeric, unboxed, &mut cands);
+                local_cands
+            });
+            let mut merged_cands: Vec<Vec<Option<u8>>> =
+                cand_names.iter().map(|&(_, ar)| vec![None; ar]).collect();
+            for part in call_parts {
+                for (cid, kinds) in part {
+                    let dst = &mut merged_cands[cid];
+                    for (d, src) in dst.iter_mut().zip(kinds) {
+                        if let Some(k) = src {
+                            merge_kind(d, k);
+                        }
+                    }
+                }
             }
-            for (f, inferred) in cands {
+            for ((f, _), inferred) in cand_names.into_iter().zip(merged_cands) {
                 let existing = numeric.params.get(f);
                 let existing_len = existing.map_or(0, Vec::len);
                 let mut merged: Vec<u8> = existing.cloned().unwrap_or_default();
@@ -6422,8 +6911,10 @@ fn infer_numeric_params(binds: &[TopBind], numeric: &mut NumericParams, unboxed:
 }
 
 impl Lowering {
-    /// Lowers a whole program. Global names are the top-level bindings.
-    pub fn program(binds: &[TopBind], numeric: &NumericParams) -> SProgram {
+    /// Runs the whole-program Core analyses (`unboxed_cons`, `infer_numeric_params`,
+    /// `workers_with_strict`, `raw_returns`, `tuple_returns`, `sum_returns`, `caf_cons`) and
+    /// returns the read-only environment used to lower individual top-level bindings.
+    pub(crate) fn prepare_env(binds: &[TopBind], numeric: &NumericParams) -> LoweringEnv {
         let prog = std::env::var_os("HSC_PROGRESS").is_some();
         let mut t0 = std::time::Instant::now();
         let step = |label: &str, t0: &mut std::time::Instant| {
@@ -6503,8 +6994,8 @@ impl Lowering {
         }
         let con_tags = numeric.con_tags.clone();
         let con_groups = numeric.con_groups.clone();
-        let env = LoweringEnv {
-            index: index.clone(),
+        LoweringEnv {
+            index,
             workers,
             worker_strict,
             numeric,
@@ -6513,32 +7004,55 @@ impl Lowering {
             sum_returns: sum_rets,
             caf_cons,
             unboxed_cons,
-        };
-        let lower_one = |b: &TopBind, env: &LoweringEnv| -> SGlobal {
-            let mut lw = LoweringCtx { env, bodies: Vec::new(), next_join: 0 };
-            let closure = lw.closure_of(&b.body);
-            let worker = env.workers.get(&b.name).cloned().map(|raw| {
-                lw.next_join = 0;
-                let kinds = env.numeric.params.get(&b.name).cloned().unwrap_or_default();
-                let ret = env.raw_returns.get(&b.name).copied();
-                let ret_pair = env.pair_returns.get(&b.name).cloned();
-                let ret_sum = env.sum_returns.get(&b.name).cloned();
-                (lw.closure_with(&b.body, Some((&raw, &kinds)), ret, ret_pair, ret_sum), raw)
-            });
-            SGlobal { name: b.name.clone(), closure, worker }
-        };
+            con_raw,
+            con_tags,
+            con_groups,
+        }
+    }
+
+    /// Lowers a single top-level binding using a prepared `LoweringEnv`.
+    pub(crate) fn lower_bind(b: &TopBind, env: &LoweringEnv) -> SGlobal {
+        let mut lw = LoweringCtx { env, bodies: Vec::new(), next_join: 0 };
+        let closure = lw.closure_of(&b.body);
+        let worker = env.workers.get(&b.name).cloned().map(|raw| {
+            lw.next_join = 0;
+            let kinds = env.numeric.params.get(&b.name).cloned().unwrap_or_default();
+            let ret = env.raw_returns.get(&b.name).copied();
+            let ret_pair = env.pair_returns.get(&b.name).cloned();
+            let ret_sum = env.sum_returns.get(&b.name).cloned();
+            (lw.closure_with(&b.body, Some((&raw, &kinds)), ret, ret_pair, ret_sum), raw)
+        });
+        SGlobal { name: b.name.clone(), closure, worker }
+    }
+
+    /// Lowers a whole program. Global names are the top-level bindings.
+    pub fn program(binds: &[TopBind], numeric: &NumericParams) -> SProgram {
+        let prog = std::env::var_os("HSC_PROGRESS").is_some();
+        let env = Self::prepare_env(binds, numeric);
+        let mut t0 = std::time::Instant::now();
         let mut globals: Vec<SGlobal> = crate::pool::par_map_chunks(binds, 32, 64, |_, chunk| {
-            chunk.iter().map(|b| lower_one(b, &env)).collect::<Vec<SGlobal>>()
+            chunk.iter().map(|b| Self::lower_bind(b, &env)).collect::<Vec<SGlobal>>()
         })
         .into_iter()
         .flatten()
         .collect();
-        step("lower_globals", &mut t0);
+        if prog {
+            eprintln!("  stg lower_globals: {:.3}s", t0.elapsed().as_secs_f64());
+            t0 = std::time::Instant::now();
+        }
         if std::env::var_os("HSC_NO_THUNK_ONCE").is_none() {
             mark_single_entry_thunks(&mut globals);
-            step("single_entry_thunks", &mut t0);
+            if prog {
+                eprintln!("  stg single_entry_thunks: {:.3}s", t0.elapsed().as_secs_f64());
+            }
         }
-        SProgram { globals, index, con_raw, con_tags, con_groups }
+        SProgram {
+            globals,
+            index: env.index,
+            con_raw: env.con_raw,
+            con_tags: env.con_tags,
+            con_groups: env.con_groups,
+        }
     }
 }
 
@@ -11372,6 +11886,219 @@ fn mark_single_entry_thunks(globals: &mut [SGlobal]) {
             }
         }
     });
+}
+
+/// Solves single-entry parameter masks (`once_fn`, `once_worker`) for the subset of lowered
+/// globals in `miss_indices`, holding all other (cached-hit) globals' masks fixed as inputs.
+/// Does NOT set `single_entry` on local thunks yet; call `apply_single_entry_marks` once the
+/// outer fast-cache validation loop has converged.
+pub(crate) fn solve_single_entry_partial(
+    globals: &mut [Option<SGlobal>],
+    global_arities: &[u32],
+    once_fn: &mut [u64],
+    once_worker: &mut [u64],
+    miss_indices: &[u32],
+) {
+    let n = globals.len();
+    if n == 0 || miss_indices.is_empty() {
+        return;
+    }
+
+    // Optimistic initialization for miss globals only; hit globals keep their cached masks.
+    for &gi in miss_indices {
+        let idx = gi as usize;
+        let k = (global_arities[idx] as usize).min(64);
+        once_fn[idx] = if k == 0 { 0 } else if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
+        once_worker[idx] = match globals[idx].as_ref().and_then(|g| g.worker.as_ref()) {
+            None => 0,
+            Some((_, raw_flags)) => {
+                let mut m = 0u64;
+                for (i, &is_raw) in raw_flags.iter().enumerate().take(64) {
+                    if !is_raw {
+                        m |= 1u64 << i;
+                    }
+                }
+                m
+            }
+        };
+    }
+
+    // Pass 1: compute initial parameter masks and reverse caller graph across miss globals.
+    let first_pass: Vec<(u32, u64, u64, Vec<u32>)> = if miss_indices.len() >= 128 && crate::pool::max_threads() > 1 {
+        crate::pool::par_for_each_chunk_mut_collect(globals, 64, 256, |base, chunk| {
+            let mut out = Vec::new();
+            for (offset, slot) in chunk.iter_mut().enumerate() {
+                let Some(gl) = slot.as_mut() else { continue };
+                let gi = (base + offset) as u32;
+                let mut callees = Vec::new();
+                let mut ctx = SingleEntryCtx {
+                    global_arities,
+                    once_fn,
+                    once_worker,
+                    mark_thunks: false,
+                    callees: Some(&mut callees),
+                };
+                let fn_mask = closure_once_param_mask(&mut gl.closure, &mut ctx);
+                let w_mask = match &mut gl.worker {
+                    Some((w, raw_flags)) => worker_once_param_mask(w, raw_flags, &mut ctx),
+                    None => 0,
+                };
+                callees.sort_unstable();
+                callees.dedup();
+                out.push((gi, fn_mask, w_mask, callees));
+            }
+            out
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    } else {
+        let mut out = Vec::with_capacity(miss_indices.len());
+        for &gi in miss_indices {
+            let gl = globals[gi as usize].as_mut().expect("miss global must be lowered");
+            let mut callees = Vec::new();
+            let mut ctx = SingleEntryCtx {
+                global_arities,
+                once_fn,
+                once_worker,
+                mark_thunks: false,
+                callees: Some(&mut callees),
+            };
+            let fn_mask = closure_once_param_mask(&mut gl.closure, &mut ctx);
+            let w_mask = match &mut gl.worker {
+                Some((w, raw_flags)) => worker_once_param_mask(w, raw_flags, &mut ctx),
+                None => 0,
+            };
+            callees.sort_unstable();
+            callees.dedup();
+            out.push((gi, fn_mask, w_mask, callees));
+        }
+        out
+    };
+
+    let mut callers: HashMap<u32, Vec<u32>> = HashMap::default();
+    let mut initial_changed: Vec<u32> = Vec::new();
+    for (gi, fn_mask, w_mask, callees) in first_pass {
+        let idx = gi as usize;
+        let next_fn = once_fn[idx] & fn_mask;
+        let next_w = once_worker[idx] & w_mask;
+        if next_fn != once_fn[idx] || next_w != once_worker[idx] {
+            once_fn[idx] = next_fn;
+            once_worker[idx] = next_w;
+            initial_changed.push(gi);
+        }
+        if once_fn[idx] != 0 || once_worker[idx] != 0 {
+            for callee in callees {
+                callers.entry(callee).or_default().push(gi);
+            }
+        }
+    }
+
+    let mut worklist: Vec<u32> = Vec::new();
+    let mut in_queue = vec![false; n];
+    for changed in initial_changed {
+        if let Some(cs) = callers.get(&changed) {
+            for &caller in cs {
+                let ci = caller as usize;
+                if (once_fn[ci] != 0 || once_worker[ci] != 0) && !in_queue[ci] {
+                    in_queue[ci] = true;
+                    worklist.push(caller);
+                }
+            }
+        }
+    }
+
+    // Pass 2: monotone-decreasing worklist over miss globals to exact fixed point.
+    while let Some(gi) = worklist.pop() {
+        let idx = gi as usize;
+        in_queue[idx] = false;
+        if once_fn[idx] == 0 && once_worker[idx] == 0 {
+            continue;
+        }
+        let gl = globals[idx].as_mut().expect("worklist entry must be lowered miss global");
+        let mut ctx = SingleEntryCtx {
+            global_arities,
+            once_fn,
+            once_worker,
+            mark_thunks: false,
+            callees: None,
+        };
+        let fn_mask = if once_fn[idx] != 0 {
+            closure_once_param_mask(&mut gl.closure, &mut ctx)
+        } else {
+            0
+        };
+        let w_mask = if once_worker[idx] != 0 {
+            match &mut gl.worker {
+                Some((w, raw_flags)) => worker_once_param_mask(w, raw_flags, &mut ctx),
+                None => 0,
+            }
+        } else {
+            0
+        };
+        let next_fn = once_fn[idx] & fn_mask;
+        let next_w = once_worker[idx] & w_mask;
+        if next_fn != once_fn[idx] || next_w != once_worker[idx] {
+            once_fn[idx] = next_fn;
+            once_worker[idx] = next_w;
+            if let Some(cs) = callers.get(&gi) {
+                for &caller in cs {
+                    let ci = caller as usize;
+                    if (once_fn[ci] != 0 || once_worker[ci] != 0) && !in_queue[ci] {
+                        in_queue[ci] = true;
+                        worklist.push(caller);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies converged `once_fn`/`once_worker` masks to mark provably single-entry local thunks
+/// (`single_entry = true`) across all lowered miss globals.
+pub(crate) fn apply_single_entry_marks(
+    globals: &mut [Option<SGlobal>],
+    global_arities: &[u32],
+    once_fn: &[u64],
+    once_worker: &[u64],
+    miss_indices: &[u32],
+) {
+    if miss_indices.is_empty() {
+        return;
+    }
+    if miss_indices.len() >= 128 && crate::pool::max_threads() > 1 {
+        crate::pool::par_for_each_chunk_mut(globals, 64, 256, |_, chunk| {
+            let mut ctx = SingleEntryCtx {
+                global_arities,
+                once_fn,
+                once_worker,
+                mark_thunks: true,
+                callees: None,
+            };
+            for slot in chunk.iter_mut() {
+                let Some(gl) = slot.as_mut() else { continue };
+                let _ = analyze_closure_uses(&mut gl.closure, &mut ctx);
+                if let Some((w, _)) = &mut gl.worker {
+                    let _ = analyze_closure_uses(w, &mut ctx);
+                }
+            }
+        });
+    } else {
+        let mut ctx = SingleEntryCtx {
+            global_arities,
+            once_fn,
+            once_worker,
+            mark_thunks: true,
+            callees: None,
+        };
+        for &gi in miss_indices {
+            let gl = globals[gi as usize].as_mut().expect("miss global must be lowered");
+            let _ = analyze_closure_uses(&mut gl.closure, &mut ctx);
+            if let Some((w, _)) = &mut gl.worker {
+                let _ = analyze_closure_uses(w, &mut ctx);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

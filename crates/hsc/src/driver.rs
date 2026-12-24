@@ -4167,45 +4167,54 @@ pub fn write_native_with_rts(
     roots.extend(exports.iter().map(String::as_str));
     let t = std::time::Instant::now();
     let t_stg = std::time::Instant::now();
+    let prog_log = std::env::var_os("HSC_PROGRESS").is_some();
+    let mut t_pre = std::time::Instant::now();
+    let log_pre = |label: &str, t0: &mut std::time::Instant| {
+        if prog_log {
+            eprintln!("  pre {label}: {:.3}s", t0.elapsed().as_secs_f64());
+            *t0 = std::time::Instant::now();
+        }
+    };
     // Before `reachable` drops the constructor wrappers that were inlined everywhere.
     let strict_cons = crate::core::simplify::extract_strict_cons(&binds);
+    log_pre("strict_cons", &mut t_pre);
     let mut binds = crate::native::reachable(binds, &roots);
+    log_pre("reachable", &mut t_pre);
     let mut numeric = numeric.clone();
     crate::native::lift::lambda_lift(&mut binds, &mut numeric);
+    log_pre("lambda_lift", &mut t_pre);
     if crate::core::opt_level() > 0 {
         crate::core::simplify::evaluate_strict_callback_args(&mut binds);
+        log_pre("strict_cb_args", &mut t_pre);
     }
     crate::native::stg::collapse_case_chains(&mut binds);
+    log_pre("collapse_case_chains", &mut t_pre);
     numeric.strict_cons = strict_cons;
-    let prog = crate::native::stg::Lowering::program(&binds, &numeric);
-    timing::add("stg lower", t_stg);
-    let monolithic = std::env::var_os("HSC_ALLOC_SITES").is_some()
-        || std::env::var_os("HSC_NO_PER_UNIT").is_some()
-        || prog.index.len() != prog.globals.len()
-        || (!debug
-            && crate::native::objcache::native_cache_dir().is_none()
-            && crate::pool::max_threads() <= 1
-            && prog.globals.len() <= 20_000);
+    let has_dup_names = {
+        let mut seen = crate::fx::FxHashSet::default();
+        binds.iter().any(|b| !seen.insert(b.name.as_str()))
+    };
+    let use_fast_core_cache = std::env::var_os("HSC_ALLOC_SITES").is_none()
+        && std::env::var_os("HSC_NO_PER_UNIT").is_none()
+        && std::env::var_os("HSC_NO_STG_FAST_CACHE").is_none()
+        && !has_dup_names
+        && crate::native::objcache::native_cache_dir().is_some();
+
     let run = |args: &[&str]| -> Result<(), String> {
         let st = std::process::Command::new("gcc").args(args).status().map_err(|e| format!("gcc: {e}"))?;
         if st.success() { Ok(()) } else { Err(format!("gcc {} failed", args.join(" "))) }
     };
-    let prog_objs: Result<Vec<PathBuf>, String> = if monolithic {
-        let asm = dir.join("program.s");
-        let obj = dir.join("program.o");
-        let mut text = crate::native::codegen::Gen::program(&prog);
-        text.push_str(&crate::native::program_main());
-        std::fs::write(&asm, &text).map_err(|e| e.to_string())?;
-        // The assembler of a large program needs much memory (1.4 GB for cabal-install's 760 MB of
-        // assembly): the text and the lowered program are freed first, or the machine runs short (the
-        // assembly then took an hour instead of 40 s).
-        drop(text);
-        drop(prog);
+    let prog_objs: Result<Vec<PathBuf>, String> = if use_fast_core_cache {
+        let env = crate::native::stg::Lowering::prepare_env(&binds, &numeric);
+        timing::add("stg lower", t_stg);
+        let built = crate::native::objcache::build_objects_from_core(&binds, &env, &dir, debug);
+        let had_misses = built.as_ref().is_ok_and(|(_, _, misses)| *misses > 0);
+        let res = built.map(|(objs, _, _)| objs);
+        drop(env);
+        let n_binds = binds.len();
         drop(binds);
-        // The allocator keeps freed memory for reuse; given back, the assembler has it (with the swap
-        // full, the kernel otherwise evicts the assembler's own pages, which it reads back endlessly).
         #[cfg(target_os = "linux")]
-        {
+        if had_misses || n_binds > 30_000 {
             extern "C" {
                 fn malloc_trim(pad: usize) -> i32;
             }
@@ -4213,30 +4222,65 @@ pub fn write_native_with_rts(
             unsafe { malloc_trim(0) };
         }
         timing::add("codegen", t);
-        let t_asm = std::time::Instant::now();
-        let asm_str = asm.display().to_string();
-        let obj_str = obj.display().to_string();
-        let res = match std::process::Command::new("as").args(["-o", &obj_str, &asm_str]).status() {
-            Ok(st) if st.success() => Ok(vec![obj]),
-            Ok(_) => Err(format!("as -o {obj_str} {asm_str} failed")),
-            Err(_) => run(&["-c", &asm_str, "-o", &obj_str]).map(|()| vec![obj]),
-        };
-        timing::add("assemble", t_asm);
         res
     } else {
-        let res = crate::native::objcache::build_objects(&prog, &dir, debug).map(|(objs, _, _)| objs);
-        drop(prog);
-        drop(binds);
-        #[cfg(target_os = "linux")]
-        {
-            extern "C" {
-                fn malloc_trim(pad: usize) -> i32;
+        let prog = crate::native::stg::Lowering::program(&binds, &numeric);
+        timing::add("stg lower", t_stg);
+        let monolithic = std::env::var_os("HSC_ALLOC_SITES").is_some()
+            || std::env::var_os("HSC_NO_PER_UNIT").is_some()
+            || prog.index.len() != prog.globals.len()
+            || (!debug
+                && crate::native::objcache::native_cache_dir().is_none()
+                && crate::pool::max_threads() <= 1
+                && prog.globals.len() <= 20_000);
+        if monolithic {
+            let asm = dir.join("program.s");
+            let obj = dir.join("program.o");
+            let mut text = crate::native::codegen::Gen::program(&prog);
+            text.push_str(&crate::native::program_main());
+            std::fs::write(&asm, &text).map_err(|e| e.to_string())?;
+            // The assembler of a large program needs much memory (1.4 GB for cabal-install's 760 MB of
+            // assembly): the text and the lowered program are freed first, or the machine runs short (the
+            // assembly then took an hour instead of 40 s).
+            drop(text);
+            drop(prog);
+            drop(binds);
+            // The allocator keeps freed memory for reuse; given back, the assembler has it (with the swap
+            // full, the kernel otherwise evicts the assembler's own pages, which it reads back endlessly).
+            #[cfg(target_os = "linux")]
+            {
+                extern "C" {
+                    fn malloc_trim(pad: usize) -> i32;
+                }
+                // SAFETY: malloc_trim only returns free heap memory to the system.
+                unsafe { malloc_trim(0) };
             }
-            // SAFETY: malloc_trim only returns free heap memory to the system.
-            unsafe { malloc_trim(0) };
+            timing::add("codegen", t);
+            let t_asm = std::time::Instant::now();
+            let asm_str = asm.display().to_string();
+            let obj_str = obj.display().to_string();
+            let res = match std::process::Command::new("as").args(["-o", &obj_str, &asm_str]).status() {
+                Ok(st) if st.success() => Ok(vec![obj]),
+                Ok(_) => Err(format!("as -o {obj_str} {asm_str} failed")),
+                Err(_) => run(&["-c", &asm_str, "-o", &obj_str]).map(|()| vec![obj]),
+            };
+            timing::add("assemble", t_asm);
+            res
+        } else {
+            let res = crate::native::objcache::build_objects(&prog, &dir, debug).map(|(objs, _, _)| objs);
+            drop(prog);
+            drop(binds);
+            #[cfg(target_os = "linux")]
+            {
+                extern "C" {
+                    fn malloc_trim(pad: usize) -> i32;
+                }
+                // SAFETY: malloc_trim only returns free heap memory to the system.
+                unsafe { malloc_trim(0) };
+            }
+            timing::add("codegen", t);
+            res
         }
-        timing::add("codegen", t);
-        res
     };
     let result = prog_objs.and_then(|objs| {
         let t_link = std::time::Instant::now();

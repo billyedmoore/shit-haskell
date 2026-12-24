@@ -15384,93 +15384,131 @@ impl CallbackDemand {
 /// A partial application tells us about its captured prefix. Its remaining arguments, and all
 /// arguments of an escaping or runtime entry function, must be treated as unknown.
 pub(crate) fn evaluate_strict_callback_args(binds: &mut [TopBind]) {
-    let globals: HashSet<_> = binds.iter().map(|b| b.name.clone()).collect();
-    let indexes: HashMap<_, _> = binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-    let unique: Vec<_> = binds
-        .iter()
-        .map(|b| unique_binders(&b.body, &globals, &mut HashSet::default()))
-        .collect();
-    let demand: Vec<_> = binds
-        .iter()
-        .zip(&unique)
-        .map(|(b, &unique)| {
-            let (ps, body) = params(&b.body);
-            if unique && !ps.is_empty() {
-                let forced = forced(body, &HashMap::default());
-                CallbackDemand::Strict(ps.iter().map(|p| forced.contains(*p)).collect())
-            } else {
-                CallbackDemand::Unknown
+    let globals: HashSet<&str> = binds.iter().map(|b| b.name.as_str()).collect();
+    let indexes: HashMap<&str, usize> =
+        binds.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let per_bind: Vec<(bool, CallbackDemand, usize)> =
+        crate::pool::par_map_chunks(binds, 64, 256, |_, chunk| {
+            let mut out = Vec::with_capacity(chunk.len());
+            let mut seen = HashSet::default();
+            let empty_strict: HashMap<String, Vec<bool>> = HashMap::default();
+            for b in chunk {
+                seen.clear();
+                let uniq = unique_binders(&b.body, &globals, &mut seen);
+                let (ps, body) = params(&b.body);
+                let arity = ps.len();
+                let dem = if uniq && !ps.is_empty() {
+                    let f = forced(body, &empty_strict);
+                    CallbackDemand::Strict(ps.iter().map(|p| f.contains(*p)).collect())
+                } else {
+                    CallbackDemand::Unknown
+                };
+                out.push((uniq, dem, arity));
             }
+            out
         })
+        .into_iter()
+        .flatten()
         .collect();
+    let unique: Vec<bool> = per_bind.iter().map(|(u, _, _)| *u).collect();
+    let arities: Vec<usize> = per_bind.iter().map(|(_, _, a)| *a).collect();
+    let demand: Vec<CallbackDemand> = per_bind.into_iter().map(|(_, d, _)| d).collect();
+
     let mut incoming: Vec<Vec<_>> = binds
         .iter()
-        .map(|b| {
+        .zip(&arities)
+        .map(|(b, &arity)| {
             let initial = if is_external_entry(&b.name) {
                 CallbackDemand::Unknown
             } else {
                 CallbackDemand::Unseen
             };
-            vec![initial; lambdas(&b.body).0]
+            vec![initial; arity]
         })
         .collect();
-    let mut forwards = Vec::new();
 
-    for (caller, b) in binds.iter().enumerate() {
-        let (ps, body) = params(&b.body);
-        let parameters: HashMap<_, _> = ps.iter().enumerate().map(|(i, &p)| (p, i)).collect();
-        // Visit each complete application once; a bare variable occurrence is a call with an
-        // empty known prefix for the purpose of collecting unknown inputs.
-        let mut pending = vec![body];
-        while let Some(e) = pending.pop() {
-            match e {
-                Core::Var(_) | Core::App(..) => {
-                    let mut head = e;
-                    let mut args = Vec::new();
-                    while let Core::App(f, a) = head {
-                        args.push(a.as_ref());
-                        head = f;
-                    }
-                    if let Core::Var(f) = head {
-                        if let Some(&callee) = indexes.get(f.as_str()) {
-                            // On a body with shadowed binders, conservative unknown inputs
-                            // are enough. Even spurious references to globals only lose facts.
-                            let mut args = args.iter().rev();
-                            for (i, slot) in incoming[callee].iter_mut().enumerate() {
-                                if let Some(Core::Var(v)) = args.next() {
-                                    if unique[caller] {
-                                        if let Some(&j) = parameters.get(v.as_str()) {
-                                            forwards.push(((caller, j), (callee, i)));
-                                            continue;
+    let scan_parts: Vec<(Vec<((usize, usize), (usize, usize))>, HashMap<(usize, usize), CallbackDemand>)> =
+        crate::pool::par_map_chunks(binds, 64, 256, |base, chunk| {
+            let mut local_forwards = Vec::new();
+            let mut local_updates: HashMap<(usize, usize), CallbackDemand> = HashMap::default();
+            let mut pending = Vec::new();
+            let mut args = Vec::new();
+            let mut parameters: HashMap<&str, usize> = HashMap::default();
+            for (offset, b) in chunk.iter().enumerate() {
+                let caller = base + offset;
+                let (ps, body) = params(&b.body);
+                parameters.clear();
+                for (i, &p) in ps.iter().enumerate() {
+                    parameters.insert(p, i);
+                }
+                // Visit each complete application once; a bare variable occurrence is a call with an
+                // empty known prefix for the purpose of collecting unknown inputs.
+                pending.clear();
+                pending.push(body);
+                while let Some(e) = pending.pop() {
+                    match e {
+                        Core::Var(_) | Core::App(..) => {
+                            let mut head = e;
+                            args.clear();
+                            while let Core::App(f, a) = head {
+                                args.push(a.as_ref());
+                                head = f;
+                            }
+                            if let Core::Var(f) = head {
+                                if let Some(&callee) = indexes.get(f.as_str()) {
+                                    let callee_arity = arities[callee];
+                                    // On a body with shadowed binders, conservative unknown inputs
+                                    // are enough. Even spurious references to globals only lose facts.
+                                    let mut arg_iter = args.iter().rev();
+                                    for i in 0..callee_arity {
+                                        if let Some(Core::Var(v)) = arg_iter.next() {
+                                            if unique[caller] {
+                                                if let Some(&j) = parameters.get(v.as_str()) {
+                                                    local_forwards.push(((caller, j), (callee, i)));
+                                                    continue;
+                                                }
+                                                if let Some(&target) = indexes.get(v.as_str()) {
+                                                    local_updates
+                                                        .entry((callee, i))
+                                                        .or_insert(CallbackDemand::Unseen)
+                                                        .merge(&demand[target]);
+                                                    continue;
+                                                }
+                                            }
                                         }
-                                        if let Some(&target) = indexes.get(v.as_str()) {
-                                            slot.merge(&demand[target]);
-                                            continue;
-                                        }
+                                        local_updates
+                                            .insert((callee, i), CallbackDemand::Unknown);
                                     }
                                 }
-                                slot.merge(&CallbackDemand::Unknown);
+                            } else {
+                                pending.push(head);
                             }
+                            pending.extend(args.iter().copied());
                         }
-                    } else {
-                        pending.push(head);
+                        Core::Lam(_, body) => pending.push(body),
+                        Core::Let(bs, body) => {
+                            pending.extend(bs.iter().map(|(_, r)| r));
+                            pending.push(body);
+                        }
+                        Core::Case(s, _, alts) => {
+                            pending.push(s);
+                            pending.extend(alts.iter().map(|a| match a {
+                                Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
+                            }));
+                        }
+                        Core::Con(_, cargs) | Core::Prim(_, cargs) => pending.extend(cargs),
+                        Core::Lit(_) | Core::Fail(_) => {}
                     }
-                    pending.extend(args);
                 }
-                Core::Lam(_, body) => pending.push(body),
-                Core::Let(bs, body) => {
-                    pending.extend(bs.iter().map(|(_, r)| r));
-                    pending.push(body);
-                }
-                Core::Case(s, _, alts) => {
-                    pending.push(s);
-                    pending.extend(alts.iter().map(|a| match a {
-                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
-                    }));
-                }
-                Core::Con(_, args) | Core::Prim(_, args) => pending.extend(args),
-                Core::Lit(_) | Core::Fail(_) => {}
             }
+            (local_forwards, local_updates)
+        });
+
+    let mut forwards = Vec::new();
+    for (lf, lu) in scan_parts {
+        forwards.extend(lf);
+        for ((callee, i), dem) in lu {
+            incoming[callee][i].merge(&dem);
         }
     }
     loop {
@@ -15534,6 +15572,42 @@ fn hoist_double_operands(binds: &mut [TopBind], strict_cons: &HashMap<String, Ve
                 | "negateDouble#"
                 | "fabsDouble#"
         )
+    }
+
+    fn has_double_strict_prim(c: &Core) -> bool {
+        let mut stack = vec![c];
+        while let Some(e) = stack.pop() {
+            match e {
+                Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+                Core::App(f, a) => {
+                    stack.push(f);
+                    stack.push(a);
+                }
+                Core::Lam(_, b) => stack.push(b),
+                Core::Let(bs, b) => {
+                    stack.push(b);
+                    for (_, r) in bs {
+                        stack.push(r);
+                    }
+                }
+                Core::Case(s, _, alts) => {
+                    stack.push(s);
+                    for a in alts {
+                        match a {
+                            Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => stack.push(b),
+                        }
+                    }
+                }
+                Core::Con(_, args) => stack.extend(args),
+                Core::Prim(p, args) => {
+                    if is_double_strict_prim(p) {
+                        return true;
+                    }
+                    stack.extend(args);
+                }
+            }
+        }
+        false
     }
 
     struct HoistCx<'a> {
@@ -15739,15 +15813,30 @@ fn hoist_double_operands(binds: &mut [TopBind], strict_cons: &HashMap<String, Ve
         }
     }
 
+    let targets: Vec<usize> = crate::pool::par_map_chunks(binds, 64, 256, |base, chunk| {
+        let mut out = Vec::new();
+        for (offset, b) in chunk.iter().enumerate() {
+            if has_double_strict_prim(&b.body) {
+                out.push(base + offset);
+            }
+        }
+        out
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    if targets.is_empty() {
+        return;
+    }
     let mut fresh = FRESH.load(std::sync::atomic::Ordering::Relaxed);
-    for b in binds.iter_mut() {
+    for idx in targets {
         let mut cx = HoistCx {
             fresh,
             strict: strict_cons,
             evaluated: HashSet::default(),
             eval_alias: HashMap::default(),
         };
-        cx.expr(&mut b.body);
+        cx.expr(&mut binds[idx].body);
         fresh = cx.fresh;
     }
     FRESH.store(fresh, std::sync::atomic::Ordering::Relaxed);
