@@ -1437,10 +1437,39 @@ fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
     }
 }
 
+fn is_builtin_type_kind_con(name: &str) -> bool {
+    matches!(
+        name,
+        "Type"
+            | "*"
+            | "★"
+            | "GHC.Types.Type"
+            | "Data.Kind.Type"
+            | "GHC.Types.*"
+            | "Builtin.Type"
+            | "Builtin.*"
+            | "GHC.Exts.Type"
+            | "GHC.Internal.Types.Type"
+            | "GHC.Internal.Types.*"
+    )
+}
+
+fn is_builtin_constraint_kind_con(name: &str) -> bool {
+    matches!(
+        name,
+        "Constraint"
+            | "GHC.Types.Constraint"
+            | "Data.Kind.Constraint"
+            | "Builtin.Constraint"
+            | "GHC.Exts.Constraint"
+            | "GHC.Internal.Types.Constraint"
+    )
+}
+
 fn normalize_kind_con(name: &str) -> String {
-    if name == "Constraint" || name.ends_with(".Constraint") {
+    if is_builtin_constraint_kind_con(name) {
         "GHC.Types.Constraint".into()
-    } else if name == "Type" || name.ends_with(".Type") || name.ends_with(".*") || name == "*" {
+    } else if is_builtin_type_kind_con(name) {
         "Type".into()
     } else {
         name.to_string()
@@ -1555,13 +1584,11 @@ pub(super) fn same_kind(a: &str, b: &str) -> bool {
         (Some(_), None) | (None, Some(_)) => return false,
         (None, None) => {}
     }
-    let is_type = |k: &str| k == "Type" || k.ends_with(".Type") || k.ends_with(".*") || k == "*";
-    if is_type(a) || is_type(b) {
-        return is_type(a) && is_type(b);
+    if is_builtin_type_kind_con(a) || is_builtin_type_kind_con(b) {
+        return is_builtin_type_kind_con(a) && is_builtin_type_kind_con(b);
     }
-    let is_constraint = |k: &str| k == "Constraint" || k.ends_with(".Constraint");
-    if is_constraint(a) || is_constraint(b) {
-        return is_constraint(a) && is_constraint(b);
+    if is_builtin_constraint_kind_con(a) || is_builtin_constraint_kind_con(b) {
+        return is_builtin_constraint_kind_con(a) && is_builtin_constraint_kind_con(b);
     }
     let base = |k: &str| k.rsplit('.').next().unwrap_or(k).to_string();
     // Natural is also written Nat; literals answer the short names.

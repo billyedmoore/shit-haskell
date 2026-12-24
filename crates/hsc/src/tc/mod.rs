@@ -2514,6 +2514,72 @@ type instance G (a :: B) = C
             rendered6.contains("Conflicting family instance declarations"),
             "expected conflicting family instance error for user-defined type family Type, got:\n{rendered6}"
         );
+
+        // 6. User-defined `type Type = B` synonym must reach `env.synonyms` instead of normalizing to Data.Kind.Type
+        let user_type_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type Type = B
+
+type family G (a :: k) :: *
+type instance G (a :: Type) = I
+type instance G (a :: B) = C
+"#;
+        let errs7 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            user_type_syn_src,
+        )
+        .expect_err("expected conflicting family instances under user-defined `type Type = B` to be rejected");
+        let rendered7: String = errs7.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered7.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for user-defined type Type = B, got:\n{rendered7}"
+        );
+
+        // 7. User-defined `type Constraint = B` synonym must reach `env.synonyms` instead of normalizing to GHC.Types.Constraint
+        let user_constraint_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type Constraint = B
+
+type family G (a :: k) :: *
+type instance G (a :: Constraint) = I
+type instance G (a :: B) = C
+"#;
+        let errs8 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            user_constraint_syn_src,
+        )
+        .expect_err("expected conflicting family instances under user-defined `type Constraint = B` to be rejected");
+        let rendered8: String = errs8.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered8.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for user-defined type Constraint = B, got:\n{rendered8}"
+        );
+
+        // 8. User-defined parameterized `type Type a = B` synonym must not normalize to Data.Kind.Type
+        let user_param_type_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type Type a = B
+
+type family G (a :: k) :: *
+type instance G (a :: Type I) = I
+type instance G (a :: B) = C
+"#;
+        let errs9 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            user_param_type_syn_src,
+        )
+        .expect_err("expected conflicting family instances under user-defined `type Type a = B` to be rejected");
+        let rendered9: String = errs9.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered9.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for user-defined type Type a = B, got:\n{rendered9}"
+        );
     }
 }
 
