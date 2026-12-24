@@ -1171,13 +1171,25 @@ fn finish_coreprep_and_strip(
             HashSet::default()
         };
         if had_magic || !kca_changed.is_empty() {
-            let post_lu_changed = super::opt::specialize_loop_unpacks(&mut binds[own_start..]);
+            let lu_filter = (!had_magic).then_some(&kca_changed);
+            let post_lu_changed =
+                super::opt::specialize_loop_unpacks_filtered(&mut binds[own_start..], lu_filter);
             if !post_lu_changed.is_empty() {
                 rec_graph.mark_dirty(post_lu_changed.iter());
                 pass_cached(binds, 0, &no_rules, strict_cons, &post_lu_changed, rec_graph);
                 step("post_coreprep_loop_unpacks", binds, t0);
             }
-            let post_int_changed = super::opt::elim_redundant_int_checks(&mut binds[own_start..]);
+            let int_filter_set;
+            let int_filter = if had_magic {
+                None
+            } else if post_lu_changed.is_empty() {
+                Some(&kca_changed)
+            } else {
+                int_filter_set = kca_changed.union(&post_lu_changed).cloned().collect();
+                Some(&int_filter_set)
+            };
+            let post_int_changed =
+                super::opt::elim_redundant_int_checks_filtered(&mut binds[own_start..], int_filter);
             if !post_int_changed.is_empty() {
                 rec_graph.mark_dirty(post_int_changed.iter());
                 pass_cached(binds, 0, &no_rules, strict_cons, &post_int_changed, rec_graph);
@@ -6815,19 +6827,34 @@ fn inline_default_dict_methods(binds: &mut Vec<TopBind>, start: usize) {
         return;
     }
     let mut markers = inline_markers(binds);
-    let mut dm_bodies: HashMap<String, (Core, String)> = HashMap::default();
+    let mut dm_bodies: HashMap<String, (Core, String, usize)> = HashMap::default();
     for b in binds.iter() {
         if !b.name.contains(".$dm") || is_rule_binding(&b.name) {
             continue;
         }
         let Some(suffix) = markers.get(&b.name) else { continue };
-        if !suffix.starts_with('I') {
+        let Some((kind, act_code)) = suffix.split_once('%') else { continue };
+        let valid_kind = kind == "I"
+            || kind.strip_prefix('I').is_some_and(|n| n.parse::<usize>().is_ok());
+        if !valid_kind || !Act::parse(act_code).is_some_and(|act| act.active(2)) {
             continue;
         }
-        if lambdas(&b.body).0 == 0 || mentions(&b.body, &b.name) || size(&b.body, MAX_DM_SIZE + 1) > MAX_DM_SIZE {
+        let mut dm_evidence = 0usize;
+        let mut dm_inner = &b.body;
+        while let Core::Lam(p, inner) = dm_inner {
+            if !dict_param(p) {
+                break;
+            }
+            dm_evidence += 1;
+            dm_inner = inner;
+        }
+        if dm_evidence == 0
+            || mentions(&b.body, &b.name)
+            || size(&b.body, MAX_DM_SIZE + 1) > MAX_DM_SIZE
+        {
             continue;
         }
-        dm_bodies.insert(b.name.clone(), (b.body.clone(), suffix.clone()));
+        dm_bodies.insert(b.name.clone(), (b.body.clone(), suffix.clone(), dm_evidence));
     }
     if dm_bodies.is_empty() {
         return;
@@ -6865,6 +6892,9 @@ fn inline_default_dict_methods(binds: &mut Vec<TopBind>, start: usize) {
             outer_params.push(p.clone());
             cur = inner;
         }
+        if !outer_params.iter().all(|p| dict_param(p)) {
+            continue;
+        }
         let mut args = Vec::new();
         while let Core::App(f, a) = cur {
             args.push((**a).clone());
@@ -6878,8 +6908,8 @@ fn inline_default_dict_methods(binds: &mut Vec<TopBind>, start: usize) {
         if !matches!(&args[0], Core::Var(d) if known_dicts.contains(d)) {
             continue;
         }
-        let Some((dm_body, suffix)) = dm_bodies.get(dm.as_str()) else { continue };
-        if lambdas(dm_body).0 < args.len() {
+        let Some((dm_body, suffix, dm_evidence)) = dm_bodies.get(dm.as_str()) else { continue };
+        if args.len() > *dm_evidence {
             continue;
         }
         let n = FRESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -9129,6 +9159,14 @@ fn simplify_single_bind<G: GlobalLookup>(
                 }
             }
         }
+        let mut has_one_shot = false;
+        let local_arities_map = if has_lets {
+            let mut a = HashMap::default();
+            local_arities(bind_body, &mut a, &mut has_one_shot);
+            a
+        } else {
+            HashMap::default()
+        };
         let mut s = Simp {
             once: &once,
             dead: &dead,
@@ -9147,20 +9185,15 @@ fn simplify_single_bind<G: GlobalLookup>(
             evaluated: HashSet::default(),
             caller_whnf,
             local_whnf: bind_local_whnf,
-            local_arities: if has_lets {
-                let mut a = HashMap::default();
-                local_arities(bind_body, &mut a);
-                a
-            } else {
-                HashMap::default()
-            },
+            local_arities: local_arities_map,
             fresh,
             budget: tune.inline_budget,
             changed: false,
             eval_pos: false,
             in_app_head: false,
-            lam_params: Vec::new(),
-            scope_locals: Vec::new(),
+            lam_depth: 0,
+            track_scope_locals: has_one_shot,
+            scope_locals: HashSet::default(),
             chr_src: HashMap::default(),
             word8_vars: HashSet::default(),
             local_lits: HashMap::default(),
@@ -9716,13 +9749,16 @@ struct Simp<'a> {
     /// True while descending down the left function spine of a `Core::App`, so `speculate_app_args`
     /// runs once on the outermost application spine after inlining/beta-reduction.
     in_app_head: bool,
-    /// Enclosing `Core::Lam` parameter names in the current non-shared function scope (empty at
+    /// Nesting depth of enclosing `Core::Lam` binders in the current non-shared function scope (0 at
     /// top-level CAF scope and inside 0-arity `let` RHSs so shared actions are not floated into `oneShot`).
-    lam_params: Vec<String>,
+    lam_depth: u32,
+    /// True when the current binding contains a `oneShot` inside a `let`, so `scope_locals` needs
+    /// to be maintained for `into_one_shot`.
+    track_scope_locals: bool,
     /// Local binders in scope inside the current non-shared function scope (lambda parameters,
-    /// `case` binders/pattern variables, and non-closed `let` binders), cleared whenever `lam_params`
-    /// is cleared so `into_one_shot` distinguishes genuine local actions from closed global CAFs.
-    scope_locals: Vec<String>,
+    /// `case` binders/pattern variables, and non-closed `let` binders), cleared whenever `lam_depth`
+    /// is reset so `into_one_shot` distinguishes genuine local actions from closed global CAFs.
+    scope_locals: HashSet<String>,
     /// Case binders known to hold `chr# u` where `u` is a known `Word8#` (`0..=255`), mapped to `u`
     /// so downstream `ord# cb` cancels back to `u` without changing 32-bit truncation semantics.
     chr_src: HashMap<String, String>,
@@ -9882,13 +9918,18 @@ impl Simp<'_> {
                 }
             }
             Core::Lam(x, b) => {
-                self.lam_params.push(x.clone());
-                self.scope_locals.push(x.clone());
+                self.lam_depth += 1;
+                let inserted_scope = self.track_scope_locals
+                    && !x.is_empty()
+                    && !self.scope_locals.contains(x.as_str())
+                    && self.scope_locals.insert(x.clone());
                 let saved_prim = self.shadow_prim_facts(&[x.as_str()]);
                 self.expr_with_eval(b, true);
                 self.restore_prim_facts(saved_prim);
-                self.scope_locals.pop();
-                self.lam_params.pop();
+                if inserted_scope {
+                    self.scope_locals.remove(x.as_str());
+                }
+                self.lam_depth -= 1;
             }
             Core::Let(bindings, _) => {
                 for (x, r) in bindings.iter() {
@@ -9984,26 +10025,26 @@ impl Simp<'_> {
                         }
                     }
                     let is_fun_rhs = matches!(rhs, Core::Lam(..)) || one_shot_lambda(rhs).is_some();
-                    let saved_scope = if is_fun_rhs {
+                    let saved_scope = if is_fun_rhs || self.lam_depth == 0 {
                         None
                     } else {
                         Some((
-                            std::mem::take(&mut self.lam_params),
+                            std::mem::replace(&mut self.lam_depth, 0),
                             std::mem::take(&mut self.scope_locals),
                         ))
                     };
-                    let added_self_local = if is_fun_rhs && !self.lam_params.is_empty() {
-                        self.scope_locals.push(name.clone());
-                        true
-                    } else {
-                        false
-                    };
+                    let added_self_local = self.track_scope_locals
+                        && is_fun_rhs
+                        && self.lam_depth > 0
+                        && !name.is_empty()
+                        && !self.scope_locals.contains(name.as_str())
+                        && self.scope_locals.insert(name.clone());
                     self.expr_with_eval(rhs, false);
                     if added_self_local {
-                        self.scope_locals.pop();
+                        self.scope_locals.remove(name.as_str());
                     }
                     if let Some((prev_lam, prev_scope)) = saved_scope {
-                        self.lam_params = prev_lam;
+                        self.lam_depth = prev_lam;
                         self.scope_locals = prev_scope;
                     }
                     for p in added_whnf {
@@ -10090,19 +10131,24 @@ impl Simp<'_> {
                         }
                     }
                 }
-                let saved_scope_len = self.scope_locals.len();
-                if !self.lam_params.is_empty() {
-                    for (name, rhs) in &kept {
-                        if matches!(rhs, Core::Lam(..))
-                            || one_shot_lambda(rhs).is_some()
-                            || mentions_any_in(rhs, &self.scope_locals)
+                let mut added_scope: Vec<usize> = Vec::new();
+                if self.lam_depth > 0 && !self.scope_locals.is_empty() {
+                    for (i, (name, rhs)) in kept.iter().enumerate() {
+                        if !name.is_empty()
+                            && !self.scope_locals.contains(name.as_str())
+                            && (matches!(rhs, Core::Lam(..))
+                                || one_shot_lambda(rhs).is_some()
+                                || mentions_any_in(rhs, &self.scope_locals))
                         {
-                            self.scope_locals.push(name.clone());
+                            self.scope_locals.insert(name.clone());
+                            added_scope.push(i);
                         }
                     }
                 }
                 self.expr(body);
-                self.scope_locals.truncate(saved_scope_len);
+                for i in added_scope {
+                    self.scope_locals.remove(kept[i].0.as_str());
+                }
                 if cold_let {
                     self.budget = saved_let_budget;
                     self.rule_budget = saved_let_rule_budget;
@@ -10433,18 +10479,23 @@ impl Simp<'_> {
                         added_w8 = Some(binder.clone());
                     }
                 }
-                let case_scope_len = self.scope_locals.len();
-                let scrut_is_local = !self.lam_params.is_empty() && mentions_any_in(s, &self.scope_locals);
-                if scrut_is_local && !binder.is_empty() {
-                    self.scope_locals.push(binder.clone());
-                }
+                let scrut_is_local = self.lam_depth > 0
+                    && !self.scope_locals.is_empty()
+                    && mentions_any_in(s, &self.scope_locals);
+                let added_case_binder = scrut_is_local
+                    && !binder.is_empty()
+                    && !self.scope_locals.contains(binder.as_str())
+                    && self.scope_locals.insert(binder.clone());
                 for a in &mut *alts {
                     match a {
                         Alt::Con(con, vars, b) => {
-                            let alt_scope_len = self.scope_locals.len();
+                            let mut added_alt_scope: Vec<usize> = Vec::new();
                             if scrut_is_local {
-                                for v in vars.iter() {
-                                    self.scope_locals.push(v.clone());
+                                for (i, v) in vars.iter().enumerate() {
+                                    if !v.is_empty() && !self.scope_locals.contains(v.as_str()) {
+                                        self.scope_locals.insert(v.clone());
+                                        added_alt_scope.push(i);
+                                    }
                                 }
                             }
                             let mut alt_added: Vec<String> = Vec::new();
@@ -10497,7 +10548,9 @@ impl Simp<'_> {
                             for v in alt_added {
                                 self.evaluated.remove(&v);
                             }
-                            self.scope_locals.truncate(alt_scope_len);
+                            for i in added_alt_scope {
+                                self.scope_locals.remove(vars[i].as_str());
+                            }
                         }
                         Alt::Lit(lit @ (Lit::Int(_) | Lit::Char(_)), b) => {
                             let prev_binder = self.local_lits.insert(binder.clone(), lit.clone());
@@ -10522,7 +10575,9 @@ impl Simp<'_> {
                         Alt::Lit(_, b) | Alt::Default(b) => self.expr_with_eval(b, true),
                     }
                 }
-                self.scope_locals.truncate(case_scope_len);
+                if added_case_binder {
+                    self.scope_locals.remove(binder.as_str());
+                }
                 if let Some(k) = added_chr {
                     self.chr_src.remove(&k);
                 }
@@ -11864,7 +11919,7 @@ impl Simp<'_> {
             .iter()
             .all(|(_, r)| self.is_value(r) || matches!(r, Core::Var(_) | Core::Lit(_)) || self.ok_for_spec(r));
         let linear_io = !all_cheap
-            && !self.lam_params.is_empty()
+            && self.lam_depth > 0
             && matches!(
                 &bs[..],
                 [(name, rhs)]
@@ -13517,34 +13572,42 @@ fn value_arity(mut e: &Core) -> usize {
     }
 }
 
-/// The let-bound lambdas of an expression, with their numbers of parameters.
-fn local_arities(e: &Core, out: &mut HashMap<String, usize>) {
+/// The let-bound lambdas of an expression, with their numbers of parameters, and whether the
+/// expression mentions `GHC.Magic.oneShot`.
+fn local_arities(e: &Core, out: &mut HashMap<String, usize>, has_one_shot: &mut bool) {
     match e {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
         Core::App(f, a) => {
-            local_arities(f, out);
-            local_arities(a, out);
+            if matches!(&**f, Core::Var(v) if v == ONE_SHOT) {
+                *has_one_shot = true;
+            }
+            local_arities(f, out, has_one_shot);
+            local_arities(a, out, has_one_shot);
         }
-        Core::Lam(_, b) => local_arities(b, out),
+        Core::Lam(_, b) => local_arities(b, out, has_one_shot),
         Core::Let(binds, body) => {
             for (x, r) in binds {
                 let n = value_arity(r);
                 if n > 0 {
                     out.insert(x.clone(), n);
                 }
-                local_arities(r, out);
+                local_arities(r, out, has_one_shot);
             }
-            local_arities(body, out);
+            local_arities(body, out, has_one_shot);
         }
         Core::Case(s, _, alts) => {
-            local_arities(s, out);
+            local_arities(s, out, has_one_shot);
             for a in alts {
                 match a {
-                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => local_arities(b, out),
+                    Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => {
+                        local_arities(b, out, has_one_shot)
+                    }
                 }
             }
         }
-        Core::Con(_, args) | Core::Prim(_, args) => args.iter().for_each(|a| local_arities(a, out)),
+        Core::Con(_, args) | Core::Prim(_, args) => {
+            args.iter().for_each(|a| local_arities(a, out, has_one_shot))
+        }
     }
 }
 
@@ -13673,27 +13736,40 @@ fn contains_unsafe_io_or_trace(e: &Core) -> bool {
 }
 
 /// Whether `e` mentions any free variable in `locals`.
-fn mentions_any_in(e: &Core, locals: &[String]) -> bool {
+fn mentions_any_in(e: &Core, locals: &HashSet<String>) -> bool {
     if locals.is_empty() {
         return false;
     }
-    fn walk(e: &Core, locals: &[String], shadowed: &mut Vec<String>) -> bool {
+    match e {
+        Core::Var(v) => return locals.contains(v.as_str()),
+        Core::Lit(_) | Core::Fail(_) => return false,
+        _ => {}
+    }
+    fn walk<'a>(e: &'a Core, locals: &HashSet<String>, shadowed: &mut Vec<&'a str>) -> bool {
         match e {
             Core::Var(v) => {
-                !shadowed.iter().any(|s| s == v) && locals.iter().any(|l| l == v)
+                locals.contains(v.as_str())
+                    && (shadowed.is_empty() || !shadowed.iter().any(|&s| s == v.as_str()))
             }
             Core::Lit(_) | Core::Fail(_) => false,
-            Core::App(f, a) => walk(f, locals, shadowed) || walk(a, locals, shadowed),
+            Core::App(f, a) => walk(a, locals, shadowed) || walk(f, locals, shadowed),
             Core::Lam(x, b) => {
-                shadowed.push(x.clone());
+                let push = locals.contains(x.as_str());
+                if push {
+                    shadowed.push(x.as_str());
+                }
                 let r = walk(b, locals, shadowed);
-                shadowed.pop();
+                if push {
+                    shadowed.pop();
+                }
                 r
             }
             Core::Let(bs, body) => {
                 let len = shadowed.len();
                 for (n, _) in bs {
-                    shadowed.push(n.clone());
+                    if locals.contains(n.as_str()) {
+                        shadowed.push(n.as_str());
+                    }
                 }
                 let r = bs.iter().any(|(_, rhs)| walk(rhs, locals, shadowed))
                     || walk(body, locals, shadowed);
@@ -13705,14 +13781,16 @@ fn mentions_any_in(e: &Core, locals: &[String]) -> bool {
                     return true;
                 }
                 let len = shadowed.len();
-                if !b.is_empty() {
-                    shadowed.push(b.clone());
+                if !b.is_empty() && locals.contains(b.as_str()) {
+                    shadowed.push(b.as_str());
                 }
                 let r = alts.iter().any(|a| match a {
                     Alt::Con(_, vs, body) => {
                         let alen = shadowed.len();
                         for v in vs {
-                            shadowed.push(v.clone());
+                            if locals.contains(v.as_str()) {
+                                shadowed.push(v.as_str());
+                            }
                         }
                         let hit = walk(body, locals, shadowed);
                         shadowed.truncate(alen);
@@ -20669,7 +20747,7 @@ mod rule_tests {
         let mut s = Simp {
             once: &once, dead: &dead, scrutinised: &scrutinised, pending: HashMap::default(), env: &env, local_known: HashMap::default(), known_enum_tags: HashMap::default(), local_templates: HashMap::default(),
             this: "Test.x", rules: &rules, strict_cons: &no_strict_cons, phase, rule_budget: RULE_BUDGET, atoms: HashMap::default(), evaluated: HashSet::default(), caller_whnf: HashSet::default(), local_whnf: &no_local_whnf, local_arities: HashMap::default(),
-            fresh: &mut fresh, budget: 0, changed: false, eval_pos: false, in_app_head: false, lam_params: Vec::new(), scope_locals: Vec::new(), chr_src: HashMap::default(), word8_vars: HashSet::default(), local_lits: HashMap::default(), tune: O1,
+            fresh: &mut fresh, budget: 0, changed: false, eval_pos: false, in_app_head: false, lam_depth: 0, track_scope_locals: true, scope_locals: HashSet::default(), chr_src: HashMap::default(), word8_vars: HashSet::default(), local_lits: HashMap::default(), tune: O1,
         };
         s.rewrite(&mut e).then_some(e)
     }
@@ -26116,7 +26194,7 @@ mod rule_tests {
         let mut s = Simp {
             once: &once, dead: &dead, scrutinised: &scrutinised, pending: HashMap::default(), env: &env, local_known: HashMap::default(), known_enum_tags: HashMap::default(), local_templates: HashMap::default(),
             this: "T.shadow", rules: &rules, strict_cons: &no_strict_cons, phase: 0, rule_budget: RULE_BUDGET, atoms: HashMap::default(), evaluated: HashSet::default(), caller_whnf: HashSet::default(), local_whnf: &no_local_whnf, local_arities: HashMap::default(),
-            fresh: &mut fresh, budget: 0, changed: false, eval_pos: false, in_app_head: false, lam_params: Vec::new(), scope_locals: Vec::new(), chr_src: HashMap::default(), word8_vars: HashSet::default(), local_lits: HashMap::default(), tune: O1,
+            fresh: &mut fresh, budget: 0, changed: false, eval_pos: false, in_app_head: false, lam_depth: 0, track_scope_locals: true, scope_locals: HashSet::default(), chr_src: HashMap::default(), word8_vars: HashSet::default(), local_lits: HashMap::default(), tune: O1,
         };
         let mut shadowed_expr = shadowed;
         s.expr(&mut shadowed_expr);

@@ -818,7 +818,11 @@ pub fn init(cap0: &mut Machine, num_caps: usize) {
     }
 
     let nursery_cur = cap0.hp;
-    let nursery_end = cap0.heap.nursery + (cap0.heap.nursery_words as Word) * 8;
+    let nursery_max_end = cap0.heap.nursery + (cap0.heap.nursery_max as Word) * 8;
+    let nursery_end = (cap0.heap.nursery + (cap0.heap.nursery_words as Word) * 8)
+        .max(cap0.hplim)
+        .min(nursery_max_end)
+        .max(nursery_cur);
 
     let mut caps: Vec<Box<CapState>> = Vec::with_capacity(num_caps);
     let mut worker_ptrs: Vec<CapPtr> = Vec::with_capacity(num_caps - 1);

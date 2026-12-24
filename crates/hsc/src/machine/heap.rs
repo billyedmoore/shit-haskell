@@ -913,18 +913,25 @@ impl Heap {
         let chunk = CHUNK_BYTES as Word;
         let sub_bytes = (self.nursery_max as Word) * 8;
         if sub_bytes >= chunk {
+            let mut promoted = true;
             #[cfg(target_os = "linux")]
             {
                 const PROT_RW: i32 = 3;
                 const MAP_PRIVATE_ANON_FIXED: i32 = 2 | 0x20 | 0x10;
+                const MAP_FAILED: *mut u8 = !0usize as *mut u8;
                 // SAFETY: the nursery has just been completely evacuated at a GC safepoint,
                 // `[self.nursery, self.nursery + chunk)` is 2 MB-aligned within the region's
                 // mapping, and `Drop for Region` unmaps the full reservation regardless of splits.
-                let _ = unsafe {
+                let mapped = unsafe {
                     mmap(self.nursery as *mut u8, CHUNK_BYTES, PROT_RW, MAP_PRIVATE_ANON_FIXED, -1, 0)
                 };
+                if mapped == MAP_FAILED {
+                    promoted = false;
+                }
             }
-            advise(self.nursery, self.nursery + chunk, MADV_HUGEPAGE);
+            if promoted {
+                advise(self.nursery, self.nursery + chunk, MADV_HUGEPAGE);
+            }
             if self.nursery_tail_trim != 0 {
                 let tail = self.nursery_tail_trim;
                 self.nursery_tail_trim = 0;

@@ -1074,8 +1074,23 @@ fn inline_calls(c: &mut Core, wrappers: &HashMap<String, (usize, String)>) {
 /// Returns the names of top-level bindings that were rewritten so the caller can run a targeted
 /// cleanup pass (dropping dead branches and alias `case`s).
 pub(crate) fn elim_redundant_int_checks(binds: &mut [TopBind]) -> HashSet<String> {
+    elim_redundant_int_checks_filtered(binds, None)
+}
+
+pub(crate) fn elim_redundant_int_checks_filtered(
+    binds: &mut [TopBind],
+    only: Option<&HashSet<String>>,
+) -> HashSet<String> {
+    if let Some(filter) = only {
+        if filter.is_empty() {
+            return HashSet::default();
+        }
+    }
     let run_bind = |bind: &mut TopBind| -> bool {
-        if bind.name.contains(".$rule%") || !has_prim(&bind.body) {
+        if bind.name.contains(".$rule%")
+            || only.is_some_and(|f| !f.contains(&bind.name))
+            || !has_prim(&bind.body)
+        {
             return false;
         }
         let (shadowed, rec_prim_loops) = analyze_bind(&bind.body);
@@ -3257,12 +3272,24 @@ fn infer_loop_invariants<'a>(
 /// and exception ordering even when a loop exits on iteration 0), then hands off all subsequent
 /// iterations to `f~luN` with zero repeated unpacking.
 pub(crate) fn specialize_loop_unpacks(binds: &mut [TopBind]) -> HashSet<String> {
+    specialize_loop_unpacks_filtered(binds, None)
+}
+
+pub(crate) fn specialize_loop_unpacks_filtered(
+    binds: &mut [TopBind],
+    only: Option<&HashSet<String>>,
+) -> HashSet<String> {
     const BIND_LU_STRIDE: u64 = 1 << 16;
+    if let Some(filter) = only {
+        if filter.is_empty() {
+            return HashSet::default();
+        }
+    }
     let base = super::simplify::reserve_fresh_range((binds.len() as u64).saturating_mul(BIND_LU_STRIDE));
     let per_chunk = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |chunk_start, chunk| {
         let mut local = Vec::new();
         for (offset, bind) in chunk.iter_mut().enumerate() {
-            if bind.name.contains(".$rule%") {
+            if bind.name.contains(".$rule%") || only.is_some_and(|f| !f.contains(&bind.name)) {
                 continue;
             }
             let mut next_id = base + ((chunk_start + offset) as u64) * BIND_LU_STRIDE;
@@ -4276,23 +4303,142 @@ struct KcaCand {
     escaped: bool,
 }
 
-fn kca_scan_expr(
-    e: &Core,
+struct KcaScanEnv<'a> {
+    top_cons: &'a HashMap<&'a str, (&'a str, Vec<KcaAtom>)>,
+    scope_ver: HashMap<&'a str, u32>,
+    local_cons: HashMap<&'a str, (u32, &'a str, Vec<KcaAtom>)>,
+}
+
+impl<'a> KcaScanEnv<'a> {
+    fn new(top_cons: &'a HashMap<&'a str, (&'a str, Vec<KcaAtom>)>) -> Self {
+        Self {
+            top_cons,
+            scope_ver: HashMap::default(),
+            local_cons: HashMap::default(),
+        }
+    }
+
+    fn ver(&self, name: &str) -> u32 {
+        self.scope_ver.get(name).copied().unwrap_or(0)
+    }
+
+    fn push_binder(&mut self, name: &'a str) -> (u32, Option<(u32, &'a str, Vec<KcaAtom>)>) {
+        let old_ver = self.ver(name);
+        self.scope_ver.insert(name, old_ver + 1);
+        let old_con = self.local_cons.remove(name);
+        (old_ver, old_con)
+    }
+
+    fn pop_binder(&mut self, name: &'a str, saved: (u32, Option<(u32, &'a str, Vec<KcaAtom>)>)) {
+        let (old_ver, old_con) = saved;
+        if old_ver == 0 {
+            self.scope_ver.remove(name);
+        } else {
+            self.scope_ver.insert(name, old_ver);
+        }
+        if let Some(c) = old_con {
+            self.local_cons.insert(name, c);
+        } else {
+            self.local_cons.remove(name);
+        }
+    }
+
+    fn resolve_arg(&self, a: &Core) -> KcaArg {
+        match a {
+            Core::Con(con, fields)
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom) =>
+            {
+                let atoms = fields
+                    .iter()
+                    .map(|f| match f {
+                        Core::Var(v) => KcaAtom::Var(v.clone(), self.ver(v)),
+                        Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                KcaArg::KnownCon(con.clone(), atoms)
+            }
+            Core::Var(v) => {
+                let v_ver = self.ver(v);
+                if v_ver == 0 {
+                    if let Some((con, atoms)) = self.top_cons.get(v.as_str()) {
+                        if atoms.iter().all(|at| match at {
+                            KcaAtom::Var(fv, fv_ver) => self.ver(fv) == *fv_ver,
+                            KcaAtom::Lit(_) => true,
+                        }) {
+                            return KcaArg::KnownCon((*con).to_string(), atoms.clone());
+                        }
+                    }
+                } else if let Some((b_ver, con, atoms)) = self.local_cons.get(v.as_str()) {
+                    if *b_ver == v_ver
+                        && atoms.iter().all(|at| match at {
+                            KcaAtom::Var(fv, fv_ver) => self.ver(fv) == *fv_ver,
+                            KcaAtom::Lit(_) => true,
+                        })
+                    {
+                        return KcaArg::KnownCon((*con).to_string(), atoms.clone());
+                    }
+                }
+                KcaArg::Var(v.clone(), v_ver)
+            }
+            Core::Lit(l) => KcaArg::Lit(l.clone()),
+            _ => KcaArg::Other,
+        }
+    }
+
+    fn bind_let_cons(&mut self, bs: &'a [(String, Core)]) {
+        for (x, r) in bs {
+            if let Core::Con(con, fields) = r {
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom)
+                    && !fields
+                        .iter()
+                        .any(|f| matches!(f, Core::Var(w) if bs.iter().any(|(bx, _)| bx == w)))
+                {
+                    let atoms = fields
+                        .iter()
+                        .map(|f| match f {
+                            Core::Var(v) => KcaAtom::Var(v.clone(), self.ver(v)),
+                            Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let x_ver = self.ver(x);
+                    self.local_cons.insert(x.as_str(), (x_ver, con.as_str(), atoms));
+                }
+            }
+        }
+    }
+}
+
+struct KcaScanChunk {
+    escaped: HashSet<usize>,
+    calls: Vec<(usize, usize, Vec<KcaArg>)>,
+}
+
+fn kca_scan_expr<'a>(
+    e: &'a Core,
     cur_bind: usize,
-    env: &mut KcaEnv,
-    cands: &mut HashMap<String, KcaCand>,
+    env: &mut KcaScanEnv<'a>,
+    cand_info: &HashMap<&'a str, (usize, usize)>,
+    out: &mut KcaScanChunk,
 ) {
     match e {
         Core::Var(v) => {
             if env.ver(v) == 0 {
-                if let Some(c) = cands.get_mut(v) {
-                    c.escaped = true;
+                if let Some(&(cid, _)) = cand_info.get(v.as_str()) {
+                    out.escaped.insert(cid);
                 }
             }
         }
         Core::Lit(_) | Core::Fail(_) => {}
         Core::App(..) => {
-            let mut args: Vec<&Core> = Vec::new();
+            let mut args: Vec<&'a Core> = Vec::new();
             let mut head = e;
             while let Core::App(f, a) = head {
                 args.push(a);
@@ -4300,62 +4446,62 @@ fn kca_scan_expr(
             }
             args.reverse();
             for a in &args {
-                kca_scan_expr(a, cur_bind, env, cands);
+                kca_scan_expr(a, cur_bind, env, cand_info, out);
             }
             if let Core::Var(v) = head {
                 if env.ver(v) == 0 {
-                    if let Some(c) = cands.get_mut(v) {
-                        if args.len() < c.params.len() {
-                            c.escaped = true;
-                        } else if !c.escaped {
-                            let resolved = args[..c.params.len()]
+                    if let Some(&(cid, arity)) = cand_info.get(v.as_str()) {
+                        if args.len() < arity {
+                            out.escaped.insert(cid);
+                        } else if !out.escaped.contains(&cid) {
+                            let resolved = args[..arity]
                                 .iter()
                                 .map(|a| env.resolve_arg(a))
                                 .collect();
-                            c.calls.push((cur_bind, resolved));
+                            out.calls.push((cid, cur_bind, resolved));
                         }
                         return;
                     }
                 }
             }
-            kca_scan_expr(head, cur_bind, env, cands);
+            kca_scan_expr(head, cur_bind, env, cand_info, out);
         }
         Core::Lam(x, b) => {
-            let saved = env.push_binder(x);
-            kca_scan_expr(b, cur_bind, env, cands);
-            env.pop_binder(x, saved);
+            let saved = env.push_binder(x.as_str());
+            kca_scan_expr(b, cur_bind, env, cand_info, out);
+            env.pop_binder(x.as_str(), saved);
         }
         Core::Let(bs, body) => {
-            let saved: Vec<_> = bs.iter().map(|(x, _)| (x.as_str(), env.push_binder(x))).collect();
+            let saved: Vec<_> = bs.iter().map(|(x, _)| (x.as_str(), env.push_binder(x.as_str()))).collect();
             for (_, r) in bs {
-                kca_scan_expr(r, cur_bind, env, cands);
+                kca_scan_expr(r, cur_bind, env, cand_info, out);
             }
             env.bind_let_cons(bs);
-            kca_scan_expr(body, cur_bind, env, cands);
+            kca_scan_expr(body, cur_bind, env, cand_info, out);
             for (x, s) in saved.into_iter().rev() {
                 env.pop_binder(x, s);
             }
         }
         Core::Case(s, binder, alts) => {
-            kca_scan_expr(s, cur_bind, env, cands);
-            let saved_b = env.push_binder(binder);
+            kca_scan_expr(s, cur_bind, env, cand_info, out);
+            let saved_b = env.push_binder(binder.as_str());
             for alt in alts {
                 match alt {
                     Alt::Con(_, xs, b) => {
-                        let saved_xs: Vec<_> = xs.iter().map(|x| (x.as_str(), env.push_binder(x))).collect();
-                        kca_scan_expr(b, cur_bind, env, cands);
+                        let saved_xs: Vec<_> = xs.iter().map(|x| (x.as_str(), env.push_binder(x.as_str()))).collect();
+                        kca_scan_expr(b, cur_bind, env, cand_info, out);
                         for (x, sv) in saved_xs.into_iter().rev() {
                             env.pop_binder(x, sv);
                         }
                     }
-                    Alt::Lit(_, b) | Alt::Default(b) => kca_scan_expr(b, cur_bind, env, cands),
+                    Alt::Lit(_, b) | Alt::Default(b) => kca_scan_expr(b, cur_bind, env, cand_info, out),
                 }
             }
-            env.pop_binder(binder, saved_b);
+            env.pop_binder(binder.as_str(), saved_b);
         }
         Core::Con(_, args) | Core::Prim(_, args) => {
             for a in args {
-                kca_scan_expr(a, cur_bind, env, cands);
+                kca_scan_expr(a, cur_bind, env, cand_info, out);
             }
         }
     }
@@ -4480,7 +4626,8 @@ fn kca_rewrite_calls_expr(
 /// all inner loops.
 pub(crate) fn unpack_known_con_args(binds: &mut [TopBind], own_start: usize) -> HashSet<String> {
     const MAX_NEW_PARAMS: usize = 20;
-    let mut cands: HashMap<String, KcaCand> = HashMap::default();
+    const KCA_ID_BUDGET: u64 = 1 << 16;
+    let mut cands: Vec<(String, KcaCand)> = Vec::new();
     for (idx, b) in binds.iter().enumerate().skip(own_start) {
         if b.name.contains(".$rule%")
             || b.name == "GHC.Magic.noinline"
@@ -4506,7 +4653,7 @@ pub(crate) fn unpack_known_con_args(binds: &mut [TopBind], own_start: usize) -> 
         if scrutinized.is_empty() {
             continue;
         }
-        cands.insert(
+        cands.push((
             b.name.clone(),
             KcaCand {
                 bind_idx: idx,
@@ -4515,21 +4662,70 @@ pub(crate) fn unpack_known_con_args(binds: &mut [TopBind], own_start: usize) -> 
                 calls: Vec::new(),
                 escaped: false,
             },
-        );
+        ));
     }
     if cands.is_empty() {
         return HashSet::default();
     }
 
-    let mut env = KcaEnv::new(binds);
-    for (idx, b) in binds.iter().enumerate() {
-        if b.name.contains(".$rule%") {
-            continue;
+    {
+        let mut top_cons: HashMap<&str, (&str, Vec<KcaAtom>)> = HashMap::default();
+        for b in binds.iter() {
+            if b.name.contains(".$rule%") {
+                continue;
+            }
+            if let Core::Con(con, fields) = &b.body {
+                if !kca_is_dict_con(con)
+                    && !fields.is_empty()
+                    && fields.len() <= 8
+                    && fields.iter().all(kca_is_atom)
+                    && !fields.iter().any(|f| matches!(f, Core::Var(v) if v == &b.name))
+                {
+                    let atoms = fields
+                        .iter()
+                        .map(|f| match f {
+                            Core::Var(v) => KcaAtom::Var(v.clone(), 0),
+                            Core::Lit(l) => KcaAtom::Lit(l.clone()),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    top_cons.insert(b.name.as_str(), (con.as_str(), atoms));
+                }
+            }
         }
-        kca_scan_expr(&b.body, idx, &mut env, &mut cands);
+        let cand_info: HashMap<&str, (usize, usize)> = cands
+            .iter()
+            .enumerate()
+            .map(|(cid, (name, cand))| (name.as_str(), (cid, cand.params.len())))
+            .collect();
+        let chunks = crate::pool::par_map_chunks(binds, 32, 64, |chunk_start, chunk| {
+            let mut env = KcaScanEnv::new(&top_cons);
+            let mut out = KcaScanChunk {
+                escaped: HashSet::default(),
+                calls: Vec::new(),
+            };
+            for (offset, b) in chunk.iter().enumerate() {
+                if b.name.contains(".$rule%") {
+                    continue;
+                }
+                kca_scan_expr(&b.body, chunk_start + offset, &mut env, &cand_info, &mut out);
+            }
+            out
+        });
+        for chunk in chunks {
+            for cid in chunk.escaped {
+                cands[cid].1.escaped = true;
+            }
+            for (cid, caller_idx, args) in chunk.calls {
+                if !cands[cid].1.escaped {
+                    cands[cid].1.calls.push((caller_idx, args));
+                }
+            }
+        }
     }
 
-    let mut next_id = super::simplify::reserve_fresh_range(1 << 16);
+    let mut next_id = super::simplify::reserve_fresh_range(KCA_ID_BUDGET);
+    let id_limit = next_id.saturating_add(KCA_ID_BUDGET);
     let mut plans: HashMap<String, KcaPlan> = HashMap::default();
     let mut plan_bind_indices: Vec<(String, usize)> = Vec::new();
     let mut caller_bind_indices: HashSet<usize> = HashSet::default();
@@ -4605,6 +4801,8 @@ pub(crate) fn unpack_known_con_args(binds: &mut [TopBind], own_start: usize) -> 
         let mut flat_actions: Vec<KcaFlatAction> = Vec::with_capacity(flat_len);
         let mut kept_params: Vec<String> = Vec::new();
         let mut kept_flat_indices: Vec<usize> = Vec::new();
+        let mut cand_next_id = next_id;
+        let mut budget_exhausted = false;
 
         for fi in 0..flat_len {
             if !is_unpacked_flat[fi] {
@@ -4641,16 +4839,25 @@ pub(crate) fn unpack_known_con_args(binds: &mut [TopBind], own_start: usize) -> 
                 flat_actions.push(KcaFlatAction::SameAs(ki));
                 continue;
             }
-            next_id += 1;
-            let fresh = format!("ku%{next_id}");
+            if cand_next_id >= id_limit {
+                budget_exhausted = true;
+                break;
+            }
+            let fresh_id = cand_next_id;
+            cand_next_id += 1;
+            let fresh = format!("ku%{fresh_id}");
             kept_params.push(fresh.clone());
             kept_flat_indices.push(fi);
             flat_actions.push(KcaFlatAction::Keep(fresh));
         }
 
+        if budget_exhausted {
+            break;
+        }
         if kept_params.len() > MAX_NEW_PARAMS {
             continue;
         }
+        next_id = cand_next_id;
         for &(caller_idx, _) in &cand.calls {
             caller_bind_indices.insert(caller_idx);
         }
