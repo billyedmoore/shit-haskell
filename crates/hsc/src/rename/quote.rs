@@ -340,6 +340,9 @@ impl Q<'_, '_> {
                 let (body, wheres) = self.rhs(rhs)?;
                 out.push(app(app(app(self.lib("valD"), self.pat(pat)?), body), self.list(wheres)));
             }
+            Decl::MultBind { decl, .. } => {
+                self.push_decl(decl, out, top)?;
+            }
             Decl::Sig { names, ty, .. } => {
                 for n in names {
                     out.push(app(app(self.lib("sigD"), self.binder(n)), self.ty(ty)?));
@@ -681,6 +684,16 @@ impl Q<'_, '_> {
             },
             Type::App(f, a) => app(app(self.lib("appT"), self.ty(f)?), self.ty(a)?),
             Type::Fun(a, b) => app(app(self.lib("appT"), app(app(self.lib("appT"), self.lib("arrowT")), self.ty(a)?)), self.ty(b)?),
+            Type::MultFun(m, a, b) => app(
+                app(
+                    self.lib("appT"),
+                    app(
+                        app(self.lib("appT"), app(app(self.lib("appT"), self.lib("mulArrowT")), self.ty(m)?)),
+                        self.ty(a)?,
+                    ),
+                ),
+                self.ty(b)?,
+            ),
             Type::List(e, _) => app(app(self.lib("appT"), self.lib("listT")), self.ty(e)?),
             Type::Tuple(ts, _) => {
                 let mut acc = app(self.lib("tupleT"), Expr::Lit(Lit::Int(ts.len().to_string()), self.loc));
@@ -738,6 +751,7 @@ fn collect_decls(ds: &[Decl], out: &mut Vec<String>) {
                 pat_binders(pat, out);
                 rhs_binders(rhs, out);
             }
+            Decl::MultBind { decl, .. } => collect_decls(std::slice::from_ref(decl.as_ref()), out),
             Decl::Data(dd) => {
                 for c in &dd.cons {
                     if let ConFields::Record(groups) = &c.fields {

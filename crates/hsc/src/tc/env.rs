@@ -97,6 +97,9 @@ pub struct DataCon {
     pub newtype: bool,
     /// Strictness of each field: strict fields are forced when the constructor is applied.
     pub strict: Vec<bool>,
+    /// Multiplicity of each field (empty = default, meaning all fields have multiplicity `'One`).
+    /// Quantified using the same `Gen(i)` variables as `scheme`.
+    pub field_mults: Vec<Ty>,
 }
 
 #[derive(Clone, Debug)]

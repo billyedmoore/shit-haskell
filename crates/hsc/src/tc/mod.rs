@@ -17,6 +17,7 @@ pub mod kinds;
 pub mod patcheck;
 pub mod solve;
 pub mod types;
+pub mod usage;
 
 use std::collections::HashMap;
 
@@ -216,6 +217,15 @@ pub struct Checker {
     pub inferred_unsafe: bool,
     /// Whether `-XOverlappingInstances` or `-XIncoherentInstances` is enabled for this module.
     pub overlapping_instances: bool,
+    /// Whether `-XLinearTypes` is enabled for this module.
+    pub linear_types: bool,
+    /// Depth of enclosing scopes tracking linear variable usage (0 on non-linear fast path).
+    pub(super) usage_depth: u32,
+    /// Accumulated variable usages for the expression currently being checked.
+    pub(super) cur_usage: usage::UsageEnv,
+    /// Multiplicity unification variables created for DataCon wrappers, lambdas, and spines;
+    /// unsolved ones default to `'Many` at binding boundaries.
+    pub(super) mult_metas: Vec<u32>,
 }
 
 /// The module name of built-in syntax.
@@ -308,6 +318,10 @@ impl Checker {
             safe_mode: crate::syntax::extensions::SafeMode::None,
             inferred_unsafe: false,
             overlapping_instances: false,
+            linear_types: false,
+            usage_depth: 0,
+            cur_usage: usage::UsageEnv::empty(),
+            mult_metas: Vec::new(),
         };
         c.install_builtins();
         c
@@ -376,6 +390,9 @@ impl Checker {
         let saved_skol_binds = self.metas.skol_binds.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
         let saved_loc = self.loc;
+        let saved_usage_depth = self.usage_depth;
+        let mut saved_cur_usage = std::mem::take(&mut self.cur_usage);
+        let saved_mult_metas_len = self.mult_metas.len();
 
         let res = f(self);
         if res.is_ok() {
@@ -390,6 +407,11 @@ impl Checker {
             self.deferred_eqs = saved_deferred_eqs;
             saved_coercions.extend(self.coercions.drain(..));
             self.coercions = saved_coercions;
+            if self.usage_depth > 0 {
+                let inner_usage = std::mem::take(&mut self.cur_usage);
+                saved_cur_usage.add_assign(inner_usage);
+            }
+            self.cur_usage = saved_cur_usage;
         } else {
             self.metas.rollback(metas_cp);
             self.wanted = saved_wanted;
@@ -412,6 +434,9 @@ impl Checker {
             self.metas.skol_binds = saved_skol_binds;
             self.skol_kinds = saved_skol_kinds;
             self.loc = saved_loc;
+            self.usage_depth = saved_usage_depth;
+            self.cur_usage = saved_cur_usage;
+            self.mult_metas.truncate(saved_mult_metas_len);
         }
         res
     }
@@ -1026,6 +1051,8 @@ Expected: {e}
         self.kinds.tycons.insert("GHC.Types.RuntimeRep".into(), star.clone());
         self.kinds.tycons.insert("GHC.Types.Levity".into(), star.clone());
         self.kinds.tycons.insert("GHC.Types.Multiplicity".into(), star.clone());
+        self.kinds.tycons.insert("GHC.Types.'One".into(), multiplicity.clone());
+        self.kinds.tycons.insert("GHC.Types.'Many".into(), multiplicity.clone());
         self.kinds.tycons.insert("GHC.Num.Integer.Natural".into(), star.clone());
         self.kinds.tycons.insert("GHC.Types.Any".into(), Kind::Gen(0));
         self.kinds.tycons.insert(
@@ -1206,6 +1233,22 @@ Expected: {e}
         newtype: bool,
         strict: Vec<bool>,
     ) {
+        self.add_con_with_mults(name, tycon, tag, scheme, fields, newtype, strict, Vec::new());
+    }
+
+    /// Registers a data constructor with explicit field multiplicities (empty = all `'One`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_con_with_mults(
+        &mut self,
+        name: &str,
+        tycon: &str,
+        tag: usize,
+        scheme: Scheme,
+        fields: Vec<String>,
+        newtype: bool,
+        strict: Vec<bool>,
+        field_mults: Vec<Ty>,
+    ) {
         let arity = count_args(&scheme.ty);
         let ndicts = scheme.preds.len();
         self.env.values.insert(name.to_string(), scheme.clone());
@@ -1220,6 +1263,7 @@ Expected: {e}
                 fields,
                 newtype,
                 strict: strict.clone(),
+                field_mults,
             },
         );
         let total = ndicts + arity;

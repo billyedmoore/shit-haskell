@@ -617,6 +617,10 @@ impl Parser {
         if matches!(self.tok(), Tok::VarSym(s) if s == "$" || s == "$$") {
             return !self.at_splice();
         }
+        // `%` is an operator unless it opens a LinearTypes multiplicity annotation (`%1 x = e`, `%m x = e`).
+        if matches!(self.tok(), Tok::VarSym(s) if s == "%") {
+            return self.raw().space_after || !self.exts.is_on("LinearTypes");
+        }
         match self.tok() {
             Tok::VarSym(s) if !matches!(s.as_str(), "-" | "!" | "~" | "?" | "#") && !s.starts_with('?') => return true,
             Tok::ConSym(_) | Tok::QVarSym(..) | Tok::QConSym(..) | Tok::Special('`') => return true,

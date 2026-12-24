@@ -103,6 +103,27 @@ impl Parser {
                 return Ok(Decl::IPBind { name, expr, loc });
             }
         }
+        // LinearTypes: `%1 x = e` or `%m pat = e` in `let` / `where`.
+        if self.real() && self.at_varsym("%") && !self.raw().space_after {
+            let saved = self.pos_state();
+            let mult_loc = self.loc();
+            self.bump();
+            let parsed_mult = if self.real() && matches!(self.tok(), Tok::Int(s) if s == "1") {
+                self.bump();
+                Ok(Type::Con(QName { qual: Some("%G:GHC.Types".into()), name: "'One".into() }, mult_loc))
+            } else {
+                self.atype()
+            };
+            if let Ok(mult) = parsed_mult {
+                if !self.exts.is_on("LinearTypes") {
+                    self.restore_pos_state(saved);
+                    return self.err("Linear let bindings require LinearTypes");
+                }
+                let decl = self.value_decl()?;
+                return Ok(Decl::MultBind { mult, decl: Box::new(decl), loc: mult_loc });
+            }
+            self.restore_pos_state(saved);
+        }
         self.value_decl()
     }
 
@@ -569,7 +590,7 @@ impl Parser {
             while let Type::Forall { body, .. } = rest {
                 rest = body;
             }
-            while let Type::Fun(arg, result) = rest {
+            while let Type::Fun(arg, result) | Type::MultFun(_, arg, result) = rest {
                 tyvars.push(TyVarBind { name: format!("k%{}", tyvars.len()), kind: Some((**arg).clone()), inferred: false });
                 rest = result;
             }
@@ -1259,7 +1280,7 @@ impl Parser {
         for f in it {
             ty = Type::App(Box::new(ty), Box::new(f.ty));
         }
-        Ok(Field { ty, strict })
+        Ok(Field { ty, strict, mult: None })
     }
 
     fn starts_field(&self) -> bool {
@@ -1282,6 +1303,7 @@ impl Parser {
             return Ok(Field {
                 ty: self.atype()?,
                 strict: true,
+                mult: None,
             });
         }
         if self.at_res(ROp::Tilde) {
@@ -1289,11 +1311,13 @@ impl Parser {
             return Ok(Field {
                 ty: self.atype()?,
                 strict: false,
+                mult: None,
             });
         }
         Ok(Field {
             ty: self.atype()?,
             strict: false,
+            mult: None,
         })
     }
 
@@ -1305,6 +1329,7 @@ impl Parser {
             return Ok(Field {
                 ty: self.sigtype()?,
                 strict: true,
+                mult: None,
             });
         }
         if self.at_res(ROp::Tilde) {
@@ -1313,6 +1338,7 @@ impl Parser {
         Ok(Field {
             ty: self.sigtype()?,
             strict: false,
+            mult: None,
         })
     }
 
@@ -1385,14 +1411,21 @@ impl Parser {
                     self.bump();
                 }
                 let fty = self.sigtype()?;
-                groups.push((fnames, Field { ty: fty, strict }));
+                groups.push((fnames, Field { ty: fty, strict, mult: None }));
                 if self.at_special(',') {
                     self.bump();
                 }
             }
             self.bump();
             self.ctx.pop();
-            self.expect_res(ROp::RArrow)?;
+            if self.at_res(ROp::Lolly) {
+                if !self.exts.is_on("LinearTypes") {
+                    return self.err("Linear function arrows require LinearTypes");
+                }
+                self.bump();
+            } else {
+                self.expect_res(ROp::RArrow)?;
+            }
             let result_loc = self.loc();
             let result = self.sigtype()?;
             if matches!(result, Type::Forall { .. } | Type::Qual(..)) {
@@ -1430,12 +1463,35 @@ impl Parser {
             ty = *body;
         }
         let mut fields = Vec::new();
-        while let Type::Fun(arg, res) = ty {
-            fields.push(Field {
-                ty: *arg,
-                strict: false,
-            });
-            ty = *res;
+        loop {
+            match ty {
+                Type::Fun(arg, res) => {
+                    let mult_loc = arg.loc();
+                    fields.push(Field {
+                        ty: *arg,
+                        strict: false,
+                        mult: self.exts.is_on("LinearTypes").then(|| {
+                            Type::Con(
+                                QName { qual: Some("%G:GHC.Types".into()), name: "'Many".into() },
+                                mult_loc,
+                            )
+                        }),
+                    });
+                    ty = *res;
+                }
+                Type::MultFun(mult, arg, res) => {
+                    fields.push(Field {
+                        ty: *arg,
+                        strict: false,
+                        mult: Some(*mult),
+                    });
+                    ty = *res;
+                }
+                other => {
+                    ty = other;
+                    break;
+                }
+            }
         }
         if matches!(ty, Type::Forall { .. } | Type::Qual(..)) {
             return Err(Self::nested_gadt_signature(&names[0], ty.loc()));
@@ -2228,6 +2284,11 @@ fn collect_via_scope<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
                 free_vars(a, out);
                 free_vars(b, out);
             }
+            Type::MultFun(m, a, b) => {
+                free_vars(a, out);
+                free_vars(m, out);
+                free_vars(b, out);
+            }
             Type::List(t, _) => free_vars(t, out),
             Type::Tuple(ts, _) => {
                 ts.iter().for_each(|t| free_vars(t, out));
@@ -2374,6 +2435,11 @@ fn collect_type_vars(t: &Type, out: &mut Vec<String>, include_kinds: bool) {
             }
             Type::App(f, a) | Type::Fun(f, a) => {
                 collect(f, out, bound, include_kinds);
+                collect(a, out, bound, include_kinds);
+            }
+            Type::MultFun(m, f, a) => {
+                collect(f, out, bound, include_kinds);
+                collect(m, out, bound, include_kinds);
                 collect(a, out, bound, include_kinds);
             }
             Type::Forall { binders, body, .. } if include_kinds => {

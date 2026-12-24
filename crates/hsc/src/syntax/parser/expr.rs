@@ -1154,6 +1154,10 @@ impl Parser {
                 Stmt::Bind { pat, .. } => vars.extend(crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v)),
                 Stmt::Let { decls, .. } => {
                     for d in decls {
+                        let d = match d {
+                            Decl::MultBind { decl, .. } => decl.as_ref(),
+                            other => other,
+                        };
                         match d {
                             Decl::Fun { name, .. } => vars.push(name.clone()),
                             Decl::PatBind { pat, .. } => {
@@ -1299,6 +1303,10 @@ fn stmt_binders(stmts: &[Stmt]) -> Vec<String> {
             }
             Stmt::Let { decls, .. } => {
                 for d in decls {
+                    let d = match d {
+                        Decl::MultBind { decl, .. } => decl.as_ref(),
+                        other => other,
+                    };
                     match d {
                         Decl::Fun { name, .. } => add(name.clone(), &mut out),
                         Decl::PatBind { pat, .. } => {

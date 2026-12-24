@@ -23,6 +23,8 @@ struct Item<'d> {
     loc: Loc,
     /// Whether the item has a type signature.
     signed: bool,
+    /// Explicit multiplicity annotation from `let %m ...`, if any.
+    mult: Option<Ty>,
 }
 
 /// Only the outer syntactically visible `forall` binds variables in the body.
@@ -37,6 +39,16 @@ impl Checker {
     /// Elaborates a binding group. For top-level groups, names are qualified with the
     /// module, and the returned bindings are global.
     pub fn infer_binds(&mut self, decls: &[Decl], top: bool) -> TR<Vec<(String, Core)>> {
+        Ok(self.infer_binds_usage(decls, top)?.0)
+    }
+
+    /// Elaborates a binding group, also returning per-group `LocalGroupUsage` entries
+    /// when checking local bindings under active linear usage tracking or `%m` bindings.
+    pub fn infer_binds_usage(
+        &mut self,
+        decls: &[Decl],
+        top: bool,
+    ) -> TR<(Vec<(String, Core)>, Vec<super::usage::LocalGroupUsage>)> {
         let module = self.module.clone();
         let key_of = |name: &str| {
             if top {
@@ -109,7 +121,16 @@ impl Checker {
 
         let mut items: Vec<Item> = Vec::new();
         for d in decls {
-            match d {
+            let (inner, mult_opt) = match d {
+                Decl::MultBind { mult, decl, loc } => {
+                    self.loc = *loc;
+                    let mty = self.visible_type_argument(mult)?;
+                    self.check_mult_kind(mult, *loc)?;
+                    (decl.as_ref(), Some(mty))
+                }
+                other => (other, None),
+            };
+            match inner {
                 Decl::Fun { name, clauses, loc } => {
                     if recover && bad_sigs.contains(name) {
                         continue;
@@ -120,6 +141,7 @@ impl Checker {
                         kind: Kind::Fun(clauses),
                         loc: *loc,
                         signed: sigs.contains_key(name),
+                        mult: mult_opt,
                     });
                 }
                 Decl::PatBind { pat, rhs, loc } => {
@@ -153,11 +175,18 @@ impl Checker {
                         },
                         loc: *loc,
                         signed: false,
+                        mult: mult_opt,
                     });
                 }
                 _ => {}
             }
         }
+
+        let has_linear_mult_bind = !top
+            && items
+                .iter()
+                .any(|it| it.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
+        let track_local = !top && (self.usage_depth > 0 || has_linear_mult_bind);
 
         // Signed functions are in scope at their declared type before any inference.
         for it in &items {
@@ -166,6 +195,15 @@ impl Checker {
                 self.vars.insert(it.keys[0].clone(), scheme);
             }
         }
+
+        let all_binders: HashSet<&str> = if track_local {
+            items
+                .iter()
+                .flat_map(|it| it.keys.iter().map(String::as_str))
+                .collect()
+        } else {
+            HashSet::new()
+        };
 
         // Dependency graph among the unsigned items.
         let unsigned: Vec<usize> = (0..items.len()).filter(|&i| !items[i].signed).collect();
@@ -176,6 +214,11 @@ impl Checker {
             }
         }
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); unsigned.len()];
+        let mut unsigned_refs: Vec<Vec<String>> = if track_local {
+            vec![Vec::new(); unsigned.len()]
+        } else {
+            Vec::new()
+        };
         for (pos, &i) in unsigned.iter().enumerate() {
             let mut refs = HashSet::new();
             match &items[i].kind {
@@ -191,11 +234,16 @@ impl Checker {
                         edges[pos].push(target);
                     }
                 }
+                if track_local && all_binders.contains(r.as_str()) {
+                    unsigned_refs[pos].push(r);
+                }
             }
         }
 
         let mut out = Vec::new();
+        let mut local_usages = Vec::new();
         for scc in tarjan(unsigned.len(), &edges) {
+            let syntactically_rec = scc.len() > 1 || edges[scc[0]].contains(&scc[0]);
             let group: Vec<&Item> = scc.iter().map(|&p| &items[unsigned[p]]).collect();
             // Compiler-generated Template Haskell metadata tables (`hsc'reifyTable`, `hsc'setup`)
             // can contain tens of thousands of plain String/list literals; disabling overloaded
@@ -208,9 +256,9 @@ impl Checker {
                 self.suppress_pat_warnings = true;
             }
             let res = if recover {
-                self.with_recovery_scope(|tc| tc.infer_scc(&group))
+                self.with_recovery_scope(|tc| tc.infer_scc(&group, false))
             } else {
-                self.infer_scc(&group)
+                self.infer_scc(&group, track_local)
             };
             if synthetic_th {
                 self.overloaded_strings = saved.0;
@@ -218,7 +266,20 @@ impl Checker {
                 self.suppress_pat_warnings = saved.2;
             }
             match res {
-                Ok(binds) => out.extend(binds),
+                Ok((binds, lu)) => {
+                    out.extend(binds);
+                    if let Some(mut lu) = lu {
+                        lu.syntactically_rec = syntactically_rec;
+                        for &p in &scc {
+                            for r in &unsigned_refs[p] {
+                                if !lu.syntactic_refs.contains(r) {
+                                    lu.syntactic_refs.push(r.clone());
+                                }
+                            }
+                        }
+                        local_usages.push(lu);
+                    }
+                }
                 Err(err) if recover => {
                     self.record_error(err);
                     // Poison every binder in the failed unsigned group with `forall a. a` so
@@ -238,12 +299,47 @@ impl Checker {
                 let scheme = sigs[&it.occ].clone();
                 let scoped_binders = explicit_binders(&sig_types[&it.occ]);
                 let res = if recover {
-                    self.with_recovery_scope(|tc| tc.check_signed(&it.keys[0], clauses, &scheme, it.loc, scoped_binders))
+                    self.with_recovery_scope(|tc| {
+                        tc.check_signed(&it.keys[0], clauses, &scheme, it.loc, scoped_binders)
+                            .map(|b| (b, super::usage::UsageEnv::empty()))
+                    })
+                } else if track_local {
+                    self.with_tracking_usage(true, |tc| {
+                        tc.check_signed(&it.keys[0], clauses, &scheme, it.loc, scoped_binders)
+                    })
                 } else {
                     self.check_signed(&it.keys[0], clauses, &scheme, it.loc, scoped_binders)
+                        .map(|b| (b, super::usage::UsageEnv::empty()))
                 };
                 match res {
-                    Ok(binds) => out.extend(binds),
+                    Ok((binds, rhs_usage)) => {
+                        out.extend(binds);
+                        if track_local {
+                            let mut refs = HashSet::new();
+                            clauses.iter().for_each(|c| collect_clause(c, &mut refs));
+                            let syntactically_rec = it.keys.iter().any(|k| refs.contains(k));
+                            let syntactic_refs: Vec<String> = refs
+                                .into_iter()
+                                .filter(|r| all_binders.contains(r.as_str()))
+                                .collect();
+                            let binder_mults = it
+                                .mult
+                                .as_ref()
+                                .map(|m| it.keys.iter().map(|k| (k.clone(), m.clone(), it.loc)).collect())
+                                .unwrap_or_default();
+                            local_usages.push(super::usage::LocalGroupUsage {
+                                binders: it.keys.clone(),
+                                mult: it.mult.clone(),
+                                binder_mults,
+                                pat_tree: None,
+                                lazy_pat: false,
+                                syntactically_rec,
+                                syntactic_refs,
+                                rhs_usage,
+                                loc: it.loc,
+                            });
+                        }
+                    }
                     Err(err) if recover => {
                         // Declared Scheme already remains in `self.vars`; just record the error.
                         self.record_error(err);
@@ -252,11 +348,16 @@ impl Checker {
                 }
             }
         }
-        Ok(out)
+        Ok((out, local_usages))
     }
 
     /// Infers a strongly connected group of unsigned bindings, and generalises it.
-    fn infer_scc(&mut self, items: &[&Item]) -> TR<Vec<(String, Core)>> {
+    fn infer_scc(
+        &mut self,
+        items: &[&Item],
+        track_local: bool,
+    ) -> TR<(Vec<(String, Core)>, Option<super::usage::LocalGroupUsage>)> {
+        let mult_mark = self.mult_metas.len();
         // MonoLocalBinds: a local group that is not closed (it mentions a variable of the
         // enclosing scope, or a scoped type variable) is not generalised; its constraints are the
         // enclosing binding's (ghc-lib-parser's `addUnpackedness`, whose `noAnn` only the
@@ -301,49 +402,89 @@ impl Checker {
         }
         let mono_of = |k: &str| mono.iter().find(|(n, _)| n == k).expect("binder").1.clone();
 
-        let mut cores: Vec<(String, Core)> = Vec::new();
-        for it in items {
-            self.loc = it.loc;
-            match &it.kind {
-                Kind::Fun(clauses) => {
-                    let key = it.keys[0].clone();
-                    let ty = mono_of(&key);
-                    let core = self.fun_clauses(clauses, &ty, &it.occ)?;
-                    cores.push((key, core));
-                }
-                Kind::Pat { pat, rhs } => {
-                    let t = self.meta();
-                    let body = self.rhs_body(rhs, &t)?;
-                    let cpat = self.check_pat(pat, &t)?;
-                    for k in &it.keys {
-                        let bound = self.vars[k].ty.clone();
-                        self.unify_at(&bound, &mono_of(k))?;
+        let mut single_pat_tree: Option<super::usage::PatUsageTree> = None;
+        let mut single_lazy_pat = false;
+        let (cores, rhs_usage) = self.with_tracking_usage(track_local, |tc| {
+            let mut cores: Vec<(String, Core)> = Vec::new();
+            for it in items {
+                tc.loc = it.loc;
+                match &it.kind {
+                    Kind::Fun(clauses) => {
+                        let key = it.keys[0].clone();
+                        let ty = mono_of(&key);
+                        let core = tc.fun_clauses(clauses, &ty, &it.occ)?;
+                        cores.push((key, core));
                     }
-                    self.check_pat_bind(pat, rhs, &t, it.loc);
-                    let s = self.fresh_name("pb");
-                    let mut fresh = |b: &str| self.fresh_name(b);
-                    let rhs_core = compile_body(&body, Core::Fail("Non-exhaustive guards in pattern binding".into()), &mut fresh);
-                    cores.push((s.clone(), rhs_core));
-                    // A banged pattern binding is evaluated before the body: its alias is forced
-                    // by `wrap_let`, which is what makes `let !(# s, () #) = io s0` run its effect.
-                    if matches!(pat, Pat::Bang(..)) {
-                        cores.push((format!("{STRICT_BIND}{s}"), Core::Var(s.clone())));
-                    }
-                    for k in &it.keys {
-                        let extract = compile_rows(
-                            std::slice::from_ref(&s),
-                            &[Row {
-                                pats: vec![cpat.clone()],
-                                body: CBody::Expr(Core::Var(k.clone())),
-                            }],
-                            Core::Fail("Irrefutable pattern failed".into()),
-                            &mut fresh,
-                        );
-                        cores.push((k.clone(), extract));
+                    Kind::Pat { pat, rhs } => {
+                        let t = tc.meta();
+                        let body = tc.rhs_body(rhs, &t)?;
+                        let is_strict = matches!(pat, Pat::Bang(..));
+                        let (cpat, pat_tree) = if track_local && is_strict && items.len() == 1 {
+                            tc.check_pat_usage(pat, &t, true)?
+                        } else {
+                            (tc.check_pat(pat, &t)?, None)
+                        };
+                        if track_local && items.len() == 1 {
+                            if is_strict {
+                                single_pat_tree = pat_tree;
+                            } else if !matches!(pat, Pat::Var(..)) {
+                                single_lazy_pat = true;
+                            }
+                        }
+                        for k in &it.keys {
+                            let bound = tc.vars[k].ty.clone();
+                            tc.unify_at(&bound, &mono_of(k))?;
+                        }
+                        tc.check_pat_bind(pat, rhs, &t, it.loc);
+                        let s = tc.fresh_name("pb");
+                        let mut fresh = |b: &str| tc.fresh_name(b);
+                        let rhs_core = compile_body(&body, Core::Fail("Non-exhaustive guards in pattern binding".into()), &mut fresh);
+                        cores.push((s.clone(), rhs_core));
+                        // A banged pattern binding is evaluated before the body: its alias is forced
+                        // by `wrap_let`, which is what makes `let !(# s, () #) = io s0` run its effect.
+                        if is_strict {
+                            cores.push((format!("{STRICT_BIND}{s}"), Core::Var(s.clone())));
+                        }
+                        for k in &it.keys {
+                            let extract = compile_rows(
+                                std::slice::from_ref(&s),
+                                &[Row {
+                                    pats: vec![cpat.clone()],
+                                    body: CBody::Expr(Core::Var(k.clone())),
+                                }],
+                                Core::Fail("Irrefutable pattern failed".into()),
+                                &mut fresh,
+                            );
+                            cores.push((k.clone(), extract));
+                        }
                     }
                 }
             }
-        }
+            Ok(cores)
+        })?;
+        let local_usage = if track_local {
+            let mut binder_mults = Vec::new();
+            for it in items {
+                if let Some(m) = &it.mult {
+                    for k in &it.keys {
+                        binder_mults.push((k.clone(), m.clone(), it.loc));
+                    }
+                }
+            }
+            Some(super::usage::LocalGroupUsage {
+                binders: items.iter().flat_map(|it| it.keys.iter().cloned()).collect(),
+                mult: items.iter().find_map(|it| it.mult.clone()),
+                binder_mults,
+                pat_tree: single_pat_tree,
+                lazy_pat: single_lazy_pat,
+                syntactically_rec: items.len() > 1,
+                syntactic_refs: Vec::new(),
+                rhs_usage,
+                loc: items.first().map_or(self.loc, |it| it.loc),
+            })
+        } else {
+            None
+        };
 
         let wanteds = std::mem::replace(&mut self.wanted, outer_wanted);
 
@@ -371,6 +512,24 @@ impl Checker {
                 }
             });
         }
+
+        // Default unsolved multiplicity metas created by this binding group to `'Many`
+        // before generalisation (GHC 9.12.2: `let f = MkT` defaults to `a -> T a`),
+        // while preserving metas referenced solely in `local_usage.rhs_usage` (e.g.
+        // `let y = Just x in y` or `let xs = x : xs in xs`) for the enclosing binder's
+        // usage check.
+        let mut preserve_mults = Vec::new();
+        if let Some(lu) = &local_usage {
+            lu.rhs_usage.collect_mult_metas(&self.metas, &mut preserve_mults);
+            if !preserve_mults.is_empty() {
+                let mut mono_metas = Vec::new();
+                for (_, t) in &mono {
+                    self.metas.free_metas(t, &mut mono_metas);
+                }
+                preserve_mults.retain(|m| !mono_metas.contains(m));
+            }
+        }
+        self.default_mult_metas(mult_mark, Some(outer_level), &preserve_mults);
 
         // (With NoMonomorphismRestriction a variable binding is generalised too.)
         let restricted = not_closed
@@ -562,7 +721,7 @@ impl Checker {
         if qpreds.is_empty() {
             let mut all = cores;
             all.extend(ev_binds);
-            return Ok(all);
+            return Ok((all, local_usage));
         }
         // Dictionary abstraction: each binder becomes a function of the dictionaries,
         // whose body is a local recursive group with monomorphic recursion.
@@ -607,14 +766,14 @@ impl Checker {
                     out.push((k.clone(), lam));
                 }
             }
-            return Ok(out);
+            return Ok((out, local_usage));
         }
         for (k, _) in &cores {
             let body = Core::Let(group.clone(), Box::new(Core::Var(k.clone())));
             let lam = dparams.iter().rev().fold(body, |acc, d| Core::Lam(d.clone(), Box::new(acc)));
             out.push((k.clone(), lam));
         }
-        Ok(out)
+        Ok((out, local_usage))
     }
 
     /// Checks a binding with a signature: its type variables are rigid, and its
@@ -693,11 +852,17 @@ impl Checker {
             }
         }
         let outer_wanted = std::mem::take(&mut self.wanted);
+        let mult_mark = self.mult_metas.len();
         // The variables made while checking the body (only those may take this signature's types).
         let first_meta = self.metas.subst.len() as u32;
         let body = self.fun_clauses(clauses, &ty, key);
         self.scoped.truncate(scope_mark);
         let body = body?;
+        let mut preserve_mults = Vec::new();
+        if self.usage_depth > 0 {
+            self.cur_usage.collect_mult_metas(&self.metas, &mut preserve_mults);
+        }
+        self.default_mult_metas(mult_mark, Some(outer_level), &preserve_mults);
         let wanted = std::mem::replace(&mut self.wanted, outer_wanted);
         self.level = outer_level;
 
@@ -755,6 +920,30 @@ impl Checker {
             }
             self.wanted.push(w);
         }
+        self.retry_deferred()?;
+        let mut remaining_deferred = Vec::new();
+        for (a, b, eq_loc) in std::mem::take(&mut self.deferred_eqs) {
+            let a = self.normalize(&a);
+            let b = self.normalize(&b);
+            if a == b {
+                continue;
+            }
+            if !self.has_insoluble_given()
+                && !self.metas.has_poisoned_meta(&a)
+                && !self.metas.has_poisoned_meta(&b)
+                && (self.has_closed_family(&a) || self.has_closed_family(&b))
+                && (mentions(&a, &skolems) || mentions(&b, &skolems))
+            {
+                let (sa, sb) = self.show_type_pair(&a, &b);
+                skolem_errs.push(super::TcError {
+                    loc: eq_loc,
+                    msg: format!("Couldn't match type ‘{sa}’ with ‘{sb}’"),
+                });
+                continue;
+            }
+            remaining_deferred.push((a, b, eq_loc));
+        }
+        self.deferred_eqs = remaining_deferred;
         self.givens.truncate(givens_len);
         if !skolem_errs.is_empty() {
             let mut it = skolem_errs.into_iter();
@@ -877,6 +1066,7 @@ impl Checker {
             return Ok(binders.into_iter().rev().fold(core, |acc, s| Core::Lam(s, Box::new(acc))));
         }
         let mut arg_tys = Vec::with_capacity(arity);
+        let mut arg_mults: Vec<Option<Ty>> = Vec::with_capacity(arity);
         let mut cur = ty.clone();
         let scruts: Vec<String> = (0..arity).map(|_| self.fresh_name("arg")).collect();
         // The lambdas of the function in order: its arguments, and the dictionaries of a
@@ -887,16 +1077,21 @@ impl Checker {
         for k in 0..arity {
             cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts);
             binders.push(scruts[k].clone());
-            let split = self.metas.prune(&cur).as_fun().map(|(a, r)| (a.clone(), r.clone()));
-            let (a, r) = match split {
+            let split = self
+                .metas
+                .prune(&cur)
+                .as_fun_mult_opt()
+                .map(|(m, a, r)| (m.cloned(), a.clone(), r.clone()));
+            let (m, a, r) = match split {
                 Some(p) => p,
                 None => {
                     let a = self.meta();
                     let r = self.meta();
                     self.unify_at(&cur, &Ty::fun(a.clone(), r.clone()))?;
-                    (a, r)
+                    (None, a, r)
                 }
             };
+            arg_mults.push(m);
             arg_tys.push(a);
             cur = r;
         }
@@ -909,17 +1104,50 @@ impl Checker {
             self.add_given(Given { pred: p.clone(), ev: Core::Var(d.clone()) });
         }
         let outer = if given_dicts.is_empty() { None } else { Some(std::mem::take(&mut self.wanted)) };
+        let track_args = arg_mults
+            .iter()
+            .any(|m| m.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
+        let active_usage = track_args || self.usage_depth > 0;
         let mut rows = Vec::with_capacity(clauses.len());
+        let mut clauses_usage: Option<super::usage::UsageEnv> = None;
         for c in clauses {
             self.loc = c.loc;
             let mark = self.alt_begin();
-            let mut pats = self.check_pats(&c.pats, &arg_tys)?;
-            let body = self.rhs_body(&c.rhs, &res)?;
-            let body = self.alt_end_pats(mark, &mut pats, body)?;
-            for m in self.flex_kinds.clone() {
-                self.metas.set_subst(m, None);
+            if active_usage {
+                let ((mut pats, pat_trees, body), mut clause_u) = self.with_tracking_usage(track_args, |tc| {
+                    let (pats, pat_trees) = tc.check_pats_usage(&c.pats, &arg_tys, true)?;
+                    let body = tc.rhs_body(&c.rhs, &res)?;
+                    Ok((pats, pat_trees, body))
+                })?;
+                let body = self.alt_end_pats(mark, &mut pats, body)?;
+                for (tree, mult) in pat_trees.iter().zip(&arg_mults).rev() {
+                    let actual = tree.consume(&mut clause_u, &self.metas);
+                    if let Some(m) = mult {
+                        self.check_sub_usage(actual, m, tree.loc(), tree.binder_name())?;
+                    }
+                }
+                clauses_usage = Some(match clauses_usage {
+                    None => clause_u,
+                    Some(prev) => super::usage::UsageEnv::sup(prev, clause_u),
+                });
+                for m in self.flex_kinds.clone() {
+                    self.metas.set_subst(m, None);
+                }
+                rows.push(Row { pats, body });
+            } else {
+                let mut pats = self.check_pats(&c.pats, &arg_tys)?;
+                let body = self.rhs_body(&c.rhs, &res)?;
+                let body = self.alt_end_pats(mark, &mut pats, body)?;
+                for m in self.flex_kinds.clone() {
+                    self.metas.set_subst(m, None);
+                }
+                rows.push(Row { pats, body });
             }
-            rows.push(Row { pats, body });
+        }
+        if self.usage_depth > 0 {
+            if let Some(u) = clauses_usage {
+                self.cur_usage.add_assign(u);
+            }
         }
         self.check_clauses_exhaustiveness(clauses, &arg_tys, name);
         let failure = self.pattern_failure(
@@ -944,7 +1172,14 @@ use super::types::Metas;
 
 /// Replaces the listed metas with generic variables, in list order.
 fn generalise_ty(metas: &Metas, t: &Ty, qmetas: &[u32]) -> Ty {
-    match metas.prune(t) {
+    let p = metas.prune(t);
+    if let Some((m, a, b)) = p.as_fun_mult() {
+        let gm = generalise_ty(metas, &m, qmetas);
+        let ga = generalise_ty(metas, a, qmetas);
+        let gb = generalise_ty(metas, b, qmetas);
+        return Ty::mult_fun(gm, ga, gb);
+    }
+    match p {
         Ty::Meta(m) => match qmetas.iter().position(|q| *q == m) {
             Some(i) => Ty::Gen(i as u32),
             None => Ty::Meta(m),
@@ -1085,6 +1320,7 @@ fn collect_decl(d: &Decl, out: &mut HashSet<String>) {
             collect_pat(pat, out);
             collect_rhs(rhs, out);
         }
+        Decl::MultBind { decl, .. } => collect_decl(decl, out),
         _ => {}
     }
 }
@@ -1241,6 +1477,11 @@ pub(super) fn kind_vars_of(t: &crate::syntax::ast::Type, in_kind: bool, out: &mu
             kind_vars_of(x, in_kind || under_type, out);
         }
         Type::Fun(a, b) => {
+            kind_vars_of(a, in_kind, out);
+            kind_vars_of(b, in_kind, out);
+        }
+        Type::MultFun(m, a, b) => {
+            kind_vars_of(m, in_kind, out);
             kind_vars_of(a, in_kind, out);
             kind_vars_of(b, in_kind, out);
         }

@@ -222,6 +222,12 @@ pub enum Decl {
         rhs: Rhs,
         loc: Loc,
     },
+    /// A multiplicity-annotated local binding: `let %1 x = e` or `where %m y = e` (LinearTypes).
+    MultBind {
+        mult: Type,
+        decl: Box<Decl>,
+        loc: Loc,
+    },
     Data(DataDecl),
     TypeSyn {
         name: String,
@@ -293,6 +299,7 @@ impl Decl {
             | Decl::Fixity { loc, .. }
             | Decl::Fun { loc, .. }
             | Decl::PatBind { loc, .. }
+            | Decl::MultBind { loc, .. }
             | Decl::TypeSyn { loc, .. }
             | Decl::Default { loc, .. }
             | Decl::Foreign { loc, .. }
@@ -526,6 +533,8 @@ pub enum Type {
     Con(QName, Loc),
     App(Box<Type>, Box<Type>),
     Fun(Box<Type>, Box<Type>),
+    /// Multiplicity-annotated function arrow `arg %mult -> res` (or `arg ⊸ res`).
+    MultFun(Box<Type>, Box<Type>, Box<Type>),
     List(Box<Type>, Loc),
     /// Tuple type; `Con("()")` is the unit type.
     Tuple(Vec<Type>, Loc),
@@ -554,6 +563,7 @@ impl Type {
             Self::Tuple(_, loc) | Self::OpChain(_, loc) | Self::Lit(_, loc) |
             Self::Wild(loc) | Self::Splice(_, loc) => *loc,
             Self::App(t, _) | Self::Fun(t, _) | Self::Sig(t, _) | Self::Forall { body: t, .. } => t.loc(),
+            Self::MultFun(_, a, _) => a.loc(),
             Self::Qual(ctx, body) => ctx.first().map_or_else(|| body.loc(), Type::loc),
         }
     }
@@ -611,6 +621,10 @@ impl Type {
             Type::Wild(_) => inspect(self),
             Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) =>
                 a.find_unbound(bound, inspect).or_else(|| b.find_unbound(bound, inspect)),
+            Type::MultFun(m, a, b) =>
+                a.find_unbound(bound, inspect)
+                    .or_else(|| m.find_unbound(bound, inspect))
+                    .or_else(|| b.find_unbound(bound, inspect)),
             Type::List(t, _) => t.find_unbound(bound, inspect),
             Type::Forall { binders, body, .. } => {
                 let depth = bound.len();
@@ -644,6 +658,8 @@ pub enum TypeOpItem {
 pub struct Field {
     pub ty: Type,
     pub strict: bool,
+    /// Explicit multiplicity of a GADT constructor arrow (`None` = Haskell 98 / record default `One`).
+    pub mult: Option<Type>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

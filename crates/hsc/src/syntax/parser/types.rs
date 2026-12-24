@@ -30,7 +30,7 @@ pub(super) fn unmatched_kind_binder(
                 parameters.extend(binders.iter().filter(|b| !b.inferred).map(|_| Parameter::Specified));
                 result = body;
             }
-            Type::Fun(_, body) => {
+            Type::Fun(_, body) | Type::MultFun(_, _, body) => {
                 parameters.push(Parameter::Required);
                 result = body;
             }
@@ -256,32 +256,48 @@ impl Parser {
 
     fn type_expr_with_head(&mut self, declaration_head: bool) -> PResult<Type> {
         let t = self.btype_with_head(declaration_head)?;
-        // LinearTypes: a multiplicity arrow `%1 ->`, `%m ->`, or Unicode `⊸` is treated as a
-        // function arrow (`Type::Fun`) at runtime. `%1` does not require `DataKinds`.
+        // LinearTypes: a multiplicity arrow `%1 ->`, `%m ->`, or Unicode `⊸`.
+        // `%1` and `⊸` desugar directly to `GHC.Types.'One` and do not require `DataKinds`.
+        let mut mult: Option<Type> = None;
         if self.real() && self.at_varsym("%") && !self.raw().space_after {
             let saved = self.pos_state();
+            let mult_loc = self.loc();
             self.bump();
-            let mult_ok = if self.real() && matches!(self.tok(), Tok::Int(s) if s == "1") {
+            let parsed_mult = if self.real() && matches!(self.tok(), Tok::Int(s) if s == "1") {
                 self.bump();
-                true
+                Ok(Type::Con(QName { qual: Some("%G:GHC.Types".into()), name: "'One".into() }, mult_loc))
             } else {
-                self.atype().is_ok()
+                self.atype()
             };
-            if mult_ok && self.at_res(ROp::RArrow) {
-                if !self.exts.is_on("LinearTypes") {
+            if let Ok(m) = parsed_mult {
+                if self.at_res(ROp::RArrow) {
+                    if !self.exts.is_on("LinearTypes") {
+                        self.restore_pos_state(saved);
+                        return self.err("Linear function arrows require LinearTypes");
+                    }
+                    mult = Some(m);
+                } else {
                     self.restore_pos_state(saved);
-                    return self.err("Linear function arrows require LinearTypes");
                 }
             } else {
                 self.restore_pos_state(saved);
             }
         }
         if self.at_res(ROp::RArrow) || self.at_res(ROp::Lolly) {
-            if self.at_res(ROp::Lolly) && !self.exts.is_on("LinearTypes") {
+            let is_lolly = self.at_res(ROp::Lolly);
+            let arrow_loc = self.loc();
+            if is_lolly && !self.exts.is_on("LinearTypes") {
                 return self.err("Linear function arrows require LinearTypes");
             }
             self.bump();
             let r = self.sigtype()?;
+            if let Some(m) = mult {
+                return Ok(Type::MultFun(Box::new(m), Box::new(t), Box::new(r)));
+            }
+            if is_lolly {
+                let one = Type::Con(QName { qual: Some("%G:GHC.Types".into()), name: "'One".into() }, arrow_loc);
+                return Ok(Type::MultFun(Box::new(one), Box::new(t), Box::new(r)));
+            }
             return Ok(Type::Fun(Box::new(t), Box::new(r)));
         }
         Ok(t)
@@ -788,6 +804,8 @@ fn kind_collection(ty: &Type) -> Option<(&'static str, Loc)> {
         Type::Con(name, loc) if name.qual.is_none() && name.name == "()" => Some(("A tuple in a kind", *loc)),
         Type::App(f, a) | Type::Fun(f, a) | Type::Sig(f, a) =>
             kind_collection(f).or_else(|| kind_collection(a)),
+        Type::MultFun(m, f, a) =>
+            kind_collection(m).or_else(|| kind_collection(f)).or_else(|| kind_collection(a)),
         Type::Forall { body, .. } | Type::Qual(_, body) => kind_collection(body),
         Type::OpChain(items, _) => items.iter().find_map(|item| match item {
             TypeOpItem::Operand(ty) => kind_collection(ty),

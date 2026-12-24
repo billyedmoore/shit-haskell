@@ -355,7 +355,7 @@ bin_struct!(TyVarBind { name, kind, inferred });
 bin_enum!(Type {
     0 => Var(a, b), 1 => Con(a, b), 2 => App(a, b), 3 => Fun(a, b), 4 => List(a, b), 5 => Tuple(a, b),
     6 => Forall { binders, body, parenthesized }, 7 => Qual(a, b), 8 => Sig(a, b), 9 => OpChain(a, b), 10 => Lit(a, b), 11 => Wild(a),
-    12 => Splice(a, b),
+    12 => Splice(a, b), 13 => MultFun(a, b, c),
 });
 bin_enum!(TypeOpItem { 0 => Operand(a), 1 => Op(a, b) });
 bin_enum!(Pat {
@@ -413,7 +413,7 @@ impl Bin for Expr {
 
 bin_enum!(OpItem { 0 => Operand(a), 1 => Op(a, b), 2 => Neg(a) });
 
-bin_struct!(Field { ty, strict });
+bin_struct!(Field { ty, strict, mult });
 bin_enum!(ConFields { 0 => Positional(a), 1 => Record(a) });
 bin_struct!(ConDecl { name, exist, context, fields, gadt_result, gadt_forall, infix, loc });
 bin_enum!(Strategy { 0 => Stock, 1 => Newtype, 2 => Anyclass });
@@ -435,7 +435,7 @@ bin_enum!(Ty {
 bin_struct!(Scheme { nvars, names, visible, preds, ty });
 bin_enum!(Kind { 0 => Star, 1 => Arr(a, b), 2 => Meta(a), 3 => Gen(a), 4 => Con(a), 5 => App(a, b), 6 => Forall(a, b), 7 => Bound(a) });
 bin_struct!(TyConInfo { arity, cons, is_boot_abstract });
-bin_struct!(DataCon { name, tycon, tag, arity, scheme, fields, newtype, strict });
+bin_struct!(DataCon { name, tycon, tag, arity, scheme, fields, newtype, strict, field_mults });
 bin_struct!(Synonym { nparams, rhs });
 bin_enum!(Minimal { 0 => Method(a, b), 1 => All(a), 2 => Any(a) });
 bin_struct!(ClassInfo { name, nparams, supers, methods, defaults, default_schemes, dict_con, fundeps, minimal });
@@ -584,7 +584,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 21";
+const MAGIC: &str = "hsc-module-cache 22";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1158,6 +1158,62 @@ mod tests {
             let loaded = load_meta(&path).expect("cached metadata loads");
             assert_eq!(loaded.iface.trust, trust);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_env_preserves_linear_field_and_arrow_multiplicities() {
+        use crate::tc::types::{MULT_MANY, MULT_ONE};
+
+        let dir = std::env::temp_dir().join(format!("hsc-linear-cache-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lin_arrow = Ty::mult_fun(Ty::con(MULT_ONE), Ty::Gen(0), Ty::Gen(0));
+        let poly_arrow = Ty::mult_fun(Ty::Gen(0), Ty::Gen(1), Ty::Gen(1));
+        let mut env = EnvDelta::default();
+        env.values.push(("Lin.idL".into(), Scheme { nvars: 1, preds: Vec::new(), ty: lin_arrow.clone(), names: vec!["a".into()], visible: vec![0] }));
+        env.values.push(("Lin.idPoly".into(), Scheme { nvars: 2, preds: Vec::new(), ty: poly_arrow.clone(), names: vec!["m".into(), "a".into()], visible: vec![0, 1] }));
+        let dc = DataCon {
+            name: "Lin.MkPair".into(),
+            tycon: "Lin.Pair".into(),
+            tag: 0,
+            arity: 2,
+            scheme: Scheme {
+                nvars: 2,
+                preds: Vec::new(),
+                ty: Ty::mult_fun(
+                    Ty::con(MULT_ONE),
+                    Ty::Gen(0),
+                    Ty::mult_fun(
+                        Ty::con(MULT_MANY),
+                        Ty::Gen(1),
+                        Ty::app(Ty::app(Ty::con("Lin.Pair"), Ty::Gen(0)), Ty::Gen(1)),
+                    ),
+                ),
+                names: vec!["a".into(), "b".into()],
+                visible: vec![0, 1],
+            },
+            fields: vec!["Lin.pLin".into(), "Lin.pMany".into()],
+            newtype: false,
+            strict: vec![false, false],
+            field_mults: vec![Ty::con(MULT_ONE), Ty::con(MULT_MANY)],
+        };
+        env.datacons.push(("Lin.MkPair".into(), dc.clone()));
+        let mut entry = EntryMeta {
+            boot_key: None,
+            deps: Vec::new(),
+            iface: Iface { module: "Lin".into(), ..Iface::default() },
+            env,
+            explicit_sigs: Vec::new(),
+            warnings: Vec::new(),
+            core_hash: String::new(),
+        };
+        let path = dir.join("linear.bin");
+        save_split(&path, &mut entry, &[]);
+        let loaded = load_meta(&path).expect("cached metadata loads");
+        assert_eq!(loaded.env.values[0].1.ty, lin_arrow);
+        assert_eq!(loaded.env.values[1].1.ty, poly_arrow);
+        assert_eq!(loaded.env.datacons[0].1.field_mults, dc.field_mults);
+        assert_eq!(loaded.env.datacons[0].1.scheme.ty, dc.scheme.ty);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

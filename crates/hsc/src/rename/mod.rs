@@ -1944,6 +1944,9 @@ impl<'a> Renamer<'a> {
             Decl::IPBind { loc, .. } => {
                 return Err(RnError { loc, msg: "Implicit-parameter bindings are only allowed in a let or where".into() })
             }
+            Decl::MultBind { loc, .. } => {
+                return Err(RnError { loc, msg: "Multiplicity annotations on bindings are only allowed in a let or where".into() })
+            }
             Decl::DefaultSig { loc, .. } => {
                 return Err(RnError { loc, msg: "A default signature outside a class".into() })
             }
@@ -2436,6 +2439,7 @@ impl<'a> Renamer<'a> {
         Ok(Field {
             ty: self.ty(f.ty)?,
             strict: f.strict,
+            mult: f.mult.map(|m| self.ty(m)).transpose()?,
         })
     }
 
@@ -2503,13 +2507,23 @@ impl<'a> Renamer<'a> {
         // `T{..}` binds the fields it does not name: spelled out, so that they are in scope in
         // the whole group.
         for d in decls.iter_mut() {
-            if let Decl::PatBind { pat, .. } = d {
-                self.expand_wildcards(pat, wildcard_vars.as_mut());
+            match d {
+                Decl::PatBind { pat, .. } => self.expand_wildcards(pat, wildcard_vars.as_mut()),
+                Decl::MultBind { decl, .. } => {
+                    if let Decl::PatBind { pat, .. } = decl.as_mut() {
+                        self.expand_wildcards(pat, wildcard_vars.as_mut());
+                    }
+                }
+                _ => {}
             }
         }
         let mut group_uniques: HashSet<String> = HashSet::default();
         for d in &decls {
-            match d {
+            let inner = match d {
+                Decl::MultBind { decl, .. } => decl.as_ref(),
+                other => other,
+            };
+            match inner {
                 Decl::Fun { name, loc, .. } => {
                     if !seen.insert(name.clone()) {
                         return Err(RnError {
@@ -2559,7 +2573,36 @@ impl<'a> Renamer<'a> {
                 }
             }
         }
-        let extract_intra_uses = |rhs_uses: &HashSet<String>, group_uniques: &HashSet<String>| {
+        let mut out = Vec::with_capacity(decls.len());
+        let mut local_bindings: Vec<unused::LocalBinding> = Vec::new();
+        let mut extra_roots: Vec<String> = Vec::new();
+        for d in decls {
+            out.push(self.rename_local_decl(
+                d,
+                track_local,
+                wildcard_vars.as_ref(),
+                &group_uniques,
+                &mut local_bindings,
+                &mut extra_roots,
+            )?);
+        }
+        let group = (!local_bindings.is_empty()).then_some(unused::LocalGroup {
+            bindings: local_bindings,
+            extra_roots,
+        });
+        Ok((out, group))
+    }
+
+    fn rename_local_decl(
+        &mut self,
+        d: Decl,
+        track_local: bool,
+        wildcard_vars: Option<&HashSet<String>>,
+        group_uniques: &HashSet<String>,
+        local_bindings: &mut Vec<unused::LocalBinding>,
+        extra_roots: &mut Vec<String>,
+    ) -> RR<Decl> {
+        let extract_intra_uses = |rhs_uses: &HashSet<String>| {
             let mut intra = Vec::new();
             if rhs_uses.len() <= group_uniques.len() {
                 for u in rhs_uses {
@@ -2576,129 +2619,126 @@ impl<'a> Renamer<'a> {
             }
             intra
         };
-        let mut out = Vec::with_capacity(decls.len());
-        let mut local_bindings: Vec<unused::LocalBinding> = Vec::new();
-        let mut extra_roots: Vec<String> = Vec::new();
-        for d in decls {
-            out.push(match d {
-                Decl::IPBind { name, expr, loc } => {
-                    if track_local {
-                        if let Some(tracker) = &mut self.unused {
-                            tracker.push_use_frame();
-                        }
+        Ok(match d {
+            Decl::IPBind { name, expr, loc } => {
+                if track_local {
+                    if let Some(tracker) = &mut self.unused {
+                        tracker.push_use_frame();
                     }
-                    let expr = self.expr(expr)?;
-                    if track_local {
-                        if let Some(tracker) = &mut self.unused {
-                            let rhs_uses = tracker.pop_use_frame();
-                            extra_roots.extend(extract_intra_uses(&rhs_uses, &group_uniques));
-                            tracker.propagate_uses_owned(rhs_uses);
-                        }
-                    }
-                    Decl::IPBind { name, expr, loc }
                 }
-                Decl::Fun { name, clauses, loc } => {
-                    check_arities(&name, &clauses, loc)?;
-                    let u = self.lookup_local(&name).expect("bound above");
-                    if track_local {
-                        if let Some(tracker) = &mut self.unused {
-                            tracker.push_use_frame();
-                        }
+                let expr = self.expr(expr)?;
+                if track_local {
+                    if let Some(tracker) = &mut self.unused {
+                        let rhs_uses = tracker.pop_use_frame();
+                        extra_roots.extend(extract_intra_uses(&rhs_uses));
+                        tracker.propagate_uses_owned(rhs_uses);
                     }
-                    let clauses = clauses
+                }
+                Decl::IPBind { name, expr, loc }
+            }
+            Decl::Fun { name, clauses, loc } => {
+                check_arities(&name, &clauses, loc)?;
+                let u = self.lookup_local(&name).expect("bound above");
+                if track_local {
+                    if let Some(tracker) = &mut self.unused {
+                        tracker.push_use_frame();
+                    }
+                }
+                let clauses = clauses
+                    .into_iter()
+                    .map(|c| self.clause(c))
+                    .collect::<RR<Vec<_>>>()?;
+                if track_local {
+                    if let Some(tracker) = &mut self.unused {
+                        let rhs_uses = tracker.pop_use_frame();
+                        let intra_uses = extract_intra_uses(&rhs_uses);
+                        tracker.propagate_uses_owned(rhs_uses);
+                        local_bindings.push(unused::LocalBinding {
+                            binders: vec![(u.clone(), name, loc, false)],
+                            rhs_uses: intra_uses,
+                        });
+                    }
+                }
+                Decl::Fun {
+                    name: u,
+                    clauses,
+                    loc,
+                }
+            }
+            Decl::PatBind { pat, rhs, loc } => {
+                let binders = if track_local {
+                    pat_vars(&pat)
                         .into_iter()
-                        .map(|c| self.clause(c))
-                        .collect::<RR<Vec<_>>>()?;
-                    if track_local {
-                        if let Some(tracker) = &mut self.unused {
-                            let rhs_uses = tracker.pop_use_frame();
-                            let intra_uses = extract_intra_uses(&rhs_uses, &group_uniques);
-                            tracker.propagate_uses_owned(rhs_uses);
+                        .filter_map(|(v, vl)| {
+                            let u = self.locals.last().and_then(|s| s.get(&v)).cloned()?;
+                            let ignored = wildcard_vars.is_some_and(|wv| wv.contains(&v));
+                            Some((u, v, vl, ignored))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if track_local {
+                    if let Some(tracker) = &mut self.unused {
+                        tracker.push_use_frame();
+                    }
+                }
+                let pat = self.pat_group(vec![pat], BindMode::Existing)?.remove(0);
+                let rhs = self.rhs(rhs)?;
+                if track_local {
+                    if let Some(tracker) = &mut self.unused {
+                        let rhs_uses = tracker.pop_use_frame();
+                        if !binders.is_empty() {
+                            let intra_uses = extract_intra_uses(&rhs_uses);
                             local_bindings.push(unused::LocalBinding {
-                                binders: vec![(u.clone(), name, loc, false)],
+                                binders,
                                 rhs_uses: intra_uses,
                             });
                         }
-                    }
-                    Decl::Fun {
-                        name: u,
-                        clauses,
-                        loc,
+                        tracker.propagate_uses_owned(rhs_uses);
                     }
                 }
-                Decl::PatBind { pat, rhs, loc } => {
-                    let binders = if track_local {
-                        pat_vars(&pat)
-                            .into_iter()
-                            .filter_map(|(v, vl)| {
-                                let u = self.locals.last().and_then(|s| s.get(&v)).cloned()?;
-                                let ignored =
-                                    wildcard_vars.as_ref().is_some_and(|wv| wv.contains(&v));
-                                Some((u, v, vl, ignored))
+                Decl::PatBind { pat, rhs, loc }
+            }
+            Decl::MultBind { mult, decl, loc } => Decl::MultBind {
+                mult: self.ty(mult)?,
+                decl: Box::new(self.rename_local_decl(
+                    *decl,
+                    track_local,
+                    wildcard_vars,
+                    group_uniques,
+                    local_bindings,
+                    extra_roots,
+                )?),
+                loc,
+            },
+            Decl::Sig { names, ty, loc } => {
+                let mut us = Vec::new();
+                for n in names {
+                    match self.locals.last().and_then(|scope| scope.get(&n)) {
+                        Some(u) => us.push(u.clone()),
+                        None => {
+                            return Err(RnError {
+                                loc,
+                                msg: format!("The type signature for ‘{n}’ lacks an accompanying binding"),
                             })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    if track_local {
-                        if let Some(tracker) = &mut self.unused {
-                            tracker.push_use_frame();
                         }
                     }
-                    let pat = self.pat_group(vec![pat], BindMode::Existing)?.remove(0);
-                    let rhs = self.rhs(rhs)?;
-                    if track_local {
-                        if let Some(tracker) = &mut self.unused {
-                            let rhs_uses = tracker.pop_use_frame();
-                            if !binders.is_empty() {
-                                let intra_uses = extract_intra_uses(&rhs_uses, &group_uniques);
-                                local_bindings.push(unused::LocalBinding {
-                                    binders,
-                                    rhs_uses: intra_uses,
-                                });
-                            }
-                            tracker.propagate_uses_owned(rhs_uses);
-                        }
-                    }
-                    Decl::PatBind {
-                        pat,
-                        rhs,
-                        loc,
-                    }
                 }
-                Decl::Sig { names, ty, loc } => {
-                    let mut us = Vec::new();
-                    for n in names {
-                        match self.locals.last().and_then(|scope| scope.get(&n)) {
-                            Some(u) => us.push(u.clone()),
-                            None => {
-                                return Err(RnError {
-                                    loc,
-                                    msg: format!("The type signature for ‘{n}’ lacks an accompanying binding"),
-                                })
-                            }
-                        }
-                    }
-                    Decl::Sig {
-                        names: us,
-                        ty: self.partial_signature(ty, false)?,
-                        loc,
-                    }
+                Decl::Sig {
+                    names: us,
+                    ty: self.partial_signature(ty, false)?,
+                    loc,
                 }
-                Decl::Fixity { assoc, prec, ops, loc } => Decl::Fixity { assoc, prec, ops, loc },
-                other => {
-                    return Err(RnError {
-                        loc: decl_loc(&other),
-                        msg: "Illegal declaration in a local binding group".into(),
-                    })
-                }
-            });
-        }
-        let group = (!local_bindings.is_empty()).then_some(unused::LocalGroup {
-            bindings: local_bindings,
-            extra_roots,
-        });
-        Ok((out, group))
+            }
+            Decl::Fixity { assoc, prec, ops, loc } => Decl::Fixity { assoc, prec, ops, loc },
+            other => {
+                return Err(RnError {
+                    loc: decl_loc(&other),
+                    msg: "Illegal declaration in a local binding group".into(),
+                })
+            }
+        })
     }
 
     // ----- statements -------------------------------------------------------
@@ -3520,6 +3560,7 @@ impl<'a> Renamer<'a> {
             Type::Con(q, loc) => Type::Con(self.rename_type_name(&q, loc, false)?, loc),
             Type::App(f, a) => Type::App(Box::new(self.ty(*f)?), Box::new(self.ty(*a)?)),
             Type::Fun(a, b) => Type::Fun(Box::new(self.ty(*a)?), Box::new(self.ty(*b)?)),
+            Type::MultFun(m, a, b) => Type::MultFun(Box::new(self.ty(*m)?), Box::new(self.ty(*a)?), Box::new(self.ty(*b)?)),
             Type::List(t, loc) => Type::List(Box::new(self.ty(*t)?), loc),
             Type::Tuple(ts, loc) => Type::Tuple(self.types(ts)?, loc),
             Type::Forall { binders, body, parenthesized } => Type::Forall {
@@ -4374,6 +4415,7 @@ fn decl_loc(d: &Decl) -> Loc {
         | Decl::Fixity { loc, .. }
         | Decl::Fun { loc, .. }
         | Decl::PatBind { loc, .. }
+        | Decl::MultBind { loc, .. }
         | Decl::TypeSyn { loc, .. }
         | Decl::Default { loc, .. }
         | Decl::Foreign { loc, .. }
@@ -4642,6 +4684,9 @@ fn closed_arg_types(sig: &Type) -> Vec<Option<Type>> {
             Type::App(f, a) | Type::Fun(f, a) | Type::Sig(f, a) => {
                 has_free_var(f, bound) || has_free_var(a, bound)
             }
+            Type::MultFun(m, f, a) => {
+                has_free_var(m, bound) || has_free_var(f, bound) || has_free_var(a, bound)
+            }
             Type::List(e, _) => has_free_var(e, bound),
             Type::Tuple(ts, _) => ts.iter().any(|x| has_free_var(x, bound)),
             Type::Forall { binders, body, .. } => {
@@ -4674,7 +4719,7 @@ fn closed_arg_types(sig: &Type) -> Vec<Option<Type>> {
     }
     let mut out = Vec::new();
     let mut bound = Vec::new();
-    while let Type::Fun(a, r) = t {
+    while let Type::Fun(a, r) | Type::MultFun(_, a, r) = t {
         bound.clear();
         out.push(if has_free_var(a, &mut bound) { None } else { Some((**a).clone()) });
         t = r;

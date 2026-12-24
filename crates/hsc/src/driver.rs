@@ -1884,6 +1884,11 @@ impl Driver {
                     names(f, out);
                     names(a, out);
                 }
+                Type::MultFun(m, f, a) => {
+                    names(m, out);
+                    names(f, out);
+                    names(a, out);
+                }
                 Type::List(e, _) => names(e, out),
                 Type::Tuple(ts, _) => ts.iter().for_each(|x| names(x, out)),
                 Type::Forall { body: b, .. } | Type::Qual(_, b) => names(b, out),
@@ -2378,6 +2383,7 @@ impl Driver {
         self.checker.newtype_deriving = exts.is_on("GeneralizedNewtypeDeriving");
         self.checker.derive_anyclass = exts.is_on("DeriveAnyClass");
         self.checker.poly_kinds = exts.is_on("PolyKinds");
+        self.checker.linear_types = exts.is_on("LinearTypes");
         self.checker.warning_options = exts.warnings.clone();
         self.checker.suppress_pat_warnings = source.is_none();
         self.checker.safe_mode = exts.safe_mode;
@@ -3012,7 +3018,7 @@ fn check_boot_declarations(m: &mut Module) -> Result<(), (Loc, &'static str)> {
     }
     for d in &mut m.decls {
         match d {
-            Decl::Fun { loc, .. } | Decl::PatBind { loc, .. } | Decl::IPBind { loc, .. } => {
+            Decl::Fun { loc, .. } | Decl::PatBind { loc, .. } | Decl::MultBind { loc, .. } | Decl::IPBind { loc, .. } => {
                 return Err((*loc, "Value bindings are not allowed in an hs-boot file. Use a type signature here."));
             }
             Decl::TypeInstance { loc, .. } => {
@@ -3032,7 +3038,7 @@ fn check_boot_declarations(m: &mut Module) -> Result<(), (Loc, &'static str)> {
             Decl::Instance(id) => {
                 for declaration in &id.decls {
                     match declaration {
-                        Decl::Fun { loc, .. } | Decl::PatBind { loc, .. } | Decl::IPBind { loc, .. } => {
+                        Decl::Fun { loc, .. } | Decl::PatBind { loc, .. } | Decl::MultBind { loc, .. } | Decl::IPBind { loc, .. } => {
                             return Err((*loc, "An instance in an hs-boot file cannot define methods. Put the binding in the implementing module."));
                         }
                         Decl::Sig { loc, .. } => {
@@ -3055,7 +3061,7 @@ fn check_boot_declarations(m: &mut Module) -> Result<(), (Loc, &'static str)> {
 /// Compare simple signatures by binder position. Inferred quantifiers and kind-only
 /// binders need extra information beyond the checker's type.
 fn comparable_boot_signature(scheme: &crate::tc::types::Scheme, allow_polymorphism: bool) -> bool {
-    use crate::tc::types::{tuple_arity, Ty, ARROW, LIST};
+    use crate::tc::types::{tuple_arity, Ty, ARROW, FUN, LIST};
     fn collect_variables(ty: &Ty, variables: &mut HashSet<u32>, allow_variables: bool) -> bool {
         let (head, args) = ty.split_apps();
         match head {
@@ -3063,7 +3069,7 @@ fn comparable_boot_signature(scheme: &crate::tc::types::Scheme, allow_polymorphi
                 // Kind dependencies in arbitrary constructor arguments can change the order
                 // of implicit quantifiers. The type checker erases those dependencies here.
                 let allow_arguments = allow_variables
-                    && (name == ARROW || name == LIST || tuple_arity(name).is_some());
+                    && (name == ARROW || name == FUN || name == LIST || tuple_arity(name).is_some());
                 args.into_iter().all(|arg| collect_variables(arg, variables, allow_arguments))
             }
             Ty::Gen(i) if allow_variables && args.is_empty() => {
@@ -3836,7 +3842,7 @@ fn function_valued_iter<'a>(
     env: &crate::tc::env::Env,
     entries: impl Iterator<Item = (&'a str, &'a crate::tc::types::Scheme)>,
 ) -> crate::fx::FxHashSet<String> {
-    use crate::tc::types::{subst_gen, Ty, ARROW};
+    use crate::tc::types::{subst_gen, Ty};
     // A synonym application, expanded (with any arguments beyond its parameters reapplied).
     fn expand(env: &crate::tc::env::Env, t: &Ty) -> Option<Ty> {
         let (head, args) = t.split_apps();
@@ -3879,11 +3885,11 @@ fn function_valued_iter<'a>(
                 if let Some(e) = expand(env, t) {
                     return is_fun(env, &e, depth - 1);
                 }
+                if t.as_fun().is_some() {
+                    return true;
+                }
                 let (head, args) = t.split_apps();
                 let Ty::Con(c) = head else { return false };
-                if c == ARROW {
-                    return args.len() == 2;
-                }
                 let Some(info) = env.tycons.get(c) else { return false };
                 let [con] = &info.cons[..] else { return false };
                 let Some(dc) = env.datacons.get(con) else { return false };
@@ -3893,11 +3899,10 @@ fn function_valued_iter<'a>(
                 // The constructor's type is `field -> T ..`: its result, matched against this
                 // application, gives each of its variables (a GADT-syntax newtype may order
                 // them otherwise, `N :: a -> N b a`); any other result is not taken apart.
-                let (h, fa) = dc.scheme.ty.split_apps();
-                if !matches!(h, Ty::Con(a) if a == ARROW) || fa.len() != 2 {
+                let Some((field_ty, res_ty)) = dc.scheme.ty.as_fun() else {
                     return false;
-                }
-                let (rh, ra) = fa[1].split_apps();
+                };
+                let (rh, ra) = res_ty.split_apps();
                 if !matches!(rh, Ty::Con(r) if r == c) || ra.len() != args.len() {
                     return false;
                 }
@@ -3910,7 +3915,7 @@ fn function_valued_iter<'a>(
                     }
                 }
                 let Some(sub) = sub.into_iter().collect::<Option<Vec<Ty>>>() else { return false };
-                is_fun(env, &subst_gen(fa[0], &sub), depth - 1)
+                is_fun(env, &subst_gen(field_ty, &sub), depth - 1)
             }
         }
     }
@@ -3988,7 +3993,7 @@ fn numeric_params_iter<'a>(
     entries: impl Iterator<Item = (&'a str, &'a crate::tc::types::Scheme)>,
 ) -> crate::native::stg::NumericParams {
     use crate::native::stg::{NUM_CHAR, NUM_DOUBLE, NUM_INT};
-    use crate::tc::types::{subst_gen, Ty, ARROW};
+    use crate::tc::types::{subst_gen, Ty};
     fn expand_syn(env: &crate::tc::env::Env, t: &Ty) -> Option<Ty> {
         let (head, args) = t.split_apps();
         let Ty::Con(c) = head else { return None };
@@ -4013,11 +4018,8 @@ fn numeric_params_iter<'a>(
         if !dc.newtype || !dc.scheme.preds.is_empty() || args.len() != info.arity {
             return None;
         }
-        let (h, fa) = dc.scheme.ty.split_apps();
-        if !matches!(h, Ty::Con(a) if a == ARROW) || fa.len() != 2 {
-            return None;
-        }
-        let (rh, ra) = fa[1].split_apps();
+        let (field_ty, res_ty) = dc.scheme.ty.as_fun()?;
+        let (rh, ra) = res_ty.split_apps();
         if !matches!(rh, Ty::Con(r) if r == c) || ra.len() != args.len() {
             return None;
         }
@@ -4030,7 +4032,7 @@ fn numeric_params_iter<'a>(
             }
         }
         let sub = sub.into_iter().collect::<Option<Vec<Ty>>>()?;
-        Some(subst_gen(fa[0], &sub))
+        Some(subst_gen(field_ty, &sub))
     }
     fn kind(env: &crate::tc::env::Env, t: &Ty, depth: usize) -> u8 {
         if depth == 0 {
@@ -4108,16 +4110,10 @@ fn numeric_params_iter<'a>(
                     None => break,
                 }
             }
-            let next = {
-                let (head, args) = cur.split_apps();
-                match (head, &args[..]) {
-                    (Ty::Con(c), [a, r]) if c == ARROW => {
-                        params.push(kind(env, a, 16));
-                        Some((*r).clone())
-                    }
-                    _ => None,
-                }
-            };
+            let next = cur.as_fun().map(|(a, r)| {
+                params.push(kind(env, a, 16));
+                r.clone()
+            });
             match next {
                 Some(r) => cur = r,
                 None => break,
