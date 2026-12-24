@@ -1,0 +1,10 @@
+warning: [-Wunused-local-binds]
+Defined but not used: ‘dead’
+Defined but not used: ‘selfRec’
+Defined but not used: ‘mutA’
+Defined but not used: ‘mutB’
+Defined but not used: ‘patDead’
+Defined but not used: ‘inner’
+Defined but not used: ‘a’
+Defined but not used: ‘b’
+Defined but not used: ‘deadWhere’

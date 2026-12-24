@@ -23,16 +23,21 @@ pub(crate) enum Warning {
     OverlappingPatterns,
     IncompleteRecordUpdates,
     SafeHaskell,
+    UnusedImports,
+    UnusedTopBinds,
+    UnusedLocalBinds,
+    UnusedMatches,
 }
 
 impl Warning {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 22] = [
         Self::Tabs, Self::MissingSignatures, Self::MissingFields, Self::UnrecognisedPragmas,
         Self::MissingDerivingStrategies, Self::MissingMethods, Self::MissingExportLists,
         Self::MissingImportLists, Self::DuplicateExports, Self::DeprecatedFlags,
         Self::UntickedPromotedConstructors, Self::DataKindsTypeConstructors, Self::IncompleteMinimal,
         Self::IncompletePatterns, Self::IncompleteUniPatterns, Self::OverlappingPatterns,
-        Self::IncompleteRecordUpdates, Self::SafeHaskell,
+        Self::IncompleteRecordUpdates, Self::SafeHaskell, Self::UnusedImports, Self::UnusedTopBinds,
+        Self::UnusedLocalBinds, Self::UnusedMatches,
     ];
 
     fn name(self) -> Option<&'static str> {
@@ -54,6 +59,10 @@ impl Warning {
             Self::IncompleteUniPatterns => "incomplete-uni-patterns",
             Self::OverlappingPatterns => "overlapping-patterns",
             Self::IncompleteRecordUpdates => "incomplete-record-updates",
+            Self::UnusedImports => "unused-imports",
+            Self::UnusedTopBinds => "unused-top-binds",
+            Self::UnusedLocalBinds => "unused-local-binds",
+            Self::UnusedMatches => "unused-matches",
         })
     }
 
@@ -74,7 +83,15 @@ impl Warning {
     }
 
     fn in_standard(self) -> bool {
-        self.in_default() || matches!(self, Self::IncompletePatterns)
+        self.in_default()
+            || matches!(
+                self,
+                Self::IncompletePatterns
+                    | Self::UnusedImports
+                    | Self::UnusedTopBinds
+                    | Self::UnusedLocalBinds
+                    | Self::UnusedMatches
+            )
     }
 
     fn in_wall(self) -> bool {
@@ -108,6 +125,7 @@ impl WarningOptions {
             "standard" | "extra" => |w| w.in_standard(),
             "all" => |w| w.in_wall(),
             "everything" => |_| true,
+            "unused-binds" => |w| matches!(w, Warning::UnusedTopBinds | Warning::UnusedLocalBinds),
             "compat" => |_| false,
             _ => return false,
         };
@@ -162,6 +180,12 @@ impl WarningOptions {
             "-w" | "-Wno-everything" => {
                 self.apply_group("everything", Some(false), None);
             }
+            "-Wunused-binds" => {
+                self.apply_group("unused-binds", Some(true), None);
+            }
+            "-Wno-unused-binds" => {
+                self.apply_group("unused-binds", Some(false), None);
+            }
             "-Wcompat" | "-Wno-compat" => {}
             "-Werror" => self.fatal.fill(true),
             "-Wwarn" | "-Wno-error" => self.fatal.fill(false),
@@ -197,6 +221,14 @@ impl WarningOptions {
     /// Returns whether the selected warning is fatal, or None when it is disabled.
     pub(crate) fn level(&self, warning: Warning) -> Option<bool> {
         self.enabled[warning as usize].then_some(self.fatal[warning as usize])
+    }
+
+    /// Fast check whether any `-Wunused-*` warning is enabled.
+    pub(crate) fn any_unused(&self) -> bool {
+        self.enabled[Warning::UnusedImports as usize]
+            || self.enabled[Warning::UnusedTopBinds as usize]
+            || self.enabled[Warning::UnusedLocalBinds as usize]
+            || self.enabled[Warning::UnusedMatches as usize]
     }
 }
 
@@ -368,5 +400,63 @@ mod tests {
 
         opts.apply("-Werror=incomplete-patterns");
         assert_eq!(opts.level(Warning::IncompletePatterns), Some(true));
+    }
+
+    #[test]
+    fn unused_warning_groups_match_ghc_9_12() {
+        let mut opts = WarningOptions::default();
+        assert!(!opts.any_unused());
+        assert_eq!(opts.level(Warning::UnusedImports), None);
+        assert_eq!(opts.level(Warning::UnusedTopBinds), None);
+        assert_eq!(opts.level(Warning::UnusedLocalBinds), None);
+        assert_eq!(opts.level(Warning::UnusedMatches), None);
+
+        opts.apply("-W");
+        assert!(opts.any_unused());
+        assert_eq!(opts.level(Warning::UnusedImports), Some(false));
+        assert_eq!(opts.level(Warning::UnusedTopBinds), Some(false));
+        assert_eq!(opts.level(Warning::UnusedLocalBinds), Some(false));
+        assert_eq!(opts.level(Warning::UnusedMatches), Some(false));
+
+        opts.apply("-w");
+        assert!(!opts.any_unused());
+
+        opts.apply("-Wextra");
+        assert_eq!(opts.level(Warning::UnusedImports), Some(false));
+        assert_eq!(opts.level(Warning::UnusedTopBinds), Some(false));
+        assert_eq!(opts.level(Warning::UnusedLocalBinds), Some(false));
+        assert_eq!(opts.level(Warning::UnusedMatches), Some(false));
+
+        opts.apply("-Wno-extra");
+        assert!(!opts.any_unused());
+
+        opts.apply("-Wunused-binds");
+        assert!(opts.any_unused());
+        assert_eq!(opts.level(Warning::UnusedImports), None);
+        assert_eq!(opts.level(Warning::UnusedTopBinds), Some(false));
+        assert_eq!(opts.level(Warning::UnusedLocalBinds), Some(false));
+        assert_eq!(opts.level(Warning::UnusedMatches), None);
+
+        opts.apply("-Werror=unused-binds");
+        assert_eq!(opts.level(Warning::UnusedTopBinds), Some(true));
+        assert_eq!(opts.level(Warning::UnusedLocalBinds), Some(true));
+
+        opts.apply("-Wno-error=unused-local-binds");
+        assert_eq!(opts.level(Warning::UnusedTopBinds), Some(true));
+        assert_eq!(opts.level(Warning::UnusedLocalBinds), Some(false));
+
+        opts.apply("-fno-warn-unused-binds");
+        assert!(!opts.any_unused());
+
+        opts.apply("-Wall");
+        assert_eq!(opts.level(Warning::UnusedImports), Some(false));
+        assert_eq!(opts.level(Warning::UnusedTopBinds), Some(true));
+        assert_eq!(opts.level(Warning::UnusedLocalBinds), Some(false));
+        assert_eq!(opts.level(Warning::UnusedMatches), Some(false));
+
+        opts.apply("-Wno-error");
+        opts.apply("-Werror=unused-imports");
+        assert_eq!(opts.level(Warning::UnusedImports), Some(true));
+        assert_eq!(opts.level(Warning::UnusedMatches), Some(false));
     }
 }

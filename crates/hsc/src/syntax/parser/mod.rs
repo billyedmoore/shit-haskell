@@ -83,6 +83,7 @@ pub struct Parser {
     semi_done: Option<(usize, usize)>,
     pub exts: Extensions,
     kind_annotations: Vec<Type>,
+    erased_types: Vec<Type>,
     captured_kind_arguments: Option<Vec<KindArgument>>,
     kind_signature_requirements: Vec<KindSignatureRequirement>,
     /// The `static` forms parsed so far (each one's number keys its pointer).
@@ -108,6 +109,7 @@ pub(super) fn parse_module_with_warnings(
         semi_done: None,
         exts,
         kind_annotations: Vec::new(),
+        erased_types: Vec::new(),
         captured_kind_arguments: None,
         kind_signature_requirements: Vec::new(),
         static_count: 0, tlc_stop: false, in_unboxed: 0,
@@ -274,7 +276,7 @@ fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax:
                         ty_toks.push(eof_after(&bs[close]));
                         let mut tp = Parser {
                             toks: ty_toks, pos: 0, ctx: Vec::new(), semi_done: None, exts: exts.clone(),
-                            kind_annotations: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
+                            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
                         };
                         let t = tp.sigtype()?;
                         if !tp.at_eof() {
@@ -299,7 +301,7 @@ fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax:
         ts.push(eof_after(&last));
         let mut ep = Parser {
             toks: ts, pos: 0, ctx: Vec::new(), semi_done: None, exts: exts.clone(),
-            kind_annotations: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
+            kind_annotations: Vec::new(), erased_types: Vec::new(), captured_kind_arguments: None, kind_signature_requirements: Vec::new(), static_count: 0, tlc_stop: false, in_unboxed: 0,
         };
         let e = ep.expr()?;
         if !ep.at_eof() {
@@ -720,7 +722,7 @@ impl Parser {
             self.bump();
             let name = self.modid()?;
             let exports = if self.at_special('(') {
-                Some(self.ie_list(Some(&mut export_locs))?)
+                Some(self.ie_list(true, Some(&mut export_locs))?)
             } else {
                 None
             };
@@ -764,6 +766,7 @@ impl Parser {
             imports,
             decls: group_binds(decls),
             kind_annotations: std::mem::take(&mut self.kind_annotations),
+            erased_types: std::mem::take(&mut self.erased_types),
             loc,
             rules: Vec::new(),
             has_rules: false,
@@ -876,8 +879,10 @@ impl Parser {
         } else {
             false
         };
+        let mut item_locs = Vec::new();
         let items = if self.at_special('(') {
-            Some(self.ie_list(None)?)
+            let locs = self.exts.warnings.any_unused().then_some(&mut item_locs);
+            Some(self.ie_list(false, locs)?)
         } else {
             None
         };
@@ -889,13 +894,14 @@ impl Parser {
             alias,
             hiding,
             items,
+            item_locs,
+            implicit: false,
             loc,
         })
     }
 
-    fn ie_list(&mut self, mut locations: Option<&mut Vec<Loc>>) -> PResult<Vec<IEItem>> {
+    fn ie_list(&mut self, exporting: bool, mut locations: Option<&mut Vec<Loc>>) -> PResult<Vec<IEItem>> {
         self.expect_special('(')?;
-        let exporting = locations.is_some();
         let mut items = Vec::new();
         loop {
             if self.at_special(')') {

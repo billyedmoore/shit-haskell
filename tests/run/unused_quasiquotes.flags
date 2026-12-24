@@ -1,0 +1,1 @@
+-package template-haskell -i_mods/quasiquote -Wunused-imports -Wunused-top-binds -Werror

@@ -1,0 +1,9 @@
+warning: [-Wunused-top-binds]
+Defined but not used: record field of Rec ‘deadField’
+Defined but not used: type constructor or class ‘UnusedTy’
+Defined but not used: data constructor ‘UnusedCon’
+Defined but not used: data constructor ‘MkMark’
+Defined but not used: ‘deadVal’
+Defined but not used: ‘deadA’
+Defined but not used: ‘deadB’
+Defined but not used: ‘wildHelper’
