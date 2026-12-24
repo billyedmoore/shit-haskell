@@ -61,6 +61,8 @@ pub struct Module {
     pub decls: Vec<Decl>,
     /// Source kind expressions retained for diagnostics, including family result kinds.
     pub kind_annotations: Vec<Type>,
+    /// Erased visible kind applications and kind annotations retained only when `-Wunused-*` is enabled.
+    pub erased_types: Vec<Type>,
     pub loc: Loc,
     /// The module's rewrite rules (`{-# RULES #-}`): optimisations only, never needed for meaning.
     pub rules: Vec<Rule>,
@@ -114,6 +116,10 @@ pub struct Import {
     pub alias: Option<String>,
     pub hiding: bool,
     pub items: Option<Vec<IEItem>>,
+    /// Source locations of explicit import items, in list order.
+    pub item_locs: Vec<Loc>,
+    /// True for compiler-injected implicit imports (implicit Prelude / mixin Prelude).
+    pub implicit: bool,
     pub loc: Loc,
 }
 

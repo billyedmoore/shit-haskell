@@ -53,6 +53,8 @@ pub struct Driver {
     /// `write_interface` can store them in `.hi` and downstream builds can replay them without
     /// re-running compile-time IO.
     pub recorded_splices: HashMap<String, Vec<(char, String)>>,
+    /// Global names referenced inside Template Haskell splices before expansion (populated only when `-Wunused-*` is active).
+    splice_refs: HashMap<String, Vec<(crate::syntax::ast::QName, bool)>>,
     /// Incremental global rename tables (fixities, NoFieldSelectors, pattern synonyms) kept in
     /// sync with `ifaces` so renaming each module avoids O(M) cloning.
     rename_index: crate::rename::RenameIndex,
@@ -495,6 +497,7 @@ impl Driver {
             keys: HashMap::new(),
             boot_deps: HashMap::new(),
             recorded_splices: HashMap::new(),
+            splice_refs: HashMap::new(),
             rename_index: crate::rename::RenameIndex::default(),
             pkg_find_cache: std::cell::RefCell::new(crate::fx::FxHashMap::default()),
             wired_dir_cache,
@@ -723,6 +726,8 @@ impl Driver {
                     alias: None,
                     hiding: false,
                     items: None,
+                    item_locs: Vec::new(),
+                    implicit: true,
                     loc: m.loc,
                 });
             }
@@ -1579,6 +1584,12 @@ impl Driver {
     ) -> Result<(), String> {
         let _t_splices = (exts.is_on("TemplateHaskell") || exts.is_on("QuasiQuotes"))
             .then(|| timing::scope("splices"));
+        if exts.warnings.any_unused() {
+            let refs = crate::th::collect_splice_refs(m);
+            if !refs.is_empty() {
+                self.splice_refs.entry(m.name.clone()).or_default().extend(refs);
+            }
+        }
         let mut recorded: Option<Vec<(char, String)>> = if replay.is_none() { Some(Vec::new()) } else { None };
         let groups_end = self.expand_decl_splices(m, exts, path, &mut recorded, replay.as_mut())?;
         self.expand_expr_splices(m, exts, path, groups_end, Some(&mut recorded), replay.as_mut())?;
@@ -2385,7 +2396,17 @@ impl Driver {
             Vec::new()
         };
         let t = std::time::Instant::now();
-        let (renamed, mut iface, rename_warnings) = crate::rename::rename_module_with_index(m, &self.ifaces, &self.rename_index, &exts, boot)
+        let extra_refs = self.splice_refs.remove(&m.name).unwrap_or_default();
+        let (renamed, mut iface, rename_warnings) = crate::rename::rename_module_with_index_full(
+            m,
+            &self.ifaces,
+            &self.rename_index,
+            &exts,
+            boot,
+            &extra_refs,
+            entry_name,
+            source.is_some(),
+        )
             .map_err(|errors| errors.0.iter().map(|e| located(e.loc, &e.msg)).collect::<Vec<_>>().join("\n\n"))?;
         timing::add("rename", t);
         let t = std::time::Instant::now();

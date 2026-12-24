@@ -118,6 +118,9 @@ impl Parser {
                 self.kind_annotations.push(kind.clone());
             }
         }
+        if self.exts.warnings.any_unused() {
+            self.erased_types.push(kind.clone());
+        }
         Ok(kind)
     }
 
@@ -338,6 +341,9 @@ impl Parser {
                 };
                 self.bump();
                 let ty = self.atype()?;
+                if self.exts.warnings.any_unused() {
+                    self.erased_types.push(ty.clone());
+                }
                 if let Some(arguments) = &mut self.captured_kind_arguments {
                     arguments.push(KindArgument { ty, site });
                 }

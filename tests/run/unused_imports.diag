@@ -1,0 +1,5 @@
+warning: [-Wunused-imports]
+The import of ‘map, sort’ from module ‘Data.List’ is redundant
+The qualified import of ‘Data.Tuple’ is redundant
+  except perhaps to import instances from ‘Data.Tuple’
+To import instances alone, use: import Data.Tuple()

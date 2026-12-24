@@ -467,7 +467,7 @@ fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice],
         PRINT_TOP_DECLS,
         Expr::Sig(Box::new(th_var("GHC.Internal.TH.Syntax", "hscPrintTopDecls", module_loc)), io_unit, module_loc),
     ));
-    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports, decls, kind_annotations: Vec::new(), loc: module_loc, rules: Vec::new(), has_rules: false, inlines: Vec::new() }
+    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports, decls, kind_annotations: Vec::new(), erased_types: Vec::new(), loc: module_loc, rules: Vec::new(), has_rules: false, inlines: Vec::new() }
 }
 
 // ----- walking the expressions and patterns of a module ----------------------------------
@@ -512,6 +512,213 @@ fn push_decl_binders(ds: &[Decl], out: &mut Vec<String>) {
             Decl::Many(inner) => push_decl_binders(inner, out),
             _ => {}
         }
+    }
+}
+
+/// Collects global names referenced inside Template Haskell splices before splice expansion
+/// removes them from the AST, so `-Wunused-imports` and `-Wunused-top-binds` treat them as used.
+pub(crate) fn collect_splice_refs(m: &mut Module) -> Vec<(QName, bool)> {
+    let mut out = Vec::new();
+    for d in &m.decls {
+        if let Decl::Splice(e, _) = d {
+            collect_expr_refs(e, &mut out);
+        }
+    }
+    let mut locals = Vec::new();
+    walk_decls(&mut m.decls, &mut locals, &mut |node, _| match node {
+        WalkNode::Expr(Expr::Splice(_, body, _)) => {
+            collect_expr_refs(body, &mut out);
+            true
+        }
+        WalkNode::Pat(Pat::Splice(body, _)) => {
+            collect_expr_refs(body, &mut out);
+            true
+        }
+        _ => false,
+    });
+    out
+}
+
+fn collect_expr_refs(e: &Expr, out: &mut Vec<(QName, bool)>) {
+    match e {
+        Expr::Var(q, _) | Expr::Con(q, _) => out.push((q.clone(), false)),
+        Expr::NameQuote(is_type, q, _) => out.push((q.clone(), *is_type)),
+        Expr::App(a, b) => {
+            collect_expr_refs(a, out);
+            collect_expr_refs(b, out);
+        }
+        Expr::TyApp(a, t, _) | Expr::Sig(a, t, _) => {
+            collect_expr_refs(a, out);
+            collect_type_refs(t, out);
+        }
+        Expr::OpChain(items, _) => {
+            for it in items {
+                match it {
+                    OpItem::Operand(x) => collect_expr_refs(x, out),
+                    OpItem::Op(q, _) => out.push((q.clone(), false)),
+                    OpItem::Neg(_) => {}
+                }
+            }
+        }
+        Expr::Lam(_, b, _) | Expr::Splice(_, b, _) => collect_expr_refs(b, out),
+        Expr::Let(ds, b, _) => {
+            for d in ds {
+                collect_decl_refs(d, out);
+            }
+            collect_expr_refs(b, out);
+        }
+        Expr::If(c, t, f, _) => {
+            collect_expr_refs(c, out);
+            collect_expr_refs(t, out);
+            collect_expr_refs(f, out);
+        }
+        Expr::MultiIf(alts, _) => {
+            for (gs, rhs) in alts {
+                for s in gs {
+                    collect_stmt_refs(s, out);
+                }
+                collect_expr_refs(rhs, out);
+            }
+        }
+        Expr::Case(s, alts, _) => {
+            collect_expr_refs(s, out);
+            for a in alts {
+                collect_rhs_refs(&a.rhs, out);
+            }
+        }
+        Expr::LamCase(alts, _) => {
+            for a in alts {
+                collect_rhs_refs(&a.rhs, out);
+            }
+        }
+        Expr::Do(stmts, _) => {
+            for s in stmts {
+                collect_stmt_refs(s, out);
+            }
+        }
+        Expr::Tuple(es, _) => {
+            for el in es.iter().flatten() {
+                collect_expr_refs(el, out);
+            }
+        }
+        Expr::List(es, _) => {
+            for el in es {
+                collect_expr_refs(el, out);
+            }
+        }
+        Expr::ArithSeq { from, then, to, .. } => {
+            collect_expr_refs(from, out);
+            if let Some(t) = then {
+                collect_expr_refs(t, out);
+            }
+            if let Some(t) = to {
+                collect_expr_refs(t, out);
+            }
+        }
+        Expr::ListComp(body, branches, _) => {
+            collect_expr_refs(body, out);
+            for b in branches {
+                for s in b {
+                    collect_stmt_refs(s, out);
+                }
+            }
+        }
+        Expr::LeftSection(x, op, _) | Expr::RightSection(op, x, _) => {
+            out.push((op.clone(), false));
+            collect_expr_refs(x, out);
+        }
+        Expr::RecCon { con, fields, .. } => {
+            out.push((con.clone(), false));
+            for (f, v) in fields {
+                out.push((f.clone(), false));
+                if let Some(x) = v {
+                    collect_expr_refs(x, out);
+                }
+            }
+        }
+        Expr::RecUpd(x, fields, _) => {
+            collect_expr_refs(x, out);
+            for (f, v) in fields {
+                out.push((f.clone(), false));
+                if let Some(val) = v {
+                    collect_expr_refs(val, out);
+                }
+            }
+        }
+        Expr::Quote(_, Some(b), _) => collect_expr_refs(b, out),
+        Expr::QuoteType(t, _) => collect_type_refs(t, out),
+        Expr::QuoteDecls(ds, _) => {
+            for d in ds {
+                collect_decl_refs(d, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_decl_refs(d: &Decl, out: &mut Vec<(QName, bool)>) {
+    match d {
+        Decl::Fun { clauses, .. } => {
+            for c in clauses {
+                collect_rhs_refs(&c.rhs, out);
+            }
+        }
+        Decl::PatBind { rhs, .. } => collect_rhs_refs(rhs, out),
+        Decl::Sig { ty, .. } => collect_type_refs(ty, out),
+        Decl::IPBind { expr, .. } | Decl::Splice(expr, _) => collect_expr_refs(expr, out),
+        Decl::Many(ds) => ds.iter().for_each(|x| collect_decl_refs(x, out)),
+        _ => {}
+    }
+}
+
+fn collect_rhs_refs(r: &Rhs, out: &mut Vec<(QName, bool)>) {
+    match &r.body {
+        Body::Plain(e) => collect_expr_refs(e, out),
+        Body::Guarded(alts) => {
+            for (gs, e) in alts {
+                for s in gs {
+                    collect_stmt_refs(s, out);
+                }
+                collect_expr_refs(e, out);
+            }
+        }
+    }
+    for w in &r.wheres {
+        collect_decl_refs(w, out);
+    }
+}
+
+fn collect_stmt_refs(s: &Stmt, out: &mut Vec<(QName, bool)>) {
+    match s {
+        Stmt::Bind { expr, .. } | Stmt::Expr { expr, .. } => collect_expr_refs(expr, out),
+        Stmt::Let { decls, .. } => decls.iter().for_each(|d| collect_decl_refs(d, out)),
+    }
+}
+
+fn collect_type_refs(t: &Type, out: &mut Vec<(QName, bool)>) {
+    match t {
+        Type::Con(q, _) => out.push((q.clone(), true)),
+        Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+            collect_type_refs(a, out);
+            collect_type_refs(b, out);
+        }
+        Type::List(a, _) => collect_type_refs(a, out),
+        Type::Tuple(ts, _) => ts.iter().for_each(|x| collect_type_refs(x, out)),
+        Type::Forall { body, .. } => collect_type_refs(body, out),
+        Type::Qual(ctx, body) => {
+            ctx.iter().for_each(|c| collect_type_refs(c, out));
+            collect_type_refs(body, out);
+        }
+        Type::OpChain(items, _) => {
+            for it in items {
+                match it {
+                    TypeOpItem::Operand(x) => collect_type_refs(x, out),
+                    TypeOpItem::Op(q, _) => out.push((q.clone(), true)),
+                }
+            }
+        }
+        Type::Splice(e, _) => collect_expr_refs(e, out),
+        _ => {}
     }
 }
 
@@ -2868,7 +3075,7 @@ pub fn reify_values_module(values: &[(String, &crate::tc::types::Scheme)], modul
         loc,
     };
     let decls = vec![fun(REIFY_VALUES, body), fun(REIFY_VALUES_IO, Expr::Sig(Box::new(set), io_unit, loc))];
-    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports: Vec::new(), decls, kind_annotations: Vec::new(), loc, rules: Vec::new(), has_rules: false, inlines: Vec::new() }
+    Module { name: name.to_string(), exports: None, export_locs: Vec::new(), imports: Vec::new(), decls, kind_annotations: Vec::new(), erased_types: Vec::new(), loc, rules: Vec::new(), has_rules: false, inlines: Vec::new() }
 }
 
 /// The binding of `reify_values_module`.

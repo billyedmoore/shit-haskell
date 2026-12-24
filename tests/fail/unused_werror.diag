@@ -1,0 +1,2 @@
+error: [-Wunused-imports]
+The import of ‘Data.List’ is redundant

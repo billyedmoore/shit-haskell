@@ -1,0 +1,6 @@
+warning: [-Wunused-imports]
+The import of ‘Data.List’ is redundant
+warning: [-Wunused-top-binds]
+Defined but not used: ‘deadTop’
+warning: [-Wunused-local-binds]
+Defined but not used: ‘deadLocal’

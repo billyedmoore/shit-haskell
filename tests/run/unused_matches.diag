@@ -1,0 +1,8 @@
+warning: [-Wunused-matches]
+Defined but not used: ‘unusedArg’
+Defined but not used: ‘lamUnused’
+Defined but not used: ‘caseUnused’
+Defined but not used: ‘viewUnused’
+Defined but not used: ‘x’
+Defined but not used: ‘compUnused’
+Defined but not used: ‘doUnused’
