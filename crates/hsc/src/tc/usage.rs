@@ -632,10 +632,11 @@ impl Checker {
 
             if let Some(pat_tree) = &g.pat_tree {
                 // Strict pattern binding (`let !pat = rhs` or `let %m !pat = rhs`).
-                let is_self_rec = g
+                let used_self = g
                     .binders
                     .iter()
                     .fold(false, |acc, b| g.rhs_usage.map.remove(b).is_some() || acc);
+                let is_self_rec = g.syntactically_rec || used_self;
                 let pat_u = pat_tree.consume(body_usage, &self.metas);
                 if let Some(m) = &g.mult {
                     let total_u = if is_self_rec { Some(Usage::Many) } else { pat_u };
@@ -659,8 +660,9 @@ impl Checker {
                 let v = &g.binders[0];
                 let u_body = body_usage.take_var(v);
                 let u_self = g.rhs_usage.map.remove(v);
+                let is_self_rec = g.syntactically_rec || u_self.is_some();
                 if let Some(m) = &g.mult {
-                    let total_u = if u_self.is_some() {
+                    let total_u = if is_self_rec {
                         // Any self-recursive binding demands `Many` in GHC 9.12.2.
                         Some(Usage::Many)
                     } else {
@@ -668,7 +670,7 @@ impl Checker {
                     };
                     self.check_sub_usage(total_u, m, g.loc, Some(v))?;
                     g.rhs_usage.scale_by_ty(&self.metas, m);
-                } else if u_self.is_some() {
+                } else if is_self_rec {
                     // Self-recursive bindings can force their RHS arbitrarily many times, so
                     // any captured free linear variable is used at multiplicity `Many`.
                     g.rhs_usage.scale_by(&Usage::Many);
@@ -680,60 +682,26 @@ impl Checker {
                 continue;
             }
 
-            // Mutually recursive multi-binder SCC: preserve internal SCC usages before removing
-            // internal binders so explicit `%m` annotations on any binder in the SCC are enforced.
-            let mut scc_uses: HashMap<String, Usage> = HashMap::new();
-            for b in &g.binders {
-                if let Some(u) = g.rhs_usage.map.remove(b) {
-                    scc_uses.insert(b.clone(), u);
-                }
-            }
-            let mut combined = Usage::Zero;
-            let mut body_uses: HashMap<String, Option<Usage>> = HashMap::new();
-            for b in &g.binders {
-                let u_body = body_usage.take_var(b);
-                if let Some(u) = &u_body {
-                    combined = Usage::add(combined, u.clone());
-                }
-                body_uses.insert(b.clone(), u_body);
-            }
-            let is_recursive = !scc_uses.is_empty();
-            for (b, m, loc) in &g.binder_mults {
-                let u_body = body_uses.get(b).cloned().flatten();
-                let total_u = if scc_uses.contains_key(b) {
-                    // Any binder participating in a recursive cycle demands `Many` in GHC 9.12.2.
-                    Some(Usage::Many)
-                } else {
-                    u_body
-                };
-                self.check_sub_usage(total_u, m, *loc, Some(b))?;
-            }
-            if is_recursive {
-                // Any mutually recursive SCC can force its RHSes arbitrarily many times, so
-                // captured free linear variables are used at multiplicity `Many`.
-                if g.binder_mults.is_empty() {
-                    if let Some(m) = &g.mult {
-                        self.check_sub_usage(
-                            Some(Usage::Many),
-                            m,
-                            g.loc,
-                            g.binders.first().map(String::as_str),
-                        )?;
-                    }
-                }
-                g.rhs_usage.scale_by(&Usage::Many);
-            } else if !g.binder_mults.is_empty() {
-                if g.binder_mults.iter().any(|(_, m, _)| self.is_mult_many_pruned(m)) {
-                    g.rhs_usage.scale_by(&Usage::Many);
-                } else if let Some((_, m, _)) = g.binder_mults.first() {
-                    g.rhs_usage.scale_by_ty(&self.metas, m);
+            // Multi-binder SCC: every multi-binder group reaching this branch is a mutually
+            // recursive SCC (non-recursive multi-binder patterns are handled above by `lazy_pat`
+            // or `pat_tree`). Unconditionally apply GHC 9.12.2's `Rec` rule even when internal
+            // references occurred inside dead inner `let`s and vanished from `rhs_usage`:
+            // every binder demands `Many`, and all captured free variables are scaled by `Many`.
+            body_usage.remove_vars(&g.binders);
+            g.rhs_usage.remove_vars(&g.binders);
+            if !g.binder_mults.is_empty() {
+                for (b, m, loc) in &g.binder_mults {
+                    self.check_sub_usage(Some(Usage::Many), m, *loc, Some(b))?;
                 }
             } else if let Some(m) = &g.mult {
-                self.check_sub_usage(Some(combined), m, g.loc, g.binders.first().map(String::as_str))?;
-                g.rhs_usage.scale_by_ty(&self.metas, m);
-            } else {
-                g.rhs_usage.scale_by(&combined);
+                self.check_sub_usage(
+                    Some(Usage::Many),
+                    m,
+                    g.loc,
+                    g.binders.first().map(String::as_str),
+                )?;
             }
+            g.rhs_usage.scale_by(&Usage::Many);
             body_usage.add_assign(g.rhs_usage);
         }
         Ok(())
@@ -810,17 +778,25 @@ fn find_sink_scc(used_by: &[Vec<usize>]) -> Vec<usize> {
     unreachable!("non-empty graph always has a sink SCC")
 }
 
+/// Returns whether `consumer` depends on any binder defined by `producer`, either via live
+/// `rhs_usage` or via a syntactic reference (e.g. inside a dead inner `let`).
+fn group_references(consumer: &LocalGroupUsage, producer: &LocalGroupUsage) -> bool {
+    producer.binders.iter().any(|b| {
+        consumer.rhs_usage.map.contains_key(b)
+            || consumer.syntactic_refs.iter().any(|r| r == b)
+    })
+}
+
 /// Removes and returns the next local binding group to resolve:
-/// - Prefer any sink group (one whose binders are not mentioned in any other pending group's RHS).
+/// - Prefer any sink group (one whose binders are not referenced by any other pending group).
 /// - Otherwise, `pending` has a cycle (e.g. mutual recursion involving a signed local binding);
 ///   extract a sink SCC in the `used_by` graph (no group outside the SCC references any binder in
 ///   the SCC) and merge its members into a single cyclic `LocalGroupUsage`.
 fn take_next_local_group(pending: &mut Vec<LocalGroupUsage>) -> LocalGroupUsage {
     if let Some(idx) = pending.iter().rposition(|g| {
-        !pending.iter().any(|other| {
-            !std::ptr::eq(g, other)
-                && g.binders.iter().any(|b| other.rhs_usage.map.contains_key(b))
-        })
+        !pending
+            .iter()
+            .any(|other| !std::ptr::eq(g, other) && group_references(other, g))
     }) {
         return pending.remove(idx);
     }
@@ -829,12 +805,7 @@ fn take_next_local_group(pending: &mut Vec<LocalGroupUsage>) -> LocalGroupUsage 
     let mut used_by: Vec<Vec<usize>> = vec![Vec::new(); n];
     for j in 0..n {
         for i in 0..n {
-            if i != j
-                && pending[j]
-                    .binders
-                    .iter()
-                    .any(|b| pending[i].rhs_usage.map.contains_key(b))
-            {
+            if i != j && group_references(&pending[i], &pending[j]) {
                 used_by[j].push(i);
             }
         }
@@ -856,6 +827,8 @@ fn take_next_local_group(pending: &mut Vec<LocalGroupUsage>) -> LocalGroupUsage 
         binder_mults: Vec::new(),
         pat_tree: None,
         lazy_pat: false,
+        syntactically_rec: true,
+        syntactic_refs: Vec::new(),
         rhs_usage: UsageEnv::empty(),
         loc: first.loc,
     };
@@ -890,6 +863,10 @@ pub struct LocalGroupUsage {
     pub pat_tree: Option<PatUsageTree>,
     /// True for lazy non-variable pattern bindings (`let (x, y) = rhs`), which always scale by `Many`.
     pub lazy_pat: bool,
+    /// True when the group is syntactically recursive (even if the self-reference is inside a dead `let`).
+    pub syntactically_rec: bool,
+    /// Sibling local binder keys referenced syntactically by this group's RHS/patterns.
+    pub syntactic_refs: Vec<String>,
     /// Free-variable usage accumulated while checking the group's RHS(es).
     pub rhs_usage: UsageEnv,
     pub loc: Loc,
@@ -1027,6 +1004,8 @@ mod tests {
                 binder_mults: Vec::new(),
                 pat_tree: None,
                 lazy_pat: false,
+                syntactically_rec: true,
+                syntactic_refs: Vec::new(),
                 rhs_usage: rhs,
                 loc,
             }];
@@ -1049,6 +1028,8 @@ mod tests {
                 binder_mults: Vec::new(),
                 pat_tree: None,
                 lazy_pat: false,
+                syntactically_rec: true,
+                syntactic_refs: Vec::new(),
                 rhs_usage: rhs,
                 loc,
             }];
@@ -1072,6 +1053,8 @@ mod tests {
                     binder_mults: vec![("y%1".into(), one.clone(), loc)],
                     pat_tree: None,
                     lazy_pat: false,
+                    syntactically_rec: false,
+                    syntactic_refs: Vec::new(),
                     rhs_usage: rhs_y,
                     loc,
                 },
@@ -1081,6 +1064,8 @@ mod tests {
                     binder_mults: Vec::new(),
                     pat_tree: None,
                     lazy_pat: false,
+                    syntactically_rec: false,
+                    syntactic_refs: Vec::new(),
                     rhs_usage: rhs_g,
                     loc,
                 },
@@ -1108,6 +1093,8 @@ mod tests {
                     binder_mults: Vec::new(),
                     pat_tree: None,
                     lazy_pat: false,
+                    syntactically_rec: false,
+                    syntactic_refs: Vec::new(),
                     rhs_usage: rhs_h,
                     loc,
                 },
@@ -1117,6 +1104,8 @@ mod tests {
                     binder_mults: Vec::new(),
                     pat_tree: None,
                     lazy_pat: false,
+                    syntactically_rec: false,
+                    syntactic_refs: Vec::new(),
                     rhs_usage: rhs_y,
                     loc,
                 },
@@ -1126,6 +1115,8 @@ mod tests {
                     binder_mults: Vec::new(),
                     pat_tree: None,
                     lazy_pat: false,
+                    syntactically_rec: false,
+                    syntactic_refs: Vec::new(),
                     rhs_usage: rhs_g,
                     loc,
                 },
@@ -1150,6 +1141,8 @@ mod tests {
                     binder_mults: Vec::new(),
                     pat_tree: None,
                     lazy_pat: true,
+                    syntactically_rec: false,
+                    syntactic_refs: Vec::new(),
                     rhs_usage: rhs_pat,
                     loc,
                 },
@@ -1159,11 +1152,183 @@ mod tests {
                     binder_mults: vec![("g%3".into(), one.clone(), loc)],
                     pat_tree: None,
                     lazy_pat: false,
+                    syntactically_rec: false,
+                    syntactic_refs: Vec::new(),
                     rhs_usage: rhs_g,
                     loc,
                 },
             ];
             assert!(tc.resolve_local_usages(pending, &mut body).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_local_usages_dead_let_scc_soundness() {
+        let loc = Loc::default();
+        let one = Ty::con(MULT_ONE);
+
+        // Repro 1 (`dropLinNoAnn`): mutual refs live inside dead inner `let`s, so `rhs_usage`
+        // contains only `x%1` (no `a%2`/`b%3`). Multi-binder SCC must still scale `x%1` by `Many`.
+        {
+            let mut tc = Checker::new();
+            let mut rhs = UsageEnv::empty();
+            rhs.add_one("x%1");
+            let mut body = UsageEnv::empty();
+            body.add_one("b%3");
+            let pending = vec![LocalGroupUsage {
+                binders: vec!["a%2".into(), "b%3".into()],
+                mult: None,
+                binder_mults: Vec::new(),
+                pat_tree: None,
+                lazy_pat: false,
+                syntactically_rec: true,
+                syntactic_refs: Vec::new(),
+                rhs_usage: rhs,
+                loc,
+            }];
+            tc.resolve_local_usages(pending, &mut body).unwrap();
+            assert_eq!(body.map.get("x%1"), Some(&Usage::Many));
+            assert!(!body.map.contains_key("a%2"));
+            assert!(!body.map.contains_key("b%3"));
+        }
+
+        // Repro 2 (`dupWithAnn`): `a = let d1 = b in [x]; %1 b = let d2 = a in 1 in (a, a, b)`.
+        // Must reject `%1 b` in a multi-binder SCC even though `rhs_usage` has no `a`/`b` entries.
+        {
+            let mut tc = Checker::new();
+            let mut rhs = UsageEnv::empty();
+            rhs.add_one("x%1");
+            let mut body = UsageEnv::empty();
+            body.add_one("a%2");
+            body.add_one("a%2");
+            body.add_one("b%3");
+            let pending = vec![LocalGroupUsage {
+                binders: vec!["a%2".into(), "b%3".into()],
+                mult: Some(one.clone()),
+                binder_mults: vec![("b%3".into(), one.clone(), loc)],
+                pat_tree: None,
+                lazy_pat: false,
+                syntactically_rec: true,
+                syntactic_refs: Vec::new(),
+                rhs_usage: rhs,
+                loc,
+            }];
+            assert!(tc.resolve_local_usages(pending, &mut body).is_err());
+        }
+
+        // Repro 3 (`f`): `let %1 y = z; z = let d = y in 1 in y`.
+        // Reverse edge `z -> y` is dead (absent from `rhs_usage`), leaving only `z` in `rhs_usage`.
+        // Must still reject `%1 y` because `{y, z}` is a multi-binder SCC.
+        {
+            let mut tc = Checker::new();
+            let mut rhs = UsageEnv::empty();
+            rhs.add_one("z%2");
+            let mut body = UsageEnv::empty();
+            body.add_one("y%1");
+            let pending = vec![LocalGroupUsage {
+                binders: vec!["y%1".into(), "z%2".into()],
+                mult: Some(one.clone()),
+                binder_mults: vec![("y%1".into(), one.clone(), loc)],
+                pat_tree: None,
+                lazy_pat: false,
+                syntactically_rec: true,
+                syntactic_refs: Vec::new(),
+                rhs_usage: rhs,
+                loc,
+            }];
+            assert!(tc.resolve_local_usages(pending, &mut body).is_err());
+        }
+
+        // 1-binder dead self-reference: `let %1 y = let d = y in 1 in y` rejected via `syntactically_rec`.
+        {
+            let mut tc = Checker::new();
+            let rhs = UsageEnv::empty();
+            let mut body = UsageEnv::empty();
+            body.add_one("y%1");
+            let pending = vec![LocalGroupUsage {
+                binders: vec!["y%1".into()],
+                mult: Some(one.clone()),
+                binder_mults: vec![("y%1".into(), one.clone(), loc)],
+                pat_tree: None,
+                lazy_pat: false,
+                syntactically_rec: true,
+                syntactic_refs: Vec::new(),
+                rhs_usage: rhs,
+                loc,
+            }];
+            assert!(tc.resolve_local_usages(pending, &mut body).is_err());
+        }
+
+        // Signed + unsigned dead-let cycle merged via `syntactic_refs` scales `x%1` to `Many`.
+        {
+            let mut tc = Checker::new();
+            let mut rhs_a = UsageEnv::empty();
+            rhs_a.add_one("x%1");
+            let rhs_b = UsageEnv::empty();
+            let mut body = UsageEnv::empty();
+            body.add_one("b%3");
+            let pending = vec![
+                LocalGroupUsage {
+                    binders: vec!["a%2".into()],
+                    mult: None,
+                    binder_mults: Vec::new(),
+                    pat_tree: None,
+                    lazy_pat: false,
+                    syntactically_rec: false,
+                    syntactic_refs: vec!["b%3".into()],
+                    rhs_usage: rhs_a,
+                    loc,
+                },
+                LocalGroupUsage {
+                    binders: vec!["b%3".into()],
+                    mult: None,
+                    binder_mults: Vec::new(),
+                    pat_tree: None,
+                    lazy_pat: false,
+                    syntactically_rec: false,
+                    syntactic_refs: vec!["a%2".into()],
+                    rhs_usage: rhs_b,
+                    loc,
+                },
+            ];
+            tc.resolve_local_usages(pending, &mut body).unwrap();
+            assert_eq!(body.map.get("x%1"), Some(&Usage::Many));
+        }
+
+        // Non-recursive strict multi-binder pattern binding `let !(a, b) = (x, y) in (b, a)`
+        // continues to use `pat_tree` and preserve linear (`One`) usages of `x` and `y`.
+        {
+            let mut tc = Checker::new();
+            let mut rhs = UsageEnv::empty();
+            rhs.add_one("x%1");
+            rhs.add_one("y%2");
+            let mut body = UsageEnv::empty();
+            body.add_one("a%3");
+            body.add_one("b%4");
+            let pat_tree = PatUsageTree::Bang {
+                inner: Box::new(PatUsageTree::Con {
+                    fields: vec![
+                        (one.clone(), PatUsageTree::Var { name: "a%3".into(), loc }),
+                        (one.clone(), PatUsageTree::Var { name: "b%4".into(), loc }),
+                    ],
+                    loc,
+                }),
+                loc,
+            };
+            let pending = vec![LocalGroupUsage {
+                binders: vec!["a%3".into(), "b%4".into()],
+                mult: None,
+                binder_mults: Vec::new(),
+                pat_tree: Some(pat_tree),
+                lazy_pat: false,
+                syntactically_rec: false,
+                syntactic_refs: Vec::new(),
+                rhs_usage: rhs,
+                loc,
+            }];
+            tc.resolve_local_usages(pending, &mut body).unwrap();
+            assert_eq!(body.map.get("x%1"), Some(&Usage::one()));
+            assert_eq!(body.map.get("y%2"), Some(&Usage::one()));
         }
     }
 }

@@ -196,6 +196,15 @@ impl Checker {
             }
         }
 
+        let all_binders: HashSet<&str> = if track_local {
+            items
+                .iter()
+                .flat_map(|it| it.keys.iter().map(String::as_str))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
         // Dependency graph among the unsigned items.
         let unsigned: Vec<usize> = (0..items.len()).filter(|&i| !items[i].signed).collect();
         let mut owner: HashMap<String, usize> = HashMap::new();
@@ -205,6 +214,11 @@ impl Checker {
             }
         }
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); unsigned.len()];
+        let mut unsigned_refs: Vec<Vec<String>> = if track_local {
+            vec![Vec::new(); unsigned.len()]
+        } else {
+            Vec::new()
+        };
         for (pos, &i) in unsigned.iter().enumerate() {
             let mut refs = HashSet::new();
             match &items[i].kind {
@@ -220,12 +234,16 @@ impl Checker {
                         edges[pos].push(target);
                     }
                 }
+                if track_local && all_binders.contains(r.as_str()) {
+                    unsigned_refs[pos].push(r);
+                }
             }
         }
 
         let mut out = Vec::new();
         let mut local_usages = Vec::new();
         for scc in tarjan(unsigned.len(), &edges) {
+            let syntactically_rec = scc.len() > 1 || edges[scc[0]].contains(&scc[0]);
             let group: Vec<&Item> = scc.iter().map(|&p| &items[unsigned[p]]).collect();
             // Compiler-generated Template Haskell metadata tables (`hsc'reifyTable`, `hsc'setup`)
             // can contain tens of thousands of plain String/list literals; disabling overloaded
@@ -250,7 +268,15 @@ impl Checker {
             match res {
                 Ok((binds, lu)) => {
                     out.extend(binds);
-                    if let Some(lu) = lu {
+                    if let Some(mut lu) = lu {
+                        lu.syntactically_rec = syntactically_rec;
+                        for &p in &scc {
+                            for r in &unsigned_refs[p] {
+                                if !lu.syntactic_refs.contains(r) {
+                                    lu.syntactic_refs.push(r.clone());
+                                }
+                            }
+                        }
                         local_usages.push(lu);
                     }
                 }
@@ -289,6 +315,13 @@ impl Checker {
                     Ok((binds, rhs_usage)) => {
                         out.extend(binds);
                         if track_local {
+                            let mut refs = HashSet::new();
+                            clauses.iter().for_each(|c| collect_clause(c, &mut refs));
+                            let syntactically_rec = it.keys.iter().any(|k| refs.contains(k));
+                            let syntactic_refs: Vec<String> = refs
+                                .into_iter()
+                                .filter(|r| all_binders.contains(r.as_str()))
+                                .collect();
                             let binder_mults = it
                                 .mult
                                 .as_ref()
@@ -300,6 +333,8 @@ impl Checker {
                                 binder_mults,
                                 pat_tree: None,
                                 lazy_pat: false,
+                                syntactically_rec,
+                                syntactic_refs,
                                 rhs_usage,
                                 loc: it.loc,
                             });
@@ -442,6 +477,8 @@ impl Checker {
                 binder_mults,
                 pat_tree: single_pat_tree,
                 lazy_pat: single_lazy_pat,
+                syntactically_rec: items.len() > 1,
+                syntactic_refs: Vec::new(),
                 rhs_usage,
                 loc: items.first().map_or(self.loc, |it| it.loc),
             })
