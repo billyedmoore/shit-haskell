@@ -1360,7 +1360,6 @@ fn smp_collect(rt: &SmpRuntime, leader_cap: usize, need: usize, force_major: boo
     let cur = cap0.heap.surv_cur;
     let mut still_young = std::mem::take(&mut cap0.still_young_buf);
     still_young.clear();
-    let words = cap0.heap.nursery_words;
 
     if !major {
         // Merge per-cap remembered sets.
@@ -1392,10 +1391,8 @@ fn smp_collect(rt: &SmpRuntime, leader_cap: usize, need: usize, force_major: boo
             cap0.heap.nursery_soft_start = false;
             let usual = NURSERY_WORDS.max(floor);
             cap0.heap.nursery_words = usual.min(cap0.heap.nursery_max);
-        } else if 4 * surv > words && 2 * words <= cap0.heap.nursery_max {
-            cap0.heap.nursery_words = 2 * words;
-        } else if 32 * surv < words && words / 2 >= floor {
-            cap0.heap.nursery_words = words / 2;
+        } else {
+            cap0.heap.adjust_nursery(surv, floor);
         }
     } else {
         let caf = cafs.then(|| super::gc::CafRun {

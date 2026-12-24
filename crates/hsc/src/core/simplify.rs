@@ -88,7 +88,7 @@ const STRICT_PRIMS: &[&str] = &[
 
 /// Primitives that are pure (no IO side effects, do not observe/mutate mutable state) and
 /// unconditionally force all of their arguments left-to-right before returning or failing.
-fn is_strict_prim(p: &str) -> bool {
+pub(super) fn is_strict_prim(p: &str) -> bool {
     STRICT_PRIMS.contains(&p)
         || matches!(
             p,
@@ -908,6 +908,12 @@ fn simplify_after_pass1(
         pass_cached(binds, 0, rules, strict_cons, &changed, rec_graph);
         step(&format!("post_spec_pass{r}({})", changed.len()), binds, t0);
     }
+    let floated_paps = float_closed_paps_from(binds, rules, own_start);
+    if !floated_paps.is_empty() {
+        rec_graph.invalidate();
+        pass_cached(binds, 0, rules, strict_cons, &floated_paps, rec_graph);
+        step(&format!("float_closed_paps({})", floated_paps.len()), binds, t0);
+    }
     // A second specialization pass catches higher-order/dictionary calls exposed by phase-0
     // inlining (e.g. `fromListWith` -> `insertWithKey`), wrappers newly eta-expanded above, and
     // rule-headed combinators (`elem`, `any`, `all`, `map`, `filter`, `lookup`, ...) whose rewrite
@@ -1041,7 +1047,7 @@ fn simplify_after_pass1(
         rec_graph.mark_dirty(to_clean.iter());
         step("caller_whnf_clean", binds, t0);
     }
-    let lu_changed = super::opt::specialize_loop_unpacks(&mut binds[own_start..]);
+    let lu_changed = super::opt::specialize_loop_unpacks(binds, own_start);
     if !lu_changed.is_empty() {
         let no_rules = Rules {
             by_head: HashMap::default(),
@@ -1173,7 +1179,7 @@ fn finish_coreprep_and_strip(
         if had_magic || !kca_changed.is_empty() {
             let lu_filter = (!had_magic).then_some(&kca_changed);
             let post_lu_changed =
-                super::opt::specialize_loop_unpacks_filtered(&mut binds[own_start..], lu_filter);
+                super::opt::specialize_loop_unpacks_filtered(binds, own_start, lu_filter);
             if !post_lu_changed.is_empty() {
                 rec_graph.mark_dirty(post_lu_changed.iter());
                 pass_cached(binds, 0, &no_rules, strict_cons, &post_lu_changed, rec_graph);
@@ -3399,6 +3405,279 @@ fn float_closed_constants_from(binds: &mut Vec<TopBind>, start: usize) -> usize 
     let made = out.len();
     binds.extend(out);
     made
+}
+
+/// Floats closed, cheap partial applications (`showString "null"`, `showChar ','`, etc.) out of
+/// lambdas into deduplicated, eta-expanded top-level functions (`\r -> showString "null" r`).
+/// Eliminates repeated PAP allocations at runtime and exposes closed static function arguments
+/// (`Main.sepBy (showChar ',')`) to static-argument specialization and `Lit::Str` unrolling.
+fn float_closed_paps_from(binds: &mut Vec<TopBind>, rules: &Rules, start: usize) -> HashSet<String> {
+    const MAX_CLOSED_PAPS: usize = 64;
+    const MAX_PAP_NODES: usize = 16;
+    const MAX_MISSING_ARGS: usize = 4;
+
+    if start >= binds.len() {
+        return HashSet::default();
+    }
+
+    fn last(name: &str) -> &str {
+        name.rsplit('.').next().unwrap_or(name)
+    }
+
+    fn denied_pap_head(name: &str) -> bool {
+        let n = last(name);
+        let n = n.split('%').next().unwrap_or(n);
+        matches!(
+            n,
+            "error"
+                | "errorWithoutStackTrace"
+                | "undefined"
+                | "throw"
+                | "oneShot"
+                | "inline"
+                | "noinline"
+                | "lazy"
+                | "pushCallStack"
+                | "unsafePerformIO"
+                | "unsafeDupablePerformIO"
+                | "unsafeInterleaveIO"
+                | "unsafeDupableInterleaveIO"
+        ) || is_cold_error_fn(name)
+            || diverging_error_arity(name).is_some()
+    }
+
+    fn collect_refs(e: &Core, under_lam: bool, out: &mut HashSet<String>, saw_app: &mut bool) {
+        match e {
+            Core::Var(v) => {
+                if under_lam {
+                    out.insert(v.clone());
+                }
+            }
+            Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                if under_lam {
+                    *saw_app = true;
+                }
+                collect_refs(f, under_lam, out, saw_app);
+                collect_refs(a, under_lam, out, saw_app);
+            }
+            Core::Lam(_, b) => collect_refs(b, true, out, saw_app),
+            Core::Let(bs, body) => {
+                for (_, r) in bs {
+                    collect_refs(r, under_lam, out, saw_app);
+                }
+                collect_refs(body, under_lam, out, saw_app);
+            }
+            Core::Case(s, _, alts) => {
+                collect_refs(s, under_lam, out, saw_app);
+                for a in alts {
+                    let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
+                    collect_refs(b, under_lam, out, saw_app);
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    collect_refs(a, under_lam, out, saw_app);
+                }
+            }
+        }
+    }
+
+    let mut referenced: HashSet<String> = HashSet::default();
+    let mut saw_app = false;
+    for b in &binds[start..] {
+        if !is_rule_binding(&b.name) {
+            collect_refs(&b.body, false, &mut referenced, &mut saw_app);
+        }
+    }
+    if !saw_app || referenced.is_empty() {
+        return HashSet::default();
+    }
+
+    // Collect (arity, inlinable) only for top-level globals actually referenced under lambdas.
+    let mut info: HashMap<String, (usize, bool)> = HashMap::default();
+    for b in binds.iter() {
+        if referenced.contains(&b.name) {
+            let arity = lambdas(&b.body).0;
+            let inlinable = arity > 0
+                && (rules.inlines.get(&b.name).is_some_and(|(on, _, _)| *on)
+                    || size(&b.body, 33) <= 32);
+            info.insert(b.name.clone(), (arity, inlinable));
+        }
+    }
+
+    fn arg_ok(
+        a: &Core,
+        allow_short_str: bool,
+        info: &HashMap<String, (usize, bool)>,
+        scope: &[String],
+    ) -> bool {
+        match a {
+            Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_)) => true,
+            Core::Lit(Lit::Str(s)) => {
+                allow_short_str && s.len() <= FOLDR_LITERAL_MAX * 4 && s.chars().count() <= FOLDR_LITERAL_MAX
+            }
+            Core::Var(v) => {
+                !scope.iter().any(|s| s == v)
+                    && info.contains_key(v.as_str())
+                    && !denied_pap_head(v)
+            }
+            Core::Con(_, fs) => fs.iter().all(|f| arg_ok(f, false, info, scope)),
+            _ => false,
+        }
+    }
+
+    fn pap_missing_args(
+        e: &Core,
+        info: &HashMap<String, (usize, bool)>,
+        scope: &[String],
+    ) -> Option<usize> {
+        let mut args: Vec<&Core> = Vec::new();
+        let mut h = e;
+        while let Core::App(f, a) = h {
+            args.push(a);
+            h = f;
+        }
+        if args.is_empty() {
+            return None;
+        }
+        let Core::Var(g) = h else { return None };
+        if scope.iter().any(|s| s == g) || denied_pap_head(g) {
+            return None;
+        }
+        let &(arity, inlinable) = info.get(g.as_str())?;
+        if arity <= args.len() {
+            return None;
+        }
+        let missing = arity - args.len();
+        if missing > MAX_MISSING_ARGS || size(e, MAX_PAP_NODES + 1) > MAX_PAP_NODES {
+            return None;
+        }
+        if !args.iter().all(|a| arg_ok(a, inlinable, info, scope)) {
+            return None;
+        }
+        Some(missing)
+    }
+
+    struct Ctx<'a> {
+        info: &'a HashMap<String, (usize, bool)>,
+        dedup: HashMap<String, String>,
+        out: Vec<TopBind>,
+        created: HashSet<String>,
+        fresh: u64,
+    }
+
+    fn go(
+        e: &mut Core,
+        ctx: &mut Ctx<'_>,
+        scope: &mut Vec<String>,
+        under_lam: bool,
+        in_app_head: bool,
+        owner: &str,
+        n: &mut usize,
+    ) {
+        if under_lam && !in_app_head && matches!(e, Core::App(..)) {
+            if let Some(missing) = pap_missing_args(e, ctx.info, scope) {
+                let key = format!("{e:?}");
+                if let Some(existing) = ctx.dedup.get(&key) {
+                    *e = Core::Var(existing.clone());
+                    return;
+                }
+                if ctx.out.len() < MAX_CLOSED_PAPS {
+                    *n += 1;
+                    let pap_name = format!("{owner}%pap{n}");
+                    let mut body = std::mem::replace(e, Core::Var(pap_name.clone()));
+                    let mut ps = Vec::with_capacity(missing);
+                    for _ in 0..missing {
+                        ctx.fresh += 1;
+                        let p = format!("pap~{}", ctx.fresh);
+                        body = Core::App(Box::new(body), Box::new(Core::Var(p.clone())));
+                        ps.push(p);
+                    }
+                    for p in ps.into_iter().rev() {
+                        body = Core::Lam(p, Box::new(body));
+                    }
+                    ctx.dedup.insert(key, pap_name.clone());
+                    ctx.created.insert(pap_name.clone());
+                    ctx.out.push(TopBind { name: pap_name, body });
+                    return;
+                }
+            }
+        }
+        match e {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                // Skip arguments of cold error calls (`error cs msg`, `throw e`, etc.).
+                let mut h: &Core = f;
+                while let Core::App(g, _) = h {
+                    h = g;
+                }
+                if let Core::Var(v) = h {
+                    if !scope.iter().any(|s| s == v) && denied_pap_head(v) {
+                        return;
+                    }
+                }
+                go(f, ctx, scope, under_lam, true, owner, n);
+                go(a, ctx, scope, under_lam, false, owner, n);
+            }
+            Core::Lam(x, b) => {
+                scope.push(x.clone());
+                go(b, ctx, scope, true, false, owner, n);
+                scope.pop();
+            }
+            Core::Let(bs, body) => {
+                let depth = scope.len();
+                scope.extend(bs.iter().map(|(x, _)| x.clone()));
+                for (_, r) in bs.iter_mut() {
+                    go(r, ctx, scope, under_lam, false, owner, n);
+                }
+                go(body, ctx, scope, under_lam, false, owner, n);
+                scope.truncate(depth);
+            }
+            Core::Case(s, cb, alts) => {
+                go(s, ctx, scope, under_lam, false, owner, n);
+                scope.push(cb.clone());
+                for a in alts {
+                    match a {
+                        Alt::Con(_, xs, b) => {
+                            let depth = scope.len();
+                            scope.extend(xs.iter().cloned());
+                            go(b, ctx, scope, under_lam, false, owner, n);
+                            scope.truncate(depth);
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => {
+                            go(b, ctx, scope, under_lam, false, owner, n);
+                        }
+                    }
+                }
+                scope.pop();
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    go(a, ctx, scope, under_lam, false, owner, n);
+                }
+            }
+        }
+    }
+
+    let mut ctx = Ctx {
+        info: &info,
+        dedup: HashMap::default(),
+        out: Vec::new(),
+        created: HashSet::default(),
+        fresh: FRESH.load(std::sync::atomic::Ordering::Relaxed),
+    };
+    let mut scope = Vec::new();
+    for b in binds[start..].iter_mut() {
+        if is_rule_binding(&b.name) {
+            continue;
+        }
+        let mut n = 0usize;
+        go(&mut b.body, &mut ctx, &mut scope, false, false, &b.name, &mut n);
+    }
+    FRESH.store(ctx.fresh, std::sync::atomic::Ordering::Relaxed);
+    binds.extend(ctx.out);
+    ctx.created
 }
 
 /// Floats closed, pure, multi-constructor constant trees (such as literal lists `["ka", "lo", ...]`)
@@ -9051,6 +9330,16 @@ impl<'a> GlobalEnv<'a> {
         }
     }
 
+    fn is_cheap_inlinable(&self, v: &str) -> bool {
+        match self {
+            GlobalEnv::Eager(e) => e.templates.contains_key(v),
+            GlobalEnv::Lazy(l) => {
+                l.rules.inlines.get(v).is_some_and(|(on, _, _)| *on)
+                    || l.index.get(v).is_some_and(|&idx| size(l.orig_body(idx), 25) <= 24)
+            }
+        }
+    }
+
     fn with_cached_template<R>(
         &self,
         v: &str,
@@ -9135,7 +9424,7 @@ fn simplify_single_bind<G: GlobalLookup>(
                     }
                 }
                 if has_under_lam_once {
-                    let values = let_values(bind_body, &|v| env.arity(v), &once);
+                    let values = let_values(bind_body, &|v| env.arity(v), &|v| env.is_cheap_inlinable(v), &once);
                     for (n, o) in occ {
                         if o.count == 1 && o.under_lambda && !o.recursive && values.contains(n) {
                             once.insert(n.to_string());
@@ -10168,6 +10457,7 @@ impl Simp<'_> {
                     if self.float_let_into_case(c)
                         || self.float_cold_let_inward(c)
                         || self.factor_join_case(c)
+                        || self.float_let_from_rhs(c)
                     {
                         self.changed = true;
                     }
@@ -10966,6 +11256,51 @@ impl Simp<'_> {
         let (x, e) = bs.pop().expect("one binding");
         *c = Core::Case(Box::new(e), x, vec![Alt::Default(*body)]);
         self.changed = true;
+    }
+
+    /// Floats nested `let` bindings out of a non-recursive `let` RHS when the inner body is a
+    /// WHNF value (`Lam` or `Con`) and the outer body is not a `Case`:
+    ///   `let x = (let bs1 in ... let bsn in \y -> e) in body`
+    ///   => `let bs1 in ... let bsn in let x = (\y -> e) in body`
+    /// This exposes `x` as a `Lam` or known `Con` instead of an updatable thunk (eliminating
+    /// thunk/FUN/IND chains in `(.)`-composed `ShowS` and combinator pipelines).
+    fn float_let_from_rhs(&mut self, c: &mut Core) -> bool {
+        let Core::Let(bs, body) = c else { return false };
+        let [(x, rhs)] = &bs[..] else { return false };
+        if matches!(&**body, Core::Case(..))
+            || !matches!(rhs, Core::Let(..))
+            || mentions(rhs, x)
+            || self.mentions_any_pending(rhs)
+        {
+            return false;
+        }
+        // Verify all peeled inner let layers end in a `Lam` or `Con` and do not capture anything
+        // mentioned in `body` or clash with `x`.
+        let mut cur: &Core = rhs;
+        let mut depth = 0usize;
+        while let Core::Let(inner_bs, inner_body) = cur {
+            if depth >= 16 || inner_bs.iter().any(|(n, _)| n == x || mentions(body, n)) {
+                return false;
+            }
+            depth += 1;
+            cur = inner_body;
+        }
+        if depth == 0 || !matches!(cur, Core::Lam(..) | Core::Con(..)) {
+            return false;
+        }
+        let Core::Let(mut bs, body) = take(c) else { unreachable!() };
+        let (x, mut rhs) = bs.pop().expect("one binding");
+        let mut layers: Vec<Vec<(String, Core)>> = Vec::with_capacity(depth);
+        while let Core::Let(inner_bs, inner_body) = rhs {
+            layers.push(inner_bs);
+            rhs = *inner_body;
+        }
+        let mut rebuilt = Core::Let(vec![(x, rhs)], body);
+        for layer in layers.into_iter().rev() {
+            rebuilt = Core::Let(layer, Box::new(rebuilt));
+        }
+        *c = rebuilt;
+        true
     }
 
     /// Floats a single non-recursive `let x = rhs` past any non-interfering inner lets into the
@@ -12304,7 +12639,10 @@ impl Simp<'_> {
                 LocalTrigger::Always => true,
                 LocalTrigger::ListUnroll(i) => {
                     let args = collect_args(c, n);
-                    args.get(*i).is_some_and(|a| literal_list(a, FOLDR_LITERAL_MAX).is_some())
+                    args.get(*i).is_some_and(|a| {
+                        literal_list(a, FOLDR_LITERAL_MAX).is_some()
+                            || matches!(a, Core::Lit(Lit::Str(s)) if s.len() <= FOLDR_LITERAL_MAX * 4 && s.chars().count() <= FOLDR_LITERAL_MAX)
+                    })
                 }
                 LocalTrigger::Conditional {
                     ho_params,
@@ -12471,6 +12809,10 @@ impl Simp<'_> {
                 let Core::Lam(x, mut b) = *f else { unreachable!() };
                 match *a {
                     a @ (Core::Var(_) | Core::Lit(Lit::Int(_) | Lit::Char(_) | Lit::Double(_))) => {
+                        subst(&mut b, &x, &a);
+                        *c = *b;
+                    }
+                    a @ Core::Lit(Lit::Str(_)) if occurrences_of(&b, &x) <= 1 && one_shot_use(&b, &x, false) => {
                         subst(&mut b, &x, &a);
                         *c = *b;
                     }
@@ -12644,6 +12986,53 @@ impl Simp<'_> {
                 let mut body = alt_body(alts.swap_remove(i));
                 subst(&mut body, binder, &l);
                 Some(body)
+            }
+            Core::Lit(Lit::Str(str_lit))
+                if alts
+                    .iter()
+                    .any(|a| matches!(a, Alt::Con(k, _, _) if k == "Builtin.[]" || k == "Builtin.:")) =>
+            {
+                let mut chars = str_lit.chars();
+                if let Some(ch) = chars.next() {
+                    let rest = chars.as_str().to_string();
+                    let i = alts
+                        .iter()
+                        .position(|a| matches!(a, Alt::Con(k, vs, _) if k == "Builtin.:" && vs.len() == 2))
+                        .or_else(|| alts.iter().position(|a| matches!(a, Alt::Default(_))))?;
+                    let body_ref = match &alts[i] {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
+                    };
+                    if mentions(body_ref, binder) {
+                        return None;
+                    }
+                    match alts.swap_remove(i) {
+                        Alt::Con(_, mut vars, mut body) => {
+                            let tail_var = vars.pop().unwrap();
+                            let head_var = vars.pop().unwrap();
+                            subst(&mut body, &head_var, &Core::Lit(Lit::Char(ch)));
+                            if rest.is_empty() {
+                                subst(&mut body, &tail_var, &Core::Con("Builtin.[]".into(), Vec::new()));
+                            } else if occurrences_of(&body, &tail_var) <= 1
+                                && one_shot_use(&body, &tail_var, false)
+                            {
+                                subst(&mut body, &tail_var, &Core::Lit(Lit::Str(rest)));
+                            } else {
+                                body = Core::Let(vec![(tail_var, Core::Lit(Lit::Str(rest)))], Box::new(body));
+                            }
+                            Some(body)
+                        }
+                        Alt::Default(body) => Some(body),
+                        Alt::Lit(..) => None,
+                    }
+                } else {
+                    let i = alts
+                        .iter()
+                        .position(|a| matches!(a, Alt::Con(k, vs, _) if k == "Builtin.[]" && vs.is_empty()))
+                        .or_else(|| alts.iter().position(|a| matches!(a, Alt::Default(_))))?;
+                    let mut body = alt_body(alts.swap_remove(i));
+                    subst(&mut body, binder, &Core::Con("Builtin.[]".into(), Vec::new()));
+                    Some(body)
+                }
             }
             _ => None,
         }
@@ -13433,31 +13822,53 @@ fn drop_args(c: &mut Core, f: &str, constant: &[Option<ConstArg>]) {
 
 /// The let-bound locals of an expression whose right sides are values: lambdas, or globals
 /// applied to atoms (partial applications), whose copies cost no repeated work.
-fn let_values(e: &Core, arity: &dyn Fn(&str) -> usize, moving: &HashSet<String>) -> HashSet<String> {
+fn let_values(
+    e: &Core,
+    arity: &dyn Fn(&str) -> usize,
+    inlinable: &dyn Fn(&str) -> bool,
+    moving: &HashSet<String>,
+) -> HashSet<String> {
     // A lambda, or a global applied to fewer arguments than it takes (a partial application:
-    // no work), each argument a value itself or an atom that is not moving (whose work would
-    // otherwise move along).
-    fn value(e: &Core, arity: &dyn Fn(&str) -> usize, moving: &HashSet<String>) -> bool {
+    // no work), each argument a value itself, an atom that is not moving (whose work would
+    // otherwise move along), or a short string literal passed to an inlinable global (such as
+    // `showString "\":"`, which unrolls into direct cons cells once saturated).
+    fn value(
+        e: &Core,
+        arity: &dyn Fn(&str) -> usize,
+        inlinable: &dyn Fn(&str) -> bool,
+        moving: &HashSet<String>,
+    ) -> bool {
         match e {
             Core::Lam(..) => true,
             Core::App(..) => {
                 let mut h = e;
                 let mut n = 0;
-                while let Core::App(f, a) = h {
-                    let ok = (is_atom(a) && !matches!(&**a, Core::Var(v) if moving.contains(v.as_str())))
-                        || (!is_atom(a) && value(a, arity, moving));
-                    if !ok {
-                        return false;
-                    }
+                while let Core::App(f, _) = h {
                     n += 1;
                     h = f;
                 }
-                matches!(h, Core::Var(v) if arity(v.as_str()) > n)
+                let Core::Var(head) = h else { return false };
+                if arity(head.as_str()) <= n {
+                    return false;
+                }
+                let allow_short_str = inlinable(head.as_str());
+                let mut cur = e;
+                while let Core::App(f, a) = cur {
+                    let ok = (is_atom(a) && !matches!(&**a, Core::Var(v) if moving.contains(v.as_str())))
+                        || (allow_short_str
+                            && matches!(&**a, Core::Lit(Lit::Str(s)) if s.len() <= FOLDR_LITERAL_MAX * 4 && s.chars().count() <= FOLDR_LITERAL_MAX))
+                        || (!is_atom(a) && value(a, arity, inlinable, moving));
+                    if !ok {
+                        return false;
+                    }
+                    cur = f;
+                }
+                true
             }
             _ => false,
         }
     }
-    let is_value = |e: &Core| value(e, arity, moving);
+    let is_value = |e: &Core| value(e, arity, inlinable, moving);
     fn go(e: &Core, is_value: &dyn Fn(&Core) -> bool, out: &mut HashSet<String>) {
         match e {
             Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
@@ -27171,5 +27582,177 @@ mod rule_tests {
         let names: HashSet<&str> = kept.iter().map(|b| b.name.as_str()).collect();
         assert!(names.contains(live_field.name.as_str()), "live %inlineField marker must survive prune_reachable");
         assert!(!names.contains(dead_field.name.as_str()), "dead %inlineField marker should be pruned");
+    }
+
+    #[test]
+    fn float_let_from_rhs_exposes_lambda() {
+        // `let f = (let k = T.g a in \x -> T.h k x) in T.use f f`
+        // Floating `k` out turns `f` into a direct `Lam` binding so it does not allocate a thunk.
+        let inner = Core::Let(
+            vec![("k".into(), Core::App(Box::new(v("T.g")), Box::new(v("a"))))],
+            Box::new(Core::Lam(
+                "x".into(),
+                Box::new(Core::App(
+                    Box::new(Core::App(Box::new(v("T.h")), Box::new(v("k")))),
+                    Box::new(v("x")),
+                )),
+            )),
+        );
+        let body = Core::Lam(
+            "a".into(),
+            Box::new(Core::Let(
+                vec![("f".into(), inner)],
+                Box::new(Core::App(
+                    Box::new(Core::App(Box::new(v("T.use")), Box::new(v("f")))),
+                    Box::new(v("f")),
+                )),
+            )),
+        );
+        let mut binds = vec![
+            TopBind {
+                name: "T.g".into(),
+                body: Core::Lam("x".into(), Box::new(Core::Prim("+#".into(), vec![v("x"), Core::Lit(Lit::Int(1))]))),
+            },
+            TopBind {
+                name: "T.h".into(),
+                body: Core::Lam(
+                    "x".into(),
+                    Box::new(Core::Lam("y".into(), Box::new(Core::Prim("+#".into(), vec![v("x"), v("y")])))),
+                ),
+            },
+            TopBind {
+                name: "T.use".into(),
+                body: Core::Lam(
+                    "p".into(),
+                    Box::new(Core::Lam(
+                        "q".into(),
+                        Box::new(Core::Con("T.Pair".into(), vec![v("p"), v("q")])),
+                    )),
+                ),
+            },
+            TopBind { name: "T.testFloat".into(), body },
+        ];
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        let only: HashSet<String> = ["T.testFloat".to_string()].into_iter().collect();
+        pass(&mut binds, 0, &rules, &HashMap::default(), Some(&only));
+        let tf = binds.iter().find(|b| b.name == "T.testFloat").unwrap();
+        let (_, inner) = lambdas(&tf.body);
+        // Outer let should bind `k` (or renamed) and inner let should bind `f` directly to a `Core::Lam`.
+        let mut found_lam_f = false;
+        let mut cur = inner;
+        while let Core::Let(bs, b) = cur {
+            for (_, rhs) in bs {
+                if matches!(rhs, Core::Lam(..)) {
+                    found_lam_f = true;
+                }
+                assert!(!matches!(rhs, Core::Let(..)), "nested Let should have floated out of RHS: {rhs:?}");
+            }
+            cur = b;
+        }
+        assert!(found_lam_f, "expected floated lambda binding in {tf:?}");
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
+    }
+
+    #[test]
+    fn string_literal_select_and_list_unroll() {
+        // Local recursive `let go = \s -> case s of [] -> rest; (c:cs) -> c : go cs in go "true"`
+        // should fully unroll all 4 chars into `:` constructors via `LocalTrigger::ListUnroll`
+        // and `Lit::Str` `select`.
+        let go_fn = Core::Lam(
+            "s".into(),
+            Box::new(Core::Case(
+                Box::new(v("s")),
+                "sb".into(),
+                vec![
+                    Alt::Con("Builtin.[]".into(), vec![], v("rest")),
+                    Alt::Con(
+                        "Builtin.:".into(),
+                        vec!["c".into(), "cs".into()],
+                        Core::Con(
+                            "Builtin.:".into(),
+                            vec![v("c"), Core::App(Box::new(v("go")), Box::new(v("cs")))],
+                        ),
+                    ),
+                ],
+            )),
+        );
+        let caller = Core::Lam(
+            "rest".into(),
+            Box::new(Core::Let(
+                vec![("go".into(), go_fn)],
+                Box::new(Core::App(Box::new(v("go")), Box::new(Core::Lit(Lit::Str("true".into()))))),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.showTrue".into(), body: caller }];
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        let only: HashSet<String> = ["T.showTrue".to_string()].into_iter().collect();
+        pass(&mut binds, 0, &rules, &HashMap::default(), Some(&only));
+        pass(&mut binds, 0, &rules, &HashMap::default(), Some(&only));
+        let st = binds.iter().find(|b| b.name == "T.showTrue").unwrap();
+        let (_, mut cur) = lambdas(&st.body);
+        if let Core::Let(_, b) = cur {
+            cur = b;
+        }
+        // Verify the 4 leading characters are 't', 'r', 'u', 'e' followed by `rest`.
+        for expected in ['t', 'r', 'u', 'e'] {
+            let Core::Con(tag, args) = cur else {
+                panic!("expected Builtin.: for '{expected}', got {cur:?}");
+            };
+            assert_eq!(tag, "Builtin.:");
+            assert_eq!(args[0], Core::Lit(Lit::Char(expected)));
+            cur = &args[1];
+        }
+        assert!(matches!(cur, Core::Var(_)), "expected tail var, got {cur:?}");
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
+    }
+
+    #[test]
+    fn float_closed_paps_deduplicates_and_eta_expands() {
+        // Two identical closed PAPs `T.showStr "null"` (arity 2 applied to 1 arg) should float into
+        // one deduplicated, eta-expanded top-level `%pap` function.
+        let show_str = Core::Lam(
+            "s".into(),
+            Box::new(Core::Lam(
+                "acc".into(),
+                Box::new(Core::Con("Builtin.:".into(), vec![v("s"), v("acc")])),
+            )),
+        );
+        let pap = || Core::App(Box::new(v("T.showStr")), Box::new(Core::Lit(Lit::Str("null".into()))));
+        let caller = Core::Lam(
+            "flag".into(),
+            Box::new(Core::Case(
+                Box::new(v("flag")),
+                "fb".into(),
+                vec![
+                    Alt::Lit(Lit::Int(0), Core::App(Box::new(v("T.apply")), Box::new(pap()))),
+                    Alt::Default(Core::App(Box::new(v("T.apply")), Box::new(pap()))),
+                ],
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "T.showStr".into(), body: show_str },
+            TopBind {
+                name: "T.apply".into(),
+                body: Core::Lam(
+                    "f".into(),
+                    Box::new(Core::App(Box::new(v("f")), Box::new(Core::Con("Builtin.[]".into(), vec![])))),
+                ),
+            },
+            TopBind { name: "T.caller".into(), body: caller },
+        ];
+        let rules = Rules { by_head: HashMap::default(), protected: HashSet::default(), inlines: HashMap::default() };
+        let floated = float_closed_paps_from(&mut binds, &rules, 0);
+        assert_eq!(floated.len(), 1, "identical closed PAPs should deduplicate to one top-level binding");
+        let pap_name = floated.iter().next().unwrap();
+        let pap_bind = binds.iter().find(|b| &b.name == pap_name).unwrap();
+        assert_eq!(
+            lambdas(&pap_bind.body).0,
+            1,
+            "floated PAP should be eta-expanded by the 1 missing argument: {:?}",
+            pap_bind.body
+        );
+        let c = binds.iter().find(|b| b.name == "T.caller").unwrap();
+        assert!(mentions(&c.body, pap_name), "caller should reference floated PAP binding");
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
     }
 }

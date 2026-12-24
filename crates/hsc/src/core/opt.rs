@@ -3260,33 +3260,43 @@ fn infer_loop_invariants<'a>(
     }
 }
 
-/// Loop-invariant constructor unpack specialization (peeling iteration 0).
+/// Loop-invariant constructor unpack and pure scrutinee specialization (peeling iteration 0).
 ///
 /// For any local self-recursive loop `let f = \p0..pk -> body in rest` where every recursive
-/// occurrence of `f` in `body` is dominated by one or more `case v of Con fs -> ...` matches on
+/// occurrence of `f` in `body` is dominated by one or more `case s of Con/Lit -> ...` matches on
 /// loop-invariant free variables `v` (such as `STUArray`/`Vector`/`ByteString` descriptors or
-/// environment records), inserts an inner worker `f~luN` at the deepest dominating `Alt::Con`
-/// whose body has all matches on those `v` statically eliminated using the already-unpacked `fs`.
+/// environment records) or pure loop-invariant expressions `s` (e.g. `parseVal doc`, `skipWS rest`),
+/// inserts an inner worker `f~luN` at the deepest dominating invariant match whose body has those
+/// invariant matches statically eliminated using the already-evaluated/unpacked iteration-0 results.
 ///
 /// Iteration 0 executes `f`'s original body verbatim (preserving exact laziness, effect ordering,
 /// and exception ordering even when a loop exits on iteration 0), then hands off all subsequent
-/// iterations to `f~luN` with zero repeated unpacking.
-pub(crate) fn specialize_loop_unpacks(binds: &mut [TopBind]) -> HashSet<String> {
-    specialize_loop_unpacks_filtered(binds, None)
+/// iterations to `f~luN` with zero repeated evaluation or unpacking.
+pub(crate) fn specialize_loop_unpacks(binds: &mut [TopBind], own_start: usize) -> HashSet<String> {
+    specialize_loop_unpacks_filtered(binds, own_start, None)
 }
 
 pub(crate) fn specialize_loop_unpacks_filtered(
     binds: &mut [TopBind],
+    own_start: usize,
     only: Option<&HashSet<String>>,
 ) -> HashSet<String> {
-    const BIND_LU_STRIDE: u64 = 1 << 16;
+    if own_start >= binds.len() {
+        return HashSet::default();
+    }
     if let Some(filter) = only {
         if filter.is_empty() {
             return HashSet::default();
         }
     }
-    let base = super::simplify::reserve_fresh_range((binds.len() as u64).saturating_mul(BIND_LU_STRIDE));
-    let per_chunk = crate::pool::par_for_each_chunk_mut_collect(binds, 32, 64, |chunk_start, chunk| {
+    // Collect pure globals on demand ONLY if `binds[own_start..]` actually contains a candidate
+    // self-recursive loop with a dominating non-`Var` loop-invariant `Case` scrutinee. Modules
+    // without such loops pay zero cost and never inspect `binds[..own_start]`.
+    let pure_globals = collect_pure_loop_globals(binds, own_start, only);
+    let own = &mut binds[own_start..];
+    const BIND_LU_STRIDE: u64 = 1 << 16;
+    let base = super::simplify::reserve_fresh_range((own.len() as u64).saturating_mul(BIND_LU_STRIDE));
+    let per_chunk = crate::pool::par_for_each_chunk_mut_collect(own, 32, 64, |chunk_start, chunk| {
         let mut local = Vec::new();
         for (offset, bind) in chunk.iter_mut().enumerate() {
             if bind.name.contains(".$rule%") || only.is_some_and(|f| !f.contains(&bind.name)) {
@@ -3295,7 +3305,14 @@ pub(crate) fn specialize_loop_unpacks_filtered(
             let mut next_id = base + ((chunk_start + offset) as u64) * BIND_LU_STRIDE;
             let id_limit = next_id + BIND_LU_STRIDE;
             let mut changed = false;
-            specialize_loop_unpacks_expr(&mut bind.body, &mut next_id, id_limit, &mut changed);
+            specialize_loop_unpacks_expr(
+                &mut bind.body,
+                &pure_globals,
+                &mut HashSet::default(),
+                &mut next_id,
+                id_limit,
+                &mut changed,
+            );
             if changed {
                 local.push(bind.name.clone());
             }
@@ -3307,6 +3324,559 @@ pub(crate) fn specialize_loop_unpacks_filtered(
         changed_binds.extend(v);
     }
     changed_binds
+}
+
+fn lu_is_pure_prim(p: &str) -> bool {
+    (super::simplify::is_strict_prim(p)
+        && !p.contains("OffAddr")
+        && !p.contains("ByteArrayContents")
+        && !p.contains("byteArrayContents"))
+        || matches!(p, "seq" | "lazy" | "oneShot" | "inline" | "raise#")
+}
+
+/// Counts manifest outer `Core::Lam` binders on `e`.
+fn lu_lam_arity(mut e: &Core) -> usize {
+    let mut arity = 0;
+    while let Core::Lam(_, b) = e {
+        arity += 1;
+        e = b;
+    }
+    arity
+}
+
+/// Top-level bindings that must never be treated as pure callees by loop-unpack peeling.
+fn lu_is_excluded_global(name: &str) -> bool {
+    name.starts_with("$rule$")
+        || matches!(
+            name,
+            "GHC.Magic.noinline"
+                | "GHC.Magic.lazy"
+                | "GHC.Internal.Magic.noinline"
+                | "GHC.Internal.Magic.lazy"
+        )
+}
+
+/// Conservatively checks whether `e` performs no IO/mutable-state effects and collects any
+/// referenced global indices into `deps`. Local variables in `shadowed` may be referenced as
+/// values, but may only be called in application head position if present in `local_lams` with
+/// `nargs <= arity`. Globals and direct `Core::Lam` heads likewise require `nargs <= arity`
+/// so over-application cannot invoke an unknown returned function (such as an `IO` action).
+fn lu_scan_purity<'a>(
+    e: &'a Core,
+    global_idx: &HashMap<&str, usize>,
+    global_arities: &[usize],
+    local_lams: &mut HashMap<&'a str, usize>,
+    shadowed: &mut HashMap<&'a str, usize>,
+    deps: &mut Vec<usize>,
+) -> bool {
+    match e {
+        Core::Lit(_) | Core::Fail(_) => true,
+        Core::Var(v) => {
+            if shadowed.get(v.as_str()).copied().unwrap_or(0) > 0 {
+                true
+            } else if super::simplify::diverging_error_arity(v).is_some() {
+                true
+            } else if let Some(&idx) = global_idx.get(v.as_str()) {
+                deps.push(idx);
+                true
+            } else {
+                false
+            }
+        }
+        Core::Lam(p, b) => {
+            *shadowed.entry(p.as_str()).or_default() += 1;
+            let prev = local_lams.remove(p.as_str());
+            let ok = lu_scan_purity(b, global_idx, global_arities, local_lams, shadowed, deps);
+            if let Some(a) = prev {
+                local_lams.insert(p.as_str(), a);
+            }
+            *shadowed.get_mut(p.as_str()).unwrap() -= 1;
+            ok
+        }
+        Core::App(..) => {
+            let mut nargs = 0usize;
+            let mut head = e;
+            while let Core::App(f, _) = head {
+                nargs += 1;
+                head = f;
+            }
+            let head_ok = match head {
+                Core::Fail(_) => true,
+                Core::Var(v) => {
+                    if shadowed.get(v.as_str()).copied().unwrap_or(0) > 0 {
+                        local_lams.get(v.as_str()).is_some_and(|&arity| nargs <= arity)
+                    } else if super::simplify::diverging_error_arity(v).is_some_and(|min| nargs >= min) {
+                        true
+                    } else if let Some(&idx) = global_idx.get(v.as_str()) {
+                        if nargs <= global_arities[idx] {
+                            deps.push(idx);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                }
+                Core::Lam(..) => {
+                    nargs <= lu_lam_arity(head)
+                        && lu_scan_purity(head, global_idx, global_arities, local_lams, shadowed, deps)
+                }
+                _ => false,
+            };
+            if !head_ok {
+                return false;
+            }
+            let mut cur = e;
+            while let Core::App(f, a) = cur {
+                if !lu_scan_purity(a, global_idx, global_arities, local_lams, shadowed, deps) {
+                    return false;
+                }
+                cur = f;
+            }
+            true
+        }
+        Core::Let(bs, body) => {
+            let mut saved_lams: Vec<(&'a str, Option<usize>)> = Vec::with_capacity(bs.len());
+            for (n, rhs) in bs {
+                *shadowed.entry(n.as_str()).or_default() += 1;
+                let arity = lu_lam_arity(rhs);
+                let prev = if arity > 0 {
+                    local_lams.insert(n.as_str(), arity)
+                } else {
+                    local_lams.remove(n.as_str())
+                };
+                saved_lams.push((n.as_str(), prev));
+            }
+            let ok = bs
+                .iter()
+                .all(|(_, r)| lu_scan_purity(r, global_idx, global_arities, local_lams, shadowed, deps))
+                && lu_scan_purity(body, global_idx, global_arities, local_lams, shadowed, deps);
+            for (n, prev) in saved_lams.into_iter().rev() {
+                if let Some(a) = prev {
+                    local_lams.insert(n, a);
+                } else {
+                    local_lams.remove(n);
+                }
+                *shadowed.get_mut(n).unwrap() -= 1;
+            }
+            ok
+        }
+        Core::Case(s, b, alts) => {
+            if !lu_scan_purity(s, global_idx, global_arities, local_lams, shadowed, deps) {
+                return false;
+            }
+            *shadowed.entry(b.as_str()).or_default() += 1;
+            let prev_b = local_lams.remove(b.as_str());
+            let ok = alts.iter().all(|alt| match alt {
+                Alt::Con(_, vars, rhs) => {
+                    let mut saved_vars: Vec<(&'a str, Option<usize>)> = Vec::with_capacity(vars.len());
+                    for v in vars {
+                        *shadowed.entry(v.as_str()).or_default() += 1;
+                        saved_vars.push((v.as_str(), local_lams.remove(v.as_str())));
+                    }
+                    let r = lu_scan_purity(rhs, global_idx, global_arities, local_lams, shadowed, deps);
+                    for (v, prev) in saved_vars.into_iter().rev() {
+                        if let Some(a) = prev {
+                            local_lams.insert(v, a);
+                        }
+                        *shadowed.get_mut(v).unwrap() -= 1;
+                    }
+                    r
+                }
+                Alt::Lit(_, rhs) | Alt::Default(rhs) => {
+                    lu_scan_purity(rhs, global_idx, global_arities, local_lams, shadowed, deps)
+                }
+            });
+            if let Some(a) = prev_b {
+                local_lams.insert(b.as_str(), a);
+            }
+            *shadowed.get_mut(b.as_str()).unwrap() -= 1;
+            ok
+        }
+        Core::Con(_, args) => args
+            .iter()
+            .all(|a| lu_scan_purity(a, global_idx, global_arities, local_lams, shadowed, deps)),
+        Core::Prim(p, args) => {
+            lu_is_pure_prim(p)
+                && args
+                    .iter()
+                    .all(|a| lu_scan_purity(a, global_idx, global_arities, local_lams, shadowed, deps))
+        }
+    }
+}
+
+/// Checks whether `e` is pure given a pre-verified map of `pure_globals` (mapping each pure
+/// global's name to its manifest outer `Core::Lam` arity) and in-scope local variable names
+/// `env_locals`.
+fn lu_expr_is_pure(e: &Core, pure_globals: &HashMap<String, usize>, env_locals: &HashSet<String>) -> bool {
+    fn go<'a>(
+        e: &'a Core,
+        pure_globals: &HashMap<String, usize>,
+        local_lams: &mut HashMap<&'a str, usize>,
+        shadowed: &mut HashMap<&'a str, usize>,
+    ) -> bool {
+        match e {
+            Core::Lit(_) | Core::Fail(_) => true,
+            Core::Var(v) => {
+                shadowed.get(v.as_str()).copied().unwrap_or(0) > 0
+                    || super::simplify::diverging_error_arity(v).is_some()
+                    || pure_globals.contains_key(v.as_str())
+            }
+            Core::Lam(p, b) => {
+                *shadowed.entry(p.as_str()).or_default() += 1;
+                let prev = local_lams.remove(p.as_str());
+                let ok = go(b, pure_globals, local_lams, shadowed);
+                if let Some(a) = prev {
+                    local_lams.insert(p.as_str(), a);
+                }
+                *shadowed.get_mut(p.as_str()).unwrap() -= 1;
+                ok
+            }
+            Core::App(..) => {
+                let mut nargs = 0usize;
+                let mut head = e;
+                while let Core::App(f, _) = head {
+                    nargs += 1;
+                    head = f;
+                }
+                let head_ok = match head {
+                    Core::Fail(_) => true,
+                    Core::Var(v) => {
+                        if shadowed.get(v.as_str()).copied().unwrap_or(0) > 0 {
+                            local_lams.get(v.as_str()).is_some_and(|&arity| nargs <= arity)
+                        } else {
+                            super::simplify::diverging_error_arity(v).is_some_and(|min| nargs >= min)
+                                || pure_globals.get(v.as_str()).is_some_and(|&arity| nargs <= arity)
+                        }
+                    }
+                    Core::Lam(..) => nargs <= lu_lam_arity(head) && go(head, pure_globals, local_lams, shadowed),
+                    _ => false,
+                };
+                if !head_ok {
+                    return false;
+                }
+                let mut cur = e;
+                while let Core::App(f, a) = cur {
+                    if !go(a, pure_globals, local_lams, shadowed) {
+                        return false;
+                    }
+                    cur = f;
+                }
+                true
+            }
+            Core::Let(bs, body) => {
+                let mut saved_lams: Vec<(&'a str, Option<usize>)> = Vec::with_capacity(bs.len());
+                for (n, rhs) in bs {
+                    *shadowed.entry(n.as_str()).or_default() += 1;
+                    let arity = lu_lam_arity(rhs);
+                    let prev = if arity > 0 {
+                        local_lams.insert(n.as_str(), arity)
+                    } else {
+                        local_lams.remove(n.as_str())
+                    };
+                    saved_lams.push((n.as_str(), prev));
+                }
+                let ok = bs.iter().all(|(_, r)| go(r, pure_globals, local_lams, shadowed))
+                    && go(body, pure_globals, local_lams, shadowed);
+                for (n, prev) in saved_lams.into_iter().rev() {
+                    if let Some(a) = prev {
+                        local_lams.insert(n, a);
+                    } else {
+                        local_lams.remove(n);
+                    }
+                    *shadowed.get_mut(n).unwrap() -= 1;
+                }
+                ok
+            }
+            Core::Case(s, b, alts) => {
+                if !go(s, pure_globals, local_lams, shadowed) {
+                    return false;
+                }
+                *shadowed.entry(b.as_str()).or_default() += 1;
+                let prev_b = local_lams.remove(b.as_str());
+                let ok = alts.iter().all(|alt| match alt {
+                    Alt::Con(_, vars, rhs) => {
+                        let mut saved_vars: Vec<(&'a str, Option<usize>)> = Vec::with_capacity(vars.len());
+                        for v in vars {
+                            *shadowed.entry(v.as_str()).or_default() += 1;
+                            saved_vars.push((v.as_str(), local_lams.remove(v.as_str())));
+                        }
+                        let r = go(rhs, pure_globals, local_lams, shadowed);
+                        for (v, prev) in saved_vars.into_iter().rev() {
+                            if let Some(a) = prev {
+                                local_lams.insert(v, a);
+                            }
+                            *shadowed.get_mut(v).unwrap() -= 1;
+                        }
+                        r
+                    }
+                    Alt::Lit(_, rhs) | Alt::Default(rhs) => go(rhs, pure_globals, local_lams, shadowed),
+                });
+                if let Some(a) = prev_b {
+                    local_lams.insert(b.as_str(), a);
+                }
+                *shadowed.get_mut(b.as_str()).unwrap() -= 1;
+                ok
+            }
+            Core::Con(_, args) => args.iter().all(|a| go(a, pure_globals, local_lams, shadowed)),
+            Core::Prim(p, args) => lu_is_pure_prim(p) && args.iter().all(|a| go(a, pure_globals, local_lams, shadowed)),
+        }
+    }
+    let mut local_lams = HashMap::default();
+    let mut shadowed: HashMap<&str, usize> = env_locals.iter().map(|s| (s.as_str(), 1)).collect();
+    go(e, pure_globals, &mut local_lams, &mut shadowed)
+}
+
+/// Scans `binds[own_start..]` for candidate self-recursive loops with dominating non-`Var`
+/// `Case` scrutinees, then verifies the transitive purity of ONLY those scrutinees' global callees,
+/// returning a map from each verified pure global's name to its manifest outer `Core::Lam` arity.
+fn collect_pure_loop_globals(
+    binds: &[TopBind],
+    own_start: usize,
+    only: Option<&HashSet<String>>,
+) -> HashMap<String, usize> {
+    fn gather_from_loop<'a>(
+        f: &str,
+        rhs: &'a Core,
+        env_locals: &HashSet<String>,
+        out: &mut Vec<(&'a Core, HashSet<String>)>,
+    ) {
+        let mut params = Vec::new();
+        let mut inner = rhs;
+        while let Core::Lam(p, b) = inner {
+            params.push(p.as_str());
+            inner = b;
+        }
+        if params.is_empty() || params.contains(&f) {
+            return;
+        }
+        let total_uses = lu_count_free_var(inner, f);
+        if total_uses == 0 || lu_hot_size(inner, 251) > 250 {
+            return;
+        }
+        let mut loop_variant: HashSet<&str> = HashSet::default();
+        loop_variant.insert(f);
+        for &p in &params {
+            loop_variant.insert(p);
+        }
+        let mut spine_locals = env_locals.clone();
+        let mut cur = inner;
+        loop {
+            match cur {
+                Core::Case(scrut, cb, alts) => {
+                    if lu_count_free_var(scrut, f) > 0 || cb == f {
+                        break;
+                    }
+                    let mut unique_alt = None;
+                    for (i, a) in alts.iter().enumerate() {
+                        let (shadowed, abody) = match a {
+                            Alt::Con(_, fs, b) => (fs.iter().any(|x| x == f), b),
+                            Alt::Lit(_, b) | Alt::Default(b) => (false, b),
+                        };
+                        if !shadowed && lu_count_free_var(abody, f) == total_uses {
+                            unique_alt = Some(i);
+                            break;
+                        }
+                    }
+                    let Some(alt_idx) = unique_alt else { break };
+                    let mut sfvs = HashSet::default();
+                    lu_collect_free_vars(scrut, &mut HashSet::default(), &mut sfvs);
+                    let is_inv = sfvs.iter().all(|v| !loop_variant.contains(v.as_str()));
+                    match &alts[alt_idx] {
+                        Alt::Con(_, fields, abody) => {
+                            if is_inv {
+                                if !matches!(&**scrut, Core::Var(_)) {
+                                    out.push((scrut, spine_locals.clone()));
+                                }
+                            } else {
+                                loop_variant.insert(cb.as_str());
+                                for fld in fields {
+                                    loop_variant.insert(fld.as_str());
+                                }
+                            }
+                            spine_locals.insert(cb.clone());
+                            for fld in fields {
+                                spine_locals.insert(fld.clone());
+                            }
+                            cur = abody;
+                        }
+                        Alt::Lit(_, abody) => {
+                            if is_inv && !matches!(&**scrut, Core::Var(_)) {
+                                out.push((scrut, spine_locals.clone()));
+                            } else {
+                                loop_variant.insert(cb.as_str());
+                            }
+                            spine_locals.insert(cb.clone());
+                            cur = abody;
+                        }
+                        Alt::Default(abody) => {
+                            loop_variant.insert(cb.as_str());
+                            spine_locals.insert(cb.clone());
+                            cur = abody;
+                        }
+                    }
+                }
+                Core::Let(ibs, ibody) => {
+                    if ibs.iter().any(|(n, _)| n == f) || lu_count_free_var(ibody, f) != total_uses {
+                        break;
+                    }
+                    for (n, _) in ibs {
+                        loop_variant.insert(n.as_str());
+                        spine_locals.insert(n.clone());
+                    }
+                    cur = ibody;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn scan_expr<'a>(
+        e: &'a Core,
+        env_locals: &mut HashSet<String>,
+        out: &mut Vec<(&'a Core, HashSet<String>)>,
+    ) {
+        match e {
+            Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
+            Core::App(f, a) => {
+                scan_expr(f, env_locals, out);
+                scan_expr(a, env_locals, out);
+            }
+            Core::Lam(p, b) => {
+                let added = env_locals.insert(p.clone());
+                scan_expr(b, env_locals, out);
+                if added {
+                    env_locals.remove(p.as_str());
+                }
+            }
+            Core::Let(bs, body) => {
+                let mut added = Vec::with_capacity(bs.len());
+                for (n, _) in bs {
+                    if env_locals.insert(n.clone()) {
+                        added.push(n.clone());
+                    }
+                }
+                for (_, r) in bs {
+                    scan_expr(r, env_locals, out);
+                }
+                scan_expr(body, env_locals, out);
+                if bs.len() == 1 {
+                    gather_from_loop(&bs[0].0, &bs[0].1, env_locals, out);
+                }
+                for n in added {
+                    env_locals.remove(n.as_str());
+                }
+            }
+            Core::Case(s, cb, alts) => {
+                scan_expr(s, env_locals, out);
+                let added_cb = env_locals.insert(cb.clone());
+                for a in alts {
+                    match a {
+                        Alt::Con(_, fs, b) => {
+                            let mut added = Vec::with_capacity(fs.len());
+                            for fld in fs {
+                                if env_locals.insert(fld.clone()) {
+                                    added.push(fld.clone());
+                                }
+                            }
+                            scan_expr(b, env_locals, out);
+                            for fld in added {
+                                env_locals.remove(fld.as_str());
+                            }
+                        }
+                        Alt::Lit(_, b) | Alt::Default(b) => scan_expr(b, env_locals, out),
+                    }
+                }
+                if added_cb {
+                    env_locals.remove(cb.as_str());
+                }
+            }
+            Core::Con(_, args) | Core::Prim(_, args) => {
+                for a in args {
+                    scan_expr(a, env_locals, out);
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<(&Core, HashSet<String>)> = Vec::new();
+    let mut env_locals = HashSet::default();
+    for b in &binds[own_start..] {
+        if b.name.contains(".$rule%") || only.is_some_and(|f| !f.contains(&b.name)) {
+            continue;
+        }
+        env_locals.clear();
+        scan_expr(&b.body, &mut env_locals, &mut candidates);
+    }
+    if candidates.is_empty() {
+        return HashMap::default();
+    }
+
+    const MAX_PURITY_VISIT: usize = 512;
+    let global_idx: HashMap<&str, usize> = binds
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !lu_is_excluded_global(&b.name))
+        .map(|(i, b)| (b.name.as_str(), i))
+        .collect();
+    let global_arities: Vec<usize> = binds.iter().map(|b| lu_lam_arity(&b.body)).collect();
+    let mut finalized: HashMap<usize, bool> = HashMap::default();
+    let mut pure_globals: HashMap<String, usize> = HashMap::default();
+
+    for (scrut, locals) in candidates {
+        let mut local_lams = HashMap::default();
+        let mut shadowed: HashMap<&str, usize> = locals.iter().map(|s| (s.as_str(), 1)).collect();
+        let mut worklist = Vec::new();
+        if !lu_scan_purity(scrut, &global_idx, &global_arities, &mut local_lams, &mut shadowed, &mut worklist) {
+            continue;
+        }
+        let mut visited: HashSet<usize> = HashSet::default();
+        let mut ok = true;
+        while let Some(g) = worklist.pop() {
+            if let Some(&res) = finalized.get(&g) {
+                if !res {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            if !visited.insert(g) {
+                continue;
+            }
+            if visited.len() > MAX_PURITY_VISIT {
+                ok = false;
+                break;
+            }
+            let b = &binds[g];
+            if lu_is_excluded_global(&b.name) {
+                finalized.insert(g, false);
+                ok = false;
+                break;
+            }
+            let mut g_lams = HashMap::default();
+            let mut g_shadow = HashMap::default();
+            if !lu_scan_purity(
+                &b.body,
+                &global_idx,
+                &global_arities,
+                &mut g_lams,
+                &mut g_shadow,
+                &mut worklist,
+            ) {
+                finalized.insert(g, false);
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for g in visited {
+                finalized.insert(g, true);
+                pure_globals.insert(binds[g].name.clone(), global_arities[g]);
+            }
+        }
+    }
+    pure_globals
 }
 
 #[derive(Clone, Copy)]
@@ -3795,7 +4365,23 @@ fn lu_elim_dom_cases(e: &mut Core, dom_map: &HashMap<&str, (&str, &[String])>) {
     }
 }
 
-fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_limit: u64) -> bool {
+struct DomStep {
+    step_idx: usize,
+    depth: usize,
+    cb: String,
+    fields: Vec<String>,
+    /// Present when the scrutinee is a free loop-invariant `Core::Var(v)` matching `Alt::Con(con, ..)`.
+    var_con: Option<(String, String)>,
+}
+
+fn try_specialize_loop_binding(
+    f: &str,
+    rhs: &mut Core,
+    pure_globals: &HashMap<String, usize>,
+    env_locals: &HashSet<String>,
+    next_id: &mut u64,
+    id_limit: u64,
+) -> bool {
     if *next_id >= id_limit {
         return false;
     }
@@ -3814,13 +4400,16 @@ fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_li
     }
     // Walk down the unique dominating spine that contains all recursive occurrences of `f`.
     let mut bound_in_loop: HashSet<String> = HashSet::default();
+    let mut loop_variant: HashSet<String> = HashSet::default();
     bound_in_loop.insert(f.to_string());
+    loop_variant.insert(f.to_string());
     for p in &params {
         bound_in_loop.insert(p.clone());
+        loop_variant.insert(p.clone());
     }
+    let mut spine_locals = env_locals.clone();
     let mut path: Vec<LuPathStep> = Vec::new();
-    // Each entry: (scrut_var, con_name, field_names, path_len_at_unpack)
-    let mut dom_unpacks: Vec<(String, String, Vec<String>, usize)> = Vec::new();
+    let mut dom_steps: Vec<DomStep> = Vec::new();
     // Binders introduced at each path step (to verify no field or free var is shadowed before insertion).
     let mut step_binders: Vec<Vec<String>> = Vec::new();
     let mut cur = inner;
@@ -3842,34 +4431,105 @@ fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_li
                     }
                 }
                 let Some(alt_idx) = unique_alt else { break };
+                let step_idx = path.len();
                 path.push(LuPathStep::CaseAlt(alt_idx));
                 let mut introduced = vec![cb.clone()];
+                let mut sfvs = HashSet::default();
+                lu_collect_free_vars(scrut, &mut HashSet::default(), &mut sfvs);
+                let is_inv = sfvs.iter().all(|v| !loop_variant.contains(v.as_str()));
                 match &alts[alt_idx] {
                     Alt::Con(con, fields, abody) => {
+                        let has_dup_fields = (0..fields.len())
+                            .any(|i| fields[i + 1..].iter().any(|y| y == &fields[i]));
+                        let fields_ok =
+                            fields.len() <= 8 && !has_dup_fields && !fields.iter().any(|fld| fld == cb);
+                        let mut recorded = false;
                         if let Core::Var(v) = &**scrut {
-                            let has_dup_fields = (0..fields.len())
-                                .any(|i| fields[i + 1..].iter().any(|y| y == &fields[i]));
                             if !bound_in_loop.contains(v.as_str())
                                 && !fields.is_empty()
-                                && fields.len() <= 8
+                                && fields_ok
                                 && cb != v
                                 && !fields.iter().any(|fld| fld == v)
-                                && !has_dup_fields
-                                && !dom_unpacks.iter().any(|(dv, _, _, _)| dv == v)
+                                && !dom_steps
+                                    .iter()
+                                    .any(|d| d.var_con.as_ref().is_some_and(|(dv, _)| dv == v))
                             {
-                                dom_unpacks.push((v.clone(), con.clone(), fields.clone(), path.len()));
+                                dom_steps.push(DomStep {
+                                    step_idx,
+                                    depth: path.len(),
+                                    cb: cb.clone(),
+                                    fields: fields.clone(),
+                                    var_con: Some((v.clone(), con.clone())),
+                                });
+                                recorded = true;
+                            } else if is_inv
+                                && !fields.is_empty()
+                                && fields_ok
+                                && cb != v
+                                && !fields.iter().any(|fld| fld == v)
+                            {
+                                dom_steps.push(DomStep {
+                                    step_idx,
+                                    depth: path.len(),
+                                    cb: cb.clone(),
+                                    fields: fields.clone(),
+                                    var_con: None,
+                                });
+                                recorded = true;
+                            }
+                        } else if is_inv
+                            && fields_ok
+                            && lu_expr_is_pure(scrut, pure_globals, &spine_locals)
+                        {
+                            dom_steps.push(DomStep {
+                                step_idx,
+                                depth: path.len(),
+                                cb: cb.clone(),
+                                fields: fields.clone(),
+                                var_con: None,
+                            });
+                            recorded = true;
+                        }
+                        if !recorded {
+                            loop_variant.insert(cb.clone());
+                            for fld in fields {
+                                loop_variant.insert(fld.clone());
                             }
                         }
                         bound_in_loop.insert(cb.clone());
+                        spine_locals.insert(cb.clone());
                         for fld in fields {
                             bound_in_loop.insert(fld.clone());
+                            spine_locals.insert(fld.clone());
                             introduced.push(fld.clone());
                         }
                         step_binders.push(introduced);
                         cur = abody;
                     }
-                    Alt::Lit(_, abody) | Alt::Default(abody) => {
+                    Alt::Lit(_, abody) => {
+                        if !matches!(&**scrut, Core::Var(_))
+                            && is_inv
+                            && lu_expr_is_pure(scrut, pure_globals, &spine_locals)
+                        {
+                            dom_steps.push(DomStep {
+                                step_idx,
+                                depth: path.len(),
+                                cb: cb.clone(),
+                                fields: Vec::new(),
+                                var_con: None,
+                            });
+                        } else {
+                            loop_variant.insert(cb.clone());
+                        }
                         bound_in_loop.insert(cb.clone());
+                        spine_locals.insert(cb.clone());
+                        step_binders.push(introduced);
+                        cur = abody;
+                    }
+                    Alt::Default(abody) => {
+                        loop_variant.insert(cb.clone());
+                        bound_in_loop.insert(cb.clone());
+                        spine_locals.insert(cb.clone());
                         step_binders.push(introduced);
                         cur = abody;
                     }
@@ -3882,7 +4542,9 @@ fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_li
                 path.push(LuPathStep::LetBody);
                 let mut introduced = Vec::with_capacity(ibs.len());
                 for (n, _) in ibs {
+                    loop_variant.insert(n.clone());
                     bound_in_loop.insert(n.clone());
+                    spine_locals.insert(n.clone());
                     introduced.push(n.clone());
                 }
                 step_binders.push(introduced);
@@ -3891,7 +4553,7 @@ fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_li
             _ => break,
         }
     }
-    if dom_unpacks.is_empty() {
+    if dom_steps.is_empty() {
         return false;
     }
     // Ensure inserting `fw_rhs` at `insert_depth` cannot capture any free variable of `rhs`
@@ -3904,43 +4566,47 @@ fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_li
         .iter()
         .position(|bs| bs.iter().any(|b| rhs_fvs.contains(b)))
         .unwrap_or(step_binders.len());
-    dom_unpacks.retain(|(_, _, _, depth)| *depth <= conflict_depth);
-    if dom_unpacks.is_empty() {
+    dom_steps.retain(|d| d.depth <= conflict_depth);
+    if dom_steps.is_empty() {
         return false;
     }
-    // Keep prefix of dominating unpacks bounded to at most 10 unpacked fields total.
+    // Keep prefix of dominating steps bounded to at most 10 unpacked fields and 8 steps total.
     let mut field_budget = 0usize;
     let mut keep_len = 0usize;
-    for (_, _, fs, _) in &dom_unpacks {
-        if field_budget + fs.len() > 10 {
+    for d in &dom_steps {
+        if keep_len >= 8 || field_budget + d.fields.len() > 10 {
             break;
         }
-        field_budget += fs.len();
+        field_budget += d.fields.len();
         keep_len += 1;
     }
     if keep_len == 0 {
         return false;
     }
-    dom_unpacks.truncate(keep_len);
-    let insert_depth = dom_unpacks.last().unwrap().3;
-    // Filter out any unpack whose scrut_var or unpacked fields are shadowed before `insert_depth`.
-    let mut valid_unpacks = Vec::with_capacity(dom_unpacks.len());
-    for (v, con, fields, depth) in dom_unpacks {
+    dom_steps.truncate(keep_len);
+    let insert_depth = dom_steps.last().unwrap().depth;
+    // Filter out any step whose referenced binders (`var`, `cb`, or `fields`) are shadowed before `insert_depth`.
+    let mut valid_steps = Vec::with_capacity(dom_steps.len());
+    for d in dom_steps {
         let mut shadowed = false;
-        for introduced in &step_binders[depth..insert_depth] {
-            if introduced.iter().any(|b| b == &v || fields.iter().any(|fld| fld == b)) {
+        for introduced in &step_binders[d.depth..insert_depth] {
+            if introduced.iter().any(|b| {
+                b == &d.cb
+                    || d.var_con.as_ref().is_some_and(|(v, _)| b == v)
+                    || d.fields.iter().any(|fld| fld == b)
+            }) {
                 shadowed = true;
                 break;
             }
         }
         if !shadowed {
-            valid_unpacks.push((v, con, fields, depth));
+            valid_steps.push(d);
         }
     }
-    if valid_unpacks.is_empty() {
+    if valid_steps.is_empty() {
         return false;
     }
-    let insert_depth = valid_unpacks.last().unwrap().3;
+    let insert_depth = valid_steps.last().unwrap().depth;
 
     *next_id += 1;
     let id = *next_id;
@@ -3948,11 +4614,66 @@ fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_li
     let fw_name = format!("{f}{tag}");
     let mut fw_rhs = rhs.clone();
     lu_freshen_all(&mut fw_rhs, &tag, &mut HashMap::default());
-    let dom_map: HashMap<&str, (&str, &[String])> = valid_unpacks
+
+    // Eliminate every dominating invariant `Case` along `path[..insert_depth]` in `fw_rhs`.
+    let elim_by_step: HashMap<usize, &DomStep> = valid_steps.iter().map(|d| (d.step_idx, d)).collect();
+    {
+        let mut fw_target: &mut Core = &mut fw_rhs;
+        for _ in 0..params.len() {
+            let Core::Lam(_, b) = fw_target else { unreachable!() };
+            fw_target = b;
+        }
+        for (i, &step) in path[..insert_depth].iter().enumerate() {
+            if let Some(&ds) = elim_by_step.get(&i) {
+                let (LuPathStep::CaseAlt(idx), Core::Case(_, cb_fresh, alts)) = (step, &mut *fw_target) else {
+                    unreachable!();
+                };
+                let cb_fresh = cb_fresh.clone();
+                let picked = alts.swap_remove(idx);
+                let cb_rep = ds.var_con.as_ref().map(|(v, _)| v.as_str()).unwrap_or(ds.cb.as_str());
+                let body = match picked {
+                    Alt::Con(_, pat_vars, mut b) => {
+                        let mut smap: HashMap<&str, &str> = HashMap::default();
+                        smap.insert(cb_fresh.as_str(), cb_rep);
+                        for (pv, fv) in pat_vars.iter().zip(ds.fields.iter()) {
+                            smap.insert(pv.as_str(), fv.as_str());
+                        }
+                        lu_subst_many(&mut b, &smap);
+                        b
+                    }
+                    Alt::Lit(_, mut b) => {
+                        let mut smap: HashMap<&str, &str> = HashMap::default();
+                        smap.insert(cb_fresh.as_str(), cb_rep);
+                        lu_subst_many(&mut b, &smap);
+                        b
+                    }
+                    Alt::Default(_) => unreachable!(),
+                };
+                *fw_target = body;
+            } else {
+                fw_target = match (step, fw_target) {
+                    (LuPathStep::CaseAlt(idx), Core::Case(_, _, alts)) => match &mut alts[idx] {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => b,
+                    },
+                    (LuPathStep::LetBody, Core::Let(_, body)) => body,
+                    _ => unreachable!(),
+                };
+            }
+        }
+    }
+
+    // Also eliminate any secondary `case v of Con fs -> ...` elsewhere in `fw_rhs` for free-var unpacks.
+    let dom_map: HashMap<&str, (&str, &[String])> = valid_steps
         .iter()
-        .map(|(v, con, fs, _)| (v.as_str(), (con.as_str(), fs.as_slice())))
+        .filter_map(|d| {
+            d.var_con
+                .as_ref()
+                .map(|(v, con)| (v.as_str(), (con.as_str(), d.fields.as_slice())))
+        })
         .collect();
-    lu_elim_dom_cases(&mut fw_rhs, &dom_map);
+    if !dom_map.is_empty() {
+        lu_elim_dom_cases(&mut fw_rhs, &dom_map);
+    }
     let mut f_to_fw: HashMap<&str, &str> = HashMap::default();
     f_to_fw.insert(f, fw_name.as_str());
     lu_subst_many(&mut fw_rhs, &f_to_fw);
@@ -3978,36 +4699,77 @@ fn try_specialize_loop_binding(f: &str, rhs: &mut Core, next_id: &mut u64, id_li
     true
 }
 
-fn specialize_loop_unpacks_expr(e: &mut Core, next_id: &mut u64, id_limit: u64, changed: &mut bool) {
+fn specialize_loop_unpacks_expr(
+    e: &mut Core,
+    pure_globals: &HashMap<String, usize>,
+    env_locals: &mut HashSet<String>,
+    next_id: &mut u64,
+    id_limit: u64,
+    changed: &mut bool,
+) {
     match e {
         Core::Var(_) | Core::Lit(_) | Core::Fail(_) => {}
         Core::App(f, a) => {
-            specialize_loop_unpacks_expr(f, next_id, id_limit, changed);
-            specialize_loop_unpacks_expr(a, next_id, id_limit, changed);
+            specialize_loop_unpacks_expr(f, pure_globals, env_locals, next_id, id_limit, changed);
+            specialize_loop_unpacks_expr(a, pure_globals, env_locals, next_id, id_limit, changed);
         }
-        Core::Lam(_, b) => specialize_loop_unpacks_expr(b, next_id, id_limit, changed),
-        Core::Let(bs, body) => {
-            for (_, r) in bs.iter_mut() {
-                specialize_loop_unpacks_expr(r, next_id, id_limit, changed);
+        Core::Lam(p, b) => {
+            let added = env_locals.insert(p.clone());
+            specialize_loop_unpacks_expr(b, pure_globals, env_locals, next_id, id_limit, changed);
+            if added {
+                env_locals.remove(p.as_str());
             }
-            specialize_loop_unpacks_expr(body, next_id, id_limit, changed);
+        }
+        Core::Let(bs, body) => {
+            let mut added = Vec::with_capacity(bs.len());
+            for (n, _) in bs.iter() {
+                if env_locals.insert(n.clone()) {
+                    added.push(n.clone());
+                }
+            }
+            for (_, r) in bs.iter_mut() {
+                specialize_loop_unpacks_expr(r, pure_globals, env_locals, next_id, id_limit, changed);
+            }
+            specialize_loop_unpacks_expr(body, pure_globals, env_locals, next_id, id_limit, changed);
             if bs.len() == 1 {
                 let (f, rhs) = &mut bs[0];
-                if try_specialize_loop_binding(f.as_str(), rhs, next_id, id_limit) {
+                if try_specialize_loop_binding(f.as_str(), rhs, pure_globals, env_locals, next_id, id_limit) {
                     *changed = true;
                 }
             }
+            for n in added {
+                env_locals.remove(n.as_str());
+            }
         }
-        Core::Case(s, _, alts) => {
-            specialize_loop_unpacks_expr(s, next_id, id_limit, changed);
+        Core::Case(s, cb, alts) => {
+            specialize_loop_unpacks_expr(s, pure_globals, env_locals, next_id, id_limit, changed);
+            let added_cb = env_locals.insert(cb.clone());
             for a in alts {
-                let (Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b)) = a;
-                specialize_loop_unpacks_expr(b, next_id, id_limit, changed);
+                match a {
+                    Alt::Con(_, fs, b) => {
+                        let mut added = Vec::with_capacity(fs.len());
+                        for fld in fs.iter() {
+                            if env_locals.insert(fld.clone()) {
+                                added.push(fld.clone());
+                            }
+                        }
+                        specialize_loop_unpacks_expr(b, pure_globals, env_locals, next_id, id_limit, changed);
+                        for fld in added {
+                            env_locals.remove(fld.as_str());
+                        }
+                    }
+                    Alt::Lit(_, b) | Alt::Default(b) => {
+                        specialize_loop_unpacks_expr(b, pure_globals, env_locals, next_id, id_limit, changed);
+                    }
+                }
+            }
+            if added_cb {
+                env_locals.remove(cb.as_str());
             }
         }
         Core::Con(_, args) | Core::Prim(_, args) => {
             for a in args {
-                specialize_loop_unpacks_expr(a, next_id, id_limit, changed);
+                specialize_loop_unpacks_expr(a, pure_globals, env_locals, next_id, id_limit, changed);
             }
         }
     }
@@ -5936,7 +6698,7 @@ mod int_checks_tests {
                 )),
             ),
         }];
-        let changed = specialize_loop_unpacks(&mut binds);
+        let changed = specialize_loop_unpacks(&mut binds, 0);
         assert!(changed.contains("Test.loop"));
         // Locate the inner worker `go~lu*` inside `arr`'s `Test.Box` alt and verify it has no `case arr`.
         fn find_worker(e: &Core) -> Option<&Core> {
@@ -6105,7 +6867,7 @@ mod int_checks_tests {
             mk_bind("Test.dup_fields", go_dup_fields),
             mk_bind("Test.same_step", go_same_step),
         ];
-        let changed = specialize_loop_unpacks(&mut binds);
+        let changed = specialize_loop_unpacks(&mut binds, 0);
         assert!(
             changed.is_empty(),
             "none of the capture/shadowing/dup-field loops should specialize, got {changed:?}"
@@ -6256,6 +7018,342 @@ mod int_checks_tests {
         let changed = unpack_known_con_args(&mut binds, 0);
         assert!(changed.is_empty(), "escaping function must not be unpacked, got {changed:?}");
     }
+
+    #[test]
+    fn specialize_loop_unpacks_peels_pure_invariant_call_scrutinee() {
+        // Pure helper `T.parse` and `T.check`, called inside a loop on invariant `doc`.
+        // Iteration 0 runs `T.parse doc` and `T.check r` once; inner worker `go~lu*` skips both.
+        let parse_fn = Core::Lam(
+            "d".into(),
+            Box::new(Core::Con(
+                "T.Right".into(),
+                vec![Core::Con("T.Pair".into(), vec![var("d"), Core::Con("T.Nil".into(), vec![])])],
+            )),
+        );
+        let check_fn = Core::Lam("r".into(), Box::new(var("r")));
+        let go_rhs = Core::Lam(
+            "k".into(),
+            Box::new(Core::Lam(
+                "acc".into(),
+                Box::new(Core::Case(
+                    Box::new(Core::Prim("==#".into(), vec![var("k"), Core::Lit(Lit::Int(0))])),
+                    "c0".into(),
+                    vec![
+                        Alt::Lit(Lit::Int(1), var("acc")),
+                        Alt::Default(Core::Case(
+                            Box::new(app(var("T.parse"), var("doc"))),
+                            "cb1".into(),
+                            vec![
+                                Alt::Con("T.Left".into(), vec!["e".into()], var("e")),
+                                Alt::Con(
+                                    "T.Right".into(),
+                                    vec!["pair".into()],
+                                    Core::Case(
+                                        Box::new(var("pair")),
+                                        "cb2".into(),
+                                        vec![Alt::Con(
+                                            "T.Pair".into(),
+                                            vec!["v".into(), "rest".into()],
+                                            Core::Case(
+                                                Box::new(app(var("T.check"), var("rest"))),
+                                                "cb3".into(),
+                                                vec![Alt::Con(
+                                                    "T.Nil".into(),
+                                                    vec![],
+                                                    app(
+                                                        app(var("go"), Core::Prim("-#".into(), vec![var("k"), Core::Lit(Lit::Int(1))])),
+                                                        Core::Prim("+#".into(), vec![var("acc"), var("v")]),
+                                                    ),
+                                                )],
+                                            ),
+                                        )],
+                                    ),
+                                ),
+                            ],
+                        )),
+                    ],
+                )),
+            )),
+        );
+        let caller = Core::Lam(
+            "doc".into(),
+            Box::new(Core::Let(
+                vec![("go".into(), go_rhs)],
+                Box::new(app(app(var("go"), Core::Lit(Lit::Int(10))), Core::Lit(Lit::Int(0)))),
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "T.parse".into(), body: parse_fn },
+            TopBind { name: "T.check".into(), body: check_fn },
+            TopBind { name: "T.main".into(), body: caller },
+        ];
+        let changed = specialize_loop_unpacks(&mut binds, 0);
+        assert!(changed.contains("T.main"), "pure invariant call scrutinees should peel: {changed:?}");
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
+        fn find_worker(e: &Core) -> Option<&Core> {
+            match e {
+                Core::Let(bs, b) => bs
+                    .iter()
+                    .find_map(|(n, r)| if n.starts_with("go~lu") { Some(r) } else { find_worker(r) })
+                    .or_else(|| find_worker(b)),
+                Core::Lam(_, b) => find_worker(b),
+                Core::Case(s, _, alts) => find_worker(s).or_else(|| {
+                    alts.iter().find_map(|a| match a {
+                        Alt::Con(_, _, b) | Alt::Lit(_, b) | Alt::Default(b) => find_worker(b),
+                    })
+                }),
+                Core::App(f, a) => find_worker(f).or_else(|| find_worker(a)),
+                _ => None,
+            }
+        }
+        fn mentions_var(e: &Core, name: &str) -> bool {
+            match e {
+                Core::Var(v) => v == name,
+                Core::Lam(p, b) => p != name && mentions_var(b, name),
+                Core::Let(bs, b) => {
+                    !bs.iter().any(|(n, _)| n == name)
+                        && (bs.iter().any(|(_, r)| mentions_var(r, name)) || mentions_var(b, name))
+                }
+                Core::Case(s, cb, alts) => {
+                    mentions_var(s, name)
+                        || (cb != name
+                            && alts.iter().any(|a| match a {
+                                Alt::Con(_, fs, b) => !fs.iter().any(|x| x == name) && mentions_var(b, name),
+                                Alt::Lit(_, b) | Alt::Default(b) => mentions_var(b, name),
+                            }))
+                }
+                Core::App(f, a) => mentions_var(f, name) || mentions_var(a, name),
+                Core::Con(_, args) | Core::Prim(_, args) => args.iter().any(|a| mentions_var(a, name)),
+                _ => false,
+            }
+        }
+        let worker = find_worker(&binds[2].body).expect("expected specialized worker go~lu*");
+        assert!(!mentions_var(worker, "T.parse"), "worker must not re-call T.parse: {worker:?}");
+        assert!(!mentions_var(worker, "T.check"), "worker must not re-call T.check: {worker:?}");
+        assert!(!mentions_var(worker, "doc"), "worker must not retain doc: {worker:?}");
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_rejects_impure_invariant_call_scrutinee() {
+        // Impure helper calling `readMutVar#` (or an unknown extern) must NEVER be peeled.
+        let impure_fn = Core::Lam(
+            "r".into(),
+            Box::new(Core::Prim("readMutVar#".into(), vec![var("r"), Core::Prim("realWorld#".into(), vec![])])),
+        );
+        let go_rhs = Core::Lam(
+            "k".into(),
+            Box::new(Core::Case(
+                Box::new(Core::Prim("==#".into(), vec![var("k"), Core::Lit(Lit::Int(0))])),
+                "c0".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Case(
+                        Box::new(app(var("T.readRef"), var("ref"))),
+                        "cb".into(),
+                        vec![Alt::Con(
+                            "T.Box".into(),
+                            vec!["v".into()],
+                            app(var("go"), Core::Prim("-#".into(), vec![var("k"), var("v")])),
+                        )],
+                    )),
+                ],
+            )),
+        );
+        let caller = Core::Lam(
+            "ref".into(),
+            Box::new(Core::Let(
+                vec![("go".into(), go_rhs)],
+                Box::new(app(var("go"), Core::Lit(Lit::Int(10)))),
+            )),
+        );
+        let mut binds = vec![
+            TopBind { name: "T.readRef".into(), body: impure_fn },
+            TopBind { name: "T.main".into(), body: caller },
+        ];
+        let changed = specialize_loop_unpacks(&mut binds, 0);
+        assert!(changed.is_empty(), "impure scrutinee call must NOT be peeled, got {changed:?}");
+    }
+
+    fn make_loop_with_scrutinee(free_params: &[&str], scrut: Core) -> Core {
+        let go_rhs = Core::Lam(
+            "k".into(),
+            Box::new(Core::Case(
+                Box::new(Core::Prim("==#".into(), vec![var("k"), Core::Lit(Lit::Int(0))])),
+                "c0".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Case(
+                        Box::new(scrut),
+                        "cb".into(),
+                        vec![Alt::Con(
+                            "T.Box".into(),
+                            vec!["v".into()],
+                            app(var("go"), Core::Prim("-#".into(), vec![var("k"), var("v")])),
+                        )],
+                    )),
+                ],
+            )),
+        );
+        let mut body = Core::Let(
+            vec![("go".into(), go_rhs)],
+            Box::new(app(var("go"), Core::Lit(Lit::Int(10)))),
+        );
+        for &p in free_params.iter().rev() {
+            body = Core::Lam(p.into(), Box::new(body));
+        }
+        body
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_rejects_overapplied_and_magic_calls() {
+        let my_id = Core::Lam("x".into(), Box::new(var("x")));
+        let magic_id = Core::Lam("x".into(), Box::new(var("x")));
+
+        // 1. Over-applied pure global (`myId act s0`, arity 1 called with 2 args),
+        //    even when another loop calls `myId` legally with 1 arg so `myId` is in `pure_globals`.
+        let mut binds = vec![
+            TopBind { name: "T.myId".into(), body: my_id.clone() },
+            TopBind {
+                name: "T.okLoop".into(),
+                body: make_loop_with_scrutinee(&["box"], app(var("T.myId"), var("box"))),
+            },
+            TopBind {
+                name: "T.overappliedGlobal".into(),
+                body: make_loop_with_scrutinee(&["act", "s0"], app(app(var("T.myId"), var("act")), var("s0"))),
+            },
+        ];
+        let changed = specialize_loop_unpacks(&mut binds, 0);
+        assert!(changed.contains("T.okLoop"), "1-arg call to T.myId should peel");
+        assert!(
+            !changed.contains("T.overappliedGlobal"),
+            "over-applied global T.myId act s0 must NOT be peeled: {changed:?}"
+        );
+
+        // 2. Over-applied local lambda (`let h = \x -> x in h act s0`).
+        let local_over = Core::Let(
+            vec![("h".into(), Core::Lam("x".into(), Box::new(var("x"))))],
+            Box::new(app(app(var("h"), var("act")), var("s0"))),
+        );
+        let mut binds = vec![TopBind {
+            name: "T.overappliedLocal".into(),
+            body: make_loop_with_scrutinee(&["act", "s0"], local_over),
+        }];
+        assert!(
+            specialize_loop_unpacks(&mut binds, 0).is_empty(),
+            "over-applied local_lams call must NOT be peeled"
+        );
+
+        // 3. Over-applied direct Core::Lam (`(\x -> x) act s0`).
+        let direct_over = app(app(Core::Lam("x".into(), Box::new(var("x"))), var("act")), var("s0"));
+        let mut binds = vec![TopBind {
+            name: "T.overappliedLam".into(),
+            body: make_loop_with_scrutinee(&["act", "s0"], direct_over),
+        }];
+        assert!(
+            specialize_loop_unpacks(&mut binds, 0).is_empty(),
+            "over-applied direct Core::Lam call must NOT be peeled"
+        );
+
+        // 4. GHC.Magic.noinline / lazy (and GHC.Internal.Magic equivalents) excluded even for 1-arg calls.
+        for magic_name in [
+            "GHC.Magic.noinline",
+            "GHC.Magic.lazy",
+            "GHC.Internal.Magic.noinline",
+            "GHC.Internal.Magic.lazy",
+        ] {
+            let mut binds = vec![
+                TopBind { name: magic_name.into(), body: magic_id.clone() },
+                TopBind {
+                    name: "T.magic1".into(),
+                    body: make_loop_with_scrutinee(&["x"], app(var(magic_name), var("x"))),
+                },
+                TopBind {
+                    name: "T.magic2".into(),
+                    body: make_loop_with_scrutinee(&["f", "k"], app(app(var(magic_name), var("f")), var("k"))),
+                },
+            ];
+            let changed = specialize_loop_unpacks(&mut binds, 0);
+            assert!(
+                changed.is_empty(),
+                "{magic_name} must NEVER be peeled (1-arg or 2-arg), got {changed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_lam_shadows_local_lams() {
+        // `let h = \x -> x in (\h -> h arg)` — inner `h` shadows the local lambda `h` with an
+        // arbitrary lambda parameter, so calling `h arg` must NOT be treated as pure.
+        let shadowed_expr = Core::Let(
+            vec![("h".into(), Core::Lam("x".into(), Box::new(var("x"))))],
+            Box::new(Core::Lam("h".into(), Box::new(app(var("h"), var("arg"))))),
+        );
+        let env: HashSet<String> = ["arg".to_string()].into_iter().collect();
+        let pure_globals: HashMap<String, usize> = HashMap::default();
+        assert!(
+            !lu_expr_is_pure(&shadowed_expr, &pure_globals, &env),
+            "lu_expr_is_pure must reject Core::Lam shadowing a local_lams binder"
+        );
+
+        // Also check via `specialize_loop_unpacks` when applied to an opaque free variable `f`.
+        let applied_shadowed = Core::Let(
+            vec![("h".into(), Core::Lam("x".into(), Box::new(var("x"))))],
+            Box::new(app(
+                Core::Lam("h".into(), Box::new(app(var("h"), var("arg")))),
+                var("f"),
+            )),
+        );
+        let mut binds = vec![TopBind {
+            name: "T.lamShadow".into(),
+            body: make_loop_with_scrutinee(&["f", "arg"], applied_shadowed),
+        }];
+        let changed = specialize_loop_unpacks(&mut binds, 0);
+        assert!(
+            changed.is_empty(),
+            "Core::Lam shadowing local_lams must NOT be peeled, got {changed:?}"
+        );
+    }
+
+    #[test]
+    fn specialize_loop_unpacks_rejects_byte_array_contents_prim() {
+        assert!(!lu_is_pure_prim("byteArrayContents#"));
+        assert!(!lu_is_pure_prim("mutableByteArrayContents#"));
+        assert!(!lu_is_pure_prim("indexWord8OffAddr#"));
+        assert!(lu_is_pure_prim("indexWord8Array#"));
+
+        let go_rhs = Core::Lam(
+            "k".into(),
+            Box::new(Core::Case(
+                Box::new(Core::Prim("==#".into(), vec![var("k"), Core::Lit(Lit::Int(0))])),
+                "c0".into(),
+                vec![
+                    Alt::Lit(Lit::Int(1), Core::Lit(Lit::Int(0))),
+                    Alt::Default(Core::Case(
+                        Box::new(Core::Prim("byteArrayContents#".into(), vec![var("ba")])),
+                        "addr".into(),
+                        vec![Alt::Lit(
+                            Lit::Int(0),
+                            app(var("go"), Core::Prim("-#".into(), vec![var("k"), Core::Lit(Lit::Int(1))])),
+                        )],
+                    )),
+                ],
+            )),
+        );
+        let caller = Core::Lam(
+            "ba".into(),
+            Box::new(Core::Let(
+                vec![("go".into(), go_rhs)],
+                Box::new(app(var("go"), Core::Lit(Lit::Int(10)))),
+            )),
+        );
+        let mut binds = vec![TopBind { name: "T.main".into(), body: caller }];
+        let changed = specialize_loop_unpacks(&mut binds, 0);
+        assert!(
+            changed.is_empty(),
+            "byteArrayContents# scrutinee must NOT be peeled, got {changed:?}"
+        );
+    }
 }
+
 
 
