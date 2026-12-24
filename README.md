@@ -37,6 +37,7 @@ and `-fno-code` front-end/type-system edge cases):
 ```sh
 cargo build --release -p hsfuzz
 ./target/release/hsfuzz --hsc target/release/hsc --count 500 --seed 1 --out target/hsfuzz
+./target/release/hsfuzz --hsc target/release/hsc --duration 30m --seed 1 --out target/hsfuzz
 ```
 
 ## CHURCH (`church`) — Drop-In `cabal` Replacement
