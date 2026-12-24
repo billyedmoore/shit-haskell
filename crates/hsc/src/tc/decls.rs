@@ -295,7 +295,7 @@ impl Checker {
         self.errors.clear();
         self.poisoned_vars.clear();
         self.bad_sig_names.clear();
-        self.metas.poisoned_metas.clear();
+        self.metas.clear_poisoned();
         self.out.clear();
         let decls = &m.decls;
 
@@ -490,6 +490,9 @@ impl Checker {
         let mut pending_newtypes = Vec::new();
         for d in decls {
             if let Decl::Data(dd) = d {
+                if !self.env.data_decls.contains_key(&format!("{}.{}", self.module, dd.name)) {
+                    continue;
+                }
                 if let Err(e) = self.register_newtype_deriving(dd, None, &mut instance_locs, &mut pending_newtypes) {
                     self.record_error(e);
                 }
@@ -556,6 +559,11 @@ impl Checker {
         }
         for (i, d) in derived.iter().enumerate() {
             if let Decl::Instance(id) = d {
+                if let Some((Type::Con(q, _), _)) = instance_head_parts(&id.head) {
+                    if failed_classes.contains(&global_tycon_name(q)) {
+                        continue;
+                    }
+                }
                 let before = self.env.instances.len();
                 match self.instance_header(id, &mut instance_locs) {
                     Ok(()) => {
@@ -587,11 +595,16 @@ impl Checker {
             // A boot file declares types only: each signature is the value's scheme.
             for d in &value_decls {
                 if let Decl::Sig { names, ty, loc } = d {
+                    if names.iter().all(|n| self.bad_sig_names.contains(n)) {
+                        continue;
+                    }
                     self.loc = *loc;
                     match self.sig_scheme(ty, &[]) {
                         Ok(scheme) => {
                             for n in names {
-                                self.env.values.insert(format!("{}.{n}", self.module), scheme.clone());
+                                if !self.bad_sig_names.contains(n) {
+                                    self.env.values.insert(format!("{}.{n}", self.module), scheme.clone());
+                                }
                             }
                         }
                         Err(e) => self.record_error(e),
@@ -624,8 +637,9 @@ impl Checker {
                 match res {
                     Ok(b) => binds.extend(b),
                     Err(e) => {
-                        if std::env::var_os("HSC_DEBUG_RULES").is_some() {
-                            if let Decl::Fun { name, .. } = d {
+                        if let Decl::Fun { name, .. } = d {
+                            self.vars.remove(&format!("{}.{name}", self.module));
+                            if std::env::var_os("HSC_DEBUG_RULES").is_some() {
                                 eprintln!("rule {} in {} not checked: {}", name, self.module, e.msg);
                             }
                         }
@@ -2080,6 +2094,9 @@ impl Checker {
         }
 
         // Skolemise the instance variables (named as in the source); the context is given.
+        let saved_skol_binds = self.metas.skol_binds.clone();
+        let saved_skol_apps = self.skol_apps.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
         let names: Vec<String> =
             (0..inst.nvars as usize).map(|i| tvs.get(i).cloned().unwrap_or_else(|| format!("i{i}"))).collect();
         let skolems: Vec<Ty> = names.iter().map(|n| self.metas.fresh_skolem(n)).collect();
@@ -2297,7 +2314,7 @@ impl Checker {
                             if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
                                 if let Some(t) = self.coercible_partner(m) {
                                     if mentions_skolem(&t, &skolems) {
-                                        self.metas.subst[m as usize] = Some(t);
+                                        self.metas.set_subst(m, Some(t));
                                         fixed = true;
                                     }
                                 }
@@ -2324,6 +2341,9 @@ impl Checker {
                 self.record_error(e);
             }
         }
+        self.metas.skol_binds = saved_skol_binds;
+        self.skol_apps = saved_skol_apps;
+        self.skol_kinds = saved_skol_kinds;
         self.scoped.truncate(scope_len);
         self.givens.truncate(givens_len);
 
@@ -2807,21 +2827,26 @@ impl Checker {
                 for (sup_idx, sup) in info.supers.iter().enumerate() {
                     let sup_pred = super::types::subst_gen_pred(sup, &head_skolems);
                     let sup_ev = self.fresh_name("nsup");
-                    let outer_w = std::mem::take(&mut self.wanted);
                     let sup_res = self.with_speculative(|tc| {
-                        tc.solve(vec![Wanted {
-                            pred: sup_pred,
-                            ev: sup_ev.clone(),
-                            loc: pending.loc,
-                            origin: super::WantedOrigin::Other,
-                        }])
+                        tc.with_recovery_scope(|tc| {
+                            let (sup_binds, sup_res_list) = tc.solve(vec![Wanted {
+                                pred: sup_pred,
+                                ev: sup_ev.clone(),
+                                loc: pending.loc,
+                                origin: super::WantedOrigin::Other,
+                            }])?;
+                            if sup_res_list.is_empty() {
+                                Ok(sup_binds)
+                            } else {
+                                Err(TcError { loc: pending.loc, msg: String::new() })
+                            }
+                        })
                     });
-                    self.wanted = outer_w;
                     match sup_res {
-                        Ok((sup_binds, sup_res_list)) if sup_res_list.is_empty() => {
+                        Ok(sup_binds) => {
                             fields.push(super::expr::wrap_let(sup_binds, Core::Var(sup_ev)));
                         }
-                        _ => {
+                        Err(_) => {
                             let mut fresh = || self.fresh_name("ns");
                             fields.push(super::select_field(
                                 Core::Var(ev.clone()),
@@ -3550,6 +3575,76 @@ good2 = op B
             tc.record_error(TcError { loc: Loc { line: i as u32 + 10, col: 1 }, msg: format!("err {i}") });
         }
         assert_eq!(tc.errors.len(), super::super::MAX_ERRORS);
+    }
+
+    fn check_source_with_checker(src: &str) -> (Checker, Result<Vec<TopBind>, Vec<TcError>>) {
+        let full = format!("{{-# LANGUAGE NoImplicitPrelude #-}}\nmodule Test where\n{src}\n");
+        let (parsed, exts) = crate::syntax::parse_module_source(&full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        let res = tc.check_module(&renamed).map_err(|es| es.0);
+        (tc, res)
+    }
+
+    #[test]
+    fn failed_speculative_rule_does_not_corrupt_monomorphic_binding_or_leak_env_values() {
+        let (tc, res) = check_source_with_checker(
+            r#"
+data A = A
+data B = B
+class Cls a where
+  mk :: a
+instance Cls A where
+  mk = A
+takesB :: B -> B
+takesB b = b
+x = mk
+{-# RULES "bad" takesB x = A #-}
+class Use a where
+  use :: a -> A
+instance Use A where
+  use _ = x
+"#,
+        );
+        let binds = res.expect("discarded RULES pragma must not corrupt a valid module");
+        assert!(!binds.is_empty());
+        assert!(
+            tc.env.values.keys().all(|k| !k.contains(crate::rename::RULE_PREFIX)),
+            "discarded rule leaked into env.values: {:?}",
+            tc.env.values.keys().collect::<Vec<_>>(),
+        );
+        assert!(
+            tc.warnings.is_empty(),
+            "discarded rule should not leak warnings: {:?}",
+            tc.warnings,
+        );
+    }
+
+    #[test]
+    fn failed_binding_unifying_outer_monomorphic_meta_does_not_cascade() {
+        let errs = check_source(
+            r#"
+data A = A
+data B = B
+class Cls a where
+  mk :: a
+instance Cls A where
+  mk = A
+takesA :: A -> A
+takesA a = a
+takesB :: B -> B
+takesB b = b
+x = mk
+bad :: A
+bad = takesB x
+good :: A
+good = takesA x
+"#,
+        )
+        .unwrap_err();
+        assert_eq!(errs.len(), 1, "expected exactly 1 error (no cascade to good), got: {errs:#?}");
+        assert!(errs[0].msg.contains("‘bad’"), "unexpected error: {}", errs[0].msg);
     }
 }
 

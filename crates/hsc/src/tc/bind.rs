@@ -74,7 +74,7 @@ impl Checker {
                 }
                 self.loc = *loc;
                 let scheme = if recover {
-                    match self.with_recovery_scope(|tc| tc.sig_scheme(ty, &[])) {
+                    match self.sig_scheme(ty, &[]) {
                         Ok(s) => s,
                         Err(err) => {
                             self.record_error(err);
@@ -123,6 +123,17 @@ impl Checker {
                     });
                 }
                 Decl::PatBind { pat, rhs, loc } => {
+                    if recover && !bad_sigs.is_empty() {
+                        let raw_vars = crate::rename::pat_vars(pat);
+                        if raw_vars.iter().any(|(v, _)| bad_sigs.contains(v)) {
+                            for (v, _) in raw_vars {
+                                let key = key_of(&v);
+                                self.vars.insert(key.clone(), Scheme::error());
+                                self.poisoned_vars.insert(key);
+                            }
+                            continue;
+                        }
+                    }
                     // A variable of the pattern with a monomorphic signature (`w :: Word; !w = e`)
                     // gets its type there.
                     let pat = annotate_pat(pat, &|v: &str| {
@@ -390,7 +401,7 @@ impl Checker {
             }
             for m in pinned {
                 if qmetas.contains(&m) {
-                    self.metas.levels[m as usize] = outer_level;
+                    self.metas.set_level(m, outer_level);
                     qmetas.retain(|x| *x != m);
                 }
             }
@@ -446,7 +457,7 @@ impl Checker {
                 // meta upward, which would let an enclosing binding unsoundly generalise it.
                 for m in &ms {
                     if self.metas.levels[*m as usize] > outer_level {
-                        self.metas.levels[*m as usize] = outer_level;
+                        self.metas.set_level(*m, outer_level);
                     }
                     qmetas.retain(|x| x != m);
                 }
@@ -459,7 +470,7 @@ impl Checker {
             } else {
                 for m in &ms {
                     if self.metas.levels[*m as usize] > outer_level {
-                        self.metas.levels[*m as usize] = outer_level;
+                        self.metas.set_level(*m, outer_level);
                     }
                     qmetas.retain(|x| x != m);
                 }
@@ -704,7 +715,7 @@ impl Checker {
                 }
                 if let Some(t) = self.coercible_partner(m) {
                     if mentions(&t, &skolems) {
-                        self.metas.subst[m as usize] = Some(t);
+                        self.metas.set_subst(m, Some(t));
                         fixed = true;
                     }
                 }
@@ -803,19 +814,31 @@ impl Checker {
     }
 
     pub fn fun_clauses(&mut self, clauses: &[Clause], ty: &Ty, name: &str) -> TR<Core> {
-        self.with_application_scope(|tc| tc.fun_clauses_body(clauses, ty, name)).map_err(|mut err| {
-            let name = super::types::unqualify(name).split('%').next().unwrap_or(name);
-            if name == "$sig" {
-                err.msg.push_str("\nIn an expression type signature");
-            } else if let Some(method) = name.strip_prefix("$dm") {
-                err.msg.push_str(&format!("\nIn the default equation for ‘{method}’"));
-            } else if let Some(method) = name.strip_suffix("@inst") {
-                err.msg.push_str(&format!("\nIn an instance method for ‘{method}’"));
-            } else if !name.starts_with('$') {
-                err.msg.push_str(&format!("\nIn an equation for ‘{name}’"));
+        let err_mark = self.errors.len();
+        match self.with_application_scope(|tc| tc.fun_clauses_body(clauses, ty, name)) {
+            Ok(core) => Ok(core),
+            Err(mut err) => {
+                let name = super::types::unqualify(name).split('%').next().unwrap_or(name);
+                let ctx = if name == "$sig" {
+                    Some("\nIn an expression type signature".to_string())
+                } else if let Some(method) = name.strip_prefix("$dm") {
+                    Some(format!("\nIn the default equation for ‘{method}’"))
+                } else if let Some(method) = name.strip_suffix("@inst") {
+                    Some(format!("\nIn an instance method for ‘{method}’"))
+                } else if !name.starts_with('$') {
+                    Some(format!("\nIn an equation for ‘{name}’"))
+                } else {
+                    None
+                };
+                if let Some(ctx) = ctx {
+                    err.msg.push_str(&ctx);
+                    for secondary in &mut self.errors[err_mark..] {
+                        secondary.msg.push_str(&ctx);
+                    }
+                }
+                Err(err)
             }
-            err
-        })
+        }
     }
 
     fn fun_clauses_body(&mut self, clauses: &[Clause], ty: &Ty, name: &str) -> TR<Core> {
@@ -890,7 +913,7 @@ impl Checker {
             let body = self.rhs_body(&c.rhs, &res)?;
             let body = self.alt_end_pats(mark, &mut pats, body)?;
             for m in self.flex_kinds.clone() {
-                self.metas.subst[m as usize] = None;
+                self.metas.set_subst(m, None);
             }
             rows.push(Row { pats, body });
         }

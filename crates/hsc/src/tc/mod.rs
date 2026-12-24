@@ -329,53 +329,62 @@ impl Checker {
 
     /// Runs an independent typechecking unit (binding group, signed binding, instance body,
     /// method, or declaration) with isolated transient state. On `Ok`, newly floated wanteds,
-    /// callsites, and Typeable kind hints merge back into the outer state. On `Err`, all
-    /// transient state added by the failed unit is rolled back so it cannot leak into subsequent
-    /// units, while `self.errors` is preserved.
+    /// callsites, Typeable kind hints, deferred equalities, and coercions merge back into the
+    /// outer state. On `Err`, all transient state and meta mutations added by the failed unit are
+    /// rolled back so they cannot leak into subsequent units, while `self.errors` is preserved.
     pub(super) fn with_recovery_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> TR<T>) -> TR<T> {
+        let metas_cp = self.metas.checkpoint();
         let mut saved_wanted = std::mem::take(&mut self.wanted);
         let mut saved_callsites = std::mem::take(&mut self.callsites);
         let mut saved_hints = std::mem::take(&mut self.typeable_kind_hints);
+        let mut saved_deferred_eqs = std::mem::take(&mut self.deferred_eqs);
+        let mut saved_coercions = std::mem::take(&mut self.coercions);
         let saved_level = self.level;
         let saved_givens_len = self.givens.len();
         let saved_scoped_len = self.scoped.len();
         let saved_pat_bound_len = self.pat_bound.len();
         let saved_quote_monads_len = self.quote_monads.len();
         let saved_bound_scope_len = self.bound_scope.len();
+        let saved_warnings_len = self.warnings.len();
         let saved_given_wait = self.given_wait;
         let saved_flex_kinds = self.flex_kinds.clone();
         let saved_skol_apps = self.skol_apps.clone();
         let saved_skol_binds = self.metas.skol_binds.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
-        let saved_deferred_eqs = self.deferred_eqs.clone();
-        let saved_coercions = self.coercions.clone();
         let saved_loc = self.loc;
 
         let res = f(self);
         if res.is_ok() {
+            self.metas.commit(metas_cp);
             saved_wanted.extend(self.wanted.drain(..));
             self.wanted = saved_wanted;
             saved_callsites.extend(self.callsites.drain());
             self.callsites = saved_callsites;
             saved_hints.extend(self.typeable_kind_hints.drain());
             self.typeable_kind_hints = saved_hints;
+            saved_deferred_eqs.extend(self.deferred_eqs.drain(..));
+            self.deferred_eqs = saved_deferred_eqs;
+            saved_coercions.extend(self.coercions.drain(..));
+            self.coercions = saved_coercions;
         } else {
+            self.metas.rollback(metas_cp);
             self.wanted = saved_wanted;
             self.callsites = saved_callsites;
             self.typeable_kind_hints = saved_hints;
+            self.deferred_eqs = saved_deferred_eqs;
+            self.coercions = saved_coercions;
             self.level = saved_level;
             self.givens.truncate(saved_givens_len);
             self.scoped.truncate(saved_scoped_len);
             self.pat_bound.truncate(saved_pat_bound_len);
             self.quote_monads.truncate(saved_quote_monads_len);
             self.bound_scope.truncate(saved_bound_scope_len);
+            self.warnings.truncate(saved_warnings_len);
             self.given_wait = saved_given_wait;
             self.flex_kinds = saved_flex_kinds;
             self.skol_apps = saved_skol_apps;
             self.metas.skol_binds = saved_skol_binds;
             self.skol_kinds = saved_skol_kinds;
-            self.deferred_eqs = saved_deferred_eqs;
-            self.coercions = saved_coercions;
             self.loc = saved_loc;
         }
         res
@@ -1320,7 +1329,7 @@ impl Checker {
                     for m in metas {
                         if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
                             if let Some(t) = self.coercible_partner(m) {
-                                self.metas.subst[m as usize] = Some(t);
+                                self.metas.set_subst(m, Some(t));
                                 progress = true;
                             }
                         }

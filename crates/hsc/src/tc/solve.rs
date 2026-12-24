@@ -2511,14 +2511,14 @@ impl Checker {
                 // role of a parameter (`coerce Set.intersection :: ModuleSet -> ...`, Set's
                 // parameter being nominal) makes it in GHC.
                 if let Some(t) = self.coercible_partner(m) {
-                    self.metas.subst[m as usize] = Some(t);
+                    self.metas.set_subst(m, Some(t));
                     progress = true;
                     continue;
                 }
                 // A type that only `Typeable` constrains is a kind argument this checker does not
                 // track (kinds are not inferred for signatures); it is taken as unit.
                 if preds_on_m.iter().all(|p| p.class == TYPEABLE_CLASS) && !preds_on_m.is_empty() {
-                    self.metas.subst[m as usize] = Some(Ty::con("Builtin.()"));
+                    self.metas.set_subst(m, Some(Ty::con("Builtin.()")));
                     progress = true;
                     continue;
                 }
@@ -2553,7 +2553,7 @@ impl Checker {
                         .is_some()
                     });
                     if ok {
-                        self.metas.subst[m as usize] = Some(cand_ty);
+                        self.metas.set_subst(m, Some(cand_ty));
                         progress = true;
                         break;
                     }

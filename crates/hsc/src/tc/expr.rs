@@ -1194,7 +1194,7 @@ impl Checker {
         if !self.poisoned_vars.is_empty() && self.poisoned_vars.contains(name) {
             for arg in &args {
                 if let Ty::Meta(m) = arg {
-                    self.metas.poisoned_metas.insert(*m);
+                    self.metas.poison(*m);
                 }
             }
         }
@@ -1615,7 +1615,7 @@ impl Checker {
                         .or_else(|| self.metas.names.get(m as usize).and_then(|n| n.clone()))
                         .unwrap_or_else(|| super::types::gen_name(idx as u32));
                     let sk = self.metas.fresh_skolem(&name);
-                    self.metas.subst[m as usize] = Some(sk);
+                    self.metas.set_subst(m, Some(sk));
                 }
             }
         }
@@ -1842,7 +1842,7 @@ impl Checker {
                         if !temp_skols.iter().any(|&(k, _)| k == *m) {
                             let sk_ty = self.metas.fresh_skolem("g");
                             if let Ty::Skol(sk_id, _) = sk_ty {
-                                self.metas.subst[*m as usize] = Some(sk_ty);
+                                self.metas.set_subst(*m, Some(sk_ty));
                                 temp_skols.push((*m, sk_id));
                             }
                         }
@@ -1861,11 +1861,12 @@ impl Checker {
             })();
             if !temp_skols.is_empty() {
                 for &(m, _) in &temp_skols {
-                    self.metas.subst[m as usize] = None;
+                    self.metas.set_subst(m, None);
                 }
-                for slot in &mut self.metas.subst[subst_before..] {
-                    if let Some(t) = slot {
-                        *t = unskolemize_ty(t, &temp_skols);
+                for idx in subst_before..self.metas.subst.len() {
+                    if let Some(t) = self.metas.subst[idx].clone() {
+                        let unsk = unskolemize_ty(&t, &temp_skols);
+                        self.metas.set_subst(idx as u32, Some(unsk));
                     }
                 }
                 for w in &mut self.wanted[wanted_before..] {
