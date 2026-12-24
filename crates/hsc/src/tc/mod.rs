@@ -2380,6 +2380,141 @@ type instance G (a :: B) = C
             "expected conflicting family instance error for standalone family, got:\n{rendered2}"
         );
     }
+
+    #[test]
+    fn rejects_conflicting_family_instances_with_partial_app_and_arrow_kind_synonyms() {
+        // 1. Nullary partial-application kind synonym `PairInt = Pair I` vs `Pair I B`
+        let pair_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+data Pair a b = MkPair a b
+type PairI = Pair I
+
+type family G (a :: k) :: *
+type instance G (a :: PairI B) = I
+type instance G (a :: Pair I B) = C
+"#;
+        let errs = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            pair_src,
+        )
+        .expect_err("expected conflicting family instances via PairI partial-app kind synonym to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for PairI, got:\n{rendered}"
+        );
+
+        // 2. Prefix arrow synonym `type Arrow = (->)` and `(->) I B` vs `I -> B`
+        let arrow_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type Arrow = (->)
+
+type family G (a :: k) :: *
+type instance G (a :: Arrow I B) = I
+type instance G (a :: I -> B) = C
+"#;
+        let errs2 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            arrow_syn_src,
+        )
+        .expect_err("expected conflicting family instances via Arrow synonym vs (->) to be rejected");
+        let rendered2: String = errs2.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered2.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for Arrow synonym, got:\n{rendered2}"
+        );
+
+        let prefix_arrow_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+
+type family G (a :: k) :: *
+type instance G (a :: (->) I B) = I
+type instance G (a :: I -> B) = C
+"#;
+        let errs3 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            prefix_arrow_src,
+        )
+        .expect_err("expected conflicting family instances via prefix (->) vs infix (->) to be rejected");
+        let rendered3: String = errs3.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered3.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for prefix arrow, got:\n{rendered3}"
+        );
+
+        // 3. Partial arrow synonym `type ArrowI = (->) I` vs `I -> B`
+        let partial_arrow_syn_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type ArrowI = (->) I
+
+type family G (a :: k) :: *
+type instance G (a :: ArrowI B) = I
+type instance G (a :: I -> B) = C
+"#;
+        let errs4 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            partial_arrow_syn_src,
+        )
+        .expect_err("expected conflicting family instances via ArrowI partial arrow synonym to be rejected");
+        let rendered4: String = errs4.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered4.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for ArrowI, got:\n{rendered4}"
+        );
+
+        // 4. Kind signature inside Type::App spine: ((Pair :: * -> * -> *) I :: * -> *) B vs Pair I B
+        let sig_spine_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+data Pair a b = MkPair a b
+
+type family G (a :: k) :: *
+type instance G (a :: ((Pair :: * -> * -> *) I :: * -> *) B) = I
+type instance G (a :: Pair I B) = C
+"#;
+        let errs5 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            sig_spine_src,
+        )
+        .expect_err("expected conflicting family instances with Type::Sig in Type::App spine to be rejected");
+        let rendered5: String = errs5.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered5.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for Type::Sig in spine, got:\n{rendered5}"
+        );
+
+        // 5. User-defined `type family Type :: *` must not be mistaken for `Data.Kind.Type`
+        let user_type_fam_src = r#"
+data I = MkI
+data B = T | F
+data C = MkC
+type family Type :: *
+type instance Type = B
+
+type family G (a :: k) :: *
+type instance G (a :: Type) = I
+type instance G (a :: B) = C
+"#;
+        let errs6 = check_source(
+            "DataKinds, KindSignatures, PolyKinds, StarIsType, TypeFamilies",
+            user_type_fam_src,
+        )
+        .expect_err("expected conflicting family instances under user-defined `type family Type` to be rejected");
+        let rendered6: String = errs6.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered6.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for user-defined type family Type, got:\n{rendered6}"
+        );
+    }
 }
 
 /// GHC.Prim's boxed unlifted types and their arities: each has kind `.. -> UnliftedType`.

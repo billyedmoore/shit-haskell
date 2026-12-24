@@ -1189,14 +1189,17 @@ impl Checker {
     }
 
     /// Converts a kind constructor name to a generative kind tag, returning `None` for type
-    /// families and unexpanded type synonyms (which are not generative and may reduce to another
-    /// kind).
+    /// families, unexpanded type synonyms, and raw arrow constructors (which are not generative
+    /// standalone kind tags).
     pub(super) fn generative_kind_con(&self, c: &str) -> Option<String> {
+        if self.env.families.contains_key(c) {
+            return None;
+        }
         let norm = normalize_kind_con(c);
         if norm == "Type" || norm == "GHC.Types.Constraint" {
             return Some(norm);
         }
-        if self.env.families.contains_key(c) || self.env.synonyms.contains_key(c) {
+        if is_arrow_con(c) || is_fun_con(c) || self.env.synonyms.contains_key(c) {
             return None;
         }
         Some(norm)
@@ -1217,7 +1220,7 @@ impl Checker {
                 return "_".into();
             }
             let args: Vec<String> = parts[1..].iter().map(|p| self.sanitize_kind_tag(p)).collect();
-            return format!("@({h} {})", args.join(" "));
+            return flatten_kind_app(h, args, false).unwrap_or_else(|| "_".into());
         }
         self.generative_kind_con(tag).unwrap_or_else(|| "_".into())
     }
@@ -1229,20 +1232,26 @@ impl Checker {
     /// Type families and unexpanded synonyms yield `None` (or `"_"` inside compound tags).
     pub(super) fn annotated_kind_name(&self, t: &Type) -> Option<String> {
         let Type::Sig(_, k) = t else { return None };
-        fn go(tc: &Checker, k: &Type) -> Option<String> {
+        fn go(tc: &Checker, k: &Type, allow_partial_arrow: bool) -> Option<String> {
             match k {
                 Type::Con(q, _) => {
                     let name = super::convert::global_tycon_name(q);
+                    if tc.env.families.contains_key(&name) {
+                        return None;
+                    }
                     let norm = normalize_kind_con(&name);
                     if norm == "Type" || norm == "GHC.Types.Constraint" {
                         return Some(norm);
                     }
-                    if tc.env.families.contains_key(&name) {
-                        return None;
+                    if is_arrow_con(&name) {
+                        return allow_partial_arrow.then(|| super::types::ARROW.to_string());
+                    }
+                    if is_fun_con(&name) {
+                        return allow_partial_arrow.then(|| super::types::FUN.to_string());
                     }
                     if let Some(syn) = tc.env.synonyms.get(&name) {
                         if syn.nparams == 0 {
-                            let tag = tc.ty_to_kind_tag(&syn.rhs);
+                            let tag = tc.ty_to_kind_tag_inner(&syn.rhs, allow_partial_arrow);
                             return (tag != "_").then_some(tag);
                         }
                         return None;
@@ -1250,58 +1259,147 @@ impl Checker {
                     Some(norm)
                 }
                 Type::Fun(_, res) | Type::MultFun(_, _, res) => {
-                    let tail = go(tc, res).unwrap_or_else(|| "_".into());
+                    let tail = go(tc, res, false).unwrap_or_else(|| "_".into());
                     Some(format!("->:{tail}"))
                 }
                 Type::App(..) => {
                     let mut cur = k;
                     let mut args = Vec::new();
-                    while let Type::App(f, a) = cur {
-                        args.push(a.as_ref());
-                        cur = f.as_ref();
+                    loop {
+                        match cur {
+                            Type::App(f, a) => {
+                                args.push(a.as_ref());
+                                cur = f.as_ref();
+                            }
+                            Type::Sig(inner, _) => cur = inner.as_ref(),
+                            _ => break,
+                        }
                     }
                     args.reverse();
-                    let h = go(tc, cur)?;
-                    let rendered: Vec<String> = args.into_iter().map(|a| go(tc, a).unwrap_or_else(|| "_".into())).collect();
-                    Some(format!("@({h} {})", rendered.join(" ")))
+                    let h = go(tc, cur, true)?;
+                    let rendered: Vec<String> = args
+                        .into_iter()
+                        .map(|a| go(tc, a, false).unwrap_or_else(|| "_".into()))
+                        .collect();
+                    flatten_kind_app(h, rendered, allow_partial_arrow)
                 }
-                Type::List(e, _) => Some(format!("@(Builtin.[] {})", go(tc, e).unwrap_or_else(|| "_".into()))),
+                Type::List(e, _) => {
+                    Some(format!("@(Builtin.[] {})", go(tc, e, false).unwrap_or_else(|| "_".into())))
+                }
                 Type::Tuple(ts, _) if !ts.is_empty() => {
                     let con = format!("Builtin.({})", ",".repeat(ts.len() - 1));
-                    let rendered: Vec<String> = ts.iter().map(|a| go(tc, a).unwrap_or_else(|| "_".into())).collect();
+                    let rendered: Vec<String> = ts
+                        .iter()
+                        .map(|a| go(tc, a, false).unwrap_or_else(|| "_".into()))
+                        .collect();
                     Some(format!("@({con} {})", rendered.join(" ")))
                 }
-                Type::Sig(inner, _) => go(tc, inner),
+                Type::Sig(inner, _) => go(tc, inner, allow_partial_arrow),
                 _ => None,
             }
         }
-        go(self, k)
+        go(self, k, false)
     }
 
-    pub(super) fn ty_to_kind_tag(&self, t: &Ty) -> String {
-        match t {
-            Ty::Forall(_, _, b) | Ty::Qual(_, b) => self.ty_to_kind_tag(b),
-            _ => {
-                if let Some((_, res)) = t.as_fun() {
-                    return format!("->:{}", self.ty_to_kind_tag(res));
-                }
-                let (head, args) = t.split_apps();
-                if args.is_empty() {
-                    match head {
-                        Ty::Con(c) => self.generative_kind_con(c).unwrap_or_else(|| "_".into()),
-                        _ => "_".into(),
-                    }
-                } else {
-                    let h = self.ty_to_kind_tag(head);
-                    if h == "_" {
-                        "_".into()
+    fn ty_to_kind_tag_inner(&self, t: &Ty, allow_partial_arrow: bool) -> String {
+        let mut cur = t;
+        let mut args = Vec::new();
+        loop {
+            match cur {
+                Ty::Forall(_, _, b) | Ty::Qual(_, b) => cur = b.as_ref(),
+                _ => {
+                    if let Some((inner, _)) = cur.as_kind_sig() {
+                        cur = inner;
+                    } else if args.is_empty() && cur.as_fun().is_some() {
+                        let (_, res) = cur.as_fun().unwrap();
+                        return format!("->:{}", self.ty_to_kind_tag(res));
+                    } else if let Ty::App(f, a) = cur {
+                        args.push(a.as_ref());
+                        cur = f.as_ref();
                     } else {
-                        let rendered: Vec<String> = args.into_iter().map(|a| self.ty_to_kind_tag(a)).collect();
-                        format!("@({h} {})", rendered.join(" "))
+                        break;
                     }
                 }
             }
         }
+        args.reverse();
+        let head_tag = match cur {
+            Ty::Con(c) => {
+                if (allow_partial_arrow || !args.is_empty()) && is_arrow_con(c) {
+                    super::types::ARROW.to_string()
+                } else if (allow_partial_arrow || !args.is_empty()) && is_fun_con(c) {
+                    super::types::FUN.to_string()
+                } else {
+                    self.generative_kind_con(c).unwrap_or_else(|| "_".into())
+                }
+            }
+            _ => "_".into(),
+        };
+        if args.is_empty() {
+            head_tag
+        } else if head_tag == "_" {
+            "_".into()
+        } else {
+            let rendered: Vec<String> = args.into_iter().map(|a| self.ty_to_kind_tag(a)).collect();
+            flatten_kind_app(head_tag, rendered, allow_partial_arrow).unwrap_or_else(|| "_".into())
+        }
+    }
+
+    pub(super) fn ty_to_kind_tag(&self, t: &Ty) -> String {
+        self.ty_to_kind_tag_inner(t, false)
+    }
+}
+
+fn is_arrow_con(name: &str) -> bool {
+    name == super::types::ARROW || name == "GHC.Types.->" || name == "->"
+}
+
+fn is_fun_con(name: &str) -> bool {
+    name == super::types::FUN || name == "Builtin.FUN"
+}
+
+fn flatten_kind_app(h: String, rendered: Vec<String>, allow_partial_arrow: bool) -> Option<String> {
+    let mut head = h;
+    let mut all_args = Vec::new();
+    while let Some(parts) = split_kind_app(&head) {
+        let new_head = parts[0].to_string();
+        let mut rest: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
+        rest.extend(all_args);
+        all_args = rest;
+        head = new_head;
+    }
+    all_args.extend(rendered);
+    if head == "_" || head.starts_with("->:") {
+        return None;
+    }
+    if is_arrow_con(&head) {
+        if all_args.len() == 2 {
+            return Some(format!("->:{}", all_args.last().unwrap()));
+        }
+        return (allow_partial_arrow && all_args.len() < 2).then(|| {
+            if all_args.is_empty() {
+                super::types::ARROW.to_string()
+            } else {
+                format!("@({} {})", super::types::ARROW, all_args.join(" "))
+            }
+        });
+    }
+    if is_fun_con(&head) {
+        if all_args.len() == 3 {
+            return Some(format!("->:{}", all_args.last().unwrap()));
+        }
+        return (allow_partial_arrow && all_args.len() < 3).then(|| {
+            if all_args.is_empty() {
+                super::types::FUN.to_string()
+            } else {
+                format!("@({} {})", super::types::FUN, all_args.join(" "))
+            }
+        });
+    }
+    if all_args.is_empty() {
+        Some(head)
+    } else {
+        Some(format!("@({head} {})", all_args.join(" ")))
     }
 }
 
