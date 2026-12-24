@@ -201,10 +201,11 @@ impl Checker {
             // can contain tens of thousands of plain String/list literals; disabling overloaded
             // literals avoids generating tens of thousands of redundant IsString/IsList constraints.
             let synthetic_th = group.len() == 1 && matches!(group[0].occ.as_str(), "hsc'reifyTable" | "hsc'setup");
-            let saved = (self.overloaded_strings, self.overloaded_lists);
+            let saved = (self.overloaded_strings, self.overloaded_lists, self.suppress_pat_warnings);
             if synthetic_th {
                 self.overloaded_strings = false;
                 self.overloaded_lists = false;
+                self.suppress_pat_warnings = true;
             }
             let res = if recover {
                 self.with_recovery_scope(|tc| tc.infer_scc(&group))
@@ -214,6 +215,7 @@ impl Checker {
             if synthetic_th {
                 self.overloaded_strings = saved.0;
                 self.overloaded_lists = saved.1;
+                self.suppress_pat_warnings = saved.2;
             }
             match res {
                 Ok(binds) => out.extend(binds),
@@ -317,6 +319,7 @@ impl Checker {
                         let bound = self.vars[k].ty.clone();
                         self.unify_at(&bound, &mono_of(k))?;
                     }
+                    self.check_pat_bind(pat, rhs, &t, it.loc);
                     let s = self.fresh_name("pb");
                     let mut fresh = |b: &str| self.fresh_name(b);
                     let rhs_core = compile_body(&body, Core::Fail("Non-exhaustive guards in pattern binding".into()), &mut fresh);
@@ -857,6 +860,7 @@ impl Checker {
             }
             let outer = if given_dicts.is_empty() { None } else { Some(std::mem::take(&mut self.wanted)) };
             let body = self.rhs_body(&clause.rhs, &ty)?;
+            self.check_clauses_exhaustiveness(clauses, &[], name);
             let mut fresh = |b: &str| self.fresh_name(b);
             let mut core = compile_body(
                 &body,
@@ -917,6 +921,7 @@ impl Checker {
             }
             rows.push(Row { pats, body });
         }
+        self.check_clauses_exhaustiveness(clauses, &arg_tys, name);
         let failure = self.pattern_failure(
             clauses,
             &format!("function {}", super::types::unqualify(name)),

@@ -2304,6 +2304,8 @@ impl Driver {
         self.checker.newtype_deriving = exts.is_on("GeneralizedNewtypeDeriving");
         self.checker.derive_anyclass = exts.is_on("DeriveAnyClass");
         self.checker.poly_kinds = exts.is_on("PolyKinds");
+        self.checker.warning_options = exts.warnings.clone();
+        self.checker.suppress_pat_warnings = source.is_none();
         // The renamer also adds the implicit Prelude import. Keep only the
         // broad imports that appear in the source for the import-list warning.
         let broad_imports: Vec<_> = if source.is_some()
@@ -2452,7 +2454,9 @@ impl Driver {
             };
             for decl in &module.decls {
                 match decl {
-                    Decl::Fun { name, loc, .. } => report(name, *loc),
+                    Decl::Fun { name, clauses, loc } if !crate::tc::patcheck::is_patsyn_selector(clauses) => {
+                        report(name, *loc)
+                    }
                     Decl::PatBind { pat, .. } => {
                         for (name, loc) in crate::rename::pat_vars(pat) {
                             report(&name, loc);

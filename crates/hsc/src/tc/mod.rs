@@ -14,6 +14,7 @@ pub mod env;
 pub mod families;
 pub mod expr;
 pub mod kinds;
+pub mod patcheck;
 pub mod solve;
 pub mod types;
 
@@ -200,6 +201,14 @@ pub struct Checker {
     /// True during speculative checks (rewrite rules, superclass probes) whose failures are
     /// discarded rather than recorded in `self.errors`.
     pub(super) speculative: bool,
+    /// Active warning flags for the module being checked.
+    pub(crate) warning_options: crate::diagnostic::WarningOptions,
+    /// Suppresses pattern exhaustiveness/redundancy warnings (e.g. library modules, derived code).
+    pub(crate) suppress_pat_warnings: bool,
+    /// Variables known to have matched a specific data constructor in the current branch
+    /// (e.g. `r@(RA{})` or `case r of RA{} -> ...`), used to suppress false
+    /// `-Wincomplete-record-updates` warnings.
+    pub(crate) known_cons: Vec<(String, String)>,
 }
 
 /// The module name of built-in syntax.
@@ -286,6 +295,9 @@ impl Checker {
             poisoned_vars: std::collections::HashSet::new(),
             bad_sig_names: std::collections::HashSet::new(),
             speculative: false,
+            warning_options: crate::diagnostic::WarningOptions::default(),
+            suppress_pat_warnings: false,
+            known_cons: Vec::new(),
         };
         c.install_builtins();
         c
@@ -346,6 +358,8 @@ impl Checker {
         let saved_quote_monads_len = self.quote_monads.len();
         let saved_bound_scope_len = self.bound_scope.len();
         let saved_warnings_len = self.warnings.len();
+        let saved_known_cons_len = self.known_cons.len();
+        let saved_suppress_pat_warnings = self.suppress_pat_warnings;
         let saved_given_wait = self.given_wait;
         let saved_flex_kinds = self.flex_kinds.clone();
         let saved_skol_apps = self.skol_apps.clone();
@@ -380,6 +394,8 @@ impl Checker {
             self.quote_monads.truncate(saved_quote_monads_len);
             self.bound_scope.truncate(saved_bound_scope_len);
             self.warnings.truncate(saved_warnings_len);
+            self.known_cons.truncate(saved_known_cons_len);
+            self.suppress_pat_warnings = saved_suppress_pat_warnings;
             self.given_wait = saved_given_wait;
             self.flex_kinds = saved_flex_kinds;
             self.skol_apps = saved_skol_apps;
@@ -1067,6 +1083,7 @@ Expected: {e}
             TyConInfo {
                 arity: 1,
                 cons: vec!["Builtin.[]".into(), "Builtin.:".into()],
+                is_boot_abstract: false,
             },
         );
         let list_a = Ty::list(a.clone());
@@ -1112,6 +1129,7 @@ Expected: {e}
                 TyConInfo {
                     arity: n,
                     cons: vec![name.clone()],
+                    is_boot_abstract: false,
                 },
             );
             self.add_con(
@@ -1136,7 +1154,7 @@ Expected: {e}
             let vars: Vec<Ty> = (0..n as u32).map(Ty::Gen).collect();
             let res = Ty::apps(Ty::Con(name.clone()), vars.clone());
             let cons: Vec<String> = (0..n).map(|i| format!("Builtin.(#_{i}|{n}#)")).collect();
-            self.env.tycons.insert(name.clone(), TyConInfo { arity: n, cons: cons.clone() });
+            self.env.tycons.insert(name.clone(), TyConInfo { arity: n, cons: cons.clone(), is_boot_abstract: false });
             for (i, con) in cons.iter().enumerate() {
                 self.add_con(
                     con,
@@ -1161,6 +1179,7 @@ Expected: {e}
             TyConInfo {
                 arity: 2,
                 cons: vec![],
+                is_boot_abstract: false,
             },
         );
     }
@@ -1249,9 +1268,19 @@ pub struct AltMark {
     skol_kinds: HashMap<u32, String>,
     outer: Vec<Wanted>,
     scoped: usize,
+    known_cons: usize,
 }
 
 impl Checker {
+    /// Looks up the constructor key known for `var` in the current match branch (if any).
+    pub(crate) fn lookup_known_con(&self, var: &str) -> Option<&str> {
+        self.known_cons
+            .iter()
+            .rev()
+            .find(|(v, _)| v == var)
+            .map(|(_, c)| c.as_str())
+    }
+
     /// Application forms come from givens. Keep those of the enclosing scope,
     /// including when checking the inner scope reports an error.
     fn with_application_scope<T>(&mut self, body: impl FnOnce(&mut Self) -> TR<T>) -> TR<T> {
@@ -1269,6 +1298,7 @@ impl Checker {
             skol_kinds: self.skol_kinds.clone(),
             outer: std::mem::take(&mut self.wanted),
             scoped: self.scoped.len(),
+            known_cons: self.known_cons.len(),
         }
     }
 
@@ -1353,6 +1383,7 @@ impl Checker {
         self.skol_kinds = mark.skol_kinds;
         // Type variables that a pattern signature bound are in scope in its alternative only.
         self.scoped.truncate(mark.scoped);
+        self.known_cons.truncate(mark.known_cons);
         result
     }
 }

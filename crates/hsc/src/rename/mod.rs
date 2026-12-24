@@ -1478,7 +1478,7 @@ impl<'a> Renamer<'a> {
         let Some((g, def)) = owner.map(|(g, d)| (g.clone(), d.clone())) else { return Ok(None) };
         let vars: Vec<String> = def.names.iter().map(|n| self.fresh(n)).collect();
         let pats: Vec<Pat> = vars.iter().map(|v| Pat::Var(v.clone(), loc)).collect();
-        let pat = subst_pat(&def.pat, &def.params, &pats);
+        let pat = Pat::As(self.fresh("$psupd"), Box::new(subst_pat(&def.pat, &def.params, &pats)), loc);
         let mut body = Expr::Var(QName { qual: Some(g.module.clone()), name: builder_name(&g.name) }, loc);
         for (i, name) in def.names.iter().enumerate() {
             let arg = match fields.iter().zip(&globals).find(|(_, q)| q.name == *name) {

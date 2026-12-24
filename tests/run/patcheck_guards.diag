@@ -1,0 +1,5 @@
+warning: [-Wincomplete-patterns]
+In an equation for ‘onlyGuarded’
+warning: [-Woverlapping-patterns]
+In an equation for ‘afterOtherwise’
+In a multi-way if alternative

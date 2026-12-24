@@ -433,7 +433,7 @@ bin_enum!(Ty {
 });
 bin_struct!(Scheme { nvars, names, visible, preds, ty });
 bin_enum!(Kind { 0 => Star, 1 => Arr(a, b), 2 => Meta(a), 3 => Gen(a), 4 => Con(a), 5 => App(a, b), 6 => Forall(a, b), 7 => Bound(a) });
-bin_struct!(TyConInfo { arity, cons });
+bin_struct!(TyConInfo { arity, cons, is_boot_abstract });
 bin_struct!(DataCon { name, tycon, tag, arity, scheme, fields, newtype, strict });
 bin_struct!(Synonym { nparams, rhs });
 bin_enum!(Minimal { 0 => Method(a, b), 1 => All(a), 2 => Any(a) });
@@ -583,7 +583,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 19";
+const MAGIC: &str = "hsc-module-cache 20";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1271,7 +1271,7 @@ mod tests {
     fn boot_env() -> (Env, EnvMap<Kind>) {
         let (mut env, mut kinds) = base_env();
         env.values.insert("M.value".into(), Scheme::mono(Ty::con("Boot")));
-        env.tycons.insert("M.T".into(), TyConInfo { arity: 0, cons: Vec::new() });
+        env.tycons.insert("M.T".into(), TyConInfo { arity: 0, cons: Vec::new(), is_boot_abstract: true });
         env.families.insert("M.F".into(), FamilyInfo {
             arity: 1, data: false, closed: true, equations: Vec::new(), injective: Vec::new(), assoc_params: None, assoc_class: None,
         });
@@ -1293,7 +1293,7 @@ mod tests {
         let (mut env, mut kinds) = boot_env();
         let s = snapshot_boot(&env, &kinds, "M").unwrap();
         env.values.insert("M.value".into(), Scheme::mono(Ty::con("Implementation")));
-        env.tycons.insert("M.T".into(), TyConInfo { arity: 0, cons: vec!["M.Con".into()] });
+        env.tycons.insert("M.T".into(), TyConInfo { arity: 0, cons: vec!["M.Con".into()], is_boot_abstract: false });
         env.families.get_mut("M.F").unwrap().equations.push(equation("Own"));
         env.families.get_mut("Boot.F").unwrap().equations.push(equation("Foreign"));
         env.families.get_mut("M.Sub.F").unwrap().equations.push(equation("SubFromM"));

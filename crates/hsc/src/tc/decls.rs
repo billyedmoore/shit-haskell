@@ -288,6 +288,7 @@ impl Checker {
         // Equalities a previous module left stuck are of no use to this one.
         self.deferred_eqs.clear();
         self.closed_locals.clear();
+        self.known_cons.clear();
         self.dict_counter = 0;
         self.counter = crate::core::module_name_base(&m.name, self.boot) + (1 << 23);
         self.numeric_defaults = None;
@@ -380,6 +381,7 @@ impl Checker {
                     format!("{}.{}", self.module, dd.name),
                     TyConInfo {
                         arity: dd.tyvars.len(),
+                        is_boot_abstract: self.boot && cons.is_empty(),
                         cons,
                     },
                 );
@@ -1143,6 +1145,7 @@ impl Checker {
             TyConInfo {
                 arity: nparams as usize,
                 cons: vec![dict_con.clone()],
+                is_boot_abstract: false,
             },
         );
         for (i, (mkey, scheme)) in methods.iter().enumerate() {
@@ -2010,7 +2013,12 @@ impl Checker {
         // GADT refinements made inside the declaration end with it.
         let refinements = self.metas.skol_binds.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_suppress = self.suppress_pat_warnings;
+        if super::derive::is_derived(id) {
+            self.suppress_pat_warnings = true;
+        }
         let r = self.with_application_scope(|tc| tc.instance_body_body(id));
+        self.suppress_pat_warnings = saved_suppress;
         self.metas.skol_binds = refinements;
         self.skol_kinds = saved_skol_kinds;
         r

@@ -18,14 +18,20 @@ pub(crate) enum Warning {
     UntickedPromotedConstructors,
     DataKindsTypeConstructors,
     IncompleteMinimal,
+    IncompletePatterns,
+    IncompleteUniPatterns,
+    OverlappingPatterns,
+    IncompleteRecordUpdates,
 }
 
 impl Warning {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 17] = [
         Self::Tabs, Self::MissingSignatures, Self::MissingFields, Self::UnrecognisedPragmas,
         Self::MissingDerivingStrategies, Self::MissingMethods, Self::MissingExportLists,
         Self::MissingImportLists, Self::DuplicateExports, Self::DeprecatedFlags,
         Self::UntickedPromotedConstructors, Self::DataKindsTypeConstructors, Self::IncompleteMinimal,
+        Self::IncompletePatterns, Self::IncompleteUniPatterns, Self::OverlappingPatterns,
+        Self::IncompleteRecordUpdates,
     ];
 
     fn name(self) -> Option<&'static str> {
@@ -43,6 +49,10 @@ impl Warning {
             Self::UntickedPromotedConstructors => "unticked-promoted-constructors",
             Self::DataKindsTypeConstructors => "data-kinds-tc",
             Self::IncompleteMinimal => return None,
+            Self::IncompletePatterns => "incomplete-patterns",
+            Self::IncompleteUniPatterns => "incomplete-uni-patterns",
+            Self::OverlappingPatterns => "overlapping-patterns",
+            Self::IncompleteRecordUpdates => "incomplete-record-updates",
         })
     }
 
@@ -57,11 +67,12 @@ impl Warning {
                 | Self::DeprecatedFlags
                 | Self::DataKindsTypeConstructors
                 | Self::IncompleteMinimal
+                | Self::OverlappingPatterns
         )
     }
 
     fn in_standard(self) -> bool {
-        self.in_default()
+        self.in_default() || matches!(self, Self::IncompletePatterns)
     }
 
     fn in_wall(self) -> bool {
@@ -326,5 +337,34 @@ mod tests {
 
         let e = warning(Path::new("M.hs"), Some(src), loc, "Top-level binding", Warning::MissingSignatures, true);
         assert!(e.starts_with("M.hs:1:7: error: [-Wmissing-signatures]"));
+    }
+
+    #[test]
+    fn pattern_warning_groups_match_ghc_9_12() {
+        let mut opts = WarningOptions::default();
+        assert_eq!(opts.level(Warning::OverlappingPatterns), Some(false));
+        assert_eq!(opts.level(Warning::IncompletePatterns), None);
+        assert_eq!(opts.level(Warning::IncompleteUniPatterns), None);
+        assert_eq!(opts.level(Warning::IncompleteRecordUpdates), None);
+
+        opts.apply("-W");
+        assert_eq!(opts.level(Warning::OverlappingPatterns), Some(false));
+        assert_eq!(opts.level(Warning::IncompletePatterns), Some(false));
+        assert_eq!(opts.level(Warning::IncompleteUniPatterns), None);
+        assert_eq!(opts.level(Warning::IncompleteRecordUpdates), None);
+
+        opts.apply("-Wall");
+        assert_eq!(opts.level(Warning::IncompletePatterns), Some(false));
+        assert_eq!(opts.level(Warning::IncompleteUniPatterns), Some(false));
+        assert_eq!(opts.level(Warning::OverlappingPatterns), Some(false));
+        assert_eq!(opts.level(Warning::IncompleteRecordUpdates), Some(false));
+
+        opts.apply("-Wno-incomplete-patterns");
+        opts.apply("-Wno-overlapping-patterns");
+        assert_eq!(opts.level(Warning::IncompletePatterns), None);
+        assert_eq!(opts.level(Warning::OverlappingPatterns), None);
+
+        opts.apply("-Werror=incomplete-patterns");
+        assert_eq!(opts.level(Warning::IncompletePatterns), Some(true));
     }
 }

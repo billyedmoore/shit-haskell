@@ -1,0 +1,4 @@
+warning: [-Wincomplete-uni-patterns]
+In a lambda abstraction: Patterns of type ‘Maybe Int’ not matched: Nothing
+In a pattern binding: Patterns of type ‘Maybe Int’ not matched: Nothing
+In an irrefutable pattern: Patterns of type ‘Maybe Int’ not matched: Nothing
