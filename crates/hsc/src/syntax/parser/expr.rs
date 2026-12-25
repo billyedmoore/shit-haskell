@@ -325,12 +325,6 @@ impl Parser {
                 out.extend(last);
                 Ok(Expr::QDo(qual, out, loc))
             }
-            _ if self.at_implicit_param().is_some() => {
-                let name = self.at_implicit_param().unwrap_or_default();
-                self.bump();
-                self.bump();
-                Ok(Expr::IPVar(name, loc))
-            }
             Tok::VarId(s) if s == "static" && self.real() && self.exts.is_on("StaticPointers") => {
                 // `static e`: a pointer to the closed `e`, keyed by the module and the form's
                 // number in it (see GHC.Internal.StaticPtr.mkStaticPtr#; `%ThisModule` is the

@@ -2861,8 +2861,25 @@ impl Reify {
         Expr::Lit(Lit::Str(s.into()), self.loc)
     }
 
-    fn mk_name(&self, s: &str) -> Expr {
+    fn mk_plain_name(&self, s: &str) -> Expr {
         app(th_var("GHC.Internal.TH.Syntax", "mkName", self.loc), self.str(s))
+    }
+
+    fn mk_name(&self, s: &str) -> Expr {
+        // GHC's `reify` produces `NameU` for reified type/kind variables so `nameUnique`
+        // succeeds (needed by `th-abstraction` / `hell`). Use a deterministic high unique
+        // keyed by `(module, s)` so binders and occurrences of the same tyvar compare equal
+        // without colliding with `qNewName` uniques starting at 0.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in self.module.bytes().chain(std::iter::once(b':')).chain(s.bytes()) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let uniq = (h & 0x001F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+        app(
+            app(th_var("GHC.Internal.TH.Syntax", "mkNameU", self.loc), self.str(s)),
+            lit_int(&uniq.to_string(), self.loc),
+        )
     }
 
     /// The quoted name of a declaration's own type, constructor or field.
@@ -3507,7 +3524,7 @@ pub fn prim_entry(occ: &str, loc: Loc) -> Expr {
         "MutableArray#" | "SmallMutableArray#" | "MutVar#" | "MVar#" | "TVar#" | "IOPort#" => 2,
         _ => 0,
     };
-    let info = app(app(app(r.syn("PrimTyConI"), r.mk_name(occ)), lit_int(&arity.to_string(), loc)), unlifted);
+    let info = app(app(app(r.syn("PrimTyConI"), r.mk_plain_name(occ)), lit_int(&arity.to_string(), loc)), unlifted);
     Expr::Tuple(vec![Some(r.str("GHC.Prim")), Some(r.str(occ)), Some(info)], loc)
 }
 
