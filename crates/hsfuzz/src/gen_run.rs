@@ -78,16 +78,62 @@ pub struct TypedCase {
     pub expr_type: Ty,
 }
 
-const TYPED_HEADER: &str = r#"{-# LANGUAGE BangPatterns, LambdaCase, MultiWayIf, NamedFieldPuns, PatternGuards, RecordWildCards, ScopedTypeVariables, TupleSections, ViewPatterns #-}
+const TYPED_HEADER: &str = r#"{-# LANGUAGE BangPatterns, LambdaCase, MultiWayIf, NamedFieldPuns, PatternGuards, RecordWildCards, ScopedTypeVariables, TupleSections, UnboxedSums, UnboxedTuples, ViewPatterns #-}
 module Main where
 import Control.Exception (SomeException, evaluate, try)
-import Data.Bits (shiftL, shiftR, xor, (.&.), (.|.))
+import Control.Monad.ST (runST)
+import Data.Bits (countLeadingZeros, countTrailingZeros, popCount, rotateL, rotateR, shiftL, shiftR, xor, (.&.), (.|.))
 import Data.Char (chr, ord, toUpper)
+import Data.Int (Int16, Int32, Int8)
 import Data.List (foldl', sort)
+import Data.STRef (modifySTRef', newSTRef, readSTRef)
+import Data.Word (Word16, Word32, Word64, Word8, byteSwap16, byteSwap32, byteSwap64)
+import Numeric.Natural (Natural)
 
 data FADT = FTA !Int | FTB Bool (Maybe Int) | FTC FADT FADT deriving (Eq, Ord, Show)
 data FRec = FRec { rfA :: !Int, rfB :: Bool, rfC :: Int } deriving (Eq, Ord, Show)
 newtype FNT = FNT Int deriving (Eq, Ord, Show)
+data FBig
+  = FB0 !Int | FB1 !Int !Int | FB2 Bool | FB3 Char | FB4 !Int
+  | FB5 !Int !Bool | FB6 | FB7 !Int | FB8 !Int !Int | FB9 !Word8
+  deriving (Eq, Ord, Show)
+
+mkFBig :: Int -> FBig
+mkFBig !n = case n `mod` 10 of
+  0 -> FB0 n
+  1 -> FB1 n (n + 1)
+  2 -> FB2 (even n)
+  3 -> FB3 (chr (65 + (abs n `mod` 26)))
+  4 -> FB4 (n * 2)
+  5 -> FB5 n (n > 0)
+  6 -> FB6
+  7 -> FB7 (n - 3)
+  8 -> FB8 (n + 2) (n * 3)
+  _ -> FB9 (fromIntegral n)
+
+evalFBig :: FBig -> Int
+evalFBig = \case
+  FB0 a     -> a + 1
+  FB1 a b   -> a * 2 - b
+  FB2 b     -> if b then 17 else -17
+  FB3 c     -> ord c
+  FB4 a     -> a - 7
+  FB5 a b   -> if b then a + 5 else -a
+  FB6       -> 42
+  FB7 a     -> a * 3
+  FB8 a b   -> xor a b
+  FB9 w     -> fromIntegral (rotateL w 2)
+
+{-# NOINLINE ubPair3 #-}
+ubPair3 :: Int -> (# Int, Int, Int #)
+ubPair3 !x = (# x + 1, x * 3 - 2, xor x 0x55 #)
+
+{-# NOINLINE ubSum3 #-}
+ubSum3 :: Int -> (# Int | Bool | Char #)
+ubSum3 !x = case x `mod` 3 of
+  0 -> (# x * 2 + 1 | | #)
+  1 -> (# | even x | #)
+  _ -> (# | | chr (65 + (abs x `mod` 26)) #)
 
 evalFADT :: FADT -> Int
 evalFADT = \case
@@ -655,7 +701,7 @@ impl TypedGen {
     fn gen_type_specific(&mut self, t: &Ty, env: &[(String, Ty)], depth: u8) -> String {
         let d = depth - 1;
         match t {
-            Ty::Int => match self.rng.range_usize(0, 10) {
+            Ty::Int => match self.rng.range_usize(0, 15) {
                 0 => {
                     let sym = *self.rng.choose(&["+", "-", "*"]);
                     format!(
@@ -711,6 +757,55 @@ impl TypedGen {
                     "(fromInteger (({}) `mod` 100003) :: Int)",
                     self.gen_expr(&Ty::Integer, env, d)
                 ),
+                10 => {
+                    // 10-constructor ADT (>7 pointer-tag boundary)
+                    format!("(evalFBig (mkFBig ({})))", self.gen_expr(&Ty::Int, env, d))
+                }
+                11 => {
+                    // Unboxed tuple (# Int, Int, Int #) and unboxed sum (# Int | Bool | Char #)
+                    let x = self.gen_expr(&Ty::Int, env, d);
+                    if self.rng.pct(50) {
+                        let (a, b, c) = (self.fresh("ua"), self.fresh("ub"), self.fresh("uc"));
+                        format!("(case ubPair3 ({x}) of (# {a}, {b}, {c} #) -> {a} + {b} - {c})")
+                    } else {
+                        let (v, bv, cv) = (self.fresh("si"), self.fresh("sb"), self.fresh("sc"));
+                        format!(
+                            "(case ubSum3 ({x}) of {{ (# {v} | | #) -> {v}; (# | {bv} | #) -> if {bv} then 11 else -11; (# | | {cv} #) -> ord {cv} }})"
+                        )
+                    }
+                }
+                12 => {
+                    // Sized Int8/Int16/Int32/Word8/Word16/Word32/Word64 + bit intrinsics
+                    let x = self.gen_expr(&Ty::Int, env, d);
+                    match self.rng.range_usize(0, 5) {
+                        0 => format!("(fromIntegral ((fromIntegral ({x}) :: Int8) * 7 + 3) :: Int)"),
+                        1 => format!("(fromIntegral (byteSwap16 (fromIntegral ({x}) :: Word16)) :: Int)"),
+                        2 => format!("(fromIntegral ((fromIntegral ({x}) :: Int16) - (fromIntegral (popCount (fromIntegral ({x}) :: Word32)) :: Int16)) :: Int)"),
+                        3 => format!("(fromIntegral (byteSwap32 (rotateR (fromIntegral ({x}) :: Word32) 5)) :: Int)"),
+                        4 => format!("(countLeadingZeros (fromIntegral ({x}) :: Word64) + countTrailingZeros ((fromIntegral ({x}) :: Word64) .|. 1))"),
+                        _ => format!("(fromIntegral ((fromIntegral ({x}) :: Int32) + fromIntegral (rotateL (fromIntegral ({x}) :: Word8) 3)) :: Int)"),
+                    }
+                }
+                13 => {
+                    // Pure ST + STRef mutation
+                    let a = self.gen_expr(&Ty::Int, env, d);
+                    let b = self.gen_expr(&Ty::Int, env, d);
+                    let r = self.fresh("sr");
+                    let v = self.fresh("sv");
+                    format!(
+                        "(runST (do {{ {r} <- newSTRef ({a}); modifySTRef' {r} (\\{v} -> {v} * 3 + ({b})); readSTRef {r} }}))"
+                    )
+                }
+                14 => {
+                    // Natural arithmetic
+                    let a = self.gen_expr(&Ty::Int, env, d);
+                    let b = self.gen_expr(&Ty::Int, env, d);
+                    let na = self.fresh("na");
+                    let nb = self.fresh("nb");
+                    format!(
+                        "(let {{ {na} = fromIntegral (abs (({a}) `rem` 10000) + 1) :: Natural; {nb} = fromIntegral (abs (({b}) `rem` 1000) + 1) :: Natural }} in fromIntegral (({na} * {nb} + {na}) `quot` ({nb} + 1)) :: Int)"
+                    )
+                }
                 _ => {
                     let xs = self.gen_expr(&Ty::List(Box::new(Ty::Int)), env, d);
                     let acc = self.gen_expr(&Ty::Int, env, d);
@@ -760,12 +855,14 @@ impl TypedGen {
                 }
             },
             Ty::Word => {
-                let op = *self.rng.choose(&["+", "-", "*", ".&.", ".|.", "xor", "shift"]);
+                let op = *self.rng.choose(&["+", "-", "*", ".&.", ".|.", "xor", "shift", "swap"]);
                 let a = self.gen_expr(&Ty::Word, env, d);
                 if op == "shift" {
                     let sh = self.rng.range_i64(0, 15);
-                    let f = *self.rng.choose(&["shiftL", "shiftR"]);
+                    let f = *self.rng.choose(&["shiftL", "shiftR", "rotateL", "rotateR"]);
                     format!("({f} ({a}) {sh})")
+                } else if op == "swap" {
+                    format!("(fromIntegral (byteSwap64 (fromIntegral ({a}) :: Word64)) :: Word)")
                 } else if op == "xor" {
                     format!("(xor ({a}) ({}))", self.gen_expr(&Ty::Word, env, d))
                 } else {

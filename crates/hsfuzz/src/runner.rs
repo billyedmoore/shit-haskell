@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::gen_compile::gen_compile_case;
+use crate::gen_realworld::gen_realworld_case;
 use crate::gen_run::{gen_typed_case, render_typed_batch, TypedCase};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -215,6 +216,7 @@ fn compile_ghc(
     src_path: &Path,
     work_dir: &Path,
     extra_flags: &[&str],
+    run_args: &[&str],
     do_run: bool,
 ) -> ExecRes {
     let odir = work_dir.join("obj_ghc");
@@ -282,7 +284,9 @@ fn compile_ghc(
             stderr: String::new(),
         };
     }
-    let r = run_cmd(build_cmd(&exe, work_dir, false), cfg.run_timeout);
+    let mut rcmd = build_cmd(&exe, work_dir, false);
+    rcmd.args(run_args);
+    let r = run_cmd(rcmd, cfg.run_timeout);
     let _ = fs::remove_file(&exe);
     ExecRes {
         compile_ok: true,
@@ -302,6 +306,7 @@ fn compile_hsc(
     src_path: &Path,
     work_dir: &Path,
     extra_flags: &[&str],
+    run_args: &[&str],
     do_run: bool,
 ) -> ExecRes {
     if let Some(HscMode::Interp) = mode {
@@ -422,7 +427,9 @@ fn compile_hsc(
             stderr: String::new(),
         };
     }
-    let r = run_cmd(build_cmd(&exe, work_dir, false), cfg.run_timeout);
+    let mut rcmd = build_cmd(&exe, work_dir, false);
+    rcmd.args(run_args);
+    let r = run_cmd(rcmd, cfg.run_timeout);
     let _ = fs::remove_file(&exe);
     ExecRes {
         compile_ok: true,
@@ -476,18 +483,24 @@ pub fn normalize_sig(text: &str) -> String {
             break;
         }
     }
-    // Strip temp path prefixes up to Main.hs
+    // Strip temp path prefixes before any `.hs` filename (Main.hs, LibA.hs, etc.)
     let mut norm = String::with_capacity(chosen.len());
     let mut rest = chosen;
-    while let Some(pos) = rest.find("Main.hs") {
+    while let Some(pos) = rest.find(".hs") {
         let before = &rest[..pos];
-        let cut = before
-            .rfind(|c: char| c.is_whitespace())
+        let token_start = before
+            .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '(')
             .map(|i| i + 1)
             .unwrap_or(0);
-        norm.push_str(&before[..cut]);
-        norm.push_str("Main.hs");
-        rest = &rest[pos + "Main.hs".len()..];
+        let token = &before[token_start..];
+        if let Some(slash) = token.rfind('/') {
+            norm.push_str(&before[..token_start]);
+            norm.push_str(&token[slash + 1..]);
+        } else {
+            norm.push_str(before);
+        }
+        norm.push_str(".hs");
+        rest = &rest[pos + ".hs".len()..];
     }
     norm.push_str(rest);
 
@@ -627,13 +640,13 @@ fn eval_single_run(cfg: &Config, tc: &TypedCase) -> (Option<Failure>, usize) {
         return (None, 0);
     }
 
-    let oracle = compile_ghc(cfg, &src_path, &work.path, &[], true);
+    let oracle = compile_ghc(cfg, &src_path, &work.path, &[], &[], true);
     let oracle_reject = usize::from(!oracle.compile_ok && !oracle.compile_to);
     let mut diffs: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
     let mut last_hsc_err = String::new();
 
     for &m in &cfg.hsc_modes {
-        let hres = compile_hsc(cfg, Some(m), &src_path, &work.path, &[], true);
+        let hres = compile_hsc(cfg, Some(m), &src_path, &work.path, &[], &[], true);
         if let Some((kind, detail)) = compare_outcomes(&oracle, &hres, true) {
             last_hsc_err = truncate(&hres.compile_err, 400).to_string();
             diffs.insert(m.name().to_string(), (kind, detail));
@@ -738,12 +751,12 @@ fn run_typed_batch_prebuilt(cfg: &Config, cases: &[TypedCase]) -> TaskOutcome {
             };
         }
 
-        let oracle = compile_ghc(cfg, &src_path, &work.path, &[], true);
+        let oracle = compile_ghc(cfg, &src_path, &work.path, &[], &[], true);
         if oracle.compile_to || oracle.run_to || !oracle.compile_ok {
             need_bisect = true;
         } else {
             for &m in &cfg.hsc_modes {
-                let hres = compile_hsc(cfg, Some(m), &src_path, &work.path, &[], true);
+                let hres = compile_hsc(cfg, Some(m), &src_path, &work.path, &[], &[], true);
                 let Some((kind, _)) = compare_outcomes(&oracle, &hres, true) else {
                     continue;
                 };
@@ -832,8 +845,8 @@ pub fn run_compile_case_task(cfg: &Config, case_id: u64) -> TaskOutcome {
         &[]
     };
 
-    let oracle = compile_ghc(cfg, &src_path, &work.path, warn_flags, false);
-    let hres = compile_hsc(cfg, None, &src_path, &work.path, warn_flags, false);
+    let oracle = compile_ghc(cfg, &src_path, &work.path, warn_flags, &[], false);
+    let hres = compile_hsc(cfg, None, &src_path, &work.path, warn_flags, &[], false);
 
     if let Some((kind, detail)) = compare_outcomes(&oracle, &hres, false) {
         let mut diffs = BTreeMap::new();
@@ -859,6 +872,86 @@ pub fn run_compile_case_task(cfg: &Config, case_id: u64) -> TaskOutcome {
             count: 1,
             failures: Vec::new(),
             oracle_rejects: 0,
+        }
+    }
+}
+
+pub fn run_realworld_case_task(cfg: &Config, case_id: u64) -> TaskOutcome {
+    let spec = gen_realworld_case(cfg.seed, case_id);
+    let Ok(work) = TempDir::new(&cfg.tmp_root, &format!("hsfuzz_rw{case_id}")) else {
+        return TaskOutcome {
+            count: 1,
+            failures: Vec::new(),
+            oracle_rejects: 0,
+        };
+    };
+    for (rel_path, content) in &spec.files {
+        let full = work.path.join(rel_path);
+        if let Some(parent) = full.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::write(&full, content).is_err() {
+            return TaskOutcome {
+                count: 1,
+                failures: Vec::new(),
+                oracle_rejects: 0,
+            };
+        }
+    }
+
+    let main_path = work.path.join(&spec.main_file);
+    let mut owned_flags: Vec<String> = Vec::new();
+    if spec.files.len() > 1 {
+        owned_flags.push("--make".into());
+        owned_flags.push(format!("-i{}", work.path.display()));
+    }
+    owned_flags.extend(spec.extra_flags.iter().cloned());
+    let flag_refs: Vec<&str> = owned_flags.iter().map(String::as_str).collect();
+    let run_arg_refs: Vec<&str> = spec.run_args.iter().map(String::as_str).collect();
+
+    let oracle = compile_ghc(cfg, &main_path, &work.path, &flag_refs, &run_arg_refs, true);
+    let oracle_reject = usize::from(!oracle.compile_ok && !oracle.compile_to);
+    let mut diffs: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    let mut last_hsc_err = String::new();
+
+    for &m in &cfg.hsc_modes {
+        let hres = compile_hsc(
+            cfg,
+            Some(m),
+            &main_path,
+            &work.path,
+            &flag_refs,
+            &run_arg_refs,
+            true,
+        );
+        if let Some((kind, detail)) = compare_outcomes(&oracle, &hres, true) {
+            last_hsc_err = truncate(&hres.compile_err, 400).to_string();
+            diffs.insert(m.name().to_string(), (kind, detail));
+        }
+    }
+
+    if let Some(&(kind, ref detail)) = diffs.values().next() {
+        let fl = Failure {
+            case_id,
+            mode_group: "realworld",
+            category: spec.category,
+            kind,
+            sig: normalize_sig(detail),
+            diffs,
+            oracle_err: truncate(&oracle.compile_err, 400).to_string(),
+            hsc_err: last_hsc_err,
+            src: spec.render_combined(),
+        };
+        TaskOutcome {
+            count: 1,
+            failures: vec![fl],
+            oracle_rejects: oracle_reject,
+        }
+    } else {
+        TaskOutcome {
+            count: 1,
+            failures: Vec::new(),
+            oracle_rejects: oracle_reject,
         }
     }
 }
@@ -929,6 +1022,16 @@ mod tests {
         assert_eq!(
             normalize_sig(raw),
             "Main.hs:L:C: error: [GHC-44360] unsafe import fn_N_N"
+        );
+        let multi = "/dev/shm/hsfuzz_rw9_88/LibA.hs:12:5: error: type mismatch in step_99";
+        assert_eq!(
+            normalize_sig(multi),
+            "LibA.hs:L:C: error: type mismatch in step_N"
+        );
+        let boot = "/dev/shm/hsfuzz_rw12_4/MutA.hs-boot:4:1: error: mismatch in evalA_7";
+        assert_eq!(
+            normalize_sig(boot),
+            "MutA.hs-boot:L:C: error: mismatch in evalA_N"
         );
     }
 
