@@ -3120,7 +3120,7 @@ data PatchInfo = PatchInfo Str (Maybe Str)
 data Sealed2 a where
   Sealed2 :: a wX wY -> Sealed2 a
 
-type family PatchId p
+type family PatchId (p :: * -> * -> *)
 
 class Ident p where
   ident :: p wX wY -> PatchId p
@@ -3154,7 +3154,7 @@ tagmatch r = makeMatcher r (MatchFun tm)
         Nothing -> False
 "#;
         if let Err(errs) = check_source(
-            "ConstraintKinds, FlexibleContexts, GADTs, RankNTypes, ScopedTypeVariables, TypeFamilies, TypeOperators, NoMonoLocalBinds",
+            "ConstraintKinds, FlexibleContexts, GADTs, KindSignatures, RankNTypes, ScopedTypeVariables, TypeFamilies, TypeOperators, NoMonoLocalBinds",
             body,
         ) {
             let rendered: String = errs
