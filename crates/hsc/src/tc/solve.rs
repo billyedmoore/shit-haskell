@@ -5050,7 +5050,7 @@ impl Checker {
         self.coerce_fail(a, b)
     }
 
-    fn occurs_meta(&self, m: u32, t: &Ty) -> bool {
+    pub(super) fn occurs_meta(&self, m: u32, t: &Ty) -> bool {
         match self.metas.prune(t) {
             Ty::Meta(x) => x == m,
             Ty::App(f, x) => self.occurs_meta(m, &f) || self.occurs_meta(m, &x),

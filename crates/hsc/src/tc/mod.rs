@@ -276,6 +276,8 @@ pub struct Checker {
     /// newly added instances in the current module are also visible, making `is_instance_visible`
     /// a single boolean check).
     pub all_instances_visible: bool,
+    /// Recursion depth guard for flattening type-family applications during meta occurs-checks.
+    flatten_depth: usize,
 }
 
 /// The module name of built-in syntax.
@@ -383,6 +385,7 @@ impl Checker {
             tycon_roles: HashMap::new(),
             visible_modules: None,
             all_instances_visible: false,
+            flatten_depth: 0,
         };
         c.install_builtins();
         c
@@ -772,6 +775,104 @@ impl Checker {
         }
     }
 
+    /// Whether `t` is a saturated non-data type-family application (`F a1 .. an`).
+    fn saturated_type_family(&self, t: &Ty) -> bool {
+        match self.family_app(t) {
+            Some((name, args)) => {
+                !self.is_data_family(&name)
+                    && self.env.families.get(&name).is_some_and(|f| f.arity == args.len())
+            }
+            None => false,
+        }
+    }
+
+    /// Whether meta `m` occurs in `t` outside any saturated non-data type-family application.
+    /// Occurrences under a type family (`TransInv (Unwrapped m)`, `ST (PrimState m)`) may reduce
+    /// away once `m`'s outer constructor is known; occurrences outside type families (`[m]`,
+    /// `(m, F Int)`, or a generative data family `D m`) are genuine infinite types.
+    fn occurs_meta_outside_tf(&self, m: u32, t: &Ty) -> bool {
+        let t = self.metas.prune(t);
+        if self.saturated_type_family(&t) {
+            return false;
+        }
+        match t {
+            Ty::Meta(i) => i == m,
+            Ty::App(f, a) => self.occurs_meta_outside_tf(m, &f) || self.occurs_meta_outside_tf(m, &a),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                self.occurs_meta_outside_tf(m, &b)
+                    || ps
+                        .iter()
+                        .flat_map(|p| &p.args)
+                        .any(|arg| self.occurs_meta_outside_tf(m, arg))
+            }
+            Ty::ForallVis(_, b) => self.occurs_meta_outside_tf(m, &b),
+            _ => false,
+        }
+    }
+
+    fn has_bound_var(t: &Ty) -> bool {
+        match t {
+            Ty::Bound(_) => true,
+            Ty::App(f, a) => Self::has_bound_var(f) || Self::has_bound_var(a),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                Self::has_bound_var(b) || ps.iter().any(|p| p.args.iter().any(Self::has_bound_var))
+            }
+            Ty::ForallVis(_, b) => Self::has_bound_var(b),
+            _ => false,
+        }
+    }
+
+    /// Replaces maximal saturated non-data type-family applications inside `t` that mention
+    /// meta `m` (and no locally bound `forall` variables) with fresh metas at `level`, recording
+    /// each `(original_tf_app, fresh_meta)` pair in `out`.
+    fn flatten_meta_fams(&mut self, t: &Ty, m: u32, level: u32, out: &mut Vec<(Ty, Ty)>) -> Ty {
+        let t = self.metas.prune(t);
+        if self.saturated_type_family(&t) && self.occurs_meta(m, &t) && !Self::has_bound_var(&t) {
+            if let Some((_, existing)) = out.iter().find(|(orig, _)| orig == &t) {
+                return existing.clone();
+            }
+            let fm = self.metas.fresh(level);
+            out.push((t, fm.clone()));
+            return fm;
+        }
+        match t {
+            Ty::App(f, a) => {
+                let f2 = self.flatten_meta_fams(&f, m, level, out);
+                let a2 = self.flatten_meta_fams(&a, m, level, out);
+                Ty::app(f2, a2)
+            }
+            Ty::Qual(ps, b) => {
+                let mut ps2 = Vec::with_capacity(ps.len());
+                for p in ps {
+                    let mut args2 = Vec::with_capacity(p.args.len());
+                    for arg in &p.args {
+                        args2.push(self.flatten_meta_fams(arg, m, level, out));
+                    }
+                    ps2.push(Pred { class: p.class, args: args2 });
+                }
+                let b2 = self.flatten_meta_fams(&b, m, level, out);
+                Ty::Qual(ps2, std::rc::Rc::new(b2))
+            }
+            Ty::Forall(ids, ps, b) => {
+                let mut ps2 = Vec::with_capacity(ps.len());
+                for p in ps {
+                    let mut args2 = Vec::with_capacity(p.args.len());
+                    for arg in &p.args {
+                        args2.push(self.flatten_meta_fams(arg, m, level, out));
+                    }
+                    ps2.push(Pred { class: p.class, args: args2 });
+                }
+                let b2 = self.flatten_meta_fams(&b, m, level, out);
+                Ty::Forall(ids, ps2, std::rc::Rc::new(b2))
+            }
+            Ty::ForallVis(id, b) => {
+                let b2 = self.flatten_meta_fams(&b, m, level, out);
+                Ty::ForallVis(id, std::rc::Rc::new(b2))
+            }
+            other => other,
+        }
+    }
+
     /// Structural unification with families: applications are decomposed, so only the
     /// equalities whose head is a stuck family application are deferred.
     fn unify_fam(&mut self, actual: &Ty, expected: &Ty) -> TR<()> {
@@ -802,15 +903,48 @@ impl Checker {
         }
         let a_meta = matches!(self.metas.prune(&a), Ty::Meta(_));
         let e_meta = matches!(self.metas.prune(&e), Ty::Meta(_));
-        // `m ~ ST (PrimState m)`: the variable occurs only under a stuck family application, which
-        // may reduce once the variable is known (GHC does not report it as an occurs check), so
-        // the equality waits.
+        // `m ~ TransInv (Unwrapped m)` / `m ~ ST (PrimState m)`: when `m` occurs only under
+        // saturated non-data type-family applications (never outside them), flatten each
+        // maximal such family application to a fresh meta `fm`, bind `m := flat`, and unify
+        // each `fam_app ~ fm` so the family can reduce immediately (`Unwrapped (TransInv fm)`
+        // -> `fm`). A top-level family application (`m ~ F m`) reveals no outer constructor and
+        // waits as a deferred equality. Genuine infinite types (`m ~ [m]`, `m ~ (m, F Int)`,
+        // `m ~ D m` for a data family `D`) fall through to `unify_at_raw` for an occurs-check.
+        const MAX_FLATTEN_DEPTH: usize = 32;
         for (v, other, v_meta) in [(&a, &e, a_meta), (&e, &a, e_meta)] {
             if let (true, Ty::Meta(i)) = (v_meta, self.metas.prune(v)) {
                 if !matches!(self.metas.prune(other), Ty::Meta(_)) && self.has_family(other) {
                     let mut free = Vec::new();
                     self.metas.free_metas(other, &mut free);
                     if free.contains(&i) {
+                        if self.occurs_meta_outside_tf(i, other) {
+                            break;
+                        }
+                        let mut other_inner = other;
+                        while let Some((x, _)) = other_inner.as_kind_sig() {
+                            other_inner = x;
+                        }
+                        if !self.saturated_type_family(other_inner) && self.flatten_depth < MAX_FLATTEN_DEPTH {
+                            let level = self.metas.levels[i as usize];
+                            let mut flat_eqs: Vec<(Ty, Ty)> = Vec::new();
+                            let cp = self.metas.checkpoint();
+                            let flat = self.flatten_meta_fams(other, i, level, &mut flat_eqs);
+                            if !flat_eqs.is_empty() && !self.occurs_meta(i, &flat) {
+                                self.metas.commit(cp);
+                                self.unify_at_raw(v, &flat)?;
+                                self.flatten_depth += 1;
+                                let mut res = Ok(());
+                                for (orig, fm) in flat_eqs {
+                                    if let Err(err) = self.unify_fam(&orig, &fm) {
+                                        res = Err(err);
+                                        break;
+                                    }
+                                }
+                                self.flatten_depth -= 1;
+                                return res;
+                            }
+                            self.metas.rollback(cp);
+                        }
                         self.deferred_eqs.push(DeferredEq::plain(a.clone(), e.clone(), self.loc));
                         return Ok(());
                     }
@@ -3472,6 +3606,119 @@ tagmatch r = makeMatcher r (MatchFun tm)
         assert!(!tc.is_instance_visible(&mk_inst("GHC.Internal.Num.$f2", true)));
         // Synthetic unqualified dicts remain visible.
         assert!(tc.is_instance_visible(&mk_inst("dict0", false)));
+    }
+
+    #[test]
+    fn tf_occurs_check_flattening_diagrams_unwrapping() {
+        let body = r#"
+newtype Identity a = Identity { runIdentity :: a }
+
+bot :: a
+bot = bot
+
+comp :: (b -> c) -> (a -> b) -> a -> c
+comp f g x = f (g x)
+
+class Wrapped s where
+  type Unwrapped s
+  _Wrapped' :: (Unwrapped s -> Identity (Unwrapped s)) -> s -> Identity s
+
+_Unwrapping' :: Wrapped s => (Unwrapped s -> s) -> ((s -> Identity s) -> Unwrapped s -> Identity (Unwrapped s))
+_Unwrapping' _ = bot
+
+over :: ((a -> Identity b) -> s -> Identity t) -> (a -> b) -> s -> t
+over l f = comp runIdentity (l (comp Identity f))
+
+newtype TransInv t = TransInv t
+instance Wrapped (TransInv t) where
+  type Unwrapped (TransInv t) = t
+  _Wrapped' = bot
+
+class Qualifiable q where
+  qfn :: q -> q
+
+instance Qualifiable a => Qualifiable (TransInv a) where
+  qfn = over (_Unwrapping' TransInv) qfn
+
+data IntT = MkInt
+data Box a = Box a
+type family F a
+type instance F (Box a) = IntT
+
+useBox :: (F m -> m) -> m -> m
+useBox _ x = x
+
+testBox :: Box IntT
+testBox = useBox Box (Box MkInt)
+"#;
+        if let Err(errs) = check_source("TypeFamilies, FlexibleInstances, RankNTypes", body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected TF occurs-check flattening to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn tf_occurs_check_still_rejects_genuine_infinite_types() {
+        let cases = [
+            (
+                "direct list occurs check (a ~ List a)",
+                r#"
+data List a = Nil | Cons a (List a)
+cons :: a -> List a -> List a
+cons = Cons
+bad x = cons x x
+"#,
+            ),
+            (
+                "mixed outside-TF and inside-TF occurrence (a ~ Pair a (F a))",
+                r#"
+data Pair a b = Pair a b
+type family F a
+same :: a -> a -> a
+same x _ = x
+mkPair :: a -> Pair a (F a)
+mkPair = mkPair
+bad x = same x (mkPair x)
+"#,
+            ),
+            (
+                "generative data family occurs check (a ~ D a)",
+                r#"
+data family D a
+same :: a -> a -> a
+same x _ = x
+mkD :: a -> D a
+mkD = mkD
+bad x = same x (mkD x)
+"#,
+            ),
+            (
+                "TF reduction yielding infinite type (Box (BadF m) ~ m with BadF (Box a) = Box a)",
+                r#"
+data Box a = Box a
+type family BadF a
+type instance BadF (Box a) = Box a
+useBox :: (BadF m -> m) -> m -> m
+useBox _ x = x
+bad x = useBox Box x
+"#,
+            ),
+        ];
+        for (label, body) in cases {
+            match check_source("TypeFamilies", body) {
+                Ok(_) => panic!("expected occurs-check error for {label}, but module typechecked"),
+                Err(errs) => {
+                    assert!(
+                        errs.iter().any(|e| e.msg.contains("Occurs check")),
+                        "expected 'Occurs check' error for {label}, got: {errs:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
