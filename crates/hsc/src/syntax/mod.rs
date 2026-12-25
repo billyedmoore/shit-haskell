@@ -980,11 +980,12 @@ nested x =
 
         // Module header DEPRECATED pragma and inline trailing pragma in `where` remain valid.
         parse_ok(
-            "module Dep {-# DEPRECATED \"use New\" #-} (f, g) where\n\
-             f = x\n\
-               where\n\
-                 x = 1; {-# INLINE x #-}\n\
-             g = 2\n",
+            r#"module Dep {-# DEPRECATED "use New" #-} (f, g) where
+f = x
+  where
+    x = 1; {-# INLINE x #-}
+g = 2
+"#,
         );
     }
 }

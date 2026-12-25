@@ -5919,15 +5919,16 @@ mod safe_haskell_rename_tests {
         let mut index = RenameIndex::default();
 
         // Class-body fixities for both a method and an associated type operator.
-        let container_src = "{-# LANGUAGE NoImplicitPrelude, MultiParamTypeClasses, FunctionalDependencies, TypeFamilies, TypeOperators #-}\n\
-                             module Container (Mul(..), Combine(..)) where\n\
-                             class Mul a b c | a b -> c where\n\
-                               infixl 7 <>\n\
-                               (<>) :: a -> b -> c\n\
-                             class Combine a where\n\
-                               infixr 5 :+:\n\
-                               type (:+:) a b\n\
-                               combine :: a -> a\n";
+        let container_src = r#"{-# LANGUAGE NoImplicitPrelude, MultiParamTypeClasses, FunctionalDependencies, TypeFamilies, TypeOperators #-}
+module Container (Mul(..), Combine(..)) where
+class Mul a b c | a b -> c where
+  infixl 7 <>
+  (<>) :: a -> b -> c
+class Combine a where
+  infixr 5 :+:
+  type (:+:) a b
+  combine :: a -> a
+"#;
         let (m, exts) = crate::syntax::parse_module_source(container_src, &[]).unwrap();
         let (_rm, iface, _warns) =
             rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("Container should rename");
@@ -5945,13 +5946,14 @@ mod safe_haskell_rename_tests {
         // Downstream module importing Container: `x * x <> oc` must parse as `(x * x) <> oc`.
         index.add_iface(&iface, false);
         ifaces.insert("Container".into(), iface);
-        let util_src = "{-# LANGUAGE NoImplicitPrelude #-}\n\
-                        module Util where\n\
-                        import Container\n\
-                        infixl 7 *\n\
-                        (*) :: a -> a -> a\n\
-                        (*) x _ = x\n\
-                        x2 x oc = x * x <> oc\n";
+        let util_src = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Util where
+import Container
+infixl 7 *
+(*) :: a -> a -> a
+(*) x _ = x
+x2 x oc = x * x <> oc
+"#;
         let (m, exts) = crate::syntax::parse_module_source(util_src, &[]).unwrap();
         let (rm, _uiface, _warns) =
             rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("Util should rename");
@@ -5983,13 +5985,14 @@ mod safe_haskell_rename_tests {
         );
 
         // Class-body fixity for an operator not declared in that class must fail.
-        let bad_src = "{-# LANGUAGE NoImplicitPrelude #-}\n\
-                       module Bad where\n\
-                       (+++) :: a -> a -> a\n\
-                       (+++) x _ = x\n\
-                       class C a where\n\
-                         infixl 6 +++\n\
-                         m :: a -> a\n";
+        let bad_src = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Bad where
+(+++) :: a -> a -> a
+(+++) x _ = x
+class C a where
+  infixl 6 +++
+  m :: a -> a
+"#;
         let (m, exts) = crate::syntax::parse_module_source(bad_src, &[]).unwrap();
         let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
         assert!(
