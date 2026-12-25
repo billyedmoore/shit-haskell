@@ -327,7 +327,14 @@ pub fn build_custom_unit(
         return Ok(true);
     }
 
-    // 6. Run `./Setup copy` into staging (using `--destdir` for store atomicity)
+    // 6. Run `./Setup copy` into staging (using `--destdir` for store atomicity),
+    // targeting only the library component we built so packages with both a library
+    // and executables (e.g. `uuagc`) don't fail trying to copy unbuilt executables.
+    let copy_target = match &unit.comp {
+        CompKey::Lib(None) => Some(format!("lib:{}", unit.pkg_name)),
+        CompKey::Lib(Some(sub)) => Some(format!("lib:{sub}")),
+        _ => None,
+    };
     let mut copy_cmd = Command::new(&setup_bin);
     copy_cmd
         .arg("copy")
@@ -336,6 +343,9 @@ pub fn build_custom_unit(
     if unit.style == UnitStyle::Store {
         let destdir = work_dir.join("destdir");
         copy_cmd.arg(format!("--destdir={}", destdir.display()));
+        if let Some(ref target) = copy_target {
+            copy_cmd.arg(target);
+        }
         copy_cmd.current_dir(pkg_dir);
         run_setup_step(&mut copy_cmd, "copy", &unit.pkg_name)?;
         // Move destdir/<prefix>/* into staging
@@ -345,6 +355,9 @@ pub fn build_custom_unit(
             copy_dir_recursive(&copied_root, &staging)?;
         }
     } else {
+        if let Some(ref target) = copy_target {
+            copy_cmd.arg(target);
+        }
         copy_cmd.current_dir(pkg_dir);
         run_setup_step(&mut copy_cmd, "copy", &unit.pkg_name)?;
     }

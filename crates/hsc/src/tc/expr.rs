@@ -110,6 +110,8 @@ impl Checker {
             Expr::Wild(loc) => self.report_hole("_", *loc, Some(ty)),
             Expr::Var(q, loc) if q.qual.as_deref() == Some(crate::rename::EXPR_HOLE) =>
                 self.report_hole(&q.name, *loc, Some(ty)),
+            Expr::If(c, t, f, loc) => self.check_if(c, t, f, ty, *loc),
+            Expr::MultiIf(alts, loc) => self.check_multi_if_expr(alts, ty, *loc),
             Expr::Case(scrut, alts, loc) => self.check_case(scrut, alts, ty, *loc),
             // `\case` against a function type: its argument and result types reach the
             // alternatives (a GADT or data-family pattern needs them).
@@ -186,6 +188,42 @@ impl Checker {
                 }
             }
         }
+    }
+
+    fn check_if(&mut self, c: &Expr, t: &Expr, f: &Expr, res_ty: &Ty, loc: Loc) -> TR<Core> {
+        self.loc = loc;
+        let bool_ty = self.bool_ty();
+        let (cc, ct, cf) = if self.usage_depth > 0 {
+            let (cc, u_c) = self.with_usage_scope(|tc| tc.check(c, &bool_ty))?;
+            let (ct, u_t) = self.with_usage_scope(|tc| tc.check(t, res_ty))?;
+            let (cf, u_f) = self.with_usage_scope(|tc| tc.check(f, res_ty))?;
+            self.cur_usage.add_assign(u_c);
+            self.cur_usage.add_assign(UsageEnv::sup(u_t, u_f));
+            (cc, ct, cf)
+        } else {
+            let cc = self.check(c, &bool_ty)?;
+            let ct = self.check(t, res_ty)?;
+            let cf = self.check(f, res_ty)?;
+            (cc, ct, cf)
+        };
+        let b = self.fresh_name("if");
+        Ok(Core::Case(
+            Box::new(cc),
+            b,
+            vec![
+                Alt::Con(crate::core::matcher::TRUE.into(), vec![], ct),
+                Alt::Default(cf),
+            ],
+        ))
+    }
+
+    fn check_multi_if_expr(&mut self, alts: &[(Vec<Stmt>, Expr)], res_ty: &Ty, loc: Loc) -> TR<Core> {
+        self.loc = loc;
+        let cgs = self.guard_alts(alts, res_ty)?;
+        self.check_multi_if(alts, loc);
+        let body = CBody::Guards(cgs);
+        let mut fresh = |b: &str| self.fresh_name(b);
+        Ok(compile_body(&body, Core::Fail("Non-exhaustive guards in multi-way if".into()), &mut fresh))
     }
 
     fn check_case(&mut self, scrut: &Expr, alts: &[AstAlt], res_ty: &Ty, loc: Loc) -> TR<Core> {
@@ -957,7 +995,13 @@ impl Checker {
                 }
             }
             for (i, (a, p)) in spine.iter().zip(&params).enumerate() {
-                let rank = if constrained(self, p) { 2 } else if matches!(a, Expr::Lam(..)) { 1 } else { 0 };
+                let rank = if constrained(self, p) {
+                    2
+                } else if self.is_deferred_arg(a) {
+                    1
+                } else {
+                    0
+                };
                 if rank == pass && checked[i].is_none() {
                     let check_one = |tc: &mut Self| {
                         tc.check_arg(a, p).map_err(|mut err| {
@@ -1050,6 +1094,16 @@ impl Checker {
             }
         }
         Ok((core, tf))
+    }
+
+    /// Whether an argument should be checked after plain sibling arguments so they can fix its
+    /// expected type first (lambdas, `\case`, and GADT-refining `case` expressions).
+    fn is_deferred_arg(&self, a: &Expr) -> bool {
+        match a {
+            Expr::Lam(..) | Expr::LamCase(..) => true,
+            Expr::Case(_, alts, _) => alts.iter().any(|alt| self.pat_has_gadt_refinement(&alt.pat)),
+            _ => false,
+        }
     }
 
     /// Whether a type is known to be unlifted (`State#`, `Int#`, ...): its values are never thunks.
@@ -1314,13 +1368,8 @@ impl Checker {
                 ))
             }
             Expr::MultiIf(alts, loc) => {
-                self.loc = *loc;
                 let r = self.meta();
-                let cgs = self.guard_alts(alts, &r)?;
-                self.check_multi_if(alts, *loc);
-                let body = CBody::Guards(cgs);
-                let mut fresh = |b: &str| self.fresh_name(b);
-                let core = compile_body(&body, Core::Fail("Non-exhaustive guards in multi-way if".into()), &mut fresh);
+                let core = self.check_multi_if_expr(alts, &r, *loc)?;
                 Ok((core, r))
             }
             Expr::Case(scrut, alts, loc) => {
@@ -3645,7 +3694,7 @@ impl Checker {
         expected: Option<&Ty>,
     ) -> TR<(Core, Ty)> {
         if !fields.iter().any(|(f, _)| f.qual.as_deref() == Some("%Ambig")) {
-            return self.infer_rec_upd(e, fields, loc);
+            return self.infer_rec_upd(e, fields, loc, expected);
         }
         let tycon_of = |tc: &Checker, t: &Ty| -> Option<String> {
             let norm = tc.normalize(t);
@@ -3703,7 +3752,7 @@ impl Checker {
             Some((tmp, _)) => var(tmp, loc),
             None => e.clone(),
         };
-        let res = self.infer_rec_upd(&target, &resolved, loc);
+        let res = self.infer_rec_upd(&target, &resolved, loc, expected);
         if let Some((tmp, ce)) = pre {
             self.vars.remove(&tmp);
             let (core, ty) = res?;
@@ -3713,7 +3762,13 @@ impl Checker {
         }
     }
 
-    fn infer_rec_upd(&mut self, e: &Expr, fields: &[(QName, Option<Expr>)], loc: Loc) -> TR<(Core, Ty)> {
+    fn infer_rec_upd(
+        &mut self,
+        e: &Expr,
+        fields: &[(QName, Option<Expr>)],
+        loc: Loc,
+        expected: Option<&Ty>,
+    ) -> TR<(Core, Ty)> {
         // Constructors that have every updated field.
         let mut cons: Option<Vec<String>> = None;
         for (f, _) in fields {
@@ -3766,7 +3821,10 @@ impl Checker {
             });
         }
         self.loc = loc;
-        let r = self.meta();
+        // Propagate the expected result type into each constructor alternative so the
+        // reconstructed result type (e.g. `ModIface_ phase`) is unified before checking updated
+        // field RHS expressions (e.g. a GADT `case` whose branches refine `phase`).
+        let r = expected.cloned().unwrap_or_else(|| self.meta());
         let s = self.fresh_name("scrut");
         let (cs, ts, rows) = if self.usage_depth > 0 {
             let ((cs, ts), mut u_rec) = self.with_usage_scope(|tc| tc.infer(e))?;
@@ -3821,7 +3879,7 @@ impl Checker {
         if let Some(t) = expected {
             self.unify_at(t, &cur)?;
         }
-        let mut args: Vec<Option<Core>> = vec![None; info.arity];
+        let mut supplied: Vec<(usize, Expr)> = Vec::with_capacity(fields.len());
         for (f, value) in fields {
             let pos = info.fields.iter().position(|o| *o == f.name).ok_or_else(|| super::TcError {
                 loc,
@@ -3831,14 +3889,23 @@ impl Checker {
                 Some(v) => v.clone(),
                 None => var(&f.name, loc),
             };
-            // A field of a rank-N type is checked like a constructor argument of that type.
-            if self.usage_depth > 0 {
-                let (c, mut u_f) = self.with_usage_scope(|tc| tc.check_arg(&value, &arg_tys[pos]))?;
-                u_f.scale_by_ty(&self.metas, &arg_mults[pos]);
-                self.cur_usage.add_assign(u_f);
-                args[pos] = Some(c);
-            } else {
-                args[pos] = Some(self.check_arg(&value, &arg_tys[pos])?);
+            supplied.push((pos, value));
+        }
+        let mut args: Vec<Option<Core>> = vec![None; info.arity];
+        for deferred_pass in [false, true] {
+            for (pos, value) in &supplied {
+                if self.is_deferred_arg(value) != deferred_pass {
+                    continue;
+                }
+                // A field of a rank-N type is checked like a constructor argument of that type.
+                if self.usage_depth > 0 {
+                    let (c, mut u_f) = self.with_usage_scope(|tc| tc.check_arg(value, &arg_tys[*pos]))?;
+                    u_f.scale_by_ty(&self.metas, &arg_mults[*pos]);
+                    self.cur_usage.add_assign(u_f);
+                    args[*pos] = Some(c);
+                } else {
+                    args[*pos] = Some(self.check_arg(value, &arg_tys[*pos])?);
+                }
             }
         }
         let missing_fields = args.iter().enumerate().filter_map(|(i, arg)| arg.is_none().then_some(i));

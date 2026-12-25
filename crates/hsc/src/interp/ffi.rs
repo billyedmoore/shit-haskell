@@ -104,6 +104,11 @@ fn errno() -> i64 {
     unsafe { *__errno_location() as i64 }
 }
 
+thread_local! {
+    static THREAD_ALLOC_COUNTERS: RefCell<std::collections::HashMap<i64, i64>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
 /// The size of the stat buffer the RTS accessors read: x86-64's `struct stat`.
 const STAT_SIZE: i64 = 144;
 
@@ -717,6 +722,19 @@ pub fn call(rt: &Runtime, name: &str, args: &[Cell]) -> Option<RR> {
             ret_int(a.cmp(&b) as i64)
         })(),
         "rts_enableThreadAllocationLimit" | "rts_disableThreadAllocationLimit" => Ok(io_result_of(unit_value())),
+        "stg_getThreadAllocationCounterzh" | "getThreadAllocationCounter#" => {
+            let tid = super::conc::current_thread_id();
+            let ctr = THREAD_ALLOC_COUNTERS.with(|m| m.borrow().get(&tid).copied().unwrap_or(0));
+            ret_int(ctr)
+        }
+        "stg_setThreadAllocationCounterzh" | "setThreadAllocationCounter#" => (|| {
+            let ctr = int_of(rt, &args[0])?;
+            let tid = super::conc::current_thread_id();
+            THREAD_ALLOC_COUNTERS.with(|m| {
+                m.borrow_mut().insert(tid, ctr);
+            });
+            Ok(unit_value())
+        })(),
         "getNumberOfProcessors" => ret_int(
             std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1),
         ),

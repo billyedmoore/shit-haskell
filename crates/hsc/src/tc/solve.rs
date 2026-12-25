@@ -1903,7 +1903,7 @@ impl Checker {
             let mut matches: Vec<(usize, Vec<Option<Ty>>)> = Vec::new();
             for idx in self.env.instances.for_class_head_indices(&p.class, head0) {
                 let inst = &self.env.instances[idx];
-                if inst.head.len() != p.args.len() {
+                if !self.is_instance_visible(inst) || inst.head.len() != p.args.len() {
                     continue;
                 }
                 let kind_ok = inst.kinds.iter().zip(&zonked).all(|(k, t)| match k {
@@ -2670,7 +2670,7 @@ impl Checker {
         let zonked: Vec<Ty> = want.args.iter().map(|t| self.metas.zonk(t)).collect();
         let mut matches: Vec<(&InstInfo, Vec<Option<Ty>>)> = Vec::new();
         for inst in self.env.instances.for_class_head(&want.class, zonked.first()) {
-            if inst.head.len() != want.args.len() {
+            if !self.is_instance_visible(inst) || inst.head.len() != want.args.len() {
                 continue;
             }
             // An instance for a kind (`(a :: TYPE 'IntRep)`, `(p :: Constraint)`) is for types of
@@ -2762,7 +2762,8 @@ impl Checker {
             if zonked.iter().any(|t| self.has_metas(t)) && !chosen.overlap.is_incoherent() {
                 let block_head0 = zonked.first().filter(|t| self.family_app(t).is_none());
                 let blocked = self.env.instances.for_class_head(&want.class, block_head0).any(|inst| {
-                    inst.head.len() == zonked.len()
+                    self.is_instance_visible(inst)
+                        && inst.head.len() == zonked.len()
                         && !std::ptr::eq(inst, chosen)
                         && !inst.overlap.is_incoherent()
                         && {
@@ -3125,6 +3126,11 @@ impl Checker {
                 (Ty::App(f1, x1), Ty::App(f2, x2)) if c.same_head(&a, &b) => {
                     walk(c, f1, f2, m, depth).or_else(|| walk(c, x1, x2, m, depth))
                 }
+                (Ty::App(f1, x1), Ty::App(f2, x2))
+                    if matches!(c.check_coercible(f1, f2), CoerceResult::Solved) =>
+                {
+                    walk(c, x1, x2, m, depth)
+                }
                 (Ty::Forall(i1, _, b1), Ty::Forall(i2, _, b2)) if i1.len() == i2.len() => {
                     walk(c, b1, b2, m, depth).filter(|r| !has_bound(r))
                 }
@@ -3168,6 +3174,13 @@ impl Checker {
             let (pa, pb) = (self.metas.prune(a), self.metas.prune(b));
             if self.same_head(&pa, &pb) {
                 return walk(self, &pa, &pb, m, 0);
+            }
+            if let (Ty::App(f1, x1), Ty::App(f2, x2)) = (&pa, &pb) {
+                if matches!(self.check_coercible(f1, f2), CoerceResult::Solved) {
+                    if let Some(r) = walk(self, x1, x2, m, 0) {
+                        return Some(r);
+                    }
+                }
             }
             if let (Some(ua), Some(ub)) = (self.newtype_unwrap(&pa), self.newtype_unwrap(&pb)) {
                 if let Some(r) = walk(self, &ua, &ub, m, 1) {
@@ -3392,11 +3405,39 @@ impl Checker {
         }
         let (field, res) = d.scheme.ty.as_fun()?;
         let (_, res_args) = res.strip_kind_sig().split_apps();
-        if args.len() < res_args.len() {
-            return None;
-        }
+        let mut eff_field = field;
+        let eff_res_args = if args.len() < res_args.len() {
+            // GHC eta-reduced newtype coercion (`mkNewTypeCo`):
+            // e.g. `newtype Wrap1 f a = Wrap1 (f a)` applied as `Wrap1 Maybe`
+            // unwraps to `Maybe` when each omitted trailing parameter `g` appears
+            // only as the matching trailing argument of `field` and not in earlier
+            // `res_args` or the remaining prefix of `field`.
+            let mut f = field.strip_kind_sig();
+            for k in (args.len()..res_args.len()).rev() {
+                let Ty::Gen(g) = res_args[k].strip_kind_sig() else {
+                    return None;
+                };
+                if res_args[..k].iter().any(|ra| ty_mentions_gen(ra, *g)) {
+                    return None;
+                }
+                let Ty::App(fh, fa) = f else {
+                    return None;
+                };
+                if !matches!(fa.strip_kind_sig(), Ty::Gen(fg) if fg == g) {
+                    return None;
+                }
+                if ty_mentions_gen(fh, *g) {
+                    return None;
+                }
+                f = fh.strip_kind_sig();
+            }
+            eff_field = f;
+            &res_args[..args.len()]
+        } else {
+            &res_args[..]
+        };
         let mut sub: Vec<Ty> = (0..d.scheme.nvars).map(Ty::Gen).collect();
-        for (ra, a) in res_args.iter().zip(args.iter()) {
+        for (ra, a) in eff_res_args.iter().zip(args.iter()) {
             match ra.strip_kind_sig() {
                 Ty::Gen(g) if (*g as usize) < sub.len() => sub[*g as usize] = (*a).clone(),
                 other => {
@@ -3406,8 +3447,8 @@ impl Checker {
                 }
             }
         }
-        let base = subst_gen(field, &sub);
-        let extra: Vec<Ty> = args[res_args.len()..].iter().map(|a| (*a).clone()).collect();
+        let base = subst_gen(eff_field, &sub);
+        let extra: Vec<Ty> = args[eff_res_args.len()..].iter().map(|a| (*a).clone()).collect();
         let unwrapped = strip_kind_sigs(&self.normalize(&Ty::apps(base, extra)));
         if unwrapped == t {
             None
@@ -3562,21 +3603,43 @@ impl Checker {
                 }
             }
         }
-        // Transitivity across given nominal equalities (`~` / `~~`).
+        // Application congruence for nominal equality (`fa ~ fb` and `xa ~ xb` => `fa xa ~ fb xb`).
+        if let (Ty::App(fa, xa), Ty::App(fb, xb)) = (a, b) {
+            let arg_res = self.check_nominal_eq_rec(xa, xb, depth + 1, visited);
+            if !matches!(arg_res, CoerceResult::Fail(_)) {
+                let fn_res = self.check_nominal_eq_rec(fa, fb, depth + 1, visited);
+                match (fn_res, arg_res) {
+                    (CoerceResult::Solved, CoerceResult::Solved) => return CoerceResult::Solved,
+                    (CoerceResult::Solved | CoerceResult::Defer, CoerceResult::Solved | CoerceResult::Defer) => {
+                        return CoerceResult::Defer;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Transitivity across given nominal equalities (`~` / `~~`), including rewriting
+        // an application head spine prefix (`f ~ g => f x ~ g x`).
         for g in self.givens.iter().rev() {
             if is_eq_class(&g.pred.class) && g.pred.args.len() == 2 {
                 let ga = strip_kind_sigs(&self.normalize(&g.pred.args[0]));
                 let gb = strip_kind_sigs(&self.normalize(&g.pred.args[1]));
+                if ga == gb {
+                    continue;
+                }
                 for (lhs, rhs) in [(&ga, &gb), (&gb, &ga)] {
-                    if *lhs == *a && *rhs != *a {
-                        match self.check_nominal_eq_rec(rhs, b, depth + 1, visited) {
-                            res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
-                            CoerceResult::Fail(_) => {}
+                    if let Some(a2) = rewrite_app_prefix(a, lhs, rhs) {
+                        if a2 != *a {
+                            match self.check_nominal_eq_rec(&a2, b, depth + 1, visited) {
+                                res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                                CoerceResult::Fail(_) => {}
+                            }
                         }
-                    } else if *lhs == *b && *rhs != *b {
-                        match self.check_nominal_eq_rec(a, rhs, depth + 1, visited) {
-                            res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
-                            CoerceResult::Fail(_) => {}
+                    } else if let Some(b2) = rewrite_app_prefix(b, lhs, rhs) {
+                        if b2 != *b {
+                            match self.check_nominal_eq_rec(a, &b2, depth + 1, visited) {
+                                res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                                CoerceResult::Fail(_) => {}
+                            }
                         }
                     }
                 }
@@ -3791,23 +3854,51 @@ impl Checker {
                 }
             }
         }
-        // Transitivity across given `Coercible` and nominal equality (`~` / `~~`) constraints.
+        // Application congruence (`AppCo`): `Coercible (fa xa) (fb xb)` holds whenever
+        // `Coercible fa fb` and nominal equality `xa ~ xb`. Because `fa`/`fb`'s parameter
+        // role is unknown (e.g. higher-kinded type variables `f :: k -> *`, `g :: k -> *`,
+        // or saturated higher-kinded type families like `Rep a`), the argument must be
+        // nominally equal rather than merely `Coercible`.
+        if let (Ty::App(fa, xa), Ty::App(fb, xb)) = (a, b) {
+            let arg_res = self.check_nominal_eq(xa, xb);
+            if !matches!(arg_res, CoerceResult::Fail(_)) {
+                let fn_res = self.check_coercible_rec(fa, fb, depth + 1, tycon_depth, visited);
+                match (fn_res, arg_res) {
+                    (CoerceResult::Solved, CoerceResult::Solved) => return CoerceResult::Solved,
+                    (CoerceResult::Solved | CoerceResult::Defer, CoerceResult::Solved | CoerceResult::Defer) => {
+                        return CoerceResult::Defer;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Transitivity across given `Coercible` and nominal equality (`~` / `~~`) constraints,
+        // including rewriting an application head spine prefix (`Coercible f Id => f Int ~R Int`,
+        // `Coercible f Maybe => f Age ~R Maybe Int`).
         for g in self.givens.iter().rev() {
             if (g.pred.class == "GHC.Types.Coercible" || is_eq_class(&g.pred.class))
                 && g.pred.args.len() == 2
             {
                 let ga = strip_kind_sigs(&self.normalize(&g.pred.args[0]));
                 let gb = strip_kind_sigs(&self.normalize(&g.pred.args[1]));
+                if ga == gb {
+                    continue;
+                }
                 for (lhs, rhs) in [(&ga, &gb), (&gb, &ga)] {
-                    if *lhs == *a && *rhs != *a {
-                        match self.check_coercible_rec(rhs, b, depth + 1, tycon_depth, visited) {
-                            res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
-                            CoerceResult::Fail(_) => {}
+                    if let Some(a2) = rewrite_app_prefix(a, lhs, rhs) {
+                        if a2 != *a {
+                            match self.check_coercible_rec(&a2, b, depth + 1, tycon_depth, visited) {
+                                res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                                CoerceResult::Fail(_) => {}
+                            }
                         }
-                    } else if *lhs == *b && *rhs != *b {
-                        match self.check_coercible_rec(a, rhs, depth + 1, tycon_depth, visited) {
-                            res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
-                            CoerceResult::Fail(_) => {}
+                    }
+                    if let Some(b2) = rewrite_app_prefix(b, lhs, rhs) {
+                        if b2 != *b {
+                            match self.check_coercible_rec(a, &b2, depth + 1, tycon_depth, visited) {
+                                res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                                CoerceResult::Fail(_) => {}
+                            }
                         }
                     }
                 }
@@ -4110,6 +4201,20 @@ fn strip_kind_sigs(t: &Ty) -> Ty {
         ),
         _ => t.clone(),
     }
+}
+
+/// Rewrites `t` if `lhs` equals `t` or a function-spine prefix of `t` (e.g. `f` inside `f x y`),
+/// leaving all argument positions untouched (reflexive nominal equality on arguments).
+fn rewrite_app_prefix(t: &Ty, lhs: &Ty, rhs: &Ty) -> Option<Ty> {
+    if t == lhs {
+        return Some(rhs.clone());
+    }
+    if let Ty::App(f, x) = t {
+        if let Some(f2) = rewrite_app_prefix(f, lhs, rhs) {
+            return Some(Ty::app(f2, (**x).clone()));
+        }
+    }
+    None
 }
 
 fn ty_mentions_gen(t: &Ty, target: u32) -> bool {

@@ -43,6 +43,10 @@ pub struct Driver {
     /// Imports observed when a boot interface was checked. SOURCE edges are also
     /// revalidated against their current boot/full context when the key is used.
     boot_deps: HashMap<String, Vec<String>>,
+    /// Direct dependencies of each loaded module (and `{boot}M` for booted modules), matching
+    /// `EntryMeta::deps`. Used to compute each module's transitive import closure for orphan
+    /// instance isolation.
+    module_deps: HashMap<String, Vec<String>>,
     /// Modules a package-qualified import names that the plain name would not find (such as a
     /// module importing its namesake from another package): the internal name each is loaded
     /// under, with its real name and the package directory it is in.
@@ -514,6 +518,7 @@ impl Driver {
             hidden_owners: BTreeMap::new(),
             keys: HashMap::new(),
             boot_deps: HashMap::new(),
+            module_deps: HashMap::new(),
             recorded_splices: HashMap::new(),
             splice_refs: HashMap::new(),
             rename_index: crate::rename::RenameIndex::default(),
@@ -522,6 +527,42 @@ impl Driver {
             preprocessed: HashMap::new(),
             pending_core: Vec::new(),
         }
+    }
+
+    /// Computes the transitive import closure of a module (including `current` itself and all
+    /// direct dependencies `direct_deps`), returning the set of module names whose orphan
+    /// instances are visible while checking `current`.
+    fn transitive_import_closure(&self, current: &str, direct_deps: &[String]) -> crate::fx::FxHashSet<String> {
+        let mut visible = crate::fx::FxHashSet::default();
+        let mut visited_keys = crate::fx::FxHashSet::default();
+        let mut stack: Vec<String> = Vec::with_capacity(direct_deps.len());
+        visible.insert(current.to_string());
+        for dep in direct_deps {
+            stack.push(dep.clone());
+        }
+        while let Some(key) = stack.pop() {
+            if !visited_keys.insert(key.clone()) {
+                continue;
+            }
+            let mod_name = key.strip_prefix("{boot}").unwrap_or(key.as_str());
+            visible.insert(mod_name.to_string());
+            if let Some(children) = self.module_deps.get(&key) {
+                for child in children {
+                    if !visited_keys.contains(child) {
+                        stack.push(child.clone());
+                    }
+                }
+            } else if key.starts_with("{boot}") {
+                if let Some(children) = self.module_deps.get(mod_name) {
+                    for child in children {
+                        if !visited_keys.contains(child) {
+                            stack.push(child.clone());
+                        }
+                    }
+                }
+            }
+        }
+        visible
     }
 
     fn insert_iface(&mut self, name: String, iface: Iface) {
@@ -1065,10 +1106,14 @@ impl Driver {
             dep_names.push(name);
         }
         let dep_keys: Option<Vec<_>> = dep_names.iter().map(|name| self.dependency_key(name).map(|key| (name.clone(), key))).collect();
+        let visible = self.transitive_import_closure(module, &dep_names);
+        let prev_visible = self.checker.visible_orphan_modules.replace(visible);
         self.checker.boot = true;
         let result = self.compile_module(parsed, exts, &path, Some(&src), None);
         self.checker.boot = false;
+        self.checker.visible_orphan_modules = prev_visible;
         result?;
+        self.module_deps.insert(format!("{{boot}}{module}"), dep_names.clone());
         let own = format!("boot\0{module}\0{}\0{}\0{src}\0{}", path.display(), flags.join("\u{1}"), self.instance_key(module));
         if let Some(deps) = dep_keys {
             self.keys.insert(format!("{{boot}}{module}"), cache_key(&md5_hex(own.as_bytes()), &deps));
@@ -1379,17 +1424,21 @@ impl Driver {
                 }
             }
         }
+        let direct_deps: Vec<String> = deps
+            .iter()
+            .map(|d| if source.contains(d) { format!("{{boot}}{d}") } else { d.clone() })
+            .collect();
         self.check_import_safety(&parsed, &exts, &shown, Some(&src))?;
+        let visible = self.transitive_import_closure(module, &direct_deps);
+        let prev_visible = self.checker.visible_orphan_modules.replace(visible);
+        let checked = (|| -> Result<_, String> {
         self.expand_splices(&mut parsed, &exts, &splice_path, replay)?;
         // What the module adds is saved when it can be loaded back on its own: no splices
         // (their results depend on more than the source).
         // (A `{-# SOURCE #-}` import depends on the boot file, keyed `{boot}M`.)
-        let dep_keys: Option<Vec<(String, String)>> = deps
+        let dep_keys: Option<Vec<(String, String)>> = direct_deps
             .iter()
-            .map(|d| {
-                let name = if source.contains(d) { format!("{{boot}}{d}") } else { d.clone() };
-                self.dependency_key(&name).map(|k| (name, k))
-            })
+            .map(|name| self.dependency_key(name).map(|k| (name.clone(), k)))
             .collect();
         let completing_boot = self.booted.contains(module);
         if completing_boot {
@@ -1523,6 +1572,10 @@ impl Driver {
             let names: HashSet<&str> = new_binds.iter().map(|b| b.name.as_str()).collect();
             self.binds.retain(|b| !names.contains(b.name.as_str()));
         }
+        Ok((dep_keys, completing_boot, boot_key, snapshot, warnings, new_binds))
+        })();
+        self.checker.visible_orphan_modules = prev_visible;
+        let (dep_keys, completing_boot, boot_key, snapshot, warnings, new_binds) = checked?;
         if let Some(dep_keys) = dep_keys.filter(|_| !completing_boot || boot_key.is_some()) {
             self.keys.insert(module.to_string(), self.completed_key(module, &own_hash, &dep_keys, &boot_key));
             if let Some(snap) = snapshot {
@@ -1557,6 +1610,7 @@ impl Driver {
             }
         }
         self.push_binds(new_binds);
+        self.module_deps.insert(module.to_string(), direct_deps);
         self.loaded.insert(module.to_string());
         self.sources.push((module.to_string(), path.clone(), home));
         if let Some(n) = std::env::var_os("HSC_DEBUG_SCHEME") {
@@ -1635,6 +1689,10 @@ impl Driver {
         }
         crate::cache::apply(&mut self.checker.env, &mut self.checker.kinds.tycons, entry.env);
         self.keys.insert(module.to_string(), self.completed_key(module, own_hash, &entry.deps, &entry.boot_key));
+        self.module_deps.insert(
+            module.to_string(),
+            entry.deps.into_iter().map(|(d, _)| d).collect(),
+        );
         self.insert_iface(module.to_string(), entry.iface);
         if let Some(core_path) = core_file {
             self.pending_core.push(PendingCore::Cached {
@@ -1843,7 +1901,7 @@ impl Driver {
             }
             if batch.len() > 1 && skip_batch == 0 {
                 let bodies: Vec<&crate::syntax::ast::Expr> = batch.iter().map(|s| &s.body).collect();
-                if self.quoted_classes(&bodies, &[], "", &[]).is_empty() {
+                if self.quoted_classes(&bodies, &[], "", &[], &[]).is_empty() {
                     if let Ok((generated, recs)) = self.run_decl_splice_batch(m, &before.decls, &batch, exts, path) {
                         if !has_duplicate_decl_names(&generated) {
                             if let Some(list) = recorded {
@@ -1890,8 +1948,9 @@ impl Driver {
         let first = locs[0];
         let bodies: Vec<&crate::syntax::ast::Expr> = splices.iter().map(|s| &s.body).collect();
         self.materialize_binds()?;
-        let (imported, reached) = self.quoted_types_closure(&bodies, &m.imports, &m.name, before);
-        let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, before);
+        let bind_names = self.th_names_from_binds(&bodies, &m.imports);
+        let (imported, reached) = self.quoted_types_closure(&bodies, &m.imports, &m.name, before, &bind_names);
+        let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, before, &bind_names);
         classes.extend(reached);
         let table = crate::th::reify_table(before, &m.name, &imported, classes, first);
         let lookup_data = crate::rename::splice_scope(m, before, exts, &self.ifaces);
@@ -2050,19 +2109,47 @@ impl Driver {
     /// of other modules, and the `reify` entries of the synonyms and primitive types reached.
     /// Names are followed with their modules where known (a field of another module's type is
     /// renamed; `IntMap.Key` is not `IntSet.Key`).
-    /// Scans materialized Core bindings referenced by splice bodies (e.g. `structNames :: [TH.Name]`)
-    /// for embedded `mkNameG_tc` / `mkNameG_d` / `NameG` type or data-constructor quotes and seeds
-    /// them into the `reify` closure work list.
-    fn seed_th_names_from_binds(
+    /// Scans materialized Core bindings referenced by splice bodies (e.g. `structNames :: [TH.Name]`
+    /// or imported TH helpers calling `reify` / `reifyInstances ''Show`) for embedded TH name
+    /// constructions (`mkNameG_tc`, `mkNameG_d`, `mkNameG`, `NameG`, `mkName`, `mkNameS`,
+    /// `mkNameQ`, `lookupTypeName`, `lookupValueName`, `lookupName`, `qLookupName`), returning
+    /// `(is_tc, module, occ)` pairs where `module` is empty for unqualified names.
+    fn th_names_from_binds(
         &self,
         bodies: &[&crate::syntax::ast::Expr],
         imports: &[crate::syntax::ast::Import],
-        cons: &HashMap<&str, Vec<(&String, &str)>>,
-        work: &mut Vec<(Option<String>, String)>,
-    ) {
+    ) -> Vec<(bool, String, String)> {
         use crate::core::{Alt, Core, Lit};
-        use crate::syntax::ast::{Body, Expr, OpItem, QName, Stmt};
+        use crate::syntax::ast::{Body, Expr, OpItem, QName, Rhs, Stmt};
 
+        fn collect_rhs(rhs: &Rhs, out: &mut Vec<QName>) {
+            match &rhs.body {
+                Body::Plain(x) => collect_vars(x, out),
+                Body::Guarded(gs) => {
+                    for (ss, x) in gs {
+                        collect_stmts(ss, out);
+                        collect_vars(x, out);
+                    }
+                }
+            }
+            collect_decls(&rhs.wheres, out);
+        }
+        fn collect_decls(ds: &[Decl], out: &mut Vec<QName>) {
+            for d in ds {
+                match d {
+                    Decl::Fun { clauses, .. } => {
+                        for c in clauses {
+                            collect_rhs(&c.rhs, out);
+                        }
+                    }
+                    Decl::PatBind { rhs, .. } => collect_rhs(rhs, out),
+                    Decl::MultBind { decl, .. } => collect_decls(std::slice::from_ref(decl.as_ref()), out),
+                    Decl::IPBind { expr, .. } | Decl::Splice(expr, _) => collect_vars(expr, out),
+                    Decl::Many(inner) => collect_decls(inner, out),
+                    _ => {}
+                }
+            }
+        }
         fn collect_vars(e: &Expr, out: &mut Vec<QName>) {
             match e {
                 Expr::Var(q, _) => out.push(q.clone()),
@@ -2083,9 +2170,14 @@ impl Driver {
                 | Expr::Sig(x, _, _)
                 | Expr::AsPat(_, x, _)
                 | Expr::LazyPat(x, _)
-                | Expr::BangPat(x, _) => collect_vars(x, out),
+                | Expr::BangPat(x, _)
+                | Expr::Splice(_, x, _)
+                | Expr::Quote(_, Some(x), _) => collect_vars(x, out),
                 Expr::Lam(_, b, _) => collect_vars(b, out),
-                Expr::Let(_, b, _) => collect_vars(b, out),
+                Expr::Let(ds, b, _) => {
+                    collect_decls(ds, out);
+                    collect_vars(b, out);
+                }
                 Expr::If(c, t, f, _) => {
                     collect_vars(c, out);
                     collect_vars(t, out);
@@ -2100,28 +2192,12 @@ impl Driver {
                 Expr::Case(s, alts, _) => {
                     collect_vars(s, out);
                     for a in alts {
-                        match &a.rhs.body {
-                            Body::Plain(x) => collect_vars(x, out),
-                            Body::Guarded(gs) => {
-                                for (ss, x) in gs {
-                                    collect_stmts(ss, out);
-                                    collect_vars(x, out);
-                                }
-                            }
-                        }
+                        collect_rhs(&a.rhs, out);
                     }
                 }
                 Expr::LamCase(alts, _) => {
                     for a in alts {
-                        match &a.rhs.body {
-                            Body::Plain(x) => collect_vars(x, out),
-                            Body::Guarded(gs) => {
-                                for (ss, x) in gs {
-                                    collect_stmts(ss, out);
-                                    collect_vars(x, out);
-                                }
-                            }
-                        }
+                        collect_rhs(&a.rhs, out);
                     }
                 }
                 Expr::Do(ss, _) => collect_stmts(ss, out),
@@ -2158,7 +2234,7 @@ impl Driver {
             for s in ss {
                 match s {
                     Stmt::Bind { expr, .. } | Stmt::Expr { expr, .. } => collect_vars(expr, out),
-                    Stmt::Let { .. } => {}
+                    Stmt::Let { decls, .. } => collect_decls(decls, out),
                 }
             }
         }
@@ -2168,11 +2244,18 @@ impl Driver {
             collect_vars(b, &mut refs);
         }
         if refs.is_empty() || self.binds.is_empty() {
-            return;
+            return Vec::new();
         }
         let bind_map: HashMap<&str, &Core> = self.binds.iter().map(|b| (b.name.as_str(), &b.body)).collect();
         let mut queue: Vec<String> = Vec::new();
         for q in &refs {
+            if let Some(m) = q.qual.as_deref().and_then(|s| s.strip_prefix("%G:")) {
+                let key = format!("{m}.{}", q.name);
+                if bind_map.contains_key(key.as_str()) {
+                    queue.push(key);
+                }
+                continue;
+            }
             for imp in imports {
                 let alias = imp.alias.as_deref().unwrap_or(imp.module.as_str());
                 let matches_qual = match &q.qual {
@@ -2194,7 +2277,7 @@ impl Driver {
             }
         }
         if queue.is_empty() {
-            return;
+            return Vec::new();
         }
 
         fn split_core_apps<'a>(mut c: &'a Core) -> (&'a Core, Vec<&'a Core>) {
@@ -2245,7 +2328,7 @@ impl Driver {
                     core_str(&args[0], locals, binds, depth + 1)
                 }
                 Core::Var(v) => {
-                    if let Some(rhs) = locals.get(v.as_str()).or_else(|| binds.get(v.as_str())) {
+                    if let Some(&rhs) = locals.get(v.as_str()).or_else(|| binds.get(v.as_str())) {
                         core_str(rhs, locals, binds, depth + 1)
                     } else {
                         None
@@ -2254,12 +2337,126 @@ impl Driver {
                 _ => None,
             }
         }
-        fn ns_kind(c: &Core) -> Option<bool> {
+        fn ns_kind<'a>(
+            c: &'a Core,
+            locals: &HashMap<&'a str, &'a Core>,
+            binds: &HashMap<&'a str, &'a Core>,
+            depth: usize,
+        ) -> Option<bool> {
+            if depth > 8 {
+                return None;
+            }
             match c {
                 Core::Con(n, _) | Core::Var(n) if n.ends_with(".TcClsName") => Some(true),
                 Core::Con(n, _) | Core::Var(n) if n.ends_with(".DataName") => Some(false),
+                Core::Var(v) => locals
+                    .get(v.as_str())
+                    .or_else(|| binds.get(v.as_str()))
+                    .copied()
+                    .and_then(|rhs| ns_kind(rhs, locals, binds, depth + 1)),
                 _ => None,
             }
+        }
+        fn core_bool<'a>(
+            c: &'a Core,
+            locals: &HashMap<&'a str, &'a Core>,
+            binds: &HashMap<&'a str, &'a Core>,
+            depth: usize,
+        ) -> Option<bool> {
+            if depth > 8 {
+                return None;
+            }
+            match c {
+                Core::Con(n, _) | Core::Var(n) if n.ends_with(".True") => Some(true),
+                Core::Con(n, _) | Core::Var(n) if n.ends_with(".False") => Some(false),
+                Core::Var(v) => locals
+                    .get(v.as_str())
+                    .or_else(|| binds.get(v.as_str()))
+                    .copied()
+                    .and_then(|rhs| core_bool(rhs, locals, binds, depth + 1)),
+                _ => None,
+            }
+        }
+        fn split_qual_name(s: String) -> (String, String) {
+            if let Some(i) = s.rfind('.') {
+                if i > 0 && s[..i].chars().next().is_some_and(char::is_uppercase) && i + 1 < s.len() {
+                    return (s[..i].to_string(), s[i + 1..].to_string());
+                }
+            }
+            (String::new(), s)
+        }
+        fn extract_name_pair<'a>(
+            occ_arg: &'a Core,
+            flav_arg: &'a Core,
+            locals: &HashMap<&'a str, &'a Core>,
+            binds: &HashMap<&'a str, &'a Core>,
+            found: &mut Vec<(bool, String, String)>,
+        ) -> bool {
+            let mut flav = flav_arg;
+            for _ in 0..8 {
+                match flav {
+                    Core::Var(v) => {
+                        if let Some(&rhs) = locals.get(v.as_str()).or_else(|| binds.get(v.as_str())) {
+                            flav = rhs;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            match flav {
+                Core::Con(ng, ng_args) if ng.ends_with(".NameG") && ng_args.len() == 3 => {
+                    if let (Some(is_tc), Some(m), Some(o)) = (
+                        ns_kind(&ng_args[0], locals, binds, 0),
+                        core_str(&ng_args[2], locals, binds, 0),
+                        core_str(occ_arg, locals, binds, 0),
+                    ) {
+                        found.push((is_tc, m, o));
+                        return true;
+                    }
+                }
+                Core::App(..) => {
+                    let (head, ng_args) = split_core_apps(flav);
+                    if let Core::Var(ng) = head {
+                        if ng.ends_with(".NameG") && ng_args.len() == 3 {
+                            if let (Some(is_tc), Some(m), Some(o)) = (
+                                ns_kind(ng_args[0], locals, binds, 0),
+                                core_str(ng_args[2], locals, binds, 0),
+                                core_str(occ_arg, locals, binds, 0),
+                            ) {
+                                found.push((is_tc, m, o));
+                                return true;
+                            }
+                        } else if ng.ends_with(".NameQ") && ng_args.len() == 1 {
+                            if let (Some(m), Some(o)) = (
+                                core_str(ng_args[0], locals, binds, 0),
+                                core_str(occ_arg, locals, binds, 0),
+                            ) {
+                                found.push((true, m, o));
+                                return true;
+                            }
+                        }
+                    }
+                }
+                Core::Con(nq, nq_args) if nq.ends_with(".NameQ") && nq_args.len() == 1 => {
+                    if let (Some(m), Some(o)) = (
+                        core_str(&nq_args[0], locals, binds, 0),
+                        core_str(occ_arg, locals, binds, 0),
+                    ) {
+                        found.push((true, m, o));
+                        return true;
+                    }
+                }
+                Core::Con(ns, _) | Core::Var(ns) if ns.ends_with(".NameS") => {
+                    if let Some(o) = core_str(occ_arg, locals, binds, 0) {
+                        found.push((true, String::new(), o));
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            false
         }
         fn is_stdlib_bind(name: &str) -> bool {
             name.starts_with("GHC.")
@@ -2291,10 +2488,44 @@ impl Driver {
                             }
                         } else if args.len() == 4 && f.ends_with(".mkNameG") {
                             if let (Some(is_tc), Some(m), Some(o)) = (
-                                ns_kind(args[0]),
+                                ns_kind(args[0], locals, binds, 0),
                                 core_str(args[2], locals, binds, 0),
                                 core_str(args[3], locals, binds, 0),
                             ) {
+                                found.push((is_tc, m, o));
+                                return;
+                            }
+                        } else if args.len() == 2 && f.ends_with(".Name") {
+                            if extract_name_pair(args[0], args[1], locals, binds, found) {
+                                return;
+                            }
+                        } else if args.len() == 1
+                            && (f.ends_with(".mkName")
+                                || f.ends_with(".mkNameS")
+                                || f.ends_with(".lookupTypeName")
+                                || f.ends_with(".lookupValueName"))
+                        {
+                            if let Some(s) = core_str(args[0], locals, binds, 0) {
+                                let (m, o) = split_qual_name(s);
+                                found.push((!f.ends_with(".lookupValueName"), m, o));
+                                return;
+                            }
+                        } else if args.len() == 2 && f.ends_with(".mkNameQ") {
+                            if let (Some(m), Some(o)) = (
+                                core_str(args[0], locals, binds, 0),
+                                core_str(args[1], locals, binds, 0),
+                            ) {
+                                found.push((true, m, o));
+                                return;
+                            }
+                        } else if (args.len() == 2 && f.ends_with(".lookupName"))
+                            || (args.len() == 3 && f.ends_with(".qLookupName"))
+                        {
+                            if let (Some(is_tc), Some(s)) = (
+                                core_bool(args[args.len() - 2], locals, binds, 0),
+                                core_str(args[args.len() - 1], locals, binds, 0),
+                            ) {
+                                let (m, o) = split_qual_name(s);
                                 found.push((is_tc, m, o));
                                 return;
                             }
@@ -2306,23 +2537,10 @@ impl Driver {
                     }
                 }
                 Core::Con(con, args) => {
-                    if con.ends_with(".Name") && args.len() == 2 {
-                        let nameg = match &args[1] {
-                            Core::Var(v) => locals.get(v.as_str()).or_else(|| binds.get(v.as_str())).copied().unwrap_or(&args[1]),
-                            other => other,
-                        };
-                        if let Core::Con(ng, ng_args) = nameg {
-                            if ng.ends_with(".NameG") && ng_args.len() == 3 {
-                                if let (Some(is_tc), Some(m), Some(o)) = (
-                                    ns_kind(&ng_args[0]),
-                                    core_str(&ng_args[2], locals, binds, 0),
-                                    core_str(&args[0], locals, binds, 0),
-                                ) {
-                                    found.push((is_tc, m, o));
-                                    return;
-                                }
-                            }
-                        }
+                    if con.ends_with(".Name") && args.len() == 2
+                        && extract_name_pair(&args[0], &args[1], locals, binds, found)
+                    {
+                        return;
                     }
                     for a in args {
                         scan_core(a, locals, binds, queue, found);
@@ -2368,7 +2586,7 @@ impl Driver {
             }
         }
 
-        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut visited: HashSet<String> = HashSet::new();
         let mut found: Vec<(bool, String, String)> = Vec::new();
         while let Some(name) = queue.pop() {
             if visited.len() >= 4000 || !visited.insert(name.clone()) {
@@ -2379,15 +2597,7 @@ impl Driver {
                 scan_core(body, &mut locals, &bind_map, &mut queue, &mut found);
             }
         }
-        for (is_tc, m, o) in found {
-            if is_tc {
-                work.push((Some(m), o));
-            } else if let Some(parents) = cons.get(o.as_str()) {
-                for (pm, tname) in parents {
-                    work.push((Some((*pm).clone()), (*tname).to_string()));
-                }
-            }
-        }
+        found
     }
 
     fn quoted_types_closure(
@@ -2396,6 +2606,7 @@ impl Driver {
         imports: &[crate::syntax::ast::Import],
         current: &str,
         local_decls: &[Decl],
+        bind_names: &[(bool, String, String)],
     ) -> (Vec<(String, crate::syntax::ast::DataDecl)>, Vec<crate::syntax::ast::Expr>) {
         use crate::syntax::ast::{ConFields, Type};
         // A name to follow: its module when known, and its occurrence.
@@ -2553,7 +2764,16 @@ impl Driver {
                 work.push((Some((*m).clone()), (*tname).to_string()));
             }
         }
-        self.seed_th_names_from_binds(bodies, imports, &cons, &mut work);
+        for (is_tc, m, o) in bind_names {
+            if *is_tc {
+                let qual = (!m.is_empty()).then(|| m.clone());
+                work.push((qual, o.clone()));
+            } else if let Some(parents) = cons.get(o.as_str()) {
+                for (pm, tname) in parents {
+                    work.push((Some((*pm).clone()), (*tname).to_string()));
+                }
+            }
+        }
         work.extend(crate::th::quoted_types(bodies).into_iter().map(|q| (q.qual.map(|m| m.trim_start_matches("%G:").to_string()), q.name)));
         // The data and type families of other modules by occurrence, with their modules.
         let mut data_families: HashMap<String, Vec<(String, &crate::tc::env::FamilyInfo)>> = HashMap::new();
@@ -2592,7 +2812,7 @@ impl Driver {
         let mut seeded = 0usize;
         for (_, n) in work.clone() {
             for (key, _) in self.checker.env.classes.iter().filter(|(k, _)| crate::tc::types::unqualify(k) == n) {
-                for inst in self.checker.env.instances.for_class(key) {
+                for inst in self.checker.env.instances.for_class(key).filter(|i| self.checker.is_instance_visible(i)) {
                     if seeded >= 400 {
                         break;
                     }
@@ -2754,28 +2974,87 @@ impl Driver {
     }
 
     /// The `reify` entries of classes visible to splices: quoted classes (`''Lift`), classes
-    /// exported by imported modules (for imported TH macros calling `reifyInstances`), and the
-    /// module's own classes, each as `ClassI` with their instances so far.
+    /// referenced by imported TH bindings, classes exported by imported modules (for imported TH
+    /// macros calling `reifyInstances`), the module's own classes, and their superclasses, each
+    /// as `ClassI` with their visible instances so far.
     fn quoted_classes(
         &self,
         bodies: &[&crate::syntax::ast::Expr],
         imports: &[crate::syntax::ast::Import],
         current: &str,
         before: &[Decl],
+        bind_names: &[(bool, String, String)],
     ) -> Vec<crate::syntax::ast::Expr> {
         let loc = bodies.first().map(|b| b.loc()).unwrap_or_default();
         let mut found: Vec<(String, &crate::tc::env::ClassInfo, Vec<&crate::tc::env::InstInfo>)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut wanted_keys: Vec<String> = Vec::new();
         for q in crate::th::quoted_types(bodies) {
             for (key, info) in self.checker.env.classes.iter() {
-                if crate::tc::types::unqualify(key) != q.name || found.iter().any(|(_, i, _)| i.name == info.name) {
+                if crate::tc::types::unqualify(key) != q.name || !seen_keys.insert(info.name.clone()) {
                     continue;
                 }
                 let module = key[..key.len() - q.name.len()].trim_end_matches('.').to_string();
-                let insts: Vec<&crate::tc::env::InstInfo> = self.checker.env.instances.for_class(key).collect();
+                let insts: Vec<&crate::tc::env::InstInfo> = self
+                    .checker
+                    .env
+                    .instances
+                    .for_class(key)
+                    .filter(|i| self.checker.is_instance_visible(i))
+                    .collect();
+                for sup in &info.supers {
+                    wanted_keys.push(sup.class.clone());
+                }
                 found.push((module, info, insts));
             }
         }
-        let mut wanted_keys: Vec<String> = Vec::new();
+        let push_named_class = |qual: Option<&str>, occ: &str, out: &mut Vec<String>| {
+            if let Some(q) = qual {
+                let key = format!("{q}.{occ}");
+                if self.checker.env.classes.contains_key(&key) {
+                    out.push(key);
+                    return;
+                }
+                let real_mod = imports
+                    .iter()
+                    .find(|imp| imp.alias.as_deref() == Some(q) || imp.module == q)
+                    .map(|imp| imp.module.as_str())
+                    .unwrap_or(q);
+                if let Some(iface) = self.ifaces.get(real_mod) {
+                    for e in &iface.exports {
+                        if e.occ() == occ {
+                            let ekey = format!("{}.{}", e.global.module, e.global.name);
+                            if self.checker.env.classes.contains_key(&ekey) {
+                                out.push(ekey);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for key in self.checker.env.classes.keys() {
+                    if crate::tc::types::unqualify(key) == occ {
+                        out.push(key.clone());
+                    }
+                }
+            }
+        };
+        for (is_tc, m, o) in bind_names {
+            if *is_tc {
+                let qual = (!m.is_empty()).then_some(m.as_str());
+                push_named_class(qual, o.as_str(), &mut wanted_keys);
+            }
+        }
+        if !current.is_empty() {
+            for s in crate::th::splice_string_lits(bodies) {
+                let (qual, occ) = match s.rfind('.') {
+                    Some(i) if i > 0 && s[..i].chars().next().is_some_and(char::is_uppercase) && i + 1 < s.len() => {
+                        (Some(&s[..i]), &s[i + 1..])
+                    }
+                    _ => (None, s.as_str()),
+                };
+                push_named_class(qual, occ, &mut wanted_keys);
+            }
+        }
         for imp in imports {
             if let Some(iface) = self.ifaces.get(&imp.module) {
                 for e in &iface.exports {
@@ -2792,14 +3071,25 @@ impl Driver {
                 wanted_keys.push(key.clone());
             }
         }
-        for key in wanted_keys {
+        while let Some(key) = wanted_keys.pop() {
             if let Some(info) = self.checker.env.classes.get(&key) {
-                if found.iter().any(|(_, i, _)| i.name == info.name) {
+                if !seen_keys.insert(info.name.clone()) {
                     continue;
+                }
+                for sup in &info.supers {
+                    if !seen_keys.contains(&sup.class) {
+                        wanted_keys.push(sup.class.clone());
+                    }
                 }
                 let occ = crate::tc::types::unqualify(&key);
                 let module = key[..key.len() - occ.len()].trim_end_matches('.').to_string();
-                let insts: Vec<&crate::tc::env::InstInfo> = self.checker.env.instances.for_class(&key).collect();
+                let insts: Vec<&crate::tc::env::InstInfo> = self
+                    .checker
+                    .env
+                    .instances
+                    .for_class(&key)
+                    .filter(|i| self.checker.is_instance_visible(i))
+                    .collect();
                 found.push((module, info, insts));
             }
         }
@@ -2923,8 +3213,9 @@ impl Driver {
         let kinds: Vec<crate::th::SpliceKind> = splices.iter().map(|s| s.kind).collect();
         let bodies: Vec<&crate::syntax::ast::Expr> = splices.iter().map(|s| &s.body).collect();
         self.materialize_binds()?;
-        let (imported, reached) = self.quoted_types_closure(&bodies, &m.imports, &m.name, &earlier);
-        let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, &earlier);
+        let bind_names = self.th_names_from_binds(&bodies, &m.imports);
+        let (imported, reached) = self.quoted_types_closure(&bodies, &m.imports, &m.name, &earlier, &bind_names);
+        let mut classes = self.quoted_classes(&bodies, &m.imports, &m.name, &earlier, &bind_names);
         classes.extend(reached);
         let table = crate::th::reify_table(&earlier, &m.name, &imported, classes, first);
         let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(&earlier, &m.name, &imported), &lookup_data, first);
@@ -3309,6 +3600,10 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     for dep in &deps {
         d.load_dependency(&parsed, dep, source.contains(dep), main_file, &src, None)?;
     }
+    let direct_deps: Vec<String> = deps
+        .iter()
+        .map(|dep| if source.contains(dep) { format!("{{boot}}{dep}") } else { dep.clone() })
+        .collect();
     // A program on the real base runs under its top handler, which GHC links into every program.
     let real_base = d.loaded.iter().any(|m| m.starts_with("GHC.Internal."));
     if with_runtime && real_base && !d.loaded.contains("GHC.Internal.TopHandler") {
@@ -3317,9 +3612,17 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     let name = parsed.name.clone();
     let mut parsed = parsed;
     d.check_import_safety(&parsed, &exts, main_file, Some(&src))?;
-    d.expand_splices(&mut parsed, &exts, main_file, None)?;
-    let entry = (name == d.entry_module).then(|| d.entry_name.clone());
-    d.compile_module(parsed, exts, main_file, Some(&src), entry.as_deref())?;
+    let visible = d.transitive_import_closure(&name, &direct_deps);
+    let prev_visible = d.checker.visible_orphan_modules.replace(visible);
+    let checked = (|| -> Result<(), String> {
+        d.expand_splices(&mut parsed, &exts, main_file, None)?;
+        let entry = (name == d.entry_module).then(|| d.entry_name.clone());
+        d.compile_module(parsed, exts, main_file, Some(&src), entry.as_deref())?;
+        Ok(())
+    })();
+    d.checker.visible_orphan_modules = prev_visible;
+    checked?;
+    d.module_deps.insert(name.clone(), direct_deps);
     d.sources.push((name.clone(), main_file.to_path_buf(), true));
     d.loaded.insert(name.clone());
     // Explicit targets participate in the build even when the entry module does not import them.
@@ -3963,6 +4266,7 @@ mod cache_tests {
             var_kinds: Vec::new(),
             is_safe_compiled: false,
             overlap: crate::tc::env::OverlapMode::None,
+            is_orphan: false,
         });
         assert_ne!(d.boot_key("A"), before);
         let entry = crate::cache::EntryMeta {

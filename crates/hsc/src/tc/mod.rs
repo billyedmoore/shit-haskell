@@ -264,6 +264,10 @@ pub struct Checker {
     /// Explicit role annotations (`type role T r1 r2 ...`) collected across modules, plus
     /// wired-in/boot-library role annotations.
     pub tycon_roles: HashMap<String, Vec<crate::syntax::ast::Role>>,
+    /// Transitive import closure of the module currently being checked (including the module
+    /// itself), used to isolate orphan instances per GHC's rules. `None` means no orphan
+    /// filtering (e.g. standalone unit tests checking a single module directly).
+    pub visible_orphan_modules: Option<crate::fx::FxHashSet<String>>,
 }
 
 /// The module name of built-in syntax.
@@ -368,9 +372,27 @@ impl Checker {
             in_pat_bind: true,
             lazy_pat_depth: 0,
             tycon_roles: HashMap::new(),
+            visible_orphan_modules: None,
         };
         c.install_builtins();
         c
+    }
+
+    /// Whether `inst` is visible while checking the current module.
+    /// Non-orphan and builtin instances are always visible; orphan instances are visible only
+    /// if defined in the current module or in its transitive import closure.
+    #[inline]
+    pub fn is_instance_visible(&self, inst: &env::InstInfo) -> bool {
+        if !inst.is_orphan {
+            return true;
+        }
+        let Some(visible) = &self.visible_orphan_modules else {
+            return true;
+        };
+        match inst.defining_module() {
+            Some(m) => m == self.module || visible.contains(m),
+            None => true,
+        }
     }
 
     /// Records a typechecker error, deduplicating identical `(loc, msg)` pairs and capping
