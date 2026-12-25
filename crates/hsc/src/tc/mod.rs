@@ -265,9 +265,9 @@ pub struct Checker {
     /// wired-in/boot-library role annotations.
     pub tycon_roles: HashMap<String, Vec<crate::syntax::ast::Role>>,
     /// Transitive import closure of the module currently being checked (including the module
-    /// itself), used to isolate orphan instances per GHC's rules. `None` means no orphan
-    /// filtering (e.g. standalone unit tests checking a single module directly).
-    pub visible_orphan_modules: Option<crate::fx::FxHashSet<String>>,
+    /// itself), used to isolate instances per GHC's module-scoped visibility rules. `None`
+    /// means no module filtering (e.g. standalone unit tests checking a single module directly).
+    pub visible_modules: Option<crate::fx::FxHashSet<String>>,
 }
 
 /// The module name of built-in syntax.
@@ -372,27 +372,54 @@ impl Checker {
             in_pat_bind: true,
             lazy_pat_depth: 0,
             tycon_roles: HashMap::new(),
-            visible_orphan_modules: None,
+            visible_modules: None,
         };
         c.install_builtins();
         c
     }
 
+    /// Whether `module` is a wired-in core GHC boot library module whose non-orphan instances
+    /// may be referenced implicitly by compiler desugaring (e.g. `fromInteger`, `fromRational`,
+    /// `deriving`) even under `NoImplicitPrelude`.
+    #[inline]
+    fn is_wired_instance_module(module: &str) -> bool {
+        if module.ends_with("_home") || module.contains("_pkg_") {
+            return false;
+        }
+        module == BUILTIN
+            || module.starts_with("GHC.Internal.")
+            || module == "GHC.Prim"
+            || module.starts_with("GHC.Prim.")
+            || module.starts_with("GHC.Num.")
+            || matches!(module, "GHC.Types" | "GHC.Classes" | "GHC.Tuple")
+    }
+
     /// Whether `inst` is visible while checking the current module.
-    /// Non-orphan and builtin instances are always visible; orphan instances are visible only
-    /// if defined in the current module or in its transitive import closure.
+    ///
+    /// Per GHC's module-scoped visibility rules, an instance defined in module `D` is visible
+    /// while checking module `M` iff:
+    /// - `visible_modules` is `None` (standalone single-module checks without a driver), OR
+    /// - `inst` has no defining module prefix, OR
+    /// - `D == M` or `D` is in `M`'s transitive import closure (`visible_modules`), OR
+    /// - `inst` is non-orphan and `D` is a wired-in core library module referenced implicitly
+    ///   by compiler desugaring (e.g. `fromInteger` under `NoImplicitPrelude`).
+    ///
+    /// Isolating non-orphan instances from non-imported sibling modules matches GHC's `--make`
+    /// and separate-compilation semantics: two sibling modules that each define a local data
+    /// type and a functional-dependency instance for an imported class do not conflict when
+    /// neither imports the other.
     #[inline]
     pub fn is_instance_visible(&self, inst: &env::InstInfo) -> bool {
-        if !inst.is_orphan {
-            return true;
-        }
-        let Some(visible) = &self.visible_orphan_modules else {
+        let Some(visible) = &self.visible_modules else {
             return true;
         };
-        match inst.defining_module() {
-            Some(m) => m == self.module || visible.contains(m),
-            None => true,
+        let Some(m) = inst.defining_module() else {
+            return true;
+        };
+        if m == self.module || visible.contains(m) {
+            return true;
         }
+        !inst.is_orphan && Self::is_wired_instance_module(m)
     }
 
     /// Records a typechecker error, deduplicating identical `(loc, msg)` pairs and capping
@@ -3164,6 +3191,59 @@ tagmatch r = makeMatcher r (MatchFun tm)
                 .join("\n");
             panic!("expected darcs MatchFun where-binding to typecheck, got:\n{rendered}");
         }
+    }
+
+    #[test]
+    fn instance_visibility_isolates_non_imported_siblings_and_allows_wired_non_orphans() {
+        let mk_inst = |dict: &str, is_orphan: bool| env::InstInfo {
+            class: "Value.MonadEval".into(),
+            nvars: 0,
+            ctx: Vec::new(),
+            head: Vec::new(),
+            dict: dict.into(),
+            kinds: Vec::new(),
+            var_kinds: Vec::new(),
+            is_safe_compiled: false,
+            overlap: env::OverlapMode::None,
+            is_orphan,
+        };
+
+        let mut tc = Checker::new();
+        tc.module = "ClosVal".into();
+
+        // With `visible_modules = None` (standalone single-module check), everything is visible.
+        assert!(tc.is_instance_visible(&mk_inst("MonoVal.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("OrphanSib.$f1", true)));
+
+        let mut visible = crate::fx::FxHashSet::default();
+        visible.insert("ClosVal".to_string());
+        visible.insert("Value".to_string());
+        tc.visible_modules = Some(visible);
+
+        // Own module and transitive imports are visible (both non-orphan and orphan).
+        assert!(tc.is_instance_visible(&mk_inst("ClosVal.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("ClosVal.$f2", true)));
+        assert!(tc.is_instance_visible(&mk_inst("Value.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("Value.$f2", true)));
+
+        // Non-imported sibling modules are NOT visible, even when non-orphan.
+        assert!(!tc.is_instance_visible(&mk_inst("MonoVal.$f1", false)));
+        assert!(!tc.is_instance_visible(&mk_inst("MonoVal.$f2", true)));
+        // User module named `Base` is NOT treated as wired-in.
+        assert!(!tc.is_instance_visible(&mk_inst("Base.$f1", false)));
+        // Home/package-renamed modules shadowing GHC.Internal.* are NOT treated as wired-in.
+        assert!(!tc.is_instance_visible(&mk_inst("GHC.Internal.TH.Syntax_home.$f1", false)));
+        assert!(!tc.is_instance_visible(&mk_inst("GHC.Internal.Foo_pkg_bar.$f1", false)));
+
+        // Wired-in core library non-orphan instances remain visible (e.g. NoImplicitPrelude literals),
+        // while orphan instances in wired-in modules still require transitive import.
+        assert!(tc.is_instance_visible(&mk_inst("Builtin.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("GHC.Internal.Num.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("GHC.Num.Integer.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("GHC.Classes.$f1", false)));
+        assert!(!tc.is_instance_visible(&mk_inst("GHC.Internal.Num.$f2", true)));
+        // Synthetic unqualified dicts remain visible.
+        assert!(tc.is_instance_visible(&mk_inst("dict0", false)));
     }
 }
 

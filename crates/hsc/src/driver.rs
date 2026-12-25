@@ -44,8 +44,8 @@ pub struct Driver {
     /// revalidated against their current boot/full context when the key is used.
     boot_deps: HashMap<String, Vec<String>>,
     /// Direct dependencies of each loaded module (and `{boot}M` for booted modules), matching
-    /// `EntryMeta::deps`. Used to compute each module's transitive import closure for orphan
-    /// instance isolation.
+    /// `EntryMeta::deps`. Used to compute each module's transitive import closure for
+    /// module-scoped instance isolation.
     module_deps: HashMap<String, Vec<String>>,
     /// Modules a package-qualified import names that the plain name would not find (such as a
     /// module importing its namesake from another package): the internal name each is loaded
@@ -530,8 +530,8 @@ impl Driver {
     }
 
     /// Computes the transitive import closure of a module (including `current` itself and all
-    /// direct dependencies `direct_deps`), returning the set of module names whose orphan
-    /// instances are visible while checking `current`.
+    /// direct dependencies `direct_deps`), returning the set of module names whose instances
+    /// are visible while checking `current`.
     fn transitive_import_closure(&self, current: &str, direct_deps: &[String]) -> crate::fx::FxHashSet<String> {
         let mut visible = crate::fx::FxHashSet::default();
         let mut visited_keys = crate::fx::FxHashSet::default();
@@ -1107,11 +1107,11 @@ impl Driver {
         }
         let dep_keys: Option<Vec<_>> = dep_names.iter().map(|name| self.dependency_key(name).map(|key| (name.clone(), key))).collect();
         let visible = self.transitive_import_closure(module, &dep_names);
-        let prev_visible = self.checker.visible_orphan_modules.replace(visible);
+        let prev_visible = self.checker.visible_modules.replace(visible);
         self.checker.boot = true;
         let result = self.compile_module(parsed, exts, &path, Some(&src), None);
         self.checker.boot = false;
-        self.checker.visible_orphan_modules = prev_visible;
+        self.checker.visible_modules = prev_visible;
         result?;
         self.module_deps.insert(format!("{{boot}}{module}"), dep_names.clone());
         let own = format!("boot\0{module}\0{}\0{}\0{src}\0{}", path.display(), flags.join("\u{1}"), self.instance_key(module));
@@ -1430,7 +1430,7 @@ impl Driver {
             .collect();
         self.check_import_safety(&parsed, &exts, &shown, Some(&src))?;
         let visible = self.transitive_import_closure(module, &direct_deps);
-        let prev_visible = self.checker.visible_orphan_modules.replace(visible);
+        let prev_visible = self.checker.visible_modules.replace(visible);
         let checked = (|| -> Result<_, String> {
         self.expand_splices(&mut parsed, &exts, &splice_path, replay)?;
         // What the module adds is saved when it can be loaded back on its own: no splices
@@ -1574,7 +1574,7 @@ impl Driver {
         }
         Ok((dep_keys, completing_boot, boot_key, snapshot, warnings, new_binds))
         })();
-        self.checker.visible_orphan_modules = prev_visible;
+        self.checker.visible_modules = prev_visible;
         let (dep_keys, completing_boot, boot_key, snapshot, warnings, new_binds) = checked?;
         if let Some(dep_keys) = dep_keys.filter(|_| !completing_boot || boot_key.is_some()) {
             self.keys.insert(module.to_string(), self.completed_key(module, &own_hash, &dep_keys, &boot_key));
@@ -3614,14 +3614,14 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     let mut parsed = parsed;
     d.check_import_safety(&parsed, &exts, main_file, Some(&src))?;
     let visible = d.transitive_import_closure(&name, &direct_deps);
-    let prev_visible = d.checker.visible_orphan_modules.replace(visible);
+    let prev_visible = d.checker.visible_modules.replace(visible);
     let checked = (|| -> Result<(), String> {
         d.expand_splices(&mut parsed, &exts, main_file, None)?;
         let entry = (name == d.entry_module).then(|| d.entry_name.clone());
         d.compile_module(parsed, exts, main_file, Some(&src), entry.as_deref())?;
         Ok(())
     })();
-    d.checker.visible_orphan_modules = prev_visible;
+    d.checker.visible_modules = prev_visible;
     checked?;
     d.module_deps.insert(name.clone(), direct_deps);
     d.sources.push((name.clone(), main_file.to_path_buf(), true));
@@ -4376,6 +4376,130 @@ mod cache_tests {
 
         // Another module in the owning package P must still be able to import P.Secret.
         d.load("P.Public2").unwrap();
+    }
+
+    #[test]
+    fn fundep_non_orphan_instances_are_isolated_across_sibling_modules() {
+        // Mirrors helf-1.0.20240318: Value defines MonadEval with functional dependencies;
+        // MonoVal and ClosVal each define a local Val type and a non-orphan MonadEval instance
+        // without importing each other.
+        let s = Sources::new();
+        s.write(
+            "Value.hs",
+            "{-# LANGUAGE MultiParamTypeClasses, FunctionalDependencies #-}\n\
+             module Value where\n\
+             class MonadEval head val env m | val -> head, m -> val, m -> env where\n\
+               eval :: env -> head -> m val",
+        );
+        s.write(
+            "MonoVal.hs",
+            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}\n\
+             module MonoVal where\n\
+             import Value\n\
+             data Val = MVal\n\
+             data Head = MHead\n\
+             data Env = MEnv Val\n\
+             class Sig v m where getSig :: m v\n\
+             instance Sig Val m => MonadEval Head Val Env m where\n\
+               eval _ _ = getSig",
+        );
+        s.write(
+            "ClosVal.hs",
+            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}\n\
+             module ClosVal where\n\
+             import Value\n\
+             data Val = CVal\n\
+             data Head = CHead\n\
+             data Env = CEnv Val\n\
+             class Sig v m where getSig :: m v\n\
+             instance Sig Val m => MonadEval Head Val Env m where\n\
+               eval _ _ = getSig",
+        );
+        s.write(
+            "UseMono.hs",
+            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances #-}\n\
+             module UseMono where\n\
+             import Value\n\
+             import MonoVal\n\
+             newtype M1 a = M1 a\n\
+             instance Sig Val M1 where getSig = M1 MVal\n\
+             runM1 :: M1 a -> a\n\
+             runM1 (M1 x) = x\n\
+             useMono :: Val\n\
+             useMono = runM1 (eval (MEnv MVal) MHead)",
+        );
+        s.write(
+            "UseClos.hs",
+            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances #-}\n\
+             module UseClos where\n\
+             import Value\n\
+             import ClosVal\n\
+             newtype M2 a = M2 a\n\
+             instance Sig Val M2 where getSig = M2 CVal\n\
+             runM2 :: M2 a -> a\n\
+             runM2 (M2 x) = x\n\
+             useClos :: Val\n\
+             useClos = runM2 (eval (CEnv CVal) CHead)",
+        );
+        s.write(
+            "BothNoUse.hs",
+            "module BothNoUse where\n\
+             import UseMono (useMono)\n\
+             import UseClos (useClos)\n\
+             import qualified MonoVal\n\
+             import qualified ClosVal\n\
+             data Pair a b = Pair a b\n\
+             both :: Pair MonoVal.Val ClosVal.Val\n\
+             both = Pair useMono useClos",
+        );
+        s.write(
+            "DirectConflict.hs",
+            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}\n\
+             module DirectConflict where\n\
+             import Value\n\
+             import MonoVal ()\n\
+             data Val = DVal\n\
+             data Head = DHead\n\
+             data Env = DEnv Val\n\
+             class Sig v m where getSig :: m v\n\
+             instance Sig Val m => MonadEval Head Val Env m where\n\
+               eval _ _ = getSig",
+        );
+        s.write(
+            "TransitiveConflict.hs",
+            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}\n\
+             module TransitiveConflict where\n\
+             import Value\n\
+             import UseMono ()\n\
+             data Val = TVal\n\
+             data Head = THead\n\
+             data Env = TEnv Val\n\
+             class Sig v m where getSig :: m v\n\
+             instance Sig Val m => MonadEval Head Val Env m where\n\
+               eval _ _ = getSig",
+        );
+
+        let mut d = s.driver();
+        // Compile MonoVal + UseMono first, then ClosVal + UseClos, then BothNoUse in one session.
+        d.load("UseMono").unwrap();
+        d.load("UseClos").unwrap();
+        d.load("BothNoUse").unwrap();
+
+        // Directly or transitively importing MonoVal MUST still report a fundep conflict.
+        let direct_err = d
+            .load("DirectConflict")
+            .expect_err("direct import of MonoVal must cause fundep conflict");
+        assert!(
+            direct_err.contains("Functional dependencies conflict between instance declarations:"),
+            "unexpected error: {direct_err}"
+        );
+        let trans_err = d
+            .load("TransitiveConflict")
+            .expect_err("transitive import of MonoVal must cause fundep conflict");
+        assert!(
+            trans_err.contains("Functional dependencies conflict between instance declarations:"),
+            "unexpected error: {trans_err}"
+        );
     }
 }
 
