@@ -2128,9 +2128,15 @@ impl Parser {
             }
         }
         let unboxed_head = self.exts.is_on("UnboxedTuples")
-            && self.toks[start..self.pos].windows(2).any(|pair| {
-                pair[0].tok == Tok::Special('(')
-                    && matches!(&pair[1].tok, Tok::VarSym(op) if op == "#" || op == "##")
+            && (start..self.pos.saturating_sub(1)).any(|i| {
+                self.toks[i].tok == Tok::Special('(')
+                    && match &self.toks[i + 1].tok {
+                        Tok::VarSym(op) if op == "##" => true,
+                        Tok::VarSym(op) if op == "#" => {
+                            i + 2 >= self.pos || self.toks[i + 2].tok != Tok::Special(')')
+                        }
+                        _ => false,
+                    }
             });
         Ok((head, unboxed_head))
     }

@@ -381,7 +381,7 @@ impl Parser {
             },
             Tok::VarSym(s)
                 if ((s != "!" && s != ".") || self.exts.is_on("TypeOperators"))
-                    && s != "#"
+                    && !(s == "#" && *self.peek_raw(1) == Tok::Special(')'))
                     && (s != "%" || self.raw().space_after)
                     && (s != "*" || !self.exts.is_on("StarIsType"))
                     && !self.at_splice() =>

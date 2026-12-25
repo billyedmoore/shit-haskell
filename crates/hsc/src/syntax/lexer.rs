@@ -160,6 +160,18 @@ pub(crate) fn first_token_width(chars: impl Iterator<Item = char>) -> Option<usi
     Some(lexer.pos)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PragmaLayout {
+    /// Comments and non-layout pragmas (`UNPACK`, `LANGUAGE`, `LINE`, etc.).
+    None,
+    /// `{-# SCC ... #-}`: the annotated expression takes the pragma's column.
+    Scc,
+    /// Declaration-level pragmas (`DEPRECATED`, `WARNING`, `INLINE`, `NOINLINE`,
+    /// `INLINABLE`, `OPAQUE`, `SPECIALISE`, `RULES`, `ANN`, `COMPLETE`): participate
+    /// in layout so a following `;` still closes inner layout blocks.
+    Decl,
+}
+
 struct Lexer {
     chars: Vec<char>,
     pos: usize,
@@ -246,7 +258,7 @@ impl Lexer {
     fn run(&mut self) -> Result<(), LexError> {
         let mut bol = true;
         loop {
-            let (saw_nl, saw_space, pragma, scc_pos) = self.skip_space()?;
+            let (saw_nl, saw_space, pragma, scc_pos, decl_pragma_col) = self.skip_space()?;
             bol |= saw_nl;
             if let Some(mut pragma) = pragma {
                 pragma.first_on_line = bol;
@@ -257,6 +269,8 @@ impl Lexer {
             let (line, mut col) = (self.line, self.col);
             if let Some((_scc_line, scc_col)) = scc_pos {
                 col = scc_col;
+            } else if let Some(pragma_col) = decl_pragma_col {
+                col = col.min(pragma_col);
             }
             if self.pos >= self.chars.len() {
                 self.toks.push(Token {
@@ -297,9 +311,10 @@ impl Lexer {
     }
 
     /// Skips whitespace and comments, stopping at a pragma that participates in layout.
-    fn skip_space(&mut self) -> Result<(bool, bool, Option<Token>, Option<(u32, u32)>), LexError> {
+    fn skip_space(&mut self) -> Result<(bool, bool, Option<Token>, Option<(u32, u32)>, Option<u32>), LexError> {
         let (mut nl, mut sp) = (false, false);
         let mut scc_pos: Option<(u32, u32)> = None;
+        let mut decl_pragma_col: Option<u32> = None;
         loop {
             match self.peek(0) {
                 Some(c) if c.is_whitespace() => {
@@ -325,7 +340,7 @@ impl Lexer {
                 Some('{') if self.peek(1) == Some('-') => {
                     if self.peek(2) == Some('#') {
                         let (line, col) = (self.line, self.col);
-                        let (newline, tok, is_scc) = self.pragma()?;
+                        let (newline, tok, layout) = self.pragma()?;
                         if let Some(tok) = tok {
                             let pragma = Token {
                                 tok, line, col,
@@ -335,10 +350,14 @@ impl Lexer {
                                 space_before: true,
                                 space_after: true,
                             };
-                            return Ok((nl, sp, Some(pragma), scc_pos));
+                            return Ok((nl, sp, Some(pragma), scc_pos, decl_pragma_col));
                         }
-                        if is_scc && scc_pos.is_none() {
-                            scc_pos = Some((line, col));
+                        match layout {
+                            PragmaLayout::Scc if scc_pos.is_none() => scc_pos = Some((line, col)),
+                            PragmaLayout::Decl => {
+                                decl_pragma_col = Some(decl_pragma_col.map_or(col, |c| c.min(col)));
+                            }
+                            _ => {}
                         }
                         if newline {
                             nl = true;
@@ -350,7 +369,7 @@ impl Lexer {
                     }
                     sp = true;
                 }
-                _ => return Ok((nl, sp, None, scc_pos)),
+                _ => return Ok((nl, sp, None, scc_pos, decl_pragma_col)),
             }
         }
     }
@@ -394,7 +413,7 @@ impl Lexer {
         }
     }
 
-    fn pragma(&mut self) -> Result<(bool, Option<Tok>, bool), LexError> {
+    fn pragma(&mut self) -> Result<(bool, Option<Tok>, PragmaLayout), LexError> {
         let (line, col) = (self.line, self.col);
         self.bump();
         self.bump();
@@ -427,7 +446,7 @@ impl Lexer {
             let padding = body.len() - body.trim_start().len();
             let at = super::ast::Loc { line, col: col as u32 + 3 }.after(&body[..padding]);
             self.unknown_pragmas.push((at, name));
-            return Ok((nl, None, false));
+            return Ok((nl, None, PragmaLayout::None));
         }
         let name = match name.as_str() {
             "NOTINLINE" => "NOINLINE".into(),
@@ -435,7 +454,7 @@ impl Lexer {
             _ => name,
         };
         if matches!(name.as_str(), "OVERLAPPABLE" | "OVERLAPPING" | "OVERLAPS" | "INCOHERENT") {
-            return Ok((nl, Some(Tok::Overlap(name)), false));
+            return Ok((nl, Some(Tok::Overlap(name)), PragmaLayout::None));
         }
         if ["LANGUAGE", "OPTIONS_GHC", "RULES", "INLINE", "NOINLINE", "MINIMAL", "COMPLETE"].contains(&name.as_str()) {
             let body_start = body.len() - body.trim_start().len() + name_len;
@@ -443,7 +462,7 @@ impl Lexer {
             let padding = after_name.len() - after_name.trim_start().len();
             let body_loc = super::ast::Loc { line, col: col as u32 + 3 }.after(&body[..body_start + padding]);
             if name == "MINIMAL" {
-                return Ok((nl, Some(Tok::Minimal(after_name.trim_start().to_string(), body_loc)), false));
+                return Ok((nl, Some(Tok::Minimal(after_name.trim_start().to_string(), body_loc)), PragmaLayout::None));
             }
             // A RULES body keeps its line breaks (its rules' positions count lines from here).
             let rest = if name == "RULES" {
@@ -453,6 +472,11 @@ impl Lexer {
             } else {
                 after_name.trim().to_string()
             };
+            let layout = if matches!(name.as_str(), "RULES" | "INLINE" | "NOINLINE" | "COMPLETE") {
+                PragmaLayout::Decl
+            } else {
+                PragmaLayout::None
+            };
             self.pragmas.push(Pragma {
                 name,
                 body: rest,
@@ -460,9 +484,15 @@ impl Lexer {
                 col: col as u32,
                 body_loc,
             });
-            return Ok((nl, None, false));
+            return Ok((nl, None, layout));
         }
-        Ok((nl, None, name == "SCC"))
+        let layout = match name.as_str() {
+            "SCC" => PragmaLayout::Scc,
+            "ANN" | "DEPRECATED" | "INLINABLE" | "INLINEABLE" | "OPAQUE" | "SPECIALISE"
+            | "SPECIALIZE" | "WARNING" => PragmaLayout::Decl,
+            _ => PragmaLayout::None,
+        };
+        Ok((nl, None, layout))
     }
 
     fn lex_token(&mut self) -> Result<Tok, LexError> {
