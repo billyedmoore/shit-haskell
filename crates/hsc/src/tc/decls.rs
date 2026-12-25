@@ -3562,17 +3562,32 @@ impl Checker {
                 // is at those, with the derived type last.
                 let mut pre_args: Vec<Type> = Vec::new();
                 let mut cls_head = cls;
-                while let Type::App(f, x) = cls_head {
-                    pre_args.insert(0, (**x).clone());
-                    cls_head = f;
+                loop {
+                    match cls_head {
+                        Type::Sig(f, _) | Type::Forall { body: f, .. } => cls_head = f,
+                        Type::App(f, x) => {
+                            pre_args.insert(0, (**x).clone());
+                            cls_head = f;
+                        }
+                        _ => break,
+                    }
                 }
                 let cls_name = match cls_head {
-                    Type::Con(q, _) => global_tycon_name(q),
+                    Type::Con(q, _) => {
+                        let raw = global_tycon_name(q);
+                        if self.env.classes.contains_key(&raw) {
+                            raw
+                        } else {
+                            let resolved = self.resolve_type(&raw);
+                            if self.env.classes.contains_key(&resolved) {
+                                resolved
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
                     _ => continue,
                 };
-                if !self.env.classes.contains_key(&cls_name) {
-                    continue;
-                }
                 // Constructor classes (Functor, Monad, ...) are derived for the type without
                 // its last parameter, so the representation loses its last argument too.
                 let eta = self.constructor_class_arity(&cls_name);

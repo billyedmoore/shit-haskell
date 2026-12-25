@@ -3623,6 +3623,9 @@ mod tc_regression_tests {
         let mut tc = Checker::new();
         tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
         tc.mono_local_binds = exts.is_on("MonoLocalBinds");
+        tc.newtype_deriving = exts.is_on("GeneralizedNewtypeDeriving");
+        tc.overloaded_strings = exts.is_on("OverloadedStrings");
+        tc.flexible_instances = exts.is_on("FlexibleInstances");
         tc.check_module(&renamed).map_err(|es| es.0)
     }
 
@@ -4117,6 +4120,224 @@ checkInterleaved MkInterleaved = MkInterleaved
                 .join("\n");
             panic!("expected VDQ data/SAKS declarations to typecheck, got:\n{rendered}");
         }
+    }
+
+    #[test]
+    fn gnd_monad_before_functor_applicative_over_list_newtype() {
+        let body = r#"
+class MyFunctor f where
+  myFmap :: (a -> b) -> f a -> f b
+
+class MyFunctor f => MyApplicative f where
+  myPure :: a -> f a
+  myAp :: f (a -> b) -> f a -> f b
+
+class MyApplicative m => MyMonad m where
+  myBind :: m a -> (a -> m b) -> m b
+
+appendList :: [a] -> [a] -> [a]
+appendList [] ys = ys
+appendList (x : xs) ys = x : appendList xs ys
+
+instance MyFunctor [] where
+  myFmap _ [] = []
+  myFmap f (x : xs) = f x : myFmap f xs
+
+instance MyApplicative [] where
+  myPure x = [x]
+  myAp [] _ = []
+  myAp (f : fs) xs = appendList (myFmap f xs) (myAp fs xs)
+
+instance MyMonad [] where
+  myBind [] _ = []
+  myBind (x : xs) f = appendList (f x) (myBind xs f)
+
+newtype Identifier a = Identifier { unIdentifier :: [a] }
+  deriving (MyMonad, MyFunctor, MyApplicative)
+
+useIdentifier :: Identifier a -> (a -> Identifier b) -> Identifier b
+useIdentifier xs f =
+  myBind (myFmap (\x -> x) xs) (\x -> myBind (myAp (myPure f) (myPure x)) (\y -> y))
+"#;
+        if let Err(errs) = check_source("GeneralizedNewtypeDeriving", body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected GND Monad-before-Functor/Applicative over [a] to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn quantified_ord_instance_prefers_direct_eq_quantified_given() {
+        let body = r#"
+data Bool = False | True
+data Ordering = LT | EQ | GT
+
+class MyEq a where
+  myEq :: a -> a -> Bool
+
+class MyEq a => MyOrd a where
+  myCompare :: a -> a -> Ordering
+
+instance MyEq Bool where
+  myEq False False = True
+  myEq True True = True
+  myEq _ _ = False
+
+instance MyOrd Bool where
+  myCompare False False = EQ
+  myCompare False True = LT
+  myCompare True False = GT
+  myCompare True True = EQ
+
+instance MyEq a => MyEq [a] where
+  myEq [] [] = True
+  myEq (x : xs) (y : ys) =
+    case myEq x y of
+      True -> myEq xs ys
+      False -> False
+  myEq _ _ = False
+
+instance MyOrd a => MyOrd [a] where
+  myCompare [] [] = EQ
+  myCompare [] (_ : _) = LT
+  myCompare (_ : _) [] = GT
+  myCompare (x : xs) (y : ys) =
+    case myCompare x y of
+      EQ -> myCompare xs ys
+      other -> other
+
+data Pattern l = NonVarPat (l (Pattern l)) | VarPat Bool
+
+instance (forall a. MyEq a => MyEq (l a)) => MyEq (Pattern l) where
+  myEq (NonVarPat a) (NonVarPat b) = myEq a b
+  myEq (VarPat a) (VarPat b) = myEq a b
+  myEq _ _ = False
+
+instance (forall a. MyEq a => MyEq (l a), forall a. MyOrd a => MyOrd (l a)) => MyOrd (Pattern l) where
+  myCompare (NonVarPat a) (NonVarPat b) = myCompare a b
+  myCompare (NonVarPat _) (VarPat _) = LT
+  myCompare (VarPat _) (NonVarPat _) = GT
+  myCompare (VarPat a) (VarPat b) = myCompare a b
+
+data PatternRev l = NonVarPatRev (l (PatternRev l)) | VarPatRev Bool
+
+instance (forall a. MyEq a => MyEq (l a)) => MyEq (PatternRev l) where
+  myEq (NonVarPatRev a) (NonVarPatRev b) = myEq a b
+  myEq (VarPatRev a) (VarPatRev b) = myEq a b
+  myEq _ _ = False
+
+instance (forall a. MyOrd a => MyOrd (l a), forall a. MyEq a => MyEq (l a)) => MyOrd (PatternRev l) where
+  myCompare (NonVarPatRev a) (NonVarPatRev b) = myCompare a b
+  myCompare (NonVarPatRev _) (VarPatRev _) = LT
+  myCompare (VarPatRev _) (NonVarPatRev _) = GT
+  myCompare (VarPatRev a) (VarPatRev b) = myCompare a b
+
+cmpPat :: Pattern [] -> Pattern [] -> Ordering
+cmpPat = myCompare
+
+cmpPatRev :: PatternRev [] -> PatternRev [] -> Ordering
+cmpPatRev = myCompare
+"#;
+        if let Err(errs) = check_source(
+            "QuantifiedConstraints, FlexibleContexts, FlexibleInstances, UndecidableInstances",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected quantified Ord instance (hegg Pattern) to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn th_lifted_string_list_e_respects_overloaded_strings() {
+        let full = "{-# LANGUAGE NoImplicitPrelude, OverloadedStrings #-}\nmodule Test where\ndata Val = Val\nsplicedVal :: Val -> Val\nsplicedVal _ = Val\n";
+        let (parsed, exts) = crate::syntax::parse_module_source(full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (mut renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+
+        let results = crate::th::replay_exps(
+            "(ListE ((:) (LitE (CharL #82)) ((:) (LitE (CharL #83)) ((:) (LitE (CharL #65)) ([])))))",
+            vec![Loc::default()],
+        )
+        .expect("replay_exps failed");
+        let crate::th::SpliceResult::Exp(spliced) = results.into_iter().next().unwrap() else {
+            panic!("expected Exp");
+        };
+
+        let mut replaced = false;
+        for d in &mut renamed.decls {
+            if let crate::syntax::ast::Decl::Fun { name, clauses, .. } = d {
+                if name == "Test.splicedVal" || name == "splicedVal" {
+                    clauses[0].rhs.body = crate::syntax::ast::Body::Plain(spliced.clone());
+                    replaced = true;
+                }
+            }
+        }
+        assert!(replaced, "expected to splice TH expression into splicedVal");
+
+        let make_checker = |overloaded_strings: bool| {
+            let mut tc = Checker::new();
+            tc.overloaded_strings = overloaded_strings;
+            let from_string_scheme = Scheme {
+                nvars: 1,
+                names: vec!["a".into()],
+                visible: Vec::new(),
+                preds: vec![Pred {
+                    class: "GHC.Internal.Data.String.IsString".into(),
+                    args: vec![Ty::Gen(0)],
+                }],
+                ty: Ty::fun(Ty::list(Ty::con("GHC.Types.Char")), Ty::Gen(0)),
+            };
+            tc.env.classes.insert(
+                "GHC.Internal.Data.String.IsString".into(),
+                ClassInfo {
+                    name: "GHC.Internal.Data.String.IsString".into(),
+                    nparams: 1,
+                    supers: Vec::new(),
+                    methods: vec![("GHC.Internal.Data.String.fromString".into(), from_string_scheme.clone())],
+                    defaults: Default::default(),
+                    default_schemes: Default::default(),
+                    dict_con: "GHC.Internal.Data.String.C:IsString".into(),
+                    fundeps: Vec::new(),
+                    minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+                },
+            );
+            tc.env.values.insert("GHC.Internal.Data.String.fromString".into(), from_string_scheme);
+            tc.env.instances.push(env::InstInfo {
+                class: "GHC.Internal.Data.String.IsString".into(),
+                nvars: 0,
+                ctx: Vec::new(),
+                head: vec![Ty::con("Test.Val")],
+                dict: "Test.$fIsStringVal".into(),
+                kinds: Vec::new(),
+                var_kinds: Vec::new(),
+                is_safe_compiled: false,
+                overlap: env::OverlapMode::None,
+                is_orphan: false,
+            });
+            tc
+        };
+
+        if let Err(errs) = make_checker(true).check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected TH-lifted string ListE to typecheck under OverloadedStrings, got:\n{rendered}");
+        }
+
+        assert!(
+            make_checker(false).check_module(&renamed).is_err(),
+            "expected TH-lifted string ListE to fail at Val without OverloadedStrings"
+        );
     }
 }
 

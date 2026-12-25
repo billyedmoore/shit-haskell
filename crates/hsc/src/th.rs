@@ -1727,7 +1727,34 @@ impl Conv<'_> {
                     _ => Expr::ArithSeq { from: e(0)?, then: Some(e(1)?), to: Some(e(2)?), loc },
                 }
             }
-            "ListE" => Expr::List(self.list(&a[0])?.iter().map(|x| self.exp(x)).collect::<CR<_>>()?, loc),
+            "ListE" => {
+                let raw = self.list(&a[0])?;
+                // Match GHC's `GHC.ThToHs`: a non-empty `ListE` of character literals (as produced
+                // by `Lift [Char]` when `TH:liftString` does not fire) becomes a string literal
+                // so `OverloadedStrings` applies in the splicing module.
+                if !raw.is_empty() {
+                    let mut chars = String::with_capacity(raw.len());
+                    let mut all_chars = true;
+                    for x in &raw {
+                        let (ek, ea) = self.con(x)?;
+                        if ek == "LitE" && !ea.is_empty() {
+                            let (lk, la) = self.con(&ea[0])?;
+                            if lk == "CharL" && !la.is_empty() {
+                                if let Value::Char(u) = self.force(&la[0])? {
+                                    chars.push(crate::syntax::lexer::char_of_code(u).unwrap_or('\u{fffd}'));
+                                    continue;
+                                }
+                            }
+                        }
+                        all_chars = false;
+                        break;
+                    }
+                    if all_chars {
+                        return Ok(Expr::Lit(Lit::Str(chars), loc));
+                    }
+                }
+                Expr::List(raw.iter().map(|x| self.exp(x)).collect::<CR<_>>()?, loc)
+            }
             "SigE" => Expr::Sig(Box::new(self.exp(&a[0])?), self.ty(&a[1])?, loc),
             "RecConE" => Expr::RecCon { con: self.name(&a[0])?, fields: self.field_exps(&a[1])?, dotdot: false, loc },
             "RecUpdE" => Expr::RecUpd(Box::new(self.exp(&a[0])?), self.field_exps(&a[1])?, loc),
@@ -4172,6 +4199,42 @@ mod tests {
         assert_eq!(con_name(split_expr_apps(tfh_args[3]).0), Some("Just"));
         let Expr::List(oinsts, _) = ofam_args[1] else { panic!("expected insts") };
         assert_eq!(oinsts.len(), 2);
+    }
+
+    #[test]
+    fn list_e_of_char_lits_converts_to_string_literal() {
+        let loc = Loc::default();
+        let out = [
+            "(ListE ((:) (LitE (CharL #82)) ((:) (LitE (CharL #83)) ((:) (LitE (CharL #65)) ([])))))",
+            "(ListE ([]))",
+            "(ListE ((:) (ParensE (LitE (CharL #97))) ([])))",
+            "(ListE ((:) (LitE (CharL #97)) ((:) (LitE (IntegerL %1)) ([]))))",
+        ]
+        .join("\n");
+        let results = replay_exps(&out, vec![loc; 4]).expect("replay_exps failed");
+        assert_eq!(results.len(), 4);
+
+        // Non-empty ListE of direct CharL literals becomes a string literal (GHC ThToHs behaviour).
+        let SpliceResult::Exp(ref e0) = results[0] else { panic!("expected Exp") };
+        assert_eq!(str_lit(e0), Some("RSA"));
+
+        // Empty ListE stays an empty list (polymorphic `[a]`, not `""`).
+        let SpliceResult::Exp(Expr::List(ref e1, _)) = results[1] else {
+            panic!("expected empty Expr::List");
+        };
+        assert!(e1.is_empty());
+
+        // Parenthesized CharL element keeps the expression as a list.
+        let SpliceResult::Exp(Expr::List(ref e2, _)) = results[2] else {
+            panic!("expected Expr::List for parenthesized CharL");
+        };
+        assert_eq!(e2.len(), 1);
+
+        // Mixed literal list stays Expr::List.
+        let SpliceResult::Exp(Expr::List(ref e3, _)) = results[3] else {
+            panic!("expected Expr::List for mixed list");
+        };
+        assert_eq!(e3.len(), 2);
     }
 }
 

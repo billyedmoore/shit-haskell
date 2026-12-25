@@ -2587,6 +2587,7 @@ impl Checker {
 
     fn find_quantified_given(&self, want: &Pred) -> Option<(Core, Vec<Pred>)> {
         let fam_want: std::cell::OnceCell<Option<Pred>> = std::cell::OnceCell::new();
+        let mut best: Option<((bool, usize, usize, usize), Core, Vec<Pred>)> = None;
         for (gpred, gev) in self.quantified_givens() {
             let Ty::Forall(ids, ctx, head) = self.metas.zonk(&gpred.args[0]) else { continue };
             let gens: Vec<Ty> = (0..ids.len()).map(|k| Ty::Gen(k as u32)).collect();
@@ -2613,6 +2614,18 @@ impl Checker {
                     .iter()
                     .map(|p| super::types::subst_gen_pred(&super::types::subst_bound_pred(p, &ids, &gens), &inst))
                     .collect();
+                // Prefer a quantified given whose instantiated context is already entailed by the
+                // current givens, and prefer direct head matches (`path.is_empty()`) over
+                // superclass matches (e.g. `forall a. Eq a => Eq (l a)` over
+                // `forall a. Ord a => Ord (l a)` when solving `Eq (l a)` under `Eq a`).
+                let missing = ctx
+                    .iter()
+                    .filter(|p| self.find_given(&self.metas_zonk_pred(p)).is_none())
+                    .count();
+                let score = (missing > 0, path.len(), missing, ctx.len());
+                if best.as_ref().is_some_and(|(best_score, _, _)| score >= *best_score) {
+                    continue;
+                }
                 // The evidence: the given applied to the context (done by the caller), then the
                 // superclass selections of the path, outermost first.
                 let mut core = Core::Var(QUANTIFIED_BASE.into());
@@ -2624,10 +2637,13 @@ impl Checker {
                     };
                     core = select_field(core, &con, n, i, &mut fresh);
                 }
-                return Some((core_with_base(core, gev.clone()), ctx));
+                best = Some((score, core_with_base(core, gev.clone()), ctx));
+                if score == (false, 0, 0, 0) {
+                    break;
+                }
             }
         }
-        None
+        best.map(|(_, ev, ctx)| (ev, ctx))
     }
 
     /// Matches a pattern predicate (its quantified variables are `Gen`s) or one of its superclasses
@@ -5645,5 +5661,92 @@ mod application_contraction_tests {
             tc.find_instance_checked(&Pred { class: class.into(), args: vec![sk_poly] }),
             InstLookup::NotFound
         ));
+    }
+
+    #[test]
+    fn find_quantified_given_prefers_direct_entailed_over_superclass() {
+        let mut tc = Checker::new();
+        tc.env.classes.insert(
+            "M.Eq".into(),
+            super::super::env::ClassInfo {
+                name: "M.Eq".into(),
+                nparams: 1,
+                supers: Vec::new(),
+                methods: Vec::new(),
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "M.C:Eq".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+        tc.env.classes.insert(
+            "M.Ord".into(),
+            super::super::env::ClassInfo {
+                name: "M.Ord".into(),
+                nparams: 1,
+                supers: vec![Pred { class: "M.Eq".into(), args: vec![Ty::Gen(0)] }],
+                methods: Vec::new(),
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "M.C:Ord".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+
+        let l = tc.metas.fresh_skolem("l");
+        let a = tc.metas.fresh_skolem("a");
+        let q_eq = Ty::Forall(
+            vec![0],
+            vec![Pred { class: "M.Eq".into(), args: vec![Ty::Bound(0)] }],
+            Rc::new(Ty::app(Ty::con("M.Eq"), Ty::app(l.clone(), Ty::Bound(0)))),
+        );
+        let q_ord = Ty::Forall(
+            vec![0],
+            vec![Pred { class: "M.Ord".into(), args: vec![Ty::Bound(0)] }],
+            Rc::new(Ty::app(Ty::con("M.Ord"), Ty::app(l.clone(), Ty::Bound(0)))),
+        );
+
+        // Push `forall a. Eq a => Eq (l a)` before `forall a. Ord a => Ord (l a)`, matching
+        // `instance (forall a. Eq a => Eq (l a), forall a. Ord a => Ord (l a)) => Ord (Pattern l)`:
+        // `quantified_givens` walks `self.givens` in reverse, visiting `q_ord` before `q_eq`.
+        tc.givens.push(Given {
+            pred: Pred { class: QUANTIFIED_CLASS.into(), args: vec![q_eq] },
+            ev: Core::Var("dQEq".into()),
+        });
+        tc.givens.push(Given {
+            pred: Pred { class: QUANTIFIED_CLASS.into(), args: vec![q_ord.clone()] },
+            ev: Core::Var("dQOrd".into()),
+        });
+        tc.givens.push(Given {
+            pred: Pred { class: "M.Eq".into(), args: vec![a.clone()] },
+            ev: Core::Var("dEqA".into()),
+        });
+
+        let want = Pred { class: "M.Eq".into(), args: vec![Ty::app(l.clone(), a.clone())] };
+        let (ev, ctx) = tc.find_quantified_given(&want).expect("expected quantified given match");
+        assert_eq!(ctx, vec![Pred { class: "M.Eq".into(), args: vec![a.clone()] }]);
+        assert!(matches!(
+            ev,
+            Core::Let(ref bs, ref body)
+                if bs.len() == 1
+                    && bs[0].0 == QUANTIFIED_BASE
+                    && matches!(bs[0].1, Core::Var(ref name) if name == "dQEq")
+                    && matches!(body.as_ref(), Core::Var(ref name) if name == QUANTIFIED_BASE)
+        ));
+
+        // When only `forall a. Ord a => Ord (l a)` is in scope, superclass projection still works.
+        tc.givens.clear();
+        tc.givens.push(Given {
+            pred: Pred { class: QUANTIFIED_CLASS.into(), args: vec![q_ord] },
+            ev: Core::Var("dQOrd".into()),
+        });
+        tc.givens.push(Given {
+            pred: Pred { class: "M.Ord".into(), args: vec![a.clone()] },
+            ev: Core::Var("dOrdA".into()),
+        });
+        let (_ev2, ctx2) = tc.find_quantified_given(&want).expect("expected superclass quantified given match");
+        assert_eq!(ctx2, vec![Pred { class: "M.Ord".into(), args: vec![a] }]);
     }
 }
