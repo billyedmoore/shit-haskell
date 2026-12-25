@@ -2302,7 +2302,7 @@ impl Checker {
             match t {
                 Ty::Gen(i) => (*i as usize) < n,
                 Ty::App(f, a) => gens_below(f, n) && gens_below(a, n),
-                Ty::Qual(..) | Ty::Forall(..) => false,
+                Ty::Qual(..) | Ty::Forall(..) | Ty::ForallVis(..) => false,
                 _ => true,
             }
         }
@@ -2370,6 +2370,7 @@ impl Checker {
                 Self::ty_mentions_gen(b, target)
                     || ps.iter().any(|p| p.args.iter().any(|a| Self::ty_mentions_gen(a, target)))
             }
+            Ty::ForallVis(_, b) => Self::ty_mentions_gen(b, target),
             _ => false,
         }
     }
@@ -2378,7 +2379,7 @@ impl Checker {
         match ty.strip_kind_sig() {
             Ty::Gen(i) => *i < n,
             Ty::App(f, a) => Self::ty_gens_below(f, n) && Self::ty_gens_below(a, n),
-            Ty::Bound(_) | Ty::Meta(_) | Ty::Qual(..) | Ty::Forall(..) => false,
+            Ty::Bound(_) | Ty::Meta(_) | Ty::Qual(..) | Ty::Forall(..) | Ty::ForallVis(..) => false,
             _ => true,
         }
     }
@@ -2577,7 +2578,7 @@ impl Checker {
         }
         match ty {
             Ty::Gen(i) if *i == last_gen => return,
-            Ty::Qual(_, body) | Ty::Forall(_, _, body) => {
+            Ty::Qual(_, body) | Ty::Forall(_, _, body) | Ty::ForallVis(_, body) => {
                 Self::collect_ctor_wanted(body, last_gen, class, out);
                 return;
             }
@@ -3325,6 +3326,7 @@ impl Checker {
                 Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                     ty_has_gen(b) || ps.iter().any(|p| p.args.iter().any(ty_has_gen))
                 }
+                Ty::ForallVis(_, b) => ty_has_gen(b),
                 _ => false,
             }
         }
@@ -3969,7 +3971,7 @@ impl Checker {
                 skol_kinds.insert(*id, k.clone());
                 Ok(k)
             }
-            Ty::Qual(_, _) | Ty::Forall(_, _, _) => Ok(Kind::Star),
+            Ty::Qual(_, _) | Ty::Forall(_, _, _) | Ty::ForallVis(_, _) => Ok(Kind::Star),
             Ty::Meta(_) | Ty::Gen(_) | Ty::Bound(_) => Ok(self.kinds.fresh()),
         }
     }
@@ -4249,7 +4251,7 @@ fn standard_instance_argument(ty: &Ty) -> bool {
 
 fn contains_polytype(ty: &Ty) -> bool {
     match ty {
-        Ty::Qual(..) | Ty::Forall(..) => true,
+        Ty::Qual(..) | Ty::Forall(..) | Ty::ForallVis(..) => true,
         Ty::App(f, a) => contains_polytype(f) || contains_polytype(a),
         _ => false,
     }
@@ -4280,6 +4282,7 @@ impl Checker {
                 Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                     ps.iter().flat_map(|q| q.args.iter()).map(|x| applied(x, p)).max().unwrap_or(0).max(applied(b, p))
                 }
+                Ty::ForallVis(_, b) => applied(b, p),
                 _ => 0,
             }
         }

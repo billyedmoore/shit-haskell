@@ -2462,7 +2462,7 @@ impl Conv<'_> {
                 if binders.is_empty() {
                     body
                 } else {
-                    Type::Forall { binders, body: Box::new(body), parenthesized: false }
+                    Type::Forall { binders, body: Box::new(body), parenthesized: false, visible: false }
                 }
             }
             "SigT" => Type::Sig(Box::new(self.ty(&a[0])?), Box::new(self.ty(&a[1])?)),

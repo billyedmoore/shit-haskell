@@ -172,6 +172,9 @@ pub struct Checker {
     pub kinds: kinds::KindEnv,
     /// Type variables in scope from enclosing signatures, declarations and patterns.
     pub scoped: Vec<(String, Ty)>,
+    /// Renamer-unique local names bound as visible type parameters (`f n = ...` for `forall n -> ...`),
+    /// mapped to their skolem types; used to resolve visible type arguments and reject term-level uses.
+    pub(super) visible_ty_binders: Vec<(String, Ty)>,
     pub(crate) scoped_type_variables: bool,
     pub(crate) named_wildcards: bool,
     pub(crate) impredicative_types: bool,
@@ -329,6 +332,7 @@ impl Checker {
             typeable_kind_hints: HashMap::new(),
             kinds: kinds::KindEnv::default(),
             scoped: Vec::new(),
+            visible_ty_binders: Vec::new(),
             scoped_type_variables: true,
             named_wildcards: true,
             impredicative_types: false,
@@ -473,6 +477,7 @@ impl Checker {
         let saved_level = self.level;
         let saved_givens_len = self.givens.len();
         let saved_scoped_len = self.scoped.len();
+        let saved_vis_ty_len = self.visible_ty_binders.len();
         let saved_pat_bound_len = self.pat_bound.len();
         let saved_quote_monads_len = self.quote_monads.len();
         let saved_bound_scope_len = self.bound_scope.len();
@@ -523,6 +528,7 @@ impl Checker {
             self.level = saved_level;
             self.givens.truncate(saved_givens_len);
             self.scoped.truncate(saved_scoped_len);
+            self.visible_ty_binders.truncate(saved_vis_ty_len);
             self.pat_bound.truncate(saved_pat_bound_len);
             self.quote_monads.truncate(saved_quote_monads_len);
             self.bound_scope.truncate(saved_bound_scope_len);
@@ -861,6 +867,12 @@ impl Checker {
                 }
                 let x = types::subst_bound(&b1, &i1, &sk);
                 let y = types::subst_bound(&b2, &i2, &sk);
+                self.unify_fam(&x, &y)
+            }
+            (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) => {
+                let sk = self.metas.skolemise_bound(&[i1]);
+                let x = types::subst_bound(&b1, &[i1], &sk);
+                let y = types::subst_bound(&b2, &[i2], &sk);
                 self.unify_fam(&x, &y)
             }
             (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) if p1.len() == p2.len() => {
@@ -1568,6 +1580,7 @@ pub struct AltMark {
     skol_kind_tys: HashMap<u32, Ty>,
     outer: Vec<Wanted>,
     scoped: usize,
+    visible_ty_binders: usize,
     known_cons: usize,
     pub(super) existentials: usize,
     meta_mark: usize,
@@ -1739,6 +1752,7 @@ impl Checker {
                 }
                 self.record_skol_kind_sigs(b, recorded);
             }
+            Ty::ForallVis(_, b) => self.record_skol_kind_sigs(b, recorded),
             _ => {}
         }
     }
@@ -1765,6 +1779,7 @@ impl Checker {
             skol_kind_tys: self.skol_kind_tys.clone(),
             outer: std::mem::take(&mut self.wanted),
             scoped: self.scoped.len(),
+            visible_ty_binders: self.visible_ty_binders.len(),
             known_cons: self.known_cons.len(),
             existentials: self.existential_skols.len(),
             meta_mark: self.metas.subst.len(),
@@ -1816,6 +1831,7 @@ impl Checker {
         self.skol_kinds = mark.skol_kinds;
         self.skol_kind_tys = mark.skol_kind_tys;
         self.scoped.truncate(mark.scoped);
+        self.visible_ty_binders.truncate(mark.visible_ty_binders);
         self.known_cons.truncate(mark.known_cons);
         self.existential_skols.truncate(mark.existentials);
         self.in_pat_bind = mark.prev_in_pat_bind;
@@ -2010,6 +2026,7 @@ impl Checker {
         self.skol_kind_tys = mark.skol_kind_tys;
         // Type variables that a pattern signature bound are in scope in its alternative only.
         self.scoped.truncate(mark.scoped);
+        self.visible_ty_binders.truncate(mark.visible_ty_binders);
         self.known_cons.truncate(mark.known_cons);
         self.existential_skols.truncate(mark.existentials);
         self.in_pat_bind = mark.prev_in_pat_bind;

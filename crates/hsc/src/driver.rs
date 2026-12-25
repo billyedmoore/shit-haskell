@@ -5125,7 +5125,7 @@ fn function_valued_iter<'a>(
             return None;
         }
         match t {
-            Ty::Forall(_, _, body) | Ty::Qual(_, body) => strip(env, body, depth - 1),
+            Ty::Forall(_, _, body) | Ty::ForallVis(_, body) | Ty::Qual(_, body) => strip(env, body, depth - 1),
             _ => match expand(env, t) {
                 Some(e) => strip(env, &e, depth - 1),
                 None => Some(t.clone()),
@@ -5139,7 +5139,7 @@ fn function_valued_iter<'a>(
         match t {
             // A context inside: its dictionaries are not the specialiser's to take.
             Ty::Forall(_, ps, _) | Ty::Qual(ps, _) if !ps.is_empty() => false,
-            Ty::Forall(_, _, body) | Ty::Qual(_, body) => is_fun(env, body, depth - 1),
+            Ty::Forall(_, _, body) | Ty::ForallVis(_, body) | Ty::Qual(_, body) => is_fun(env, body, depth - 1),
             _ => {
                 if let Some(e) = expand(env, t) {
                     return is_fun(env, &e, depth - 1);

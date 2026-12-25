@@ -1533,7 +1533,7 @@ impl Parser {
         let mut ty = self.sigtype()?;
         let mut exist = Vec::new();
         let mut gadt_forall = false;
-        if let Type::Forall { binders: vars, body, parenthesized } = ty {
+        if let Type::Forall { binders: vars, body, parenthesized, visible: false } = ty {
             if parenthesized {
                 return Err(Self::nested_gadt_signature(&names[0], signature_loc));
             }

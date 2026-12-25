@@ -30,7 +30,7 @@ struct Item<'d> {
 /// Only the outer syntactically visible `forall` binds variables in the body.
 pub(super) fn explicit_binders(ty: &Type) -> usize {
     match ty {
-        Type::Forall { binders, parenthesized: false, .. } => binders.len(),
+        Type::Forall { binders, parenthesized: false, visible: false, .. } => binders.len(),
         _ => 0,
     }
 }
@@ -889,6 +889,7 @@ impl Checker {
                 Ty::Gen(j) => *j == i,
                 Ty::App(f, x) => has_gen(f, i) || has_gen(x, i),
                 Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => has_gen(b, i) || ps.iter().any(|p| p.args.iter().any(|a| has_gen(a, i))),
+                Ty::ForallVis(_, b) => has_gen(b, i),
                 _ => false,
             }
         }
@@ -914,6 +915,7 @@ impl Checker {
                     has_gen_outside_kind_erased(b, i, inside_erased)
                         || ps.iter().any(|p| p.args.iter().any(|a| has_gen_outside_kind_erased(a, i, inside_erased)))
                 }
+                Ty::ForallVis(_, b) => has_gen_outside_kind_erased(b, i, inside_erased),
                 _ => false,
             }
         }
@@ -1330,20 +1332,31 @@ impl Checker {
             self.givens.truncate(givens_len);
             return Ok(binders.into_iter().rev().fold(core, |acc, s| Core::Lam(s, Box::new(acc))));
         }
+        let mut slots: Vec<super::expr::ParamSlot> = Vec::with_capacity(arity);
         let mut arg_tys = Vec::with_capacity(arity);
         let mut arg_mults: Vec<Option<Ty>> = Vec::with_capacity(arity);
         let mut slot_skols: Vec<Vec<Ty>> = vec![Vec::new(); arity + 1];
         slot_skols[0].extend_from_slice(outer_ty_skols);
         let mut cur = ty.clone();
-        let scruts: Vec<String> = (0..arity).map(|_| self.fresh_name("arg")).collect();
-        // The lambdas of the function in order: its arguments, and the dictionaries of a
+        let mut scruts: Vec<String> = Vec::with_capacity(arity);
+        // The lambdas of the function in order: its value arguments, and the dictionaries of a
         // polymorphic or constrained type met between them (`f g x` at `A -> forall a. C a => a -> B`
-        // takes the dictionary before `x`), whose variables are rigid in the clauses.
+        // takes the dictionary before `x`), whose variables are rigid in the clauses. Visible
+        // type arguments (`forall a -> ...`) are erased at runtime and do not bind a lambda.
         let mut binders: Vec<String> = Vec::with_capacity(arity);
         let mut given_dicts: Vec<(Pred, String)> = Vec::new();
         for k in 0..arity {
             cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols, &mut slot_skols[k]);
-            binders.push(scruts[k].clone());
+            if let Ty::ForallVis(id, body) = self.metas.prune(&cur) {
+                let sk = self.metas.skolemise_bound(&[id])[0].clone();
+                cur = super::types::subst_bound(&body, &[id], std::slice::from_ref(&sk));
+                self.record_skol_kind_sigs(&cur, recorded_skols);
+                slots.push(super::expr::ParamSlot::VisTy(sk));
+                continue;
+            }
+            let scrut = self.fresh_name("arg");
+            scruts.push(scrut.clone());
+            binders.push(scrut);
             let split = self
                 .metas
                 .prune(&cur)
@@ -1359,7 +1372,8 @@ impl Checker {
                 }
             };
             arg_mults.push(m);
-            arg_tys.push(a);
+            arg_tys.push(a.clone());
+            slots.push(super::expr::ParamSlot::Val(a));
             cur = r;
         }
         // A polymorphic or constrained result after the arguments: the same (the body is checked at
@@ -1383,7 +1397,7 @@ impl Checker {
             if active_usage {
                 let res_clause = self.with_tracking_usage(track_args, |tc| {
                     let (pats, pat_trees, trailing_ty) =
-                        tc.check_pats_with_ty_binders(&c.pats, &arg_tys, &slot_skols, true)?;
+                        tc.check_pats_with_ty_binders(&c.pats, &slots, &slot_skols, true)?;
                     let body = tc.rhs_body_with_ty_binders(&c.rhs, &res, &slot_skols[arity][trailing_ty..])?;
                     Ok((pats, pat_trees, body))
                 });
@@ -1416,7 +1430,7 @@ impl Checker {
             } else {
                 let res_clause = (|| -> TR<_> {
                     let (pats, _, trailing_ty) =
-                        self.check_pats_with_ty_binders(&c.pats, &arg_tys, &slot_skols, false)?;
+                        self.check_pats_with_ty_binders(&c.pats, &slots, &slot_skols, false)?;
                     let body = self.rhs_body_with_ty_binders(&c.rhs, &res, &slot_skols[arity][trailing_ty..])?;
                     Ok((pats, body))
                 })();
@@ -1443,7 +1457,32 @@ impl Checker {
                 self.cur_usage.add_assign(u);
             }
         }
-        self.check_clauses_exhaustiveness(clauses, &arg_tys, name);
+        let val_clauses: Option<Vec<Clause>> =
+            if slots.iter().any(|s| matches!(s, super::expr::ParamSlot::VisTy(_))) {
+                Some(
+                    clauses
+                        .iter()
+                        .map(|c| {
+                            let mut slot_idx = 0usize;
+                            let mut vpats = Vec::with_capacity(arg_tys.len());
+                            for p in &c.pats {
+                                if matches!(p, Pat::TyArg(..)) {
+                                    continue;
+                                }
+                                if matches!(slots.get(slot_idx), Some(super::expr::ParamSlot::Val(_))) {
+                                    vpats.push(p.clone());
+                                }
+                                slot_idx += 1;
+                            }
+                            Clause { pats: vpats, rhs: c.rhs.clone(), loc: c.loc, end: c.end }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let exh_clauses = val_clauses.as_deref().unwrap_or(clauses);
+        self.check_clauses_exhaustiveness(exh_clauses, &arg_tys, name);
         let failure = self.pattern_failure(
             clauses,
             &format!("function {}", super::types::unqualify(name)),
@@ -1479,6 +1518,7 @@ fn generalise_ty(metas: &Metas, t: &Ty, qmetas: &[u32]) -> Ty {
             None => Ty::Meta(m),
         },
         Ty::App(f, a) => Ty::app(generalise_ty(metas, &f, qmetas), generalise_ty(metas, &a, qmetas)),
+        Ty::ForallVis(id, b) => Ty::ForallVis(id, std::rc::Rc::new(generalise_ty(metas, &b, qmetas))),
         other => other,
     }
 }
@@ -1487,6 +1527,10 @@ fn mentions(t: &Ty, skolems: &[Ty]) -> bool {
     match t {
         Ty::Skol(..) => skolems.contains(t),
         Ty::App(f, a) => mentions(f, skolems) || mentions(a, skolems),
+        Ty::ForallVis(_, b) => mentions(b, skolems),
+        Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+            mentions(b, skolems) || ps.iter().any(|p| p.args.iter().any(|a| mentions(a, skolems)))
+        }
         _ => false,
     }
 }
@@ -1907,6 +1951,7 @@ pub(super) fn mentions_skolem(t: &Ty) -> bool {
         Ty::Skol(..) => true,
         Ty::App(f, x) => mentions_skolem(f) || mentions_skolem(x),
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => mentions_skolem(b) || ps.iter().any(|p| p.args.iter().any(mentions_skolem)),
+        Ty::ForallVis(_, b) => mentions_skolem(b),
         _ => false,
     }
 }

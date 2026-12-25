@@ -354,7 +354,7 @@ bin_enum!(Lit { 0 => Prim(a), 1 => Int(a), 2 => Frac(a), 3 => Char(a), 4 => Str(
 bin_struct!(TyVarBind { name, kind, inferred });
 bin_enum!(Type {
     0 => Var(a, b), 1 => Con(a, b), 2 => App(a, b), 3 => Fun(a, b), 4 => List(a, b), 5 => Tuple(a, b),
-    6 => Forall { binders, body, parenthesized }, 7 => Qual(a, b), 8 => Sig(a, b), 9 => OpChain(a, b), 10 => Lit(a, b), 11 => Wild(a),
+    6 => Forall { binders, body, parenthesized, visible }, 7 => Qual(a, b), 8 => Sig(a, b), 9 => OpChain(a, b), 10 => Lit(a, b), 11 => Wild(a),
     12 => Splice(a, b), 13 => MultFun(a, b, c),
 });
 bin_enum!(TypeOpItem { 0 => Operand(a), 1 => Op(a, b) });
@@ -458,6 +458,7 @@ bin_struct!(Iface { module, exports, fixities, patsyns, no_selectors, trust });
 bin_struct!(Pred { class, args });
 bin_enum!(Ty {
     0 => Con(a), 1 => App(a, b), 2 => Meta(a), 3 => Skol(a, b), 4 => Gen(a), 5 => Qual(a, b), 6 => Bound(a), 7 => Forall(a, b, c),
+    8 => ForallVis(a, b),
 });
 bin_struct!(Scheme { nvars, names, visible, preds, ty });
 bin_enum!(Kind { 0 => Star, 1 => Arr(a, b), 2 => Meta(a), 3 => Gen(a), 4 => Con(a), 5 => App(a, b), 6 => Forall(a, b), 7 => Bound(a) });
@@ -612,7 +613,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 25";
+const MAGIC: &str = "hsc-module-cache 26";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1057,6 +1058,7 @@ fn has_meta(t: &Ty) -> bool {
         Ty::Meta(_) => true,
         Ty::App(f, a) => has_meta(f) || has_meta(a),
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => ps.iter().any(|p| p.args.iter().any(has_meta)) || has_meta(b),
+        Ty::ForallVis(_, b) => has_meta(b),
         _ => false,
     }
 }

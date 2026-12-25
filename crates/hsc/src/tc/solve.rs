@@ -863,6 +863,7 @@ impl Checker {
                 Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                     ps.iter().any(|p| p.args.iter().any(|a| mentions_gen_from(a, min))) || mentions_gen_from(b, min)
                 }
+                Ty::ForallVis(_, b) => mentions_gen_from(b, min),
                 _ => false,
             }
         }
@@ -3050,7 +3051,7 @@ impl Checker {
                 None => TypeRep::Incompatible,
             };
         }
-        if matches!(t, Ty::Qual(..) | Ty::Forall(..)) {
+        if matches!(t, Ty::Qual(..) | Ty::Forall(..) | Ty::ForallVis(..)) {
             return TypeRep::Concrete("BoxedRep Lifted".into());
         }
         let (head, args) = t.split_apps();
@@ -3434,7 +3435,7 @@ impl Checker {
         }
         match t {
             Ty::App(f, a) => self.contains_family(f) || self.contains_family(a),
-            Ty::Forall(_, _, body) => self.contains_family(body),
+            Ty::Forall(_, _, body) | Ty::ForallVis(_, body) => self.contains_family(body),
             _ => false,
         }
     }
@@ -3686,6 +3687,7 @@ impl Checker {
                 Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
                     has_bound(b) || ps.iter().any(|p| p.args.iter().any(has_bound))
                 }
+                Ty::ForallVis(_, b) => has_bound(b),
                 _ => false,
             }
         }
@@ -3759,6 +3761,14 @@ impl Checker {
                     if let Some(r) = sub_best.filter(|r| !has_bound(r)) {
                         return pick_partner(best, r);
                     }
+                }
+                return false;
+            }
+            if let (Ty::ForallVis(_, b1), Ty::ForallVis(_, b2)) = (&a, &b) {
+                let mut sub_best = None;
+                walk(c, b1, b2, m, ctx_role, nominal_only, depth, given_pairs, &mut sub_best);
+                if let Some(r) = sub_best.filter(|r| !has_bound(r)) {
+                    return pick_partner(best, r);
                 }
                 return false;
             }
@@ -4050,6 +4060,7 @@ impl Checker {
                 }
                 r
             }
+            Ty::ForallVis(_, body) => self.infer_role_in_ty(body, target, ctx_role, visiting),
             Ty::App(..) => {
                 let (head, args) = t.split_apps();
                 let head = head.strip_kind_sig();
@@ -4269,6 +4280,15 @@ impl Checker {
                             CoerceResult::Fail(_) => {}
                         }
                     }
+                }
+            } else if let (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) = (a, b) {
+                let canon = [Ty::Bound(2_000_000 + (depth as u32) * 64)];
+                let nb1 = subst_bound(b1, &[*i1], &canon);
+                let nb2 = subst_bound(b2, &[*i2], &canon);
+                match self.check_nominal_eq_rec(&nb1, &nb2, depth + 1, visited, given_pairs, quant_rules) {
+                    CoerceResult::Solved => return CoerceResult::Solved,
+                    CoerceResult::Defer => return CoerceResult::Defer,
+                    CoerceResult::Fail(_) => {}
                 }
             } else if let (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) = (a, b) {
                 if p1.len() == p2.len() {
@@ -4802,6 +4822,15 @@ impl Checker {
                         }
                     }
                 }
+            } else if let (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) = (a, b) {
+                let canon = [Ty::Bound(1_000_000 + (depth as u32) * 64)];
+                let nb1 = subst_bound(b1, &[*i1], &canon);
+                let nb2 = subst_bound(b2, &[*i2], &canon);
+                match self.check_coercible_rec(&nb1, &nb2, depth + 1, tycon_depth + 1, visited, given_pairs, quant_rules, has_open_given) {
+                    CoerceResult::Solved => return CoerceResult::Solved,
+                    CoerceResult::Defer => return CoerceResult::Defer,
+                    CoerceResult::Fail(_) => {}
+                }
             } else if let (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) = (a, b) {
                 if p1.len() == p2.len() {
                     let mut deferred = false;
@@ -5026,6 +5055,7 @@ impl Checker {
             Ty::App(f, x) => self.occurs_meta(m, &f) || self.occurs_meta(m, &x),
             Ty::Qual(preds, body) | Ty::Forall(_, preds, body) =>
                 self.occurs_meta(m, &body) || preds.iter().flat_map(|p| &p.args).any(|arg| self.occurs_meta(m, arg)),
+            Ty::ForallVis(_, body) => self.occurs_meta(m, &body),
             _ => false,
         }
     }
@@ -5179,6 +5209,7 @@ fn pred_has_skolems(m: &super::types::Metas, p: &Pred) -> bool {
             Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                 ty_has_skolems(m, &b) || ps.iter().any(|p| pred_has_skolems(m, p))
             }
+            Ty::ForallVis(_, b) => ty_has_skolems(m, &b),
             _ => false,
         }
     }
@@ -5191,6 +5222,7 @@ fn skol_occurs(id: u32, t: &Ty) -> bool {
         Ty::App(f, x) => skol_occurs(id, f) || skol_occurs(id, x),
         Ty::Qual(preds, body) | Ty::Forall(_, preds, body) =>
             skol_occurs(id, body) || preds.iter().flat_map(|p| &p.args).any(|arg| skol_occurs(id, arg)),
+        Ty::ForallVis(_, body) => skol_occurs(id, body),
         _ => false,
     }
 }
@@ -5205,6 +5237,7 @@ fn ty_contains(haystack: &Ty, needle: &Ty) -> bool {
             ty_contains(body, needle)
                 || preds.iter().flat_map(|p| &p.args).any(|arg| ty_contains(arg, needle))
         }
+        Ty::ForallVis(_, body) => ty_contains(body, needle),
         _ => false,
     }
 }
@@ -5245,6 +5278,7 @@ fn ty_replace(t: &Ty, from: &Ty, to: &Ty) -> Ty {
             let body2 = ty_replace(body, from, to);
             Ty::Forall(ids.clone(), preds2, std::rc::Rc::new(body2))
         }
+        Ty::ForallVis(id, body) => Ty::ForallVis(*id, std::rc::Rc::new(ty_replace(body, from, to))),
         _ => t.clone(),
     }
 }
@@ -5292,6 +5326,7 @@ fn strip_kind_sigs(t: &Ty) -> Ty {
                 .collect(),
             Rc::new(strip_kind_sigs(b)),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(*id, Rc::new(strip_kind_sigs(b))),
         _ => t.clone(),
     }
 }
@@ -5317,6 +5352,7 @@ fn ty_mentions_gen(t: &Ty, target: u32) -> bool {
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
             ty_mentions_gen(b, target) || ps.iter().any(|p| p.args.iter().any(|a| ty_mentions_gen(a, target)))
         }
+        Ty::ForallVis(_, b) => ty_mentions_gen(b, target),
         _ => false,
     }
 }

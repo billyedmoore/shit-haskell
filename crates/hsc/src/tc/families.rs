@@ -731,6 +731,14 @@ impl Checker {
                     Rc::new(Ty::Forall(ids.clone(), ps2, b2))
                 }
             }
+            Ty::ForallVis(id, b) => {
+                let b2 = self.normalize_rc(b, depth + 1);
+                if Rc::ptr_eq(&b2, b) {
+                    t.clone()
+                } else {
+                    Rc::new(Ty::ForallVis(*id, b2))
+                }
+            }
             Ty::Qual(ps, b) => {
                 let ps2: Vec<super::types::Pred> = ps
                     .iter()
@@ -802,6 +810,7 @@ impl Checker {
             Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
                 self.has_family(b) || ps.iter().any(|p| p.args.iter().any(|a| self.has_family(a)))
             }
+            Ty::ForallVis(_, b) => self.has_family(b),
             _ => false,
         }
     }
@@ -818,6 +827,7 @@ impl Checker {
             Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
                 self.has_closed_family(b) || ps.iter().any(|p| p.args.iter().any(|a| self.has_closed_family(a)))
             }
+            Ty::ForallVis(_, b) => self.has_closed_family(b),
             _ => false,
         }
     }
@@ -1291,6 +1301,7 @@ fn shift_gen(t: &Ty, shift: u32) -> Ty {
                 .collect(),
             std::rc::Rc::new(shift_gen(b, shift)),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(shift_gen(b, shift))),
         other => other.clone(),
     }
 }
@@ -1490,6 +1501,10 @@ impl Checker {
         loop {
             match cur {
                 Ty::Forall(_, _, b) | Ty::Qual(_, b) => cur = b.as_ref(),
+                Ty::ForallVis(_, b) if args.is_empty() => {
+                    return format!("->:{}", self.ty_to_kind_tag(b));
+                }
+                Ty::ForallVis(_, b) => cur = b.as_ref(),
                 _ => {
                     if let Some((inner, _)) = cur.as_kind_sig() {
                         cur = inner;
@@ -1686,6 +1701,7 @@ fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
                 .collect(),
             std::rc::Rc::new(apply_pat_subst(&b, subst)),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(id, std::rc::Rc::new(apply_pat_subst(&b, subst))),
         other => other,
     }
 }
@@ -1761,6 +1777,7 @@ pub(super) fn mentions_gen(t: &Ty, i: u32) -> bool {
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
             ps.iter().any(|p| p.args.iter().any(|a| mentions_gen(a, i))) || mentions_gen(b, i)
         }
+        Ty::ForallVis(_, b) => mentions_gen(b, i),
         _ => false,
     }
 }
@@ -1917,6 +1934,7 @@ fn ty_size(t: &Ty) -> usize {
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
             1 + ty_size(b) + ps.iter().flat_map(|p| &p.args).map(ty_size).sum::<usize>()
         }
+        Ty::ForallVis(_, b) => 1 + ty_size(b),
         _ => 1,
     }
 }

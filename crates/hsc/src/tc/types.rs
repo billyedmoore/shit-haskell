@@ -32,12 +32,16 @@ pub enum Ty {
     /// A nested `forall ids. preds => t`: a polymorphic type, instantiated where it is used
     /// and skolemised where it is checked against.
     Forall(Vec<u32>, Vec<Pred>, Rc<Ty>),
+    /// A visible dependent quantifier `forall id -> t` (`RequiredTypeArguments`): takes an
+    /// explicit type argument in term position (erased at runtime).
+    ForallVis(u32, Rc<Ty>),
 }
 
 impl Ty {
     pub(super) fn first_polymorphic_component(&self) -> Option<&Ty> {
         match self {
             Ty::Forall(ids, preds, _) if !ids.is_empty() || !preds.is_empty() => Some(self),
+            Ty::ForallVis(..) => Some(self),
             Ty::Qual(preds, _) if !preds.is_empty() => Some(self),
             Ty::Forall(_, _, body) | Ty::Qual(_, body) => body.first_polymorphic_component(),
             Ty::App(f, a) => f.first_polymorphic_component().or_else(|| a.first_polymorphic_component()),
@@ -244,6 +248,7 @@ pub fn subst_gen(t: &Ty, args: &[Ty]) -> Ty {
             ps.iter().map(|p| subst_gen_pred(p, args)).collect(),
             subst_gen_rc(b, args),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(*id, subst_gen_rc(b, args)),
         other => other.clone(),
     }
 }
@@ -298,6 +303,14 @@ pub fn subst_bound(t: &Ty, ids: &[u32], tys: &[Ty]) -> Ty {
                 );
             }
             Ty::Forall(is.clone(), ps.iter().map(|p| subst_bound_pred(p, ids, tys)).collect(), Rc::new(subst_bound(b, ids, tys)))
+        }
+        Ty::ForallVis(i, b) => {
+            if ids.contains(i) {
+                let (ids2, tys2): (Vec<u32>, Vec<Ty>) =
+                    ids.iter().zip(tys).filter(|(x, _)| *x != i).map(|(x, t)| (*x, t.clone())).unzip();
+                return Ty::ForallVis(*i, Rc::new(subst_bound(b, &ids2, &tys2)));
+            }
+            Ty::ForallVis(*i, Rc::new(subst_bound(b, ids, tys)))
         }
         other => other.clone(),
     }
@@ -475,6 +488,7 @@ impl Metas {
                 ps.iter().map(|p| self.zonk_pred(p)).collect(),
                 Rc::new(self.zonk(b)),
             ),
+            Ty::ForallVis(id, b) => Ty::ForallVis(*id, Rc::new(self.zonk(b))),
             other => other.clone(),
         }
     }
@@ -530,6 +544,7 @@ impl Metas {
                 }
                 self.free_metas(b, out);
             }
+            Ty::ForallVis(_, b) => self.free_metas(b, out),
             _ => {}
         }
     }
@@ -581,6 +596,7 @@ impl Metas {
                     .collect(),
                 Rc::new(self.zonk_local_skols_depth(b, local_skols, depth)),
             ),
+            Ty::ForallVis(id, b) => Ty::ForallVis(*id, Rc::new(self.zonk_local_skols_depth(b, local_skols, depth))),
             other => other.clone(),
         }
     }
@@ -596,6 +612,7 @@ impl Metas {
                 .flat_map(|p| &p.args)
                 .find_map(|a| Self::find_skol_in_raw(a, skols))
                 .or_else(|| Self::find_skol_in_raw(b, skols)),
+            Ty::ForallVis(_, b) => Self::find_skol_in_raw(b, skols),
             _ => None,
         }
     }
@@ -613,6 +630,7 @@ impl Metas {
                 .flat_map(|p| &p.args)
                 .find_map(|a| self.find_skol_in_metas_only(a, skols))
                 .or_else(|| self.find_skol_in_metas_only(&b, skols)),
+            Ty::ForallVis(_, b) => self.find_skol_in_metas_only(&b, skols),
             _ => None,
         }
     }
@@ -658,6 +676,12 @@ impl Metas {
                 let sk = self.skolemise_bound(i1);
                 let x = subst_bound(b1, i1, &sk);
                 let y = subst_bound(b2, i2, &sk);
+                self.unify(&x, &y)
+            }
+            (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) => {
+                let sk = self.skolemise_bound(&[*i1]);
+                let x = subst_bound(b1, &[*i1], &sk);
+                let y = subst_bound(b2, &[*i2], &sk);
                 self.unify(&x, &y)
             }
             (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) if p1.len() == p2.len() => {
@@ -765,6 +789,7 @@ impl Metas {
             Ty::App(f, a) => self.skol_in_(x, &f) || self.skol_in_(x, &a),
             Ty::Qual(preds, body) | Ty::Forall(_, preds, body) =>
                 self.skol_in_(x, &body) || preds.iter().flat_map(|p| &p.args).any(|arg| self.skol_in_(x, arg)),
+            Ty::ForallVis(_, body) => self.skol_in_(x, &body),
             _ => false,
         }
     }
@@ -897,6 +922,7 @@ impl Metas {
                 self.has_poisoned_meta(&b)
                     || ps.iter().any(|p| p.args.iter().any(|a| self.has_poisoned_meta(a)))
             }
+            Ty::ForallVis(_, b) => self.has_poisoned_meta(&b),
             _ => false,
         }
     }
@@ -955,6 +981,10 @@ impl TyNameCollector {
                 for p in &ps {
                     self.collect_pred(m, p);
                 }
+                self.collect_ty(m, &b);
+            }
+            Ty::ForallVis(id, b) => {
+                self.bounds.push(id);
                 self.collect_ty(m, &b);
             }
             Ty::Con(_) | Ty::Gen(_) => {}
@@ -1095,6 +1125,11 @@ impl TyNamer {
                 s.push_str(&self.show_ty_prec(m, body, 0, qualified));
                 return if prec > 0 { format!("({s})") } else { s };
             }
+            Ty::ForallVis(id, body) => {
+                let v = self.bounds.get(id).cloned().unwrap_or_else(|| gen_name(*id));
+                let s = format!("forall {v} -> {}", self.show_ty_prec(m, body, 0, qualified));
+                return if prec > 0 { format!("({s})") } else { s };
+            }
             Ty::Qual(preds, body) => {
                 let s = format!("{}{}", self.show_context(m, preds, qualified), self.show_ty_prec(m, body, 0, qualified));
                 return if prec > 0 { format!("({s})") } else { s };
@@ -1144,7 +1179,7 @@ impl TyNamer {
                     Ty::Skol(id, name) => self.skols.get(id).cloned().unwrap_or_else(|| name.clone()),
                     Ty::Gen(i) => self.gens.get(*i as usize).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| gen_name(*i)),
                     Ty::Bound(i) => self.bounds.get(i).cloned().unwrap_or_else(|| gen_name(*i)),
-                    Ty::Forall(..) | Ty::Qual(..) => self.show_ty_prec(m, &head, 2, qualified),
+                    Ty::Forall(..) | Ty::ForallVis(..) | Ty::Qual(..) => self.show_ty_prec(m, &head, 2, qualified),
                     Ty::App(..) => unreachable!("loop peels all applications"),
                 };
                 for a in &args {

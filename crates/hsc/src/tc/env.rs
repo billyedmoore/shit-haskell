@@ -212,6 +212,7 @@ fn ty_mentions_non_tf_module(ty: &Ty, module: &str, families: Option<&EnvMap<Fam
                         || p.args.iter().any(|a| ty_mentions_non_tf_module(a, module, families))
                 })
         }
+        Ty::ForallVis(_, b) => ty_mentions_non_tf_module(b, module, families),
         _ => false,
     }
 }

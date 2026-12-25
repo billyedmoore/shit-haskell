@@ -904,7 +904,7 @@ impl Checker {
                     crate::diagnostic::Warning::DataKindsTypeConstructors,
                 ));
             }
-            Ty::Forall(_, _, body) | Ty::Qual(_, body) => self.warn_kind_type(body, loc, locations, expansion),
+            Ty::Forall(_, _, body) | Ty::ForallVis(_, body) | Ty::Qual(_, body) => self.warn_kind_type(body, loc, locations, expansion),
             _ => {}
         }
         for arg in args {
@@ -938,7 +938,7 @@ impl Checker {
                 let ka = self.kind_from_ty(a, gen_args);
                 kapp(kf, ka)
             }
-            Ty::Qual(_, body) | Ty::Forall(_, _, body) => self.kind_from_ty(body, gen_args),
+            Ty::Qual(_, body) | Ty::Forall(_, _, body) | Ty::ForallVis(_, body) => self.kind_from_ty(body, gen_args),
             Ty::Meta(_) | Ty::Skol(..) | Ty::Bound(_) => self.kinds.fresh(),
         }
     }
@@ -1264,6 +1264,18 @@ impl Checker {
         explicit_order: &mut Vec<u32>,
     ) -> Kind {
         match t {
+            Type::Forall { binders, body, visible: true, .. } => {
+                let mut arg_kinds = Vec::with_capacity(binders.len());
+                for b in binders {
+                    let arg_k = match &b.kind {
+                        Some(k) => self.kind_from_type_full(k, kvars, bound, false, explicit_order),
+                        None => self.kinds.fresh(),
+                    };
+                    arg_kinds.push(arg_k);
+                }
+                let body_k = self.kind_from_type_full(body, kvars, bound, false, explicit_order);
+                arg_kinds.into_iter().rev().fold(body_k, |acc, ka| arr(ka, acc))
+            }
             Type::Forall { binders, body, .. } => {
                 if top_level {
                     for b in binders {
@@ -2187,7 +2199,7 @@ impl Checker {
                 skol_kinds.insert(*id, k.clone());
                 k
             }
-            Ty::Qual(_, _) | Ty::Forall(_, _, _) => Kind::Star,
+            Ty::Qual(_, _) | Ty::Forall(_, _, _) | Ty::ForallVis(_, _) => Kind::Star,
             Ty::Meta(_) | Ty::Gen(_) | Ty::Bound(_) => self.kinds.fresh(),
         }
     }

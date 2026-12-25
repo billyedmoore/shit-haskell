@@ -25,6 +25,13 @@ pub fn qkey(q: &QName) -> String {
     }
 }
 
+/// One parameter slot in a function clause or lambda: either a runtime value parameter or an
+/// erased visible type parameter (`forall a -> ...`, `RequiredTypeArguments`).
+pub(super) enum ParamSlot {
+    Val(Ty),
+    VisTy(Ty),
+}
+
 fn prelude(name: &str, loc: Loc) -> Expr {
     Expr::Var(
         QName {
@@ -329,7 +336,7 @@ impl Checker {
 
     fn type_has_poly(&self, ty: &Ty) -> bool {
         match self.metas.prune(ty) {
-            Ty::Forall(..) | Ty::Qual(..) => true,
+            Ty::Forall(..) | Ty::ForallVis(..) | Ty::Qual(..) => true,
             Ty::App(f, a) => self.type_has_poly(&f) || self.type_has_poly(&a),
             _ => false,
         }
@@ -338,7 +345,9 @@ impl Checker {
     fn needs_deep_subsumption(&self, actual: &Ty, expected: &Ty) -> bool {
         let act = self.metas.prune(actual);
         let exp = self.metas.prune(expected);
-        if matches!(act, Ty::Forall(..) | Ty::Qual(..)) || matches!(exp, Ty::Forall(..) | Ty::Qual(..)) {
+        if matches!(act, Ty::Forall(..) | Ty::ForallVis(..) | Ty::Qual(..))
+            || matches!(exp, Ty::Forall(..) | Ty::ForallVis(..) | Ty::Qual(..))
+        {
             return true;
         }
         if let Some((et1, et2)) = exp.as_fun() {
@@ -447,6 +456,22 @@ impl Checker {
                 }
             }
             return self.subsume(c, &cur, &exp);
+        }
+        if let (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) = (&act, &exp) {
+            let mut recorded_skols = Vec::new();
+            let sk = self.metas.skolemise_bound(&[*i1])[0].clone();
+            let x = self.metas.prune(&super::types::subst_bound(b1, &[*i1], std::slice::from_ref(&sk)));
+            let y = self.metas.prune(&super::types::subst_bound(b2, &[*i2], std::slice::from_ref(&sk)));
+            self.record_skol_kind_sigs(&x, &mut recorded_skols);
+            self.record_skol_kind_sigs(&y, &mut recorded_skols);
+            let res = self.subsume(core, &x, &y);
+            for id in &recorded_skols {
+                self.skol_kind_tys.remove(id);
+                if res.is_err() {
+                    self.skol_kinds.remove(id);
+                }
+            }
+            return res;
         }
         if let Some((et1, et2)) = exp.as_fun() {
             let et1 = et1.clone();
@@ -620,6 +645,7 @@ impl Checker {
     ) -> TR<(Core, Ty)> {
         self.loc = loc;
         let val_count = pats.iter().filter(|p| !matches!(p, Pat::TyArg(..))).count();
+        let mut slots: Vec<ParamSlot> = Vec::with_capacity(val_count);
         let mut arg_tys: Vec<Ty> = Vec::with_capacity(val_count);
         let mut arg_mults: Vec<Ty> = Vec::with_capacity(val_count);
         let mut slot_skols: Vec<Vec<Ty>> = vec![Vec::new(); val_count + 1];
@@ -627,10 +653,13 @@ impl Checker {
         let mut rest: Option<Ty> = expected.cloned();
         // A polymorphic or constrained type between the parameters (`\a b -> ..` at
         // `a -> forall b. C b => b -> r`): its variables are rigid in the body and its dictionaries
-        // are parameters of the lambda at that place.
+        // are parameters of the lambda at that place. Visible type parameters (`forall a -> ...`)
+        // are erased at runtime and do not bind a value lambda.
         let mut binders: Vec<Option<usize>> = Vec::new();
         let mut dict_names: Vec<String> = Vec::new();
         let mut given_dicts: Vec<(Pred, String)> = Vec::new();
+        let mut val_idx = 0usize;
+        let mut has_vis_ty = false;
         for k in 0..val_count {
             if let Some(t) = rest.take() {
                 let before = dict_names.len();
@@ -648,7 +677,17 @@ impl Checker {
                 }
                 rest = Some(t);
             }
-            binders.push(Some(k));
+            if let Some(Ty::ForallVis(id, body)) = rest.as_ref().map(|t| self.metas.prune(t)) {
+                let sk = self.metas.skolemise_bound(&[id])[0].clone();
+                let next = super::types::subst_bound(&body, &[id], std::slice::from_ref(&sk));
+                self.record_skol_kind_sigs(&next, recorded_skols);
+                slots.push(ParamSlot::VisTy(sk));
+                rest = Some(next);
+                has_vis_ty = true;
+                continue;
+            }
+            binders.push(Some(val_idx));
+            val_idx += 1;
             let split = rest.as_ref().and_then(|t| {
                 self.metas.prune(t).as_fun_mult().map(|(m, x, y)| (m, x.clone(), y.clone()))
             });
@@ -669,7 +708,8 @@ impl Checker {
                 }
             };
             arg_mults.push(m);
-            arg_tys.push(a);
+            arg_tys.push(a.clone());
+            slots.push(ParamSlot::Val(a));
             rest = Some(r);
         }
         // And one after the last parameter: the body is checked at its rigid instance.
@@ -696,7 +736,7 @@ impl Checker {
         let lam_res = self.with_tracking_usage(track_args, |tc| {
             let (cpats, pat_trees, trailing_ty) = tc.check_pats_with_ty_binders(
                 pats,
-                &arg_tys,
+                &slots,
                 &slot_skols,
                 track_args || tc.usage_depth > 0,
             )?;
@@ -761,17 +801,26 @@ impl Checker {
                 compile_body(&other, Core::Fail("guard".into()), &mut fresh)
             }
         };
-        let scruts: Vec<String> = (0..val_count).map(|_| self.fresh_name("arg")).collect();
-        let matched = if val_count == 0 {
+        let val_arg_count = arg_tys.len();
+        let scruts: Vec<String> = (0..val_arg_count).map(|_| self.fresh_name("arg")).collect();
+        let matched = if val_arg_count == 0 {
             cbody
         } else {
             let val_pats_owned: Vec<Pat>;
-            let val_pats_slice: &[Pat] = if val_count == pats.len() {
+            let val_pats_slice: &[Pat] = if !has_vis_ty && val_count == pats.len() {
                 pats
             } else {
+                let mut slot_idx = 0usize;
                 val_pats_owned = pats
                     .iter()
-                    .filter(|p| !matches!(p, Pat::TyArg(..)))
+                    .filter(|p| {
+                        if matches!(p, Pat::TyArg(..)) {
+                            return false;
+                        }
+                        let keep = matches!(slots.get(slot_idx), Some(ParamSlot::Val(_)));
+                        slot_idx += 1;
+                        keep
+                    })
                     .cloned()
                     .collect();
                 &val_pats_owned
@@ -805,11 +854,21 @@ impl Checker {
                 core = Core::App(Box::new(Core::Var("GHC.Magic.oneShot".into())), Box::new(core));
             }
         }
-        let fn_ty = arg_mults
-            .into_iter()
-            .zip(arg_tys)
-            .rev()
-            .fold(tbody, |acc, (m, a)| Ty::mult_fun(m, a, acc));
+        let fn_ty = if has_vis_ty {
+            expected.cloned().unwrap_or_else(|| {
+                arg_mults
+                    .into_iter()
+                    .zip(arg_tys)
+                    .rev()
+                    .fold(tbody, |acc, (m, a)| Ty::mult_fun(m, a, acc))
+            })
+        } else {
+            arg_mults
+                .into_iter()
+                .zip(arg_tys)
+                .rev()
+                .fold(tbody, |acc, (m, a)| Ty::mult_fun(m, a, acc))
+        };
         Ok((core, fn_ty))
     }
 
@@ -862,10 +921,12 @@ impl Checker {
         } else {
             (self.infer(head)?, UsageEnv::empty())
         };
+        let mut val_spine: Vec<(usize, &Expr)> = Vec::with_capacity(spine.len());
+        let mut val_dollar_idx: Option<usize> = None;
         let mut params = Vec::with_capacity(spine.len());
         let mut mults: Vec<Option<Ty>> = if track_usage { Vec::with_capacity(spine.len()) } else { Vec::new() };
-        // Dictionaries of polymorphic results met in the middle of the spine: (number of arguments
-        // applied before them, predicates).
+        // Dictionaries of polymorphic results met in the middle of the spine: (number of value
+        // arguments applied before them, predicates).
         let mut mid_dicts: Vec<(usize, Vec<Pred>)> = Vec::new();
         for arg_idx in 0..spine.len() {
             // A polymorphic result applied to further arguments (`unPut p k` with a rank-N field) is
@@ -890,7 +951,15 @@ impl Checker {
             if !found.is_empty() {
                 mid_dicts.push((params.len(), found));
             }
+            if let Ty::ForallVis(id, body) = self.metas.prune(&tf) {
+                let ty_arg = self.expr_to_visible_type_arg(spine[arg_idx])?;
+                tf = super::types::subst_bound(&body, &[id], std::slice::from_ref(&ty_arg));
+                continue;
+            }
             let force_many = dollar_idx == Some(arg_idx);
+            if force_many {
+                val_dollar_idx = Some(val_spine.len());
+            }
             let (mult, arg, res) = match self.metas.prune(&tf).as_fun_mult_opt() {
                 Some((m, x, y)) => {
                     if force_many {
@@ -916,7 +985,7 @@ impl Checker {
                         if matches!(result.split_apps().0, Ty::Con(c) if !self.env.families.contains_key(c)) {
                             if let Expr::Var(q, _) | Expr::Con(q, _) = head {
                                 let name = q.name.split('%').next().unwrap_or(&q.name);
-                                let used = params.len();
+                                let used = arg_idx;
                                 let word = if used == 1 { "argument" } else { "arguments" };
                                 let supplied = spine.len();
                                 let ty = self.show(&result);
@@ -933,6 +1002,7 @@ impl Checker {
             if track_usage {
                 mults.push(mult);
             }
+            val_spine.push((arg_idx, spine[arg_idx]));
             params.push(arg);
             tf = res;
         }
@@ -974,13 +1044,14 @@ impl Checker {
                         }
                         cur = tc.metas.prune(&b);
                     }
+                    Ty::ForallVis(_, b) => cur = tc.metas.prune(&b),
                     _ => return false,
                 }
             }
         };
-        let mut checked: Vec<Option<Core>> = (0..spine.len()).map(|_| None).collect();
+        let mut checked: Vec<Option<Core>> = (0..val_spine.len()).map(|_| None).collect();
         let mut arg_usages: Vec<Option<UsageEnv>> = if track_usage {
-            (0..spine.len()).map(|_| None).collect()
+            (0..val_spine.len()).map(|_| None).collect()
         } else {
             Vec::new()
         };
@@ -994,7 +1065,7 @@ impl Checker {
                     self.improve(p)?;
                 }
             }
-            for (i, (a, p)) in spine.iter().zip(&params).enumerate() {
+            for (i, ((orig_idx, a), p)) in val_spine.iter().zip(&params).enumerate() {
                 let rank = if constrained(self, p) {
                     2
                 } else if self.is_deferred_arg(a) {
@@ -1008,7 +1079,7 @@ impl Checker {
                             if let Expr::Var(q, _) | Expr::Con(q, _) = head {
                                 let name = q.name.split('%').next().unwrap_or(&q.name);
                                 if !name.starts_with('$') {
-                                    err.msg.push_str(&format!("\nIn argument {} of ‘{name}’", i + 1));
+                                    err.msg.push_str(&format!("\nIn argument {} of ‘{name}’", orig_idx + 1));
                                 }
                             }
                             err
@@ -1025,7 +1096,7 @@ impl Checker {
             }
         }
         if track_usage {
-            if let Some(didx) = dollar_idx {
+            if let Some(didx) = val_dollar_idx {
                 let mut fn_usage = u_head;
                 for (u_opt, mult) in arg_usages.iter_mut().take(didx).zip(&mults) {
                     if let Some(mut u_arg) = u_opt.take() {
@@ -1069,7 +1140,7 @@ impl Checker {
         let mut eager: Vec<(String, Core)> = Vec::new();
         let loc0 = self.loc;
         for (i, (c, p)) in checked.into_iter().flatten().zip(&params).enumerate() {
-            if let Some(pos) = mid_dicts.iter().position(|(k, _)| *k == i) {
+            while let Some(pos) = mid_dicts.iter().position(|(k, _)| *k == i) {
                 let (_, ps) = mid_dicts.remove(pos);
                 core = self.apply_dicts(core, ps, loc0);
             }
@@ -1081,6 +1152,9 @@ impl Checker {
                 c
             };
             core = Core::App(Box::new(core), Box::new(c));
+        }
+        for (_, ps) in mid_dicts {
+            core = self.apply_dicts(core, ps, loc0);
         }
         for (v, c) in eager.into_iter().rev() {
             core = Core::Case(Box::new(c), v, vec![crate::core::Alt::Default(core)]);
@@ -1094,6 +1168,161 @@ impl Checker {
             }
         }
         Ok((core, tf))
+    }
+
+    /// Converts a term-syntax expression passed to a visible `forall a -> ...` parameter
+    /// (`RequiredTypeArguments`) into its corresponding checker type (T2T conversion).
+    fn expr_to_visible_type_arg(&mut self, e: &Expr) -> TR<Ty> {
+        let loc = e.loc();
+        self.loc = loc;
+        match e {
+            Expr::Var(q, loc) => {
+                if q.qual.as_deref() == Some(crate::rename::SCOPED_TYVAR) {
+                    if let Some((_, id, kind)) =
+                        self.bound_scope.iter().rev().find(|(n, _, _)| n == &q.name)
+                    {
+                        return Ok(match kind {
+                            Some(k) => Ty::kind_sig(Ty::Bound(*id), k.clone()),
+                            None => Ty::Bound(*id),
+                        });
+                    }
+                    if let Some((_, t)) = self.scoped.iter().rev().find(|(n, _)| n == &q.name) {
+                        return Ok(t.clone());
+                    }
+                    return Err(super::TcError {
+                        loc: *loc,
+                        msg: format!("Not in scope: type variable ‘{}’", q.name),
+                    });
+                }
+                if q.qual.is_none() {
+                    if let Some((_, t)) =
+                        self.visible_ty_binders.iter().rev().find(|(n, _)| n == &q.name)
+                    {
+                        return Ok(t.clone());
+                    }
+                }
+                Err(super::TcError {
+                    loc: *loc,
+                    msg: format!(
+                        "Term variable ‘{}’ cannot be used as a type argument",
+                        display_qname_tc(q)
+                    ),
+                })
+            }
+            Expr::Con(q, loc) => self.con_to_visible_type_arg(q, *loc, &[]),
+            Expr::App(..) => {
+                let mut args: Vec<&Expr> = Vec::new();
+                let mut head = e;
+                while let Expr::App(f, a) = head {
+                    args.push(a.as_ref());
+                    head = f.as_ref();
+                }
+                args.reverse();
+                let mut arg_tys = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_tys.push(self.expr_to_visible_type_arg(a)?);
+                }
+                if let Expr::Con(q, loc) = head {
+                    self.con_to_visible_type_arg(q, *loc, &arg_tys)
+                } else {
+                    let h = self.expr_to_visible_type_arg(head)?;
+                    Ok(Ty::apps(h, arg_tys))
+                }
+            }
+            Expr::Lit(l, _) => Ok(Ty::Con(match l {
+                Lit::Int(s) => format!("#{s}"),
+                Lit::Str(s) => format!("#{s:?}"),
+                Lit::Char(c) => format!("#{c:?}"),
+                Lit::Frac(s) => format!("#{s}"),
+                Lit::Prim(p) => format!("#{p:?}"),
+            })),
+            Expr::Wild(_) => Ok(self.meta()),
+            Expr::List(xs, _) => {
+                let mut acc = Ty::Con("Builtin.'[]".into());
+                for x in xs.iter().rev() {
+                    let elem = self.expr_to_visible_type_arg(x)?;
+                    acc = Ty::apps(Ty::Con("Builtin.':".into()), vec![elem, acc]);
+                }
+                Ok(acc)
+            }
+            Expr::Tuple(xs, loc) => {
+                let mut elems = Vec::with_capacity(xs.len());
+                for x in xs {
+                    let Some(elem) = x else {
+                        return Err(super::TcError {
+                            loc: *loc,
+                            msg: "Tuple section cannot be used as a type argument".into(),
+                        });
+                    };
+                    elems.push(self.expr_to_visible_type_arg(elem)?);
+                }
+                Ok(Ty::tuple(elems))
+            }
+            Expr::Sig(inner, kind, _) => {
+                let inner_ty = self.expr_to_visible_type_arg(inner)?;
+                if !matches!(inner.as_ref(), Expr::Var(..))
+                    && super::convert::is_applied_data_kind(kind)
+                {
+                    let k = self.convert_type(kind, &mut Vec::new())?;
+                    Ok(Ty::kind_sig(inner_ty, k))
+                } else {
+                    Ok(inner_ty)
+                }
+            }
+            _ => Err(super::TcError {
+                loc,
+                msg: "Illegal term expression in required type argument".into(),
+            }),
+        }
+    }
+
+    fn con_to_visible_type_arg(&mut self, q: &QName, loc: Loc, arg_tys: &[Ty]) -> TR<Ty> {
+        self.loc = loc;
+        if let Some(rest) = q.qual.as_deref().and_then(|m| m.strip_prefix(crate::rename::TYPE_CON_REF)) {
+            let name = if rest.is_empty() {
+                q.name.clone()
+            } else {
+                format!("{rest}.{}", q.name)
+            };
+            if name == super::types::FUN && !arg_tys.is_empty() {
+                return Ok(if arg_tys[0].is_mult_many() {
+                    Ty::apps(Ty::con(super::types::ARROW), arg_tys[1..].to_vec())
+                } else {
+                    Ty::apps(Ty::con(super::types::FUN), arg_tys.to_vec())
+                });
+            }
+            return self.apply_synonym(&name, arg_tys, &mut Vec::new());
+        }
+        let key = qkey(q);
+        let resolved = self.resolve_type(&key);
+        if resolved == "Builtin.[]" && arg_tys.is_empty() {
+            return Ok(Ty::Con("Builtin.'[]".into()));
+        }
+        if resolved == "Builtin.()"
+            || resolved == "Builtin.[]"
+            || super::types::tuple_arity(&resolved).is_some()
+            || self.env.tycons.contains_key(&resolved)
+            || self.env.synonyms.contains_key(&resolved)
+            || self.env.families.contains_key(&resolved)
+            || self.env.classes.contains_key(&resolved)
+        {
+            return self.apply_synonym(&resolved, arg_tys, &mut Vec::new());
+        }
+        if key == "Builtin.:" {
+            return Ok(Ty::apps(Ty::Con("Builtin.':".into()), arg_tys.to_vec()));
+        }
+        let val_key = self.resolve_key(&key);
+        if self.env.datacons.contains_key(&val_key) || val_key.starts_with("Builtin.") {
+            let promoted = match val_key.rsplit_once('.') {
+                Some((m, c)) => format!("{m}.'{c}"),
+                None => format!("'{val_key}"),
+            };
+            return Ok(Ty::apps(Ty::Con(promoted), arg_tys.to_vec()));
+        }
+        Err(super::TcError {
+            loc,
+            msg: format!("Not in scope: type constructor or class ‘{}’", display_qname_tc(q)),
+        })
     }
 
     /// Whether an argument should be checked after plain sibling arguments so they can fix its
@@ -1124,6 +1353,24 @@ impl Checker {
         match e {
             Expr::Var(q, loc) if q.qual.as_deref() == Some(crate::rename::EXPR_HOLE) =>
                 self.report_hole(&q.name, *loc, None),
+            Expr::Var(q, loc) if q.qual.as_deref() == Some(crate::rename::SCOPED_TYVAR) => {
+                Err(super::TcError {
+                    loc: *loc,
+                    msg: format!("Illegal term-level use of the type variable ‘{}’", q.name),
+                })
+            }
+            Expr::Var(q, loc)
+                if q.qual.is_none()
+                    && self.visible_ty_binders.iter().any(|(n, _)| n == &q.name) =>
+            {
+                Err(super::TcError {
+                    loc: *loc,
+                    msg: format!(
+                        "Illegal term-level use of the type variable ‘{}’",
+                        display_qname_tc(q)
+                    ),
+                })
+            }
             Expr::Var(q, loc) => {
                 self.loc = *loc;
                 let key = self.resolve_key(&qkey(q));
@@ -1135,6 +1382,16 @@ impl Checker {
                     })?;
                 let (core, ty) = self.inst_var(&key, &scheme, *loc);
                 Ok((core, ty))
+            }
+            Expr::Con(q, loc)
+                if q.qual
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with(crate::rename::TYPE_CON_REF)) =>
+            {
+                Err(super::TcError {
+                    loc: *loc,
+                    msg: format!("Data constructor not in scope: {}", q.name),
+                })
             }
             Expr::Con(q, loc) => {
                 self.loc = *loc;
@@ -1840,6 +2097,7 @@ impl Checker {
                     }
                     collect_skols(b, out);
                 }
+                Ty::ForallVis(_, b) => collect_skols(b, out),
                 _ => {}
             }
         }
@@ -2183,25 +2441,80 @@ impl Checker {
         }
     }
 
-    /// Checks a pattern list that may interleave invisible `@t` type binders (`Pat::TyArg`) with
-    /// value patterns. Returns the compiled value patterns, optional usage trees, and the number
-    /// of type binders consumed from the trailing slot (`slot_skols[tys.len()]`).
+    /// Binds a visible type argument pattern (`f a x = ...` or `f (n :: Nat) = ...` for
+    /// `forall a -> ...`) into both `self.scoped` (for type-level uses like `@n` or `Proxy n`)
+    /// and `self.visible_ty_binders` (for term-syntax required type arguments like `g n`).
+    fn bind_vis_ty_arg(
+        &mut self,
+        p: &Pat,
+        sk: &Ty,
+        seen_ty_binders: &mut Vec<String>,
+    ) -> TR<()> {
+        match p {
+            Pat::Wild(_) => Ok(()),
+            Pat::Var(v, loc) => {
+                self.loc = *loc;
+                let src = v.split('%').next().unwrap_or(v);
+                if seen_ty_binders.iter().any(|n| n == src) {
+                    return self.err(format!("Conflicting definitions for ‘{src}’"));
+                }
+                seen_ty_binders.push(src.to_string());
+                self.scoped.push((src.to_string(), sk.clone()));
+                self.visible_ty_binders.push((v.clone(), sk.clone()));
+                Ok(())
+            }
+            Pat::Sig(inner, kind, loc) => {
+                self.loc = *loc;
+                let free = self.sig_scheme(kind, &[])?.names;
+                for name in free {
+                    if !self.scoped.iter().any(|(n, _)| *n == name) {
+                        let m = self.meta();
+                        self.scoped.push((name, m));
+                    }
+                }
+                let scheme = self.sig_scheme(kind, &[])?;
+                let (k_ty, _, _) = self.metas.instantiate(&scheme, self.level);
+                if let Ty::Skol(sk_id, _) = self.metas.prune(sk) {
+                    if let Some(actual_k) = self.skol_kind_tys.get(&sk_id).cloned() {
+                        self.unify_at(&k_ty, &actual_k)?;
+                    } else if let Some(actual_tag) = self.skol_kinds.get(&sk_id).cloned() {
+                        let exp_tag = self.ty_to_kind_tag(&k_ty);
+                        if actual_tag != "_" && exp_tag != "_" && actual_tag != exp_tag {
+                            return self.err(format!(
+                                "Couldn't match kind ‘{}’ with ‘{}’",
+                                super::types::unqualify(&actual_tag),
+                                super::types::unqualify(&exp_tag)
+                            ));
+                        }
+                    }
+                }
+                self.bind_vis_ty_arg(inner, sk, seen_ty_binders)
+            }
+            _ => self.err("A visible type binder must be a type variable or ‘_’"),
+        }
+    }
+
+    /// Checks a pattern list that may interleave invisible `@t` type binders (`Pat::TyArg`),
+    /// visible type binders (`ParamSlot::VisTy`), and value patterns (`ParamSlot::Val`).
+    /// Returns the compiled value patterns, optional usage trees, and the number of type
+    /// binders consumed from the trailing slot (`slot_skols[slots.len()]`).
     pub(super) fn check_pats_with_ty_binders(
         &mut self,
         pats: &[Pat],
-        tys: &[Ty],
+        slots: &[ParamSlot],
         slot_skols: &[Vec<Ty>],
         track: bool,
     ) -> TR<(Vec<CPat>, Vec<PatUsageTree>, usize)> {
-        let mut out = Vec::with_capacity(tys.len());
-        let mut trees = if track { Vec::with_capacity(tys.len()) } else { Vec::new() };
-        let mut val_idx = 0usize;
+        let val_len = slots.iter().filter(|s| matches!(s, ParamSlot::Val(_))).count();
+        let mut out = Vec::with_capacity(val_len);
+        let mut trees = if track { Vec::with_capacity(val_len) } else { Vec::new() };
+        let mut slot_idx = 0usize;
         let mut ty_idx = 0usize;
         let mut seen_ty_binders = Vec::new();
         for p in pats {
             match p {
                 Pat::TyArg(t, tloc) => {
-                    let Some(sk) = slot_skols.get(val_idx).and_then(|s| s.get(ty_idx)) else {
+                    let Some(sk) = slot_skols.get(slot_idx).and_then(|s| s.get(ty_idx)) else {
                         self.loc = *tloc;
                         return self.err(
                             "Invisible type binder does not correspond to a specified ‘forall’ in the type signature",
@@ -2211,18 +2524,24 @@ impl Checker {
                     ty_idx += 1;
                 }
                 _ => {
-                    let t = &tys[val_idx];
-                    let (cp, tree) = self.check_pat_usage(p, t, track)?;
-                    out.push(cp);
-                    if let Some(tr) = tree {
-                        trees.push(tr);
+                    match &slots[slot_idx] {
+                        ParamSlot::VisTy(sk) => {
+                            self.bind_vis_ty_arg(p, sk, &mut seen_ty_binders)?;
+                        }
+                        ParamSlot::Val(t) => {
+                            let (cp, tree) = self.check_pat_usage(p, t, track)?;
+                            out.push(cp);
+                            if let Some(tr) = tree {
+                                trees.push(tr);
+                            }
+                        }
                     }
-                    val_idx += 1;
+                    slot_idx += 1;
                     ty_idx = 0;
                 }
             }
         }
-        let trailing_ty = if val_idx == tys.len() { ty_idx } else { 0 };
+        let trailing_ty = if slot_idx == slots.len() { ty_idx } else { 0 };
         Ok((out, trees, trailing_ty))
     }
 
@@ -3053,6 +3372,7 @@ impl Checker {
                         .collect(),
                     std::rc::Rc::new(subst_gens(b, map)),
                 ),
+                Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(subst_gens(b, map))),
                 _ => t.clone(),
             }
         }
@@ -3187,6 +3507,7 @@ impl Checker {
                         .collect(),
                     std::rc::Rc::new(unskolemize_ty(b, map)),
                 ),
+                Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(unskolemize_ty(b, map))),
                 _ => t.clone(),
             }
         }
@@ -4460,6 +4781,9 @@ fn mentions_type_var(e: &Expr, scoped: &[String]) -> bool {
         Stmt::Let { decls, .. } => decls.iter().any(|d| decl_mentions_type_var(d, scoped)),
     };
     match e {
+        Expr::Var(q, _) if q.qual.as_deref() == Some(crate::rename::SCOPED_TYVAR) => {
+            scoped.iter().any(|s| s == &q.name)
+        }
         Expr::TyApp(f, t, _) => ty(t) || ex(f),
         Expr::Sig(x, t, _) => ty(t) || ex(x),
         Expr::App(f, x) => ex(f) || ex(x),

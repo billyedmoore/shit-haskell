@@ -86,8 +86,11 @@ impl Parser {
                 {
                     return None;
                 }
-                // `#)` closes an unboxed tuple.
-                if s == "#"
+                // `#)` closes an unboxed tuple; `|#)` / `||#)` closes an unboxed sum.
+                if (s == "#"
+                    || (s.len() > 1
+                        && s.ends_with('#')
+                        && s[..s.len() - 1].bytes().all(|b| b == b'|')))
                     && *self.peek_raw(1) == Tok::Special(')')
                     && (self.in_unboxed > 0 || self.exts.is_on("UnboxedTuples") || self.exts.is_on("UnboxedSums"))
                 {
@@ -836,7 +839,7 @@ impl Parser {
                 break;
             }
         }
-        let first = self.expr()?;
+        let first = self.list_elem()?;
         let mut trail = 0usize;
         let mut closed_hash = false;
         loop {
@@ -1053,7 +1056,7 @@ impl Parser {
         if self.at_res(ROp::RArrow) {
             // ViewPatterns: `(f -> p)`, converted to a pattern by `expr_to_pat`.
             self.bump();
-            let pat = self.expr()?;
+            let pat = self.list_elem()?;
             let view = Expr::ViewPat(Box::new(first), Box::new(pat), loc);
             // The first element of a tuple pattern: `(f -> p, g -> q)`.
             if self.at_special(',') {
@@ -1111,7 +1114,7 @@ impl Parser {
             if self.at_special(',') || self.at_varsym("#") {
                 elems.push(None);
             } else {
-                elems.push(Some(self.expr()?));
+                elems.push(Some(self.list_elem()?));
             }
         }
         if !self.at_varsym("#") {
@@ -1129,29 +1132,21 @@ impl Parser {
             if self.at_special(',') || self.at_special(')') {
                 elems.push(None);
             } else {
-                let l = self.loc();
-                let e = self.expr()?;
-                // ViewPatterns in a tuple pattern: `(x, f -> p)`.
-                if self.at_res(ROp::RArrow) {
-                    self.bump();
-                    let pat = self.expr()?;
-                    elems.push(Some(Expr::ViewPat(Box::new(e), Box::new(pat), l)));
-                } else {
-                    elems.push(Some(e));
-                }
+                elems.push(Some(self.list_elem()?));
             }
         }
         self.expect_special(')')?;
         Ok(Expr::Tuple(elems, loc))
     }
 
-    /// An element of a list, which in a list pattern may be a view pattern (`[f -> p, q]`).
+    /// An element of a list, tuple, or unboxed tuple/sum, which in a pattern may be a
+    /// (possibly chained) view pattern (`f -> p`, `f -> g -> p`).
     fn list_elem(&mut self) -> PResult<Expr> {
         let l = self.loc();
         let e = self.expr()?;
         if self.at_res(ROp::RArrow) {
             self.bump();
-            let pat = self.expr()?;
+            let pat = self.list_elem()?;
             return Ok(Expr::ViewPat(Box::new(e), Box::new(pat), l));
         }
         Ok(e)

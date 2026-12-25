@@ -201,6 +201,14 @@ pub struct Renamer<'a> {
     template_haskell: bool,
     /// Set when a module with no explicit Safe Haskell mode uses an unsafe feature or import.
     inferred_unsafe: bool,
+    /// ScopedTypeVariables is enabled in the module being renamed.
+    scoped_type_variables: bool,
+    /// RequiredTypeArguments is enabled in the module being renamed.
+    required_type_arguments: bool,
+    /// Scoped type variables currently in scope (from signatures, patterns, class/instance heads).
+    scoped_tyvars: Vec<String>,
+    /// Top-level signature scoped type variables by binding occurrence name.
+    top_sig_tyvars: HashMap<String, Vec<String>>,
 }
 
 /// Renames a module against the interfaces of its imports.
@@ -383,6 +391,10 @@ pub(crate) fn rename_module_with_index_full(
         stage: 0,
         quote_locals: HashMap::default(),
         own_patsyns: HashMap::default(),
+        scoped_type_variables: extensions.is_on("ScopedTypeVariables"),
+        required_type_arguments: extensions.is_on("RequiredTypeArguments"),
+        scoped_tyvars: Vec::new(),
+        top_sig_tyvars: HashMap::default(),
     };
     rn.run(m, extensions.is_on("ImplicitPrelude"), extra_refs, entry_name)
 }
@@ -619,6 +631,21 @@ impl<'a> Renamer<'a> {
                     }
                 }
                 builders.extend(defs);
+            }
+        }
+
+        // Collect top-level signature scoped type variables before renaming bodies.
+        if self.scoped_type_variables {
+            for d in &m.decls {
+                if let Decl::Sig { names, ty, .. } = d {
+                    let mut vars = Vec::new();
+                    collect_sig_scoped_tyvars(ty, &mut vars);
+                    if !vars.is_empty() {
+                        for n in names {
+                            self.top_sig_tyvars.insert(n.clone(), vars.clone());
+                        }
+                    }
+                }
             }
         }
 
@@ -2098,22 +2125,40 @@ impl<'a> Renamer<'a> {
             Decl::Fixity { assoc, prec, ops, loc } => Decl::Fixity { assoc, prec, ops, loc },
             Decl::Fun { name, clauses, loc } => {
                 check_arities(&name, &clauses, loc)?;
-                Decl::Fun {
-                name,
-                clauses: clauses
+                let ty_mark = self.scoped_tyvars.len();
+                if self.scoped_type_variables {
+                    if let Some(vars) = self.top_sig_tyvars.get(&name).cloned() {
+                        self.scoped_tyvars.extend(vars);
+                    }
+                }
+                let clauses_res = clauses
                     .into_iter()
                     .map(|c| self.clause(c))
-                    .collect::<RR<Vec<_>>>()?,
-                loc,
+                    .collect::<RR<Vec<_>>>();
+                self.scoped_tyvars.truncate(ty_mark);
+                Decl::Fun {
+                    name,
+                    clauses: clauses_res?,
+                    loc,
                 }
             }
             Decl::PatBind { pat, rhs, loc } => {
-                let pat = self.pat_group(vec![pat], BindMode::Top)?.remove(0);
-                Decl::PatBind {
-                    pat,
-                    rhs: self.rhs(rhs)?,
-                    loc,
+                let ty_mark = self.scoped_tyvars.len();
+                if self.scoped_type_variables {
+                    for (v, _) in pat_vars(&pat) {
+                        if let Some(vars) = self.top_sig_tyvars.get(&v).cloned() {
+                            self.scoped_tyvars.extend(vars);
+                        }
+                    }
                 }
+                let res = (|| -> RR<_> {
+                    let pat = self.pat_group(vec![pat], BindMode::Top)?.remove(0);
+                    let rhs = self.rhs(rhs)?;
+                    Ok((pat, rhs))
+                })();
+                self.scoped_tyvars.truncate(ty_mark);
+                let (pat, rhs) = res?;
+                Decl::PatBind { pat, rhs, loc }
             }
             Decl::Data(mut dd) => {
                 check_type_binders(&dd.tyvars, dd.loc)?;
@@ -2184,6 +2229,29 @@ impl<'a> Renamer<'a> {
                 let class_mod = if self.in_quote > 0 { LOCAL_IN_QUOTE.to_string() } else { self.module.clone() };
                 let class = QName { qual: Some(class_mod), name: cd.name.clone() };
                 let prev_ci = self.unused.as_mut().map(|u| std::mem::replace(&mut u.in_class_or_instance, true));
+                let ty_mark = self.scoped_tyvars.len();
+                let mut method_sig_tyvars: HashMap<String, Vec<String>> = HashMap::default();
+                if self.scoped_type_variables {
+                    for b in &cd.tyvars {
+                        if !b.name.starts_with('_') {
+                            self.scoped_tyvars.push(b.name.clone());
+                        }
+                        if let Some(k) = &b.kind {
+                            k.extend_variable_scope(&mut self.scoped_tyvars);
+                        }
+                    }
+                    for d in &cd.decls {
+                        if let Decl::Sig { names, ty, .. } | Decl::DefaultSig { names, ty, .. } = d {
+                            let mut vars = Vec::new();
+                            collect_sig_scoped_tyvars(ty, &mut vars);
+                            if !vars.is_empty() {
+                                for n in names {
+                                    method_sig_tyvars.entry(n.clone()).or_default().extend(vars.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut decls = Vec::new();
                 let body_res = (|| -> RR<()> {
                     for d in std::mem::take(&mut cd.decls) {
@@ -2206,11 +2274,21 @@ impl<'a> Renamer<'a> {
                             }
                             // Boot interfaces can describe a default without checking its body.
                             binding @ Decl::Fun { .. } if self.boot => binding,
+                            Decl::Fun { name, clauses, loc } => {
+                                let m_mark = self.scoped_tyvars.len();
+                                if let Some(vars) = method_sig_tyvars.get(&name) {
+                                    self.scoped_tyvars.extend(vars.iter().cloned());
+                                }
+                                let r = self.top_decl(Decl::Fun { name, clauses, loc });
+                                self.scoped_tyvars.truncate(m_mark);
+                                r?
+                            }
                             other => self.top_decl(other)?,
                         });
                     }
                     Ok(())
                 })();
+                self.scoped_tyvars.truncate(ty_mark);
                 if let (Some(u), Some(prev)) = (&mut self.unused, prev_ci) {
                     u.in_class_or_instance = prev;
                 }
@@ -2243,6 +2321,30 @@ impl<'a> Renamer<'a> {
                 let class = instance_class(&id.head);
                 let methods = class.as_ref().and_then(|g| self.class_methods(g));
                 let prev_ci = self.unused.as_mut().map(|u| std::mem::replace(&mut u.in_class_or_instance, true));
+                let ty_mark = self.scoped_tyvars.len();
+                let mut method_sig_tyvars: HashMap<String, Vec<String>> = HashMap::default();
+                if self.scoped_type_variables {
+                    for b in &id.binders {
+                        if !b.name.starts_with('_') {
+                            self.scoped_tyvars.push(b.name.clone());
+                        }
+                        if let Some(k) = &b.kind {
+                            k.extend_variable_scope(&mut self.scoped_tyvars);
+                        }
+                    }
+                    id.head.extend_variable_scope(&mut self.scoped_tyvars);
+                    for d in &id.decls {
+                        if let Decl::Sig { names, ty, .. } = d {
+                            let mut vars = Vec::new();
+                            collect_sig_scoped_tyvars(ty, &mut vars);
+                            if !vars.is_empty() {
+                                for n in names {
+                                    method_sig_tyvars.insert(n.clone(), vars.clone());
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut decls = Vec::new();
                 let mut seen_methods: HashSet<String> = HashSet::default();
                 let body_res = (|| -> RR<()> {
@@ -2317,11 +2419,21 @@ impl<'a> Renamer<'a> {
                                 names,
                                 loc,
                             },
+                            Decl::Fun { name, clauses, loc } => {
+                                let m_mark = self.scoped_tyvars.len();
+                                if let Some(vars) = method_sig_tyvars.get(&name) {
+                                    self.scoped_tyvars.extend(vars.iter().cloned());
+                                }
+                                let r = self.top_decl(Decl::Fun { name, clauses, loc });
+                                self.scoped_tyvars.truncate(m_mark);
+                                r?
+                            }
                             other => self.top_decl(other)?,
                         });
                     }
                     Ok(())
                 })();
+                self.scoped_tyvars.truncate(ty_mark);
                 if let (Some(u), Some(prev)) = (&mut self.unused, prev_ci) {
                     u.in_class_or_instance = prev;
                 }
@@ -2648,10 +2760,16 @@ impl<'a> Renamer<'a> {
     }
 
     fn clause(&mut self, c: Clause) -> RR<Clause> {
+        let ty_mark = self.scoped_tyvars.len();
         self.push();
-        let pats = self.pat_group(c.pats, BindMode::Fresh)?;
-        let rhs = self.rhs(c.rhs)?;
+        let res = (|| -> RR<_> {
+            let pats = self.pat_group(c.pats, BindMode::Fresh)?;
+            let rhs = self.rhs(c.rhs)?;
+            Ok((pats, rhs))
+        })();
         self.locals.pop();
+        self.scoped_tyvars.truncate(ty_mark);
+        let (pats, rhs) = res?;
         Ok(Clause {
             pats,
             rhs,
@@ -2675,14 +2793,19 @@ impl<'a> Renamer<'a> {
                 let mut out = Vec::with_capacity(alts.len());
                 for (conds, e) in alts {
                     let d = self.locals.len();
+                    let ty_mark = self.scoped_tyvars.len();
                     let guard_let_depth = self.unused.as_ref().map_or(0, |u| u.pending_let_depth());
-                    let conds = self.stmts_into_scope(conds)?;
-                    let e = self.expr(e)?;
+                    let res = (|| -> RR<_> {
+                        let conds = self.stmts_into_scope(conds)?;
+                        let e = self.expr(e)?;
+                        Ok((conds, e))
+                    })();
                     if let Some(u) = &mut self.unused {
                         u.pop_pending_lets(guard_let_depth);
                     }
                     self.locals.truncate(d);
-                    out.push((conds, e));
+                    self.scoped_tyvars.truncate(ty_mark);
+                    out.push(res?);
                 }
                 Body::Guarded(out)
             }
@@ -2773,6 +2896,21 @@ impl<'a> Renamer<'a> {
                 }
             }
         }
+        // Collect local signature scoped type variables before renaming bindings.
+        let mut local_sig_tyvars: HashMap<String, Vec<String>> = HashMap::default();
+        if self.scoped_type_variables {
+            for d in &decls {
+                if let Decl::Sig { names, ty, .. } = d {
+                    let mut vars = Vec::new();
+                    collect_sig_scoped_tyvars(ty, &mut vars);
+                    if !vars.is_empty() {
+                        for n in names {
+                            local_sig_tyvars.insert(n.clone(), vars.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut out = Vec::with_capacity(decls.len());
         let mut local_bindings: Vec<unused::LocalBinding> = Vec::new();
         let mut extra_roots: Vec<String> = Vec::new();
@@ -2782,6 +2920,7 @@ impl<'a> Renamer<'a> {
                 track_local,
                 wildcard_vars.as_ref(),
                 &group_uniques,
+                &local_sig_tyvars,
                 &mut local_bindings,
                 &mut extra_roots,
             )?);
@@ -2799,6 +2938,7 @@ impl<'a> Renamer<'a> {
         track_local: bool,
         wildcard_vars: Option<&HashSet<String>>,
         group_uniques: &HashSet<String>,
+        local_sig_tyvars: &HashMap<String, Vec<String>>,
         local_bindings: &mut Vec<unused::LocalBinding>,
         extra_roots: &mut Vec<String>,
     ) -> RR<Decl> {
@@ -2844,10 +2984,16 @@ impl<'a> Renamer<'a> {
                         tracker.push_use_frame();
                     }
                 }
-                let clauses = clauses
+                let ty_mark = self.scoped_tyvars.len();
+                if let Some(vars) = local_sig_tyvars.get(&name) {
+                    self.scoped_tyvars.extend(vars.iter().cloned());
+                }
+                let clauses_res = clauses
                     .into_iter()
                     .map(|c| self.clause(c))
-                    .collect::<RR<Vec<_>>>()?;
+                    .collect::<RR<Vec<_>>>();
+                self.scoped_tyvars.truncate(ty_mark);
+                let clauses = clauses_res?;
                 if track_local {
                     if let Some(tracker) = &mut self.unused {
                         let rhs_uses = tracker.pop_use_frame();
@@ -2883,8 +3029,19 @@ impl<'a> Renamer<'a> {
                         tracker.push_use_frame();
                     }
                 }
-                let pat = self.pat_group(vec![pat], BindMode::Existing)?.remove(0);
-                let rhs = self.rhs(rhs)?;
+                let ty_mark = self.scoped_tyvars.len();
+                for (v, _) in pat_vars(&pat) {
+                    if let Some(vars) = local_sig_tyvars.get(&v) {
+                        self.scoped_tyvars.extend(vars.iter().cloned());
+                    }
+                }
+                let res = (|| -> RR<_> {
+                    let pat = self.pat_group(vec![pat], BindMode::Existing)?.remove(0);
+                    let rhs = self.rhs(rhs)?;
+                    Ok((pat, rhs))
+                })();
+                self.scoped_tyvars.truncate(ty_mark);
+                let (pat, rhs) = res?;
                 if track_local {
                     if let Some(tracker) = &mut self.unused {
                         let rhs_uses = tracker.pop_use_frame();
@@ -2907,6 +3064,7 @@ impl<'a> Renamer<'a> {
                     track_local,
                     wildcard_vars,
                     group_uniques,
+                    local_sig_tyvars,
                     local_bindings,
                     extra_roots,
                 )?),
@@ -2973,21 +3131,29 @@ impl<'a> Renamer<'a> {
 
     fn stmts_scoped(&mut self, stmts: Vec<Stmt>) -> RR<Vec<Stmt>> {
         let depth = self.locals.len();
+        let ty_mark = self.scoped_tyvars.len();
         let let_depth = self.unused.as_ref().map_or(0, |u| u.pending_let_depth());
-        let out = self.stmts_into_scope(stmts)?;
+        let out = self.stmts_into_scope(stmts);
         if let Some(u) = &mut self.unused {
             u.pop_pending_lets(let_depth);
         }
         self.locals.truncate(depth);
-        Ok(out)
+        self.scoped_tyvars.truncate(ty_mark);
+        out
     }
 
     fn alt(&mut self, a: Alt) -> RR<Alt> {
         let depth = self.locals.len();
+        let ty_mark = self.scoped_tyvars.len();
         self.push();
-        let pat = self.pat_group(vec![a.pat], BindMode::Fresh)?.remove(0);
-        let rhs = self.rhs(a.rhs)?;
+        let res = (|| -> RR<_> {
+            let pat = self.pat_group(vec![a.pat], BindMode::Fresh)?.remove(0);
+            let rhs = self.rhs(a.rhs)?;
+            Ok((pat, rhs))
+        })();
         self.locals.truncate(depth);
+        self.scoped_tyvars.truncate(ty_mark);
+        let (pat, rhs) = res?;
         Ok(Alt {
             pat,
             rhs,
@@ -3189,9 +3355,40 @@ impl<'a> Renamer<'a> {
                 }
             }
             Expr::Var(q, loc) if q.qual.as_deref() == Some("%ThisModule") => Expr::Lit(Lit::Str(self.module.clone()), loc),
-            Expr::Var(q, loc) => Expr::Var(self.value_ref(&q, loc, false)?, loc),
+            Expr::Var(q, loc) => match self.value_ref(&q, loc, false) {
+                Ok(v) => Expr::Var(v, loc),
+                Err(err) => {
+                    if self.required_type_arguments
+                        && q.qual.is_none()
+                        && self.in_quote == 0
+                        && self.scoped_tyvars.iter().any(|tv| tv == &q.name)
+                        && self.lookup_global_val(&q).is_err_and(|c| c.is_empty())
+                    {
+                        Expr::Var(
+                            QName { qual: Some(SCOPED_TYVAR.into()), name: q.name },
+                            loc,
+                        )
+                    } else {
+                        return Err(err);
+                    }
+                }
+            },
             Expr::Con(q, loc) => {
-                let cq = self.value_ref(&q, loc, true)?;
+                let cq = match self.value_ref(&q, loc, true) {
+                    Ok(cq) => cq,
+                    Err(val_err) => {
+                        if self.required_type_arguments
+                            && self.in_quote == 0
+                            && self.lookup_global_val(&q).is_err_and(|c| c.is_empty())
+                        {
+                            if let Ok(tq) = self.rename_type_name(&q, loc, false) {
+                                let qual = format!("{TYPE_CON_REF}{}", tq.qual.unwrap_or_default());
+                                return Ok(Expr::Con(QName { qual: Some(qual), name: tq.name }, loc));
+                            }
+                        }
+                        return Err(val_err);
+                    }
+                };
                 match self.patsyn_of(&cq) {
                     Some(def) if def.builder => Expr::Var(
                         QName {
@@ -3237,10 +3434,16 @@ impl<'a> Renamer<'a> {
             Expr::OpChain(items, loc) => self.op_chain(items, loc)?,
             Expr::Lam(pats, body, loc) => {
                 let depth = self.locals.len();
+                let ty_mark = self.scoped_tyvars.len();
                 self.push();
-                let pats = self.pat_group(pats, BindMode::Fresh)?;
-                let body = self.expr(*body)?;
+                let res = (|| -> RR<_> {
+                    let pats = self.pat_group(pats, BindMode::Fresh)?;
+                    let body = self.expr(*body)?;
+                    Ok((pats, body))
+                })();
                 self.locals.truncate(depth);
+                self.scoped_tyvars.truncate(ty_mark);
+                let (pats, body) = res?;
                 Expr::Lam(pats, Box::new(body), loc)
             }
             Expr::Let(decls, body, loc) => {
@@ -3274,14 +3477,19 @@ impl<'a> Renamer<'a> {
                 let mut out = Vec::with_capacity(alts.len());
                 for (conds, e) in alts {
                     let depth = self.locals.len();
+                    let ty_mark = self.scoped_tyvars.len();
                     let let_depth = self.unused.as_ref().map_or(0, |u| u.pending_let_depth());
-                    let conds = self.stmts_into_scope(conds)?;
-                    let e = self.expr(e)?;
+                    let res = (|| -> RR<_> {
+                        let conds = self.stmts_into_scope(conds)?;
+                        let e = self.expr(e)?;
+                        Ok((conds, e))
+                    })();
                     if let Some(u) = &mut self.unused {
                         u.pop_pending_lets(let_depth);
                     }
                     self.locals.truncate(depth);
-                    out.push((conds, e));
+                    self.scoped_tyvars.truncate(ty_mark);
+                    out.push(res?);
                 }
                 Expr::MultiIf(out, loc)
             }
@@ -3472,7 +3680,16 @@ impl<'a> Renamer<'a> {
                 }
                 Expr::RecUpd(Box::new(e), out, loc)
             }
-            Expr::Sig(e, t, loc) => Expr::Sig(Box::new(self.expr(*e)?), self.partial_signature(t, false)?, loc),
+            Expr::Sig(e, t, loc) => {
+                let t = self.partial_signature(t, false)?;
+                let ty_mark = self.scoped_tyvars.len();
+                if self.scoped_type_variables {
+                    collect_sig_scoped_tyvars(&t, &mut self.scoped_tyvars);
+                }
+                let res = self.expr(*e);
+                self.scoped_tyvars.truncate(ty_mark);
+                Expr::Sig(Box::new(res?), t, loc)
+            }
             Expr::Wild(loc) => Expr::Wild(loc),
             Expr::AsPat(_, _, loc) | Expr::LazyPat(_, loc) | Expr::BangPat(_, loc) | Expr::ViewPat(_, _, loc) => {
                 return Err(RnError {
@@ -3725,7 +3942,14 @@ impl<'a> Renamer<'a> {
             }
             Pat::Lazy(p, loc) => Pat::Lazy(Box::new(self.pat(*p, mode)?), loc),
             Pat::Bang(p, loc) => Pat::Bang(Box::new(self.pat(*p, mode)?), loc),
-            Pat::Sig(p, t, loc) => Pat::Sig(Box::new(self.pat(*p, mode)?), self.partial_signature(t, false)?, loc),
+            Pat::Sig(p, t, loc) => {
+                let p = self.pat(*p, mode)?;
+                let t = self.partial_signature(t, false)?;
+                if self.scoped_type_variables {
+                    t.extend_variable_scope(&mut self.scoped_tyvars);
+                }
+                Pat::Sig(Box::new(p), t, loc)
+            }
             Pat::View(e, p, loc) => Pat::View(Box::new(self.expr(*e)?), Box::new(self.pat(*p, mode)?), loc),
             Pat::Splice(e, loc) => {
                 if self.stage <= 0 {
@@ -3736,7 +3960,11 @@ impl<'a> Renamer<'a> {
                 self.stage += 1;
                 Pat::Splice(Box::new(e?), loc)
             }
-            Pat::TyArg(t, loc) => Pat::TyArg(self.ty(t)?, loc),
+            Pat::TyArg(t, loc) => {
+                let t = self.ty(t)?;
+                t.extend_variable_scope(&mut self.scoped_tyvars);
+                Pat::TyArg(t, loc)
+            }
             Pat::OpChain(items, loc) => {
                 let mut toks: Vec<Tk<Pat, QName>> = Vec::with_capacity(items.len());
                 for it in items {
@@ -3815,8 +4043,8 @@ impl<'a> Renamer<'a> {
             Type::MultFun(m, a, b) => Type::MultFun(Box::new(self.ty(*m)?), Box::new(self.ty(*a)?), Box::new(self.ty(*b)?)),
             Type::List(t, loc) => Type::List(Box::new(self.ty(*t)?), loc),
             Type::Tuple(ts, loc) => Type::Tuple(self.types(ts)?, loc),
-            Type::Forall { binders, body, parenthesized } => Type::Forall {
-                binders: self.tyvar_binds(binders)?, body: Box::new(self.ty(*body)?), parenthesized,
+            Type::Forall { binders, body, parenthesized, visible } => Type::Forall {
+                binders: self.tyvar_binds(binders)?, body: Box::new(self.ty(*body)?), parenthesized, visible,
             },
             Type::Qual(ctx, body) => Type::Qual(self.types(ctx)?, Box::new(self.ty(*body)?)),
             Type::Sig(t, k) => Type::Sig(Box::new(self.ty(*t)?), Box::new(self.ty(*k)?)),
@@ -4533,6 +4761,24 @@ pub(crate) const LOCAL_IN_QUOTE: &str = "%quote";
 
 /// A named expression hole survives renaming so the type checker can report its expected type.
 pub(crate) const EXPR_HOLE: &str = "%hole";
+/// Pseudo-module for a scoped type variable referenced in term position (`RequiredTypeArguments`).
+pub(crate) const SCOPED_TYVAR: &str = "%TyVar";
+/// Pseudo-module prefix for a type constructor referenced in term position (`RequiredTypeArguments`).
+pub(crate) const TYPE_CON_REF: &str = "%TyCon:";
+
+/// Collects the type variables brought into scope by an outer invisible `forall` signature.
+fn collect_sig_scoped_tyvars(ty: &Type, out: &mut Vec<String>) {
+    if let Type::Forall { binders, parenthesized: false, visible: false, .. } = ty {
+        for b in binders {
+            if !b.name.starts_with('_') {
+                out.push(b.name.clone());
+            }
+            if let Some(k) = &b.kind {
+                k.extend_variable_scope(out);
+            }
+        }
+    }
+}
 
 /// Builds a top-level entity.
 fn entity(kind: EntKind, module: &str, name: &str, subs: Vec<Entity>, fields: Vec<String>) -> Entity {
@@ -4723,7 +4969,7 @@ fn merge_contexts(t: &Type) -> Type {
     if binds.is_empty() {
         body
     } else {
-        Type::Forall { binders: binds, body: Box::new(body), parenthesized: false }
+        Type::Forall { binders: binds, body: Box::new(body), parenthesized: false, visible: false }
     }
 }
 
@@ -5273,6 +5519,10 @@ fn scope_renamer<'a>(
         quote_locals: HashMap::default(),
         own_patsyns: HashMap::default(),
         unused: None,
+        scoped_type_variables: extensions.is_on("ScopedTypeVariables"),
+        required_type_arguments: extensions.is_on("RequiredTypeArguments"),
+        scoped_tyvars: Vec::new(),
+        top_sig_tyvars: HashMap::default(),
     };
     let explicit_prelude = m.imports.iter().any(|i| i.module == PRELUDE);
     let mut imports = m.imports.clone();
