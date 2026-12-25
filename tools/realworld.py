@@ -767,10 +767,8 @@ def locate_datadir(store, pkg_dir, sentinel_file):
     return None
 
 
-def build(name, spec, compiler, work, opt, hsc, timeout, church=None):
-    """Builds the program with `compiler` ("ghc" or "hsc"); answers build metadata dict."""
-    src = os.path.join(work, name, compiler)
-    store = os.path.join(work, "store-" + compiler)
+def prepare_pkg_dir(spec, src, is_hsc):
+    """Ensure package sources and cabal.project exist under `src/<package>` and return `pkg_dir`."""
     pkg_dir = os.path.join(src, spec["package"])
     if spec.get("files"):
         os.makedirs(pkg_dir, exist_ok=True)
@@ -782,38 +780,120 @@ def build(name, spec, compiler, work, opt, hsc, timeout, church=None):
         subprocess.run(["cabal", "get", spec["package"], "-d", src], check=True)
 
     project_lines = ["packages: ."]
-    if compiler == "hsc":
+    if is_hsc:
         project_lines.append("allow-newer: base, ghc-prim")
     if spec.get("constraints"):
         project_lines.append("constraints: " + ",\n             ".join(spec["constraints"]))
     # Enable GHC per-pass timings on the local target package only (never invalidating store deps).
-    if compiler == "ghc" and spec.get("pkg_name"):
+    if not is_hsc and spec.get("pkg_name"):
         project_lines.append(f"package {spec['pkg_name']}\n  ghc-options: -ddump-timings")
     write_if_changed(os.path.join(pkg_dir, "cabal.project"), "\n".join(project_lines) + "\n")
+    return pkg_dir
 
-    # Drop the target executable build dir for BOTH compilers so cached runs compare rebuilding
-    # the target executable (reusing cached store dependencies) rather than a 0s no-op for GHC.
-    for d in glob.glob(os.path.join(pkg_dir, "dist-newstyle", "build", "*", "*", spec["package"], "x", spec["exe"])):
+
+def warm_dependencies(name, spec, store, work, opt, hsc, timeout, libdir=None, church=None, tag="hsc"):
+    """Populate `store` with external dependencies before timing Before/After builds.
+
+    Uses an isolated `XDG_CACHE_HOME` (`xdg-cache-deps`) so warming store dependencies
+    never pre-warms either Before's or After's native/module cache.
+    """
+    src = os.path.join(work, name, "hsc" if tag == "hsc" else tag)
+    pkg_dir = prepare_pkg_dir(spec, src, is_hsc=True)
+    ensure_cabal_index()
+
+    env = dict(os.environ)
+    for k in ("HSC_TIME", "HSC_TIME_TC", "HSC_PROGRESS", "HSC_DEBUG_CACHE", "HSC_NO_CACHE"):
+        env.pop(k, None)
+    env["HSC_NATIVE"] = "1"
+    if libdir:
+        env["HSC_LIBDIR"] = libdir
+    deps_cache = os.path.join(work, f"xdg-cache-deps-{tag}")
+    os.makedirs(deps_cache, exist_ok=True)
+    env["XDG_CACHE_HOME"] = deps_cache
+
+    if church:
+        # `church` ignores `--only-dependencies`; only run a warm-up build if the store is absent/empty.
+        if os.path.isdir(store) and any(os.scandir(store)):
+            return
+        cmd = [
+            church,
+            f"--store-dir={store}",
+            "--reuse-cabal-packages=true",
+            "--hsc-backend=native",
+            "build",
+            spec["target"],
+            "-j2",
+            "-w",
+            hsc,
+            f"--ghc-options=-O{opt}",
+            f"--enable-optimization={min(opt, 2)}",
+        ]
+    else:
+        shims = os.path.join(work, f"shims-deps-{tag}")
+        subprocess.run([hsc, "--install-ghc-shims", shims], check=True)
+        with_compiler = os.path.join(shims, "ghc")
+        cmd = [
+            "cabal", f"--store-dir={store}", "build", "--only-dependencies", spec["target"],
+            "-j2", "-w", with_compiler,
+            f"--ghc-options=-O{opt}", f"--enable-optimization={min(opt, 2)}",
+        ]
+
+    log(f"warm deps for {name} ({tag}): {' '.join(cmd)}")
+    logf = os.path.join(work, f"{name}-deps-{tag}-build.log")
+    with open(logf, "w") as lf:
+        r = subprocess.run(cmd, cwd=pkg_dir, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout)
+    if r.returncode != 0:
+        subprocess.run(["tail", "-40", logf])
+        sys.exit(f"{name}: dependency warm-up ({tag}) failed (log {logf})")
+
+
+def build(
+    name,
+    spec,
+    compiler,
+    work,
+    opt,
+    hsc,
+    timeout,
+    church=None,
+    store_dir=None,
+    libdir=None,
+    xdg_cache_home=None,
+):
+    """Builds the program with `compiler` ("ghc", "hsc", or "before"); answers build metadata dict."""
+    is_hsc = compiler in ("hsc", "before")
+    src = os.path.join(work, name, compiler)
+    store = store_dir or os.path.join(work, "store-" + ("hsc" if is_hsc else "ghc"))
+    pkg_dir = prepare_pkg_dir(spec, src, is_hsc=is_hsc)
+
+    # Drop the local target package build dir (both local libraries and executables) so cached
+    # runs measure compiling all local modules + final link while reusing cached store dependencies.
+    for d in glob.glob(os.path.join(pkg_dir, "dist-newstyle", "build", "*", "*", spec["package"])):
         shutil.rmtree(d)
 
     env = dict(os.environ)
-    for k in ("HSC_TIME", "HSC_TIME_TC", "HSC_PROGRESS", "HSC_DEBUG_CACHE"):
+    for k in ("HSC_TIME", "HSC_TIME_TC", "HSC_PROGRESS", "HSC_DEBUG_CACHE", "HSC_NO_CACHE"):
         env.pop(k, None)
-    use_church = compiler == "hsc" and bool(church)
-    if compiler == "hsc":
+    use_church = is_hsc and bool(church)
+    if is_hsc:
         if use_church:
             with_compiler = hsc
         else:
-            shims = os.path.join(work, "shims")
+            shims = os.path.join(work, "shims" if compiler == "hsc" else f"shims-{compiler}")
             subprocess.run([hsc, "--install-ghc-shims", shims], check=True)
             with_compiler = os.path.join(shims, "ghc")
         env["HSC_NATIVE"] = "1"
+        if libdir:
+            env["HSC_LIBDIR"] = libdir
+        if xdg_cache_home:
+            os.makedirs(xdg_cache_home, exist_ok=True)
+            env["XDG_CACHE_HOME"] = xdg_cache_home
     else:
         with_compiler = shutil.which("ghc") or "ghc"
 
     ensure_cabal_index()
     build_env = dict(env)
-    if compiler == "hsc":
+    if is_hsc:
         build_env["HSC_TIME"] = "1"
 
     if use_church:
@@ -870,7 +950,7 @@ def build(name, spec, compiler, work, opt, hsc, timeout, church=None):
     ).stdout.strip().splitlines()[-1]
 
     log_text = Path(logf).read_text(errors="replace")
-    if compiler == "hsc":
+    if is_hsc:
         parsed = timing_parse.parse_hsc_time(log_text)
         # Prefer final whole-program link/optimise invocation for per-phase buckets and
         # native-cache stats when present, while also keeping summed totals across all invocations.
@@ -1159,8 +1239,20 @@ def _render_xychart(title, labels, values):
 
 
 def _geomean(values):
-    pos = [v for v in values if v is not None and v > 0]
+    pos = [v for v in values if v is not None and math.isfinite(v) and v > 0]
     return statistics.geometric_mean(pos) if pos else None
+
+
+def format_before_after_ratio(ratio, bold_ratio=True):
+    """Format an After/Before time ratio (lower is faster) with explicit percent delta."""
+    if ratio is None or not math.isfinite(ratio) or ratio <= 0:
+        return "-"
+    r_str = f"**{ratio:.3f}x**" if bold_ratio else f"{ratio:.3f}x"
+    pct = (ratio - 1.0) * 100.0
+    if abs(pct) < 0.05:
+        return f"{r_str} (0.0%)"
+    sign = "+" if pct > 0 else ""
+    return f"{r_str} ({sign}{pct:.1f}%)"
 
 
 def render_report(results):
@@ -1169,6 +1261,7 @@ def render_report(results):
     hsc_builder = results.get("hsc_builder") or "cabal"
     programs = results.get("programs") or {}
     prog_names = list(programs.keys())
+    has_before = bool(results.get("has_before"))
     is_ghc_compiler_only = prog_names == ["ghc-compiler"]
     multi_program = len(prog_names) > 1
 
@@ -1180,8 +1273,11 @@ def render_report(results):
             h_min = float(cdata.get("hsc_min_ms", 0.0))
             g_med = float(cdata.get("ghc_median_ms", 0.0))
             h_med = float(cdata.get("hsc_median_ms", 0.0))
+            b_med = float(cdata.get("before_median_ms", 0.0)) if has_before else 0.0
+            b_min = float(cdata.get("before_min_ms", 0.0)) if has_before else 0.0
             r_min = (h_min / g_min) if g_min > 0 else None
             r_med = (h_med / g_med) if g_med > 0 else None
+            r_before = (h_med / b_med) if (has_before and b_med > 0) else None
             ok, parity_cell = case_status(name, cdata)
             short_case, workload = describe_case(name, case)
             runtime_rows.append({
@@ -1191,10 +1287,13 @@ def render_report(results):
                 "workload": workload,
                 "g_min": g_min,
                 "h_min": h_min,
+                "b_min": b_min,
                 "r_min": r_min,
                 "g_med": g_med,
                 "h_med": h_med,
+                "b_med": b_med,
                 "r_med": r_med,
+                "r_before": r_before,
                 "ok": ok,
                 "parity_cell": parity_cell,
             })
@@ -1203,11 +1302,46 @@ def render_report(results):
     ok_cases = sum(1 for r in runtime_rows if r["ok"])
     geo_min = _geomean([r["r_min"] for r in runtime_rows])
     geo_med = _geomean([r["r_med"] for r in runtime_rows])
+    geo_rt_before = _geomean([r["r_before"] for r in runtime_rows]) if has_before else None
+
+    compile_before_ratios = []
+    if has_before:
+        for prog in programs.values():
+            b_map = prog.get("build_seconds") or {}
+            b_s = float(b_map.get("before", 0.0))
+            h_s = float(b_map.get("hsc", 0.0))
+            if b_s > 0 and h_s > 0:
+                compile_before_ratios.append(h_s / b_s)
+    geo_ct_before = _geomean(compile_before_ratios) if has_before else None
 
     lines = []
 
     # ── Top-level At-a-Glance Summary ─────────────────────────────────────────
-    if is_ghc_compiler_only:
+    if has_before:
+        prog_list = ", ".join(f"`{p}`" for p in prog_names) if prog_names else "(none)"
+        total_ghc_s = sum(float((p.get("build_seconds") or {}).get("ghc", 0.0)) for p in programs.values())
+        total_before_s = sum(float((p.get("build_seconds") or {}).get("before", 0.0)) for p in programs.values())
+        total_hsc_s = sum(float((p.get("build_seconds") or {}).get("hsc", 0.0)) for p in programs.values())
+        total_build_ratio = (total_hsc_s / total_ghc_s) if total_ghc_s > 0 else None
+        parity_badge = (
+            f"✅ {ok_cases}/{total_cases} exact match"
+            if ok_cases == total_cases and total_cases > 0
+            else f"❌ {ok_cases}/{total_cases} exact"
+        )
+        prog_word = "program" if len(prog_names) == 1 else "programs"
+        case_word = "case" if total_cases == 1 else "cases"
+
+        lines += [
+            f"## Real-World Programs Benchmark (Before vs After vs GHC, -O{opt})",
+            "",
+            f"> **At a Glance** — Programs: {prog_list} · `hsc` built via `{hsc_builder}` · Ratios `< 1.00x` favour After",
+            "",
+            "| Metric | After / Before | After / GHC | Details |",
+            "|---|---|---|---|",
+            f"| **1. Runtime Speed** (geomean median) | {format_before_after_ratio(geo_rt_before)} | {format_ratio_vs_ghc(geo_med)} | {total_cases} {case_word} across {len(prog_names)} {prog_word} · Parity: {parity_badge} |",
+            f"| **2. Compile Time** (target rebuild) | {format_before_after_ratio(geo_ct_before)} | {format_ratio_vs_ghc(total_build_ratio)} | Before: **{format_duration(total_before_s)}** · After: **{format_duration(total_hsc_s)}** · GHC: **{format_duration(total_ghc_s)}** |",
+        ]
+    elif is_ghc_compiler_only:
         gc_prog = programs["ghc-compiler"]
         b = gc_prog.get("build_seconds") or {"ghc": 0.0, "hsc": 0.0}
         bt_h = (gc_prog.get("build_timing") or {}).get("hsc") or {}
@@ -1287,7 +1421,37 @@ def render_report(results):
 
     # ── Section 1: Runtime Speed ──────────────────────────────────────────────
     lines.append("")
-    if is_ghc_compiler_only:
+    if has_before:
+        lines += [
+            f"### 1. Runtime Speed (Before vs After vs GHC, -O{opt})",
+            "",
+            "Lower is faster (`< 1.00x` favours After). Timed runs alternate order across GHC, Before, and After.",
+            "",
+            "| Program | Workload | Before med (ms) | After med (ms) | GHC med (ms) | After / Before | After / GHC | Output Parity |",
+            "|---|---|---:|---:|---:|---|---|---|",
+        ]
+        for r in runtime_rows:
+            lines.append(
+                f"| {r['program']} | {r['workload']} | {r['b_med']:.1f} | {r['h_med']:.1f} | {r['g_med']:.1f} | "
+                f"{format_before_after_ratio(r['r_before'])} | {format_ratio_vs_ghc(r['r_med'])} | {r['parity_cell']} |"
+            )
+        if runtime_rows:
+            parity_tot = f"✅ {ok_cases}/{total_cases} exact" if ok_cases == total_cases else f"❌ {ok_cases}/{total_cases} exact"
+            lines.append(
+                f"| **geomean** | | | | | {format_before_after_ratio(geo_rt_before)} | "
+                f"{format_ratio_vs_ghc(geo_med)} | {parity_tot} |"
+            )
+        chart_labels = [
+            short_chart_label(r["program"], r["case"], multi_program)
+            for r in runtime_rows if r["r_before"] is not None
+        ]
+        chart_values = [r["r_before"] for r in runtime_rows if r["r_before"] is not None]
+        lines += _render_xychart(
+            f"Runtime regression check (-O{opt}): After / Before median ratio (line = 1.0x parity)",
+            chart_labels,
+            chart_values,
+        )
+    elif is_ghc_compiler_only:
         lines += [
             f"### 1. Runtime Speed: `hsc`-compiled GHC vs GHC-compiled GHC (-O{opt})",
             "",
@@ -1357,68 +1521,130 @@ def render_report(results):
         )
 
     # ── Section 2: Compile / Build Times & Phase Breakdown ───────────────────
-    compile_heading = (
-        f"### 2. Compiling GHC (`ghc-lib`, 821 modules) — Build Time (`hsc` vs GHC, -O{opt})"
-        if is_ghc_compiler_only
-        else f"### 2. Compile Times (`hsc` vs GHC, -O{opt})"
-    )
-    lines += [
-        "",
-        compile_heading,
-        "",
-        "Dependencies come from the store when cached; the target executable is always rebuilt for both compilers. "
-        "The 4 `hsc` phase columns break down the final executable whole-program link/optimise invocation (`hsc link`).",
-        "",
-        "| Program | GHC build (s) | hsc build (s) | hsc / GHC | hsc link (s) | Front-end (s) | Optimise (s) | Codegen (s) | Link/Other (s) | native-cache |",
-        "|---|---:|---:|---|---:|---:|---:|---:|---:|---|",
-    ]
-    sum_ghc_s = 0.0
-    sum_hsc_s = 0.0
-    sum_link_s = 0.0
-    sum_buckets = {k: 0.0 for k in timing_parse.BUCKETS}
-    for name, prog in programs.items():
-        b = prog.get("build_seconds") or {"ghc": 0.0, "hsc": 0.0}
-        bt_h = (prog.get("build_timing") or {}).get("hsc") or {}
-        hb = bt_h.get("buckets_ms") or {k: 0.0 for k in timing_parse.BUCKETS}
-        ghc_s = float(b.get("ghc", 0.0))
-        hsc_s = float(b.get("hsc", 0.0))
-        link_s = float(bt_h.get("final_total_ms", 0.0)) / 1000.0
-        sum_ghc_s += ghc_s
-        sum_hsc_s += hsc_s
-        sum_link_s += link_s
-        for k in timing_parse.BUCKETS:
-            sum_buckets[k] += float(hb.get(k, 0.0)) / 1000.0
-        nc = bt_h.get("final_native_cache")
-        nc_str = f"{nc['hits']}/{nc['units']} hits" if nc else "-"
-        ratio = (hsc_s / ghc_s) if ghc_s > 0 else None
-        lines.append(
-            f"| {name} | {ghc_s:.1f} | {hsc_s:.1f} | {format_ratio_vs_ghc(ratio)} | {link_s:.1f} | "
-            f"{hb.get('front_end', 0.0) / 1000:.1f} | {hb.get('optimise', 0.0) / 1000:.1f} | "
-            f"{hb.get('codegen', 0.0) / 1000:.1f} | {hb.get('link_other', 0.0) / 1000:.1f} | {nc_str} |"
+    if has_before:
+        lines += [
+            "",
+            f"### 2. Compile Times (Before vs After vs GHC, -O{opt})",
+            "",
+            "Store dependencies are pre-warmed before timing; local package modules and the final whole-program "
+            "optimise/codegen/link are rebuilt from scratch with isolated `XDG_CACHE_HOME` per compiler.",
+            "",
+            "| Program | Before (s) | After (s) | GHC (s) | After / Before | After / GHC | hsc link (s) | Front-end (s) | Optimise (s) | Codegen (s) | Link/Other (s) |",
+            "|---|---:|---:|---:|---|---|---:|---:|---:|---:|---:|",
+        ]
+        sum_before_s = 0.0
+        sum_hsc_s = 0.0
+        sum_ghc_s = 0.0
+        sum_link_s = 0.0
+        sum_buckets = {k: 0.0 for k in timing_parse.BUCKETS}
+        for name, prog in programs.items():
+            b = prog.get("build_seconds") or {"ghc": 0.0, "before": 0.0, "hsc": 0.0}
+            bt_h = (prog.get("build_timing") or {}).get("hsc") or {}
+            bt_b = (prog.get("build_timing") or {}).get("before") or {}
+            hb = bt_h.get("buckets_ms") or {k: 0.0 for k in timing_parse.BUCKETS}
+            before_s = float(b.get("before", 0.0))
+            hsc_s = float(b.get("hsc", 0.0))
+            ghc_s = float(b.get("ghc", 0.0))
+            link_s = float(bt_h.get("final_total_ms", 0.0)) / 1000.0
+            before_link_s = float(bt_b.get("final_total_ms", 0.0)) / 1000.0
+            sum_before_s += before_s
+            sum_hsc_s += hsc_s
+            sum_ghc_s += ghc_s
+            sum_link_s += link_s
+            for k in timing_parse.BUCKETS:
+                sum_buckets[k] += float(hb.get(k, 0.0)) / 1000.0
+            rb = (hsc_s / before_s) if before_s > 0 else None
+            rg = (hsc_s / ghc_s) if ghc_s > 0 else None
+            link_cell = f"{before_link_s:.1f} → {link_s:.1f}" if before_link_s > 0 else f"{link_s:.1f}"
+            lines.append(
+                f"| {name} | {before_s:.1f} | {hsc_s:.1f} | {ghc_s:.1f} | "
+                f"{format_before_after_ratio(rb)} | {format_ratio_vs_ghc(rg)} | {link_cell} | "
+                f"{hb.get('front_end', 0.0) / 1000:.1f} | {hb.get('optimise', 0.0) / 1000:.1f} | "
+                f"{hb.get('codegen', 0.0) / 1000:.1f} | {hb.get('link_other', 0.0) / 1000:.1f} |"
+            )
+        if multi_program:
+            tot_rg = (sum_hsc_s / sum_ghc_s) if sum_ghc_s > 0 else None
+            lines.append(
+                f"| **total / geomean** | **{sum_before_s:.1f}** | **{sum_hsc_s:.1f}** | **{sum_ghc_s:.1f}** | "
+                f"{format_before_after_ratio(geo_ct_before)} | {format_ratio_vs_ghc(tot_rg)} | "
+                f"**{sum_link_s:.1f}** | **{sum_buckets['front_end']:.1f}** | **{sum_buckets['optimise']:.1f}** | "
+                f"**{sum_buckets['codegen']:.1f}** | **{sum_buckets['link_other']:.1f}** |"
+            )
+    else:
+        compile_heading = (
+            f"### 2. Compiling GHC (`ghc-lib`, 821 modules) — Build Time (`hsc` vs GHC, -O{opt})"
+            if is_ghc_compiler_only
+            else f"### 2. Compile Times (`hsc` vs GHC, -O{opt})"
         )
-    if multi_program:
-        tot_ratio = (sum_hsc_s / sum_ghc_s) if sum_ghc_s > 0 else None
-        lines.append(
-            f"| **total** | **{sum_ghc_s:.1f}** | **{sum_hsc_s:.1f}** | {format_ratio_vs_ghc(tot_ratio)} | "
-            f"**{sum_link_s:.1f}** | **{sum_buckets['front_end']:.1f}** | **{sum_buckets['optimise']:.1f}** | "
-            f"**{sum_buckets['codegen']:.1f}** | **{sum_buckets['link_other']:.1f}** | |"
-        )
+        lines += [
+            "",
+            compile_heading,
+            "",
+            "Dependencies come from the store when cached; the target executable is always rebuilt for both compilers. "
+            "The 4 `hsc` phase columns break down the final executable whole-program link/optimise invocation (`hsc link`).",
+            "",
+            "| Program | GHC build (s) | hsc build (s) | hsc / GHC | hsc link (s) | Front-end (s) | Optimise (s) | Codegen (s) | Link/Other (s) | native-cache |",
+            "|---|---:|---:|---|---:|---:|---:|---:|---:|---|",
+        ]
+        sum_ghc_s = 0.0
+        sum_hsc_s = 0.0
+        sum_link_s = 0.0
+        sum_buckets = {k: 0.0 for k in timing_parse.BUCKETS}
+        for name, prog in programs.items():
+            b = prog.get("build_seconds") or {"ghc": 0.0, "hsc": 0.0}
+            bt_h = (prog.get("build_timing") or {}).get("hsc") or {}
+            hb = bt_h.get("buckets_ms") or {k: 0.0 for k in timing_parse.BUCKETS}
+            ghc_s = float(b.get("ghc", 0.0))
+            hsc_s = float(b.get("hsc", 0.0))
+            link_s = float(bt_h.get("final_total_ms", 0.0)) / 1000.0
+            sum_ghc_s += ghc_s
+            sum_hsc_s += hsc_s
+            sum_link_s += link_s
+            for k in timing_parse.BUCKETS:
+                sum_buckets[k] += float(hb.get(k, 0.0)) / 1000.0
+            nc = bt_h.get("final_native_cache")
+            nc_str = f"{nc['hits']}/{nc['units']} hits" if nc else "-"
+            ratio = (hsc_s / ghc_s) if ghc_s > 0 else None
+            lines.append(
+                f"| {name} | {ghc_s:.1f} | {hsc_s:.1f} | {format_ratio_vs_ghc(ratio)} | {link_s:.1f} | "
+                f"{hb.get('front_end', 0.0) / 1000:.1f} | {hb.get('optimise', 0.0) / 1000:.1f} | "
+                f"{hb.get('codegen', 0.0) / 1000:.1f} | {hb.get('link_other', 0.0) / 1000:.1f} | {nc_str} |"
+            )
+        if multi_program:
+            tot_ratio = (sum_hsc_s / sum_ghc_s) if sum_ghc_s > 0 else None
+            lines.append(
+                f"| **total** | **{sum_ghc_s:.1f}** | **{sum_hsc_s:.1f}** | {format_ratio_vs_ghc(tot_ratio)} | "
+                f"**{sum_link_s:.1f}** | **{sum_buckets['front_end']:.1f}** | **{sum_buckets['optimise']:.1f}** | "
+                f"**{sum_buckets['codegen']:.1f}** | **{sum_buckets['link_other']:.1f}** | |"
+            )
 
     # ── Detailed Collapsible Phase Tables ────────────────────────────────────
     for name, prog in programs.items():
         bt_h = (prog.get("build_timing") or {}).get("hsc") or {}
+        bt_b = (prog.get("build_timing") or {}).get("before") or {}
         bt_g = (prog.get("build_timing") or {}).get("ghc") or {}
         final_phases = bt_h.get("final_phases_ms") or {}
-        if final_phases or bt_g.get("phases_ms"):
+        before_phases = bt_b.get("final_phases_ms") or {}
+        if final_phases or before_phases or bt_g.get("phases_ms"):
             lines += [
                 "",
                 f"<details><summary>Detailed compile phases: {name}</summary>",
                 "",
             ]
             if final_phases:
-                lines.append("**hsc final executable link/optimise phases (`HSC_TIME=1`)**")
+                heading = (
+                    "**After (`hsc`) final executable link/optimise phases (`HSC_TIME=1`)**"
+                    if has_before
+                    else "**hsc final executable link/optimise phases (`HSC_TIME=1`)**"
+                )
+                lines.append(heading)
                 lines.append("")
                 lines += timing_parse.format_hsc_phase_table(final_phases, bt_h.get("final_native_cache"))
+                lines.append("")
+            if has_before and before_phases:
+                lines.append("**Before (`hsc`) final executable link/optimise phases (`HSC_TIME=1`)**")
+                lines.append("")
+                lines += timing_parse.format_hsc_phase_table(before_phases, bt_b.get("final_native_cache"))
                 lines.append("")
             if bt_g.get("phases_ms"):
                 ghc_heading, ghc_note = _ghc_timings_note(name, bt_g)
@@ -1453,6 +1679,127 @@ def parse_max_link_seconds(specs):
             raise ValueError(f"seconds must be positive in --max-link-seconds {spec!r}")
         limits[prog] = sec
     return limits
+
+
+def check_runtime_regressions(
+    results,
+    max_runtime_regression=None,
+    max_runtime_case_regression=None,
+    min_runtime_delta_ms=0.0,
+):
+    """Evaluate After/Before runtime ratios across all real-world cases against thresholds."""
+    enabled = (
+        bool(results.get("has_before"))
+        and (max_runtime_regression is not None or max_runtime_case_regression is not None)
+    )
+    failures = []
+    if not enabled:
+        return {
+            "checked": False,
+            "geomean_ratio": None,
+            "max_runtime_regression": max_runtime_regression,
+            "max_runtime_case_regression": max_runtime_case_regression,
+            "min_runtime_delta_ms": min_runtime_delta_ms,
+            "failures": failures,
+        }
+
+    ratios = []
+    for name, prog in (results.get("programs") or {}).items():
+        for case, cdata in (prog.get("cases") or {}).items():
+            b_ms = cdata.get("before_median_ms")
+            a_ms = cdata.get("hsc_median_ms")
+            if b_ms is None or a_ms is None:
+                continue
+            b_ms, a_ms = float(b_ms), float(a_ms)
+            if not (math.isfinite(b_ms) and math.isfinite(a_ms)) or b_ms <= 0 or a_ms <= 0:
+                continue
+            ratio = a_ms / b_ms
+            ratios.append(ratio)
+            if (
+                max_runtime_case_regression is not None
+                and ratio > max_runtime_case_regression
+                and (a_ms - b_ms) >= min_runtime_delta_ms
+            ):
+                short_case, _ = describe_case(name, case)
+                failures.append(
+                    f"{name} / {short_case}: After/Before {ratio:.3f}x "
+                    f"({a_ms:.1f}ms vs {b_ms:.1f}ms) > limit {max_runtime_case_regression:.3f}x"
+                )
+
+    geo = _geomean(ratios)
+    if geo is not None and max_runtime_regression is not None and geo > max_runtime_regression:
+        failures.append(
+            f"real-world runtime geomean After/Before {geo:.3f}x > limit {max_runtime_regression:.3f}x"
+        )
+
+    return {
+        "checked": bool(ratios),
+        "geomean_ratio": geo,
+        "max_runtime_regression": max_runtime_regression,
+        "max_runtime_case_regression": max_runtime_case_regression,
+        "min_runtime_delta_ms": min_runtime_delta_ms,
+        "failures": failures,
+    }
+
+
+def check_compile_regressions(
+    results,
+    max_compile_regression=None,
+    max_compile_prog_regression=None,
+    min_compile_delta_s=0.0,
+):
+    """Evaluate After/Before target-package compile-time ratios across all real-world programs."""
+    enabled = (
+        bool(results.get("has_before"))
+        and (max_compile_regression is not None or max_compile_prog_regression is not None)
+    )
+    failures = []
+    if not enabled:
+        return {
+            "checked": False,
+            "geomean_ratio": None,
+            "max_compile_regression": max_compile_regression,
+            "max_compile_prog_regression": max_compile_prog_regression,
+            "min_compile_delta_s": min_compile_delta_s,
+            "failures": failures,
+        }
+
+    ratios = []
+    for name, prog in (results.get("programs") or {}).items():
+        b_map = prog.get("build_seconds") or {}
+        b_s = b_map.get("before")
+        a_s = b_map.get("hsc")
+        if b_s is None or a_s is None:
+            continue
+        b_s, a_s = float(b_s), float(a_s)
+        if not (math.isfinite(b_s) and math.isfinite(a_s)) or b_s <= 0 or a_s <= 0:
+            continue
+        ratio = a_s / b_s
+        ratios.append(ratio)
+        if (
+            max_compile_prog_regression is not None
+            and ratio > max_compile_prog_regression
+            and (a_s - b_s) >= min_compile_delta_s
+        ):
+            failures.append(
+                f"{name} compile: After/Before {ratio:.3f}x "
+                f"({a_s:.1f}s vs {b_s:.1f}s) > limit {max_compile_prog_regression:.3f}x"
+            )
+
+    geo = _geomean(ratios)
+    if geo is not None and max_compile_regression is not None and geo > max_compile_regression:
+        failures.append(
+            f"real-world compile geomean After/Before {geo:.3f}x > limit {max_compile_regression:.3f}x"
+        )
+
+    return {
+        "checked": bool(ratios),
+        "geomean_ratio": geo,
+        "max_compile_regression": max_compile_regression,
+        "max_compile_prog_regression": max_compile_prog_regression,
+        "min_compile_delta_s": min_compile_delta_s,
+        "failures": failures,
+    }
 
 
 def check_link_time_regressions(results, max_link_seconds):
@@ -1514,12 +1861,85 @@ def format_link_time_guardrails(link_check):
     return "\n".join(lines) + "\n"
 
 
+def format_regression_guardrails(runtime_check, compile_check, link_check):
+    """Format Before/After runtime & compile-time regression checks plus link-time ceilings."""
+    sections = []
+
+    if runtime_check and runtime_check.get("checked"):
+        limits = []
+        if runtime_check.get("max_runtime_regression") is not None:
+            limits.append(f"suite geomean <= {runtime_check['max_runtime_regression']:.2f}x")
+        if runtime_check.get("max_runtime_case_regression") is not None:
+            desc = f"single case <= {runtime_check['max_runtime_case_regression']:.2f}x"
+            min_d = runtime_check.get("min_runtime_delta_ms", 0.0)
+            if min_d and min_d > 0:
+                desc += f" (for >= +{min_d:.0f}ms)"
+            limits.append(desc)
+        lines = ["", "### Runtime Regression Check (Before vs After)", "", f"Limits: {', '.join(limits)}.", ""]
+        failures = runtime_check.get("failures", [])
+        geo = runtime_check.get("geomean_ratio")
+        geo_str = f" (geomean {geo:.3f}x)" if geo is not None else ""
+        if not failures:
+            lines.append(f"✅ **PASS**{geo_str} — no real-world runtime regressions exceeded limits.")
+        else:
+            lines.append(f"❌ **FAIL**{geo_str} — {len(failures)} real-world runtime regression(s) exceeded limits:")
+            lines.append("")
+            for msg in failures:
+                lines.append(f"- {msg}")
+        lines.append("")
+        sections.append("\n".join(lines))
+
+    if compile_check and compile_check.get("checked"):
+        limits = []
+        if compile_check.get("max_compile_regression") is not None:
+            limits.append(f"suite geomean <= {compile_check['max_compile_regression']:.2f}x")
+        if compile_check.get("max_compile_prog_regression") is not None:
+            desc = f"single program <= {compile_check['max_compile_prog_regression']:.2f}x"
+            min_d = compile_check.get("min_compile_delta_s", 0.0)
+            if min_d and min_d > 0:
+                desc += f" (for >= +{min_d:.1f}s)"
+            limits.append(desc)
+        lines = ["", "### Compile-Time Regression Check (Before vs After)", "", f"Limits: {', '.join(limits)}.", ""]
+        failures = compile_check.get("failures", [])
+        geo = compile_check.get("geomean_ratio")
+        geo_str = f" (geomean {geo:.3f}x)" if geo is not None else ""
+        if not failures:
+            lines.append(f"✅ **PASS**{geo_str} — no real-world compile-time regressions exceeded limits.")
+        else:
+            lines.append(f"❌ **FAIL**{geo_str} — {len(failures)} real-world compile-time regression(s) exceeded limits:")
+            lines.append("")
+            for msg in failures:
+                lines.append(f"- {msg}")
+        lines.append("")
+        sections.append("\n".join(lines))
+
+    link_md = format_link_time_guardrails(link_check)
+    if link_md:
+        sections.append(link_md.rstrip("\n"))
+
+    return ("\n".join(sections) + "\n") if sections else ""
+
+
+def _validate_ratio_arg(ap, name, value):
+    if value is not None and (not math.isfinite(value) or value <= 1.0):
+        ap.error(f"{name} must be a finite number > 1.0")
+
+
+def _validate_nonneg_arg(ap, name, value):
+    if not math.isfinite(value) or value < 0.0:
+        ap.error(f"{name} must be a finite nonnegative number")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--hsc", required=True)
+    ap.add_argument("--hsc", required=True, help="candidate (After) hsc binary")
+    ap.add_argument("--before", help="optional baseline (Before) hsc binary for PR regression comparison")
+    ap.add_argument("--before-libdir", help="optional HSC_LIBDIR for --before (defaults to current HSC_LIBDIR)")
+    ap.add_argument("--before-store", help="optional Cabal/church store dir for --before (defaults to shared store-hsc)")
     ap.add_argument("--church", help="optional path to church binary to drive hsc builds instead of cabal")
+    ap.add_argument("--before-church", help="optional path to church binary for --before (defaults to --church)")
     ap.add_argument("--work", required=True)
-    ap.add_argument("--opt", type=int, default=1, help="optimisation level for both compilers")
+    ap.add_argument("--opt", type=int, default=1, help="optimisation level for all compilers")
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--program", action="append", choices=sorted(PROGRAMS), help="program to run; repeat for several")
     ap.add_argument("--repo-root", default=os.getcwd(), help="repository root for local_glob inputs (default: cwd)")
@@ -1527,22 +1947,62 @@ def main():
     ap.add_argument("--build-timeout", type=int, default=3 * 3600)
     ap.add_argument("--max-link-seconds", action="append", metavar="PROGRAM=SECONDS",
                     help="fail if PROGRAM's final hsc link time exceeds SECONDS; repeatable")
+    ap.add_argument("--max-runtime-regression", type=float, default=None,
+                    help="fail if real-world runtime geomean After/Before exceeds this ratio (e.g. 1.10)")
+    ap.add_argument("--max-runtime-case-regression", type=float, default=None,
+                    help="fail if any single real-world runtime case After/Before exceeds this ratio (e.g. 1.20)")
+    ap.add_argument("--min-runtime-delta-ms", type=float, default=0.0,
+                    help="minimum absolute runtime slowdown in ms for --max-runtime-case-regression (default: 0)")
+    ap.add_argument("--max-compile-regression", type=float, default=None,
+                    help="fail if real-world compile-time geomean After/Before exceeds this ratio (e.g. 1.15)")
+    ap.add_argument("--max-compile-prog-regression", type=float, default=None,
+                    help="fail if any single real-world program compile After/Before exceeds this ratio (e.g. 1.25)")
+    ap.add_argument("--min-compile-delta-s", type=float, default=0.0,
+                    help="minimum absolute compile slowdown in seconds for --max-compile-prog-regression (default: 0)")
     a = ap.parse_args()
     try:
         max_link_seconds = parse_max_link_seconds(a.max_link_seconds)
     except ValueError as exc:
         ap.error(str(exc))
+    _validate_ratio_arg(ap, "--max-runtime-regression", a.max_runtime_regression)
+    _validate_ratio_arg(ap, "--max-runtime-case-regression", a.max_runtime_case_regression)
+    _validate_nonneg_arg(ap, "--min-runtime-delta-ms", a.min_runtime_delta_ms)
+    _validate_ratio_arg(ap, "--max-compile-regression", a.max_compile_regression)
+    _validate_ratio_arg(ap, "--max-compile-prog-regression", a.max_compile_prog_regression)
+    _validate_nonneg_arg(ap, "--min-compile-delta-s", a.min_compile_delta_s)
+
     work = os.path.abspath(a.work)
     hsc = os.path.abspath(a.hsc)
+    before = os.path.abspath(a.before) if a.before else None
+    before_libdir = os.path.abspath(a.before_libdir) if a.before_libdir else None
+    before_store = os.path.abspath(a.before_store) if a.before_store else None
     church = os.path.abspath(a.church) if a.church else None
+    before_church = os.path.abspath(a.before_church) if a.before_church else church
     repo_root = os.path.abspath(a.repo_root)
     os.makedirs(work, exist_ok=True)
     ghc_bin = shutil.which("ghc") or "ghc"
     ghc_libdir = subprocess.check_output([ghc_bin, "--print-libdir"], text=True).strip()
 
-    results = {"opt": a.opt, "hsc_builder": "church" if church else "cabal", "programs": {}}
+    # Give Before and After fresh, completely isolated XDG_CACHE_HOME directories when comparing.
+    xdg_before = None
+    xdg_hsc = None
+    if before:
+        xdg_before = os.path.join(work, "xdg-cache-before")
+        xdg_hsc = os.path.join(work, "xdg-cache-hsc")
+        for cache_dir in (xdg_before, xdg_hsc):
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            os.makedirs(cache_dir, exist_ok=True)
+
+    results = {
+        "opt": a.opt,
+        "hsc_builder": "church" if church else "cabal",
+        "has_before": before is not None,
+        "programs": {},
+    }
     failed = False
-    for name in a.program or list(PROGRAMS):
+    after_store = os.path.join(work, "store-hsc")
+    selected_programs = a.program or list(PROGRAMS)
+    for prog_idx, name in enumerate(selected_programs):
         spec = PROGRAMS[name]
         inputs = {}
         for iname, (url, sha) in spec.get("inputs", {}).items():
@@ -1558,12 +2018,43 @@ def main():
                 inputs[os.path.basename(p)] = os.path.abspath(p)
 
         builds = {}
-        for compiler in ("ghc", "hsc"):
-            builds[compiler] = build(name, spec, compiler, work, a.opt, hsc, a.build_timeout, church=church)
+        builds["ghc"] = build(name, spec, "ghc", work, a.opt, hsc, a.build_timeout)
+
+        if before:
+            # Pre-warm external store dependencies before timing Before/After so cold store
+            # builds never skew either compiler's target-package build measurement.
+            warm_dependencies(name, spec, after_store, work, a.opt, hsc, a.build_timeout, church=church, tag="hsc")
+            eff_before_store = before_store or after_store
+            if eff_before_store != after_store:
+                warm_dependencies(
+                    name, spec, eff_before_store, work, a.opt, before, a.build_timeout,
+                    libdir=before_libdir, church=before_church, tag="before",
+                )
+            # Alternate build order across programs to cancel any systematic runner drift.
+            hsc_order = ("before", "hsc") if prog_idx % 2 == 0 else ("hsc", "before")
+            for side in hsc_order:
+                if side == "before":
+                    builds["before"] = build(
+                        name, spec, "before", work, a.opt, before, a.build_timeout,
+                        church=before_church, store_dir=eff_before_store,
+                        libdir=before_libdir, xdg_cache_home=xdg_before,
+                    )
+                else:
+                    builds["hsc"] = build(
+                        name, spec, "hsc", work, a.opt, hsc, a.build_timeout,
+                        church=church, store_dir=after_store, xdg_cache_home=xdg_hsc,
+                    )
+            compilers = ("ghc", "before", "hsc")
+        else:
+            builds["hsc"] = build(
+                name, spec, "hsc", work, a.opt, hsc, a.build_timeout,
+                church=church, store_dir=after_store,
+            )
+            compilers = ("ghc", "hsc")
 
         prog = {
-            "build_seconds": {c: builds[c]["seconds"] for c in ("ghc", "hsc")},
-            "build_timing": {c: builds[c]["timing"] for c in ("ghc", "hsc")},
+            "build_seconds": {c: builds[c]["seconds"] for c in compilers},
+            "build_timing": {c: builds[c]["timing"] for c in compilers},
             "cases": {},
         }
         cases_by_compiler = {
@@ -1572,29 +2063,32 @@ def main():
                 spec["runs"],
                 extra_vars={"ghc_libdir": ghc_libdir, "pkg_dir": builds[c]["pkg_dir"]},
             ))
-            for c in ("ghc", "hsc")
+            for c in compilers
         }
-        for (case, out_stem, args_g), (_, _, args_h) in zip(cases_by_compiler["ghc"], cases_by_compiler["hsc"]):
-            args_map = {"ghc": args_g, "hsc": args_h}
-            # A warm-up of each, which must agree.
-            _, out_g = run_once(builds["ghc"]["exe"], args_map["ghc"], env=builds["ghc"]["run_env"])
-            _, out_h = run_once(builds["hsc"]["exe"], args_map["hsc"], env=builds["hsc"]["run_env"])
+        for idx, (case, out_stem, _) in enumerate(cases_by_compiler["ghc"]):
+            args_map = {c: cases_by_compiler[c][idx][2] for c in compilers}
+            # A warm-up of each compiler's binary, checking byte-for-byte parity vs GHC.
+            outs = {}
+            for c in compilers:
+                _, outs[c] = run_once(builds[c]["exe"], args_map[c], env=builds[c]["run_env"])
+            out_g, out_h = outs["ghc"], outs["hsc"]
             same = out_g == out_h
             bad_exit = spec.get("expect_zero_exit") and (out_g[0] != 0 or out_h[0] != 0)
             if not same or bad_exit:
                 failed = True
-                for c, o in (("ghc", out_g), ("hsc", out_h)):
+                for c in compilers:
+                    o = outs[c]
                     with open(os.path.join(work, f"{name}-{out_stem}-{c}.out"), "wb") as f:
                         f.write(o[1] + b"\n--- stderr ---\n" + o[2] + f"\n--- exit {o[0]}\n".encode())
-            times = {"ghc": [], "hsc": []}
+            times = {c: [] for c in compilers}
             for i in range(a.runs):
-                order = ("ghc", "hsc") if i % 2 == 0 else ("hsc", "ghc")
+                order = compilers if i % 2 == 0 else tuple(reversed(compilers))
                 for c in order:
                     t, _ = run_once(builds[c]["exe"], args_map[c], env=builds[c]["run_env"])
                     times[c].append(t)
             g_min, h_min = min(times["ghc"]), min(times["hsc"])
             g_med, h_med = statistics.median(times["ghc"]), statistics.median(times["hsc"])
-            prog["cases"][case] = {
+            case_entry = {
                 "same_output": same,
                 "exit_code": out_g[0] if same else [out_g[0], out_h[0]],
                 "ghc": times["ghc"],
@@ -1604,28 +2098,63 @@ def main():
                 "ghc_median_ms": g_med * 1000,
                 "hsc_median_ms": h_med * 1000,
             }
+            if before:
+                b_min, b_med = min(times["before"]), statistics.median(times["before"])
+                case_entry["before"] = times["before"]
+                case_entry["before_min_ms"] = b_min * 1000
+                case_entry["before_median_ms"] = b_med * 1000
+                case_entry["before_same_output"] = (outs["ghc"] == outs["before"])
+            prog["cases"][case] = case_entry
         results["programs"][name] = prog
 
+    runtime_check = check_runtime_regressions(
+        results,
+        max_runtime_regression=a.max_runtime_regression,
+        max_runtime_case_regression=a.max_runtime_case_regression,
+        min_runtime_delta_ms=a.min_runtime_delta_ms,
+    )
+    compile_check = check_compile_regressions(
+        results,
+        max_compile_regression=a.max_compile_regression,
+        max_compile_prog_regression=a.max_compile_prog_regression,
+        min_compile_delta_s=a.min_compile_delta_s,
+    )
     link_check = check_link_time_regressions(results, max_link_seconds)
+    results["runtime_regression_check"] = runtime_check
+    results["compile_regression_check"] = compile_check
     results["link_time_check"] = link_check
 
     with open(os.path.join(work, "times.json"), "w") as f:
         json.dump(results, f, indent=1)
 
-    report = render_report(results) + format_link_time_guardrails(link_check)
+    report = render_report(results) + format_regression_guardrails(runtime_check, compile_check, link_check)
     with open(os.path.join(work, "report.md"), "w") as f:
         f.write(report)
     if a.summary:
         with open(a.summary, "a") as f:
             f.write(report)
     print(report)
+
+    errors = []
     if failed:
-        sys.exit("outputs differ or unexpected non-zero exit between the hsc and GHC builds")
+        errors.append("outputs differ or unexpected non-zero exit between the hsc and GHC builds")
+    if runtime_check["failures"]:
+        errors.append(
+            "real-world runtime regression check failed:\n  - "
+            + "\n  - ".join(runtime_check["failures"])
+        )
+    if compile_check["failures"]:
+        errors.append(
+            "real-world compile-time regression check failed:\n  - "
+            + "\n  - ".join(compile_check["failures"])
+        )
     if link_check["failures"]:
-        sys.exit(
+        errors.append(
             "compile-time link guardrail exceeded:\n  - "
             + "\n  - ".join(link_check["failures"])
         )
+    if errors:
+        sys.exit("\n".join(errors))
 
 
 if __name__ == "__main__":

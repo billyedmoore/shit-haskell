@@ -423,6 +423,150 @@ class RealworldSummaryTests(unittest.TestCase):
         self.assertEqual(fb["entries"][0]["metric"], "hsc build")
         self.assertEqual(len(fb["failures"]), 1)
 
+    def test_format_before_after_ratio(self):
+        self.assertEqual(realworld.format_before_after_ratio(None), "-")
+        self.assertEqual(realworld.format_before_after_ratio(0.0), "-")
+        self.assertEqual(realworld.format_before_after_ratio(float("nan")), "-")
+        self.assertEqual(realworld.format_before_after_ratio(1.0), "**1.000x** (0.0%)")
+        self.assertEqual(realworld.format_before_after_ratio(1.05), "**1.050x** (+5.0%)")
+        self.assertEqual(realworld.format_before_after_ratio(0.92), "**0.920x** (-8.0%)")
+        self.assertEqual(realworld.format_before_after_ratio(1.12, bold_ratio=False), "1.120x (+12.0%)")
+
+    def _before_after_results(self):
+        res = _realworld_extra_results()
+        res["has_before"] = True
+        for pname, prog in res["programs"].items():
+            prog["build_seconds"]["before"] = prog["build_seconds"]["hsc"] * 1.0
+            prog["build_timing"]["before"] = _sample_hsc_timing(
+                total_ms=prog["build_timing"]["hsc"]["final_total_ms"]
+            )
+            for cdata in prog["cases"].values():
+                cdata["before"] = list(cdata["hsc"])
+                cdata["before_min_ms"] = cdata["hsc_min_ms"]
+                cdata["before_median_ms"] = cdata["hsc_median_ms"]
+                cdata["before_same_output"] = True
+        # Give happy a slight speedup and aeson a slight slowdown to exercise formatting
+        res["programs"]["happy"]["build_seconds"]["before"] = 15.0
+        res["programs"]["happy"]["build_timing"]["before"]["final_total_ms"] = 7000.0
+        res["programs"]["happy"]["cases"]["GHC.Parser.y -g -a -c -o -"]["before_median_ms"] = 160.0
+        res["programs"]["aeson"]["cases"]["canada.json decode 4"]["before_median_ms"] = 240.0
+        return res
+
+    def test_render_report_before_vs_after(self):
+        res = self._before_after_results()
+        report = realworld.render_report(res)
+        self.assertIn("## Real-World Programs Benchmark (Before vs After vs GHC, -O1)", report)
+        self.assertIn("| Metric | After / Before | After / GHC | Details |", report)
+        self.assertIn("### 1. Runtime Speed (Before vs After vs GHC, -O1)", report)
+        self.assertIn("| Program | Workload | Before med (ms) | After med (ms) | GHC med (ms) | After / Before | After / GHC | Output Parity |", report)
+        self.assertIn("### 2. Compile Times (Before vs After vs GHC, -O1)", report)
+        self.assertIn("| Program | Before (s) | After (s) | GHC (s) | After / Before | After / GHC | hsc link (s) |", report)
+        self.assertIn("7.0 → 6.5", report)
+        self.assertIn("| **total / geomean** |", report)
+        self.assertIn("After (`hsc`) final executable link/optimise phases", report)
+        self.assertIn("Before (`hsc`) final executable link/optimise phases", report)
+        self.assertIn("Runtime regression check (-O1): After / Before median ratio", report)
+
+    def test_check_runtime_and_compile_regressions_and_guardrails(self):
+        # Without has_before -> unchecked
+        no_before = _realworld_extra_results()
+        self.assertFalse(realworld.check_runtime_regressions(no_before, max_runtime_regression=1.10)["checked"])
+        self.assertFalse(realworld.check_compile_regressions(no_before, max_compile_regression=1.15)["checked"])
+
+        res = self._before_after_results()
+        # Limits omitted -> unchecked
+        self.assertFalse(realworld.check_runtime_regressions(res)["checked"])
+        self.assertFalse(realworld.check_compile_regressions(res)["checked"])
+
+        # Pass case
+        rt_ok = realworld.check_runtime_regressions(
+            res, max_runtime_regression=1.10, max_runtime_case_regression=1.20, min_runtime_delta_ms=15.0
+        )
+        ct_ok = realworld.check_compile_regressions(
+            res, max_compile_regression=1.15, max_compile_prog_regression=1.25, min_compile_delta_s=2.0
+        )
+        lk_ok = realworld.check_link_time_regressions(res, {"happy": 18.0, "alex": 12.0, "aeson": 14.0})
+        self.assertTrue(rt_ok["checked"])
+        self.assertEqual(rt_ok["failures"], [])
+        self.assertTrue(ct_ok["checked"])
+        self.assertEqual(ct_ok["failures"], [])
+        md_ok = realworld.format_regression_guardrails(rt_ok, ct_ok, lk_ok)
+        self.assertIn("### Runtime Regression Check (Before vs After)", md_ok)
+        self.assertIn("### Compile-Time Regression Check (Before vs After)", md_ok)
+        self.assertIn("### Compile-Time Guardrails (`hsc link` ceiling)", md_ok)
+        self.assertIn("✅ **PASS**", md_ok)
+        self.assertNotIn("❌ **FAIL**", md_ok)
+
+        # Delta suppression: huge ratio on a tiny case (+5ms < 15ms; +0.5s < 2.0s) should not trigger single-item fail
+        jitter = {
+            "has_before": True,
+            "programs": {
+                "happy": {
+                    "build_seconds": {"ghc": 5.0, "before": 1.0, "hsc": 1.5},
+                    "cases": {
+                        "GHC.Parser.y -g -a -c -o -": {"before_median_ms": 10.0, "hsc_median_ms": 15.0},
+                        "GHC.Parser.y -g -c -o -": {"before_median_ms": 200.0, "hsc_median_ms": 140.0},
+                    },
+                },
+                "alex": {
+                    "build_seconds": {"ghc": 10.0, "before": 10.0, "hsc": 7.0},
+                    "cases": {},
+                },
+            },
+        }
+        rt_sup = realworld.check_runtime_regressions(
+            jitter, max_runtime_regression=1.10, max_runtime_case_regression=1.20, min_runtime_delta_ms=15.0
+        )
+        ct_sup = realworld.check_compile_regressions(
+            jitter, max_compile_regression=1.15, max_compile_prog_regression=1.25, min_compile_delta_s=2.0
+        )
+        self.assertEqual(rt_sup["failures"], [])
+        self.assertEqual(ct_sup["failures"], [])
+
+        # Fail case: regress runtime & compile beyond both single and geomean thresholds
+        bad = self._before_after_results()
+        for prog in bad["programs"].values():
+            prog["build_seconds"]["hsc"] = prog["build_seconds"]["before"] * 1.40 + 5.0
+            for cdata in prog["cases"].values():
+                cdata["hsc_median_ms"] = cdata["before_median_ms"] * 1.35 + 30.0
+        # Also include a NaN/zero case to confirm graceful skipping
+        bad["programs"]["happy"]["cases"]["bad-nan"] = {"before_median_ms": float("nan"), "hsc_median_ms": 100.0}
+        rt_bad = realworld.check_runtime_regressions(
+            bad, max_runtime_regression=1.10, max_runtime_case_regression=1.20, min_runtime_delta_ms=15.0
+        )
+        ct_bad = realworld.check_compile_regressions(
+            bad, max_compile_regression=1.15, max_compile_prog_regression=1.25, min_compile_delta_s=2.0
+        )
+        self.assertTrue(any("geomean" in f for f in rt_bad["failures"]))
+        self.assertTrue(any("happy /" in f for f in rt_bad["failures"]))
+        self.assertTrue(any("geomean" in f for f in ct_bad["failures"]))
+        self.assertTrue(any("aeson compile" in f for f in ct_bad["failures"]))
+        md_bad = realworld.format_regression_guardrails(rt_bad, ct_bad, {"checked": False})
+        self.assertIn("❌ **FAIL**", md_bad)
+        self.assertIn("for >= +15ms", md_bad)
+        self.assertIn("for >= +2.0s", md_bad)
+
+    def test_cli_invalid_regression_args_rejected(self):
+        import subprocess
+        script = str(TOOLS_DIR / "realworld.py")
+        for flag, val in (
+            ("--max-runtime-regression", "1.0"),
+            ("--max-runtime-regression", "0.9"),
+            ("--max-runtime-regression", "nan"),
+            ("--max-runtime-case-regression", "inf"),
+            ("--min-runtime-delta-ms", "-1"),
+            ("--max-compile-regression", "1.0"),
+            ("--max-compile-prog-regression", "0.5"),
+            ("--min-compile-delta-s", "-0.5"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, script, "--hsc", "/bin/true", "--work", "/tmp/rw-unused", flag, val],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2, (flag, val))
+            self.assertIn("error:", proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

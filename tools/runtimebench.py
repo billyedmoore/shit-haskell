@@ -127,7 +127,7 @@ def metadata(args, before, after, ghc):
                   if line.startswith("model name")), "unknown") if cpuinfo.exists() else "unknown"
     meta = dict(
         # A compiler built in a checkout (`<repo>/target/release/hsc`) names its commit.
-        before_commit=output_of(["git", "rev-parse", "HEAD"], Path(before).parent),
+        before_commit=output_of(["git", "rev-parse", "HEAD"], Path(before).parent) if before else None,
         after_commit=output_of(["git", "rev-parse", "HEAD"], Path(after).parent),
         platform=platform.platform(), cpu_model=model, cpu=args.cpu,
         ghc=output_of([ghc, "--numeric-version"]), rustc=output_of(["rustc", "--version"]),
@@ -144,6 +144,7 @@ def geomean(values):
 
 def report(evidence, levels):
     meta = evidence["metadata"]
+    has_before = evidence.get("has_before", True)
     lines = [
         f"Native runtime; median of {evidence['runs']} alternating samples, "
         f"{evidence['warmups']} untimed correctness warmups per build.",
@@ -151,7 +152,7 @@ def report(evidence, levels):
         f"hsc builds with `--native -On`, GHC with `-On` (default RTS settings). "
         f"CPU: {meta['cpu_model']}, affinity {meta['cpu'] if meta['cpu'] is not None else 'inherited'}. "
         f"GHC {meta['ghc']}.",
-        "Ratios below 1 favour After.", ""]
+        "Ratios below 1 favour After." if has_before else "Ratios below 1 favour hsc.", ""]
     overrides = evidence.get("build_env", {})
     if any(o["set"] or o["unset"] for o in overrides.values()):
         lines[-1:-1] = [f"hsc build environment: Before {describe_overrides(overrides['before'])}; "
@@ -160,47 +161,155 @@ def report(evidence, levels):
     programs = evidence["programs"]
     for level in levels:
         before, after, ghc = (f"{who} -O{level}" for who in ("Before", "After", "GHC"))
-        lines += [f"### -O{level}", "",
-                  "| Program | Before ms | After ms | GHC ms | After/Before | After/GHC |",
-                  "|---|---:|---:|---:|---:|---:|"]
+        if has_before:
+            lines += [f"### -O{level}", "",
+                      "| Program | Before ms | After ms | GHC ms | After/Before | After/GHC |",
+                      "|---|---:|---:|---:|---:|---:|"]
+        else:
+            lines += [f"### -O{level}", "",
+                      "| Program | hsc ms | GHC ms | hsc/GHC |",
+                      "|---|---:|---:|---:|"]
         vs_before, vs_ghc = [], []
         for name, p in programs.items():
             m = p["medians"]
-            vs_before.append(m[after] / m[before])
             vs_ghc.append(m[after] / m[ghc])
-            lines.append(f"| {name} | {m[before] * 1000:.3f} | {m[after] * 1000:.3f} | {m[ghc] * 1000:.3f} "
-                         f"| {vs_before[-1]:.3f} | {vs_ghc[-1]:.3f} |")
-        lines += [f"| **geomean** | | | | **{geomean(vs_before):.3f}** | **{geomean(vs_ghc):.3f}** |", "",
-                  "```mermaid", "xychart-beta",
-                  f'    title "-O{level}: After runtime / GHC runtime (bar), parity (line)"',
+            if has_before:
+                vs_before.append(m[after] / m[before])
+                lines.append(f"| {name} | {m[before] * 1000:.3f} | {m[after] * 1000:.3f} | {m[ghc] * 1000:.3f} "
+                             f"| {vs_before[-1]:.3f} | {vs_ghc[-1]:.3f} |")
+            else:
+                lines.append(f"| {name} | {m[after] * 1000:.3f} | {m[ghc] * 1000:.3f} | {vs_ghc[-1]:.3f} |")
+        if has_before:
+            lines += [f"| **geomean** | | | | **{geomean(vs_before):.3f}** | **{geomean(vs_ghc):.3f}** |", ""]
+        else:
+            lines += [f"| **geomean** | | | **{geomean(vs_ghc):.3f}** |", ""]
+        lines += ["```mermaid", "xychart-beta",
+                  f'    title "-O{level}: {"After" if has_before else "hsc"} runtime / GHC runtime (bar), parity (line)"',
                   "    x-axis [" + ", ".join(f'"{name}"' for name in programs) + "]",
                   f'    y-axis "Ratio" 0 --> {max(vs_ghc + [1.0]) * 1.1:.3f}',
                   "    bar [" + ", ".join(f"{r:.3f}" for r in vs_ghc) + "]",
                   "    line [" + ", ".join("1" for _ in programs) + "]", "```", ""]
+    lines += format_runtime_regression_section(evidence.get("runtime_regression_check"))
     if any(p.get("build_times") for p in programs.values()):
         lines += ["## Compile time", "",
                   "Wall-clock compile time during benchmark setup (shared hsc module cache across programs; "
-                  "ratios below 1 favour After).", ""]
+                  f"ratios below 1 favour {'After' if has_before else 'hsc'}).", ""]
         for level in levels:
             before, after, ghc = (f"{who} -O{level}" for who in ("Before", "After", "GHC"))
-            lines += [f"### Compile -O{level}", "",
-                      "| Program | Before ms | After ms | GHC ms | After/Before | After/GHC |",
-                      "|---|---:|---:|---:|---:|---:|"]
+            if has_before:
+                lines += [f"### Compile -O{level}", "",
+                          "| Program | Before ms | After ms | GHC ms | After/Before | After/GHC |",
+                          "|---|---:|---:|---:|---:|---:|"]
+            else:
+                lines += [f"### Compile -O{level}", "",
+                          "| Program | hsc ms | GHC ms | hsc/GHC |",
+                          "|---|---:|---:|---:|"]
             vs_before, vs_ghc = [], []
             for name, p in programs.items():
                 bt = p.get("build_times")
-                if not bt or not all(k in bt for k in (before, after, ghc)):
+                if not bt or after not in bt or ghc not in bt:
                     continue
-                rb = bt[after] / bt[before] if bt[before] > 0 else 1.0
+                if has_before and before not in bt:
+                    continue
                 rg = bt[after] / bt[ghc] if bt[ghc] > 0 else 1.0
-                vs_before.append(rb)
                 vs_ghc.append(rg)
-                lines.append(f"| {name} | {bt[before] * 1000:.1f} | {bt[after] * 1000:.1f} | {bt[ghc] * 1000:.1f} "
-                             f"| {rb:.3f} | {rg:.3f} |")
-            if vs_before:
+                if has_before:
+                    rb = bt[after] / bt[before] if bt[before] > 0 else 1.0
+                    vs_before.append(rb)
+                    lines.append(f"| {name} | {bt[before] * 1000:.1f} | {bt[after] * 1000:.1f} | {bt[ghc] * 1000:.1f} "
+                                 f"| {rb:.3f} | {rg:.3f} |")
+                else:
+                    lines.append(f"| {name} | {bt[after] * 1000:.1f} | {bt[ghc] * 1000:.1f} | {rg:.3f} |")
+            if has_before and vs_before:
                 lines += [f"| **geomean** | | | | **{geomean(vs_before):.3f}** | **{geomean(vs_ghc):.3f}** |", ""]
+            elif not has_before and vs_ghc:
+                lines += [f"| **geomean** | | | **{geomean(vs_ghc):.3f}** |", ""]
     lines += format_compile_regression_section(evidence.get("compile_regression_check"))
     return "\n".join(lines)
+
+
+def check_runtime_regressions(
+    evidence,
+    levels,
+    max_runtime_regression=None,
+    max_runtime_prog_regression=None,
+    min_runtime_delta_ms=0.0,
+):
+    """Evaluate After/Before median runtime ratios across levels against regression limits."""
+    enabled = (
+        evidence.get("has_before", True)
+        and (max_runtime_regression is not None or max_runtime_prog_regression is not None)
+    )
+    failures = []
+    if not enabled:
+        return {
+            "checked": False,
+            "max_runtime_regression": max_runtime_regression,
+            "max_runtime_prog_regression": max_runtime_prog_regression,
+            "min_runtime_delta_ms": min_runtime_delta_ms,
+            "failures": failures,
+        }
+    programs = evidence.get("programs", {})
+    for level in levels:
+        before, after = f"Before -O{level}", f"After -O{level}"
+        ratios = []
+        for name, p in programs.items():
+            med = p.get("medians")
+            if not med or before not in med or after not in med:
+                continue
+            b_s, a_s = med[before], med[after]
+            if not (math.isfinite(b_s) and math.isfinite(a_s)) or b_s <= 0 or a_s <= 0:
+                continue
+            ratio = a_s / b_s
+            ratios.append(ratio)
+            if (
+                max_runtime_prog_regression is not None
+                and ratio > max_runtime_prog_regression
+                and (a_s - b_s) * 1000.0 >= min_runtime_delta_ms
+            ):
+                failures.append(
+                    f"Runtime -O{level} / {name}: After/Before {ratio:.3f}x "
+                    f"({a_s * 1000:.1f}ms vs {b_s * 1000:.1f}ms) "
+                    f"> limit {max_runtime_prog_regression:.3f}x"
+                )
+        if ratios and max_runtime_regression is not None:
+            geo = geomean(ratios)
+            if geo > max_runtime_regression:
+                failures.append(
+                    f"Runtime -O{level} geomean After/Before {geo:.3f}x > limit {max_runtime_regression:.3f}x"
+                )
+    return {
+        "checked": True,
+        "max_runtime_regression": max_runtime_regression,
+        "max_runtime_prog_regression": max_runtime_prog_regression,
+        "min_runtime_delta_ms": min_runtime_delta_ms,
+        "failures": failures,
+    }
+
+
+def format_runtime_regression_section(regression_check):
+    if not regression_check or not regression_check.get("checked"):
+        return []
+    limits = []
+    if regression_check.get("max_runtime_regression") is not None:
+        limits.append(f"level geomean <= {regression_check['max_runtime_regression']:.2f}x")
+    if regression_check.get("max_runtime_prog_regression") is not None:
+        prog_desc = f"single program <= {regression_check['max_runtime_prog_regression']:.2f}x"
+        min_delta = regression_check.get("min_runtime_delta_ms", 0.0)
+        if min_delta and min_delta > 0:
+            prog_desc += f" (for >= +{min_delta:.0f}ms)"
+        limits.append(prog_desc)
+    lines = ["## Runtime Regression Check", "", f"Limits: {', '.join(limits)}.", ""]
+    failures = regression_check.get("failures", [])
+    if not failures:
+        lines.append("✅ **PASS** — no runtime regressions exceeded the configured limits.")
+    else:
+        lines.append(f"❌ **FAIL** — {len(failures)} runtime regression(s) exceeded limits:")
+        lines.append("")
+        for msg in failures:
+            lines.append(f"- {msg}")
+    lines.append("")
+    return lines
 
 
 def check_compile_regressions(
@@ -211,7 +320,10 @@ def check_compile_regressions(
     min_compile_delta_ms=0.0,
 ):
     """Evaluate After/Before compile-time ratios across levels against regression limits."""
-    enabled = max_compile_regression is not None or max_compile_prog_regression is not None
+    enabled = (
+        evidence.get("has_before", True)
+        and (max_compile_regression is not None or max_compile_prog_regression is not None)
+    )
     failures = []
     if not enabled:
         return {
@@ -286,7 +398,7 @@ def format_compile_regression_section(regression_check):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--before", required=True)
+    parser.add_argument("--before", help="baseline hsc binary (optional; omit to compare --after vs GHC only)")
     parser.add_argument("--after", required=True)
     parser.add_argument("--ghc", default="ghc")
     parser.add_argument("--levels", default="0,1,2", help="comma-separated optimisation levels")
@@ -298,6 +410,12 @@ def main():
     parser.add_argument("--work", type=Path, default=Path("target/runtimebench"))
     parser.add_argument("--summary", type=Path, help="also append the report to this file")
     parser.add_argument("--timeout", type=float, default=600)
+    parser.add_argument("--max-runtime-regression", type=float, default=None,
+                        help="fail if Runtime -On geomean After/Before exceeds this ratio (e.g. 1.10)")
+    parser.add_argument("--max-runtime-prog-regression", type=float, default=None,
+                        help="fail if any single program runtime After/Before exceeds this ratio (e.g. 1.25)")
+    parser.add_argument("--min-runtime-delta-ms", type=float, default=0.0,
+                        help="minimum absolute runtime slowdown in ms for --max-runtime-prog-regression to trigger (default: 0)")
     parser.add_argument("--max-compile-regression", type=float, default=None,
                         help="fail if Compile -On geomean After/Before exceeds this ratio (e.g. 1.10)")
     parser.add_argument("--max-compile-prog-regression", type=float, default=None,
@@ -314,12 +432,20 @@ def main():
                  for side in ("before", "after")}
     if args.runs < 1 or args.warmups < 0 or args.timeout <= 0:
         parser.error("runs/timeout must be positive and warmups nonnegative")
-    if args.max_compile_regression is not None and (not math.isfinite(args.max_compile_regression) or args.max_compile_regression <= 1.0):
-        parser.error("--max-compile-regression must be a finite number > 1.0")
-    if args.max_compile_prog_regression is not None and (not math.isfinite(args.max_compile_prog_regression) or args.max_compile_prog_regression <= 1.0):
-        parser.error("--max-compile-prog-regression must be a finite number > 1.0")
-    if not math.isfinite(args.min_compile_delta_ms) or args.min_compile_delta_ms < 0.0:
-        parser.error("--min-compile-delta-ms must be a finite nonnegative number")
+    for flag, val in (
+        ("--max-runtime-regression", args.max_runtime_regression),
+        ("--max-runtime-prog-regression", args.max_runtime_prog_regression),
+        ("--max-compile-regression", args.max_compile_regression),
+        ("--max-compile-prog-regression", args.max_compile_prog_regression),
+    ):
+        if val is not None and (not math.isfinite(val) or val <= 1.0):
+            parser.error(f"{flag} must be a finite number > 1.0")
+    for flag, val in (
+        ("--min-runtime-delta-ms", args.min_runtime_delta_ms),
+        ("--min-compile-delta-ms", args.min_compile_delta_ms),
+    ):
+        if not math.isfinite(val) or val < 0.0:
+            parser.error(f"{flag} must be a finite nonnegative number")
     try:
         levels = sorted({int(level) for level in args.levels.split(",")})
     except ValueError:
@@ -348,22 +474,25 @@ def main():
     for key in ("HSC_NO_CACHE", "HSC_NATIVE", "HSC_TIME", "HSC_TIME_TC", "HSC_PROGRESS",
                 "HSC_DEBUG_CACHE", "HSC_DEBUG_SCHEME", "HSC_DEBUG_BINDS", "GHCRTS"):
         env.pop(key, None)
-    before, after, ghc = compiler_path(args.before), compiler_path(args.after), compiler_path(args.ghc)
+    before = compiler_path(args.before) if args.before else None
+    after, ghc = compiler_path(args.after), compiler_path(args.ghc)
     before_env, after_env = (build_env(env, overrides[side], work) for side in ("before", "after"))
-    if before != after and before_env["XDG_CACHE_HOME"] == after_env["XDG_CACHE_HOME"]:
+    if before and before != after and before_env["XDG_CACHE_HOME"] == after_env["XDG_CACHE_HOME"]:
         # Keep c-objects/ (keyed by gcc, not hsc) isolated so Before's cold build does not warm After.
         before_env["XDG_CACHE_HOME"] = f"{before_env['XDG_CACHE_HOME']}-before"
         after_env["XDG_CACHE_HOME"] = f"{after_env['XDG_CACHE_HOME']}-after"
     compilers = []
     for level in levels:
-        compilers += [(f"Before -O{level}", before, ["--native", f"-O{level}"], before_env),
-                      (f"After -O{level}", after, ["--native", f"-O{level}"], after_env),
+        if before:
+            compilers.append((f"Before -O{level}", before, ["--native", f"-O{level}"], before_env))
+        compilers += [(f"After -O{level}", after, ["--native", f"-O{level}"], after_env),
                       (f"GHC -O{level}", ghc, [f"-O{level}"], env)]
     labels = [name for name, _, _, _ in compilers]
     meta = metadata(args, before, after, ghc)
-    meta["build_cache"] = {"before": before_env["XDG_CACHE_HOME"], "after": after_env["XDG_CACHE_HOME"]}
-    evidence = dict(runs=args.runs, warmups=args.warmups, levels=levels, metadata=meta,
-                    build_env=overrides, programs={})
+    meta["build_cache"] = {"before": before_env["XDG_CACHE_HOME"] if before else None,
+                           "after": after_env["XDG_CACHE_HOME"]}
+    evidence = dict(runs=args.runs, warmups=args.warmups, levels=levels, has_before=before is not None,
+                    metadata=meta, build_env=overrides, programs={})
     for source in sources:
         program = work / source.stem
         program.mkdir(exist_ok=True)
@@ -410,6 +539,13 @@ def main():
             best={name: min(values) for name, values in results.items()})
         # Retain completed programs if a later workload fails or exceeds its timeout.
         (work / "times.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    rt_check = check_runtime_regressions(
+        evidence,
+        levels,
+        max_runtime_regression=args.max_runtime_regression,
+        max_runtime_prog_regression=args.max_runtime_prog_regression,
+        min_runtime_delta_ms=args.min_runtime_delta_ms,
+    )
     reg_check = check_compile_regressions(
         evidence,
         levels,
@@ -417,6 +553,7 @@ def main():
         max_compile_prog_regression=args.max_compile_prog_regression,
         min_compile_delta_ms=args.min_compile_delta_ms,
     )
+    evidence["runtime_regression_check"] = rt_check
     evidence["compile_regression_check"] = reg_check
     (work / "times.json").write_text(json.dumps(evidence, indent=2) + "\n")
     text = report(evidence, levels)
@@ -425,11 +562,13 @@ def main():
         with args.summary.open("a") as summary:
             summary.write(text + "\n")
     print(text)
+    errors = []
+    if rt_check["failures"]:
+        errors.append("runtime regression check failed:\n  - " + "\n  - ".join(rt_check["failures"]))
     if reg_check["failures"]:
-        raise SystemExit(
-            "compile-time regression check failed:\n  - "
-            + "\n  - ".join(reg_check["failures"])
-        )
+        errors.append("compile-time regression check failed:\n  - " + "\n  - ".join(reg_check["failures"]))
+    if errors:
+        raise SystemExit("\n".join(errors))
 
 
 if __name__ == "__main__":

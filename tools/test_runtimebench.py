@@ -233,10 +233,130 @@ class RuntimeBenchEnv(unittest.TestCase):
             ["--max-compile-prog-regression", "nan"],
             ["--min-compile-delta-ms", "-1"],
             ["--min-compile-delta-ms", "nan"],
+            ["--max-runtime-regression", "1.0"],
+            ["--max-runtime-regression", "0.5"],
+            ["--max-runtime-regression", "nan"],
+            ["--max-runtime-regression", "inf"],
+            ["--max-runtime-prog-regression", "1.0"],
+            ["--max-runtime-prog-regression", "nan"],
+            ["--min-runtime-delta-ms", "-1"],
+            ["--min-runtime-delta-ms", "nan"],
         ):
             proc = self.bench(*bad, check=False)
             self.assertEqual(proc.returncode, 2, bad)
             self.assertIn("error:", proc.stderr)
+
+    def test_runtime_regression_check_unit(self):
+        sys.path.insert(0, str(TOOL.parent))
+        import runtimebench
+
+        evidence = {
+            "has_before": True,
+            "programs": {
+                "a": {"medians": {"Before -O1": 1.0, "After -O1": 1.04, "GHC -O1": 1.0}},
+                "b": {"medians": {"Before -O1": 1.0, "After -O1": 1.02, "GHC -O1": 1.0}},
+                "z": {"medians": {"Before -O1": 0.0, "After -O1": 0.0, "GHC -O1": 1.0}},
+                "n": {"medians": {"Before -O1": float("nan"), "After -O1": 1.0, "GHC -O1": 1.0}},
+            },
+        }
+        disabled = runtimebench.check_runtime_regressions(evidence, [1])
+        self.assertFalse(disabled["checked"])
+        self.assertEqual(runtimebench.format_runtime_regression_section(disabled), [])
+
+        no_before = runtimebench.check_runtime_regressions(
+            dict(evidence, has_before=False), [1], max_runtime_regression=1.10, max_runtime_prog_regression=1.25
+        )
+        self.assertFalse(no_before["checked"])
+
+        ok = runtimebench.check_runtime_regressions(
+            evidence, [1], max_runtime_regression=1.10, max_runtime_prog_regression=1.25
+        )
+        self.assertTrue(ok["checked"])
+        self.assertEqual(ok["failures"], [])
+        self.assertIn("PASS", "\n".join(runtimebench.format_runtime_regression_section(ok)))
+
+        evidence["programs"]["a"]["medians"]["After -O1"] = 1.40
+        bad = runtimebench.check_runtime_regressions(
+            evidence, [1], max_runtime_regression=1.10, max_runtime_prog_regression=1.25
+        )
+        self.assertTrue(bad["checked"])
+        joined = "\n".join(bad["failures"])
+        self.assertIn("Runtime -O1 / a", joined)
+        self.assertIn("Runtime -O1 geomean", joined)
+        self.assertIn("FAIL", "\n".join(runtimebench.format_runtime_regression_section(bad)))
+
+        # Tiny jitter (+5ms on 10ms = 1.50x) suppressed by min_runtime_delta_ms=10
+        jitter = {
+            "has_before": True,
+            "programs": {
+                "tiny": {"medians": {"Before -O1": 0.010, "After -O1": 0.015, "GHC -O1": 0.020}},
+                "big": {"medians": {"Before -O1": 1.0, "After -O1": 0.80, "GHC -O1": 1.0}},
+            },
+        }
+        suppressed = runtimebench.check_runtime_regressions(
+            jitter, [1], max_runtime_regression=1.10, max_runtime_prog_regression=1.25, min_runtime_delta_ms=10.0
+        )
+        self.assertEqual(suppressed["failures"], [])
+        self.assertIn("for >= +10ms", "\n".join(runtimebench.format_runtime_regression_section(suppressed)))
+
+    def test_cli_runtime_regression_pass_and_fail(self):
+        # Pass case with generous limits
+        self.bench("--max-runtime-regression", "50.0", "--max-runtime-prog-regression", "50.0")
+        ev_ok = json.loads((self.work / "times.json").read_text())
+        self.assertTrue(ev_ok["runtime_regression_check"]["checked"])
+        self.assertEqual(ev_ok["runtime_regression_check"]["failures"], [])
+        self.assertIn("## Runtime Regression Check", (self.work / "chart.md").read_text())
+
+        # Fail case: After compiler emits an executable that sleeps 0.08s
+        slow_runtime_mock = self.root / "slow_rt_mockc"
+        slow_runtime_mock.write_text(
+            MOCK.replace(
+                'echo same-output\\n',
+                'sleep 0.08\\necho same-output\\n',
+            )
+        )
+        slow_runtime_mock.chmod(0o755)
+        summary = self.root / "rt_summary.md"
+        env = dict(os.environ, MOCK_LOG=str(self.log))
+        cmd = [
+            sys.executable, str(TOOL),
+            "--before", str(self.mock), "--after", str(slow_runtime_mock), "--ghc", str(self.mock),
+            "--levels", "1", "--runs", "1", "--warmups", "0",
+            "--max-runtime-regression", "1.10", "--max-runtime-prog-regression", "1.25",
+            "--min-runtime-delta-ms", "10",
+            "--bench", str(self.root / "progs"), "--work", str(self.work),
+            "--summary", str(summary),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("runtime regression check failed", proc.stderr)
+        ev_bad = json.loads((self.work / "times.json").read_text())
+        self.assertTrue(ev_bad["runtime_regression_check"]["checked"])
+        self.assertTrue(ev_bad["runtime_regression_check"]["failures"])
+        for path in (self.work / "chart.md", summary):
+            text = path.read_text()
+            self.assertIn("## Runtime Regression Check", text)
+            self.assertIn("FAIL", text)
+
+    def test_after_only_without_before(self):
+        env = dict(os.environ, MOCK_LOG=str(self.log))
+        cmd = [
+            sys.executable, str(TOOL),
+            "--after", str(self.mock), "--ghc", str(self.mock),
+            "--levels", "1", "--runs", "1", "--warmups", "0",
+            "--max-runtime-regression", "1.10", "--max-compile-regression", "1.10",
+            "--bench", str(self.root / "progs"), "--work", str(self.work),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ev = json.loads((self.work / "times.json").read_text())
+        self.assertFalse(ev["has_before"])
+        self.assertFalse(ev["runtime_regression_check"]["checked"])
+        self.assertFalse(ev["compile_regression_check"]["checked"])
+        self.assertEqual(set(ev["programs"]["p"]["medians"].keys()), {"After -O1", "GHC -O1"})
+        chart = (self.work / "chart.md").read_text()
+        self.assertIn("| Program | hsc ms | GHC ms | hsc/GHC |", chart)
+        self.assertNotIn("Before", chart)
 
 
 if __name__ == "__main__":

@@ -43,6 +43,7 @@ with open(os.environ["MOCK_LOG"], "a") as f:
         "hsc_time": os.environ.get("HSC_TIME"),
         "hsc_no_cache": os.environ.get("HSC_NO_CACHE"),
         "xdg_cache": os.environ.get("XDG_CACHE_HOME"),
+        "hsc_libdir": os.environ.get("HSC_LIBDIR"),
     }) + "\n")
 
 if os.environ.get("HSC_TIME") == "1":
@@ -375,6 +376,36 @@ class CompileCompareEndToEndTests(unittest.TestCase):
             proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 2, (flag, val))
             self.assertIn("error:", proc.stderr)
+
+    def test_before_libdir_applies_only_to_before(self):
+        before_libs = self.root / "before-libs"
+        after_libs = self.root / "after-libs"
+        before_libs.mkdir()
+        after_libs.mkdir()
+        env = dict(os.environ, MOCK_LOG=str(self.log), HSC_LIBDIR=str(after_libs))
+        cmd = [
+            sys.executable, str(COMPARE_TOOL),
+            "--before", str(self.mock),
+            "--before-libdir", str(before_libs),
+            "--after", str(self.mock),
+            "--ghc", str(self.mock),
+            "--suite", "progs",
+            "--levels", "1",
+            "--cache-modes", "warm",
+            "--runs", "1",
+            "--bench", str(self.progs),
+            "--work", str(self.work),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        hsc_calls = [c for c in calls if "--native" in c["argv"]]
+        before_calls = [c for c in hsc_calls if c["xdg_cache"] and c["xdg_cache"].endswith("before")]
+        after_calls = [c for c in hsc_calls if c["xdg_cache"] and c["xdg_cache"].endswith("after")]
+        self.assertTrue(before_calls)
+        self.assertTrue(after_calls)
+        self.assertTrue(all(c["hsc_libdir"] == str(before_libs.resolve()) for c in before_calls))
+        self.assertTrue(all(c["hsc_libdir"] == str(after_libs) for c in after_calls))
 
 
 if __name__ == "__main__":
