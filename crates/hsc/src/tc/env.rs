@@ -451,6 +451,11 @@ impl Instances {
         self.entries[index].ctx = ctx;
     }
 
+    pub fn set_context_and_var_kinds(&mut self, index: usize, ctx: Vec<Pred>, var_kinds: Vec<Option<String>>) {
+        self.entries[index].ctx = ctx;
+        self.entries[index].var_kinds = var_kinds;
+    }
+
     /// Marks all instances owned by `module` as compiled in a Safe (or SafeInferred) module.
     pub fn mark_module_safe(&mut self, module: &str) {
         if let Some(indices) = self.by_module.get(module) {

@@ -8,7 +8,7 @@ use super::env::{ClassInfo, InstInfo, OverlapMode, Synonym, TyConInfo};
 use super::types::{subst_gen, subst_gen_pred, Pred, Scheme, Ty};
 use super::{count_args, Checker, Given, TcError, TcErrors, Wanted, TR};
 use crate::core::{Alt, Core, TopBind};
-use crate::syntax::ast::{ClassDecl, ConFields, DataDecl, Decl, InstDecl, Loc, Minimal, Module, QName, Type};
+use crate::syntax::ast::{ClassDecl, ConDecl, ConFields, DataDecl, Decl, InstDecl, Loc, Minimal, Module, QName, Type};
 
 impl Checker {
     /// Compare quantified heads independently of each registration path's variable order.
@@ -2173,35 +2173,106 @@ impl Checker {
 
     /// The contexts of the instances derived in `deriving` clauses, as GHC infers them: the class
     /// at each field's type, reduced through the instances to constraints on type variables
-    /// (`deriving Eq` of a newtype of `[Range v]` needs what `Eq (Range v)` needs). The derived
-    /// instances of a module may need each other's, so this repeats until nothing changes. An
-    /// instance whose fields do not reduce keeps the context the deriving pass guessed.
+    /// (`deriving Eq` of a newtype of `[Range v]` needs what `Eq (Range v)` needs; `deriving Show`
+    /// of a type with an `FL p wX wY` field reduces `Show (FL p wX wY)` to `Show2 p`).
+    ///
+    /// Derived instances in a module may refer to each other recursively, so we compute the least
+    /// fixpoint starting from empty contexts (with fallback to the initial `field_context` guess if
+    /// an instance cannot be reduced), and recompute `var_kinds` from the final inferred context.
     fn reduce_derived_contexts(&mut self, insts: &[(usize, DataDecl, bool)]) {
-        for _round in 0..8 {
-            let mut changed = false;
-            for (idx, dd, anyclass) in insts {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            Anyclass,
+            Value,
+            Ctor,
+            Skip,
+        }
+        let mut modes: Vec<Mode> = Vec::with_capacity(insts.len());
+        let mut fallbacks: Vec<(Vec<Pred>, Vec<Option<String>>)> = Vec::with_capacity(insts.len());
+        let mut failed: Vec<bool> = vec![false; insts.len()];
+
+        for (idx, _dd, anyclass) in insts {
+            let inst = &self.env.instances[*idx];
+            let short = super::types::unqualify(&inst.class);
+            let mode = if *anyclass {
+                Mode::Anyclass
+            } else if matches!(short, "Eq" | "Ord" | "Show" | "Read" | "Data" | "Bounded" | "Ix" | "Lift")
+                && inst.head.len() == 1
+            {
+                Mode::Value
+            } else if matches!(short, "Functor" | "Foldable" | "Traversable") && inst.head.len() == 1 {
+                Mode::Ctor
+            } else {
+                Mode::Skip
+            };
+            modes.push(mode);
+            fallbacks.push((inst.ctx.clone(), inst.var_kinds.clone()));
+        }
+
+        // Start all reducible derived instances from bottom (empty context, head-only var_kinds)
+        // so mutually recursive types converge to the minimal fixpoint and poly-kinded phantom
+        // parameters are not wrongly pinned to `Type` by the initial guessed context.
+        for ((idx, _, _), &mode) in insts.iter().zip(&modes) {
+            if mode != Mode::Skip {
                 let inst = self.env.instances[*idx].clone();
-                let short = super::types::unqualify(&inst.class);
-                let ctx = if *anyclass {
-                    self.anyclass_context(&inst)
-                } else if matches!(short, "Eq" | "Ord" | "Show" | "Read" | "Data") && inst.head.len() == 1 {
-                    self.derived_context(&inst, dd)
-                } else if matches!(short, "Functor" | "Foldable" | "Traversable") && inst.head.len() == 1 {
-                    // A class of the last parameter: its context (the fields' needs) is reduced
-                    // through the instances (`Traversable (OMap k)` to `Ord k`).
-                    self.reduce_derived_preds(&inst)
-                } else {
-                    None
+                let vk = self.instance_var_kinds(&inst.class, &inst.head, &[], inst.nvars as usize, &[], &[], &[]);
+                self.env.instances.set_context_and_var_kinds(*idx, Vec::new(), vk);
+            }
+        }
+
+        for _round in 0..16 {
+            let mut changed = false;
+            for (pos, (idx, dd, _)) in insts.iter().enumerate() {
+                if failed[pos] || modes[pos] == Mode::Skip {
+                    continue;
+                }
+                let inst = self.env.instances[*idx].clone();
+                let ctx = match modes[pos] {
+                    Mode::Anyclass => self.anyclass_context(&inst),
+                    Mode::Value => self.derived_context(&inst, dd),
+                    Mode::Ctor => self
+                        .derived_ctor_context(&inst, dd)
+                        .or_else(|| self.reduce_derived_preds_from(&inst, &fallbacks[pos].0)),
+                    Mode::Skip => None,
                 };
-                let Some(ctx) = ctx else { continue };
-                if ctx != inst.ctx {
-                    self.env.instances.set_context(*idx, ctx);
-                    changed = true;
+                match ctx {
+                    Some(ctx) => {
+                        if ctx != inst.ctx {
+                            self.env.instances.set_context(*idx, ctx);
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        failed[pos] = true;
+                        let (fb_ctx, fb_vk) = fallbacks[pos].clone();
+                        if fb_ctx != inst.ctx {
+                            changed = true;
+                        }
+                        self.env.instances.set_context_and_var_kinds(*idx, fb_ctx, fb_vk);
+                    }
                 }
             }
             if !changed {
-                return;
+                break;
             }
+        }
+
+        // Recompute `var_kinds` from the final inferred context.
+        for (pos, (idx, _, _)) in insts.iter().enumerate() {
+            if failed[pos] || modes[pos] == Mode::Skip {
+                continue;
+            }
+            let inst = self.env.instances[*idx].clone();
+            let var_kinds = self.instance_var_kinds(
+                &inst.class,
+                &inst.head,
+                &inst.ctx,
+                inst.nvars as usize,
+                &[],
+                &[],
+                &[],
+            );
+            self.env.instances.set_context_and_var_kinds(*idx, inst.ctx, var_kinds);
         }
     }
 
@@ -2279,29 +2350,305 @@ impl Checker {
         Pred { class: p.class.clone(), args: p.args.iter().map(|t| self.normalize(t)).collect() }
     }
 
-    fn derived_context(&mut self, inst: &InstInfo, dd: &DataDecl) -> Option<Vec<Pred>> {
-        if dd.tyvars.len() != inst.nvars as usize || dd.cons.iter().any(|c| !c.exist.is_empty() || c.gadt_result.is_some() || !c.context.is_empty()) {
-            return None;
+    fn ty_mentions_gen(ty: &Ty, target: u32) -> bool {
+        match ty.strip_kind_sig() {
+            Ty::Gen(i) => *i == target,
+            Ty::App(f, a) => Self::ty_mentions_gen(f, target) || Self::ty_mentions_gen(a, target),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                Self::ty_mentions_gen(b, target)
+                    || ps.iter().any(|p| p.args.iter().any(|a| Self::ty_mentions_gen(a, target)))
+            }
+            _ => false,
         }
-        let mut wanted = Vec::new();
-        for c in &dd.cons {
-            for t in super::derive::field_types(c) {
-                let mut tvs: Vec<String> = dd.tyvars.iter().map(|tv| tv.name.clone()).collect();
-                let ty = self.convert_type(&t, &mut tvs).ok()?;
-                if tvs.len() != dd.tyvars.len() {
+    }
+
+    fn ty_gens_below(ty: &Ty, n: u32) -> bool {
+        match ty.strip_kind_sig() {
+            Ty::Gen(i) => *i < n,
+            Ty::App(f, a) => Self::ty_gens_below(f, n) && Self::ty_gens_below(a, n),
+            Ty::Bound(_) | Ty::Meta(_) | Ty::Qual(..) | Ty::Forall(..) => false,
+            _ => true,
+        }
+    }
+
+    /// Unboxed primitive field types handled directly by stock `Eq`/`Ord`/`Show` without a
+    /// typeclass instance on the unboxed type itself.
+    fn is_unboxed_prim_handled(short_class: &str, ty: &Ty) -> bool {
+        let Ty::Con(c) = ty.strip_kind_sig() else {
+            return false;
+        };
+        match short_class {
+            "Eq" | "Ord" => matches!(
+                c.as_str(),
+                "GHC.Prim.Int#"
+                    | "GHC.Prim.Int8#"
+                    | "GHC.Prim.Int16#"
+                    | "GHC.Prim.Int32#"
+                    | "GHC.Prim.Int64#"
+                    | "GHC.Prim.Word#"
+                    | "GHC.Prim.Word8#"
+                    | "GHC.Prim.Word16#"
+                    | "GHC.Prim.Word32#"
+                    | "GHC.Prim.Word64#"
+                    | "GHC.Prim.Char#"
+                    | "GHC.Prim.Addr#"
+                    | "GHC.Prim.Double#"
+                    | "GHC.Prim.Float#"
+            ),
+            "Show" => matches!(
+                c.as_str(),
+                "GHC.Prim.Int#"
+                    | "GHC.Prim.Word#"
+                    | "GHC.Prim.Char#"
+                    | "GHC.Prim.Double#"
+                    | "GHC.Prim.Float#"
+            ),
+            _ => false,
+        }
+    }
+
+    /// Maps a constructor's field types and context predicates into the derived instance's
+    /// `Ty::Gen` numbering: `0..head_arity` are the datatype's parameters (in header order),
+    /// and any existential variables get indices `>= head_arity`.
+    ///
+    /// For constructor classes (`drop_last == true`), `head_arity == inst.nvars + 1` where
+    /// `Ty::Gen(inst.nvars)` is the last parameter; GADT constructors whose last result argument
+    /// is not a bare variable return `Some(None)` so the caller skips the constructor.
+    fn con_fields_and_givens(
+        &mut self,
+        dd: &DataDecl,
+        c: &ConDecl,
+        head_arity: usize,
+        drop_last: bool,
+    ) -> Option<Option<(Vec<Ty>, Vec<Pred>)>> {
+        if let Some(res_ast) = &c.gadt_result {
+            if dd.name.starts_with("R:") {
+                return None;
+            }
+            let mut con_tvs: Vec<String> = Vec::new();
+            let res_ty = self.convert_type(res_ast, &mut con_tvs).ok()?;
+            let res_ty = self.normalize(&res_ty);
+            let (_, res_args) = res_ty.strip_kind_sig().split_apps();
+            if res_args.len() != head_arity {
+                return None;
+            }
+            if drop_last {
+                let last_arg = res_args.last()?.strip_kind_sig();
+                let Ty::Gen(last_v) = last_arg else {
+                    return Some(None);
+                };
+                if res_args[..head_arity - 1].iter().any(|a| Self::ty_mentions_gen(a, *last_v)) {
                     return None;
                 }
-                wanted.push(Pred { class: inst.class.clone(), args: vec![self.normalize(&ty)] });
+            }
+            let mut sub_map: HashMap<u32, Ty> = HashMap::new();
+            for (i, arg) in res_args.iter().enumerate() {
+                if let Ty::Gen(v) = arg.strip_kind_sig() {
+                    sub_map.entry(*v).or_insert(Ty::Gen(i as u32));
+                }
+            }
+            let mut raw_ctx = Vec::new();
+            for pred_ast in &c.context {
+                raw_ctx.extend(self.convert_context_item(pred_ast, &mut con_tvs).ok()?);
+            }
+            let mut raw_fields = Vec::new();
+            for ft_ast in super::derive::field_types(c) {
+                raw_fields.push(self.convert_type(&ft_ast, &mut con_tvs).ok()?);
+            }
+            let mut next_exist = head_arity as u32;
+            let subst: Vec<Ty> = (0..con_tvs.len() as u32)
+                .map(|v| {
+                    sub_map.get(&v).cloned().unwrap_or_else(|| {
+                        let g = Ty::Gen(next_exist);
+                        next_exist += 1;
+                        g
+                    })
+                })
+                .collect();
+            let fields: Vec<Ty> = raw_fields
+                .iter()
+                .map(|t| self.normalize(&subst_gen(t, &subst)))
+                .collect();
+            let givens: Vec<Pred> = raw_ctx
+                .iter()
+                .map(|p| self.normalize_pred(&subst_gen_pred(p, &subst)))
+                .collect();
+            Some(Some((fields, givens)))
+        } else {
+            if dd.tyvars.len() != head_arity {
+                return None;
+            }
+            let mut tvs: Vec<String> = dd.tyvars.iter().map(|tv| tv.name.clone()).collect();
+            for e in &c.exist {
+                if !tvs.contains(&e.name) {
+                    tvs.push(e.name.clone());
+                }
+            }
+            let mut givens = Vec::new();
+            for pred_ast in &c.context {
+                for p in self.convert_context_item(pred_ast, &mut tvs).ok()? {
+                    givens.push(self.normalize_pred(&p));
+                }
+            }
+            let mut fields = Vec::new();
+            for ft_ast in super::derive::field_types(c) {
+                let ty = self.convert_type(&ft_ast, &mut tvs).ok()?;
+                fields.push(self.normalize(&ty));
+            }
+            Some(Some((fields, givens)))
+        }
+    }
+
+    fn derived_context(&mut self, inst: &InstInfo, dd: &DataDecl) -> Option<Vec<Pred>> {
+        let head_arity = inst.nvars as usize;
+        let short = super::types::unqualify(&inst.class);
+        // `Read`, `Bounded`, and `Ix` construct values of the datatype, so a constructor's
+        // context is wanted rather than given when deriving them.
+        let constructs_value = matches!(short, "Read" | "Bounded" | "Ix");
+        let this = Pred { class: inst.class.clone(), args: inst.head.clone() };
+        let mut out: Vec<Pred> = Vec::new();
+        let mut stack = vec![this];
+
+        for c in &dd.cons {
+            let Some((fields, con_ctx)) = self.con_fields_and_givens(dd, c, head_arity, false)? else {
+                continue;
+            };
+            let mut local_givens = Vec::new();
+            let mut con_wanted = Vec::new();
+            if constructs_value {
+                con_wanted.extend(con_ctx);
+            } else {
+                for g in &con_ctx {
+                    self.superclass_closure(g, &mut local_givens, 0);
+                }
+            }
+            for ty in fields {
+                if Self::is_unboxed_prim_handled(short, &ty) {
+                    continue;
+                }
+                con_wanted.push(Pred { class: inst.class.clone(), args: vec![ty] });
+            }
+            let mut con_out = Vec::new();
+            for w in con_wanted {
+                self.reduce_derived_pred(w, &local_givens, &mut stack, &mut con_out, 0)?;
+            }
+            for p in con_out {
+                if !p.args.iter().all(|t| Self::ty_gens_below(t, inst.nvars)) {
+                    return None;
+                }
+                if !out.contains(&p) {
+                    out.push(p);
+                }
             }
         }
         // `Data` has `Typeable` as a superclass: every parameter must be Typeable (a phantom one
         // included), unless its `Data` constraint implies it.
-        if super::types::unqualify(&inst.class) == "Data" {
+        if short == "Data" {
             for i in 0..inst.nvars {
-                wanted.push(Pred { class: "GHC.Internal.Data.Typeable.Internal.Typeable".into(), args: vec![Ty::Gen(i)] });
+                let p = Pred {
+                    class: super::solve::TYPEABLE_CLASS.into(),
+                    args: vec![Ty::Gen(i)],
+                };
+                if !out.contains(&p) {
+                    out.push(p);
+                }
             }
         }
-        self.reduce_wanted_context(inst, wanted)
+        self.prune_implied_preds(&mut out);
+        Some(out)
+    }
+
+    fn collect_ctor_wanted(ty: &Ty, last_gen: u32, class: &str, out: &mut Vec<Pred>) {
+        let ty = ty.strip_kind_sig();
+        if !Self::ty_mentions_gen(ty, last_gen) {
+            return;
+        }
+        match ty {
+            Ty::Gen(i) if *i == last_gen => return,
+            Ty::Qual(_, body) | Ty::Forall(_, _, body) => {
+                Self::collect_ctor_wanted(body, last_gen, class, out);
+                return;
+            }
+            _ => {}
+        }
+        if let Some((a, b)) = ty.as_fun() {
+            Self::collect_ctor_wanted(a, last_gen, class, out);
+            Self::collect_ctor_wanted(b, last_gen, class, out);
+            return;
+        }
+        let (head, args) = ty.split_apps();
+        if let Ty::Con(c) = head.strip_kind_sig() {
+            if c == super::types::LIST && args.len() == 1 {
+                Self::collect_ctor_wanted(args[0], last_gen, class, out);
+                return;
+            }
+            if c.starts_with("Builtin.(") && args.len() >= 2 {
+                for a in args {
+                    Self::collect_ctor_wanted(a, last_gen, class, out);
+                }
+                return;
+            }
+        }
+        if let Ty::App(g, arg) = ty {
+            if !Self::ty_mentions_gen(g, last_gen) && Self::ty_mentions_gen(arg, last_gen) {
+                out.push(Pred { class: class.to_string(), args: vec![(**g).clone()] });
+                Self::collect_ctor_wanted(arg, last_gen, class, out);
+            }
+        }
+    }
+
+    fn derived_ctor_context(&mut self, inst: &InstInfo, dd: &DataDecl) -> Option<Vec<Pred>> {
+        let head_arity = inst.nvars as usize + 1;
+        let last_gen = inst.nvars;
+        let this = Pred { class: inst.class.clone(), args: inst.head.clone() };
+        let mut out: Vec<Pred> = Vec::new();
+        let mut stack = vec![this];
+
+        for c in &dd.cons {
+            let Some((fields, con_ctx)) = self.con_fields_and_givens(dd, c, head_arity, true)? else {
+                continue;
+            };
+            let mut local_givens = Vec::new();
+            for g in &con_ctx {
+                self.superclass_closure(g, &mut local_givens, 0);
+            }
+            let mut con_wanted = Vec::new();
+            for ty in &fields {
+                Self::collect_ctor_wanted(ty, last_gen, &inst.class, &mut con_wanted);
+            }
+            let mut con_out = Vec::new();
+            for w in con_wanted {
+                self.reduce_derived_pred(w, &local_givens, &mut stack, &mut con_out, 0)?;
+            }
+            for p in con_out {
+                if !p.args.iter().all(|t| Self::ty_gens_below(t, inst.nvars)) {
+                    return None;
+                }
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        self.prune_implied_preds(&mut out);
+        Some(out)
+    }
+
+    /// Drops any constraint in `out` already implied by another constraint's superclasses.
+    fn prune_implied_preds(&self, out: &mut Vec<Pred>) {
+        let mut implied = Vec::new();
+        for (i, p) in out.iter().enumerate() {
+            if implied.contains(p) {
+                continue;
+            }
+            let mut closure = Vec::new();
+            self.superclass_closure(p, &mut closure, 0);
+            for q in closure.into_iter().skip(1) {
+                if q != *p && out.iter().enumerate().any(|(j, o)| j != i && *o == q) && !implied.contains(&q) {
+                    implied.push(q);
+                }
+            }
+        }
+        out.retain(|p| !implied.contains(p));
     }
 
     /// The context of a derived instance: what `wanted` reduces to, over the instance's own
@@ -2311,44 +2658,72 @@ impl Checker {
         let mut out: Vec<Pred> = Vec::new();
         let mut stack = vec![this];
         for w in wanted {
-            self.reduce_derived_pred(w, &mut stack, &mut out, 0)?;
+            self.reduce_derived_pred(w, &[], &mut stack, &mut out, 0)?;
         }
-        // A constraint another one implies through its superclasses is left out.
-        let mut implied = Vec::new();
-        for (i, p) in out.iter().enumerate() {
-            let mut closure = Vec::new();
-            self.superclass_closure(p, &mut closure, 0);
-            for q in closure.into_iter().skip(1) {
-                if q != *p && out.iter().enumerate().any(|(j, o)| j != i && *o == q) {
-                    implied.push(q);
-                }
-            }
-        }
-        out.retain(|p| !implied.contains(p));
+        self.prune_implied_preds(&mut out);
         Some(out)
     }
 
-    fn reduce_derived_preds(&mut self, inst: &InstInfo) -> Option<Vec<Pred>> {
+    fn reduce_derived_preds_from(&mut self, inst: &InstInfo, initial: &[Pred]) -> Option<Vec<Pred>> {
         let this = Pred { class: inst.class.clone(), args: inst.head.clone() };
         let mut out: Vec<Pred> = Vec::new();
         let mut stack = vec![this];
-        for w in inst.ctx.clone() {
-            self.reduce_derived_pred(w, &mut stack, &mut out, 0)?;
+        for w in initial.iter().cloned() {
+            self.reduce_derived_pred(w, &[], &mut stack, &mut out, 0)?;
         }
+        self.prune_implied_preds(&mut out);
         Some(out)
     }
 
-    fn reduce_derived_pred(&mut self, p: Pred, stack: &mut Vec<Pred>, out: &mut Vec<Pred>, depth: usize) -> Option<()> {
+    fn reduce_derived_pred(
+        &mut self,
+        p: Pred,
+        local_givens: &[Pred],
+        stack: &mut Vec<Pred>,
+        out: &mut Vec<Pred>,
+        depth: usize,
+    ) -> Option<()> {
         if depth > 40 {
             return None;
         }
-        if super::solve::is_eq_class(&p.class) && p.args.len() == 2 && p.args[0] == p.args[1] {
+        if super::solve::is_eq_class(&p.class)
+            && p.args.len() == 2
+            && p.args[0].strip_kind_sig() == p.args[1].strip_kind_sig()
+        {
             return Some(());
         }
+        if local_givens.contains(&p) {
+            return Some(());
+        }
+        // An instance being derived needs nothing more of itself (a recursive type).
+        if stack.contains(&p) {
+            return Some(());
+        }
+        // `Typeable` has no instances to look up (the solver builds its evidence): an application
+        // needs its parts' (`Typeable 'L` of a field `Bias 'L (OMap k v)` needs nothing).
+        if p.class == super::solve::TYPEABLE_CLASS && p.args.len() == 1 {
+            match p.args[0].strip_kind_sig() {
+                Ty::Gen(_) => {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                    return Some(());
+                }
+                Ty::Con(_) => return Some(()),
+                Ty::App(f, a) => {
+                    let f = (**f).clone();
+                    let a = (**a).clone();
+                    self.reduce_derived_pred(Pred { class: p.class.clone(), args: vec![f] }, local_givens, stack, out, depth + 1)?;
+                    self.reduce_derived_pred(Pred { class: p.class.clone(), args: vec![a] }, local_givens, stack, out, depth + 1)?;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
         let head_is_var = |t: &Ty| {
-            let mut h = t;
+            let mut h = t.strip_kind_sig();
             while let Ty::App(f, _) = h {
-                h = f;
+                h = f.strip_kind_sig();
             }
             matches!(h, Ty::Gen(_))
         };
@@ -2358,32 +2733,16 @@ impl Checker {
             }
             return Some(());
         }
-        // An instance being derived needs nothing more of itself (a recursive type).
-        if stack.contains(&p) {
-            return Some(());
-        }
         // Built-in literal classes (`KnownNat 5`, `KnownSymbol "foo"`, `KnownChar 'a'`) have
         // compiler-synthesized evidence and need no context.
         if self.known_literal_evidence(&p).is_some() {
-            return Some(());
-        }
-        // `Typeable` has no instances to look up (the solver builds its evidence): an application
-        // needs its parts' (`Typeable 'L` of a field `Bias 'L (OMap k v)` needs nothing).
-        if p.class == super::solve::TYPEABLE_CLASS && p.args.len() == 1 {
-            let (head, args) = p.args[0].split_apps();
-            if !matches!(head, Ty::Con(_)) {
-                return None;
-            }
-            for a in args.into_iter().cloned().collect::<Vec<_>>() {
-                self.reduce_derived_pred(Pred { class: p.class.clone(), args: vec![a] }, stack, out, depth + 1)?;
-            }
             return Some(());
         }
         let (_, subs) = self.find_instance(&p)?;
         stack.push(p);
         for s in subs {
             let s = Pred { class: s.class.clone(), args: s.args.iter().map(|t| self.normalize(&self.metas.zonk(t))).collect() };
-            self.reduce_derived_pred(s, stack, out, depth + 1)?;
+            self.reduce_derived_pred(s, local_givens, stack, out, depth + 1)?;
         }
         stack.pop();
         Some(())
