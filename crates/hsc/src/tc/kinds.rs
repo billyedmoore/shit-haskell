@@ -78,7 +78,7 @@ pub fn canonical_kind_con(name: &str) -> Kind {
         "GHC.Types.CONSTRAINT" | "GHC.Prim.CONSTRAINT" => Kind::Con("GHC.Prim.CONSTRAINT".into()),
         "GHC.Types.Constraint" | "Data.Kind.Constraint" => Kind::Con("GHC.Types.Constraint".into()),
         "GHC.Types.LiftedRep" | "GHC.Types.'LiftedRep" => lifted_rep(),
-        "GHC.Types.UnliftedRep" => Kind::App(
+        "GHC.Types.UnliftedRep" | "GHC.Types.'UnliftedRep" => Kind::App(
             Rc::new(Kind::Con("GHC.Types.'BoxedRep".into())),
             Rc::new(Kind::Con("GHC.Types.'Unlifted".into())),
         ),
@@ -89,7 +89,7 @@ pub fn canonical_kind_con(name: &str) -> Kind {
                 Rc::new(Kind::Con("GHC.Types.'Unlifted".into())),
             )),
         ),
-        "GHC.Types.ZeroBitRep" => Kind::App(
+        "GHC.Types.ZeroBitRep" | "GHC.Types.'ZeroBitRep" => Kind::App(
             Rc::new(Kind::Con("GHC.Types.'TupleRep".into())),
             Rc::new(Kind::Con("Builtin.'[]".into())),
         ),
@@ -106,6 +106,55 @@ pub fn canonical_kind_con(name: &str) -> Kind {
         "GHC.Internal.TypeLits.Symbol" | "GHC.TypeLits.Symbol" => Kind::Con("GHC.Types.Symbol".into()),
         "GHC.Types.List" => Kind::Con(LIST.into()),
         _ => Kind::Con(name.to_string()),
+    }
+}
+
+/// Returns the canonical runtime representation name (`"BoxedRep Lifted"`, `"BoxedRep Unlifted"`,
+/// `"IntRep"`, `"WordRep"`, ...) if `k` is a concrete `TYPE <rep>` kind (including `Kind::Star`
+/// for `Type = TYPE ('BoxedRep 'Lifted)`), or `None` if `k` is representation-polymorphic or
+/// not a `TYPE` kind.
+pub fn runtime_rep_of_kind(k: &Kind) -> Option<String> {
+    match k {
+        Kind::Star => Some("BoxedRep Lifted".into()),
+        Kind::Con(c) => match c.as_str() {
+            "GHC.Types.Type" | "Data.Kind.Type" | "*" | "★" => Some("BoxedRep Lifted".into()),
+            "GHC.Types.UnliftedType" => Some("BoxedRep Unlifted".into()),
+            "GHC.Types.ZeroBitType" => Some("ZeroBitRep".into()),
+            _ => None,
+        },
+        Kind::App(f, r)
+            if matches!(f.as_ref(), Kind::Con(n) if n == "GHC.Prim.TYPE" || n == "GHC.Types.TYPE") =>
+        {
+            if is_lifted_rep(r) {
+                return Some("BoxedRep Lifted".into());
+            }
+            match r.as_ref() {
+                Kind::Con(n) => {
+                    let bare = unqualify(n).trim_start_matches('\'');
+                    Some(match bare {
+                        "LiftedRep" => "BoxedRep Lifted".to_string(),
+                        "UnliftedRep" => "BoxedRep Unlifted".to_string(),
+                        "ZeroBitRep" => "ZeroBitRep".to_string(),
+                        other => other.to_string(),
+                    })
+                }
+                Kind::App(b, l) => match (b.as_ref(), l.as_ref()) {
+                    (Kind::Con(bn), Kind::Con(ln))
+                        if unqualify(bn).trim_start_matches('\'') == "BoxedRep" =>
+                    {
+                        Some(format!("BoxedRep {}", unqualify(ln).trim_start_matches('\'')))
+                    }
+                    (Kind::Con(bn), Kind::Con(ln))
+                        if unqualify(bn).trim_start_matches('\'') == "TupleRep" && ln == "Builtin.'[]" =>
+                    {
+                        Some("ZeroBitRep".into())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -622,6 +671,43 @@ mod sharing_tests {
         assert_eq!(env.zonk(&type_r), Kind::Star);
         let int_rep = kapp(Kind::Con("GHC.Prim.TYPE".into()), Kind::Con("GHC.Types.'IntRep".into()));
         assert!(env.unify(&int_rep, &Kind::Star).is_err());
+    }
+
+    #[test]
+    fn distinct_concrete_runtime_reps_never_unify() {
+        let mut env = KindEnv::default();
+        let type_con = || Kind::Con("GHC.Prim.TYPE".into());
+        let lifted = kapp(type_con(), lifted_rep());
+        let lifted_syn = kapp(type_con(), canonical_kind_con("GHC.Types.LiftedRep"));
+        let unlifted = kapp(type_con(), canonical_kind_con("GHC.Types.UnliftedRep"));
+        let unlifted_type = canonical_kind_con("GHC.Types.UnliftedType");
+        assert_eq!(lifted, Kind::Star);
+        assert_eq!(lifted_syn, Kind::Star);
+        assert_eq!(unlifted, unlifted_type);
+
+        let concrete = [
+            ("BoxedRep Lifted", Kind::Star),
+            ("BoxedRep Unlifted", unlifted),
+            ("IntRep", kapp(type_con(), Kind::Con("GHC.Types.'IntRep".into()))),
+            ("WordRep", kapp(type_con(), Kind::Con("GHC.Types.'WordRep".into()))),
+            ("Int64Rep", kapp(type_con(), Kind::Con("GHC.Types.'Int64Rep".into()))),
+            ("Word64Rep", kapp(type_con(), Kind::Con("GHC.Types.'Word64Rep".into()))),
+            ("AddrRep", kapp(type_con(), Kind::Con("GHC.Types.'AddrRep".into()))),
+            ("FloatRep", kapp(type_con(), Kind::Con("GHC.Types.'FloatRep".into()))),
+            ("DoubleRep", kapp(type_con(), Kind::Con("GHC.Types.'DoubleRep".into()))),
+        ];
+        for (i, (name_i, k_i)) in concrete.iter().enumerate() {
+            assert_eq!(runtime_rep_of_kind(k_i).as_deref(), Some(*name_i));
+            assert!(env.unify(k_i, k_i).is_ok());
+            for (j, (_, k_j)) in concrete.iter().enumerate() {
+                if i != j {
+                    assert!(env.unify(k_i, k_j).is_err(), "expected {name_i} not to unify with index {j}");
+                }
+            }
+        }
+        // Polymorphic TYPE r has no concrete rep.
+        let poly = kapp(type_con(), Kind::Gen(0));
+        assert_eq!(runtime_rep_of_kind(&poly), None);
     }
 }
 

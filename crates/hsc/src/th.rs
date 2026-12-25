@@ -11,6 +11,10 @@ use crate::interp::{Runtime, Value};
 use crate::syntax::ast::*;
 use crate::syntax::token::PrimLit;
 
+/// Record field labels in scope for constructors and record pattern synonyms, keyed by
+/// `(qualifier, occurrence)` (matching `Pat::Rec { con, .. }`).
+pub type RecordFields = crate::fx::FxHashMap<(Option<String>, String), Vec<String>>;
+
 /// What syntactic category a splice produces.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SpliceKind {
@@ -68,17 +72,23 @@ fn app(f: Expr, a: Expr) -> Expr {
 /// belong to the quotation), leaving placeholders; quasi-quotations are splices of their quoter.
 /// When `allow_th` is false (e.g. `QuasiQuotes` is on under `-XSafe` with `TemplateHaskell`
 /// disabled), only quasi-quotations are taken and raw TH splices are left for the renamer to reject.
-pub fn take_splices(m: &mut Module, allow_th: bool) -> Vec<Splice> {
+pub fn take_splices(m: &mut Module, allow_th: bool, record_fields: Option<&RecordFields>) -> Vec<Splice> {
     let mut out = Vec::new();
     let mut locals = Vec::new();
-    walk_decls(&mut m.decls, &mut locals, &mut |node, ls| match node {
-        WalkNode::Expr(e) => take_one_expr(e, ls, &mut out, allow_th),
-        WalkNode::Pat(p) => take_one_pat(p, ls, &mut out, allow_th),
+    walk_decls_with(&mut m.decls, &mut locals, record_fields, &mut |node, ls| match node {
+        WalkNode::Expr(e) => take_one_expr(e, ls, record_fields, &mut out, allow_th),
+        WalkNode::Pat(p) => take_one_pat(p, ls, record_fields, &mut out, allow_th),
     });
     out
 }
 
-fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>, allow_th: bool) -> bool {
+fn take_one_expr(
+    e: &mut Expr,
+    locals: &[String],
+    record_fields: Option<&RecordFields>,
+    out: &mut Vec<Splice>,
+    allow_th: bool,
+) -> bool {
     match e {
         // A quotation's splices are part of it.
         Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..) => true,
@@ -90,14 +100,14 @@ fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>, allow_t
             let typed = *typed;
             // `$$e` with `e :: Code Q t`: its expression is `unTypeCode e`.
             let run = if typed { app(th_var("GHC.Internal.TH.Syntax", "unTypeCode", loc), inner.clone()) } else { inner.clone() };
-            let run = localise_name_quotes(run, locals);
+            let run = localise_name_quotes(run, locals, record_fields);
             out.push(Splice { kind: SpliceKind::Exp, body: run, loc, locals: locals.to_vec() });
             let result = Expr::Var(QName::unqual(placeholder(out.len() - 1)), loc);
             // The result of `$$e` has the type `t` of `e :: Code Q t`, as in GHC, rather than the
             // most general type of the expression it produced (`\x -> x * 3` for a `Code Q (Int ->
             // Int)` must not leave its literal's type open): `asTypeOf result $$e`, where the type
             // checker types `$$e` from `e` and gives it no code.
-            *e = if typed && typable_copy(&inner, locals) {
+            *e = if typed && typable_copy(&inner, locals, record_fields) {
                 app(app(th_var("GHC.Internal.Base", "asTypeOf", loc), result), Expr::Splice(true, Box::new(inner), loc))
             } else {
                 result
@@ -125,9 +135,9 @@ fn take_one_expr(e: &mut Expr, locals: &[String], out: &mut Vec<Splice>, allow_t
 /// A splice body runs in a module of its own, where the local variables of the splice's site
 /// are not bound: a quote of one (`'prop_eq` naming a `where` binding, vector's tests) is the
 /// `mkName` of its occurrence, as the renamer makes a quote of any local variable.
-fn localise_name_quotes(mut body: Expr, site: &[String]) -> Expr {
+fn localise_name_quotes(mut body: Expr, site: &[String], record_fields: Option<&RecordFields>) -> Expr {
     let mut locals = site.to_vec();
-    walk_expr(&mut body, &mut locals, &mut |node, ls| match node {
+    walk_expr_with(&mut body, &mut locals, record_fields, &mut |node, ls| match node {
         WalkNode::Expr(Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..)) => true,
         WalkNode::Expr(e @ Expr::NameQuote(false, QName { qual: None, .. }, _)) => {
             let Expr::NameQuote(_, q, loc) = &*e else { unreachable!() };
@@ -151,13 +161,19 @@ fn is_pat_quasiquote(e: &Expr) -> bool {
     )
 }
 
-fn take_one_pat(p: &mut Pat, locals: &[String], out: &mut Vec<Splice>, allow_th: bool) -> bool {
+fn take_one_pat(
+    p: &mut Pat,
+    locals: &[String],
+    record_fields: Option<&RecordFields>,
+    out: &mut Vec<Splice>,
+    allow_th: bool,
+) -> bool {
     if let Pat::Splice(body, loc) = p {
         if !allow_th && !is_pat_quasiquote(body) {
             return false;
         }
         let loc = *loc;
-        let inner = localise_name_quotes(std::mem::replace(body.as_mut(), Expr::Wild(loc)), locals);
+        let inner = localise_name_quotes(std::mem::replace(body.as_mut(), Expr::Wild(loc)), locals, record_fields);
         out.push(Splice { kind: SpliceKind::Pat, body: inner, loc, locals: locals.to_vec() });
         *p = Pat::Var(placeholder(out.len() - 1), loc);
         return true;
@@ -168,11 +184,11 @@ fn take_one_pat(p: &mut Pat, locals: &[String], out: &mut Vec<Splice>, allow_th:
 /// Whether a typed splice's expression can be kept to type its result: one with no
 /// quotations, splices or quasi-quotations of its own (those are expanded only in the copy
 /// that runs) and no variables bound around the splice (a quotation would lift them).
-fn typable_copy(e: &Expr, locals: &[String]) -> bool {
+fn typable_copy(e: &Expr, locals: &[String], record_fields: Option<&RecordFields>) -> bool {
     let mut copy = e.clone();
     let mut ok = true;
     let mut inner_locals = Vec::new();
-    walk_expr(&mut copy, &mut inner_locals, &mut |node, _| {
+    walk_expr_with(&mut copy, &mut inner_locals, record_fields, &mut |node, _| {
         if let WalkNode::Expr(x) = node {
             match x {
                 Expr::Quote(..) | Expr::QuoteType(..) | Expr::QuotePat(..) | Expr::QuoteDecls(..) | Expr::Splice(..) => ok = false,
@@ -472,31 +488,44 @@ fn splice_module_at(imports: Vec<Import>, before: Vec<Decl>, splices: &[Splice],
 
 // ----- walking the expressions and patterns of a module ----------------------------------
 
-fn push_pat_vars(p: &Pat, out: &mut Vec<String>) {
+fn push_pat_vars(p: &Pat, out: &mut Vec<String>, record_fields: Option<&RecordFields>) {
     match p {
         Pat::Var(v, _) => out.push(v.clone()),
         Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
             for x in ps {
-                push_pat_vars(x, out);
+                push_pat_vars(x, out, record_fields);
             }
         }
-        Pat::Rec { fields, .. } => {
+        Pat::Rec { con, fields, dotdot, .. } => {
             for (q, fp) in fields {
                 match fp {
-                    Some(x) => push_pat_vars(x, out),
+                    Some(x) => push_pat_vars(x, out, record_fields),
                     None => out.push(q.name.clone()),
+                }
+            }
+            if *dotdot {
+                if let Some(rf) = record_fields {
+                    if let Some(labels) = rf.get(&(con.qual.clone(), con.name.clone())) {
+                        for label in labels {
+                            if !fields.iter().any(|(q, _)| q.name == *label) {
+                                out.push(label.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
         Pat::As(v, x, _) => {
             out.push(v.clone());
-            push_pat_vars(x, out);
+            push_pat_vars(x, out, record_fields);
         }
-        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => push_pat_vars(x, out),
+        Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) | Pat::View(_, x, _) => {
+            push_pat_vars(x, out, record_fields)
+        }
         Pat::OpChain(items, _) => {
             for it in items {
                 if let PatOpItem::Operand(x) = it {
-                    push_pat_vars(x, out);
+                    push_pat_vars(x, out, record_fields);
                 }
             }
         }
@@ -504,13 +533,15 @@ fn push_pat_vars(p: &Pat, out: &mut Vec<String>) {
     }
 }
 
-fn push_decl_binders(ds: &[Decl], out: &mut Vec<String>) {
+fn push_decl_binders(ds: &[Decl], out: &mut Vec<String>, record_fields: Option<&RecordFields>) {
     for d in ds {
         match d {
             Decl::Fun { name, .. } => out.push(name.clone()),
-            Decl::PatBind { pat, .. } => push_pat_vars(pat, out),
-            Decl::MultBind { decl, .. } => push_decl_binders(std::slice::from_ref(decl.as_ref()), out),
-            Decl::Many(inner) => push_decl_binders(inner, out),
+            Decl::PatBind { pat, .. } => push_pat_vars(pat, out, record_fields),
+            Decl::MultBind { decl, .. } => {
+                push_decl_binders(std::slice::from_ref(decl.as_ref()), out, record_fields)
+            }
+            Decl::Many(inner) => push_decl_binders(inner, out, record_fields),
             _ => {}
         }
     }
@@ -812,201 +843,244 @@ enum WalkNode<'a> {
 /// Calls `f` on every expression and pattern of the declarations, outermost first;
 /// returning `true` skips visiting children.
 fn walk_decls(ds: &mut [Decl], locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+    walk_decls_with(ds, locals, None, f);
+}
+
+fn walk_decls_with(
+    ds: &mut [Decl],
+    locals: &mut Vec<String>,
+    rf: Option<&RecordFields>,
+    f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool,
+) {
     for d in ds {
-        walk_decl(d, locals, f);
+        walk_decl(d, locals, rf, f);
     }
 }
 
-fn walk_decl(d: &mut Decl, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+fn walk_decl(
+    d: &mut Decl,
+    locals: &mut Vec<String>,
+    rf: Option<&RecordFields>,
+    f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool,
+) {
     match d {
         Decl::Fun { clauses, .. } => {
             for c in clauses {
                 for p in &mut c.pats {
-                    walk_pat(p, locals, f);
+                    walk_pat(p, locals, rf, f);
                 }
                 let mark = locals.len();
                 for p in &c.pats {
-                    push_pat_vars(p, locals);
+                    push_pat_vars(p, locals, rf);
                 }
-                walk_rhs(&mut c.rhs, locals, f);
+                walk_rhs(&mut c.rhs, locals, rf, f);
                 locals.truncate(mark);
             }
         }
         Decl::PatBind { pat, rhs, .. } => {
-            walk_pat(pat, locals, f);
-            walk_rhs(rhs, locals, f);
+            walk_pat(pat, locals, rf, f);
+            walk_rhs(rhs, locals, rf, f);
         }
-        Decl::MultBind { decl, .. } => walk_decl(decl, locals, f),
-        Decl::IPBind { expr, .. } => walk_expr(expr, locals, f),
-        Decl::Instance(id) => walk_decls(&mut id.decls, locals, f),
-        Decl::Class(cd) => walk_decls(&mut cd.decls, locals, f),
-        Decl::Many(ds) => walk_decls(ds, locals, f),
+        Decl::MultBind { decl, .. } => walk_decl(decl, locals, rf, f),
+        Decl::IPBind { expr, .. } => walk_expr_with(expr, locals, rf, f),
+        Decl::Instance(id) => walk_decls_with(&mut id.decls, locals, rf, f),
+        Decl::Class(cd) => walk_decls_with(&mut cd.decls, locals, rf, f),
+        Decl::Many(ds) => walk_decls_with(ds, locals, rf, f),
         _ => {}
     }
 }
 
-fn walk_rhs(r: &mut Rhs, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+fn walk_rhs(
+    r: &mut Rhs,
+    locals: &mut Vec<String>,
+    rf: Option<&RecordFields>,
+    f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool,
+) {
     let mark = locals.len();
-    push_decl_binders(&r.wheres, locals);
+    push_decl_binders(&r.wheres, locals, rf);
     match &mut r.body {
-        Body::Plain(e) => walk_expr(e, locals, f),
+        Body::Plain(e) => walk_expr_with(e, locals, rf, f),
         Body::Guarded(alts) => {
             for (gs, e) in alts {
                 let gmark = locals.len();
-                walk_stmts_in_scope(gs, locals, f);
-                walk_expr(e, locals, f);
+                walk_stmts_in_scope(gs, locals, rf, f);
+                walk_expr_with(e, locals, rf, f);
                 locals.truncate(gmark);
             }
         }
     }
-    walk_decls(&mut r.wheres, locals, f);
+    walk_decls_with(&mut r.wheres, locals, rf, f);
     locals.truncate(mark);
 }
 
-fn walk_stmts(ss: &mut [Stmt], locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+fn walk_stmts(
+    ss: &mut [Stmt],
+    locals: &mut Vec<String>,
+    rf: Option<&RecordFields>,
+    f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool,
+) {
     let mark = locals.len();
-    walk_stmts_in_scope(ss, locals, f);
+    walk_stmts_in_scope(ss, locals, rf, f);
     locals.truncate(mark);
 }
 
-fn walk_stmts_in_scope(ss: &mut [Stmt], locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+fn walk_stmts_in_scope(
+    ss: &mut [Stmt],
+    locals: &mut Vec<String>,
+    rf: Option<&RecordFields>,
+    f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool,
+) {
     for s in ss {
         match s {
             Stmt::Bind { pat, expr, .. } => {
-                walk_pat(pat, locals, f);
-                walk_expr(expr, locals, f);
-                push_pat_vars(pat, locals);
+                walk_pat(pat, locals, rf, f);
+                walk_expr_with(expr, locals, rf, f);
+                push_pat_vars(pat, locals, rf);
             }
-            Stmt::Expr { expr, .. } => walk_expr(expr, locals, f),
+            Stmt::Expr { expr, .. } => walk_expr_with(expr, locals, rf, f),
             Stmt::Let { decls, .. } => {
-                push_decl_binders(decls, locals);
-                walk_decls(decls, locals, f);
+                push_decl_binders(decls, locals, rf);
+                walk_decls_with(decls, locals, rf, f);
             }
         }
     }
 }
 
-fn walk_pat(p: &mut Pat, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+fn walk_pat(
+    p: &mut Pat,
+    locals: &mut Vec<String>,
+    rf: Option<&RecordFields>,
+    f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool,
+) {
     if f(WalkNode::Pat(p), locals) {
         return;
     }
     match p {
         Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
             for x in ps {
-                walk_pat(x, locals, f);
+                walk_pat(x, locals, rf, f);
             }
         }
         Pat::Rec { fields, .. } => {
             for (_, x) in fields {
                 if let Some(x) = x {
-                    walk_pat(x, locals, f);
+                    walk_pat(x, locals, rf, f);
                 }
             }
         }
-        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) => walk_pat(x, locals, f),
+        Pat::As(_, x, _) | Pat::Lazy(x, _) | Pat::Bang(x, _) | Pat::Sig(x, _, _) => walk_pat(x, locals, rf, f),
         Pat::View(e, x, _) => {
-            walk_expr(e, locals, f);
-            walk_pat(x, locals, f);
+            walk_expr_with(e, locals, rf, f);
+            walk_pat(x, locals, rf, f);
         }
         Pat::OpChain(items, _) => {
             for it in items {
                 if let PatOpItem::Operand(x) = it {
-                    walk_pat(x, locals, f);
+                    walk_pat(x, locals, rf, f);
                 }
             }
         }
-        Pat::Splice(e, _) => walk_expr(e, locals, f),
+        Pat::Splice(e, _) => walk_expr_with(e, locals, rf, f),
         Pat::Wild(_) | Pat::Var(..) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
     }
 }
 
 fn walk_expr(e: &mut Expr, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool) {
+    walk_expr_with(e, locals, None, f);
+}
+
+fn walk_expr_with(
+    e: &mut Expr,
+    locals: &mut Vec<String>,
+    rf: Option<&RecordFields>,
+    f: &mut dyn FnMut(WalkNode<'_>, &[String]) -> bool,
+) {
     if f(WalkNode::Expr(e), locals) {
         return;
     }
     match e {
         Expr::App(a, b) | Expr::ViewPat(a, b, _) => {
-            walk_expr(a, locals, f);
-            walk_expr(b, locals, f);
+            walk_expr_with(a, locals, rf, f);
+            walk_expr_with(b, locals, rf, f);
         }
         Expr::TyApp(a, _, _) | Expr::Sig(a, _, _) | Expr::AsPat(_, a, _) | Expr::LazyPat(a, _) | Expr::BangPat(a, _) => {
-            walk_expr(a, locals, f)
+            walk_expr_with(a, locals, rf, f)
         }
         Expr::OpChain(items, _) => {
             for it in items {
                 if let OpItem::Operand(x) = it {
-                    walk_expr(x, locals, f);
+                    walk_expr_with(x, locals, rf, f);
                 }
             }
         }
         Expr::Lam(pats, body, _) => {
             for p in pats.iter_mut() {
-                walk_pat(p, locals, f);
+                walk_pat(p, locals, rf, f);
             }
             let mark = locals.len();
             for p in pats.iter() {
-                push_pat_vars(p, locals);
+                push_pat_vars(p, locals, rf);
             }
-            walk_expr(body, locals, f);
+            walk_expr_with(body, locals, rf, f);
             locals.truncate(mark);
         }
         Expr::Let(ds, body, _) => {
             let mark = locals.len();
-            push_decl_binders(ds, locals);
-            walk_decls(ds, locals, f);
-            walk_expr(body, locals, f);
+            push_decl_binders(ds, locals, rf);
+            walk_decls_with(ds, locals, rf, f);
+            walk_expr_with(body, locals, rf, f);
             locals.truncate(mark);
         }
         Expr::If(a, b, c, _) => {
-            walk_expr(a, locals, f);
-            walk_expr(b, locals, f);
-            walk_expr(c, locals, f);
+            walk_expr_with(a, locals, rf, f);
+            walk_expr_with(b, locals, rf, f);
+            walk_expr_with(c, locals, rf, f);
         }
         Expr::MultiIf(alts, _) => {
             for (gs, x) in alts {
                 let mark = locals.len();
-                walk_stmts_in_scope(gs, locals, f);
-                walk_expr(x, locals, f);
+                walk_stmts_in_scope(gs, locals, rf, f);
+                walk_expr_with(x, locals, rf, f);
                 locals.truncate(mark);
             }
         }
         Expr::Case(s, alts, _) => {
-            walk_expr(s, locals, f);
+            walk_expr_with(s, locals, rf, f);
             for a in alts {
-                walk_pat(&mut a.pat, locals, f);
+                walk_pat(&mut a.pat, locals, rf, f);
                 let mark = locals.len();
-                push_pat_vars(&a.pat, locals);
-                walk_rhs(&mut a.rhs, locals, f);
+                push_pat_vars(&a.pat, locals, rf);
+                walk_rhs(&mut a.rhs, locals, rf, f);
                 locals.truncate(mark);
             }
         }
         Expr::LamCase(alts, _) => {
             for a in alts {
-                walk_pat(&mut a.pat, locals, f);
+                walk_pat(&mut a.pat, locals, rf, f);
                 let mark = locals.len();
-                push_pat_vars(&a.pat, locals);
-                walk_rhs(&mut a.rhs, locals, f);
+                push_pat_vars(&a.pat, locals, rf);
+                walk_rhs(&mut a.rhs, locals, rf, f);
                 locals.truncate(mark);
             }
         }
-        Expr::Do(ss, _) => walk_stmts(ss, locals, f),
+        Expr::Do(ss, _) => walk_stmts(ss, locals, rf, f),
         Expr::Tuple(xs, _) => {
             for x in xs.iter_mut().flatten() {
-                walk_expr(x, locals, f);
+                walk_expr_with(x, locals, rf, f);
             }
         }
         Expr::List(xs, _) => {
             for x in xs {
-                walk_expr(x, locals, f);
+                walk_expr_with(x, locals, rf, f);
             }
         }
         Expr::ArithSeq { from, then, to, .. } => {
-            walk_expr(from, locals, f);
+            walk_expr_with(from, locals, rf, f);
             if let Some(t) = then {
-                walk_expr(t, locals, f);
+                walk_expr_with(t, locals, rf, f);
             }
             if let Some(t) = to {
-                walk_expr(t, locals, f);
+                walk_expr_with(t, locals, rf, f);
             }
         }
         Expr::ListComp(body, branches, _) => {
@@ -1014,35 +1088,35 @@ fn walk_expr(e: &mut Expr, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<
             for b in branches.iter() {
                 for s in b {
                     match s {
-                        Stmt::Bind { pat, .. } => push_pat_vars(pat, locals),
-                        Stmt::Let { decls, .. } => push_decl_binders(decls, locals),
+                        Stmt::Bind { pat, .. } => push_pat_vars(pat, locals, rf),
+                        Stmt::Let { decls, .. } => push_decl_binders(decls, locals, rf),
                         Stmt::Expr { .. } => {}
                     }
                 }
             }
-            walk_expr(body, locals, f);
+            walk_expr_with(body, locals, rf, f);
             locals.truncate(mark);
             for b in branches {
-                walk_stmts(b, locals, f);
+                walk_stmts(b, locals, rf, f);
             }
         }
-        Expr::LeftSection(a, _, _) | Expr::RightSection(_, a, _) => walk_expr(a, locals, f),
+        Expr::LeftSection(a, _, _) | Expr::RightSection(_, a, _) => walk_expr_with(a, locals, rf, f),
         Expr::RecCon { fields, .. } => {
             for (_, v) in fields {
                 if let Some(v) = v {
-                    walk_expr(v, locals, f);
+                    walk_expr_with(v, locals, rf, f);
                 }
             }
         }
         Expr::RecUpd(r, fields, _) => {
-            walk_expr(r, locals, f);
+            walk_expr_with(r, locals, rf, f);
             for (_, v) in fields {
                 if let Some(v) = v {
-                    walk_expr(v, locals, f);
+                    walk_expr_with(v, locals, rf, f);
                 }
             }
         }
-        Expr::Splice(_, x, _) => walk_expr(x, locals, f),
+        Expr::Splice(_, x, _) => walk_expr_with(x, locals, rf, f),
         _ => {}
     }
 }
@@ -1055,8 +1129,8 @@ pub fn has_splices(m: &Module, allow_th: bool) -> bool {
     walk_decls(&mut m.decls, &mut locals, &mut |node, ls| {
         let mut sink = Vec::new();
         let hit = match node {
-            WalkNode::Expr(e) => take_one_expr(e, ls, &mut sink, allow_th),
-            WalkNode::Pat(p) => take_one_pat(p, ls, &mut sink, allow_th),
+            WalkNode::Expr(e) => take_one_expr(e, ls, None, &mut sink, allow_th),
+            WalkNode::Pat(p) => take_one_pat(p, ls, None, &mut sink, allow_th),
         };
         if hit && !sink.is_empty() {
             found = true;

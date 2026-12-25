@@ -1924,6 +1924,7 @@ impl Checker {
             let more_general_from = |a: &InstInfo, b: &InstInfo| -> bool {
                 let mut sub: Vec<Option<Ty>> = vec![None; a.nvars as usize];
                 from.iter().all(|&i| self.match_ty(&a.head[i], &rigid(&b.head[i]), &mut sub))
+                    && from.iter().all(|&i| self.inst_kind_at_least_as_general(a, b, i))
                     && self.var_kinds_at_least_as_general(a, &sub, b)
             };
             // Only improve when there is a single most-specific matching instance: if two
@@ -2475,7 +2476,11 @@ impl Checker {
         if let Some(k) = want.strip_prefix("kind:") {
             self.kind_name_of(t).is_none_or(|have| super::families::same_kind(&have, k))
         } else {
-            self.rep_of_type(t).is_none_or(|have| want == have)
+            match self.type_rep_of(t) {
+                TypeRep::Concrete(have) => want == have,
+                TypeRep::Incompatible => false,
+                TypeRep::Unknown => true,
+            }
         }
     }
 
@@ -2496,7 +2501,7 @@ impl Checker {
         let t = self.metas.zonk(t);
         let (head, args) = t.split_apps();
         match head {
-            Ty::Skol(..) => self.kind_name_of(&t),
+            Ty::Skol(..) => self.kind_name_of(&t).map(|tag| normalize_lifted_kind_tag(&tag)),
             Ty::Con(c) if c.starts_with('#') => self.kind_name_of(&t),
             Ty::Con(c) if c == super::types::ARROW => (args.len() == 2).then(|| "Type".into()),
             Ty::Con(c) if c == super::types::FUN => (args.len() == 3).then(|| "Type".into()),
@@ -2529,13 +2534,70 @@ impl Checker {
                         Kind::Star => Some("Type".into()),
                         Kind::Con(c) => tc.generative_kind_con(c),
                         Kind::Arr(_, b) => Some(format!("->:{}", name(tc, b).unwrap_or_else(|| "_".into()))),
-                        _ => None,
+                        other => super::kinds::runtime_rep_of_kind(other).map(|rep| {
+                            if rep == "BoxedRep Lifted" {
+                                "Type".into()
+                            } else {
+                                format!("@(GHC.Prim.TYPE {rep})")
+                            }
+                        }),
                     }
                 }
                 name(self, &k)
             }
             _ => None,
         }
+    }
+
+    /// Whether instance `a`'s head kind constraint at parameter `i` is no more specific than `b`'s.
+    fn inst_kind_at_least_as_general(&self, a: &InstInfo, b: &InstInfo, i: usize) -> bool {
+        let Some(Some(wa)) = a.kinds.get(i) else { return true };
+        if let Some(Some(wb)) = b.kinds.get(i) {
+            return match (wa.strip_prefix("kind:"), wb.strip_prefix("kind:")) {
+                (Some(ka), Some(kb)) => super::families::same_kind(kb, ka),
+                (None, None) => wa == wb,
+                _ => false,
+            };
+        }
+        let Some(bh) = b.head.get(i) else { return false };
+        if let Some(ka) = wa.strip_prefix("kind:") {
+            if self.kind_name_of(bh).is_some_and(|kb| super::families::same_kind(&kb, ka)) {
+                return true;
+            }
+            let (bhead, bargs) = bh.split_apps();
+            if let Ty::Gen(j) = bhead {
+                if let Some(Some(mut vk)) = b.var_kinds.get(*j as usize).map(|o| o.as_deref()) {
+                    for _ in 0..bargs.len() {
+                        let Some(rest) = vk.strip_prefix("->:") else { return false };
+                        vk = rest;
+                    }
+                    return super::families::same_kind(vk, ka);
+                }
+            }
+            return false;
+        }
+        if let Some(rb) = self.rep_of_type(bh) {
+            return rb == *wa;
+        }
+        // `b`'s head may be a variable (or variable application like `f a`) whose kind is fixed
+        // in `b.var_kinds`.
+        let (bhead, bargs) = bh.split_apps();
+        if let Ty::Gen(j) = bhead {
+            if let Some(Some(mut vk)) = b.var_kinds.get(*j as usize).map(|o| o.as_deref()) {
+                for _ in 0..bargs.len() {
+                    let Some(rest) = vk.strip_prefix("->:") else { return false };
+                    vk = rest;
+                }
+                if let Some(rb) = runtime_rep_of_kind_tag(vk) {
+                    return rb == *wa;
+                }
+            }
+        }
+        false
+    }
+
+    fn kinds_at_least_as_general(&self, a: &InstInfo, b: &InstInfo) -> bool {
+        (0..a.kinds.len()).all(|i| self.inst_kind_at_least_as_general(a, b, i))
     }
 
     /// After `a`'s head matched `b`'s (with `b`'s variables rigid as `%rigid{j}`, giving
@@ -2620,35 +2682,163 @@ impl Checker {
     /// The runtime representation of a zonked type's kind, as an annotation names it (`Int#` is
     /// "IntRep", a data type "BoxedRep Lifted"); None when not known here.
     pub(super) fn rep_of_type(&self, t: &Ty) -> Option<String> {
-        let Ty::Con(c) = t.split_apps().0 else { return None };
-        if let Some(prim) = c.strip_prefix("GHC.Prim.") {
-            let rep = match prim {
-                "Int#" => "IntRep",
-                "Int8#" => "Int8Rep",
-                "Int16#" => "Int16Rep",
-                "Int32#" => "Int32Rep",
-                "Int64#" => "Int64Rep",
-                "Word#" | "Char#" => "WordRep",
-                "Word8#" => "Word8Rep",
-                "Word16#" => "Word16Rep",
-                "Word32#" => "Word32Rep",
-                "Word64#" => "Word64Rep",
-                "Double#" => "DoubleRep",
-                "Float#" => "FloatRep",
-                "Addr#" | "StablePtr#" => "AddrRep",
-                "Array#" | "MutableArray#" | "SmallArray#" | "SmallMutableArray#" | "ByteArray#" | "MutableByteArray#" | "MutVar#" | "MVar#"
-                | "TVar#" | "Weak#" | "ThreadId#" | "StableName#" | "BCO" | "Compact#" | "PromptTag#" | "StackSnapshot#" | "IOPort#" => {
-                    "BoxedRep Unlifted"
-                }
-                _ => return None,
+        match self.type_rep_of(t) {
+            TypeRep::Concrete(rep) => Some(rep),
+            TypeRep::Incompatible | TypeRep::Unknown => None,
+        }
+    }
+
+    /// Classifies a type's `RuntimeRep` for matching `TYPE <rep>`-indexed instance heads:
+    /// concrete rep (`"BoxedRep Lifted"`, `"BoxedRep Unlifted"`, `"IntRep"`, ...), known
+    /// incompatible (levity-polymorphic `TYPE r` or non-`TYPE` kind), or open/unknown.
+    fn type_rep_of(&self, t: &Ty) -> TypeRep {
+        let t = self.metas.zonk(t);
+        if let Some((_, k_ty)) = t.as_kind_sig() {
+            let tag = self.ty_to_kind_tag(k_ty);
+            return match runtime_rep_of_kind_tag(&tag) {
+                Some(rep) => TypeRep::Concrete(rep),
+                None => TypeRep::Incompatible,
             };
-            return Some(rep.into());
         }
-        if c.starts_with("Builtin.(#") || self.env.families.contains_key(c) {
-            return None;
+        if matches!(t, Ty::Qual(..) | Ty::Forall(..)) {
+            return TypeRep::Concrete("BoxedRep Lifted".into());
         }
-        let known = c == super::types::LIST || c == super::types::ARROW || c == super::types::FUN || c.starts_with("Builtin.(") || self.env.tycons.contains_key(c);
-        known.then(|| "BoxedRep Lifted".to_string())
+        let (head, args) = t.split_apps();
+        match head {
+            Ty::Skol(id, _) => {
+                if let Some(mut tag) = self.skol_kinds.get(id).map(String::as_str) {
+                    for _ in 0..args.len() {
+                        match tag.strip_prefix("->:") {
+                            Some(rest) => tag = rest,
+                            None => return TypeRep::Incompatible,
+                        }
+                    }
+                    return match runtime_rep_of_kind_tag(tag) {
+                        Some(rep) => TypeRep::Concrete(rep),
+                        None => TypeRep::Incompatible,
+                    };
+                }
+                if args.is_empty() {
+                    if let Some(rep) = self.skol_rep_from_givens(&t) {
+                        return rep;
+                    }
+                }
+                // Unannotated rigid type variables in Haskell default to lifted `Type`
+                // (`TYPE ('BoxedRep 'Lifted)`), e.g. `data Box = forall a. Box a` or
+                // `f :: a -> IO Closure`.
+                TypeRep::Concrete("BoxedRep Lifted".into())
+            }
+            Ty::Con(c) => {
+                if c.starts_with('#') {
+                    return TypeRep::Incompatible;
+                }
+                if c.rsplit_once('.').is_some_and(|(_, occ)| occ.starts_with('\'')) {
+                    return TypeRep::Incompatible;
+                }
+                // `GHC.Types.Any` is declared as `type family Any :: k where {}`, so it lives in
+                // `env.families` with poly-kind `Gen(0)`. Without an explicit kind signature
+                // (e.g. `ghc-heap`'s `data Box = Box Any`), it is instantiated at lifted `Type`.
+                if c == "GHC.Types.Any" {
+                    return TypeRep::Concrete("BoxedRep Lifted".into());
+                }
+                if c.starts_with("Builtin.(#") {
+                    return TypeRep::Incompatible;
+                }
+                if let Some(prim) = c.strip_prefix("GHC.Prim.") {
+                    if let Some(rep) = prim_runtime_rep(prim, args.len()) {
+                        return rep;
+                    }
+                }
+                if let Some(ck) = self.kinds.tycons.get(c) {
+                    let mut k = ck.clone();
+                    let mut peeled = true;
+                    for _ in 0..args.len() {
+                        while let super::kinds::Kind::Forall(_, body) = k {
+                            k = (*body).clone();
+                        }
+                        match k {
+                            super::kinds::Kind::Arr(_, r) => k = (*r).clone(),
+                            _ => {
+                                peeled = false;
+                                break;
+                            }
+                        }
+                    }
+                    while let super::kinds::Kind::Forall(_, body) = k {
+                        k = (*body).clone();
+                    }
+                    if peeled {
+                        if let Some(rep) = super::kinds::runtime_rep_of_kind(&k) {
+                            return TypeRep::Concrete(rep);
+                        }
+                        return match k {
+                            super::kinds::Kind::Gen(_)
+                            | super::kinds::Kind::Meta(_)
+                            | super::kinds::Kind::Bound(_) => TypeRep::Unknown,
+                            super::kinds::Kind::App(ref f, ref r)
+                                if matches!(f.as_ref(), super::kinds::Kind::Con(n) if n == "GHC.Prim.TYPE" || n == "GHC.Types.TYPE")
+                                    && kind_is_open(r) =>
+                            {
+                                TypeRep::Unknown
+                            }
+                            _ => TypeRep::Incompatible,
+                        };
+                    }
+                    return TypeRep::Unknown;
+                }
+                if self.env.families.contains_key(c) {
+                    return TypeRep::Unknown;
+                }
+                if self.env.classes.contains_key(c) {
+                    return TypeRep::Incompatible;
+                }
+                let known = c == super::types::LIST
+                    || c == super::types::ARROW
+                    || c == super::types::FUN
+                    || c.starts_with("Builtin.(")
+                    || self.env.tycons.contains_key(c);
+                if known {
+                    TypeRep::Concrete("BoxedRep Lifted".into())
+                } else {
+                    TypeRep::Unknown
+                }
+            }
+            _ => TypeRep::Unknown,
+        }
+    }
+
+    /// Infers a skolem's `TypeRep` from in-scope given constraints when the skolem has no
+    /// explicit entry in `skol_kinds`.
+    fn skol_rep_from_givens(&self, t: &Ty) -> Option<TypeRep> {
+        let mut avail = Vec::new();
+        for g in self.givens.iter().rev() {
+            self.superclass_closure(&g.pred, &mut avail, 0);
+        }
+        for p in &avail {
+            for (i, arg) in p.args.iter().enumerate() {
+                if self.metas.zonk(arg) != *t {
+                    continue;
+                }
+                match p.class.as_str() {
+                    "GHC.Internal.TypeNats.KnownNat"
+                    | "GHC.Internal.TypeLits.KnownSymbol"
+                    | "GHC.Internal.TypeLits.KnownChar" => return Some(TypeRep::Incompatible),
+                    _ => {}
+                }
+                if let Some(ck) = self.kinds.tycons.get(&p.class) {
+                    let (params, _) = super::kinds::split_arrows(ck);
+                    if let Some(pk) = params.get(i) {
+                        if let Some(rep) = super::kinds::runtime_rep_of_kind(pk) {
+                            return Some(TypeRep::Concrete(rep));
+                        }
+                        if matches!(pk, super::kinds::Kind::Con(_) | super::kinds::Kind::Arr(..)) {
+                            return Some(TypeRep::Incompatible);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Finds an instance for a predicate, returning its dictionary name and instantiated context.
@@ -2704,6 +2894,7 @@ impl Checker {
             let mut sub: Vec<Option<Ty>> = vec![None; a.nvars as usize];
             let b_rigid: Vec<Ty> = b.head.iter().map(&rigid).collect();
             self.match_head(&a.head, &b_rigid, &mut sub)
+                && self.kinds_at_least_as_general(a, b)
                 && self.var_kinds_at_least_as_general(a, &sub, b)
         };
         let strictly_more_specific = |spec: &InstInfo, gen: &InstInfo| -> bool {
@@ -4244,6 +4435,150 @@ fn role_compose(outer: Role, inner: Role) -> Role {
     }
 }
 
+enum TypeRep {
+    /// Concrete `RuntimeRep` (e.g. `"BoxedRep Lifted"`, `"BoxedRep Unlifted"`, `"IntRep"`).
+    Concrete(String),
+    /// Known to be representation-polymorphic (`a :: TYPE r`, `a :: k`) or a non-`TYPE` kind
+    /// (`Symbol`, `Nat`, `Char`, `Constraint`, arrow kind, promoted data constructor): cannot
+    /// match any concrete `TYPE <rep>` instance head.
+    Incompatible,
+    /// Open / unknown (unsolved `Ty::Meta`, poly-kinded stuck type family, `Ty::Gen`, ...).
+    Unknown,
+}
+
+fn kind_is_open(k: &super::kinds::Kind) -> bool {
+    use super::kinds::Kind;
+    match k {
+        Kind::Gen(_) | Kind::Meta(_) | Kind::Bound(_) => true,
+        Kind::App(f, a) | Kind::Arr(f, a) => kind_is_open(f) || kind_is_open(a),
+        Kind::Forall(_, body) => kind_is_open(body),
+        _ => false,
+    }
+}
+
+fn split_tag_app(s: &str) -> Option<Vec<&str>> {
+    let inner = s.strip_prefix("@(")?.strip_suffix(')')?;
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ' ' if depth == 0 => {
+                if i > start {
+                    parts.push(&inner[start..i]);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < inner.len() {
+        parts.push(&inner[start..]);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Extracts the canonical runtime representation name (`"BoxedRep Lifted"`, `"BoxedRep Unlifted"`,
+/// `"IntRep"`, ...) from a `skol_kinds` / `kind_name_of` structural kind tag, or `None` if the tag
+/// is polymorphic (`"_"`, `"@(GHC.Prim.TYPE _)"`) or not a `TYPE` kind.
+fn runtime_rep_of_kind_tag(tag: &str) -> Option<String> {
+    match tag {
+        "Type"
+        | "*"
+        | "★"
+        | "GHC.Types.Type"
+        | "Data.Kind.Type"
+        | "GHC.Types.*"
+        | "Builtin.Type"
+        | "Builtin.*"
+        | "GHC.Exts.Type"
+        | "GHC.Internal.Types.Type"
+        | "GHC.Internal.Types.*" => return Some("BoxedRep Lifted".into()),
+        "GHC.Types.UnliftedType" => return Some("BoxedRep Unlifted".into()),
+        "GHC.Types.ZeroBitType" => return Some("ZeroBitRep".into()),
+        _ => {}
+    }
+    let parts = split_tag_app(tag)?;
+    if parts.len() != 2 || !matches!(parts[0], "GHC.Prim.TYPE" | "GHC.Types.TYPE") {
+        return None;
+    }
+    let rep = parts[1];
+    if rep == "_" {
+        return None;
+    }
+    if let Some(rparts) = split_tag_app(rep) {
+        if rparts.len() == 2 {
+            let head = super::types::unqualify(rparts[0]).trim_start_matches('\'');
+            if head == "BoxedRep" {
+                let lev = rparts[1];
+                if lev == "_" || lev.starts_with("@(") {
+                    return None;
+                }
+                return Some(format!("BoxedRep {}", super::types::unqualify(lev).trim_start_matches('\'')));
+            }
+            if head == "TupleRep" && rparts[1] == "Builtin.'[]" {
+                return Some("ZeroBitRep".into());
+            }
+        }
+        return None;
+    }
+    let bare = super::types::unqualify(rep).trim_start_matches('\'');
+    Some(match bare {
+        "LiftedRep" => "BoxedRep Lifted".to_string(),
+        "UnliftedRep" => "BoxedRep Unlifted".to_string(),
+        "ZeroBitRep" => "ZeroBitRep".to_string(),
+        other => other.to_string(),
+    })
+}
+
+/// Normalizes a `TYPE ('BoxedRep 'Lifted)` / `TYPE LiftedRep` kind tag (or arrow ending in one)
+/// to `"Type"` so it matches `InstInfo::var_kinds` entries produced from `Kind::Star`.
+fn normalize_lifted_kind_tag(tag: &str) -> String {
+    if let Some(tail) = tag.strip_prefix("->:") {
+        format!("->:{}", normalize_lifted_kind_tag(tail))
+    } else if runtime_rep_of_kind_tag(tag).as_deref() == Some("BoxedRep Lifted") {
+        "Type".into()
+    } else {
+        tag.to_string()
+    }
+}
+
+/// Runtime representation of wired-in `GHC.Prim.*` primitive type constructors (when saturated).
+fn prim_runtime_rep(prim: &str, nargs: usize) -> Option<TypeRep> {
+    let (arity, rep) = match prim {
+        "Int#" => (0, "IntRep"),
+        "Int8#" => (0, "Int8Rep"),
+        "Int16#" => (0, "Int16Rep"),
+        "Int32#" => (0, "Int32Rep"),
+        "Int64#" => (0, "Int64Rep"),
+        "Word#" | "Char#" => (0, "WordRep"),
+        "Word8#" => (0, "Word8Rep"),
+        "Word16#" => (0, "Word16Rep"),
+        "Word32#" => (0, "Word32Rep"),
+        "Word64#" => (0, "Word64Rep"),
+        "Double#" => (0, "DoubleRep"),
+        "Float#" => (0, "FloatRep"),
+        "Addr#" => (0, "AddrRep"),
+        "StablePtr#" => (1, "AddrRep"),
+        "ByteArray#" | "ThreadId#" | "Compact#" | "StackSnapshot#" | "BCO" => (0, "BoxedRep Unlifted"),
+        "Array#" | "SmallArray#" | "MutableByteArray#" | "Weak#" | "StableName#" | "PromptTag#" => {
+            (1, "BoxedRep Unlifted")
+        }
+        "MutableArray#" | "SmallMutableArray#" | "MutVar#" | "MVar#" | "TVar#" | "IOPort#" => {
+            (2, "BoxedRep Unlifted")
+        }
+        "State#" | "Proxy#" => (1, "ZeroBitRep"),
+        _ => return None,
+    };
+    if nargs == arity {
+        Some(TypeRep::Concrete(rep.into()))
+    } else {
+        Some(TypeRep::Incompatible)
+    }
+}
+
 #[cfg(test)]
 mod application_contraction_tests {
     use super::*;
@@ -4266,5 +4601,109 @@ mod application_contraction_tests {
         assert_eq!(tc.contract_skol_apps(&wrapped), Ty::list(b));
         tc.skol_apps.clear();
         assert_eq!(tc.contract_skol_apps(&wrapped), wrapped);
+    }
+
+    #[test]
+    fn has_heap_rep_dispatches_any_skolems_primitives_and_unlifted_data_without_overlap() {
+        let mut tc = Checker::new();
+        // Register GHC.Types.Any as a closed type family (matching GHC.Types).
+        tc.env.families.insert(
+            "GHC.Types.Any".into(),
+            super::super::env::FamilyInfo {
+                arity: 0,
+                data: false,
+                closed: true,
+                equations: Vec::new(),
+                injective: Vec::new(),
+                assoc_params: None,
+                assoc_class: None,
+            },
+        );
+        // Register a lifted data type and an unlifted data type.
+        tc.kinds.tycons.insert("M.Box".into(), super::super::kinds::Kind::Star);
+        tc.kinds.tycons.insert(
+            "M.MyUnlifted".into(),
+            super::super::kinds::canonical_kind_con("GHC.Types.UnliftedType"),
+        );
+
+        let class = "GHC.Exts.Heap.HasHeapRep";
+        let reps = [
+            ("lifted", "BoxedRep Lifted", Some("Type".to_string())),
+            ("unlifted", "BoxedRep Unlifted", None),
+            ("int", "IntRep", None),
+            ("word", "WordRep", None),
+            ("int64", "Int64Rep", None),
+            ("word64", "Word64Rep", None),
+            ("addr", "AddrRep", None),
+            ("float", "FloatRep", None),
+            ("double", "DoubleRep", None),
+        ];
+        for (tag, rep, vk) in reps {
+            tc.env.instances.push(InstInfo {
+                class: class.into(),
+                nvars: 1,
+                ctx: Vec::new(),
+                head: vec![Ty::Gen(0)],
+                dict: format!("GHC.Exts.Heap.$fHasHeapRep_{tag}"),
+                kinds: vec![Some(rep.into())],
+                var_kinds: vec![vk],
+                is_safe_compiled: false,
+                overlap: super::super::env::OverlapMode::None,
+                is_orphan: false,
+            });
+        }
+
+        let lookup = |tc: &Checker, ty: Ty| -> Option<String> {
+            match tc.find_instance_checked(&Pred { class: class.into(), args: vec![ty] }) {
+                InstLookup::Found { dict, .. } => Some(dict),
+                _ => None,
+            }
+        };
+
+        // `Any` (type family in `env.families`) resolves uniquely to the lifted instance.
+        assert_eq!(lookup(&tc, Ty::con("GHC.Types.Any")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_lifted"));
+        // Concrete lifted and unlifted types resolve uniquely.
+        assert_eq!(lookup(&tc, Ty::con("M.Box")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_lifted"));
+        assert_eq!(lookup(&tc, Ty::con("M.MyUnlifted")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_unlifted"));
+        assert_eq!(lookup(&tc, Ty::con("GHC.Prim.ByteArray#")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_unlifted"));
+        assert_eq!(
+            lookup(&tc, Ty::app(Ty::con("GHC.Prim.Array#"), Ty::con("M.Box"))).as_deref(),
+            Some("GHC.Exts.Heap.$fHasHeapRep_unlifted")
+        );
+        assert_eq!(lookup(&tc, Ty::con("GHC.Prim.Int#")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_int"));
+        assert_eq!(lookup(&tc, Ty::con("GHC.Prim.Word#")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_word"));
+        assert_eq!(lookup(&tc, Ty::con("GHC.Prim.Int64#")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_int64"));
+        assert_eq!(lookup(&tc, Ty::con("GHC.Prim.Word64#")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_word64"));
+        assert_eq!(lookup(&tc, Ty::con("GHC.Prim.Addr#")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_addr"));
+        assert_eq!(lookup(&tc, Ty::con("GHC.Prim.Float#")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_float"));
+        assert_eq!(lookup(&tc, Ty::con("GHC.Prim.Double#")).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_double"));
+
+        // Unannotated existential/polymorphic skolem resolves to lifted.
+        let sk_lifted = tc.metas.fresh_skolem("a");
+        assert_eq!(lookup(&tc, sk_lifted).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_lifted"));
+
+        // Annotated `forall (a :: TYPE ('BoxedRep 'Lifted))` skolem resolves to lifted.
+        let sk_ann_lifted = tc.metas.fresh_skolem("al");
+        if let Ty::Skol(id, _) = &sk_ann_lifted {
+            tc.skol_kinds.insert(*id, "@(GHC.Prim.TYPE @(GHC.Types.'BoxedRep GHC.Types.'Lifted))".into());
+        }
+        assert_eq!(lookup(&tc, sk_ann_lifted).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_lifted"));
+
+        // Annotated `forall (a :: UnliftedType)` skolem resolves to unlifted.
+        let sk_unlifted = tc.metas.fresh_skolem("u");
+        if let Ty::Skol(id, _) = &sk_unlifted {
+            tc.skol_kinds.insert(*id, "@(GHC.Prim.TYPE @(GHC.Types.'BoxedRep GHC.Types.'Unlifted))".into());
+        }
+        assert_eq!(lookup(&tc, sk_unlifted).as_deref(), Some("GHC.Exts.Heap.$fHasHeapRep_unlifted"));
+
+        // Levity-polymorphic `forall r (a :: TYPE r)` matches no concrete instance (`NotFound`).
+        let sk_poly = tc.metas.fresh_skolem("p");
+        if let Ty::Skol(id, _) = &sk_poly {
+            tc.skol_kinds.insert(*id, "@(GHC.Prim.TYPE _)".into());
+        }
+        assert!(matches!(
+            tc.find_instance_checked(&Pred { class: class.into(), args: vec![sk_poly] }),
+            InstLookup::NotFound
+        ));
     }
 }

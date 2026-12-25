@@ -45,7 +45,31 @@ impl Checker {
 
     /// The kind of each instance variable, as the class's and the context's kinds and the
     /// head's kind annotations fix it (see `InstInfo::var_kinds`).
-    pub(super) fn instance_var_kinds(&mut self, class: &str, head: &[Ty], ctx: &[Pred], nvars: usize, args: &[&Type], binders: &[crate::syntax::ast::TyVarBind], tvs: &[String]) -> Vec<Option<String>> {
+    pub(super) fn instance_var_kinds(
+        &mut self,
+        class: &str,
+        head: &[Ty],
+        ctx: &[Pred],
+        nvars: usize,
+        args: &[&Type],
+        binders: &[crate::syntax::ast::TyVarBind],
+        tvs: &[String],
+    ) -> Vec<Option<String>> {
+        self.instance_var_kinds_and_reps(class, head, ctx, nvars, args, binders, tvs).0
+    }
+
+    /// Computes both `InstInfo::var_kinds` and concrete `RuntimeRep` names (`"BoxedRep Lifted"`,
+    /// `"BoxedRep Unlifted"`, `"IntRep"`, ...) for each instance variable.
+    fn instance_var_kinds_and_reps(
+        &mut self,
+        class: &str,
+        head: &[Ty],
+        ctx: &[Pred],
+        nvars: usize,
+        args: &[&Type],
+        binders: &[crate::syntax::ast::TyVarBind],
+        tvs: &[String],
+    ) -> (Vec<Option<String>>, Vec<Option<String>>) {
         use super::kinds::Kind;
         let skolems: Vec<Ty> = (0..nvars).map(|_| self.metas.fresh_skolem("ik")).collect();
         let metas: Vec<Kind> = (0..nvars).map(|_| self.kinds.fresh()).collect();
@@ -138,12 +162,17 @@ impl Checker {
         for i in lifted {
             if let Some(m) = metas.get(i as usize) {
                 let z = self.kinds.zonk(m);
-                if name(self, &z).is_none() {
+                if name(self, &z).is_none() && super::kinds::runtime_rep_of_kind(&z).is_none() {
                     let _ = self.kinds.unify(m, &Kind::Star);
                 }
             }
         }
-        metas.iter().map(|k| name(self, &self.kinds.zonk(k))).collect()
+        let var_kinds = metas.iter().map(|k| name(self, &self.kinds.zonk(k))).collect();
+        let var_reps = metas
+            .iter()
+            .map(|k| super::kinds::runtime_rep_of_kind(&self.kinds.zonk(k)))
+            .collect();
+        (var_kinds, var_reps)
     }
 
     fn instance_reps(&self, head: &[Ty], kinds: &[Option<String>]) -> Vec<Option<String>> {
@@ -2076,8 +2105,9 @@ impl Checker {
         }
         // A module can be registered twice (first as a boot file, then for real): the same instance
         // keeps its dictionary name, so that what was compiled against the first still refers to it.
-        let kinds = self.head_arg_kinds(&args);
-        let var_kinds = self.instance_var_kinds(&class, &head, &ctx, tvs.len(), &args, &id.binders, &tvs);
+        let (var_kinds, var_reps) =
+            self.instance_var_kinds_and_reps(&class, &head, &ctx, tvs.len(), &args, &id.binders, &tvs);
+        let kinds = self.head_arg_kinds(&class, &args, &head, &var_reps);
         // Unboxed tuples share the internal representation of boxed tuples. Their
         // erased types do not establish that two source instance heads are equal.
         let earlier = if id.unboxed_head {
@@ -2529,8 +2559,20 @@ impl Checker {
         let skolems: Vec<Ty> = names.iter().map(|n| self.metas.fresh_skolem(n)).collect();
         let head: Vec<Ty> = inst.head.iter().map(|t| subst_gen(t, &skolems)).collect();
         for (a, h) in args.iter().zip(&head) {
-            if let (Some(kname), Ty::Skol(id, _)) = (self.annotated_kind_name(a), h) {
-                self.skol_kinds.insert(*id, kname);
+            if let (Some(kname), Ty::Skol(sk_id, _)) = (self.annotated_kind_name(a), h) {
+                self.skol_kinds.insert(*sk_id, kname);
+            }
+        }
+        for b in &id.binders {
+            if let Some(k) = &b.kind {
+                if let Some(idx) = tvs.iter().position(|n| n == &b.name) {
+                    if let Some(Ty::Skol(sk_id, _)) = skolems.get(idx) {
+                        let sig = Type::Sig(Box::new(Type::Var(b.name.clone(), id.loc)), Box::new(k.clone()));
+                        if let Some(kname) = self.annotated_kind_name(&sig) {
+                            self.skol_kinds.entry(*sk_id).or_insert(kname);
+                        }
+                    }
+                }
             }
         }
         let ctx: Vec<Pred> = inst
@@ -3971,41 +4013,114 @@ impl Checker {
     /// `(a :: Type)`, `(p :: Constraint)`, `(p :: k -> Constraint)`).
     /// `annotated_rep` of each instance head argument, except kinds annotated on a bare
     /// variable (`(s :: Name)`): `InstInfo::var_kinds` holds those, with synonyms expanded.
-    fn head_arg_kinds(&self, args: &[&Type]) -> Vec<Option<String>> {
+    fn head_arg_kinds(
+        &mut self,
+        class: &str,
+        args: &[&Type],
+        head: &[Ty],
+        var_reps: &[Option<String>],
+    ) -> Vec<Option<String>> {
+        let class_params = self
+            .kinds
+            .tycons
+            .get(class)
+            .map(|k| super::kinds::split_arrows(k).0)
+            .unwrap_or_default();
         args.iter()
-            .map(|a| {
-                let rep = self.annotated_rep(a)?;
-                let bare_var = matches!(a, Type::Sig(v, _) if matches!(v.as_ref(), Type::Var(..)));
-                if bare_var && rep.starts_with("kind:") {
-                    None
-                } else {
-                    Some(rep)
+            .enumerate()
+            .map(|(i, a)| {
+                if let Some(rep) = self.annotated_rep(a) {
+                    let bare_var = matches!(a, Type::Sig(v, _) if matches!(v.as_ref(), Type::Var(..)));
+                    if !(bare_var && rep.starts_with("kind:")) {
+                        return Some(rep);
+                    }
                 }
+                // Also pick up a concrete RuntimeRep fixed by a `forall (a :: TYPE rep).` binder
+                // or context equality (`Int# ~ a => HasHeapRep a`). Only populate `"BoxedRep Lifted"`
+                // when the class parameter itself is representation-polymorphic (`TYPE r`), so
+                // ordinary lifted classes keep `None` (preserving boot-instance compatibility).
+                if let Some(Ty::Gen(v)) = head.get(i) {
+                    if let Some(Some(rep)) = var_reps.get(*v as usize) {
+                        let class_param_is_rep_poly = class_params.get(i).is_some_and(|pk| {
+                            matches!(
+                                pk,
+                                super::kinds::Kind::App(f, r)
+                                    if matches!(f.as_ref(), super::kinds::Kind::Con(n) if n == "GHC.Prim.TYPE" || n == "GHC.Types.TYPE")
+                                        && matches!(
+                                            r.as_ref(),
+                                            super::kinds::Kind::Gen(_)
+                                                | super::kinds::Kind::Meta(_)
+                                                | super::kinds::Kind::Bound(_)
+                                        )
+                            )
+                        });
+                        if rep != "BoxedRep Lifted" || class_param_is_rep_poly {
+                            return Some(rep.clone());
+                        }
+                    }
+                }
+                None
             })
             .collect()
     }
 
-    fn annotated_rep(&self, t: &Type) -> Option<String> {
+    fn annotated_rep(&mut self, t: &Type) -> Option<String> {
         let Type::Sig(_, k) = t else { return None };
         fn last(q: &QName) -> String {
             q.name.trim_start_matches('\'').to_string()
         }
         let rep = match k.as_ref() {
-            Type::Con(q, _) if last(q) == "Type" || q.name == "*" => Some("BoxedRep Lifted".into()),
+            Type::Var(..) => None,
+            Type::Con(q, _) if last(q) == "Type" || q.name == "*" || q.name == "★" => {
+                let full = global_tycon_name(q);
+                if matches!(
+                    full.as_str(),
+                    "GHC.Types.Type" | "Data.Kind.Type" | "*" | "★" | "Builtin.*" | "Builtin.Type"
+                ) || !self.env.synonyms.contains_key(&full)
+                {
+                    Some("BoxedRep Lifted".into())
+                } else {
+                    let resolved = self.kind_from_type_in_scope(k, &mut HashMap::new());
+                    let zonked = self.kinds.zonk(&resolved);
+                    super::kinds::runtime_rep_of_kind(&zonked)
+                }
+            }
             Type::Con(q, _) if last(q) == "UnliftedType" => Some("BoxedRep Unlifted".into()),
+            Type::Con(q, _) if last(q) == "ZeroBitType" => Some("ZeroBitRep".into()),
             Type::App(f, r) if matches!(f.as_ref(), Type::Con(q, _) if last(q) == "TYPE") => match r.as_ref() {
-                Type::Con(q, _) => Some(match last(q).as_str() {
-                    "LiftedRep" => "BoxedRep Lifted".to_string(),
-                    "UnliftedRep" => "BoxedRep Unlifted".to_string(),
-                    other => other.to_string(),
-                }),
+                Type::Var(..) => None,
+                Type::Con(q, _) => {
+                    let full = global_tycon_name(q);
+                    if self.env.synonyms.contains_key(&full) {
+                        let resolved = self.kind_from_type_in_scope(k, &mut HashMap::new());
+                        let zonked = self.kinds.zonk(&resolved);
+                        super::kinds::runtime_rep_of_kind(&zonked)
+                    } else {
+                        Some(match last(q).as_str() {
+                            "LiftedRep" => "BoxedRep Lifted".to_string(),
+                            "UnliftedRep" => "BoxedRep Unlifted".to_string(),
+                            "ZeroBitRep" => "ZeroBitRep".to_string(),
+                            other => other.to_string(),
+                        })
+                    }
+                }
                 Type::App(b, l) => match (b.as_ref(), l.as_ref()) {
-                    (Type::Con(b, _), Type::Con(l, _)) if last(b) == "BoxedRep" => Some(format!("BoxedRep {}", last(l))),
-                    _ => None,
+                    (Type::Con(b, _), Type::Con(l, _)) if last(b) == "BoxedRep" => {
+                        Some(format!("BoxedRep {}", last(l)))
+                    }
+                    _ => {
+                        let resolved = self.kind_from_type_in_scope(k, &mut HashMap::new());
+                        let zonked = self.kinds.zonk(&resolved);
+                        super::kinds::runtime_rep_of_kind(&zonked)
+                    }
                 },
                 _ => None,
             },
-            _ => None,
+            _ => {
+                let resolved = self.kind_from_type_in_scope(k, &mut HashMap::new());
+                let zonked = self.kinds.zonk(&resolved);
+                super::kinds::runtime_rep_of_kind(&zonked)
+            }
         };
         rep.or_else(|| self.annotated_kind_name(t).map(|kn| format!("kind:{kn}")))
     }
