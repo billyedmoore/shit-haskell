@@ -4779,7 +4779,7 @@ data LoT k where
   LoT0   ::                LoT *
   (:&&:) :: k -> LoT ks -> LoT (k -> ks)
 
-data SLoT (l :: LoT k) where
+data SLoT :: forall k. LoT k -> * where
   SLoT0 :: SLoT 'LoT0
   SLoTA :: Proxy t -> SLoT ts -> SLoT (t ':&&: ts)
 

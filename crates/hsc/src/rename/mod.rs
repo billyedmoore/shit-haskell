@@ -2135,17 +2135,24 @@ impl<'a> Renamer<'a> {
     }
 
     fn fixity_of(&self, q: &QName) -> (Assoc, u8) {
+        let lookup = |m: &str, name: &str| {
+            let g = GName::new(m.to_string(), name.to_string());
+            self.own_fixities
+                .get(&g)
+                .or_else(|| self.imported.fixities.get(&g))
+                .or_else(|| self.host_scope.and_then(|h| h.fixities.get(&g)))
+                .copied()
+        };
         match &q.qual {
-            Some(m) => {
-                let g = GName::new(m.clone(), q.name.clone());
-                self.own_fixities
-                    .get(&g)
-                    .or_else(|| self.imported.fixities.get(&g))
-                    .or_else(|| self.host_scope.and_then(|h| h.fixities.get(&g)))
-                    .copied()
-                    .unwrap_or((Assoc::Left, 9))
-            }
-            None => self.local_fixities.get(&q.name).copied().unwrap_or((Assoc::Left, 9)),
+            Some(m) => lookup(m, &q.name)
+                .or_else(|| q.name.strip_prefix('\'').and_then(|bare| lookup(m, bare)))
+                .unwrap_or((Assoc::Left, 9)),
+            None => self
+                .local_fixities
+                .get(&q.name)
+                .or_else(|| q.name.strip_prefix('\'').and_then(|bare| self.local_fixities.get(bare)))
+                .copied()
+                .unwrap_or((Assoc::Left, 9)),
         }
     }
 
