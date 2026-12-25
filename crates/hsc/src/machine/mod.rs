@@ -242,10 +242,14 @@ impl Machine {
             // When using the default nursery, soft-start at `floor` (~128 KB = ~32 x 4 KB pages):
             // low-allocation programs never touch a 2 MB THP, while allocating programs jump `hp`
             // directly into the THP-advised nursery tail (`nursery + 2 MB`) without an extra GC.
-            let soft = floor.min(n);
-            let initial = if nursery_env.is_none() && !alloc_census::on() { soft } else { n };
+            // Only enable soft-start when `floor < CHUNK_BYTES / 8` (2 MB): programs with large
+            // global tables already allocate past `nursery + 2 MB` before the first collection, so
+            // jumping `hp` to `nursery + 2 MB` would rewind `hp` backwards over live objects.
+            let chunk_words = heap::CHUNK_BYTES / 8;
+            let use_soft = nursery_env.is_none() && !alloc_census::on() && floor < chunk_words && floor < n;
+            let initial = if use_soft { floor } else { n };
             heap.set_nursery(initial, n.max(NURSERY_MAX_WORDS));
-            heap.nursery_soft_start = initial < n;
+            heap.nursery_soft_start = use_soft;
         } else {
             heap.set_nursery(words, words);
         }
@@ -736,15 +740,18 @@ impl Machine {
             && !self.force_major
             && !self.heap.nepotism_major
             && self.heap.pinned_since_gc <= budget
+            && self.heap.old_words() + self.heap.surv_used < self.heap.old_target
         {
             let chunk_words = heap::CHUNK_BYTES / 8;
             let usual = NURSERY_WORDS.max(4 * self.prog.nglobals + (1 << 14));
-            if chunk_words + usual <= self.heap.nursery_max && need <= usual {
+            let jump_hp = self.heap.nursery + (chunk_words as Word) * 8;
+            if self.hp <= jump_hp && chunk_words + usual <= self.heap.nursery_max && need <= usual {
                 self.heap.nursery_soft_start = false;
                 self.heap.nursery_words = usual;
                 self.heap.nursery_tail_trim = self.heap.nursery + (usual as Word) * 8;
-                self.hp = self.heap.nursery + (chunk_words as Word) * 8;
+                self.hp = jump_hp;
                 self.hplim = self.hp + (usual as Word) * 8;
+                self.resv = 0;
                 return;
             }
         }
@@ -1604,4 +1611,138 @@ fn kind_is_whnf(k: u8) -> bool {
 
 pub fn is_whnf(h: Word) -> bool {
     kind_is_whnf(heap::kind_of(h))
+}
+
+#[cfg(test)]
+mod nursery_soft_start_tests {
+    use super::*;
+
+    /// Builds a valid 4-byte-aligned `.rodata`-style `con_names` table containing `RTS_CONS` so
+    /// `Machine::new` satisfies its debug constructor-order assertion without unaligned reads.
+    fn rts_con_names_table() -> (Vec<u32>, usize) {
+        let cons = crate::native::RTS_CONS;
+        let header_bytes = cons.len() * 8;
+        let mut words = vec![0u32; cons.len() * 2];
+        let mut bytes: Vec<u8> = Vec::new();
+        for (i, &name) in cons.iter().enumerate() {
+            let off = (header_bytes + bytes.len()) as u32;
+            let len = name.len() as u32;
+            words[i * 2] = off;
+            words[i * 2 + 1] = len;
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        for chunk in bytes.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            words.push(u32::from_ne_bytes(b));
+        }
+        (words, cons.len())
+    }
+
+    fn make_machine(nglobals: usize) -> (Box<Machine>, Vec<u32>) {
+        let (table, ncons) = rts_con_names_table();
+        let prog = Program {
+            nglobals,
+            con_names: table.as_ptr() as *const [u32; 2],
+            con_tags: std::ptr::null(),
+            ncons,
+            prim_names: std::ptr::null(),
+            nprims: 0,
+        };
+        let mut m = Machine::new(prog);
+        m.global_vec = vec![0; nglobals];
+        m.globals = m.global_vec.as_mut_ptr();
+        m.sp -= 8;
+        m.stack_store(m.sp, 0);
+        (m, table)
+    }
+
+    #[test]
+    fn large_nglobals_disables_nursery_soft_start_and_preserves_live_cells() {
+        // Exact 2 MB boundary: 61,440 globals => floor = 262,144 words == CHUNK_BYTES / 8.
+        {
+            let (m_boundary, _table) = make_machine(61_440);
+            assert!(
+                !m_boundary.heap.nursery_soft_start,
+                "soft-start must be disabled when floor == 2 MB"
+            );
+        }
+
+        // 70,000 globals => floor = 296,384 words (~2.26 MB), strictly between CHUNK_BYTES (2 MB)
+        // and NURSERY_WORDS (4 MB). Previously soft-start engaged and rewound `hp` back to
+        // `nursery + 2 MB`, overwriting live objects allocated in `[nursery + 2 MB, nursery + floor)`.
+        let (mut m, _table) = make_machine(70_000);
+        assert!(
+            !m.heap.nursery_soft_start,
+            "soft-start must be disabled when floor >= 2 MB"
+        );
+        let chunk_end = m.heap.nursery + heap::CHUNK_BYTES as Word;
+        assert!(m.hplim > chunk_end);
+
+        // Advance `hp` past `nursery + 2 MB`, allocate a live INT cell there, and keep it rooted.
+        m.hp = chunk_end + 64;
+        let cell = m.alloc(2);
+        let sentinel: Word = 0x1234_5678_9abc_def0;
+        m.heap_set(cell, heap::header(kind::INT, 1, 0));
+        m.heap_set(cell + 8, sentinel);
+        let orig = heap::tag_ptr(cell, 1);
+        m.args[0] = orig;
+
+        // Trigger collection at `hplim`: must evacuate live cell rather than rewinding `hp` over it.
+        m.hp = m.hplim;
+        m.collect(16);
+
+        let moved = m.args[0];
+        assert_ne!(moved, orig, "live cell must be evacuated out of the nursery");
+        assert_eq!(heap::tag_of(moved), 1);
+        assert_eq!(m.heap_get(moved, 0), heap::header(kind::INT, 1, 0));
+        assert_eq!(m.heap_get(moved, 1), sentinel);
+    }
+
+    #[test]
+    fn small_nglobals_soft_start_jumps_forward_and_keeps_earlier_cells() {
+        let (mut m, _table) = make_machine(1_000);
+        assert!(
+            m.heap.nursery_soft_start,
+            "soft-start should stay enabled when floor < 2 MB"
+        );
+        let chunk_end = m.heap.nursery + heap::CHUNK_BYTES as Word;
+        assert!(m.hplim < chunk_end);
+
+        let cell = m.alloc(2);
+        let sentinel: Word = 0x0fed_cba9_8765_4321;
+        m.heap_set(cell, heap::header(kind::INT, 1, 0));
+        m.heap_set(cell + 8, sentinel);
+        m.args[0] = heap::tag_ptr(cell, 1);
+        m.reserve(4);
+        assert_ne!(m.resv, 0);
+
+        // First overflow uses soft-start fast path: jumps `hp` forward to `nursery + 2 MB`
+        // without collecting or overwriting `cell`, and clears `resv`.
+        m.hp = m.hplim;
+        let before = m.hp;
+        m.collect(16);
+        assert!(!m.heap.nursery_soft_start);
+        assert_eq!(m.hp, chunk_end);
+        assert!(m.hp >= before);
+        assert_eq!(m.resv, 0);
+        assert_eq!(m.heap_get(m.args[0], 1), sentinel);
+
+        // Allocate a second live cell after the jump, then overflow again to run a real minor GC
+        // and verify both pre-jump and post-jump cells evacuate cleanly.
+        let cell2 = m.alloc(2);
+        let sentinel2: Word = 0x1122_3344_5566_7788;
+        m.heap_set(cell2, heap::header(kind::INT, 1, 0));
+        m.heap_set(cell2 + 8, sentinel2);
+        m.args[1] = heap::tag_ptr(cell2, 1);
+
+        m.hp = m.hplim;
+        m.collect(16);
+        assert_eq!(m.hp, m.heap.nursery);
+        assert_eq!(m.heap.nursery_tail_trim, 0);
+        assert_eq!(m.heap_get(m.args[0], 0), heap::header(kind::INT, 1, 0));
+        assert_eq!(m.heap_get(m.args[0], 1), sentinel);
+        assert_eq!(m.heap_get(m.args[1], 0), heap::header(kind::INT, 1, 0));
+        assert_eq!(m.heap_get(m.args[1], 1), sentinel2);
+    }
 }
