@@ -1415,8 +1415,12 @@ impl Driver {
         }
         self.loading.pop();
         let allow_th = exts.is_on("TemplateHaskell");
-        let has_splices = (allow_th && parsed.decls.iter().any(|d| matches!(d, Decl::Splice(..))))
-            || ((allow_th || exts.is_on("QuasiQuotes")) && crate::th::has_splices(&parsed, allow_th));
+        let allow_qq = exts.is_on("QuasiQuotes");
+        let has_splices = parsed
+            .decls
+            .iter()
+            .any(|d| matches!(d, Decl::Splice(e, _) if allow_th || (allow_qq && crate::th::is_dec_quasiquote(e))))
+            || ((allow_th || allow_qq) && crate::th::has_splices(&parsed, allow_th));
         // A module from an interface is shown by the name its package's build gave it (in call
         // stacks and messages, as GHC shows it). Template Haskell's `location` also reads the file
         // it names, so its splices see that name only when the file is there, and otherwise the
@@ -1826,7 +1830,9 @@ impl Driver {
         recorded: &mut Option<Vec<(char, String)>>,
         mut replay: Option<&mut VecDeque<(char, String)>>,
     ) -> Result<usize, String> {
-        if !exts.is_on("TemplateHaskell") {
+        let allow_th = exts.is_on("TemplateHaskell");
+        let allow_qq = exts.is_on("QuasiQuotes");
+        if !(allow_th || allow_qq) {
             return Ok(0);
         }
         fn has_duplicate_decl_names(decls: &[Decl]) -> bool {
@@ -1875,7 +1881,11 @@ impl Driver {
         }
         let mut groups_end = 0;
         let mut skip_batch: usize = 0;
-        while let Some(i) = m.decls.iter().position(|d| matches!(d, Decl::Splice(..))) {
+        while let Some(i) = m
+            .decls
+            .iter()
+            .position(|d| matches!(d, Decl::Splice(e, _) if allow_th || (allow_qq && crate::th::is_dec_quasiquote(e))))
+        {
             // The declarations before the splice(s) may have expression splices of their own
             // (which may also call `addTopDecls`, shifting the splice index).
             let mut before = Module { decls: m.decls[..i].to_vec(), ..m.clone() };
@@ -1917,6 +1927,9 @@ impl Driver {
             let mut j = i;
             let mut batch = Vec::new();
             while let Some(Decl::Splice(body, loc)) = m.decls.get(j) {
+                if !(allow_th || (allow_qq && crate::th::is_dec_quasiquote(body))) {
+                    break;
+                }
                 batch.push(crate::th::Splice {
                     kind: crate::th::SpliceKind::Dec,
                     body: body.clone(),
@@ -1970,9 +1983,49 @@ impl Driver {
         exts: &Extensions,
         path: &Path,
     ) -> Result<(Vec<Decl>, Option<Vec<String>>), String> {
-        let locs: Vec<crate::syntax::ast::Loc> = splices.iter().map(|s| s.loc).collect();
+        // Splices and quasi-quotations inside a declaration splice's body run first, as in GHC
+        // (e.g. `share [mkPersist sqlSettings] [persistLowerCase|...|]`): expanding them here
+        // ensures both the splice module and its reify table see the expanded expressions.
+        let mut expanded_splices: Vec<crate::th::Splice> = splices.to_vec();
+        let mut extra_top_decls: Vec<Decl> = Vec::new();
+        let allow_th = exts.is_on("TemplateHaskell");
+        if (allow_th || exts.is_on("QuasiQuotes"))
+            && expanded_splices.iter().any(|s| crate::th::has_expr_splices(&s.body, allow_th))
+        {
+            let mut tmp = Module { decls: before.to_vec(), ..m.clone() };
+            for (k, s) in expanded_splices.iter().enumerate() {
+                tmp.decls.push(Decl::Fun {
+                    name: format!("hsc'decl_splice_body{k}"),
+                    clauses: vec![crate::syntax::ast::Clause {
+                        pats: Vec::new(),
+                        rhs: crate::syntax::ast::Rhs {
+                            body: crate::syntax::ast::Body::Plain(s.body.clone()),
+                            wheres: Vec::new(),
+                        },
+                        loc: s.loc,
+                        end: s.loc,
+                    }],
+                    loc: s.loc,
+                });
+            }
+            self.expand_expr_splices(&mut tmp, exts, path, before.len(), None, None)?;
+            let body_end = before.len() + expanded_splices.len();
+            if tmp.decls.len() > body_end {
+                extra_top_decls = tmp.decls.split_off(body_end);
+            }
+            for (s, d) in expanded_splices.iter_mut().zip(tmp.decls.into_iter().skip(before.len())) {
+                if let Decl::Fun { mut clauses, .. } = d {
+                    if let Some(cl) = clauses.pop() {
+                        if let crate::syntax::ast::Body::Plain(e) = cl.rhs.body {
+                            s.body = e;
+                        }
+                    }
+                }
+            }
+        }
+        let locs: Vec<crate::syntax::ast::Loc> = expanded_splices.iter().map(|s| s.loc).collect();
         let first = locs[0];
-        let bodies: Vec<&crate::syntax::ast::Expr> = splices.iter().map(|s| &s.body).collect();
+        let bodies: Vec<&crate::syntax::ast::Expr> = expanded_splices.iter().map(|s| &s.body).collect();
         self.materialize_binds()?;
         let bind_names = self.th_names_from_binds(&bodies, &m.imports);
         let (imported, reached) = self.quoted_types_closure(&bodies, &m.imports, &m.name, before, &bind_names);
@@ -1981,7 +2034,7 @@ impl Driver {
         let table = crate::th::reify_table(before, &m.name, &imported, classes, first);
         let lookup_data = crate::rename::splice_scope(m, before, exts, &self.ifaces);
         let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(before, &m.name, &imported), &lookup_data, first);
-        let smod = crate::th::decl_splices_module(m, before.to_vec(), splices, table, setup, &path.display().to_string());
+        let smod = crate::th::decl_splices_module(m, before.to_vec(), &expanded_splices, table, setup, &path.display().to_string());
         let mark = self.binds.len();
         let user_module = self.checker.user_module;
         let saved_env = self.checker.env.clone();
@@ -1995,7 +2048,7 @@ impl Driver {
             let pre_io = pre.as_ref().map(|p| format!("{p}IO"));
             match crate::th::run_decl_splices(&self.binds, &|b| self.program_c_code(b, &[]), &m.name, locs.clone(), pre) {
                 Err(e) if e == crate::th::SPLICE_BUDGET => {
-                    self.native_splices(&m.name, splices.len(), pre_io).and_then(|out| crate::th::native_decs(&out, locs))
+                    self.native_splices(&m.name, expanded_splices.len(), pre_io).and_then(|out| crate::th::native_decs(&out, locs))
                 }
                 r => r,
             }
@@ -2009,7 +2062,12 @@ impl Driver {
         self.checker.metas.families = saved_families;
         self.binds.truncate(mark);
         self.remove_iface(&m.name);
-        run
+        let (mut generated, mut recs) = run?;
+        if !extra_top_decls.is_empty() {
+            generated.extend(extra_top_decls);
+            recs = None;
+        }
+        Ok((generated, recs))
     }
 
     /// The C code linked with a program of `binds` besides its Haskell code: the command line's
@@ -3247,11 +3305,12 @@ impl Driver {
         let table = crate::th::reify_table(&earlier, &m.name, &imported, classes, first);
         let setup = crate::th::splice_setup(&exts.names(), &self.splice_fixities(&earlier, &m.name, &imported), &lookup_data, first);
         let mut smod = crate::th::splice_module(m, &splices, &name, table, setup, &path.display().to_string());
+        let earlier_len = earlier.len();
         smod.decls.splice(0..0, earlier);
         // Splices and quasi-quotations inside a splice's body run first, as in GHC (path's
         // `$(TH.lift ([OsPath.pstr|.|] <> ..))`).
         if crate::th::has_splices(&smod, allow_th) {
-            self.expand_expr_splices(&mut smod, exts, path, 0, None, None)?;
+            self.expand_expr_splices(&mut smod, exts, path, earlier_len, None, None)?;
         }
         let user_module = self.checker.user_module;
         let mark = self.binds.len();

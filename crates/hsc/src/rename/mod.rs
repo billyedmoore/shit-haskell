@@ -2465,11 +2465,24 @@ impl<'a> Renamer<'a> {
                 ty,
                 loc,
             } => {
-                // A foreign export names a variable in scope: it becomes its global name.
+                // A foreign export names a variable in scope (or a TH global/qualified name):
+                // it becomes its global name.
                 let name = if import {
                     name
                 } else {
-                    let q = self.value_ref(&QName::unqual(name), loc, false)?;
+                    let q = if let Some(rest) = name.strip_prefix("%G:") {
+                        match rest.rfind('.') {
+                            Some(i) => QName { qual: Some(format!("%G:{}", &rest[..i])), name: rest[i + 1..].to_string() },
+                            None => QName::unqual(name.clone()),
+                        }
+                    } else if let Some(i) = name.rfind('.').filter(|&i| {
+                        i > 0 && name[..i].chars().next().is_some_and(char::is_uppercase) && i + 1 < name.len()
+                    }) {
+                        QName { qual: Some(name[..i].to_string()), name: name[i + 1..].to_string() }
+                    } else {
+                        QName::unqual(name)
+                    };
+                    let q = self.value_ref(&q, loc, false)?;
                     match q.qual {
                         Some(m) => format!("{m}.{}", q.name),
                         None => q.name,
