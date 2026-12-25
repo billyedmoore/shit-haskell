@@ -467,7 +467,7 @@ bin_struct!(Synonym { nparams, rhs });
 bin_enum!(Minimal { 0 => Method(a, b), 1 => All(a), 2 => Any(a) });
 bin_struct!(ClassInfo { name, nparams, supers, methods, defaults, default_schemes, dict_con, fundeps, minimal });
 bin_enum!(OverlapMode { 0 => None, 1 => Overlappable, 2 => Overlapping, 3 => Overlaps, 4 => Incoherent });
-bin_struct!(InstInfo { class, nvars, ctx, head, dict, kinds, var_kinds, is_safe_compiled, overlap });
+bin_struct!(InstInfo { class, nvars, ctx, head, dict, kinds, var_kinds, is_safe_compiled, overlap, is_orphan });
 bin_struct!(FamEqn { nvars, args, rhs, kinds, default, var_kinds });
 bin_struct!(FamilyInfo { arity, data, closed, equations, injective, assoc_params, assoc_class });
 
@@ -612,7 +612,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 24";
+const MAGIC: &str = "hsc-module-cache 25";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1337,7 +1337,7 @@ mod tests {
             env.instances.push(InstInfo {
                 class: "M.C".into(), nvars: 0, ctx: Vec::new(), head: vec![head],
                 dict: "M.dict".into(), kinds: Vec::new(), var_kinds: Vec::new(),
-                is_safe_compiled: false, overlap: OverlapMode::None,
+                is_safe_compiled: false, overlap: OverlapMode::None, is_orphan: false,
             });
             env
         };
@@ -1367,7 +1367,7 @@ mod tests {
         env.instances.push(InstInfo {
             class: "M.C".into(), nvars: 0, ctx: Vec::new(), head: vec![Ty::con("M.T")],
             dict: "M.dict".into(), kinds: Vec::new(), var_kinds: Vec::new(),
-            is_safe_compiled: true, overlap: OverlapMode::Overlappable,
+            is_safe_compiled: true, overlap: OverlapMode::Overlappable, is_orphan: true,
         });
 
         let d = delta(&env, &kinds, &before, Clone::clone);
@@ -1401,6 +1401,7 @@ mod tests {
         let inst = env.instances.for_class("M.C").next().unwrap();
         assert!(inst.is_safe_compiled);
         assert_eq!(inst.overlap, OverlapMode::Overlappable);
+        assert!(inst.is_orphan);
         assert_eq!(env.instances.for_class("M.C").count(), 1);
         let loaded = snapshot(&env, &kinds);
         env.values.insert("Next.value".into(), Scheme::mono(Ty::con("Next")));
@@ -1435,7 +1436,7 @@ mod tests {
             env.instances.push(InstInfo {
                 class: "C".into(), nvars: 0, ctx: Vec::new(),
                 head: vec![Ty::con(dict)], dict: dict.into(), kinds: Vec::new(), var_kinds: Vec::new(),
-                is_safe_compiled: false, overlap: OverlapMode::None,
+                is_safe_compiled: false, overlap: OverlapMode::None, is_orphan: false,
             });
         }
         (env, kinds)
@@ -1458,7 +1459,7 @@ mod tests {
         env.instances.push(InstInfo {
             class: "C".into(), nvars: 0, ctx: Vec::new(), head: vec![Ty::con("New")],
             dict: "Shared.new".into(), kinds: Vec::new(), var_kinds: Vec::new(),
-            is_safe_compiled: false, overlap: OverlapMode::None,
+            is_safe_compiled: false, overlap: OverlapMode::None, is_orphan: false,
         });
         let d = delta(&env, &kinds, &s, Clone::clone);
         assert_eq!(d.values.len(), 1);

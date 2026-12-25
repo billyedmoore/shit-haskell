@@ -244,16 +244,20 @@ impl Checker {
     }
 
     /// The type-level arithmetic and comparisons GHC computes itself (GHC.TypeNats, GHC.TypeLits),
-    /// on literal arguments.
+    /// on literal arguments as well as GHC's built-in reflexive and algebraic identities.
     fn builtin_family(&self, name: &str, args: &[Ty]) -> Option<Ty> {
         let occ = name.rsplit_once('.').map(|(m, o)| (m, o))?;
         let (module, op) = occ;
-        if !module.starts_with("GHC.Internal.TypeNats") && !module.starts_with("GHC.Internal.TypeLits") {
+        if !module.starts_with("GHC.Internal.TypeNats")
+            && !module.starts_with("GHC.Internal.TypeLits")
+            && !module.starts_with("GHC.TypeNats")
+            && !module.starts_with("GHC.TypeLits")
+        {
             return None;
         }
         let args: Vec<Ty> = args.iter().map(|a| self.normalize(a)).collect();
         let lit = |t: &Ty| -> Option<String> {
-            match t {
+            match t.strip_kind_sig() {
                 Ty::Con(c) => c.strip_prefix('#').map(str::to_string),
                 _ => None,
             }
@@ -289,13 +293,76 @@ impl Checker {
             )
         };
         let two = || -> Option<(u128, u128)> { Some((nat(args.first()?)?, nat(args.get(1)?)?)) };
+        let pair = || -> Option<(&Ty, &Ty)> { Some((args.first()?, args.get(1)?)) };
         Some(match op {
-            "+" => nat_ty(two().and_then(|(a, b)| a.checked_add(b))?),
-            "*" => nat_ty(two().and_then(|(a, b)| a.checked_mul(b))?),
-            "^" => nat_ty(two().and_then(|(a, b)| a.checked_pow(u32::try_from(b).ok()?))?),
-            "-" => nat_ty(two().and_then(|(a, b)| a.checked_sub(b))?),
-            "Div" => nat_ty(two().and_then(|(a, b)| a.checked_div(b))?),
-            "Mod" => nat_ty(two().and_then(|(a, b)| a.checked_rem(b))?),
+            "+" => {
+                let (x, y) = pair()?;
+                if let Some((a, b)) = two() {
+                    nat_ty(a.checked_add(b)?)
+                } else if nat(x) == Some(0) {
+                    y.clone()
+                } else if nat(y) == Some(0) {
+                    x.clone()
+                } else {
+                    return None;
+                }
+            }
+            "*" => {
+                let (x, y) = pair()?;
+                if let Some((a, b)) = two() {
+                    nat_ty(a.checked_mul(b)?)
+                } else if nat(x) == Some(0) || nat(y) == Some(0) {
+                    nat_ty(0)
+                } else if nat(x) == Some(1) {
+                    y.clone()
+                } else if nat(y) == Some(1) {
+                    x.clone()
+                } else {
+                    return None;
+                }
+            }
+            "^" => {
+                let (x, y) = pair()?;
+                if let Some((a, b)) = two() {
+                    nat_ty(a.checked_pow(u32::try_from(b).ok()?)?)
+                } else if nat(y) == Some(0) || nat(x) == Some(1) {
+                    nat_ty(1)
+                } else if nat(y) == Some(1) {
+                    x.clone()
+                } else {
+                    return None;
+                }
+            }
+            "-" => {
+                let (x, y) = pair()?;
+                if let Some((a, b)) = two() {
+                    nat_ty(a.checked_sub(b)?)
+                } else if nat(y) == Some(0) {
+                    x.clone()
+                } else {
+                    return None;
+                }
+            }
+            "Div" => {
+                let (x, y) = pair()?;
+                if let Some((a, b)) = two() {
+                    nat_ty(a.checked_div(b)?)
+                } else if nat(y) == Some(1) {
+                    x.clone()
+                } else {
+                    return None;
+                }
+            }
+            "Mod" => {
+                let (_x, y) = pair()?;
+                if let Some((a, b)) = two() {
+                    nat_ty(a.checked_rem(b)?)
+                } else if nat(y) == Some(1) {
+                    nat_ty(0)
+                } else {
+                    return None;
+                }
+            }
             "Log2" => {
                 let a = nat(args.first()?)?;
                 if a == 0 {
@@ -303,10 +370,48 @@ impl Checker {
                 }
                 nat_ty(u128::from(127 - a.leading_zeros()))
             }
-            "CmpNat" => ordering(two().map(|(a, b)| a.cmp(&b))?),
-            "CmpSymbol" => ordering(sym(args.first()?)?.cmp(&sym(args.get(1)?)?)),
-            "CmpChar" => ordering(chr(args.first()?)?.cmp(&chr(args.get(1)?)?)),
-            "AppendSymbol" => Ty::Con(format!("#{:?}", sym(args.first()?)? + &sym(args.get(1)?)?)),
+            "CmpNat" => {
+                let (x, y) = pair()?;
+                if let Some((a, b)) = two() {
+                    ordering(a.cmp(&b))
+                } else if eq_ignoring_kind_sigs(x, y) {
+                    ordering(std::cmp::Ordering::Equal)
+                } else {
+                    return None;
+                }
+            }
+            "CmpSymbol" => {
+                let (x, y) = pair()?;
+                if let (Some(a), Some(b)) = (sym(x), sym(y)) {
+                    ordering(a.cmp(&b))
+                } else if eq_ignoring_kind_sigs(x, y) {
+                    ordering(std::cmp::Ordering::Equal)
+                } else {
+                    return None;
+                }
+            }
+            "CmpChar" => {
+                let (x, y) = pair()?;
+                if let (Some(a), Some(b)) = (chr(x), chr(y)) {
+                    ordering(a.cmp(&b))
+                } else if eq_ignoring_kind_sigs(x, y) {
+                    ordering(std::cmp::Ordering::Equal)
+                } else {
+                    return None;
+                }
+            }
+            "AppendSymbol" => {
+                let (x, y) = pair()?;
+                if let (Some(a), Some(b)) = (sym(x), sym(y)) {
+                    Ty::Con(format!("#{:?}", a + &b))
+                } else if sym(x).as_deref() == Some("") {
+                    y.clone()
+                } else if sym(y).as_deref() == Some("") {
+                    x.clone()
+                } else {
+                    return None;
+                }
+            }
             "ConsSymbol" => Ty::Con(format!("#{:?}", format!("{}{}", chr(args.first()?)?, sym(args.get(1)?)?))),
             "CharToNat" => nat_ty(u128::from(chr(args.first()?)? as u32)),
             "NatToChar" => Ty::Con(format!("#{:?}", char::from_u32(u32::try_from(nat(args.first()?)?).ok()?)?)),
@@ -359,7 +464,29 @@ impl Checker {
                 return Some(k);
             }
         }
-        if self.env.families.contains_key(c) {
+        if let Some(info) = self.env.families.get(c) {
+            if args.len() == info.arity {
+                if let Some((m, op)) = c.rsplit_once('.') {
+                    if m.starts_with("GHC.Internal.TypeNats")
+                        || m.starts_with("GHC.Internal.TypeLits")
+                        || m.starts_with("GHC.TypeNats")
+                        || m.starts_with("GHC.TypeLits")
+                    {
+                        return match op {
+                            "+" | "*" | "^" | "-" | "Div" | "Mod" | "Log2" | "CharToNat" => {
+                                Some("Natural".into())
+                            }
+                            "AppendSymbol" | "ConsSymbol" => Some("Symbol".into()),
+                            "NatToChar" => Some("Char".into()),
+                            "CmpNat" | "CmpSymbol" | "CmpChar" => Some("GHC.Types.Ordering".into()),
+                            _ => None,
+                        };
+                    }
+                    if (m == "GHC.Internal.Data.Type.Ord" || m == "Data.Type.Ord") && op == "Compare" {
+                        return Some("GHC.Types.Ordering".into());
+                    }
+                }
+            }
             return None;
         }
         if let Some(info) = self.env.classes.get(c) {
@@ -504,6 +631,24 @@ impl Checker {
                     continue;
                 }
                 Match::No => continue,
+            }
+        }
+        // Reflexive `Compare a a ~ 'EQ` for `Data.Type.Ord.Compare` when the arguments are
+        // structurally equal and their kind is unknown or one of the built-in comparable kinds
+        // (`Nat`/`Natural`, `Symbol`, `Char`). User-defined `Compare` instances for custom kinds
+        // have already been tried in the equation loop above.
+        if (name == "GHC.Internal.Data.Type.Ord.Compare" || name == "Data.Type.Ord.Compare") && args.len() >= 2 {
+            let a0 = self.normalize(&args[0]);
+            let a1 = self.normalize(&args[1]);
+            if eq_ignoring_kind_sigs(&a0, &a1)
+                && self.kind_name_of(&a0).is_none_or(|k| {
+                    k == "_"
+                        || is_builtin_natural_kind_con(&k)
+                        || is_builtin_symbol_kind_con(&k)
+                        || is_builtin_char_kind_con(&k)
+                })
+            {
+                return Some(Ty::apps(Ty::Con("GHC.Types.'EQ".into()), args[2..].to_vec()));
             }
         }
         None
@@ -1590,6 +1735,15 @@ pub(super) fn same_kind(a: &str, b: &str) -> bool {
     if is_builtin_constraint_kind_con(a) || is_builtin_constraint_kind_con(b) {
         return is_builtin_constraint_kind_con(a) && is_builtin_constraint_kind_con(b);
     }
+    if is_builtin_natural_kind_con(a) || is_builtin_natural_kind_con(b) {
+        return is_builtin_natural_kind_con(a) && is_builtin_natural_kind_con(b);
+    }
+    if is_builtin_symbol_kind_con(a) || is_builtin_symbol_kind_con(b) {
+        return is_builtin_symbol_kind_con(a) && is_builtin_symbol_kind_con(b);
+    }
+    if is_builtin_char_kind_con(a) || is_builtin_char_kind_con(b) {
+        return is_builtin_char_kind_con(a) && is_builtin_char_kind_con(b);
+    }
     let base = |k: &str| k.rsplit('.').next().unwrap_or(k).to_string();
     // Natural is also written Nat; literals answer the short names.
     let norm = |k: &str| match base(k).as_str() {
@@ -1600,6 +1754,44 @@ pub(super) fn same_kind(a: &str, b: &str) -> bool {
         return norm(a) == norm(b);
     }
     a == b
+}
+
+fn is_builtin_natural_kind_con(name: &str) -> bool {
+    matches!(
+        name,
+        "Nat"
+            | "Natural"
+            | "GHC.Internal.TypeNats.Nat"
+            | "GHC.TypeNats.Nat"
+            | "GHC.TypeLits.Nat"
+            | "GHC.Num.Natural.Natural"
+            | "GHC.Num.Integer.Natural"
+            | "GHC.Natural.Natural"
+    )
+}
+
+fn is_builtin_symbol_kind_con(name: &str) -> bool {
+    matches!(
+        name,
+        "Symbol"
+            | "GHC.Types.Symbol"
+            | "GHC.Internal.TypeLits.Symbol"
+            | "GHC.TypeLits.Symbol"
+    )
+}
+
+fn is_builtin_char_kind_con(name: &str) -> bool {
+    matches!(name, "Char" | "GHC.Types.Char" | "GHC.Internal.Types.Char")
+}
+
+/// Structural equality of normalized types ignoring kind-signature wrappers (`(t :: k)`).
+fn eq_ignoring_kind_sigs(a: &Ty, b: &Ty) -> bool {
+    let a = a.strip_kind_sig();
+    let b = b.strip_kind_sig();
+    match (a, b) {
+        (Ty::App(f1, x1), Ty::App(f2, x2)) => eq_ignoring_kind_sigs(f1, f2) && eq_ignoring_kind_sigs(x1, x2),
+        _ => a == b,
+    }
 }
 
 /// Whether `t` occurs in `outer`.

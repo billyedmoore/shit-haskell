@@ -303,7 +303,10 @@ impl Checker {
         };
         let n2 = nvars.max(head.iter().map(max_gen_plus_one).max().unwrap_or(0)) as usize;
         for old in self.env.instances.for_class(class) {
-            if replacing_dict.is_some_and(|d| old.dict == d) || old.head.len() != head.len() {
+            if !self.is_instance_visible(old)
+                || replacing_dict.is_some_and(|d| old.dict == d)
+                || old.head.len() != head.len()
+            {
                 continue;
             }
             let n1 = old.nvars.max(old.head.iter().map(max_gen_plus_one).max().unwrap_or(0)) as usize;
@@ -2122,6 +2125,7 @@ impl Checker {
                 _ => OverlapMode::None,
             }
         };
+        let is_orphan = InstInfo::compute_is_orphan(&dict, &class, &head, &kinds, Some(&self.env.families));
         self.env.instances.push(InstInfo {
             class,
             nvars: tvs.len() as u32,
@@ -2132,6 +2136,7 @@ impl Checker {
             var_kinds,
             is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
             overlap,
+            is_orphan,
         });
         Ok(Some(dict))
     }
@@ -2956,6 +2961,7 @@ impl Checker {
                     };
                     declared.insert(dict.clone(), Some(dd.loc));
                     let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
+                    let is_orphan = InstInfo::compute_is_orphan(&dict, &cls_name, &head, &[], Some(&self.env.families));
                     self.env.instances.push(InstInfo {
                         class: cls_name.clone(),
                         nvars: tvs_len as u32,
@@ -2966,6 +2972,7 @@ impl Checker {
                         var_kinds: Vec::new(),
                         is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
                         overlap: if self.overlapping_instances { OverlapMode::Overlaps } else { OverlapMode::None },
+                        is_orphan,
                     });
                     let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                     self.derive_assoc_types(&cls_name, &head, &rep_args, tvs_len as u32);
@@ -3013,9 +3020,16 @@ impl Checker {
                     continue;
                 }
                 // Generic, Generic1, Data and Lift are derived stock for a newtype too, as GHC does
-                // without a strategy.
+                // without a strategy. When both GeneralizedNewtypeDeriving and DeriveAnyClass are
+                // enabled, unannotated non-stock classes default to DeriveAnyClass.
                 let via_newtype = d.strategy == Some(Strategy::Newtype)
-                    || (d.strategy.is_none() && !super::derive::stock_for_newtype(self.newtype_deriving, &short, dd));
+                    || (d.strategy.is_none()
+                        && !super::derive::stock_or_anyclass_for_newtype(
+                            self.newtype_deriving,
+                            self.derive_anyclass,
+                            &short,
+                            dd,
+                        ));
                 if !via_newtype || d.strategy == Some(Strategy::Anyclass) {
                     continue;
                 }
@@ -3135,6 +3149,7 @@ impl Checker {
                 };
                 declared.insert(dict.clone(), Some(dd.loc));
                 let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
+                let is_orphan = InstInfo::compute_is_orphan(&dict, &cls_name, &heads, &[], Some(&self.env.families));
                 self.env.instances.push(InstInfo {
                     class: cls_name.clone(),
                     nvars: tvs_len as u32,
@@ -3145,6 +3160,7 @@ impl Checker {
                     var_kinds: Vec::new(),
                     is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
                     overlap: if self.overlapping_instances { OverlapMode::Overlaps } else { OverlapMode::None },
+                    is_orphan,
                 });
                 let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                 self.derive_assoc_types(&cls_name, &heads, &rep_args, tvs_len as u32);
@@ -4010,7 +4026,7 @@ mod boot_dictionary_tests {
             tc.env.instances.push(InstInfo {
                 class: format!("A.{strategy}Score"), nvars: 0, ctx: Vec::new(),
                 head: vec![Ty::con("A.N")], dict: reserved.clone(), kinds: Vec::new(), var_kinds: Vec::new(),
-                is_safe_compiled: false, overlap: OverlapMode::None,
+                is_safe_compiled: false, overlap: OverlapMode::None, is_orphan: false,
             });
             let fresh = tc.fresh_derived_dict(strategy, "A.Score", "N");
             assert_eq!(fresh, format!("A.$f{strategy}ScoreN_2"));

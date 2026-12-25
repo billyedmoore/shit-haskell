@@ -69,6 +69,13 @@ fn errno() -> i64 {
     unsafe { *__errno_location() as i64 }
 }
 
+/// Per-thread allocation counters for `getThreadAllocationCounter#` / `setThreadAllocationCounter#`.
+fn thread_alloc_counters() -> &'static std::sync::Mutex<std::collections::HashMap<Word, i64>> {
+    static COUNTERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Word, i64>>> =
+        std::sync::OnceLock::new();
+    COUNTERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// An integer argument: a plain `Int#`, or a box around one (`I32#` and the like).
 pub(super) fn int_arg(m: &mut Machine, k: usize) -> Option<i64> {
     let v = force_arg(m, k)?;
@@ -729,6 +736,21 @@ pub fn run(m: &mut Machine, name: &str, nargs: usize) -> Option<Word> {
         }
         "rts_setMainThread" | "rts_enableThreadAllocationLimit" | "rts_disableThreadAllocationLimit" => {
             ret_unit(m)
+        }
+        "stg_getThreadAllocationCounterzh" | "getThreadAllocationCounter#" => {
+            let ctr = thread_alloc_counters()
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&m.tid).copied())
+                .unwrap_or(0);
+            ret_int(m, ctr)
+        }
+        "stg_setThreadAllocationCounterzh" | "setThreadAllocationCounter#" => {
+            let ctr = int_arg(m, 0)?;
+            if let Ok(mut map) = thread_alloc_counters().lock() {
+                map.insert(m.tid, ctr);
+            }
+            unit(m)
         }
         "strlen" => return run_fast(OwnOp::Strlen, m),
         // stat, fstat and lstat are the real C functions (the RTS shim's), which set errno.

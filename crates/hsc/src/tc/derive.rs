@@ -240,13 +240,16 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
                     });
                 }
                 // Newtype deriving is handled by the dictionary alias in the checker.
-                // Generic, Data and Lift are derived the stock way for newtypes too.
-                let stock_for_newtype = stock_for_newtype(checker.newtype_deriving, &name, dd);
+                // Generic, Data and Lift are derived the stock way for newtypes too, and when
+                // both DeriveAnyClass and GeneralizedNewtypeDeriving are enabled, unannotated
+                // non-stock classes default to DeriveAnyClass (matching GHC).
+                let skip_newtype =
+                    stock_or_anyclass_for_newtype(checker.newtype_deriving, checker.derive_anyclass, &name, dd);
                 if d.via.is_some() {
                     return Ok(None);
                 }
                 let use_newtype = d.strategy == Some(Strategy::Newtype)
-                    || (dd.newtype && !stock_for_newtype && d.strategy.is_none());
+                    || (dd.newtype && !skip_newtype && d.strategy.is_none());
                 if use_newtype {
                     if !dd.newtype {
                         return Err(super::TcError {
@@ -373,6 +376,25 @@ pub fn stock_for_newtype(newtype_deriving: bool, name: &str, dd: &DataDecl) -> b
     // A constructor class needs the representation to end in the last parameter (`g p`); a
     // newtype of the parameter itself (`Par1 p = Par1 p`) is derived the stock way.
     matches!(name, "Read" | "Show" | "Traversable") || (is_stock(name) && !eta_reducible(dd, name))
+}
+
+/// Whether an unannotated `deriving` clause on a `newtype` should NOT use
+/// `GeneralizedNewtypeDeriving` (i.e. it uses `stock` or `anyclass` instead).
+///
+/// Per GHC's default deriving strategy rules, when both `DeriveAnyClass` and
+/// `GeneralizedNewtypeDeriving` are enabled, unannotated non-stock classes default to
+/// `DeriveAnyClass` rather than `newtype` deriving (emitting `-Wderiving-defaults` in GHC).
+/// Stock-derivable classes retain the existing `stock_for_newtype` rules.
+pub(super) fn stock_or_anyclass_for_newtype(
+    newtype_deriving: bool,
+    derive_anyclass: bool,
+    name: &str,
+    dd: &DataDecl,
+) -> bool {
+    if derive_anyclass && !is_stock_class(name) {
+        return true;
+    }
+    stock_for_newtype(newtype_deriving, name, dd)
 }
 
 /// Desugars built-in syntactic type applications (`[a]`, `a -> b`, `(a, b)`) into explicit
@@ -2667,4 +2689,70 @@ fn derive_traversable(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
         ));
     }
     Ok(vec![fun("traverse", clauses, loc)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::ast::{Field, TyVarBind};
+
+    fn dummy_newtype(name: &str, tyvars: Vec<&str>, field_ty: Type) -> DataDecl {
+        let loc = Loc::default();
+        DataDecl {
+            newtype: true,
+            type_data: false,
+            context: Vec::new(),
+            name: name.into(),
+            tyvars: tyvars
+                .into_iter()
+                .map(|n| TyVarBind { name: n.into(), kind: None, inferred: false })
+                .collect(),
+            kind_sig: None,
+            erased_kind_variables: Vec::new(),
+            cons: vec![ConDecl {
+                name: name.into(),
+                exist: Vec::new(),
+                context: Vec::new(),
+                fields: ConFields::Positional(vec![Field { ty: field_ty, strict: false, mult: None }]),
+                gadt_result: None,
+                gadt_forall: false,
+                infix: false,
+                loc,
+            }],
+            deriving: Vec::new(),
+            loc,
+        }
+    }
+
+    #[test]
+    fn derive_anyclass_beats_gnd_for_non_stock_classes() {
+        let loc = Loc::default();
+        let w = dummy_newtype("W", vec![], Type::Con(QName::unqual("Int"), loc));
+        // Both GND and DeriveAnyClass enabled: non-stock classes skip GND (default to DeriveAnyClass).
+        assert!(stock_or_anyclass_for_newtype(true, true, "Tag", &w));
+        assert!(stock_or_anyclass_for_newtype(true, true, "Num", &w));
+        // Only GND enabled: non-stock classes use GND.
+        assert!(!stock_or_anyclass_for_newtype(true, false, "Tag", &w));
+        assert!(!stock_or_anyclass_for_newtype(true, false, "Num", &w));
+        // Neither or only DeriveAnyClass: never implicitly use GND.
+        assert!(stock_or_anyclass_for_newtype(false, false, "Tag", &w));
+        assert!(stock_or_anyclass_for_newtype(false, true, "Tag", &w));
+        // Stock classes retain GND/stock rules even when both extensions are enabled.
+        for cls in ["Eq", "Ord", "Enum", "Bounded", "Ix"] {
+            assert!(!stock_or_anyclass_for_newtype(true, true, cls, &w), "{cls} should use GND");
+            assert!(stock_or_anyclass_for_newtype(false, true, cls, &w), "{cls} should use stock without GND");
+        }
+        for cls in ["Show", "Read", "Traversable", "Generic", "Generic1", "Data", "Lift"] {
+            assert!(stock_or_anyclass_for_newtype(true, true, cls, &w), "{cls} should stay stock");
+        }
+        // Eta-reducible vs non-eta-reducible Functor/Foldable.
+        let eta_ok = dummy_newtype(
+            "Wrap",
+            vec!["a"],
+            Type::App(Box::new(Type::Con(QName::unqual("Maybe"), loc)), Box::new(Type::Var("a".into(), loc))),
+        );
+        let eta_no = dummy_newtype("Id", vec!["a"], Type::Var("a".into(), loc));
+        assert!(!stock_or_anyclass_for_newtype(true, true, "Functor", &eta_ok));
+        assert!(stock_or_anyclass_for_newtype(true, true, "Functor", &eta_no));
+    }
 }

@@ -44,9 +44,8 @@ impl SyntaxError {
 /// Parses one module. `flags` are compiler flags such as `-XLambdaCase`; pragmas
 /// in the source are applied on top of them.
 pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, Extensions), SyntaxError> {
-    let lexed = lexer::lex(src).map_err(|e| SyntaxError::at(e.line, e.col, e.msg))?;
+    let header_pragmas = lexer::lex_header_pragmas(src).map_err(|e| SyntaxError::at(e.line, e.col, e.msg))?;
     let mut exts = Extensions::ghc2021();
-    exts.tabs = lexed.tabs;
     for flag in flags {
         exts.warnings.apply(flag);
         if let Some(x) = flag.strip_prefix("-X") {
@@ -55,8 +54,7 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
     }
     // Only the file header's pragmas (before the first token) name extensions, as in GHC: one later
     // in the file is ignored (base16's stray `{-# LANGUAGE lenientLoop #-}`).
-    let header_end = lexed.tokens.first().map(|t| (t.line, t.col));
-    for p in lexed.pragmas.iter().filter(|p| header_end.is_none_or(|end| (p.line, p.col) < end)) {
+    for p in &header_pragmas {
         let at = |loc: Loc, msg| SyntaxError::at(loc.line, loc.col, msg);
         match p.name.as_str() {
             "LANGUAGE" => {
@@ -109,32 +107,17 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
             }
         }
     };
-    // Names end in `#` only with MagicHash; Unicode symbols are reserved ones only with
-    // UnicodeSyntax (the first lexing assumed MagicHash on and UnicodeSyntax off).
-    let magic = exts.is_on("MagicHash");
-    let unicode = exts.is_on("UnicodeSyntax");
-    let binary = exts.is_on("BinaryLiterals");
-    let hex_float = exts.is_on("HexFloatLiterals");
-    let foreign_interface = exts.is_on("ForeignFunctionInterface");
-    let lexed = if (!magic && src.contains('#')) || (unicode && !src.is_ascii()) || (!binary && lexed.saw_binary)
-        || (hex_float && (src.contains("0x") || src.contains("0X")))
-        || (!foreign_interface && src.contains("foreign"))
-    {
-        lexer::lex_for_module(src, &exts).map_err(|e| at(e.line, e.col, e.msg))?
-    } else {
-        lexed
-    };
     let th_quotes = exts.is_on("TemplateHaskell") || exts.is_on("TemplateHaskellQuotes");
-    // QuasiQuotes: `[q|text|]` is rewritten to an application the splice pass recognises, and
-    // the source lexed again.
-    let lexed = if exts.is_on("QuasiQuotes") {
-        match rewrite_quasiquotes(src, th_quotes) {
-            Some(rewritten) => lexer::lex_for_module(&rewritten, &exts).map_err(|e| at(e.line, e.col, e.msg))?,
-            None => lexed,
-        }
+    // QuasiQuotes: `[q|text|]` is rewritten to an application the splice pass recognises before
+    // lexing the module body, since quotation bodies may contain arbitrary non-Haskell text.
+    let rewritten = if exts.is_on("QuasiQuotes") {
+        rewrite_quasiquotes(src, th_quotes)
     } else {
-        lexed
+        None
     };
+    let lexed = lexer::lex_for_module(rewritten.as_deref().unwrap_or(src), &exts)
+        .map_err(|e| at(e.line, e.col, e.msg))?;
+    exts.tabs = lexed.tabs;
     if !exts.is_on("NumericUnderscores") {
         if let Some(loc) = lexed.numeric_separator {
             return Err(at(loc.line, loc.col, "Underscore separators in numeric literals require NumericUnderscores".into()));
@@ -387,6 +370,20 @@ fn rewrite_quasiquotes(src: &str, th_quotes: bool) -> Option<String> {
             i += 1;
             while i < chars.len() && chars[i] != '"' {
                 if chars[i] == '\\' && i + 1 < chars.len() {
+                    if chars[i + 1].is_whitespace() {
+                        // String gap: `\ ... \`, where the closing `\` does not escape the next char.
+                        out.push(chars[i]);
+                        i += 1;
+                        while i < chars.len() && chars[i].is_whitespace() {
+                            out.push(chars[i]);
+                            i += 1;
+                        }
+                        if i < chars.len() && chars[i] == '\\' {
+                            out.push(chars[i]);
+                            i += 1;
+                        }
+                        continue;
+                    }
                     out.push(chars[i]);
                     i += 1;
                 }
@@ -401,7 +398,14 @@ fn rewrite_quasiquotes(src: &str, th_quotes: bool) -> Option<String> {
         }
         // Character literals (a quote after an identifier character is a prime).
         if c == '\'' && !(i > 0 && ident(chars[i - 1])) {
-            let end = if chars.get(i + 1) == Some(&'\\') { chars[i + 2..].iter().position(|&x| x == '\'').map(|p| i + 2 + p) } else if chars.get(i + 2) == Some(&'\'') { Some(i + 2) } else { None };
+            let end = if chars.get(i + 1) == Some(&'\\') {
+                let start = if chars.get(i + 2) == Some(&'\'') { i + 3 } else { i + 2 };
+                chars[start..].iter().position(|&x| x == '\'').map(|p| start + p)
+            } else if chars.get(i + 2) == Some(&'\'') {
+                Some(i + 2)
+            } else {
+                None
+            };
             if let Some(e) = end.filter(|&e| e - i < 12) {
                 out.extend(&chars[i..=e]);
                 i = e + 1;
@@ -445,7 +449,7 @@ fn rewrite_quasiquotes(src: &str, th_quotes: bool) -> Option<String> {
             continue;
         }
         // A quasi-quotation: `[`, a (qualified) variable name, `|`, all without spaces.
-        if c == '[' && !(i > 0 && ident(chars[i - 1])) {
+        if c == '[' {
             let mut k = i + 1;
             loop {
                 let start = k;
@@ -462,7 +466,7 @@ fn rewrite_quasiquotes(src: &str, th_quotes: bool) -> Option<String> {
             let last = quoter.rsplit('.').next().unwrap_or("");
             let is_var = last.chars().next().is_some_and(|ch| ch.is_lowercase() || ch == '_');
             let th_quote = th_quotes && matches!(quoter.as_str(), "e" | "d" | "t" | "p");
-            if is_var && !th_quote && chars.get(k) == Some(&'|') && chars.get(k + 1) != Some(&']') && chars.get(k + 1) != Some(&'|') {
+            if is_var && !th_quote && chars.get(k) == Some(&'|') {
                 let body_start = k + 1;
                 let mut e = body_start;
                 while e + 1 < chars.len() && !(chars[e] == '|' && chars[e + 1] == ']') {
@@ -478,14 +482,33 @@ fn rewrite_quasiquotes(src: &str, th_quotes: bool) -> Option<String> {
                             '\n' => lit.push_str("\\n"),
                             '\t' => lit.push_str("\\t"),
                             '\r' => lit.push_str("\\r"),
+                            ch if ch.is_control() => lit.push_str(&format!("\\x{:x}\\&", ch as u32)),
                             ch => lit.push(ch),
                         }
                     }
                     lit.push('"');
-                    out.push_str(&format!("(hsc'quasiquote {quoter} {lit})"));
-                    // The lines the quotation spanned, so that what follows keeps its line.
-                    for _ in body.chars().filter(|&ch| ch == '\n') {
-                        out.push('\n');
+                    let nl_count = body.chars().filter(|&ch| ch == '\n').count();
+                    if nl_count == 0 {
+                        out.push_str(&format!("(hsc'quasiquote {quoter} {lit})"));
+                    } else {
+                        // Keep the newlines inside the parentheses (where layout is inactive) and
+                        // preserve the column of whatever follows `|]` on the closing line.
+                        out.push_str(&format!("(hsc'quasiquote {quoter} {lit}"));
+                        for _ in 0..nl_count {
+                            out.push('\n');
+                        }
+                        let mut col = 0usize;
+                        for ch in body.rsplit('\n').next().unwrap_or("").chars() {
+                            if ch == '\t' {
+                                col = (col / 8 + 1) * 8;
+                            } else {
+                                col += 1;
+                            }
+                        }
+                        for _ in 0..col + 1 {
+                            out.push(' ');
+                        }
+                        out.push(')');
                     }
                     i = e + 2;
                     changed = true;
@@ -874,5 +897,45 @@ mod parser_gate_regression_tests {
              data Box a = Box a\n\
              h (Box @Int x) = x\n",
         );
+    }
+
+    #[test]
+    fn quasiquotes_non_haskell_body_and_edge_cases() {
+        // nvfetcher-style Nix expression with `''`, `[ unzip ]`, and newline after `|`, without TH.
+        let src = r#"{-# LANGUAGE QuasiQuotes #-}
+module M where
+fetcherToDrv =
+  [trimming|
+    with import <nixpkgs> { };
+    stdenv.mkDerivation {
+      name = $drvName;
+      nativeBuildInputs = [ unzip ];
+      installPhase = ''
+        mkdir $$out
+        cp -r * $$out
+      '';
+    }
+  |]
+"#;
+        parse_ok(src);
+
+        // Empty and bar-leading quasiquotes, identifier-adjacent quasiquotes, and multiline
+        // quasiquotes followed by tokens on the closing line inside a `do`/`let` layout block.
+        let edge_src = r#"{-# LANGUAGE QuasiQuotes #-}
+module M where
+f = do
+  let a = [q||]
+      b = [q||bar|]
+      c = id[q|hi|]
+      d = [q|
+            ''unclosed "string
+          |] ++ "!"
+  pure (a, b, c, d)
+"#;
+        parse_ok(edge_src);
+
+        // Enabled via compiler flag `-XQuasiQuotes` instead of a LANGUAGE pragma.
+        let flag_src = "module M where\nx = [q|''|]\n";
+        assert!(parse_module_source(flag_src, &["-XQuasiQuotes".into()]).is_ok());
     }
 }

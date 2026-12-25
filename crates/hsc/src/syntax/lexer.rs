@@ -25,7 +25,6 @@ pub struct Lexed {
     pub tokens: Vec<Token>,
     pub pragmas: Vec<Pragma>,
     pub(crate) tabs: Option<(super::ast::Loc, usize)>,
-    pub(crate) saw_binary: bool,
     pub(crate) numeric_separator: Option<super::ast::Loc>,
     pub(crate) unknown_pragmas: Vec<(super::ast::Loc, String)>,
 }
@@ -140,6 +139,15 @@ pub(crate) fn lex_for_module(src: &str, exts: &super::extensions::Extensions) ->
     lexer.finish()
 }
 
+/// Scans only the leading whitespace, comments, and file-header pragmas before the first token.
+/// This allows module-level extensions (such as `QuasiQuotes`) to be discovered before lexing
+/// the module body.
+pub(crate) fn lex_header_pragmas(src: &str) -> Result<Vec<Pragma>, LexError> {
+    let mut lexer = Lexer::new(src.chars().collect(), true, false);
+    lexer.skip_space()?;
+    Ok(lexer.pragmas)
+}
+
 /// Measures the token starting at a diagnostic position on one displayed line.
 pub(crate) fn first_token_width(chars: impl Iterator<Item = char>) -> Option<usize> {
     let mut lexer = Lexer::new(chars.collect(), true, true);
@@ -162,7 +170,6 @@ struct Lexer {
     binary: bool,
     hex_float: bool,
     foreign_interface: bool,
-    saw_binary: bool,
     numeric_separator: Option<super::ast::Loc>,
     unknown_pragmas: Vec<(super::ast::Loc, String)>,
 }
@@ -182,7 +189,6 @@ impl Lexer {
             binary: true,
             hex_float: false,
             foreign_interface: true,
-            saw_binary: false,
             numeric_separator: None,
             unknown_pragmas: Vec::new(),
         }
@@ -194,7 +200,6 @@ impl Lexer {
             tokens: self.toks,
             pragmas: self.pragmas,
             tabs: self.tabs,
-            saw_binary: self.saw_binary,
             numeric_separator: self.numeric_separator,
             unknown_pragmas: self.unknown_pragmas,
         })
@@ -674,7 +679,6 @@ impl Lexer {
                 _ => None,
             };
             if let Some((r, len)) = radix.map(|r| (r, self.digit_sequence_len(2, r))).filter(|&(_, len)| len != 0) {
-                self.saw_binary |= r == 2;
                 self.bump();
                 self.bump();
                 let digits: String = (0..len).map(|_| self.bump()).collect();

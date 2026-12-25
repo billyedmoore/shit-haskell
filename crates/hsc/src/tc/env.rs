@@ -187,12 +187,71 @@ pub struct InstInfo {
     pub is_safe_compiled: bool,
     /// Overlap pragma / module-flag mode for this instance.
     pub overlap: OverlapMode,
+    /// Whether this instance is an orphan per GHC's rules (neither the class nor any head
+    /// type constructor is defined in the instance's defining module). Orphan instances are
+    /// only visible to modules that transitively import their defining module (or the defining
+    /// module itself).
+    pub is_orphan: bool,
+}
+
+fn ty_mentions_non_tf_module(ty: &Ty, module: &str, families: Option<&EnvMap<FamilyInfo>>) -> bool {
+    match ty {
+        Ty::Con(c) => {
+            let c_name = c.strip_prefix('\'').unwrap_or(c.as_str());
+            module_of_global(c_name) == Some(module)
+                && !families.is_some_and(|fams| fams.get(c).is_some_and(|f| !f.data))
+        }
+        Ty::App(f, a) => {
+            ty_mentions_non_tf_module(f, module, families)
+                || ty_mentions_non_tf_module(a, module, families)
+        }
+        Ty::Qual(preds, b) | Ty::Forall(_, preds, b) => {
+            ty_mentions_non_tf_module(b, module, families)
+                || preds.iter().any(|p| {
+                    module_of_global(&p.class) == Some(module)
+                        || p.args.iter().any(|a| ty_mentions_non_tf_module(a, module, families))
+                })
+        }
+        _ => false,
+    }
 }
 
 impl InstInfo {
     /// The module that defined this instance (extracted from its dictionary name).
     pub fn defining_module(&self) -> Option<&str> {
-        module_of_dict(&self.dict)
+        module_of_global(&self.dict)
+    }
+
+    /// Computes whether an instance `class head...` defined by `dict` is an orphan per GHC's
+    /// rules: non-orphan iff its defining module is builtin/unknown, defines `class`, or
+    /// defines at least one (non-type-synonym-family) type constructor in `head` or its head
+    /// kind annotations.
+    pub fn compute_is_orphan(
+        dict: &str,
+        class: &str,
+        head: &[Ty],
+        kinds: &[Option<String>],
+        families: Option<&EnvMap<FamilyInfo>>,
+    ) -> bool {
+        let Some(def_mod) = module_of_global(dict) else {
+            return false;
+        };
+        if def_mod == "Builtin" {
+            return false;
+        }
+        if module_of_global(class) == Some(def_mod) {
+            return false;
+        }
+        if head.iter().any(|t| ty_mentions_non_tf_module(t, def_mod, families)) {
+            return false;
+        }
+        if kinds.iter().flatten().any(|k| {
+            let k = k.strip_prefix("kind:").unwrap_or(k.as_str());
+            module_of_global(k) == Some(def_mod)
+        }) {
+            return false;
+        }
+        true
     }
 }
 
@@ -253,7 +312,7 @@ impl<'a> Iterator for InstIdxIter<'a> {
 }
 
 /// Extracts the owning module prefix of a dictionary/global name (matching `cache::owned_by`).
-fn module_of_dict(global: &str) -> Option<&str> {
+pub(crate) fn module_of_global(global: &str) -> Option<&str> {
     let mut end = 0usize;
     let bytes = global.as_bytes();
     let mut pos = 0usize;
@@ -346,7 +405,7 @@ impl Instances {
         }
         let pos = self.entries.len();
         self.by_dict.insert(inst.dict.clone(), pos);
-        if let Some(m) = module_of_dict(&inst.dict) {
+        if let Some(m) = module_of_global(&inst.dict) {
             self.by_module.entry(m.to_string()).or_default().push(pos);
         }
         let cls = self.by_class.entry(inst.class.clone()).or_default();
@@ -437,6 +496,7 @@ mod tests {
             var_kinds: Vec::new(),
             is_safe_compiled: false,
             overlap: OverlapMode::None,
+            is_orphan: false,
         }
     }
 
@@ -451,7 +511,69 @@ mod tests {
             var_kinds: Vec::new(),
             is_safe_compiled: false,
             overlap: OverlapMode::None,
+            is_orphan: false,
         }
+    }
+
+    #[test]
+    fn compute_is_orphan_follows_ghc_rules() {
+        let mut families = EnvMap::default();
+        families.insert("M.DataFam".into(), FamilyInfo {
+            arity: 1, data: true, closed: false, equations: Vec::new(), injective: Vec::new(), assoc_params: None, assoc_class: None,
+        });
+        families.insert("M.TypeFam".into(), FamilyInfo {
+            arity: 1, data: false, closed: false, equations: Vec::new(), injective: Vec::new(), assoc_params: None, assoc_class: None,
+        });
+
+        // Builtin / unqualified dict -> never orphan.
+        assert!(!InstInfo::compute_is_orphan("Builtin.$f1", "Other.C", &[Ty::con("Other.T")], &[], Some(&families)));
+        assert!(!InstInfo::compute_is_orphan("dict0", "Other.C", &[Ty::con("Other.T")], &[], Some(&families)));
+
+        // Class defined in same module -> non-orphan.
+        assert!(!InstInfo::compute_is_orphan("M.$f1", "M.C", &[Ty::con("Other.T")], &[], Some(&families)));
+
+        // Head tycon (top-level or nested) defined in same module -> non-orphan.
+        assert!(!InstInfo::compute_is_orphan("M.$f1", "Other.C", &[Ty::con("M.T")], &[], Some(&families)));
+        let nested = Ty::app(Ty::con("Other.Maybe"), Ty::con("M.T"));
+        assert!(!InstInfo::compute_is_orphan("M.$f1", "Other.C", &[nested], &[], Some(&families)));
+
+        // Submodule is distinct from parent module -> orphan.
+        assert!(InstInfo::compute_is_orphan("M.$f1", "M.Sub.C", &[Ty::con("M.Sub.T")], &[], Some(&families)));
+
+        // Neither class nor any head tycon defined in M -> orphan (e.g. Uniplate Integer / Biplate (Ratio Integer) Integer).
+        let ratio_int = Ty::app(Ty::con("GHC.Internal.Real.Ratio"), Ty::con("GHC.Internal.Bignum.Integer.Integer"));
+        assert!(InstInfo::compute_is_orphan(
+            "Data.Generics.Uniplate.Direct.$fBiplate_1",
+            "Data.Generics.Uniplate.Operations.Biplate",
+            &[ratio_int, Ty::con("GHC.Internal.Bignum.Integer.Integer")],
+            &[],
+            Some(&families),
+        ));
+
+        // Data family in M -> non-orphan; type synonym family in M -> orphan.
+        assert!(!InstInfo::compute_is_orphan(
+            "M.$f1",
+            "Other.C",
+            &[Ty::app(Ty::con("M.DataFam"), Ty::Gen(0))],
+            &[],
+            Some(&families),
+        ));
+        assert!(InstInfo::compute_is_orphan(
+            "M.$f1",
+            "Other.C",
+            &[Ty::app(Ty::con("M.TypeFam"), Ty::Gen(0))],
+            &[],
+            Some(&families),
+        ));
+
+        // Poly-kinded head kind defined in M -> non-orphan.
+        assert!(!InstInfo::compute_is_orphan(
+            "M.$f1",
+            "Other.C",
+            &[Ty::Gen(0)],
+            &[Some("kind:M.MyKind".into())],
+            Some(&families),
+        ));
     }
 
     #[test]
