@@ -1656,6 +1656,44 @@ pub(crate) fn assemble_file(asm_path: &Path, obj_path: &Path) -> Result<(), Stri
     }
 }
 
+/// Installs a freshly assembled unit `(o_tmp, m_tmp)` into the shared native-obj cache
+/// without ever overwriting an already-installed `o_final` (which another concurrent `hsc`
+/// link may be referencing via its matching `UnitMeta`).
+fn install_cached_unit(
+    o_tmp: &Path,
+    m_tmp: &Path,
+    o_final: PathBuf,
+    m_final: &Path,
+    o_local_fallback: PathBuf,
+    meta: UnitMeta,
+) -> Result<(PathBuf, UnitMeta), String> {
+    if std::fs::hard_link(o_tmp, &o_final).is_ok() {
+        let _ = std::fs::remove_file(o_tmp);
+        if std::fs::hard_link(m_tmp, m_final).is_ok() {
+            let _ = std::fs::remove_file(m_tmp);
+        } else if std::fs::rename(m_tmp, m_final).is_err() {
+            let _ = std::fs::remove_file(m_tmp);
+        }
+        return Ok((o_final, meta));
+    }
+    let _ = std::fs::remove_file(m_tmp);
+    if o_final.is_file() {
+        if let Some(existing_meta) =
+            std::fs::read(m_final).ok().and_then(|b| UnitMeta::decode(&b))
+        {
+            let _ = std::fs::remove_file(o_tmp);
+            return Ok((o_final, existing_meta));
+        }
+    }
+    if std::fs::rename(o_tmp, &o_local_fallback).is_ok() {
+        Ok((o_local_fallback, meta))
+    } else if o_tmp.is_file() {
+        Ok((o_tmp.to_path_buf(), meta))
+    } else {
+        Err(format!("failed to install cached unit {}", o_final.display()))
+    }
+}
+
 pub(crate) fn native_cache_dir() -> Option<PathBuf> {
     if std::env::var_os("HSC_NO_NATIVE_CACHE").is_some() {
         return None;
@@ -1790,7 +1828,7 @@ pub(crate) fn build_objects(
                     let asm_path = build_dir.join(format!("u-{idx}-{tag}.s"));
                     std::fs::write(&asm_path, &asm_text).map_err(|e| e.to_string())?;
                     drop(asm_text);
-                    let final_obj = if let Some(cd) = cache_ref {
+                    let (final_obj, meta) = if let Some(cd) = cache_ref {
                         let o_final = cd.join(format!("u-{key}.o"));
                         let m_final = cd.join(format!("u-{key}.meta"));
                         let o_tmp = cd.join(format!("u-{key}.o.tmp.{pid}.{seq}.{idx}"));
@@ -1801,25 +1839,15 @@ pub(crate) fn build_objects(
                         }
                         let encoded = meta.encode();
                         std::fs::write(&m_tmp, &encoded).map_err(|e| e.to_string())?;
-                        // Rename `.o` first, then `.meta` (probes verify both exist and `.meta` decodes cleanly).
-                        if std::fs::rename(&o_tmp, &o_final).is_err() {
-                            let _ = std::fs::remove_file(&o_tmp);
-                        }
-                        if std::fs::rename(&m_tmp, &m_final).is_err() {
-                            let _ = std::fs::remove_file(&m_tmp);
-                        }
-                        if o_final.is_file() {
-                            o_final
-                        } else {
-                            return Err(format!("failed to install cached unit {}", o_final.display()));
-                        }
+                        let o_local = build_dir.join(format!("u-{idx}-{tag}.o"));
+                        install_cached_unit(&o_tmp, &m_tmp, o_final, &m_final, o_local, meta)?
                     } else {
                         let o_local = build_dir.join(format!("u-{idx}-{tag}.o"));
                         assemble_file(&asm_path, &o_local)?;
                         if !debug {
                             let _ = std::fs::remove_file(&asm_path);
                         }
-                        o_local
+                        (o_local, meta)
                     };
                     Ok((idx, final_obj, meta))
                 })();
@@ -2370,19 +2398,8 @@ pub(crate) fn build_objects_from_core_in(
                             let _ = std::fs::remove_file(&asm_path);
                         }
                         std::fs::write(&m_tmp, meta.encode()).map_err(|e| e.to_string())?;
-                        if std::fs::rename(&o_tmp, &o_final).is_err() {
-                            let _ = std::fs::remove_file(&o_tmp);
-                        }
-                        if std::fs::rename(&m_tmp, &m_final).is_err() {
-                            let _ = std::fs::remove_file(&m_tmp);
-                        }
-                        if !o_final.is_file() {
-                            return Err(format!(
-                                "failed to install cached unit {}",
-                                o_final.display()
-                            ));
-                        }
-                        (o_final, meta)
+                        let o_local = build_dir.join(format!("u-{idx}-{tag}.o"));
+                        install_cached_unit(&o_tmp, &m_tmp, o_final, &m_final, o_local, meta)?
                     };
 
                     // Install Core-level fast summary sidecar `f-<core_key>.bin` atomically.

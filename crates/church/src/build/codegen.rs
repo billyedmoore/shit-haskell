@@ -119,8 +119,10 @@ pub fn render_cabal_macros(
         out.push_str("#endif /* MIN_VERSION_... */\n\n");
     }
 
-    // Tool version macros matching GHC compat version
+    // Tool version macros matching GHC compat version and installed build tools
     let (gm1, gm2, gm3) = compiler.ghc_compat_version.macro_triple();
+    let (alex_ver, alex_triple) = detect_tool_version("alex", "3.5.1", (3, 5, 1));
+    let (happy_ver, happy_triple) = detect_tool_version("happy", "1.20.1", (1, 20, 1));
     for (tool, ver_str, (t1, t2, t3)) in [
         (
             "ghc",
@@ -134,6 +136,8 @@ pub fn render_cabal_macros(
         ),
         ("hsc2hs", "0.68.10".to_string(), (0, 68, 10)),
         ("gcc", "13.0.0".to_string(), (13, 0, 0)),
+        ("alex", alex_ver, alex_triple),
+        ("happy", happy_ver, happy_triple),
     ] {
         out.push_str(&format!("#ifndef TOOL_VERSION_{tool}\n"));
         out.push_str(&format!("#define TOOL_VERSION_{tool} \"{ver_str}\"\n"));
@@ -148,6 +152,26 @@ pub fn render_cabal_macros(
         out.push_str("#endif\n");
     }
     out
+}
+
+fn detect_tool_version(
+    tool: &str,
+    fallback_str: &str,
+    fallback_triple: (u64, u64, u64),
+) -> (String, (u64, u64, u64)) {
+    let out = std::process::Command::new(tool)
+        .arg("--numeric-version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok());
+    if let Some(raw) = out {
+        let ver_str = raw.trim();
+        if let Ok(v) = Version::parse(ver_str) {
+            return (ver_str.to_string(), v.macro_triple());
+        }
+    }
+    (fallback_str.to_string(), fallback_triple)
 }
 
 /// Renders an hsc2hs-specific variant of `cabal_macros.h` that `#undef`s any hardcoded boot
