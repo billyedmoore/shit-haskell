@@ -108,15 +108,7 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
         }
     };
     let th_quotes = exts.is_on("TemplateHaskell") || exts.is_on("TemplateHaskellQuotes");
-    // QuasiQuotes: `[q|text|]` is rewritten to an application the splice pass recognises before
-    // lexing the module body, since quotation bodies may contain arbitrary non-Haskell text.
-    let rewritten = if exts.is_on("QuasiQuotes") {
-        rewrite_quasiquotes(src, th_quotes)
-    } else {
-        None
-    };
-    let lexed = lexer::lex_for_module(rewritten.as_deref().unwrap_or(src), &exts)
-        .map_err(|e| at(e.line, e.col, e.msg))?;
+    let lexed = lexer::lex_for_module(src, &exts).map_err(|e| at(e.line, e.col, e.msg))?;
     exts.tabs = lexed.tabs;
     if !exts.is_on("NumericUnderscores") {
         if let Some(loc) = lexed.numeric_separator {
@@ -134,6 +126,9 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
         lexed.pragmas.iter().filter(|p| p.name == "COMPLETE").cloned().collect();
     exts.unknown_pragmas = lexed.unknown_pragmas;
     let mut tokens = lexed.tokens;
+    if exts.is_on("QuasiQuotes") {
+        tokens = expand_quasiquotes(tokens);
+    }
     if th_quotes {
         tokens = quote_brackets(tokens);
     }
@@ -351,175 +346,76 @@ fn quote_brackets(toks: Vec<token::Token>) -> Vec<token::Token> {
     out
 }
 
-/// Rewrites each quasi-quotation `[quoter|text|]` of a source to `(hsc'quasiquote quoter
-/// "text")`, keeping the lines after it where they were. None when there is none. Strings,
-/// character literals and comments are skipped; `[e|`, `[d|`, `[t|` and `[p|` are Template Haskell
-/// quotes when those are on.
-fn rewrite_quasiquotes(src: &str, th_quotes: bool) -> Option<String> {
-    let chars: Vec<char> = src.chars().collect();
-    let mut out = String::with_capacity(src.len());
-    let mut changed = false;
-    let mut i = 0;
-    let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
-    let symbol = |c: char| "!#$%&*+./<=>?@\\^|-~:".contains(c);
-    while i < chars.len() {
-        let c = chars[i];
-        // String literals.
-        if c == '"' {
-            out.push(c);
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    if chars[i + 1].is_whitespace() {
-                        // String gap: `\ ... \`, where the closing `\` does not escape the next char.
-                        out.push(chars[i]);
-                        i += 1;
-                        while i < chars.len() && chars[i].is_whitespace() {
-                            out.push(chars[i]);
-                            i += 1;
-                        }
-                        if i < chars.len() && chars[i] == '\\' {
-                            out.push(chars[i]);
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                out.push(chars[i]);
-                i += 1;
+/// Expands each `Tok::QuasiQuote(quoter, body)` into `(hsc'quasiquote quoter "body")` tokens.
+/// Only the opening `(` inherits `first_on_line`; the inner tokens and closing `)` all have
+/// `first_on_line = false`, so a multiline quasi-quote whose `|]` sits at a low column never
+/// falsely closes an enclosing layout block, and tokens following `|]` on the same line remain
+/// on that continuation line.
+fn expand_quasiquotes(tokens: Vec<token::Token>) -> Vec<token::Token> {
+    use token::{Tok, Token};
+    let mut out = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        match t.tok {
+            Tok::QuasiQuote(quoter, body) => {
+                let quoter_tok = match quoter.rsplit_once('.') {
+                    Some((m, v)) => Tok::QVarId(m.to_string(), v.to_string()),
+                    None => Tok::VarId(quoter),
+                };
+                out.push(Token {
+                    tok: Tok::Special('('),
+                    line: t.line,
+                    col: t.col,
+                    end_line: t.line,
+                    end_col: t.col,
+                    first_on_line: t.first_on_line,
+                    space_before: t.space_before,
+                    space_after: false,
+                });
+                out.push(Token {
+                    tok: Tok::VarId(crate::th::QUASI_QUOTE.to_string()),
+                    line: t.line,
+                    col: t.col,
+                    end_line: t.line,
+                    end_col: t.col,
+                    first_on_line: false,
+                    space_before: true,
+                    space_after: true,
+                });
+                out.push(Token {
+                    tok: quoter_tok,
+                    line: t.line,
+                    col: t.col,
+                    end_line: t.line,
+                    end_col: t.col,
+                    first_on_line: false,
+                    space_before: true,
+                    space_after: true,
+                });
+                out.push(Token {
+                    tok: Tok::Str(body),
+                    line: t.line,
+                    col: t.col,
+                    end_line: t.end_line,
+                    end_col: t.end_col,
+                    first_on_line: false,
+                    space_before: true,
+                    space_after: false,
+                });
+                out.push(Token {
+                    tok: Tok::Special(')'),
+                    line: t.end_line,
+                    col: t.end_col,
+                    end_line: t.end_line,
+                    end_col: t.end_col,
+                    first_on_line: false,
+                    space_before: false,
+                    space_after: t.space_after,
+                });
             }
-            if i < chars.len() {
-                out.push(chars[i]);
-                i += 1;
-            }
-            continue;
+            _ => out.push(t),
         }
-        // Character literals (a quote after an identifier character is a prime).
-        if c == '\'' && !(i > 0 && ident(chars[i - 1])) {
-            let end = if chars.get(i + 1) == Some(&'\\') {
-                let start = if chars.get(i + 2) == Some(&'\'') { i + 3 } else { i + 2 };
-                chars[start..].iter().position(|&x| x == '\'').map(|p| start + p)
-            } else if chars.get(i + 2) == Some(&'\'') {
-                Some(i + 2)
-            } else {
-                None
-            };
-            if let Some(e) = end.filter(|&e| e - i < 12) {
-                out.extend(&chars[i..=e]);
-                i = e + 1;
-                continue;
-            }
-        }
-        // Line comments.
-        if c == '-' && chars.get(i + 1) == Some(&'-') && !(i > 0 && symbol(chars[i - 1])) {
-            let mut k = i;
-            while k < chars.len() && chars[k] == '-' {
-                k += 1;
-            }
-            if k >= chars.len() || !symbol(chars[k]) {
-                while i < chars.len() && chars[i] != '\n' {
-                    out.push(chars[i]);
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        // Block comments and pragmas.
-        if c == '{' && chars.get(i + 1) == Some(&'-') {
-            let mut depth = 0;
-            while i < chars.len() {
-                if chars[i] == '{' && chars.get(i + 1) == Some(&'-') {
-                    depth += 1;
-                    out.push_str("{-");
-                    i += 2;
-                } else if chars[i] == '-' && chars.get(i + 1) == Some(&'}') {
-                    depth -= 1;
-                    out.push_str("-}");
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    out.push(chars[i]);
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // A quasi-quotation: `[`, a (qualified) variable name, `|`, all without spaces.
-        if c == '[' {
-            let mut k = i + 1;
-            loop {
-                let start = k;
-                while k < chars.len() && ident(chars[k]) {
-                    k += 1;
-                }
-                if k > start && chars.get(k) == Some(&'.') && chars[start].is_uppercase() {
-                    k += 1;
-                    continue;
-                }
-                break;
-            }
-            let quoter: String = chars[i + 1..k].iter().collect();
-            let last = quoter.rsplit('.').next().unwrap_or("");
-            let is_var = last.chars().next().is_some_and(|ch| ch.is_lowercase() || ch == '_');
-            let th_quote = th_quotes && matches!(quoter.as_str(), "e" | "d" | "t" | "p");
-            if is_var && !th_quote && chars.get(k) == Some(&'|') {
-                let body_start = k + 1;
-                let mut e = body_start;
-                while e + 1 < chars.len() && !(chars[e] == '|' && chars[e + 1] == ']') {
-                    e += 1;
-                }
-                if e + 1 < chars.len() {
-                    let body: String = chars[body_start..e].iter().collect();
-                    let mut lit = String::from("\"");
-                    for ch in body.chars() {
-                        match ch {
-                            '\\' => lit.push_str("\\\\"),
-                            '"' => lit.push_str("\\\""),
-                            '\n' => lit.push_str("\\n"),
-                            '\t' => lit.push_str("\\t"),
-                            '\r' => lit.push_str("\\r"),
-                            ch if ch.is_control() => lit.push_str(&format!("\\x{:x}\\&", ch as u32)),
-                            ch => lit.push(ch),
-                        }
-                    }
-                    lit.push('"');
-                    let nl_count = body.chars().filter(|&ch| ch == '\n').count();
-                    if nl_count == 0 {
-                        out.push_str(&format!("(hsc'quasiquote {quoter} {lit})"));
-                    } else {
-                        // Keep the newlines inside the parentheses (where layout is inactive) and
-                        // preserve the column of whatever follows `|]` on the closing line.
-                        out.push_str(&format!("(hsc'quasiquote {quoter} {lit}"));
-                        for _ in 0..nl_count {
-                            out.push('\n');
-                        }
-                        let mut col = 0usize;
-                        for ch in body.rsplit('\n').next().unwrap_or("").chars() {
-                            if ch == '\t' {
-                                col = (col / 8 + 1) * 8;
-                            } else {
-                                col += 1;
-                            }
-                        }
-                        for _ in 0..col + 1 {
-                            out.push(' ');
-                        }
-                        out.push(')');
-                    }
-                    i = e + 2;
-                    changed = true;
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-        i += 1;
     }
-    changed.then_some(out)
+    out
 }
 
 #[cfg(test)]
@@ -937,5 +833,70 @@ f = do
         // Enabled via compiler flag `-XQuasiQuotes` instead of a LANGUAGE pragma.
         let flag_src = "module M where\nx = [q|''|]\n";
         assert!(parse_module_source(flag_src, &["-XQuasiQuotes".into()]).is_ok());
+
+        // Multiline quasiquote whose closing `|]` sits at column 1 (< enclosing `do` column 5),
+        // followed immediately on the same line by `>>= sendResponse` (yesod-core pattern).
+        let yesod_src = r#"{-# LANGUAGE QuasiQuotes #-}
+module M where
+redirectToPost url = do
+    urlText <- toTextUrl url
+    req <- getRequest
+    withUrlRenderer [hamlet|
+$newline never
+$doctype 5
+        <script>
+          window.onload = function() { document.getElementById('form').submit(); };
+|] >>= sendResponse
+"#;
+        parse_ok(yesod_src);
+    }
+
+    #[test]
+    fn qualified_do_and_multiline_strings_parse() {
+        // QualifiedDo (fourmolu Ormolu.Diff.Text pattern + BlockArguments + hierarchical qualifier).
+        let qdo_src = r#"{-# LANGUAGE BlockArguments, ImportQualifiedPost, QualifiedDo, RecordWildCards #-}
+module M where
+import Ormolu.Terminal
+import Ormolu.Terminal.QualifiedDo qualified as Term
+printTextDiff TextDiff {..} = Term.do
+  (bold . put . T.pack) textDiffPath
+  newline
+nested = f A.B.do
+  x <- a
+  b x
+"#;
+        parse_ok(qdo_src);
+
+        // Without QualifiedDo, `Just.do` remains `Just . do`.
+        let no_qdo_src = "module M where\nf = Just.do\n  pure 1\n";
+        parse_ok(no_qdo_src);
+
+        // MultilineStrings (GHC 9.12 / Proposal #569): verify exact lexed values.
+        let ml_src = concat!(
+            "{-# LANGUAGE MultilineStrings, QuasiQuotes #-}\n",
+            "module M where\n",
+            "a = \"\"\"\n    [layout]\n    tile-width = 20\n    \"\"\"\n",
+            "b = \"\"\"\"\"\"\n",
+            "c = \"\"\"\n  a\n\n  b\n  \"\"\"\n",
+            "d = \"\"\"\n  [q|not a qq|]\n\"\"\" ++ \"!\"\n",
+        );
+        let (m, _) = super::parse_module_source(ml_src, &[]).expect("multiline strings parse");
+        let str_val = |name: &str| -> String {
+            for d in &m.decls {
+                if let super::ast::Decl::Fun { name: n, clauses, .. } = d {
+                    if n == name {
+                        if let super::ast::Body::Plain(super::ast::Expr::Lit(super::ast::Lit::Str(s), _)) =
+                            &clauses[0].rhs.body
+                        {
+                            return s.clone();
+                        }
+                    }
+                }
+            }
+            panic!("missing string decl {name}");
+        };
+        assert_eq!(str_val("a"), "[layout]\ntile-width = 20");
+        assert_eq!(str_val("b"), "");
+        assert_eq!(str_val("c"), "a\n\nb");
     }
 }

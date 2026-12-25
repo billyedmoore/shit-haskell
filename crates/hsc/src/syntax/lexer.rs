@@ -136,6 +136,10 @@ pub(crate) fn lex_for_module(src: &str, exts: &super::extensions::Extensions) ->
     lexer.binary = exts.is_on("BinaryLiterals");
     lexer.hex_float = exts.is_on("HexFloatLiterals");
     lexer.foreign_interface = exts.is_on("ForeignFunctionInterface");
+    lexer.qualified_do = exts.is_on("QualifiedDo");
+    lexer.quasi_quotes = exts.is_on("QuasiQuotes");
+    lexer.th_quotes = exts.is_on("TemplateHaskell") || exts.is_on("TemplateHaskellQuotes");
+    lexer.multiline_strings = exts.is_on("MultilineStrings");
     lexer.finish()
 }
 
@@ -170,6 +174,10 @@ struct Lexer {
     binary: bool,
     hex_float: bool,
     foreign_interface: bool,
+    qualified_do: bool,
+    quasi_quotes: bool,
+    th_quotes: bool,
+    multiline_strings: bool,
     numeric_separator: Option<super::ast::Loc>,
     unknown_pragmas: Vec<(super::ast::Loc, String)>,
 }
@@ -189,6 +197,10 @@ impl Lexer {
             binary: true,
             hex_float: false,
             foreign_interface: true,
+            qualified_do: false,
+            quasi_quotes: false,
+            th_quotes: false,
+            multiline_strings: false,
             numeric_separator: None,
             unknown_pragmas: Vec::new(),
         }
@@ -462,7 +474,12 @@ impl Lexer {
             return self.lex_number();
         }
         match c {
-            '"' => return self.lex_string(),
+            '"' => {
+                if self.multiline_strings && self.peek(1) == Some('"') && self.peek(2) == Some('"') {
+                    return self.lex_multiline_string();
+                }
+                return self.lex_string();
+            }
             '\'' => {
                 // `''T` is Template Haskell's quote of a type name: two ticks.
                 if self.peek(1) == Some('\'') && self.peek(2).is_some_and(|c| c.is_uppercase() || c == '(' || c == '[') {
@@ -484,7 +501,16 @@ impl Lexer {
                 }
                 return self.lex_char();
             }
-            '(' | ')' | ',' | ';' | '[' | ']' | '`' | '{' | '}' => {
+            '[' => {
+                if self.quasi_quotes {
+                    if let Some(qq) = self.try_lex_quasiquote() {
+                        return Ok(qq);
+                    }
+                }
+                self.bump();
+                return Ok(Tok::Special('['));
+            }
+            '(' | ')' | ',' | ';' | ']' | '`' | '{' | '}' => {
                 self.bump();
                 return Ok(Tok::Special(c));
             }
@@ -549,13 +575,15 @@ impl Lexer {
             let upper = word.chars().next().is_some_and(|c| c.is_uppercase());
             if upper && self.peek(0) == Some('.') {
                 match self.peek(1) {
-                    // `Just.let` is `Just . let`: a keyword cannot be qualified.
+                    // `Just.let` is `Just . let`: a keyword cannot be qualified (except `M.do` under QualifiedDo).
                     Some(c) if c.is_alphabetic() || c == '_' => {
                         let next_word: String = self.chars[self.pos + 1..]
                             .iter()
                             .take_while(|c| is_ident_char(**c))
                             .collect();
-                        if keyword(&next_word, self.foreign_interface).is_some() {
+                        if keyword(&next_word, self.foreign_interface).is_some()
+                            && !(self.qualified_do && next_word == "do")
+                        {
                             if quals.is_empty() {
                                 return Ok(Tok::ConId(word));
                             }
@@ -818,6 +846,202 @@ impl Lexer {
             return Ok(Tok::Prim(PrimLit::Str(out)));
         }
         Ok(Tok::Str(out))
+    }
+
+    /// Lexes a GHC 9.12 `MultilineStrings` literal (`""" ... """`, GHC Proposal #569).
+    fn lex_multiline_string(&mut self) -> Result<Tok, LexError> {
+        let (start_line, start_col) = (self.line, self.col);
+        // Consume opening `"""`.
+        self.bump();
+        self.bump();
+        self.bump();
+
+        // Step 1: Scan raw contents until unescaped `"""`, collapsing string gaps (`\ <ws>+ \`)
+        // first while preserving all other escapes (`\"`, `\\`, `\&`, `\^X`, ...) verbatim so
+        // indentation stripping sees them before escape interpretation.
+        let mut raw = String::new();
+        loop {
+            match self.peek(0) {
+                None => return Err(self.error("lexical error in string/character literal")),
+                Some('"') if self.peek(1) == Some('"') && self.peek(2) == Some('"') => {
+                    self.bump();
+                    self.bump();
+                    self.bump();
+                    break;
+                }
+                Some('\\') => {
+                    if self.peek(1).is_some_and(|c| c.is_whitespace()) {
+                        self.bump();
+                        while self.peek(0).is_some_and(|c| c.is_whitespace()) {
+                            self.bump();
+                        }
+                        if self.peek(0) != Some('\\') {
+                            return Err(self.error("lexical error in string gap"));
+                        }
+                        self.bump();
+                        continue;
+                    }
+                    raw.push(self.bump());
+                    let Some(esc_ch) = self.peek(0) else {
+                        return Err(self.error("lexical error in escape"));
+                    };
+                    raw.push(self.bump());
+                    // `\^X` can have `X == '\\'`, which must be consumed with the control escape.
+                    if esc_ch == '^' {
+                        let Some(_) = self.peek(0) else {
+                            return Err(self.error("lexical error in escape"));
+                        };
+                        raw.push(self.bump());
+                    }
+                }
+                Some(_) => raw.push(self.bump()),
+            }
+        }
+
+        // Step 2: Split on `\r\n`, `\n`, and `\r`.
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let raw_chars: Vec<char> = raw.chars().collect();
+        let mut idx = 0;
+        while idx < raw_chars.len() {
+            match raw_chars[idx] {
+                '\r' => {
+                    lines.push(std::mem::take(&mut cur));
+                    idx += 1;
+                    if raw_chars.get(idx) == Some(&'\n') {
+                        idx += 1;
+                    }
+                }
+                '\n' => {
+                    lines.push(std::mem::take(&mut cur));
+                    idx += 1;
+                }
+                c => {
+                    cur.push(c);
+                    idx += 1;
+                }
+            }
+        }
+        lines.push(cur);
+
+        // Step 3 & 4: On lines after the first, expand leading tabs to 8-column stops and clear
+        // lines consisting only of ASCII spaces/tabs.
+        for line in lines.iter_mut().skip(1) {
+            let mut expanded = String::new();
+            let mut col = 0usize;
+            let mut chars = line.chars().peekable();
+            while let Some(&ch) = chars.peek() {
+                if ch == ' ' {
+                    expanded.push(' ');
+                    col += 1;
+                    chars.next();
+                } else if ch == '\t' {
+                    let spaces = 8 - (col % 8);
+                    for _ in 0..spaces {
+                        expanded.push(' ');
+                    }
+                    col += spaces;
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if chars.peek().is_none() {
+                line.clear();
+            } else {
+                expanded.extend(chars);
+                *line = expanded;
+            }
+        }
+
+        // Step 5: Compute common leading space indentation across non-empty lines after line 0
+        // and strip it.
+        let min_indent = lines
+            .iter()
+            .skip(1)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.bytes().take_while(|&b| b == b' ').count())
+            .min()
+            .unwrap_or(0);
+        if min_indent > 0 {
+            for line in lines.iter_mut().skip(1) {
+                if !line.is_empty() {
+                    line.drain(..min_indent);
+                }
+            }
+        }
+
+        // Step 6: Strip leading newline if the opening `"""` was immediately followed by a newline.
+        if lines.len() > 1 && lines[0].is_empty() {
+            lines.remove(0);
+        }
+
+        // Step 7: Strip trailing newline if the closing `"""` was on an otherwise empty/ws line.
+        if lines.len() > 1 && lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+
+        // Step 8: Join with `\n` and interpret Haskell string escape sequences.
+        let joined = lines.join("\n");
+        let mut sub = Lexer::new(joined.chars().collect(), false, false);
+        sub.line = start_line;
+        sub.col = start_col;
+        let mut out = String::with_capacity(joined.len());
+        while let Some(ch) = sub.peek(0) {
+            if ch == '\\' {
+                sub.bump();
+                if let Some(c) = sub.escape()? {
+                    out.push(c);
+                }
+            } else {
+                out.push(sub.bump());
+            }
+        }
+        Ok(Tok::Str(out))
+    }
+
+    /// Recognises a quasi-quotation `[quoter|body|]` as a single token so that multiline bodies
+    /// preserve exact line numbers and keep `first_on_line = false` for tokens following `|]` on
+    /// the closing line.
+    fn try_lex_quasiquote(&mut self) -> Option<Tok> {
+        let mut k = self.pos + 1;
+        loop {
+            let start = k;
+            while k < self.chars.len() && is_ident_char(self.chars[k]) {
+                k += 1;
+            }
+            if k > start && self.chars.get(k) == Some(&'.') && self.chars[start].is_uppercase() {
+                k += 1;
+                continue;
+            }
+            break;
+        }
+        let quoter: String = self.chars[self.pos + 1..k].iter().collect();
+        let last = quoter.rsplit('.').next().unwrap_or("");
+        let is_var = last.chars().next().is_some_and(|ch| ch.is_lowercase() || ch == '_');
+        let th_quote = self.th_quotes && matches!(quoter.as_str(), "e" | "d" | "t" | "p");
+        if !is_var || th_quote || self.chars.get(k) != Some(&'|') {
+            return None;
+        }
+        let body_start = k + 1;
+        let mut e = body_start;
+        while e + 1 < self.chars.len() && !(self.chars[e] == '|' && self.chars[e + 1] == ']') {
+            e += 1;
+        }
+        if e + 1 >= self.chars.len() {
+            return None;
+        }
+        while self.pos < body_start {
+            self.bump();
+        }
+        let mut body = String::with_capacity(e - body_start);
+        while self.pos < e {
+            body.push(self.bump());
+        }
+        // Consume closing `|]`.
+        self.bump();
+        self.bump();
+        Some(Tok::QuasiQuote(quoter, body))
     }
 
     fn lex_char(&mut self) -> Result<Tok, LexError> {

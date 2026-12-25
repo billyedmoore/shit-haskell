@@ -1727,16 +1727,17 @@ impl<'a> Renamer<'a> {
         Ok(Expr::App(Box::new(Expr::Var(f, loc)), Box::new(Expr::Sig(Box::new(Expr::Lit(l, loc)), ty, loc))))
     }
 
-    /// RebindableSyntax: desugar `do` blocks directly to the in-scope `(>>=)`, `(>>)`, and `fail`
-    /// so arbitrary indexed/restricted monads work without requiring `GHC.Base.Monad`.
-    fn rebindable_do(&mut self, stmts: Vec<Stmt>, loc: Loc) -> RR<Expr> {
+    /// RebindableSyntax / QualifiedDo: desugar `do` (or `M.do`) blocks directly to the in-scope
+    /// (or `M.`-qualified) `(>>=)`, `(>>)`, and `fail` so arbitrary indexed/restricted monads work
+    /// without requiring `GHC.Base.Monad`.
+    fn desugar_do(&mut self, qual: Option<&str>, stmts: Vec<Stmt>, loc: Loc) -> RR<Expr> {
         let depth = self.locals.len();
-        let res = self.rebindable_do_iter(stmts.into_iter(), loc);
+        let res = self.desugar_do_iter(qual, stmts.into_iter(), loc);
         self.locals.truncate(depth);
         res
     }
 
-    fn rebindable_do_iter(&mut self, mut it: std::vec::IntoIter<Stmt>, loc: Loc) -> RR<Expr> {
+    fn desugar_do_iter(&mut self, qual: Option<&str>, mut it: std::vec::IntoIter<Stmt>, loc: Loc) -> RR<Expr> {
         let Some(first) = it.next() else {
             return Err(RnError { loc, msg: "Empty 'do' block".into() });
         };
@@ -1748,11 +1749,12 @@ impl<'a> Renamer<'a> {
                 }
             };
         }
+        let op_name = |name: &str| QName { qual: qual.map(str::to_string), name: name.to_string() };
         match first {
             Stmt::Expr { expr, loc: sloc } => {
-                let seq = Expr::Var(self.value_ref(&QName::unqual(">>"), sloc, false)?, sloc);
+                let seq = Expr::Var(self.value_ref(&op_name(">>"), sloc, false)?, sloc);
                 let e1 = self.expr(expr)?;
-                let e2 = self.rebindable_do_iter(it, loc)?;
+                let e2 = self.desugar_do_iter(qual, it, loc)?;
                 Ok(Expr::App(Box::new(Expr::App(Box::new(seq), Box::new(e1))), Box::new(e2)))
             }
             Stmt::Let { decls, loc: sloc } => {
@@ -1762,22 +1764,22 @@ impl<'a> Renamer<'a> {
                 if let (Some(u), Some(g)) = (&mut self.unused, group) {
                     u.push_pending_let(g);
                 }
-                let body = self.rebindable_do_iter(it, loc)?;
+                let body = self.desugar_do_iter(qual, it, loc)?;
                 if let Some(u) = &mut self.unused {
                     u.pop_pending_lets(let_depth);
                 }
                 Ok(Expr::Let(decls, Box::new(body), sloc))
             }
             Stmt::Bind { pat, expr, loc: sloc } => {
-                let bind = Expr::Var(self.value_ref(&QName::unqual(">>="), sloc, false)?, sloc);
+                let bind = Expr::Var(self.value_ref(&op_name(">>="), sloc, false)?, sloc);
                 let e1 = self.expr(expr)?;
                 self.push();
                 let pat = self.pat(pat, BindMode::Fresh)?;
-                let body = self.rebindable_do_iter(it, loc)?;
-                let lam = if is_irrefutable_pat(&pat) {
+                let body = self.desugar_do_iter(qual, it, loc)?;
+                let lam = if self.is_irrefutable_pat(&pat) {
                     Expr::Lam(vec![pat], Box::new(body), sloc)
                 } else {
-                    let fail_fn = Expr::Var(self.value_ref(&QName::unqual("fail"), sloc, false)?, sloc);
+                    let fail_fn = Expr::Var(self.value_ref(&op_name("fail"), sloc, false)?, sloc);
                     let fail_call = Expr::App(
                         Box::new(fail_fn),
                         Box::new(Expr::Lit(Lit::Str("Pattern match failure in do expression".into()), sloc)),
@@ -1798,6 +1800,39 @@ impl<'a> Renamer<'a> {
                 };
                 Ok(Expr::App(Box::new(Expr::App(Box::new(bind), Box::new(e1))), Box::new(lam)))
             }
+        }
+    }
+
+    fn is_irrefutable_pat(&self, p: &Pat) -> bool {
+        match p {
+            Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
+            Pat::As(_, inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => self.is_irrefutable_pat(inner),
+            Pat::Tuple(ps, _) => ps.iter().all(|p| self.is_irrefutable_pat(p)),
+            Pat::Con(q, args, _) => self.is_single_con(q) && args.iter().all(|p| self.is_irrefutable_pat(p)),
+            Pat::Rec { con, fields, .. } => {
+                self.is_single_con(con)
+                    && fields.iter().all(|(_, p)| p.as_ref().is_none_or(|p| self.is_irrefutable_pat(p)))
+            }
+            _ => false,
+        }
+    }
+
+    /// True when the renamed constructor `q` is the sole data constructor of its data/newtype.
+    fn is_single_con(&self, q: &QName) -> bool {
+        if q.name == "()" || q.name.starts_with("(,") {
+            return true;
+        }
+        let check_entities = |entities: &[Entity]| {
+            entities.iter().any(|e| {
+                e.kind == EntKind::TyCon
+                    && e.subs.iter().any(|s| s.kind == EntKind::Con && s.global.name == q.name)
+                    && e.subs.iter().filter(|s| s.kind == EntKind::Con).count() == 1
+            })
+        };
+        match q.qual.as_deref() {
+            None => check_entities(&self.own),
+            Some(m) if m == self.module => check_entities(&self.own),
+            Some(m) => self.ifaces.get(m).is_some_and(|i| check_entities(&i.exports)),
         }
     }
 
@@ -3033,7 +3068,7 @@ impl<'a> Renamer<'a> {
                 }
             }
             Expr::Splice(typed, e, loc) => {
-                if self.in_quote == 0 && !self.template_haskell {
+                if self.stage <= 0 && !self.template_haskell {
                     return Err(RnError {
                         loc,
                         msg: "Syntax error on splice: TemplateHaskell is required".into(),
@@ -3045,14 +3080,20 @@ impl<'a> Renamer<'a> {
                 Expr::Splice(typed, Box::new(e?), loc)
             }
             Expr::QuoteType(t, loc) => {
-                let renamed = self.ty(t)?;
-                self.quote_type(&renamed, loc)?
+                self.in_quote += 1;
+                self.stage += 1;
+                let renamed = self.ty(t);
+                self.stage -= 1;
+                self.in_quote -= 1;
+                self.quote_type(&renamed?, loc)?
             }
             Expr::QuotePat(p, loc) => {
                 let depth = self.locals.len();
                 self.push();
                 self.in_quote += 1;
+                self.stage += 1;
                 let renamed = self.pat(*p, BindMode::Fresh);
+                self.stage -= 1;
                 self.in_quote -= 1;
                 self.locals.truncate(depth);
                 self.quote_pat(&renamed?, loc)?
@@ -3065,6 +3106,7 @@ impl<'a> Renamer<'a> {
                 let saved_local_fixities = self.local_fixities.clone();
                 let depth = self.locals.len();
                 let saved_in_quote = self.in_quote;
+                let saved_stage = self.stage;
                 let res = (|| -> RR<Vec<Decl>> {
                     let qown = collect_own_for(&decls, LOCAL_IN_QUOTE, false)?;
                     self.push();
@@ -3098,6 +3140,7 @@ impl<'a> Renamer<'a> {
                         }
                     }
                     self.in_quote += 1;
+                    self.stage += 1;
                     let mut out = Vec::with_capacity(decls.len());
                     for d in decls {
                         out.push(self.top_decl(d)?);
@@ -3111,6 +3154,7 @@ impl<'a> Renamer<'a> {
                 self.local_fixities = saved_local_fixities;
                 self.locals.truncate(depth);
                 self.in_quote = saved_in_quote;
+                self.stage = saved_stage;
                 let renamed = res?;
                 self.quote_decls(&renamed, loc)?
             }
@@ -3249,8 +3293,12 @@ impl<'a> Renamer<'a> {
                 let alts = alts.into_iter().map(|a| self.alt(a)).collect::<RR<Vec<_>>>()?;
                 Expr::LamCase(alts, loc)
             }
+            Expr::QDo(qual, stmts, loc) if self.in_quote == 0 => {
+                self.desugar_do(Some(&qual), stmts, loc)?
+            }
+            Expr::QDo(qual, stmts, loc) => Expr::QDo(qual, self.stmts_scoped(stmts)?, loc),
             Expr::Do(stmts, loc) if self.rebindable && self.in_quote == 0 => {
-                self.rebindable_do(stmts, loc)?
+                self.desugar_do(None, stmts, loc)?
             }
             Expr::Do(stmts, loc) => Expr::Do(self.stmts_scoped(stmts)?, loc),
             Expr::Tuple(elems, loc) => {
@@ -3679,10 +3727,13 @@ impl<'a> Renamer<'a> {
             Pat::Sig(p, t, loc) => Pat::Sig(Box::new(self.pat(*p, mode)?), self.partial_signature(t, false)?, loc),
             Pat::View(e, p, loc) => Pat::View(Box::new(self.expr(*e)?), Box::new(self.pat(*p, mode)?), loc),
             Pat::Splice(e, loc) => {
-                if self.in_quote == 0 {
+                if self.stage <= 0 {
                     return Err(RnError { loc, msg: "A pattern splice needs TemplateHaskell".into() });
                 }
-                Pat::Splice(Box::new(self.expr(*e)?), loc)
+                self.stage -= 1;
+                let e = self.expr(*e);
+                self.stage += 1;
+                Pat::Splice(Box::new(e?), loc)
             }
             Pat::TyArg(t, loc) => Pat::TyArg(self.ty(t)?, loc),
             Pat::OpChain(items, loc) => {
@@ -3808,13 +3859,16 @@ impl<'a> Renamer<'a> {
             }
             Type::Wild(loc) => Type::Wild(loc),
             Type::Splice(e, loc) => {
-                if self.in_quote == 0 && !self.template_haskell {
+                if self.stage <= 0 && !self.template_haskell {
                     return Err(RnError {
                         loc,
                         msg: "A type splice needs TemplateHaskell".into(),
                     });
                 }
-                Type::Splice(Box::new(self.expr(*e)?), loc)
+                self.stage -= 1;
+                let e = self.expr(*e);
+                self.stage += 1;
+                Type::Splice(Box::new(e?), loc)
             }
         })
     }
@@ -5052,7 +5106,7 @@ fn wild_tyvars_in_expr(e: &mut Expr, vars: &[String]) {
                 wild_tyvars_in_expr(x, vars);
             }
         }
-        Expr::Do(stmts, _) => wild_tyvars_in_stmts(stmts, vars),
+        Expr::Do(stmts, _) | Expr::QDo(_, stmts, _) => wild_tyvars_in_stmts(stmts, vars),
         Expr::Tuple(xs, _) => xs.iter_mut().flatten().for_each(|x| wild_tyvars_in_expr(x, vars)),
         Expr::List(xs, _) => xs.iter_mut().for_each(|x| wild_tyvars_in_expr(x, vars)),
         Expr::ArithSeq { from, then, to, .. } => {
@@ -5172,15 +5226,6 @@ fn rebound_literal_pat(lit: Expr, loc: Loc) -> Pat {
     let test = Expr::Lam(vec![Pat::Var(x, loc)], Box::new(eq), loc);
     let true_con = QName { qual: Some("%G:GHC.Types".into()), name: "True".into() };
     Pat::View(Box::new(test), Box::new(Pat::Con(true_con, Vec::new(), loc)), loc)
-}
-
-fn is_irrefutable_pat(p: &Pat) -> bool {
-    match p {
-        Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
-        Pat::As(_, inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => is_irrefutable_pat(inner),
-        Pat::Tuple(ps, _) => ps.iter().all(is_irrefutable_pat),
-        _ => false,
-    }
 }
 
 fn scope_renamer<'a>(

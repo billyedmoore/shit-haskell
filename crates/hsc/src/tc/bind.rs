@@ -397,6 +397,7 @@ impl Checker {
         let outer_level = self.level;
         self.level += 1;
         let outer_wanted = std::mem::take(&mut self.wanted);
+        let outer_deferred = std::mem::take(&mut self.deferred_eqs);
 
         let mut mono: Vec<(String, Ty)> = Vec::new();
         for it in items {
@@ -410,7 +411,7 @@ impl Checker {
 
         let mut single_pat_tree: Option<super::usage::PatUsageTree> = None;
         let mut single_lazy_pat = false;
-        let (cores, rhs_usage) = self.with_tracking_usage(track_local, |tc| {
+        let body_res = self.with_tracking_usage(track_local, |tc| {
             let mut cores: Vec<(String, Core)> = Vec::new();
             for it in items {
                 tc.loc = it.loc;
@@ -467,7 +468,16 @@ impl Checker {
                 }
             }
             Ok(cores)
-        })?;
+        });
+        let (cores, rhs_usage) = match body_res {
+            Ok(v) => v,
+            Err(e) => {
+                self.wanted = outer_wanted;
+                self.deferred_eqs = outer_deferred;
+                self.level = outer_level;
+                return Err(e);
+            }
+        };
         let local_usage = if track_local {
             let mut binder_mults = Vec::new();
             for it in items {
@@ -503,11 +513,22 @@ impl Checker {
         let solved = self.solve(wanteds);
         self.given_wait = saved_wait;
         self.level = outer_level;
-        let (mut ev_binds, residual) = solved?;
+        let (mut ev_binds, residual) = match solved {
+            Ok(v) => v,
+            Err(e) => {
+                self.deferred_eqs = outer_deferred;
+                return Err(e);
+            }
+        };
         // Implications still waiting for the types of this group's own variables give their
         // heads back as ordinary constraints, to be generalised (or defaulted) as before.
         let (released, mut residual) = self.release_waiting(residual, Some(outer_level));
         ev_binds.extend(released);
+        if let Err(e) = self.retry_deferred() {
+            self.deferred_eqs = outer_deferred;
+            return Err(e);
+        }
+        let inner_deferred = std::mem::replace(&mut self.deferred_eqs, outer_deferred);
         if !self.metas.poisoned_metas.is_empty() {
             residual.retain(|w| {
                 if self.pred_mentions_poisoned_meta(&w.pred) {
@@ -556,8 +577,26 @@ impl Checker {
             }
         }
 
+        // Local deferred type-family equalities (with no local givens) can be quantified into
+        // the binding's inferred scheme (`PatchId p ~ PatchInfo => ...`) whenever generalisation
+        // is allowed (`!restricted`), rather than pinning `p` monomorphic and floating `Ident p`
+        // out of a rank-2 argument like darcs' `MatchFun tm`.
+        let mut candidate_deferred: Vec<(Ty, Ty, super::DeferredEq)> = Vec::new();
+        for eq in inner_deferred {
+            let lhs = self.normalize(&self.metas.zonk(&eq.lhs));
+            let rhs = self.normalize(&self.metas.zonk(&eq.rhs));
+            if lhs == rhs || self.metas.has_poisoned_meta(&lhs) || self.metas.has_poisoned_meta(&rhs) {
+                continue;
+            }
+            if !restricted && eq.givens.is_empty() {
+                candidate_deferred.push((lhs, rhs, eq));
+            } else {
+                self.deferred_eqs.push(super::DeferredEq { lhs, rhs, loc: eq.loc, givens: eq.givens });
+            }
+        }
+
         // A group that is not closed is not generalised (MonoLocalBinds), and a variable in an
-        // equality still waiting on a family is not either: the equality would lose it.
+        // outer or non-quantifiable deferred equality is not either: the equality would lose it.
         {
             let mut pinned: Vec<u32> = Vec::new();
             if not_closed {
@@ -575,9 +614,11 @@ impl Checker {
             }
         }
 
-        // The generalised variables grow through the constraints: a variable of the group only a
-        // constraint on a generalised one mentions is generalised too (`e` of
-        // `MonadReader (Environment e) m`, `m` being generalised), as GHC's growThetaTyVars does.
+        // The generalised variables grow through the constraints (both class predicates and
+        // quantifiable deferred equalities): a variable of the group only a constraint on a
+        // generalised one mentions is generalised too (`e` of `MonadReader (Environment e) m`,
+        // `m` being generalised), as GHC's growThetaTyVars does.
+        let mut eq_metas: Vec<Vec<u32>> = Vec::new();
         if !restricted {
             let pred_metas: Vec<Vec<u32>> = residual
                 .iter()
@@ -590,9 +631,18 @@ impl Checker {
                     ms
                 })
                 .collect();
+            eq_metas = candidate_deferred
+                .iter()
+                .map(|(lhs, rhs, _)| {
+                    let mut ms = Vec::new();
+                    self.metas.free_metas(lhs, &mut ms);
+                    self.metas.free_metas(rhs, &mut ms);
+                    ms
+                })
+                .collect();
             loop {
                 let mut grew = false;
-                for ms in &pred_metas {
+                for ms in pred_metas.iter().chain(eq_metas.iter()) {
                     if ms.iter().any(|m| qmetas.contains(m)) {
                         for m in ms {
                             if self.metas.levels[*m as usize] > outer_level && !qmetas.contains(m) {
@@ -647,6 +697,24 @@ impl Checker {
         }
         self.wanted.extend(floated);
 
+        let mut quantified_eqs: Vec<Pred> = Vec::new();
+        for ((lhs, rhs, eq), ms) in candidate_deferred.into_iter().zip(eq_metas) {
+            if ms.iter().any(|m| qmetas.contains(m)) {
+                quantified_eqs.push(Pred {
+                    class: super::solve::EQ_CLASS.into(),
+                    args: vec![lhs, rhs],
+                });
+            } else {
+                for m in &ms {
+                    if self.metas.levels[*m as usize] > outer_level {
+                        self.metas.set_level(*m, outer_level);
+                    }
+                    qmetas.retain(|x| x != m);
+                }
+                self.deferred_eqs.push(super::DeferredEq { lhs, rhs, loc: eq.loc, givens: eq.givens });
+            }
+        }
+
         // Quantified predicates become dictionary parameters.
         let mut qpreds: Vec<Pred> = Vec::new();
         let mut dparams: Vec<String> = Vec::new();
@@ -662,6 +730,13 @@ impl Checker {
                 }
             };
             ev_map.push((w.ev, Core::Var(dparams[idx].clone())));
+        }
+        for p in quantified_eqs {
+            let p = self.metas_zonk_pred(&p);
+            if !qpreds.contains(&p) {
+                qpreds.push(p);
+                dparams.push(self.fresh_name("dq"));
+            }
         }
 
         let gen = |t: &Ty, metas: &Metas| -> Ty { generalise_ty(metas, t, &qmetas) };
@@ -1633,7 +1708,7 @@ fn collect_expr(e: &Expr, out: &mut HashSet<String>) {
             alts.iter().for_each(|a| collect_alt(a, out));
         }
         Expr::LamCase(alts, _) => alts.iter().for_each(|a| collect_alt(a, out)),
-        Expr::Do(stmts, _) => stmts.iter().for_each(|s| collect_stmt(s, out)),
+        Expr::Do(stmts, _) | Expr::QDo(_, stmts, _) => stmts.iter().for_each(|s| collect_stmt(s, out)),
         Expr::Tuple(elems, _) => elems.iter().flatten().for_each(|x| collect_expr(x, out)),
         Expr::List(elems, _) => elems.iter().for_each(|x| collect_expr(x, out)),
         Expr::ArithSeq { from, then, to, .. } => {

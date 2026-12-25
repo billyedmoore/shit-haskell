@@ -136,6 +136,9 @@ pub enum Tok {
     QuoteOpen(char),
     /// `|]`, or `||]` when typed.
     QuoteClose(bool),
+    /// A quasi-quotation `[quoter|body|]` lexed as a single token so multiline bodies preserve
+    /// exact line numbers and `first_on_line` for tokens following `|]` on the closing line.
+    QuasiQuote(String, String),
     /// The body of a MINIMAL pragma and the position of its first token.
     Minimal(String, super::ast::Loc),
     /// An instance overlap pragma (`OVERLAPPABLE`, `OVERLAPPING`, `OVERLAPS`, `INCOHERENT`).
@@ -162,6 +165,7 @@ impl Tok {
             Tok::QuoteOpen('T') => "[||".to_string(),
             Tok::QuoteOpen(k) => format!("[{k}|"),
             Tok::QuoteClose(typed) => if *typed { "||]" } else { "|]" }.to_string(),
+            Tok::QuasiQuote(q, _) => format!("[{q}|...|]"),
             Tok::Minimal(..) => "MINIMAL pragma".to_string(),
             Tok::Overlap(mode) => format!("{mode} pragma"),
             Tok::Eof => "end of input".to_string(),

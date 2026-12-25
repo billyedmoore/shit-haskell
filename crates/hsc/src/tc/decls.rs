@@ -3068,6 +3068,10 @@ impl Checker {
                                     margs.push(tc.metas.fresh_skolem(&name));
                                 }
                                 let mark = tc.givens.len();
+                                let saved_skol_binds = tc.metas.skol_binds.clone();
+                                let saved_skol_apps = tc.skol_apps.clone();
+                                let saved_skol_kinds = tc.skol_kinds.clone();
+                                let saved_skol_kind_tys = tc.skol_kind_tys.clone();
                                 for (q, d) in mscheme.preds.iter().skip(1).zip(&own) {
                                     let pred = super::types::subst_gen_pred(q, &margs);
                                     tc.add_given(super::Given { pred, ev: Core::Var(d.clone()) });
@@ -3080,6 +3084,10 @@ impl Checker {
                                 let dty = super::types::subst_gen(&ds.ty, &dargs);
                                 if let Err(e) = tc.unify_at(&dty, &mty) {
                                     tc.givens.truncate(mark);
+                                    tc.metas.skol_binds = saved_skol_binds;
+                                    tc.skol_apps = saved_skol_apps;
+                                    tc.skol_kinds = saved_skol_kinds;
+                                    tc.skol_kind_tys = saved_skol_kind_tys;
                                     return Err(e);
                                 }
                                 let mut wanted = Vec::new();
@@ -3091,6 +3099,10 @@ impl Checker {
                                 }
                                 let solved = tc.solve(wanted);
                                 tc.givens.truncate(mark);
+                                tc.metas.skol_binds = saved_skol_binds;
+                                tc.skol_apps = saved_skol_apps;
+                                tc.skol_kinds = saved_skol_kinds;
+                                tc.skol_kind_tys = saved_skol_kind_tys;
                                 let (binds, residual) = solved?;
                                 // What the method's context does not give is the instance's to give.
                                 tc.wanted.extend(residual);

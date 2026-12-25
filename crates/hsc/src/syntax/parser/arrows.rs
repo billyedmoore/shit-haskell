@@ -792,7 +792,7 @@ impl UsedVars {
                     self.visit_rhs(&alt.rhs);
                 }
             }
-            Expr::Do(stmts, _) => {
+            Expr::Do(stmts, _) | Expr::QDo(_, stmts, _) => {
                 for s in stmts {
                     self.visit_stmt(s);
                 }
