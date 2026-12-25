@@ -702,7 +702,8 @@ impl Driver {
 
     /// Finds a module on behalf of an importer belonging to `requester_pkg` (`None` for home
     /// modules). Uncolliding hidden modules kept under their real name are only visible to their
-    /// owning package.
+    /// owning package, and non-home (boot or installed package) modules never resolve imports
+    /// against the home package's `-i` search directories or `home_targets`.
     fn find_module_for(&self, module: &str, requester_pkg: Option<&Path>) -> Option<Found> {
         if let Some(owner) = self.hidden_owners.get(module) {
             return (requester_pkg == Some(owner.as_path()))
@@ -710,14 +711,36 @@ impl Driver {
                 .flatten();
         }
         if let Some(dir) = requester_pkg {
-            if self.is_hidden_in_pkg(dir, module) {
-                let stem = module.replace('.', "/");
-                if self.find_module(module).is_none() && !self.other_pkg_has_module(dir, &stem) {
-                    return self.find_in_package_dir(dir, &stem);
-                }
-            }
+            return self.find_module_for_pkg(module, dir);
         }
         self.find_module(module)
+    }
+
+    /// Resolves `module` on behalf of a non-home (boot or installed package) module in
+    /// `requester_pkg`, searching only package directories (never `self.home_targets` or
+    /// `self.search`).
+    fn find_module_for_pkg(&self, module: &str, requester_pkg: &Path) -> Option<Found> {
+        if let Some((real, dir)) = self.renamed.get(module) {
+            if self.search.contains(dir) {
+                return None;
+            }
+            return self.find_in_package_dir(dir, &real.replace('.', "/"));
+        }
+        let stem = module.replace('.', "/");
+        if let Some(found) = self.wired_dir().and_then(|d| self.find_in_package_dir(d, &stem)) {
+            return Some(found);
+        }
+        if self.is_hidden_in_pkg(requester_pkg, module) && !self.other_pkg_has_module(requester_pkg, &stem) {
+            if let Some(found) = self.find_in_package_dir(requester_pkg, &stem) {
+                return Some(found);
+            }
+        }
+        self.pkg_dirs.iter().find_map(|d| {
+            if self.is_hidden_in_pkg(d, module) {
+                return None;
+            }
+            self.find_in_package_dir(d, &stem)
+        })
     }
 
     /// The import directory of ghc-internal, if it is among the packages.
@@ -1069,8 +1092,79 @@ impl Driver {
         }
     }
 
+    /// Prepares package-local and implicit-`Prelude` imports for a parsed module:
+    /// - GHC core boot packages default to `NoImplicitPrelude`.
+    /// - For a non-home module whose `ImplicitPrelude` would otherwise be shadowed by a home
+    ///   `Prelude`, materializes the implicit `Prelude` import before `resolve_own_package_imports`
+    ///   so it is rewritten to the package's `Prelude` under a `_pkg_` key.
+    /// - Rewrites package-local / dependency imports (`resolve_own_package_imports`) for non-home
+    ///   modules, or home wired-in overrides (`resolve_home_wired_imports`) for home modules.
+    /// - If an explicit `Prelude` import was rewritten to a renamed key (`Prelude_pkg_*`), turns
+    ///   off `ImplicitPrelude` so neither the driver nor the renamer injects a second, unrenamed
+    ///   implicit `import Prelude` (which would pick up a home `Prelude` without `hiding`).
+    fn resolve_module_imports(
+        &mut self,
+        parsed: &mut Module,
+        exts: &mut Extensions,
+        path: &Path,
+        module: &str,
+        home: bool,
+        pkg_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        let path_text = path.to_string_lossy();
+        if ["/libs/ghc-internal/", "/libs/ghc-prim/", "/libs/ghc-bignum/", "/libs/base/"]
+            .iter()
+            .any(|p| path_text.contains(p))
+        {
+            exts.apply("NoImplicitPrelude")?;
+        }
+        if !home
+            && exts.is_on("ImplicitPrelude")
+            && self.real_name(module) != "Prelude"
+            && !parsed.imports.iter().any(|i| self.real_name(&i.module) == "Prelude")
+            && self.find_module("Prelude").is_some_and(|f| f.home)
+        {
+            parsed.imports.insert(
+                0,
+                crate::syntax::ast::Import {
+                    module: "Prelude".into(),
+                    package: None,
+                    safe: false,
+                    qualified: false,
+                    alias: None,
+                    hiding: false,
+                    items: None,
+                    item_locs: Vec::new(),
+                    implicit: true,
+                    loc: parsed.loc,
+                },
+            );
+            exts.apply("NoImplicitPrelude")?;
+        }
+        if home {
+            self.resolve_home_wired_imports(parsed);
+        } else {
+            self.resolve_own_package_imports(parsed, path, pkg_dir);
+        }
+        if exts.is_on("ImplicitPrelude")
+            && parsed
+                .imports
+                .iter()
+                .any(|i| i.module != "Prelude" && self.real_name(&i.module) == "Prelude")
+        {
+            exts.apply("NoImplicitPrelude")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn find_boot(&self, module: &str, source: Option<&Path>) -> Option<PathBuf> {
-        let rel = format!("{}.hs-boot", module.replace('.', "/"));
+        self.find_boot_for(module, source, None)
+    }
+
+    fn find_boot_for(&self, module: &str, source: Option<&Path>, requester_pkg: Option<&Path>) -> Option<PathBuf> {
+        let real = self.real_name(module);
+        let rel = format!("{}.hs-boot", real.replace('.', "/"));
         // A package module's boot file is beside its source.
         if let Some(source) = source {
             let p = source.with_extension("hs-boot");
@@ -1078,9 +1172,23 @@ impl Driver {
                 return Some(p);
             }
         }
+        if let Some(req) = requester_pkg {
+            if self.is_hidden_in_pkg(req, real) {
+                let p = req.join(&rel);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            return self
+                .pkg_dirs
+                .iter()
+                .filter(|d| !self.is_hidden_in_pkg(d, real))
+                .map(|d| d.join(&rel))
+                .find(|p| p.is_file());
+        }
         self.search
             .iter()
-            .chain(self.pkg_dirs.iter().filter(|d| !self.is_hidden_in_pkg(d, module)))
+            .chain(self.pkg_dirs.iter().filter(|d| !self.is_hidden_in_pkg(d, real)))
             .map(|d| d.join(&rel))
             .find(|p| p.is_file())
     }
@@ -1108,7 +1216,7 @@ impl Driver {
                 }
             }
         }
-        let path = self.find_boot(module, found.as_ref().map(|f| f.path.as_path()))
+        let path = self.find_boot_for(module, found.as_ref().map(|f| f.path.as_path()), requester_pkg)
             .ok_or_else(|| format!("Could not find module ‘{module}’ (no .hs-boot file for a SOURCE import)"))?;
         if self.loaded.contains(module) {
             return Ok(());
@@ -1126,26 +1234,27 @@ impl Driver {
         }
         let (mut parsed, mut exts) =
             crate::syntax::parse_module_source(&src, &flags).map_err(|e| e.render(&path, &src))?;
+        if self.renamed.contains_key(module) {
+            parsed.name = module.to_string();
+        }
         check_boot_declarations(&mut parsed)
             .map_err(|(loc, msg)| crate::diagnostic::error(&path, Some(&src), loc, msg))?;
         self.apply_mixins(&mut parsed, &mut exts, &flags)?;
         self.resolve_package_imports(&mut parsed);
-        if !home {
-            self.resolve_own_package_imports(&mut parsed, &path, pkg_dir.as_deref());
-        }
-        let path_text = path.to_string_lossy();
-        if ["/libs/ghc-internal/", "/libs/ghc-prim/", "/libs/ghc-bignum/", "/libs/base/"].iter().any(|p| path_text.contains(p)) {
-            exts.apply("NoImplicitPrelude")?;
-        }
+        self.resolve_module_imports(&mut parsed, &mut exts, &path, module, home, pkg_dir.as_deref())?;
         let source = Self::source_imports(&src);
         let mut dep_names = Vec::new();
         let mut deps: Vec<_> = parsed.imports.iter().map(|i| i.module.clone()).collect();
-        if exts.is_on("ImplicitPrelude") && module != "Prelude" && !deps.iter().any(|d| d == "Prelude") {
+        if exts.is_on("ImplicitPrelude")
+            && self.real_name(module) != "Prelude"
+            && !deps.iter().any(|d| self.real_name(d) == "Prelude")
+        {
             deps.insert(0, "Prelude".into());
         }
         for dep in deps {
-            self.load_dependency(&parsed, &dep, source.contains(&dep), &path, &src, pkg_dir.as_deref())?;
-            let name = if source.contains(&dep) { format!("{{boot}}{dep}") } else { dep };
+            let is_boot = source.contains(self.real_name(&dep));
+            self.load_dependency(&parsed, &dep, is_boot, &path, &src, pkg_dir.as_deref())?;
+            let name = if is_boot { format!("{{boot}}{dep}") } else { dep };
             dep_names.push(name);
         }
         let dep_keys: Option<Vec<_>> = dep_names.iter().map(|name| self.dependency_key(name).map(|key| (name.clone(), key))).collect();
@@ -1305,7 +1414,7 @@ impl Driver {
         // The module cache: an entry for this source (and flags) whose imports are unchanged
         // stands for the module (see `crate::cache`).
         // An implementation's cache also depends on the declarations in its boot file.
-        let boot_src = if let Some(boot_path) = self.find_boot(module, Some(&path)) {
+        let boot_src = if let Some(boot_path) = self.find_boot_for(module, Some(&path), pkg_dir.as_deref()) {
             let abs_boot = std::fs::canonicalize(&boot_path).unwrap_or_else(|_| boot_path.clone());
             if let Some(cached) = home.then(|| self.preprocessed.get(&abs_boot)).flatten() {
                 cached.clone()
@@ -1357,16 +1466,8 @@ impl Driver {
         }
         self.apply_mixins(&mut parsed, &mut exts, &flags)?;
         self.resolve_package_imports(&mut parsed);
-        if home {
-            self.resolve_home_wired_imports(&mut parsed);
-        } else {
-            self.resolve_own_package_imports(&mut parsed, &path, pkg_dir.as_deref());
-        }
-        // The GHC packages compile with NoImplicitPrelude as a package default (their cabal files).
+        self.resolve_module_imports(&mut parsed, &mut exts, &path, module, home, pkg_dir.as_deref())?;
         let path_text = path.to_string_lossy();
-        if ["/libs/ghc-internal/", "/libs/ghc-prim/", "/libs/ghc-bignum/", "/libs/base/"].iter().any(|p| path_text.contains(p)) {
-            exts.apply("NoImplicitPrelude")?;
-        }
         self.loading.push(module.to_string());
         let mut deps: Vec<String> = parsed.imports.iter().map(|i| i.module.clone()).collect();
         if exts.is_on("OverloadedStrings") && module != "GHC.Internal.Data.String" && !path_text.contains("/libs/ghc-prim/") {
@@ -1425,7 +1526,10 @@ impl Driver {
                 deps.push(lib.into());
             }
         }
-        if exts.is_on("ImplicitPrelude") && module != "Prelude" && !deps.iter().any(|d| d == "Prelude") {
+        if exts.is_on("ImplicitPrelude")
+            && self.real_name(module) != "Prelude"
+            && !deps.iter().any(|d| self.real_name(d) == "Prelude")
+        {
             deps.insert(0, "Prelude".into());
         }
         let source = Self::source_imports(&src);
@@ -1433,7 +1537,8 @@ impl Driver {
             eprintln!("full: {module} needs {deps:?} (loading {:?})", self.loading);
         }
         for d in &deps {
-            if let Err(e) = self.load_dependency(&parsed, d, source.contains(d), &path, &src, pkg_dir.as_deref()) {
+            let is_boot = source.contains(self.real_name(d));
+            if let Err(e) = self.load_dependency(&parsed, d, is_boot, &path, &src, pkg_dir.as_deref()) {
                 self.loading.pop();
                 return Err(e);
             }
@@ -1481,7 +1586,7 @@ impl Driver {
         }
         let direct_deps: Vec<String> = deps
             .iter()
-            .map(|d| if source.contains(d) { format!("{{boot}}{d}") } else { d.clone() })
+            .map(|d| if source.contains(self.real_name(d)) { format!("{{boot}}{d}") } else { d.clone() })
             .collect();
         self.check_import_safety(&parsed, &exts, &shown, Some(&src))?;
         let visible = self.transitive_import_closure(module, &direct_deps);
@@ -1721,6 +1826,18 @@ impl Driver {
         pkg_dir: Option<&Path>,
         mod_c_flags: &[String],
     ) -> bool {
+        // If a non-home module was cached with plain dependency names (e.g. `Prelude`) that are
+        // shadowed by a home module in the current program, re-resolve via full compilation so
+        // `resolve_module_imports` loads the package's dependency under a `_pkg_` key instead of
+        // colliding with or pre-populating the home module's slot in `self.loaded`.
+        if !home
+            && entry.deps.iter().any(|(d, _)| {
+                let dep = d.strip_prefix("{boot}").unwrap_or(d);
+                self.find_module(dep).is_some_and(|f| f.home)
+            })
+        {
+            return false;
+        }
         if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
             eprintln!("cache: {module} needs {:?}", entry.deps.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>());
         }
@@ -3694,11 +3811,15 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     d.record_preprocessed(main_file, &src);
     let (mut parsed, mut exts) = crate::syntax::parse_module_source(&src, flags).map_err(|e| e.render(main_file, &src))?;
     timing::add("parse", t_parse);
+    let module_name = parsed.name.clone();
     d.apply_mixins(&mut parsed, &mut exts, flags)?;
     d.resolve_package_imports(&mut parsed);
-    d.resolve_home_wired_imports(&mut parsed);
+    d.resolve_module_imports(&mut parsed, &mut exts, main_file, &module_name, true, None)?;
     let mut deps: Vec<String> = parsed.imports.iter().map(|i| i.module.clone()).collect();
-    if exts.is_on("ImplicitPrelude") && !deps.iter().any(|x| x == "Prelude") {
+    if exts.is_on("ImplicitPrelude")
+        && d.real_name(&module_name) != "Prelude"
+        && !deps.iter().any(|x| d.real_name(x) == "Prelude")
+    {
         deps.insert(0, "Prelude".into());
     }
     if exts.is_on("OverloadedStrings") {
@@ -3745,11 +3866,12 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     }
     let source = Driver::source_imports(&src);
     for dep in &deps {
-        d.load_dependency(&parsed, dep, source.contains(dep), main_file, &src, None)?;
+        let is_boot = source.contains(d.real_name(dep));
+        d.load_dependency(&parsed, dep, is_boot, main_file, &src, None)?;
     }
     let direct_deps: Vec<String> = deps
         .iter()
-        .map(|dep| if source.contains(dep) { format!("{{boot}}{dep}") } else { dep.clone() })
+        .map(|dep| if source.contains(d.real_name(dep)) { format!("{{boot}}{dep}") } else { dep.clone() })
         .collect();
     // A program on the real base runs under its top handler, which GHC links into every program.
     let real_base = d.loaded.iter().any(|m| m.starts_with("GHC.Internal."));
@@ -4603,6 +4725,141 @@ mod cache_tests {
 
         // Another module in the owning package P must still be able to import P.Secret.
         d.load("P.Public2").unwrap();
+    }
+
+    #[test]
+    fn package_module_does_not_resolve_home_prelude_or_home_modules() {
+        // Mirrors `scanner` (home `compat/Prelude.hs` shadowing `base`'s `Prelude` while
+        // `bytestring` uses `import Prelude hiding (concat)` and defines its own `concat`)
+        // as well as package modules relying on `ImplicitPrelude` or `.hs-boot` lookup.
+        let src = Sources::new();
+        let (pkg_base, pkg_bs, home) = (Sources::new(), Sources::new(), Sources::new());
+        let iface = |pkg: &Sources, module: &str, text: &str, flags: &[String]| {
+            let rel = format!("{}.hs", module.replace('.', "/"));
+            let path = src.0.join(&rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, text).unwrap();
+            let hi = pkg.0.join(format!("{}.hi", module.replace('.', "/")));
+            if let Some(parent) = hi.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            write_interface(&hi, module, &path, &path, flags).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        };
+        let no_imp = vec!["-XNoImplicitPrelude".to_string()];
+        iface(
+            &pkg_base,
+            "Prelude",
+            "module Prelude (BaseTok(..), concat, baseOnly) where\n\
+             data BaseTok = BaseTok\n\
+             concat :: BaseTok -> BaseTok\n\
+             concat x = x\n\
+             baseOnly :: BaseTok\n\
+             baseOnly = BaseTok\n",
+            &no_imp,
+        );
+        iface(
+            &pkg_bs,
+            "Bs.Hiding",
+            "module Bs.Hiding (concat, fromBase) where\n\
+             import Prelude hiding (concat)\n\
+             concat :: BaseTok -> BaseTok\n\
+             concat x = x\n\
+             fromBase :: BaseTok\n\
+             fromBase = baseOnly\n",
+            &[],
+        );
+        iface(
+            &pkg_bs,
+            "Bs.Implicit",
+            "module Bs.Implicit (impVal) where\n\
+             impVal :: BaseTok\n\
+             impVal = baseOnly\n",
+            &[],
+        );
+        iface(
+            &pkg_bs,
+            "Bs.NeedsHome",
+            "module Bs.NeedsHome where\n\
+             import HomeOnly (homeVal)\n\
+             stolen = homeVal\n",
+            &no_imp,
+        );
+        std::fs::write(
+            home.0.join("Prelude.hs"),
+            "{-# LANGUAGE NoImplicitPrelude #-}\n\
+             module Prelude (HomeTok(..), concat, homeOnly) where\n\
+             data HomeTok = HomeTok\n\
+             concat :: HomeTok -> HomeTok\n\
+             concat x = x\n\
+             homeOnly :: HomeTok\n\
+             homeOnly = HomeTok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.0.join("HomeOnly.hs"),
+            "{-# LANGUAGE NoImplicitPrelude #-}\n\
+             module HomeOnly (homeVal) where\n\
+             import Prelude (HomeTok(..), homeOnly)\n\
+             homeVal :: HomeTok\n\
+             homeVal = homeOnly\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.0.join("Shared.hs-boot"),
+            "{-# LANGUAGE NoImplicitPrelude #-}\nmodule Shared where\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.0.join("HomeMain.hs"),
+            "module HomeMain (useHome, useBs) where\n\
+             import Bs.Hiding (fromBase)\n\
+             import qualified Bs.Hiding as Bs\n\
+             import Bs.Implicit (impVal)\n\
+             data Pair a b = Pair a b\n\
+             useHome :: HomeTok\n\
+             useHome = homeOnly\n\
+             useBs = Pair (Bs.concat fromBase) impVal\n",
+        )
+        .unwrap();
+
+        let make_driver = || {
+            Driver::new(
+                vec![home.0.clone()],
+                vec![pkg_base.0.clone(), pkg_bs.0.clone()],
+                Vec::new(),
+            )
+        };
+
+        // Direct lookup: home resolves home modules/boots, packages resolve only packages.
+        let mut d = make_driver();
+        assert!(d.find_module_for("Prelude", None).is_some_and(|f| f.home));
+        let pkg_prelude = d
+            .find_module_for("Prelude", Some(&pkg_bs.0))
+            .expect("package must resolve Prelude from pkg_base");
+        assert!(!pkg_prelude.home);
+        assert_eq!(pkg_prelude.pkg_dir.as_deref(), Some(pkg_base.0.as_path()));
+        assert!(d.find_module_for("HomeOnly", None).is_some_and(|f| f.home));
+        assert!(d.find_module_for("HomeOnly", Some(&pkg_bs.0)).is_none());
+        assert!(d.find_boot_for("Shared", None, None).is_some());
+        assert!(d.find_boot_for("Shared", None, Some(&pkg_bs.0)).is_none());
+
+        // A package module importing a home-only module must fail instead of reading home search dirs.
+        let err = d
+            .load("Bs.NeedsHome")
+            .expect_err("package module must not resolve home-only HomeOnly");
+        assert!(err.contains("Could not find module ‘HomeOnly’"), "unexpected error: {err}");
+
+        // Order 1: HomeMain loads home Prelude first, then package modules Bs.Hiding & Bs.Implicit.
+        d.load("HomeMain").unwrap();
+
+        // Order 2: package modules load BEFORE home Prelude, then HomeMain still gets home Prelude.
+        let mut d2 = make_driver();
+        d2.load("Bs.Hiding").unwrap();
+        d2.load("Bs.Implicit").unwrap();
+        d2.load("HomeMain").unwrap();
     }
 
     #[test]
