@@ -149,8 +149,8 @@ impl Parser {
             }
             self.expect_res(ROp::DColon)?;
             let ty = self.sigtype()?;
-            // `x :: t = e`: a pattern binding of a variable with a signature pattern.
-            if names.len() == 1 && self.at_res(ROp::Eq) {
+            // `x :: t = e` / `x :: t | g = e`: a pattern binding of a variable with a signature pattern.
+            if names.len() == 1 && (self.at_res(ROp::Eq) || self.at_res(ROp::Bar)) {
                 let name = names.pop().expect("one name");
                 let rhs = self.rhs(ROp::Eq)?;
                 let pat = Pat::Sig(Box::new(Pat::Var(name, loc)), ty, loc);
