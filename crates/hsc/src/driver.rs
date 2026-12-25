@@ -5085,6 +5085,91 @@ instance Sig Val m => MonadEval Head Val Env m where
     }
 
     #[test]
+    fn capi_sources_splits_conflicting_headers_with_same_flags() {
+        // Mirrors `hstratus` linking both `crypton` and `cryptonite`: two distinct headers with
+        // identical compiler flags define conflicting `static inline` helpers and `k` arrays.
+        // Splitting by `(header, flags)` isolates each header in its own `.c` translation unit
+        // while keeping multiple imports from the same header grouped and deduplicating `&sym`
+        // address wrappers across translation units.
+        let s = Sources::new();
+        let inc_dir = s.0.join("inc");
+        let build_dir = s.0.join("build");
+        std::fs::create_dir_all(&inc_dir).unwrap();
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(
+            inc_dir.join("hdr_a.h"),
+            "static inline uint64_t cpu_to_be64(uint64_t x) { return x + 1; }\n\
+             static const uint32_t k[1] = { 1U };\n\
+             extern int shared_capi_sym;\n\
+             static inline int64_t hdr_a_f1(int64_t x) { return (int64_t)(cpu_to_be64((uint64_t)x) + k[0]); }\n\
+             static inline int64_t hdr_a_f2(int64_t x) { return (int64_t)(cpu_to_be64((uint64_t)x) + 2); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inc_dir.join("hdr_b.h"),
+            "static inline uint64_t cpu_to_be64(uint64_t x) { return x + 10; }\n\
+             static const uint64_t k[1] = { 2ULL };\n\
+             extern int shared_capi_sym;\n\
+             static inline int64_t hdr_b_f1(int64_t x) { return (int64_t)(cpu_to_be64((uint64_t)x) + k[0]); }\n",
+        )
+        .unwrap();
+
+        let binds = vec![
+            TopBind {
+                name: "A.f1".into(),
+                body: crate::core::Core::Prim("capi:i>i:hdr_a_f1:hdr_a.h:0".into(), Vec::new()),
+            },
+            TopBind {
+                name: "A.f2".into(),
+                body: crate::core::Core::Prim("capi:i>i:hdr_a_f2:hdr_a.h:0".into(), Vec::new()),
+            },
+            TopBind {
+                name: "A.addr".into(),
+                body: crate::core::Core::Prim("capi:>p:&shared_capi_sym:hdr_a.h:0".into(), Vec::new()),
+            },
+            TopBind {
+                name: "B.f1".into(),
+                body: crate::core::Core::Prim("capi:i>i:hdr_b_f1:hdr_b.h:0".into(), Vec::new()),
+            },
+            TopBind {
+                name: "B.addr".into(),
+                body: crate::core::Core::Prim("capi:>p:&shared_capi_sym:hdr_b.h:0".into(), Vec::new()),
+            },
+        ];
+
+        let base_flags = vec![format!("-I{}", inc_dir.display())];
+        let sources = capi_sources(&binds, &base_flags, &HashMap::new()).unwrap();
+        assert_eq!(sources.len(), 2, "distinct headers must emit separate capi C files while grouping per header");
+
+        let contents: Vec<String> = sources
+            .iter()
+            .map(|(p, _)| std::fs::read_to_string(p).unwrap())
+            .collect();
+        assert_eq!(
+            contents.iter().filter(|c| c.contains("#include <hdr_a.h>")).count(),
+            1,
+            "hdr_a.h must be included in exactly one C file: {contents:?}"
+        );
+        assert_eq!(
+            contents.iter().filter(|c| c.contains("#include <hdr_b.h>")).count(),
+            1,
+            "hdr_b.h must be included in exactly one C file: {contents:?}"
+        );
+        assert_eq!(
+            contents
+                .iter()
+                .filter(|c| c.contains("hsc_capi_addr_shared_capi_sym"))
+                .count(),
+            1,
+            "address wrapper must be deduplicated across per-header C files: {contents:?}"
+        );
+
+        let objs = compile_c_sources(&sources, &build_dir)
+            .expect("conflicting headers split across separate C files must compile cleanly");
+        assert_eq!(objs.len(), 2);
+    }
+
+    #[test]
     fn program_c_code_orders_archives_before_libs_and_includes_link_opts() {
         let mut d = Driver::new(
             Vec::new(),
@@ -5604,9 +5689,12 @@ pub fn collect_capi_prims(binds: &[TopBind]) -> Vec<String> {
     prims
 }
 
-/// The C wrappers of a program's `capi` imports, grouped by each declaring module's C compiler
-/// flags (so one package's `-optc=-DFOO` macro flags do not bleed into another package's CAPI
-/// headers). Each group is written in the cache by its contents and paired with its flags.
+/// The C wrappers of a program's `capi` imports, grouped by `(header, flags)` so that:
+/// - one package's `-optc=-DFOO` macro flags do not bleed into another package's CAPI headers;
+/// - distinct C headers (e.g. `crypton` vs `cryptonite` headers defining conflicting `static inline`
+///   helpers or macros) are compiled in separate translation units instead of `#include`d together.
+///
+/// Each group is written in the cache by its contents and paired with its flags.
 pub fn capi_sources(
     binds: &[TopBind],
     base_flags: &[String],
@@ -5616,18 +5704,32 @@ pub fn capi_sources(
     if prims.is_empty() {
         return Ok(Vec::new());
     }
-    let mut groups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    let mut seen_wrappers: HashSet<String> = HashSet::new();
     for prim in prims {
+        let Some(c) = crate::ccall::parse_capi(&prim) else { continue };
+        let wname = if let Some(sym) = c.symbol.strip_prefix('&') {
+            crate::ccall::capi_address_wrapper(sym.trim())
+        } else {
+            crate::ccall::capi_wrapper_for(&c)
+        };
+        if !seen_wrappers.insert(wname) {
+            continue;
+        }
+        let header = c.header.to_string();
         let mut eff_flags = prim_flags.get(&prim).cloned().unwrap_or_default();
         for f in base_flags {
             if !eff_flags.contains(f) {
                 eff_flags.push(f.clone());
             }
         }
-        if let Some((_, group_prims)) = groups.iter_mut().find(|(fs, _)| *fs == eff_flags) {
+        if let Some((_, _, group_prims)) = groups
+            .iter_mut()
+            .find(|(h, fs, _)| *h == header && *fs == eff_flags)
+        {
             group_prims.push(prim);
         } else {
-            groups.push((eff_flags, vec![prim]));
+            groups.push((header, eff_flags, vec![prim]));
         }
     }
     let dir = std::env::var_os("XDG_CACHE_HOME")
@@ -5637,7 +5739,7 @@ pub fn capi_sources(
         .join("hsc")
         .join("capi");
     let mut out = Vec::new();
-    for (mut flags, group_prims) in groups {
+    for (_, mut flags, group_prims) in groups {
         let Some(src) = crate::ccall::capi_stubs(&group_prims) else { continue };
         let mut ctx = [0u8; 88];
         crate::interp::md5::init(&mut ctx);
