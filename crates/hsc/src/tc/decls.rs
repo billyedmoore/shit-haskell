@@ -3518,8 +3518,20 @@ impl Checker {
                 // (config-ini's `StParser s a = ExceptT String ((->) s) a`).
                 let eta_reduce = |mut rep_ast: Type| -> Option<Type> {
                     for tv in dd.tyvars.iter().rev().take(eta) {
-                        match rep_ast {
-                            Type::App(g, arg) if matches!(arg.as_ref(), Type::Var(v, _) if *v == tv.name) => rep_ast = *g,
+                        match super::derive::desugar_top_app(&rep_ast) {
+                            Type::App(g, arg) => {
+                                let mut a = arg.as_ref();
+                                while let Type::Sig(inner, _) = a {
+                                    a = inner;
+                                }
+                                if matches!(a, Type::Var(v, _) if *v == tv.name)
+                                    && !super::derive::mentions(&g, &tv.name)
+                                {
+                                    rep_ast = *g;
+                                } else {
+                                    return None;
+                                }
+                            }
                             _ => return None,
                         }
                     }
@@ -4305,6 +4317,12 @@ impl Checker {
                 if sup.args.last() == Some(&Ty::Gen(p)) {
                     todo.push(sup.class.clone());
                 }
+            }
+        }
+        if let Some(ck) = self.kinds.tycons.get(cls) {
+            let (params, _) = super::kinds::split_arrows(ck);
+            if let Some(target_param) = params.last() {
+                return super::kinds::split_arrows(target_param).0.len();
             }
         }
         0

@@ -3300,7 +3300,7 @@ impl Checker {
     /// Splits a constructor's scheme into its field types and result type arguments, returning the
     /// indices of result arguments that perform GADT refinement (non-variable index, kind-sig
     /// index, or repeated type variable).
-    fn con_gadt_info<'a>(&'a self, q: &QName) -> Option<(Vec<&'a Ty>, Vec<&'a Ty>, Vec<usize>, &'a [String])> {
+    fn con_gadt_info<'a>(&'a self, q: &QName) -> Option<ConGadtInfo<'a>> {
         let key = self.resolve_key(&qkey(q));
         let con = self.env.datacons.get(&key)?;
         let mut cur = &con.scheme.ty;
@@ -3310,32 +3310,38 @@ impl Checker {
             field_tys.push(a);
             cur = r;
         }
-        let (_, args) = cur.split_apps();
+        let (res_head, res_args) = cur.strip_kind_sig().split_apps();
         let mut gen_counts: HashMap<u32, usize> = HashMap::new();
-        for arg in &args {
+        for arg in &res_args {
             if let Ty::Gen(g) = arg {
                 *gen_counts.entry(*g).or_insert(0) += 1;
             }
         }
         let mut refined = Vec::new();
-        for (i, arg) in args.iter().enumerate() {
+        for (i, arg) in res_args.iter().enumerate() {
             match arg {
                 Ty::Gen(g) if gen_counts.get(g).copied().unwrap_or(0) == 1 => {}
                 _ => refined.push(i),
             }
         }
-        Some((field_tys, args, refined, &con.fields))
+        Some(ConGadtInfo {
+            field_tys,
+            res_head,
+            res_args,
+            refined,
+            fields: &con.fields,
+        })
     }
 
     /// Whether `pat` (or any nested sub-pattern) matches a GADT-refining constructor.
-    fn pat_has_gadt_refinement(&self, pat: &Pat) -> bool {
+    pub(super) fn pat_has_gadt_refinement(&self, pat: &Pat) -> bool {
         match pat {
             Pat::Con(q, args, _) => {
-                self.con_gadt_info(q).is_some_and(|(_, _, r, _)| !r.is_empty())
+                self.con_gadt_info(q).is_some_and(|info| !info.refined.is_empty())
                     || args.iter().any(|a| self.pat_has_gadt_refinement(a))
             }
             Pat::Rec { con, fields, .. } => {
-                self.con_gadt_info(con).is_some_and(|(_, _, r, _)| !r.is_empty())
+                self.con_gadt_info(con).is_some_and(|info| !info.refined.is_empty())
                     || fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_has_gadt_refinement(p)))
             }
             Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().any(|p| self.pat_has_gadt_refinement(p)),
@@ -3346,36 +3352,132 @@ impl Checker {
         }
     }
 
+    /// Pre-shapes an unbound scrutinee meta-variable to the general type application `T ?a1 .. ?an`
+    /// of a GADT-refining pattern so index equalities (such as `NilFL :: FL p wX wX`) are captured
+    /// by temporary skolems as local equalities rather than equating `?wX` and `?wY` globally.
+    fn preshape_gadt_scrutinee(&mut self, pat: &Pat, scrut_ty: &Ty) {
+        if !self.pat_has_gadt_refinement(pat) {
+            return;
+        }
+        let zscrut = self.metas.zonk(scrut_ty);
+        let zscrut_stripped = zscrut.strip_kind_sig();
+        match pat {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) => {
+                self.preshape_gadt_scrutinee(s, &zscrut);
+            }
+            // Do not pre-shape beneath an explicit pattern type signature.
+            Pat::Sig(..) => {}
+            Pat::Tuple(ps, _) => {
+                if let Ty::Meta(m) = zscrut_stripped {
+                    let level = self.metas.levels.get(*m as usize).copied().unwrap_or(self.level);
+                    let elems: Vec<Ty> = (0..ps.len()).map(|_| self.metas.fresh(level)).collect();
+                    let _ = self.metas.unify(&Ty::Meta(*m), &Ty::tuple(elems));
+                }
+                let z2 = self.metas.zonk(&zscrut);
+                let (head, s_args) = z2.strip_kind_sig().split_apps();
+                if matches!(head, Ty::Con(c) if c == &Ty::tuple_con(ps.len())) && s_args.len() == ps.len() {
+                    let arg_tys: Vec<Ty> = s_args.into_iter().cloned().collect();
+                    for (p, t) in ps.iter().zip(&arg_tys) {
+                        self.preshape_gadt_scrutinee(p, t);
+                    }
+                }
+            }
+            Pat::List(ps, _) => {
+                if let Ty::Meta(m) = zscrut_stripped {
+                    let level = self.metas.levels.get(*m as usize).copied().unwrap_or(self.level);
+                    let elem = self.metas.fresh(level);
+                    let _ = self.metas.unify(&Ty::Meta(*m), &Ty::list(elem));
+                }
+                let z2 = self.metas.zonk(&zscrut);
+                let (head, s_args) = z2.strip_kind_sig().split_apps();
+                if matches!(head, Ty::Con(c) if c == super::types::LIST) && s_args.len() == 1 {
+                    let elem_ty = s_args[0].clone();
+                    for p in ps {
+                        self.preshape_gadt_scrutinee(p, &elem_ty);
+                    }
+                }
+            }
+            Pat::Con(q, args, _) => {
+                let Some(info) = self.con_gadt_info(q) else { return };
+                let res_head = info.res_head.clone();
+                let res_args: Vec<Ty> = info.res_args.into_iter().cloned().collect();
+                let field_tys: Vec<Ty> = info.field_tys.into_iter().cloned().collect();
+                if let Ty::Meta(m) = zscrut_stripped {
+                    if let Ty::Con(c) = &res_head {
+                        if !self.env.families.contains_key(c) && !res_args.is_empty() {
+                            let level = self.metas.levels.get(*m as usize).copied().unwrap_or(self.level);
+                            let fresh_args: Vec<Ty> = (0..res_args.len()).map(|_| self.metas.fresh(level)).collect();
+                            let _ = self.metas.unify(&Ty::Meta(*m), &Ty::apps(res_head.clone(), fresh_args));
+                        }
+                    }
+                }
+                let val_args: Vec<&Pat> = args.iter().filter(|a| !matches!(a, Pat::TyArg(..))).collect();
+                if val_args.iter().any(|a| self.pat_has_gadt_refinement(a)) {
+                    let z2 = self.metas.zonk(&zscrut);
+                    let (_, s_args) = z2.strip_kind_sig().split_apps();
+                    if !val_args.is_empty() && val_args.len() == field_tys.len() && res_args.len() == s_args.len() {
+                        let mut gen_map = HashMap::new();
+                        for (ra, sa) in res_args.iter().zip(s_args) {
+                            if let Ty::Gen(g) = ra.strip_kind_sig() {
+                                gen_map.insert(*g, sa.clone());
+                            }
+                        }
+                        for (sub_p, ft) in val_args.into_iter().zip(&field_tys) {
+                            let inst_ft = subst_gens_map(ft, &gen_map);
+                            self.preshape_gadt_scrutinee(sub_p, &inst_ft);
+                        }
+                    }
+                }
+            }
+            Pat::Rec { con, fields, .. } => {
+                let Some(info) = self.con_gadt_info(con) else { return };
+                let res_head = info.res_head.clone();
+                let res_args: Vec<Ty> = info.res_args.into_iter().cloned().collect();
+                let field_tys: Vec<Ty> = info.field_tys.into_iter().cloned().collect();
+                let con_fields: Vec<String> = info.fields.to_vec();
+                if let Ty::Meta(m) = zscrut_stripped {
+                    if let Ty::Con(c) = &res_head {
+                        if !self.env.families.contains_key(c) && !res_args.is_empty() {
+                            let level = self.metas.levels.get(*m as usize).copied().unwrap_or(self.level);
+                            let fresh_args: Vec<Ty> = (0..res_args.len()).map(|_| self.metas.fresh(level)).collect();
+                            let _ = self.metas.unify(&Ty::Meta(*m), &Ty::apps(res_head.clone(), fresh_args));
+                        }
+                    }
+                }
+                if fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_has_gadt_refinement(p))) {
+                    let z2 = self.metas.zonk(&zscrut);
+                    let (_, s_args) = z2.strip_kind_sig().split_apps();
+                    if res_args.len() == s_args.len() {
+                        let mut gen_map = HashMap::new();
+                        for (ra, sa) in res_args.iter().zip(s_args) {
+                            if let Ty::Gen(g) = ra.strip_kind_sig() {
+                                gen_map.insert(*g, sa.clone());
+                            }
+                        }
+                        for (fname, sub_pat) in fields {
+                            if let Some(sub_p) = sub_pat {
+                                let fkey = qkey(fname);
+                                if let Some(idx) = con_fields
+                                    .iter()
+                                    .position(|cf| cf == &fkey || cf.ends_with(&format!(".{}", fname.name)))
+                                {
+                                    if let Some(ft) = field_tys.get(idx) {
+                                        let inst_ft = subst_gens_map(ft, &gen_map);
+                                        self.preshape_gadt_scrutinee(sub_p, &inst_ft);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Collects unbound metas in `scrut_ty` at argument positions refined by GADT constructors in
     /// `pat` (including inside tuples, lists, constructors, and records).
     fn collect_gadt_refined_metas(&self, pat: &Pat, scrut_ty: &Ty, out: &mut Vec<u32>) {
-        fn subst_gens(t: &Ty, map: &HashMap<u32, Ty>) -> Ty {
-            match t {
-                Ty::Gen(g) => map.get(g).cloned().unwrap_or_else(|| t.clone()),
-                Ty::App(f, a) => Ty::app(subst_gens(f, map), subst_gens(a, map)),
-                Ty::Qual(ps, b) => Ty::Qual(
-                    ps.iter()
-                        .map(|p| Pred {
-                            class: p.class.clone(),
-                            args: p.args.iter().map(|a| subst_gens(a, map)).collect(),
-                        })
-                        .collect(),
-                    std::rc::Rc::new(subst_gens(b, map)),
-                ),
-                Ty::Forall(ids, ps, b) => Ty::Forall(
-                    ids.clone(),
-                    ps.iter()
-                        .map(|p| Pred {
-                            class: p.class.clone(),
-                            args: p.args.iter().map(|a| subst_gens(a, map)).collect(),
-                        })
-                        .collect(),
-                    std::rc::Rc::new(subst_gens(b, map)),
-                ),
-                Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(subst_gens(b, map))),
-                _ => t.clone(),
-            }
-        }
         let zscrut = self.metas.zonk(scrut_ty);
         let zscrut_stripped = zscrut.strip_kind_sig();
         match pat {
@@ -3403,9 +3505,9 @@ impl Checker {
                 }
             }
             Pat::Con(q, args, _) => {
-                if let Some((field_tys, res_args, refined, _)) = self.con_gadt_info(q) {
+                if let Some(info) = self.con_gadt_info(q) {
                     let (_, s_args) = zscrut_stripped.split_apps();
-                    for pos in refined {
+                    for pos in info.refined {
                         if let Some(Ty::Meta(m)) = s_args.get(pos).map(|t| t.strip_kind_sig()) {
                             if !out.contains(m) {
                                 out.push(*m);
@@ -3413,33 +3515,36 @@ impl Checker {
                         }
                     }
                     let val_args: Vec<&Pat> = args.iter().filter(|a| !matches!(a, Pat::TyArg(..))).collect();
-                    if !val_args.is_empty() && val_args.len() == field_tys.len() && res_args.len() == s_args.len() {
+                    if !val_args.is_empty()
+                        && val_args.len() == info.field_tys.len()
+                        && info.res_args.len() == s_args.len()
+                    {
                         let mut gen_map = HashMap::new();
-                        for (ra, sa) in res_args.iter().zip(s_args) {
+                        for (ra, sa) in info.res_args.iter().zip(s_args) {
                             if let Ty::Gen(g) = ra.strip_kind_sig() {
                                 gen_map.insert(*g, sa.clone());
                             }
                         }
-                        for (sub_p, ft) in val_args.into_iter().zip(field_tys) {
-                            let inst_ft = subst_gens(ft, &gen_map);
+                        for (sub_p, ft) in val_args.into_iter().zip(info.field_tys) {
+                            let inst_ft = subst_gens_map(ft, &gen_map);
                             self.collect_gadt_refined_metas(sub_p, &inst_ft, out);
                         }
                     }
                 }
             }
             Pat::Rec { con, fields, .. } => {
-                if let Some((field_tys, res_args, refined, con_fields)) = self.con_gadt_info(con) {
+                if let Some(info) = self.con_gadt_info(con) {
                     let (_, s_args) = zscrut_stripped.split_apps();
-                    for pos in refined {
+                    for pos in info.refined {
                         if let Some(Ty::Meta(m)) = s_args.get(pos).map(|t| t.strip_kind_sig()) {
                             if !out.contains(m) {
                                 out.push(*m);
                             }
                         }
                     }
-                    if res_args.len() == s_args.len() {
+                    if info.res_args.len() == s_args.len() {
                         let mut gen_map = HashMap::new();
-                        for (ra, sa) in res_args.iter().zip(s_args) {
+                        for (ra, sa) in info.res_args.iter().zip(s_args) {
                             if let Ty::Gen(g) = ra.strip_kind_sig() {
                                 gen_map.insert(*g, sa.clone());
                             }
@@ -3447,9 +3552,13 @@ impl Checker {
                         for (fname, sub_pat) in fields {
                             if let Some(sub_p) = sub_pat {
                                 let fkey = qkey(fname);
-                                if let Some(idx) = con_fields.iter().position(|cf| cf == &fkey || cf.ends_with(&format!(".{}", fname.name))) {
-                                    if let Some(ft) = field_tys.get(idx) {
-                                        let inst_ft = subst_gens(ft, &gen_map);
+                                if let Some(idx) = info
+                                    .fields
+                                    .iter()
+                                    .position(|cf| cf == &fkey || cf.ends_with(&format!(".{}", fname.name)))
+                                {
+                                    if let Some(ft) = info.field_tys.get(idx) {
+                                        let inst_ft = subst_gens_map(ft, &gen_map);
                                         self.collect_gadt_refined_metas(sub_p, &inst_ft, out);
                                     }
                                 }
@@ -3459,6 +3568,114 @@ impl Checker {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Pre-shapes unbound scrutinee metas and temporarily skolemizes unbound metas at GADT-refined
+    /// index positions so GADT index equalities stay local to the current alternative/clause.
+    pub(super) fn begin_gadt_temp_skols(&mut self, pats: &[Pat], tys: &[Ty]) -> GadtTempSkolScope {
+        let mut temp_skols: Vec<(u32, u32)> = Vec::new();
+        for (pat, ty) in pats.iter().filter(|p| !matches!(p, Pat::TyArg(..))).zip(tys) {
+            self.preshape_gadt_scrutinee(pat, ty);
+        }
+        let subst_before = self.metas.subst.len();
+        let wanted_before = self.wanted.len();
+        let deferred_before = self.deferred_eqs.len();
+        let coercions_before = self.coercions.len();
+        let mut subst_log_before = 0usize;
+        let mut metas = Vec::new();
+        for (pat, ty) in pats.iter().filter(|p| !matches!(p, Pat::TyArg(..))).zip(tys) {
+            self.collect_gadt_refined_metas(pat, ty, &mut metas);
+        }
+        for m in metas {
+            if !temp_skols.iter().any(|&(k, _)| k == m) {
+                let sk_ty = self.metas.fresh_skolem("g");
+                if let Ty::Skol(sk_id, _) = sk_ty {
+                    self.metas.set_subst(m, Some(sk_ty));
+                    temp_skols.push((m, sk_id));
+                }
+            }
+        }
+        if !temp_skols.is_empty() {
+            subst_log_before = self.metas.subst_log.len();
+            self.metas.subst_log_depth += 1;
+        }
+        GadtTempSkolScope {
+            temp_skols,
+            subst_before,
+            wanted_before,
+            deferred_before,
+            coercions_before,
+            subst_log_before,
+        }
+    }
+
+    /// Restores temporary GADT skolems opened by `begin_gadt_temp_skols`, rewriting references in
+    /// outer metas, wanteds, deferred equalities, and coercions back to the original metas.
+    pub(super) fn end_gadt_temp_skols(&mut self, scope: GadtTempSkolScope) {
+        let GadtTempSkolScope {
+            temp_skols,
+            subst_before,
+            wanted_before,
+            deferred_before,
+            coercions_before,
+            subst_log_before,
+        } = scope;
+        if temp_skols.is_empty() {
+            return;
+        }
+        let log_start = subst_log_before.min(self.metas.subst_log.len());
+        let mut written_outer: Vec<u32> = self.metas.subst_log[log_start..]
+            .iter()
+            .copied()
+            .filter(|&m| (m as usize) < subst_before)
+            .collect();
+        written_outer.sort_unstable();
+        written_outer.dedup();
+        self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+        if self.metas.subst_log_depth == 0 {
+            self.metas.subst_log.clear();
+        }
+        for &(m, _) in &temp_skols {
+            self.metas.set_subst(m, None);
+        }
+        for m in written_outer {
+            if let Some(t) = self.metas.subst.get(m as usize).and_then(|s| s.as_ref()).cloned() {
+                let unsk = unskolemize_ty(&t, &temp_skols);
+                if unsk != t {
+                    self.metas.set_subst(m, Some(unsk));
+                }
+            }
+        }
+        let subst_start = subst_before.min(self.metas.subst.len());
+        for idx in subst_start..self.metas.subst.len() {
+            if let Some(t) = self.metas.subst[idx].clone() {
+                let unsk = unskolemize_ty(&t, &temp_skols);
+                if unsk != t {
+                    self.metas.set_subst(idx as u32, Some(unsk));
+                }
+            }
+        }
+        let wanted_start = wanted_before.min(self.wanted.len());
+        for w in &mut self.wanted[wanted_start..] {
+            for arg in &mut w.pred.args {
+                *arg = unskolemize_ty(arg, &temp_skols);
+            }
+        }
+        let deferred_start = deferred_before.min(self.deferred_eqs.len());
+        for eq in &mut self.deferred_eqs[deferred_start..] {
+            eq.lhs = unskolemize_ty(&eq.lhs, &temp_skols);
+            eq.rhs = unskolemize_ty(&eq.rhs, &temp_skols);
+            for g in &mut eq.givens {
+                for arg in &mut g.args {
+                    *arg = unskolemize_ty(arg, &temp_skols);
+                }
+            }
+        }
+        let coercions_start = coercions_before.min(self.coercions.len());
+        for (a, b) in &mut self.coercions[coercions_start..] {
+            *a = unskolemize_ty(a, &temp_skols);
+            *b = unskolemize_ty(b, &temp_skols);
         }
     }
 
@@ -3479,37 +3696,6 @@ impl Checker {
     ) -> TR<(Vec<Row>, UsageEnv, Usage)> {
         if alts.is_empty() {
             return Ok((Vec::new(), UsageEnv::bottom(), Usage::one()));
-        }
-        fn unskolemize_ty(t: &Ty, map: &[(u32, u32)]) -> Ty {
-            match t {
-                Ty::Skol(id, _) => map
-                    .iter()
-                    .find(|&&(_, sk)| sk == *id)
-                    .map(|&(m, _)| Ty::Meta(m))
-                    .unwrap_or_else(|| t.clone()),
-                Ty::App(f, a) => Ty::app(unskolemize_ty(f, map), unskolemize_ty(a, map)),
-                Ty::Qual(ps, b) => Ty::Qual(
-                    ps.iter()
-                        .map(|p| Pred {
-                            class: p.class.clone(),
-                            args: p.args.iter().map(|a| unskolemize_ty(a, map)).collect(),
-                        })
-                        .collect(),
-                    std::rc::Rc::new(unskolemize_ty(b, map)),
-                ),
-                Ty::Forall(ids, ps, b) => Ty::Forall(
-                    ids.clone(),
-                    ps.iter()
-                        .map(|p| Pred {
-                            class: p.class.clone(),
-                            args: p.args.iter().map(|a| unskolemize_ty(a, map)).collect(),
-                        })
-                        .collect(),
-                    std::rc::Rc::new(unskolemize_ty(b, map)),
-                ),
-                Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(unskolemize_ty(b, map))),
-                _ => t.clone(),
-            }
         }
         // Functional dependencies from the scrutinee (`case evidence d of Dict -> r` where
         // `HasDict c e | e -> c`) may determine the scrutinee's type before matching opens a
@@ -3542,29 +3728,11 @@ impl Checker {
         for idx in order {
             let a = &alts[idx];
             self.loc = a.loc;
-            let mut temp_skols: Vec<(u32, u32)> = Vec::new();
-            let subst_before = self.metas.subst.len();
-            let wanted_before = self.wanted.len();
-            let deferred_before = self.deferred_eqs.len();
-            let coercions_before = self.coercions.len();
-            let mut subst_log_before = 0usize;
-            if is_refined[idx] {
-                let mut metas = Vec::new();
-                self.collect_gadt_refined_metas(&a.pat, scrut_ty, &mut metas);
-                for m in metas {
-                    if !temp_skols.iter().any(|&(k, _)| k == m) {
-                        let sk_ty = self.metas.fresh_skolem("g");
-                        if let Ty::Skol(sk_id, _) = sk_ty {
-                            self.metas.set_subst(m, Some(sk_ty));
-                            temp_skols.push((m, sk_id));
-                        }
-                    }
-                }
-                if !temp_skols.is_empty() {
-                    subst_log_before = self.metas.subst_log.len();
-                    self.metas.subst_log_depth += 1;
-                }
-            }
+            let temp_scope = if is_refined[idx] {
+                Some(self.begin_gadt_temp_skols(std::slice::from_ref(&a.pat), std::slice::from_ref(scrut_ty)))
+            } else {
+                None
+            };
             let row_res = if track {
                 self.with_usage_scope(|tc| {
                     let mark = tc.alt_begin();
@@ -3629,60 +3797,8 @@ impl Checker {
                     Ok(((Row { pats: vec![pat], body }, Usage::one()), UsageEnv::empty()))
                 })()
             };
-            if !temp_skols.is_empty() {
-                let log_start = subst_log_before.min(self.metas.subst_log.len());
-                let mut written_outer: Vec<u32> = self.metas.subst_log[log_start..]
-                    .iter()
-                    .copied()
-                    .filter(|&m| (m as usize) < subst_before)
-                    .collect();
-                written_outer.sort_unstable();
-                written_outer.dedup();
-                self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
-                if self.metas.subst_log_depth == 0 {
-                    self.metas.subst_log.clear();
-                }
-                for &(m, _) in &temp_skols {
-                    self.metas.set_subst(m, None);
-                }
-                for m in written_outer {
-                    if let Some(t) = self.metas.subst.get(m as usize).and_then(|s| s.as_ref()).cloned() {
-                        let unsk = unskolemize_ty(&t, &temp_skols);
-                        if unsk != t {
-                            self.metas.set_subst(m, Some(unsk));
-                        }
-                    }
-                }
-                let subst_start = subst_before.min(self.metas.subst.len());
-                for idx in subst_start..self.metas.subst.len() {
-                    if let Some(t) = self.metas.subst[idx].clone() {
-                        let unsk = unskolemize_ty(&t, &temp_skols);
-                        if unsk != t {
-                            self.metas.set_subst(idx as u32, Some(unsk));
-                        }
-                    }
-                }
-                let wanted_start = wanted_before.min(self.wanted.len());
-                for w in &mut self.wanted[wanted_start..] {
-                    for arg in &mut w.pred.args {
-                        *arg = unskolemize_ty(arg, &temp_skols);
-                    }
-                }
-                let deferred_start = deferred_before.min(self.deferred_eqs.len());
-                for eq in &mut self.deferred_eqs[deferred_start..] {
-                    eq.lhs = unskolemize_ty(&eq.lhs, &temp_skols);
-                    eq.rhs = unskolemize_ty(&eq.rhs, &temp_skols);
-                    for g in &mut eq.givens {
-                        for arg in &mut g.args {
-                            *arg = unskolemize_ty(arg, &temp_skols);
-                        }
-                    }
-                }
-                let coercions_start = coercions_before.min(self.coercions.len());
-                for (a, b) in &mut self.coercions[coercions_start..] {
-                    *a = unskolemize_ty(a, &temp_skols);
-                    *b = unskolemize_ty(b, &temp_skols);
-                }
+            if let Some(scope) = temp_scope {
+                self.end_gadt_temp_skols(scope);
             }
             let ((row, su), alt_u) = row_res?;
             rows[idx] = Some(row);
@@ -4848,6 +4964,85 @@ fn clauses_lambda(clauses: &[Clause], loc: Loc) -> Expr {
         })
         .collect();
     Expr::Lam(names.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), Box::new(Expr::Case(Box::new(scrut), alts, loc)), loc)
+}
+
+/// Saved state for temporary skolemization of unbound GADT-refined scrutinee metas while
+/// checking a single GADT-refining alternative or function clause.
+pub(super) struct GadtTempSkolScope {
+    temp_skols: Vec<(u32, u32)>,
+    subst_before: usize,
+    wanted_before: usize,
+    deferred_before: usize,
+    coercions_before: usize,
+    subst_log_before: usize,
+}
+
+struct ConGadtInfo<'a> {
+    field_tys: Vec<&'a Ty>,
+    res_head: &'a Ty,
+    res_args: Vec<&'a Ty>,
+    refined: Vec<usize>,
+    fields: &'a [String],
+}
+
+fn subst_gens_map(t: &Ty, map: &HashMap<u32, Ty>) -> Ty {
+    match t {
+        Ty::Gen(g) => map.get(g).cloned().unwrap_or_else(|| t.clone()),
+        Ty::App(f, a) => Ty::app(subst_gens_map(f, map), subst_gens_map(a, map)),
+        Ty::Qual(ps, b) => Ty::Qual(
+            ps.iter()
+                .map(|p| Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| subst_gens_map(a, map)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(subst_gens_map(b, map)),
+        ),
+        Ty::Forall(ids, ps, b) => Ty::Forall(
+            ids.clone(),
+            ps.iter()
+                .map(|p| Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| subst_gens_map(a, map)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(subst_gens_map(b, map)),
+        ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(subst_gens_map(b, map))),
+        _ => t.clone(),
+    }
+}
+
+fn unskolemize_ty(t: &Ty, map: &[(u32, u32)]) -> Ty {
+    match t {
+        Ty::Skol(id, _) => map
+            .iter()
+            .find(|&&(_, sk)| sk == *id)
+            .map(|&(m, _)| Ty::Meta(m))
+            .unwrap_or_else(|| t.clone()),
+        Ty::App(f, a) => Ty::app(unskolemize_ty(f, map), unskolemize_ty(a, map)),
+        Ty::Qual(ps, b) => Ty::Qual(
+            ps.iter()
+                .map(|p| Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| unskolemize_ty(a, map)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(unskolemize_ty(b, map)),
+        ),
+        Ty::Forall(ids, ps, b) => Ty::Forall(
+            ids.clone(),
+            ps.iter()
+                .map(|p| Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(|a| unskolemize_ty(a, map)).collect(),
+                })
+                .collect(),
+            std::rc::Rc::new(unskolemize_ty(b, map)),
+        ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(unskolemize_ty(b, map))),
+        _ => t.clone(),
+    }
 }
 
 /// A binding deferred until its use has given its type (see `infer_local_deferring`).
