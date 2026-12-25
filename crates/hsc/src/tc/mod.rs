@@ -1842,6 +1842,20 @@ impl Checker {
                             self.metas.free_metas(a, &mut metas);
                         }
                     }
+                    let mut progress_nom = false;
+                    for &m in &metas {
+                        if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
+                            if let Some(t) = self.coercible_partner_nominal(m) {
+                                self.metas.set_subst(m, Some(t));
+                                progress_nom = true;
+                            }
+                        }
+                    }
+                    if progress_nom {
+                        let (more, rest) = self.solve(residual)?;
+                        binds.extend(more);
+                        residual = rest;
+                    }
                     let mut progress = false;
                     for m in metas {
                         if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {

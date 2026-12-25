@@ -1817,11 +1817,30 @@ impl Checker {
     /// pushed to the enclosing wanteds, and its evidence that implication's applied to that evidence.
     /// Answers the wanteds solved now and the evidence bindings of those that wait.
     pub(super) fn defer_under(&mut self, inner: Vec<Wanted>, under: &[(Pred, Core)], class_vars_only: bool) -> (Vec<Wanted>, Vec<(String, Core)>) {
+        fn collect_skols(t: &Ty, out: &mut Vec<u32>) {
+            match t {
+                Ty::Skol(id, _) => {
+                    if !out.contains(id) {
+                        out.push(*id);
+                    }
+                }
+                Ty::App(f, x) => {
+                    collect_skols(f, out);
+                    collect_skols(x, out);
+                }
+                Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
+                    for p in ps {
+                        for a in &p.args {
+                            collect_skols(a, out);
+                        }
+                    }
+                    collect_skols(b, out);
+                }
+                _ => {}
+            }
+        }
         let preds: Vec<Pred> = under.iter().map(|(p, _)| p.clone()).collect();
-        let has_open_coercible_given = self.givens.iter().any(|g| {
-            (g.pred.class == "GHC.Types.Coercible" || super::solve::is_eq_class(&g.pred.class))
-                && g.pred.args.iter().any(|a| self.has_metas(a))
-        });
+        let has_open_coercible_given = self.has_open_coercible_or_eq_given();
         let mut open: Vec<String> = preds
             .iter()
             .filter(|p| !class_vars_only && p.args.iter().any(|a| self.has_metas(a)))
@@ -1829,7 +1848,7 @@ impl Checker {
             .collect();
         let local_coercible_given = preds
             .iter()
-            .any(|p| p.class == "GHC.Types.Coercible" || super::solve::is_eq_class(&p.class));
+            .any(|p| self.pred_has_coercible_or_eq_super(p));
         if has_open_coercible_given
             && local_coercible_given
             && !open.iter().any(|c| c == "GHC.Types.Coercible")
@@ -1838,14 +1857,17 @@ impl Checker {
         }
         // A constraint variable whose class is not known yet (`Dict c a` matched before `c` is
         // decided by a later argument): any wanted over its types waits for it, including one
-        // whose types are unknown in the same places (`Show (g0 x)` under `c0 (g0 x)`).
+        // whose types are unknown in the same places (`Show (g0 x)` under `c0 (g0 x)`), and any
+        // `Coercible` wanted mentioning a skolem from `c0 x y` (`flip trans_NP coerce Proxy`).
         let mut any_metas: Vec<u32> = Vec::new();
+        let mut any_skols: Vec<u32> = Vec::new();
         let mut any_open = false;
         for p in &preds {
             let z = self.metas_zonk_pred(p);
             if z.class == super::convert::CONSTRAINT_VAR && z.args.len() == 1 && matches!(z.args[0].split_apps().0, Ty::Meta(_)) {
                 any_open = true;
                 self.metas.free_metas(&z.args[0], &mut any_metas);
+                collect_skols(&z.args[0], &mut any_skols);
             }
         }
         if open.is_empty() && !any_open && !local_coercible_given {
@@ -1865,10 +1887,21 @@ impl Checker {
                 for a in &w.pred.args {
                     self.metas.free_metas(a, &mut wm);
                 }
+                let coercible_shares_open_skol = any_open
+                    && !any_skols.is_empty()
+                    && w.pred.class == "GHC.Types.Coercible"
+                    && {
+                        let mut ws = Vec::new();
+                        for a in &w.pred.args {
+                            collect_skols(&self.metas.zonk(a), &mut ws);
+                        }
+                        ws.iter().any(|s| any_skols.contains(s))
+                    };
                 (open.contains(&w.pred.class) && wm.is_empty())
                     || (local_coercible_given
                         && w.pred.class == "GHC.Types.Coercible"
                         && (has_open_coercible_given || !wm.is_empty()))
+                    || coercible_shares_open_skol
                     || (any_open
                         && w.pred.class != super::convert::CONSTRAINT_VAR
                         && !wm.is_empty()

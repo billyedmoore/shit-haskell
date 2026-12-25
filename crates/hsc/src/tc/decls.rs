@@ -3139,6 +3139,36 @@ impl Checker {
                             _ => false,
                         }
                     }
+                    let mut fixed_nom = false;
+                    for w in &residual {
+                        let p = self.metas_zonk_pred(&w.pred);
+                        let mut ms = Vec::new();
+                        for a in &p.args {
+                            self.metas.free_metas(a, &mut ms);
+                        }
+                        for m in ms {
+                            if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
+                                if let Some(t) = self.coercible_partner_nominal(m) {
+                                    if mentions_skolem(&t, &skolems) || !self.has_metas(&t) {
+                                        self.metas.set_subst(m, Some(t));
+                                        fixed_nom = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if fixed_nom {
+                        match self.solve(residual) {
+                            Ok((more, rest)) => {
+                                db.extend(more);
+                                residual = rest;
+                            }
+                            Err(e) => {
+                                self.record_error(e);
+                                residual = Vec::new();
+                            }
+                        }
+                    }
                     let mut fixed = false;
                     for w in &residual {
                         let p = self.metas_zonk_pred(&w.pred);
