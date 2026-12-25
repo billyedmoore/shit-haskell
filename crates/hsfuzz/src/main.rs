@@ -5,6 +5,8 @@
 //! front-end/type-system accept-vs-reject fuzzing (`compile`).
 
 mod gen_compile;
+mod gen_realworld;
+mod gen_realworld_extra;
 mod gen_run;
 mod rng;
 mod runner;
@@ -20,17 +22,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gen_compile::gen_compile_case;
+use gen_realworld::gen_realworld_case;
 use gen_run::{gen_typed_case, render_typed_batch};
 use runner::{
-    json_escape, run_compile_case_task, run_typed_batch_task, save_failure, Config, HscMode,
-    TaskOutcome,
+    json_escape, run_compile_case_task, run_realworld_case_task, run_typed_batch_task,
+    save_failure, Config, HscMode, TaskOutcome,
 };
 
 const USAGE: &str = "\
 usage: hsfuzz [options]
   --hsc <path>           path to hsc binary (default: target/release/hsc)
   --ghc <path>           path to ghc binary (default: ghc)
-  --mode <m>             run, compile, or all (default: all)
+  --mode <m>             run, compile, realworld, or all (default: all)
   --count <n>            maximum number of cases to run (default: 200, or unlimited if --duration is set)
   --duration <dur>       time limit, e.g. 60, 10m, 2h30m, 1d (default: unlimited)
   --start <n>            starting case ID (default: 0)
@@ -53,6 +56,7 @@ usage: hsfuzz [options]
 enum FuzzMode {
     Run,
     Compile,
+    Realworld,
     All,
 }
 
@@ -61,6 +65,7 @@ impl FuzzMode {
         match self {
             Self::Run => "run",
             Self::Compile => "compile",
+            Self::Realworld => "realworld",
             Self::All => "all",
         }
     }
@@ -215,8 +220,13 @@ fn parse_args(args: &[String]) -> Result<Opts, String> {
                 o.mode = match v.as_str() {
                     "run" => FuzzMode::Run,
                     "compile" => FuzzMode::Compile,
+                    "realworld" => FuzzMode::Realworld,
                     "all" => FuzzMode::All,
-                    _ => return Err(format!("invalid --mode {v:?}; choose run, compile, or all")),
+                    _ => {
+                        return Err(format!(
+                            "invalid --mode {v:?}; choose run, compile, realworld, or all"
+                        ))
+                    }
                 };
             }
             "--count" => {
@@ -338,6 +348,7 @@ fn resolve_executable(cmd: &str) -> Option<PathBuf> {
 enum WorkItem {
     RunBatch(Vec<u64>),
     Compile(u64),
+    Realworld(u64),
 }
 
 struct WorkCursor {
@@ -401,25 +412,32 @@ impl WorkCursor {
                 let ids = self.take_ids(1);
                 ids.into_iter().next().map(WorkItem::Compile)
             }
+            FuzzMode::Realworld => {
+                let ids = self.take_ids(1);
+                ids.into_iter().next().map(WorkItem::Realworld)
+            }
             FuzzMode::All => {
-                let ids = self.take_ids(self.batch.saturating_mul(2));
+                // Take enough IDs so 20% (id % 10 in {0, 5}) fill roughly one RunBatch.
+                // Mix: 50% realworld, 30% compile, 20% run.
+                let chunk = self.batch.saturating_mul(5);
+                let ids = self.take_ids(chunk.max(1));
                 if ids.is_empty() {
                     return None;
                 }
-                let mut evens = Vec::new();
-                let mut odds = Vec::new();
+                let mut runs = Vec::new();
+                let mut singles = Vec::new();
                 for id in ids {
-                    if id % 2 == 0 {
-                        evens.push(id);
-                    } else {
-                        odds.push(id);
+                    match id % 10 {
+                        0 | 5 => runs.push(id),
+                        1 | 4 | 7 => singles.push(WorkItem::Compile(id)),
+                        _ => singles.push(WorkItem::Realworld(id)),
                     }
                 }
-                if !evens.is_empty() {
-                    self.pending.push_back(WorkItem::RunBatch(evens));
+                if !runs.is_empty() {
+                    self.pending.push_back(WorkItem::RunBatch(runs));
                 }
-                for cid in odds {
-                    self.pending.push_back(WorkItem::Compile(cid));
+                for item in singles {
+                    self.pending.push_back(item);
                 }
                 self.pending.pop_front()
             }
@@ -539,14 +557,27 @@ fn main() {
     };
 
     if let Some(cid) = opts.emit {
-        let is_compile =
-            opts.mode == FuzzMode::Compile || (opts.mode == FuzzMode::All && cid % 2 == 1);
-        if is_compile {
-            let (_, src) = gen_compile_case(opts.seed, cid);
-            print!("{src}");
-        } else {
-            let tc = gen_typed_case(opts.seed, cid);
-            print!("{}", render_typed_batch(&[tc], opts.seed));
+        let effective = match opts.mode {
+            FuzzMode::All => match cid % 10 {
+                0 | 5 => FuzzMode::Run,
+                1 | 4 | 7 => FuzzMode::Compile,
+                _ => FuzzMode::Realworld,
+            },
+            m => m,
+        };
+        match effective {
+            FuzzMode::Compile => {
+                let (_, src) = gen_compile_case(opts.seed, cid);
+                print!("{src}");
+            }
+            FuzzMode::Realworld => {
+                let spec = gen_realworld_case(opts.seed, cid);
+                print!("{}", spec.render_combined());
+            }
+            FuzzMode::Run | FuzzMode::All => {
+                let tc = gen_typed_case(opts.seed, cid);
+                print!("{}", render_typed_batch(&[tc], opts.seed));
+            }
         }
         return;
     }
@@ -641,6 +672,7 @@ fn main() {
             let res = match work {
                 WorkItem::RunBatch(ids) => run_typed_batch_task(&cfg, &ids),
                 WorkItem::Compile(cid) => run_compile_case_task(&cfg, cid),
+                WorkItem::Realworld(cid) => run_realworld_case_task(&cfg, cid),
             };
             if tx.send(res).is_err() {
                 break;
@@ -772,7 +804,7 @@ fn main() {
             );
         }
         println!(
-            "\nReproduce any case with: hsfuzz --mode <run|compile> --seed {} --emit <case_id>",
+            "\nReproduce any case with: hsfuzz --mode <run|compile|realworld> --seed {} --emit <case_id>",
             opts.seed
         );
     }
@@ -837,6 +869,9 @@ mod tests {
         );
         assert_eq!(o.ghc_opt, "-O2");
         assert!(!o.lint);
+
+        let rw: Vec<String> = ["--mode", "realworld"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(parse_args(&rw).unwrap().mode, FuzzMode::Realworld);
     }
 
     #[test]
@@ -873,7 +908,7 @@ mod tests {
 
     #[test]
     fn work_cursor_interleaves_all_mode_and_respects_bounds() {
-        let mut cur = WorkCursor::new(FuzzMode::All, 2, 0, Some(6));
+        let mut cur = WorkCursor::new(FuzzMode::All, 2, 0, Some(12));
         let mut items = Vec::new();
         while let Some(it) = cur.next_item() {
             items.push(it);
@@ -881,11 +916,17 @@ mod tests {
         assert_eq!(
             items,
             vec![
-                WorkItem::RunBatch(vec![0, 2]),
+                WorkItem::RunBatch(vec![0, 5]),
                 WorkItem::Compile(1),
-                WorkItem::Compile(3),
-                WorkItem::RunBatch(vec![4]),
-                WorkItem::Compile(5),
+                WorkItem::Realworld(2),
+                WorkItem::Realworld(3),
+                WorkItem::Compile(4),
+                WorkItem::Realworld(6),
+                WorkItem::Compile(7),
+                WorkItem::Realworld(8),
+                WorkItem::Realworld(9),
+                WorkItem::RunBatch(vec![10]),
+                WorkItem::Compile(11),
             ]
         );
     }
