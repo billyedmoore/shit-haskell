@@ -1910,7 +1910,7 @@ fn is_builtin_char_kind_con(name: &str) -> bool {
 }
 
 /// Structural equality of normalized types ignoring kind-signature wrappers (`(t :: k)`).
-fn eq_ignoring_kind_sigs(a: &Ty, b: &Ty) -> bool {
+pub(super) fn eq_ignoring_kind_sigs(a: &Ty, b: &Ty) -> bool {
     let a = a.strip_kind_sig();
     let b = b.strip_kind_sig();
     match (a, b) {

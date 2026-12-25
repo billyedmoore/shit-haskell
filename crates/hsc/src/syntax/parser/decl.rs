@@ -647,14 +647,35 @@ impl Parser {
         kind: Option<Type>, erased_kind_variables: Vec<String>, loc: Loc,
     ) -> PResult<Decl> {
         if let Some(kind) = &kind {
-            // Each arrow gives one more parameter to a data type whose header omits it.
+            // Each arrow and each visible dependent quantifier (`forall (a :: k) ->`) gives
+            // one more parameter to a data type whose header omits it; invisible `forall a.`
+            // quantifiers bind kind variables without adding a visible parameter.
             let mut rest = kind;
-            while let Type::Forall { body, .. } = rest {
-                rest = body;
-            }
-            while let Type::Fun(arg, result) | Type::MultFun(_, arg, result) = rest {
-                tyvars.push(TyVarBind { name: format!("k%{}", tyvars.len()), kind: Some((**arg).clone()), inferred: false });
-                rest = result;
+            loop {
+                match rest {
+                    Type::Forall { binders, body, visible: true, .. } => {
+                        for b in binders {
+                            tyvars.push(TyVarBind {
+                                name: format!("k%{}", tyvars.len()),
+                                kind: b.kind.clone(),
+                                inferred: false,
+                            });
+                        }
+                        rest = body;
+                    }
+                    Type::Forall { body, visible: false, .. } => {
+                        rest = body;
+                    }
+                    Type::Fun(arg, result) | Type::MultFun(_, arg, result) => {
+                        tyvars.push(TyVarBind {
+                            name: format!("k%{}", tyvars.len()),
+                            kind: Some((**arg).clone()),
+                            inferred: false,
+                        });
+                        rest = result;
+                    }
+                    _ => break,
+                }
             }
         }
         let mut cons = Vec::new();

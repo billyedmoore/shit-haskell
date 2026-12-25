@@ -1242,6 +1242,7 @@ impl Checker {
             let before: Vec<Pred> = pending.iter().map(|w| self.metas_zonk_pred(&w.pred)).collect();
             let (b, residual) = self.solve_round(std::mem::take(&mut pending), keep_unsolved, &mut errs);
             binds.extend(b);
+            self.retry_deferred_collecting(&mut errs);
             let progressed = residual.len() != before.len()
                 || residual.iter().zip(&before).any(|(w, p)| self.metas_zonk_pred(&w.pred) != *p);
             pending = residual;

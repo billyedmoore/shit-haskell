@@ -917,6 +917,9 @@ impl Checker {
                     let mut free = Vec::new();
                     self.metas.free_metas(other, &mut free);
                     if free.contains(&i) {
+                        if let Some(r) = self.typenat_inversion(&a, &e) {
+                            return r;
+                        }
                         if self.occurs_meta_outside_tf(i, other) {
                             break;
                         }
@@ -981,6 +984,10 @@ impl Checker {
             r?;
             self.deferred_eqs.push(DeferredEq::plain(a, e, self.loc));
             return Ok(());
+        }
+        // Built-in TypeNats arithmetic inversion and cancellation (e.g. `6 - p0 ~ 4` => `p0 ~ 2`).
+        if let Some(r) = self.typenat_inversion(&a, &e) {
+            return r;
         }
         // `F as ~ F bs` for a data family: the arguments are equal.
         if let (Some((f1, a1)), Some((f2, a2))) = (self.family_app(&a), self.family_app(&e)) {
@@ -1248,6 +1255,213 @@ impl Checker {
             }
             Ok(())
         })())
+    }
+
+    /// Parses a `GHC.TypeNats` / `GHC.TypeLits` type-level natural literal (`#42`).
+    fn nat_lit(t: &Ty) -> Option<u128> {
+        match t.strip_kind_sig() {
+            Ty::Con(c) => c.strip_prefix('#')?.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Recognises a saturated binary `GHC.TypeNats` / `GHC.TypeLits` arithmetic application
+    /// (`+`, `-`, `*`).
+    fn typenat_binop(&self, t: &Ty) -> Option<(&'static str, Ty, Ty)> {
+        let (name, args) = self.family_app(t.strip_kind_sig())?;
+        if args.len() != 2 {
+            return None;
+        }
+        let (module, op) = name.rsplit_once('.')?;
+        if !module.starts_with("GHC.Internal.TypeNats")
+            && !module.starts_with("GHC.Internal.TypeLits")
+            && !module.starts_with("GHC.TypeNats")
+            && !module.starts_with("GHC.TypeLits")
+        {
+            return None;
+        }
+        let op = match op {
+            "+" => "+",
+            "-" => "-",
+            "*" => "*",
+            _ => return None,
+        };
+        Some((op, args[0].clone(), args[1].clone()))
+    }
+
+    /// Bidirectional arithmetic inversion and cancellation for `GHC.TypeNats` / `GHC.TypeLits`
+    /// equalities when solving unification variables:
+    /// - `k1 - x ~ k2` (`k1 >= k2`) => `x ~ (k1 - k2)`
+    /// - `x - k1 ~ k2` => `x ~ (k1 + k2)`
+    /// - `k1 + x ~ k2` / `x + k1 ~ k2` (`k2 >= k1`) => `x ~ (k2 - k1)`
+    /// - `k1 * x ~ k2` / `x * k1 ~ k2` (`k1 > 0 && k2 % k1 == 0`) => `x ~ (k2 / k1)`
+    /// - `x + y ~ 0` => `x ~ 0, y ~ 0`; `x * y ~ 1` => `x ~ 1, y ~ 1`
+    /// - identity and common-operand cancellation (`x + y ~ x`, `a + b1 ~ a + b2`, `a - b1 ~ a - b2`, `k * b1 ~ k * b2`).
+    fn typenat_inversion(&mut self, lhs: &Ty, rhs: &Ty) -> Option<TR<()>> {
+        let nat_ty = |n: u128| Ty::Con(format!("#{n}"));
+        let lhs_p = self.metas.zonk(lhs);
+        let rhs_p = self.metas.zonk(rhs);
+
+        // 1. Binary TypeNat op against a concrete Nat literal (either orientation).
+        for (fam, other) in [(&lhs_p, &rhs_p), (&rhs_p, &lhs_p)] {
+            let Some((op, x, y)) = self.typenat_binop(fam) else {
+                continue;
+            };
+            if let Some(k2) = Self::nat_lit(other) {
+                let nx = Self::nat_lit(&x);
+                let ny = Self::nat_lit(&y);
+                match op {
+                    "-" => {
+                        if let Some(k1) = nx {
+                            if let Some(diff) = k1.checked_sub(k2) {
+                                if self.has_metas(&y) {
+                                    return Some(self.unify_fam(&y, &nat_ty(diff)));
+                                }
+                            }
+                        } else if let Some(k1) = ny {
+                            if let Some(sum) = k1.checked_add(k2) {
+                                if self.has_metas(&x) {
+                                    return Some(self.unify_fam(&x, &nat_ty(sum)));
+                                }
+                            }
+                        }
+                    }
+                    "+" => {
+                        if k2 == 0 && (self.has_metas(&x) || self.has_metas(&y)) {
+                            return Some((|| {
+                                self.unify_fam(&x, &nat_ty(0))?;
+                                self.unify_fam(&y, &nat_ty(0))
+                            })());
+                        }
+                        if let Some(k1) = nx {
+                            if let Some(diff) = k2.checked_sub(k1) {
+                                if self.has_metas(&y) {
+                                    return Some(self.unify_fam(&y, &nat_ty(diff)));
+                                }
+                            }
+                        } else if let Some(k1) = ny {
+                            if let Some(diff) = k2.checked_sub(k1) {
+                                if self.has_metas(&x) {
+                                    return Some(self.unify_fam(&x, &nat_ty(diff)));
+                                }
+                            }
+                        }
+                    }
+                    "*" => {
+                        if k2 == 1 && (self.has_metas(&x) || self.has_metas(&y)) {
+                            return Some((|| {
+                                self.unify_fam(&x, &nat_ty(1))?;
+                                self.unify_fam(&y, &nat_ty(1))
+                            })());
+                        }
+                        if let Some(k1) = nx {
+                            if k1 > 0 && k2 % k1 == 0 && self.has_metas(&y) {
+                                return Some(self.unify_fam(&y, &nat_ty(k2 / k1)));
+                            }
+                        } else if let Some(k1) = ny {
+                            if k1 > 0 && k2 % k1 == 0 && self.has_metas(&x) {
+                                return Some(self.unify_fam(&x, &nat_ty(k2 / k1)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // 2. Identity cancellation: `x + y ~ x`, `x + y ~ y`, `x - y ~ x`.
+            match op {
+                "+" => {
+                    if families::eq_ignoring_kind_sigs(&x, other) && self.has_metas(&y) {
+                        return Some(self.unify_fam(&y, &nat_ty(0)));
+                    }
+                    if families::eq_ignoring_kind_sigs(&y, other) && self.has_metas(&x) {
+                        return Some(self.unify_fam(&x, &nat_ty(0)));
+                    }
+                }
+                "-" => {
+                    if families::eq_ignoring_kind_sigs(&x, other) && self.has_metas(&y) {
+                        return Some(self.unify_fam(&y, &nat_ty(0)));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Common-operand cancellation when both sides use the same TypeNat operator.
+        if let (Some((op1, a1, b1)), Some((op2, a2, b2))) =
+            (self.typenat_binop(&lhs_p), self.typenat_binop(&rhs_p))
+        {
+            if op1 == op2 {
+                match op1 {
+                    "+" => {
+                        if families::eq_ignoring_kind_sigs(&a1, &a2)
+                            && (self.has_metas(&b1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&b1, &b2));
+                        }
+                        if families::eq_ignoring_kind_sigs(&b1, &b2)
+                            && (self.has_metas(&a1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&a1, &a2));
+                        }
+                        if families::eq_ignoring_kind_sigs(&a1, &b2)
+                            && (self.has_metas(&b1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&b1, &a2));
+                        }
+                        if families::eq_ignoring_kind_sigs(&b1, &a2)
+                            && (self.has_metas(&a1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&a1, &b2));
+                        }
+                    }
+                    "-" => {
+                        if families::eq_ignoring_kind_sigs(&a1, &a2)
+                            && (self.has_metas(&b1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&b1, &b2));
+                        }
+                        if families::eq_ignoring_kind_sigs(&b1, &b2)
+                            && (self.has_metas(&a1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&a1, &a2));
+                        }
+                    }
+                    "*" => {
+                        let na1 = Self::nat_lit(&a1);
+                        let nb1 = Self::nat_lit(&b1);
+                        let na2 = Self::nat_lit(&a2);
+                        let nb2 = Self::nat_lit(&b2);
+                        if na1.is_some_and(|k| k > 0)
+                            && na1 == na2
+                            && (self.has_metas(&b1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&b1, &b2));
+                        }
+                        if nb1.is_some_and(|k| k > 0)
+                            && nb1 == nb2
+                            && (self.has_metas(&a1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&a1, &a2));
+                        }
+                        if na1.is_some_and(|k| k > 0)
+                            && na1 == nb2
+                            && (self.has_metas(&b1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&b1, &a2));
+                        }
+                        if nb1.is_some_and(|k| k > 0)
+                            && nb1 == na2
+                            && (self.has_metas(&a1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&a1, &b2));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        None
     }
 
     pub(super) fn has_metas(&self, t: &Ty) -> bool {
@@ -3718,6 +3932,190 @@ bad x = useBox Box x
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn typenats_arithmetic_inversion_and_cancellation() {
+        let mut tc = Checker::new();
+        tc.register_family("GHC.Internal.TypeNats.-", 2, false, false);
+        tc.register_family("GHC.Internal.TypeNats.+", 2, false, false);
+        tc.register_family("GHC.Internal.TypeNats.*", 2, false, false);
+
+        let nat = |n: u128| Ty::Con(format!("#{n}"));
+        let sub = |a: Ty, b: Ty| Ty::apps(Ty::con("GHC.Internal.TypeNats.-"), vec![a, b]);
+        let add = |a: Ty, b: Ty| Ty::apps(Ty::con("GHC.Internal.TypeNats.+"), vec![a, b]);
+        let mul = |a: Ty, b: Ty| Ty::apps(Ty::con("GHC.Internal.TypeNats.*"), vec![a, b]);
+
+        // Direct subtraction inversion in both orientations: `6 - p0 ~ 4` and `4 ~ 6 - p1`.
+        let p0 = tc.meta();
+        tc.unify_at(&sub(nat(6), p0.clone()), &nat(4)).expect("6 - p0 ~ 4");
+        assert_eq!(tc.metas.zonk(&p0), nat(2));
+
+        let p1 = tc.meta();
+        tc.unify_at(&nat(4), &sub(nat(6), p1.clone())).expect("4 ~ 6 - p1");
+        assert_eq!(tc.metas.zonk(&p1), nat(2));
+
+        // hmatrix splitRows pattern: `m0 - p2 ~ 4` is deferred until `m0 ~ 6` is solved.
+        let m0 = tc.meta();
+        let p2 = tc.meta();
+        tc.unify_at(&sub(m0.clone(), p2.clone()), &nat(4)).expect("defer m0 - p2 ~ 4");
+        assert!(matches!(tc.metas.prune(&p2), Ty::Meta(_)));
+        tc.unify_at(&m0, &nat(6)).expect("m0 ~ 6");
+        tc.retry_deferred().expect("retry deferred resolves p2");
+        assert_eq!(tc.metas.zonk(&p2), nat(2));
+
+        // `x - k1 ~ k2` => `x ~ k1 + k2`.
+        let p3 = tc.meta();
+        tc.unify_at(&sub(p3.clone(), nat(2)), &nat(4)).expect("p3 - 2 ~ 4");
+        assert_eq!(tc.metas.zonk(&p3), nat(6));
+
+        // Addition inversion in both operand positions.
+        let p4 = tc.meta();
+        tc.unify_at(&add(nat(2), p4.clone()), &nat(6)).expect("2 + p4 ~ 6");
+        assert_eq!(tc.metas.zonk(&p4), nat(4));
+
+        let p5 = tc.meta();
+        tc.unify_at(&add(p5.clone(), nat(2)), &nat(6)).expect("p5 + 2 ~ 6");
+        assert_eq!(tc.metas.zonk(&p5), nat(4));
+
+        // Multiplication inversion in both operand positions.
+        let p6 = tc.meta();
+        tc.unify_at(&mul(nat(2), p6.clone()), &nat(6)).expect("2 * p6 ~ 6");
+        assert_eq!(tc.metas.zonk(&p6), nat(3));
+
+        let p7 = tc.meta();
+        tc.unify_at(&mul(p7.clone(), nat(3)), &nat(6)).expect("p7 * 3 ~ 6");
+        assert_eq!(tc.metas.zonk(&p7), nat(2));
+
+        // `x + y ~ 0` and `x * y ~ 1`.
+        let z0 = tc.meta();
+        let z1 = tc.meta();
+        tc.unify_at(&add(z0.clone(), z1.clone()), &nat(0)).expect("z0 + z1 ~ 0");
+        assert_eq!(tc.metas.zonk(&z0), nat(0));
+        assert_eq!(tc.metas.zonk(&z1), nat(0));
+
+        let u0 = tc.meta();
+        let u1 = tc.meta();
+        tc.unify_at(&mul(u0.clone(), u1.clone()), &nat(1)).expect("u0 * u1 ~ 1");
+        assert_eq!(tc.metas.zonk(&u0), nat(1));
+        assert_eq!(tc.metas.zonk(&u1), nat(1));
+
+        // Nested arithmetic inversion: `6 - (p8 + 1) ~ 4` => `p8 ~ 1`.
+        let p8 = tc.meta();
+        tc.unify_at(&sub(nat(6), add(p8.clone(), nat(1))), &nat(4))
+            .expect("6 - (p8 + 1) ~ 4");
+        assert_eq!(tc.metas.zonk(&p8), nat(1));
+
+        // Soundness guards: underflow and non-divisible quotients must stay deferred, not mis-solve.
+        let bad_sub = tc.meta();
+        let bad_add = tc.meta();
+        let bad_mul = tc.meta();
+        tc.unify_at(&sub(nat(2), bad_sub.clone()), &nat(4)).expect("defer underflow sub");
+        tc.unify_at(&add(nat(6), bad_add.clone()), &nat(4)).expect("defer underflow add");
+        tc.unify_at(&mul(nat(4), bad_mul.clone()), &nat(6)).expect("defer non-divisible mul");
+        assert!(matches!(tc.metas.prune(&bad_sub), Ty::Meta(_)));
+        assert!(matches!(tc.metas.prune(&bad_add), Ty::Meta(_)));
+        assert!(matches!(tc.metas.prune(&bad_mul), Ty::Meta(_)));
+
+        // Identity cancellation (`s - c0 ~ s`, `m1 + c1 ~ m1`).
+        let skol = Ty::Skol(99, "s".into());
+        let c0 = tc.meta();
+        tc.unify_at(&sub(skol.clone(), c0.clone()), &skol).expect("s - c0 ~ s");
+        assert_eq!(tc.metas.zonk(&c0), nat(0));
+
+        let m1 = tc.meta();
+        let c1 = tc.meta();
+        tc.unify_at(&add(m1.clone(), c1.clone()), &m1).expect("m1 + c1 ~ m1");
+        assert_eq!(tc.metas.zonk(&c1), nat(0));
+
+        // Common-operand cancellation across `+`, `-`, and positive `*`.
+        let c2 = tc.meta();
+        tc.unify_at(&add(skol.clone(), c2.clone()), &add(skol.clone(), nat(3)))
+            .expect("s + c2 ~ s + 3");
+        assert_eq!(tc.metas.zonk(&c2), nat(3));
+
+        let c3 = tc.meta();
+        tc.unify_at(&add(c3.clone(), skol.clone()), &add(nat(9), skol.clone()))
+            .expect("c3 + s ~ 9 + s");
+        assert_eq!(tc.metas.zonk(&c3), nat(9));
+
+        let c4 = tc.meta();
+        tc.unify_at(&sub(skol.clone(), c4.clone()), &sub(skol.clone(), nat(5)))
+            .expect("s - c4 ~ s - 5");
+        assert_eq!(tc.metas.zonk(&c4), nat(5));
+
+        let c5 = tc.meta();
+        tc.unify_at(&mul(nat(3), c5.clone()), &mul(nat(3), nat(7)))
+            .expect("3 * c5 ~ 3 * 7");
+        assert_eq!(tc.metas.zonk(&c5), nat(7));
+    }
+
+    #[test]
+    fn vdq_in_data_and_standalone_kind_signatures() {
+        let body = r#"
+data Name = N1 | N2
+data BoolT = FalseT | TrueT
+data NatT = Z | S NatT
+data Proxy a = Proxy
+data EqT (a :: k) (b :: k) where
+  Refl :: EqT a a
+data AnyT
+data Exp (a :: *)
+
+type family Params (name :: Name) :: *
+type instance Params 'N1 = NatT
+type instance Params 'N2 = Name
+
+data ParamsProxy (name :: Name) (ks :: Params name) = ParamsProxy
+data Args (name :: Name) (ks :: Params name) = Args
+type family Res (name :: Name) (ks :: Params name) (x :: *) :: *
+type instance Res 'N1 ks x = BoolT
+
+data NDFamily_ :: forall (name :: Name) -> forall (ks :: Params name). ParamsProxy name ks -> EqT (Res name ks AnyT) r -> Args name ks -> Exp r
+
+type NDFamily :: forall (name :: Name) -> forall (ks :: Params name). ParamsProxy name ks -> Args name ks -> Exp (Res name ks AnyT)
+type NDFamily name proxy = NDFamily_ name proxy 'Refl
+
+type family Eval (e :: Exp a) :: a
+type instance Eval (NDFamily_ 'N1 p 'Refl a) = 'TrueT
+
+data DepBox :: forall (k :: *) -> k -> * where
+  MkDepBox :: Proxy a -> DepBox k a
+
+data MultiVis :: forall (a :: *) (b :: *) -> a -> b -> * where
+  MkMultiVis :: MultiVis a b x y
+
+data Interleaved :: * -> forall k -> forall (a :: k). Proxy a -> * where
+  MkInterleaved :: Interleaved t k p
+
+type VisAlias = NDFamily
+
+useEval :: Proxy (Eval (NDFamily 'N1 ('ParamsProxy :: ParamsProxy 'N1 'Z) ('Args :: Args 'N1 'Z))) -> Proxy 'TrueT
+useEval p = p
+
+useAlias :: Proxy (Eval (VisAlias 'N1 ('ParamsProxy :: ParamsProxy 'N1 'Z) ('Args :: Args 'N1 'Z))) -> Proxy 'TrueT
+useAlias p = p
+
+checkDepBox :: DepBox Name 'N1 -> Proxy 'N1
+checkDepBox (MkDepBox p) = p
+
+checkMultiVis :: MultiVis Name NatT 'N1 'Z -> MultiVis Name NatT 'N1 'Z
+checkMultiVis MkMultiVis = MkMultiVis
+
+checkInterleaved :: Interleaved Name Name ('Proxy :: Proxy 'N1) -> Interleaved Name Name ('Proxy :: Proxy 'N1)
+checkInterleaved MkInterleaved = MkInterleaved
+"#;
+        if let Err(errs) = check_source(
+            "DataKinds, EmptyDataDecls, ExplicitForAll, GADTs, KindSignatures, PolyKinds, RankNTypes, ScopedTypeVariables, StandaloneKindSignatures, StarIsType, TypeFamilies, TypeOperators",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected VDQ data/SAKS declarations to typecheck, got:\n{rendered}");
         }
     }
 }

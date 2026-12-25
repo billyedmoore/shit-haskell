@@ -2300,12 +2300,31 @@ impl Conv<'_> {
         };
         if let Some(kind) = &kind_sig {
             let mut rest = kind;
-            while let Type::Forall { body, .. } = rest {
-                rest = body;
-            }
-            while let Type::Fun(arg, result) | Type::MultFun(_, arg, result) = rest {
-                tyvars.push(TyVarBind { name: format!("k%{}", tyvars.len()), kind: Some((**arg).clone()), inferred: false });
-                rest = result;
+            loop {
+                match rest {
+                    Type::Forall { binders, body, visible: true, .. } => {
+                        for b in binders {
+                            tyvars.push(TyVarBind {
+                                name: format!("k%{}", tyvars.len()),
+                                kind: b.kind.clone(),
+                                inferred: false,
+                            });
+                        }
+                        rest = body;
+                    }
+                    Type::Forall { body, visible: false, .. } => {
+                        rest = body;
+                    }
+                    Type::Fun(arg, result) | Type::MultFun(_, arg, result) => {
+                        tyvars.push(TyVarBind {
+                            name: format!("k%{}", tyvars.len()),
+                            kind: Some((**arg).clone()),
+                            inferred: false,
+                        });
+                        rest = result;
+                    }
+                    _ => break,
+                }
             }
         }
         let rhs = vars.iter().fold(Type::Con(QName::unqual(name.clone()), loc), |acc, v| {

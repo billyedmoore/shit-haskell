@@ -830,14 +830,19 @@ fn strip_promoted_tick(full: &str) -> Option<String> {
 
 fn split_type_arrows(mut t: &Type) -> (Vec<&TyVarBind>, Vec<&Type>, &Type) {
     let mut binders = Vec::new();
-    while let Type::Forall { binders: bs, body, .. } = t {
-        binders.extend(bs.iter());
-        t = body;
-    }
     let mut args = Vec::new();
-    while let Type::Fun(a, b) | Type::MultFun(_, a, b) = t {
-        args.push(a.as_ref());
-        t = b;
+    loop {
+        match t {
+            Type::Forall { binders: bs, body, .. } => {
+                binders.extend(bs.iter());
+                t = body;
+            }
+            Type::Fun(a, b) | Type::MultFun(_, a, b) => {
+                args.push(a.as_ref());
+                t = b;
+            }
+            _ => break,
+        }
     }
     (binders, args, t)
 }
@@ -938,7 +943,12 @@ impl Checker {
                 let ka = self.kind_from_ty(a, gen_args);
                 kapp(kf, ka)
             }
-            Ty::Qual(_, body) | Ty::Forall(_, _, body) | Ty::ForallVis(_, body) => self.kind_from_ty(body, gen_args),
+            Ty::ForallVis(_, body) => {
+                let arg_k = self.kinds.fresh();
+                let body_k = self.kind_from_ty(body, gen_args);
+                arr(arg_k, body_k)
+            }
+            Ty::Qual(_, body) | Ty::Forall(_, _, body) => self.kind_from_ty(body, gen_args),
             Ty::Meta(_) | Ty::Skol(..) | Ty::Bound(_) => self.kinds.fresh(),
         }
     }
