@@ -593,6 +593,7 @@ impl Checker {
             Ty::Con(c) => self.env.families.contains_key(c) && !self.is_data_family(c),
             _ => false,
         });
+        let mut stuck_earlier: Vec<&FamEqn> = Vec::new();
         for eqn in info.equations.iter().filter(|e| !e.default).chain(info.equations.iter().filter(|e| e.default)) {
             if eqn.default && undecided {
                 return None;
@@ -659,6 +660,15 @@ impl Checker {
             }
             match result {
                 Match::Yes => {
+                    // GHC coincident overlap for closed type families: a stuck earlier equation
+                    // only blocks `eqn` if it is incompatible with `eqn` (their LHSs unify with an
+                    // MGU under which their RHSs differ). Compatible earlier equations (e.g.
+                    // `Concat '[] '[] = '[]` before `Concat '[] ys = ys`) never block `eqn`.
+                    if info.closed
+                        && !stuck_earlier.iter().all(|prev| fam_eqns_compatible(prev, eqn))
+                    {
+                        return None;
+                    }
                     if std::env::var_os("HSC_DEBUG_FAM").is_some() && sub.iter().any(|x| x.is_none()) {
                         eprintln!("family {name}: unbound pattern variable in {pats:?} for {args:?}");
                     }
@@ -667,9 +677,10 @@ impl Checker {
                     let extra: Vec<Ty> = args[pats.len()..].to_vec();
                     return Some(Ty::apps(body, extra));
                 }
-                // An equation that might still match blocks the later ones of a closed family; an
-                // open family's instances are compatible, so another that matches gives the answer.
-                Match::Stuck if info.closed => return None,
+                Match::Stuck if info.closed => {
+                    stuck_earlier.push(eqn);
+                    continue;
+                }
                 Match::Stuck => {
                     undecided = true;
                     continue;
@@ -2071,3 +2082,88 @@ fn ty_size(t: &Ty) -> usize {
         _ => 1,
     }
 }
+
+/// GHC coincident-overlap compatibility between two closed type family equations:
+/// returns `true` iff either their LHS patterns do not unify (genuinely apart) or
+/// their LHS patterns unify with an MGU `σ` under which `σ(a.rhs) == σ(b.rhs)`.
+fn fam_eqns_compatible(a: &FamEqn, b: &FamEqn) -> bool {
+    if a.args.len() != b.args.len() {
+        return false;
+    }
+    let shift = a.nvars;
+    let total = (a.nvars as usize).saturating_add(b.nvars as usize);
+    let mut subst: Vec<Option<Ty>> = vec![None; total];
+
+    fn shift_gen(t: &Ty, offset: u32) -> Ty {
+        match t.strip_kind_sig() {
+            Ty::Gen(i) => Ty::Gen(i + offset),
+            Ty::App(f, x) => Ty::app(shift_gen(f, offset), shift_gen(x, offset)),
+            other => other.clone(),
+        }
+    }
+
+    fn apply_sub(t: &Ty, subst: &[Option<Ty>]) -> Ty {
+        match t.strip_kind_sig() {
+            Ty::Gen(i) => match subst.get(*i as usize).and_then(|o| o.as_ref()) {
+                Some(bound) => apply_sub(bound, subst),
+                None => Ty::Gen(*i),
+            },
+            Ty::App(f, x) => Ty::app(apply_sub(f, subst), apply_sub(x, subst)),
+            other => other.clone(),
+        }
+    }
+
+    fn occurs(var: u32, t: &Ty, subst: &[Option<Ty>]) -> bool {
+        match t.strip_kind_sig() {
+            Ty::Gen(i) if *i == var => true,
+            Ty::Gen(i) => subst.get(*i as usize).and_then(|o| o.as_ref()).is_some_and(|b| occurs(var, b, subst)),
+            Ty::App(f, x) => occurs(var, f, subst) || occurs(var, x, subst),
+            _ => false,
+        }
+    }
+
+    /// Returns `Some(true)` if unified, `Some(false)` if genuinely apart (clash/occurs),
+    /// `None` if an unsupported/complex node prevented a sound decision.
+    fn unify_pat(x: &Ty, y: &Ty, subst: &mut [Option<Ty>]) -> Option<bool> {
+        let x = apply_sub(x, subst);
+        let y = apply_sub(y, subst);
+        if eq_ignoring_kind_sigs(&x, &y) {
+            return Some(true);
+        }
+        match (&x, &y) {
+            (Ty::Gen(i), t) | (t, Ty::Gen(i)) => {
+                if occurs(*i, t, subst) {
+                    return Some(false);
+                }
+                let idx = *i as usize;
+                if idx >= subst.len() {
+                    return None;
+                }
+                subst[idx] = Some(t.clone());
+                Some(true)
+            }
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => {
+                if !unify_pat(f1, f2, subst)? {
+                    return Some(false);
+                }
+                unify_pat(a1, a2, subst)
+            }
+            (Ty::Con(c1), Ty::Con(c2)) => Some(c1 == c2),
+            (Ty::Con(_), Ty::App(..)) | (Ty::App(..), Ty::Con(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    for (pa, pb) in a.args.iter().zip(&b.args) {
+        let pb_shifted = shift_gen(pb, shift);
+        match unify_pat(pa, &pb_shifted, &mut subst) {
+            Some(true) => {}
+            Some(false) => return true, // genuinely apart -> compatible
+            None => return false,       // conservative fallback
+        }
+    }
+    let rhs_a = apply_sub(&a.rhs, &subst);
+    let rhs_b = apply_sub(&shift_gen(&b.rhs, shift), &subst);
+    eq_ignoring_kind_sigs(&rhs_a, &rhs_b)
+}
+
