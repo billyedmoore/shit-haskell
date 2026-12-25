@@ -3007,6 +3007,166 @@ lazyNonLeakingRefl ~Refl = Zero
     }
 }
 
+#[cfg(test)]
+mod tc_regression_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn check_source(pragmas: &str, body: &str) -> Result<Vec<TopBind>, Vec<TcError>> {
+        let full = format!("{{-# LANGUAGE NoImplicitPrelude, {pragmas} #-}}\nmodule Test where\n{body}\n");
+        let (parsed, exts) = crate::syntax::parse_module_source(&full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
+        tc.mono_local_binds = exts.is_on("MonoLocalBinds");
+        tc.check_module(&renamed).map_err(|es| es.0)
+    }
+
+    #[test]
+    fn pinch_core_gadt_pat_sig_and_temp_skol_error_no_panic() {
+        let body = r#"
+data Bool = False | True
+data Maybe a = Nothing | Just a
+data Either a b = Left a | Right b
+data ReflEq a b where
+  Refl :: ReflEq a a
+
+data TBool
+data TInt
+data TType a where
+  TBool :: TType TBool
+  TInt :: TType TInt
+
+class IsTType a where
+  ttype :: TType a
+
+instance IsTType TBool where ttype = TBool
+instance IsTType TInt where ttype = TInt
+
+ttypeEqT :: forall a b. (IsTType a, IsTType b) => Maybe (ReflEq a b)
+ttypeEqT = go (ttype :: TType a) (ttype :: TType b)
+  where
+    go :: TType x -> TType y -> Maybe (ReflEq x y)
+    go TBool TBool = Just Refl
+    go TInt TInt = Just Refl
+    go _ _ = Nothing
+
+data Value a where
+  VBool :: Bool -> Value TBool
+  VInt :: TInt -> Value TInt
+
+class Eq a where
+  eq :: a -> a -> Bool
+
+instance Eq (Value a) where
+  eq (VBool _) (VBool _) = True
+  eq (VInt _) (VInt _) = True
+
+areEqual1 :: forall a b f. (IsTType a, IsTType b, Eq (f (Value a))) => f (Value a) -> f (Value b) -> Bool
+areEqual1 l r = case ttypeEqT of
+  Just (Refl :: ReflEq a b) -> eq l r
+  Nothing -> False
+
+class IsTType (Tag a) => Pinchable a where
+  type Tag a
+  unpinch :: Value (Tag a) -> Either Bool a
+
+checkedUnpinch :: forall a b. (Pinchable a, IsTType b) => Value b -> Either Bool a
+checkedUnpinch = case ttypeEqT of
+  Nothing -> \_ -> Left False
+  Just (Refl :: ReflEq (Tag a) b) -> unpinch
+"#;
+        if let Err(errs) = check_source(
+            "GADTs, RankNTypes, ScopedTypeVariables, TypeFamilies, TypeOperators, FlexibleContexts",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected pinch-core GADT pattern signature cases to typecheck, got:\n{rendered}");
+        }
+
+        // Also ensure that an actual type error inside a GADT-refining alt with temp_skols and
+        // pending outer wanteds returns Err cleanly instead of panicking on self.wanted[wanted_before..].
+        let bad_body = r#"
+data Bool = False | True
+data Maybe a = Nothing | Just a
+data ReflEq a b where
+  Refl :: ReflEq a a
+class C a where
+  mk :: Maybe (ReflEq a a)
+bad :: Bool
+bad = case mk of
+  Just Refl -> Nothing
+  Nothing -> False
+"#;
+        assert!(
+            check_source("GADTs, ScopedTypeVariables", bad_body).is_err(),
+            "expected ill-typed GADT alt to return Err without panicking"
+        );
+    }
+
+    #[test]
+    fn darcs_matchfun_where_binding_quantifies_deferred_family_eq() {
+        let body = r#"
+data Bool = False | True
+data Maybe a = Nothing | Just a
+data Str = Str
+data PatchInfo = PatchInfo Str (Maybe Str)
+
+data Sealed2 a where
+  Sealed2 :: a wX wY -> Sealed2 a
+
+type family PatchId p
+
+class Ident p where
+  ident :: p wX wY -> PatchId p
+
+class Apply p where
+  applyTag :: p wX wY -> Str
+
+class PatchInspect p where
+  inspectTag :: p wX wY -> Str
+
+type Matchable p = (Apply p, PatchInspect p, Ident p, PatchId p ~ PatchInfo)
+
+data MatchFun = MatchFun (forall p. Matchable p => Sealed2 p -> Bool)
+data Matcher = MATCH Str MatchFun
+
+makeMatcher :: Str -> MatchFun -> Matcher
+makeMatcher = MATCH
+
+piTag :: PatchInfo -> Maybe Str
+piTag (PatchInfo _ t) = t
+
+matchStr :: Str -> Str -> Bool
+matchStr _ _ = True
+
+tagmatch :: Str -> Matcher
+tagmatch r = makeMatcher r (MatchFun tm)
+  where
+    tm (Sealed2 p) =
+      case piTag (ident p) of
+        Just t -> matchStr r t
+        Nothing -> False
+"#;
+        if let Err(errs) = check_source(
+            "ConstraintKinds, FlexibleContexts, GADTs, RankNTypes, ScopedTypeVariables, TypeFamilies, TypeOperators, NoMonoLocalBinds",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected darcs MatchFun where-binding to typecheck, got:\n{rendered}");
+        }
+    }
+}
+
 /// GHC.Prim's boxed unlifted types and their arities: each has kind `.. -> UnliftedType`.
 pub(super) const UNLIFTED_PRIM_TYCONS: &[(&str, u32)] = &[
     ("Array#", 1),

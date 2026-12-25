@@ -1205,7 +1205,7 @@ impl Checker {
                 let hint_sites: Vec<(String, &Type)> = scheme
                     .preds
                     .iter()
-                    .zip(self.wanted[mark..].iter())
+                    .zip(self.wanted[mark.min(self.wanted.len())..].iter())
                     .filter_map(|(pred_template, w)| {
                         if pred_template.class == super::solve::TYPEABLE_CLASS && pred_template.args.len() == 1 {
                             if let Ty::Gen(v) = pred_template.args[0] {
@@ -1640,7 +1640,7 @@ impl Checker {
                     if let Type::Con(q, _) = head.as_ref() {
                         if matches!(q.name.as_str(), "TypeRep" | "Proxy") {
                             if let Some(k) = self.ast_type_kind_hint(inner) {
-                                let evs: Vec<String> = self.wanted[mark..]
+                                let evs: Vec<String> = self.wanted[mark.min(self.wanted.len())..]
                                     .iter()
                                     .filter(|w| w.pred.class == super::solve::TYPEABLE_CLASS)
                                     .map(|w| w.ev.clone())
@@ -2718,7 +2718,7 @@ impl Checker {
         let mut scrut_metas = Vec::new();
         self.metas.free_metas(&ty_n, &mut scrut_metas);
         self.metas.free_metas(ty, &mut scrut_metas);
-        for eq in self.deferred_eqs[deferred_from..].to_vec() {
+        for eq in self.deferred_eqs[deferred_from.min(self.deferred_eqs.len())..].to_vec() {
             self.metas.free_metas(&self.metas.zonk(&eq.lhs), &mut scrut_metas);
             self.metas.free_metas(&self.metas.zonk(&eq.rhs), &mut scrut_metas);
         }
@@ -3055,9 +3055,13 @@ impl Checker {
         let zscrut = self.metas.zonk(scrut_ty);
         let zscrut_stripped = zscrut.strip_kind_sig();
         match pat {
-            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) => {
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) => {
                 self.collect_gadt_refined_metas(s, &zscrut, out);
             }
+            // Do not pre-skolemize metas beneath an explicit pattern type signature
+            // (e.g. `case ttypeEqT of Just (Refl :: a :~: b) -> ...`): the signature itself
+            // determines the scrutinee's type parameters before GADT matching refines them.
+            Pat::Sig(..) => {}
             Pat::Tuple(ps, _) => {
                 let (head, s_args) = zscrut_stripped.split_apps();
                 if matches!(head, Ty::Con(c) if c == &Ty::tuple_con(ps.len())) && s_args.len() == ps.len() {
@@ -3216,6 +3220,9 @@ impl Checker {
             let mut temp_skols: Vec<(u32, u32)> = Vec::new();
             let subst_before = self.metas.subst.len();
             let wanted_before = self.wanted.len();
+            let deferred_before = self.deferred_eqs.len();
+            let coercions_before = self.coercions.len();
+            let mut subst_log_before = 0usize;
             if is_refined[idx] {
                 let mut metas = Vec::new();
                 self.collect_gadt_refined_metas(&a.pat, scrut_ty, &mut metas);
@@ -3228,33 +3235,47 @@ impl Checker {
                         }
                     }
                 }
+                if !temp_skols.is_empty() {
+                    subst_log_before = self.metas.subst_log.len();
+                    self.metas.subst_log_depth += 1;
+                }
             }
             let row_res = if track {
                 self.with_usage_scope(|tc| {
                     let mark = tc.alt_begin();
-                    let (mut pat, pat_tree) = tc.check_pat_usage(&a.pat, scrut_ty, true)?;
-                    if let Some(sv) = scrut_var {
-                        if let Some(con_key) = super::patcheck::pat_head_con(tc, &a.pat) {
-                            tc.known_cons.push((sv.to_string(), con_key));
-                        }
-                    }
-                    let body = tc.rhs_body(&a.rhs, res)?;
-                    let su = if let Some(pt) = pat_tree {
-                        if let Some(m) = lam_mult {
-                            if !tc.is_mult_many_pruned(m) {
-                                let actual = pt.consume(&mut tc.cur_usage, &tc.metas);
-                                tc.check_sub_usage(actual, m, pt.loc(), pt.binder_name())?;
-                            } else {
-                                let mut bound = Vec::new();
-                                pt.collect_bound(&mut bound);
-                                tc.cur_usage.remove_vars(&bound);
+                    let body_res = (|| -> TR<(CPat, CBody, Usage)> {
+                        let (pat, pat_tree) = tc.check_pat_usage(&a.pat, scrut_ty, true)?;
+                        if let Some(sv) = scrut_var {
+                            if let Some(con_key) = super::patcheck::pat_head_con(tc, &a.pat) {
+                                tc.known_cons.push((sv.to_string(), con_key));
                             }
-                            Usage::one()
-                        } else {
-                            pt.consume_case_scrut(&mut tc.cur_usage, &tc.metas)
                         }
-                    } else {
-                        Usage::one()
+                        let body = tc.rhs_body(&a.rhs, res)?;
+                        let su = if let Some(pt) = pat_tree {
+                            if let Some(m) = lam_mult {
+                                if !tc.is_mult_many_pruned(m) {
+                                    let actual = pt.consume(&mut tc.cur_usage, &tc.metas);
+                                    tc.check_sub_usage(actual, m, pt.loc(), pt.binder_name())?;
+                                } else {
+                                    let mut bound = Vec::new();
+                                    pt.collect_bound(&mut bound);
+                                    tc.cur_usage.remove_vars(&bound);
+                                }
+                                Usage::one()
+                            } else {
+                                pt.consume_case_scrut(&mut tc.cur_usage, &tc.metas)
+                            }
+                        } else {
+                            Usage::one()
+                        };
+                        Ok((pat, body, su))
+                    })();
+                    let (mut pat, body, su) = match body_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tc.alt_abort(mark);
+                            return Err(e);
+                        }
                     };
                     let body = tc.alt_end_pats(mark, std::slice::from_mut(&mut pat), body)?;
                     Ok((Row { pats: vec![pat], body }, su))
@@ -3262,31 +3283,80 @@ impl Checker {
             } else {
                 (|| -> TR<((Row, Usage), UsageEnv)> {
                     let mark = self.alt_begin();
-                    let mut pat = self.check_pat(&a.pat, scrut_ty)?;
-                    if let Some(sv) = scrut_var {
-                        if let Some(con_key) = super::patcheck::pat_head_con(self, &a.pat) {
-                            self.known_cons.push((sv.to_string(), con_key));
+                    let body_res = (|| -> TR<(CPat, CBody)> {
+                        let pat = self.check_pat(&a.pat, scrut_ty)?;
+                        if let Some(sv) = scrut_var {
+                            if let Some(con_key) = super::patcheck::pat_head_con(self, &a.pat) {
+                                self.known_cons.push((sv.to_string(), con_key));
+                            }
                         }
-                    }
-                    let body = self.rhs_body(&a.rhs, res)?;
+                        let body = self.rhs_body(&a.rhs, res)?;
+                        Ok((pat, body))
+                    })();
+                    let (mut pat, body) = match body_res {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.alt_abort(mark);
+                            return Err(e);
+                        }
+                    };
                     let body = self.alt_end_pats(mark, std::slice::from_mut(&mut pat), body)?;
                     Ok(((Row { pats: vec![pat], body }, Usage::one()), UsageEnv::empty()))
                 })()
             };
             if !temp_skols.is_empty() {
+                let log_start = subst_log_before.min(self.metas.subst_log.len());
+                let mut written_outer: Vec<u32> = self.metas.subst_log[log_start..]
+                    .iter()
+                    .copied()
+                    .filter(|&m| (m as usize) < subst_before)
+                    .collect();
+                written_outer.sort_unstable();
+                written_outer.dedup();
+                self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+                if self.metas.subst_log_depth == 0 {
+                    self.metas.subst_log.clear();
+                }
                 for &(m, _) in &temp_skols {
                     self.metas.set_subst(m, None);
                 }
-                for idx in subst_before..self.metas.subst.len() {
-                    if let Some(t) = self.metas.subst[idx].clone() {
+                for m in written_outer {
+                    if let Some(t) = self.metas.subst.get(m as usize).and_then(|s| s.as_ref()).cloned() {
                         let unsk = unskolemize_ty(&t, &temp_skols);
-                        self.metas.set_subst(idx as u32, Some(unsk));
+                        if unsk != t {
+                            self.metas.set_subst(m, Some(unsk));
+                        }
                     }
                 }
-                for w in &mut self.wanted[wanted_before..] {
+                let subst_start = subst_before.min(self.metas.subst.len());
+                for idx in subst_start..self.metas.subst.len() {
+                    if let Some(t) = self.metas.subst[idx].clone() {
+                        let unsk = unskolemize_ty(&t, &temp_skols);
+                        if unsk != t {
+                            self.metas.set_subst(idx as u32, Some(unsk));
+                        }
+                    }
+                }
+                let wanted_start = wanted_before.min(self.wanted.len());
+                for w in &mut self.wanted[wanted_start..] {
                     for arg in &mut w.pred.args {
                         *arg = unskolemize_ty(arg, &temp_skols);
                     }
+                }
+                let deferred_start = deferred_before.min(self.deferred_eqs.len());
+                for eq in &mut self.deferred_eqs[deferred_start..] {
+                    eq.lhs = unskolemize_ty(&eq.lhs, &temp_skols);
+                    eq.rhs = unskolemize_ty(&eq.rhs, &temp_skols);
+                    for g in &mut eq.givens {
+                        for arg in &mut g.args {
+                            *arg = unskolemize_ty(arg, &temp_skols);
+                        }
+                    }
+                }
+                let coercions_start = coercions_before.min(self.coercions.len());
+                for (a, b) in &mut self.coercions[coercions_start..] {
+                    *a = unskolemize_ty(a, &temp_skols);
+                    *b = unskolemize_ty(b, &temp_skols);
                 }
             }
             let ((row, su), alt_u) = row_res?;
@@ -3323,22 +3393,32 @@ impl Checker {
         // ImplicitParams: `where ?x = e` gives the right-hand side a binding for `?x`.
         if rhs.wheres.iter().any(|d| matches!(d, Decl::IPBind { .. })) {
             let mark = self.alt_begin();
-            let mut binds: Vec<(String, Core)> = Vec::new();
-            for d in &rhs.wheres {
-                if let Decl::IPBind { name, expr, loc } = d {
-                    self.loc = *loc;
-                    let (ce, te) = self.infer(expr)?;
-                    let ev = self.fresh_name("ip");
-                    binds.push((ev.clone(), ce));
-                    self.add_given(super::Given {
-                        pred: super::types::Pred { class: format!("?{name}"), args: vec![te] },
-                        ev: Core::Var(ev),
-                    });
+            let ip_res = (|| -> TR<(Vec<(String, Core)>, CBody)> {
+                let mut binds: Vec<(String, Core)> = Vec::new();
+                for d in &rhs.wheres {
+                    if let Decl::IPBind { name, expr, loc } = d {
+                        self.loc = *loc;
+                        let (ce, te) = self.infer(expr)?;
+                        let ev = self.fresh_name("ip");
+                        binds.push((ev.clone(), ce));
+                        self.add_given(super::Given {
+                            pred: super::types::Pred { class: format!("?{name}"), args: vec![te] },
+                            ev: Core::Var(ev),
+                        });
+                    }
                 }
-            }
-            let others: Vec<Decl> = rhs.wheres.iter().filter(|d| !matches!(d, Decl::IPBind { .. })).cloned().collect();
-            let inner =
-                self.rhs_body_with_ty_binders(&Rhs { body: rhs.body.clone(), wheres: others }, ty, outer_ty_skols)?;
+                let others: Vec<Decl> = rhs.wheres.iter().filter(|d| !matches!(d, Decl::IPBind { .. })).cloned().collect();
+                let inner =
+                    self.rhs_body_with_ty_binders(&Rhs { body: rhs.body.clone(), wheres: others }, ty, outer_ty_skols)?;
+                Ok((binds, inner))
+            })();
+            let (binds, inner) = match ip_res {
+                Ok(v) => v,
+                Err(e) => {
+                    self.alt_abort(mark);
+                    return Err(e);
+                }
+            };
             let body = self.alt_end(mark, inner)?;
             return Ok(CBody::Where(binds, Box::new(body)));
         }
@@ -3394,25 +3474,50 @@ impl Checker {
                 // A pattern guard whose pattern gives constraints (`| Dict <- d`) scopes them over
                 // the guards after it and the body: their evidence is bound right after it.
                 let mut scopes: Vec<(super::AltMark, usize)> = Vec::new();
-                for s in conds {
-                    if let Stmt::Bind { pat, expr, loc } = s {
-                        self.loc = *loc;
-                        let (ce, te) = self.infer(expr)?;
-                        let mark = self.alt_begin();
-                        let cp = self.check_pat(pat, &te)?;
-                        gs.push(CGuard::Pat(cp, ce));
-                        if self.alt_introduced(&mark) {
-                            scopes.push((mark, gs.len()));
-                        } else {
-                            self.alt_merge(mark);
+                let alt_res = (|| -> TR<Core> {
+                    for s in conds {
+                        if let Stmt::Bind { pat, expr, loc } = s {
+                            self.loc = *loc;
+                            let (ce, te) = self.infer(expr)?;
+                            let mark = self.alt_begin();
+                            let cp = match self.check_pat(pat, &te) {
+                                Ok(cp) => cp,
+                                Err(err) => {
+                                    self.alt_abort(mark);
+                                    return Err(err);
+                                }
+                            };
+                            gs.push(CGuard::Pat(cp, ce));
+                            if self.alt_introduced(&mark) {
+                                scopes.push((mark, gs.len()));
+                            } else {
+                                self.alt_merge(mark);
+                            }
+                            continue;
                         }
-                        continue;
+                        gs.push(self.guard(s)?);
                     }
-                    gs.push(self.guard(s)?);
-                }
-                let c = self.check(e, ty)?;
+                    self.check(e, ty)
+                })();
+                let c = match alt_res {
+                    Ok(c) => c,
+                    Err(err) => {
+                        while let Some((mark, _)) = scopes.pop() {
+                            self.alt_abort(mark);
+                        }
+                        return Err(err);
+                    }
+                };
                 while let Some((mark, pos)) = scopes.pop() {
-                    let binds = self.alt_end_binds(mark)?;
+                    let binds = match self.alt_end_binds(mark) {
+                        Ok(binds) => binds,
+                        Err(err) => {
+                            while let Some((m, _)) = scopes.pop() {
+                                self.alt_abort(m);
+                            }
+                            return Err(err);
+                        }
+                    };
                     if !binds.is_empty() {
                         if let CGuard::Pat(cp, _) = &mut gs[pos - 1] {
                             wrap_cpat_needed_binds(cp, &binds);
@@ -3438,56 +3543,82 @@ impl Checker {
                 let mut gs = Vec::with_capacity(conds.len());
                 let mut scopes: Vec<(super::AltMark, usize)> = Vec::new();
                 let mut g_usages: Vec<GuardUsage> = Vec::with_capacity(conds.len());
-                for s in conds {
-                    match s {
-                        Stmt::Bind { pat, expr, loc } => {
-                            tc.loc = *loc;
-                            let ((ce, te), mut u_e) = tc.with_usage_scope(|tc| tc.infer(expr))?;
-                            // Pattern guards always scale their scrutinee by `Many` in GHC 9.12.2.
-                            u_e.scale_by(&Usage::Many);
-                            let mark = tc.alt_begin();
-                            let cp = tc.check_pat(pat, &te)?;
-                            gs.push(CGuard::Pat(cp, ce));
-                            if tc.alt_introduced(&mark) {
-                                scopes.push((mark, gs.len()));
-                            } else {
-                                tc.alt_merge(mark);
+                let alt_res = (|| -> TR<(Core, UsageEnv)> {
+                    for s in conds {
+                        match s {
+                            Stmt::Bind { pat, expr, loc } => {
+                                tc.loc = *loc;
+                                let ((ce, te), mut u_e) = tc.with_usage_scope(|tc| tc.infer(expr))?;
+                                // Pattern guards always scale their scrutinee by `Many` in GHC 9.12.2.
+                                u_e.scale_by(&Usage::Many);
+                                let mark = tc.alt_begin();
+                                let cp = match tc.check_pat(pat, &te) {
+                                    Ok(cp) => cp,
+                                    Err(err) => {
+                                        tc.alt_abort(mark);
+                                        return Err(err);
+                                    }
+                                };
+                                gs.push(CGuard::Pat(cp, ce));
+                                if tc.alt_introduced(&mark) {
+                                    scopes.push((mark, gs.len()));
+                                } else {
+                                    tc.alt_merge(mark);
+                                }
+                                let bound = crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v).collect();
+                                g_usages.push(GuardUsage::Bind { bound, expr_u: u_e });
                             }
-                            let bound = crate::rename::pat_vars(pat).into_iter().map(|(v, _)| v).collect();
-                            g_usages.push(GuardUsage::Bind { bound, expr_u: u_e });
-                        }
-                        Stmt::Expr { expr, loc } => {
-                            tc.loc = *loc;
-                            let b = tc.bool_ty();
-                            let (cb, mut u_b) = tc.with_usage_scope(|tc| tc.check(expr, &b))?;
-                            // Boolean guards always scale their condition by `Many` in GHC 9.12.2.
-                            u_b.scale_by(&Usage::Many);
-                            gs.push(CGuard::Bool(cb));
-                            g_usages.push(GuardUsage::Bool(u_b));
-                        }
-                        Stmt::Let { decls, loc } => {
-                            tc.loc = *loc;
-                            let (binds, local_usages) = tc.with_pat_bind_scope(|tc| tc.infer_binds_usage(decls, false))?;
-                            gs.push(CGuard::Let(binds));
-                            g_usages.push(GuardUsage::Let(local_usages));
+                            Stmt::Expr { expr, loc } => {
+                                tc.loc = *loc;
+                                let b = tc.bool_ty();
+                                let (cb, mut u_b) = tc.with_usage_scope(|tc| tc.check(expr, &b))?;
+                                // Boolean guards always scale their condition by `Many` in GHC 9.12.2.
+                                u_b.scale_by(&Usage::Many);
+                                gs.push(CGuard::Bool(cb));
+                                g_usages.push(GuardUsage::Bool(u_b));
+                            }
+                            Stmt::Let { decls, loc } => {
+                                tc.loc = *loc;
+                                let (binds, local_usages) = tc.with_pat_bind_scope(|tc| tc.infer_binds_usage(decls, false))?;
+                                gs.push(CGuard::Let(binds));
+                                g_usages.push(GuardUsage::Let(local_usages));
+                            }
                         }
                     }
-                }
-                let (c, mut body_u) = tc.with_usage_scope(|tc| tc.check(e, ty))?;
-                for gu in g_usages.into_iter().rev() {
-                    match gu {
-                        GuardUsage::Bool(u) => body_u.add_assign(u),
-                        GuardUsage::Bind { bound, expr_u } => {
-                            body_u.remove_vars(&bound);
-                            body_u.add_assign(expr_u);
-                        }
-                        GuardUsage::Let(local_usages) => {
-                            tc.resolve_local_usages(local_usages, &mut body_u)?;
+                    let (c, mut body_u) = tc.with_usage_scope(|tc| tc.check(e, ty))?;
+                    for gu in g_usages.into_iter().rev() {
+                        match gu {
+                            GuardUsage::Bool(u) => body_u.add_assign(u),
+                            GuardUsage::Bind { bound, expr_u } => {
+                                body_u.remove_vars(&bound);
+                                body_u.add_assign(expr_u);
+                            }
+                            GuardUsage::Let(local_usages) => {
+                                tc.resolve_local_usages(local_usages, &mut body_u)?;
+                            }
                         }
                     }
-                }
+                    Ok((c, body_u))
+                })();
+                let (c, body_u) = match alt_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        while let Some((mark, _)) = scopes.pop() {
+                            tc.alt_abort(mark);
+                        }
+                        return Err(err);
+                    }
+                };
                 while let Some((mark, pos)) = scopes.pop() {
-                    let binds = tc.alt_end_binds(mark)?;
+                    let binds = match tc.alt_end_binds(mark) {
+                        Ok(binds) => binds,
+                        Err(err) => {
+                            while let Some((m, _)) = scopes.pop() {
+                                tc.alt_abort(m);
+                            }
+                            return Err(err);
+                        }
+                    };
                     if !binds.is_empty() {
                         if let CGuard::Pat(cp, _) = &mut gs[pos - 1] {
                             wrap_cpat_needed_binds(cp, &binds);
