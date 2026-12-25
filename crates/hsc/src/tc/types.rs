@@ -361,6 +361,10 @@ pub struct Metas {
     /// Stack of `subst.len()` marks for active recovery scopes; only mutations to metas
     /// below the innermost mark need undo records because newer metas are truncated on rollback.
     trail_marks: Vec<usize>,
+    /// Metas assigned via `set_subst` while one or more alternative scopes are open.
+    pub(super) subst_log: Vec<u32>,
+    /// Nesting depth of active alternative scopes recording writes in `subst_log`.
+    pub(super) subst_log_depth: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -527,6 +531,89 @@ impl Metas {
                 self.free_metas(b, out);
             }
             _ => {}
+        }
+    }
+
+    /// Zonks solved metas and refines ONLY rigid variables listed in `local_skols` through
+    /// `skol_binds`, leaving outer rigid variables intact.
+    pub fn zonk_local_skols(&self, t: &Ty, local_skols: &[u32]) -> Ty {
+        self.zonk_local_skols_depth(t, local_skols, 0)
+    }
+
+    fn zonk_local_skols_depth(&self, t: &Ty, local_skols: &[u32], depth: u32) -> Ty {
+        if depth > 64 {
+            return t.clone();
+        }
+        match t {
+            Ty::Meta(i) => match &self.subst[*i as usize] {
+                Some(s) => self.zonk_local_skols_depth(s, local_skols, depth + 1),
+                None => t.clone(),
+            },
+            Ty::Skol(id, _) if local_skols.contains(id) => match self.skol_binds.get(id) {
+                Some(s) => self.zonk_local_skols_depth(s, local_skols, depth + 1),
+                None => t.clone(),
+            },
+            Ty::App(f, a) => {
+                let f2 = self.zonk_local_skols_depth(f, local_skols, depth);
+                let a2 = self.zonk_local_skols_depth(a, local_skols, depth);
+                if matches!(&f2, Ty::Con(c) if c == FUN) && a2.is_mult_many() {
+                    Ty::con(ARROW)
+                } else {
+                    Ty::app(f2, a2)
+                }
+            }
+            Ty::Qual(ps, b) => Ty::Qual(
+                ps.iter()
+                    .map(|p| Pred {
+                        class: p.class.clone(),
+                        args: p.args.iter().map(|a| self.zonk_local_skols_depth(a, local_skols, depth)).collect(),
+                    })
+                    .collect(),
+                Rc::new(self.zonk_local_skols_depth(b, local_skols, depth)),
+            ),
+            Ty::Forall(ids, ps, b) => Ty::Forall(
+                ids.clone(),
+                ps.iter()
+                    .map(|p| Pred {
+                        class: p.class.clone(),
+                        args: p.args.iter().map(|a| self.zonk_local_skols_depth(a, local_skols, depth)).collect(),
+                    })
+                    .collect(),
+                Rc::new(self.zonk_local_skols_depth(b, local_skols, depth)),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    /// Returns the first skolem id in `skols` occurring syntactically in `t` (without following
+    /// `subst` or `skol_binds`).
+    pub fn find_skol_in_raw(t: &Ty, skols: &[u32]) -> Option<u32> {
+        match t {
+            Ty::Skol(id, _) if skols.contains(id) => Some(*id),
+            Ty::App(f, a) => Self::find_skol_in_raw(f, skols).or_else(|| Self::find_skol_in_raw(a, skols)),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => ps
+                .iter()
+                .flat_map(|p| &p.args)
+                .find_map(|a| Self::find_skol_in_raw(a, skols))
+                .or_else(|| Self::find_skol_in_raw(b, skols)),
+            _ => None,
+        }
+    }
+
+    /// Returns the first skolem id in `skols` occurring in `t` following only meta substitutions
+    /// (`subst`), without following `skol_binds`.
+    pub fn find_skol_in_metas_only(&self, t: &Ty, skols: &[u32]) -> Option<u32> {
+        match self.prune_metas(t) {
+            Ty::Skol(id, _) if skols.contains(&id) => Some(id),
+            Ty::App(f, a) => self
+                .find_skol_in_metas_only(&f, skols)
+                .or_else(|| self.find_skol_in_metas_only(&a, skols)),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => ps
+                .iter()
+                .flat_map(|p| &p.args)
+                .find_map(|a| self.find_skol_in_metas_only(a, skols))
+                .or_else(|| self.find_skol_in_metas_only(&b, skols)),
+            _ => None,
         }
     }
 
@@ -725,7 +812,11 @@ impl Metas {
     }
 
     pub fn set_subst(&mut self, i: u32, val: Option<Ty>) {
+        let has_val = val.is_some();
         let prev = std::mem::replace(&mut self.subst[i as usize], val);
+        if self.subst_log_depth > 0 && has_val {
+            self.subst_log.push(i);
+        }
         if let Some(&limit) = self.trail_marks.last() {
             if (i as usize) < limit {
                 self.trail.push(MetaUndo::Subst(i, prev));

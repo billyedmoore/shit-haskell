@@ -231,10 +231,18 @@ impl Checker {
         Ok(rows)
     }
 
+    fn with_pat_bind_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> TR<T>) -> TR<T> {
+        let prev = self.in_pat_bind;
+        self.in_pat_bind = true;
+        let res = f(self);
+        self.in_pat_bind = prev;
+        res
+    }
+
     fn check_let(&mut self, decls: &[Decl], body: &Expr, ty: &Ty) -> TR<Core> {
         let has_mult = decls.iter().any(|d| matches!(d, Decl::MultBind { .. }));
         if self.usage_depth > 0 || has_mult {
-            let (binds, local_usages) = self.infer_binds_usage(decls, false)?;
+            let (binds, local_usages) = self.with_pat_bind_scope(|tc| tc.infer_binds_usage(decls, false))?;
             let track_mult = local_usages.iter().any(|g| {
                 g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m))
                     || g.binder_mults.iter().any(|(_, m, _)| !self.is_mult_many_pruned(m))
@@ -255,7 +263,7 @@ impl Checker {
     fn infer_let(&mut self, decls: &[Decl], body: &Expr) -> TR<(Core, Ty)> {
         let has_mult = decls.iter().any(|d| matches!(d, Decl::MultBind { .. }));
         if self.usage_depth > 0 || has_mult {
-            let (binds, local_usages) = self.infer_binds_usage(decls, false)?;
+            let (binds, local_usages) = self.with_pat_bind_scope(|tc| tc.infer_binds_usage(decls, false))?;
             let track_mult = local_usages.iter().any(|g| {
                 g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m))
                     || g.binder_mults.iter().any(|(_, m, _)| !self.is_mult_many_pruned(m))
@@ -551,7 +559,6 @@ impl Checker {
         recorded_skols: &mut Vec<u32>,
     ) -> TR<(Core, Ty)> {
         self.loc = loc;
-        let mark = self.alt_begin();
         let mut arg_tys: Vec<Ty> = Vec::with_capacity(pats.len());
         let mut arg_mults: Vec<Ty> = Vec::with_capacity(pats.len());
         let mut rest: Option<Ty> = expected.cloned();
@@ -611,6 +618,7 @@ impl Checker {
                 rest = Some(t);
             }
         }
+        let mark = self.alt_begin();
         let track_args = arg_mults.iter().any(|m| !self.is_mult_many_pruned(m));
         let ((mut cpats, pat_trees, cbody, tbody), mut body_usage) =
             self.with_tracking_usage(track_args, |tc| {
@@ -1976,8 +1984,71 @@ impl Checker {
         Ok(self.check_pat_usage(p, ty, false)?.0)
     }
 
+    /// Checks a top-level / `let` / `where` pattern binding in its own isolated alternative scope.
+    /// Existential rigid variables and local GADT equalities/givens introduced by the pattern
+    /// cannot escape into the variables bound by the pattern or into enclosing meta-variables.
+    fn check_pat_bind_root(&mut self, p: &Pat, ty: &Ty, track: bool) -> TR<(CPat, Option<PatUsageTree>)> {
+        let mark = self.alt_begin();
+        let res = self.check_pat_usage(p, ty, track);
+        let (mut cpat, tree) = match res {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.alt_abort(mark);
+                return Err(e);
+            }
+        };
+        if self.existential_skols.len() > mark.existentials {
+            let local_skols = self.existential_skols[mark.existentials..].to_vec();
+            let local_ids: Vec<u32> = local_skols.iter().map(|(id, _, _)| *id).collect();
+            for (v, vloc) in crate::rename::pat_vars(p) {
+                if let Some(scheme) = self.vars.get(&v).cloned() {
+                    let mut z = self.metas.zonk_local_skols(&scheme.ty, &local_ids);
+                    if super::types::Metas::find_skol_in_raw(&z, &local_ids).is_some() && self.mentions_family(&z) {
+                        let z_norm = self.normalize(&z);
+                        if super::types::Metas::find_skol_in_raw(&z_norm, &local_ids).is_none() {
+                            z = z_norm;
+                        }
+                    }
+                    if let Some(sk_id) = super::types::Metas::find_skol_in_raw(&z, &local_ids) {
+                        let (_, name, sk_loc) = local_skols
+                            .iter()
+                            .find(|(id, _, _)| *id == sk_id)
+                            .cloned()
+                            .unwrap();
+                        let actual = self.show(&z);
+                        self.alt_abort(mark);
+                        return Err(super::TcError {
+                            loc: vloc,
+                            msg: format!(
+                                "Couldn't match expected type with actual type ‘{actual}’\n  because type variable ‘{name}’ would escape its scope in pattern binding ‘{}’\n  ‘{name}’ is a rigid type variable bound by a pattern at {}:{}",
+                                super::types::unqualify(&v),
+                                sk_loc.line,
+                                sk_loc.col,
+                            ),
+                        });
+                    }
+                    if self.metas.find_skol_in_metas_only(&scheme.ty, &local_ids).is_some() {
+                        self.vars.insert(v, Scheme::mono(z));
+                    }
+                }
+            }
+        }
+        if self.alt_introduced(&mark) {
+            let binds = self.alt_end_binds(mark)?;
+            if !binds.is_empty() {
+                wrap_cpat_needed_binds(&mut cpat, &binds);
+            }
+        } else {
+            self.alt_merge(mark);
+        }
+        Ok((cpat, tree))
+    }
+
     /// Checks a pattern against a type, optionally building a `PatUsageTree` for linear usage checking.
     pub fn check_pat_usage(&mut self, p: &Pat, ty: &Ty, track: bool) -> TR<(CPat, Option<PatUsageTree>)> {
+        if self.in_pat_bind && !matches!(p, Pat::Var(..) | Pat::Wild(_)) {
+            return self.check_pat_bind_root(p, ty, track);
+        }
         // A structured pattern against a polymorphic or constrained type instantiates it
         // (`runST (ST s) = ..`, `rnf (Sub Dict) = ()`).
         if !matches!(p, Pat::Var(..) | Pat::Wild(_)) {
@@ -2208,7 +2279,28 @@ impl Checker {
                 Ok((CPat::As(name.clone(), Box::new(inner)), tree))
             }
             Pat::Lazy(sub, loc) => {
-                let inner = self.check_pat(sub, ty)?;
+                // Lazy (~) patterns cannot introduce existential variables (checked in
+                // `con_pattern_types`) and cannot leak GADT equalities or given dictionaries
+                // into the enclosing RHS (matching GHC 9.12.2).
+                let mark = self.alt_begin();
+                self.lazy_pat_depth += 1;
+                let inner_res = self.check_pat(sub, ty);
+                self.lazy_pat_depth -= 1;
+                let mut inner = match inner_res {
+                    Ok(cp) => cp,
+                    Err(e) => {
+                        self.alt_abort(mark);
+                        return Err(e);
+                    }
+                };
+                if self.alt_introduced(&mark) {
+                    let binds = self.alt_end_binds(mark)?;
+                    if !binds.is_empty() {
+                        wrap_cpat_needed_binds(&mut inner, &binds);
+                    }
+                } else {
+                    self.alt_merge(mark);
+                }
                 let tree = track.then(|| PatUsageTree::Many {
                     bound: crate::rename::pat_vars(sub).into_iter().map(|(v, _)| v).collect(),
                     loc: *loc,
@@ -2291,6 +2383,19 @@ impl Checker {
                 None => return self.err("internal: constructor type is not a function"),
             }
         }
+        // Collect metas actually referenced by this constructor's fields, context, or result
+        // before refinement so unused phantom type-head parameters on GADT constructors
+        // (`MkInt :: MyInt -> GInt MyInt`, `Refl :: Eq a a`) are not misclassified as existentials.
+        let mut con_used_metas = Vec::new();
+        for a in &arg_tys {
+            self.metas.free_metas(a, &mut con_used_metas);
+        }
+        for p in &preds {
+            for a in &p.args {
+                self.metas.free_metas(a, &mut con_used_metas);
+            }
+        }
+        self.metas.free_metas(&cur, &mut con_used_metas);
         // Refinement: the result type may be more specific than the scrutinee (GADTs). Families
         // are reduced first, so that a reducible family application refines like its value.
         // A data instance's constructor against an unknown applied (`t r` for `V Any`): the unknown
@@ -2322,15 +2427,26 @@ impl Checker {
             self.unify_at(&cur_n, &ty_n)?;
         }
         // Variables that do not occur in the scrutinee type are existential: rigid.
+        // Use the pre-refinement scrutinee types (`ty_n` and `ty`) rather than `zonk(ty)` so
+        // GADT refinements written to `skol_binds` above (e.g. `a ~ Maybe b` for
+        // `MkG :: forall b. b -> G (Maybe b)` matched against `G a`) do not expose
+        // constructor-local type variables (`b`) as scrutinee metas.
         let mut scrut_metas = Vec::new();
-        self.metas.free_metas(&self.metas.zonk(ty), &mut scrut_metas);
+        self.metas.free_metas(&ty_n, &mut scrut_metas);
+        self.metas.free_metas(ty, &mut scrut_metas);
         for eq in self.deferred_eqs[deferred_from..].to_vec() {
             self.metas.free_metas(&self.metas.zonk(&eq.lhs), &mut scrut_metas);
             self.metas.free_metas(&self.metas.zonk(&eq.rhs), &mut scrut_metas);
         }
         for (idx, v) in vars.iter().enumerate() {
             if let Ty::Meta(m) = self.metas.prune(v) {
-                if !scrut_metas.contains(&m) {
+                if !scrut_metas.contains(&m) && con_used_metas.contains(&m) {
+                    if self.lazy_pat_depth > 0 {
+                        return self.err(format!(
+                            "An existential or GADT data constructor ‘{}’ cannot be used inside a lazy (~) pattern",
+                            super::types::unqualify(key)
+                        ));
+                    }
                     let name = con
                         .scheme
                         .names
@@ -2340,6 +2456,9 @@ impl Checker {
                         .or_else(|| self.metas.names.get(m as usize).and_then(|n| n.clone()))
                         .unwrap_or_else(|| super::types::gen_name(idx as u32));
                     let sk = self.metas.fresh_skolem(&name);
+                    if let Ty::Skol(sk_id, _) = &sk {
+                        self.existential_skols.push((*sk_id, name, self.loc));
+                    }
                     self.metas.set_subst(m, Some(sk));
                 }
             }
@@ -2830,7 +2949,7 @@ impl Checker {
         }
         let has_mult = rhs.wheres.iter().any(|d| matches!(d, Decl::MultBind { .. }));
         if !rhs.wheres.is_empty() && (self.usage_depth > 0 || has_mult) {
-            let (wheres, local_usages) = self.infer_binds_usage(&rhs.wheres, false)?;
+            let (wheres, local_usages) = self.with_pat_bind_scope(|tc| tc.infer_binds_usage(&rhs.wheres, false))?;
             let track_mult = local_usages.iter().any(|g| {
                 g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m))
                     || g.binder_mults.iter().any(|(_, m, _)| !self.is_mult_many_pruned(m))
@@ -2953,7 +3072,7 @@ impl Checker {
                         }
                         Stmt::Let { decls, loc } => {
                             tc.loc = *loc;
-                            let (binds, local_usages) = tc.infer_binds_usage(decls, false)?;
+                            let (binds, local_usages) = tc.with_pat_bind_scope(|tc| tc.infer_binds_usage(decls, false))?;
                             gs.push(CGuard::Let(binds));
                             g_usages.push(GuardUsage::Let(local_usages));
                         }
@@ -3441,7 +3560,7 @@ impl Checker {
 
     /// Elaborates a group of local bindings (a `let` or `where`).
     pub fn infer_local(&mut self, decls: &[Decl]) -> TR<Vec<(String, Core)>> {
-        self.infer_binds(decls, false)
+        self.with_pat_bind_scope(|tc| tc.infer_binds(decls, false))
     }
 
     /// Local bindings, with those whose type the body determines left for later (see
@@ -3634,7 +3753,7 @@ impl Checker {
                     // The pattern first, its variables at their types, then the right-hand side
                     // against the pattern's type.
                     let t = self.meta();
-                    let cpat = self.check_pat(&pat, &t)?;
+                    let cpat = self.with_pat_bind_scope(|tc| tc.check_pat(&pat, &t))?;
                     for (v, vt) in &vars {
                         let bound = self.vars[v].ty.clone();
                         self.unify_at(&bound, vt)?;

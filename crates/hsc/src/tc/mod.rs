@@ -253,6 +253,14 @@ pub struct Checker {
     /// Template Haskell `%G:M.x` references (including unexported helpers) resolve to the loaded
     /// renamed module that defines `x`.
     pub renamed_modules: HashMap<String, Vec<String>>,
+    /// Existential rigid variables introduced by constructor patterns in enclosing alternatives,
+    /// recorded as `(skolem_id, name, loc)` so `alt_end_binds` can verify none escape.
+    pub(super) existential_skols: Vec<(u32, String, Loc)>,
+    /// True when checking a pattern binding (`let p = rhs`, `where p = rhs`, or top-level
+    /// `p = rhs`), where pattern-introduced existentials cannot escape into bound variables.
+    pub(super) in_pat_bind: bool,
+    /// Nesting depth of lazy (`~pat`) patterns: existential constructors are rejected inside `~`.
+    pub(super) lazy_pat_depth: u32,
 }
 
 /// The module name of built-in syntax.
@@ -353,6 +361,9 @@ impl Checker {
             mult_metas: Vec::new(),
             deep_subsumption: false,
             renamed_modules: HashMap::new(),
+            existential_skols: Vec::new(),
+            in_pat_bind: true,
+            lazy_pat_depth: 0,
         };
         c.install_builtins();
         c
@@ -425,6 +436,11 @@ impl Checker {
         let saved_usage_depth = self.usage_depth;
         let mut saved_cur_usage = std::mem::take(&mut self.cur_usage);
         let saved_mult_metas_len = self.mult_metas.len();
+        let saved_existentials_len = self.existential_skols.len();
+        let saved_in_pat_bind = self.in_pat_bind;
+        let saved_lazy_pat_depth = self.lazy_pat_depth;
+        let saved_subst_log_len = self.metas.subst_log.len();
+        let saved_subst_log_depth = self.metas.subst_log_depth;
 
         let res = f(self);
         if res.is_ok() {
@@ -470,6 +486,11 @@ impl Checker {
             self.usage_depth = saved_usage_depth;
             self.cur_usage = saved_cur_usage;
             self.mult_metas.truncate(saved_mult_metas_len);
+            self.existential_skols.truncate(saved_existentials_len);
+            self.in_pat_bind = saved_in_pat_bind;
+            self.lazy_pat_depth = saved_lazy_pat_depth;
+            self.metas.subst_log.truncate(saved_subst_log_len);
+            self.metas.subst_log_depth = saved_subst_log_depth;
         }
         res
     }
@@ -1398,6 +1419,10 @@ pub struct AltMark {
     outer: Vec<Wanted>,
     scoped: usize,
     known_cons: usize,
+    pub(super) existentials: usize,
+    meta_mark: usize,
+    subst_log_mark: usize,
+    prev_in_pat_bind: bool,
 }
 
 impl Checker {
@@ -1578,6 +1603,10 @@ impl Checker {
     }
 
     pub fn alt_begin(&mut self) -> AltMark {
+        let prev_in_pat_bind = self.in_pat_bind;
+        self.in_pat_bind = false;
+        let subst_log_mark = self.metas.subst_log.len();
+        self.metas.subst_log_depth += 1;
         AltMark {
             givens: self.givens.len(),
             skol: self.metas.skol_binds.clone(),
@@ -1587,6 +1616,10 @@ impl Checker {
             outer: std::mem::take(&mut self.wanted),
             scoped: self.scoped.len(),
             known_cons: self.known_cons.len(),
+            existentials: self.existential_skols.len(),
+            meta_mark: self.metas.subst.len(),
+            subst_log_mark,
+            prev_in_pat_bind,
         }
     }
 
@@ -1617,6 +1650,29 @@ impl Checker {
     pub fn alt_merge(&mut self, mark: AltMark) {
         let inner = std::mem::replace(&mut self.wanted, mark.outer);
         self.wanted.extend(inner);
+        self.in_pat_bind = mark.prev_in_pat_bind;
+        self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+        if self.metas.subst_log_depth == 0 {
+            self.metas.subst_log.clear();
+        }
+    }
+
+    /// Restores the state saved at `mark` when exiting an alternative early on error.
+    pub(super) fn alt_abort(&mut self, mark: AltMark) {
+        self.wanted = mark.outer;
+        self.givens.truncate(mark.givens);
+        self.metas.skol_binds = mark.skol;
+        self.skol_apps = mark.apps;
+        self.skol_kinds = mark.skol_kinds;
+        self.skol_kind_tys = mark.skol_kind_tys;
+        self.scoped.truncate(mark.scoped);
+        self.known_cons.truncate(mark.known_cons);
+        self.existential_skols.truncate(mark.existentials);
+        self.in_pat_bind = mark.prev_in_pat_bind;
+        self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+        if self.metas.subst_log_depth == 0 {
+            self.metas.subst_log.clear();
+        }
     }
 
     /// Refines skolem kinds when a GADT constructor result carries an applied data-kind
@@ -1683,13 +1739,15 @@ impl Checker {
         Ok(())
     }
 
-    /// Whether the scope begun at `mark` has introduced givens or refinements so far.
+    /// Whether the scope begun at `mark` has introduced givens, refinements, or existential
+    /// rigid variables so far.
     pub fn alt_introduced(&self, mark: &AltMark) -> bool {
         self.givens.len() > mark.givens
             || self.metas.skol_binds.len() != mark.skol.len()
             || self.skol_apps != mark.apps
             || self.skol_kinds != mark.skol_kinds
             || self.skol_kind_tys != mark.skol_kind_tys
+            || self.existential_skols.len() > mark.existentials
     }
 
     /// Ends an alternative, answering the evidence bindings of the constraints solved in it (to
@@ -1697,7 +1755,7 @@ impl Checker {
     pub fn alt_end_binds(&mut self, mark: AltMark) -> TR<Vec<(String, Core)>> {
         let introduced = self.alt_introduced(&mark);
         let inner = std::mem::replace(&mut self.wanted, mark.outer);
-        let result = if introduced {
+        let mut result = if introduced {
             // Wanteds that wait for a given whose constraint is not known yet become implications.
             let under: Vec<(Pred, Core)> = self.givens[mark.givens..].iter().map(|g| (g.pred.clone(), g.ev.clone())).collect();
             let (inner, deferred) = self.defer_under(inner, &under, true);
@@ -1733,6 +1791,54 @@ impl Checker {
             self.wanted.extend(inner);
             Ok(Vec::new())
         };
+
+        // Existential skolem escape check: verify that no existential rigid variable introduced
+        // in this alternative escaped into any meta-variable created outside this alternative.
+        // Run while local `skol_binds` are still active so GADT equalities (e.g. `a ~ Int`) that
+        // eliminate a local existential are resolved and written back before `skol_binds` is popped.
+        if result.is_ok() && self.existential_skols.len() > mark.existentials {
+            let local_skols = self.existential_skols[mark.existentials..].to_vec();
+            let local_ids: Vec<u32> = local_skols.iter().map(|(id, _, _)| *id).collect();
+            let mut written: Vec<u32> = self.metas.subst_log[mark.subst_log_mark..]
+                .iter()
+                .copied()
+                .filter(|&m| (m as usize) < mark.meta_mark)
+                .collect();
+            written.sort_unstable();
+            written.dedup();
+            for m in written {
+                if self.flex_kinds.contains(&m) || self.metas.subst[m as usize].is_none() {
+                    continue;
+                }
+                let mut z = self.metas.zonk_local_skols(&Ty::Meta(m), &local_ids);
+                if types::Metas::find_skol_in_raw(&z, &local_ids).is_some() && self.mentions_family(&z) {
+                    let z_norm = self.normalize(&z);
+                    if types::Metas::find_skol_in_raw(&z_norm, &local_ids).is_none() {
+                        z = z_norm;
+                    }
+                }
+                if let Some(sk_id) = types::Metas::find_skol_in_raw(&z, &local_ids) {
+                    let (_, name, sk_loc) = local_skols
+                        .iter()
+                        .find(|(id, _, _)| *id == sk_id)
+                        .cloned()
+                        .unwrap();
+                    let actual = self.show(&z);
+                    result = Err(TcError {
+                        loc: self.loc,
+                        msg: format!(
+                            "Couldn't match expected type with actual type ‘{actual}’\n  because type variable ‘{name}’ would escape its scope\n  ‘{name}’ is a rigid type variable bound by a pattern at {}:{}",
+                            sk_loc.line, sk_loc.col,
+                        ),
+                    });
+                    break;
+                }
+                if self.metas.find_skol_in_metas_only(&Ty::Meta(m), &local_ids).is_some() {
+                    self.metas.set_subst(m, Some(z));
+                }
+            }
+        }
+
         self.givens.truncate(mark.givens);
         self.metas.skol_binds = mark.skol;
         self.skol_apps = mark.apps;
@@ -1741,6 +1847,12 @@ impl Checker {
         // Type variables that a pattern signature bound are in scope in its alternative only.
         self.scoped.truncate(mark.scoped);
         self.known_cons.truncate(mark.known_cons);
+        self.existential_skols.truncate(mark.existentials);
+        self.in_pat_bind = mark.prev_in_pat_bind;
+        self.metas.subst_log_depth = self.metas.subst_log_depth.saturating_sub(1);
+        if self.metas.subst_log_depth == 0 {
+            self.metas.subst_log.clear();
+        }
         result
     }
 }
@@ -2580,6 +2692,231 @@ type instance G (a :: B) = C
             rendered9.contains("Conflicting family instance declarations"),
             "expected conflicting family instance error for user-defined type Type a = B, got:\n{rendered9}"
         );
+    }
+}
+
+#[cfg(test)]
+mod existential_soundness_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn check_source(pragmas: &str, body: &str) -> Result<Vec<TopBind>, Vec<TcError>> {
+        let full = format!("{{-# LANGUAGE NoImplicitPrelude, {pragmas} #-}}\nmodule Test where\n{body}\n");
+        let (parsed, exts) = crate::syntax::parse_module_source(&full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
+        tc.mono_local_binds = exts.is_on("MonoLocalBinds") || exts.is_on("GADTs") || exts.is_on("TypeFamilies");
+        tc.check_module(&renamed).map_err(|es| es.0)
+    }
+
+    const PRELUDE_DEFS: &str = r#"
+data Unit = Unit
+data MyInt = Zero | Succ MyInt
+data Str = Empty | Cat Str Str
+data List a = Nil | Cons a (List a)
+data Maybe a = Nothing | Just a
+class MyShow a where
+  myShow :: a -> Str
+const :: a -> b -> a
+const x _ = x
+data Some = forall a. MyShow a => Some a
+data PlainSome = forall a. PlainSome a
+"#;
+
+    #[test]
+    fn rejects_existential_escape_in_clauses_lambdas_cases_and_guards() {
+        let cases = [
+            ("function_clause", "unSome (Some x) = x"),
+            ("plain_function_clause", "unPlain (PlainSome x) = x"),
+            ("lambda", "unSomeLam = \\(Some x) -> x"),
+            ("case_expr", "unSomeCase s = case s of Some x -> x"),
+            ("lambda_case", "unSomeLamCase = \\case Some x -> x"),
+            ("pattern_guard", "unSomeGuard s | Some x <- s = x"),
+            ("pattern_guard_chain", "unSomeGuardChain s | Some x <- s, y <- x = y"),
+            (
+                "outer_meta_unification",
+                "leakOuter s z = case s of Some x -> const Unit (Cons x (Cons z Nil))",
+            ),
+            (
+                "nested_existential",
+                "data Wrap = Wrap PlainSome\nunWrap (Wrap (PlainSome x)) = x",
+            ),
+        ];
+        for (name, snippet) in cases {
+            let body = format!("{PRELUDE_DEFS}\n{snippet}\n");
+            let res = check_source("ExistentialQuantification, GADTs, LambdaCase", &body);
+            assert!(
+                res.is_err(),
+                "expected existential escape case `{name}` to be rejected, but it was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_existential_escape_in_pattern_bindings_and_lazy_patterns() {
+        let cases = [
+            ("let_escape_result", "f s = let Some x = s in x"),
+            ("let_escape_local_show", "f s = let Some x = s in myShow x"),
+            ("let_escape_unused_in_result", "f s = let PlainSome x = s in const Unit x"),
+            ("where_escape", "f s = myShow x where Some x = s"),
+            ("top_level_pat_bind", "s0 :: Some\ns0 = s0\nSome topX = s0"),
+            ("lazy_existential_wild", "f ~(Some _) = Unit"),
+            ("lazy_existential_var", "f ~(Some x) = myShow x"),
+            (
+                "lazy_gadt_existential_nullary",
+                "data Prox a where MkProx :: forall b. Prox (Maybe b)\nf :: Prox a -> Unit\nf ~MkProx = Unit",
+            ),
+            (
+                "lazy_gadt_equality_leak",
+                "data Eq a b where Refl :: Eq a a\nforge :: Eq a b -> a -> b\nforge ~Refl x = x",
+            ),
+            (
+                "lazy_dict_leak",
+                "data Dict a where Dict :: MyShow a => Dict a\nleakDict :: Dict a -> a -> Str\nleakDict ~Dict x = myShow x",
+            ),
+            (
+                "let_dict_leak",
+                "data Dict a where Dict :: MyShow a => Dict a\nleakDict :: Dict a -> a -> Str\nleakDict d x = let Dict = d in myShow x",
+            ),
+            (
+                "let_refl_leak",
+                "data Eq a b where Refl :: Eq a a\nforge :: Eq a b -> a -> b\nforge r x = let Refl = r in x",
+            ),
+        ];
+        for (name, snippet) in cases {
+            let body = format!("{PRELUDE_DEFS}\n{snippet}\n");
+            let res = check_source("ExistentialQuantification, GADTs", &body);
+            assert!(
+                res.is_err(),
+                "expected pattern-binding / lazy-pattern case `{name}` to be rejected, but it was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_gadt_refinement_and_type_family_existential_escapes() {
+        let cases = [
+            (
+                "gadt_existential_cast",
+                r#"
+data G a where
+  MkG :: forall b. b -> G (Maybe b)
+badCast :: G a -> c
+badCast (MkG x) = x
+"#,
+            ),
+            (
+                "gadt_existential_inferred_case",
+                r#"
+data G a where
+  MkG :: forall b. b -> G (Maybe b)
+badCase :: G a -> Unit
+badCase g = (\_ -> Unit) (case g of MkG b -> Just b)
+"#,
+            ),
+            (
+                "type_family_existential_escape",
+                r#"
+type family F a
+data FamBox = forall a. FamBox a (F a)
+badFam (FamBox _ y) = y
+"#,
+            ),
+        ];
+        for (name, snippet) in cases {
+            let body = format!("{PRELUDE_DEFS}\n{snippet}\n");
+            let res = check_source("ExistentialQuantification, GADTs, TypeFamilies", &body);
+            assert!(
+                res.is_err(),
+                "expected GADT/type-family escape case `{name}` to be rejected, but it was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_legitimate_existential_gadt_and_rankn_uses() {
+        let body = format!(
+            r#"{PRELUDE_DEFS}
+data Eq a b where
+  Refl :: Eq a a
+
+data G a where
+  MkG :: forall b. b -> G (Maybe b)
+
+data GInt a where
+  MkInt :: MyInt -> GInt MyInt
+
+data EqBox where
+  EqBox :: forall a. (a ~ MyInt) => a -> EqBox
+
+type family F a
+data FamEqBox where
+  FamEqBox :: forall a. (F a ~ MyInt) => a -> F a -> FamEqBox
+
+data Pair = Pair Some Some
+
+showSome :: Some -> Str
+showSome (Some x) = myShow x
+
+showSomeInferred (Some x) = myShow x
+
+repack :: Some -> Some
+repack (Some x) = Some x
+
+withSome :: Some -> (forall a. MyShow a => a -> r) -> r
+withSome (Some x) k = k x
+
+showPair :: Pair -> Str
+showPair (Pair (Some x) (Some y)) = Cat (myShow x) (myShow y)
+
+guardShow :: Some -> Str
+guardShow s | Some x <- s, r <- myShow x = r
+
+letWild :: Some -> Unit
+letWild s = let Some _ = s in Unit
+
+unEqBox :: EqBox -> MyInt
+unEqBox (EqBox x) = x
+
+unEqBoxInferred (EqBox x) = x
+
+unEqBoxList (EqBox x) = Cons x Nil
+
+unEqBoxLet :: EqBox -> MyInt
+unEqBoxLet b = let EqBox x = b in x
+
+unFamEqBox :: FamEqBox -> MyInt
+unFamEqBox (FamEqBox _ y) = y
+
+unFamEqBoxInferred (FamEqBox _ y) = y
+
+goodGadt :: G a -> a
+goodGadt (MkG x) = Just x
+
+goodGadtCase :: G a -> a
+goodGadtCase g = case g of
+  MkG x -> Just x
+
+lazyNonLeakingGadt :: GInt a -> MyInt
+lazyNonLeakingGadt ~(MkInt n) = n
+
+lazyNonLeakingRefl :: Eq a b -> MyInt
+lazyNonLeakingRefl ~Refl = Zero
+"#
+        );
+        if let Err(errs) = check_source(
+            "ExistentialQuantification, GADTs, RankNTypes, TypeFamilies, TypeOperators",
+            &body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected legitimate existential/GADT/rank-N uses to be accepted, got errors:\n{rendered}");
+        }
     }
 }
 
