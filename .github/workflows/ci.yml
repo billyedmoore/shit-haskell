@@ -1,5 +1,13 @@
 name: CI
 
+# Always-on verification for every push to main and every pull request (no label gating):
+#   1. build        — Rust & Python unit tests, GHC-independence tests, smoke & retention checks
+#   2. corpus       — Full difftest differential suite against GHC 9.12.2 (interpreter & native)
+#   3. realworld    — Real Hackage programs (happy, alex, aeson, ShellCheck): byte-for-byte parity,
+#                     compile time (with phase breakdown), and runtime vs GHC & PR base
+#   4. compile-time — Cold/warm compile times & phase breakdowns on bench/progs + stress workloads
+#   5. runtime      — Native runtime & compile benchmarks on bench/progs at -O0, -O1, -O2
+
 on:
   push:
     branches: [main]
@@ -25,7 +33,7 @@ env:
 
 jobs:
   build:
-    name: Build and smoke test
+    name: Build & unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -36,7 +44,7 @@ jobs:
       - name: Build hsc
         run: cargo build --release -p hsc
       - name: Benchmark tooling tests
-        run: python3 -m unittest tools/test_runtimebench.py tools/test_compile_compare.py tools/test_realworld_summary.py
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
       - name: Rust unit tests
         run: cargo test -p hsc --lib
       - name: GHC independence tests
@@ -71,7 +79,7 @@ jobs:
           test -n "$on" && test "$on" -lt 200000 && test "$off" -gt 1000000
 
   corpus:
-    name: Corpus against GHC (${{ matrix.backend }})
+    name: Differential corpus (${{ matrix.backend }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -118,4 +126,328 @@ jobs:
           path: |
             difftest.txt
             target/difftest/report.txt
+          if-no-files-found: ignore
+
+  realworld:
+    name: Real-world programs (happy, alex, aeson, ShellCheck)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout candidate (After)
+        uses: actions/checkout@v4
+        with:
+          path: after
+          persist-credentials: false
+      - name: Checkout baseline (Before)
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: GHC & Cabal
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12.2'
+          # Pinned: older hsc commits do not take the -pgmcxx flag newer cabal passes.
+          cabal-version: '3.16.0.0'
+      - name: Rust cache (PR)
+        if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            before -> target
+            after -> target
+      - name: Rust cache (main / dispatch)
+        if: github.event_name != 'pull_request'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            after -> target
+      - name: Build hsc
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            cargo build --release -p hsc --manifest-path before/Cargo.toml
+          fi
+          cargo build --release -p hsc --manifest-path after/Cargo.toml
+      - name: Restore real-world GHC store
+        id: restore_ghc
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/happy/ghc
+            rw/alex/ghc
+            rw/aeson/ghc
+            rw/shellcheck/ghc
+            ~/.cabal/packages
+          key: realworld-ghc-v1-${{ hashFiles('after/tools/realworld.py') }}
+          restore-keys: |
+            realworld-ghc-v1-
+            realworld-extra-ghc-v1-
+      - name: Restore baseline hsc store (when PR modifies libs/)
+        if: github.event_name == 'pull_request' && hashFiles('before/libs/**') != hashFiles('after/libs/**')
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-hsc
+          key: realworld-hsc-v1-${{ hashFiles('before/libs/**') }}-${{ hashFiles('after/tools/realworld.py') }}
+          restore-keys: |
+            realworld-hsc-v1-${{ hashFiles('before/libs/**') }}-
+            realworld-extra-hsc-v1-${{ hashFiles('before/libs/**') }}-
+      - name: Isolate baseline hsc store (when PR modifies libs/)
+        if: github.event_name == 'pull_request' && hashFiles('before/libs/**') != hashFiles('after/libs/**')
+        run: |
+          if [ -d rw/store-hsc ]; then
+            mv rw/store-hsc rw/store-before
+          fi
+      - name: Restore candidate hsc store
+        id: restore_hsc
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-hsc
+            rw/happy/hsc
+            rw/alex/hsc
+            rw/aeson/hsc
+            rw/shellcheck/hsc
+          key: realworld-hsc-v1-${{ hashFiles('after/libs/**') }}-${{ hashFiles('after/tools/realworld.py') }}
+          restore-keys: |
+            realworld-hsc-v1-${{ hashFiles('after/libs/**') }}-
+            realworld-extra-hsc-v1-${{ hashFiles('after/libs/**') }}-
+      - name: Build, verify, and benchmark happy, alex, aeson, and ShellCheck
+        id: run_bench
+        env:
+          HSC_LIBDIR: ${{ github.workspace }}/after/libs
+        run: |
+          args=(
+            --program happy
+            --program alex
+            --program aeson
+            --program shellcheck
+            --hsc after/target/release/hsc
+            --work rw
+            --repo-root after
+            --runs 5
+            --build-timeout 15000
+            --max-link-seconds happy=18
+            --max-link-seconds alex=12
+            --max-link-seconds aeson=14
+            --max-link-seconds shellcheck=60
+            --summary "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            args+=(
+              --before before/target/release/hsc
+              --before-libdir "${{ github.workspace }}/before/libs"
+              --max-runtime-regression 1.10
+              --max-runtime-case-regression 1.20
+              --min-runtime-delta-ms 20
+              --max-compile-regression 1.12
+              --max-compile-prog-regression 1.25
+              --min-compile-delta-s 2.0
+            )
+            if ! diff -rq before/libs after/libs >/dev/null 2>&1; then
+              args+=(--before-store rw/store-before)
+            fi
+          fi
+          python3 after/tools/realworld.py "${args[@]}"
+      - name: Save real-world GHC store
+        if: always() && steps.run_bench.outcome != 'skipped' && steps.restore_ghc.outputs.cache-hit != 'true' && hashFiles('rw/times.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/happy/ghc
+            rw/alex/ghc
+            rw/aeson/ghc
+            rw/shellcheck/ghc
+            ~/.cabal/packages
+          key: realworld-ghc-v1-${{ hashFiles('after/tools/realworld.py') }}
+      - name: Save candidate hsc store
+        if: always() && steps.run_bench.outcome != 'skipped' && steps.restore_hsc.outputs.cache-hit != 'true' && hashFiles('rw/times.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-hsc
+            rw/happy/hsc
+            rw/alex/hsc
+            rw/aeson/hsc
+            rw/shellcheck/hsc
+          key: realworld-hsc-v1-${{ hashFiles('after/libs/**') }}-${{ hashFiles('after/tools/realworld.py') }}
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: realworld
+          retention-days: 30
+          path: |
+            rw/times.json
+            rw/report.md
+            rw/*.log
+            rw/*.out
+          if-no-files-found: ignore
+
+  compile-time:
+    name: Compile time & phase breakdown
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout candidate (After)
+        uses: actions/checkout@v4
+        with:
+          path: after
+          persist-credentials: false
+      - name: Checkout baseline (Before)
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: GHC oracle
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12.2'
+      - name: Rust cache (PR)
+        if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            before -> target
+            after -> target
+      - name: Rust cache (main / dispatch)
+        if: github.event_name != 'pull_request'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            after -> target
+      - name: Build hsc
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            cargo build --release -p hsc --manifest-path before/Cargo.toml
+          fi
+          cargo build --release -p hsc --manifest-path after/Cargo.toml
+      - name: Measure compile times and phase breakdowns
+        env:
+          HSC_LIBDIR: ${{ github.workspace }}/after/libs
+        run: |
+          args=(
+            --after after/target/release/hsc
+            --suite all
+            --levels 0,1
+            --cache-modes cold,warm
+            --runs 3
+            --cold-runs 1
+            --cpu auto
+            --bench after/bench/progs
+            --work "$RUNNER_TEMP/compile-compare"
+            --summary "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            args+=(
+              --before before/target/release/hsc
+              --before-libdir "${{ github.workspace }}/before/libs"
+              --max-suite-regression 1.10
+              --max-item-regression 1.35
+              --min-item-delta-ms 25
+            )
+          fi
+          python3 after/tools/compile_compare.py "${args[@]}"
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-time
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}/compile-compare/compile_times.json
+            ${{ runner.temp }}/compile-compare/report.md
+            ${{ runner.temp }}/compile-compare/**/build.stderr
+            ${{ runner.temp }}/compile-compare/**/profile.stderr
+          if-no-files-found: ignore
+
+  runtime:
+    name: Native runtime benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout candidate (After)
+        uses: actions/checkout@v4
+        with:
+          path: after
+          persist-credentials: false
+      - name: Checkout baseline (Before)
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+          persist-credentials: false
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: GHC oracle
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12.2'
+      - name: Rust cache (PR)
+        if: github.event_name == 'pull_request'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            before -> target
+            after -> target
+      - name: Rust cache (main / dispatch)
+        if: github.event_name != 'pull_request'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            after -> target
+      - name: Build hsc
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            cargo build --release -p hsc --manifest-path before/Cargo.toml
+          fi
+          cargo build --release -p hsc --manifest-path after/Cargo.toml
+      - name: Measure native runtime (hsc against GHC at -O0, -O1 and -O2)
+        env:
+          HSC_LIBDIR: ${{ github.workspace }}/after/libs
+        run: |
+          args=(
+            --after after/target/release/hsc
+            --levels 0,1,2
+            --runs 5
+            --cpu auto
+            --bench after/bench/progs
+            --work "$RUNNER_TEMP/runtimebench"
+            --summary "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            args+=(
+              --before before/target/release/hsc
+              --before-env "HSC_LIBDIR=${{ github.workspace }}/before/libs"
+              --max-runtime-regression 1.10
+              --max-runtime-prog-regression 1.25
+              --min-runtime-delta-ms 15
+              --max-compile-regression 1.10
+              --max-compile-prog-regression 1.35
+              --min-compile-delta-ms 50
+            )
+          fi
+          python3 after/tools/runtimebench.py "${args[@]}"
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-runtime
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/runtimebench/times.json
+            ${{ runner.temp }}/runtimebench/chart.md
+            ${{ runner.temp }}/runtimebench/*/*/*.stdout
+            ${{ runner.temp }}/runtimebench/*/*/*.stderr
           if-no-files-found: ignore

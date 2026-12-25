@@ -1,0 +1,276 @@
+name: Heavy real-world benchmarks
+
+# Multi-hundred-module Hackage stress suites too large for every PR:
+#   - ghc          — GHC 9.12.2 parser (`ghc-lib-parser`)
+#   - pandoc       — Pandoc 3.9 (`pandoc-cli`)
+#   - ghc-compiler — Full 821-module GHC 9.12.2 compiler (`ghc-lib` via `church`)
+# Runs weekly on main and on manual workflow_dispatch (with optional Before vs After comparison).
+# No PR triggers or label gating.
+
+on:
+  schedule:
+    # Weekly Sunday 04:00 UTC on main to verify heavy real-world parity & refresh caches.
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+    inputs:
+      program:
+        description: 'Heavy benchmark suite to run'
+        type: choice
+        default: 'all'
+        options:
+          - all
+          - ghc
+          - pandoc
+          - ghc-compiler
+      ref:
+        description: 'Branch, tag, or commit to measure (After)'
+        required: false
+        default: 'main'
+      compare_base:
+        description: 'Optional baseline branch/tag/commit (Before) for regression comparison'
+        required: false
+        default: ''
+      runs:
+        description: 'Timed runs per case'
+        required: false
+        default: '5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heavy-benchmarks-${{ inputs.program || 'all' }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUST_TOOLCHAIN: '1.92.0'
+
+jobs:
+  select:
+    name: Select heavy suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        env:
+          SELECTED: ${{ github.event_name == 'schedule' && 'all' || inputs.program }}
+        run: |
+          python3 - "$SELECTED" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, sys
+
+          selected = sys.argv[1] or "all"
+          suites = [
+              {
+                  "program": "ghc",
+                  "label": "GHC parser (ghc-lib-parser)",
+                  "ghc_cache_prefix": "ghc-ghc-v1",
+                  "hsc_cache_prefix": "ghc-hsc-v1",
+                  "link_cap": "ghc=45",
+                  "needs_church": False,
+                  "needs_zlib": False,
+                  "free_disk": False,
+              },
+              {
+                  "program": "pandoc",
+                  "label": "Pandoc 3.9",
+                  "ghc_cache_prefix": "pandoc-ghc-v1",
+                  "hsc_cache_prefix": "pandoc-hsc-v1",
+                  "link_cap": "",
+                  "needs_church": False,
+                  "needs_zlib": True,
+                  "free_disk": False,
+              },
+              {
+                  "program": "ghc-compiler",
+                  "label": "Full GHC compiler (821-module ghc-lib)",
+                  "ghc_cache_prefix": "ghc-compiler-ghc-v1",
+                  "hsc_cache_prefix": "ghc-compiler-hsc-church-v1",
+                  "link_cap": "ghc-compiler=500",
+                  "needs_church": True,
+                  "needs_zlib": False,
+                  "free_disk": True,
+              },
+          ]
+          chosen = suites if selected == "all" else [s for s in suites if s["program"] == selected]
+          assert chosen, f"unknown heavy benchmark program: {selected!r}"
+          print("matrix=" + json.dumps({"include": chosen}))
+          PY
+
+  heavy:
+    name: ${{ matrix.label }}
+    needs: select
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.select.outputs.matrix) }}
+    steps:
+      - name: Free runner disk space for 821-module ghc-lib build
+        if: matrix.free_disk
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android
+          df -h
+      - name: Checkout candidate (After)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'main' }}
+          path: after
+          persist-credentials: false
+      - name: Checkout baseline (Before)
+        if: inputs.compare_base != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.compare_base }}
+          path: before
+          persist-credentials: false
+      # The measuring tool comes from the workflow's own commit, so older commits can be measured.
+      - name: Checkout benchmark tooling
+        uses: actions/checkout@v4
+        with:
+          path: tooling
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: System libraries
+        if: matrix.needs_zlib
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
+      - name: Rust toolchain
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: GHC & Cabal
+        uses: haskell-actions/setup@v2
+        with:
+          ghc-version: '9.12.2'
+          # Pinned: older hsc commits do not take the -pgmcxx flag newer cabal passes.
+          cabal-version: '3.16.0.0'
+      - name: Rust cache (with baseline)
+        if: inputs.compare_base != ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            before -> target
+            after -> target
+      - name: Rust cache (single commit)
+        if: inputs.compare_base == ''
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            after -> target
+      - name: Build compilers
+        run: |
+          pkgs=(-p hsc)
+          if [ "${{ matrix.needs_church }}" = "true" ]; then
+            pkgs+=(-p church)
+          fi
+          if [ -n "${{ inputs.compare_base }}" ]; then
+            cargo build --release "${pkgs[@]}" --manifest-path before/Cargo.toml
+          fi
+          cargo build --release "${pkgs[@]}" --manifest-path after/Cargo.toml
+      - name: Restore GHC store
+        id: restore_ghc
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/${{ matrix.program }}/ghc
+            ~/.cabal/packages
+          key: ${{ matrix.ghc_cache_prefix }}-${{ hashFiles('tooling/tools/realworld.py') }}
+          restore-keys: ${{ matrix.ghc_cache_prefix }}-
+      - name: Restore baseline hsc store (when libs/ differ)
+        if: inputs.compare_base != '' && hashFiles('before/libs/**') != hashFiles('after/libs/**')
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-hsc
+          key: ${{ matrix.hsc_cache_prefix }}-${{ hashFiles('before/libs/**') }}-${{ hashFiles('tooling/tools/realworld.py') }}
+          restore-keys: ${{ matrix.hsc_cache_prefix }}-${{ hashFiles('before/libs/**') }}-
+      - name: Isolate baseline hsc store (when libs/ differ)
+        if: inputs.compare_base != '' && hashFiles('before/libs/**') != hashFiles('after/libs/**')
+        run: |
+          if [ -d rw/store-hsc ]; then
+            mv rw/store-hsc rw/store-before
+          fi
+      - name: Restore candidate hsc store
+        id: restore_hsc
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            rw/store-hsc
+            rw/${{ matrix.program }}/hsc
+            ~/.hsc/cabal/packages
+          key: ${{ matrix.hsc_cache_prefix }}-${{ hashFiles('after/libs/**') }}-${{ hashFiles('tooling/tools/realworld.py') }}
+          restore-keys: ${{ matrix.hsc_cache_prefix }}-${{ hashFiles('after/libs/**') }}-
+      - name: Build, verify, and benchmark ${{ matrix.program }}
+        id: run_bench
+        env:
+          HSC_LIBDIR: ${{ github.workspace }}/after/libs
+        run: |
+          args=(
+            --program "${{ matrix.program }}"
+            --hsc after/target/release/hsc
+            --work rw
+            --repo-root after
+            --runs "${{ inputs.runs || '5' }}"
+            --build-timeout 15000
+            --summary "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${{ matrix.needs_church }}" = "true" ]; then
+            args+=(--church after/target/release/church)
+          fi
+          if [ -n "${{ matrix.link_cap }}" ]; then
+            args+=(--max-link-seconds "${{ matrix.link_cap }}")
+          fi
+          if [ -n "${{ inputs.compare_base }}" ]; then
+            args+=(
+              --before before/target/release/hsc
+              --before-libdir "${{ github.workspace }}/before/libs"
+              --max-runtime-regression 1.10
+              --max-runtime-case-regression 1.20
+              --min-runtime-delta-ms 20
+              --max-compile-regression 1.15
+              --max-compile-prog-regression 1.25
+              --min-compile-delta-s 5.0
+            )
+            if [ "${{ matrix.needs_church }}" = "true" ]; then
+              args+=(--before-church before/target/release/church)
+            fi
+            if ! diff -rq before/libs after/libs >/dev/null 2>&1; then
+              args+=(--before-store rw/store-before)
+            fi
+          fi
+          python3 tooling/tools/realworld.py "${args[@]}"
+      - name: Save GHC store
+        if: always() && steps.run_bench.outcome != 'skipped' && steps.restore_ghc.outputs.cache-hit != 'true' && hashFiles('rw/times.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-ghc
+            rw/${{ matrix.program }}/ghc
+            ~/.cabal/packages
+          key: ${{ matrix.ghc_cache_prefix }}-${{ hashFiles('tooling/tools/realworld.py') }}
+      - name: Save candidate hsc store
+        if: always() && steps.run_bench.outcome != 'skipped' && steps.restore_hsc.outputs.cache-hit != 'true' && hashFiles('rw/times.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            rw/store-hsc
+            rw/${{ matrix.program }}/hsc
+            ~/.hsc/cabal/packages
+          key: ${{ matrix.hsc_cache_prefix }}-${{ hashFiles('after/libs/**') }}-${{ hashFiles('tooling/tools/realworld.py') }}
+      - name: Upload measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: heavy-${{ matrix.program }}
+          retention-days: 30
+          path: |
+            rw/times.json
+            rw/report.md
+            rw/*.log
+            rw/*.out
+          if-no-files-found: ignore

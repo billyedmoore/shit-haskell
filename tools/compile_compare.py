@@ -123,7 +123,10 @@ def build_metadata(args, before, after, ghc):
     return meta
 
 
-def measure_progs(sources, before, after, ghc, levels, cache_modes, runs, work, base_env, timeout, cold_runs=None):
+def measure_progs(
+    sources, before, after, ghc, levels, cache_modes, runs, work, base_env, timeout,
+    cold_runs=None, before_libdir=None,
+):
     """Measure cold and/or warm end-to-end native compile times + phase profiles on bench/progs."""
     sides = []
     if before:
@@ -160,6 +163,8 @@ def measure_progs(sources, before, after, ghc, levels, cache_modes, runs, work, 
                 def make_env_and_cmd(side_name, kind, binary, out_dir, run_tag, profile=False):
                     env = dict(base_env)
                     if kind == "hsc":
+                        if side_name == "Before" and before_libdir:
+                            env["HSC_LIBDIR"] = before_libdir
                         if cache_mode == "cold":
                             env["HSC_NO_CACHE"] = "1"
                             cold_cache = out_dir / "xdg-cache"
@@ -279,7 +284,7 @@ def setup_stress_workload(workload, wl_dir):
     return hs, ["-c"]
 
 
-def measure_stress(workloads, before, after, ghc, runs, work, base_env, timeout):
+def measure_stress(workloads, before, after, ghc, runs, work, base_env, timeout, before_libdir=None):
     """Measure front-end stress workloads from compilebench.py with phase profiles."""
     stress_data = {}
     for workload in workloads:
@@ -303,6 +308,8 @@ def measure_stress(workloads, before, after, ghc, runs, work, base_env, timeout)
                 out = wl_dir / name.replace(" ", "-")
                 out.mkdir(exist_ok=True)
                 env = dict(base_env, XDG_CACHE_HOME=str(wl_dir / f"cache-{name.replace(' ', '-')}"))
+                if name == "Before" and before_libdir:
+                    env["HSC_LIBDIR"] = before_libdir
                 if not warm:
                     env["HSC_NO_CACHE"] = "1"
                 cmd = [
@@ -322,6 +329,8 @@ def measure_stress(workloads, before, after, ghc, runs, work, base_env, timeout)
             out = wl_dir / name.replace(" ", "-")
             out.mkdir(exist_ok=True)
             env = dict(base_env, XDG_CACHE_HOME=str(wl_dir / f"cache-{name.replace(' ', '-')}"))
+            if name == "Before" and before_libdir:
+                env["HSC_LIBDIR"] = before_libdir
             if not warm:
                 env["HSC_NO_CACHE"] = "1"
             prof_flags = list(flags)
@@ -742,6 +751,7 @@ def _format_regression_section(regression_check):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--before", help="baseline hsc binary (optional; omit to compare --after vs GHC only)")
+    parser.add_argument("--before-libdir", help="optional HSC_LIBDIR for --before (defaults to current HSC_LIBDIR)")
     parser.add_argument("--after", required=True, help="candidate hsc binary")
     parser.add_argument("--ghc", default="ghc", help="GHC binary")
     parser.add_argument("--suite", choices=("all", "progs", "stress"), default="all")
@@ -799,6 +809,7 @@ def main():
         os.sched_setaffinity(0, {args.cpu})
 
     before = compiler_path(args.before)
+    before_libdir = str(Path(args.before_libdir).resolve()) if args.before_libdir else None
     after = compiler_path(args.after)
     ghc = compiler_path(args.ghc)
     work = args.work.resolve()
@@ -827,14 +838,15 @@ def main():
             parser.error(f"no .hs benchmarks found in {args.bench}")
         evidence["progs"] = measure_progs(
             sources, before, after, ghc, levels, cache_modes, args.runs, work, base_env, args.timeout,
-            cold_runs=args.cold_runs,
+            cold_runs=args.cold_runs, before_libdir=before_libdir,
         )
         (work / "compile_times.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
     if args.suite in ("all", "stress"):
         workloads = args.stress_workload or list(ALL_STRESS_WORKLOADS)
         evidence["stress"] = measure_stress(
-            workloads, before, after, ghc, args.runs, work, base_env, args.timeout
+            workloads, before, after, ghc, args.runs, work, base_env, args.timeout,
+            before_libdir=before_libdir,
         )
         (work / "compile_times.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
