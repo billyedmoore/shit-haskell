@@ -1642,11 +1642,13 @@ impl Checker {
                 binds.push((w.ev.clone(), core));
                 continue;
             }
-            // In an unsigned binding, a given that could match once the wanted's unknowns are
-            // known: no instance is chosen yet, as in GHC (random-fu's `res = resolutionOf2 x`,
-            // its `HasResolution r0` with `HasResolution r` given, must not take
-            // `KnownNat n => HasResolution n` before `x` fixes `r0`).
-            if self.given_wait == Some(self.givens.len()) && self.pred_has_metas(&pred) && self.given_could_match(&pred) {
+            // GHC Note [Instance and Given overlap]: if an in-scope given (or one of its
+            // superclasses) could match a wanted once its unification variables are known, do
+            // not commit to a top-level instance yet — even an `INCOHERENT` one (polysemy's
+            // `subsume_ = hoistSem $ hoist subsume_ . subsumeUnion` checks `hoist subsume_`
+            // before `subsumeUnion` fixes `?r1 := r`, and random-fu's `res = resolutionOf2 x`
+            // has `HasResolution r0` beside given `HasResolution r`).
+            if !self.givens.is_empty() && self.pred_has_metas(&pred) && self.given_could_match(&pred) {
                 residual.push(Wanted { pred, ..w });
                 continue;
             }
@@ -1832,6 +1834,60 @@ impl Checker {
         }
         let (h, hargs) = head.split_apps();
         let Ty::Con(class) = h else { return Ok(()) };
+        if class == "GHC.Types.Coercible" && hargs.len() == 2 {
+            let mut ms = Vec::new();
+            self.metas.free_metas(hargs[0], &mut ms);
+            self.metas.free_metas(hargs[1], &mut ms);
+            if !ms.is_empty() {
+                let mut given_pairs = self.collect_given_coercible_pairs(true).0;
+                let mut record_ctx_pred = |sp: &Pred| {
+                    let is_nom = is_eq_class(&sp.class);
+                    let is_coerc = sp.class == "GHC.Types.Coercible";
+                    if !(is_nom || is_coerc) || sp.args.len() != 2 {
+                        return;
+                    }
+                    let ga = strip_kind_sigs(&self.normalize(&sp.args[0]));
+                    let gb = strip_kind_sigs(&self.normalize(&sp.args[1]));
+                    if let Some(existing) = given_pairs
+                        .iter_mut()
+                        .find(|(ea, eb, _)| (*ea == ga && *eb == gb) || (*ea == gb && *eb == ga))
+                    {
+                        if is_nom {
+                            existing.2 = true;
+                        }
+                    } else {
+                        given_pairs.push((ga, gb, is_nom));
+                    }
+                };
+                for c in ctx.iter() {
+                    if (c.class == "GHC.Types.Coercible" || is_eq_class(&c.class)) && c.args.len() == 2 {
+                        record_ctx_pred(c);
+                        continue;
+                    }
+                    if c.class == super::convert::CONSTRAINT_VAR
+                        || self.class(&c.class).is_some_and(|ci| !ci.supers.is_empty())
+                    {
+                        let mut supers = Vec::new();
+                        self.expand_pred_superclasses(c, &mut supers, 0);
+                        for sp in &supers {
+                            record_ctx_pred(sp);
+                        }
+                    }
+                }
+                let pa = strip_kind_sigs(&self.normalize(hargs[0]));
+                let pb = strip_kind_sigs(&self.normalize(hargs[1]));
+                if !matches!(pa, Ty::Meta(_)) && !matches!(pb, Ty::Meta(_)) {
+                    for m in ms {
+                        if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
+                            if let Some(t) = self.coercible_partner_in_pair(&pa, &pb, m, true, &given_pairs) {
+                                self.metas.set_subst(m, Some(t));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         let fundeps = match self.class(class) {
             Some(info) if !info.fundeps.is_empty() => info.fundeps.clone(),
             _ => return Ok(()),
@@ -3381,10 +3437,29 @@ impl Checker {
         InstLookup::NotFound
     }
 
-    /// Whether a given of the wanted's class could become equal to it once the unknowns of
-    /// both are known.
+    /// Whether a given (or any of its superclasses) could become equal to `want` once the
+    /// unknowns of both are known.
     fn given_could_match(&self, want: &Pred) -> bool {
-        self.givens.iter().any(|g| self.pred_could_unify(&g.pred, want))
+        fn go(tc: &Checker, have: &Pred, want: &Pred, depth: usize) -> bool {
+            if tc.pred_could_unify(have, want) {
+                return true;
+            }
+            if depth >= 8 {
+                return false;
+            }
+            let Some(info) = tc.class(&have.class) else { return false };
+            for sup in &info.supers {
+                if sup.class == QUANTIFIED_CLASS {
+                    continue;
+                }
+                let sp = super::types::subst_gen_pred(sup, &have.args);
+                if go(tc, &sp, want, depth + 1) {
+                    return true;
+                }
+            }
+            false
+        }
+        self.givens.iter().any(|g| go(self, &g.pred, want, 0))
     }
 
     fn could_unify(&self, a: &Ty, b: &Ty) -> bool {
@@ -3538,7 +3613,7 @@ impl Checker {
     /// Every defaultable variable is fixed in one pass; the rest is re-solved until stable.
     /// The predicate defaulting sees for a wanted: an implication waiting for its head's type
     /// (see `quantified_waits`) is seen as its head.
-    fn defaulting_view(&self, p: &Pred) -> Pred {
+    pub(super) fn defaulting_view(&self, p: &Pred) -> Pred {
         let p = self.metas_zonk_pred(p);
         if p.class == QUANTIFIED_CLASS {
             if let Some(Ty::Forall(ids, _, head)) = p.args.first() {
@@ -3693,7 +3768,30 @@ impl Checker {
             .or_else(|| self.coercible_partner_inner(m, false))
     }
 
-    fn coercible_partner_inner(&mut self, m: u32, nominal_only: bool) -> Option<Ty> {
+    fn coercible_partner_in_pair(
+        &self,
+        pa: &Ty,
+        pb: &Ty,
+        m: u32,
+        nominal_only: bool,
+        given_pairs: &[(Ty, Ty, bool)],
+    ) -> Option<Ty> {
+        let mut best: Option<Ty> = None;
+        self.coercible_partner_walk_pair(pa, pb, m, nominal_only, 0, given_pairs, &mut best);
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn coercible_partner_walk_pair(
+        &self,
+        pa: &Ty,
+        pb: &Ty,
+        m: u32,
+        nominal_only: bool,
+        depth: usize,
+        given_pairs: &[(Ty, Ty, bool)],
+        best: &mut Option<Ty>,
+    ) -> bool {
         // Through a newtype, its representation (containers' `coerce intersections`, from
         // `NonEmpty (Set t) -> Set t` to `NonEmpty (Intersection a) -> Intersection a`: `t` is
         // `a` under `Set`, or pqueue's `coerce mapMaybeWithKey`, where `k0` is `Down k` under
@@ -3818,10 +3916,18 @@ impl Checker {
                             .and_then(|t| t.cons.first())
                             .and_then(|con| c.env.datacons.get(con))
                             .is_some_and(|d| d.newtype);
-                        // Under a representational context, a newtype is unwrapped to its
-                        // representation rather than decomposed argument-wise; under a nominal
-                        // context, a newtype constructor is injective and nominal (`Down k0 ~N Down k`).
-                        if ctx_role == Role::Nominal || !is_newtype {
+                        // Under a representational context, an unwrappable newtype is unwrapped
+                        // to its representation rather than decomposed argument-wise; if it
+                        // cannot be unwrapped (e.g. abstract/constrained newtype or depth cap),
+                        // decompose by its parameter roles instead of falling through to AppCo's
+                        // nominal argument rule. Under a nominal context, a newtype constructor
+                        // is injective and nominal (`Down k0 ~N Down k`).
+                        let can_unwrap = is_newtype
+                            && ctx_role != Role::Nominal
+                            && depth < 8
+                            && (c.newtype_unwrap_general(&a).is_some()
+                                || c.newtype_unwrap_general(&b).is_some());
+                        if ctx_role == Role::Nominal || !can_unwrap {
                             for (i, (xa, xb)) in args_a.iter().zip(args_b.iter()).enumerate() {
                                 let sub_role = if ctx_role == Role::Nominal {
                                     Role::Nominal
@@ -3900,6 +4006,10 @@ impl Checker {
             }
             false
         }
+        walk(self, pa, pb, m, Role::Representational, nominal_only, depth, given_pairs, best)
+    }
+
+    fn coercible_partner_inner(&mut self, m: u32, nominal_only: bool) -> Option<Ty> {
         let pairs = std::mem::take(&mut self.coercions);
         let kept: Vec<(Ty, Ty)> = pairs.into_iter().filter(|(a, b)| self.has_metas(a) || self.has_metas(b)).collect();
         let (given_pairs, _) = self.collect_given_coercible_pairs(true);
@@ -3910,7 +4020,7 @@ impl Checker {
             let pa = strip_kind_sigs(&self.normalize(a));
             let pb = strip_kind_sigs(&self.normalize(b));
             if !matches!(pa, Ty::Meta(_)) && !matches!(pb, Ty::Meta(_)) {
-                if walk(self, &pa, &pb, m, Role::Representational, nominal_only, 0, &given_pairs, &mut best) {
+                if self.coercible_partner_walk_pair(&pa, &pb, m, nominal_only, 0, &given_pairs, &mut best) {
                     break;
                 }
                 continue;
@@ -3919,11 +4029,11 @@ impl Checker {
                 for (ga, gb, _) in &given_pairs {
                     for (lhs, rhs) in [(ga, gb), (gb, ga)] {
                         if *lhs == pb && matches!(pa, Ty::Meta(x) if x == m) {
-                            if walk(self, &pa, rhs, m, Role::Representational, false, 1, &given_pairs, &mut best) {
+                            if self.coercible_partner_walk_pair(&pa, rhs, m, false, 1, &given_pairs, &mut best) {
                                 break;
                             }
                         } else if *lhs == pa && matches!(pb, Ty::Meta(x) if x == m) {
-                            if walk(self, rhs, &pb, m, Role::Representational, false, 1, &given_pairs, &mut best) {
+                            if self.coercible_partner_walk_pair(rhs, &pb, m, false, 1, &given_pairs, &mut best) {
                                 break;
                             }
                         }
@@ -5748,5 +5858,113 @@ mod application_contraction_tests {
         });
         let (_ev2, ctx2) = tc.find_quantified_given(&want).expect("expected superclass quantified given match");
         assert_eq!(ctx2, vec![Pred { class: "M.Ord".into(), args: vec![a] }]);
+    }
+
+    #[test]
+    fn given_could_match_walks_superclasses() {
+        let mut tc = Checker::new();
+        tc.env.classes.insert(
+            "M.Subsume".into(),
+            super::super::env::ClassInfo {
+                name: "M.Subsume".into(),
+                nparams: 2,
+                supers: Vec::new(),
+                methods: Vec::new(),
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "M.C:Subsume".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+        tc.env.classes.insert(
+            "M.SubWrap".into(),
+            super::super::env::ClassInfo {
+                name: "M.SubWrap".into(),
+                nparams: 2,
+                supers: vec![Pred {
+                    class: "M.Subsume".into(),
+                    args: vec![Ty::Gen(0), Ty::Gen(1)],
+                }],
+                methods: Vec::new(),
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "M.C:SubWrap".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+        let r = tc.metas.fresh_skolem("r");
+        let r2 = tc.metas.fresh_skolem("r'");
+        let m = tc.meta();
+        tc.givens.push(Given {
+            pred: Pred { class: "M.SubWrap".into(), args: vec![r, r2.clone()] },
+            ev: Core::Var("dSubWrap".into()),
+        });
+        assert!(tc.given_could_match(&Pred {
+            class: "M.Subsume".into(),
+            args: vec![m.clone(), r2],
+        }));
+        assert!(!tc.given_could_match(&Pred {
+            class: "M.Subsume".into(),
+            args: vec![m, Ty::con("M.Concrete")],
+        }));
+    }
+
+    #[test]
+    fn improve_quantified_resolves_nominal_coercible_partner_through_abstract_newtype() {
+        let mut tc = Checker::new();
+        tc.tycon_roles.insert("M.HashMap".into(), vec![Role::Nominal, Role::Representational]);
+        tc.tycon_roles.insert("M.AbsParser".into(), vec![Role::Representational]);
+        tc.env.tycons.insert(
+            "M.AbsParser".into(),
+            super::super::env::TyConInfo {
+                arity: 1,
+                cons: vec!["M.MkAbsParser".into()],
+                is_boot_abstract: false,
+            },
+        );
+        // A constrained newtype so `newtype_unwrap_general` returns `None`, forcing same-head
+        // parameter-role decomposition instead of AppCo's nominal argument rule.
+        tc.env.datacons.insert(
+            "M.MkAbsParser".into(),
+            super::super::env::DataCon {
+                name: "M.MkAbsParser".into(),
+                tycon: "M.AbsParser".into(),
+                tag: 0,
+                arity: 1,
+                scheme: super::super::types::Scheme {
+                    nvars: 1,
+                    names: vec!["a".into()],
+                    visible: Vec::new(),
+                    preds: vec![Pred { class: "M.Dummy".into(), args: vec![Ty::Gen(0)] }],
+                    ty: Ty::fun(Ty::Gen(0), Ty::app(Ty::con("M.AbsParser"), Ty::Gen(0))),
+                },
+                fields: Vec::new(),
+                newtype: true,
+                strict: vec![false],
+                field_mults: Vec::new(),
+            },
+        );
+
+        let a = tc.metas.fresh_skolem("a");
+        let k = tc.metas.fresh_skolem("k");
+        let v = tc.metas.fresh_skolem("v");
+        let mk = tc.meta();
+        let hm_kv = Ty::apps(Ty::con("M.HashMap"), vec![k.clone(), v.clone()]);
+        let hm_mv = Ty::apps(Ty::con("M.HashMap"), vec![mk.clone(), v]);
+        let lhs = Ty::app(Ty::con("M.AbsParser"), hm_mv);
+        let rhs = Ty::app(Ty::con("M.AbsParser"), a.clone());
+        let ctx = vec![Pred {
+            class: "GHC.Types.Coercible".into(),
+            args: vec![a, hm_kv],
+        }];
+        let head = Ty::apps(Ty::con("GHC.Types.Coercible"), vec![lhs, rhs]);
+        let pred = Pred {
+            class: QUANTIFIED_CLASS.into(),
+            args: vec![Ty::Forall(Vec::new(), ctx, Rc::new(head))],
+        };
+        tc.improve_quantified(&pred).expect("improve_quantified failed");
+        assert_eq!(tc.metas.prune(&mk), k);
     }
 }

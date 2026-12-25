@@ -206,11 +206,6 @@ pub struct Checker {
     pub flex_kinds: Vec<u32>,
     /// Equalities involving type families that cannot be decided yet.
     pub deferred_eqs: Vec<DeferredEq>,
-    /// While an unsigned binding group's wanteds are solved: the number of givens in scope then.
-    /// A wanted with unknowns that one of them might match waits for the enclosing scope rather
-    /// than take an instance (see `given_could_match`); nested scopes with givens of their own do
-    /// not wait.
-    pub given_wait: Option<usize>,
     /// Annotated kinds of skolem variables in scope (e.g. from kind-annotated instance heads).
     pub skol_kinds: HashMap<u32, String>,
     /// Concrete applied data-kind `Ty` for skolem variables in scope (e.g. `Method ServerToClient Notification`).
@@ -359,7 +354,6 @@ impl Checker {
             quote_monads: Vec::new(),
             flex_kinds: Vec::new(),
             deferred_eqs: Vec::new(),
-            given_wait: None,
             skol_kinds: HashMap::new(),
             skol_kind_tys: HashMap::new(),
             poly_kinds: true,
@@ -514,7 +508,6 @@ impl Checker {
         let saved_warnings_len = self.warnings.len();
         let saved_known_cons_len = self.known_cons.len();
         let saved_suppress_pat_warnings = self.suppress_pat_warnings;
-        let saved_given_wait = self.given_wait;
         let saved_flex_kinds = self.flex_kinds.clone();
         let saved_skol_apps = self.skol_apps.clone();
         let saved_skol_binds = self.metas.skol_binds.clone();
@@ -565,7 +558,6 @@ impl Checker {
             self.warnings.truncate(saved_warnings_len);
             self.known_cons.truncate(saved_known_cons_len);
             self.suppress_pat_warnings = saved_suppress_pat_warnings;
-            self.given_wait = saved_given_wait;
             self.flex_kinds = saved_flex_kinds;
             self.skol_apps = saved_skol_apps;
             self.metas.skol_binds = saved_skol_binds;
@@ -2299,27 +2291,43 @@ impl Checker {
         let mut result = if introduced {
             // Wanteds that wait for a given whose constraint is not known yet become implications.
             let under: Vec<(Pred, Core)> = self.givens[mark.givens..].iter().map(|g| (g.pred.clone(), g.ev.clone())).collect();
+            let deferred_wanted_start = self.wanted.len();
             let (inner, deferred) = self.defer_under(inner, &under, true);
             self.solve(inner).and_then(|(mut binds, mut residual)| {
                 binds.extend(deferred);
-                if !residual.is_empty() && !self.coercions.is_empty() {
+                if (!residual.is_empty() || self.wanted.len() > deferred_wanted_start) && !self.coercions.is_empty() {
                     let mut metas = Vec::new();
-                    for w in &residual {
-                        let p = self.metas_zonk_pred(&w.pred);
+                    for w in residual.iter().chain(&self.wanted[deferred_wanted_start..]) {
+                        let p = self.defaulting_view(&w.pred);
                         for a in &p.args {
                             self.metas.free_metas(a, &mut metas);
                         }
                     }
+                    metas.sort_unstable();
+                    metas.dedup();
+                    let local_ex_ids: Vec<u32> = self.existential_skols[mark.existentials..]
+                        .iter()
+                        .map(|(id, _, _)| *id)
+                        .collect();
                     let mut progress_nom = false;
                     for &m in &metas {
                         if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
                             if let Some(t) = self.coercible_partner_nominal(m) {
-                                self.metas.set_subst(m, Some(t));
-                                progress_nom = true;
+                                let escapes = !local_ex_ids.is_empty()
+                                    && (m as usize) < mark.meta_mark
+                                    && types::Metas::find_skol_in_raw(
+                                        &self.metas.zonk_local_skols(&t, &local_ex_ids),
+                                        &local_ex_ids,
+                                    )
+                                    .is_some();
+                                if !escapes {
+                                    self.metas.set_subst(m, Some(t));
+                                    progress_nom = true;
+                                }
                             }
                         }
                     }
-                    if progress_nom {
+                    if progress_nom && !residual.is_empty() {
                         let (more, rest) = self.solve(residual)?;
                         binds.extend(more);
                         residual = rest;
@@ -2328,12 +2336,21 @@ impl Checker {
                     for m in metas {
                         if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
                             if let Some(t) = self.coercible_partner(m) {
-                                self.metas.set_subst(m, Some(t));
-                                progress = true;
+                                let escapes = !local_ex_ids.is_empty()
+                                    && (m as usize) < mark.meta_mark
+                                    && types::Metas::find_skol_in_raw(
+                                        &self.metas.zonk_local_skols(&t, &local_ex_ids),
+                                        &local_ex_ids,
+                                    )
+                                    .is_some();
+                                if !escapes {
+                                    self.metas.set_subst(m, Some(t));
+                                    progress = true;
+                                }
                             }
                         }
                     }
-                    if progress {
+                    if progress && !residual.is_empty() {
                         let (more, rest) = self.solve(residual)?;
                         binds.extend(more);
                         residual = rest;
@@ -4361,6 +4378,134 @@ instance Each IntT (Vec a) (Vec b) a b where
                 .collect::<Vec<_>>()
                 .join("\n");
             panic!("expected generative data family fundep instance not to conflict with EitherT, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn polysemy_subsume_rank2_defers_incoherent_instance_for_given() {
+        let body = r#"
+infixr 0 $
+($) :: (a -> b) -> a -> b
+f $ x = f x
+
+infixr 9 .
+(.) :: (b -> c) -> (a -> b) -> a -> c
+(f . g) x = f (g x)
+
+data Union (r :: [(* -> *) -> * -> *]) (m :: * -> *) a = Union a
+newtype Sem r a = Sem { runSem :: forall m. (forall x. Union r (Sem r) x -> m x) -> m a }
+
+hoist :: (forall x. m x -> n x) -> Union r m a -> Union r n a
+hoist _ (Union a) = Union a
+
+hoistSem :: (forall x. Union r (Sem r) x -> Union r' (Sem r') x) -> Sem r a -> Sem r' a
+hoistSem nat (Sem m) = Sem (\k -> m (k . nat))
+
+class Member e r
+class Raise r r'
+instance {-# OVERLAPPING #-} Raise r r
+instance (r' ~ (e ': r''), Raise r r'') => Raise r r'
+
+class Subsume r r' where
+  subsumeUnion :: Union r m a -> Union r' m a
+instance Subsume '[] r where
+  subsumeUnion (Union a) = Union a
+instance (Member e r', Subsume r r') => Subsume (e ': r) r' where
+  subsumeUnion (Union a) = Union a
+instance {-# INCOHERENT #-} Raise r r' => Subsume r r' where
+  subsumeUnion (Union a) = Union a
+
+subsume_ :: forall r r' a. Subsume r r' => Sem r a -> Sem r' a
+subsume_ = hoistSem $ hoist subsume_ . subsumeUnion
+
+class Subsume r r' => SubWrap r r'
+subsumeViaSuper :: forall r r' a. SubWrap r r' => Sem r a -> Sem r' a
+subsumeViaSuper = hoistSem $ hoist subsume_ . subsumeUnion
+"#;
+        if let Err(errs) = check_source(
+            "DataKinds, FlexibleContexts, FlexibleInstances, GADTs, KindSignatures, MultiParamTypeClasses, PolyKinds, RankNTypes, ScopedTypeVariables, StarIsType, TypeOperators, UndecidableInstances",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected polysemy subsume_ and superclass given variant to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn autodocodec_gadt_coercible_wildcard_partner_resolves_in_alt() {
+        let full = r#"{-# LANGUAGE NoImplicitPrelude, DataKinds, FlexibleContexts, FlexibleInstances, GADTs, KindSignatures, MonoLocalBinds, MultiParamTypeClasses, PartialTypeSignatures, RankNTypes, RoleAnnotations, ScopedTypeVariables, StarIsType #-}
+module GHC.Types where
+
+class Coercible a b
+coerce :: Coercible a b => a -> b
+coerce = coerce
+
+type role HashMap nominal representational
+data HashMap k v = HM k v
+
+newtype Parser a = Parser { runParser :: forall f r. (a -> f r) -> f r }
+data Res = Res
+
+emptyParser :: Parser a
+emptyParser = emptyParser
+
+class FromJSONKey k where
+  fromKey :: k -> k
+
+class ToJSONKey k where
+  toKey :: k -> k
+
+class FromJSON1 f where
+  liftParse :: (a -> Parser a) -> Parser (f a)
+
+class ToJSON1 f where
+  liftTo :: (a -> Res) -> f a -> Res
+
+instance FromJSONKey k => FromJSON1 (HashMap k) where
+  liftParse _ = emptyParser
+
+instance ToJSONKey k => ToJSON1 (HashMap k) where
+  liftTo f (HM _ v) = f v
+
+data ValueCodec a b where
+  HashMapCodec ::
+    (FromJSONKey k, ToJSONKey k, Coercible a (HashMap k v), Coercible b (HashMap k v)) =>
+    ValueCodec v v -> ValueCodec a b
+
+decodeCodec :: ValueCodec a b -> Parser b
+decodeCodec codec = case codec of
+  HashMapCodec c -> coerce (liftParse (\_ -> decodeCodec c) :: Parser (HashMap _ _))
+
+encodeCodec :: ValueCodec a b -> a -> Res
+encodeCodec codec val = case codec of
+  HashMapCodec c -> liftTo (encodeCodec c) (coerce val :: HashMap _ _)
+
+useMap :: HashMap k v -> Res
+useMap _ = Res
+
+encodeOnlyCoerce :: ValueCodec a b -> a -> Res
+encodeOnlyCoerce codec val = case codec of
+  HashMapCodec _ -> useMap (coerce val :: HashMap _ _)
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
+        tc.mono_local_binds = exts.is_on("MonoLocalBinds");
+        tc.flexible_instances = exts.is_on("FlexibleInstances");
+        if let Err(errs) = tc.check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected autodocodec HashMapCodec wildcards to resolve via Coercible partner, got:\n{rendered}");
         }
     }
 }

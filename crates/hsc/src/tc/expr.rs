@@ -2189,6 +2189,9 @@ impl Checker {
                 now.push(w);
                 continue;
             }
+            if !quantified && w.pred.class == "GHC.Types.Coercible" && w.pred.args.len() == 2 {
+                self.coercions.push((w.pred.args[0].clone(), w.pred.args[1].clone()));
+            }
             let (ctx, head) = match self.metas.zonk(&w.pred.args[0]) {
                 Ty::Forall(ids, c, h) if quantified && ids.is_empty() => {
                     (preds.iter().cloned().chain(c.iter().cloned()).collect::<Vec<_>>(), (*h).clone())
