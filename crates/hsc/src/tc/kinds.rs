@@ -16,7 +16,7 @@ use std::rc::Rc;
 use super::convert::global_tycon_name;
 use super::types::{unqualify, Ty, ARROW, LIST};
 use super::{Checker, TcError, TR};
-use crate::syntax::ast::{ClassDecl, ConDecl, ConFields, DataDecl, Decl, Lit, Loc, TyVarBind, Type, TypeEquation};
+use crate::syntax::ast::{ClassDecl, ConDecl, ConFields, DataDecl, Decl, InstDecl, Lit, Loc, QName, TyVarBind, Type, TypeEquation};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -855,6 +855,24 @@ struct PendingData<'a> {
     vars: TyVars,
     kvars: TyVars,
     has_sig: bool,
+    rep_res_k: Option<Kind>,
+}
+
+/// If `t` is a data family representation type application (`R:... a b ...`) defined in `module`,
+/// returns its unqualified constructor name (`R:...`).
+fn data_rep_head<'a>(mut t: &'a Type, module: &str) -> Option<&'a str> {
+    loop {
+        match t {
+            Type::App(f, _) | Type::Sig(f, _) => t = f,
+            Type::Con(q, _)
+                if q.name.starts_with("R:")
+                    && q.qual.as_deref().is_none_or(|m| m == module) =>
+            {
+                return Some(q.name.as_str());
+            }
+            _ => return None,
+        }
+    }
 }
 
 struct PendingSyn<'a> {
@@ -1419,6 +1437,7 @@ impl Checker {
         let mut local_cons: LocalCons<'_> = HashMap::new();
         let mut type_decl_indices: Vec<usize> = Vec::new();
         let mut name_to_node: HashMap<String, usize> = HashMap::new();
+        let mut data_rep_eqs: HashMap<String, (&QName, &TypeEquation, Option<&InstDecl>)> = HashMap::new();
         for (idx, d) in decls.iter().enumerate() {
             match d {
                 Decl::KindSig { name, kind, .. } => {
@@ -1451,6 +1470,20 @@ impl Checker {
                         }
                     }
                 }
+                Decl::TypeInstance { name, equation, .. } => {
+                    if let Some(rep) = data_rep_head(&equation.rhs, &self.module) {
+                        data_rep_eqs.insert(rep.to_string(), (name, equation, None));
+                    }
+                }
+                Decl::Instance(id) => {
+                    for sub in &id.decls {
+                        if let Decl::TypeInstance { name, equation, .. } = sub {
+                            if let Some(rep) = data_rep_head(&equation.rhs, &self.module) {
+                                data_rep_eqs.insert(rep.to_string(), (name, equation, Some(id)));
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1461,6 +1494,26 @@ impl Checker {
         for (node, &decl_idx) in type_decl_indices.iter().enumerate() {
             let mut deps = Vec::new();
             collect_decl_type_deps(&decls[decl_idx], &self.module, &sigs, &name_to_node, &mut deps);
+            if let Decl::Data(dd) = &decls[decl_idx] {
+                if let Some((fam, eq, opt_inst)) = data_rep_eqs.get(&dd.name) {
+                    let fam_ty = Type::Con((*fam).clone(), eq.loc);
+                    collect_type_deps(&fam_ty, &self.module, &name_to_node, &mut deps);
+                    for arg in &eq.args {
+                        collect_type_deps(arg, &self.module, &name_to_node, &mut deps);
+                    }
+                    if let Some(id) = opt_inst {
+                        for tv in &id.binders {
+                            if let Some(k) = &tv.kind {
+                                collect_type_deps(k, &self.module, &name_to_node, &mut deps);
+                            }
+                        }
+                        for c in &id.context {
+                            collect_type_deps(c, &self.module, &name_to_node, &mut deps);
+                        }
+                        collect_type_deps(&id.head, &self.module, &name_to_node, &mut deps);
+                    }
+                }
+            }
             deps.sort_unstable();
             deps.dedup();
             edges[node] = deps;
@@ -1579,9 +1632,9 @@ impl Checker {
                                     });
                                 }
                             }
-                            pending_data.push(PendingData { dd, vars, kvars, has_sig: true });
+                            pending_data.push(PendingData { dd, vars, kvars, has_sig: true, rep_res_k: None });
                         } else {
-                            let res_k = if let Some(ksig) = &dd.kind_sig {
+                            let (res_k, rep_res_k) = if let Some(ksig) = &dd.kind_sig {
                                 let (binders, _arrows, ret) = split_type_arrows(ksig);
                                 for b in binders {
                                     let m = self.kinds.fresh();
@@ -1590,9 +1643,12 @@ impl Checker {
                                         explicit_order.push(id);
                                     }
                                 }
-                                self.kind_from_type_in_scope(ret, &mut kvars)
+                                (self.kind_from_type_in_scope(ret, &mut kvars), None)
+                            } else if data_rep_eqs.contains_key(&dd.name) {
+                                let m = self.kinds.fresh();
+                                (m.clone(), Some(m))
                             } else {
-                                Kind::Star
+                                (Kind::Star, None)
                             };
                             let mut params = Vec::with_capacity(dd.tyvars.len());
                             for tv in &dd.tyvars {
@@ -1610,11 +1666,11 @@ impl Checker {
                             if has_cusk {
                                 let general = self.kinds.generalise_with_order(&kind, &explicit_order);
                                 self.kinds.tycons.insert(full, general);
-                                pending_data.push(PendingData { dd, vars, kvars, has_sig: true });
+                                pending_data.push(PendingData { dd, vars, kvars, has_sig: true, rep_res_k });
                             } else {
                                 self.kinds.tycons.insert(full.clone(), kind);
                                 to_generalise.push((full, explicit_order));
-                                pending_data.push(PendingData { dd, vars, kvars, has_sig: false });
+                                pending_data.push(PendingData { dd, vars, kvars, has_sig: false, rep_res_k });
                             }
                         }
                     }
@@ -1921,6 +1977,57 @@ impl Checker {
 
             // Pass 2: check bodies of Data, TypeSyn, Class, and closed TypeFamily declarations in this SCC.
             for mut pd in pending_data {
+                // Data family representation types (`R:...`) inherit parameter and result kinds
+                // from their family equation (`F args = R:... vars`) and enclosing class instance
+                // header/context; otherwise phantom parameters default to `Type` under NoPolyKinds.
+                if let Some((fam, eq, opt_inst)) = data_rep_eqs.get(&pd.dd.name) {
+                    let fam_ty = Type::Con((*fam).clone(), eq.loc);
+                    if let Ok(mut fk) = self.kind_of(&fam_ty, &mut pd.vars, &mut pd.kvars, &local_cons, eq.loc) {
+                        let mut args_ok = true;
+                        for arg in &eq.args {
+                            match self.kind_of(arg, &mut pd.vars, &mut pd.kvars, &local_cons, eq.loc) {
+                                Ok(ka) => {
+                                    fk = self.kinds.instantiate_forall(&fk);
+                                    let rest = self.kinds.fresh();
+                                    let _ = self.kinds.unify(&fk, &arr(ka, rest.clone()));
+                                    fk = rest;
+                                }
+                                Err(_) => {
+                                    args_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if args_ok {
+                            if let Ok(krhs) = self.kind_of(&eq.rhs, &mut pd.vars, &mut pd.kvars, &local_cons, eq.loc) {
+                                let _ = self.kinds.unify(&krhs, &fk);
+                            }
+                        }
+                    }
+                    if let Some(id) = opt_inst {
+                        let mut ivars = pd.vars.clone();
+                        let mut ikvars = pd.kvars.clone();
+                        for tv in &id.binders {
+                            if let Some(tk) = &tv.kind {
+                                let ak = self.kind_from_type_in_scope(tk, &mut ikvars);
+                                if let Some(prev) = ivars.get(&tv.name).cloned() {
+                                    let _ = self.kinds.unify(&prev, &ak);
+                                } else {
+                                    ivars.insert(tv.name.clone(), ak);
+                                }
+                            }
+                        }
+                        let _ = self.expect_constraint(&id.head, &mut ivars, &mut ikvars, &local_cons, id.loc);
+                        for ctx in &id.context {
+                            let _ = self.expect_constraint(ctx, &mut ivars, &mut ikvars, &local_cons, id.loc);
+                        }
+                    }
+                    if let Some(ref rk) = pd.rep_res_k {
+                        if matches!(self.kinds.zonk(rk), Kind::Meta(_)) {
+                            let _ = self.kinds.unify(rk, &Kind::Star);
+                        }
+                    }
+                }
                 for ctx in &pd.dd.context {
                     if let Err(err) = self.expect_constraint(ctx, &mut pd.vars, &mut pd.kvars, &local_cons, pd.dd.loc) {
                         self.record_error(err);
