@@ -3609,6 +3609,7 @@ impl Driver {
         self.checker.newtype_deriving = exts.is_on("GeneralizedNewtypeDeriving");
         self.checker.derive_anyclass = exts.is_on("DeriveAnyClass");
         self.checker.poly_kinds = exts.is_on("PolyKinds");
+        self.checker.cusks = exts.is_on("CUSKs");
         self.checker.linear_types = exts.is_on("LinearTypes");
         self.checker.warning_options = exts.warnings.clone();
         self.checker.suppress_pat_warnings = source.is_none();

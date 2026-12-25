@@ -1660,9 +1660,10 @@ impl Checker {
                                 params.push(k);
                             }
                             let kind = params.into_iter().rev().fold(res_k, |acc, p| arr(p, acc));
-                            let has_cusk = dd.kind_sig.is_some()
+                            let has_cusk = self.poly_kinds
+                                && !data_rep_eqs.contains_key(&dd.name)
                                 && dd.tyvars.iter().all(|tv| tv.kind.is_some())
-                                && self.poly_kinds;
+                                && (dd.kind_sig.is_some() || (self.cusks && !dd.tyvars.is_empty()));
                             if has_cusk {
                                 let general = self.kinds.generalise_with_order(&kind, &explicit_order);
                                 self.kinds.tycons.insert(full, general);

@@ -212,6 +212,8 @@ pub struct Checker {
     pub skol_kind_tys: HashMap<u32, Ty>,
     /// PolyKinds is on in the module being checked: unsolved declaration kind metas are generalised.
     pub poly_kinds: bool,
+    /// CUSKs is on in the module being checked: data declarations with kinded tyvars have a CUSK.
+    pub cusks: bool,
     /// Accumulated typechecker errors for multi-error reporting.
     pub errors: Vec<TcError>,
     /// Qualified variable names whose bindings failed and were given the polymorphic error scheme.
@@ -357,6 +359,7 @@ impl Checker {
             skol_kinds: HashMap::new(),
             skol_kind_tys: HashMap::new(),
             poly_kinds: true,
+            cusks: true,
             errors: Vec::new(),
             poisoned_vars: std::collections::HashSet::new(),
             bad_sig_names: std::collections::HashSet::new(),
