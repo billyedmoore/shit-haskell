@@ -2585,11 +2585,7 @@ impl Checker {
     }
 
     fn find_quantified_given(&self, want: &Pred) -> Option<(Core, Vec<Pred>)> {
-        let fam_want: Option<Pred> = {
-            let zonked: Vec<Ty> = want.args.iter().map(|t| self.metas.zonk(t)).collect();
-            let fam_args: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
-            (fam_args != zonked).then(|| Pred { class: want.class.clone(), args: fam_args })
-        };
+        let fam_want: std::cell::OnceCell<Option<Pred>> = std::cell::OnceCell::new();
         for (gpred, gev) in self.quantified_givens() {
             let Ty::Forall(ids, ctx, head) = self.metas.zonk(&gpred.args[0]) else { continue };
             let gens: Vec<Ty> = (0..ids.len()).map(|k| Ty::Gen(k as u32)).collect();
@@ -2603,7 +2599,12 @@ impl Checker {
             let mut path: Vec<(String, usize, usize)> = Vec::new();
             let matched = self.quantified_match(&have, want, ids.len(), &mut path, 0).or_else(|| {
                 path.clear();
-                fam_want.as_ref().and_then(|fw| self.quantified_match(&have, fw, ids.len(), &mut path, 0))
+                let fw = fam_want.get_or_init(|| {
+                    let zonked: Vec<Ty> = want.args.iter().map(|t| self.metas.zonk(t)).collect();
+                    let fam_args: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
+                    (fam_args != zonked).then(|| Pred { class: want.class.clone(), args: fam_args })
+                });
+                fw.as_ref().and_then(|fw| self.quantified_match(&have, fw, ids.len(), &mut path, 0))
             });
             if let Some(sub) = matched {
                 let inst: Vec<Ty> = sub.into_iter().map(|s| s.unwrap_or(Ty::con("Builtin.()"))).collect();

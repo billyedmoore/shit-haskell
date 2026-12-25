@@ -3313,6 +3313,16 @@ impl Driver {
     fn compile_module_binds(
         &mut self, m: Module, exts: Extensions, path: &Path, source: Option<&str>, entry_name: Option<&str>,
     ) -> Result<(Vec<String>, Vec<TopBind>), String> {
+        let prev_all = self.checker.all_instances_visible;
+        self.checker.seal_instance_visibility(&m.name);
+        let res = self.compile_module_binds_inner(m, exts, path, source, entry_name);
+        self.checker.all_instances_visible = prev_all;
+        res
+    }
+
+    fn compile_module_binds_inner(
+        &mut self, m: Module, exts: Extensions, path: &Path, source: Option<&str>, entry_name: Option<&str>,
+    ) -> Result<(Vec<String>, Vec<TopBind>), String> {
         let name = m.name.clone();
         // HSC_PROGRESS: each module compiled, with the compiler's resident memory then.
         if std::env::var_os("HSC_PROGRESS").is_some() {

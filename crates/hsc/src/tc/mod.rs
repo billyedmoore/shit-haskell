@@ -271,6 +271,11 @@ pub struct Checker {
     /// itself), used to isolate instances per GHC's module-scoped visibility rules. `None`
     /// means no module filtering (e.g. standalone unit tests checking a single module directly).
     pub visible_modules: Option<crate::fx::FxHashSet<String>>,
+    /// Fast-path flag set by the driver right before checking a module when every instance
+    /// already present in `self.env.instances` is visible under `visible_modules` (so any
+    /// newly added instances in the current module are also visible, making `is_instance_visible`
+    /// a single boolean check).
+    pub all_instances_visible: bool,
 }
 
 /// The module name of built-in syntax.
@@ -377,6 +382,7 @@ impl Checker {
             lazy_pat_depth: 0,
             tycon_roles: HashMap::new(),
             visible_modules: None,
+            all_instances_visible: false,
         };
         c.install_builtins();
         c
@@ -398,6 +404,24 @@ impl Checker {
             || matches!(module, "GHC.Types" | "GHC.Classes" | "GHC.Tuple")
     }
 
+    /// Recomputes `all_instances_visible` for checking `current_module` against the current
+    /// `visible_modules` set and loaded `env.instances`. Call right before `compile_module`
+    /// (after any TH splice loading) so `is_instance_visible` becomes a single boolean check
+    /// whenever no non-imported sibling instances are loaded.
+    pub fn seal_instance_visibility(&mut self, current_module: &str) {
+        self.all_instances_visible = match &self.visible_modules {
+            None => true,
+            Some(visible) => self.env.instances.iter().all(|inst| {
+                let Some(m) = inst.defining_module() else {
+                    return true;
+                };
+                m == current_module
+                    || visible.contains(m)
+                    || (!inst.is_orphan && Self::is_wired_instance_module(m))
+            }),
+        };
+    }
+
     /// Whether `inst` is visible while checking the current module.
     ///
     /// Per GHC's module-scoped visibility rules, an instance defined in module `D` is visible
@@ -414,6 +438,9 @@ impl Checker {
     /// neither imports the other.
     #[inline]
     pub fn is_instance_visible(&self, inst: &env::InstInfo) -> bool {
+        if self.all_instances_visible {
+            return true;
+        }
         let Some(visible) = &self.visible_modules else {
             return true;
         };
