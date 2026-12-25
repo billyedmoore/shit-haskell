@@ -4508,6 +4508,263 @@ encodeOnlyCoerce codec val = case codec of
             panic!("expected autodocodec HashMapCodec wildcards to resolve via Coercible partner, got:\n{rendered}");
         }
     }
+
+    #[test]
+    fn closed_type_family_nat_recursion_does_not_partial_reduce() {
+        use crate::rename::iface::{EntKind, Entity, GName, Iface};
+        let full = r#"{-# LANGUAGE NoImplicitPrelude, DataKinds, EmptyDataDecls, KindSignatures, PolyKinds, TypeFamilies, TypeOperators, UndecidableInstances #-}
+module Test where
+import GHC.Internal.TypeNats (Nat, type (-))
+
+data Proxy a = Proxy
+type family Err (n :: Nat) :: k
+
+type family Index' (n :: Nat) (l :: [k]) (l2 :: [k]) :: k where
+  Index' 0 (x ': _)  _  = x
+  Index' n (_ ': xs) l2 = Index' (n - 1) xs l2
+  Index' n '[]       l2 = Err n
+
+type family Index (n :: Nat) (l :: [k]) :: k where
+  Index n l = Index' n l l
+
+check0 :: Proxy (Index 0 '[a, b]) -> Proxy a
+check0 p = p
+
+check1 :: Proxy (Index 1 '[b, a]) -> Proxy a
+check1 p = p
+
+check2 :: Proxy (Index 2 '[c, b, a]) -> Proxy a
+check2 p = p
+
+checkOob :: Proxy (Index 3 '[b, a]) -> Proxy (Err 1)
+checkOob p = p
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(full, &[]).expect("parse failed");
+        let mut ifaces = BTreeMap::new();
+        let mut fixities = BTreeMap::new();
+        fixities.insert(
+            GName::new("GHC.Internal.TypeNats", "-"),
+            (crate::syntax::ast::Assoc::Left, 6),
+        );
+        ifaces.insert(
+            "GHC.Internal.TypeNats".to_string(),
+            Iface {
+                module: "GHC.Internal.TypeNats".to_string(),
+                exports: vec![
+                    Entity {
+                        kind: EntKind::TyCon,
+                        global: GName::new("GHC.Internal.TypeNats", "Nat"),
+                        subs: vec![],
+                        fields: vec![],
+                    },
+                    Entity {
+                        kind: EntKind::TyCon,
+                        global: GName::new("GHC.Internal.TypeNats", "-"),
+                        subs: vec![],
+                        fields: vec![],
+                    },
+                ],
+                fixities,
+                patsyns: BTreeMap::new(),
+                no_selectors: Vec::new(),
+                trust: Default::default(),
+            },
+        );
+        let (renamed, _iface) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.register_family("GHC.Internal.TypeNats.-", 2, false, false);
+        if let Err(errs) = tc.check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected closed type family Nat recursion (variant Index') to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn view_pattern_in_do_bind_irrefutable_no_monadfail() {
+        let irref_base = r#"{-# LANGUAGE NoImplicitPrelude, ViewPatterns #-}
+module Base where
+
+newtype Identity a = Identity a
+data Box a = MkBox a
+
+(>>=) :: Identity a -> (a -> Identity b) -> Identity b
+Identity x >>= f = f x
+
+toList :: Box a -> [a]
+toList (MkBox x) = [x]
+
+idFn :: a -> a
+idFn x = x
+
+mkPair :: a -> (a, a)
+mkPair x = (x, x)
+
+irref :: Identity (Box a) -> Identity ([a], a, [a], [a])
+irref m = do
+  (toList -> xs) <- m
+  (idFn -> (idFn -> y)) <- Identity xs
+  (mkPair -> (p, q)) <- Identity y
+  MkBox (idFn -> z) <- m
+  Identity (xs, z, p, q)
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(irref_base, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        if let Err(errs) = tc.check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected irrefutable view pattern in do-bind to typecheck without MonadFail, got:\n{rendered}");
+        }
+
+        // A refutable view pattern in a do-bind must still require `fail`.
+        let refut_base = r#"{-# LANGUAGE NoImplicitPrelude, ViewPatterns #-}
+module Base where
+
+newtype Identity a = Identity a
+data Maybe a = Nothing | Just a
+
+(>>=) :: Identity a -> (a -> Identity b) -> Identity b
+Identity x >>= f = f x
+
+idFn :: a -> a
+idFn x = x
+
+refut :: Identity (Maybe a) -> Identity a
+refut m = do
+  (idFn -> Just x) <- m
+  Identity x
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(refut_base, &[]).expect("parse failed");
+        let (renamed, _) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        assert!(
+            tc.check_module(&renamed).is_err(),
+            "expected refutable view pattern in do-bind to require fail"
+        );
+
+        // Same under RebindableSyntax (desugared by Renamer::is_irrefutable_pat).
+        let irref_rebind = r#"
+newtype Identity a = Identity a
+data Box a = MkBox a
+
+(>>=) :: Identity a -> (a -> Identity b) -> Identity b
+Identity x >>= f = f x
+
+toList :: Box a -> [a]
+toList (MkBox x) = [x]
+
+irref :: Identity (Box a) -> Identity [a]
+irref m = do
+  (toList -> xs) <- m
+  Identity xs
+"#;
+        if let Err(errs) = check_source("RebindableSyntax, ViewPatterns", irref_rebind) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected irrefutable view pattern under RebindableSyntax to typecheck without fail, got:\n{rendered}");
+        }
+
+        let refut_rebind = r#"{-# LANGUAGE NoImplicitPrelude, RebindableSyntax, ViewPatterns #-}
+module Test where
+newtype Identity a = Identity a
+data Maybe a = Nothing | Just a
+(>>=) :: Identity a -> (a -> Identity b) -> Identity b
+Identity x >>= f = f x
+idFn :: a -> a
+idFn x = x
+refut :: Identity (Maybe a) -> Identity a
+refut m = do
+  (idFn -> Just x) <- m
+  Identity x
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(refut_rebind, &[]).expect("parse failed");
+        assert!(
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).is_err(),
+            "expected refutable view pattern under RebindableSyntax to require fail in scope"
+        );
+    }
+
+    #[test]
+    fn operator_sections_with_rankn_parameters() {
+        let body = r#"
+data Bool = False | True
+
+class MyFunctor f where
+  myFmap :: (a -> b) -> f a -> f b
+
+newtype Id a = Id { runId :: a }
+instance MyFunctor Id where
+  myFmap f (Id x) = Id (f x)
+
+type Lens' s a = forall f. MyFunctor f => (a -> f a) -> s -> f s
+
+data TCState = TCState { stFlag :: Bool }
+
+stFlagLens :: Lens' TCState Bool
+stFlagLens f s = myFmap (\b -> TCState b) (f (stFlag s))
+
+setLens :: Lens' s a -> a -> s -> s
+setLens l a s = runId (l (\_ -> Id a) s)
+
+setLensFlip :: a -> Lens' s a -> s -> s
+setLensFlip a l s = setLens l a s
+
+secLeft :: Bool -> TCState -> TCState
+secLeft = (stFlagLens `setLens`)
+
+secLeftInferred = (stFlagLens `setLens`)
+
+useLeft :: TCState -> TCState
+useLeft = (stFlagLens `setLens`) True
+
+secRight :: Bool -> TCState -> TCState
+secRight = (`setLensFlip` stFlagLens)
+
+secRightInferred = (`setLensFlip` stFlagLens)
+
+useRight :: TCState -> TCState
+useRight = (`setLensFlip` stFlagLens) True
+
+higherOrder :: (Bool -> TCState -> TCState) -> TCState -> TCState
+higherOrder f s = f True s
+
+testExpectedLeft :: TCState -> TCState
+testExpectedLeft = higherOrder (stFlagLens `setLens`)
+
+testExpectedRight :: TCState -> TCState
+testExpectedRight = higherOrder (`setLensFlip` stFlagLens)
+
+consLeft :: [Bool] -> [Bool]
+consLeft = (True :)
+
+consRight :: Bool -> [Bool]
+consRight = (: [])
+"#;
+        if let Err(errs) = check_source("RankNTypes, ScopedTypeVariables", body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected left/right sections with rank-N parameters to typecheck, got:\n{rendered}");
+        }
+    }
 }
 
 /// GHC.Prim's boxed unlifted types and their arities: each has kind `.. -> UnliftedType`.

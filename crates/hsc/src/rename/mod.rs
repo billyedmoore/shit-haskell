@@ -2003,7 +2003,10 @@ impl<'a> Renamer<'a> {
     fn is_irrefutable_pat(&self, p: &Pat) -> bool {
         match p {
             Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
-            Pat::As(_, inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => self.is_irrefutable_pat(inner),
+            Pat::As(_, inner, _)
+            | Pat::Bang(inner, _)
+            | Pat::Sig(inner, _, _)
+            | Pat::View(_, inner, _) => self.is_irrefutable_pat(inner),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.is_irrefutable_pat(p)),
             Pat::Con(q, args, _) => self.is_single_con(q) && args.iter().all(|p| self.is_irrefutable_pat(p)),
             Pat::Rec { con, fields, .. } => {
@@ -2030,6 +2033,104 @@ impl<'a> Renamer<'a> {
             None => check_entities(&self.own),
             Some(m) if m == self.module => check_entities(&self.own),
             Some(m) => self.ifaces.get(m).is_some_and(|i| check_entities(&i.exports)),
+        }
+    }
+
+    /// Extracts the derived type (the last argument of the class head) from a renamed
+    /// standalone deriving head `forall ... . ctx => Class a1 ... aN`.
+    fn derived_head_target(mut ty: &Type) -> Option<&Type> {
+        loop {
+            match ty {
+                Type::Forall { body, .. } | Type::Qual(_, body) | Type::Sig(body, _) => ty = body,
+                _ => break,
+            }
+        }
+        match ty {
+            Type::App(_, arg) => Some(arg),
+            _ => None,
+        }
+    }
+
+    /// Records in-scope data constructors of imported type constructors referenced by
+    /// `StandaloneDeriving` or `DerivingVia` as used for `-Wunused-imports`, matching GHC's
+    /// requirement that those constructors be in scope.
+    fn mark_derived_type_cons_used(&mut self, ty: &Type, recurse_args: bool) {
+        if !self.unused.as_ref().is_some_and(|u| u.warn_imports) {
+            return;
+        }
+        fn collect_tycons(ty: &Type, recurse_args: bool, own_mod: &str, out: &mut Vec<GName>) {
+            match ty {
+                Type::Con(q, _) => {
+                    if let Some(m) = q.qual.as_deref() {
+                        if m != BUILTIN && m != own_mod {
+                            let g = GName::new(m, &q.name);
+                            if !out.contains(&g) {
+                                out.push(g);
+                            }
+                        }
+                    }
+                }
+                Type::App(f, a) => {
+                    collect_tycons(f, recurse_args, own_mod, out);
+                    if recurse_args {
+                        collect_tycons(a, true, own_mod, out);
+                    }
+                }
+                Type::Sig(inner, _) => collect_tycons(inner, recurse_args, own_mod, out),
+                Type::Forall { body, .. } | Type::Qual(_, body) => {
+                    collect_tycons(body, recurse_args, own_mod, out);
+                }
+                Type::Fun(a, b) if recurse_args => {
+                    collect_tycons(a, true, own_mod, out);
+                    collect_tycons(b, true, own_mod, out);
+                }
+                Type::MultFun(_, a, b) if recurse_args => {
+                    collect_tycons(a, true, own_mod, out);
+                    collect_tycons(b, true, own_mod, out);
+                }
+                Type::List(t, _) if recurse_args => collect_tycons(t, true, own_mod, out),
+                Type::Tuple(ts, _) if recurse_args => {
+                    for t in ts {
+                        collect_tycons(t, true, own_mod, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut tycons = Vec::new();
+        collect_tycons(ty, recurse_args, &self.module, &mut tycons);
+        if tycons.is_empty() {
+            return;
+        }
+        let mut cons: Vec<GName> = Vec::new();
+        let mut push_cons = |entities: &[Entity], target: &GName| {
+            for e in entities {
+                if e.kind == EntKind::TyCon && &e.global == target {
+                    for sub in &e.subs {
+                        if sub.kind == EntKind::Con && !cons.contains(&sub.global) {
+                            cons.push(sub.global.clone());
+                        }
+                    }
+                }
+            }
+        };
+        for target in &tycons {
+            if let Some(es) = self.types.get(&target.name) {
+                push_cons(es, target);
+            }
+            for ((_, name), es) in &self.qtypes {
+                if name == &target.name {
+                    push_cons(es, target);
+                }
+            }
+            if let Some(iface) = self.ifaces.get(&target.module) {
+                push_cons(&iface.exports, target);
+            }
+        }
+        if let Some(u) = &mut self.unused {
+            for con in &cons {
+                u.record_in_scope_import_ref(con, true);
+            }
         }
     }
 
@@ -2373,7 +2474,11 @@ impl<'a> Renamer<'a> {
                 for dv in &mut dd.deriving {
                     dv.classes = self.types(std::mem::take(&mut dv.classes))?;
                     dv.via = match dv.via.take() {
-                        Some(t) => Some(self.ty(t)?),
+                        Some(t) => {
+                            let t = self.ty(t)?;
+                            self.mark_derived_type_cons_used(&t, true);
+                            Some(t)
+                        }
                         None => None,
                     };
                 }
@@ -2624,6 +2729,16 @@ impl<'a> Renamer<'a> {
                     Some(t) => Some(self.ty(t)?),
                     None => None,
                 };
+                if sd.strategy != Some(Strategy::Anyclass)
+                    && self.unused.as_ref().is_some_and(|u| u.warn_imports)
+                {
+                    if let Some(target_ty) = Self::derived_head_target(&sd.head) {
+                        self.mark_derived_type_cons_used(target_ty, false);
+                    }
+                    if let Some(via_ty) = &sd.via {
+                        self.mark_derived_type_cons_used(via_ty, true);
+                    }
+                }
                 Decl::Deriving(sd)
             }
             Decl::Default { types, loc } => Decl::Default {

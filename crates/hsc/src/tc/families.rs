@@ -182,13 +182,16 @@ impl Checker {
             return None;
         };
         let info = self.env.families.get(name)?;
-        if args.len() >= info.arity {
+        // Closed type families can never be partially reduced: skipping an earlier equation
+        // (because an argument is still an unnormalized type family application or the earlier
+        // equation's RHS does not end in the missing arguments) to match a later equation is unsound.
+        if info.closed || args.len() >= info.arity {
             return None;
         }
         if args.is_empty() && info.equations.len() > 1 {
             return None;
         }
-        let args: Vec<Ty> = args.into_iter().cloned().collect();
+        let args: Vec<Ty> = args.into_iter().map(|a| self.metas.zonk(a)).collect();
         let extra = info.arity - args.len();
         // (A class's default for an associated type is for its full applications.)
         for eqn in info.equations.iter().filter(|e| !e.default) {
