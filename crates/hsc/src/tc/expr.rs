@@ -1769,11 +1769,24 @@ impl Checker {
     /// Answers the wanteds solved now and the evidence bindings of those that wait.
     pub(super) fn defer_under(&mut self, inner: Vec<Wanted>, under: &[(Pred, Core)], class_vars_only: bool) -> (Vec<Wanted>, Vec<(String, Core)>) {
         let preds: Vec<Pred> = under.iter().map(|(p, _)| p.clone()).collect();
-        let open: Vec<String> = preds
+        let has_open_coercible_given = self.givens.iter().any(|g| {
+            (g.pred.class == "GHC.Types.Coercible" || super::solve::is_eq_class(&g.pred.class))
+                && g.pred.args.iter().any(|a| self.has_metas(a))
+        });
+        let mut open: Vec<String> = preds
             .iter()
             .filter(|p| !class_vars_only && p.args.iter().any(|a| self.has_metas(a)))
             .map(|p| p.class.clone())
             .collect();
+        let local_coercible_given = preds
+            .iter()
+            .any(|p| p.class == "GHC.Types.Coercible" || super::solve::is_eq_class(&p.class));
+        if has_open_coercible_given
+            && local_coercible_given
+            && !open.iter().any(|c| c == "GHC.Types.Coercible")
+        {
+            open.push("GHC.Types.Coercible".into());
+        }
         // A constraint variable whose class is not known yet (`Dict c a` matched before `c` is
         // decided by a later argument): any wanted over its types waits for it, including one
         // whose types are unknown in the same places (`Show (g0 x)` under `c0 (g0 x)`).
@@ -1786,7 +1799,7 @@ impl Checker {
                 self.metas.free_metas(&z.args[0], &mut any_metas);
             }
         }
-        if open.is_empty() && !any_open {
+        if open.is_empty() && !any_open && !local_coercible_given {
             return (inner, Vec::new());
         }
         let mut now = Vec::new();
@@ -1804,6 +1817,9 @@ impl Checker {
                     self.metas.free_metas(a, &mut wm);
                 }
                 (open.contains(&w.pred.class) && wm.is_empty())
+                    || (local_coercible_given
+                        && w.pred.class == "GHC.Types.Coercible"
+                        && (has_open_coercible_given || !wm.is_empty()))
                     || (any_open
                         && w.pred.class != super::convert::CONSTRAINT_VAR
                         && !wm.is_empty()

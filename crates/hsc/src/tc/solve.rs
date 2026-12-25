@@ -1543,6 +1543,10 @@ impl Checker {
                 }
                 let pred = self.metas_zonk_pred(&pred);
                 if self.quantified_waits(&pred) {
+                    if let Some(ev) = self.try_solve_waiting_coercible_implication(&pred) {
+                        binds.push((w.ev.clone(), ev));
+                        continue;
+                    }
                     residual.push(Wanted { pred, ..w });
                     continue;
                 }
@@ -2020,11 +2024,53 @@ impl Checker {
                 // Until the head's type is known: a given that no longer matches it may still
                 // solve part of it (`Read [t1]` needs `Read t1`).
                 let (Ty::Con(class), args) = head.split_apps() else { return false };
+                if class == "GHC.Types.Coercible"
+                    && self.givens.iter().any(|g| {
+                        (g.pred.class == "GHC.Types.Coercible" || is_eq_class(&g.pred.class))
+                            && g.pred.args.iter().any(|a| self.has_metas(a))
+                    })
+                {
+                    return true;
+                }
                 let want = Pred { class: class.clone(), args: args.into_iter().cloned().collect() };
                 self.pred_has_metas(&want) && ctx.iter().any(|g| g.class == want.class)
             }
             _ => false,
         }
+    }
+
+    /// If `pred` is an implication `ctx => Coercible a b` (no quantified variables) whose head
+    /// has no metas and is already provable by `check_coercible` under `ctx` (even when some
+    /// unused predicate in `ctx`, such as `Coercible (Map Key v0) (KeyMap v0)`, still mentions
+    /// an unconstrained meta), discharge it immediately.
+    fn try_solve_waiting_coercible_implication(&mut self, pred: &Pred) -> Option<Core> {
+        let Ty::Forall(ids, ctx, head) = self.metas.zonk(&pred.args[0]) else {
+            return None;
+        };
+        if !ids.is_empty() {
+            return None;
+        }
+        let (Ty::Con(class), args) = head.split_apps() else {
+            return None;
+        };
+        if class != "GHC.Types.Coercible" || args.len() != 2 {
+            return None;
+        }
+        if self.has_metas(args[0]) || self.has_metas(args[1]) {
+            return None;
+        }
+        let mark = self.givens.len();
+        let params: Vec<String> = ctx.iter().map(|_| self.fresh_name("qg")).collect();
+        for (p, d) in ctx.iter().zip(&params) {
+            self.add_given(Given { pred: self.metas_zonk_pred(p), ev: Core::Var(d.clone()) });
+        }
+        let solved = matches!(self.check_coercible(args[0], args[1]), CoerceResult::Solved);
+        self.givens.truncate(mark);
+        if !solved {
+            return None;
+        }
+        let body = Core::Con("Builtin.()".into(), vec![]);
+        Some(params.into_iter().rev().fold(body, |b, p| Core::Lam(p, Box::new(b))))
     }
 
     /// Whether a given might solve a wanted once the wanted's unknowns are known.
@@ -3768,6 +3814,12 @@ impl Checker {
             }
         }
         if stuck_fam(ha) || stuck_fam(hb) {
+            return CoerceResult::Defer;
+        }
+        if self.givens.iter().any(|g| {
+            (g.pred.class == "GHC.Types.Coercible" || is_eq_class(&g.pred.class))
+                && g.pred.args.iter().any(|arg| self.has_metas(arg))
+        }) {
             return CoerceResult::Defer;
         }
         self.coerce_fail(a, b)
