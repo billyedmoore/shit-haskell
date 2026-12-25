@@ -295,6 +295,10 @@ struct CabalProvider<'a> {
     project: &'a ProjectConfig,
     env: &'a EvalEnv,
     root_targets: Vec<(String, CompKey, VersionRange)>,
+    /// Package names directly requested as root targets (prioritized in goal ordering).
+    root_target_names: HashSet<String>,
+    /// Package names observed as direct `build-depends` of a root target component or branch.
+    direct_target_deps: RefCell<HashSet<String>>,
     scope: SolveScope,
     /// Memoized parsed Hackage GPDs (`(pkg, ver) -> Option<GPD>`; `None` if unparseable).
     gpd_cache: RefCell<HashMap<(String, Version), Option<GenericPackageDescription>>>,
@@ -367,6 +371,12 @@ impl<'a> CabalProvider<'a> {
             }
         }
 
+        let root_target_names: HashSet<String> = req
+            .root_targets
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect();
+
         Self {
             local_map,
             boot_by_name,
@@ -375,6 +385,8 @@ impl<'a> CabalProvider<'a> {
             project: req.project,
             env: &req.compiler.eval_env,
             root_targets: req.root_targets.clone(),
+            root_target_names,
+            direct_target_deps: RefCell::new(HashSet::new()),
             scope: req.scope,
             gpd_cache: RefCell::new(HashMap::new()),
             tree_cache: RefCell::new(HashMap::new()),
@@ -671,6 +683,41 @@ impl<'a> CabalProvider<'a> {
             idx += 2;
         }
     }
+
+    /// Records non-self package names from `deps` as direct dependencies of a root target.
+    fn record_direct_target_deps(
+        &self,
+        owner: &str,
+        deps: &PgMap<SolverPkg, Range<SolverVer>>,
+    ) {
+        if !self.root_target_names.contains(owner) {
+            return;
+        }
+        let mut direct = self.direct_target_deps.borrow_mut();
+        for dep_pkg in deps.keys() {
+            if let SolverPkg::Comp(dep_name, _) = dep_pkg {
+                if dep_name != owner {
+                    direct.insert(dep_name.clone());
+                }
+            }
+        }
+    }
+
+    /// Returns true if `pkg` is a root target, a flag/branch of a root target, or a direct
+    /// dependency of a root target (matching cabal-install's goal priority for direct deps
+    /// ahead of deeper transitive leaves).
+    fn is_direct_target_goal(&self, pkg: &SolverPkg) -> bool {
+        match pkg {
+            SolverPkg::Root => true,
+            SolverPkg::PkgVer(name) | SolverPkg::Comp(name, _) => {
+                self.root_target_names.contains(name)
+                    || self.direct_target_deps.borrow().contains(name)
+            }
+            SolverPkg::Flag { pkg: name, .. } | SolverPkg::Branch { pkg: name, .. } => {
+                self.root_target_names.contains(name)
+            }
+        }
+    }
 }
 
 fn extract_bi_tree<T: Mergeable>(t: &CondTree<T>) -> CondTree<BuildInfo> {
@@ -735,11 +782,17 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
         potential_packages: impl Iterator<Item = (T, U)>,
     ) -> Result<(T, Option<SolverVer>), Box<dyn Error>> {
         // Choose the package with fewest available versions (classic fail-first PubGrub heuristic),
-        // giving priority to unit propagation (tier 0), then packages whose preferred candidate is
-        // an already-installed boot package (tier 1) so automatic flags with legacy defaults (such
-        // as `path`'s `os-string`, default False -> `filepath < 1.5`) do not preempt installed boot
-        // packages (`filepath-1.5`, `os-string-2.0`, `directory-1.3.9`) into unnecessary Hackage
-        // reinstalls, then remaining packages/flags/branches by smallest domain (tier 2).
+        // giving priority to:
+        // - tier 0: unit propagation (`count == 1`),
+        // - tier 1: packages whose preferred candidate is an already-installed boot package, so
+        //   automatic flags with legacy defaults (such as `path`'s `os-string`, default False ->
+        //   `filepath < 1.5`) do not preempt installed boot packages (`filepath-1.5`,
+        //   `os-string-2.0`, `directory-1.3.9`) into unnecessary Hackage reinstalls,
+        // - tier 2: root targets, their flags/branches, and their direct `build-depends` (matching
+        //   cabal-install's goal ordering so e.g. a small-domain transitive leaf like
+        //   `crypton-x509-system` does not preempt a direct target dependency like `tls` and force
+        //   a major downgrade to a legacy incompatible branch),
+        // - tier 3: remaining transitive packages, flags, and branches by smallest domain.
         let mut best: Option<((u8, usize), T, Option<SolverVer>)> = None;
 
         for (pkg_ref, range_ref) in potential_packages {
@@ -853,8 +906,10 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                 && chosen.as_ref().is_some_and(SolverVer::is_installed)
             {
                 1
-            } else {
+            } else if self.is_direct_target_goal(pkg) {
                 2
+            } else {
+                3
             };
             let key = (tier, count);
             if best.as_ref().is_none_or(|(bk, _, _)| key < *bk) {
@@ -963,6 +1018,8 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                     return Ok(Dependencies::Unknown);
                 }
 
+                self.record_direct_target_deps(name, &deps);
+
                 for (idx, _) in tree.branches.iter().enumerate() {
                     deps.insert(
                         SolverPkg::Branch {
@@ -1035,6 +1092,7 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
                     if deps.values().any(|r| r == &Range::none()) {
                         return Ok(Dependencies::Unknown);
                     }
+                    self.record_direct_target_deps(pkg, &deps);
                     for (cidx, _) in sub.branches.iter().enumerate() {
                         let mut cpath = path.clone();
                         cpath.push(side);

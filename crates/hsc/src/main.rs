@@ -240,13 +240,22 @@ fn runghc(args: Vec<String>) -> ExitCode {
 
 /// The development modes on a single file.
 fn dev_mode(opts: &cli::Opts) -> ExitCode {
+    if opts.preprocess_only {
+        return match preprocess_to_output(opts) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("hsc: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let Some(file) = opts.inputs.first().cloned() else {
         eprintln!("hsc: no input files");
         return ExitCode::from(1);
     };
     let path = Path::new(&file);
     let flags = &opts.flags;
-    if opts.preprocess_only || opts.dump_ast {
+    if opts.dump_ast {
         let src = match driver::read_source(path).and_then(|s| driver::preprocess_if_needed(s, path, flags).map_err(std::io::Error::other)) {
             Ok(s) => s,
             Err(e) => {
@@ -254,10 +263,6 @@ fn dev_mode(opts: &cli::Opts) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        if opts.preprocess_only {
-            print!("{src}");
-            return ExitCode::SUCCESS;
-        }
         return match syntax::parse_module_source(&src, flags) {
             Ok((module, _)) => {
                 println!("{module:#?}");
@@ -301,4 +306,65 @@ fn embedded_payload() -> Option<Vec<u8>> {
     let mut payload = vec![0u8; len as usize];
     f.read_exact(&mut payload).ok()?;
     Some(payload)
+}
+
+/// Runs `-E` preprocessing on the first input file and writes the result to `-o <file>`
+/// (creating parent directories if needed), or stdout when `-o` is absent or `-`.
+fn preprocess_to_output(opts: &cli::Opts) -> Result<(), String> {
+    let Some(file) = opts.inputs.first() else {
+        return Err("no input files".into());
+    };
+    let path = Path::new(file);
+    let src = driver::read_source(path).map_err(|e| format!("{file}: {e}"))?;
+    let src = driver::preprocess_if_needed(src, path, &opts.flags).map_err(|e| format!("{file}: {e}"))?;
+    match opts.output.as_deref() {
+        Some(out) if out != "-" => {
+            let out_path = Path::new(out);
+            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{out}: {e}"))?;
+            }
+            std::fs::write(out_path, src).map_err(|e| format!("{out}: {e}"))?;
+        }
+        _ => print!("{src}"),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preprocess_only_writes_to_dash_o_file() {
+        let dir = std::env::temp_dir().join(format!("hsc-preprocess-o-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let macros = dir.join("cabal_macros.h");
+        let in_file = dir.join("Types.cpphs");
+        let out_file = dir.join("nested").join("Types.hs");
+        std::fs::write(&macros, "#define USE_CMODE 1\n").unwrap();
+        std::fs::write(
+            &in_file,
+            "module Codec.Archive.Types where\n#ifdef USE_CMODE\ntype Permissions = CMode\n#else\ntype Permissions = CUShort\n#endif\n",
+        )
+        .unwrap();
+        let args = vec![
+            "-E".to_string(),
+            "-cpp".to_string(),
+            "-x".to_string(),
+            "hs".to_string(),
+            "-optP-include".to_string(),
+            format!("-optP{}", macros.display()),
+            "-o".to_string(),
+            out_file.display().to_string(),
+            in_file.display().to_string(),
+        ];
+        let opts = cli::parse(args).unwrap();
+        assert!(opts.preprocess_only);
+        preprocess_to_output(&opts).unwrap();
+        let rendered = std::fs::read_to_string(&out_file).unwrap();
+        assert!(rendered.contains("type Permissions = CMode"), "{rendered}");
+        assert!(!rendered.contains("CUShort"), "{rendered}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

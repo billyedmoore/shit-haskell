@@ -901,3 +901,153 @@ library
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn solver_prefers_direct_target_deps_over_transitive_leaves() {
+    // Reproduces hsendxmpp -> pontarius-xmpp + tls:
+    // `hsendxmpp` directly depends on `pontarius-xmpp` and `tls >= 1.5.5 && < 2.2`, while
+    // `pontarius-xmpp-0.5.7.2` depends on `tls >= 1.3.9` and `crypton-x509-system >= 1.4`.
+    // Because `crypton-x509-system` has fewer candidate versions than `tls`, pure domain-size
+    // ordering would choose `crypton-x509-system-1.10.3` first (pulling `crypton-x509 >= 1.11`)
+    // and force `tls` to downgrade to legacy `1.6.0` (`x509-store` instead of `crypton-x509-store`).
+    // Prioritizing direct target dependencies (tier 2) ahead of transitive leaves (tier 3) lets
+    // `tls-2.1.14` win and selects the matching `crypton-x509-system-1.6.8`.
+    let tmp = std::env::temp_dir().join(format!(
+        "church-test-direct-dep-priority-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let lib = |name: &str, ver: &str, deps: &str| {
+        format!(
+            "cabal-version: 2.4\nname: {name}\nversion: {ver}\nlibrary\n  build-depends: {deps}\n"
+        )
+    };
+    let x509_store = lib("x509-store", "1.6.9", "base");
+    let cx509_17 = lib("crypton-x509", "1.7.7", "base");
+    let cx509_111 = lib("crypton-x509", "1.11.0", "base");
+    let cstore_16 = lib(
+        "crypton-x509-store",
+        "1.6.14",
+        "base, crypton-x509 >= 1.7 && < 1.8",
+    );
+    let cstore_110 = lib(
+        "crypton-x509-store",
+        "1.10.2",
+        "base, crypton-x509 >= 1.11",
+    );
+    let csys_16 = lib(
+        "crypton-x509-system",
+        "1.6.8",
+        "base, crypton-x509 >= 1.7 && < 1.8, crypton-x509-store >= 1.6 && < 1.7",
+    );
+    let csys_110 = lib(
+        "crypton-x509-system",
+        "1.10.3",
+        "base, crypton-x509 >= 1.11, crypton-x509-store >= 1.10",
+    );
+    let tls_16 = lib("tls", "1.6.0", "base, x509-store >= 1.6");
+    let tls_modern = |ver: &str| {
+        lib(
+            "tls",
+            ver,
+            "base, crypton-x509 >= 1.7 && < 1.8, crypton-x509-store >= 1.6 && < 1.7",
+        )
+    };
+    let tls_17 = tls_modern("1.7.0");
+    let tls_19 = tls_modern("1.9.0");
+    let tls_20 = tls_modern("2.0.0");
+    let tls_21 = tls_modern("2.1.14");
+    let xmpp = lib(
+        "pontarius-xmpp",
+        "0.5.7.2",
+        "base, tls >= 1.3.9, crypton-x509-system >= 1.4",
+    );
+    let hsendxmpp = lib(
+        "hsendxmpp",
+        "0.1.3.3",
+        "base, pontarius-xmpp >= 0.4.5 && < 0.6, tls >= 1.5.5 && < 2.2",
+    );
+    let legacy_tls = lib(
+        "legacy-tls",
+        "1.0.0",
+        "base, pontarius-xmpp >= 0.4.5 && < 0.6, tls >= 1.5.5 && < 1.7",
+    );
+
+    let idx = open_synthetic_index(
+        &tmp,
+        &[
+            ("x509-store/1.6.9/x509-store.cabal", 1000, x509_store.as_bytes()),
+            ("crypton-x509/1.7.7/crypton-x509.cabal", 1000, cx509_17.as_bytes()),
+            ("crypton-x509/1.11.0/crypton-x509.cabal", 1000, cx509_111.as_bytes()),
+            (
+                "crypton-x509-store/1.6.14/crypton-x509-store.cabal",
+                1000,
+                cstore_16.as_bytes(),
+            ),
+            (
+                "crypton-x509-store/1.10.2/crypton-x509-store.cabal",
+                1000,
+                cstore_110.as_bytes(),
+            ),
+            (
+                "crypton-x509-system/1.6.8/crypton-x509-system.cabal",
+                1000,
+                csys_16.as_bytes(),
+            ),
+            (
+                "crypton-x509-system/1.10.3/crypton-x509-system.cabal",
+                1000,
+                csys_110.as_bytes(),
+            ),
+            ("tls/1.6.0/tls.cabal", 1000, tls_16.as_bytes()),
+            ("tls/1.7.0/tls.cabal", 1000, tls_17.as_bytes()),
+            ("tls/1.9.0/tls.cabal", 1000, tls_19.as_bytes()),
+            ("tls/2.0.0/tls.cabal", 1000, tls_20.as_bytes()),
+            ("tls/2.1.14/tls.cabal", 1000, tls_21.as_bytes()),
+            ("pontarius-xmpp/0.5.7.2/pontarius-xmpp.cabal", 1000, xmpp.as_bytes()),
+            ("hsendxmpp/0.1.3.3/hsendxmpp.cabal", 1000, hsendxmpp.as_bytes()),
+            ("legacy-tls/1.0.0/legacy-tls.cabal", 1000, legacy_tls.as_bytes()),
+        ],
+        None,
+    );
+    let boot = boot_stack_with_base();
+    let compiler = fake_compiler(false);
+    let project = ProjectConfig::default();
+    let solve = |root: &str| {
+        solve_install_plan(&SolveRequest {
+            local_packages: &[],
+            root_targets: vec![(root.into(), CompKey::Lib(None), VersionRange::Any)],
+            project: &project,
+            compiler: &compiler,
+            boot_db: &boot,
+            index: Some(&idx),
+            dist_dir: &tmp.join("dist"),
+            backend: "native",
+            opt_level: 1,
+            extra_ghc_opts: &[],
+            scope: SolveScope::Main,
+        })
+        .unwrap()
+    };
+
+    let plan = solve("hsendxmpp");
+    let unit = |p: &str| plan.units.values().find(|u| u.pkg_name == p).unwrap();
+    assert_eq!(unit("tls").version, Version::new(vec![2, 1, 14]));
+    assert_eq!(
+        unit("crypton-x509-system").version,
+        Version::new(vec![1, 6, 8])
+    );
+    assert_eq!(
+        unit("crypton-x509-store").version,
+        Version::new(vec![1, 6, 14])
+    );
+    assert!(plan.units.values().all(|u| u.pkg_name != "x509-store"));
+
+    // Explicit legacy bound (`tls < 1.7`) still resolves cleanly.
+    let plan = solve("legacy-tls");
+    let unit = |p: &str| plan.units.values().find(|u| u.pkg_name == p).unwrap();
+    assert_eq!(unit("tls").version, Version::new(vec![1, 6, 0]));
+    assert_eq!(unit("x509-store").version, Version::new(vec![1, 6, 9]));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

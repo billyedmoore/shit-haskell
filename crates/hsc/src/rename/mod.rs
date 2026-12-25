@@ -203,8 +203,6 @@ pub struct Renamer<'a> {
     inferred_unsafe: bool,
     /// ScopedTypeVariables is enabled in the module being renamed.
     scoped_type_variables: bool,
-    /// RequiredTypeArguments is enabled in the module being renamed.
-    required_type_arguments: bool,
     /// Scoped type variables currently in scope (from signatures, patterns, class/instance heads).
     scoped_tyvars: Vec<String>,
     /// Top-level signature scoped type variables by binding occurrence name.
@@ -392,7 +390,6 @@ pub(crate) fn rename_module_with_index_full(
         quote_locals: HashMap::default(),
         own_patsyns: HashMap::default(),
         scoped_type_variables: extensions.is_on("ScopedTypeVariables"),
-        required_type_arguments: extensions.is_on("RequiredTypeArguments"),
         scoped_tyvars: Vec::new(),
         top_sig_tyvars: HashMap::default(),
     };
@@ -2356,6 +2353,9 @@ impl<'a> Renamer<'a> {
                             k.extend_variable_scope(&mut self.scoped_tyvars);
                         }
                     }
+                    for c in &id.context {
+                        c.extend_variable_scope(&mut self.scoped_tyvars);
+                    }
                     id.head.extend_variable_scope(&mut self.scoped_tyvars);
                     for d in &id.decls {
                         if let Decl::Sig { names, ty, .. } = d {
@@ -3408,8 +3408,10 @@ impl<'a> Renamer<'a> {
             Expr::Var(q, loc) => match self.value_ref(&q, loc, false) {
                 Ok(v) => Expr::Var(v, loc),
                 Err(err) => {
-                    if self.required_type_arguments
-                        && q.qual.is_none()
+                    // GHC Proposal #281: calling an imported `forall a -> ...` function does not
+                    // require `RequiredTypeArguments` in the caller module; non-type-argument term
+                    // uses of `SCOPED_TYVAR` are still rejected by the typechecker.
+                    if q.qual.is_none()
                         && self.in_quote == 0
                         && self.scoped_tyvars.iter().any(|tv| tv == &q.name)
                         && self.lookup_global_val(&q).is_err_and(|c| c.is_empty())
@@ -3427,8 +3429,10 @@ impl<'a> Renamer<'a> {
                 let cq = match self.value_ref(&q, loc, true) {
                     Ok(cq) => cq,
                     Err(val_err) => {
-                        if self.required_type_arguments
-                            && self.in_quote == 0
+                        // GHC Proposal #281: type constructors may be passed as visible type
+                        // arguments even when `RequiredTypeArguments` is only enabled at the
+                        // callee's declaration; non-type-argument uses are rejected in `tc/expr.rs`.
+                        if self.in_quote == 0
                             && self.lookup_global_val(&q).is_err_and(|c| c.is_empty())
                         {
                             if let Ok(tq) = self.rename_type_name(&q, loc, false) {
@@ -5613,7 +5617,6 @@ fn scope_renamer<'a>(
         own_patsyns: HashMap::default(),
         unused: None,
         scoped_type_variables: extensions.is_on("ScopedTypeVariables"),
-        required_type_arguments: extensions.is_on("RequiredTypeArguments"),
         scoped_tyvars: Vec::new(),
         top_sig_tyvars: HashMap::default(),
     };
@@ -6169,5 +6172,59 @@ import ReFlat (Box(lift))
             "expected Box(lift) export error, got: {:?}",
             errs.0
         );
+    }
+
+    #[test]
+    fn required_type_argument_callsites_work_without_extension_in_caller() {
+        let mut ifaces = BTreeMap::new();
+        let mut index = RenameIndex::default();
+
+        let defs_src = r#"{-# LANGUAGE NoImplicitPrelude, RequiredTypeArguments, MultiParamTypeClasses #-}
+module Defs (T_a(T_A), T_ds(T_DS), rawReply, ShowParenthesis(..), CssShow(..)) where
+data T_a = T_A
+data T_ds = T_DS
+rawReply :: forall a -> a -> a
+rawReply _ x = x
+class ShowParenthesis p t where
+  left :: forall pp -> forall tt -> t -> t
+class CssShow a where
+  toCss :: a -> a
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(defs_src, &[]).unwrap();
+        let (_rm, defs_iface, _) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("Defs should rename");
+        index.add_iface(&defs_iface, false);
+        ifaces.insert("Defs".into(), defs_iface);
+
+        // Caller does NOT enable RequiredTypeArguments (mirrors danecheck Dane.hs and css-parser MediaQuery.hs).
+        let caller_src = r#"{-# LANGUAGE NoImplicitPrelude, ScopedTypeVariables, LambdaCase, MultiParamTypeClasses, FlexibleContexts #-}
+module Caller where
+import Defs (T_a(T_A), T_ds, rawReply, ShowParenthesis(..), CssShow(..))
+data Not p a = Not a | AsIs a
+callCon :: T_a -> T_a
+callCon x = rawReply T_a x
+callConNoDatacon :: T_ds -> T_ds
+callConNoDatacon x = rawReply T_ds x
+instance (ShowParenthesis p a, CssShow a) => CssShow (Not p a) where
+  toCss = \case
+    Not x -> Not (left p a (toCss x))
+    AsIs x -> AsIs (left p a (toCss x))
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(caller_src, &[]).unwrap();
+        assert!(!exts.is_on("RequiredTypeArguments"));
+        rename_module_with_index(m, &ifaces, &index, &exts, false, None)
+            .unwrap_or_else(|e| panic!("Caller without RequiredTypeArguments failed to rename: {:?}", e.0));
+
+        // Unknown names not in type or value scope still report out-of-scope errors.
+        let bad_src = r#"{-# LANGUAGE NoImplicitPrelude, ScopedTypeVariables #-}
+module BadCaller where
+import Defs (rawReply)
+badCon x = rawReply NoSuchType x
+badVar x = rawReply noSuchVar x
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(bad_src, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(errs.0.iter().any(|e| e.msg.contains("NoSuchType")), "{:?}", errs.0);
+        assert!(errs.0.iter().any(|e| e.msg.contains("noSuchVar")), "{:?}", errs.0);
     }
 }

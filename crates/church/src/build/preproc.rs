@@ -166,6 +166,12 @@ pub fn run_preprocessors(
                 copy_sibling_boot_files(hs_source_dirs, out_dir, stem)?;
                 break;
             }
+            let cpphs_file = src_dir.join(format!("{stem}.cpphs"));
+            if cpphs_file.is_file() {
+                run_cpphs(pkg_dir, &cpphs_file, &out_hs, autogen_dir, bi, dep_include_dirs, compiler)?;
+                copy_sibling_boot_files(hs_source_dirs, out_dir, stem)?;
+                break;
+            }
         }
     }
     Ok(())
@@ -492,6 +498,85 @@ pub fn c2hs_args(
     args
 }
 
+/// Preprocesses a `.cpphs` source file via `hsc -E -cpp`, matching Cabal's `ppGhcCpp`.
+fn run_cpphs(
+    pkg_dir: &Path,
+    input: &Path,
+    output: &Path,
+    autogen_dir: &Path,
+    bi: &BuildInfo,
+    dep_include_dirs: &[PathBuf],
+    compiler: &CompilerInfo,
+) -> Result<(), String> {
+    let macros_h = autogen_dir.join("cabal_macros.h");
+    if is_fresh(input, output)
+        && (!macros_h.is_file() || is_fresh(&macros_h, output))
+        && headers_are_fresh(pkg_dir, input, bi, output)
+    {
+        return Ok(());
+    }
+    if let Some(p) = output.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    let args = cpphs_args(pkg_dir, input, output, autogen_dir, bi, dep_include_dirs);
+    let out = Command::new(&compiler.hsc_bin)
+        .args(&args)
+        .current_dir(pkg_dir)
+        .output()
+        .map_err(|e| format!("failed to run hsc -E on {}: {e}", input.display()))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "hsc -E failed on {}:\n{stderr}{stdout}",
+            input.display()
+        ));
+    }
+    Ok(())
+}
+
+/// `hsc -E -cpp` arguments for `.cpphs` files, mirroring Cabal's `ppGhcCpp`.
+pub fn cpphs_args(
+    pkg_dir: &Path,
+    input: &Path,
+    output: &Path,
+    autogen_dir: &Path,
+    bi: &BuildInfo,
+    dep_include_dirs: &[PathBuf],
+) -> Vec<String> {
+    let mut args = vec![
+        "-E".to_string(),
+        "-cpp".to_string(),
+        "-x".to_string(),
+        "hs".to_string(),
+        format!("-I{}", autogen_dir.display()),
+    ];
+    for inc in &bi.include_dirs {
+        let p = Path::new(inc);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            pkg_dir.join(p)
+        };
+        args.push(format!("-I{}", abs.display()));
+    }
+    for inc in dep_include_dirs {
+        args.push(format!("-I{}", inc.display()));
+    }
+    let macros_h = autogen_dir.join("cabal_macros.h");
+    if macros_h.is_file() {
+        args.push("-optP-include".to_string());
+        args.push(format!("-optP{}", macros_h.display()));
+    }
+    for opt in &bi.cpp_options {
+        args.push(format!("-optP{opt}"));
+    }
+    args.push("-o".to_string());
+    args.push(output.display().to_string());
+    args.push(input.display().to_string());
+    args
+}
+
 fn is_fresh(input: &Path, output: &Path) -> bool {
     let Ok(in_m) = std::fs::metadata(input).and_then(|m| m.modified()) else {
         return false;
@@ -526,6 +611,36 @@ mod tests {
         assert!(args.contains(&format!("--include={}", out_dir.display())));
         assert!(args.contains(&"--cppopts=-I/pkg/cbits".to_string()));
         assert!(args.contains(&"--cppopts=-DFOO".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpphs_args_match_cabal_pp_ghc_cpp() {
+        let dir = std::env::temp_dir().join(format!("church-cpphs-{}", std::process::id()));
+        let autogen = dir.join("autogen");
+        std::fs::create_dir_all(&autogen).unwrap();
+        std::fs::write(autogen.join("cabal_macros.h"), "").unwrap();
+        let bi = BuildInfo {
+            include_dirs: vec!["cbits".into()],
+            cpp_options: vec!["-DLOW_MEMORY".into()],
+            ..Default::default()
+        };
+        let pkg = Path::new("/pkg");
+        let input = Path::new("/pkg/src/Codec/Archive/Types.cpphs");
+        let output = dir.join("preproc/Codec/Archive/Types.hs");
+        let args = cpphs_args(pkg, input, &output, &autogen, &bi, &[]);
+        assert!(args.contains(&"-E".to_string()), "{args:?}");
+        assert!(args.contains(&"-cpp".to_string()), "{args:?}");
+        assert!(args.contains(&"-optP-include".to_string()), "{args:?}");
+        assert!(
+            args.contains(&format!("-optP{}", autogen.join("cabal_macros.h").display())),
+            "{args:?}"
+        );
+        assert!(args.contains(&"-I/pkg/cbits".to_string()), "{args:?}");
+        assert!(args.contains(&"-optP-DLOW_MEMORY".to_string()), "{args:?}");
+        assert!(args.contains(&"-o".to_string()), "{args:?}");
+        assert!(args.contains(&output.display().to_string()), "{args:?}");
+        assert_eq!(args.last().map(String::as_str), Some("/pkg/src/Codec/Archive/Types.cpphs"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
