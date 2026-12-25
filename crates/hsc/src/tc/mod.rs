@@ -4089,7 +4089,7 @@ data MultiVis :: forall (a :: *) (b :: *) -> a -> b -> * where
 data Interleaved :: * -> forall k -> forall (a :: k). Proxy a -> * where
   MkInterleaved :: Interleaved t k p
 
-type VisAlias = NDFamily
+type VisAlias name proxy = NDFamily name proxy
 
 useEval :: Proxy (Eval (NDFamily 'N1 ('ParamsProxy :: ParamsProxy 'N1 'Z) ('Args :: Args 'N1 'Z))) -> Proxy 'TrueT
 useEval p = p
