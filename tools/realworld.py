@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -741,9 +742,26 @@ def write_if_changed(path, content):
 def fetch(url, dest, sha_prefix):
     if not os.path.exists(dest):
         log(f"fetch {url}")
-        with urllib.request.urlopen(url, timeout=120) as r, open(dest + ".part", "wb") as f:
-            shutil.copyfileobj(r, f)
-        os.replace(dest + ".part", dest)
+        part = dest + ".part"
+        last_err = None
+        for attempt in range(1, 6):
+            try:
+                with urllib.request.urlopen(url, timeout=120) as r, open(part, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                os.replace(part, dest)
+                last_err = None
+                break
+            except urllib.error.HTTPError as e:
+                last_err = e
+                if e.code not in (429, 500, 502, 503, 504) or attempt == 5:
+                    raise
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_err = e
+                if attempt == 5:
+                    raise
+            delay = min(2 ** attempt, 30)
+            log(f"fetch retry {attempt}/5 for {url} after {last_err}; sleeping {delay}s")
+            time.sleep(delay)
     digest = hashlib.sha256(open(dest, "rb").read()).hexdigest()
     if not digest.startswith(sha_prefix):
         sys.exit(f"{dest}: sha256 {digest} does not start with {sha_prefix}")
