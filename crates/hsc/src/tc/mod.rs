@@ -4765,6 +4765,82 @@ consRight = (: [])
             panic!("expected left/right sections with rank-N parameters to typecheck, got:\n{rendered}");
         }
     }
+
+    #[test]
+    fn polykinded_class_instances_distinguished_by_applied_data_kind() {
+        let pragmas = "DataKinds, FlexibleContexts, FlexibleInstances, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StarIsType, TypeOperators, UndecidableInstances";
+        let body = r#"
+data Proxy a = Proxy
+data Int = I
+data Bool = False | True
+
+infixr 5 :&&:
+data LoT k where
+  LoT0   ::                LoT *
+  (:&&:) :: k -> LoT ks -> LoT (k -> ks)
+
+data SLoT (l :: LoT k) where
+  SLoT0 :: SLoT 'LoT0
+  SLoTA :: Proxy t -> SLoT ts -> SLoT (t ':&&: ts)
+
+class SForLoT (l :: LoT k) where
+  slot :: SLoT l
+instance (l ~ 'LoT0) => SForLoT (l :: LoT *) where
+  slot = SLoT0
+instance (l ~ (t ':&&: ts), SForLoT ts) => SForLoT (l :: LoT (k -> k')) where
+  slot = SLoTA Proxy slot
+
+slot0 :: SLoT 'LoT0
+slot0 = slot
+
+slot1 :: SLoT (Int ':&&: 'LoT0)
+slot1 = slot
+
+slot2 :: SLoT (Int ':&&: Bool ':&&: 'LoT0)
+slot2 = slot
+
+-- Overlapping polykinded instances: `LoT *` is strictly more specific than `LoT k`.
+class TagLoT (l :: LoT k) where
+  tagLoT :: Proxy l -> Bool
+instance {-# OVERLAPPABLE #-} TagLoT (l :: LoT k) where
+  tagLoT _ = False
+instance {-# OVERLAPPING #-} TagLoT (l :: LoT *) where
+  tagLoT _ = True
+
+tag0 :: Bool
+tag0 = tagLoT (Proxy :: Proxy 'LoT0)
+
+tag1 :: Bool
+tag1 = tagLoT (Proxy :: Proxy (Int ':&&: 'LoT0))
+"#;
+        if let Err(errs) = check_source(pragmas, body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected polykinded instances (SForLoT & TagLoT) to typecheck, got:\n{rendered}");
+        }
+
+        // Genuine duplicate with identical applied data kind must still be rejected.
+        let dup_body = r#"
+data LoT k where
+  LoT0 :: LoT *
+class C (l :: LoT k) where
+  c :: ()
+instance C (l :: LoT *) where
+  c = ()
+instance C (m :: LoT *) where
+  c = ()
+"#;
+        let errs = check_source(pragmas, dup_body)
+            .expect_err("expected genuine duplicate polykinded instance to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Duplicate instance declaration"),
+            "expected duplicate instance error, got:\n{rendered}"
+        );
+    }
 }
 
 /// GHC.Prim's boxed unlifted types and their arities: each has kind `.. -> UnliftedType`.

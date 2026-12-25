@@ -1701,11 +1701,32 @@ fn flatten_kind_app(h: String, rendered: Vec<String>, allow_partial_arrow: bool)
             }
         });
     }
+    if (head == "GHC.Prim.TYPE" || head == "GHC.Types.TYPE")
+        && all_args.len() == 1
+        && is_lifted_rep_kind_tag(&all_args[0])
+    {
+        return Some("Type".into());
+    }
     if all_args.is_empty() {
         Some(head)
     } else {
         Some(format!("@({head} {})", all_args.join(" ")))
     }
+}
+
+fn is_lifted_rep_kind_tag(tag: &str) -> bool {
+    let bare = tag.rsplit('.').next().unwrap_or(tag).trim_start_matches('\'');
+    if bare == "LiftedRep" {
+        return true;
+    }
+    if let Some(parts) = split_kind_app(tag) {
+        if parts.len() == 2 {
+            let b = parts[0].rsplit('.').next().unwrap_or(parts[0]).trim_start_matches('\'');
+            let l = parts[1].rsplit('.').next().unwrap_or(parts[1]).trim_start_matches('\'');
+            return b == "BoxedRep" && l == "Lifted";
+        }
+    }
+    false
 }
 
 fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
@@ -1868,8 +1889,45 @@ pub(super) fn match_kind(have: &str, want: &str) -> Match {
     if same_kind(have, want) { Match::Yes } else { Match::No }
 }
 
+/// Whether structural kind tag `general` is at least as general as `spec`: wildcards (`"_"`) in
+/// `general` match anything in `spec`, whereas wildcards in `spec` only match wildcards in `general`.
+pub(super) fn kind_at_least_as_general(general: &str, spec: &str) -> bool {
+    if general == "_" || general == spec {
+        return true;
+    }
+    if spec == "_" {
+        return false;
+    }
+    if let (Some(tg), Some(ts)) = (general.strip_prefix("->:"), spec.strip_prefix("->:")) {
+        return kind_at_least_as_general(tg, ts);
+    }
+    if general == "->" && spec.starts_with("->:") {
+        return true;
+    }
+    if spec == "->" && general.starts_with("->:") {
+        return general == "->:_";
+    }
+    if general.starts_with("->:") || spec.starts_with("->:") {
+        return false;
+    }
+    match (split_kind_app(general), split_kind_app(spec)) {
+        (Some(pg), Some(ps)) => {
+            return pg.len() == ps.len() && pg.iter().zip(ps).all(|(g, s)| kind_at_least_as_general(g, s));
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    same_kind(general, spec)
+}
+
+/// Whether two structural kind tags denote the same kind specificity (neither strictly more
+/// polymorphic than the other).
+pub(super) fn exact_same_kind(a: &str, b: &str) -> bool {
+    a == b || (kind_at_least_as_general(a, b) && kind_at_least_as_general(b, a))
+}
+
 pub(super) fn same_kind(a: &str, b: &str) -> bool {
-    if b == "_" || a == "_" {
+    if a == b || b == "_" || a == "_" {
         return true;
     }
     if let (Some(ta), Some(tb)) = (a.strip_prefix("->:"), b.strip_prefix("->:")) {

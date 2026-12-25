@@ -37,7 +37,7 @@ impl Checker {
     /// registered without kinds (derived ones) agree with any.
     fn same_var_kinds(a: &[Option<String>], b: &[Option<String>], lr: &HashMap<u32, u32>) -> bool {
         a.is_empty() || b.is_empty() || lr.iter().all(|(i, j)| match (a.get(*i as usize).cloned().flatten(), b.get(*j as usize).cloned().flatten()) {
-            (Some(x), Some(y)) => super::families::same_kind(&x, &y),
+            (Some(x), Some(y)) => super::families::exact_same_kind(&x, &y),
             (None, None) => true,
             _ => false,
         })
@@ -91,12 +91,12 @@ impl Checker {
             }
         }
         fn name(tc: &Checker, k: &Kind) -> Option<String> {
-            match k {
-                Kind::Star => Some("Type".into()),
-                Kind::Con(c) => tc.generative_kind_con(c),
-                Kind::Arr(_, b) => Some(format!("->:{}", name(tc, b).unwrap_or_else(|| "_".into()))),
-                _ => None,
+            // Non-lifted `TYPE rep` kinds (`TYPE 'IntRep`, `UnliftedType`, ...) are tracked by
+            // `var_reps` / `InstInfo::kinds` using canonical `RuntimeRep` names.
+            if let Some(rep) = super::kinds::runtime_rep_of_kind(k) {
+                return (rep == "BoxedRep Lifted").then(|| "Type".into());
             }
+            tc.kind_to_tag(k)
         }
         // Explicit annotations: `(arr :: a -> b) :> sub`, `forall (s :: Symbol).`.
         fn annotated<'t>(t: &'t Type, tvs: &[String], out: &mut Vec<(usize, &'t Type)>) {

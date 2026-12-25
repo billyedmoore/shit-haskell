@@ -2917,6 +2917,13 @@ impl Checker {
     pub(super) fn var_kind_name(&self, t: &Ty) -> Option<String> {
         use super::kinds::Kind;
         let t = self.metas.zonk(t);
+        if let Some((inner, k)) = t.as_kind_sig() {
+            let tag = self.ty_to_kind_tag(k);
+            if tag != "_" {
+                return Some(normalize_lifted_kind_tag(&tag));
+            }
+            return self.var_kind_name(inner);
+        }
         let (head, args) = t.split_apps();
         match head {
             Ty::Skol(..) => self.kind_name_of(&t).map(|tag| normalize_lifted_kind_tag(&tag)),
@@ -2979,14 +2986,14 @@ impl Checker {
         let Some(Some(wa)) = a.kinds.get(i) else { return true };
         if let Some(Some(wb)) = b.kinds.get(i) {
             return match (wa.strip_prefix("kind:"), wb.strip_prefix("kind:")) {
-                (Some(ka), Some(kb)) => super::families::same_kind(kb, ka),
+                (Some(ka), Some(kb)) => super::families::kind_at_least_as_general(ka, kb),
                 (None, None) => wa == wb,
                 _ => false,
             };
         }
         let Some(bh) = b.head.get(i) else { return false };
         if let Some(ka) = wa.strip_prefix("kind:") {
-            if self.kind_name_of(bh).is_some_and(|kb| super::families::same_kind(&kb, ka)) {
+            if self.kind_name_of(bh).is_some_and(|kb| super::families::kind_at_least_as_general(ka, &kb)) {
                 return true;
             }
             let (bhead, bargs) = bh.split_apps();
@@ -2996,7 +3003,7 @@ impl Checker {
                         let Some(rest) = vk.strip_prefix("->:") else { return false };
                         vk = rest;
                     }
-                    return super::families::same_kind(vk, ka);
+                    return super::families::kind_at_least_as_general(ka, vk);
                 }
             }
             return false;
@@ -3034,13 +3041,13 @@ impl Checker {
                 Ty::Con(c) if c.starts_with("%rigid") => {
                     let j: Option<usize> = c["%rigid".len()..].parse().ok();
                     match j.and_then(|j| b.var_kinds.get(j)) {
-                        Some(Some(kb)) => super::families::same_kind(kb, k),
+                        Some(Some(kb)) => super::families::kind_at_least_as_general(k, kb),
                         // b's variable has no fixed kind: a is more specific, unless b has no kinds at all.
                         Some(None) => false,
                         None => true,
                     }
                 }
-                t => self.var_kind_name(t).is_none_or(|have| super::families::same_kind(&have, k)),
+                t => self.var_kind_name(t).is_none_or(|have| super::families::kind_at_least_as_general(k, &have)),
             },
             _ => true,
         })
@@ -5606,6 +5613,9 @@ fn normalize_lifted_kind_tag(tag: &str) -> String {
         format!("->:{}", normalize_lifted_kind_tag(tail))
     } else if runtime_rep_of_kind_tag(tag).as_deref() == Some("BoxedRep Lifted") {
         "Type".into()
+    } else if let Some(parts) = split_tag_app(tag) {
+        let norm: Vec<String> = parts.into_iter().map(normalize_lifted_kind_tag).collect();
+        format!("@({})", norm.join(" "))
     } else {
         tag.to_string()
     }
@@ -5966,5 +5976,134 @@ mod application_contraction_tests {
         };
         tc.improve_quantified(&pred).expect("improve_quantified failed");
         assert_eq!(tc.metas.prune(&mk), k);
+    }
+
+    #[test]
+    fn polykinded_applied_data_kind_instance_lookup_and_overlap() {
+        let mut tc = Checker::new();
+        // Mirror `Data.Kind.Type = TYPE ('BoxedRep 'Lifted)` expansion inside `LoT0 :: LoT Type`.
+        let lifted_type = Ty::app(
+            Ty::con("GHC.Types.TYPE"),
+            Ty::app(Ty::con("GHC.Types.'BoxedRep"), Ty::con("GHC.Types.'Lifted")),
+        );
+        tc.env.datacons.insert(
+            "M.LoT0".into(),
+            super::super::env::DataCon {
+                name: "M.LoT0".into(),
+                tycon: "M.LoT".into(),
+                tag: 0,
+                arity: 0,
+                scheme: super::super::types::Scheme {
+                    nvars: 0,
+                    names: Vec::new(),
+                    visible: Vec::new(),
+                    preds: Vec::new(),
+                    ty: Ty::app(Ty::con("M.LoT"), lifted_type),
+                },
+                fields: Vec::new(),
+                newtype: false,
+                strict: Vec::new(),
+                field_mults: Vec::new(),
+            },
+        );
+        tc.env.datacons.insert(
+            "M.:&&:".into(),
+            super::super::env::DataCon {
+                name: "M.:&&:".into(),
+                tycon: "M.LoT".into(),
+                tag: 1,
+                arity: 2,
+                scheme: super::super::types::Scheme {
+                    nvars: 2,
+                    names: vec!["k".into(), "ks".into()],
+                    visible: Vec::new(),
+                    preds: Vec::new(),
+                    ty: Ty::fun(
+                        Ty::Gen(0),
+                        Ty::fun(
+                            Ty::app(Ty::con("M.LoT"), Ty::Gen(1)),
+                            Ty::app(Ty::con("M.LoT"), Ty::fun(Ty::Gen(0), Ty::Gen(1))),
+                        ),
+                    ),
+                },
+                fields: Vec::new(),
+                newtype: false,
+                strict: vec![false, false],
+                field_mults: Vec::new(),
+            },
+        );
+
+        let class = "M.SForLoT";
+        tc.env.instances.push(InstInfo {
+            class: class.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![Ty::Gen(0)],
+            dict: "M.$fSForLoT_nil".into(),
+            kinds: vec![None],
+            var_kinds: vec![Some("@(M.LoT Type)".into())],
+            is_safe_compiled: false,
+            overlap: super::super::env::OverlapMode::None,
+            is_orphan: false,
+        });
+        tc.env.instances.push(InstInfo {
+            class: class.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![Ty::Gen(0)],
+            dict: "M.$fSForLoT_cons".into(),
+            kinds: vec![None],
+            var_kinds: vec![Some("@(M.LoT ->:_)".into())],
+            is_safe_compiled: false,
+            overlap: super::super::env::OverlapMode::None,
+            is_orphan: false,
+        });
+
+        let lookup = |tc: &Checker, cls: &str, ty: Ty| -> Option<String> {
+            match tc.find_instance_checked(&Pred { class: cls.into(), args: vec![ty] }) {
+                InstLookup::Found { dict, .. } => Some(dict),
+                _ => None,
+            }
+        };
+
+        assert_eq!(lookup(&tc, class, Ty::con("M.'LoT0")).as_deref(), Some("M.$fSForLoT_nil"));
+        let cons_ty = Ty::apps(Ty::con("M.':&&:"), vec![Ty::con("GHC.Types.Int"), Ty::con("M.'LoT0")]);
+        assert_eq!(lookup(&tc, class, cons_ty.clone()).as_deref(), Some("M.$fSForLoT_cons"));
+
+        // Skolem with nested `TYPE ('BoxedRep 'Lifted)` inside `@(M.LoT ...)` normalizes to `@(M.LoT Type)`.
+        let sk_nil = tc.metas.fresh_skolem("l0");
+        if let Ty::Skol(id, _) = &sk_nil {
+            tc.skol_kinds.insert(*id, "@(M.LoT @(GHC.Prim.TYPE @(GHC.Types.'BoxedRep GHC.Types.'Lifted)))".into());
+        }
+        assert_eq!(lookup(&tc, class, sk_nil).as_deref(), Some("M.$fSForLoT_nil"));
+
+        // Overlapping polykinded instances: `@(M.LoT Type)` is strictly more specific than `@(M.LoT _)`.
+        let tag_cls = "M.TagLoT";
+        tc.env.instances.push(InstInfo {
+            class: tag_cls.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![Ty::Gen(0)],
+            dict: "M.$fTagLoT_poly".into(),
+            kinds: vec![None],
+            var_kinds: vec![Some("@(M.LoT _)".into())],
+            is_safe_compiled: false,
+            overlap: super::super::env::OverlapMode::Overlappable,
+            is_orphan: false,
+        });
+        tc.env.instances.push(InstInfo {
+            class: tag_cls.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![Ty::Gen(0)],
+            dict: "M.$fTagLoT_type".into(),
+            kinds: vec![None],
+            var_kinds: vec![Some("@(M.LoT Type)".into())],
+            is_safe_compiled: false,
+            overlap: super::super::env::OverlapMode::Overlapping,
+            is_orphan: false,
+        });
+        assert_eq!(lookup(&tc, tag_cls, Ty::con("M.'LoT0")).as_deref(), Some("M.$fTagLoT_type"));
+        assert_eq!(lookup(&tc, tag_cls, cons_ty).as_deref(), Some("M.$fTagLoT_poly"));
     }
 }

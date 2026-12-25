@@ -207,8 +207,8 @@ instance Quasi IO where
   qPutQ                 = hscPutQ
   qIsExtEnabled e       = fmap (e `elem`) hscExtsEnabled
   qExtsEnabled          = hscExtsEnabled
-  qPutDoc _ _           = badIO "putDoc"
-  qGetDoc _             = badIO "getDoc"
+  qPutDoc               = hscPutDoc
+  qGetDoc               = hscGetDoc
 
 instance Quote IO where
   newName = newNameIO
@@ -564,6 +564,21 @@ hscPutQ x = do
   st <- readIORef hscQState
   writeIORef hscQState ((rep, unsafeCoerce x) : filter (\(r, _) -> r /= rep) st)
   where rep = typeRep (Proxy :: Proxy a)
+
+-- | hsc: Haddock documentation attached via 'putDoc' and queried via 'getDoc'.
+{-# NOINLINE hscDocs #-}
+hscDocs :: IORef [(DocLoc, String)]
+hscDocs = unsafePerformIO (newIORef [])
+
+hscPutDoc :: DocLoc -> String -> IO ()
+hscPutDoc loc doc = do
+  st <- readIORef hscDocs
+  writeIORef hscDocs ((loc, doc) : filter (\(l, _) -> l /= loc) st)
+
+hscGetDoc :: DocLoc -> IO (Maybe String)
+hscGetDoc loc = do
+  st <- readIORef hscDocs
+  pure (lookup loc st)
 
 -- | hsc: the global names in scope for 'lookupTypeName' and 'lookupValueName', encoded as
 -- newline-separated lines @tag\tkey\tpkg\tmod\tocc@ where tag is @T@ (type/class),
