@@ -296,8 +296,29 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
                 }
             }
             _ if a.starts_with("-optcxx") => o.cxx_opts.push(drop_eq(&a[7..]).to_string()),
-            _ if a.starts_with("-optc") => o.c_opts.push(drop_eq(&a[5..]).to_string()),
+            "-optc" => {
+                let opt = value(&mut i)?;
+                o.flags.push(format_cc_option(&opt));
+                o.c_opts.push(opt);
+            }
+            _ if a.starts_with("-optc") => {
+                let opt = drop_eq(&a[5..]);
+                o.flags.push(format_cc_option(opt));
+                o.c_opts.push(opt.to_string());
+            }
+            "-optl" => {
+                let opt = value(&mut i)?;
+                o.link_opts.push(opt);
+            }
             _ if a.starts_with("-optl") => o.link_opts.push(drop_eq(&a[5..]).to_string()),
+            "-l" => {
+                let lib = value(&mut i)?;
+                o.link_opts.push(format!("-l{lib}"));
+            }
+            "-L" => {
+                let dir = value(&mut i)?;
+                o.link_opts.push(format!("-L{dir}"));
+            }
             _ if a.starts_with("-l") || a.starts_with("-L") => o.link_opts.push(a.to_string()),
             _ if a.starts_with("-with-rtsopts=") => {
                 let opt = &a["-with-rtsopts=".len()..];
@@ -320,6 +341,14 @@ pub fn parse(args: Vec<String>) -> Result<Opts, String> {
         i += 1;
     }
     Ok(o)
+}
+
+fn format_cc_option(opt: &str) -> String {
+    if let Some(dir) = opt.strip_prefix("-I").filter(|d| !d.is_empty()) {
+        format!("-cc-option=-I{}", absolute(dir).display())
+    } else {
+        format!("-cc-option={opt}")
+    }
 }
 
 /// GHC's flag parser drops one `=` between a prefix flag and its argument, so `-optc=-Wall` is
@@ -1003,6 +1032,8 @@ pub fn compile(o: &Opts) -> Result<i32, String> {
     }
     // Modules of a package: each is checked (with everything it imports) and gets its interface.
     let mut d = driver::Driver::new(search.clone(), pkg_dirs, o.flags.clone());
+    d.objects = o.inputs.iter().filter(|i| i.ends_with(".o") || i.ends_with(".a")).map(PathBuf::from).collect();
+    d.link_opts = o.link_opts.clone();
     d.home_targets.extend(targets.iter().cloned());
     if let Some((module, name)) = &o.main_is {
         d.entry_module = module.clone();
@@ -1126,6 +1157,8 @@ pub fn run_program(o: &Opts, main: &Path, args: Vec<String>) -> Result<i32, Stri
     o.flags.extend(pkg_includes.iter().map(|d| format!("-I{}", d.display())));
     o.flags.extend(visible);
     let mut d = driver::Driver::new(search, pkg_dirs, o.flags.clone());
+    d.objects = o.inputs.iter().filter(|i| i.ends_with(".o") || i.ends_with(".a")).map(PathBuf::from).collect();
+    d.link_opts = o.link_opts.clone();
     if let Some((module, name)) = &o.main_is {
         d.entry_module = module.clone();
         d.entry_name = name.clone();
@@ -1195,6 +1228,7 @@ fn build_program(
     let mut d = driver::Driver::new(search, pkg_dirs, o.flags.clone());
     // Objects and archives named on the command line (a build tool's compiled C sources).
     d.objects = o.inputs.iter().filter(|i| i.ends_with(".o") || i.ends_with(".a")).map(PathBuf::from).collect();
+    d.link_opts = o.link_opts.clone();
     d.home_targets.extend(targets.iter().cloned());
     if let Some((module, name)) = &o.main_is {
         d.entry_module = module.clone();
@@ -1223,7 +1257,7 @@ fn build_program(
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let out = exe.display().to_string();
-    let c_sources = d.program_c_code(&binds, &o.link_opts)?;
+    let c_sources = d.program_c_code(&binds, &[])?;
     let written = if o.native {
         driver::write_native_with_rts(
             &out,
@@ -1335,11 +1369,31 @@ mod tests {
 
     #[test]
     fn prefix_flags_drop_one_equals_like_ghc() {
-        let args = ["-optc=-Wno-pointer-sign", "-optcxx=-std=c++17", "-optl=-lz", "-optc-DA", "x.hs"];
+        let args = [
+            "-optc=-Wno-pointer-sign",
+            "-optcxx=-std=c++17",
+            "-optl=-lz",
+            "-optc-DA",
+            "-optc",
+            "-DPCRE2_CODE_UNIT_WIDTH=8",
+            "-l",
+            "wayland-client",
+            "-L",
+            "/tmp/lib",
+            "x.hs",
+        ];
         let o = super::parse(args.iter().map(|s| s.to_string()).collect()).unwrap();
-        assert_eq!(o.c_opts, vec!["-Wno-pointer-sign", "-DA"]);
+        assert_eq!(o.c_opts, vec!["-Wno-pointer-sign", "-DA", "-DPCRE2_CODE_UNIT_WIDTH=8"]);
+        assert_eq!(
+            o.flags,
+            vec![
+                "-cc-option=-Wno-pointer-sign",
+                "-cc-option=-DA",
+                "-cc-option=-DPCRE2_CODE_UNIT_WIDTH=8",
+            ]
+        );
         assert_eq!(o.cxx_opts, vec!["-std=c++17"]);
-        assert_eq!(o.link_opts, vec!["-lz"]);
+        assert_eq!(o.link_opts, vec!["-lz", "-lwayland-client", "-L/tmp/lib"]);
     }
     use std::ffi::OsString;
 

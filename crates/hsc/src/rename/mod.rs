@@ -963,7 +963,7 @@ impl<'a> Renamer<'a> {
                     let name = item_name(item);
                     if is_builtin_tycon(&name) {
                         if matches!(name.as_str(), "~" | "~~") {
-                            if let Some(list) = select_item(&iface.exports, item) {
+                            if let Ok(list) = self.select_import_item(&iface.exports, item, false) {
                                 if let Some(t) = &mut tracked {
                                     t.push((item, item_loc, Some(list.clone())));
                                 }
@@ -976,21 +976,21 @@ impl<'a> Renamer<'a> {
                         }
                         continue;
                     }
-                    let found = select_item(&iface.exports, item);
+                    let found = self.select_import_item(&iface.exports, item, false);
                     match found {
-                        Some(list) => {
+                        Ok(list) => {
                             if let Some(t) = &mut tracked {
                                 t.push((item, item_loc, Some(list.clone())));
                             }
                             out.extend(list);
                         }
-                        None => {
+                        Err(missing) => {
                             return Err(RnError {
                                 loc: imp.loc,
                                 msg: format!(
                                     "Module ‘{}’ does not export ‘{}’",
                                     imp.module,
-                                    item_name(item)
+                                    missing
                                 ),
                             })
                         }
@@ -1002,7 +1002,7 @@ impl<'a> Renamer<'a> {
             Some(items) => {
                 let mut hidden: Vec<Entity> = Vec::new();
                 for item in items {
-                    if let Some(list) = select_item(&iface.exports, item) {
+                    if let Ok(list) = self.select_import_item(&iface.exports, item, true) {
                         hidden.extend(list);
                     }
                     // A bare capitalized name in a hiding list (`hiding (Key)`) hides both any
@@ -4158,24 +4158,114 @@ impl<'a> Renamer<'a> {
     /// module (or any other) exports them, beyond the ones an import brought into scope.
     fn all_children(&self, e: &Entity) -> Vec<Entity> {
         let mut out = e.subs.clone();
+        let push_unique = |out: &mut Vec<Entity>, c: &Entity| {
+            if !out.iter().any(|o| o.global == c.global && o.kind.is_value() == c.kind.is_value()) {
+                out.push(c.clone());
+            }
+        };
+        for x in self.own.iter().filter(|x| !x.kind.is_value() && x.global == e.global) {
+            for c in &x.subs {
+                push_unique(&mut out, c);
+            }
+        }
         if let Some(extra) = self.family_subs.get(&e.global) {
             for c in extra {
-                if !out.iter().any(|o| o.global == c.global) {
-                    out.push(c.clone());
-                }
+                push_unique(&mut out, c);
             }
         }
         let defining = self.ifaces.get(&e.global.module).into_iter();
         for iface in defining.chain(self.ifaces.values()) {
-            for x in iface.exports.iter().filter(|x| x.global == e.global) {
+            for x in iface.exports.iter().filter(|x| !x.kind.is_value() && x.global == e.global) {
                 for c in &x.subs {
-                    if !out.iter().any(|o| o.global == c.global) {
-                        out.push(c.clone());
-                    }
+                    push_unique(&mut out, c);
                 }
             }
         }
         out
+    }
+
+    /// All subordinates of `t` that `exports` makes available: both those already nested in
+    /// `t.subs` and any subordinate exported separately at top level in `exports`.
+    fn exported_subs(&self, t: &Entity, exports: &[Entity]) -> Vec<Entity> {
+        let mut available = t.subs.clone();
+        let known = self.all_children(t);
+        for v in exports {
+            if known.iter().any(|c| c.global == v.global && c.kind.is_value() == v.kind.is_value())
+                && !available.iter().any(|a| a.global == v.global && a.kind.is_value() == v.kind.is_value())
+            {
+                available.push(v.clone());
+            }
+        }
+        available
+    }
+
+    /// Chooses the entities an import item denotes from `exports`, matching separately-exported
+    /// subordinates of a type or class (e.g. `import M (C(m))` / `import M (C(..))` when `M`
+    /// exports `C` and `m` separately) and rejecting unknown or non-member sub-items.
+    fn select_import_item(&self, exports: &[Entity], item: &IEItem, hiding: bool) -> Result<Vec<Entity>, String> {
+        match item {
+            IEItem::Var(q) | IEItem::Pattern(q) => {
+                // A value may be exported on its own or as a method, field or constructor of a
+                // type or class exported with its sub-entities.
+                let found: Vec<Entity> = exports
+                    .iter()
+                    .flat_map(|e| std::iter::once(e).chain(e.subs.iter()))
+                    .filter(|e| e.kind.is_value() && e.occ() == q.name)
+                    .cloned()
+                    .collect();
+                if found.is_empty() {
+                    // Constructors and types are also reachable by a bare name in hiding lists.
+                    let types: Vec<Entity> = exports
+                        .iter()
+                        .filter(|e| !e.kind.is_value() && e.occ() == q.name)
+                        .cloned()
+                        .collect();
+                    if types.is_empty() {
+                        Err(item_name(item))
+                    } else {
+                        Ok(types)
+                    }
+                } else {
+                    Ok(found)
+                }
+            }
+            IEItem::Thing { name, subs } => {
+                // A type is exported on its own, or as the associated type of an exported class
+                // (`Item` of `IsList(..)`), and can be imported by its name either way.
+                let t = exports.iter().find(|e| !e.kind.is_value() && e.occ() == name.name).or_else(|| {
+                    exports.iter().flat_map(|e| e.subs.iter()).find(|e| !e.kind.is_value() && e.occ() == name.name)
+                });
+                let Some(t) = t else {
+                    // No type of this name: a bare constructor or pattern synonym (`import M (Just)`).
+                    if matches!(subs, Subs::None) {
+                        return self.select_import_item(exports, &IEItem::Var(name.clone()), hiding);
+                    }
+                    return Err(item_name(item));
+                };
+                // The type or class, with the sub-entities the item names (none for a bare `C`).
+                let mut kept = t.clone();
+                kept.subs = match subs {
+                    Subs::None => Vec::new(),
+                    Subs::All | Subs::AllPlus(_) => self.exported_subs(t, exports),
+                    Subs::Some(names) => {
+                        let available = self.exported_subs(t, exports);
+                        if !hiding {
+                            for n in names {
+                                if !available.iter().any(|s| s.occ() == n) {
+                                    return Err(format!("{}({n})", name.name));
+                                }
+                            }
+                        }
+                        available
+                            .into_iter()
+                            .filter(|s| names.iter().any(|n| n == s.occ()))
+                            .collect()
+                    }
+                };
+                Ok(vec![kept])
+            }
+            IEItem::Module(_) => Ok(Vec::new()),
+        }
     }
 
     /// Record wildcards (of constructors and record pattern synonyms) as named field puns.
@@ -4569,6 +4659,11 @@ impl<'a> Renamer<'a> {
             }
         }
         let alone: Vec<Entity> = out.clone();
+        for e in alone.iter().filter(|e| !e.kind.is_value()) {
+            if !parents.iter().any(|(p, _)| *p == e.global) {
+                parents.push((e.global.clone(), self.all_children(e)));
+            }
+        }
         for (parent, children) in &parents {
             for v in &alone {
                 if children.iter().any(|c| c.global == v.global && c.kind.is_value() == v.kind.is_value()) {
@@ -4848,58 +4943,6 @@ fn add_type(seen: &mut HashSet<String>, name: &str, loc: Loc) -> RR<()> {
         });
     }
     Ok(())
-}
-
-/// Chooses the entities an import or export item denotes.
-fn select_item(exports: &[Entity], item: &IEItem) -> Option<Vec<Entity>> {
-    match item {
-        IEItem::Var(q) | IEItem::Pattern(q) => {
-            // A value may be exported on its own or as a method, field or constructor of a
-            // type or class exported with its sub-entities.
-            let found: Vec<Entity> = exports
-                .iter()
-                .flat_map(|e| std::iter::once(e).chain(e.subs.iter()))
-                .filter(|e| e.kind.is_value() && e.occ() == q.name)
-                .cloned()
-                .collect();
-            if found.is_empty() {
-                // Constructors and types are also reachable by a bare name in hiding lists.
-                let types: Vec<Entity> = exports
-                    .iter()
-                    .filter(|e| !e.kind.is_value() && e.occ() == q.name)
-                    .cloned()
-                    .collect();
-                if types.is_empty() {
-                    None
-                } else {
-                    Some(types)
-                }
-            } else {
-                Some(found)
-            }
-        }
-        IEItem::Thing { name, subs } => {
-            // A type is exported on its own, or as the associated type of an exported class
-            // (`Item` of `IsList(..)`), and can be imported by its name either way.
-            let t = exports.iter().find(|e| !e.kind.is_value() && e.occ() == name.name).or_else(|| {
-                exports.iter().flat_map(|e| e.subs.iter()).find(|e| !e.kind.is_value() && e.occ() == name.name)
-            });
-            let Some(t) = t
-            else {
-                // No type of this name: a constructor (possibly inside an exported type).
-                return select_item(exports, &IEItem::Var(name.clone()));
-            };
-            // The type or class, with the sub-entities the item names (none for a bare `C`).
-            let mut kept = t.clone();
-            kept.subs = match subs {
-                Subs::None => Vec::new(),
-                Subs::All | Subs::AllPlus(_) => t.subs.clone(),
-                Subs::Some(names) => t.subs.iter().filter(|s| names.iter().any(|n| n == s.occ())).cloned().collect(),
-            };
-            Some(vec![kept])
-        }
-        IEItem::Module(_) => Some(Vec::new()),
-    }
 }
 
 fn item_name(item: &IEItem) -> String {
@@ -5998,6 +6041,132 @@ class C a where
         assert!(
             errs.0.iter().any(|e| e.msg.contains("lacks an accompanying binding")),
             "expected missing-binding error, got: {:?}",
+            errs.0
+        );
+    }
+
+    #[test]
+    fn reexport_separate_subitems_and_reject_non_members() {
+        let mut ifaces = BTreeMap::new();
+        let mut index = RenameIndex::default();
+
+        let def_src = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Def (MonadTrans(..), Box(..), otherFn) where
+class MonadTrans t where
+  lift :: a -> t a
+data Box a = MkBox { unBox :: a }
+otherFn :: a -> a
+otherFn x = x
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(def_src, &[]).unwrap();
+        let (_rm, def_iface, _) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("Def should rename");
+        index.add_iface(&def_iface, false);
+        ifaces.insert("Def".into(), def_iface);
+
+        // Re-export class/type and their subordinates separately via explicit export items.
+        let re_direct_src = r#"{-# LANGUAGE NoImplicitPrelude, PatternSynonyms #-}
+module ReDirect (MonadTrans, lift, Box, pattern MkBox, unBox, otherFn) where
+import Def (MonadTrans(..), Box(..), otherFn)
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(re_direct_src, &[]).unwrap();
+        let (_rm, re_direct_iface, _) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("ReDirect should rename");
+        index.add_iface(&re_direct_iface, false);
+        ifaces.insert("ReDirect".into(), re_direct_iface);
+
+        // Re-export via `module X` where `X` imported class/type and subordinates separately.
+        let re_mod_src = r#"{-# LANGUAGE NoImplicitPrelude, PatternSynonyms #-}
+module ReMod (module X) where
+import Def as X (MonadTrans, lift, Box, pattern MkBox, unBox, otherFn)
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(re_mod_src, &[]).unwrap();
+        let (_rm, re_mod_iface, _) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("ReMod should rename");
+        index.add_iface(&re_mod_iface, false);
+        ifaces.insert("ReMod".into(), re_mod_iface);
+
+        // Synthetic flat interface where `MonadTrans` and `Box` have empty `subs` and their
+        // method/constructor/field are top-level exports, directly exercising `select_import_item`.
+        let re_flat_iface = Iface {
+            module: "ReFlat".into(),
+            exports: vec![
+                entity(EntKind::Class, "Def", "MonadTrans", vec![], vec![]),
+                entity(EntKind::Method, "Def", "lift", vec![], vec![]),
+                entity(EntKind::TyCon, "Def", "Box", vec![], vec![]),
+                entity(EntKind::Con, "Def", "MkBox", vec![], vec!["unBox".into()]),
+                entity(EntKind::Field, "Def", "unBox", vec![], vec![]),
+                entity(EntKind::Var, "Def", "otherFn", vec![], vec![]),
+            ],
+            ..Iface::default()
+        };
+        index.add_iface(&re_flat_iface, false);
+        ifaces.insert("ReFlat".into(), re_flat_iface);
+
+        for mod_name in ["ReDirect", "ReMod", "ReFlat"] {
+            let explicit_use = format!(
+                "{{-# LANGUAGE NoImplicitPrelude #-}}\n\
+                 module UseExplicit where\n\
+                 import {mod_name} (MonadTrans(lift), Box(MkBox, unBox))\n\
+                 f :: MonadTrans t => a -> t a\n\
+                 f = lift\n\
+                 g :: a -> a\n\
+                 g x = unBox (MkBox x)\n"
+            );
+            let (m, exts) = crate::syntax::parse_module_source(&explicit_use, &[]).unwrap();
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None)
+                .unwrap_or_else(|e| panic!("explicit sub-item import from {mod_name} failed: {:?}", e.0));
+
+            let wildcard_use = format!(
+                "{{-# LANGUAGE NoImplicitPrelude #-}}\n\
+                 module UseWildcard where\n\
+                 import {mod_name} (MonadTrans(..), Box(..))\n\
+                 f :: MonadTrans t => a -> t a\n\
+                 f = lift\n\
+                 g :: a -> a\n\
+                 g x = unBox (MkBox x)\n"
+            );
+            let (m, exts) = crate::syntax::parse_module_source(&wildcard_use, &[]).unwrap();
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None)
+                .unwrap_or_else(|e| panic!("wildcard sub-item import from {mod_name} failed: {:?}", e.0));
+        }
+
+        // Non-member value exported by the module must still be rejected as a sub-item of `MonadTrans`.
+        let bad_non_member = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Bad1 where
+import ReFlat (MonadTrans(otherFn))
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(bad_non_member, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(
+            errs.0.iter().any(|e| e.msg.contains("MonadTrans(otherFn)")),
+            "expected MonadTrans(otherFn) export error, got: {:?}",
+            errs.0
+        );
+
+        // Missing member not exported at all must also error rather than silently dropping it.
+        let bad_missing = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Bad2 where
+import ReFlat (MonadTrans(noSuchMethod))
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(bad_missing, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(
+            errs.0.iter().any(|e| e.msg.contains("MonadTrans(noSuchMethod)")),
+            "expected MonadTrans(noSuchMethod) export error, got: {:?}",
+            errs.0
+        );
+
+        // Member of a different class/type must be rejected under `Box(...)`.
+        let bad_wrong_parent = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Bad3 where
+import ReFlat (Box(lift))
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(bad_wrong_parent, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(
+            errs.0.iter().any(|e| e.msg.contains("Box(lift)")),
+            "expected Box(lift) export error, got: {:?}",
             errs.0
         );
     }

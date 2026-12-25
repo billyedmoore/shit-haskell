@@ -33,11 +33,17 @@ pub struct Driver {
     pub(crate) entry_name: String,
     /// The C sources of the packages the program uses, with the C compiler's flags for each.
     pub c_sources: Vec<(PathBuf, Vec<String>)>,
-    /// The C include and macro flags of every package module loaded (for the capi wrappers).
+    /// The shared C include directories (`-I...`) of every package module loaded (for capi wrappers).
     pub c_flags: Vec<String>,
     /// The objects and archives named on the command line (a build tool's compiled C sources):
     /// linked with the program, and callable by its splices, as in GHC.
     pub objects: Vec<PathBuf>,
+    /// Linker options (`-l`, `-L`, `-optl`) passed on the command line for the current component:
+    /// linked with the program and available during Template Haskell splices.
+    pub link_opts: Vec<String>,
+    /// Per-primitive C compiler flags (`-I`, `-D`, `-U`, `-cc-option=`) recorded from the module
+    /// that declared each `capi:` primitive (keyed without leading `!` safety markers).
+    pub capi_prim_flags: HashMap<String, Vec<String>>,
     /// The key of each module loaded (see `cache_key`).
     keys: HashMap<String, String>,
     /// Imports observed when a boot interface was checked. SOURCE edges are also
@@ -410,6 +416,7 @@ pub fn write_interface_with_splices_cached(
     // `name`: the source as the compiler was given it (relative to the build), which Template
     // Haskell's `location` and call stacks show, as GHC's do.
     let mut out = format!("{IFACE_MAGIC}\nmodule: {module}\nsource: {}\nname: {}\n", source.display(), name.display());
+    let has_capi = text.contains("capi") || splices.iter().any(|(_, p)| p.contains("capi"));
     for f in flags {
         let cpp = f == "-cpp" || f == "-XCPP" || f.starts_with("-I") || f.starts_with("-D") || f.starts_with("-U")
             || f.starts_with("-include=") || f.starts_with("-optP") || f.starts_with("-hsc-pkgver=")
@@ -419,7 +426,8 @@ pub fn write_interface_with_splices_cached(
             || f.starts_with(REEXPORT_FLAG)
             || f.starts_with(PKGDEP_FLAG)
             || f.starts_with(HIDDEN_MOD_FLAG)
-            || f.starts_with(SPLICES_FLAG);
+            || f.starts_with(SPLICES_FLAG)
+            || (!has_capi && f.starts_with("-cc-option="));
         if !cpp {
             out.push_str(&format!("flag: {f}\n"));
         }
@@ -433,9 +441,16 @@ pub fn write_interface_with_splices_cached(
     }
     // A module with capi imports: the headers of its include directories go with it, since the
     // wrappers are compiled with the program, after the package's sources are gone.
-    if text.contains("capi") {
+    if has_capi {
+        let mut seen_dirs = HashSet::new();
         for f in flags {
-            let Some(dir) = f.strip_prefix("-I") else { continue };
+            let dir = f
+                .strip_prefix("-I")
+                .or_else(|| f.strip_prefix("-cc-option=-I"));
+            let Some(dir) = dir.filter(|d| !d.is_empty()) else { continue };
+            if !seen_dirs.insert(dir) {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(dir) else { continue };
             let mut names: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "h")).collect();
             names.sort();
@@ -512,6 +527,8 @@ impl Driver {
             c_sources: Vec::new(),
             c_flags: Vec::new(),
             objects: Vec::new(),
+            link_opts: Vec::new(),
+            capi_prim_flags: HashMap::new(),
             renamed: BTreeMap::new(),
             pkg_deps,
             pkg_hidden,
@@ -1263,9 +1280,12 @@ impl Driver {
             }
         }
         // A package module brings the package's C sources into the program.
-        let c_flags: Vec<String> = flags.iter().filter(|f| f.starts_with("-I") || f.starts_with("-D") || f.starts_with("-cc-option=")).cloned().collect();
-        for f in &c_flags {
-            if !self.c_flags.contains(f) {
+        let mod_c_flags = extract_c_flags(&flags);
+        for f in &mod_c_flags {
+            // Only share include directories across modules; macro and compiler flags (`-D`, `-U`,
+            // `-cc-option=`) stay scoped to this module's C sources and CAPI wrappers so one
+            // package's `-optc=-DFOO` cannot bleed into another package's CAPI compilation.
+            if f.starts_with("-I") && !self.c_flags.contains(f) {
                 self.c_flags.push(f.clone());
             }
         }
@@ -1273,7 +1293,7 @@ impl Driver {
             if let Some(src) = f.strip_prefix("-c-source=") {
                 let p = PathBuf::from(src);
                 if !self.c_sources.iter().any(|(q, _)| *q == p) {
-                    self.c_sources.push((p, c_flags.clone()));
+                    self.c_sources.push((p, mod_c_flags.clone()));
                 }
             }
         }
@@ -1298,7 +1318,12 @@ impl Driver {
                 pre
             }
         } else { String::new() };
-        let own_hash = md5_hex(format!("{module}\0{}\0{}\0{src}\0{boot_src}", path.display(), flags.join("\u{1}")).as_bytes());
+        let cache_flags: Vec<&str> = flags
+            .iter()
+            .map(String::as_str)
+            .filter(|f| !f.starts_with("-cc-option="))
+            .collect();
+        let own_hash = md5_hex(format!("{module}\0{}\0{}\0{src}\0{boot_src}", path.display(), cache_flags.join("\u{1}")).as_bytes());
         let cache_file = crate::cache::dir().map(|d| d.join(format!("{own_hash}.bin")));
         if let Some(cf) = &cache_file {
             let t_cache = std::time::Instant::now();
@@ -1313,7 +1338,7 @@ impl Driver {
                 eprintln!("cache: {module}: entry {} does not decode or lacks content-addressed .core", cf.display());
             }
             if let Some((entry, core_file)) = loaded_entry {
-                if self.use_cached(module, entry, Some(core_file), &own_hash, &path, home, pkg_dir.as_deref()) {
+                if self.use_cached(module, entry, Some(core_file), &own_hash, &path, home, pkg_dir.as_deref(), &mod_c_flags) {
                     return Ok(());
                 }
             }
@@ -1606,6 +1631,8 @@ impl Driver {
         })();
         self.checker.visible_modules = prev_visible;
         let (dep_keys, completing_boot, boot_key, snapshot, warnings, new_binds) = checked?;
+        let capi_prims = collect_capi_prims(&new_binds);
+        self.record_capi_prims(&capi_prims, &mod_c_flags);
         if let Some(dep_keys) = dep_keys.filter(|_| !completing_boot || boot_key.is_some()) {
             self.keys.insert(module.to_string(), self.completed_key(module, &own_hash, &dep_keys, &boot_key));
             if let Some(snap) = snapshot {
@@ -1622,6 +1649,7 @@ impl Driver {
                         env,
                         explicit_sigs: Vec::new(),
                         warnings,
+                        capi_prims,
                         core_hash: String::new(),
                     };
                     if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
@@ -1650,6 +1678,14 @@ impl Driver {
             }
         }
         Ok(())
+    }
+
+    fn record_capi_prims(&mut self, prims: &[String], mod_c_flags: &[String]) {
+        for p in prims {
+            self.capi_prim_flags
+                .entry(p.clone())
+                .or_insert_with(|| mod_c_flags.to_vec());
+        }
     }
 
     fn load_dependency(
@@ -1683,6 +1719,7 @@ impl Driver {
         path: &Path,
         home: bool,
         pkg_dir: Option<&Path>,
+        mod_c_flags: &[String],
     ) -> bool {
         if std::env::var_os("HSC_DEBUG_CACHE").is_some() {
             eprintln!("cache: {module} needs {:?}", entry.deps.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>());
@@ -1724,6 +1761,7 @@ impl Driver {
             entry.deps.into_iter().map(|(d, _)| d).collect(),
         );
         self.insert_iface(module.to_string(), entry.iface);
+        self.record_capi_prims(&entry.capi_prims, mod_c_flags);
         if let Some(core_path) = core_file {
             self.pending_core.push(PendingCore::Cached {
                 path: core_path,
@@ -2072,35 +2110,47 @@ impl Driver {
 
     /// The C code linked with a program of `binds` besides its Haskell code: the command line's
     /// objects (first: where a package defines a symbol of theirs too, theirs is taken), the
-    /// packages' C sources, the wrappers of its capi imports, the archives, C libraries and
-    /// linker options the flags name (`-hsc-archive=` ..), the given linker options, and the RTS
-    /// functions C code calls (include/Rts.h) with base's C helpers.
+    /// packages' C sources, the wrappers of its capi imports, package archives and RTS shims,
+    /// followed by library search dirs, C libraries, and linker options (`-hsc-libdir=`,
+    /// `-hsc-lib=`, `-hsc-ldopt=`, `self.link_opts`, and `link_opts`).
     pub fn program_c_code(&self, binds: &[TopBind], link_opts: &[String]) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
         let mut c_sources: Vec<(PathBuf, Vec<String>)> = self.objects.iter().map(|o| (o.clone(), Vec::new())).collect();
         c_sources.extend(self.c_sources.iter().cloned());
         // The capi wrappers include the packages' headers: their include directories are searched.
         let mut capi_flags = self.c_flags.clone();
-        capi_flags.extend(self.flags.iter().filter(|f| f.starts_with("-I")).cloned());
-        if let Some(stub) = capi_source(binds, &capi_flags)? {
-            c_sources.push(stub);
+        for f in &self.flags {
+            if f.starts_with("-I") && !capi_flags.contains(f) {
+                capi_flags.push(f.clone());
+            }
         }
+        c_sources.extend(capi_sources(binds, &capi_flags, &self.capi_prim_flags)?);
         if let Some(stub) = export_source(binds)? {
             c_sources.push(stub);
         }
+        // Emit all package archives and C objects BEFORE any `-L`/`-l`/linker flags so `--as-needed`
+        // (and single-pass static archive resolution) always sees undefined symbols from archives
+        // before the shared libraries (e.g. `-lz` for `libHSzlib.a`) that satisfy them.
+        let mut pkg_lib_dirs = Vec::new();
+        let mut pkg_libs = Vec::new();
+        let mut pkg_ld_opts = Vec::new();
         for f in &self.flags {
             if let Some(a) = f.strip_prefix("-hsc-archive=") {
                 c_sources.push((PathBuf::from(a), Vec::new()));
-            } else if let Some(l) = f.strip_prefix("-hsc-lib=") {
-                c_sources.push((PathBuf::from(format!("-l{l}")), Vec::new()));
             } else if let Some(d) = f.strip_prefix("-hsc-libdir=") {
-                c_sources.push((PathBuf::from(format!("-L{d}")), Vec::new()));
+                pkg_lib_dirs.push((PathBuf::from(format!("-L{d}")), Vec::new()));
+            } else if let Some(l) = f.strip_prefix("-hsc-lib=") {
+                pkg_libs.push((PathBuf::from(format!("-l{l}")), Vec::new()));
             } else if let Some(opt) = f.strip_prefix("-hsc-ldopt=") {
-                c_sources.push((PathBuf::from(opt), Vec::new()));
+                pkg_ld_opts.push((PathBuf::from(opt), Vec::new()));
             }
         }
-        c_sources.extend(link_opts.iter().map(|o| (PathBuf::from(o), Vec::new())));
         // Their (weak) definitions, in every program.
         c_sources.push((default_lib_dir().join("rts").join("hsc-rts-shim.c"), Vec::new()));
+        c_sources.extend(pkg_lib_dirs);
+        c_sources.extend(pkg_libs);
+        c_sources.extend(pkg_ld_opts);
+        c_sources.extend(self.link_opts.iter().map(|o| (PathBuf::from(o), Vec::new())));
+        c_sources.extend(link_opts.iter().map(|o| (PathBuf::from(o), Vec::new())));
         Ok(c_sources)
     }
 
@@ -3714,7 +3764,11 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     let checked = (|| -> Result<(), String> {
         d.expand_splices(&mut parsed, &exts, main_file, None)?;
         let entry = (name == d.entry_module).then(|| d.entry_name.clone());
-        d.compile_module(parsed, exts, main_file, Some(&src), entry.as_deref())?;
+        let (_, new_binds) = d.compile_module_binds(parsed, exts, main_file, Some(&src), entry.as_deref())?;
+        let main_c_flags = extract_c_flags(flags);
+        let capi_prims = collect_capi_prims(&new_binds);
+        d.record_capi_prims(&capi_prims, &main_c_flags);
+        d.push_binds(new_binds);
         Ok(())
     })();
     d.checker.visible_modules = prev_visible;
@@ -4373,9 +4427,10 @@ mod cache_tests {
             env: crate::cache::EnvDelta::default(),
             explicit_sigs: Vec::new(),
             warnings: Vec::new(),
+            capi_prims: Vec::new(),
             core_hash: String::new(),
         };
-        assert!(!d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true, None));
+        assert!(!d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true, None, &[]));
         assert!(!d.loaded.contains("A"));
         let entry = crate::cache::EntryMeta {
             boot_key: d.boot_key("A"),
@@ -4384,9 +4439,10 @@ mod cache_tests {
             env: crate::cache::EnvDelta::default(),
             explicit_sigs: Vec::new(),
             warnings: Vec::new(),
+            capi_prims: Vec::new(),
             core_hash: String::new(),
         };
-        assert!(d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true, None));
+        assert!(d.use_cached("A", entry, None, "source", &s.0.join("A.hs"), true, None, &[]));
     }
 
     #[test]
@@ -4680,6 +4736,183 @@ instance Sig Val m => MonadEval Head Val Env m where
             "unexpected error: {trans_err}"
         );
     }
+
+    #[test]
+    fn write_interface_keeps_cc_option_only_for_capi_and_bundles_optc_headers() {
+        let s = Sources::new();
+        let inc_dir = s.0.join("inc");
+        std::fs::create_dir_all(&inc_dir).unwrap();
+        std::fs::write(inc_dir.join("optc_hdr.h"), "#define OPTC_HDR_VAL 42\n").unwrap();
+
+        let capi_src = s.0.join("CapiMod.hs");
+        std::fs::write(
+            &capi_src,
+            "{-# LANGUAGE CApiFFI, NoImplicitPrelude #-}\nmodule CapiMod where\nforeign import capi \"optc_hdr.h OPTC_HDR_VAL\" c_val :: Int\n",
+        )
+        .unwrap();
+        let capi_hi = s.0.join("CapiMod.hi");
+        let flags = vec![
+            "-XCApiFFI".to_string(),
+            "-cc-option=-DPCRE2_CODE_UNIT_WIDTH=8".to_string(),
+            format!("-cc-option=-I{}", inc_dir.display()),
+        ];
+        write_interface(&capi_hi, "CapiMod", &capi_src, &capi_src, &flags).unwrap();
+        let (_, loaded_flags) = read_interface(&capi_hi).expect("capi .hi reads");
+        assert!(
+            loaded_flags.iter().any(|f| f == "-cc-option=-DPCRE2_CODE_UNIT_WIDTH=8"),
+            "capi .hi must preserve -cc-option flags, got: {loaded_flags:?}"
+        );
+        let has_bundled_hdr = loaded_flags.iter().any(|f| {
+            f.strip_prefix("-I")
+                .is_some_and(|dir| Path::new(dir).join("optc_hdr.h").is_file())
+        });
+        assert!(
+            has_bundled_hdr,
+            "capi .hi must bundle headers from -cc-option=-I, got: {loaded_flags:?}"
+        );
+
+        let plain_src = s.0.join("PlainMod.hs");
+        std::fs::write(&plain_src, "{-# LANGUAGE NoImplicitPrelude #-}\nmodule PlainMod where\nx = ()\n").unwrap();
+        let plain_hi = s.0.join("PlainMod.hi");
+        write_interface(&plain_hi, "PlainMod", &plain_src, &plain_src, &flags).unwrap();
+        let (_, plain_flags) = read_interface(&plain_hi).expect("plain .hi reads");
+        assert!(
+            !plain_flags.iter().any(|f| f.starts_with("-cc-option=")),
+            "non-capi .hi must not keep -cc-option flags, got: {plain_flags:?}"
+        );
+    }
+
+    #[test]
+    fn capi_sources_isolates_per_module_optc_flags() {
+        let s = Sources::new();
+        let inc_dir = s.0.join("inc");
+        let build_dir = s.0.join("build");
+        std::fs::create_dir_all(&inc_dir).unwrap();
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(
+            inc_dir.join("pcre_like.h"),
+            "#ifndef PCRE2_CODE_UNIT_WIDTH\n#error \"missing PCRE2_CODE_UNIT_WIDTH\"\n#endif\nstatic inline int pcre_like_width(void) { return PCRE2_CODE_UNIT_WIDTH; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inc_dir.join("other_like.h"),
+            "#ifdef PCRE2_CODE_UNIT_WIDTH\n#error \"PCRE2_CODE_UNIT_WIDTH bled into other package\"\n#endif\nstatic inline int other_like_val(void) { return 7; }\n",
+        )
+        .unwrap();
+
+        let pcre_prim = "capi:>w:pcre_like_width:pcre_like.h:0";
+        let other_prim = "capi:>w:other_like_val:other_like.h:0";
+        let binds = vec![
+            TopBind {
+                name: "Pcre.w".into(),
+                body: crate::core::Core::Prim(format!("!{pcre_prim}"), Vec::new()),
+            },
+            TopBind {
+                name: "Other.v".into(),
+                body: crate::core::Core::Prim(other_prim.into(), Vec::new()),
+            },
+        ];
+        let mut prim_flags = HashMap::new();
+        prim_flags.insert(
+            pcre_prim.to_string(),
+            vec!["-cc-option=-DPCRE2_CODE_UNIT_WIDTH=8".to_string()],
+        );
+        prim_flags.insert(other_prim.to_string(), Vec::new());
+
+        let base_flags = vec![format!("-I{}", inc_dir.display())];
+        let sources = capi_sources(&binds, &base_flags, &prim_flags).unwrap();
+        assert_eq!(sources.len(), 2, "distinct flag sets must emit separate capi C files");
+        let objs = compile_c_sources(&sources, &build_dir)
+            .expect("both isolated capi wrappers must compile cleanly");
+        assert_eq!(objs.len(), 2);
+    }
+
+    #[test]
+    fn program_c_code_orders_archives_before_libs_and_includes_link_opts() {
+        let mut d = Driver::new(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                "-hsc-lib=z".into(),
+                "-hsc-archive=/tmp/libHSzlib.a".into(),
+                "-hsc-libdir=/tmp/custom-lib".into(),
+                "-hsc-ldopt=-Wl,--as-needed".into(),
+            ],
+        );
+        d.link_opts = vec!["-lwayland-client".into()];
+        let items = d.program_c_code(&[], &[]).unwrap();
+        let pos = |needle: &str| {
+            items
+                .iter()
+                .position(|(p, _)| p.to_string_lossy().ends_with(needle))
+                .unwrap_or_else(|| panic!("missing {needle} in {items:?}"))
+        };
+        let idx_archive = pos("libHSzlib.a");
+        let idx_shim = pos("hsc-rts-shim.c");
+        let idx_libdir = pos("-L/tmp/custom-lib");
+        let idx_libz = pos("-lz");
+        let idx_ldopt = pos("-Wl,--as-needed");
+        let idx_wayland = pos("-lwayland-client");
+        assert!(idx_archive < idx_libdir, "archives must precede -L flags: {items:?}");
+        assert!(idx_archive < idx_libz, "archives must precede -l flags: {items:?}");
+        assert!(idx_shim < idx_libz, "hsc-rts-shim.c must precede -l flags: {items:?}");
+        assert!(idx_libdir < idx_libz, "-L flags must precede -l flags: {items:?}");
+        assert!(idx_libz < idx_ldopt, "pkg -l flags should precede -hsc-ldopt: {items:?}");
+        assert!(idx_archive < idx_wayland, "driver link_opts must appear after archives: {items:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn c_sources_library_links_lib_listed_before_archive_and_loads_symbols() {
+        let s = Sources::new();
+        let dep_c = s.0.join("dep.c");
+        let dep_so = s.0.join("libhsctestdep.so");
+        let direct_c = s.0.join("direct.c");
+        let direct_so = s.0.join("libhsctestdirect.so");
+        let caller_c = s.0.join("caller.c");
+        let caller_o = s.0.join("caller.o");
+        let caller_a = s.0.join("libhsctestcaller.a");
+        let text_c = s.0.join("text_like.c");
+
+        std::fs::write(&dep_c, "int hsc_test_dep_add(int x) { return x + 41; }\n").unwrap();
+        std::fs::write(&direct_c, "int hsc_test_direct_sym(void) { return 123; }\n").unwrap();
+        std::fs::write(
+            &caller_c,
+            "extern int hsc_test_dep_add(int);\nint hsc_test_caller(void) { return hsc_test_dep_add(1); }\n",
+        )
+        .unwrap();
+        std::fs::write(&text_c, "int hsc_test_text_rev(void) { return 99; }\n").unwrap();
+
+        let run_ok = |prog: &str, args: &[&str]| {
+            let st = std::process::Command::new(prog).args(args).status().unwrap();
+            assert!(st.success(), "{prog} {args:?} failed");
+        };
+        run_ok("gcc", &["-shared", "-fPIC", dep_c.to_str().unwrap(), "-o", dep_so.to_str().unwrap()]);
+        run_ok("gcc", &["-shared", "-fPIC", direct_c.to_str().unwrap(), "-o", direct_so.to_str().unwrap()]);
+        run_ok("gcc", &["-c", "-fPIC", caller_c.to_str().unwrap(), "-o", caller_o.to_str().unwrap()]);
+        run_ok("ar", &["crs", caller_a.to_str().unwrap(), caller_o.to_str().unwrap()]);
+
+        // Deliberately pass `-l` BEFORE the `.a` archive (reproducing the pantry/zlib ordering bug)
+        // plus an unreferenced `-lhsctestdirect` (reproducing `-lwayland-client` under `--as-needed`).
+        let sources = vec![
+            (PathBuf::from(format!("-L{}", s.0.display())), Vec::new()),
+            (PathBuf::from("-lhsctestdep"), Vec::new()),
+            (PathBuf::from("-lhsctestdirect"), Vec::new()),
+            (PathBuf::from(format!("-Wl,-rpath,{}", s.0.display())), Vec::new()),
+            (caller_a, Vec::new()),
+            (text_c, Vec::new()),
+        ];
+        let so = c_sources_library(&sources)
+            .expect("c_sources_library succeeds")
+            .expect("returns .so path");
+        let load_res = crate::ccall::load(&so.display().to_string());
+        let _ = std::fs::remove_file(&so);
+        load_res.expect("dlopen of cbits .so succeeds");
+        assert!(crate::ccall::lookup("hsc_test_caller").is_some());
+        assert!(crate::ccall::lookup("hsc_test_text_rev").is_some());
+        assert!(crate::ccall::lookup("hsc_test_dep_add").is_some());
+        assert!(crate::ccall::lookup("hsc_test_direct_sym").is_some());
+    }
 }
 
 /// Runs a compiled program (its Core, decoded) on a thread with a large stack, since evaluation
@@ -4725,8 +4958,13 @@ pub fn compile_c_sources(sources: &[(PathBuf, Vec<String>)], dir: &Path) -> Resu
             let mut local = Vec::new();
             for (offset, (src, flags)) in chunk.iter().enumerate() {
                 let i = base_idx + offset;
-                // A C library or linker option (`-lm`, `-L...`, `-Wl,...`) or compiled object is passed on as it is.
-                if src.to_string_lossy().starts_with('-') || src.extension().is_some_and(|e| e == "o") {
+                // A C library or linker option (`-lm`, `-L...`, `-Wl,...`) or compiled object / shared library is passed on as it is.
+                let src_str = src.to_string_lossy();
+                if src_str.starts_with('-')
+                    || src.extension().is_some_and(|e| e == "o")
+                    || src_str.ends_with(".so")
+                    || src_str.contains(".so.")
+                {
                     local.push(src.clone());
                     continue;
                 }
@@ -4975,7 +5213,7 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
     if sources.is_empty() {
         return Ok(None);
     }
-    let mut key = String::new();
+    let mut key = String::from("cbits-v2\n");
     for (src, flags) in sources {
         let text = if src.to_string_lossy().starts_with('-') {
             Vec::new()
@@ -5004,12 +5242,45 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
     let objs = compile_c_sources(sources, &dir).inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&dir);
     })?;
+    // Partition objects before library dirs/flags so `--as-needed` never drops a library that
+    // appeared before an archive member referencing it, and wrap `-l` flags with
+    // `--no-as-needed`/`--as-needed` so declared `extra-libraries` (e.g. `-lwayland-client`)
+    // stay in DT_NEEDED for direct `foreign import ccall` via `dlsym`.
+    let mut obj_files: Vec<&PathBuf> = Vec::new();
+    let mut lib_dirs: Vec<&PathBuf> = Vec::new();
+    let mut lib_flags: Vec<&PathBuf> = Vec::new();
+    let mut other_flags: Vec<&PathBuf> = Vec::new();
+    for item in &objs {
+        let s = item.to_string_lossy();
+        if !s.starts_with('-') {
+            obj_files.push(item);
+        } else if s.starts_with("-L") {
+            lib_dirs.push(item);
+        } else if s.starts_with("-l") {
+            lib_flags.push(item);
+        } else if matches!(s.as_ref(), "-static" | "-Bstatic" | "-pie" | "-no-pie")
+            || s.starts_with("-Wl,-Bstatic")
+            || s.starts_with("-Wl,-static")
+        {
+            continue;
+        } else {
+            other_flags.push(item);
+        }
+    }
     let tmp = dir.join("lib.so");
-    let st = std::process::Command::new("gcc")
-        .arg("-shared")
+    let mut cmd = std::process::Command::new("gcc");
+    cmd.arg("-shared")
         // As in a program's link (see `write_native_with`): a symbol two packages define once.
         .arg("-Wl,--allow-multiple-definition")
-        .args(&objs)
+        .args(&obj_files)
+        .args(&lib_dirs)
+        .args(&other_flags);
+    if !lib_flags.is_empty() {
+        cmd.arg("-Wl,--no-as-needed")
+            .args(&lib_flags)
+            .arg("-Wl,--as-needed");
+    }
+    let st = cmd
         .arg("-o")
         .arg(&tmp)
         .status()
@@ -5023,15 +5294,28 @@ pub fn c_sources_library(sources: &[(PathBuf, Vec<String>)]) -> Result<Option<Pa
     Ok(Some(lib))
 }
 
-/// The C wrappers of a program's capi imports, as a C source to compile with the program (written
-/// in the cache, by its contents), with the flags to compile it with.
-pub fn capi_source(binds: &[TopBind], flags: &[String]) -> Result<Option<(PathBuf, Vec<String>)>, String> {
+fn extract_c_flags(flags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in flags {
+        if f.starts_with("-I") || f.starts_with("-D") || f.starts_with("-U") || f.starts_with("-cc-option=") {
+            if !out.contains(f) {
+                out.push(f.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Collects every unique `capi:` primitive name referenced by `binds` (stripped of leading `!`
+/// safety markers, preserving encounter order).
+pub fn collect_capi_prims(binds: &[TopBind]) -> Vec<String> {
     fn walk(c: &crate::core::Core, out: &mut Vec<String>) {
         use crate::core::{Alt, Core};
         match c {
             Core::Prim(n, args) => {
-                if n.trim_start_matches('!').starts_with("capi:") && !out.contains(n) {
-                    out.push(n.clone());
+                let key = n.trim_start_matches('!');
+                if key.starts_with("capi:") && !out.iter().any(|p| p == key) {
+                    out.push(key.to_string());
                 }
                 args.iter().for_each(|a| walk(a, out));
             }
@@ -5060,27 +5344,70 @@ pub fn capi_source(binds: &[TopBind], flags: &[String]) -> Result<Option<(PathBu
     for b in binds {
         walk(&b.body, &mut prims);
     }
-    let Some(src) = crate::ccall::capi_stubs(&prims) else { return Ok(None) };
-    let mut ctx = [0u8; 88];
-    crate::interp::md5::init(&mut ctx);
-    crate::interp::md5::update(&mut ctx, src.as_bytes());
-    let digest: String = crate::interp::md5::finish(&mut ctx).iter().map(|b| format!("{b:02x}")).collect();
+    prims
+}
+
+/// The C wrappers of a program's `capi` imports, grouped by each declaring module's C compiler
+/// flags (so one package's `-optc=-DFOO` macro flags do not bleed into another package's CAPI
+/// headers). Each group is written in the cache by its contents and paired with its flags.
+pub fn capi_sources(
+    binds: &[TopBind],
+    base_flags: &[String],
+    prim_flags: &HashMap<String, Vec<String>>,
+) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+    let prims = collect_capi_prims(binds);
+    if prims.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut groups: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for prim in prims {
+        let mut eff_flags = prim_flags.get(&prim).cloned().unwrap_or_default();
+        for f in base_flags {
+            if !eff_flags.contains(f) {
+                eff_flags.push(f.clone());
+            }
+        }
+        if let Some((_, group_prims)) = groups.iter_mut().find(|(fs, _)| *fs == eff_flags) {
+            group_prims.push(prim);
+        } else {
+            groups.push((eff_flags, vec![prim]));
+        }
+    }
     let dir = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir)
         .join("hsc")
         .join("capi");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(format!("capi-{digest}.c"));
-    if !path.is_file() {
-        std::fs::write(&path, src).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (mut flags, group_prims) in groups {
+        let Some(src) = crate::ccall::capi_stubs(&group_prims) else { continue };
+        let mut ctx = [0u8; 88];
+        crate::interp::md5::init(&mut ctx);
+        crate::interp::md5::update(&mut ctx, src.as_bytes());
+        let digest: String = crate::interp::md5::finish(&mut ctx).iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = dir.join(format!("capi-{digest}.c"));
+        if !path.is_file() {
+            std::fs::write(&path, src).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        // The wrappers pass array and state arguments (`MutableByteArray# s`) as 64-bit integers,
+        // which a pointer parameter receives the same way on x86-64: newer compilers would make
+        // that an error.
+        for extra in ["-cc-option=-Wno-int-conversion", "-cc-option=-Wno-incompatible-pointer-types"] {
+            if !flags.iter().any(|f| f == extra) {
+                flags.push(extra.to_string());
+            }
+        }
+        out.push((path, flags));
     }
-    // The wrappers pass array and state arguments (`MutableByteArray# s`) as 64-bit integers, which
-    // a pointer parameter receives the same way on x86-64: newer compilers would make that an error.
-    let mut flags = flags.to_vec();
-    flags.extend(["-cc-option=-Wno-int-conversion".to_string(), "-cc-option=-Wno-incompatible-pointer-types".to_string()]);
-    Ok(Some((path, flags)))
+    Ok(out)
+}
+
+/// The C wrappers of a program's capi imports, as a C source to compile with the program (written
+/// in the cache, by its contents), with the flags to compile it with.
+pub fn capi_source(binds: &[TopBind], flags: &[String]) -> Result<Option<(PathBuf, Vec<String>)>, String> {
+    Ok(capi_sources(binds, flags, &HashMap::new())?.into_iter().next())
 }
 
 /// The C functions of a program's foreign exports, as a C source to compile with the program
@@ -5706,12 +6033,23 @@ pub fn write_native_with_rts(
                 args.push(cfg_obj.as_str());
             }
             let mut deferred_libs: Vec<&str> = Vec::new();
+            let mut in_no_as_needed = false;
             for item in &c_objs {
                 if matches!(item.as_str(), "-lstdc++" | "-lc++") {
                     deferred_libs.push(item.as_str());
                 } else {
+                    if item.starts_with("-l") && !in_no_as_needed {
+                        args.push("-Wl,--no-as-needed");
+                        in_no_as_needed = true;
+                    } else if !item.starts_with("-l") && in_no_as_needed {
+                        args.push("-Wl,--as-needed");
+                        in_no_as_needed = false;
+                    }
                     args.push(item.as_str());
                 }
+            }
+            if in_no_as_needed {
+                args.push("-Wl,--as-needed");
             }
             // The program's C symbols are found by name at run time (`crate::ccall`).
             // Export only symbols from compiled C objects via `--dynamic-list` (falling back to
@@ -5722,7 +6060,7 @@ pub fn write_native_with_rts(
             for item in &c_objs {
                 if item.ends_with(".a") {
                     has_static_archive = true;
-                } else if !item.starts_with('-') {
+                } else if !item.starts_with('-') && !item.ends_with(".so") && !item.contains(".so.") {
                     c_obj_files.push(item.as_str());
                 }
             }

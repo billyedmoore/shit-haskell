@@ -23,7 +23,7 @@ extern "C" {
 
 /// `RTLD_DEFAULT`: the global symbols of the program and the libraries it has loaded.
 const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
-const RTLD_NOW: i32 = 2;
+const RTLD_LAZY: i32 = 1;
 const RTLD_GLOBAL: i32 = 0x100;
 
 /// The parts of a `ccall:` primitive name: argument letters, result letter, symbol.
@@ -635,8 +635,11 @@ fn rts_fallback(sym: &str) -> Option<*mut c_void> {
 /// Loads a shared library for the symbols of a package's C code.
 pub fn load(path: &str) -> Result<(), String> {
     let c = CString::new(path).map_err(|e| e.to_string())?;
-    // SAFETY: dlopen reads the NUL-terminated path.
-    let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+    // SAFETY: dlopen reads the NUL-terminated path. RTLD_LAZY still loads all DT_NEEDED
+    // libraries eagerly into the global symbol table while letting unreferenced dead symbols in
+    // unrelated package archives avoid aborting the load of symbols actually called (e.g. during
+    // Template Haskell splices).
+    let h = unsafe { dlopen(c.as_ptr(), RTLD_LAZY | RTLD_GLOBAL) };
     if h.is_null() {
         // SAFETY: dlerror answers a NUL-terminated message after a failed dlopen.
         let msg = unsafe { std::ffi::CStr::from_ptr(dlerror()) }.to_string_lossy().into_owned();
