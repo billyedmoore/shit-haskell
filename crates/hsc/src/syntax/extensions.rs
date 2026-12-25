@@ -107,7 +107,7 @@ pub const KNOWN: &[&str] = &[
     "TypeSynonymInstances", "UnboxedSums", "UnboxedTuples", "UndecidableInstances",
     "UndecidableSuperClasses", "UnicodeSyntax", "UnliftedDatatypes", "UnliftedFFITypes",
     "UnliftedNewtypes", "ViewPatterns", "Haskell98", "Haskell2010", "GHC2021", "Safe",
-    "Trustworthy", "Unsafe", "ExtendedLiterals",
+    "Trustworthy", "Unsafe", "ExtendedLiterals", "MultilineStrings",
 ];
 
 /// Explicit Safe Haskell mode requested by flags or language pragmas.

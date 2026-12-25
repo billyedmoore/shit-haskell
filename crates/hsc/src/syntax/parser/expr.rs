@@ -301,6 +301,27 @@ impl Parser {
                 let stmts = self.do_block(|p| p.stmt())?;
                 Ok(Expr::Do(stmts, loc))
             }
+            Tok::QVarId(qual, s) if s == "do" && self.real() && self.exts.is_on("QualifiedDo") => {
+                self.bump();
+                let stmts = self.do_block(|p| p.stmt_in_qdo(Some(&qual)))?;
+                Ok(Expr::QDo(qual, stmts, loc))
+            }
+            Tok::QVarId(qual, s)
+                if s == "mdo"
+                    && self.real()
+                    && self.exts.is_on("QualifiedDo")
+                    && self.exts.is_on("RecursiveDo") =>
+            {
+                self.bump();
+                let mut stmts = self.do_block(|p| p.stmt_in_qdo(Some(&qual)))?;
+                let last = stmts.pop();
+                let mut out = Vec::new();
+                if !stmts.is_empty() {
+                    out.push(rec_stmt(stmts, Some(&qual), loc));
+                }
+                out.extend(last);
+                Ok(Expr::QDo(qual, out, loc))
+            }
             _ if self.at_implicit_param().is_some() => {
                 let name = self.at_implicit_param().unwrap_or_default();
                 self.bump();
@@ -339,7 +360,7 @@ impl Parser {
                 let last = stmts.pop();
                 let mut out = Vec::new();
                 if !stmts.is_empty() {
-                    out.push(rec_stmt(stmts, loc));
+                    out.push(rec_stmt(stmts, None, loc));
                 }
                 out.extend(last);
                 Ok(Expr::Do(out, loc))
@@ -396,6 +417,9 @@ impl Parser {
             self.tok(),
             Tok::Kw(Kw::Do | Kw::Case | Kw::If | Kw::Let) | Tok::Res(ROp::Backslash)
         ) || (self.exts.is_on("Arrows") && matches!(self.tok(), Tok::VarId(s) if s == "proc"))
+            || (self.exts.is_on("RecursiveDo") && matches!(self.tok(), Tok::VarId(s) if s == "mdo"))
+            || (self.exts.is_on("QualifiedDo")
+                && matches!(self.tok(), Tok::QVarId(_, s) if s == "do" || (s == "mdo" && self.exts.is_on("RecursiveDo"))))
     }
 
     pub(super) fn starts_aexp(&self) -> bool {
@@ -404,6 +428,13 @@ impl Parser {
         }
         match self.tok() {
             Tok::VarId(s) if s == "proc" && self.exts.is_on("Arrows") => false,
+            Tok::VarId(s) if s == "mdo" && self.exts.is_on("RecursiveDo") => false,
+            Tok::QVarId(_, s)
+                if self.exts.is_on("QualifiedDo")
+                    && (s == "do" || (s == "mdo" && self.exts.is_on("RecursiveDo"))) =>
+            {
+                false
+            }
             Tok::VarId(s) if self.tlc_stop && (s == "by" || s == "using") => false,
             Tok::VarId(_)
             | Tok::ConId(_)
@@ -1300,11 +1331,15 @@ impl Parser {
 
     /// A statement in `do`, a guard, or a comprehension qualifier.
     pub(super) fn stmt(&mut self) -> PResult<Stmt> {
+        self.stmt_in_qdo(None)
+    }
+
+    fn stmt_in_qdo(&mut self, qual: Option<&str>) -> PResult<Stmt> {
         let loc = self.loc();
         if self.at_varid("rec") && self.exts.is_on("RecursiveDo") {
             self.bump();
-            let stmts = self.block(|p| p.stmt())?;
-            return Ok(rec_stmt(stmts, loc));
+            let stmts = self.block(|p| p.stmt_in_qdo(qual))?;
+            return Ok(rec_stmt(stmts, qual, loc));
         }
         if self.at_kw(Kw::Let) {
             self.bump();
@@ -1501,12 +1536,24 @@ fn stmt_binders(stmts: &[Stmt]) -> Vec<String> {
 
 /// `rec { ss }` binds the variables of `ss` through a fixed point:
 /// `(v1, .., vn) <- mfix (\ ~(v1, .., vn) -> do { ss; return (v1, .., vn) })`.
-fn rec_stmt(stmts: Vec<Stmt>, loc: Loc) -> Stmt {
+fn rec_stmt(stmts: Vec<Stmt>, qual: Option<&str>, loc: Loc) -> Stmt {
+    let mk_do = |ss: Vec<Stmt>| match qual {
+        Some(m) => Expr::QDo(m.to_string(), ss, loc),
+        None => Expr::Do(ss, loc),
+    };
     let vars = stmt_binders(&stmts);
     if vars.is_empty() {
-        return Stmt::Expr { expr: Expr::Do(stmts, loc), loc };
+        return Stmt::Expr { expr: mk_do(stmts), loc };
     }
-    let base = |name: &str| Expr::Var(QName { qual: Some("%Base".into()), name: name.into() }, loc);
+    let ret_fn = match qual {
+        Some(m) => Expr::Var(QName { qual: Some(m.into()), name: "return".into() }, loc),
+        None => Expr::Var(QName { qual: Some("%Base".into()), name: "return".into() }, loc),
+    };
+    let mfix_fn = match qual {
+        Some(m) => Expr::Var(QName { qual: Some(m.into()), name: "mfix".into() }, loc),
+        // `mfix` of Control.Monad.Fix, whether or not the module imports it.
+        None => Expr::Var(QName { qual: Some("%G:GHC.Internal.Control.Monad.Fix".into()), name: "mfix".into() }, loc),
+    };
     let (pat, tuple) = if vars.len() == 1 {
         (Pat::Var(vars[0].clone(), loc), Expr::Var(QName::unqual(vars[0].clone()), loc))
     } else {
@@ -1517,18 +1564,17 @@ fn rec_stmt(stmts: Vec<Stmt>, loc: Loc) -> Stmt {
     };
     let mut body = stmts;
     body.push(Stmt::Expr {
-        expr: Expr::App(Box::new(base("return")), Box::new(tuple)),
+        expr: Expr::App(Box::new(ret_fn), Box::new(tuple)),
         loc,
     });
     let lam = Expr::Lam(
         vec![Pat::Lazy(Box::new(pat.clone()), loc)],
-        Box::new(Expr::Do(body, loc)),
+        Box::new(mk_do(body)),
         loc,
     );
     Stmt::Bind {
         pat,
-        // `mfix` of Control.Monad.Fix, whether or not the module imports it.
-        expr: Expr::App(Box::new(Expr::Var(QName { qual: Some("%G:GHC.Internal.Control.Monad.Fix".into()), name: "mfix".into() }, loc)), Box::new(lam)),
+        expr: Expr::App(Box::new(mfix_fn), Box::new(lam)),
         loc,
     }
 }

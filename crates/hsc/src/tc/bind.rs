@@ -1708,7 +1708,7 @@ fn collect_expr(e: &Expr, out: &mut HashSet<String>) {
             alts.iter().for_each(|a| collect_alt(a, out));
         }
         Expr::LamCase(alts, _) => alts.iter().for_each(|a| collect_alt(a, out)),
-        Expr::Do(stmts, _) => stmts.iter().for_each(|s| collect_stmt(s, out)),
+        Expr::Do(stmts, _) | Expr::QDo(_, stmts, _) => stmts.iter().for_each(|s| collect_stmt(s, out)),
         Expr::Tuple(elems, _) => elems.iter().flatten().for_each(|x| collect_expr(x, out)),
         Expr::List(elems, _) => elems.iter().for_each(|x| collect_expr(x, out)),
         Expr::ArithSeq { from, then, to, .. } => {

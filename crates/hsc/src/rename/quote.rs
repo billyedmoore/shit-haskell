@@ -168,6 +168,10 @@ impl Q<'_, '_> {
                 app(self.lib("lamCaseE"), self.list(ms))
             }
             Expr::Do(ss, _) => app(app(self.lib("doE"), self.nothing()), self.list(self.stmts(ss)?)),
+            Expr::QDo(m, ss, _) => app(
+                app(self.lib("doE"), self.just(app(self.syn("mkModName"), self.str(m)))),
+                self.list(self.stmts(ss)?),
+            ),
             Expr::Tuple(xs, _) => {
                 let items = xs
                     .iter()
@@ -831,7 +835,7 @@ fn expr_binders(e: &Expr, out: &mut Vec<String>) {
                 rhs_binders(&a.rhs, out);
             }
         }
-        Expr::Do(ss, _) => stmts_binders(ss, out),
+        Expr::Do(ss, _) | Expr::QDo(_, ss, _) => stmts_binders(ss, out),
         Expr::ListComp(b, branches, _) => {
             expr_binders(b, out);
             branches.iter().for_each(|ss| stmts_binders(ss, out));

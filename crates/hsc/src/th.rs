@@ -648,7 +648,7 @@ fn collect_expr_refs(e: &Expr, out: &mut Vec<(QName, bool)>) {
                 collect_rhs_refs(&a.rhs, out);
             }
         }
-        Expr::Do(stmts, _) => {
+        Expr::Do(stmts, _) | Expr::QDo(_, stmts, _) => {
             for s in stmts {
                 collect_stmt_refs(s, out);
             }
@@ -1063,7 +1063,7 @@ fn walk_expr_with(
                 locals.truncate(mark);
             }
         }
-        Expr::Do(ss, _) => walk_stmts(ss, locals, rf, f),
+        Expr::Do(ss, _) | Expr::QDo(_, ss, _) => walk_stmts(ss, locals, rf, f),
         Expr::Tuple(xs, _) => {
             for x in xs.iter_mut().flatten() {
                 walk_expr_with(x, locals, rf, f);
@@ -1676,7 +1676,10 @@ impl Conv<'_> {
                 self.list(&a[1])?.iter().map(|m| self.alt(m)).collect::<CR<_>>()?,
                 loc,
             ),
-            "DoE" => Expr::Do(self.stmts(&a[1])?, loc),
+            "DoE" => match self.maybe(&a[0])? {
+                Some(m) => Expr::QDo(self.string(&m)?, self.stmts(&a[1])?, loc),
+                None => Expr::Do(self.stmts(&a[1])?, loc),
+            },
             "CompE" => {
                 let mut ss = self.stmts(&a[0])?;
                 let body = match ss.pop() {

@@ -1659,6 +1659,10 @@ impl Checker {
                 self.loc = *loc;
                 self.err("Pattern syntax in expression context")
             }
+            Expr::QDo(_, _, loc) => {
+                self.loc = *loc;
+                self.err("internal: qualified do reached the type checker")
+            }
         }
     }
 
@@ -4466,7 +4470,7 @@ fn mentions_type_var(e: &Expr, scoped: &[String]) -> bool {
         Expr::MultiIf(alts, _) => alts.iter().any(|(conds, x)| conds.iter().any(stmt) || ex(x)),
         Expr::Case(s, alts, _) => ex(s) || alts.iter().any(|a| rhs_mentions_scoped(&a.rhs, scoped)),
         Expr::LamCase(alts, _) => alts.iter().any(|a| rhs_mentions_scoped(&a.rhs, scoped)),
-        Expr::Do(ss, _) => ss.iter().any(stmt),
+        Expr::Do(ss, _) | Expr::QDo(_, ss, _) => ss.iter().any(stmt),
         Expr::Tuple(xs, _) => xs.iter().flatten().any(ex),
         Expr::List(xs, _) => xs.iter().any(ex),
         Expr::LeftSection(x, _, _) | Expr::RightSection(_, x, _) => ex(x),

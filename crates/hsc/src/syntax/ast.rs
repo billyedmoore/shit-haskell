@@ -447,6 +447,8 @@ pub enum Expr {
     NameQuote(bool, QName, Loc),
     /// A Template Haskell splice: `$(e)`, `$x` (false) or `$$(e)` (true, typed).
     Splice(bool, Box<Expr>, Loc),
+    /// QualifiedDo: `M.do { ... }` or `M.mdo { ... }`.
+    QDo(String, Vec<Stmt>, Loc),
 }
 
 impl Expr {
@@ -466,6 +468,7 @@ impl Expr {
             | Expr::Case(_, _, l)
             | Expr::LamCase(_, l)
             | Expr::Do(_, l)
+            | Expr::QDo(_, _, l)
             | Expr::Tuple(_, l)
             | Expr::List(_, l)
             | Expr::ListComp(_, _, l)

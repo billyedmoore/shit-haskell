@@ -2200,7 +2200,7 @@ impl Driver {
                         collect_rhs(&a.rhs, out);
                     }
                 }
-                Expr::Do(ss, _) => collect_stmts(ss, out),
+                Expr::Do(ss, _) | Expr::QDo(_, ss, _) => collect_stmts(ss, out),
                 Expr::List(xs, _) => xs.iter().for_each(|x| collect_vars(x, out)),
                 Expr::Tuple(xs, _) => xs.iter().flatten().for_each(|x| collect_vars(x, out)),
                 Expr::ArithSeq { from, then, to, .. } => {
