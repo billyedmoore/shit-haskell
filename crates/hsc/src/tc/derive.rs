@@ -312,7 +312,7 @@ pub fn derive_instances(checker: &mut Checker, dd: &DataDecl) -> TR<Vec<Decl>> {
                 } else {
                     DERIVED_MARK
                 };
-                let mut inst = instance(checker, dd, &class_qname, &extra_args, derived.unwrap_or_default(), drop_count);
+                let mut inst = instance(checker, dd, &class_qname, &extra_args, derived.unwrap_or_default(), drop_count, data_arity);
                 if let Decl::Instance(id) = &mut inst {
                     id.overlap = Some(origin.into());
                 }
@@ -501,15 +501,15 @@ fn is_stock_class(name: &str) -> bool {
 }
 
 /// Field types of constructor `c` with any GADT result type variables renamed to match
-/// `dd.tyvars` (e.g. `InjL :: sym1 a -> (sym1 :+: sym2) a` on `data (sym1 :+: sym2) sig`
+/// `tyvar_names` (e.g. `InjL :: sym1 a -> (sym1 :+: sym2) a` on `data (sym1 :+: sym2) sig`
 /// maps `a -> sig`).
-fn gadt_field_types(dd: &DataDecl, c: &ConDecl) -> Vec<Type> {
+fn gadt_field_types(tyvar_names: &[String], loc: Loc, c: &ConDecl) -> Vec<Type> {
     let raw = field_types(c);
     let Some(res) = &c.gadt_result else {
         return raw;
     };
     let (_, args) = spine(res);
-    if args.len() != dd.tyvars.len() {
+    if args.len() != tyvar_names.len() {
         return raw;
     }
     let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
@@ -523,14 +523,14 @@ fn gadt_field_types(dd: &DataDecl, c: &ConDecl) -> Vec<Type> {
         }
     }
     let mut pairs: Vec<(&str, Type)> = Vec::new();
-    for (a, tv) in args.iter().zip(dd.tyvars.iter()) {
+    for (a, tv) in args.iter().zip(tyvar_names.iter()) {
         let mut inner = *a;
         while let Type::Sig(t, _) = inner {
             inner = t;
         }
         if let Type::Var(v, _) = inner {
-            if v != &tv.name && counts.get(v.as_str()).copied() == Some(1) {
-                pairs.push((v.as_str(), Type::Var(tv.name.clone(), dd.loc)));
+            if v != tv && counts.get(v.as_str()).copied() == Some(1) {
+                pairs.push((v.as_str(), Type::Var(tv.clone(), loc)));
             }
         }
     }
@@ -560,16 +560,24 @@ fn con_last_param(dd: &DataDecl, c: &ConDecl) -> Option<String> {
     dd.tyvars.last().map(|t| t.name.clone())
 }
 
-/// The context of a derived instance, as GHC infers it from the fields: a field whose type is
-/// headed by a type variable (`f p`) needs the class at that type; any other field needs the class
-/// at the variables it mentions (`Tree a` needs `C a`). For constructor classes the variable
-/// applied to the last parameter is the one needed.
-fn field_context(checker: &Checker, class: &QName, dd: &DataDecl, loc: Loc, last: Option<&str>) -> Vec<Type> {
+/// The initial context of a derived instance (refined in `reduce_derived_contexts` once all
+/// module instances are registered): a field whose type is headed by a type variable (`f p`)
+/// needs the class at that type; any other field needs the class at the variables it mentions
+/// (`Tree a` needs `C a`). For constructor classes the variable applied to the last parameter
+/// is the one needed.
+fn field_context(
+    checker: &Checker,
+    class: &QName,
+    dd: &DataDecl,
+    all_tvs: &[String],
+    loc: Loc,
+    last: Option<&str>,
+) -> Vec<Type> {
     let mut out: Vec<Type> = Vec::new();
     let kept: Vec<&str> = if last.is_some() {
-        dd.tyvars[..dd.tyvars.len().saturating_sub(1)].iter().map(|tv| tv.name.as_str()).collect()
+        all_tvs[..all_tvs.len().saturating_sub(1)].iter().map(|s| s.as_str()).collect()
     } else {
-        dd.tyvars.iter().map(|tv| tv.name.as_str()).collect()
+        all_tvs.iter().map(|s| s.as_str()).collect()
     };
     let self_key = format!("{}.{}", checker.module, dd.name);
     let class_key = resolve_class_key(checker, class);
@@ -577,7 +585,7 @@ fn field_context(checker: &Checker, class: &QName, dd: &DataDecl, loc: Loc, last
         if last.is_some() && con_last_param(dd, c).is_none() {
             continue;
         }
-        let fields = gadt_field_types(dd, c);
+        let fields = gadt_field_types(all_tvs, dd.loc, c);
         for t in &fields {
             let mut visited = std::collections::HashSet::new();
             visited.insert(self_key.clone());
@@ -624,7 +632,13 @@ fn subst_ast_type(t: &Type, map: &[(&str, &Type)]) -> Type {
 
 /// A derived `Generic1` instance needs `Functor f` for each composition `f :.: ..` whose outer
 /// functor is headed by a type variable (the conversions map over it).
-fn generic1_context(checker: &Checker, dd: &DataDecl, loc: Loc, last: Option<&str>) -> Vec<Type> {
+fn generic1_context(
+    checker: &Checker,
+    dd: &DataDecl,
+    all_tvs: &[String],
+    loc: Loc,
+    last: Option<&str>,
+) -> Vec<Type> {
     fn walk(r: &FieldRep, loc: Loc, out: &mut Vec<Type>) {
         if let FieldRep::Comp(f, inner) = r {
             if matches!(spine(f).0, Type::Var(..)) {
@@ -639,7 +653,7 @@ fn generic1_context(checker: &Checker, dd: &DataDecl, loc: Loc, last: Option<&st
     }
     let mut out = Vec::new();
     for c in &dd.cons {
-        for t in gadt_field_types(dd, c) {
+        for t in gadt_field_types(all_tvs, dd.loc, c) {
             walk(&field_rep(checker, &t, last), loc, &mut out);
         }
     }
@@ -839,7 +853,8 @@ pub fn type_vars(t: &Type, out: &mut Vec<String>) {
     }
 }
 
-/// Builds the instance declaration: the context has the class at every type parameter.
+/// Builds the instance declaration with an initial context guess (refined by
+/// `reduce_derived_contexts` once all module instances are registered).
 fn instance(
     checker: &Checker,
     dd: &DataDecl,
@@ -847,10 +862,14 @@ fn instance(
     extra_args: &[Type],
     decls: Vec<Decl>,
     drop_count: usize,
+    data_arity: usize,
 ) -> Decl {
     let module = checker.module.as_str();
     let loc = dd.loc;
-    let kept: Vec<&crate::syntax::ast::TyVarBind> = dd.tyvars[..dd.tyvars.len().saturating_sub(drop_count)].iter().collect();
+    let all_tvs: Vec<String> = (0..data_arity)
+        .map(|i| dd.tyvars.get(i).map(|tv| tv.name.clone()).unwrap_or_else(|| format!("d%{i}")))
+        .collect();
+    let kept: &[String] = &all_tvs[..all_tvs.len().saturating_sub(drop_count)];
     let head_ty = kept.iter().fold(
         Type::Con(
             QName {
@@ -859,26 +878,26 @@ fn instance(
             },
             loc,
         ),
-        |acc, tv| Type::App(Box::new(acc), Box::new(Type::Var(tv.name.clone(), loc))),
+        |acc, tv| Type::App(Box::new(acc), Box::new(Type::Var(tv.clone(), loc))),
     );
     let cls_app = extra_args.iter().fold(
         Type::Con(class.clone(), loc),
         |acc, a| Type::App(Box::new(acc), Box::new(a.clone())),
     );
     let head = Type::App(Box::new(cls_app), Box::new(head_ty));
-    let last = if drop_count == 1 { dd.tyvars.last().map(|t| t.name.clone()) } else { None };
+    let last = if drop_count == 1 { all_tvs.last().map(|s| s.as_str()) } else { None };
     // A Generic instance needs nothing of its fields' types.
     let mut context = match class.name.as_str() {
         "Generic" => Vec::new(),
-        "Generic1" => generic1_context(checker, dd, loc, last.as_deref()),
+        "Generic1" => generic1_context(checker, dd, &all_tvs, loc, last),
         _ if !extra_args.is_empty() || drop_count > 1 => Vec::new(),
-        _ => field_context(checker, class, dd, loc, last.as_deref()),
+        _ => field_context(checker, class, dd, &all_tvs, loc, last),
     };
     // `Data` has `Typeable` as its superclass: each type parameter must be Typeable, as GHC infers.
     if class.name == "Data" {
-        for tv in &kept {
+        for tv in kept {
             let typeable = QName { qual: Some("GHC.Internal.Data.Typeable.Internal".into()), name: "Typeable".into() };
-            let item = Type::App(Box::new(Type::Con(typeable, loc)), Box::new(Type::Var(tv.name.clone(), loc)));
+            let item = Type::App(Box::new(Type::Con(typeable, loc)), Box::new(Type::Var(tv.clone(), loc)));
             if !context.contains(&item) {
                 context.push(item);
             }
@@ -1724,7 +1743,8 @@ fn derive_generic(checker: &mut Checker, dd: &DataDecl, one: bool) -> Vec<Decl> 
         "main"
     };
     let bool_ty = |b: bool| prom("GHC.Types", if b { "True" } else { "False" });
-    let last: Option<String> = if one { dd.tyvars.last().map(|t| t.name.clone()) } else { None };
+    let tyvar_names: Vec<String> = dd.tyvars.iter().map(|t| t.name.clone()).collect();
+    let last: Option<String> = if one { tyvar_names.last().cloned() } else { None };
     fn rep_ty(r: &FieldRep, gty: &dyn Fn(&str) -> Type, tapp: &dyn Fn(Type, Vec<Type>) -> Type) -> Type {
         match r {
             FieldRep::Par => gty("Par1"),
@@ -1737,7 +1757,7 @@ fn derive_generic(checker: &mut Checker, dd: &DataDecl, one: bool) -> Vec<Decl> 
     // Rep
     let con_rep = |c: &ConDecl| -> Type {
         let names = field_names(c);
-        let fields = gadt_field_types(dd, c);
+        let fields = gadt_field_types(&tyvar_names, dd.loc, c);
         let stricts: Vec<bool> = match &c.fields {
             ConFields::Positional(fs) => fs.iter().map(|f| f.strict).collect(),
             ConFields::Record(groups) => groups.iter().flat_map(|(ns, f)| ns.iter().map(move |_| f.strict)).collect(),
@@ -1862,7 +1882,7 @@ fn derive_generic(checker: &mut Checker, dd: &DataDecl, one: bool) -> Vec<Decl> 
     let mut from_alts = Vec::new();
     let mut to_alts = Vec::new();
     for (i, c) in dd.cons.iter().enumerate() {
-        let reps: Vec<FieldRep> = gadt_field_types(dd, c).iter().map(|t| field_rep(checker, t, last.as_deref())).collect();
+        let reps: Vec<FieldRep> = gadt_field_types(&tyvar_names, dd.loc, c).iter().map(|t| field_rep(checker, t, last.as_deref())).collect();
         let vars = fresh_vars(checker, "g", reps.len());
         let reprs = fresh_vars(checker, "gr", reps.len());
         let wrapped: Vec<Expr> = reps.iter().zip(&vars).map(|(r, v)| wrap(r, local(v, loc), checker, loc, &gcon, &fmap)).collect();

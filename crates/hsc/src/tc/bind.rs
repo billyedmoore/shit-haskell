@@ -950,7 +950,33 @@ impl Checker {
         let (mut ev_binds, mut residual) = self.solve(wanted)?;
         // A variable that a coercion relates to a type of this signature is that type, solved
         // under the signature's givens (containers' `sconcat = coerce intersections`: its `Ord t`
-        // is the given `Ord a`). Defaulting at the top level would come too late for them.
+        // is the given `Ord a`; pqueue's `mapMaybeWithKey = coerce q_mapMaybeWithKey`: `k0` is
+        // `Down k` under nominal `MinPQueue` even though `k0` also faces `k` under `->`).
+        // Resolve nominal positions first and re-solve before falling back to representational ones.
+        let mut fixed_nom = false;
+        for w in &residual {
+            let p = self.metas_zonk_pred(&w.pred);
+            let mut ms = Vec::new();
+            for a in &p.args {
+                self.metas.free_metas(a, &mut ms);
+            }
+            for m in ms {
+                if m < first_meta || !matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
+                    continue;
+                }
+                if let Some(t) = self.coercible_partner_nominal(m) {
+                    if mentions(&t, &skolems) || !self.has_metas(&t) {
+                        self.metas.set_subst(m, Some(t));
+                        fixed_nom = true;
+                    }
+                }
+            }
+        }
+        if fixed_nom {
+            let (more, rest) = self.solve(residual)?;
+            ev_binds.extend(more);
+            residual = rest;
+        }
         let mut fixed = false;
         for w in &residual {
             let p = self.metas_zonk_pred(&w.pred);

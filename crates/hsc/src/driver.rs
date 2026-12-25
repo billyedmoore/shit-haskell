@@ -3159,10 +3159,11 @@ impl Driver {
         if !(allow_th || exts.is_on("QuasiQuotes")) || !crate::th::has_splices(m, allow_th) {
             return Ok(());
         }
+        let record_fields = crate::rename::record_fields_in_scope(m, &m.decls, exts, &self.ifaces);
         let groups_end = groups_end.min(m.decls.len());
         // The splices of the declarations after the last group; those before it have run.
         let mut later = Module { decls: m.decls.split_off(groups_end), ..m.clone() };
-        let splices = crate::th::take_splices(&mut later, allow_th);
+        let splices = crate::th::take_splices(&mut later, allow_th, Some(&record_fields));
         let earlier = m.decls.clone();
         m.decls.extend(later.decls);
         if splices.is_empty() {

@@ -5183,20 +5183,18 @@ fn is_irrefutable_pat(p: &Pat) -> bool {
     }
 }
 
-/// Encodes every unambiguous global name in scope (from `m`'s imports and `decls`) as
-/// newline-separated `tag\tkey\tpkg\tmod\tocc` lines for `lookupTypeName` / `lookupValueName`.
-pub fn splice_scope(
+fn scope_renamer<'a>(
     m: &Module,
     decls: &[Decl],
     extensions: &crate::syntax::extensions::Extensions,
-    ifaces: &BTreeMap<String, Iface>,
-) -> String {
-    let empty_index = RenameIndex::default();
+    ifaces: &'a BTreeMap<String, Iface>,
+    empty_index: &'a RenameIndex,
+) -> Renamer<'a> {
     let mut rn = Renamer {
         module: m.name.clone(),
         real_module: m.name.clone(),
         ifaces,
-        imported: &empty_index,
+        imported: empty_index,
         own_fixities: HashMap::default(),
         rebindable: false,
         partial_type_signatures: false,
@@ -5273,6 +5271,52 @@ pub fn splice_scope(
             }
         }
     }
+    rn
+}
+
+/// Record field labels of every unambiguous constructor and record pattern synonym in scope,
+/// keyed by `(qualifier, occurrence)` so `th::take_splices` can track variables bound by
+/// `RecordWildCards` (`Con {..}`) at expression/pattern splice sites.
+pub fn record_fields_in_scope(
+    m: &Module,
+    decls: &[Decl],
+    extensions: &crate::syntax::extensions::Extensions,
+    ifaces: &BTreeMap<String, Iface>,
+) -> HashMap<(Option<String>, String), Vec<String>> {
+    let empty_index = RenameIndex::default();
+    let rn = scope_renamer(m, decls, extensions, ifaces, &empty_index);
+    let mut out: HashMap<(Option<String>, String), Vec<String>> = HashMap::default();
+    let mut record = |key: (Option<String>, String), ents: &[Entity]| {
+        if ents.len() != 1 {
+            return;
+        }
+        let e = &ents[0];
+        if matches!(e.kind, EntKind::Con | EntKind::PatSyn) && !e.fields.is_empty() {
+            let labels: Vec<String> = e.fields.iter().map(|f| iface::field_label(f).to_string()).collect();
+            out.entry((Some(format!("%G:{}", e.global.module)), e.global.name.clone()))
+                .or_insert_with(|| labels.clone());
+            out.insert(key, labels);
+        }
+    };
+    for (occ, ents) in &rn.vals {
+        record((None, occ.clone()), ents);
+    }
+    for ((q, occ), ents) in &rn.qvals {
+        record((Some(q.clone()), occ.clone()), ents);
+    }
+    out
+}
+
+/// Encodes every unambiguous global name in scope (from `m`'s imports and `decls`) as
+/// newline-separated `tag\tkey\tpkg\tmod\tocc` lines for `lookupTypeName` / `lookupValueName`.
+pub fn splice_scope(
+    m: &Module,
+    decls: &[Decl],
+    extensions: &crate::syntax::extensions::Extensions,
+    ifaces: &BTreeMap<String, Iface>,
+) -> String {
+    let empty_index = RenameIndex::default();
+    let rn = scope_renamer(m, decls, extensions, ifaces, &empty_index);
     let mut lines: Vec<String> = Vec::new();
     let push_entry = |lines: &mut Vec<String>, key: &str, ents: &[Entity], current: &str| {
         if ents.len() != 1 {
