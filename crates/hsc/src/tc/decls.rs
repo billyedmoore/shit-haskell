@@ -2786,12 +2786,38 @@ impl Checker {
         let result = self.with_speculative(|tc| tc.with_application_scope(|tc| {
             tc.loc = loc;
             let skolems: Vec<_> = class_names.iter().map(|name| tc.metas.fresh_skolem(name)).collect();
-            let expected = subst_gen(&required.ty, &skolems);
-            let params: Vec<_> = required.preds.iter().map(|_| tc.fresh_name("imd")).collect();
+            let mut params: Vec<_> = required.preds.iter().map(|_| tc.fresh_name("imd")).collect();
             for (pred, name) in required.preds.iter().zip(&params) {
                 tc.add_given(Given { pred: subst_gen_pred(pred, &skolems), ev: Core::Var(name.clone()) });
             }
-            let (actual, preds, _) = tc.metas.instantiate(supplied, tc.level);
+            let mut recorded = Vec::new();
+            let mut peeled_skols = Vec::new();
+            let mut extra_givens = Vec::new();
+            let expected = tc.peel_polymorphic(
+                subst_gen(&required.ty, &skolems),
+                &mut params,
+                &mut extra_givens,
+                &mut recorded,
+                &mut peeled_skols,
+            );
+            for (pred, name) in extra_givens {
+                tc.add_given(Given { pred, ev: Core::Var(name) });
+            }
+            let (mut actual, mut preds, _) = tc.metas.instantiate(supplied, tc.level);
+            loop {
+                match tc.metas.prune(&actual) {
+                    Ty::Forall(ids, ps, body) => {
+                        let args = tc.metas.instantiate_bound(&ids, tc.level);
+                        preds.extend(ps.iter().map(|p| super::types::subst_bound_pred(p, &ids, &args)));
+                        actual = super::types::subst_bound(&body, &ids, &args);
+                    }
+                    Ty::Qual(ps, body) => {
+                        preds.extend(ps);
+                        actual = (*body).clone();
+                    }
+                    _ => break,
+                }
+            }
             tc.unify_at(&actual, &expected)?;
             let wanted: Vec<_> = preds.into_iter().map(|pred| Wanted {
                 pred, ev: tc.fresh_name("imw"), loc, origin: super::WantedOrigin::Other,
@@ -3069,7 +3095,7 @@ impl Checker {
                             let mut core = Core::App(Box::new(Core::Var(dm.clone())), Box::new(Core::Var(this.clone())));
                             // The method's own dictionaries (`Monad f` of `m1 :: Monad f => ..`) are
                             // parameters of the dictionary field, passed on to the default.
-                            let own: Vec<String> = mscheme.preds.iter().skip(1).map(|_| tc.fresh_name("dm")).collect();
+                            let mut own: Vec<String> = mscheme.preds.iter().skip(1).map(|_| tc.fresh_name("dm")).collect();
                             if let Some(ds) = info.default_schemes.get(mkey) {
                                 // The default's own context is solved at the method's type: its
                                 // variables rigid, its own dictionaries given (basement's `default
@@ -3089,12 +3115,44 @@ impl Checker {
                                     let pred = super::types::subst_gen_pred(q, &margs);
                                     tc.add_given(super::Given { pred, ev: Core::Var(d.clone()) });
                                 }
+                                // A class method signature may hide `Pred =>` / `forall` inside a
+                                // type synonym (`mscheme.ty = Ty::Qual(..)`): peel them after
+                                // `mscheme.preds[1..]` to match `inst_var` and `check_method`.
+                                let mut recorded = Vec::new();
+                                let mut peeled_skols = Vec::new();
+                                let mut extra_givens = Vec::new();
+                                let mty = tc.peel_polymorphic(
+                                    super::types::subst_gen(&mscheme.ty, &margs),
+                                    &mut own,
+                                    &mut extra_givens,
+                                    &mut recorded,
+                                    &mut peeled_skols,
+                                );
+                                for (pred, d) in extra_givens {
+                                    tc.add_given(super::Given { pred, ev: Core::Var(d) });
+                                }
                                 let mut dargs: Vec<Ty> = head.clone();
                                 while dargs.len() < ds.nvars as usize {
                                     dargs.push(tc.metas.fresh(tc.level));
                                 }
-                                let mty = super::types::subst_gen(&mscheme.ty, &margs);
-                                let dty = super::types::subst_gen(&ds.ty, &dargs);
+                                let mut dty = super::types::subst_gen(&ds.ty, &dargs);
+                                let mut extra_dpreds = Vec::new();
+                                loop {
+                                    match tc.metas.prune(&dty) {
+                                        Ty::Forall(ids, preds, body) => {
+                                            let args = tc.metas.instantiate_bound(&ids, tc.level);
+                                            extra_dpreds.extend(
+                                                preds.iter().map(|p| super::types::subst_bound_pred(p, &ids, &args)),
+                                            );
+                                            dty = super::types::subst_bound(&body, &ids, &args);
+                                        }
+                                        Ty::Qual(preds, body) => {
+                                            extra_dpreds.extend(preds);
+                                            dty = (*body).clone();
+                                        }
+                                        _ => break,
+                                    }
+                                }
                                 if let Err(e) = tc.unify_at(&dty, &mty) {
                                     tc.givens.truncate(mark);
                                     tc.metas.skol_binds = saved_skol_binds;
@@ -3104,8 +3162,13 @@ impl Checker {
                                     return Err(e);
                                 }
                                 let mut wanted = Vec::new();
-                                for p in ds.preds.iter().skip(1) {
-                                    let pred = super::types::subst_gen_pred(p, &dargs);
+                                for pred in ds
+                                    .preds
+                                    .iter()
+                                    .skip(1)
+                                    .map(|p| super::types::subst_gen_pred(p, &dargs))
+                                    .chain(extra_dpreds)
+                                {
                                     let ev = tc.fresh_name("dd");
                                     wanted.push(super::Wanted { pred, ev: ev.clone(), loc: id.loc, origin: super::WantedOrigin::UseOf(occ.clone()) });
                                     core = Core::App(Box::new(core), Box::new(Core::Var(ev)));

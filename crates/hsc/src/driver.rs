@@ -3206,6 +3206,7 @@ impl Driver {
                     Decl::Fixity { assoc, prec, ops, .. } => {
                         out.extend(ops.iter().map(|op| (module.to_string(), op.clone(), *assoc, *prec)));
                     }
+                    Decl::Class(cd) => walk(&cd.decls, module, out),
                     Decl::Many(inner) => walk(inner, module, out),
                     _ => {}
                 }

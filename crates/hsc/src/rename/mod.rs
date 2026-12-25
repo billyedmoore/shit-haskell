@@ -539,19 +539,43 @@ impl<'a> Renamer<'a> {
                 }.into());
             }
         }
-        // Fixities declared in this module.
+        // Fixities declared in this module (top-level and inside class bodies).
         for d in &m.decls {
-            if let Decl::Fixity { assoc, prec, ops, loc } = d {
-                for op in ops {
-                    if !self.defines_value_or_method(op) {
-                        return Err(RnError {
-                            loc: *loc,
-                            msg: format!("The fixity signature for ‘{op}’ lacks an accompanying binding"),
-                        }.into());
+            match d {
+                Decl::Fixity { assoc, prec, ops, loc } => {
+                    for op in ops {
+                        if !self.defines_value_or_method(op) {
+                            return Err(RnError {
+                                loc: *loc,
+                                msg: format!("The fixity signature for ‘{op}’ lacks an accompanying binding"),
+                            }.into());
+                        }
+                        self.own_fixities
+                            .insert(GName::new(self.module.clone(), op.clone()), (*assoc, *prec));
                     }
-                    self.own_fixities
-                        .insert(GName::new(self.module.clone(), op.clone()), (*assoc, *prec));
                 }
+                Decl::Class(cd) => {
+                    for item in &cd.decls {
+                        if let Decl::Fixity { assoc, prec, ops, loc } = item {
+                            for op in ops {
+                                let in_class = cd.decls.iter().any(|member| match member {
+                                    Decl::Sig { names, .. } => names.iter().any(|n| n == op),
+                                    Decl::TypeFamily { name, .. } => name == op,
+                                    _ => false,
+                                });
+                                if !in_class {
+                                    return Err(RnError {
+                                        loc: *loc,
+                                        msg: format!("The fixity signature for ‘{op}’ lacks an accompanying binding"),
+                                    }.into());
+                                }
+                                self.own_fixities
+                                    .insert(GName::new(self.module.clone(), op.clone()), (*assoc, *prec));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -3312,11 +3336,24 @@ impl<'a> Renamer<'a> {
                         }
                     }
                     for d in &decls {
-                        if let Decl::Fixity { assoc, prec, ops, .. } = d {
-                            for op in ops {
-                                self.own_fixities.insert(GName::new(LOCAL_IN_QUOTE, op.clone()), (*assoc, *prec));
-                                self.local_fixities.insert(op.clone(), (*assoc, *prec));
+                        match d {
+                            Decl::Fixity { assoc, prec, ops, .. } => {
+                                for op in ops {
+                                    self.own_fixities.insert(GName::new(LOCAL_IN_QUOTE, op.clone()), (*assoc, *prec));
+                                    self.local_fixities.insert(op.clone(), (*assoc, *prec));
+                                }
                             }
+                            Decl::Class(cd) => {
+                                for item in &cd.decls {
+                                    if let Decl::Fixity { assoc, prec, ops, .. } = item {
+                                        for op in ops {
+                                            self.own_fixities.insert(GName::new(LOCAL_IN_QUOTE, op.clone()), (*assoc, *prec));
+                                            self.local_fixities.insert(op.clone(), (*assoc, *prec));
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     self.in_quote += 1;
@@ -5874,5 +5911,91 @@ mod safe_haskell_rename_tests {
                         g = f @T T\n";
         let (m, exts) = crate::syntax::parse_module_source(both_src, &[]).unwrap();
         rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("both extensions rename");
+    }
+
+    #[test]
+    fn class_body_fixity_registered_and_exported() {
+        let mut ifaces = BTreeMap::new();
+        let mut index = RenameIndex::default();
+
+        // Class-body fixities for both a method and an associated type operator.
+        let container_src = "{-# LANGUAGE NoImplicitPrelude, MultiParamTypeClasses, FunctionalDependencies, TypeFamilies, TypeOperators #-}\n\
+                             module Container (Mul(..), Combine(..)) where\n\
+                             class Mul a b c | a b -> c where\n\
+                               infixl 7 <>\n\
+                               (<>) :: a -> b -> c\n\
+                             class Combine a where\n\
+                               infixr 5 :+:\n\
+                               type (:+:) a b\n\
+                               combine :: a -> a\n";
+        let (m, exts) = crate::syntax::parse_module_source(container_src, &[]).unwrap();
+        let (_rm, iface, _warns) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("Container should rename");
+        assert_eq!(
+            iface.fixities.get(&GName::new("Container", "<>")),
+            Some(&(Assoc::Left, 7)),
+            "class-body method fixity must be exported in iface.fixities"
+        );
+        assert_eq!(
+            iface.fixities.get(&GName::new("Container", ":+:")),
+            Some(&(Assoc::Right, 5)),
+            "class-body associated type fixity must be exported in iface.fixities"
+        );
+
+        // Downstream module importing Container: `x * x <> oc` must parse as `(x * x) <> oc`.
+        index.add_iface(&iface, false);
+        ifaces.insert("Container".into(), iface);
+        let util_src = "{-# LANGUAGE NoImplicitPrelude #-}\n\
+                        module Util where\n\
+                        import Container\n\
+                        infixl 7 *\n\
+                        (*) :: a -> a -> a\n\
+                        (*) x _ = x\n\
+                        x2 x oc = x * x <> oc\n";
+        let (m, exts) = crate::syntax::parse_module_source(util_src, &[]).unwrap();
+        let (rm, _uiface, _warns) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("Util should rename");
+        let x2_body = rm
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Fun { name, clauses, .. } if name == "x2" => match &clauses[0].rhs.body {
+                    Body::Plain(e) => Some(e),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("x2 binding");
+        assert!(
+            matches!(
+                x2_body,
+                Expr::App(f, _)
+                    if matches!(
+                        f.as_ref(),
+                        Expr::App(op, _)
+                            if matches!(
+                                op.as_ref(),
+                                Expr::Var(q, _) if q.qual.as_deref() == Some("Container") && q.name == "<>"
+                            )
+                    )
+            ),
+            "expected `(x * x) <> oc` with outer operator Container.<>, got: {x2_body:?}"
+        );
+
+        // Class-body fixity for an operator not declared in that class must fail.
+        let bad_src = "{-# LANGUAGE NoImplicitPrelude #-}\n\
+                       module Bad where\n\
+                       (+++) :: a -> a -> a\n\
+                       (+++) x _ = x\n\
+                       class C a where\n\
+                         infixl 6 +++\n\
+                         m :: a -> a\n";
+        let (m, exts) = crate::syntax::parse_module_source(bad_src, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(
+            errs.0.iter().any(|e| e.msg.contains("lacks an accompanying binding")),
+            "expected missing-binding error, got: {:?}",
+            errs.0
+        );
     }
 }
