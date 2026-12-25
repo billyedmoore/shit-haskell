@@ -948,6 +948,7 @@ impl Checker {
                 }
             }
             if !skol_form && self.refine_given_eq(&args[0], &args[1]) {
+                self.decompose_given_eq(&args[0], &args[1]);
                 // One equating a family application (`Anno (GRHS GhcPs (LocatedA (Body b
                 // GhcPs))) ~ EpAnnCO` of `AnnoBody b`) is given, for that application to reduce.
                 if self.family_app(&args[0]).is_some() || self.family_app(&args[1]).is_some() {
@@ -1061,8 +1062,8 @@ impl Checker {
     /// after which `Head ys` reduces to `s0` and `Tail ys` to `s1`). Returns `false` when the
     /// equality is inconsistent and was rolled back.
     fn refine_given_eq(&mut self, a: &Ty, b: &Ty) -> bool {
-        let za0 = self.metas.zonk(a);
-        let zb0 = self.metas.zonk(b);
+        let za0 = self.normalize(&self.metas.zonk(a));
+        let zb0 = self.normalize(&self.metas.zonk(b));
         let saved_skol_kinds = self.skol_kinds.clone();
         for (lhs, rhs) in [(&za0, &zb0), (&zb0, &za0)] {
             if let Ty::Skol(id, _) = lhs {
@@ -1076,7 +1077,7 @@ impl Checker {
         let metas_cp = self.metas.checkpoint();
         let saved_binds = self.metas.skol_binds.clone();
         let saved_skol_kind_tys = self.skol_kind_tys.clone();
-        if self.metas.unify_refine(a, b).is_ok() {
+        if self.metas.unify_refine(&za0, &zb0).is_ok() {
             if self.metas.skol_binds.len() != saved_binds.len() {
                 if self.attach_skol_kind_sigs().is_ok() {
                     self.metas.commit(metas_cp);
@@ -1096,8 +1097,8 @@ impl Checker {
             self.skol_kind_tys = saved_skol_kind_tys;
             return false;
         }
-        let za = self.normalize(&self.metas.zonk(a));
-        let zb = self.normalize(&self.metas.zonk(b));
+        let za = self.normalize(&self.metas.zonk(&za0));
+        let zb = self.normalize(&self.metas.zonk(&zb0));
         for (v, rhs) in [(&za, &zb), (&zb, &za)] {
             let Ty::Skol(id, _) = v else { continue };
             let (Ty::Con(head), args) = rhs.split_apps() else { continue };
@@ -1993,13 +1994,11 @@ impl Checker {
         } else {
             p.clone()
         };
-        if cur.class == super::convert::CONSTRAINT_VAR {
-            if let Some(parts) = constraint_tuple_parts(&cur) {
-                for part in parts {
-                    self.expand_pred_superclasses(&part, out, depth + 1);
-                }
-                return;
+        if let Some(parts) = constraint_tuple_parts(&cur) {
+            for part in parts {
+                self.expand_pred_superclasses(&part, out, depth + 1);
             }
+            return;
         }
         if out.contains(&cur) {
             return;
@@ -2013,8 +2012,38 @@ impl Checker {
         }
     }
 
+    fn quantified_head_has_coercible_or_eq(&self, p: &Pred) -> bool {
+        self.quantified_head_has_coercible_or_eq_rec(p, 0)
+    }
+
+    fn quantified_head_has_coercible_or_eq_rec(&self, p: &Pred, depth: usize) -> bool {
+        if depth > 6 || p.class != QUANTIFIED_CLASS || p.args.len() != 1 {
+            return false;
+        }
+        let mut cur = self.metas.zonk(&p.args[0]);
+        loop {
+            match cur {
+                Ty::Forall(_, _, head) | Ty::Qual(_, head) => cur = (*head).clone(),
+                _ => break,
+            }
+        }
+        let (Ty::Con(class), args) = cur.split_apps() else {
+            return false;
+        };
+        let head_pred = Pred {
+            class: class.clone(),
+            args: args.into_iter().cloned().collect(),
+        };
+        let mut supers = Vec::new();
+        self.expand_pred_superclasses(&head_pred, &mut supers, 0);
+        supers.iter().any(|sp| {
+            ((sp.class == "GHC.Types.Coercible" || is_eq_class(&sp.class)) && sp.args.len() == 2)
+                || (sp.class == QUANTIFIED_CLASS && self.quantified_head_has_coercible_or_eq_rec(sp, depth + 1))
+        })
+    }
+
     /// Whether `p` is, or transitively has a superclass that is, `Coercible` or a nominal
-    /// equality (`~` / `~~`), including after resolving a constraint variable.
+    /// equality (`~` / `~~`), including quantified constraints and after resolving a constraint variable.
     pub(super) fn pred_has_coercible_or_eq_super(&self, p: &Pred) -> bool {
         if (p.class == "GHC.Types.Coercible" || is_eq_class(&p.class)) && p.args.len() == 2 {
             return true;
@@ -2022,7 +2051,8 @@ impl Checker {
         let mut supers = Vec::new();
         self.expand_pred_superclasses(p, &mut supers, 0);
         supers.iter().any(|sp| {
-            (sp.class == "GHC.Types.Coercible" || is_eq_class(&sp.class)) && sp.args.len() == 2
+            ((sp.class == "GHC.Types.Coercible" || is_eq_class(&sp.class)) && sp.args.len() == 2)
+                || self.quantified_head_has_coercible_or_eq(sp)
         })
     }
 
@@ -2038,14 +2068,23 @@ impl Checker {
                 }
                 continue;
             }
+            if g.pred.class == QUANTIFIED_CLASS {
+                if self.quantified_head_has_coercible_or_eq(&g.pred)
+                    && g.pred.args.iter().any(|a| self.has_metas(a))
+                {
+                    return true;
+                }
+                continue;
+            }
             if g.pred.class == super::convert::CONSTRAINT_VAR
                 || self.class(&g.pred.class).is_some_and(|c| !c.supers.is_empty())
             {
                 let mut supers = Vec::new();
                 self.expand_pred_superclasses(&g.pred, &mut supers, 0);
                 if supers.iter().any(|sp| {
-                    (sp.class == "GHC.Types.Coercible" || is_eq_class(&sp.class))
-                        && sp.args.len() == 2
+                    (((sp.class == "GHC.Types.Coercible" || is_eq_class(&sp.class))
+                        && sp.args.len() == 2)
+                        || self.quantified_head_has_coercible_or_eq(sp))
                         && sp.args.iter().any(|a| self.has_metas(a))
                 }) {
                     return true;
@@ -2103,6 +2142,127 @@ impl Checker {
             }
         }
         (pairs, has_open)
+    }
+
+    /// Extracts any `QuantCoercibleRule`s from a quantified constraint predicate `gpred`.
+    fn record_quant_coercible_rule(
+        &self,
+        gpred: &Pred,
+        rules: &mut Vec<QuantCoercibleRule>,
+        has_open: &mut bool,
+    ) {
+        let Some(arg0) = gpred.args.first() else { return };
+        let mut cur = self.metas.zonk(arg0);
+        let mut ctx_g: Vec<Pred> = Vec::new();
+        let mut nvars: usize = 0;
+        loop {
+            match cur {
+                Ty::Forall(ids, ctx, head) => {
+                    let gens: Vec<Ty> = (0..ids.len()).map(|k| Ty::Gen((nvars + k) as u32)).collect();
+                    nvars += ids.len();
+                    for p in &ctx {
+                        ctx_g.push(super::types::subst_bound_pred(p, &ids, &gens));
+                    }
+                    cur = super::types::subst_bound(&head, &ids, &gens);
+                }
+                Ty::Qual(ctx, head) => {
+                    ctx_g.extend(ctx);
+                    cur = (*head).clone();
+                }
+                _ => break,
+            }
+        }
+        let (h, hargs) = cur.split_apps();
+        let head_pred = match h {
+            Ty::Con(class) => Pred {
+                class: class.clone(),
+                args: hargs.into_iter().cloned().collect(),
+            },
+            _ => self.metas_zonk_pred(&Pred {
+                class: super::convert::CONSTRAINT_VAR.into(),
+                args: vec![cur.clone()],
+            }),
+        };
+        let mut head_supers = Vec::new();
+        self.expand_pred_superclasses(&head_pred, &mut head_supers, 0);
+        for sp in &head_supers {
+            let is_nom = is_eq_class(&sp.class);
+            let is_coerc = sp.class == "GHC.Types.Coercible";
+            if !(is_nom || is_coerc) || sp.args.len() != 2 {
+                continue;
+            }
+            if sp.args.iter().any(|a| self.has_metas(a))
+                || ctx_g.iter().any(|p| p.args.iter().any(|a| self.has_metas(a)))
+            {
+                *has_open = true;
+            }
+            let lhs = strip_kind_sigs(&self.normalize(&sp.args[0]));
+            let rhs = strip_kind_sigs(&self.normalize(&sp.args[1]));
+            if lhs == rhs {
+                continue;
+            }
+            let rule = QuantCoercibleRule {
+                nvars,
+                lhs,
+                rhs,
+                ctx: ctx_g.clone(),
+                is_nominal: is_nom,
+            };
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+    }
+
+    /// Collects all in-scope quantified `Coercible` and nominal equality (`~`/`~~`) rules
+    /// (both direct quantified givens and quantified superclasses of given class constraints,
+    /// e.g. `forall a b. Coercible a b => Coercible (m a) (m b)` from `MonadGet m`).
+    fn collect_given_quant_coercible_rules(&self) -> (Vec<QuantCoercibleRule>, bool) {
+        let mut rules: Vec<QuantCoercibleRule> = Vec::new();
+        let mut has_open = false;
+        for (gpred, _) in self.quantified_givens() {
+            self.record_quant_coercible_rule(&gpred, &mut rules, &mut has_open);
+        }
+        (rules, has_open)
+    }
+
+    /// Extends local `given_pairs` and `quant_rules` from a predicate introduced by a higher-rank
+    /// `forall` / qualified type (e.g. `MonadGet m` inside `forall m. MonadGet m => m a`).
+    fn extend_local_coercible_givens(
+        &self,
+        pred: &Pred,
+        given_pairs: &mut Vec<(Ty, Ty, bool)>,
+        quant_rules: &mut Vec<QuantCoercibleRule>,
+        has_open: &mut bool,
+    ) {
+        let mut supers = Vec::new();
+        self.expand_pred_superclasses(pred, &mut supers, 0);
+        for sp in &supers {
+            if sp.class == QUANTIFIED_CLASS {
+                self.record_quant_coercible_rule(sp, quant_rules, has_open);
+                continue;
+            }
+            let is_nom = is_eq_class(&sp.class);
+            let is_coerc = sp.class == "GHC.Types.Coercible";
+            if !(is_nom || is_coerc) || sp.args.len() != 2 {
+                continue;
+            }
+            if sp.args.iter().any(|a| self.has_metas(a)) {
+                *has_open = true;
+            }
+            let ga = strip_kind_sigs(&self.normalize(&sp.args[0]));
+            let gb = strip_kind_sigs(&self.normalize(&sp.args[1]));
+            if let Some(existing) = given_pairs
+                .iter_mut()
+                .find(|(ea, eb, _)| (*ea == ga && *eb == gb) || (*ea == gb && *eb == ga))
+            {
+                if is_nom {
+                    existing.2 = true;
+                }
+            } else {
+                given_pairs.push((ga, gb, is_nom));
+            }
+        }
     }
 
     /// A predicate with solved variables substituted and type families reduced.
@@ -2192,12 +2352,20 @@ impl Checker {
             return None;
         }
         let mark = self.givens.len();
+        let saved_skol_binds = self.metas.skol_binds.clone();
+        let saved_skol_apps = self.skol_apps.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         let params: Vec<String> = ctx.iter().map(|_| self.fresh_name("qg")).collect();
         for (p, d) in ctx.iter().zip(&params) {
             self.add_given(Given { pred: self.metas_zonk_pred(p), ev: Core::Var(d.clone()) });
         }
         let solved = matches!(self.check_coercible(args[0], args[1]), CoerceResult::Solved);
         self.givens.truncate(mark);
+        self.metas.skol_binds = saved_skol_binds;
+        self.skol_apps = saved_skol_apps;
+        self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
         if !solved {
             return None;
         }
@@ -2270,12 +2438,20 @@ impl Checker {
         };
         let params: Vec<String> = ctx.iter().map(|_| self.fresh_name("qg")).collect();
         let mark = self.givens.len();
+        let saved_skol_binds = self.metas.skol_binds.clone();
+        let saved_skol_apps = self.skol_apps.clone();
+        let saved_skol_kinds = self.skol_kinds.clone();
+        let saved_skol_kind_tys = self.skol_kind_tys.clone();
         for (p, d) in ctx.iter().zip(&params) {
             self.add_given(Given { pred: p.clone(), ev: Core::Var(d.clone()) });
         }
         let ev = self.fresh_name("qh");
         let r = self.solve(vec![Wanted { pred: head_pred.clone(), ev: ev.clone(), loc, origin: super::WantedOrigin::Other }]);
         self.givens.truncate(mark);
+        self.metas.skol_binds = saved_skol_binds;
+        self.skol_apps = saved_skol_apps;
+        self.skol_kinds = saved_skol_kinds;
+        self.skol_kind_tys = saved_skol_kind_tys;
         let (binds, residual) = r?;
         if !residual.is_empty() {
             let msg = format!("Could not deduce ‘{}’ for a quantified constraint", self.show_pred(&head_pred));
@@ -2292,11 +2468,29 @@ impl Checker {
     /// `forall a. Eq a => Eq (f a)`), with their evidence.
     fn quantified_givens(&self) -> Vec<(Pred, Core)> {
         fn walk(c: &Checker, have: &Pred, ev: &Core, depth: usize, out: &mut Vec<(Pred, Core)>) {
+            let have = if have.class == super::convert::CONSTRAINT_VAR {
+                c.metas_zonk_pred(have)
+            } else {
+                have.clone()
+            };
             if have.class == QUANTIFIED_CLASS {
-                out.push((have.clone(), ev.clone()));
+                out.push((have, ev.clone()));
                 return;
             }
             if depth > 16 {
+                return;
+            }
+            if let Some(parts) = constraint_tuple_parts(&have) {
+                let n = parts.len();
+                for (i, part) in parts.into_iter().enumerate() {
+                    let mut counter = 0usize;
+                    let mut fresh = || {
+                        counter += 1;
+                        format!("qt%{depth}_{i}_{counter}")
+                    };
+                    let sel = select_field(ev.clone(), &Ty::tuple_con(n), n, i, &mut fresh);
+                    walk(c, &part, &sel, depth + 1, out);
+                }
                 return;
             }
             let Some(info) = c.class(&have.class) else { return };
@@ -3288,8 +3482,8 @@ impl Checker {
                 {
                     self.match_ty(m, &Ty::con(super::types::MULT_MANY), sub)
                 }
-                // A rigid variable (in a quantified given's head) matches only itself.
-                (Ty::Skol(..), _) => pat == t,
+                // A rigid or locally-bound variable (in a quantified given's head) matches only itself.
+                (Ty::Skol(..) | Ty::Bound(_), _) => pat == t,
                 _ => false,
             },
         }
@@ -3929,7 +4123,8 @@ impl Checker {
     /// Checks nominal equality (`a ~ b`) without unwrapping newtypes.
     fn check_nominal_eq(&self, a: &Ty, b: &Ty) -> CoerceResult {
         let (given_eqs, _) = self.collect_given_coercible_pairs(false);
-        self.check_nominal_eq_rec(a, b, 0, &mut Vec::new(), &given_eqs)
+        let (quant_rules, _) = self.collect_given_quant_coercible_rules();
+        self.check_nominal_eq_rec(a, b, 0, &mut Vec::new(), &given_eqs, &quant_rules)
     }
 
     fn check_nominal_eq_rec(
@@ -3939,6 +4134,7 @@ impl Checker {
         depth: usize,
         visited: &mut Vec<(Ty, Ty)>,
         given_pairs: &[(Ty, Ty, bool)],
+        quant_rules: &[QuantCoercibleRule],
     ) -> CoerceResult {
         let a = strip_kind_sigs(&self.normalize(a));
         let b = strip_kind_sigs(&self.normalize(b));
@@ -3960,7 +4156,7 @@ impl Checker {
             return CoerceResult::Defer;
         }
         visited.push((a.clone(), b.clone()));
-        let res = self.check_nominal_eq_step(&a, &b, depth, visited, given_pairs);
+        let res = self.check_nominal_eq_step(&a, &b, depth, visited, given_pairs, quant_rules);
         visited.pop();
         res
     }
@@ -3972,6 +4168,7 @@ impl Checker {
         depth: usize,
         visited: &mut Vec<(Ty, Ty)>,
         given_pairs: &[(Ty, Ty, bool)],
+        quant_rules: &[QuantCoercibleRule],
     ) -> CoerceResult {
         let (ha, args_a) = a.split_apps();
         let (hb, args_b) = b.split_apps();
@@ -3984,7 +4181,7 @@ impl Checker {
                 let mut deferred = false;
                 let mut ok = true;
                 for (xa, xb) in args_a.iter().zip(args_b.iter()) {
-                    match self.check_nominal_eq_rec(xa, xb, depth + 1, visited, given_pairs) {
+                    match self.check_nominal_eq_rec(xa, xb, depth + 1, visited, given_pairs, quant_rules) {
                         CoerceResult::Solved => {}
                         CoerceResult::Defer => deferred = true,
                         CoerceResult::Fail(_) => {
@@ -4011,7 +4208,7 @@ impl Checker {
                             break;
                         }
                         for (x1, x2) in q1.args.iter().zip(q2.args.iter()) {
-                            match self.check_nominal_eq_rec(x1, x2, depth + 1, visited, given_pairs) {
+                            match self.check_nominal_eq_rec(x1, x2, depth + 1, visited, given_pairs, quant_rules) {
                                 CoerceResult::Solved => {}
                                 CoerceResult::Defer => deferred = true,
                                 CoerceResult::Fail(_) => {
@@ -4027,7 +4224,19 @@ impl Checker {
                     if ok {
                         let nb1 = subst_bound(b1, i1, &canon);
                         let nb2 = subst_bound(b2, i2, &canon);
-                        match self.check_nominal_eq_rec(&nb1, &nb2, depth + 1, visited, given_pairs) {
+                        let body_res = if p1.is_empty() {
+                            self.check_nominal_eq_rec(&nb1, &nb2, depth + 1, visited, given_pairs, quant_rules)
+                        } else {
+                            let mut local_pairs = given_pairs.to_vec();
+                            let mut local_rules = quant_rules.to_vec();
+                            let mut local_open = false;
+                            for q1 in p1 {
+                                let q1 = subst_bound_pred(q1, i1, &canon);
+                                self.extend_local_coercible_givens(&q1, &mut local_pairs, &mut local_rules, &mut local_open);
+                            }
+                            self.check_nominal_eq_rec(&nb1, &nb2, depth + 1, visited, &local_pairs, &local_rules)
+                        };
+                        match body_res {
                             CoerceResult::Solved => {
                                 return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
                             }
@@ -4046,7 +4255,7 @@ impl Checker {
                             break;
                         }
                         for (x1, x2) in q1.args.iter().zip(q2.args.iter()) {
-                            match self.check_nominal_eq_rec(x1, x2, depth + 1, visited, given_pairs) {
+                            match self.check_nominal_eq_rec(x1, x2, depth + 1, visited, given_pairs, quant_rules) {
                                 CoerceResult::Solved => {}
                                 CoerceResult::Defer => deferred = true,
                                 CoerceResult::Fail(_) => {
@@ -4060,7 +4269,18 @@ impl Checker {
                         }
                     }
                     if ok {
-                        match self.check_nominal_eq_rec(b1, b2, depth + 1, visited, given_pairs) {
+                        let body_res = if p1.is_empty() {
+                            self.check_nominal_eq_rec(b1, b2, depth + 1, visited, given_pairs, quant_rules)
+                        } else {
+                            let mut local_pairs = given_pairs.to_vec();
+                            let mut local_rules = quant_rules.to_vec();
+                            let mut local_open = false;
+                            for q1 in p1 {
+                                self.extend_local_coercible_givens(q1, &mut local_pairs, &mut local_rules, &mut local_open);
+                            }
+                            self.check_nominal_eq_rec(b1, b2, depth + 1, visited, &local_pairs, &local_rules)
+                        };
+                        match body_res {
                             CoerceResult::Solved => {
                                 return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
                             }
@@ -4073,15 +4293,60 @@ impl Checker {
         }
         // Application congruence for nominal equality (`fa ~ fb` and `xa ~ xb` => `fa xa ~ fb xb`).
         if let (Ty::App(fa, xa), Ty::App(fb, xb)) = (a, b) {
-            let arg_res = self.check_nominal_eq_rec(xa, xb, depth + 1, visited, given_pairs);
+            let arg_res = self.check_nominal_eq_rec(xa, xb, depth + 1, visited, given_pairs, quant_rules);
             if !matches!(arg_res, CoerceResult::Fail(_)) {
-                let fn_res = self.check_nominal_eq_rec(fa, fb, depth + 1, visited, given_pairs);
+                let fn_res = self.check_nominal_eq_rec(fa, fb, depth + 1, visited, given_pairs, quant_rules);
                 match (fn_res, arg_res) {
                     (CoerceResult::Solved, CoerceResult::Solved) => return CoerceResult::Solved,
                     (CoerceResult::Solved | CoerceResult::Defer, CoerceResult::Solved | CoerceResult::Defer) => {
                         return CoerceResult::Defer;
                     }
                     _ => {}
+                }
+            }
+        }
+        // Quantified nominal equality rules (`forall a. ... => F a ~ G a`).
+        let mut quant_deferred = false;
+        for rule in quant_rules {
+            if !rule.is_nominal {
+                continue;
+            }
+            for (rlhs, rrhs) in [(&rule.lhs, &rule.rhs), (&rule.rhs, &rule.lhs)] {
+                let mut sub: Vec<Option<Ty>> = vec![None; rule.nvars];
+                if self.match_ty(rlhs, a, &mut sub) && self.match_ty(rrhs, b, &mut sub) {
+                    let unbound_in_ctx = (0..rule.nvars).any(|i| {
+                        sub[i].is_none()
+                            && rule
+                                .ctx
+                                .iter()
+                                .any(|p| p.args.iter().any(|arg| ty_mentions_gen(arg, i as u32)))
+                    });
+                    if unbound_in_ctx {
+                        continue;
+                    }
+                    let inst: Vec<Ty> = sub
+                        .into_iter()
+                        .map(|s| s.unwrap_or_else(|| Ty::con("Builtin.()")))
+                        .collect();
+                    match self.check_quant_rule_ctx(
+                        &rule.ctx,
+                        &inst,
+                        depth,
+                        0,
+                        &mut Vec::new(),
+                        given_pairs,
+                        quant_rules,
+                        false,
+                    ) {
+                        CoerceResult::Solved => return CoerceResult::Solved,
+                        CoerceResult::Defer => quant_deferred = true,
+                        CoerceResult::Fail(_) => {}
+                    }
+                } else if (self.has_metas(a) || self.has_metas(b))
+                    && self.could_match_pat(rlhs, a)
+                    && self.could_match_pat(rrhs, b)
+                {
+                    quant_deferred = true;
                 }
             }
         }
@@ -4094,14 +4359,14 @@ impl Checker {
             for (lhs, rhs) in [(ga, gb), (gb, ga)] {
                 if let Some(a2) = rewrite_app_prefix(a, lhs, rhs) {
                     if a2 != *a {
-                        match self.check_nominal_eq_rec(&a2, b, depth + 1, visited, given_pairs) {
+                        match self.check_nominal_eq_rec(&a2, b, depth + 1, visited, given_pairs, quant_rules) {
                             res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
                             CoerceResult::Fail(_) => {}
                         }
                     }
                 } else if let Some(b2) = rewrite_app_prefix(b, lhs, rhs) {
                     if b2 != *b {
-                        match self.check_nominal_eq_rec(a, &b2, depth + 1, visited, given_pairs) {
+                        match self.check_nominal_eq_rec(a, &b2, depth + 1, visited, given_pairs, quant_rules) {
                             res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
                             CoerceResult::Fail(_) => {}
                         }
@@ -4109,7 +4374,70 @@ impl Checker {
                 }
             }
         }
-        if stuck_fam(ha) || stuck_fam(hb) {
+        // One-sided transitivity across quantified nominal equality rules.
+        if depth < 8 {
+            for rule in quant_rules {
+                if !rule.is_nominal {
+                    continue;
+                }
+                for (rlhs, rrhs) in [(&rule.lhs, &rule.rhs), (&rule.rhs, &rule.lhs)] {
+                    if matches!(rlhs.strip_kind_sig(), Ty::Gen(_)) {
+                        continue;
+                    }
+                    if let Some((a2, inst)) =
+                        self.rewrite_quant_app_prefix(a, rlhs, rrhs, rule.nvars, &rule.ctx)
+                    {
+                        if a2 != *a {
+                            match self.check_quant_rule_ctx(
+                                &rule.ctx,
+                                &inst,
+                                depth,
+                                0,
+                                &mut Vec::new(),
+                                given_pairs,
+                                quant_rules,
+                                false,
+                            ) {
+                                CoerceResult::Solved => {
+                                    match self.check_nominal_eq_rec(&a2, b, depth + 1, visited, given_pairs, quant_rules) {
+                                        res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                                        CoerceResult::Fail(_) => {}
+                                    }
+                                }
+                                CoerceResult::Defer => quant_deferred = true,
+                                CoerceResult::Fail(_) => {}
+                            }
+                        }
+                    }
+                    if let Some((b2, inst)) =
+                        self.rewrite_quant_app_prefix(b, rlhs, rrhs, rule.nvars, &rule.ctx)
+                    {
+                        if b2 != *b {
+                            match self.check_quant_rule_ctx(
+                                &rule.ctx,
+                                &inst,
+                                depth,
+                                0,
+                                &mut Vec::new(),
+                                given_pairs,
+                                quant_rules,
+                                false,
+                            ) {
+                                CoerceResult::Solved => {
+                                    match self.check_nominal_eq_rec(a, &b2, depth + 1, visited, given_pairs, quant_rules) {
+                                        res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                                        CoerceResult::Fail(_) => {}
+                                    }
+                                }
+                                CoerceResult::Defer => quant_deferred = true,
+                                CoerceResult::Fail(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if stuck_fam(ha) || stuck_fam(hb) || quant_deferred {
             return CoerceResult::Defer;
         }
         self.coerce_fail(a, b)
@@ -4117,10 +4445,159 @@ impl Checker {
 
     /// Checks representational equality (`Coercible a b`) honouring role annotations,
     /// inferred datatype roles, newtype unwrapping, and given `Coercible`/equality constraints
-    /// (including those reached as superclasses of given class constraints).
+    /// (including quantified constraints and superclasses of given class constraints).
     fn check_coercible(&self, a: &Ty, b: &Ty) -> CoerceResult {
         let (given_pairs, has_open_given) = self.collect_given_coercible_pairs(true);
-        self.check_coercible_rec(a, b, 0, 0, &mut Vec::new(), &given_pairs, has_open_given)
+        let (quant_rules, has_open_quant) = self.collect_given_quant_coercible_rules();
+        self.check_coercible_rec(
+            a,
+            b,
+            0,
+            0,
+            &mut Vec::new(),
+            &given_pairs,
+            &quant_rules,
+            has_open_given || has_open_quant,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_quant_rule_ctx(
+        &self,
+        ctx: &[Pred],
+        inst: &[Ty],
+        depth: usize,
+        tycon_depth: usize,
+        visited: &mut Vec<(Ty, Ty, usize)>,
+        given_pairs: &[(Ty, Ty, bool)],
+        quant_rules: &[QuantCoercibleRule],
+        has_open_given: bool,
+    ) -> CoerceResult {
+        let mut work: Vec<Pred> = ctx
+            .iter()
+            .map(|p| self.metas_zonk_pred(&super::types::subst_gen_pred(p, inst)))
+            .collect();
+        let mut deferred = false;
+        let mut steps = 0usize;
+        while let Some(q) = work.pop() {
+            steps += 1;
+            if steps > 32 {
+                return CoerceResult::Fail(String::new());
+            }
+            let q = self.metas_zonk_pred(&q);
+            if let Some(parts) = constraint_tuple_parts(&q) {
+                work.extend(parts);
+                continue;
+            }
+            if q.class == "GHC.Types.Coercible" && q.args.len() == 2 {
+                match self.check_coercible_rec(
+                    &q.args[0],
+                    &q.args[1],
+                    depth + 1,
+                    tycon_depth,
+                    visited,
+                    given_pairs,
+                    quant_rules,
+                    has_open_given,
+                ) {
+                    CoerceResult::Solved => continue,
+                    CoerceResult::Defer => {
+                        deferred = true;
+                        continue;
+                    }
+                    fail @ CoerceResult::Fail(_) => return fail,
+                }
+            }
+            if is_eq_class(&q.class) && q.args.len() == 2 {
+                match self.check_nominal_eq_rec(
+                    &q.args[0],
+                    &q.args[1],
+                    depth + 1,
+                    &mut Vec::new(),
+                    given_pairs,
+                    quant_rules,
+                ) {
+                    CoerceResult::Solved => continue,
+                    CoerceResult::Defer => {
+                        deferred = true;
+                        continue;
+                    }
+                    fail @ CoerceResult::Fail(_) => return fail,
+                }
+            }
+            if self.find_given(&q).is_some() {
+                continue;
+            }
+            if let Some((_, sub_ctx)) = self.find_instance(&q) {
+                work.extend(sub_ctx);
+                continue;
+            }
+            if self.pred_has_metas(&q) {
+                deferred = true;
+                continue;
+            }
+            return CoerceResult::Fail(String::new());
+        }
+        if deferred {
+            CoerceResult::Defer
+        } else {
+            CoerceResult::Solved
+        }
+    }
+
+    /// Whether pattern `pat` (using `Ty::Gen` variables) could match `t` once unsolved
+    /// metavariables inside `t` are instantiated.
+    fn could_match_pat(&self, pat: &Ty, t: &Ty) -> bool {
+        let pruned = self.metas.prune(t);
+        let t = pruned.strip_kind_sig();
+        if matches!(t, Ty::Meta(_)) {
+            return true;
+        }
+        let pat = pat.strip_kind_sig();
+        match (pat, t) {
+            (Ty::Gen(_), _) => true,
+            (Ty::Con(a), Ty::Con(b)) => a == b,
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => {
+                self.could_match_pat(f1, f2) && self.could_match_pat(a1, a2)
+            }
+            (Ty::Skol(..) | Ty::Bound(_), _) => pat == t,
+            _ => false,
+        }
+    }
+
+    /// Matches `rlhs` against `t` or a function-spine prefix of `t` (e.g. `f a` inside `f Int Age`).
+    /// When the match binds every quantified variable referenced by `rrhs` or `ctx`, returns
+    /// `(rewritten_t, inst)`.
+    fn rewrite_quant_app_prefix(
+        &self,
+        t: &Ty,
+        rlhs: &Ty,
+        rrhs: &Ty,
+        nvars: usize,
+        ctx: &[Pred],
+    ) -> Option<(Ty, Vec<Ty>)> {
+        let mut sub: Vec<Option<Ty>> = vec![None; nvars];
+        if self.match_ty(rlhs, t, &mut sub) {
+            let missing = (0..nvars).any(|i| {
+                sub[i].is_none()
+                    && (ty_mentions_gen(rrhs, i as u32)
+                        || ctx.iter().any(|p| p.args.iter().any(|arg| ty_mentions_gen(arg, i as u32))))
+            });
+            if !missing {
+                let inst: Vec<Ty> = sub
+                    .into_iter()
+                    .map(|s| s.unwrap_or_else(|| Ty::con("Builtin.()")))
+                    .collect();
+                let replaced = strip_kind_sigs(&self.normalize(&subst_gen(rrhs, &inst)));
+                return Some((replaced, inst));
+            }
+        }
+        if let Ty::App(f, x) = t {
+            if let Some((f2, inst)) = self.rewrite_quant_app_prefix(f, rlhs, rrhs, nvars, ctx) {
+                return Some((Ty::app(f2, (**x).clone()), inst));
+            }
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4132,6 +4609,7 @@ impl Checker {
         tycon_depth: usize,
         visited: &mut Vec<(Ty, Ty, usize)>,
         given_pairs: &[(Ty, Ty, bool)],
+        quant_rules: &[QuantCoercibleRule],
         has_open_given: bool,
     ) -> CoerceResult {
         let a = strip_kind_sigs(&self.normalize(a));
@@ -4163,7 +4641,7 @@ impl Checker {
             return CoerceResult::Defer;
         }
         visited.push((a.clone(), b.clone(), tycon_depth));
-        let res = self.check_coercible_step(&a, &b, depth, tycon_depth, visited, given_pairs, has_open_given);
+        let res = self.check_coercible_step(&a, &b, depth, tycon_depth, visited, given_pairs, quant_rules, has_open_given);
         visited.pop();
         res
     }
@@ -4177,6 +4655,7 @@ impl Checker {
         tycon_depth: usize,
         visited: &mut Vec<(Ty, Ty, usize)>,
         given_pairs: &[(Ty, Ty, bool)],
+        quant_rules: &[QuantCoercibleRule],
         has_open_given: bool,
     ) -> CoerceResult {
         let (ha, args_a) = a.split_apps();
@@ -4186,13 +4665,13 @@ impl Checker {
         }
         // Try unwrapping newtypes on either side.
         if let Some(ua) = self.newtype_unwrap_general(a) {
-            match self.check_coercible_rec(&ua, b, depth + 1, tycon_depth, visited, given_pairs, has_open_given) {
+            match self.check_coercible_rec(&ua, b, depth + 1, tycon_depth, visited, given_pairs, quant_rules, has_open_given) {
                 res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
                 CoerceResult::Fail(_) => {}
             }
         }
         if let Some(ub) = self.newtype_unwrap_general(b) {
-            match self.check_coercible_rec(a, &ub, depth + 1, tycon_depth, visited, given_pairs, has_open_given) {
+            match self.check_coercible_rec(a, &ub, depth + 1, tycon_depth, visited, given_pairs, quant_rules, has_open_given) {
                 res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
                 CoerceResult::Fail(_) => {}
             }
@@ -4209,9 +4688,9 @@ impl Checker {
                             let role = self.tycon_param_role(name, i, &mut HashSet::new());
                             let sub = match role {
                                 Role::Phantom => CoerceResult::Solved,
-                                Role::Nominal => self.check_nominal_eq_rec(xa, xb, 0, &mut Vec::new(), given_pairs),
+                                Role::Nominal => self.check_nominal_eq_rec(xa, xb, 0, &mut Vec::new(), given_pairs, quant_rules),
                                 Role::Representational | Role::Infer => {
-                                    self.check_coercible_rec(xa, xb, depth + 1, tycon_depth + 1, visited, given_pairs, has_open_given)
+                                    self.check_coercible_rec(xa, xb, depth + 1, tycon_depth + 1, visited, given_pairs, quant_rules, has_open_given)
                                 }
                             };
                             match sub {
@@ -4231,7 +4710,7 @@ impl Checker {
                         let mut deferred = false;
                         let mut ok = true;
                         for (xa, xb) in args_a.iter().zip(args_b.iter()) {
-                            match self.check_nominal_eq_rec(xa, xb, 0, &mut Vec::new(), given_pairs) {
+                            match self.check_nominal_eq_rec(xa, xb, 0, &mut Vec::new(), given_pairs, quant_rules) {
                                 CoerceResult::Solved => {}
                                 CoerceResult::Defer => deferred = true,
                                 CoerceResult::Fail(_) => {
@@ -4261,7 +4740,7 @@ impl Checker {
                             break;
                         }
                         for (x1, x2) in q1.args.iter().zip(q2.args.iter()) {
-                            match self.check_nominal_eq_rec(x1, x2, 0, &mut Vec::new(), given_pairs) {
+                            match self.check_nominal_eq_rec(x1, x2, 0, &mut Vec::new(), given_pairs, quant_rules) {
                                 CoerceResult::Solved => {}
                                 CoerceResult::Defer => deferred = true,
                                 CoerceResult::Fail(_) => {
@@ -4277,7 +4756,19 @@ impl Checker {
                     if ok {
                         let nb1 = subst_bound(b1, i1, &canon);
                         let nb2 = subst_bound(b2, i2, &canon);
-                        match self.check_coercible_rec(&nb1, &nb2, depth + 1, tycon_depth + 1, visited, given_pairs, has_open_given) {
+                        let body_res = if p1.is_empty() {
+                            self.check_coercible_rec(&nb1, &nb2, depth + 1, tycon_depth + 1, visited, given_pairs, quant_rules, has_open_given)
+                        } else {
+                            let mut local_pairs = given_pairs.to_vec();
+                            let mut local_rules = quant_rules.to_vec();
+                            let mut local_open = has_open_given;
+                            for q1 in p1 {
+                                let q1 = subst_bound_pred(q1, i1, &canon);
+                                self.extend_local_coercible_givens(&q1, &mut local_pairs, &mut local_rules, &mut local_open);
+                            }
+                            self.check_coercible_rec(&nb1, &nb2, depth + 1, tycon_depth + 1, visited, &local_pairs, &local_rules, local_open)
+                        };
+                        match body_res {
                             CoerceResult::Solved => {
                                 return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
                             }
@@ -4296,7 +4787,7 @@ impl Checker {
                             break;
                         }
                         for (x1, x2) in q1.args.iter().zip(q2.args.iter()) {
-                            match self.check_nominal_eq_rec(x1, x2, 0, &mut Vec::new(), given_pairs) {
+                            match self.check_nominal_eq_rec(x1, x2, 0, &mut Vec::new(), given_pairs, quant_rules) {
                                 CoerceResult::Solved => {}
                                 CoerceResult::Defer => deferred = true,
                                 CoerceResult::Fail(_) => {
@@ -4310,7 +4801,18 @@ impl Checker {
                         }
                     }
                     if ok {
-                        match self.check_coercible_rec(b1, b2, depth + 1, tycon_depth + 1, visited, given_pairs, has_open_given) {
+                        let body_res = if p1.is_empty() {
+                            self.check_coercible_rec(b1, b2, depth + 1, tycon_depth + 1, visited, given_pairs, quant_rules, has_open_given)
+                        } else {
+                            let mut local_pairs = given_pairs.to_vec();
+                            let mut local_rules = quant_rules.to_vec();
+                            let mut local_open = has_open_given;
+                            for q1 in p1 {
+                                self.extend_local_coercible_givens(q1, &mut local_pairs, &mut local_rules, &mut local_open);
+                            }
+                            self.check_coercible_rec(b1, b2, depth + 1, tycon_depth + 1, visited, &local_pairs, &local_rules, local_open)
+                        };
+                        match body_res {
                             CoerceResult::Solved => {
                                 return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
                             }
@@ -4327,15 +4829,58 @@ impl Checker {
         // or saturated higher-kinded type families like `Rep a`), the argument must be
         // nominally equal rather than merely `Coercible`.
         if let (Ty::App(fa, xa), Ty::App(fb, xb)) = (a, b) {
-            let arg_res = self.check_nominal_eq_rec(xa, xb, 0, &mut Vec::new(), given_pairs);
+            let arg_res = self.check_nominal_eq_rec(xa, xb, 0, &mut Vec::new(), given_pairs, quant_rules);
             if !matches!(arg_res, CoerceResult::Fail(_)) {
-                let fn_res = self.check_coercible_rec(fa, fb, depth + 1, tycon_depth, visited, given_pairs, has_open_given);
+                let fn_res = self.check_coercible_rec(fa, fb, depth + 1, tycon_depth, visited, given_pairs, quant_rules, has_open_given);
                 match (fn_res, arg_res) {
                     (CoerceResult::Solved, CoerceResult::Solved) => return CoerceResult::Solved,
                     (CoerceResult::Solved | CoerceResult::Defer, CoerceResult::Solved | CoerceResult::Defer) => {
                         return CoerceResult::Defer;
                     }
                     _ => {}
+                }
+            }
+        }
+        // Quantified `Coercible` / equality rules (e.g. `MonadGet m`'s superclass
+        // `forall a b. Coercible a b => Coercible (m a) (m b)`).
+        let mut quant_deferred = false;
+        for rule in quant_rules {
+            for (rlhs, rrhs) in [(&rule.lhs, &rule.rhs), (&rule.rhs, &rule.lhs)] {
+                let mut sub: Vec<Option<Ty>> = vec![None; rule.nvars];
+                if self.match_ty(rlhs, a, &mut sub) && self.match_ty(rrhs, b, &mut sub) {
+                    let unbound_in_ctx = (0..rule.nvars).any(|i| {
+                        sub[i].is_none()
+                            && rule
+                                .ctx
+                                .iter()
+                                .any(|p| p.args.iter().any(|arg| ty_mentions_gen(arg, i as u32)))
+                    });
+                    if unbound_in_ctx {
+                        continue;
+                    }
+                    let inst: Vec<Ty> = sub
+                        .into_iter()
+                        .map(|s| s.unwrap_or_else(|| Ty::con("Builtin.()")))
+                        .collect();
+                    match self.check_quant_rule_ctx(
+                        &rule.ctx,
+                        &inst,
+                        depth,
+                        tycon_depth,
+                        visited,
+                        given_pairs,
+                        quant_rules,
+                        has_open_given,
+                    ) {
+                        CoerceResult::Solved => return CoerceResult::Solved,
+                        CoerceResult::Defer => quant_deferred = true,
+                        CoerceResult::Fail(_) => {}
+                    }
+                } else if (self.has_metas(a) || self.has_metas(b))
+                    && self.could_match_pat(rlhs, a)
+                    && self.could_match_pat(rrhs, b)
+                {
+                    quant_deferred = true;
                 }
             }
         }
@@ -4349,7 +4894,7 @@ impl Checker {
             for (lhs, rhs) in [(ga, gb), (gb, ga)] {
                 if let Some(a2) = rewrite_app_prefix(a, lhs, rhs) {
                     if a2 != *a {
-                        match self.check_coercible_rec(&a2, b, depth + 1, tycon_depth, visited, given_pairs, has_open_given) {
+                        match self.check_coercible_rec(&a2, b, depth + 1, tycon_depth, visited, given_pairs, quant_rules, has_open_given) {
                             res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
                             CoerceResult::Fail(_) => {}
                         }
@@ -4357,7 +4902,7 @@ impl Checker {
                 }
                 if let Some(b2) = rewrite_app_prefix(b, lhs, rhs) {
                     if b2 != *b {
-                        match self.check_coercible_rec(a, &b2, depth + 1, tycon_depth, visited, given_pairs, has_open_given) {
+                        match self.check_coercible_rec(a, &b2, depth + 1, tycon_depth, visited, given_pairs, quant_rules, has_open_given) {
                             res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
                             CoerceResult::Fail(_) => {}
                         }
@@ -4365,10 +4910,86 @@ impl Checker {
                 }
             }
         }
-        if stuck_fam(ha) || stuck_fam(hb) {
-            return CoerceResult::Defer;
+        // One-sided transitivity across quantified `Coercible`/equality rules (e.g. chaining
+        // `forall a. Coercible (f a) (g a)` with `forall a. Coercible (g a) (h a)`).
+        if depth < 8 {
+            for rule in quant_rules {
+                for (rlhs, rrhs) in [(&rule.lhs, &rule.rhs), (&rule.rhs, &rule.lhs)] {
+                    if matches!(rlhs.strip_kind_sig(), Ty::Gen(_)) {
+                        continue;
+                    }
+                    if let Some((a2, inst)) =
+                        self.rewrite_quant_app_prefix(a, rlhs, rrhs, rule.nvars, &rule.ctx)
+                    {
+                        if a2 != *a {
+                            match self.check_quant_rule_ctx(
+                                &rule.ctx,
+                                &inst,
+                                depth,
+                                tycon_depth,
+                                visited,
+                                given_pairs,
+                                quant_rules,
+                                has_open_given,
+                            ) {
+                                CoerceResult::Solved => {
+                                    match self.check_coercible_rec(
+                                        &a2,
+                                        b,
+                                        depth + 1,
+                                        tycon_depth,
+                                        visited,
+                                        given_pairs,
+                                        quant_rules,
+                                        has_open_given,
+                                    ) {
+                                        res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                                        CoerceResult::Fail(_) => {}
+                                    }
+                                }
+                                CoerceResult::Defer => quant_deferred = true,
+                                CoerceResult::Fail(_) => {}
+                            }
+                        }
+                    }
+                    if let Some((b2, inst)) =
+                        self.rewrite_quant_app_prefix(b, rlhs, rrhs, rule.nvars, &rule.ctx)
+                    {
+                        if b2 != *b {
+                            match self.check_quant_rule_ctx(
+                                &rule.ctx,
+                                &inst,
+                                depth,
+                                tycon_depth,
+                                visited,
+                                given_pairs,
+                                quant_rules,
+                                has_open_given,
+                            ) {
+                                CoerceResult::Solved => {
+                                    match self.check_coercible_rec(
+                                        a,
+                                        &b2,
+                                        depth + 1,
+                                        tycon_depth,
+                                        visited,
+                                        given_pairs,
+                                        quant_rules,
+                                        has_open_given,
+                                    ) {
+                                        res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                                        CoerceResult::Fail(_) => {}
+                                    }
+                                }
+                                CoerceResult::Defer => quant_deferred = true,
+                                CoerceResult::Fail(_) => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if has_open_given {
+        if stuck_fam(ha) || stuck_fam(hb) || has_open_given || quant_deferred {
             return CoerceResult::Defer;
         }
         self.coerce_fail(a, b)
@@ -4607,6 +5228,15 @@ enum CoerceResult {
     Solved,
     Defer,
     Fail(String),
+}
+
+#[derive(Clone, PartialEq)]
+struct QuantCoercibleRule {
+    nvars: usize,
+    lhs: Ty,
+    rhs: Ty,
+    ctx: Vec<Pred>,
+    is_nominal: bool,
 }
 
 fn strip_kind_sigs(t: &Ty) -> Ty {
