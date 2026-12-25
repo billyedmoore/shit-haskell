@@ -215,7 +215,7 @@ impl Parser {
         let t = self.type_expr_with_head(declaration_head)?;
         if self.at_res(ROp::DArrow) {
             self.bump();
-            let ctx = context_items(t);
+            let ctx = self.context_items(t)?;
             let body = self.sigtype()?;
             return Ok(Type::Qual(ctx, Box::new(body)));
         }
@@ -499,6 +499,9 @@ impl Parser {
                 if self.in_type_data {
                     return self.err("Illegal laziness annotation in ‘type data’ declaration");
                 }
+                if !self.exts.is_on("StrictData") {
+                    return self.err("Lazy field annotations (~) require StrictData");
+                }
                 self.bump();
                 self.atype()
             }
@@ -576,22 +579,48 @@ impl Parser {
             }
             Tok::Special('(') => {
                 self.bump();
-                // UnboxedTuples: `(##)` is the unboxed unit type, lexed as one symbol. Without the
-                // extension, `(##)` is the type operator `##` in parentheses.
-                if self.exts.is_on("UnboxedTuples") && self.at_varsym("##") && *self.peek_raw(1) == Tok::Special(')') {
-                    self.bump();
-                    self.bump();
-                    return Ok(Type::Con(QName::unqual("()"), loc));
+                // UnboxedTuples: `(##)` is the unboxed unit type, lexed as one symbol. Without
+                // UnboxedTuples/UnboxedSums, `(##)` is the type operator `##` in parentheses.
+                if self.at_varsym("##") && *self.peek_raw(1) == Tok::Special(')') {
+                    if self.exts.is_on("UnboxedTuples") {
+                        self.bump();
+                        self.bump();
+                        return Ok(Type::Con(QName::unqual("()"), loc));
+                    }
+                    if self.exts.is_on("UnboxedSums") {
+                        return Err(super::ParseError {
+                            line: loc.line,
+                            col: loc.col,
+                            msg: "Unboxed tuple types require UnboxedTuples".into(),
+                        });
+                    }
                 }
-                // UnboxedTuples: `(# t1, t2 #)` is an ordinary tuple type here.
-                if self.at_varsym("#") && (self.raw().space_after || self.exts.is_on("UnboxedTuples") || self.exts.is_on("UnboxedSums")) {
+                // UnboxedTuples / UnboxedSums: `(# t1, t2 #)` or `(# a | b #)`.
+                if self.at_varsym("#")
+                    && *self.peek_raw(1) != Tok::Special(')')
+                    && (self.raw().space_after || self.exts.is_on("UnboxedTuples") || self.exts.is_on("UnboxedSums"))
+                {
                     self.bump();
                     if self.at_varsym("#") {
+                        if !self.exts.is_on("UnboxedTuples") {
+                            return Err(super::ParseError {
+                                line: loc.line,
+                                col: loc.col,
+                                msg: "Unboxed tuple types require UnboxedTuples".into(),
+                            });
+                        }
                         self.bump();
                         self.expect_special(')')?;
                         return Ok(Type::Con(QName::unqual("()"), loc));
                     }
                     if self.at_special(',') {
+                        if !self.exts.is_on("UnboxedTuples") {
+                            return Err(super::ParseError {
+                                line: loc.line,
+                                col: loc.col,
+                                msg: "Unboxed tuple types require UnboxedTuples".into(),
+                            });
+                        }
                         let mut n = 1;
                         while self.at_special(',') {
                             self.bump();
@@ -613,6 +642,13 @@ impl Parser {
                     let mut elems = vec![first];
                     // UnboxedSums: `(# a | b #)` is the sum type constructor applied to its parts.
                     if self.at_res(ROp::Bar) {
+                        if !self.exts.is_on("UnboxedSums") {
+                            return Err(super::ParseError {
+                                line: loc.line,
+                                col: loc.col,
+                                msg: "Unboxed sum types require UnboxedSums".into(),
+                            });
+                        }
                         while self.at_res(ROp::Bar) {
                             self.bump();
                             let mut elem = self.sigtype()?;
@@ -632,6 +668,13 @@ impl Parser {
                             t = Type::App(Box::new(t), Box::new(e));
                         }
                         return Ok(t);
+                    }
+                    if !self.exts.is_on("UnboxedTuples") {
+                        return Err(super::ParseError {
+                            line: loc.line,
+                            col: loc.col,
+                            msg: "Unboxed tuple types require UnboxedTuples".into(),
+                        });
                     }
                     while self.at_special(',') {
                         self.bump();
@@ -779,27 +822,63 @@ impl Parser {
     }
 
     /// Parses `[context =>]` if present; otherwise rewinds and returns nothing.
-    pub(super) fn try_context(&mut self) -> Vec<Type> {
+    pub(super) fn try_context(&mut self) -> PResult<Vec<Type>> {
         let saved_pos = self.pos_state();
         match self.btype() {
             Ok(t) if self.at_res(ROp::DArrow) => {
                 self.bump();
-                context_items(t)
+                self.context_items(t)
             }
             _ => {
                 self.restore_pos_state(saved_pos);
-                Vec::new()
+                Ok(Vec::new())
             }
         }
     }
-}
 
-/// Splits a context `(C a, D b)` or `C a` into its constraints.
-fn context_items(t: Type) -> Vec<Type> {
-    match t {
-        Type::Tuple(ts, _) => ts,
-        Type::Con(q, _) if q.name == "()" => Vec::new(),
-        other => vec![other],
+    /// Splits a context `(C a, D b)` or `C a` into its constraints, rejecting
+    /// quantified/implication constraints when `QuantifiedConstraints` is disabled.
+    fn context_items(&self, t: Type) -> PResult<Vec<Type>> {
+        let items = match t {
+            Type::Tuple(ts, _) => ts,
+            Type::Con(q, _) if q.name == "()" => Vec::new(),
+            other => vec![other],
+        };
+        if !self.exts.is_on("QuantifiedConstraints") {
+            for item in &items {
+                self.check_quantified_constraint(item)?;
+            }
+        }
+        Ok(items)
+    }
+
+    fn check_quantified_constraint(&self, t: &Type) -> PResult<()> {
+        match t {
+            Type::Forall { .. } => {
+                let loc = t.loc();
+                Err(super::ParseError {
+                    line: loc.line,
+                    col: loc.col,
+                    msg: "Illegal polymorphic constraint; enable QuantifiedConstraints".into(),
+                })
+            }
+            Type::Qual(..) => {
+                let loc = t.loc();
+                Err(super::ParseError {
+                    line: loc.line,
+                    col: loc.col,
+                    msg: "Illegal qualified constraint; enable QuantifiedConstraints".into(),
+                })
+            }
+            Type::Tuple(ts, _) => {
+                for item in ts {
+                    self.check_quantified_constraint(item)?;
+                }
+                Ok(())
+            }
+            Type::Sig(inner, _) => self.check_quantified_constraint(inner),
+            _ => Ok(()),
+        }
     }
 }
 

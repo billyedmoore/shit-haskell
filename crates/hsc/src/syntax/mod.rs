@@ -567,3 +567,183 @@ class MArr a where
         assert_eq!(cls.inlines[1].activation, Activation::From(1));
     }
 }
+
+#[cfg(test)]
+mod parser_gate_regression_tests {
+    use super::ast::{Decl, Expr, OpItem};
+    use super::parse_module_source;
+
+    fn parse_ok(src: &str) -> super::ast::Module {
+        match parse_module_source(src, &[]) {
+            Ok((m, _)) => m,
+            Err(e) => panic!("expected parse success, got error: {e:?}\nsource:\n{src}"),
+        }
+    }
+
+    fn parse_err(src: &str) -> String {
+        match parse_module_source(src, &[]) {
+            Ok(_) => panic!("expected parse error, but succeeded!\nsource:\n{src}"),
+            Err(super::SyntaxError::At { message, .. }) => message,
+            Err(e) => format!("{e:?}"),
+        }
+    }
+
+    fn first_rhs(src: &str) -> Expr {
+        let m = parse_ok(src);
+        for d in m.decls {
+            match d {
+                Decl::Fun { clauses, .. } => {
+                    if let Some(clause) = clauses.into_iter().next() {
+                        if let super::ast::Body::Plain(e) = clause.rhs.body {
+                            return e;
+                        }
+                    }
+                }
+                Decl::PatBind { rhs, .. } => {
+                    if let super::ast::Body::Plain(e) = rhs.body {
+                        return e;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("no unguarded RHS found in module:\n{src}");
+    }
+
+    #[test]
+    fn lazy_field_annotation_requires_strict_data() {
+        let err = parse_err("module M where\ndata FADT = FTA ~Int\n");
+        assert!(err.contains("StrictData"), "got: {err}");
+
+        let err = parse_err("module M where\ndata FRec = FRec { rfA :: ~Int }\n");
+        assert!(err.contains("StrictData"), "got: {err}");
+
+        let err = parse_err("{-# LANGUAGE GADTs #-}\nmodule M where\ndata G where G1 :: ~Int -> G\n");
+        assert!(err.contains("StrictData"), "got: {err}");
+
+        let err = parse_err("{-# LANGUAGE GADTs #-}\nmodule M where\ndata G where G2 :: { gf :: ~Int } -> G\n");
+        assert!(err.contains("StrictData"), "got: {err}");
+
+        let err = parse_err("{-# LANGUAGE Strict, NoStrictData #-}\nmodule M where\ndata T = C ~Int\n");
+        assert!(err.contains("StrictData"), "got: {err}");
+
+        parse_ok("{-# LANGUAGE StrictData #-}\nmodule M where\ndata FADT = FTA ~Int\ndata FRec = FRec { rfA :: ~Int }\n");
+        parse_ok("{-# LANGUAGE Strict #-}\nmodule M where\ndata FADT = FTA ~Int\ndata FRec = FRec { rfA :: ~Int }\n");
+        parse_ok("{-# LANGUAGE StrictData, GADTs #-}\nmodule M where\ndata G where\n  G1 :: ~Int -> G\n  G2 :: { gf :: ~Int } -> G\n");
+    }
+
+    #[test]
+    fn unboxed_tuples_and_sums_are_gated_separately() {
+        // UnboxedSums alone allows sum types and `(# (# #) | #)` patterns (as in GHC.Internal.Natural),
+        // while rejecting unboxed tuple types.
+        parse_ok("{-# LANGUAGE UnboxedSums #-}\nmodule M where\nf :: Int -> (# Int | Bool #)\nf x = (# x | #)\ng (# a | #) = a\nh (# (# #) | #) = 0\nh (# | n #) = n\n");
+
+        for src in [
+            "{-# LANGUAGE UnboxedSums #-}\nmodule M where\nf :: Int -> (# Int, Int, Int #)\nf = undefined\n",
+            "{-# LANGUAGE UnboxedSums #-}\nmodule M where\nf :: Int -> (# Int #)\nf = undefined\n",
+            "{-# LANGUAGE UnboxedSums #-}\nmodule M where\nf :: Int -> (# #)\nf = undefined\n",
+            "{-# LANGUAGE UnboxedSums #-}\nmodule M where\nf :: (##)\nf = undefined\n",
+        ] {
+            let err = parse_err(src);
+            assert!(err.contains("UnboxedTuples"), "expected UnboxedTuples error, got: {err}\nfor:\n{src}");
+        }
+
+        // UnboxedTuples implies UnboxedSums (GHC 9.12.2).
+        parse_ok("{-# LANGUAGE UnboxedTuples #-}\nmodule M where\nf :: Int -> (# Int, Int #)\nf x = (# x, x #)\ng :: Int -> (# Int | Bool #)\ng x = (# x | #)\n");
+
+        // UnboxedTuples + NoUnboxedSums allows tuple types, rejects sum types.
+        parse_ok("{-# LANGUAGE UnboxedTuples, NoUnboxedSums #-}\nmodule M where\nf :: Int -> (# Int, Int #)\nf x = (# x, x #)\n");
+        let err = parse_err("{-# LANGUAGE UnboxedTuples, NoUnboxedSums #-}\nmodule M where\nf :: Int -> (# Int | Bool #)\nf = undefined\n");
+        assert!(err.contains("UnboxedSums"), "expected UnboxedSums error, got: {err}");
+
+        // Without either extension, operator `(#)` and `(##)` and right section `(# 1)` still parse.
+        parse_ok("module M where\n(#) a b = a\n(##) a b = b\nf = (# 1)\ng = (#)\nh = (##)\n");
+    }
+
+    #[test]
+    fn quantified_constraints_require_extension() {
+        for src in [
+            "{-# LANGUAGE RankNTypes, PolyKinds, FlexibleContexts #-}\nmodule M where\nshowWrap :: (forall x. Show x => Show (f x), Show a) => f a -> String\nshowWrap = undefined\n",
+            "module M where\nf :: (forall a. Show a) => Int\nf = 0\n",
+            "module M where\nf :: (Show a => Eq a) => a -> Bool\nf = undefined\n",
+            "module M where\nclass (forall a. Eq a => Eq (f a)) => Eq1 f\n",
+            "module M where\ninstance (forall a. Show a => Show (f a)) => Show (Maybe (f Int))\n",
+        ] {
+            let err = parse_err(src);
+            assert!(err.contains("QuantifiedConstraints"), "expected QuantifiedConstraints error, got: {err}\nfor:\n{src}");
+        }
+
+        // Enabled with QuantifiedConstraints.
+        parse_ok("{-# LANGUAGE QuantifiedConstraints #-}\nmodule M where\nshowWrap :: (forall x. Show x => Show (f x), Show a) => f a -> String\nshowWrap = undefined\nclass (forall a. Eq a => Eq (f a)) => Eq1 f\n");
+        // Curried contexts and RankNTypes function arguments do not require QuantifiedConstraints.
+        parse_ok("{-# LANGUAGE RankNTypes #-}\nmodule M where\nf :: forall x. Show x => Eq x => x -> String\nf = undefined\ng :: (forall a. a -> a) -> Int\ng _ = 0\n");
+    }
+
+    #[test]
+    fn lexical_negation_right_section_and_tight_prefix_minus() {
+        // With LexicalNegation (+ optional NegativeLiterals): `(- 5)` is a right section.
+        for exts in ["LexicalNegation", "LexicalNegation, NegativeLiterals"] {
+            let rhs = first_rhs(&format!("{{-# LANGUAGE {exts} #-}}\nmodule M where\nx = (- 5)\n"));
+            assert!(
+                matches!(rhs, Expr::RightSection(ref q, _, _) if q.name == "-" && q.qual.is_none()),
+                "expected RightSection(-) for ({exts}), got: {rhs:?}"
+            );
+
+            let rhs = first_rhs(&format!("{{-# LANGUAGE {exts} #-}}\nmodule M where\nx = ( - 5 )\n"));
+            assert!(matches!(rhs, Expr::RightSection(ref q, _, _) if q.name == "-"), "got: {rhs:?}");
+        }
+
+        // With LexicalNegation: `(-5)` and `( -5 )` are negated atoms, NOT right sections.
+        for expr_src in ["(-5)", "( -5 )", "(-x)"] {
+            let rhs = first_rhs(&format!("{{-# LANGUAGE LexicalNegation #-}}\nmodule M where\nf x = {expr_src}\n"));
+            assert!(
+                matches!(rhs, Expr::OpChain(ref items, _) if matches!(items.as_slice(), [OpItem::Neg(_), OpItem::Operand(_)])),
+                "expected negated atom for `{expr_src}`, got: {rhs:?}"
+            );
+        }
+
+        // With LexicalNegation: `id -5`, `id -x`, `id -(1 + 2)` parse as application to negated atom.
+        for expr_src in ["id -5", "id -x", "id -(1 + 2)", "1 -2"] {
+            let rhs = first_rhs(&format!("{{-# LANGUAGE LexicalNegation #-}}\nmodule M where\nf x = {expr_src}\n"));
+            assert!(
+                matches!(rhs, Expr::App(_, ref arg) if matches!(arg.as_ref(), Expr::OpChain(items, _) if matches!(items.as_slice(), [OpItem::Neg(_), OpItem::Operand(_)]))),
+                "expected App(_, Neg(_)) for `{expr_src}`, got: {rhs:?}"
+            );
+        }
+
+        // Binary subtraction forms still parse as binary `-`.
+        for expr_src in ["1 - 2", "1-2", "1- 2"] {
+            let rhs = first_rhs(&format!("{{-# LANGUAGE LexicalNegation #-}}\nmodule M where\nx = {expr_src}\n"));
+            assert!(
+                matches!(rhs, Expr::OpChain(ref items, _) if matches!(items.as_slice(), [OpItem::Operand(_), OpItem::Op(op, _), OpItem::Operand(_)] if op.name == "-")),
+                "expected binary `-` for `{expr_src}`, got: {rhs:?}"
+            );
+        }
+
+        // Under LexicalNegation, standalone `- 5` and `[- 5]` and pattern `(- 5)` are parse errors.
+        for bad in [
+            "{-# LANGUAGE LexicalNegation #-}\nmodule M where\nx = - 5\n",
+            "{-# LANGUAGE LexicalNegation #-}\nmodule M where\nx = [- 5]\n",
+            "{-# LANGUAGE LexicalNegation #-}\nmodule M where\nf (- 5) = 1\n",
+            "{-# LANGUAGE LexicalNegation #-}\nmodule M where\nf -x = 1\n",
+        ] {
+            parse_err(bad);
+        }
+
+        // Operator section/var forms `(-)`, `( -)`, `(10 -)` and tuple `(-5, 3)` still work.
+        let rhs = first_rhs("{-# LANGUAGE LexicalNegation #-}\nmodule M where\nx = (-)\n");
+        assert!(matches!(rhs, Expr::Var(ref q, _) if q.name == "-"), "got: {rhs:?}");
+        let rhs = first_rhs("{-# LANGUAGE LexicalNegation #-}\nmodule M where\nx = ( -)\n");
+        assert!(matches!(rhs, Expr::Var(ref q, _) if q.name == "-"), "got: {rhs:?}");
+        let rhs = first_rhs("{-# LANGUAGE LexicalNegation #-}\nmodule M where\nx = (10 -)\n");
+        assert!(matches!(rhs, Expr::LeftSection(_, ref q, _) if q.name == "-"), "got: {rhs:?}");
+        parse_ok("{-# LANGUAGE LexicalNegation #-}\nmodule M where\nf -5 = 1\nf _ = 0\ng = (- -5)\nh = (-5, 3)\nk = (-5 + 1)\n");
+
+        // Without LexicalNegation, `(- 5)` remains unary negation (existing behavior preserved).
+        let rhs = first_rhs("module M where\nx = (- 5)\n");
+        assert!(
+            matches!(rhs, Expr::OpChain(ref items, _) if matches!(items.as_slice(), [OpItem::Neg(_), OpItem::Operand(_)])),
+            "without LexicalNegation, expected Neg for `(- 5)`, got: {rhs:?}"
+        );
+    }
+}

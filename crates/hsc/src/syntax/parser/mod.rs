@@ -633,6 +633,13 @@ impl Parser {
         if matches!(self.tok(), Tok::VarSym(s) if s == "%") {
             return self.raw().space_after || !self.exts.is_on("LinearTypes");
         }
+        // Under LexicalNegation, `-` followed by whitespace is binary only and closes a block.
+        if matches!(self.tok(), Tok::VarSym(s) if s == "-")
+            && self.exts.is_on("LexicalNegation")
+            && self.raw().space_after
+        {
+            return true;
+        }
         match self.tok() {
             Tok::VarSym(s) if !matches!(s.as_str(), "-" | "!" | "~" | "?" | "#") && !s.starts_with('?') => return true,
             Tok::ConSym(_) | Tok::QVarSym(..) | Tok::QConSym(..) | Tok::Special('`') => return true,
