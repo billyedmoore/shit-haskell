@@ -285,7 +285,7 @@ impl Checker {
             }
         }
         fn is_family_app(t: &Ty, env: &super::env::Env) -> bool {
-            matches!(t.strip_kind_sig().split_apps().0, Ty::Con(c) if env.families.contains_key(c))
+            matches!(t.strip_kind_sig().split_apps().0, Ty::Con(c) if env.families.get(c).is_some_and(|f| !f.data))
         }
         fn unify_fundep_ty(a: &Ty, b: &Ty, subst: &mut [Option<Ty>], env: &super::env::Env) -> bool {
             let a = resolve_gen(a, subst);

@@ -4339,6 +4339,30 @@ cmpPatRev = myCompare
             "expected TH-lifted string ListE to fail at Val without OverloadedStrings"
         );
     }
+
+    #[test]
+    fn data_family_head_does_not_conflict_with_other_tycon_fundep() {
+        let body = r#"
+data Unit = Unit
+data IntT = IntT
+data EitherT a b = LeftT a | RightT b
+data family Vec a
+class Each i s t a b | s -> i a, t -> i b, s b -> t, t a -> s where
+  eachId :: s -> s
+instance Each (EitherT Unit Unit) (EitherT a b) (EitherT c d) a c where
+  eachId x = x
+instance Each IntT (Vec a) (Vec b) a b where
+  eachId x = x
+"#;
+        if let Err(errs) = check_source("MultiParamTypeClasses, FunctionalDependencies, FlexibleInstances, TypeFamilies", body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected generative data family fundep instance not to conflict with EitherT, got:\n{rendered}");
+        }
+    }
 }
 
 /// GHC.Prim's boxed unlifted types and their arities: each has kind `.. -> UnliftedType`.
