@@ -715,7 +715,8 @@ fn collect_needs(
                 let foreign = !key.starts_with(&format!("{}.", checker.module));
                 let has_instance = foreign
                     && checker.env.instances.for_class(class_key).any(|i| {
-                        !i.ctx.is_empty()
+                        checker.is_instance_visible(i)
+                            && !i.ctx.is_empty()
                             && i.head.last().is_some_and(|h| matches!(h.split_apps().0, super::types::Ty::Con(c) if *c == key))
                     });
                 if has_instance {

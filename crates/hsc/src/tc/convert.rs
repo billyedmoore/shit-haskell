@@ -47,6 +47,7 @@ impl Checker {
             if let Some(poly) = ty.first_polymorphic_component() {
                 let what = match poly {
                     Ty::Forall(ids, _, _) if !ids.is_empty() => "polymorphic",
+                    Ty::ForallVis(..) => "polymorphic",
                     _ => "qualified",
                 };
                 return Err(TcError {
@@ -149,8 +150,8 @@ impl Checker {
             // A nested forall is approximated by quantifying its variables at the
             // enclosing signature. This accepts rank-N programs whose uses are
             // instantiation-compatible, such as `runST`, without checking them rank-N.
-            Type::Forall { binders, body, .. } => {
-                // A nested polymorphic type: its variables are bound here, not by the signature.
+            Type::Forall { binders, body, visible, .. } => {
+                // A nested polymorphic type (or visible dependent forall): its variables are bound here, not by the signature.
                 let mut ids = Vec::with_capacity(binders.len());
                 let mark = self.bound_scope.len();
                 for b in binders {
@@ -171,9 +172,14 @@ impl Checker {
                 }
                 let inner = self.convert_type(body, tvs);
                 self.bound_scope.truncate(mark);
-                match inner? {
-                    Ty::Qual(preds, t) => Ty::Forall(ids, preds, t),
-                    other => Ty::Forall(ids, Vec::new(), std::rc::Rc::new(other)),
+                let inner = inner?;
+                if *visible {
+                    ids.into_iter().rev().fold(inner, |acc, id| Ty::ForallVis(id, std::rc::Rc::new(acc)))
+                } else {
+                    match inner {
+                        Ty::Qual(preds, t) => Ty::Forall(ids, preds, t),
+                        other => Ty::Forall(ids, Vec::new(), std::rc::Rc::new(other)),
+                    }
                 }
             }
             // A constrained type nested in a signature (rank-N): see `Ty::Qual`.
@@ -206,7 +212,7 @@ impl Checker {
     }
 
     /// Expands a type synonym when fully applied; otherwise builds the application.
-    fn apply_synonym(&mut self, name: &str, args: &[Ty], _tvs: &mut Vec<String>) -> TR<Ty> {
+    pub(super) fn apply_synonym(&mut self, name: &str, args: &[Ty], _tvs: &mut Vec<String>) -> TR<Ty> {
         // GHC.Types defines `(->)` as `FUN 'Many`; here it is the built-in arrow.
         if name == "GHC.Types.->" {
             return Ok(Ty::apps(Ty::con(super::types::ARROW), args.to_vec()));
@@ -247,6 +253,7 @@ impl Checker {
             Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                 ps.iter().any(|p| p.args.iter().any(|a| self.mentions_synonym(a))) || self.mentions_synonym(b)
             }
+            Ty::ForallVis(_, b) => self.mentions_synonym(b),
             _ => false,
         }
     }
@@ -275,6 +282,7 @@ impl Checker {
             }
             Ty::Qual(ps, b) => Ty::Qual(preds(ps), std::rc::Rc::new(self.expand_saturated(b, depth))),
             Ty::Forall(ids, ps, b) => Ty::Forall(ids.clone(), preds(ps), std::rc::Rc::new(self.expand_saturated(b, depth))),
+            Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(self.expand_saturated(b, depth))),
             other => other.clone(),
         }
     }
@@ -368,7 +376,7 @@ impl Checker {
         let mut cur = t;
         loop {
             match cur {
-                Type::Forall { binders, body, .. } => {
+                Type::Forall { binders, body, visible: false, .. } => {
                     for b in binders {
                         tvar_index(tvs, &b.name);
                     }
@@ -390,7 +398,7 @@ impl Checker {
     }
 
     pub(super) fn check_signature_scope(&self, t: &Type, fixed: &[String]) -> TR<()> {
-        if matches!(t, Type::Forall { parenthesized: false, .. }) {
+        if matches!(t, Type::Forall { parenthesized: false, visible: false, .. }) {
             let in_scope = |name: &str, outer_binder_kind: bool| {
                 fixed.iter().any(|binder| binder == name)
                     || self.scoped.iter().any(|(binder, _)| binder == name)
@@ -428,7 +436,7 @@ pub(super) fn visible_signature_vars(t: &Type, vars: &[String], fixed: usize) ->
     let mut current = t;
     loop {
         match current {
-            Type::Forall { binders, body, .. } => {
+            Type::Forall { binders, body, visible: false, .. } => {
                 inferred.extend(binders.iter().filter(|binder| binder.inferred).map(|binder| &binder.name));
                 current = body;
             }

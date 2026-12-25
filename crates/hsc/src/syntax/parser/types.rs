@@ -26,8 +26,12 @@ pub(super) fn unmatched_kind_binder(
     let mut aliases_seen = HashSet::new();
     let known_result = loop {
         match result {
-            Type::Forall { binders, body, .. } => {
-                parameters.extend(binders.iter().filter(|b| !b.inferred).map(|_| Parameter::Specified));
+            Type::Forall { binders, body, visible, .. } => {
+                if *visible {
+                    parameters.extend(binders.iter().map(|_| Parameter::Required));
+                } else {
+                    parameters.extend(binders.iter().filter(|b| !b.inferred).map(|_| Parameter::Specified));
+                }
                 result = body;
             }
             Type::Fun(_, body) | Type::MultFun(_, _, body) => {
@@ -182,35 +186,8 @@ impl Parser {
         if self.at_varid("forall") {
             let (binders, visible) = self.sig_forall_binders()?;
             let body = self.sigtype()?;
-            if visible {
-                // Visible dependent quantification `forall (a :: k) -> body`: keep binders in
-                // scope for `body` (marked inferred so they are not counted as invisible
-                // specified parameters) and add a required function arrow per binder.
-                let mut fun_body = body;
-                let mut extra_binders = Vec::new();
-                for (binder, loc) in binders.iter().rev() {
-                    let arg_kind = match &binder.kind {
-                        Some(k) => k.clone(),
-                        None => {
-                            let kv = format!("kv%{}", binder.name);
-                            extra_binders.push(TyVarBind { name: kv.clone(), kind: None, inferred: true });
-                            Type::Var(kv, *loc)
-                        }
-                    };
-                    fun_body = Type::Fun(Box::new(arg_kind), Box::new(fun_body));
-                }
-                let mut all_binders: Vec<TyVarBind> = binders
-                    .into_iter()
-                    .map(|(mut b, _)| {
-                        b.inferred = true;
-                        b
-                    })
-                    .collect();
-                all_binders.extend(extra_binders.into_iter().rev());
-                return Ok(Type::Forall { binders: all_binders, body: Box::new(fun_body), parenthesized: false });
-            }
             let binders = binders.into_iter().map(|(b, _)| b).collect();
-            return Ok(Type::Forall { binders, body: Box::new(body), parenthesized: false });
+            return Ok(Type::Forall { binders, body: Box::new(body), parenthesized: false, visible });
         }
         let t = self.type_expr_with_head(declaration_head)?;
         if self.at_res(ROp::DArrow) {

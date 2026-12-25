@@ -44,8 +44,8 @@ pub struct Driver {
     /// revalidated against their current boot/full context when the key is used.
     boot_deps: HashMap<String, Vec<String>>,
     /// Direct dependencies of each loaded module (and `{boot}M` for booted modules), matching
-    /// `EntryMeta::deps`. Used to compute each module's transitive import closure for orphan
-    /// instance isolation.
+    /// `EntryMeta::deps`. Used to compute each module's transitive import closure for
+    /// module-scoped instance isolation.
     module_deps: HashMap<String, Vec<String>>,
     /// Modules a package-qualified import names that the plain name would not find (such as a
     /// module importing its namesake from another package): the internal name each is loaded
@@ -530,8 +530,8 @@ impl Driver {
     }
 
     /// Computes the transitive import closure of a module (including `current` itself and all
-    /// direct dependencies `direct_deps`), returning the set of module names whose orphan
-    /// instances are visible while checking `current`.
+    /// direct dependencies `direct_deps`), returning the set of module names whose instances
+    /// are visible while checking `current`.
     fn transitive_import_closure(&self, current: &str, direct_deps: &[String]) -> crate::fx::FxHashSet<String> {
         let mut visible = crate::fx::FxHashSet::default();
         let mut visited_keys = crate::fx::FxHashSet::default();
@@ -801,6 +801,18 @@ impl Driver {
         None
     }
 
+    /// Canonical internal module key for a package module disambiguated by its package import dir,
+    /// shared across mixins, reexports, package-qualified imports, and own-package imports so every
+    /// route to the same `(dir, module)` loads it once under one nominal identity.
+    fn pkg_dir_key(module: &str, dir: &Path) -> String {
+        let dtag: String = dir
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        format!("{module}_pkg_{}", md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"))
+    }
+
     /// Whether a package import directory belongs to package `pkg` (a store directory is named
     /// `<pkg>-<version>-<hash>`, a vendored package's `libs/<pkg>`).
     fn dir_of_package(d: &Path, pkg: &str) -> bool {
@@ -850,11 +862,14 @@ impl Driver {
             let real = real.to_string();
             let target = self.find_in_package_dir(dir, &real.replace('.', "/"));
             let plain = self.find_module(&real);
-            let key = if target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path) {
+            let key = if target
+                .as_ref()
+                .zip(plain.as_ref())
+                .is_some_and(|(t, p)| t.path == p.path && t.pkg_dir == p.pkg_dir)
+            {
                 real.clone()
             } else {
-                let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+                let key = Self::pkg_dir_key(&real, dir);
                 self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
@@ -894,12 +909,14 @@ impl Driver {
             let target = self.find_in_package_dir(dir, &stem);
             let plain = self.find_module(real);
             let key = if real != &m.name
-                && target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path)
+                && target
+                    .as_ref()
+                    .zip(plain.as_ref())
+                    .is_some_and(|(t, p)| t.path == p.path && t.pkg_dir == p.pkg_dir)
             {
                 real.clone()
             } else {
-                let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+                let key = Self::pkg_dir_key(real, dir);
                 self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
@@ -920,11 +937,15 @@ impl Driver {
                 .filter(|d| Self::dir_of_package(d, &pkg) && !self.is_hidden_in_pkg(d, &imp.module))
                 .find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
             {
-                let plain = self.find_module(&imp.module).map(|f| f.path);
-                if plain.as_ref() == Some(&found.path) && imp.module != m.name {
+                let plain = self.find_module(&imp.module);
+                if plain
+                    .as_ref()
+                    .is_some_and(|p| p.path == found.path && p.pkg_dir == found.pkg_dir)
+                    && imp.module != m.name
+                {
                     continue;
                 }
-                let key = format!("{}_pkg_{}", imp.module, pkg.replace('-', "_"));
+                let key = Self::pkg_dir_key(&imp.module, &dir);
                 self.register_renamed(key.clone(), imp.module.clone(), dir);
                 if imp.alias.is_none() {
                     imp.alias = Some(imp.module.clone());
@@ -940,12 +961,14 @@ impl Driver {
             let target = self.find_in_package_dir(dir, &rstem);
             let plain = self.find_module(real);
             let key = if real != &m.name
-                && target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path)
+                && target
+                    .as_ref()
+                    .zip(plain.as_ref())
+                    .is_some_and(|(t, p)| t.path == p.path && t.pkg_dir == p.pkg_dir)
             {
                 real.clone()
             } else {
-                let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+                let key = Self::pkg_dir_key(real, dir);
                 self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
@@ -1001,7 +1024,10 @@ impl Driver {
                     None => continue,
                 },
             };
-            if found.as_ref().map(|f| &f.path) == Some(&own.path) {
+            if found
+                .as_ref()
+                .is_some_and(|f| f.path == own.path && f.pkg_dir == own.pkg_dir)
+            {
                 continue;
             }
             // A hidden module whose name is not claimed by any home module or other package
@@ -1017,8 +1043,7 @@ impl Driver {
                 self.hidden_owners.insert(imp.module.clone(), from_dir);
                 continue;
             }
-            let dtag: String = from_dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-            let key = format!("{}_pkg_{}", imp.module, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+            let key = Self::pkg_dir_key(&imp.module, &from_dir);
             self.register_renamed(key.clone(), imp.module.clone(), from_dir.clone());
             if imp.alias.is_none() {
                 imp.alias = Some(imp.module.clone());
@@ -1087,6 +1112,7 @@ impl Driver {
         check_boot_declarations(&mut parsed)
             .map_err(|(loc, msg)| crate::diagnostic::error(&path, Some(&src), loc, msg))?;
         self.apply_mixins(&mut parsed, &mut exts, &flags)?;
+        self.resolve_package_imports(&mut parsed);
         if !home {
             self.resolve_own_package_imports(&mut parsed, &path, pkg_dir.as_deref());
         }
@@ -1107,11 +1133,11 @@ impl Driver {
         }
         let dep_keys: Option<Vec<_>> = dep_names.iter().map(|name| self.dependency_key(name).map(|key| (name.clone(), key))).collect();
         let visible = self.transitive_import_closure(module, &dep_names);
-        let prev_visible = self.checker.visible_orphan_modules.replace(visible);
+        let prev_visible = self.checker.visible_modules.replace(visible);
         self.checker.boot = true;
         let result = self.compile_module(parsed, exts, &path, Some(&src), None);
         self.checker.boot = false;
-        self.checker.visible_orphan_modules = prev_visible;
+        self.checker.visible_modules = prev_visible;
         result?;
         self.module_deps.insert(format!("{{boot}}{module}"), dep_names.clone());
         let own = format!("boot\0{module}\0{}\0{}\0{src}\0{}", path.display(), flags.join("\u{1}"), self.instance_key(module));
@@ -1430,7 +1456,7 @@ impl Driver {
             .collect();
         self.check_import_safety(&parsed, &exts, &shown, Some(&src))?;
         let visible = self.transitive_import_closure(module, &direct_deps);
-        let prev_visible = self.checker.visible_orphan_modules.replace(visible);
+        let prev_visible = self.checker.visible_modules.replace(visible);
         let checked = (|| -> Result<_, String> {
         self.expand_splices(&mut parsed, &exts, &splice_path, replay)?;
         // What the module adds is saved when it can be loaded back on its own: no splices
@@ -1574,7 +1600,7 @@ impl Driver {
         }
         Ok((dep_keys, completing_boot, boot_key, snapshot, warnings, new_binds))
         })();
-        self.checker.visible_orphan_modules = prev_visible;
+        self.checker.visible_modules = prev_visible;
         let (dep_keys, completing_boot, boot_key, snapshot, warnings, new_binds) = checked?;
         if let Some(dep_keys) = dep_keys.filter(|_| !completing_boot || boot_key.is_some()) {
             self.keys.insert(module.to_string(), self.completed_key(module, &own_hash, &dep_keys, &boot_key));
@@ -3287,6 +3313,16 @@ impl Driver {
     fn compile_module_binds(
         &mut self, m: Module, exts: Extensions, path: &Path, source: Option<&str>, entry_name: Option<&str>,
     ) -> Result<(Vec<String>, Vec<TopBind>), String> {
+        let prev_all = self.checker.all_instances_visible;
+        self.checker.seal_instance_visibility(&m.name);
+        let res = self.compile_module_binds_inner(m, exts, path, source, entry_name);
+        self.checker.all_instances_visible = prev_all;
+        res
+    }
+
+    fn compile_module_binds_inner(
+        &mut self, m: Module, exts: Extensions, path: &Path, source: Option<&str>, entry_name: Option<&str>,
+    ) -> Result<(Vec<String>, Vec<TopBind>), String> {
         let name = m.name.clone();
         // HSC_PROGRESS: each module compiled, with the compiler's resident memory then.
         if std::env::var_os("HSC_PROGRESS").is_some() {
@@ -3614,14 +3650,14 @@ fn compile_sources(d: &mut Driver, main_file: &Path, flags: &[String], with_runt
     let mut parsed = parsed;
     d.check_import_safety(&parsed, &exts, main_file, Some(&src))?;
     let visible = d.transitive_import_closure(&name, &direct_deps);
-    let prev_visible = d.checker.visible_orphan_modules.replace(visible);
+    let prev_visible = d.checker.visible_modules.replace(visible);
     let checked = (|| -> Result<(), String> {
         d.expand_splices(&mut parsed, &exts, main_file, None)?;
         let entry = (name == d.entry_module).then(|| d.entry_name.clone());
         d.compile_module(parsed, exts, main_file, Some(&src), entry.as_deref())?;
         Ok(())
     })();
-    d.checker.visible_orphan_modules = prev_visible;
+    d.checker.visible_modules = prev_visible;
     checked?;
     d.module_deps.insert(name.clone(), direct_deps);
     d.sources.push((name.clone(), main_file.to_path_buf(), true));
@@ -4316,6 +4352,81 @@ mod cache_tests {
     }
 
     #[test]
+    fn package_qualified_import_shares_identity_with_own_package_import() {
+        // Reproduces tar-0.7.2.0/Codec/Archive/Tar/PackAscii.hs when both `filepath-1.4.301.0`
+        // (first in `pkg_dirs`) and `os-string-2.0.7` expose `System.OsString.Posix` and
+        // `System.OsString.Internal.Types`. `PackAscii` imports `PosixString` via
+        // `import "os-string" System.OsString.Posix` (which internally loads `os-string`'s
+        // `System.OsString.Internal.Types` via `resolve_own_package_imports`) and `getPosixString`
+        // via `import qualified "os-string" System.OsString.Internal.Types as PS` (via
+        // `resolve_package_imports`). Both routes must resolve to the same internal module key so
+        // `PosixString` has one nominal type.
+        let root = Sources::new();
+        let src = Sources::new();
+        let home = Sources::new();
+        let fp_dir = root.0.join("filepath-1.4.301.0");
+        let os_dir = root.0.join("os-string-2.0.7");
+        std::fs::create_dir_all(&fp_dir).unwrap();
+        std::fs::create_dir_all(&os_dir).unwrap();
+        let iface = |pkg_dir: &Path, module: &str, text: &str| {
+            let rel = format!("{}.hs", module.replace('.', "/"));
+            let path = src.0.join(&rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, text).unwrap();
+            let hi = pkg_dir.join(format!("{}.hi", module.replace('.', "/")));
+            if let Some(parent) = hi.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            write_interface(&hi, module, &path, &path, &["-XNoImplicitPrelude".into()]).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        };
+        iface(
+            &fp_dir,
+            "System.OsString.Internal.Types",
+            "module System.OsString.Internal.Types (PosixString(..)) where\n\
+             data Tag = FpTag\n\
+             newtype PosixString = PS { getPosixString :: Tag }\n",
+        );
+        iface(
+            &fp_dir,
+            "System.OsString.Posix",
+            "module System.OsString.Posix (PosixString) where\n\
+             import System.OsString.Internal.Types (PosixString)\n",
+        );
+        iface(
+            &os_dir,
+            "System.OsString.Internal.Types",
+            "module System.OsString.Internal.Types (PosixString(..)) where\n\
+             data Tag = OsTag\n\
+             newtype PosixString = PS { getPosixString :: Tag }\n",
+        );
+        iface(
+            &os_dir,
+            "System.OsString.Posix",
+            "module System.OsString.Posix (PosixString) where\n\
+             import System.OsString.Internal.Types (PosixString)\n",
+        );
+        home.write(
+            "PackAscii.hs",
+            "{-# LANGUAGE PackageImports #-}\n\
+             module PackAscii (unpack) where\n\
+             import \"os-string\" System.OsString.Posix (PosixString)\n\
+             import qualified \"os-string\" System.OsString.Internal.Types as PS\n\
+             unpack :: PosixString -> PS.PosixString\n\
+             unpack p = PS.PS (PS.getPosixString p)\n",
+        );
+        let mut d = Driver::new(
+            vec![home.0.clone()],
+            vec![fp_dir, os_dir],
+            Vec::new(),
+        );
+        d.load("PackAscii").unwrap();
+        assert!(!d.loaded.contains("System.OsString.Internal.Types_pkg_os_string"));
+    }
+
+    #[test]
     fn failed_dependency_clears_loading_stack() {
         let s = Sources::new();
         s.write("A.hs", "module A where\nimport Missing");
@@ -4376,6 +4487,138 @@ mod cache_tests {
 
         // Another module in the owning package P must still be able to import P.Secret.
         d.load("P.Public2").unwrap();
+    }
+
+    #[test]
+    fn fundep_non_orphan_instances_are_isolated_across_sibling_modules() {
+        // Mirrors helf-1.0.20240318: Value defines MonadEval with functional dependencies;
+        // MonoVal and ClosVal each define a local Val type and a non-orphan MonadEval instance
+        // without importing each other.
+        let s = Sources::new();
+        s.write(
+            "Value.hs",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FunctionalDependencies #-}
+module Value where
+class MonadEval head val env m | val -> head, m -> val, m -> env where
+  eval :: env -> head -> m val
+"#,
+        );
+        s.write(
+            "MonoVal.hs",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}
+module MonoVal where
+import Value
+data Val = MVal
+data Head = MHead
+data Env = MEnv Val
+class Sig v m where getSig :: m v
+instance Sig Val m => MonadEval Head Val Env m where
+  eval _ _ = getSig
+"#,
+        );
+        s.write(
+            "ClosVal.hs",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}
+module ClosVal where
+import Value
+data Val = CVal
+data Head = CHead
+data Env = CEnv Val
+class Sig v m where getSig :: m v
+instance Sig Val m => MonadEval Head Val Env m where
+  eval _ _ = getSig
+"#,
+        );
+        s.write(
+            "UseMono.hs",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances #-}
+module UseMono where
+import Value
+import MonoVal
+newtype M1 a = M1 a
+instance Sig Val M1 where getSig = M1 MVal
+runM1 :: M1 a -> a
+runM1 (M1 x) = x
+useMono :: Val
+useMono = runM1 (eval (MEnv MVal) MHead)
+"#,
+        );
+        s.write(
+            "UseClos.hs",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances #-}
+module UseClos where
+import Value
+import ClosVal
+newtype M2 a = M2 a
+instance Sig Val M2 where getSig = M2 CVal
+runM2 :: M2 a -> a
+runM2 (M2 x) = x
+useClos :: Val
+useClos = runM2 (eval (CEnv CVal) CHead)
+"#,
+        );
+        s.write(
+            "BothNoUse.hs",
+            r#"module BothNoUse where
+import UseMono (useMono)
+import UseClos (useClos)
+import qualified MonoVal
+import qualified ClosVal
+data Pair a b = Pair a b
+both :: Pair MonoVal.Val ClosVal.Val
+both = Pair useMono useClos
+"#,
+        );
+        s.write(
+            "DirectConflict.hs",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}
+module DirectConflict where
+import Value
+import MonoVal ()
+data Val = DVal
+data Head = DHead
+data Env = DEnv Val
+class Sig v m where getSig :: m v
+instance Sig Val m => MonadEval Head Val Env m where
+  eval _ _ = getSig
+"#,
+        );
+        s.write(
+            "TransitiveConflict.hs",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}
+module TransitiveConflict where
+import Value
+import UseMono ()
+data Val = TVal
+data Head = THead
+data Env = TEnv Val
+class Sig v m where getSig :: m v
+instance Sig Val m => MonadEval Head Val Env m where
+  eval _ _ = getSig
+"#,
+        );
+
+        let mut d = s.driver();
+        // Compile MonoVal + UseMono first, then ClosVal + UseClos, then BothNoUse in one session.
+        d.load("UseMono").unwrap();
+        d.load("UseClos").unwrap();
+        d.load("BothNoUse").unwrap();
+
+        // Directly or transitively importing MonoVal MUST still report a fundep conflict.
+        let direct_err = d
+            .load("DirectConflict")
+            .expect_err("direct import of MonoVal must cause fundep conflict");
+        assert!(
+            direct_err.contains("Functional dependencies conflict between instance declarations:"),
+            "unexpected error: {direct_err}"
+        );
+        let trans_err = d
+            .load("TransitiveConflict")
+            .expect_err("transitive import of MonoVal must cause fundep conflict");
+        assert!(
+            trans_err.contains("Functional dependencies conflict between instance declarations:"),
+            "unexpected error: {trans_err}"
+        );
     }
 }
 
@@ -4892,7 +5135,7 @@ fn function_valued_iter<'a>(
             return None;
         }
         match t {
-            Ty::Forall(_, _, body) | Ty::Qual(_, body) => strip(env, body, depth - 1),
+            Ty::Forall(_, _, body) | Ty::ForallVis(_, body) | Ty::Qual(_, body) => strip(env, body, depth - 1),
             _ => match expand(env, t) {
                 Some(e) => strip(env, &e, depth - 1),
                 None => Some(t.clone()),
@@ -4906,7 +5149,7 @@ fn function_valued_iter<'a>(
         match t {
             // A context inside: its dictionaries are not the specialiser's to take.
             Ty::Forall(_, ps, _) | Ty::Qual(ps, _) if !ps.is_empty() => false,
-            Ty::Forall(_, _, body) | Ty::Qual(_, body) => is_fun(env, body, depth - 1),
+            Ty::Forall(_, _, body) | Ty::ForallVis(_, body) | Ty::Qual(_, body) => is_fun(env, body, depth - 1),
             _ => {
                 if let Some(e) = expand(env, t) {
                     return is_fun(env, &e, depth - 1);

@@ -2462,7 +2462,7 @@ impl Conv<'_> {
                 if binders.is_empty() {
                     body
                 } else {
-                    Type::Forall { binders, body: Box::new(body), parenthesized: false }
+                    Type::Forall { binders, body: Box::new(body), parenthesized: false, visible: false }
                 }
             }
             "SigT" => Type::Sig(Box::new(self.ty(&a[0])?), Box::new(self.ty(&a[1])?)),
@@ -3999,6 +3999,7 @@ mod tests {
                     kinds: Vec::new(),
                     default: false,
                     var_kinds: Vec::new(),
+                    implicit_kinds: Vec::new(),
                 },
                 FamEqn {
                     nvars: 1,
@@ -4007,6 +4008,7 @@ mod tests {
                     kinds: Vec::new(),
                     default: false,
                     var_kinds: Vec::new(),
+                    implicit_kinds: Vec::new(),
                 },
             ],
             injective: Vec::new(),
@@ -4040,6 +4042,7 @@ mod tests {
                     kinds: Vec::new(),
                     default: false,
                     var_kinds: Vec::new(),
+                    implicit_kinds: Vec::new(),
                 },
                 FamEqn {
                     nvars: 1,
@@ -4048,6 +4051,7 @@ mod tests {
                     kinds: Vec::new(),
                     default: true,
                     var_kinds: Vec::new(),
+                    implicit_kinds: Vec::new(),
                 },
             ],
             injective: vec![0],

@@ -439,6 +439,9 @@ impl Checker {
         if let Some(lit) = c.strip_prefix('#') {
             return Some(if lit.starts_with('"') { "Symbol" } else if lit.starts_with('\'') { "Char" } else { "Natural" }.into());
         }
+        if let Some(tag) = promoted_builtin_kind_tag(c, args.len()) {
+            return Some(tag);
+        }
         if let Some((m, occ)) = c.rsplit_once('.') {
             if let Some(con) = occ.strip_prefix('\'') {
                 let d = self.env.datacons.get(&format!("{m}.{con}"))?;
@@ -728,6 +731,14 @@ impl Checker {
                     Rc::new(Ty::Forall(ids.clone(), ps2, b2))
                 }
             }
+            Ty::ForallVis(id, b) => {
+                let b2 = self.normalize_rc(b, depth + 1);
+                if Rc::ptr_eq(&b2, b) {
+                    t.clone()
+                } else {
+                    Rc::new(Ty::ForallVis(*id, b2))
+                }
+            }
             Ty::Qual(ps, b) => {
                 let ps2: Vec<super::types::Pred> = ps
                     .iter()
@@ -799,6 +810,7 @@ impl Checker {
             Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
                 self.has_family(b) || ps.iter().any(|p| p.args.iter().any(|a| self.has_family(a)))
             }
+            Ty::ForallVis(_, b) => self.has_family(b),
             _ => false,
         }
     }
@@ -815,6 +827,7 @@ impl Checker {
             Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
                 self.has_closed_family(b) || ps.iter().any(|p| p.args.iter().any(|a| self.has_closed_family(a)))
             }
+            Ty::ForallVis(_, b) => self.has_closed_family(b),
             _ => false,
         }
     }
@@ -1032,13 +1045,21 @@ impl Checker {
 
     /// An equation, `default` for a class's default of an associated type (see `FamEqn`).
     pub fn add_family_equation_as(&mut self, name: &str, args: &[Type], rhs: &Type, loc: Loc, default: bool) -> TR<()> {
-        self.add_family_equation_kinded(name, args, rhs, loc, default, &std::collections::HashMap::new())
+        self.add_family_equation_kinded(name, args, rhs, loc, default, &std::collections::HashMap::new(), Vec::new())
     }
 
     /// An equation whose variables have the kinds `var_kinds` gives by name (those its instance
-    /// fixes, see `FamEqn::var_kinds`).
+    /// fixes, see `FamEqn::var_kinds`) and whose family's implicit kind parameters have
+    /// `implicit_kinds` (see `FamEqn::implicit_kinds`).
     pub fn add_family_equation_kinded(
-        &mut self, name: &str, args: &[Type], rhs: &Type, loc: Loc, default: bool, var_kinds: &std::collections::HashMap<String, String>,
+        &mut self,
+        name: &str,
+        args: &[Type],
+        rhs: &Type,
+        loc: Loc,
+        default: bool,
+        var_kinds: &std::collections::HashMap<String, String>,
+        implicit_kinds: Vec<Option<String>>,
     ) -> TR<()> {
         self.loc = loc;
         let Some(family) = self.env.families.get(name) else {
@@ -1127,6 +1148,26 @@ impl Checker {
             })
             .collect();
         let var_kinds = if var_kinds.iter().any(Option::is_some) { var_kinds } else { Vec::new() };
+        let implicit_kinds: Vec<Option<String>> = implicit_kinds
+            .into_iter()
+            .map(|k| {
+                k.and_then(|s| {
+                    let s = self.sanitize_kind_tag(&s);
+                    (s != "_").then_some(s)
+                })
+            })
+            .collect();
+        let implicit_kinds = if implicit_kinds.iter().any(Option::is_some) { implicit_kinds } else { Vec::new() };
+        let implicit_kinds_compatible = |existing: &FamEqn| -> bool {
+            existing.implicit_kinds.iter().zip(&implicit_kinds).all(|(a, b)| match (a, b) {
+                (Some(ka), Some(kb)) => {
+                    let ka = self.sanitize_kind_tag(ka);
+                    let kb = self.sanitize_kind_tag(kb);
+                    same_kind(&ka, &kb)
+                }
+                _ => true,
+            })
+        };
         let pat_kinds_compatible = |existing: &FamEqn, subst: &std::collections::HashMap<u32, Ty>| -> bool {
             let mut gen_kinds: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
             let pairs = existing
@@ -1163,6 +1204,9 @@ impl Checker {
                     if new_rep.is_some() && new_rep == rhs_rep_head(&existing.rhs) {
                         continue;
                     }
+                    if !implicit_kinds_compatible(existing) {
+                        continue;
+                    }
                     if let Some(subst) = self.patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
                         if pat_kinds_compatible(existing, &subst) {
                             return self.err(format!("Conflicting family instance declarations for ‘{short_name}’"));
@@ -1172,6 +1216,9 @@ impl Checker {
             } else if !info.closed && !default {
                 for existing in &info.equations {
                     if existing.default {
+                        continue;
+                    }
+                    if !implicit_kinds_compatible(existing) {
                         continue;
                     }
                     if let Some(subst) = self.patterns_unifier(&existing.args, &existing.kinds, existing.nvars, &pats, &kinds) {
@@ -1194,6 +1241,7 @@ impl Checker {
             kinds,
             default,
             var_kinds,
+            implicit_kinds,
         };
         if let Some(info) = self.env.families.get_mut(name) {
             info.equations.push(eqn);
@@ -1253,6 +1301,7 @@ fn shift_gen(t: &Ty, shift: u32) -> Ty {
                 .collect(),
             std::rc::Rc::new(shift_gen(b, shift)),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(shift_gen(b, shift))),
         other => other.clone(),
     }
 }
@@ -1452,6 +1501,10 @@ impl Checker {
         loop {
             match cur {
                 Ty::Forall(_, _, b) | Ty::Qual(_, b) => cur = b.as_ref(),
+                Ty::ForallVis(_, b) if args.is_empty() => {
+                    return format!("->:{}", self.ty_to_kind_tag(b));
+                }
+                Ty::ForallVis(_, b) => cur = b.as_ref(),
                 _ => {
                     if let Some((inner, _)) = cur.as_kind_sig() {
                         cur = inner;
@@ -1493,6 +1546,76 @@ impl Checker {
     pub(super) fn ty_to_kind_tag(&self, t: &Ty) -> String {
         self.ty_to_kind_tag_inner(t, false)
     }
+
+    /// Converts a resolved `Kind` into a structural kind tag (`None` for polymorphic metas/vars
+    /// or non-generative heads such as type families and unexpanded synonyms).
+    pub(super) fn kind_to_tag(&self, k: &super::kinds::Kind) -> Option<String> {
+        use super::kinds::Kind;
+        match k {
+            Kind::Star => Some("Type".into()),
+            Kind::Con(c) => self.generative_kind_con(c),
+            Kind::Arr(_, b) => Some(format!("->:{}", self.kind_to_tag(b).unwrap_or_else(|| "_".into()))),
+            Kind::Forall(_, b) => self.kind_to_tag(b),
+            Kind::App(..) => {
+                if let Some(rep) = super::kinds::runtime_rep_of_kind(k) {
+                    if rep == "BoxedRep Lifted" {
+                        return Some("Type".into());
+                    }
+                }
+                let mut cur = k;
+                let mut args = Vec::new();
+                while let Kind::App(f, a) = cur {
+                    args.push(a.as_ref());
+                    cur = f.as_ref();
+                }
+                args.reverse();
+                let Kind::Con(c) = cur else { return None };
+                if (c == "GHC.Prim.TYPE" || c == "GHC.Types.TYPE")
+                    && super::kinds::runtime_rep_of_kind(k).is_none()
+                {
+                    return None;
+                }
+                let head = if is_arrow_con(c) {
+                    super::types::ARROW.to_string()
+                } else if is_fun_con(c) {
+                    super::types::FUN.to_string()
+                } else {
+                    self.generative_kind_con(c)?
+                };
+                let rendered: Vec<String> = args
+                    .into_iter()
+                    .map(|a| self.kind_to_tag(a).unwrap_or_else(|| "_".into()))
+                    .collect();
+                flatten_kind_app(head, rendered, false)
+            }
+            Kind::Meta(_) | Kind::Gen(_) | Kind::Bound(_) => None,
+        }
+    }
+}
+
+/// Structural kind tag of a built-in promoted data constructor (`'[]`, `':`, `'()`, `'(,)`, ...)
+/// applied to `nargs` type arguments.
+pub(super) fn promoted_builtin_kind_tag(c: &str, nargs: usize) -> Option<String> {
+    if c == "Builtin.'[]" {
+        return (nargs == 0).then(|| "@(Builtin.[] _)".into());
+    }
+    if c == "Builtin.':" {
+        return (nargs <= 2).then(|| format!("{}@(Builtin.[] _)", "->:".repeat(2 - nargs)));
+    }
+    if c == "Builtin.'()" {
+        return (nargs == 0).then(|| "Builtin.()".into());
+    }
+    if let Some(inner) = c.strip_prefix("Builtin.'(").and_then(|r| r.strip_suffix(')')) {
+        if !inner.is_empty() && inner.chars().all(|ch| ch == ',') {
+            let n = inner.len() + 1;
+            if nargs <= n {
+                let con = format!("Builtin.({})", ",".repeat(n - 1));
+                let wilds = vec!["_"; n].join(" ");
+                return Some(format!("{}@({con} {wilds})", "->:".repeat(n - nargs)));
+            }
+        }
+    }
+    None
 }
 
 fn is_arrow_con(name: &str) -> bool {
@@ -1578,6 +1701,7 @@ fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
                 .collect(),
             std::rc::Rc::new(apply_pat_subst(&b, subst)),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(id, std::rc::Rc::new(apply_pat_subst(&b, subst))),
         other => other,
     }
 }
@@ -1646,13 +1770,14 @@ fn split_kind_app(s: &str) -> Option<Vec<&str>> {
 }
 
 /// Whether a type mentions the quantified variable `Gen(i)`.
-fn mentions_gen(t: &Ty, i: u32) -> bool {
+pub(super) fn mentions_gen(t: &Ty, i: u32) -> bool {
     match t {
         Ty::Gen(j) => *j == i,
         Ty::App(f, a) => mentions_gen(f, i) || mentions_gen(a, i),
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
             ps.iter().any(|p| p.args.iter().any(|a| mentions_gen(a, i))) || mentions_gen(b, i)
         }
+        Ty::ForallVis(_, b) => mentions_gen(b, i),
         _ => false,
     }
 }
@@ -1809,6 +1934,7 @@ fn ty_size(t: &Ty) -> usize {
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
             1 + ty_size(b) + ps.iter().flat_map(|p| &p.args).map(ty_size).sum::<usize>()
         }
+        Ty::ForallVis(_, b) => 1 + ty_size(b),
         _ => 1,
     }
 }

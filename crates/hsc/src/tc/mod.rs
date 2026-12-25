@@ -172,6 +172,9 @@ pub struct Checker {
     pub kinds: kinds::KindEnv,
     /// Type variables in scope from enclosing signatures, declarations and patterns.
     pub scoped: Vec<(String, Ty)>,
+    /// Renamer-unique local names bound as visible type parameters (`f n = ...` for `forall n -> ...`),
+    /// mapped to their skolem types; used to resolve visible type arguments and reject term-level uses.
+    pub(super) visible_ty_binders: Vec<(String, Ty)>,
     pub(crate) scoped_type_variables: bool,
     pub(crate) named_wildcards: bool,
     pub(crate) impredicative_types: bool,
@@ -265,9 +268,14 @@ pub struct Checker {
     /// wired-in/boot-library role annotations.
     pub tycon_roles: HashMap<String, Vec<crate::syntax::ast::Role>>,
     /// Transitive import closure of the module currently being checked (including the module
-    /// itself), used to isolate orphan instances per GHC's rules. `None` means no orphan
-    /// filtering (e.g. standalone unit tests checking a single module directly).
-    pub visible_orphan_modules: Option<crate::fx::FxHashSet<String>>,
+    /// itself), used to isolate instances per GHC's module-scoped visibility rules. `None`
+    /// means no module filtering (e.g. standalone unit tests checking a single module directly).
+    pub visible_modules: Option<crate::fx::FxHashSet<String>>,
+    /// Fast-path flag set by the driver right before checking a module when every instance
+    /// already present in `self.env.instances` is visible under `visible_modules` (so any
+    /// newly added instances in the current module are also visible, making `is_instance_visible`
+    /// a single boolean check).
+    pub all_instances_visible: bool,
 }
 
 /// The module name of built-in syntax.
@@ -329,6 +337,7 @@ impl Checker {
             typeable_kind_hints: HashMap::new(),
             kinds: kinds::KindEnv::default(),
             scoped: Vec::new(),
+            visible_ty_binders: Vec::new(),
             scoped_type_variables: true,
             named_wildcards: true,
             impredicative_types: false,
@@ -372,27 +381,76 @@ impl Checker {
             in_pat_bind: true,
             lazy_pat_depth: 0,
             tycon_roles: HashMap::new(),
-            visible_orphan_modules: None,
+            visible_modules: None,
+            all_instances_visible: false,
         };
         c.install_builtins();
         c
     }
 
+    /// Whether `module` is a wired-in core GHC boot library module whose non-orphan instances
+    /// may be referenced implicitly by compiler desugaring (e.g. `fromInteger`, `fromRational`,
+    /// `deriving`) even under `NoImplicitPrelude`.
+    #[inline]
+    fn is_wired_instance_module(module: &str) -> bool {
+        if module.ends_with("_home") || module.contains("_pkg_") {
+            return false;
+        }
+        module == BUILTIN
+            || module.starts_with("GHC.Internal.")
+            || module == "GHC.Prim"
+            || module.starts_with("GHC.Prim.")
+            || module.starts_with("GHC.Num.")
+            || matches!(module, "GHC.Types" | "GHC.Classes" | "GHC.Tuple")
+    }
+
+    /// Recomputes `all_instances_visible` for checking `current_module` against the current
+    /// `visible_modules` set and loaded `env.instances`. Call right before `compile_module`
+    /// (after any TH splice loading) so `is_instance_visible` becomes a single boolean check
+    /// whenever no non-imported sibling instances are loaded.
+    pub fn seal_instance_visibility(&mut self, current_module: &str) {
+        self.all_instances_visible = match &self.visible_modules {
+            None => true,
+            Some(visible) => self.env.instances.iter().all(|inst| {
+                let Some(m) = inst.defining_module() else {
+                    return true;
+                };
+                m == current_module
+                    || visible.contains(m)
+                    || (!inst.is_orphan && Self::is_wired_instance_module(m))
+            }),
+        };
+    }
+
     /// Whether `inst` is visible while checking the current module.
-    /// Non-orphan and builtin instances are always visible; orphan instances are visible only
-    /// if defined in the current module or in its transitive import closure.
+    ///
+    /// Per GHC's module-scoped visibility rules, an instance defined in module `D` is visible
+    /// while checking module `M` iff:
+    /// - `visible_modules` is `None` (standalone single-module checks without a driver), OR
+    /// - `inst` has no defining module prefix, OR
+    /// - `D == M` or `D` is in `M`'s transitive import closure (`visible_modules`), OR
+    /// - `inst` is non-orphan and `D` is a wired-in core library module referenced implicitly
+    ///   by compiler desugaring (e.g. `fromInteger` under `NoImplicitPrelude`).
+    ///
+    /// Isolating non-orphan instances from non-imported sibling modules matches GHC's `--make`
+    /// and separate-compilation semantics: two sibling modules that each define a local data
+    /// type and a functional-dependency instance for an imported class do not conflict when
+    /// neither imports the other.
     #[inline]
     pub fn is_instance_visible(&self, inst: &env::InstInfo) -> bool {
-        if !inst.is_orphan {
+        if self.all_instances_visible {
             return true;
         }
-        let Some(visible) = &self.visible_orphan_modules else {
+        let Some(visible) = &self.visible_modules else {
             return true;
         };
-        match inst.defining_module() {
-            Some(m) => m == self.module || visible.contains(m),
-            None => true,
+        let Some(m) = inst.defining_module() else {
+            return true;
+        };
+        if m == self.module || visible.contains(m) {
+            return true;
         }
+        !inst.is_orphan && Self::is_wired_instance_module(m)
     }
 
     /// Records a typechecker error, deduplicating identical `(loc, msg)` pairs and capping
@@ -446,6 +504,7 @@ impl Checker {
         let saved_level = self.level;
         let saved_givens_len = self.givens.len();
         let saved_scoped_len = self.scoped.len();
+        let saved_vis_ty_len = self.visible_ty_binders.len();
         let saved_pat_bound_len = self.pat_bound.len();
         let saved_quote_monads_len = self.quote_monads.len();
         let saved_bound_scope_len = self.bound_scope.len();
@@ -496,6 +555,7 @@ impl Checker {
             self.level = saved_level;
             self.givens.truncate(saved_givens_len);
             self.scoped.truncate(saved_scoped_len);
+            self.visible_ty_binders.truncate(saved_vis_ty_len);
             self.pat_bound.truncate(saved_pat_bound_len);
             self.quote_monads.truncate(saved_quote_monads_len);
             self.bound_scope.truncate(saved_bound_scope_len);
@@ -836,6 +896,12 @@ impl Checker {
                 let y = types::subst_bound(&b2, &i2, &sk);
                 self.unify_fam(&x, &y)
             }
+            (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) => {
+                let sk = self.metas.skolemise_bound(&[i1]);
+                let x = types::subst_bound(&b1, &[i1], &sk);
+                let y = types::subst_bound(&b2, &[i2], &sk);
+                self.unify_fam(&x, &y)
+            }
             (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) if p1.len() == p2.len() => {
                 for (q1, q2) in p1.iter().zip(&p2) {
                     if q1.class != q2.class || q1.args.len() != q2.args.len() {
@@ -941,17 +1007,20 @@ impl Checker {
     /// A type with its data instance representations, at the top or inside, as the family
     /// applications they stand for (for matching instance heads).
     pub(super) fn family_form(&self, t: &Ty) -> Ty {
-        if let Some(f) = self.rep_as_family(t) {
-            return f;
+        let t = self.metas.zonk(t);
+        if let Some(f) = self.rep_as_family(&t) {
+            let (head, args) = f.split_apps();
+            let args: Vec<Ty> = args.into_iter().map(|a| self.family_form(a)).collect();
+            return Ty::apps(head.clone(), args);
         }
         match t {
-            Ty::App(f, a) => Ty::app(self.family_form(f), self.family_form(a)),
-            other => other.clone(),
+            Ty::App(f, a) => Ty::app(self.family_form(&f), self.family_form(&a)),
+            other => other,
         }
     }
 
-    /// A data instance's representation type applied (`R:MV8_1 s a a`) as the family application
-    /// it stands for (`MV s (a, a)`).
+    /// A data instance's representation type applied (`R:MV8_1 s a a`, or partially applied
+    /// `R:Result169_4`) as the family application it stands for (`MV s (a, a)`, or `Result Checked`).
     fn rep_as_family(&self, t: &Ty) -> Option<Ty> {
         let (head, args) = t.split_apps();
         let Ty::Con(rep) = head else { return None };
@@ -960,8 +1029,30 @@ impl Checker {
         }
         for (fam, info) in &self.env.families {
             for q in &info.equations {
-                let (rh, rargs) = q.rhs.split_apps();
-                if !matches!(rh, Ty::Con(c) if c == rep) || args.len() < rargs.len() {
+                let (rh, mut rargs) = q.rhs.split_apps();
+                if !matches!(rh, Ty::Con(c) if c == rep) {
+                    continue;
+                }
+                let mut q_args: Vec<&Ty> = q.args.iter().collect();
+                // Eta-reduce matching trailing variables when the representation is partially
+                // applied (`Result Checked a = R:Result169_4 a` -> `R:Result169_4` is `Result Checked`).
+                while args.len() < rargs.len() {
+                    let (Some(Ty::Gen(ri)), Some(Ty::Gen(qi))) = (rargs.last().copied(), q_args.last().copied()) else {
+                        break;
+                    };
+                    if ri != qi {
+                        break;
+                    }
+                    let i = *ri;
+                    if rargs[..rargs.len() - 1].iter().any(|t| families::mentions_gen(t, i))
+                        || q_args[..q_args.len() - 1].iter().any(|t| families::mentions_gen(t, i))
+                    {
+                        break;
+                    }
+                    rargs.pop();
+                    q_args.pop();
+                }
+                if args.len() < rargs.len() {
                     continue;
                 }
                 let mut sub: Vec<Ty> = (0..q.nvars).map(Ty::Gen).collect();
@@ -971,7 +1062,7 @@ impl Checker {
                         _ => return None,
                     }
                 }
-                let mut pats: Vec<Ty> = q.args.iter().map(|p| types::subst_gen(p, &sub)).collect();
+                let mut pats: Vec<Ty> = q_args.iter().map(|p| types::subst_gen(p, &sub)).collect();
                 pats.extend(args[rargs.len()..].iter().map(|a| (*a).clone()));
                 return Some(Ty::apps(Ty::Con(fam.clone()), pats));
             }
@@ -1034,7 +1125,13 @@ impl Checker {
     }
 
     fn data_family_injection(&mut self, fam: &Ty, rep: &Ty) -> Option<TR<()>> {
-        let (name, args) = self.family_app(fam)?;
+        let fam_pruned = self.metas.prune(fam);
+        let (fam_head, fam_args_ref) = fam_pruned.split_apps();
+        let Ty::Con(name) = fam_head.clone() else { return None };
+        if !self.is_data_family(&name) {
+            return None;
+        }
+        let args: Vec<Ty> = fam_args_ref.into_iter().cloned().collect();
         let rep_pruned = self.metas.prune(rep);
         let (rep_head, rep_args) = rep_pruned.split_apps();
         let Ty::Con(rep_head) = rep_head.clone() else { return None };
@@ -1043,25 +1140,44 @@ impl Checker {
         }
         let info = self.env.families.get(&name)?;
         let eqn = info.equations.iter().find(|q| matches!(q.rhs.split_apps().0, Ty::Con(c) if *c == rep_head))?.clone();
-        if args.len() < eqn.args.len() {
+        let (rh, rargs_ref) = eqn.rhs.split_apps();
+        let mut rargs: Vec<Ty> = rargs_ref.into_iter().cloned().collect();
+        let mut q_args: Vec<Ty> = eqn.args.clone();
+        while args.len() < q_args.len() && rep_args.len() < rargs.len() {
+            let (Some(Ty::Gen(ri)), Some(Ty::Gen(qi))) = (rargs.last(), q_args.last()) else {
+                break;
+            };
+            if ri != qi {
+                break;
+            }
+            let i = *ri;
+            if rargs[..rargs.len() - 1].iter().any(|t| families::mentions_gen(t, i))
+                || q_args[..q_args.len() - 1].iter().any(|t| families::mentions_gen(t, i))
+            {
+                break;
+            }
+            rargs.pop();
+            q_args.pop();
+        }
+        if args.len() < q_args.len() {
             return None;
         }
-        let extra = args.len() - eqn.args.len();
-        let rhs_arity = eqn.rhs.split_apps().1.len();
+        let extra = args.len() - q_args.len();
+        let rhs_arity = rargs.len();
         if rep_args.len() != rhs_arity + extra {
             return None;
         }
         let fresh: Vec<Ty> = (0..eqn.nvars).map(|_| self.meta()).collect();
-        let rhs = types::subst_gen(&eqn.rhs, &fresh);
-        let pats: Vec<Ty> = eqn.args.iter().map(|p| types::subst_gen(p, &fresh)).collect();
+        let rhs = types::subst_gen(&Ty::apps(rh.clone(), rargs), &fresh);
+        let pats: Vec<Ty> = q_args.iter().map(|p| types::subst_gen(p, &fresh)).collect();
         let rep_base = Ty::apps(Ty::Con(rep_head), rep_args[..rhs_arity].iter().map(|t| (*t).clone()).collect());
         let rep_extra: Vec<Ty> = rep_args[rhs_arity..].iter().map(|t| (*t).clone()).collect();
         Some((|| {
             self.unify_at_raw(&rhs, &rep_base)?;
-            for (p, a) in pats.iter().zip(&args[..eqn.args.len()]) {
+            for (p, a) in pats.iter().zip(&args[..q_args.len()]) {
                 self.unify_fam(a, p)?;
             }
-            for (r, a) in rep_extra.iter().zip(&args[eqn.args.len()..]) {
+            for (r, a) in rep_extra.iter().zip(&args[q_args.len()..]) {
                 self.unify_fam(a, r)?;
             }
             Ok(())
@@ -1491,6 +1607,7 @@ pub struct AltMark {
     skol_kind_tys: HashMap<u32, Ty>,
     outer: Vec<Wanted>,
     scoped: usize,
+    visible_ty_binders: usize,
     known_cons: usize,
     pub(super) existentials: usize,
     meta_mark: usize,
@@ -1662,6 +1779,7 @@ impl Checker {
                 }
                 self.record_skol_kind_sigs(b, recorded);
             }
+            Ty::ForallVis(_, b) => self.record_skol_kind_sigs(b, recorded),
             _ => {}
         }
     }
@@ -1688,6 +1806,7 @@ impl Checker {
             skol_kind_tys: self.skol_kind_tys.clone(),
             outer: std::mem::take(&mut self.wanted),
             scoped: self.scoped.len(),
+            visible_ty_binders: self.visible_ty_binders.len(),
             known_cons: self.known_cons.len(),
             existentials: self.existential_skols.len(),
             meta_mark: self.metas.subst.len(),
@@ -1739,6 +1858,7 @@ impl Checker {
         self.skol_kinds = mark.skol_kinds;
         self.skol_kind_tys = mark.skol_kind_tys;
         self.scoped.truncate(mark.scoped);
+        self.visible_ty_binders.truncate(mark.visible_ty_binders);
         self.known_cons.truncate(mark.known_cons);
         self.existential_skols.truncate(mark.existentials);
         self.in_pat_bind = mark.prev_in_pat_bind;
@@ -1933,6 +2053,7 @@ impl Checker {
         self.skol_kind_tys = mark.skol_kind_tys;
         // Type variables that a pattern signature bound are in scope in its alternative only.
         self.scoped.truncate(mark.scoped);
+        self.visible_ty_binders.truncate(mark.visible_ty_binders);
         self.known_cons.truncate(mark.known_cons);
         self.existential_skols.truncate(mark.existentials);
         self.in_pat_bind = mark.prev_in_pat_bind;
@@ -2780,6 +2901,140 @@ type instance G (a :: B) = C
             "expected conflicting family instance error for user-defined type Type a = B, got:\n{rendered9}"
         );
     }
+
+    #[test]
+    fn open_poly_kinded_family_instances_disjoint_by_implicit_kind() {
+        let src = r#"
+data Maybe a = Nothing | Just a
+data Ordering = LT | EQ | GT
+data Proxy (a :: k) = Proxy
+
+type family (<>) (x :: a) (y :: a) :: a
+type instance (<>) 'Nothing b = b
+type instance (<>) a 'Nothing = a
+type instance (<>) ('Just a) ('Just b) = 'Just (a <> b)
+type instance (<>) 'EQ b = b
+type instance (<>) a 'EQ = a
+type instance (<>) 'LT _ = 'LT
+type instance (<>) 'GT _ = 'GT
+type instance (<>) '[] b = b
+type instance (<>) (a ': as) bs = a ': (as <> bs)
+type instance (<>) '() '() = '()
+type instance (<>) '(a1, a2) '(b1, b2) = '(a1 <> b1, a2 <> b2)
+
+type family Mempty :: a
+type instance Mempty = 'Nothing
+type instance Mempty = 'EQ
+type instance Mempty = '[]
+type instance Mempty = '()
+
+useMaybeL :: Proxy ('Nothing <> 'Just 'EQ) -> Proxy ('Just 'EQ)
+useMaybeL p = p
+
+useMaybeR :: Proxy ('Just 'LT <> 'Nothing) -> Proxy ('Just 'LT)
+useMaybeR p = p
+
+useOrd :: Proxy ('EQ <> 'GT) -> Proxy 'GT
+useOrd p = p
+
+useList :: Proxy (('LT ': '[]) <> ('GT ': '[])) -> Proxy ('LT ': 'GT ': '[])
+useList p = p
+
+usePair :: Proxy ('( 'Nothing, 'EQ) <> '( 'Just 'LT, 'GT)) -> Proxy '( 'Just 'LT, 'GT)
+usePair p = p
+"#;
+        let res = check_source(
+            "DataKinds, KindSignatures, PolyKinds, TypeFamilies, TypeOperators, UndecidableInstances",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected kind-disjoint poly-kinded open type family instances to be accepted, got: {res:?}"
+        );
+
+        let conflict_src = r#"
+data Ordering = LT | EQ | GT
+type family (<>) (x :: a) (y :: a) :: a
+type instance (<>) 'LT b = 'LT
+type instance (<>) a 'GT = 'GT
+"#;
+        let errs = check_source(
+            "DataKinds, KindSignatures, PolyKinds, TypeFamilies, TypeOperators",
+            conflict_src,
+        )
+        .expect_err("expected genuinely conflicting same-kind equations to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for same-kind overlap, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn data_family_partial_rep_instance_after_gadt_refinement() {
+        let src = r#"
+data Unit = Unit
+data Bool = False | True
+data Either a b = Left a | Right b
+data Checked = MkChecked
+data Unchecked = MkUnchecked
+
+data Check check where
+  Unchecked :: Check Unchecked
+  Checked :: Check Checked
+
+class MyFunctor f where
+  myFmap :: (a -> b) -> f a -> f b
+
+class MyFunctor f => MyApplicative f where
+  myPure :: a -> f a
+
+class Checking check where
+  data Result check a
+  withCheck :: (Check check -> Result check a) -> Result check a
+  throwErr :: Unit -> Result check a
+
+instance Checking Checked where
+  newtype Result Checked a = CheckedResult (Either Unit a)
+  withCheck f = f Checked
+  throwErr e = CheckedResult (Left e)
+
+instance Checking Unchecked where
+  newtype Result Unchecked a = UncheckedResult a
+  withCheck f = f Unchecked
+  throwErr _ = UncheckedResult (throwUnchecked Unit)
+
+throwUnchecked :: Unit -> a
+throwUnchecked e = throwUnchecked e
+
+instance Checking check => MyFunctor (Result check) where
+  myFmap g r = withCheck (\check -> case check of
+    Unchecked -> case r of UncheckedResult a -> UncheckedResult (g a)
+    Checked -> case r of
+      CheckedResult (Left e) -> CheckedResult (Left e)
+      CheckedResult (Right a) -> CheckedResult (Right (g a)))
+
+instance Checking check => MyApplicative (Result check) where
+  myPure a = withCheck (\check -> case check of
+    Unchecked -> UncheckedResult a
+    Checked -> CheckedResult (Right a))
+
+assertCheck :: Checking check => Unit -> Bool -> Result check Unit
+assertCheck msg cond = withCheck (\check -> case check of
+  Unchecked -> UncheckedResult Unit
+  Checked -> case cond of
+    True -> myPure Unit
+    False -> throwErr msg)
+"#;
+        let res = check_source(
+            "FlexibleContexts, FlexibleInstances, GADTs, ScopedTypeVariables, TypeFamilies",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected Applicative/Functor instance on Result check to match R:Result after GADT refinement, got: {res:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3164,6 +3419,59 @@ tagmatch r = makeMatcher r (MatchFun tm)
                 .join("\n");
             panic!("expected darcs MatchFun where-binding to typecheck, got:\n{rendered}");
         }
+    }
+
+    #[test]
+    fn instance_visibility_isolates_non_imported_siblings_and_allows_wired_non_orphans() {
+        let mk_inst = |dict: &str, is_orphan: bool| env::InstInfo {
+            class: "Value.MonadEval".into(),
+            nvars: 0,
+            ctx: Vec::new(),
+            head: Vec::new(),
+            dict: dict.into(),
+            kinds: Vec::new(),
+            var_kinds: Vec::new(),
+            is_safe_compiled: false,
+            overlap: env::OverlapMode::None,
+            is_orphan,
+        };
+
+        let mut tc = Checker::new();
+        tc.module = "ClosVal".into();
+
+        // With `visible_modules = None` (standalone single-module check), everything is visible.
+        assert!(tc.is_instance_visible(&mk_inst("MonoVal.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("OrphanSib.$f1", true)));
+
+        let mut visible = crate::fx::FxHashSet::default();
+        visible.insert("ClosVal".to_string());
+        visible.insert("Value".to_string());
+        tc.visible_modules = Some(visible);
+
+        // Own module and transitive imports are visible (both non-orphan and orphan).
+        assert!(tc.is_instance_visible(&mk_inst("ClosVal.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("ClosVal.$f2", true)));
+        assert!(tc.is_instance_visible(&mk_inst("Value.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("Value.$f2", true)));
+
+        // Non-imported sibling modules are NOT visible, even when non-orphan.
+        assert!(!tc.is_instance_visible(&mk_inst("MonoVal.$f1", false)));
+        assert!(!tc.is_instance_visible(&mk_inst("MonoVal.$f2", true)));
+        // User module named `Base` is NOT treated as wired-in.
+        assert!(!tc.is_instance_visible(&mk_inst("Base.$f1", false)));
+        // Home/package-renamed modules shadowing GHC.Internal.* are NOT treated as wired-in.
+        assert!(!tc.is_instance_visible(&mk_inst("GHC.Internal.TH.Syntax_home.$f1", false)));
+        assert!(!tc.is_instance_visible(&mk_inst("GHC.Internal.Foo_pkg_bar.$f1", false)));
+
+        // Wired-in core library non-orphan instances remain visible (e.g. NoImplicitPrelude literals),
+        // while orphan instances in wired-in modules still require transitive import.
+        assert!(tc.is_instance_visible(&mk_inst("Builtin.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("GHC.Internal.Num.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("GHC.Num.Integer.$f1", false)));
+        assert!(tc.is_instance_visible(&mk_inst("GHC.Classes.$f1", false)));
+        assert!(!tc.is_instance_visible(&mk_inst("GHC.Internal.Num.$f2", true)));
+        // Synthetic unqualified dicts remain visible.
+        assert!(tc.is_instance_visible(&mk_inst("dict0", false)));
     }
 }
 

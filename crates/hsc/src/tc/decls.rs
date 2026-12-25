@@ -662,6 +662,7 @@ impl Checker {
                 _ => {}
             }
         }
+        let local_cons = self.build_local_cons(decls);
         for (d, default, inst) in instance_eqs {
             if let Decl::TypeInstance { name, equation, .. } = d {
                 let key = global_tycon_name(name);
@@ -681,11 +682,22 @@ impl Checker {
                     self.record_error(e);
                     continue;
                 }
-                let var_kinds = match inst {
-                    Some(id) => self.assoc_var_kinds(id),
-                    None => HashMap::new(),
-                };
-                if let Err(e) = self.add_family_equation_kinded(&key, &equation.args, &equation.rhs, equation.loc, default, &var_kinds) {
+                let (mut var_kinds, implicit_kinds) =
+                    self.infer_family_equation_kinds(&key, &equation.args, &equation.rhs, equation.loc, &local_cons);
+                if let Some(id) = inst {
+                    for (v, k) in self.assoc_var_kinds(id) {
+                        var_kinds.entry(v).or_insert(k);
+                    }
+                }
+                if let Err(e) = self.add_family_equation_kinded(
+                    &key,
+                    &equation.args,
+                    &equation.rhs,
+                    equation.loc,
+                    default,
+                    &var_kinds,
+                    implicit_kinds,
+                ) {
                     self.record_error(e);
                 }
             }
@@ -2290,7 +2302,7 @@ impl Checker {
             match t {
                 Ty::Gen(i) => (*i as usize) < n,
                 Ty::App(f, a) => gens_below(f, n) && gens_below(a, n),
-                Ty::Qual(..) | Ty::Forall(..) => false,
+                Ty::Qual(..) | Ty::Forall(..) | Ty::ForallVis(..) => false,
                 _ => true,
             }
         }
@@ -2358,6 +2370,7 @@ impl Checker {
                 Self::ty_mentions_gen(b, target)
                     || ps.iter().any(|p| p.args.iter().any(|a| Self::ty_mentions_gen(a, target)))
             }
+            Ty::ForallVis(_, b) => Self::ty_mentions_gen(b, target),
             _ => false,
         }
     }
@@ -2366,7 +2379,7 @@ impl Checker {
         match ty.strip_kind_sig() {
             Ty::Gen(i) => *i < n,
             Ty::App(f, a) => Self::ty_gens_below(f, n) && Self::ty_gens_below(a, n),
-            Ty::Bound(_) | Ty::Meta(_) | Ty::Qual(..) | Ty::Forall(..) => false,
+            Ty::Bound(_) | Ty::Meta(_) | Ty::Qual(..) | Ty::Forall(..) | Ty::ForallVis(..) => false,
             _ => true,
         }
     }
@@ -2565,7 +2578,7 @@ impl Checker {
         }
         match ty {
             Ty::Gen(i) if *i == last_gen => return,
-            Ty::Qual(_, body) | Ty::Forall(_, _, body) => {
+            Ty::Qual(_, body) | Ty::Forall(_, _, body) | Ty::ForallVis(_, body) => {
                 Self::collect_ctor_wanted(body, last_gen, class, out);
                 return;
             }
@@ -3313,6 +3326,7 @@ impl Checker {
                 Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                     ty_has_gen(b) || ps.iter().any(|p| p.args.iter().any(ty_has_gen))
                 }
+                Ty::ForallVis(_, b) => ty_has_gen(b),
                 _ => false,
             }
         }
@@ -3680,6 +3694,7 @@ impl Checker {
                 rhs: Ty::apps(Ty::Con(name.clone()), rhs),
                 default: false,
                 var_kinds: Vec::new(),
+                implicit_kinds: Vec::new(),
             };
             if let Some(info) = self.env.families.get_mut(&name) {
                 if !info.equations.iter().any(|q| q.args == eqn.args && q.rhs == eqn.rhs) {
@@ -3956,7 +3971,7 @@ impl Checker {
                 skol_kinds.insert(*id, k.clone());
                 Ok(k)
             }
-            Ty::Qual(_, _) | Ty::Forall(_, _, _) => Ok(Kind::Star),
+            Ty::Qual(_, _) | Ty::Forall(_, _, _) | Ty::ForallVis(_, _) => Ok(Kind::Star),
             Ty::Meta(_) | Ty::Gen(_) | Ty::Bound(_) => Ok(self.kinds.fresh()),
         }
     }
@@ -4236,7 +4251,7 @@ fn standard_instance_argument(ty: &Ty) -> bool {
 
 fn contains_polytype(ty: &Ty) -> bool {
     match ty {
-        Ty::Qual(..) | Ty::Forall(..) => true,
+        Ty::Qual(..) | Ty::Forall(..) | Ty::ForallVis(..) => true,
         Ty::App(f, a) => contains_polytype(f) || contains_polytype(a),
         _ => false,
     }
@@ -4267,6 +4282,7 @@ impl Checker {
                 Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                     ps.iter().flat_map(|q| q.args.iter()).map(|x| applied(x, p)).max().unwrap_or(0).max(applied(b, p))
                 }
+                Ty::ForallVis(_, b) => applied(b, p),
                 _ => 0,
             }
         }

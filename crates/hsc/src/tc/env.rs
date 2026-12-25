@@ -212,6 +212,7 @@ fn ty_mentions_non_tf_module(ty: &Ty, module: &str, families: Option<&EnvMap<Fam
                         || p.args.iter().any(|a| ty_mentions_non_tf_module(a, module, families))
                 })
         }
+        Ty::ForallVis(_, b) => ty_mentions_non_tf_module(b, module, families),
         _ => false,
     }
 }
@@ -647,6 +648,12 @@ pub struct FamEqn {
     /// (`instance KnownSymbol sym => HasLink (sym :> sub)`: `sym :: Symbol`), in the notation
     /// of `InstInfo::var_kinds`. Empty when nothing is known.
     pub var_kinds: Vec<Option<String>>,
+    /// The inferred kind of each implicit kind parameter of the family (`Kind::Gen(0..)`), in
+    /// structural kind-tag notation (`None` when polymorphic or non-generative). Used to tell
+    /// apart kind-disjoint equations of poly-kinded open families (such as `(<>)` in
+    /// `first-class-families`: `(<>) a 'Nothing = a` vs `(<>) 'EQ b = b`). Empty when nothing
+    /// is fixed.
+    pub implicit_kinds: Vec<Option<String>>,
 }
 
 #[derive(Clone, Debug)]

@@ -354,7 +354,7 @@ bin_enum!(Lit { 0 => Prim(a), 1 => Int(a), 2 => Frac(a), 3 => Char(a), 4 => Str(
 bin_struct!(TyVarBind { name, kind, inferred });
 bin_enum!(Type {
     0 => Var(a, b), 1 => Con(a, b), 2 => App(a, b), 3 => Fun(a, b), 4 => List(a, b), 5 => Tuple(a, b),
-    6 => Forall { binders, body, parenthesized }, 7 => Qual(a, b), 8 => Sig(a, b), 9 => OpChain(a, b), 10 => Lit(a, b), 11 => Wild(a),
+    6 => Forall { binders, body, parenthesized, visible }, 7 => Qual(a, b), 8 => Sig(a, b), 9 => OpChain(a, b), 10 => Lit(a, b), 11 => Wild(a),
     12 => Splice(a, b), 13 => MultFun(a, b, c),
 });
 bin_enum!(TypeOpItem { 0 => Operand(a), 1 => Op(a, b) });
@@ -458,6 +458,7 @@ bin_struct!(Iface { module, exports, fixities, patsyns, no_selectors, trust });
 bin_struct!(Pred { class, args });
 bin_enum!(Ty {
     0 => Con(a), 1 => App(a, b), 2 => Meta(a), 3 => Skol(a, b), 4 => Gen(a), 5 => Qual(a, b), 6 => Bound(a), 7 => Forall(a, b, c),
+    8 => ForallVis(a, b),
 });
 bin_struct!(Scheme { nvars, names, visible, preds, ty });
 bin_enum!(Kind { 0 => Star, 1 => Arr(a, b), 2 => Meta(a), 3 => Gen(a), 4 => Con(a), 5 => App(a, b), 6 => Forall(a, b), 7 => Bound(a) });
@@ -468,7 +469,7 @@ bin_enum!(Minimal { 0 => Method(a, b), 1 => All(a), 2 => Any(a) });
 bin_struct!(ClassInfo { name, nparams, supers, methods, defaults, default_schemes, dict_con, fundeps, minimal });
 bin_enum!(OverlapMode { 0 => None, 1 => Overlappable, 2 => Overlapping, 3 => Overlaps, 4 => Incoherent });
 bin_struct!(InstInfo { class, nvars, ctx, head, dict, kinds, var_kinds, is_safe_compiled, overlap, is_orphan });
-bin_struct!(FamEqn { nvars, args, rhs, kinds, default, var_kinds });
+bin_struct!(FamEqn { nvars, args, rhs, kinds, default, var_kinds, implicit_kinds });
 bin_struct!(FamilyInfo { arity, data, closed, equations, injective, assoc_params, assoc_class });
 
 bin_enum!(CLit { 0 => Integer(a), 1 => Int(a), 2 => Double(a), 3 => Frac(a), 4 => Char(a), 5 => Str(a), 6 => Addr(a) });
@@ -612,7 +613,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 25";
+const MAGIC: &str = "hsc-module-cache 26";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1057,6 +1058,7 @@ fn has_meta(t: &Ty) -> bool {
         Ty::Meta(_) => true,
         Ty::App(f, a) => has_meta(f) || has_meta(a),
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => ps.iter().any(|p| p.args.iter().any(has_meta)) || has_meta(b),
+        Ty::ForallVis(_, b) => has_meta(b),
         _ => false,
     }
 }
@@ -1066,7 +1068,7 @@ mod tests {
     use super::*;
 
     fn equation(name: &str) -> FamEqn {
-        FamEqn { nvars: 0, args: vec![Ty::con(name)], rhs: Ty::con(name), kinds: Vec::new(), default: false, var_kinds: Vec::new() }
+        FamEqn { nvars: 0, args: vec![Ty::con(name)], rhs: Ty::con(name), kinds: Vec::new(), default: false, var_kinds: Vec::new(), implicit_kinds: Vec::new() }
     }
 
     fn base_env() -> (Env, EnvMap<Kind>) {

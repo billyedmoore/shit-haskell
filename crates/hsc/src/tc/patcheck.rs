@@ -48,6 +48,7 @@ pub(crate) fn touches_poisoned_meta(metas: &Metas, t: &Ty) -> bool {
                     .iter()
                     .any(|p| p.args.iter().any(|a| touches_poisoned_meta(metas, a)))
         }
+        Ty::ForallVis(_, b) => touches_poisoned_meta(metas, b),
         _ => false,
     }
 }
@@ -195,6 +196,7 @@ impl<'a> PatUnifier<'a> {
                     .collect(),
                 std::rc::Rc::new(self.resolve_deep(&b, depth + 1)),
             ),
+            Ty::ForallVis(id, b) => Ty::ForallVis(id, std::rc::Rc::new(self.resolve_deep(&b, depth + 1))),
             other => other,
         };
         if args.is_empty() {
@@ -292,6 +294,8 @@ impl<'a> PatUnifier<'a> {
             (&ha, &hb),
             (Ty::Forall(..), _)
                 | (_, Ty::Forall(..))
+                | (Ty::ForallVis(..), _)
+                | (_, Ty::ForallVis(..))
                 | (Ty::Qual(..), _)
                 | (_, Ty::Qual(..))
                 | (Ty::Bound(_), _)
@@ -496,6 +500,7 @@ fn apply_skol_refs(checker: &Checker, ty: &Ty, refs: &HashMap<u32, Ty>, depth: u
                 .collect(),
             std::rc::Rc::new(apply_skol_refs(checker, &b, refs, depth + 1)),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(id, std::rc::Rc::new(apply_skol_refs(checker, &b, refs, depth + 1))),
         other => other,
     };
     if args.is_empty() {
@@ -510,7 +515,7 @@ fn strip_poly_wrappers(ty: &Ty) -> &Ty {
     let mut cur = ty;
     loop {
         match cur {
-            Ty::Forall(_, _, body) | Ty::Qual(_, body) => cur = body,
+            Ty::Forall(_, _, body) | Ty::ForallVis(_, body) | Ty::Qual(_, body) => cur = body,
             _ => return cur,
         }
     }
@@ -550,6 +555,7 @@ fn skolemize_remaining_gens(ty: &Ty, base_id: &mut u32, map: &mut HashMap<u32, T
                 .collect(),
             std::rc::Rc::new(skolemize_remaining_gens(b, base_id, map)),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(*id, std::rc::Rc::new(skolemize_remaining_gens(b, base_id, map))),
         other => other.clone(),
     }
 }

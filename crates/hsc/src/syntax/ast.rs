@@ -563,6 +563,8 @@ pub enum Type {
         body: Box<Type>,
         /// Parentheses separate this quantifier from the enclosing signature's binders.
         parenthesized: bool,
+        /// Visible dependent quantification (`forall a -> body`, RequiredTypeArguments).
+        visible: bool,
     },
     /// `context => body`.
     Qual(Vec<Type>, Box<Type>),
@@ -616,7 +618,7 @@ impl Type {
 
     fn find_signature_unbound<'a, T>(&'a self, mut inspect: impl FnMut(&'a Type, bool) -> Option<T>) -> Option<T> {
         let mut bound = Vec::new();
-        let body = if let Type::Forall { binders, body, parenthesized: false } = self {
+        let body = if let Type::Forall { binders, body, parenthesized: false, .. } = self {
             // The outer binder kinds are resolved before the signature's named wildcards.
             for binder in binders {
                 if let Some(kind) = &binder.kind {

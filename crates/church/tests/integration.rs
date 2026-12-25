@@ -790,3 +790,114 @@ fn solver_flips_automatic_flag_away_from_ghc_api() {
     assert!(plan.units.values().all(|u| u.pkg_name != "ghc"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn solver_prefers_installed_boot_packages_over_automatic_flag_default() {
+    // Reproduces mega-sdist: `path-0.10.0` defaults `flag os-string` to False (`filepath < 1.5`),
+    // while `tar-0.7.2.0` depends on `filepath >= 1.4.100 && < 1.6`, `directory`, and `os-string`.
+    // The solver must choose the installed boot `filepath-1.5.4.0`, `directory-1.3.9.0`, and
+    // `os-string-2.0.7` (flipping `path`'s automatic `os-string` flag to True) instead of
+    // deciding the flag default first and reinstalling `filepath-1.4.301.0` + `directory` from
+    // Hackage. An explicit `filepath < 1.5` consumer must still backtrack and reinstall cleanly.
+    let tmp = std::env::temp_dir().join(format!("church-test-boot-flag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let lib = |name: &str, ver: &str, deps: &str| {
+        format!("cabal-version: 2.4\nname: {name}\nversion: {ver}\nlibrary\n  build-depends: {deps}\n")
+    };
+    let os206 = lib("os-string", "2.0.6", "base");
+    let os207 = lib("os-string", "2.0.7", "base");
+    let fp14 = lib("filepath", "1.4.301.0", "base");
+    let fp15 = lib("filepath", "1.5.4.0", "base, os-string >= 2.0 && < 2.1");
+    let dir138 = lib("directory", "1.3.8.5", "base, filepath >= 1.4 && < 1.5");
+    let dir139 = lib("directory", "1.3.9.0", "base, filepath >= 1.5 && < 1.6, os-string >= 2.0");
+    let path_cabal = "\
+cabal-version: 2.4
+name: path
+version: 0.10.0
+flag os-string
+  default: False
+  manual: False
+library
+  build-depends: base >= 4.18
+  if flag(os-string)
+    build-depends: filepath >= 1.5 && < 1.6
+  else
+    build-depends: filepath >= 1.4.100 && < 1.5
+";
+    let tar_cabal = lib(
+        "tar",
+        "0.7.2.0",
+        "base, filepath >= 1.4.100 && < 1.6, directory >= 1.3, os-string >= 2.0 && < 2.1",
+    );
+    let app_cabal = lib("mega", "1.0.0", "base, path >= 0.10, tar >= 0.7");
+    let legacy_cabal = lib("legacy", "1.0.0", "base, path >= 0.10, tar >= 0.7, filepath < 1.5");
+    let idx = open_synthetic_index(
+        &tmp,
+        &[
+            ("os-string/2.0.6/os-string.cabal", 1000, os206.as_bytes()),
+            ("os-string/2.0.7/os-string.cabal", 1000, os207.as_bytes()),
+            ("filepath/1.4.301.0/filepath.cabal", 1000, fp14.as_bytes()),
+            ("filepath/1.5.4.0/filepath.cabal", 1000, fp15.as_bytes()),
+            ("directory/1.3.8.5/directory.cabal", 1000, dir138.as_bytes()),
+            ("directory/1.3.9.0/directory.cabal", 1000, dir139.as_bytes()),
+            ("path/0.10.0/path.cabal", 1000, path_cabal.as_bytes()),
+            ("tar/0.7.2.0/tar.cabal", 1000, tar_cabal.as_bytes()),
+            ("mega/1.0.0/mega.cabal", 1000, app_cabal.as_bytes()),
+            ("legacy/1.0.0/legacy.cabal", 1000, legacy_cabal.as_bytes()),
+        ],
+        None,
+    );
+    let mut boot = boot_stack_with_base();
+    for (name, ver, deps) in [
+        ("os-string", "2.0.7", "base-4.21.0.0"),
+        ("filepath", "1.5.4.0", "base-4.21.0.0 os-string-2.0.7"),
+        ("directory", "1.3.9.0", "base-4.21.0.0 filepath-1.5.4.0 os-string-2.0.7"),
+    ] {
+        let mut p = InstalledPackage::default();
+        p.set("name", name);
+        p.set("version", ver);
+        p.set("id", format!("{name}-{ver}"));
+        p.set("key", format!("{name}-{ver}"));
+        p.set("exposed", "True");
+        p.set("depends", deps);
+        boot.dbs[0].packages.push(p);
+    }
+    let compiler = fake_compiler(false);
+    let project = ProjectConfig::default();
+    let solve = |root: &str| {
+        solve_install_plan(&SolveRequest {
+            local_packages: &[],
+            root_targets: vec![(root.into(), CompKey::Lib(None), VersionRange::Any)],
+            project: &project,
+            compiler: &compiler,
+            boot_db: &boot,
+            index: Some(&idx),
+            dist_dir: &tmp.join("dist"),
+            backend: "native",
+            opt_level: 1,
+            extra_ghc_opts: &[],
+            scope: SolveScope::Main,
+        })
+        .unwrap()
+    };
+
+    // With no conflicting bound, all three boot packages remain PreExisting and `os-string` flips True.
+    let plan = solve("mega");
+    let unit = |p: &str| plan.units.values().find(|u| u.pkg_name == p).unwrap();
+    assert_eq!(unit("filepath").version, Version::new(vec![1, 5, 4, 0]));
+    assert_eq!(unit("filepath").style, church::solver::plan::UnitStyle::PreExisting);
+    assert_eq!(unit("directory").version, Version::new(vec![1, 3, 9, 0]));
+    assert_eq!(unit("directory").style, church::solver::plan::UnitStyle::PreExisting);
+    assert_eq!(unit("os-string").version, Version::new(vec![2, 0, 7]));
+    assert_eq!(unit("os-string").style, church::solver::plan::UnitStyle::PreExisting);
+    assert_eq!(unit("path").flags.get("os-string"), Some(&true));
+
+    // When a package genuinely requires `filepath < 1.5`, backtracking still reinstalls cleanly.
+    let plan = solve("legacy");
+    let unit = |p: &str| plan.units.values().find(|u| u.pkg_name == p).unwrap();
+    assert_eq!(unit("filepath").version, Version::new(vec![1, 4, 301, 0]));
+    assert_ne!(unit("filepath").style, church::solver::plan::UnitStyle::PreExisting);
+    assert_eq!(unit("path").flags.get("os-string"), Some(&false));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -863,6 +863,7 @@ impl Checker {
                 Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                     ps.iter().any(|p| p.args.iter().any(|a| mentions_gen_from(a, min))) || mentions_gen_from(b, min)
                 }
+                Ty::ForallVis(_, b) => mentions_gen_from(b, min),
                 _ => false,
             }
         }
@@ -1912,24 +1913,33 @@ impl Checker {
             if covered_by_given {
                 continue;
             }
-            let head0 = from.contains(&0).then(|| zonked.first()).flatten();
+            let collect_matches = |target_args: &[Ty], out: &mut Vec<(usize, Vec<Option<Ty>>)>| {
+                let head0 = from.contains(&0).then(|| target_args.first()).flatten();
+                for idx in self.env.instances.for_class_head_indices(&p.class, head0) {
+                    let inst = &self.env.instances[idx];
+                    if !self.is_instance_visible(inst) || inst.head.len() != p.args.len() {
+                        continue;
+                    }
+                    let kind_ok = inst.kinds.iter().zip(target_args).all(|(k, t)| match k {
+                        Some(want_k) => self.inst_kind_ok(want_k, t),
+                        None => true,
+                    });
+                    if !kind_ok {
+                        continue;
+                    }
+                    let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
+                    let ok = from.iter().all(|&i| self.match_ty(&inst.head[i], &target_args[i], &mut sub));
+                    if ok && self.inst_ctx_kind_ok(inst, &sub) && self.inst_var_kinds_ok(inst, &sub) {
+                        out.push((idx, sub));
+                    }
+                }
+            };
             let mut matches: Vec<(usize, Vec<Option<Ty>>)> = Vec::new();
-            for idx in self.env.instances.for_class_head_indices(&p.class, head0) {
-                let inst = &self.env.instances[idx];
-                if !self.is_instance_visible(inst) || inst.head.len() != p.args.len() {
-                    continue;
-                }
-                let kind_ok = inst.kinds.iter().zip(&zonked).all(|(k, t)| match k {
-                    Some(want_k) => self.inst_kind_ok(want_k, t),
-                    None => true,
-                });
-                if !kind_ok {
-                    continue;
-                }
-                let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
-                let ok = from.iter().all(|&i| self.match_ty(&inst.head[i], &zonked[i], &mut sub));
-                if ok && self.inst_ctx_kind_ok(inst, &sub) && self.inst_var_kinds_ok(inst, &sub) {
-                    matches.push((idx, sub));
+            collect_matches(&zonked, &mut matches);
+            if matches.is_empty() {
+                let fam_zonked: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
+                if fam_zonked != zonked {
+                    collect_matches(&fam_zonked, &mut matches);
                 }
             }
             let rigid_vars: std::cell::OnceCell<Vec<Ty>> = std::cell::OnceCell::new();
@@ -2575,6 +2585,7 @@ impl Checker {
     }
 
     fn find_quantified_given(&self, want: &Pred) -> Option<(Core, Vec<Pred>)> {
+        let fam_want: std::cell::OnceCell<Option<Pred>> = std::cell::OnceCell::new();
         for (gpred, gev) in self.quantified_givens() {
             let Ty::Forall(ids, ctx, head) = self.metas.zonk(&gpred.args[0]) else { continue };
             let gens: Vec<Ty> = (0..ids.len()).map(|k| Ty::Gen(k as u32)).collect();
@@ -2586,7 +2597,16 @@ impl Checker {
                 _ => Pred { class: super::convert::CONSTRAINT_VAR.into(), args: vec![head.clone()] },
             };
             let mut path: Vec<(String, usize, usize)> = Vec::new();
-            if let Some(sub) = self.quantified_match(&have, want, ids.len(), &mut path, 0) {
+            let matched = self.quantified_match(&have, want, ids.len(), &mut path, 0).or_else(|| {
+                path.clear();
+                let fw = fam_want.get_or_init(|| {
+                    let zonked: Vec<Ty> = want.args.iter().map(|t| self.metas.zonk(t)).collect();
+                    let fam_args: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
+                    (fam_args != zonked).then(|| Pred { class: want.class.clone(), args: fam_args })
+                });
+                fw.as_ref().and_then(|fw| self.quantified_match(&have, fw, ids.len(), &mut path, 0))
+            });
+            if let Some(sub) = matched {
                 let inst: Vec<Ty> = sub.into_iter().map(|s| s.unwrap_or(Ty::con("Builtin.()"))).collect();
                 let ctx: Vec<Pred> = ctx
                     .iter()
@@ -2830,14 +2850,35 @@ impl Checker {
             Ty::Con(c) if c.starts_with('#') => self.kind_name_of(&t),
             Ty::Con(c) if c == super::types::ARROW => (args.len() == 2).then(|| "Type".into()),
             Ty::Con(c) if c == super::types::FUN => (args.len() == 3).then(|| "Type".into()),
-            // A promoted constructor of a type without parameters (`'True :: Bool`).
+            // Built-in promoted constructors (`'[]`, `':`, `'()`, `'(,)`, ...).
+            Ty::Con(c) if super::families::promoted_builtin_kind_tag(c, args.len()).is_some() => {
+                super::families::promoted_builtin_kind_tag(c, args.len())
+            }
+            // A promoted constructor (`'True :: Bool`, `'Nothing :: Maybe _`, `'Just x :: Maybe _`).
             Ty::Con(c) if c.rsplit_once('.').is_some_and(|(_, occ)| occ.starts_with('\'')) => {
                 let (m, occ) = c.rsplit_once('.')?;
                 let dc = self.env.datacons.get(&format!("{m}.{}", &occ[1..]))?;
-                if self.env.tycons.get(&dc.tycon)?.arity != 0 || args.len() > dc.arity {
+                if args.len() > dc.arity {
                     return None;
                 }
-                Some(format!("{}{}", "->:".repeat(dc.arity - args.len()), dc.tycon))
+                let mut ty = &dc.scheme.ty;
+                while let Ty::Forall(_, _, b) | Ty::Qual(_, b) = ty {
+                    ty = b;
+                }
+                let mut consumed = 0usize;
+                while consumed < dc.arity {
+                    if let Some((_, res)) = ty.as_fun() {
+                        ty = res;
+                        consumed += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let k = self.ty_to_kind_tag(ty);
+                if k == "_" {
+                    return None;
+                }
+                Some(format!("{}{k}", "->:".repeat(consumed.saturating_sub(args.len()))))
             }
             Ty::Con(c) if c == super::types::LIST => match args.len() {
                 0 => Some("->:Type".into()),
@@ -2854,21 +2895,7 @@ impl Checker {
                         _ => return None,
                     };
                 }
-                fn name(tc: &Checker, k: &Kind) -> Option<String> {
-                    match k {
-                        Kind::Star => Some("Type".into()),
-                        Kind::Con(c) => tc.generative_kind_con(c),
-                        Kind::Arr(_, b) => Some(format!("->:{}", name(tc, b).unwrap_or_else(|| "_".into()))),
-                        other => super::kinds::runtime_rep_of_kind(other).map(|rep| {
-                            if rep == "BoxedRep Lifted" {
-                                "Type".into()
-                            } else {
-                                format!("@(GHC.Prim.TYPE {rep})")
-                            }
-                        }),
-                    }
-                }
-                name(self, &k)
+                self.kind_to_tag(&k)
             }
             _ => None,
         }
@@ -3025,7 +3052,7 @@ impl Checker {
                 None => TypeRep::Incompatible,
             };
         }
-        if matches!(t, Ty::Qual(..) | Ty::Forall(..)) {
+        if matches!(t, Ty::Qual(..) | Ty::Forall(..) | Ty::ForallVis(..)) {
             return TypeRep::Concrete("BoxedRep Lifted".into());
         }
         let (head, args) = t.split_apps();
@@ -3207,7 +3234,7 @@ impl Checker {
         // has the instances of its family application (`instance Eq (Vector a)`).
         if matches.is_empty() {
             let args: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
-            if args != want.args {
+            if args != zonked {
                 return self.find_instance_checked(&Pred { class: want.class.clone(), args });
             }
             return InstLookup::NotFound;
@@ -3409,7 +3436,7 @@ impl Checker {
         }
         match t {
             Ty::App(f, a) => self.contains_family(f) || self.contains_family(a),
-            Ty::Forall(_, _, body) => self.contains_family(body),
+            Ty::Forall(_, _, body) | Ty::ForallVis(_, body) => self.contains_family(body),
             _ => false,
         }
     }
@@ -3661,6 +3688,7 @@ impl Checker {
                 Ty::Forall(_, ps, b) | Ty::Qual(ps, b) => {
                     has_bound(b) || ps.iter().any(|p| p.args.iter().any(has_bound))
                 }
+                Ty::ForallVis(_, b) => has_bound(b),
                 _ => false,
             }
         }
@@ -3734,6 +3762,14 @@ impl Checker {
                     if let Some(r) = sub_best.filter(|r| !has_bound(r)) {
                         return pick_partner(best, r);
                     }
+                }
+                return false;
+            }
+            if let (Ty::ForallVis(_, b1), Ty::ForallVis(_, b2)) = (&a, &b) {
+                let mut sub_best = None;
+                walk(c, b1, b2, m, ctx_role, nominal_only, depth, given_pairs, &mut sub_best);
+                if let Some(r) = sub_best.filter(|r| !has_bound(r)) {
+                    return pick_partner(best, r);
                 }
                 return false;
             }
@@ -4025,6 +4061,7 @@ impl Checker {
                 }
                 r
             }
+            Ty::ForallVis(_, body) => self.infer_role_in_ty(body, target, ctx_role, visiting),
             Ty::App(..) => {
                 let (head, args) = t.split_apps();
                 let head = head.strip_kind_sig();
@@ -4244,6 +4281,15 @@ impl Checker {
                             CoerceResult::Fail(_) => {}
                         }
                     }
+                }
+            } else if let (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) = (a, b) {
+                let canon = [Ty::Bound(2_000_000 + (depth as u32) * 64)];
+                let nb1 = subst_bound(b1, &[*i1], &canon);
+                let nb2 = subst_bound(b2, &[*i2], &canon);
+                match self.check_nominal_eq_rec(&nb1, &nb2, depth + 1, visited, given_pairs, quant_rules) {
+                    CoerceResult::Solved => return CoerceResult::Solved,
+                    CoerceResult::Defer => return CoerceResult::Defer,
+                    CoerceResult::Fail(_) => {}
                 }
             } else if let (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) = (a, b) {
                 if p1.len() == p2.len() {
@@ -4777,6 +4823,15 @@ impl Checker {
                         }
                     }
                 }
+            } else if let (Ty::ForallVis(i1, b1), Ty::ForallVis(i2, b2)) = (a, b) {
+                let canon = [Ty::Bound(1_000_000 + (depth as u32) * 64)];
+                let nb1 = subst_bound(b1, &[*i1], &canon);
+                let nb2 = subst_bound(b2, &[*i2], &canon);
+                match self.check_coercible_rec(&nb1, &nb2, depth + 1, tycon_depth + 1, visited, given_pairs, quant_rules, has_open_given) {
+                    CoerceResult::Solved => return CoerceResult::Solved,
+                    CoerceResult::Defer => return CoerceResult::Defer,
+                    CoerceResult::Fail(_) => {}
+                }
             } else if let (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) = (a, b) {
                 if p1.len() == p2.len() {
                     let mut deferred = false;
@@ -5001,6 +5056,7 @@ impl Checker {
             Ty::App(f, x) => self.occurs_meta(m, &f) || self.occurs_meta(m, &x),
             Ty::Qual(preds, body) | Ty::Forall(_, preds, body) =>
                 self.occurs_meta(m, &body) || preds.iter().flat_map(|p| &p.args).any(|arg| self.occurs_meta(m, arg)),
+            Ty::ForallVis(_, body) => self.occurs_meta(m, &body),
             _ => false,
         }
     }
@@ -5154,6 +5210,7 @@ fn pred_has_skolems(m: &super::types::Metas, p: &Pred) -> bool {
             Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
                 ty_has_skolems(m, &b) || ps.iter().any(|p| pred_has_skolems(m, p))
             }
+            Ty::ForallVis(_, b) => ty_has_skolems(m, &b),
             _ => false,
         }
     }
@@ -5166,6 +5223,7 @@ fn skol_occurs(id: u32, t: &Ty) -> bool {
         Ty::App(f, x) => skol_occurs(id, f) || skol_occurs(id, x),
         Ty::Qual(preds, body) | Ty::Forall(_, preds, body) =>
             skol_occurs(id, body) || preds.iter().flat_map(|p| &p.args).any(|arg| skol_occurs(id, arg)),
+        Ty::ForallVis(_, body) => skol_occurs(id, body),
         _ => false,
     }
 }
@@ -5180,6 +5238,7 @@ fn ty_contains(haystack: &Ty, needle: &Ty) -> bool {
             ty_contains(body, needle)
                 || preds.iter().flat_map(|p| &p.args).any(|arg| ty_contains(arg, needle))
         }
+        Ty::ForallVis(_, body) => ty_contains(body, needle),
         _ => false,
     }
 }
@@ -5220,6 +5279,7 @@ fn ty_replace(t: &Ty, from: &Ty, to: &Ty) -> Ty {
             let body2 = ty_replace(body, from, to);
             Ty::Forall(ids.clone(), preds2, std::rc::Rc::new(body2))
         }
+        Ty::ForallVis(id, body) => Ty::ForallVis(*id, std::rc::Rc::new(ty_replace(body, from, to))),
         _ => t.clone(),
     }
 }
@@ -5267,6 +5327,7 @@ fn strip_kind_sigs(t: &Ty) -> Ty {
                 .collect(),
             Rc::new(strip_kind_sigs(b)),
         ),
+        Ty::ForallVis(id, b) => Ty::ForallVis(*id, Rc::new(strip_kind_sigs(b))),
         _ => t.clone(),
     }
 }
@@ -5292,6 +5353,7 @@ fn ty_mentions_gen(t: &Ty, target: u32) -> bool {
         Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
             ty_mentions_gen(b, target) || ps.iter().any(|p| p.args.iter().any(|a| ty_mentions_gen(a, target)))
         }
+        Ty::ForallVis(_, b) => ty_mentions_gen(b, target),
         _ => false,
     }
 }

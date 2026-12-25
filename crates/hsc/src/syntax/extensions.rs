@@ -99,7 +99,8 @@ pub const KNOWN: &[&str] = &[
     "PackageImports", "ParallelListComp", "PartialTypeSignatures", "PatternGuards",
     "PatternSynonyms", "PolyKinds", "PostfixOperators", "QualifiedDo", "QuantifiedConstraints",
     "QuasiQuotes", "RankNTypes", "RebindableSyntax", "RecordWildCards", "RecursiveDo",
-    "RelaxedLayout", "RelaxedPolyRec", "RoleAnnotations", "ScopedTypeVariables",
+    "RelaxedLayout", "RelaxedPolyRec", "RequiredTypeArguments", "RoleAnnotations",
+    "ScopedTypeVariables",
     "StandaloneDeriving", "StandaloneKindSignatures", "StarIsType", "StaticPointers",
     "Strict", "StrictData", "TemplateHaskell", "TemplateHaskellQuotes", "TraditionalRecordSyntax",
     "TransformListComp", "TupleSections", "TypeAbstractions", "TypeApplications",
@@ -366,7 +367,7 @@ fn implied_by(name: &str) -> &'static [&'static str] {
         "TypeInType" => &["DataKinds", "PolyKinds", "KindSignatures"],
         "RecordWildCards" => &["DisambiguateRecordFields"],
         "RankNTypes" | "ScopedTypeVariables" | "ExistentialQuantification"
-        | "LiberalTypeSynonyms" | "QuantifiedConstraints" => &["ExplicitForAll"],
+        | "LiberalTypeSynonyms" | "QuantifiedConstraints" | "RequiredTypeArguments" => &["ExplicitForAll"],
         "TemplateHaskell" => &["TemplateHaskellQuotes"],
         "DerivingVia" => &["DerivingStrategies"],
         "UnliftedDatatypes" => &["DataKinds", "StandaloneKindSignatures"],
