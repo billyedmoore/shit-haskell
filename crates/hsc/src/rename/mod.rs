@@ -973,11 +973,11 @@ impl<'a> Renamer<'a> {
                 // so that hiding a method does not bring in its class's other methods. Hiding a
                 // type by its bare name hides the type only: its constructors stay in scope, as
                 // entities of their own (`hiding (T(..))` hides them too).
-                let mut hidden_globals: HashSet<GName> = HashSet::default();
+                let mut hidden_globals: HashSet<(GName, bool)> = HashSet::default();
                 for h in &hidden {
-                    hidden_globals.insert(h.global.clone());
+                    hidden_globals.insert((h.global.clone(), h.kind.is_value()));
                     for s in &h.subs {
-                        hidden_globals.insert(s.global.clone());
+                        hidden_globals.insert((s.global.clone(), s.kind.is_value()));
                     }
                 }
                 // `hiding (C(..))` hides every method of the class, also those the module exports on
@@ -990,21 +990,22 @@ impl<'a> Renamer<'a> {
                                 i.exports.iter().find(|e| e.kind == EntKind::Class && e.global == c.global).cloned()
                             });
                             for s in defining.iter().flat_map(|d| d.subs.iter()) {
-                                hidden_globals.insert(s.global.clone());
+                                hidden_globals.insert((s.global.clone(), s.kind.is_value()));
                             }
                         }
                     }
                 }
+                let is_hidden = |ent: &Entity| hidden_globals.contains(&(ent.global.clone(), ent.kind.is_value()));
                 let mut out: Vec<Entity> = Vec::new();
                 for e in &iface.exports {
-                    if hidden_globals.contains(&e.global) {
+                    if is_hidden(e) {
                         if !e.kind.is_value() {
-                            out.extend(e.subs.iter().filter(|s| s.kind.is_value() && !hidden_globals.contains(&s.global)).cloned());
+                            out.extend(e.subs.iter().filter(|s| s.kind.is_value() && !is_hidden(s)).cloned());
                         }
                         continue;
                     }
                     let mut kept = e.clone();
-                    kept.subs.retain(|s| !hidden_globals.contains(&s.global));
+                    kept.subs.retain(|s| !is_hidden(s));
                     out.push(kept);
                 }
                 out
