@@ -292,21 +292,54 @@ impl Parser {
                 }
             }
         }
-        // Flatten the application spine.
+        enum LhsArg {
+            Val(Expr),
+            Ty(Type, Loc),
+        }
+        // Flatten the application spine (including invisible `@t` type binders).
         let mut args = Vec::new();
         let mut head = lhs;
-        while let Expr::App(f, a) = head {
-            args.push(*a);
-            head = *f;
+        loop {
+            match head {
+                Expr::App(f, a) => {
+                    args.push(LhsArg::Val(*a));
+                    head = *f;
+                }
+                Expr::TyApp(f, t, tloc) => {
+                    args.push(LhsArg::Ty(t, tloc));
+                    head = *f;
+                }
+                other => {
+                    head = other;
+                    break;
+                }
+            }
         }
         args.reverse();
 
+        let lhs_arg_to_pat = |p: &mut Self, a: LhsArg| -> PResult<Pat> {
+            match a {
+                LhsArg::Val(e) => p.expr_to_pat(e),
+                LhsArg::Ty(t, tloc) => {
+                    if !p.exts.is_on("TypeAbstractions") {
+                        return Err(super::ParseError {
+                            line: tloc.line,
+                            col: tloc.col,
+                            msg: "An invisible ‘@’ binder requires TypeAbstractions".into(),
+                        });
+                    }
+                    p.validate_invis_ty_binder(&t)?;
+                    Ok(Pat::TyArg(t, tloc))
+                }
+            }
+        };
+
         match head {
             Expr::Var(q, _) if q.qual.is_none() && q.name != crate::th::QUASI_QUOTE => {
-                let pats = args
-                    .into_iter()
-                    .map(|a| self.expr_to_pat(a))
-                    .collect::<PResult<Vec<_>>>()?;
+                let mut pats = Vec::with_capacity(args.len());
+                for a in args {
+                    pats.push(lhs_arg_to_pat(self, a)?);
+                }
                 Ok(Decl::Fun {
                     name: q.name,
                     clauses: vec![Clause { pats, rhs, loc, end: self.prev_end() }],
@@ -319,7 +352,7 @@ impl Parser {
                     if !is_con_op(&op.name) && op.qual.is_none() {
                         let mut pats = vec![self.expr_to_pat(l.clone())?, self.expr_to_pat(r.clone())?];
                         for a in args {
-                            pats.push(self.expr_to_pat(a)?);
+                            pats.push(lhs_arg_to_pat(self, a)?);
                         }
                         return Ok(Decl::Fun {
                             name: op.name.clone(),
@@ -335,7 +368,10 @@ impl Parser {
                     // `Con p1 p2 = ...` is a pattern binding.
                     let mut e = other;
                     for a in args {
-                        e = Expr::App(Box::new(e), Box::new(a));
+                        e = match a {
+                            LhsArg::Val(x) => Expr::App(Box::new(e), Box::new(x)),
+                            LhsArg::Ty(t, tloc) => Expr::TyApp(Box::new(e), t, tloc),
+                        };
                     }
                     let pat = self.expr_to_pat(e)?;
                     return Ok(Decl::PatBind { pat, rhs, loc });

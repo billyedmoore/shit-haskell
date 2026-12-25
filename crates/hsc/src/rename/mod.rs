@@ -159,6 +159,7 @@ pub struct Renamer<'a> {
     partial_type_signatures: bool,
     named_wildcards: bool,
     data_kinds: bool,
+    reject_expr_tyapp: bool,
     report_unticked_promotions: bool,
     warnings: Vec<(Loc, String, crate::diagnostic::Warning)>,
     empty_data_decls: bool,
@@ -355,6 +356,7 @@ pub(crate) fn rename_module_with_index_full(
         partial_type_signatures: extensions.is_on("PartialTypeSignatures"),
         named_wildcards: extensions.is_on("NamedWildCards"),
         data_kinds: extensions.is_on("DataKinds"),
+        reject_expr_tyapp: !extensions.is_on("TypeApplications") && extensions.is_on("TypeAbstractions"),
         report_unticked_promotions: extensions.warnings.level(crate::diagnostic::Warning::UntickedPromotedConstructors).is_some(),
         warnings: Vec::new(),
         empty_data_decls: extensions.is_on("EmptyDataDecls"),
@@ -701,7 +703,7 @@ impl<'a> Renamer<'a> {
             }
             let target = format!("{module}.{}", q.name);
             let arity = decls.iter().find_map(|d| match d {
-                Decl::Fun { name, clauses, .. } if name == &q.name => clauses.first().map(|c| c.pats.len()),
+                Decl::Fun { name, clauses, .. } if name == &q.name => clauses.first().map(Clause::value_arity),
                 _ => None,
             }).unwrap_or(0);
             if let Some(u) = &mut self.unused {
@@ -2348,6 +2350,87 @@ impl<'a> Renamer<'a> {
                 }
             }
             annotation @ Decl::RoleAnnotation { .. } => annotation,
+            Decl::Complete { cons, tycon, loc } => {
+                let mut renamed_cons = Vec::with_capacity(cons.len());
+                for (q, cloc) in cons {
+                    if q.qual.is_none() && is_builtin_con(&q.name) {
+                        renamed_cons.push((builtin(&q.name, cloc), cloc));
+                        continue;
+                    }
+                    match self.lookup_global_val(&q) {
+                        Ok(e) if matches!(e.kind, EntKind::Con | EntKind::PatSyn) => {
+                            if let Some(tracker) = &mut self.unused {
+                                tracker.record_global_ref(&e.global, true, q.qual.as_deref());
+                            }
+                            renamed_cons.push((
+                                QName {
+                                    qual: Some(e.global.module.clone()),
+                                    name: e.global.name.clone(),
+                                },
+                                cloc,
+                            ));
+                        }
+                        Ok(_) => {
+                            return Err(RnError {
+                                loc: cloc,
+                                msg: format!(
+                                    "Not in scope: data constructor ‘{}’",
+                                    display_qname(&q)
+                                ),
+                            });
+                        }
+                        Err(cands) if cands.is_empty() => {
+                            return Err(self.unbound(&q, cloc, Ns::Value, true));
+                        }
+                        Err(cands) => {
+                            return Err(self.ambiguous(&q, &cands, cloc));
+                        }
+                    }
+                }
+                let renamed_tycon = match tycon {
+                    Some((tc, tloc)) => {
+                        if tc.qual.is_none() && is_builtin_tycon(&tc.name) {
+                            Some((builtin(&tc.name, tloc), tloc))
+                        } else {
+                            match self.lookup_global(&tc, Ns::Type) {
+                                Ok(e) if e.kind == EntKind::TyCon => {
+                                    if let Some(tracker) = &mut self.unused {
+                                        tracker.record_global_ref(&e.global, false, tc.qual.as_deref());
+                                    }
+                                    Some((
+                                        QName {
+                                            qual: Some(e.global.module.clone()),
+                                            name: e.global.name.clone(),
+                                        },
+                                        tloc,
+                                    ))
+                                }
+                                Ok(_) => {
+                                    return Err(RnError {
+                                        loc: tloc,
+                                        msg: format!(
+                                            "‘{}’ is not a type constructor",
+                                            display_qname(&tc)
+                                        ),
+                                    });
+                                }
+                                Err(cands) if cands.is_empty() => {
+                                    return Err(self.unbound(&tc, tloc, Ns::Type, false));
+                                }
+                                Err(cands) => {
+                                    return Err(self.ambiguous(&tc, &cands, tloc));
+                                }
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                Decl::Complete {
+                    cons: renamed_cons,
+                    tycon: renamed_tycon,
+                    loc,
+                }
+            }
             Decl::TypeFamily {
                 name,
                 params,
@@ -3087,7 +3170,25 @@ impl<'a> Renamer<'a> {
             Expr::Lit(l @ (Lit::Int(_) | Lit::Frac(_)), loc) if self.rebindable => self.rebound_literal(l, loc)?,
             Expr::Lit(l, loc) => Expr::Lit(l, loc),
             Expr::App(f, a) => Expr::App(Box::new(self.expr(*f)?), Box::new(self.expr(*a)?)),
-            Expr::TyApp(e, t, loc) => Expr::TyApp(Box::new(self.expr(*e)?), self.ty(t)?, loc),
+            Expr::TyApp(e, t, loc) => {
+                if self.reject_expr_tyapp {
+                    let is_synthetic_field_or_label = matches!(
+                        (e.as_ref(), &t),
+                        (Expr::Var(q, _), Type::Lit(Lit::Str(_), _))
+                            if (q.name == "getField"
+                                && matches!(q.qual.as_deref(), None | Some("%G:GHC.Internal.Records")))
+                                || (q.name == "fromLabel"
+                                    && matches!(q.qual.as_deref(), None | Some("%G:GHC.Internal.OverloadedLabels")))
+                    );
+                    if !is_synthetic_field_or_label {
+                        return Err(RnError {
+                            loc,
+                            msg: "Type applications require TypeApplications".into(),
+                        });
+                    }
+                }
+                Expr::TyApp(Box::new(self.expr(*e)?), self.ty(t)?, loc)
+            }
             Expr::OpChain(items, loc) => self.op_chain(items, loc)?,
             Expr::Lam(pats, body, loc) => {
                 let depth = self.locals.len();
@@ -3440,18 +3541,19 @@ impl<'a> Renamer<'a> {
                     out.push(self.pat(a, mode)?);
                 }
                 if let Some(def) = self.patsyn_of(&cq) {
-                    if out.len() != def.params.len() {
+                    let val_out: Vec<Pat> = out.into_iter().filter(|p| !matches!(p, Pat::TyArg(..))).collect();
+                    if val_out.len() != def.params.len() {
                         return Err(RnError {
                             loc,
                             msg: format!(
                                 "The pattern synonym ‘{}’ should have {} arguments, but has been given {}",
                                 cq.name,
                                 def.params.len(),
-                                out.len()
+                                val_out.len()
                             ),
                         });
                     }
-                    let out = typed_args(out, &def.arg_types, loc);
+                    let out = typed_args(val_out, &def.arg_types, loc);
                     return Ok(subst_pat(&def.pat, &def.params, &out));
                 }
                 Pat::Con(cq, out, loc)
@@ -3582,6 +3684,7 @@ impl<'a> Renamer<'a> {
                 }
                 Pat::Splice(Box::new(self.expr(*e)?), loc)
             }
+            Pat::TyArg(t, loc) => Pat::TyArg(self.ty(t)?, loc),
             Pat::OpChain(items, loc) => {
                 let mut toks: Vec<Tk<Pat, QName>> = Vec::with_capacity(items.len());
                 for it in items {
@@ -4281,21 +4384,21 @@ fn check_newtype(decl: &DataDecl) -> RR<()> {
 /// GHC's rules for the equations of one function: a variable binding takes exactly one
 /// equation, and all equations must have the same number of arguments.
 fn check_arities(name: &str, clauses: &[Clause], loc: Loc) -> RR<()> {
-    if clauses.len() > 1 && clauses[0].pats.is_empty() {
+    if clauses.len() > 1 && clauses[0].value_arity() == 0 {
         return Err(RnError {
             loc: clauses[1].loc,
             msg: format!("Conflicting definitions for ‘{name}’"),
         });
     }
     if let Some(first) = clauses.first() {
-        let n = first.pats.len();
-        if let Some(bad) = clauses.iter().find(|c| c.pats.len() != n) {
+        let n = first.value_arity();
+        if let Some(bad) = clauses.iter().find(|c| c.value_arity() != n) {
             let unit = if n == 1 { "argument" } else { "arguments" };
             return Err(RnError {
                 loc: bad.loc,
                 msg: format!(
                     "Equations for ‘{name}’ have different numbers of arguments\nThe equation on line {} takes {n} {unit}. This equation takes {}.",
-                    first.loc.line, bad.pats.len()
+                    first.loc.line, bad.value_arity()
                 ),
             });
         }
@@ -4473,7 +4576,7 @@ pub fn pat_vars(p: &Pat) -> Vec<(String, Loc)> {
 fn collect_pat_vars(p: &Pat, out: &mut Vec<(String, Loc)>) {
     match p {
         Pat::Var(v, l) => out.push((v.clone(), *l)),
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::View(..) => {
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::View(..) | Pat::TyArg(..) => {
             if let Pat::View(_, inner, _) = p {
                 collect_pat_vars(inner, out);
             }
@@ -4518,6 +4621,7 @@ fn decl_loc(d: &Decl) -> Loc {
         | Decl::Foreign { loc, .. }
         | Decl::KindSig { loc, .. }
         | Decl::RoleAnnotation { loc, .. }
+        | Decl::Complete { loc, .. }
         | Decl::TypeFamily { loc, .. }
         | Decl::TypeInstance { loc, .. } => *loc,
         Decl::Data(dd) => dd.loc,
@@ -4657,7 +4761,10 @@ fn pat_to_expr(p: &Pat) -> Option<Expr> {
         Pat::Con(q, args, loc) => {
             let mut e = Expr::Con(q.clone(), *loc);
             for a in args {
-                e = Expr::App(Box::new(e), Box::new(pat_to_expr(a)?));
+                match a {
+                    Pat::TyArg(t, tloc) => e = Expr::TyApp(Box::new(e), t.clone(), *tloc),
+                    _ => e = Expr::App(Box::new(e), Box::new(pat_to_expr(a)?)),
+                }
             }
             e
         }
@@ -4689,7 +4796,7 @@ fn pat_to_expr(p: &Pat) -> Option<Expr> {
             dotdot: *dotdot,
             loc: *loc,
         },
-        Pat::Wild(_) | Pat::As(..) | Pat::View(..) => return None,
+        Pat::Wild(_) | Pat::As(..) | Pat::View(..) | Pat::TyArg(..) => return None,
     })
 }
 
@@ -4723,7 +4830,7 @@ fn subst_pat(p: &Pat, params: &[String], args: &[Pat]) -> Pat {
             Some(i) => args[i].clone(),
             None => Pat::Var(v.clone(), *loc),
         },
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::OpChain(..) | Pat::Splice(..) => p.clone(),
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::OpChain(..) | Pat::Splice(..) | Pat::TyArg(..) => p.clone(),
         Pat::Con(q, ps, loc) => Pat::Con(q.clone(), ps.iter().map(s).collect(), *loc),
         Pat::Rec { con, fields, dotdot, loc } => Pat::Rec {
             con: con.clone(),
@@ -5002,6 +5109,7 @@ fn wild_tyvars_in_pat(p: &mut Pat, vars: &[String]) {
             wild_tyvars_in_pat(x, vars);
             wild_tyvars_in_type(t, vars, &mut Vec::new());
         }
+        Pat::TyArg(t, _) => wild_tyvars_in_type(t, vars, &mut Vec::new()),
         Pat::View(e, x, _) => {
             wild_tyvars_in_expr(e, vars);
             wild_tyvars_in_pat(x, vars);
@@ -5068,7 +5176,7 @@ fn rebound_literal_pat(lit: Expr, loc: Loc) -> Pat {
 
 fn is_irrefutable_pat(p: &Pat) -> bool {
     match p {
-        Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) => true,
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
         Pat::As(_, inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => is_irrefutable_pat(inner),
         Pat::Tuple(ps, _) => ps.iter().all(is_irrefutable_pat),
         _ => false,
@@ -5094,6 +5202,7 @@ pub fn splice_scope(
         partial_type_signatures: false,
         named_wildcards: false,
         data_kinds: extensions.is_on("DataKinds"),
+        reject_expr_tyapp: !extensions.is_on("TypeApplications") && extensions.is_on("TypeAbstractions"),
         report_unticked_promotions: false,
         warnings: Vec::new(),
         empty_data_decls: true,
@@ -5320,5 +5429,97 @@ mod safe_haskell_rename_tests {
         m.imports[0].module = "Data.Unsafe_pkg_abc12345".into();
         let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
         assert!(errs.0[0].msg.starts_with("Data.Unsafe: Can't be safely imported!"), "got: {}", errs.0[0].msg);
+    }
+
+    #[test]
+    fn complete_pragma_scope_validation() {
+        let ifaces = BTreeMap::new();
+        let index = RenameIndex::default();
+
+        // Valid COMPLETE pragmas (constructors, pattern synonyms, with and without `:: TyCon`).
+        let ok_src = "{-# LANGUAGE NoImplicitPrelude, PatternSynonyms #-}\n\
+                      module M where\n\
+                      data NumTag = PPos | PZero | PNeg\n\
+                      pattern PNonNeg = PPos\n\
+                      {-# COMPLETE PPos, PZero, PNeg :: NumTag #-}\n\
+                      {-# COMPLETE PNonNeg, PZero, PNeg #-}\n";
+        let (m, exts) = crate::syntax::parse_module_source(ok_src, &[]).unwrap();
+        rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("valid COMPLETE should rename");
+
+        // Unbound constructor / pattern synonym.
+        let bad_con = "{-# LANGUAGE NoImplicitPrelude #-}\n\
+                       module M where\n\
+                       data NumTag = PNeg\n\
+                       {-# COMPLETE PNeg, NoSuchPat :: NumTag #-}\n";
+        let (m, exts) = crate::syntax::parse_module_source(bad_con, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(errs.0.iter().any(|e| e.msg.contains("NoSuchPat")), "got: {:?}", errs.0);
+
+        // Type constructor name (not a data constructor / pattern synonym) in constructor list.
+        let bad_val = "{-# LANGUAGE NoImplicitPrelude #-}\n\
+                       module M where\n\
+                       data NumTag = PNeg\n\
+                       data Other = MkOther\n\
+                       {-# COMPLETE Other :: NumTag #-}\n";
+        let (m, exts) = crate::syntax::parse_module_source(bad_val, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(errs.0.iter().any(|e| e.msg.contains("Other")), "got: {:?}", errs.0);
+
+        // Unbound type constructor in `:: TyCon`.
+        let bad_ty = "{-# LANGUAGE NoImplicitPrelude #-}\n\
+                      module M where\n\
+                      data NumTag = PNeg\n\
+                      {-# COMPLETE PNeg :: NoSuchTy #-}\n";
+        let (m, exts) = crate::syntax::parse_module_source(bad_ty, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(errs.0.iter().any(|e| e.msg.contains("NoSuchTy")), "got: {:?}", errs.0);
+
+        // Type class used as result type constructor in `:: Class`.
+        let bad_cls = "{-# LANGUAGE NoImplicitPrelude #-}\n\
+                       module M where\n\
+                       data NumTag = PNeg\n\
+                       class C a\n\
+                       {-# COMPLETE PNeg :: C #-}\n";
+        let (m, exts) = crate::syntax::parse_module_source(bad_cls, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(errs.0.iter().any(|e| e.msg.contains("not a type constructor")), "got: {:?}", errs.0);
+    }
+
+    #[test]
+    fn type_abstractions_without_type_applications_gates_expr_tyapp() {
+        let ifaces = BTreeMap::new();
+        let index = RenameIndex::default();
+
+        // TypeAbstractions alone allows `@t` in equations, lambdas, and constructor patterns.
+        let ok_src = "{-# LANGUAGE NoImplicitPrelude, TypeAbstractions #-}\n\
+                      module M where\n\
+                      data Box a = Box a\n\
+                      f :: a -> a\n\
+                      f @t x = x :: t\n\
+                      g :: Box a -> a\n\
+                      g (Box @t x) = x :: t\n";
+        let (m, exts) = crate::syntax::parse_module_source(ok_src, &[]).unwrap();
+        rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("TypeAbstractions binders rename");
+
+        // TypeAbstractions alone rejects expression-level `@T` type application.
+        let bad_expr = "{-# LANGUAGE NoImplicitPrelude, NoTypeApplications, TypeAbstractions #-}\n\
+                        module M where\n\
+                        data T = T\n\
+                        f :: a -> a\n\
+                        f @t x = x :: t\n\
+                        g = f @T T\n";
+        let (m, exts) = crate::syntax::parse_module_source(bad_expr, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(errs.0.iter().any(|e| e.msg.contains("TypeApplications")), "got: {:?}", errs.0);
+
+        // Enabling both TypeAbstractions and TypeApplications allows both.
+        let both_src = "{-# LANGUAGE NoImplicitPrelude, TypeAbstractions, TypeApplications #-}\n\
+                        module M where\n\
+                        data T = T\n\
+                        f :: a -> a\n\
+                        f @t x = x :: t\n\
+                        g = f @T T\n";
+        let (m, exts) = crate::syntax::parse_module_source(both_src, &[]).unwrap();
+        rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("both extensions rename");
     }
 }

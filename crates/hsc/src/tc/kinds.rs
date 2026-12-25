@@ -1289,6 +1289,16 @@ impl Checker {
         }
     }
 
+    /// Whether `k` is headed by a type family (whose kind reduction is not evaluated during
+    /// kind checking, so concrete kind equality/arity checks should not reject it).
+    fn is_family_kind(&self, k: &Kind) -> bool {
+        let k = self.kinds.normalize_head(k);
+        match split_apps(&k).0 {
+            Kind::Con(name) => self.env.families.contains_key(name),
+            _ => false,
+        }
+    }
+
     /// Infers kinds for all type constructors, synonyms, classes, and type/data families
     /// declared in a module in dependency SCC order (generalising each SCC before checking
     /// dependent declarations), then checks top-level value signatures.
@@ -1373,20 +1383,90 @@ impl Checker {
                             let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
                             self.kinds.tycons.insert(full, general);
                             let mut rest = Some(sig_kind);
+                            let mut arity_err = false;
                             for tv in &dd.tyvars {
                                 let from_sig = match rest.take().map(|rk| self.kinds.instantiate_forall(&rk)) {
                                     Some(Kind::Arr(a, r)) => {
                                         rest = Some((*r).clone());
                                         Some((*a).clone())
                                     }
-                                    _ => None,
+                                    Some(other) => {
+                                        let is_open_meta = matches!(other, Kind::Meta(m) if !self.kinds.user_metas.contains(&m));
+                                        if !is_open_meta && !self.is_family_kind(&other) {
+                                            arity_err = true;
+                                        }
+                                        None
+                                    }
+                                    None => {
+                                        arity_err = true;
+                                        None
+                                    }
                                 };
                                 let k = match (&tv.kind, from_sig) {
-                                    (Some(tk), _) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                    (Some(tk), Some(sk)) => {
+                                        let ak = self.kind_from_type_in_scope(tk, &mut kvars);
+                                        if !self.is_family_kind(&ak)
+                                            && !self.is_family_kind(&sk)
+                                            && self.kinds.unify(&ak, &sk).is_err()
+                                        {
+                                            let expected = show(&self.kinds.zonk(&sk));
+                                            let actual = show(&self.kinds.zonk(&ak));
+                                            self.record_error(TcError {
+                                                loc: dd.loc,
+                                                msg: format!(
+                                                    "Kind mismatch in the data type declaration for ‘{}’: expected ‘{expected}’, got ‘{actual}’",
+                                                    dd.name
+                                                ),
+                                            });
+                                        }
+                                        ak
+                                    }
+                                    (Some(tk), None) => self.kind_from_type_in_scope(tk, &mut kvars),
                                     (None, Some(k)) => k,
                                     (None, None) => self.kinds.fresh(),
                                 };
                                 vars.insert(tv.name.clone(), k);
+                            }
+                            if arity_err {
+                                self.record_error(TcError {
+                                    loc: dd.loc,
+                                    msg: format!(
+                                        "Too many type parameters in the data type declaration for ‘{}’",
+                                        dd.name
+                                    ),
+                                });
+                            } else if let Some(rem) = rest {
+                                let rem = self.kinds.instantiate_forall(&rem);
+                                // H98 constructors bind all type parameters in the header, so the
+                                // remaining kind after peeling `dd.tyvars` must already be a type kind.
+                                // GADT and empty data declarations may leave trailing index arguments
+                                // in the signature, so peel remaining arrows to check the final result.
+                                let has_h98_cons = dd.cons.iter().any(|c| c.gadt_result.is_none());
+                                let check_k = if has_h98_cons {
+                                    rem
+                                } else {
+                                    let mut cur = rem;
+                                    loop {
+                                        match self.kinds.instantiate_forall(&cur) {
+                                            Kind::Arr(_, r) => cur = (*r).clone(),
+                                            other => break other,
+                                        }
+                                    }
+                                };
+                                let is_open_meta = matches!(check_k, Kind::Meta(m) if !self.kinds.user_metas.contains(&m));
+                                if !self.kinds.is_type_kind(&check_k)
+                                    && !is_open_meta
+                                    && !self.is_family_kind(&check_k)
+                                {
+                                    let shown = show(&self.kinds.zonk(&check_k));
+                                    self.record_error(TcError {
+                                        loc: dd.loc,
+                                        msg: format!(
+                                            "Expected a type, but found something with kind ‘{shown}’ in the data type declaration for ‘{}’",
+                                            dd.name
+                                        ),
+                                    });
+                                }
                             }
                             pending_data.push(PendingData { dd, vars, kvars, has_sig: true });
                         } else {
@@ -1440,21 +1520,67 @@ impl Checker {
                             let sig_kind = self.kind_from_type_full(sig, &mut kvars, &mut bound, true, &mut explicit_order);
                             let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
                             self.kinds.tycons.insert(full, general);
-                            let mut rest = sig_kind;
+                            let mut rest = Some(sig_kind);
+                            let mut arity_err = false;
                             for tv in tyvars {
-                                let k = match self.kinds.instantiate_forall(&rest) {
-                                    Kind::Arr(a, r) => {
-                                        rest = (*r).clone();
-                                        (*a).clone()
+                                let from_sig = match rest.take().map(|rk| self.kinds.instantiate_forall(&rk)) {
+                                    Some(Kind::Arr(a, r)) => {
+                                        rest = Some((*r).clone());
+                                        Some((*a).clone())
                                     }
-                                    other => {
-                                        rest = other;
-                                        self.kinds.fresh()
+                                    Some(other) => {
+                                        let is_open_meta = matches!(other, Kind::Meta(m) if !self.kinds.user_metas.contains(&m));
+                                        if !is_open_meta && !self.is_family_kind(&other) {
+                                            arity_err = true;
+                                        }
+                                        None
                                     }
+                                    None => {
+                                        arity_err = true;
+                                        None
+                                    }
+                                };
+                                let k = match (&tv.kind, from_sig) {
+                                    (Some(tk), Some(sk)) => {
+                                        let ak = self.kind_from_type_in_scope(tk, &mut kvars);
+                                        if !self.is_family_kind(&ak)
+                                            && !self.is_family_kind(&sk)
+                                            && self.kinds.unify(&ak, &sk).is_err()
+                                        {
+                                            let expected = show(&self.kinds.zonk(&sk));
+                                            let actual = show(&self.kinds.zonk(&ak));
+                                            self.record_error(TcError {
+                                                loc: *loc,
+                                                msg: format!(
+                                                    "Kind mismatch in the type synonym declaration for ‘{name}’: expected ‘{expected}’, got ‘{actual}’"
+                                                ),
+                                            });
+                                        }
+                                        ak
+                                    }
+                                    (Some(tk), None) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                    (None, Some(k)) => k,
+                                    (None, None) => self.kinds.fresh(),
                                 };
                                 vars.insert(tv.name.clone(), k);
                             }
-                            pending_syns.push(PendingSyn { rhs, loc: *loc, vars, kvars, res_k: rest, has_sig: true });
+                            if arity_err {
+                                self.record_error(TcError {
+                                    loc: *loc,
+                                    msg: format!(
+                                        "Too many type parameters in the type synonym declaration for ‘{name}’"
+                                    ),
+                                });
+                            }
+                            let res_k = rest.unwrap_or_else(|| self.kinds.fresh());
+                            pending_syns.push(PendingSyn {
+                                rhs,
+                                loc: *loc,
+                                vars,
+                                kvars,
+                                res_k,
+                                has_sig: !arity_err,
+                            });
                         } else {
                             let mut params = Vec::with_capacity(tyvars.len());
                             for tv in tyvars {
@@ -1484,20 +1610,74 @@ impl Checker {
                                 let general = self.kinds.generalise_with_order(&sig_kind, &explicit_order);
                                 self.kinds.tycons.insert(full, general);
                                 let mut rest = Some(sig_kind);
+                                let mut arity_err = false;
                                 for tv in &cd.tyvars {
                                     let from_sig = match rest.take().map(|rk| self.kinds.instantiate_forall(&rk)) {
                                         Some(Kind::Arr(a, r)) => {
                                             rest = Some((*r).clone());
                                             Some((*a).clone())
                                         }
-                                        _ => None,
+                                        Some(other) => {
+                                            let is_open_meta = matches!(other, Kind::Meta(m) if !self.kinds.user_metas.contains(&m));
+                                            if !is_open_meta && !self.is_family_kind(&other) {
+                                                arity_err = true;
+                                            }
+                                            None
+                                        }
+                                        None => {
+                                            arity_err = true;
+                                            None
+                                        }
                                     };
                                     let k = match (&tv.kind, from_sig) {
-                                        (Some(tk), _) => self.kind_from_type_in_scope(tk, &mut kvars),
+                                        (Some(tk), Some(sk)) => {
+                                            let ak = self.kind_from_type_in_scope(tk, &mut kvars);
+                                            if !self.is_family_kind(&ak)
+                                                && !self.is_family_kind(&sk)
+                                                && self.kinds.unify(&ak, &sk).is_err()
+                                            {
+                                                let expected = show(&self.kinds.zonk(&sk));
+                                                let actual = show(&self.kinds.zonk(&ak));
+                                                self.record_error(TcError {
+                                                    loc: cd.loc,
+                                                    msg: format!(
+                                                        "Kind mismatch in the class declaration for ‘{}’: expected ‘{expected}’, got ‘{actual}’",
+                                                        cd.name
+                                                    ),
+                                                });
+                                            }
+                                            ak
+                                        }
+                                        (Some(tk), None) => self.kind_from_type_in_scope(tk, &mut kvars),
                                         (None, Some(k)) => k,
                                         (None, None) => self.kinds.fresh(),
                                     };
                                     vars.insert(tv.name.clone(), k);
+                                }
+                                if arity_err {
+                                    self.record_error(TcError {
+                                        loc: cd.loc,
+                                        msg: format!(
+                                            "Too many type parameters in the class declaration for ‘{}’",
+                                            cd.name
+                                        ),
+                                    });
+                                } else if let Some(rem) = rest {
+                                    let rem = self.kinds.instantiate_forall(&rem);
+                                    let is_open_meta = matches!(rem, Kind::Meta(m) if !self.kinds.user_metas.contains(&m));
+                                    if !self.kinds.is_constraint_kind(&rem)
+                                        && !is_open_meta
+                                        && !self.is_family_kind(&rem)
+                                    {
+                                        let shown = show(&self.kinds.zonk(&rem));
+                                        self.record_error(TcError {
+                                            loc: cd.loc,
+                                            msg: format!(
+                                                "Expected a constraint, but found something with kind ‘{shown}’ in the class declaration for ‘{}’",
+                                                cd.name
+                                            ),
+                                        });
+                                    }
                                 }
                             } else {
                                 let mut params = Vec::with_capacity(cd.tyvars.len());
@@ -1664,10 +1844,36 @@ impl Checker {
                 }
             }
             for mut ps in pending_syns {
+                if ps.has_sig
+                    && self.kinds.is_constraint_kind(&ps.res_k)
+                    && (matches!(ps.rhs, Type::Tuple(..))
+                        || matches!(ps.rhs, Type::Con(q, _) if global_tycon_name(q) == "Builtin.()"))
+                {
+                    if let Err(err) = self.expect_constraint(ps.rhs, &mut ps.vars, &mut ps.kvars, &local_cons, ps.loc) {
+                        self.record_error(err);
+                    }
+                    continue;
+                }
                 match self.kind_of(ps.rhs, &mut ps.vars, &mut ps.kvars, &local_cons, ps.loc) {
                     Ok(kr) => {
                         if !ps.has_sig {
                             let _ = self.kinds.unify(&kr, &ps.res_k);
+                        } else {
+                            let lhs = self.kinds.instantiate_forall(&kr);
+                            let rhs = self.kinds.instantiate_forall(&ps.res_k);
+                            if !self.is_family_kind(&lhs)
+                                && !self.is_family_kind(&rhs)
+                                && self.kinds.unify(&lhs, &rhs).is_err()
+                            {
+                                let expected = show(&self.kinds.zonk(&rhs));
+                                let actual = show(&self.kinds.zonk(&lhs));
+                                self.record_error(TcError {
+                                    loc: ps.loc,
+                                    msg: format!(
+                                        "Kind mismatch in type synonym declaration: expected ‘{expected}’, got ‘{actual}’"
+                                    ),
+                                });
+                            }
                         }
                     }
                     Err(err) => self.record_error(err),

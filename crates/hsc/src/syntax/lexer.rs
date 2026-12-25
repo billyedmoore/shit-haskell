@@ -420,7 +420,7 @@ impl Lexer {
         if matches!(name.as_str(), "OVERLAPPABLE" | "OVERLAPPING" | "OVERLAPS" | "INCOHERENT") {
             return Ok((nl, Some(Tok::Overlap(name)), false));
         }
-        if ["LANGUAGE", "OPTIONS_GHC", "RULES", "INLINE", "NOINLINE", "MINIMAL"].contains(&name.as_str()) {
+        if ["LANGUAGE", "OPTIONS_GHC", "RULES", "INLINE", "NOINLINE", "MINIMAL", "COMPLETE"].contains(&name.as_str()) {
             let body_start = body.len() - body.trim_start().len() + name_len;
             let after_name = &body[body_start..];
             let padding = after_name.len() - after_name.trim_start().len();

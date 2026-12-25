@@ -594,6 +594,12 @@ impl Checker {
                         },
                     );
                 }
+            } else if let Decl::RoleAnnotation { name, roles, .. } = d {
+                let key = match &name.qual {
+                    Some(m) => format!("{m}.{}", name.name),
+                    None => format!("{}.{}", self.module, name.name),
+                };
+                self.tycon_roles.insert(key, roles.clone());
             }
         }
 
@@ -1600,7 +1606,7 @@ impl Checker {
                             &dm,
                             p.inline,
                             p.activation,
-                            Some(clauses[0].pats.len()),
+                            Some(clauses[0].value_arity()),
                         );
                         tc.out.push(TopBind {
                             name: format!("{}.{marker}", tc.module),
@@ -2633,7 +2639,7 @@ impl Checker {
                         };
                         let name = tc.fresh_name("mi");
                         if let Some(p) = id.inlines.iter().find(|p| p.name.qual.is_none() && p.name.name == occ) {
-                            method_inlines.push((field_idx, name.clone(), p, clauses[0].pats.len()));
+                            method_inlines.push((field_idx, name.clone(), p, clauses[0].value_arity()));
                         }
                         method_binds.push((name.clone(), core));
                         Ok(Core::Var(name))
@@ -2852,6 +2858,16 @@ impl Checker {
         pending: &mut Vec<PendingNewtypeBody>,
     ) -> TR<()> {
         use crate::syntax::ast::Strategy;
+        fn ty_has_gen(ty: &Ty) -> bool {
+            match ty {
+                Ty::Gen(_) => true,
+                Ty::App(f, x) => ty_has_gen(f) || ty_has_gen(x),
+                Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                    ty_has_gen(b) || ps.iter().any(|p| p.args.iter().any(ty_has_gen))
+                }
+                _ => false,
+            }
+        }
         self.loc = dd.loc;
         // The representation of a newtype (its one field), for newtype deriving.
         let newtype_field: Option<Type> = match (dd.newtype, dd.cons.first()) {
@@ -2923,8 +2939,12 @@ impl Checker {
                         let mut rep_args = args.clone();
                         rep_args.push(rep);
                         args.push(head);
-                        let ctx = vec![Pred { class: cls_name.clone(), args: rep_args }];
-                        (tvs.len(), args, ctx, None)
+                        let rep_pred = Pred { class: cls_name.clone(), args: rep_args };
+                        if rep_pred.args.iter().any(ty_has_gen) {
+                            (tvs.len(), args, vec![rep_pred], None)
+                        } else {
+                            (tvs.len(), args, Vec::new(), Some(rep_pred))
+                        }
                     };
                     self.check_duplicate_instance(&cls_name, &head, &[], &[], declared)?;
                     let earlier = self.prior_instance(&cls_name, &head, &[], &[], &ctx, declared);
@@ -3098,8 +3118,12 @@ impl Checker {
                     ctx_args.push(rep);
                     let mut heads = pre;
                     heads.push(head);
-                    let ctx = vec![Pred { class: cls_name.clone(), args: ctx_args }];
-                    (tvs.len(), heads, ctx, None)
+                    let rep_pred = Pred { class: cls_name.clone(), args: ctx_args };
+                    if rep_pred.args.iter().any(ty_has_gen) {
+                        (tvs.len(), heads, vec![rep_pred], None)
+                    } else {
+                        (tvs.len(), heads, Vec::new(), Some(rep_pred))
+                    }
                 };
                 self.check_duplicate_instance(&cls_name, &heads, &[], &[], declared)?;
                 let earlier = self.prior_instance(&cls_name, &heads, &[], &[], &ctx, declared);

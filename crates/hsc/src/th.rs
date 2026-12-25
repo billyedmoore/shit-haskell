@@ -500,7 +500,7 @@ fn push_pat_vars(p: &Pat, out: &mut Vec<String>) {
                 }
             }
         }
-        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) => {}
+        Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::Splice(..) | Pat::TyArg(..) => {}
     }
 }
 
@@ -723,6 +723,7 @@ fn collect_pat_refs(p: &Pat, out: &mut Vec<(QName, bool)>) {
             }
         }
         Pat::Splice(e, _) => collect_expr_refs(e, out),
+        Pat::TyArg(t, _) => collect_type_refs(t, out),
         Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) => {}
     }
 }
@@ -915,7 +916,7 @@ fn walk_pat(p: &mut Pat, locals: &mut Vec<String>, f: &mut dyn FnMut(WalkNode<'_
             }
         }
         Pat::Splice(e, _) => walk_expr(e, locals, f),
-        Pat::Wild(_) | Pat::Var(..) | Pat::Lit(..) | Pat::NegLit(..) => {}
+        Pat::Wild(_) | Pat::Var(..) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
     }
 }
 
@@ -2493,6 +2494,14 @@ fn rt_error_text(e: &crate::interp::RtError) -> String {
 
 // ----- reify -----------------------------------------------------------------------------
 
+struct LocalTypeFamily {
+    name: String,
+    params: Vec<TyVarBind>,
+    result_kind: Option<Type>,
+    equations: Option<Vec<TypeEquation>>,
+    injective: Vec<String>,
+}
+
 /// The entries of the table `reify` answers from while a splice runs (`hscReifyTable`): for
 /// each data type, `(module, name, TyConI (DataD ..))`, and for each of its constructors a
 /// `DataConI`. The declarations of the module being compiled are given as written (their names
@@ -2502,11 +2511,13 @@ pub fn reify_table(local: &[Decl], module: &str, imported: &[(String, DataDecl)]
     let mut locals = Vec::new();
     let mut type_syns: Vec<(String, Vec<TyVarBind>, Type)> = Vec::new();
     let mut data_fams: Vec<(String, Vec<TyVarBind>)> = Vec::new();
+    let mut type_fams: Vec<LocalTypeFamily> = Vec::new();
     let mut rep_datas: Vec<DataDecl> = Vec::new();
-    let mut type_insts: Vec<(String, Vec<Type>, String)> = Vec::new();
-    collect_data(local, &mut locals, &mut type_syns, &mut data_fams, &mut rep_datas, &mut type_insts);
+    let mut data_insts_raw: Vec<(String, Vec<Type>, String)> = Vec::new();
+    let mut tf_insts: Vec<(QName, TypeEquation)> = Vec::new();
+    collect_data(local, &mut locals, &mut type_syns, &mut data_fams, &mut type_fams, &mut rep_datas, &mut data_insts_raw, &mut tf_insts);
     let mut data_insts: Vec<(String, Vec<Type>, DataDecl)> = Vec::new();
-    for (fam, args, rep) in type_insts {
+    for (fam, args, rep) in data_insts_raw {
         if let Some(dd) = rep_datas.iter().find(|d| d.name == rep) {
             data_insts.push((fam, args, dd.clone()));
         }
@@ -2536,6 +2547,18 @@ pub fn reify_table(local: &[Decl], module: &str, imported: &[(String, DataDecl)]
             .collect();
         r_local.data_family_entries(fam_name, tvs, &insts, module, &mut entries);
     }
+    for tf in &type_fams {
+        let insts: Vec<&TypeEquation> = if tf.equations.is_some() {
+            Vec::new()
+        } else {
+            tf_insts
+                .iter()
+                .filter(|(q, _)| q.name == tf.name && q.qual.as_deref().is_none_or(|m| m == module))
+                .map(|(_, eq)| eq)
+                .collect()
+        };
+        r_local.type_family_entry(tf, &insts, module, &mut entries);
+    }
     for (m, dd) in imported {
         Reify { loc, module: m.clone(), renamed: true }.entries(dd, m, &mut entries);
     }
@@ -2552,13 +2575,16 @@ fn type_head_name(mut t: &Type) -> Option<&str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_data(
     ds: &[Decl],
     out: &mut Vec<DataDecl>,
     type_syns: &mut Vec<(String, Vec<TyVarBind>, Type)>,
     data_fams: &mut Vec<(String, Vec<TyVarBind>)>,
+    type_fams: &mut Vec<LocalTypeFamily>,
     rep_datas: &mut Vec<DataDecl>,
-    type_insts: &mut Vec<(String, Vec<Type>, String)>,
+    data_insts_raw: &mut Vec<(String, Vec<Type>, String)>,
+    tf_insts: &mut Vec<(QName, TypeEquation)>,
 ) {
     for d in ds {
         match d {
@@ -2567,19 +2593,45 @@ fn collect_data(
             Decl::TypeSyn { name, tyvars, rhs, .. } => {
                 type_syns.push((name.clone(), tyvars.clone(), rhs.clone()));
             }
-            Decl::TypeFamily { name, params, equations: None, .. } => {
-                if !data_fams.iter().any(|(n, _)| n == name) {
-                    data_fams.push((name.clone(), params.clone()));
+            Decl::TypeFamily { name, params, result_kind, equations, data, injective, .. } => {
+                if *data {
+                    if !data_fams.iter().any(|(n, _)| n == name) {
+                        data_fams.push((name.clone(), params.clone()));
+                    }
+                } else if !type_fams.iter().any(|f| f.name == *name) {
+                    type_fams.push(LocalTypeFamily {
+                        name: name.clone(),
+                        params: params.clone(),
+                        result_kind: result_kind.clone(),
+                        equations: equations.clone(),
+                        injective: injective.clone(),
+                    });
                 }
             }
             Decl::TypeInstance { name, equation, .. } => {
                 if let Some(rep) = type_head_name(&equation.rhs) {
                     if rep.starts_with("R:") {
-                        type_insts.push((name.name.clone(), equation.args.clone(), rep.to_string()));
+                        data_insts_raw.push((name.name.clone(), equation.args.clone(), rep.to_string()));
+                        continue;
+                    }
+                }
+                tf_insts.push((name.clone(), equation.clone()));
+            }
+            Decl::Class(cd) => {
+                for cdecl in &cd.decls {
+                    if matches!(cdecl, Decl::TypeFamily { .. }) {
+                        collect_data(std::slice::from_ref(cdecl), out, type_syns, data_fams, type_fams, rep_datas, data_insts_raw, tf_insts);
                     }
                 }
             }
-            Decl::Many(inner) => collect_data(inner, out, type_syns, data_fams, rep_datas, type_insts),
+            Decl::Instance(id) => {
+                for idecl in &id.decls {
+                    if matches!(idecl, Decl::TypeInstance { .. } | Decl::Many(_)) {
+                        collect_data(std::slice::from_ref(idecl), out, type_syns, data_fams, type_fams, rep_datas, data_insts_raw, tf_insts);
+                    }
+                }
+            }
+            Decl::Many(inner) => collect_data(inner, out, type_syns, data_fams, type_fams, rep_datas, data_insts_raw, tf_insts),
             _ => {}
         }
     }
@@ -2797,6 +2849,102 @@ impl Reify {
         }
         let info = app(app(self.syn("FamilyI"), fam_dec), Expr::List(inst_decs, loc));
         out.push(Expr::Tuple(vec![Some(self.str(module)), Some(self.str(fam_name)), Some(info)], loc));
+    }
+
+    fn type_family_head(
+        &self,
+        fam_name: &str,
+        tvs: Vec<Expr>,
+        res_kind: Option<Expr>,
+        injective: &[String],
+        param_names: &[String],
+    ) -> Expr {
+        let loc = self.loc;
+        let nothing = Expr::Con(QName { qual: Some("%G:GHC.Internal.Maybe".into()), name: "Nothing".into() }, loc);
+        let just = Expr::Con(QName { qual: Some("%G:GHC.Internal.Maybe".into()), name: "Just".into() }, loc);
+        let (res_sig, inj_ann) = if !injective.is_empty() {
+            let mut r_var = "r".to_string();
+            while param_names.iter().any(|p| p == &r_var) {
+                r_var.push('_');
+            }
+            let unit = Expr::Tuple(Vec::new(), loc);
+            let r_bndr = match res_kind {
+                Some(k) => app(app(app(self.syn("KindedTV"), self.mk_name(&r_var)), unit), k),
+                None => app(app(self.syn("PlainTV"), self.mk_name(&r_var)), unit),
+            };
+            let deps = Expr::List(injective.iter().map(|p| self.mk_name(p)).collect(), loc);
+            (
+                app(self.syn("TyVarSig"), r_bndr),
+                app(just, app(app(self.syn("InjectivityAnn"), self.mk_name(&r_var)), deps)),
+            )
+        } else {
+            let sig = match res_kind {
+                Some(k) => app(self.syn("KindSig"), k),
+                None => self.syn("NoSig"),
+            };
+            (sig, nothing)
+        };
+        app(
+            app(
+                app(app(self.syn("TypeFamilyHead"), self.own(true, fam_name)), Expr::List(tvs, loc)),
+                res_sig,
+            ),
+            inj_ann,
+        )
+    }
+
+    fn ty_syn_eqn_expr(&self, fam_name: &str, args: Vec<Expr>, rhs: Expr) -> Expr {
+        let loc = self.loc;
+        let nothing = Expr::Con(QName { qual: Some("%G:GHC.Internal.Maybe".into()), name: "Nothing".into() }, loc);
+        let lhs = args
+            .into_iter()
+            .fold(app(self.syn("ConT"), self.own(true, fam_name)), |acc, a| app(app(self.syn("AppT"), acc), a));
+        app(app(app(self.syn("TySynEqn"), nothing), lhs), rhs)
+    }
+
+    /// The `reify` entry of a local open or closed type family:
+    /// `FamilyI (ClosedTypeFamilyD head eqns) []` or `FamilyI (OpenTypeFamilyD head) [TySynInstD ...]`.
+    fn type_family_entry(&self, tf: &LocalTypeFamily, insts: &[&TypeEquation], module: &str, out: &mut Vec<Expr>) {
+        let loc = self.loc;
+        let tvs: Vec<Expr> = tf
+            .params
+            .iter()
+            .map(|tv| {
+                let k = match &tv.kind {
+                    Some(k) => self.kind_ty(k),
+                    None => self.syn("StarT"),
+                };
+                app(app(app(self.syn("KindedTV"), self.mk_name(&tv.name)), self.syn("BndrReq")), k)
+            })
+            .collect();
+        let param_names: Vec<String> = tf.params.iter().map(|tv| tv.name.clone()).collect();
+        let res_kind = tf.result_kind.as_ref().map(|k| self.kind_ty(k));
+        let head = self.type_family_head(&tf.name, tvs, res_kind, &tf.injective, &param_names);
+        let (fam_dec, inst_decs) = match &tf.equations {
+            Some(eqs) => {
+                let th_eqns: Vec<Expr> = eqs
+                    .iter()
+                    .map(|eq| {
+                        let args = eq.args.iter().map(|a| self.ty(a)).collect();
+                        self.ty_syn_eqn_expr(&tf.name, args, self.ty(&eq.rhs))
+                    })
+                    .collect();
+                (app(app(self.syn("ClosedTypeFamilyD"), head), Expr::List(th_eqns, loc)), Vec::new())
+            }
+            None => {
+                let th_insts: Vec<Expr> = insts
+                    .iter()
+                    .map(|eq| {
+                        let args = eq.args.iter().map(|a| self.ty(a)).collect();
+                        let eqn = self.ty_syn_eqn_expr(&tf.name, args, self.ty(&eq.rhs));
+                        app(self.syn("TySynInstD"), eqn)
+                    })
+                    .collect();
+                (app(self.syn("OpenTypeFamilyD"), head), th_insts)
+            }
+        };
+        let info = app(app(self.syn("FamilyI"), fam_dec), Expr::List(inst_decs, loc));
+        out.push(Expr::Tuple(vec![Some(self.str(module)), Some(self.str(&tf.name)), Some(info)], loc));
     }
 
     fn ast_var_arity(t: &Type, v: &str) -> usize {
@@ -3049,6 +3197,99 @@ pub fn imported_data_family_entries(module: &str, occ: &str, arity: usize, insts
     out
 }
 
+/// The `reify` entry of another module's open or closed type family:
+/// `FamilyI (ClosedTypeFamilyD head eqns) []` or `FamilyI (OpenTypeFamilyD head) [TySynInstD ...]`.
+pub fn imported_type_family_entry(
+    module: &str,
+    occ: &str,
+    info: &crate::tc::env::FamilyInfo,
+    kind: Option<&crate::tc::kinds::Kind>,
+    local_insts: &[&TypeEquation],
+    current: &str,
+    loc: Loc,
+) -> Expr {
+    use crate::tc::kinds::Kind;
+    let r = Reify { loc, module: module.to_string(), renamed: true };
+    let mut param_kinds: Vec<Kind> = Vec::with_capacity(info.arity);
+    let mut res_kind: Option<Kind> = None;
+    if let Some(k) = kind {
+        let mut cur = k;
+        while let Kind::Forall(_, body) = cur {
+            cur = body;
+        }
+        while param_kinds.len() < info.arity {
+            match cur {
+                Kind::Arr(a, b) => {
+                    param_kinds.push((**a).clone());
+                    cur = b;
+                }
+                Kind::Forall(_, body) => cur = body,
+                _ => break,
+            }
+        }
+        if param_kinds.len() == info.arity {
+            res_kind = Some(cur.clone());
+        }
+    }
+    let param_names: Vec<String> = (0..info.arity).map(|i| format!("a{i}")).collect();
+    let tvs: Vec<Expr> = param_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let k = match param_kinds.get(i) {
+                Some(k) => r.tc_kind(k),
+                None => r.syn("StarT"),
+            };
+            app(app(app(r.syn("KindedTV"), r.mk_name(name)), r.syn("BndrReq")), k)
+        })
+        .collect();
+    let res_kind_expr = match &res_kind {
+        Some(Kind::Star) | Some(Kind::Meta(_)) | None => None,
+        Some(k) => Some(r.tc_kind(k)),
+    };
+    let injective: Vec<String> = info
+        .injective
+        .iter()
+        .filter_map(|&idx| param_names.get(idx).cloned())
+        .collect();
+    let head = r.type_family_head(occ, tvs, res_kind_expr, &injective, &param_names);
+    let (fam_dec, inst_decs) = if info.closed {
+        let eqns: Vec<Expr> = info
+            .equations
+            .iter()
+            .map(|q| {
+                let names: Vec<String> = (0..q.nvars).map(|i| format!("t{i}")).collect();
+                let args: Vec<Expr> = q.args.iter().map(|a| r.tc_ty(a, &names)).collect();
+                r.ty_syn_eqn_expr(occ, args, r.tc_ty(&q.rhs, &names))
+            })
+            .collect();
+        (app(app(r.syn("ClosedTypeFamilyD"), head), Expr::List(eqns, loc)), Vec::new())
+    } else {
+        let mut insts: Vec<Expr> = info
+            .equations
+            .iter()
+            .filter(|q| !q.default)
+            .map(|q| {
+                let names: Vec<String> = (0..q.nvars).map(|i| format!("t{i}")).collect();
+                let args: Vec<Expr> = q.args.iter().map(|a| r.tc_ty(a, &names)).collect();
+                let eqn = r.ty_syn_eqn_expr(occ, args, r.tc_ty(&q.rhs, &names));
+                app(r.syn("TySynInstD"), eqn)
+            })
+            .collect();
+        if !local_insts.is_empty() {
+            let r_local = Reify { loc, module: current.to_string(), renamed: false };
+            for eq in local_insts {
+                let args: Vec<Expr> = eq.args.iter().map(|a| r_local.ty(a)).collect();
+                let eqn = r.ty_syn_eqn_expr(occ, args, r_local.ty(&eq.rhs));
+                insts.push(app(r.syn("TySynInstD"), eqn));
+            }
+        }
+        (app(r.syn("OpenTypeFamilyD"), head), insts)
+    };
+    let info_e = app(app(r.syn("FamilyI"), fam_dec), Expr::List(inst_decs, loc));
+    Expr::Tuple(vec![Some(r.str(module)), Some(r.str(occ)), Some(info_e)], loc)
+}
+
 /// The `reify` entry of a primitive type (`Int#`): `PrimTyConI name 0 True`.
 pub fn prim_entry(occ: &str, loc: Loc) -> Expr {
     let r = Reify { loc, module: "GHC.Prim".to_string(), renamed: true };
@@ -3245,6 +3486,18 @@ impl Reify {
                 n if n.starts_with("Builtin.'(,") => {
                     app(self.syn("PromotedTupleT"), Expr::Lit(Lit::Int((n.len() - "Builtin.'(".len()).to_string()), loc))
                 }
+                "*" | "Builtin.*" => self.syn("StarT"),
+                "Builtin.Constraint" => self.syn("ConstraintT"),
+                n if n.starts_with('#') => {
+                    let rest = &n[1..];
+                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        app(self.syn("LitT"), app(self.syn("NumTyLit"), Expr::Lit(Lit::Int(rest.into()), loc)))
+                    } else if rest.len() >= 2 && rest.starts_with('"') && rest.ends_with('"') {
+                        app(self.syn("LitT"), app(self.syn("StrTyLit"), self.str(&rest[1..rest.len() - 1])))
+                    } else {
+                        self.syn("WildCardT")
+                    }
+                }
                 n if n.contains('.') => {
                     let occ = crate::tc::types::unqualify(n);
                     if let Some(bare) = occ.strip_prefix('\'') {
@@ -3260,6 +3513,44 @@ impl Reify {
             Ty::Gen(i) => app(self.syn("VarT"), self.mk_name(names.get(*i as usize).map_or("t", String::as_str))),
             Ty::Skol(_, n) => app(self.syn("VarT"), self.mk_name(n)),
             _ => self.syn("WildCardT"),
+        }
+    }
+
+    fn tc_kind(&self, k: &crate::tc::kinds::Kind) -> Expr {
+        use crate::tc::kinds::Kind;
+        let loc = self.loc;
+        let appt = |f: Expr, a: Expr| app(app(self.syn("AppT"), f), a);
+        match k {
+            Kind::Star | Kind::Meta(_) => self.syn("StarT"),
+            Kind::Arr(a, b) => appt(appt(self.syn("ArrowT"), self.tc_kind(a)), self.tc_kind(b)),
+            Kind::App(f, a) => appt(self.tc_kind(f), self.tc_kind(a)),
+            Kind::Forall(_, b) => self.tc_kind(b),
+            Kind::Gen(i) | Kind::Bound(i) => app(self.syn("VarT"), self.mk_name(&format!("k{i}"))),
+            Kind::Con(c) => match c.as_str() {
+                "*" | "Type" | "GHC.Types.Type" | "GHC.Internal.Types.Type" => self.syn("StarT"),
+                "Constraint" | "GHC.Types.Constraint" | "GHC.Internal.Types.Constraint" => self.syn("ConstraintT"),
+                crate::tc::types::ARROW => self.syn("ArrowT"),
+                crate::tc::types::LIST => self.syn("ListT"),
+                "Builtin.()" => app(self.syn("TupleT"), Expr::Lit(Lit::Int("0".into()), loc)),
+                n if n.starts_with("Builtin.(,") => app(self.syn("TupleT"), Expr::Lit(Lit::Int((n.len() - "Builtin.(".len()).to_string()), loc)),
+                "Builtin.'[]" => self.syn("PromotedNilT"),
+                "Builtin.':" => self.syn("PromotedConsT"),
+                "Builtin.'()" => app(self.syn("PromotedTupleT"), Expr::Lit(Lit::Int("0".into()), loc)),
+                n if n.starts_with("Builtin.'(,") => {
+                    app(self.syn("PromotedTupleT"), Expr::Lit(Lit::Int((n.len() - "Builtin.'(".len()).to_string()), loc))
+                }
+                n if n.starts_with("Builtin.") => self.syn("StarT"),
+                n if n.contains('.') => {
+                    let occ = crate::tc::types::unqualify(n);
+                    if let Some(bare) = occ.strip_prefix('\'') {
+                        let module = n[..n.len() - occ.len()].trim_end_matches('.');
+                        app(self.syn("PromotedT"), Expr::NameQuote(false, QName { qual: Some(format!("%G:{module}")), name: bare.into() }, loc))
+                    } else {
+                        app(self.syn("ConT"), self.global_name(true, n))
+                    }
+                }
+                _ => self.syn("StarT"),
+            },
         }
     }
 }
@@ -3502,3 +3793,209 @@ pub fn replay_decs(line: &str, loc: Loc) -> Result<Vec<Decl>, String> {
     let rt = Runtime::new(Vec::new(), "hsc-splice".into());
     Conv { rt: &rt, loc }.top_decs(&cell)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tc::env::{FamEqn, FamilyInfo};
+    use crate::tc::kinds::Kind;
+    use crate::tc::types::Ty;
+
+    fn split_expr_apps(mut e: &Expr) -> (&Expr, Vec<&Expr>) {
+        let mut args = Vec::new();
+        while let Expr::App(f, a) = e {
+            args.push(a.as_ref());
+            e = f.as_ref();
+        }
+        args.reverse();
+        (e, args)
+    }
+
+    fn con_name(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::Con(q, _) => Some(q.name.as_str()),
+            _ => None,
+        }
+    }
+
+    fn str_lit(e: &Expr) -> Option<&str> {
+        match e {
+            Expr::Lit(Lit::Str(s), _) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn reify_table_emits_local_closed_and_open_type_families() {
+        let loc = Loc::default();
+        let a_bind = TyVarBind { name: "a".into(), kind: None, inferred: false };
+        let decls = vec![
+            Decl::TypeFamily {
+                name: "Mapped".into(),
+                params: vec![a_bind.clone()],
+                result_kind: None,
+                equations: Some(vec![
+                    TypeEquation {
+                        args: vec![Type::Con(QName::unqual("Int"), loc)],
+                        erased_kind_variables: Vec::new(),
+                        rhs: Type::Con(QName::unqual("Bool"), loc),
+                        loc,
+                    },
+                    TypeEquation {
+                        args: vec![Type::Var("a".into(), loc)],
+                        erased_kind_variables: Vec::new(),
+                        rhs: Type::Con(QName::unqual("Int"), loc),
+                        loc,
+                    },
+                ]),
+                abstract_closed: None,
+                data: false,
+                injective: Vec::new(),
+                loc,
+            },
+            Decl::TypeFamily {
+                name: "OpenF".into(),
+                params: vec![a_bind],
+                result_kind: None,
+                equations: None,
+                abstract_closed: None,
+                data: false,
+                injective: Vec::new(),
+                loc,
+            },
+            Decl::TypeInstance {
+                name: QName::unqual("OpenF"),
+                equation: TypeEquation {
+                    args: vec![Type::Con(QName::unqual("Int"), loc)],
+                    erased_kind_variables: Vec::new(),
+                    rhs: Type::Con(QName::unqual("Char"), loc),
+                    loc,
+                },
+                loc,
+            },
+        ];
+
+        let Expr::List(entries, _) = reify_table(&decls, "Main", &[], Vec::new(), loc) else {
+            panic!("expected list");
+        };
+        assert_eq!(entries.len(), 2);
+
+        // Closed type family: FamilyI (ClosedTypeFamilyD head [eqn1, eqn2]) []
+        let Expr::Tuple(t0, _) = &entries[0] else { panic!("expected tuple") };
+        assert_eq!(str_lit(t0[0].as_ref().unwrap()), Some("Main"));
+        assert_eq!(str_lit(t0[1].as_ref().unwrap()), Some("Mapped"));
+        let (head0, args0) = split_expr_apps(t0[2].as_ref().unwrap());
+        assert_eq!(con_name(head0), Some("FamilyI"));
+        let (dec_con0, dec_args0) = split_expr_apps(args0[0]);
+        assert_eq!(con_name(dec_con0), Some("ClosedTypeFamilyD"));
+        let Expr::List(eqns0, _) = dec_args0[1] else { panic!("expected equations list") };
+        assert_eq!(eqns0.len(), 2);
+        let Expr::List(insts0, _) = args0[1] else { panic!("expected instances list") };
+        assert!(insts0.is_empty());
+
+        // Open type family: FamilyI (OpenTypeFamilyD head) [TySynInstD ...]
+        let Expr::Tuple(t1, _) = &entries[1] else { panic!("expected tuple") };
+        assert_eq!(str_lit(t1[0].as_ref().unwrap()), Some("Main"));
+        assert_eq!(str_lit(t1[1].as_ref().unwrap()), Some("OpenF"));
+        let (head1, args1) = split_expr_apps(t1[2].as_ref().unwrap());
+        assert_eq!(con_name(head1), Some("FamilyI"));
+        let (dec_con1, _) = split_expr_apps(args1[0]);
+        assert_eq!(con_name(dec_con1), Some("OpenTypeFamilyD"));
+        let Expr::List(insts1, _) = args1[1] else { panic!("expected instances list") };
+        assert_eq!(insts1.len(), 1);
+        let (inst_con, _) = split_expr_apps(&insts1[0]);
+        assert_eq!(con_name(inst_con), Some("TySynInstD"));
+    }
+
+    #[test]
+    fn imported_type_family_entry_handles_closed_and_open_families() {
+        let loc = Loc::default();
+        let closed_info = FamilyInfo {
+            arity: 1,
+            data: false,
+            closed: true,
+            equations: vec![
+                FamEqn {
+                    nvars: 0,
+                    args: vec![Ty::con("GHC.Types.Int")],
+                    rhs: Ty::con("GHC.Types.Bool"),
+                    kinds: Vec::new(),
+                    default: false,
+                    var_kinds: Vec::new(),
+                },
+                FamEqn {
+                    nvars: 1,
+                    args: vec![Ty::Gen(0)],
+                    rhs: Ty::con("GHC.Types.Int"),
+                    kinds: Vec::new(),
+                    default: false,
+                    var_kinds: Vec::new(),
+                },
+            ],
+            injective: Vec::new(),
+            assoc_params: None,
+            assoc_class: None,
+        };
+        let closed_kind = crate::tc::kinds::arr(Kind::Star, Kind::Star);
+        let entry = imported_type_family_entry("THLib", "Mapped", &closed_info, Some(&closed_kind), &[], "Main", loc);
+        let Expr::Tuple(fields, _) = entry else { panic!("expected tuple") };
+        assert_eq!(str_lit(fields[0].as_ref().unwrap()), Some("THLib"));
+        assert_eq!(str_lit(fields[1].as_ref().unwrap()), Some("Mapped"));
+        let (fam_con, fam_args) = split_expr_apps(fields[2].as_ref().unwrap());
+        assert_eq!(con_name(fam_con), Some("FamilyI"));
+        let (dec_con, dec_args) = split_expr_apps(fam_args[0]);
+        assert_eq!(con_name(dec_con), Some("ClosedTypeFamilyD"));
+        let Expr::List(eqns, _) = dec_args[1] else { panic!("expected eqns") };
+        assert_eq!(eqns.len(), 2);
+        let Expr::List(insts, _) = fam_args[1] else { panic!("expected empty insts") };
+        assert!(insts.is_empty());
+
+        // Open family with default equation (filtered), injectivity, non-Star result kind, and a local instance.
+        let open_info = FamilyInfo {
+            arity: 1,
+            data: false,
+            closed: false,
+            equations: vec![
+                FamEqn {
+                    nvars: 0,
+                    args: vec![Ty::con("GHC.Types.Int")],
+                    rhs: Ty::con("GHC.Types.Bool"),
+                    kinds: Vec::new(),
+                    default: false,
+                    var_kinds: Vec::new(),
+                },
+                FamEqn {
+                    nvars: 1,
+                    args: vec![Ty::Gen(0)],
+                    rhs: Ty::con("GHC.Types.Int"),
+                    kinds: Vec::new(),
+                    default: true,
+                    var_kinds: Vec::new(),
+                },
+            ],
+            injective: vec![0],
+            assoc_params: None,
+            assoc_class: None,
+        };
+        let local_eq = TypeEquation {
+            args: vec![Type::Con(QName::unqual("Char"), loc)],
+            erased_kind_variables: Vec::new(),
+            rhs: Type::Con(QName::unqual("Int"), loc),
+            loc,
+        };
+        let open_kind = crate::tc::kinds::arr(Kind::Star, Kind::Con("GHC.Types.Constraint".into()));
+        let open_entry = imported_type_family_entry("THLib", "OpenF", &open_info, Some(&open_kind), &[&local_eq], "Main", loc);
+        let Expr::Tuple(ofields, _) = open_entry else { panic!("expected tuple") };
+        let (ofam_con, ofam_args) = split_expr_apps(ofields[2].as_ref().unwrap());
+        assert_eq!(con_name(ofam_con), Some("FamilyI"));
+        let (odec_con, odec_args) = split_expr_apps(ofam_args[0]);
+        assert_eq!(con_name(odec_con), Some("OpenTypeFamilyD"));
+        let (tfh_con, tfh_args) = split_expr_apps(odec_args[0]);
+        assert_eq!(con_name(tfh_con), Some("TypeFamilyHead"));
+        assert_eq!(con_name(split_expr_apps(tfh_args[2]).0), Some("TyVarSig"));
+        assert_eq!(con_name(split_expr_apps(tfh_args[3]).0), Some("Just"));
+        let Expr::List(oinsts, _) = ofam_args[1] else { panic!("expected insts") };
+        assert_eq!(oinsts.len(), 2);
+    }
+}
+

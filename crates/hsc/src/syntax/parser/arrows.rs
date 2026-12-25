@@ -889,7 +889,7 @@ impl UsedVars {
             Pat::Splice(..) => {
                 self.all = true;
             }
-            Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) => {}
+            Pat::Var(..) | Pat::Wild(_) | Pat::Lit(..) | Pat::NegLit(..) | Pat::TyArg(..) => {}
         }
     }
 

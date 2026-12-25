@@ -234,8 +234,23 @@ impl Parser {
                 }
                 let mut pats = Vec::new();
                 while !self.at_res(ROp::RArrow) {
-                    let a = self.aexp_postfix()?;
-                    pats.push(self.expr_to_pat(a)?);
+                    if self.at_res(ROp::At) && !self.raw().space_after {
+                        let at_loc = self.loc();
+                        if !self.exts.is_on("TypeAbstractions") {
+                            return Err(ParseError {
+                                line: at_loc.line,
+                                col: at_loc.col,
+                                msg: "An invisible ‘@’ binder requires TypeAbstractions".into(),
+                            });
+                        }
+                        self.bump();
+                        let t = self.atype()?;
+                        self.validate_invis_ty_binder(&t)?;
+                        pats.push(Pat::TyArg(t, at_loc));
+                    } else {
+                        let a = self.aexp_postfix()?;
+                        pats.push(self.expr_to_pat(a)?);
+                    }
                 }
                 self.bump();
                 let body = self.expr()?;
@@ -363,7 +378,9 @@ impl Parser {
                 e = Expr::App(Box::new(e), Box::new(a));
             } else if self.at_res(ROp::At) && self.raw().space_before && !self.raw().space_after {
                 let loc = self.loc();
-                self.require_ext("TypeApplications")?;
+                if !self.exts.is_on("TypeApplications") && !self.exts.is_on("TypeAbstractions") {
+                    self.require_ext("TypeApplications")?;
+                }
                 self.bump();
                 let t = self.atype()?;
                 e = Expr::TyApp(Box::new(e), t, loc);

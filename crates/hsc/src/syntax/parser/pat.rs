@@ -24,41 +24,81 @@ impl Parser {
                 }
                 Pat::Lit(l, loc)
             }
-            Expr::App(..) => {
+            Expr::App(..) | Expr::TyApp(..) => {
+                enum SpineArg {
+                    Val(Expr),
+                    Ty(Type, Loc),
+                }
                 let mut args = Vec::new();
                 let mut head = e;
-                while let Expr::App(f, a) = head {
-                    args.push(*a);
-                    head = *f;
+                loop {
+                    match head {
+                        Expr::App(f, a) => {
+                            args.push(SpineArg::Val(*a));
+                            head = *f;
+                        }
+                        Expr::TyApp(f, t, tloc) => {
+                            args.push(SpineArg::Ty(t, tloc));
+                            head = *f;
+                        }
+                        other => {
+                            head = other;
+                            break;
+                        }
+                    }
                 }
                 args.reverse();
-                if let Expr::Var(q, loc) = &head {
-                    if q.qual.is_none() && q.name == crate::th::QUASI_QUOTE && args.len() == 2 {
-                        let loc = *loc;
-                        let mut it = args.into_iter();
-                        let quoter = it.next().expect("quoter");
-                        let text = it.next().expect("text");
-                        let quote_pat = Expr::Var(
-                            QName { qual: Some("%G:GHC.Internal.TH.Quote".into()), name: "quotePat".into() },
-                            loc,
-                        );
-                        let body = Expr::App(Box::new(Expr::App(Box::new(quote_pat), Box::new(quoter))), Box::new(text));
-                        return Ok(Pat::Splice(Box::new(body), loc));
+                let all_val = args.iter().all(|a| matches!(a, SpineArg::Val(_)));
+                if all_val {
+                    if let Expr::Var(q, loc) = &head {
+                        if q.qual.is_none() && q.name == crate::th::QUASI_QUOTE && args.len() == 2 {
+                            let loc = *loc;
+                            let mut it = args.into_iter().map(|a| match a {
+                                SpineArg::Val(e) => e,
+                                SpineArg::Ty(..) => unreachable!(),
+                            });
+                            let quoter = it.next().expect("quoter");
+                            let text = it.next().expect("text");
+                            let quote_pat = Expr::Var(
+                                QName { qual: Some("%G:GHC.Internal.TH.Quote".into()), name: "quotePat".into() },
+                                loc,
+                            );
+                            let body = Expr::App(Box::new(Expr::App(Box::new(quote_pat), Box::new(quoter))), Box::new(text));
+                            return Ok(Pat::Splice(Box::new(body), loc));
+                        }
                     }
                 }
                 match head {
                     Expr::Con(q, loc) => {
                         let mut pats = Vec::with_capacity(args.len());
                         for a in args {
-                            pats.push(self.expr_to_pat(a)?);
+                            match a {
+                                SpineArg::Val(x) => pats.push(self.expr_to_pat(x)?),
+                                SpineArg::Ty(t, tloc) => {
+                                    if !self.exts.is_on("TypeApplications") {
+                                        if self.exts.is_on("TypeAbstractions") {
+                                            self.validate_invis_ty_binder(&t)?;
+                                        } else {
+                                            return Err(ParseError {
+                                                line: tloc.line,
+                                                col: tloc.col,
+                                                msg: "A type argument in a pattern requires TypeApplications".into(),
+                                            });
+                                        }
+                                    }
+                                    pats.push(Pat::TyArg(t, tloc));
+                                }
+                            }
                         }
                         Pat::Con(q, pats, loc)
                     }
                     // The tuple constructor in prefix form, `(,) a b`: the tuple pattern.
-                    Expr::Tuple(elems, loc) if elems.iter().all(Option::is_none) && elems.len() == args.len() => {
+                    Expr::Tuple(elems, loc) if all_val && elems.iter().all(Option::is_none) && elems.len() == args.len() => {
                         let mut pats = Vec::with_capacity(args.len());
                         for a in args {
-                            pats.push(self.expr_to_pat(a)?);
+                            if let SpineArg::Val(x) = a {
+                                pats.push(self.expr_to_pat(x)?);
+                            }
                         }
                         Pat::Tuple(pats, loc)
                     }

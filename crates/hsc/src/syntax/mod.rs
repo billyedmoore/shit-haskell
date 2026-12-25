@@ -147,6 +147,8 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
         lexed.pragmas.iter().filter(|p| (p.name == "INLINE" || p.name == "NOINLINE") && p.col == 1).cloned().collect();
     let inst_inline_pragmas: Vec<lexer::Pragma> =
         lexed.pragmas.iter().filter(|p| (p.name == "INLINE" || p.name == "NOINLINE") && p.col > 1).cloned().collect();
+    let complete_pragmas: Vec<lexer::Pragma> =
+        lexed.pragmas.iter().filter(|p| p.name == "COMPLETE").cloned().collect();
     exts.unknown_pragmas = lexed.unknown_pragmas;
     let mut tokens = lexed.tokens;
     if th_quotes {
@@ -233,6 +235,29 @@ pub fn parse_module_source(src: &str, flags: &[String]) -> Result<(ast::Module, 
                 _ => {}
             }
         }
+    }
+    for p in complete_pragmas {
+        let line_off = p.body_loc.line.saturating_sub(1);
+        let col_off = p.body_loc.col.saturating_sub(1);
+        let lexed = lexer::lex_for_module(&p.body, &exts).map_err(|e| {
+            let line = e.line + line_off;
+            let col = if e.line == 1 { e.col + col_off } else { e.col };
+            at(line, col, e.msg)
+        })?;
+        let tokens: Vec<token::Token> = lexed.tokens.into_iter().map(|mut t| {
+            if t.line == 1 {
+                t.col += col_off;
+            }
+            if t.end_line == 1 {
+                t.end_col += col_off;
+            }
+            t.line += line_off;
+            t.end_line += line_off;
+            t
+        }).collect();
+        let decl = parser::parse_complete(&tokens, Loc { line: p.line, col: p.col })
+            .map_err(|e| at(e.line, e.col, e.msg))?;
+        module.decls.push(decl);
     }
     Ok((module, exts))
 }
@@ -744,6 +769,110 @@ mod parser_gate_regression_tests {
         assert!(
             matches!(rhs, Expr::OpChain(ref items, _) if matches!(items.as_slice(), [OpItem::Neg(_), OpItem::Operand(_)])),
             "without LexicalNegation, expected Neg for `(- 5)`, got: {rhs:?}"
+        );
+    }
+
+    #[test]
+    fn complete_pragma_parsing() {
+        let m = parse_ok(
+            "module M where\n\
+             data T = A | Int :+: Int\n\
+             data Void\n\
+             {-# COMPLETE A, (:+:) :: T #-}\n\
+             {-# COMPLETE A #-}\n\
+             {-# COMPLETE :: Void #-}\n",
+        );
+        let completes: Vec<_> = m
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Complete { cons, tycon, .. } => Some((cons, tycon)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(completes.len(), 3);
+        assert_eq!(completes[0].0.len(), 2);
+        assert_eq!(completes[0].0[0].0.name, "A");
+        assert_eq!(completes[0].0[1].0.name, ":+:");
+        assert_eq!(completes[0].1.as_ref().map(|(q, _)| q.name.as_str()), Some("T"));
+        assert_eq!(completes[1].0.len(), 1);
+        assert_eq!(completes[1].0[0].0.name, "A");
+        assert!(completes[1].1.is_none());
+        assert!(completes[2].0.is_empty());
+        assert_eq!(completes[2].1.as_ref().map(|(q, _)| q.name.as_str()), Some("Void"));
+
+        for bad in [
+            "module M where\n{-# COMPLETE #-}\n",
+            "module M where\n{-# COMPLETE A :: #-}\n",
+            "module M where\n{-# COMPLETE A, #-}\n",
+            "module M where\n{-# COMPLETE foo :: T #-}\n",
+        ] {
+            parse_err(bad);
+        }
+    }
+
+    #[test]
+    fn type_abstractions_parsing_and_gating() {
+        use super::ast::Pat;
+
+        let m = parse_ok(
+            "{-# LANGUAGE TypeAbstractions #-}\n\
+             module M where\n\
+             data Box a = Box a\n\
+             f @t @(a :: k) @_ x = x\n\
+             g = \\ @a @_ x -> x\n\
+             h (Box @a x) = x\n",
+        );
+        let funs: Vec<_> = m
+            .decls
+            .iter()
+            .filter_map(|d| match d {
+                Decl::Fun { name, clauses, .. } => Some((name.as_str(), clauses)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(funs[0].0, "f");
+        assert_eq!(funs[0].1[0].pats.len(), 4);
+        assert_eq!(funs[0].1[0].value_arity(), 1);
+        assert!(matches!(funs[0].1[0].pats[0], Pat::TyArg(..)));
+        assert!(matches!(funs[0].1[0].pats[1], Pat::TyArg(..)));
+        assert!(matches!(funs[0].1[0].pats[2], Pat::TyArg(..)));
+        assert_eq!(funs[2].0, "h");
+        assert!(matches!(
+            &funs[2].1[0].pats[0],
+            Pat::Con(_, args, _) if args.len() == 2 && matches!(args[0], Pat::TyArg(..))
+        ));
+
+        // As-patterns `a@x` remain unaffected under TypeAbstractions.
+        let as_mod = parse_ok("{-# LANGUAGE TypeAbstractions #-}\nmodule M where\nf a@x = a\n");
+        let f_pats = as_mod
+            .decls
+            .iter()
+            .find_map(|d| match d {
+                Decl::Fun { clauses, .. } => Some(&clauses[0].pats),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(f_pats.as_slice(), [Pat::As(n, _, _)] if n == "a"));
+
+        // Non-binder types in equation/lambda/constructor patterns under TypeAbstractions alone fail.
+        for bad in [
+            "{-# LANGUAGE TypeAbstractions #-}\nmodule M where\nf @Int x = x\n",
+            "{-# LANGUAGE TypeAbstractions #-}\nmodule M where\ng = \\ @Int x -> x\n",
+            "{-# LANGUAGE NoTypeApplications, TypeAbstractions #-}\nmodule M where\ndata Box a = Box a\nh (Box @Int x) = x\n",
+            "module M where\nf @t x = x\n",
+            "module M where\ng = \\ @t x -> x\n",
+            "{-# LANGUAGE TypeApplications #-}\nmodule M where\nf @t x = x\n",
+        ] {
+            parse_err(bad);
+        }
+
+        // With TypeApplications, concrete type patterns in constructor patterns parse.
+        parse_ok(
+            "{-# LANGUAGE TypeApplications #-}\n\
+             module M where\n\
+             data Box a = Box a\n\
+             h (Box @Int x) = x\n",
         );
     }
 }
