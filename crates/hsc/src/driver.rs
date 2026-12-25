@@ -862,7 +862,11 @@ impl Driver {
             let real = real.to_string();
             let target = self.find_in_package_dir(dir, &real.replace('.', "/"));
             let plain = self.find_module(&real);
-            let key = if target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path) {
+            let key = if target
+                .as_ref()
+                .zip(plain.as_ref())
+                .is_some_and(|(t, p)| t.path == p.path && t.pkg_dir == p.pkg_dir)
+            {
                 real.clone()
             } else {
                 let key = Self::pkg_dir_key(&real, dir);
@@ -905,7 +909,10 @@ impl Driver {
             let target = self.find_in_package_dir(dir, &stem);
             let plain = self.find_module(real);
             let key = if real != &m.name
-                && target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path)
+                && target
+                    .as_ref()
+                    .zip(plain.as_ref())
+                    .is_some_and(|(t, p)| t.path == p.path && t.pkg_dir == p.pkg_dir)
             {
                 real.clone()
             } else {
@@ -930,8 +937,12 @@ impl Driver {
                 .filter(|d| Self::dir_of_package(d, &pkg) && !self.is_hidden_in_pkg(d, &imp.module))
                 .find_map(|d| self.find_in_package_dir(d, &stem).map(|f| (d.clone(), f)))
             {
-                let plain = self.find_module(&imp.module).map(|f| f.path);
-                if plain.as_ref() == Some(&found.path) && imp.module != m.name {
+                let plain = self.find_module(&imp.module);
+                if plain
+                    .as_ref()
+                    .is_some_and(|p| p.path == found.path && p.pkg_dir == found.pkg_dir)
+                    && imp.module != m.name
+                {
                     continue;
                 }
                 let key = Self::pkg_dir_key(&imp.module, &dir);
@@ -950,7 +961,10 @@ impl Driver {
             let target = self.find_in_package_dir(dir, &rstem);
             let plain = self.find_module(real);
             let key = if real != &m.name
-                && target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path)
+                && target
+                    .as_ref()
+                    .zip(plain.as_ref())
+                    .is_some_and(|(t, p)| t.path == p.path && t.pkg_dir == p.pkg_dir)
             {
                 real.clone()
             } else {
@@ -1010,7 +1024,10 @@ impl Driver {
                     None => continue,
                 },
             };
-            if found.as_ref().map(|f| &f.path) == Some(&own.path) {
+            if found
+                .as_ref()
+                .is_some_and(|f| f.path == own.path && f.pkg_dir == own.pkg_dir)
+            {
                 continue;
             }
             // A hidden module whose name is not claimed by any home module or other package
@@ -4358,7 +4375,7 @@ mod cache_tests {
         iface(
             &fp_dir,
             "System.OsString.Internal.Types",
-            "module System.OsString.Internal.Types (PosixString(..), getPosixString) where\n\
+            "module System.OsString.Internal.Types (PosixString(..)) where\n\
              data Tag = FpTag\n\
              newtype PosixString = PS { getPosixString :: Tag }\n",
         );
@@ -4371,7 +4388,7 @@ mod cache_tests {
         iface(
             &os_dir,
             "System.OsString.Internal.Types",
-            "module System.OsString.Internal.Types (PosixString(..), getPosixString) where\n\
+            "module System.OsString.Internal.Types (PosixString(..)) where\n\
              data Tag = OsTag\n\
              newtype PosixString = PS { getPosixString :: Tag }\n",
         );
@@ -4470,97 +4487,105 @@ mod cache_tests {
         let s = Sources::new();
         s.write(
             "Value.hs",
-            "{-# LANGUAGE MultiParamTypeClasses, FunctionalDependencies #-}\n\
-             module Value where\n\
-             class MonadEval head val env m | val -> head, m -> val, m -> env where\n\
-               eval :: env -> head -> m val",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FunctionalDependencies #-}
+module Value where
+class MonadEval head val env m | val -> head, m -> val, m -> env where
+  eval :: env -> head -> m val
+"#,
         );
         s.write(
             "MonoVal.hs",
-            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}\n\
-             module MonoVal where\n\
-             import Value\n\
-             data Val = MVal\n\
-             data Head = MHead\n\
-             data Env = MEnv Val\n\
-             class Sig v m where getSig :: m v\n\
-             instance Sig Val m => MonadEval Head Val Env m where\n\
-               eval _ _ = getSig",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}
+module MonoVal where
+import Value
+data Val = MVal
+data Head = MHead
+data Env = MEnv Val
+class Sig v m where getSig :: m v
+instance Sig Val m => MonadEval Head Val Env m where
+  eval _ _ = getSig
+"#,
         );
         s.write(
             "ClosVal.hs",
-            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}\n\
-             module ClosVal where\n\
-             import Value\n\
-             data Val = CVal\n\
-             data Head = CHead\n\
-             data Env = CEnv Val\n\
-             class Sig v m where getSig :: m v\n\
-             instance Sig Val m => MonadEval Head Val Env m where\n\
-               eval _ _ = getSig",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}
+module ClosVal where
+import Value
+data Val = CVal
+data Head = CHead
+data Env = CEnv Val
+class Sig v m where getSig :: m v
+instance Sig Val m => MonadEval Head Val Env m where
+  eval _ _ = getSig
+"#,
         );
         s.write(
             "UseMono.hs",
-            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances #-}\n\
-             module UseMono where\n\
-             import Value\n\
-             import MonoVal\n\
-             newtype M1 a = M1 a\n\
-             instance Sig Val M1 where getSig = M1 MVal\n\
-             runM1 :: M1 a -> a\n\
-             runM1 (M1 x) = x\n\
-             useMono :: Val\n\
-             useMono = runM1 (eval (MEnv MVal) MHead)",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances #-}
+module UseMono where
+import Value
+import MonoVal
+newtype M1 a = M1 a
+instance Sig Val M1 where getSig = M1 MVal
+runM1 :: M1 a -> a
+runM1 (M1 x) = x
+useMono :: Val
+useMono = runM1 (eval (MEnv MVal) MHead)
+"#,
         );
         s.write(
             "UseClos.hs",
-            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances #-}\n\
-             module UseClos where\n\
-             import Value\n\
-             import ClosVal\n\
-             newtype M2 a = M2 a\n\
-             instance Sig Val M2 where getSig = M2 CVal\n\
-             runM2 :: M2 a -> a\n\
-             runM2 (M2 x) = x\n\
-             useClos :: Val\n\
-             useClos = runM2 (eval (CEnv CVal) CHead)",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances #-}
+module UseClos where
+import Value
+import ClosVal
+newtype M2 a = M2 a
+instance Sig Val M2 where getSig = M2 CVal
+runM2 :: M2 a -> a
+runM2 (M2 x) = x
+useClos :: Val
+useClos = runM2 (eval (CEnv CVal) CHead)
+"#,
         );
         s.write(
             "BothNoUse.hs",
-            "module BothNoUse where\n\
-             import UseMono (useMono)\n\
-             import UseClos (useClos)\n\
-             import qualified MonoVal\n\
-             import qualified ClosVal\n\
-             data Pair a b = Pair a b\n\
-             both :: Pair MonoVal.Val ClosVal.Val\n\
-             both = Pair useMono useClos",
+            r#"module BothNoUse where
+import UseMono (useMono)
+import UseClos (useClos)
+import qualified MonoVal
+import qualified ClosVal
+data Pair a b = Pair a b
+both :: Pair MonoVal.Val ClosVal.Val
+both = Pair useMono useClos
+"#,
         );
         s.write(
             "DirectConflict.hs",
-            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}\n\
-             module DirectConflict where\n\
-             import Value\n\
-             import MonoVal ()\n\
-             data Val = DVal\n\
-             data Head = DHead\n\
-             data Env = DEnv Val\n\
-             class Sig v m where getSig :: m v\n\
-             instance Sig Val m => MonadEval Head Val Env m where\n\
-               eval _ _ = getSig",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}
+module DirectConflict where
+import Value
+import MonoVal ()
+data Val = DVal
+data Head = DHead
+data Env = DEnv Val
+class Sig v m where getSig :: m v
+instance Sig Val m => MonadEval Head Val Env m where
+  eval _ _ = getSig
+"#,
         );
         s.write(
             "TransitiveConflict.hs",
-            "{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}\n\
-             module TransitiveConflict where\n\
-             import Value\n\
-             import UseMono ()\n\
-             data Val = TVal\n\
-             data Head = THead\n\
-             data Env = TEnv Val\n\
-             class Sig v m where getSig :: m v\n\
-             instance Sig Val m => MonadEval Head Val Env m where\n\
-               eval _ _ = getSig",
+            r#"{-# LANGUAGE MultiParamTypeClasses, FlexibleInstances, UndecidableInstances #-}
+module TransitiveConflict where
+import Value
+import UseMono ()
+data Val = TVal
+data Head = THead
+data Env = TEnv Val
+class Sig v m where getSig :: m v
+instance Sig Val m => MonadEval Head Val Env m where
+  eval _ _ = getSig
+"#,
         );
 
         let mut d = s.driver();
