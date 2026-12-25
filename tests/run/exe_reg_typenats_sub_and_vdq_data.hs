@@ -85,7 +85,7 @@ data Args (name :: Name) (ks :: Params name) = Args
 type family Res (name :: Name) (ks :: Params name) (x :: Type) :: Type
 type instance Res 'N1 ks x = Nat
 
-data Exp (a :: Type)
+type Exp a = a -> Type
 
 data NDFamily_ :: forall (name :: Name) -> forall (ks :: Params name). ParamsProxy name ks -> Res name ks Any :~: r -> Args name ks -> Exp r
 
