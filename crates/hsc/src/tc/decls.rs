@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::bind::explicit_binders;
 use super::convert::{global_tycon_name, tvar_index, visible_signature_vars};
-use super::env::{ClassInfo, InstInfo, Synonym, TyConInfo};
+use super::env::{ClassInfo, InstInfo, OverlapMode, Synonym, TyConInfo};
 use super::types::{subst_gen, subst_gen_pred, Pred, Scheme, Ty};
 use super::{count_args, Checker, Given, TcError, TcErrors, Wanted, TR};
 use crate::core::{Alt, Core, TopBind};
@@ -150,13 +150,22 @@ impl Checker {
         head.iter().enumerate().map(|(i, t)| self.rep_of_type(t).or_else(|| kinds.get(i).cloned().flatten())).collect()
     }
 
-    fn prior_instance(&self, class: &str, head: &[Ty], kinds: &[Option<String>], var_kinds: &[Option<String>], ctx: &[Pred]) -> Option<usize> {
+    fn prior_instance(
+        &self,
+        class: &str,
+        head: &[Ty],
+        kinds: &[Option<String>],
+        var_kinds: &[Option<String>],
+        ctx: &[Pred],
+        declared: &HashMap<String, Option<Loc>>,
+    ) -> Option<usize> {
         let prefix = format!("{}.$f", self.module);
         let reps = self.instance_reps(head, kinds);
         self.env.instances.position(class, |old| {
             let mut lr = HashMap::new();
             let mut rl = HashMap::new();
             old.dict.starts_with(&prefix)
+                && !declared.contains_key(&old.dict)
                 && self.instance_reps(&old.head, &old.kinds) == reps
                 && Self::alpha_heads(&old.head, head, &mut lr, &mut rl)
                 && old.ctx.len() == ctx.len()
@@ -165,23 +174,195 @@ impl Checker {
         })
     }
 
-    fn check_duplicate_instance(&self, class: &str, head: &[Ty], kinds: &[Option<String>], var_kinds: &[Option<String>], declared: &HashMap<String, Loc>) -> TR<()> {
+    fn check_duplicate_instance(
+        &self,
+        class: &str,
+        head: &[Ty],
+        kinds: &[Option<String>],
+        var_kinds: &[Option<String>],
+        declared: &HashMap<String, Option<Loc>>,
+    ) -> TR<()> {
         let reps = self.instance_reps(head, kinds);
         let duplicate = self.env.instances.for_class(class).find(|old| {
             let mut lr = HashMap::new();
-            // The implementation may repeat an instance declared in its own boot interface.
-            declared.contains_key(&old.dict)
+            // The implementation may repeat an instance declared in its own boot interface;
+            // unboxed-head instances are tracked as `None` in `declared` so they do not collide
+            // with boxed instances that share the same erased representation.
+            declared.get(&old.dict).copied().flatten().is_some()
                 && self.instance_reps(&old.head, &old.kinds) == reps
                 && Self::alpha_heads(&old.head, head, &mut lr, &mut HashMap::new())
                 // Heads that differ only in the kinds of their variables are different instances.
                 && Self::same_var_kinds(&old.var_kinds, var_kinds, &lr)
         });
-        if let Some(previous) = duplicate.and_then(|old| declared.get(&old.dict)) {
+        if let Some(previous) = duplicate.and_then(|old| declared.get(&old.dict).copied().flatten()) {
             let head = Pred { class: class.into(), args: head.to_vec() };
             return self.err(format!(
                 "Duplicate instance declaration for ‘{}’\nThe previous declaration is at line {}, column {}.",
                 self.show_pred(&head), previous.line, previous.col
             ));
+        }
+        Ok(())
+    }
+
+    /// Checks GHC's functional dependency consistency condition (`[GHC-46208]`):
+    /// for each fundep `from -> to` of `class` and every existing instance `old`,
+    /// if the `from` arguments of `old` and the new instance unify under MGU `θ`
+    /// (with kind-compatible variables), then their `to` arguments must also unify under `θ`.
+    fn check_fundep_consistency(
+        &self,
+        class: &str,
+        head: &[Ty],
+        nvars: u32,
+        kinds: &[Option<String>],
+        var_kinds: &[Option<String>],
+        replacing_dict: Option<&str>,
+    ) -> TR<()> {
+        let Some(info) = self.env.classes.get(class) else {
+            return Ok(());
+        };
+        if info.fundeps.is_empty() {
+            return Ok(());
+        }
+        fn max_gen_plus_one(t: &Ty) -> u32 {
+            match t {
+                Ty::Gen(i) => i + 1,
+                Ty::App(f, a) => max_gen_plus_one(f).max(max_gen_plus_one(a)),
+                _ => 0,
+            }
+        }
+        fn shift_gens(t: &Ty, offset: u32) -> Ty {
+            match t {
+                Ty::Gen(i) => Ty::Gen(i + offset),
+                Ty::App(f, a) => Ty::app(shift_gens(f, offset), shift_gens(a, offset)),
+                _ => t.clone(),
+            }
+        }
+        fn resolve_gen(t: &Ty, subst: &[Option<Ty>]) -> Ty {
+            let mut cur = t.strip_kind_sig();
+            while let Ty::Gen(v) = cur {
+                if let Some(Some(next)) = subst.get(*v as usize) {
+                    cur = next.strip_kind_sig();
+                } else {
+                    break;
+                }
+            }
+            cur.clone()
+        }
+        fn occurs_gen(v: u32, t: &Ty, subst: &[Option<Ty>]) -> bool {
+            match resolve_gen(t, subst) {
+                Ty::Gen(w) => w == v,
+                Ty::App(f, a) => occurs_gen(v, &f, subst) || occurs_gen(v, &a, subst),
+                _ => false,
+            }
+        }
+        fn is_family_app(t: &Ty, env: &super::env::Env) -> bool {
+            matches!(t.strip_kind_sig().split_apps().0, Ty::Con(c) if env.families.contains_key(c))
+        }
+        fn unify_fundep_ty(a: &Ty, b: &Ty, subst: &mut [Option<Ty>], env: &super::env::Env) -> bool {
+            let a = resolve_gen(a, subst);
+            let b = resolve_gen(b, subst);
+            if a == b {
+                return true;
+            }
+            if is_family_app(&a, env) || is_family_app(&b, env) {
+                return true;
+            }
+            match (&a, &b) {
+                (Ty::Gen(v), _) => {
+                    if occurs_gen(*v, &b, subst) {
+                        return false;
+                    }
+                    if let Some(slot) = subst.get_mut(*v as usize) {
+                        *slot = Some(b);
+                    }
+                    true
+                }
+                (_, Ty::Gen(v)) => {
+                    if occurs_gen(*v, &a, subst) {
+                        return false;
+                    }
+                    if let Some(slot) = subst.get_mut(*v as usize) {
+                        *slot = Some(a);
+                    }
+                    true
+                }
+                (Ty::App(f1, x1), Ty::App(f2, x2)) => {
+                    unify_fundep_ty(f1, f2, subst, env) && unify_fundep_ty(x1, x2, subst, env)
+                }
+                _ => false,
+            }
+        }
+        let kind_opt_compat = |a: Option<&Option<String>>, b: Option<&Option<String>>| -> bool {
+            match (a.and_then(|x| x.as_deref()), b.and_then(|x| x.as_deref())) {
+                (Some(x), Some(y)) => match (x.strip_prefix("kind:"), y.strip_prefix("kind:")) {
+                    (Some(kx), Some(ky)) => super::families::same_kind(kx, ky),
+                    _ => x == y,
+                },
+                _ => true,
+            }
+        };
+        let n2 = nvars.max(head.iter().map(max_gen_plus_one).max().unwrap_or(0)) as usize;
+        for old in self.env.instances.for_class(class) {
+            if replacing_dict.is_some_and(|d| old.dict == d) || old.head.len() != head.len() {
+                continue;
+            }
+            let n1 = old.nvars.max(old.head.iter().map(max_gen_plus_one).max().unwrap_or(0)) as usize;
+            let total_vars = n1 + n2;
+            let shifted_new: Vec<Ty> = head.iter().map(|t| shift_gens(t, n1 as u32)).collect();
+            for (from, to) in &info.fundeps {
+                if from.iter().any(|&i| i >= head.len() || !kind_opt_compat(old.kinds.get(i), kinds.get(i))) {
+                    continue;
+                }
+                if to.iter().any(|&j| j >= head.len()) {
+                    continue;
+                }
+                let mut subst: Vec<Option<Ty>> = vec![None; total_vars];
+                if !from.iter().all(|&i| unify_fundep_ty(&old.head[i], &shifted_new[i], &mut subst, &self.env)) {
+                    continue;
+                }
+                // Check whether kind-distinct variables make the `from` unification impossible
+                // (e.g., `KnownNat n => Reifies n Integer` vs `KnownSymbol n => Reifies n String`).
+                let mut root_kinds: HashMap<u32, &str> = HashMap::new();
+                let mut var_kinds_compat = true;
+                for v in 0..total_vars {
+                    let kv = if v < n1 {
+                        old.var_kinds.get(v).and_then(|k| k.as_deref())
+                    } else {
+                        var_kinds.get(v - n1).and_then(|k| k.as_deref())
+                    };
+                    let Some(kv) = kv else { continue };
+                    match resolve_gen(&Ty::Gen(v as u32), &subst) {
+                        Ty::Gen(w) => {
+                            if let Some(&prev) = root_kinds.get(&w) {
+                                if !super::families::same_kind(prev, kv) {
+                                    var_kinds_compat = false;
+                                    break;
+                                }
+                            } else {
+                                root_kinds.insert(w, kv);
+                            }
+                        }
+                        other => {
+                            if self.var_kind_name(&other).is_some_and(|have| !super::families::same_kind(&have, kv)) {
+                                var_kinds_compat = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !var_kinds_compat {
+                    continue;
+                }
+                if !to.iter().all(|&j| unify_fundep_ty(&old.head[j], &shifted_new[j], &mut subst, &self.env)) {
+                    let old_pred = Pred { class: class.into(), args: old.head.clone() };
+                    let new_pred = Pred { class: class.into(), args: head.to_vec() };
+                    return self.err(format!(
+                        "Functional dependencies conflict between instance declarations:\n  instance {}\n  instance {}",
+                        self.show_pred(&old_pred),
+                        self.show_pred(&new_pred),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -578,7 +759,7 @@ impl Checker {
         }
 
         // 5. Instance headers, visible before any body is checked.
-        let mut all_insts: Vec<InstDecl> = Vec::new();
+        let mut all_insts: Vec<(InstDecl, String)> = Vec::new();
         let mut derived_insts: Vec<(usize, DataDecl, bool)> = Vec::new();
         for d in decls {
             if let Decl::Instance(id) = d {
@@ -588,7 +769,8 @@ impl Checker {
                     }
                 }
                 match self.instance_header(id, &mut instance_locs) {
-                    Ok(()) => all_insts.push(id.clone()),
+                    Ok(Some(dict)) => all_insts.push((id.clone(), dict)),
+                    Ok(None) => {}
                     Err(e) => self.record_error(e),
                 }
             }
@@ -602,13 +784,14 @@ impl Checker {
                 }
                 let before = self.env.instances.len();
                 match self.instance_header(id, &mut instance_locs) {
-                    Ok(()) => {
-                        all_insts.push(id.clone());
+                    Ok(Some(dict)) => {
+                        all_insts.push((id.clone(), dict));
                         if let Some(dd) = derived_from.get(i).filter(|_| self.env.instances.len() > before) {
                             let anyclass = id.overlap.as_deref() == Some(super::derive::DERIVED_ANYCLASS_MARK);
                             derived_insts.push((self.env.instances.len() - 1, dd.clone(), anyclass));
                         }
                     }
+                    Ok(None) => {}
                     Err(e) => self.record_error(e),
                 }
             }
@@ -723,9 +906,9 @@ impl Checker {
                 }
             }
             let slow = std::env::var_os("HSC_TIME_TC").is_some();
-            for id in &all_insts {
+            for (id, dict) in &all_insts {
                 let t = std::time::Instant::now();
-                if let Err(e) = self.with_recovery_scope(|tc| tc.instance_body(id)) {
+                if let Err(e) = self.with_recovery_scope(|tc| tc.instance_body(id, dict)) {
                     self.record_error(e);
                 }
                 if slow && t.elapsed().as_millis() >= 200 {
@@ -1806,7 +1989,7 @@ impl Checker {
     }
 
     /// Registers an instance: its context, head and dictionary name.
-    fn instance_header(&mut self, id: &InstDecl, declared: &mut HashMap<String, Loc>) -> TR<()> {
+    fn instance_header(&mut self, id: &InstDecl, declared: &mut HashMap<String, Option<Loc>>) -> TR<Option<String>> {
         self.loc = id.loc;
         let (class_name, args) = instance_head_parts(&id.head).ok_or_else(|| TcError {
             loc: id.loc,
@@ -1820,7 +2003,7 @@ impl Checker {
         let Some(info) = self.env.classes.get(&class) else {
             if derived {
                 // A derived instance of a class this library does not provide.
-                return Ok(());
+                return Ok(None);
             }
             return self.err(format!("‘{}’ is not a class", super::types::unqualify(&class)));
         };
@@ -1888,10 +2071,22 @@ impl Checker {
         let var_kinds = self.instance_var_kinds(&class, &head, &ctx, tvs.len(), &args, &id.binders, &tvs);
         // Unboxed tuples share the internal representation of boxed tuples. Their
         // erased types do not establish that two source instance heads are equal.
-        if !id.unboxed_head {
+        let earlier = if id.unboxed_head {
+            None
+        } else {
             self.check_duplicate_instance(&class, &head, &kinds, &var_kinds, declared)?;
-        }
-        let earlier = self.prior_instance(&class, &head, &kinds, &var_kinds, &ctx);
+            let earlier = self.prior_instance(&class, &head, &kinds, &var_kinds, &ctx, declared);
+            let replacing_dict = earlier.map(|i| self.env.instances[i].dict.clone());
+            self.check_fundep_consistency(
+                &class,
+                &head,
+                tvs.len() as u32,
+                &kinds,
+                &var_kinds,
+                replacing_dict.as_deref(),
+            )?;
+            earlier
+        };
         let dict = match earlier {
             Some(i) => self.env.instances.remove(i).dict,
             None => {
@@ -1905,26 +2100,34 @@ impl Checker {
                 }
             }
         };
-        if !id.unboxed_head {
-            declared.insert(dict.clone(), id.loc);
-        }
-        let is_overlappable = match id.overlap.as_deref() {
-            Some("OVERLAPPABLE" | "OVERLAPS" | "INCOHERENT") => true,
-            Some("OVERLAPPING") => false,
-            _ => self.overlapping_instances,
+        declared.insert(dict.clone(), if id.unboxed_head { None } else { Some(id.loc) });
+        let overlap = if id.unboxed_head {
+            // Unboxed tuples erase to boxed tuples in the type checker; mark
+            // unboxed-head instances incoherent so they do not conflict with
+            // boxed tuple instances during boxed constraint solving.
+            OverlapMode::Incoherent
+        } else {
+            match id.overlap.as_deref() {
+                Some("OVERLAPPABLE") => OverlapMode::Overlappable,
+                Some("OVERLAPPING") => OverlapMode::Overlapping,
+                Some("OVERLAPS") => OverlapMode::Overlaps,
+                Some("INCOHERENT") => OverlapMode::Incoherent,
+                _ if self.overlapping_instances => OverlapMode::Overlaps,
+                _ => OverlapMode::None,
+            }
         };
         self.env.instances.push(InstInfo {
             class,
             nvars: tvs.len() as u32,
             ctx,
             head,
-            dict,
+            dict: dict.clone(),
             kinds,
             var_kinds,
             is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
-            is_overlappable,
+            overlap,
         });
-        Ok(())
+        Ok(Some(dict))
     }
 
     /// The contexts of the instances derived in `deriving` clauses, as GHC infers them: the class
@@ -1962,14 +2165,13 @@ impl Checker {
     }
 
     /// The context GHC infers for a DeriveAnyClass instance: the class's superclasses and the
-    /// extra constraints of its default signatures, at the instance head, reduced to constraints
-    /// on the type's variables (`NFData1 (Validation e)` needs `NFData e`). `None` keeps the
-    /// field-based guess: for a class without default signatures, or when the constraints do not
-    /// reduce.
+    /// extra constraints of its default signatures (if any), at the instance head, reduced to
+    /// constraints on the type's variables (`NFData1 (Validation e)` needs `NFData e`, and a
+    /// class with no superclasses or default signatures derives an empty context `()`).
     fn anyclass_context(&mut self, inst: &InstInfo) -> Option<Vec<Pred>> {
         let info = self.env.classes.get(&inst.class)?.clone();
         let np = info.nparams as usize;
-        if info.default_schemes.is_empty() || inst.head.len() != np {
+        if inst.head.len() != np {
             return None;
         }
         fn gens_below(t: &Ty, n: usize) -> bool {
@@ -2234,7 +2436,7 @@ impl Checker {
     }
 
     /// Builds the dictionary for an instance and checks its methods.
-    fn instance_body(&mut self, id: &InstDecl) -> TR<()> {
+    fn instance_body(&mut self, id: &InstDecl, dict: &str) -> TR<()> {
         // GADT refinements made inside the declaration end with it.
         let refinements = self.metas.skol_binds.clone();
         let saved_skol_kinds = self.skol_kinds.clone();
@@ -2243,7 +2445,7 @@ impl Checker {
             self.suppress_pat_warnings = true;
         }
         let saved_skol_kind_tys = self.skol_kind_tys.clone();
-        let r = self.with_application_scope(|tc| tc.instance_body_body(id));
+        let r = self.with_application_scope(|tc| tc.instance_body_body(id, dict));
         self.suppress_pat_warnings = saved_suppress;
         self.metas.skol_binds = refinements;
         self.skol_kinds = saved_skol_kinds;
@@ -2251,7 +2453,7 @@ impl Checker {
         r
     }
 
-    fn instance_body_body(&mut self, id: &InstDecl) -> TR<()> {
+    fn instance_body_body(&mut self, id: &InstDecl, dict: &str) -> TR<()> {
         self.loc = id.loc;
         if super::derive::is_derived(id) {
             let known = {
@@ -2267,47 +2469,25 @@ impl Checker {
             Type::Con(q, _) => global_tycon_name(q),
             _ => unreachable!("validated by header"),
         };
-        // Find this instance's registered info by its head (and context, when kind-dispatched
-        // instances share an erased head).
+        // Collect the type variable names in the same order the header numbered them so they
+        // scope over the methods.
         let mut tvs: Vec<_> = id.binders.iter().map(|binder| binder.name.clone()).collect();
         let mut head_check = Vec::new();
-        let kinds = self.head_arg_kinds(&args);
         for a in &args {
             let converted = self.convert_type(a, &mut tvs)?;
             head_check.push(self.normalize(&converted));
         }
         // The variables only the context mentions (`gs` of `(gs ~ F opts) => C opts`) come after
         // the head's, as the header numbered them: they scope over the methods too.
-        let mut ctx_check = Vec::new();
         for c in &id.context {
-            if let Ok(ps) = self.convert_context_item(c, &mut tvs) {
-                ctx_check.extend(ps);
-            }
+            let _ = self.convert_context_item(c, &mut tvs);
         }
-        // Instances can also share head and context, differing only in their variables' kinds.
-        let var_kinds = self.instance_var_kinds(&class, &head_check, &ctx_check, tvs.len(), &args, &id.binders, &tvs);
         let inst = self
             .env
             .instances
             .for_class(&class)
             .rev()
-            .find(|i| {
-                i.head == head_check && (i.kinds.is_empty() || i.kinds == kinds) && i.ctx == ctx_check && i.var_kinds == var_kinds
-            })
-            .or_else(|| {
-                self.env
-                    .instances
-                    .for_class(&class)
-                    .rev()
-                    .find(|i| i.head == head_check && (i.kinds.is_empty() || i.kinds == kinds) && i.ctx == ctx_check)
-            })
-            .or_else(|| {
-                self.env
-                    .instances
-                    .for_class(&class)
-                    .rev()
-                    .find(|i| i.head == head_check && (i.kinds.is_empty() || i.kinds == kinds))
-            })
+            .find(|i| i.dict == dict)
             .cloned()
             .ok_or_else(|| TcError {
                 loc: id.loc,
@@ -2668,7 +2848,7 @@ impl Checker {
         &mut self,
         dd: &DataDecl,
         standalone: Option<(&Type, &[Type], &str)>,
-        declared: &mut HashMap<String, Loc>,
+        declared: &mut HashMap<String, Option<Loc>>,
         pending: &mut Vec<PendingNewtypeBody>,
     ) -> TR<()> {
         use crate::syntax::ast::Strategy;
@@ -2747,11 +2927,14 @@ impl Checker {
                         (tvs.len(), args, ctx, None)
                     };
                     self.check_duplicate_instance(&cls_name, &head, &[], &[], declared)?;
-                    let dict = match self.prior_instance(&cls_name, &head, &[], &[], &ctx) {
+                    let earlier = self.prior_instance(&cls_name, &head, &[], &[], &ctx, declared);
+                    let replacing_dict = earlier.map(|i| self.env.instances[i].dict.clone());
+                    self.check_fundep_consistency(&cls_name, &head, tvs_len as u32, &[], &[], replacing_dict.as_deref())?;
+                    let dict = match earlier {
                         Some(i) => { self.dict_counter += 1; self.env.instances.remove(i).dict },
                         None => self.fresh_derived_dict("Via", &cls_name, &dd.name),
                     };
-                    declared.insert(dict.clone(), dd.loc);
+                    declared.insert(dict.clone(), Some(dd.loc));
                     let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
                     self.env.instances.push(InstInfo {
                         class: cls_name.clone(),
@@ -2762,7 +2945,7 @@ impl Checker {
                         kinds: Vec::new(),
                         var_kinds: Vec::new(),
                         is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
-                        is_overlappable: self.overlapping_instances,
+                        overlap: if self.overlapping_instances { OverlapMode::Overlaps } else { OverlapMode::None },
                     });
                     let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                     self.derive_assoc_types(&cls_name, &head, &rep_args, tvs_len as u32);
@@ -2919,11 +3102,14 @@ impl Checker {
                     (tvs.len(), heads, ctx, None)
                 };
                 self.check_duplicate_instance(&cls_name, &heads, &[], &[], declared)?;
-                let dict = match self.prior_instance(&cls_name, &heads, &[], &[], &ctx) {
+                let earlier = self.prior_instance(&cls_name, &heads, &[], &[], &ctx, declared);
+                let replacing_dict = earlier.map(|i| self.env.instances[i].dict.clone());
+                self.check_fundep_consistency(&cls_name, &heads, tvs_len as u32, &[], &[], replacing_dict.as_deref())?;
+                let dict = match earlier {
                     Some(i) => { self.dict_counter += 1; self.env.instances.remove(i).dict },
                     None => self.fresh_derived_dict("GND", &cls_name, &dd.name),
                 };
-                declared.insert(dict.clone(), dd.loc);
+                declared.insert(dict.clone(), Some(dd.loc));
                 let has_supers = self.env.classes.get(&cls_name).is_some_and(|c| !c.supers.is_empty());
                 self.env.instances.push(InstInfo {
                     class: cls_name.clone(),
@@ -2934,7 +3120,7 @@ impl Checker {
                     kinds: Vec::new(),
                     var_kinds: Vec::new(),
                     is_safe_compiled: self.safe_mode == crate::syntax::extensions::SafeMode::Safe,
-                    is_overlappable: self.overlapping_instances,
+                    overlap: if self.overlapping_instances { OverlapMode::Overlaps } else { OverlapMode::None },
                 });
                 let rep_args = deferred_rep.as_ref().map_or_else(|| ctx[0].args.clone(), |p| p.args.clone());
                 self.derive_assoc_types(&cls_name, &heads, &rep_args, tvs_len as u32);
@@ -3151,10 +3337,151 @@ impl Checker {
         }
     }
 
+    /// Checks that a standalone deriving instance head is well-kinded and fully saturated to
+    /// `Constraint` (rejecting e.g. `deriving instance Ord Wrap` where `Wrap :: k -> *`, `[GHC-83865]`).
+    fn check_standalone_head_kind(&mut self, sd: &crate::syntax::ast::StandaloneDeriving) -> TR<()> {
+        use super::kinds::{show as show_kind, Kind};
+        if sd.unboxed_head {
+            return Ok(());
+        }
+        let mut tvs = Vec::new();
+        let ty = self.convert_type(&sd.head, &mut tvs)?;
+        let (head_con, _) = ty.split_apps();
+        let Ty::Con(cls_name) = head_con else {
+            return Ok(());
+        };
+        if !self.env.classes.contains_key(cls_name) || self.lookup_tycon_kind(cls_name).is_none() {
+            return Ok(());
+        }
+        let mut ctx_preds = Vec::new();
+        for c in &sd.context {
+            if let Ok(ps) = self.convert_context_item(c, &mut tvs) {
+                ctx_preds.extend(ps);
+            }
+        }
+        let skolems: Vec<Ty> = (0..tvs.len()).map(|_| self.metas.fresh_skolem("sdk")).collect();
+        let mut skol_kinds: HashMap<u32, Kind> = HashMap::new();
+        for p in &ctx_preds {
+            if self.env.classes.contains_key(&p.class) || self.kinds.tycons.contains_key(&p.class) {
+                let t = p.args.iter().fold(Ty::con(&p.class), |f, a| Ty::app(f, subst_gen(a, &skolems)));
+                let _ = self.infer_ty_kind(&t, &mut skol_kinds);
+            }
+        }
+        let inst_ty = subst_gen(&ty, &skolems);
+        let res_k = self.check_ty_kind(&inst_ty, &mut skol_kinds, sd.loc)?;
+        let pruned = self.kinds.zonk(&res_k);
+        let is_constraint = matches!(&pruned, Kind::Con(c) if c == "GHC.Types.Constraint" || c == "Constraint")
+            || matches!(&pruned, Kind::App(f, _) if matches!(f.as_ref(), Kind::Con(c) if c == "GHC.Prim.CONSTRAINT" || c == "GHC.Types.CONSTRAINT"));
+        if !is_constraint {
+            let constraint_k = Kind::Con("GHC.Types.Constraint".into());
+            if self.kinds.unify(&res_k, &constraint_k).is_err() {
+                let shown = show_kind(&self.kinds.zonk(&res_k));
+                return Err(TcError {
+                    loc: sd.loc,
+                    msg: format!(
+                        "Kind mismatch in standalone deriving instance ‘{}’: expected kind ‘Constraint’, but got ‘{shown}’",
+                        self.show(&ty)
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_ty_kind(&mut self, ty: &Ty, skol_kinds: &mut HashMap<u32, super::kinds::Kind>, loc: Loc) -> TR<super::kinds::Kind> {
+        use super::kinds::{show as show_kind, Kind};
+        let ty = self.metas.zonk(ty);
+        if let Some((inner, k)) = ty.as_kind_sig() {
+            let inferred = self.check_ty_kind(inner, skol_kinds, loc)?;
+            if let Some(explicit) = self.ty_to_kind(k) {
+                if self.kinds.unify(&inferred, &explicit).is_err() {
+                    let shown_inferred = show_kind(&self.kinds.zonk(&inferred));
+                    let shown_explicit = show_kind(&self.kinds.zonk(&explicit));
+                    return Err(TcError {
+                        loc,
+                        msg: format!(
+                            "Kind mismatch in standalone deriving instance: expected kind ‘{shown_explicit}’, but ‘{}’ has kind ‘{shown_inferred}’",
+                            self.show(inner)
+                        ),
+                    });
+                }
+                return Ok(self.kinds.zonk(&inferred));
+            }
+            return Ok(inferred);
+        }
+        match &ty {
+            Ty::Con(c) => {
+                if let Some(rest) = c.strip_prefix('#') {
+                    return Ok(if rest.starts_with('"') {
+                        Kind::Con("GHC.Types.Symbol".into())
+                    } else if rest.starts_with('\'') {
+                        Kind::Con("GHC.Types.Char".into())
+                    } else {
+                        Kind::Con("GHC.Num.Integer.Natural".into())
+                    });
+                }
+                if let Some(k) = self.lookup_tycon_kind(c) {
+                    return Ok(self.kinds.instantiate(&k, &mut Vec::new()));
+                }
+                Ok(self.kinds.fresh())
+            }
+            Ty::App(f, a) => {
+                if let Some((x, y)) = ty.as_fun() {
+                    let kx = self.check_ty_kind(x, skol_kinds, loc)?;
+                    let ky = self.check_ty_kind(y, skol_kinds, loc)?;
+                    for (arg_ty, arg_k) in [(x, kx), (y, ky)] {
+                        let p = self.kinds.zonk(&arg_k);
+                        let is_ty = matches!(&p, Kind::Star)
+                            || matches!(&p, Kind::App(hf, _) if matches!(hf.as_ref(), Kind::Con(c) if c == "GHC.Prim.TYPE" || c == "GHC.Types.TYPE"));
+                        if !is_ty && self.kinds.unify(&arg_k, &Kind::Star).is_err() {
+                            let shown = show_kind(&self.kinds.zonk(&arg_k));
+                            return Err(TcError {
+                                loc,
+                                msg: format!(
+                                    "Expected a type, but ‘{}’ has kind ‘{shown}’",
+                                    self.show(arg_ty)
+                                ),
+                            });
+                        }
+                    }
+                    return Ok(Kind::Star);
+                }
+                let kf = self.check_ty_kind(f, skol_kinds, loc)?;
+                let kf = self.kinds.instantiate_forall(&kf);
+                let ka = self.check_ty_kind(a, skol_kinds, loc)?;
+                let r = self.kinds.fresh();
+                let expected = Kind::Arr(std::rc::Rc::new(ka.clone()), std::rc::Rc::new(r.clone()));
+                if self.kinds.unify(&kf, &expected).is_err() {
+                    let shown_f = show_kind(&self.kinds.zonk(&kf));
+                    let shown_a = show_kind(&self.kinds.zonk(&ka));
+                    return Err(TcError {
+                        loc,
+                        msg: format!(
+                            "Kind mismatch in standalone deriving instance: cannot apply ‘{}’ (kind ‘{shown_f}’) to ‘{}’ (kind ‘{shown_a}’)",
+                            self.show(f),
+                            self.show(a)
+                        ),
+                    });
+                }
+                Ok(r)
+            }
+            Ty::Skol(id, _) => {
+                if let Some(k) = skol_kinds.get(id) {
+                    return Ok(k.clone());
+                }
+                let k = self.kinds.fresh();
+                skol_kinds.insert(*id, k.clone());
+                Ok(k)
+            }
+            Ty::Qual(_, _) | Ty::Forall(_, _, _) => Ok(Kind::Star),
+            Ty::Meta(_) | Ty::Gen(_) | Ty::Bound(_) => Ok(self.kinds.fresh()),
+        }
+    }
+
     fn standalone_derive(
         &mut self,
         sd: &crate::syntax::ast::StandaloneDeriving,
-        declared: &mut HashMap<String, Loc>,
+        declared: &mut HashMap<String, Option<Loc>>,
         pending: &mut Vec<PendingNewtypeBody>,
     ) -> TR<Vec<Decl>> {
         use crate::syntax::ast::{Deriving, Strategy, Type};
@@ -3171,6 +3498,7 @@ impl Checker {
         {
             return Ok(Vec::new());
         }
+        self.check_standalone_head_kind(sd)?;
         let mut head = &arg;
         while let Type::App(f, _) = head {
             head = f;
@@ -3658,7 +3986,7 @@ mod boot_dictionary_tests {
             tc.env.instances.push(InstInfo {
                 class: format!("A.{strategy}Score"), nvars: 0, ctx: Vec::new(),
                 head: vec![Ty::con("A.N")], dict: reserved.clone(), kinds: Vec::new(), var_kinds: Vec::new(),
-                is_safe_compiled: false, is_overlappable: false,
+                is_safe_compiled: false, overlap: OverlapMode::None,
             });
             let fresh = tc.fresh_derived_dict(strategy, "A.Score", "N");
             assert_eq!(fresh, format!("A.$f{strategy}ScoreN_2"));

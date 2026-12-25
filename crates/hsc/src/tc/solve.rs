@@ -1589,7 +1589,7 @@ impl Checker {
                 continue;
             }
             match self.find_instance_checked(&pred) {
-                Some((inst_dict, ctx, unsafe_overlap_with)) => {
+                InstLookup::Found { dict: inst_dict, ctx, unsafe_overlap_with } => {
                     if let Some(other_mod) = unsafe_overlap_with {
                         match self.safe_mode {
                             crate::syntax::extensions::SafeMode::Safe => {
@@ -1637,7 +1637,21 @@ impl Checker {
                         .fold(Core::Var(inst_dict), |f, a| Core::App(Box::new(f), Box::new(a)));
                     binds.push((w.ev.clone(), core));
                 }
-                None => {
+                InstLookup::Overlapping(heads) => {
+                    if keep_unsolved || self.pred_has_metas(&pred) {
+                        residual.push(Wanted { pred, ..w });
+                    } else {
+                        let pred_str = self.show_pred(&pred);
+                        let arising = w.origin.describe();
+                        let matching = heads.iter().map(|h| format!("  instance {h}")).collect::<Vec<_>>().join("\n");
+                        let msg = format!(
+                            "Overlapping instances for ‘{pred_str}’ {arising}\nMatching instances:\n{matching}"
+                        );
+                        errs.push(super::TcError { loc: w.loc, msg });
+                        binds.push((w.ev.clone(), Core::Fail("overlapping instance".into())));
+                    }
+                }
+                InstLookup::NotFound => {
                     if keep_unsolved || self.pred_has_metas(&pred) {
                         residual.push(Wanted { pred, ..w });
                     } else {
@@ -2550,21 +2564,21 @@ impl Checker {
 
     /// Finds an instance for a predicate, returning its dictionary name and instantiated context.
     pub fn find_instance(&self, want: &Pred) -> Option<(String, Vec<Pred>)> {
-        self.find_instance_checked(want).map(|(dict, ctx, _)| (dict, ctx))
+        match self.find_instance_checked(want) {
+            InstLookup::Found { dict, ctx, .. } => Some((dict, ctx)),
+            InstLookup::NotFound | InstLookup::Overlapping(_) => None,
+        }
     }
 
-    /// Finds an instance for a predicate, also reporting the defining module of an overlapped
-    /// instance when the chosen instance was compiled in a Safe (or SafeInferred) module and
-    /// overlaps a non-overlappable instance from a different module (`[GHC-36705]`).
-    pub(super) fn find_instance_checked(&self, want: &Pred) -> Option<(String, Vec<Pred>, Option<String>)> {
+    /// Finds an instance for a predicate, enforcing GHC's overlap pragma rules (`[GHC-43085]`)
+    /// and also reporting the defining module of an overlapped instance when the chosen instance
+    /// was compiled in a Safe (or SafeInferred) module and overlaps a non-overlappable instance
+    /// from a different module (`[GHC-36705]`).
+    pub(super) fn find_instance_checked(&self, want: &Pred) -> InstLookup {
         // Matching never changes the substitution. Resolve the wanted once, rather than
         // traversing its types again for every candidate (large derived Generic types in
         // particular). Kind annotations inspect these same resolved arguments.
         let zonked: Vec<Ty> = want.args.iter().map(|t| self.metas.zonk(t)).collect();
-        // Every matching instance; the most specific is chosen (an instance whose head another one's
-        // head matches is more specific), as GHC chooses among overlapping instances. Kinds are not
-        // tracked, so this also tells apart instances GHC separates by kind (`HasResolution E12` and
-        // `KnownNat n => HasResolution n`).
         let mut matches: Vec<(&InstInfo, Vec<Option<Ty>>)> = Vec::new();
         for inst in self.env.instances.for_class_head(&want.class, zonked.first()) {
             if inst.head.len() != want.args.len() {
@@ -2592,6 +2606,7 @@ impl Checker {
             if args != want.args {
                 return self.find_instance_checked(&Pred { class: want.class.clone(), args });
             }
+            return InstLookup::NotFound;
         }
         let rigid_vars: std::cell::OnceCell<Vec<Ty>> = std::cell::OnceCell::new();
         let rigid = |t: &Ty| super::types::subst_gen(t, rigid_vars.get_or_init(|| (0..64).map(|i| Ty::Con(format!("%rigid{i}"))).collect()));
@@ -2602,17 +2617,65 @@ impl Checker {
             self.match_head(&a.head, &b_rigid, &mut sub)
                 && self.var_kinds_at_least_as_general(a, &sub, b)
         };
-        let best = (0..matches.len()).find(|&i| (0..matches.len()).all(|j| j == i || !more_general(matches[i].0, matches[j].0) || more_general(matches[j].0, matches[i].0)));
+        let strictly_more_specific = |spec: &InstInfo, gen: &InstInfo| -> bool {
+            more_general(gen, spec) && !more_general(spec, gen)
+        };
+        let best = if matches.len() == 1 {
+            Some(0)
+        } else {
+            // GHC overlap resolution: eliminate any instance `gen` if there is a strictly more
+            // specific matching instance `spec` and either `gen` allows being overlapped or
+            // `spec` allows overlapping.
+            let surviving: Vec<usize> = (0..matches.len())
+                .filter(|&i| {
+                    let gen = matches[i].0;
+                    !(0..matches.len()).any(|j| {
+                        if j == i {
+                            return false;
+                        }
+                        let spec = matches[j].0;
+                        strictly_more_specific(spec, gen)
+                            && (gen.overlap.is_overlappable() || spec.overlap.is_overlapping())
+                    })
+                })
+                .collect();
+            if surviving.len() == 1 {
+                Some(surviving[0])
+            } else {
+                // `INCOHERENT` instances are discarded when a unique non-incoherent instance
+                // remains; if all remaining instances are `INCOHERENT`, pick the first.
+                let non_incoherent: Vec<usize> = surviving
+                    .iter()
+                    .copied()
+                    .filter(|&i| !matches[i].0.overlap.is_incoherent())
+                    .collect();
+                if non_incoherent.len() == 1 {
+                    Some(non_incoherent[0])
+                } else if non_incoherent.is_empty() {
+                    surviving.first().copied()
+                } else {
+                    let heads = non_incoherent
+                        .iter()
+                        .map(|&i| {
+                            let inst = matches[i].0;
+                            self.show_pred(&Pred { class: inst.class.clone(), args: inst.head.clone() })
+                        })
+                        .collect();
+                    return InstLookup::Overlapping(heads);
+                }
+            }
+        };
         // An instance more specific than the chosen one that does not match yet but could once
         // the wanted's unknowns are known: the choice waits, as GHC's does (language-c99-util's
         // `Wrap t0 UnaryExpr` would otherwise take the general instance forever).
         if let Some(i) = best {
             let chosen = matches[i].0;
-            if zonked.iter().any(|t| self.has_metas(t)) {
+            if zonked.iter().any(|t| self.has_metas(t)) && !chosen.overlap.is_incoherent() {
                 let block_head0 = zonked.first().filter(|t| self.family_app(t).is_none());
                 let blocked = self.env.instances.for_class_head(&want.class, block_head0).any(|inst| {
                     inst.head.len() == zonked.len()
                         && !std::ptr::eq(inst, chosen)
+                        && !inst.overlap.is_incoherent()
                         && {
                             let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
                             inst.head.iter().zip(&zonked).all(|(pat, t)| self.could_match(pat, t, &mut sub))
@@ -2623,16 +2686,16 @@ impl Checker {
                         && !more_general(inst, chosen)
                 });
                 if blocked {
-                    return None;
+                    return InstLookup::NotFound;
                 }
             }
         }
-        if let Some(i) = best.or(if matches.is_empty() { None } else { Some(0) }) {
+        if let Some(i) = best {
             let chosen = matches[i].0;
             let unsafe_overlap_with = if matches.len() > 1 && chosen.is_safe_compiled {
                 let chosen_mod = chosen.defining_module();
                 matches.iter().enumerate().find_map(|(j, (other, _))| {
-                    if j == i || other.is_overlappable {
+                    if j == i || other.overlap.is_overlappable() {
                         return None;
                     }
                     let other_mod = other.defining_module();
@@ -2662,10 +2725,10 @@ impl Checker {
                         args: p.args.iter().map(|t| subst_gen(t, &args)).collect(),
                     })
                     .collect();
-                return Some((inst.dict.clone(), ctx, unsafe_overlap_with));
+                return InstLookup::Found { dict: inst.dict.clone(), ctx, unsafe_overlap_with };
             }
         }
-        None
+        InstLookup::NotFound
     }
 
     /// Whether a given of the wanted's class could become equal to it once the unknowns of
@@ -3114,7 +3177,13 @@ impl Checker {
         let arising = w.origin.describe();
         let (pred_str, vars) = super::types::show_pred_and_metas(&self.metas, &p, &metas);
         let msg = match vars.as_slice() {
-            [] => format!("No instance for ‘{pred_str}’ {arising}"),
+            [] => match self.find_instance_checked(&p) {
+                InstLookup::Overlapping(heads) => {
+                    let matching = heads.iter().map(|h| format!("  instance {h}")).collect::<Vec<_>>().join("\n");
+                    format!("Overlapping instances for ‘{pred_str}’ {arising}\nMatching instances:\n{matching}")
+                }
+                _ => format!("No instance for ‘{pred_str}’ {arising}"),
+            },
             [tv] => format!(
                 "Ambiguous type variable ‘{tv}’ {arising}\n  prevents the constraint ‘({pred_str})’ from being solved."
             ),
@@ -3133,6 +3202,17 @@ impl Checker {
     pub fn given(&mut self, pred: Pred, ev: Core) {
         self.add_given(Given { pred, ev });
     }
+}
+
+/// Outcome of looking up an instance for a wanted predicate.
+pub(super) enum InstLookup {
+    NotFound,
+    Found {
+        dict: String,
+        ctx: Vec<Pred>,
+        unsafe_overlap_with: Option<String>,
+    },
+    Overlapping(Vec<String>),
 }
 
 /// The placeholder for a quantified given's evidence applied to its context, inside the superclass

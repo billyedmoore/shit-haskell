@@ -3871,7 +3871,7 @@ mod cache_tests {
             kinds: Vec::new(),
             var_kinds: Vec::new(),
             is_safe_compiled: false,
-            is_overlappable: false,
+            overlap: crate::tc::env::OverlapMode::None,
         });
         assert_ne!(d.boot_key("A"), before);
         let entry = crate::cache::EntryMeta {

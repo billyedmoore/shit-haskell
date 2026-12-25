@@ -137,6 +137,32 @@ impl ClassInfo {
     }
 }
 
+/// Instance overlap mode from `{-# OVERLAPPABLE #-}`, `{-# OVERLAPPING #-}`,
+/// `{-# OVERLAPS #-}`, `{-# INCOHERENT #-}`, or `-XOverlappingInstances`/`-XIncoherentInstances`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlapMode {
+    #[default]
+    None,
+    Overlappable,
+    Overlapping,
+    Overlaps,
+    Incoherent,
+}
+
+impl OverlapMode {
+    pub fn is_overlappable(self) -> bool {
+        matches!(self, Self::Overlappable | Self::Overlaps | Self::Incoherent)
+    }
+
+    pub fn is_overlapping(self) -> bool {
+        matches!(self, Self::Overlapping | Self::Overlaps | Self::Incoherent)
+    }
+
+    pub fn is_incoherent(self) -> bool {
+        matches!(self, Self::Incoherent)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InstInfo {
     pub class: String,
@@ -159,9 +185,8 @@ pub struct InstInfo {
     /// (`[GHC-36705]`), such an instance may only overlap instances from the same module unless
     /// the overlapped instance is marked overlappable.
     pub is_safe_compiled: bool,
-    /// Whether this instance explicitly allows being overlapped (`OVERLAPPABLE`, `OVERLAPS`,
-    /// `INCOHERENT`, or `-XOverlappingInstances`/`-XIncoherentInstances`).
-    pub is_overlappable: bool,
+    /// Overlap pragma / module-flag mode for this instance.
+    pub overlap: OverlapMode,
 }
 
 impl InstInfo {
@@ -411,7 +436,7 @@ mod tests {
             kinds: Vec::new(),
             var_kinds: Vec::new(),
             is_safe_compiled: false,
-            is_overlappable: false,
+            overlap: OverlapMode::None,
         }
     }
 
@@ -425,7 +450,7 @@ mod tests {
             kinds: Vec::new(),
             var_kinds: Vec::new(),
             is_safe_compiled: false,
-            is_overlappable: false,
+            overlap: OverlapMode::None,
         }
     }
 
