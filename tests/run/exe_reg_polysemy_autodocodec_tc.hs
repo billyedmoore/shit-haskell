@@ -86,7 +86,7 @@ data EffB (m :: Type -> Type) a
 newtype Id a = Id { unId :: a }
 
 evalSem :: Sem r Int -> (Int, Int)
-evalSem (Sem m) = unId (m (\(Union tag a) -> Id (tag, a)))
+evalSem (Sem m) = m (\(Union tag a) -> (tag, a))
 
 sampleSem :: Sem '[EffA, EffB] Int
 sampleSem = Sem (\k -> k (Union 5 42))
@@ -100,7 +100,7 @@ data FakeMap k v = FakeMap [(k, v)]
   deriving (Eq, Show)
 
 newtype Parser a = Parser
-  { runParser :: forall f r. (a -> f r) -> f r
+  { runParser :: forall (f :: Type -> Type) (r :: Type). (a -> f r) -> f r
   }
 
 runParserId :: Parser a -> a
@@ -152,7 +152,7 @@ mapLen (FakeMap xs) = length xs
 encodeOnlyCoerce :: ValueCodec a b -> a -> Int
 encodeOnlyCoerce codec x = case codec of
   IntCodec -> x
-  FakeMapCodec _ -> mapLen (coerce x :: FakeMap _ _)
+  FakeMapCodec (_ :: ValueCodec v v) -> mapLen (coerce x :: FakeMap _ v)
 
 newtype KeyTag = KeyTag String
   deriving (Eq, Show)
