@@ -2973,6 +2973,11 @@ impl Checker {
                 }
             }
         }
+        for (vk, sk) in inst.var_kinds.iter().zip(&skolems) {
+            if let (Some(kname), Ty::Skol(sk_id, _)) = (vk, sk) {
+                self.skol_kinds.entry(*sk_id).or_insert_with(|| kname.clone());
+            }
+        }
         let ctx: Vec<Pred> = inst
             .ctx
             .iter()

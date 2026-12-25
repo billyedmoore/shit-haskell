@@ -100,9 +100,12 @@ pub fn canonical_kind_con(name: &str) -> Kind {
                 Rc::new(Kind::Con("Builtin.'[]".into())),
             )),
         ),
-        "GHC.Internal.TypeNats.Nat" | "GHC.TypeNats.Nat" | "GHC.TypeLits.Nat" | "GHC.Num.Natural.Natural" => {
-            Kind::Con("GHC.Num.Integer.Natural".into())
-        }
+        "GHC.Internal.TypeNats.Nat"
+        | "GHC.Internal.TypeLits.Nat"
+        | "GHC.TypeNats.Nat"
+        | "GHC.TypeLits.Nat"
+        | "GHC.Num.Natural.Natural"
+        | "GHC.Internal.Bignum.Natural.Natural" => Kind::Con("GHC.Num.Integer.Natural".into()),
         "GHC.Internal.TypeLits.Symbol" | "GHC.TypeLits.Symbol" => Kind::Con("GHC.Types.Symbol".into()),
         "GHC.Types.List" => Kind::Con(LIST.into()),
         _ => Kind::Con(name.to_string()),

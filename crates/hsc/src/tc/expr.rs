@@ -1022,10 +1022,20 @@ impl Checker {
                 _ => break,
             }
         }
+        let call_loc = self.loc;
         let defer_subsume = self.deep_subsumption
             && expected.is_some_and(|ty| self.needs_deep_subsumption(&tf, ty));
+        // Unifying a result that mentions a type family (`PatchId ?p`) with an unbound meta
+        // before checking value arguments can prematurely bind that meta to the stuck family
+        // application, creating an occurs-under-family cycle when an argument later determines `?p`.
+        let defer_result_unify = !defer_subsume
+            && !val_spine.is_empty()
+            && expected.is_some_and(|ty| {
+                matches!(self.metas.prune(ty).strip_kind_sig(), Ty::Meta(_))
+                    && self.mentions_family(&tf)
+            });
         if let Some(ty) = expected {
-            if !defer_subsume {
+            if !defer_subsume && !defer_result_unify {
                 self.unify_at(&tf, ty)?;
             }
         }
@@ -1165,6 +1175,12 @@ impl Checker {
             if let Some(ty) = expected {
                 let core = self.subsume(core, &tf, ty)?;
                 return Ok((core, ty.clone()));
+            }
+        }
+        if defer_result_unify {
+            if let Some(ty) = expected {
+                self.loc = call_loc;
+                self.unify_at(&tf, ty)?;
             }
         }
         Ok((core, tf))

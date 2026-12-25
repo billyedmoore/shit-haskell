@@ -200,10 +200,19 @@ impl Checker {
             if eqn.kinds.iter().skip(args.len()).any(|k| k.is_some()) {
                 continue;
             }
-            let leading_kinds_ok = eqn.kinds.iter().take(args.len()).zip(&args).all(|(k, a)| match k {
-                Some(want) => self.kind_name_of(a).is_some_and(|have| same_kind(&have, want)),
-                None => true,
-            });
+            let leading_kinds_ok = eqn
+                .kinds
+                .iter()
+                .take(args.len())
+                .zip(&args)
+                .enumerate()
+                .all(|(k, (want, a))| match want {
+                    Some(want) => self
+                        .kind_name_of(a)
+                        .or_else(|| self.family_param_kind_tag(name, k))
+                        .is_some_and(|have| same_kind(&have, want)),
+                    None => true,
+                });
             if !leading_kinds_ok {
                 continue;
             }
@@ -521,6 +530,17 @@ impl Checker {
         }
     }
 
+    /// Structural kind tag of the `k`-th parameter of a type family from its declared kind.
+    /// Used when an argument's own kind tag is unknown or only partially known (e.g. an
+    /// unannotated skolem in `ValidFloat eb sb`), while poly-kinded parameters (`Kind::Gen`)
+    /// return `None` so kind-indexed equations stay stuck.
+    fn family_param_kind_tag(&self, family: &str, k: usize) -> Option<String> {
+        let fk = self.kinds.tycons.get(family)?;
+        let (param_kinds, _) = super::kinds::split_arrows(fk);
+        let pk = param_kinds.get(k)?;
+        self.kind_to_tag(pk)
+    }
+
     /// One reduction step at the head of `t`, if it is a family application that can reduce.
     pub(super) fn reduce_head(&self, t: &Ty) -> Option<Ty> {
         let r = self.reduce_head_once(t);
@@ -579,16 +599,30 @@ impl Checker {
             for (k, (p, a)) in pats.iter().zip(&args[..pats.len()]).enumerate() {
                 // A pattern annotated with a kind matches arguments of that kind only.
                 if let Some(Some(want)) = kinds.get(k) {
-                    match self.kind_name_of(a) {
+                    let fallback = || {
+                        if self
+                            .family_param_kind_tag(&name, k)
+                            .is_some_and(|pk| matches!(match_kind(&pk, want), Match::Yes))
+                        {
+                            Match::Yes
+                        } else {
+                            Match::Stuck
+                        }
+                    };
+                    let matched = match self.kind_name_of(a) {
                         Some(have) => match match_kind(&have, want) {
-                            Match::Yes => {}
-                            Match::No => {
-                                result = Match::No;
-                                break;
-                            }
-                            Match::Stuck => result = Match::Stuck,
+                            Match::Stuck => fallback(),
+                            other => other,
                         },
-                        None => result = Match::Stuck,
+                        None => fallback(),
+                    };
+                    match matched {
+                        Match::Yes => {}
+                        Match::No => {
+                            result = Match::No;
+                            break;
+                        }
+                        Match::Stuck => result = Match::Stuck,
                     }
                 }
                 let r = match_pat_with(p, a, &mut sub, &type_family_app);
@@ -1887,9 +1921,11 @@ fn is_builtin_natural_kind_con(name: &str) -> bool {
         "Nat"
             | "Natural"
             | "GHC.Internal.TypeNats.Nat"
+            | "GHC.Internal.TypeLits.Nat"
             | "GHC.TypeNats.Nat"
             | "GHC.TypeLits.Nat"
             | "GHC.Num.Natural.Natural"
+            | "GHC.Internal.Bignum.Natural.Natural"
             | "GHC.Num.Integer.Natural"
             | "GHC.Natural.Natural"
     )
