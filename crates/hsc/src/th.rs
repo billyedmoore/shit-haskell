@@ -1634,7 +1634,15 @@ impl Conv<'_> {
         let loc = self.loc;
         let (k, a) = self.con(c)?;
         Ok(match k.as_str() {
-            "VarE" | "UnboundVarE" => Expr::Var(self.name(&a[0])?, loc),
+            "VarE" => Expr::Var(self.name(&a[0])?, loc),
+            "UnboundVarE" => {
+                let q = self.name(&a[0])?;
+                if crate::rename::is_con_name(&q.name) {
+                    Expr::Con(q, loc)
+                } else {
+                    Expr::Var(q, loc)
+                }
+            }
             "ConE" => {
                 let q = self.name(&a[0])?;
                 Expr::Con(q, loc)

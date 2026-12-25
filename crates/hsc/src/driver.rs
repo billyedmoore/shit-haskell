@@ -83,6 +83,9 @@ pub struct Driver {
     /// Deferred module Core payloads (cached `.core` files decoded lazily in parallel, interleaved
     /// with freshly compiled modules to preserve exact binding order).
     pending_core: Vec<PendingCore>,
+    /// Host module declaration-group scope active while compiling an expression splice module,
+    /// so quotations and name quotes inside the splice can resolve same-module declarations.
+    host_quote_scope: Option<crate::rename::HostQuoteScope>,
 }
 
 enum PendingCore {
@@ -543,6 +546,7 @@ impl Driver {
             wired_dir_cache,
             preprocessed: HashMap::new(),
             pending_core: Vec::new(),
+            host_quote_scope: None,
         }
     }
 
@@ -3485,10 +3489,19 @@ impl Driver {
         let saved_env = self.checker.env.clone();
         let saved_kinds = self.checker.kinds.clone();
         let saved_families = self.checker.metas.families.clone();
+        let host_scope = crate::rename::host_quote_scope(
+            &m.name,
+            self.real_name(&m.name),
+            &m.decls[groups_end..],
+            exts,
+        );
         let results = (|| -> Result<(Vec<crate::th::SpliceResult>, Vec<Decl>, Option<Vec<String>>), String> {
             let mut sex = exts.clone();
             sex.safe_mode = crate::syntax::extensions::SafeMode::None;
-            self.compile_module(smod, sex, path, None, None)?;
+            let prev_host_scope = self.host_quote_scope.replace(host_scope);
+            let compiled = self.compile_module(smod, sex, path, None, None);
+            self.host_quote_scope = prev_host_scope;
+            compiled?;
             let pre = if own { self.reify_values(&m.name, exts, path, first)? } else { None };
             if timing {
                 eprintln!("splices compiled: {:?}", t0.elapsed());
@@ -3617,7 +3630,7 @@ impl Driver {
         let t = std::time::Instant::now();
         let extra_refs = self.splice_refs.remove(&m.name).unwrap_or_default();
         let real_name = self.real_name(&m.name).to_string();
-        let (renamed, mut iface, rename_warnings) = crate::rename::rename_module_with_index_full(
+        let (renamed, mut iface, rename_warnings) = crate::rename::rename_module_with_host_scope(
             m,
             &self.ifaces,
             &self.rename_index,
@@ -3627,6 +3640,7 @@ impl Driver {
             entry_name,
             source.is_some(),
             Some(&real_name),
+            self.host_quote_scope.as_ref(),
         )
             .map_err(|errors| errors.0.iter().map(|e| located(e.loc, &e.msg)).collect::<Vec<_>>().join("\n\n"))?;
         timing::add("rename", t);
