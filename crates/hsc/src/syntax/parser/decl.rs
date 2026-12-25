@@ -68,22 +68,48 @@ impl Parser {
                 self.err("A foreign import requires ForeignFunctionInterface")
             }
             _ if self.exts.is_on("TemplateHaskell") => self.splice_or_value_decl(loc),
+            Tok::Special('(')
+                if self.exts.is_on("QuasiQuotes")
+                    && matches!(self.peek_raw(1), Tok::VarId(n) if n == crate::th::QUASI_QUOTE) =>
+            {
+                self.splice_or_value_decl(loc)
+            }
             _ => self.value_decl(),
         }
     }
 
-    /// A top-level item that is an expression and nothing else (`$(deriveJSON ''T)`, or
-    /// `makeLenses ''T` without the `$`) is a declaration splice; anything else a binding.
+    /// A top-level item that is an expression and nothing else (`$(deriveJSON ''T)`,
+    /// `makeLenses ''T` without the `$`, or a declaration quasi-quote `[qq|...|]`) is a
+    /// declaration splice; anything else a binding.
     fn splice_or_value_decl(&mut self, loc: Loc) -> PResult<Decl> {
         let saved = self.pos_state();
         if let Ok(e) = self.infix_expr() {
             let ends = self.at_semi() || self.at_vrbrace() || self.at_special('}') || *self.tok() == Tok::Eof;
             if ends {
-                let e = match e {
-                    Expr::Splice(false, inner, _) => *inner,
-                    other => other,
-                };
-                return Ok(Decl::Splice(e, loc));
+                // A bare top-level `[q|text|]` (without `$(...)`) is a declaration quasi-quote.
+                if let Expr::App(f, text) = &e {
+                    if let Expr::App(g, quoter) = f.as_ref() {
+                        if let Expr::Var(q, qloc) = g.as_ref() {
+                            if q.qual.is_none() && q.name == crate::th::QUASI_QUOTE {
+                                let quote_dec = Expr::Var(
+                                    QName { qual: Some("%G:GHC.Internal.TH.Quote".into()), name: "quoteDec".into() },
+                                    *qloc,
+                                );
+                                return Ok(Decl::Splice(
+                                    Expr::App(Box::new(Expr::App(Box::new(quote_dec), quoter.clone())), text.clone()),
+                                    loc,
+                                ));
+                            }
+                        }
+                    }
+                }
+                if self.exts.is_on("TemplateHaskell") {
+                    let e = match e {
+                        Expr::Splice(false, inner, _) => *inner,
+                        other => other,
+                    };
+                    return Ok(Decl::Splice(e, loc));
+                }
             }
         }
         self.restore_pos_state(saved);
@@ -2128,9 +2154,15 @@ impl Parser {
             }
         }
         let unboxed_head = self.exts.is_on("UnboxedTuples")
-            && self.toks[start..self.pos].windows(2).any(|pair| {
-                pair[0].tok == Tok::Special('(')
-                    && matches!(&pair[1].tok, Tok::VarSym(op) if op == "#" || op == "##")
+            && (start..self.pos.saturating_sub(1)).any(|i| {
+                self.toks[i].tok == Tok::Special('(')
+                    && match &self.toks[i + 1].tok {
+                        Tok::VarSym(op) if op == "##" => true,
+                        Tok::VarSym(op) if op == "#" => {
+                            i + 2 >= self.pos || self.toks[i + 2].tok != Tok::Special(')')
+                        }
+                        _ => false,
+                    }
             });
         Ok((head, unboxed_head))
     }

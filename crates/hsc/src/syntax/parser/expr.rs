@@ -1014,7 +1014,8 @@ impl Parser {
         let bang_pattern = (self.at_varsym("!") && self.is_prefix_occurrence())
             || self.at_splice()
             || self.at_lexical_neg()
-            || self.at_overloaded_label().is_some();
+            || self.at_overloaded_label().is_some()
+            || self.at_implicit_param().is_some();
         if let Some((op, oloc)) = self.peek_operator_token().filter(|_| !bang_pattern) {
             let is_minus = op.name == "-" && op.qual.is_none();
             if self.peek_raw(self.operator_width()) == &Tok::Special(')') {

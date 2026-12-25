@@ -399,7 +399,7 @@ pub(super) fn stock_or_anyclass_for_newtype(
 
 /// Desugars built-in syntactic type applications (`[a]`, `a -> b`, `(a, b)`) into explicit
 /// `Type::App` chains at the top level, peeling `Type::Sig`.
-fn desugar_top_app(t: &Type) -> Type {
+pub(super) fn desugar_top_app(t: &Type) -> Type {
     match t {
         Type::Sig(inner, _) => desugar_top_app(inner),
         Type::List(e, l) => Type::App(
@@ -481,8 +481,14 @@ fn eta_reducible(dd: &DataDecl, name: &str) -> bool {
     }
     let Some(last) = dd.tyvars.last() else { return false };
     let field = dd.cons.first().and_then(|c| field_types(c).into_iter().next());
-    match field {
-        Some(Type::App(g, a)) => matches!(a.as_ref(), Type::Var(v, _) if *v == last.name) && !mentions(&g, &last.name),
+    match field.map(|f| desugar_top_app(&f)) {
+        Some(Type::App(g, a)) => {
+            let mut arg = a.as_ref();
+            while let Type::Sig(inner, _) = arg {
+                arg = inner;
+            }
+            matches!(arg, Type::Var(v, _) if *v == last.name) && !mentions(&g, &last.name)
+        }
         _ => false,
     }
 }
@@ -2320,7 +2326,7 @@ fn global_split(c: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether a type mentions a type variable.
-fn mentions(t: &Type, v: &str) -> bool {
+pub(super) fn mentions(t: &Type, v: &str) -> bool {
     match t {
         Type::Var(n, _) => n == v,
         Type::App(f, a) | Type::Fun(f, a) => mentions(f, v) || mentions(a, v),

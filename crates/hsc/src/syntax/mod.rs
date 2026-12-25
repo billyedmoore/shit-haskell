@@ -899,4 +899,93 @@ nested = f A.B.do
         assert_eq!(str_val("b"), "");
         assert_eq!(str_val("c"), "a\n\nb");
     }
+
+    #[test]
+    fn type_operator_hash_and_unboxed_tuples() {
+        // data-effects-core pattern: `type e # tag = Tagged tag e` alongside UnboxedTuples,
+        // UnboxedSums, and MagicHash.
+        let m1 = parse_ok(
+            "{-# LANGUAGE MagicHash, TypeOperators, UnboxedSums, UnboxedTuples #-}\n\
+             module M where\n\
+             data Tagged tag e = Tagged e\n\
+             type e # tag = Tagged tag e\n\
+             f :: Int # Bool -> (# Int#, Bool #)\n\
+             f (Tagged x) = (# 1#, True #)\n\
+             g :: (# Int # Bool | Int # Char #) -> Int\n\
+             g (# Tagged x | #) = x\n\
+             g (# | Tagged y #) = y\n\
+             h :: (#) Int Bool -> (# Int # Bool #)\n\
+             h x = (# x #)\n",
+        );
+        assert!(m1.decls.iter().any(|d| matches!(d, Decl::TypeSyn { name, .. } if name == "#")));
+
+        let m2 = parse_ok(
+            "{-# LANGUAGE MultiParamTypeClasses, TypeFamilies, TypeOperators, UnboxedTuples #-}\n\
+             module M2 where\n\
+             data a # b = MkHash a b\n\
+             instance Show ((#) Int Bool) where\n\
+               show _ = \"#\"\n",
+        );
+        assert!(m2.decls.iter().any(|d| matches!(d, Decl::Data(dd) if dd.name == "#")));
+        let inst = m2.decls.iter().find_map(|d| match d {
+            Decl::Instance(id) => Some(id),
+            _ => None,
+        }).expect("instance decl");
+        assert!(!inst.unboxed_head, "parenthesised type operator (#) is not an unboxed tuple head");
+
+        parse_ok(
+            "{-# LANGUAGE MultiParamTypeClasses, TypeFamilies, TypeOperators #-}\n\
+             module M3 where\n\
+             class a # b where\n\
+               m :: a -> b -> a\n\
+             type family a # b\n\
+             type instance Int # Bool = Char\n",
+        );
+    }
+
+    #[test]
+    fn declaration_pragma_layout_before_semicolon() {
+        // streamly-core pattern: column-1 DEPRECATED + INLINE pragmas separated by `;`
+        // immediately after an indented `case` block.
+        let src = r#"{-# LANGUAGE MagicHash, UnboxedTuples #-}
+module M where
+data MutByteArray = MutByteArray Int#
+foo :: (# Int#, Int# #) -> (# Int#, MutByteArray #)
+foo bar =
+    case bar of
+        (# s1#, marr1# #) -> (# s1#, MutByteArray marr1# #)
+
+{-# DEPRECATED getMutableByteArray# "Please use getMutByteArray# instead." #-}; {-# INLINE getMutableByteArray# #-}; getMutableByteArray# = getMutByteArray#
+
+getMutByteArray# :: Int -> Int
+getMutByteArray# x = x
+
+{-# INLINE aliasedFn #-}; aliasedFn = getMutByteArray#
+
+data StrictBox = StrictBox
+    {-# UNPACK #-} !Int
+    {-# NOUNPACK #-} !Bool
+
+nested :: Int -> Int
+nested x =
+    let a = case x of
+                0 -> 1
+                n -> n
+        {-# INLINE b #-}; b = a + 1
+    in b
+"#;
+        let m = parse_ok(src);
+        assert!(m.decls.iter().any(|d| matches!(d, Decl::Fun { name, .. } if name == "getMutableByteArray#")));
+        assert!(m.decls.iter().any(|d| matches!(d, Decl::Fun { name, .. } if name == "aliasedFn")));
+
+        // Module header DEPRECATED pragma and inline trailing pragma in `where` remain valid.
+        parse_ok(
+            r#"module Dep {-# DEPRECATED "use New" #-} (f, g) where
+f = x
+  where
+    x = 1; {-# INLINE x #-}
+g = 2
+"#,
+        );
+    }
 }

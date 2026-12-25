@@ -1389,69 +1389,105 @@ impl Checker {
             .iter()
             .any(|m| m.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m)));
         let active_usage = track_args || self.usage_depth > 0;
-        let mut rows = Vec::with_capacity(clauses.len());
+        let is_refined: Vec<bool> = clauses
+            .iter()
+            .map(|c| c.pats.iter().any(|p| self.pat_has_gadt_refinement(p)))
+            .collect();
+        let has_refined = is_refined.iter().any(|&r| r);
+        let has_plain = is_refined.iter().any(|&r| !r);
+        let order: Vec<usize> = if has_refined && has_plain {
+            (0..clauses.len())
+                .filter(|&i| !is_refined[i])
+                .chain((0..clauses.len()).filter(|&i| is_refined[i]))
+                .collect()
+        } else {
+            (0..clauses.len()).collect()
+        };
+        let mut rows: Vec<Option<Row>> = vec![None; clauses.len()];
         let mut clauses_usage: Option<super::usage::UsageEnv> = None;
-        for c in clauses {
+        for idx in order {
+            let c = &clauses[idx];
             self.loc = c.loc;
-            let mark = self.alt_begin();
-            if active_usage {
+            let temp_scope = if is_refined[idx] {
+                Some(self.begin_gadt_temp_skols(&c.pats, &arg_tys))
+            } else {
+                None
+            };
+            let clause_res: TR<(Row, Option<super::usage::UsageEnv>)> = if active_usage {
+                let mark = self.alt_begin();
                 let res_clause = self.with_tracking_usage(track_args, |tc| {
                     let (pats, pat_trees, trailing_ty) =
                         tc.check_pats_with_ty_binders(&c.pats, &slots, &slot_skols, true)?;
                     let body = tc.rhs_body_with_ty_binders(&c.rhs, &res, &slot_skols[arity][trailing_ty..])?;
                     Ok((pats, pat_trees, body))
                 });
-                let ((mut pats, pat_trees, body), mut clause_u) = match res_clause {
-                    Ok(x) => x,
+                match res_clause {
+                    Ok(((mut pats, pat_trees, body), mut clause_u)) => {
+                        match self.alt_end_pats(mark, &mut pats, body) {
+                            Ok(body) => {
+                                let mut usage_res = Ok(());
+                                for (tree, mult) in pat_trees.iter().zip(&arg_mults).rev() {
+                                    let actual = tree.consume(&mut clause_u, &self.metas);
+                                    if let Some(m) = mult {
+                                        if let Err(e) = self.check_sub_usage(actual, m, tree.loc(), tree.binder_name()) {
+                                            usage_res = Err(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                usage_res.map(|()| (Row { pats, body }, Some(clause_u)))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
                     Err(e) => {
                         self.alt_abort(mark);
-                        if let Some(outer) = outer {
-                            self.wanted = outer;
-                        }
-                        self.givens.truncate(givens_len);
-                        return Err(e);
-                    }
-                };
-                let body = self.alt_end_pats(mark, &mut pats, body)?;
-                for (tree, mult) in pat_trees.iter().zip(&arg_mults).rev() {
-                    let actual = tree.consume(&mut clause_u, &self.metas);
-                    if let Some(m) = mult {
-                        self.check_sub_usage(actual, m, tree.loc(), tree.binder_name())?;
+                        Err(e)
                     }
                 }
-                clauses_usage = Some(match clauses_usage {
-                    None => clause_u,
-                    Some(prev) => super::usage::UsageEnv::sup(prev, clause_u),
-                });
-                for m in self.flex_kinds.clone() {
-                    self.metas.set_subst(m, None);
-                }
-                rows.push(Row { pats, body });
             } else {
+                let mark = self.alt_begin();
                 let res_clause = (|| -> TR<_> {
                     let (pats, _, trailing_ty) =
                         self.check_pats_with_ty_binders(&c.pats, &slots, &slot_skols, false)?;
                     let body = self.rhs_body_with_ty_binders(&c.rhs, &res, &slot_skols[arity][trailing_ty..])?;
                     Ok((pats, body))
                 })();
-                let (mut pats, body) = match res_clause {
-                    Ok(x) => x,
+                match res_clause {
+                    Ok((mut pats, body)) => {
+                        self.alt_end_pats(mark, &mut pats, body).map(|body| (Row { pats, body }, None))
+                    }
                     Err(e) => {
                         self.alt_abort(mark);
-                        if let Some(outer) = outer {
-                            self.wanted = outer;
-                        }
-                        self.givens.truncate(givens_len);
-                        return Err(e);
+                        Err(e)
                     }
-                };
-                let body = self.alt_end_pats(mark, &mut pats, body)?;
-                for m in self.flex_kinds.clone() {
-                    self.metas.set_subst(m, None);
                 }
-                rows.push(Row { pats, body });
+            };
+            if let Some(scope) = temp_scope {
+                self.end_gadt_temp_skols(scope);
             }
+            let (row, clause_u) = match clause_res {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(outer) = outer {
+                        self.wanted = outer;
+                    }
+                    self.givens.truncate(givens_len);
+                    return Err(e);
+                }
+            };
+            if let Some(clause_u) = clause_u {
+                clauses_usage = Some(match clauses_usage {
+                    None => clause_u,
+                    Some(prev) => super::usage::UsageEnv::sup(prev, clause_u),
+                });
+            }
+            for m in self.flex_kinds.clone() {
+                self.metas.set_subst(m, None);
+            }
+            rows[idx] = Some(row);
         }
+        let rows: Vec<Row> = rows.into_iter().map(|r| r.expect("every clause checked")).collect();
         if self.usage_depth > 0 {
             if let Some(u) = clauses_usage {
                 self.cur_usage.add_assign(u);

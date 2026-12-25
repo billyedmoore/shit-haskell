@@ -31,6 +31,7 @@ pub enum SpliceResult {
 
 /// A splice taken out of a module: what it runs, as an expression of type `Q Exp`, `Q Pat`, or
 /// `Q [Dec]`, together with the local variables in scope at the splice site.
+#[derive(Clone)]
 pub struct Splice {
     pub kind: SpliceKind,
     pub body: Expr,
@@ -158,6 +159,15 @@ fn is_pat_quasiquote(e: &Expr) -> bool {
     matches!(
         g.as_ref(),
         Expr::Var(QName { qual: Some(q), name }, _) if q == "%G:GHC.Internal.TH.Quote" && name == "quotePat"
+    )
+}
+
+pub fn is_dec_quasiquote(e: &Expr) -> bool {
+    let Expr::App(f, _) = e else { return false };
+    let Expr::App(g, _) = f.as_ref() else { return false };
+    matches!(
+        g.as_ref(),
+        Expr::Var(QName { qual: Some(q), name }, _) if q == "%G:GHC.Internal.TH.Quote" && name == "quoteDec"
     )
 }
 
@@ -1135,7 +1145,26 @@ pub fn has_splices(m: &Module, allow_th: bool) -> bool {
         if hit && !sink.is_empty() {
             found = true;
         }
-        found
+        found || hit
+    });
+    found
+}
+
+/// Whether an expression contains expression/pattern splices or quasi-quotations to run.
+pub fn has_expr_splices(e: &Expr, allow_th: bool) -> bool {
+    let mut e = e.clone();
+    let mut found = false;
+    let mut locals = Vec::new();
+    walk_expr(&mut e, &mut locals, &mut |node, ls| {
+        let mut sink = Vec::new();
+        let hit = match node {
+            WalkNode::Expr(x) => take_one_expr(x, ls, None, &mut sink, allow_th),
+            WalkNode::Pat(p) => take_one_pat(p, ls, None, &mut sink, allow_th),
+        };
+        if hit && !sink.is_empty() {
+            found = true;
+        }
+        found || hit
     });
     found
 }
@@ -2162,6 +2191,53 @@ impl Conv<'_> {
                         roles,
                         loc,
                     });
+                }
+                "ForeignD" => {
+                    let (fk, fa) = self.con(&a[0])?;
+                    match fk.as_str() {
+                        "ImportF" => {
+                            let (cc, _) = self.con(&fa[0])?;
+                            let (prim, capi) = match cc.as_str() {
+                                "CCall" | "StdCall" | "JavaScript" => (false, false),
+                                "CApi" => (false, true),
+                                "Prim" => (true, false),
+                                other => return Err(format!("Template Haskell foreign calling convention {other} is not supported yet")),
+                            };
+                            let (safety, _) = self.con(&fa[1])?;
+                            let (unsafe_call, interruptible) = match safety.as_str() {
+                                "Unsafe" => (true, false),
+                                "Safe" => (false, false),
+                                "Interruptible" => (false, true),
+                                other => return Err(format!("Template Haskell foreign safety {other} is not supported yet")),
+                            };
+                            let raw_entity = self.string(&fa[2])?;
+                            let name = self.binder(&fa[3])?;
+                            let ty = self.ty(&fa[4])?;
+                            let entity = if raw_entity.trim().is_empty() { None } else { Some(raw_entity) };
+                            let entity = if capi { Some(format!("%capi {}", entity.unwrap_or_else(|| name.clone()))) } else { entity };
+                            let entity = if unsafe_call && !prim { Some(format!("%unsafe {}", entity.unwrap_or_else(|| name.clone()))) } else { entity };
+                            let entity = if interruptible && !prim { Some(format!("%interruptible {}", entity.unwrap_or_else(|| name.clone()))) } else { entity };
+                            out.push(Decl::Foreign { import: true, prim, entity, name, ty, loc });
+                        }
+                        "ExportF" => {
+                            let (cc, _) = self.con(&fa[0])?;
+                            let prim = match cc.as_str() {
+                                "CCall" | "StdCall" | "CApi" | "JavaScript" => false,
+                                "Prim" => true,
+                                other => return Err(format!("Template Haskell foreign calling convention {other} is not supported yet")),
+                            };
+                            let raw_entity = self.string(&fa[1])?;
+                            let entity = if raw_entity.trim().is_empty() { None } else { Some(raw_entity) };
+                            let q = self.name(&fa[2])?;
+                            let name = match q.qual {
+                                Some(m) => format!("{m}.{}", q.name),
+                                None => q.name,
+                            };
+                            let ty = self.ty(&fa[3])?;
+                            out.push(Decl::Foreign { import: false, prim, entity, name, ty, loc });
+                        }
+                        other => return Err(format!("Template Haskell foreign declaration {other} is not supported yet")),
+                    }
                 }
                 // Pragmas and kind signatures change nothing here.
                 "PragmaD" | "KiSigD" => {}
