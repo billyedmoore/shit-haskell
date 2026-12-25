@@ -541,7 +541,7 @@ impl Checker {
         let restricted = not_closed
             || items.iter().any(|it| match &it.kind {
                 Kind::Pat { .. } => true,
-                Kind::Fun(clauses) => self.monomorphism_restriction && clauses.first().is_some_and(|c| c.pats.is_empty()),
+                Kind::Fun(clauses) => self.monomorphism_restriction && clauses.first().is_some_and(|c| c.value_arity() == 0),
             });
 
         // Metas of the group's types that are local to it can be generalised.
@@ -931,7 +931,12 @@ impl Checker {
         let mult_mark = self.mult_metas.len();
         // The variables made while checking the body (only those may take this signature's types).
         let first_meta = self.metas.subst.len() as u32;
-        let body = self.fun_clauses(clauses, &ty, key);
+        let visible_skolems: Vec<Ty> = scheme
+            .visible
+            .iter()
+            .filter_map(|&idx| skolems.get(idx as usize).cloned())
+            .collect();
+        let body = self.fun_clauses_with_ty_binders(clauses, &ty, key, &visible_skolems);
         self.scoped.truncate(scope_mark);
         let body = body?;
         let mut preserve_mults = Vec::new();
@@ -1062,6 +1067,7 @@ impl Checker {
 
     /// Peels the quantifiers and contexts off a type: each variable becomes rigid and each
     /// predicate a dictionary parameter (appended to `binders`, its predicate to `given_dicts`).
+    /// Peeled rigid skolems are appended to `peeled_skols` in quantifier order.
     /// Answers the type under them.
     pub(super) fn peel_polymorphic(
         &mut self,
@@ -1069,11 +1075,13 @@ impl Checker {
         binders: &mut Vec<String>,
         given_dicts: &mut Vec<(Pred, String)>,
         recorded: &mut Vec<u32>,
+        peeled_skols: &mut Vec<Ty>,
     ) -> Ty {
         loop {
             match self.metas.prune(&cur) {
                 Ty::Forall(ids, preds, body) => {
                     let sk = self.metas.skolemise_bound(&ids);
+                    peeled_skols.extend(sk.iter().cloned());
                     for p in &preds {
                         let d = self.fresh_name("dq");
                         let ps = super::types::subst_bound_pred(p, &ids, &sk);
@@ -1100,9 +1108,21 @@ impl Checker {
     }
 
     pub fn fun_clauses(&mut self, clauses: &[Clause], ty: &Ty, name: &str) -> TR<Core> {
+        self.fun_clauses_with_ty_binders(clauses, ty, name, &[])
+    }
+
+    pub(super) fn fun_clauses_with_ty_binders(
+        &mut self,
+        clauses: &[Clause],
+        ty: &Ty,
+        name: &str,
+        outer_ty_skols: &[Ty],
+    ) -> TR<Core> {
         let err_mark = self.errors.len();
         let mut recorded_skols = Vec::new();
-        let res = self.with_application_scope(|tc| tc.fun_clauses_body(clauses, ty, name, &mut recorded_skols));
+        let res = self.with_application_scope(|tc| {
+            tc.fun_clauses_body(clauses, ty, name, &mut recorded_skols, outer_ty_skols)
+        });
         for id in &recorded_skols {
             self.skol_kind_tys.remove(id);
             if res.is_err() {
@@ -1141,8 +1161,9 @@ impl Checker {
         ty: &Ty,
         name: &str,
         recorded_skols: &mut Vec<u32>,
+        outer_ty_skols: &[Ty],
     ) -> TR<Core> {
-        let arity = clauses.first().map(|c| c.pats.len()).unwrap_or(0);
+        let arity = clauses.first().map(Clause::value_arity).unwrap_or(0);
         if arity == 0 {
             let clause = clauses.first().expect("at least one clause");
             self.loc = clause.loc;
@@ -1150,13 +1171,48 @@ impl Checker {
             // synonym): the body is checked at its rigid instance, with its dictionaries given.
             let mut binders = Vec::new();
             let mut given_dicts = Vec::new();
-            let ty = self.peel_polymorphic(ty.clone(), &mut binders, &mut given_dicts, recorded_skols);
+            let mut slot0_skols: Vec<Ty> = outer_ty_skols.to_vec();
+            let ty = self.peel_polymorphic(
+                ty.clone(),
+                &mut binders,
+                &mut given_dicts,
+                recorded_skols,
+                &mut slot0_skols,
+            );
             let givens_len = self.givens.len();
             for (p, d) in &given_dicts {
                 self.add_given(Given { pred: p.clone(), ev: Core::Var(d.clone()) });
             }
+            let scope_mark = self.scoped.len();
             let outer = if given_dicts.is_empty() { None } else { Some(std::mem::take(&mut self.wanted)) };
-            let body = self.rhs_body(&clause.rhs, &ty)?;
+            let body_res = (|| -> TR<CBody> {
+                let mut ty_idx = 0usize;
+                let mut seen_ty_binders = Vec::new();
+                for p in &clause.pats {
+                    if let Pat::TyArg(t, tloc) = p {
+                        let Some(sk) = slot0_skols.get(ty_idx) else {
+                            self.loc = *tloc;
+                            return self.err(
+                                "Invisible type binder does not correspond to a specified ‘forall’ in the type signature",
+                            );
+                        };
+                        self.bind_invis_ty_arg(t, *tloc, sk, &mut seen_ty_binders)?;
+                        ty_idx += 1;
+                    }
+                }
+                self.rhs_body_with_ty_binders(&clause.rhs, &ty, &slot0_skols[ty_idx..])
+            })();
+            self.scoped.truncate(scope_mark);
+            let body = match body_res {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Some(outer) = outer {
+                        self.wanted = outer;
+                    }
+                    self.givens.truncate(givens_len);
+                    return Err(e);
+                }
+            };
             self.check_clauses_exhaustiveness(clauses, &[], name);
             let mut fresh = |b: &str| self.fresh_name(b);
             let mut core = compile_body(
@@ -1175,6 +1231,8 @@ impl Checker {
         }
         let mut arg_tys = Vec::with_capacity(arity);
         let mut arg_mults: Vec<Option<Ty>> = Vec::with_capacity(arity);
+        let mut slot_skols: Vec<Vec<Ty>> = vec![Vec::new(); arity + 1];
+        slot_skols[0].extend_from_slice(outer_ty_skols);
         let mut cur = ty.clone();
         let scruts: Vec<String> = (0..arity).map(|_| self.fresh_name("arg")).collect();
         // The lambdas of the function in order: its arguments, and the dictionaries of a
@@ -1183,7 +1241,7 @@ impl Checker {
         let mut binders: Vec<String> = Vec::with_capacity(arity);
         let mut given_dicts: Vec<(Pred, String)> = Vec::new();
         for k in 0..arity {
-            cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols);
+            cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols, &mut slot_skols[k]);
             binders.push(scruts[k].clone());
             let split = self
                 .metas
@@ -1205,7 +1263,7 @@ impl Checker {
         }
         // A polymorphic or constrained result after the arguments: the same (the body is checked at
         // its rigid instance, with its dictionaries given).
-        cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols);
+        cur = self.peel_polymorphic(cur, &mut binders, &mut given_dicts, recorded_skols, &mut slot_skols[arity]);
         let res = cur;
         let givens_len = self.givens.len();
         for (p, d) in &given_dicts {
@@ -1222,11 +1280,23 @@ impl Checker {
             self.loc = c.loc;
             let mark = self.alt_begin();
             if active_usage {
-                let ((mut pats, pat_trees, body), mut clause_u) = self.with_tracking_usage(track_args, |tc| {
-                    let (pats, pat_trees) = tc.check_pats_usage(&c.pats, &arg_tys, true)?;
-                    let body = tc.rhs_body(&c.rhs, &res)?;
+                let res_clause = self.with_tracking_usage(track_args, |tc| {
+                    let (pats, pat_trees, trailing_ty) =
+                        tc.check_pats_with_ty_binders(&c.pats, &arg_tys, &slot_skols, true)?;
+                    let body = tc.rhs_body_with_ty_binders(&c.rhs, &res, &slot_skols[arity][trailing_ty..])?;
                     Ok((pats, pat_trees, body))
-                })?;
+                });
+                let ((mut pats, pat_trees, body), mut clause_u) = match res_clause {
+                    Ok(x) => x,
+                    Err(e) => {
+                        self.alt_abort(mark);
+                        if let Some(outer) = outer {
+                            self.wanted = outer;
+                        }
+                        self.givens.truncate(givens_len);
+                        return Err(e);
+                    }
+                };
                 let body = self.alt_end_pats(mark, &mut pats, body)?;
                 for (tree, mult) in pat_trees.iter().zip(&arg_mults).rev() {
                     let actual = tree.consume(&mut clause_u, &self.metas);
@@ -1243,8 +1313,23 @@ impl Checker {
                 }
                 rows.push(Row { pats, body });
             } else {
-                let mut pats = self.check_pats(&c.pats, &arg_tys)?;
-                let body = self.rhs_body(&c.rhs, &res)?;
+                let res_clause = (|| -> TR<_> {
+                    let (pats, _, trailing_ty) =
+                        self.check_pats_with_ty_binders(&c.pats, &arg_tys, &slot_skols, false)?;
+                    let body = self.rhs_body_with_ty_binders(&c.rhs, &res, &slot_skols[arity][trailing_ty..])?;
+                    Ok((pats, body))
+                })();
+                let (mut pats, body) = match res_clause {
+                    Ok(x) => x,
+                    Err(e) => {
+                        self.alt_abort(mark);
+                        if let Some(outer) = outer {
+                            self.wanted = outer;
+                        }
+                        self.givens.truncate(givens_len);
+                        return Err(e);
+                    }
+                };
                 let body = self.alt_end_pats(mark, &mut pats, body)?;
                 for m in self.flex_kinds.clone() {
                     self.metas.set_subst(m, None);

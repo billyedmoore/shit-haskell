@@ -1523,8 +1523,8 @@ impl<'g> Gen<'g> {
                 g.emit("addq $8, %rbp");
             }
             g.reload_cache(&cached, p);
-            g.emit_tag1_kind_check("%r14", in_kind, slow_lbl, slow_lbl);
             let _ = writeln!(g.out, "    movq %r14, {reg}");
+            g.emit_tag1_kind_check(reg, in_kind, slow_lbl, slow_lbl);
             if let Some(i) = store_slot.filter(|s| s & STORE_FREE != 0).map(|s| s & !STORE_FREE) {
                 // The closure slot may have been cleared as dead before the call.
                 let skip = g.label("nofree");
@@ -10734,6 +10734,7 @@ impl<'g> Gen<'g> {
     /// bindings: checks the boxed operand tags inline, compares payloads and branches directly
     /// without materializing 0/1 or spilling to the frame, with an out-of-line slow path for
     /// thunks/indirections.
+    #[allow(clippy::too_many_arguments)]
     fn boxed_compare_and_branch(
         &mut self,
         name: &str,
@@ -10741,6 +10742,8 @@ impl<'g> Gen<'g> {
         bslot: u32,
         alts: &[SAlt],
         p: Pos,
+        rax_slot: Option<u32>,
+        deferred_rax_slot: Option<u32>,
     ) -> bool {
         let Some(k @ (K::Cmp(set) | K::CharCmp(set))) = int_op(name) else { return false };
         let is_char = matches!(k, K::CharCmp(_));
@@ -10780,6 +10783,23 @@ impl<'g> Gen<'g> {
         }) {
             return false;
         }
+        // Keep a deferred `%rax` operand in `%rax` on the fast path whenever `args[0]` is that
+        // slot and `args[1]` cannot jump to `slow` (which would clobber `%rax` first); otherwise
+        // spill `%rax` into its frame slot now.
+        let mut deferred_in_rax: Option<u32> = None;
+        if let Some(ds) = deferred_rax_slot {
+            let arg0_is_ds = matches!(&args[0], Atom::Slot(s) if *s == ds)
+                && self.known_kind.get(&ds) != Some(&KnownVal::Kind(in_kind));
+            let arg1_no_slow = is_raw(&args[1])
+                || self.atom_lit(&args[1]).is_some()
+                || matches!(&args[1], Atom::Slot(s) if self.known_kind.get(s) == Some(&KnownVal::Kind(in_kind)));
+            if arg0_is_ds && arg1_no_slow {
+                deferred_in_rax = Some(ds);
+            } else {
+                let _ = writeln!(self.out, "    movq %rax, {}(%rbp)", p.slot_off(ds));
+                self.mark_slot_safe(ds);
+            }
+        }
         let slow = self.label("slow");
         let mut emitted_slow = false;
         let mut newly_checked: Vec<u32> = Vec::new();
@@ -10801,13 +10821,16 @@ impl<'g> Gen<'g> {
                 "%rcx".to_string()
             }
             a => {
+                let in_rax = matches!(a, Atom::Slot(s) if rax_slot == Some(*s));
                 let cached_ptr = match a {
                     Atom::Slot(s) if !post_kind.get(s).is_some_and(KnownVal::is_deferred) => self.cached(*s),
                     _ => None,
                 };
                 let already_known = matches!(a, Atom::Slot(s) if post_kind.get(s) == Some(&KnownVal::Kind(in_kind)));
                 if already_known {
-                    if let Some(r) = cached_ptr {
+                    if in_rax {
+                        self.emit("movq 7(%rax), %rcx");
+                    } else if let Some(r) = cached_ptr {
                         let _ = writeln!(self.out, "    movq 7({r}), %rcx");
                     } else {
                         self.operand(a, p, "%rcx");
@@ -10815,7 +10838,9 @@ impl<'g> Gen<'g> {
                 } else {
                     let store_slot = match a {
                         Atom::Slot(s)
-                            if *s != 0 && !post_kind.get(s).is_some_and(KnownVal::is_deferred) =>
+                            if *s != 0
+                                && deferred_in_rax != Some(*s)
+                                && !post_kind.get(s).is_some_and(KnownVal::is_deferred) =>
                         {
                             if !newly_checked.contains(s) {
                                 newly_checked.push(*s);
@@ -10827,7 +10852,9 @@ impl<'g> Gen<'g> {
                     };
                     let eval_lbl = self.label("opev");
                     let got_lbl = self.label("opgot");
-                    let ptr_reg = if let Some(r) = cached_ptr {
+                    let ptr_reg = if in_rax {
+                        "%rax"
+                    } else if let Some(r) = cached_ptr {
                         r
                     } else {
                         self.load(a, p, "%rcx");
@@ -11000,6 +11027,10 @@ impl<'g> Gen<'g> {
                     self.emit_cold(|g| {
                         g.put_label(&slow);
                         g.safe_slots = saved_safe;
+                        if let Some(ds) = deferred_in_rax {
+                            let _ = writeln!(g.out, "    movq %rax, {}(%rbp)", p.slot_off(ds));
+                            g.mark_slot_safe(ds);
+                        }
                         g.save_cache(&saved_cache, p);
                         g.cache.clear();
                         g.known_kind = saved_kind;
@@ -11072,6 +11103,10 @@ impl<'g> Gen<'g> {
                     self.emit_cold(|g| {
                         g.put_label(&slow);
                         g.safe_slots = saved_safe;
+                        if let Some(ds) = deferred_in_rax {
+                            let _ = writeln!(g.out, "    movq %rax, {}(%rbp)", p.slot_off(ds));
+                            g.mark_slot_safe(ds);
+                        }
                         g.save_cache(&saved_cache, p);
                         g.cache.clear();
                         g.known_kind = saved_kind;
@@ -11147,6 +11182,10 @@ impl<'g> Gen<'g> {
             self.emit_cold(|g| {
                 g.put_label(&slow);
                 g.safe_slots = saved_safe;
+                if let Some(ds) = deferred_in_rax {
+                    let _ = writeln!(g.out, "    movq %rax, {}(%rbp)", p.slot_off(ds));
+                    g.mark_slot_safe(ds);
+                }
                 g.save_cache(&saved_cache, p);
                 g.cache.clear();
                 g.known_kind = saved_kind;
@@ -11607,7 +11646,24 @@ impl<'g> Gen<'g> {
 
     fn expr_node(&mut self, e: &SExpr, p: Pos) {
         let rax_slot = self.rax_slot.take();
-        let deferred_rax_slot = self.deferred_rax_slot.take();
+        let mut deferred_rax_slot = self.deferred_rax_slot.take();
+        if let Some(ds) = deferred_rax_slot {
+            let can_consume = matches!(
+                e,
+                SExpr::Case(scrut, b, _)
+                    if matches!(
+                        scrut.as_ref(),
+                        SExpr::Prim(name, args)
+                            if int_op(name).is_some()
+                                && !((*b & RAW != 0) && (total_raw_op(name, args) || is_ptr_eq_op(name, args)))
+                    )
+            );
+            if !can_consume {
+                let _ = writeln!(self.out, "    movq %rax, {}(%rbp)", p.slot_off(ds));
+                self.mark_slot_safe(ds);
+                deferred_rax_slot = None;
+            }
+        }
         match e {
             // A worker returning raw: its result's number goes back in R1.
             SExpr::Atom(Atom::Slot(k)) if *k & RAW != 0 && p.mode == Mode::Tail && self.ret_raw => {
@@ -12182,7 +12238,7 @@ impl<'g> Gen<'g> {
                 let raw_binder = *bslot & RAW != 0;
                 if raw_binder {
                     if let SExpr::Prim(name, args) = scrut.as_ref() {
-                        if self.boxed_compare_and_branch(name, args, *bslot, alts, p) {
+                        if self.boxed_compare_and_branch(name, args, *bslot, alts, p, rax_slot, deferred_rax_slot) {
                             return;
                         }
                     }
@@ -13569,6 +13625,10 @@ impl<'g> Gen<'g> {
                     _ => {}
                 }
                 // General case scrutinee (no inline fast path).
+                if let Some(ds) = deferred_rax_slot {
+                    let _ = writeln!(self.out, "    movq %rax, {}(%rbp)", p.slot_off(ds));
+                    self.mark_slot_safe(ds);
+                }
                 let reused_cont = std::mem::take(&mut self.cont_reused);
                 let base_p = if reused_cont { Pos { pushed: p.pushed - 1, ..p } } else { p };
                 let sp = Pos { f: p.f, mode: Mode::Scrut, pushed: base_p.pushed + 1 };
@@ -21902,6 +21962,65 @@ mod sprint6_codegen_tests {
         assert!(hot.contains("movq 7(%rax), %rcx"), "expected int_fast_path payload read from forwarded %rax:\n{hot}");
         // Dead state slot 3 is never zeroed on the hot path.
         assert!(!hot.contains("movq $0,"), "expected dead state slot zero-store to be skipped:\n{hot}");
+    }
+
+    #[test]
+    fn mutvar_deferred_rax_forwards_to_boxed_compare_and_branch() {
+        // case newMutVar# x s of (s1, mv) ->
+        //   case readMutVar# mv s1 of (s2, v) ->
+        //     case (v ># (-7#)) as raw0 of _ ->
+        //       case raw0 of 0# -> 10#; _ -> 20#
+        let r0 = RAW | 0;
+        let body = SExpr::Case(
+            Box::new(SExpr::Prim("newMutVar#".into(), vec![Atom::Slot(1), Atom::Slot(2)])),
+            UNUSED_SLOT,
+            vec![SAlt::Con(
+                "Builtin.(,)".into(),
+                vec![3, 4],
+                SExpr::Case(
+                    Box::new(SExpr::Prim("readMutVar#".into(), vec![Atom::Slot(4), Atom::Slot(3)])),
+                    UNUSED_SLOT,
+                    vec![SAlt::Con(
+                        "Builtin.(,)".into(),
+                        vec![5, 6],
+                        SExpr::Case(
+                            Box::new(SExpr::Prim(">#".into(), vec![Atom::Slot(6), Atom::Lit(SLit::Int(-7))])),
+                            r0,
+                            vec![SAlt::Default(SExpr::Case(
+                                Box::new(SExpr::Atom(Atom::Slot(r0))),
+                                RAW | 1,
+                                vec![
+                                    SAlt::Lit(Lit::Int(0), SExpr::Atom(Atom::Lit(SLit::Int(10)))),
+                                    SAlt::Default(SExpr::Atom(Atom::Lit(SLit::Int(20)))),
+                                ],
+                            ))],
+                        ),
+                    )],
+                ),
+            )],
+        );
+        let closure = simple_closure(2, 7, 2, body);
+        let prog = make_prog(vec![SGlobal { name: "Test.mvcmp".into(), closure, worker: None }]);
+        let asm = Gen::program(&prog);
+        let table = asm.split_once("hsc_globals:\n").unwrap().1;
+        let lbl = table.lines().next().unwrap().rsplit_once(',').unwrap().1.split_whitespace().next().unwrap();
+        let g0_start = asm.find(&format!("{lbl}:\n")).expect("g0 label");
+        let g0_end = asm[g0_start..].find(".section .rodata").unwrap_or(asm.len() - g0_start);
+        let g0 = &asm[g0_start..g0_start + g0_end];
+        let hot = g0.split("\n.Lyield").next().unwrap_or(g0);
+        // readMutVar# defers slot 6's stack store into %rax; boxed_compare_and_branch must test
+        // and unbox %rax directly instead of loading uninitialized slot 6 into %rcx.
+        assert!(hot.contains("movq 7(%rax), %rax"), "expected readMutVar# load into %rax:\n{hot}");
+        assert!(hot.contains("testb $7, %al"), "expected WHNF tag check on forwarded %rax:\n{hot}");
+        assert!(hot.contains("movq 7(%rax), %rcx"), "expected boxed_compare_and_branch payload read from %rax:\n{hot}");
+        assert!(!hot.contains("testb $7, %cl"), "must not reload deferred slot 6 into %rcx:\n{hot}");
+        // Cold slow path must materialize deferred %rax into slot 6 before pushing the continuation.
+        let slow_part = g0.split_once("\n.Lslow").expect("expected cold slow path").1;
+        let slow_prologue = slow_part.split("subq $8, %rbp").next().unwrap_or(slow_part);
+        assert!(
+            slow_prologue.contains("movq %rax, "),
+            "expected slow path to materialize deferred %rax into its frame slot before pushing cont:\n{slow_prologue}"
+        );
     }
 
     #[test]

@@ -197,6 +197,165 @@ pub fn parse_inline(toks: &[Token], inline: bool) -> Option<crate::syntax::ast::
     Some(InlinePragma { name, inline, activation, loc })
 }
 
+/// Parses the body of a `{-# COMPLETE con1, con2, ... [:: TyCon] #-}` pragma.
+pub fn parse_complete(toks: &[Token], pragma_loc: Loc) -> PResult<crate::syntax::ast::Decl> {
+    use crate::syntax::ast::{Decl, QName};
+    let toks: Vec<&Token> = toks.iter().filter(|t| t.tok != Tok::Eof).collect();
+    let mut i = 0usize;
+    let err_at = |idx: usize, msg: &str| -> ParseError {
+        let loc = toks
+            .get(idx)
+            .map(|t| Loc { line: t.line, col: t.col })
+            .unwrap_or(pragma_loc);
+        ParseError {
+            line: loc.line,
+            col: loc.col,
+            msg: msg.to_string(),
+        }
+    };
+    let parse_con = |i: &mut usize| -> PResult<(QName, Loc)> {
+        let t = toks
+            .get(*i)
+            .ok_or_else(|| err_at(*i, "parse error in COMPLETE pragma"))?;
+        let loc = Loc { line: t.line, col: t.col };
+        match &t.tok {
+            Tok::ConId(c) => {
+                *i += 1;
+                Ok((QName::unqual(c.clone()), loc))
+            }
+            Tok::QConId(q, c) => {
+                *i += 1;
+                Ok((QName { qual: Some(q.clone()), name: c.clone() }, loc))
+            }
+            Tok::Special('[')
+                if matches!(toks.get(*i + 1).map(|t| &t.tok), Some(Tok::Special(']'))) =>
+            {
+                *i += 2;
+                Ok((QName::unqual("[]"), loc))
+            }
+            Tok::Special('(') => {
+                if matches!(toks.get(*i + 1).map(|t| &t.tok), Some(Tok::Special(')'))) {
+                    *i += 2;
+                    return Ok((QName::unqual("()"), loc));
+                }
+                if matches!(toks.get(*i + 1).map(|t| &t.tok), Some(Tok::Special(','))) {
+                    let mut j = *i + 1;
+                    let mut commas = 0usize;
+                    while matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Special(','))) {
+                        commas += 1;
+                        j += 1;
+                    }
+                    if matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Special(')'))) {
+                        *i = j + 1;
+                        return Ok((QName::unqual(format!("({})", ",".repeat(commas))), loc));
+                    }
+                }
+                match (
+                    toks.get(*i + 1).map(|t| &t.tok),
+                    toks.get(*i + 2).map(|t| &t.tok),
+                ) {
+                    (Some(Tok::ConSym(c)), Some(Tok::Special(')'))) => {
+                        let c = c.clone();
+                        *i += 3;
+                        Ok((QName::unqual(c), loc))
+                    }
+                    (Some(Tok::QConSym(q, c)), Some(Tok::Special(')'))) => {
+                        let (q, c) = (q.clone(), c.clone());
+                        *i += 3;
+                        Ok((QName { qual: Some(q), name: c }, loc))
+                    }
+                    _ => Err(err_at(*i, "parse error in COMPLETE pragma")),
+                }
+            }
+            _ => Err(err_at(*i, "parse error in COMPLETE pragma")),
+        }
+    };
+    let parse_tycon = |i: &mut usize| -> PResult<(QName, Loc)> {
+        let t = toks
+            .get(*i)
+            .ok_or_else(|| err_at(*i, "parse error in COMPLETE pragma"))?;
+        let loc = Loc { line: t.line, col: t.col };
+        match &t.tok {
+            Tok::ConId(c) => {
+                *i += 1;
+                Ok((QName::unqual(c.clone()), loc))
+            }
+            Tok::QConId(q, c) => {
+                *i += 1;
+                Ok((QName { qual: Some(q.clone()), name: c.clone() }, loc))
+            }
+            Tok::Special('[')
+                if matches!(toks.get(*i + 1).map(|t| &t.tok), Some(Tok::Special(']'))) =>
+            {
+                *i += 2;
+                Ok((QName::unqual("[]"), loc))
+            }
+            Tok::Special('(') => {
+                if matches!(toks.get(*i + 1).map(|t| &t.tok), Some(Tok::Special(')'))) {
+                    *i += 2;
+                    return Ok((QName::unqual("()"), loc));
+                }
+                if matches!(toks.get(*i + 1).map(|t| &t.tok), Some(Tok::Special(','))) {
+                    let mut j = *i + 1;
+                    let mut commas = 0usize;
+                    while matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Special(','))) {
+                        commas += 1;
+                        j += 1;
+                    }
+                    if matches!(toks.get(j).map(|t| &t.tok), Some(Tok::Special(')'))) {
+                        *i = j + 1;
+                        return Ok((QName::unqual(format!("({})", ",".repeat(commas))), loc));
+                    }
+                }
+                match (
+                    toks.get(*i + 1).map(|t| &t.tok),
+                    toks.get(*i + 2).map(|t| &t.tok),
+                ) {
+                    (Some(Tok::Res(ROp::RArrow)), Some(Tok::Special(')'))) => {
+                        *i += 3;
+                        Ok((QName::unqual("->"), loc))
+                    }
+                    (Some(Tok::ConSym(s) | Tok::VarSym(s)), Some(Tok::Special(')'))) => {
+                        let s = s.clone();
+                        *i += 3;
+                        Ok((QName::unqual(s), loc))
+                    }
+                    (Some(Tok::QConSym(q, s) | Tok::QVarSym(q, s)), Some(Tok::Special(')'))) => {
+                        let (q, s) = (q.clone(), s.clone());
+                        *i += 3;
+                        Ok((QName { qual: Some(q), name: s }, loc))
+                    }
+                    _ => Err(err_at(*i, "parse error in COMPLETE pragma")),
+                }
+            }
+            _ => Err(err_at(*i, "parse error in COMPLETE pragma")),
+        }
+    };
+
+    let mut cons = Vec::new();
+    if i < toks.len() && !matches!(toks[i].tok, Tok::Res(ROp::DColon)) {
+        cons.push(parse_con(&mut i)?);
+        while matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Special(','))) {
+            i += 1;
+            cons.push(parse_con(&mut i)?);
+        }
+    }
+    let tycon = if matches!(toks.get(i).map(|t| &t.tok), Some(Tok::Res(ROp::DColon))) {
+        i += 1;
+        Some(parse_tycon(&mut i)?)
+    } else {
+        None
+    };
+    if i != toks.len() || (cons.is_empty() && tycon.is_none()) {
+        return Err(err_at(i, "parse error in COMPLETE pragma"));
+    }
+    Ok(Decl::Complete {
+        cons,
+        tycon,
+        loc: pragma_loc,
+    })
+}
+
 fn parse_rule(mut toks: Vec<Token>, exts: &Extensions) -> PResult<crate::syntax::ast::Rule> {
     use crate::syntax::ast::{Activation, Rule};
     let loc = Loc { line: toks[0].line, col: toks[0].col };
@@ -720,6 +879,26 @@ impl Parser {
         self.bump();
         self.expect_special(')')?;
         Ok(q)
+    }
+
+    /// Validates that an invisible `@t` type binder in a function/lambda LHS is a type variable,
+    /// wildcard `_`, or kind-annotated form thereof (`@(a :: k)` / `@(_ :: k)`).
+    pub(super) fn validate_invis_ty_binder(&self, ty: &Type) -> PResult<()> {
+        let inner = match ty {
+            Type::Sig(inner, _) => inner.as_ref(),
+            _ => ty,
+        };
+        match inner {
+            Type::Var(..) | Type::Wild(_) => Ok(()),
+            _ => {
+                let loc = ty.loc();
+                Err(ParseError {
+                    line: loc.line,
+                    col: loc.col,
+                    msg: "An invisible type binder must be a type variable or ‘_’".into(),
+                })
+            }
+        }
     }
 
     /// An unqualified variable or parenthesised operator: a binder name.

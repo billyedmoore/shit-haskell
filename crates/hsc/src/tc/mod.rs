@@ -261,6 +261,9 @@ pub struct Checker {
     pub(super) in_pat_bind: bool,
     /// Nesting depth of lazy (`~pat`) patterns: existential constructors are rejected inside `~`.
     pub(super) lazy_pat_depth: u32,
+    /// Explicit role annotations (`type role T r1 r2 ...`) collected across modules, plus
+    /// wired-in/boot-library role annotations.
+    pub tycon_roles: HashMap<String, Vec<crate::syntax::ast::Role>>,
 }
 
 /// The module name of built-in syntax.
@@ -364,6 +367,7 @@ impl Checker {
             existential_skols: Vec::new(),
             in_pat_bind: true,
             lazy_pat_depth: 0,
+            tycon_roles: HashMap::new(),
         };
         c.install_builtins();
         c
@@ -1206,8 +1210,55 @@ Expected: {e}
         );
     }
 
+    fn install_builtin_roles(&mut self) {
+        use crate::syntax::ast::Role::{Nominal as N, Phantom as P, Representational as R};
+        let entries: &[(&str, &[crate::syntax::ast::Role])] = &[
+            ("Builtin.->", &[R, R]),
+            ("Builtin.[]", &[R]),
+            ("GHC.Prim.FUN", &[N, R, R]),
+            ("Builtin.~", &[N, N]),
+            ("Builtin.~~", &[N, N]),
+            ("GHC.Types.~", &[N, N]),
+            ("GHC.Types.~~", &[N, N]),
+            ("GHC.Types.Coercible", &[N, N]),
+            ("GHC.Internal.Data.Type.Coercion.Coercion", &[R, R]),
+            ("GHC.Prim.Array#", &[R]),
+            ("GHC.Prim.SmallArray#", &[R]),
+            ("GHC.Prim.StablePtr#", &[R]),
+            ("GHC.Prim.MutableArray#", &[N, R]),
+            ("GHC.Prim.SmallMutableArray#", &[N, R]),
+            ("GHC.Prim.MutVar#", &[N, R]),
+            ("GHC.Prim.MVar#", &[N, R]),
+            ("GHC.Prim.TVar#", &[N, R]),
+            ("GHC.Prim.IOPort#", &[N, R]),
+            ("GHC.Prim.State#", &[N]),
+            ("GHC.Prim.Proxy#", &[P]),
+            ("Data.Map.Internal.Map", &[N, R]),
+            ("Data.Set.Internal.Set", &[N]),
+            ("GHC.Internal.Ptr.Ptr", &[P]),
+            ("GHC.Internal.Ptr.FunPtr", &[P]),
+            ("GHC.Internal.Foreign.C.ConstPtr.ConstPtr", &[P]),
+            ("GHC.Internal.Arr.Array", &[N, R]),
+            ("GHC.Internal.IOArray.IOArray", &[N, R]),
+            ("GHC.Internal.Arr.STArray", &[N, N, R]),
+            ("Data.Array.IO.Internals.IOUArray", &[N, N]),
+            ("Data.Array.Base.UArray", &[N, N]),
+            ("Data.Array.Storable.Internals.StorableArray", &[N, N]),
+            ("Data.Array.Base.STUArray", &[N, N, N]),
+            ("GHC.Internal.TypeNats.SNat", &[N]),
+            ("GHC.Internal.TypeLits.SSymbol", &[N]),
+            ("GHC.Internal.TypeLits.SChar", &[N]),
+            ("GHC.Internal.TH.Syntax.TExp", &[N]),
+            ("GHC.Internal.TH.Syntax.Code", &[R, N]),
+        ];
+        for (name, roles) in entries {
+            self.tycon_roles.insert((*name).to_string(), roles.to_vec());
+        }
+    }
+
     fn install_builtins(&mut self) {
         self.install_builtin_kinds();
+        self.install_builtin_roles();
         let a = Ty::Gen(0);
         // Lists.
         self.env.tycons.insert(

@@ -1,9 +1,13 @@
 //! Constraint solving: givens (with superclasses), instances, and defaulting.
 
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use super::env::InstInfo;
-use super::types::{subst_gen, Pred, Ty};
-use super::{select_field, Checker, Given, Wanted, TR};
+use super::types::{subst_bound, subst_bound_pred, subst_gen, Pred, Ty};
+use super::{select_field, Checker, Given, TcError, Wanted, TR};
 use crate::core::Core;
+use crate::syntax::ast::Role;
 
 /// Classes whose presence makes a type variable defaultable.
 const NUMERIC_CLASSES: &[&str] = &[
@@ -1408,17 +1412,56 @@ impl Checker {
                 }
                 continue;
             }
-            // Representational equality is not checked (coercions are erased), so it always holds.
-            // When a side is still a bare unification variable (`let jsval = coerce obj`), keep the
-            // constraint residual so the monomorphism restriction keeps the binding monomorphic.
+            // Representational equality: check newtype unwrapping, type constructor roles,
+            // and given Coercible/equality constraints. When a side is still a bare unification
+            // variable (`let jsval = coerce obj`), keep the constraint residual so the
+            // monomorphism restriction keeps the binding monomorphic.
             if pred.class == "GHC.Types.Coercible" {
                 if pred.args.len() == 2 {
                     self.coercions.push((pred.args[0].clone(), pred.args[1].clone()));
-                    if matches!(self.metas.prune(&pred.args[0]), Ty::Meta(_))
-                        || matches!(self.metas.prune(&pred.args[1]), Ty::Meta(_))
-                    {
-                        residual.push(Wanted { pred, ..w });
-                        continue;
+                    let a_meta = matches!(self.metas.prune(&pred.args[0]), Ty::Meta(_));
+                    let b_meta = matches!(self.metas.prune(&pred.args[1]), Ty::Meta(_));
+                    match self.check_coercible(&pred.args[0], &pred.args[1]) {
+                        CoerceResult::Solved => {
+                            if a_meta || b_meta {
+                                residual.push(Wanted { pred, ..w });
+                            } else {
+                                binds.push((w.ev.clone(), Core::Con("Builtin.()".into(), vec![])));
+                            }
+                            continue;
+                        }
+                        CoerceResult::Defer => {
+                            residual.push(Wanted { pred, ..w });
+                            continue;
+                        }
+                        CoerceResult::Fail(msg) => {
+                            let rev_pred = Pred {
+                                class: pred.class.clone(),
+                                args: vec![pred.args[1].clone(), pred.args[0].clone()],
+                            };
+                            if let Some((_, ctx)) = self
+                                .find_quantified_given(&pred)
+                                .or_else(|| self.find_quantified_given(&rev_pred))
+                            {
+                                active_preds.insert(w.ev.clone(), pred.clone());
+                                if !self.pred_has_metas(&pred) {
+                                    solving.push((pred.clone(), w.ev.clone()));
+                                }
+                                let mut sub_wanteds = Vec::with_capacity(ctx.len());
+                                for p in ctx {
+                                    let e = self.fresh_name("qd");
+                                    depths.insert(e.clone(), depth + 1);
+                                    ancestor_of.insert(e.clone(), w.ev.clone());
+                                    sub_wanteds.push(Wanted { pred: p, ev: e, loc: w.loc, origin: w.origin.clone() });
+                                }
+                                push_subgoals(&mut work, sub_wanteds);
+                                binds.push((w.ev.clone(), Core::Con("Builtin.()".into(), vec![])));
+                                continue;
+                            }
+                            errs.push(TcError { loc: w.loc, msg });
+                            binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                            continue;
+                        }
                     }
                 }
                 binds.push((w.ev.clone(), Core::Con("Builtin.()".into(), vec![])));
@@ -2989,11 +3032,16 @@ impl Checker {
             residual = rest;
         }
         // Any remaining `Coercible` constraint whose variable was kept open for the monomorphism
-        // restriction is discharged here (coercions are erased).
+        // restriction is re-checked after defaulting and discharged if still valid/deferred.
         let mut kept = Vec::with_capacity(residual.len());
         let mut coerce_binds = Vec::new();
         for w in residual {
             if w.pred.class == "GHC.Types.Coercible" {
+                if w.pred.args.len() == 2 {
+                    if let CoerceResult::Fail(msg) = self.check_coercible(&w.pred.args[0], &w.pred.args[1]) {
+                        return Err(TcError { loc: w.loc, msg });
+                    }
+                }
                 coerce_binds.push((w.ev, Core::Con("Builtin.()".into(), vec![])));
             } else {
                 kept.push(w);
@@ -3116,6 +3164,613 @@ impl Checker {
         let (field, _) = d.scheme.ty.as_fun()?;
         let args: Vec<Ty> = args.into_iter().cloned().collect();
         Some(super::types::subst_gen(field, &args))
+    }
+
+    fn coerce_fail(&self, a: &Ty, b: &Ty) -> CoerceResult {
+        let (sa, sb) = self.show_type_pair(a, b);
+        CoerceResult::Fail(format!(
+            "Couldn't match representation of type ‘{sa}’ with that of ‘{sb}’ arising from a use of ‘coerce’"
+        ))
+    }
+
+    /// Returns the role of parameter `idx` of `tycon`, honouring explicit `type role`
+    /// annotations and inferring roles from constructor definitions when unannotated.
+    fn tycon_param_role(
+        &self,
+        tycon: &str,
+        idx: usize,
+        visiting: &mut HashSet<(String, usize)>,
+    ) -> Role {
+        if let Some(roles) = self.tycon_roles.get(tycon) {
+            if let Some(&r) = roles.get(idx) {
+                if r != Role::Infer {
+                    return r;
+                }
+            }
+        }
+        // Built-in tuples, unboxed tuples, and unboxed sums are representational in all parameters.
+        if tycon.starts_with("Builtin.(")
+            || tycon.starts_with("GHC.Tuple.")
+            || tycon.starts_with("GHC.Prim.(#")
+            || tycon.starts_with("GHC.Types.Tuple")
+        {
+            return Role::Representational;
+        }
+        // Type and data families have nominal parameters.
+        if self.env.families.contains_key(tycon) {
+            return Role::Nominal;
+        }
+        let key = (tycon.to_string(), idx);
+        if !visiting.insert(key.clone()) {
+            // Least fixed point for recursive occurrences: Phantom < Representational < Nominal.
+            return Role::Phantom;
+        }
+        let role = self.infer_tycon_param_role(tycon, idx, visiting);
+        visiting.remove(&key);
+        role
+    }
+
+    fn infer_tycon_param_role(
+        &self,
+        tycon: &str,
+        idx: usize,
+        visiting: &mut HashSet<(String, usize)>,
+    ) -> Role {
+        let Some(tc) = self.env.tycons.get(tycon) else {
+            return Role::Representational;
+        };
+        if tc.is_boot_abstract {
+            return Role::Representational;
+        }
+        if tc.cons.is_empty() {
+            return Role::Phantom;
+        }
+        let mut role = Role::Phantom;
+        for con_name in &tc.cons {
+            let Some(dc) = self.env.datacons.get(con_name) else {
+                role = role_lub(role, Role::Representational);
+                continue;
+            };
+            let mut fields = Vec::new();
+            let mut cur = &dc.scheme.ty;
+            while let Some((arg, rest)) = cur.as_fun() {
+                fields.push(arg);
+                cur = rest;
+            }
+            let (_, res_args) = cur.strip_kind_sig().split_apps();
+            let target_gen = match res_args.get(idx).map(|t| t.strip_kind_sig()) {
+                Some(Ty::Gen(g)) => {
+                    let count = res_args
+                        .iter()
+                        .filter(|a| matches!(a.strip_kind_sig(), Ty::Gen(g2) if g2 == g))
+                        .count();
+                    if count > 1 {
+                        return Role::Nominal;
+                    }
+                    *g
+                }
+                Some(_) => return Role::Nominal,
+                None => {
+                    role = role_lub(role, Role::Representational);
+                    continue;
+                }
+            };
+            for pred in &dc.scheme.preds {
+                if pred.args.iter().any(|a| ty_mentions_gen(a, target_gen)) {
+                    if pred.class == "GHC.Types.Coercible" {
+                        role = role_lub(role, Role::Representational);
+                    } else {
+                        return Role::Nominal;
+                    }
+                }
+            }
+            for field in fields {
+                let r = self.infer_role_in_ty(field, target_gen, Role::Representational, visiting);
+                role = role_lub(role, r);
+                if role == Role::Nominal {
+                    return Role::Nominal;
+                }
+            }
+        }
+        role
+    }
+
+    fn infer_role_in_ty(
+        &self,
+        t: &Ty,
+        target: u32,
+        ctx_role: Role,
+        visiting: &mut HashSet<(String, usize)>,
+    ) -> Role {
+        if ctx_role == Role::Phantom {
+            return Role::Phantom;
+        }
+        let t = t.strip_kind_sig();
+        match t {
+            Ty::Gen(g) if *g == target => ctx_role,
+            Ty::Gen(_) | Ty::Con(_) | Ty::Meta(_) | Ty::Skol(..) | Ty::Bound(_) => Role::Phantom,
+            Ty::Qual(ps, body) | Ty::Forall(_, ps, body) => {
+                let mut r = self.infer_role_in_ty(body, target, ctx_role, visiting);
+                for p in ps {
+                    if p.args.iter().any(|a| ty_mentions_gen(a, target)) {
+                        let pr = if p.class == "GHC.Types.Coercible" {
+                            role_compose(ctx_role, Role::Representational)
+                        } else {
+                            Role::Nominal
+                        };
+                        r = role_lub(r, pr);
+                    }
+                }
+                r
+            }
+            Ty::App(..) => {
+                let (head, args) = t.split_apps();
+                let head = head.strip_kind_sig();
+                let mut r = self.infer_role_in_ty(head, target, ctx_role, visiting);
+                match head {
+                    Ty::Con(name) => {
+                        for (i, arg) in args.iter().enumerate() {
+                            let param_role = self.tycon_param_role(name, i, visiting);
+                            let sub_ctx = role_compose(ctx_role, param_role);
+                            r = role_lub(r, self.infer_role_in_ty(arg, target, sub_ctx, visiting));
+                            if r == Role::Nominal {
+                                return Role::Nominal;
+                            }
+                        }
+                    }
+                    _ => {
+                        // Arguments applied to a type variable head are always Nominal.
+                        for arg in args {
+                            r = role_lub(r, self.infer_role_in_ty(arg, target, Role::Nominal, visiting));
+                            if r == Role::Nominal {
+                                return Role::Nominal;
+                            }
+                        }
+                    }
+                }
+                r
+            }
+        }
+    }
+
+    /// Unwraps a newtype application, supporting poly-kinded/GADT newtypes (whose `scheme.nvars`
+    /// may include extra kind variables) and over-applied newtypes.
+    fn newtype_unwrap_general(&self, t: &Ty) -> Option<Ty> {
+        let t = strip_kind_sigs(&self.normalize(t));
+        let (head, args) = t.split_apps();
+        let Ty::Con(name) = head else { return None };
+        let con = self.env.tycons.get(name)?.cons.first()?;
+        let d = self.env.datacons.get(con)?;
+        if !d.newtype || !d.scheme.preds.is_empty() {
+            return None;
+        }
+        let (field, res) = d.scheme.ty.as_fun()?;
+        let (_, res_args) = res.strip_kind_sig().split_apps();
+        if args.len() < res_args.len() {
+            return None;
+        }
+        let mut sub: Vec<Ty> = (0..d.scheme.nvars).map(Ty::Gen).collect();
+        for (ra, a) in res_args.iter().zip(args.iter()) {
+            match ra.strip_kind_sig() {
+                Ty::Gen(g) if (*g as usize) < sub.len() => sub[*g as usize] = (*a).clone(),
+                other => {
+                    if other != a.strip_kind_sig() {
+                        return None;
+                    }
+                }
+            }
+        }
+        let base = subst_gen(field, &sub);
+        let extra: Vec<Ty> = args[res_args.len()..].iter().map(|a| (*a).clone()).collect();
+        let unwrapped = strip_kind_sigs(&self.normalize(&Ty::apps(base, extra)));
+        if unwrapped == t {
+            None
+        } else {
+            Some(unwrapped)
+        }
+    }
+
+    /// Checks nominal equality (`a ~ b`) without unwrapping newtypes.
+    fn check_nominal_eq(&self, a: &Ty, b: &Ty) -> CoerceResult {
+        self.check_nominal_eq_rec(a, b, 0, &mut Vec::new())
+    }
+
+    fn check_nominal_eq_rec(
+        &self,
+        a: &Ty,
+        b: &Ty,
+        depth: usize,
+        visited: &mut Vec<(Ty, Ty)>,
+    ) -> CoerceResult {
+        let a = strip_kind_sigs(&self.normalize(a));
+        let b = strip_kind_sigs(&self.normalize(b));
+        if a == b {
+            return CoerceResult::Solved;
+        }
+        if depth > 24 {
+            return CoerceResult::Defer;
+        }
+        if visited.iter().any(|(va, vb)| (*va == a && *vb == b) || (*va == b && *vb == a)) {
+            return self.coerce_fail(&a, &b);
+        }
+        for g in self.givens.iter().rev() {
+            if is_eq_class(&g.pred.class) && g.pred.args.len() == 2 {
+                let ga = strip_kind_sigs(&self.normalize(&g.pred.args[0]));
+                let gb = strip_kind_sigs(&self.normalize(&g.pred.args[1]));
+                if (ga == a && gb == b) || (ga == b && gb == a) {
+                    return CoerceResult::Solved;
+                }
+            }
+        }
+        if matches!(a, Ty::Meta(_)) || matches!(b, Ty::Meta(_)) {
+            return CoerceResult::Defer;
+        }
+        visited.push((a.clone(), b.clone()));
+        let res = self.check_nominal_eq_step(&a, &b, depth, visited);
+        visited.pop();
+        res
+    }
+
+    fn check_nominal_eq_step(
+        &self,
+        a: &Ty,
+        b: &Ty,
+        depth: usize,
+        visited: &mut Vec<(Ty, Ty)>,
+    ) -> CoerceResult {
+        let (ha, args_a) = a.split_apps();
+        let (hb, args_b) = b.split_apps();
+        if matches!(ha, Ty::Meta(_)) || matches!(hb, Ty::Meta(_)) {
+            return CoerceResult::Defer;
+        }
+        let stuck_fam = |h: &Ty| matches!(h, Ty::Con(c) if self.env.families.get(c).is_some_and(|f| !f.data));
+        if !stuck_fam(ha) && !stuck_fam(hb) {
+            if ha == hb && args_a.len() == args_b.len() && !args_a.is_empty() {
+                let mut deferred = false;
+                let mut ok = true;
+                for (xa, xb) in args_a.iter().zip(args_b.iter()) {
+                    match self.check_nominal_eq_rec(xa, xb, depth + 1, visited) {
+                        CoerceResult::Solved => {}
+                        CoerceResult::Defer => deferred = true,
+                        CoerceResult::Fail(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
+                }
+            } else if let (Ty::Forall(i1, p1, b1), Ty::Forall(i2, p2, b2)) = (a, b) {
+                if i1.len() == i2.len() && p1.len() == p2.len() {
+                    let canon: Vec<Ty> = (0..i1.len() as u32)
+                        .map(|k| Ty::Bound(2_000_000 + (depth as u32) * 64 + k))
+                        .collect();
+                    let mut deferred = false;
+                    let mut ok = true;
+                    for (q1, q2) in p1.iter().zip(p2.iter()) {
+                        let q1 = subst_bound_pred(q1, i1, &canon);
+                        let q2 = subst_bound_pred(q2, i2, &canon);
+                        if q1.class != q2.class || q1.args.len() != q2.args.len() {
+                            ok = false;
+                            break;
+                        }
+                        for (x1, x2) in q1.args.iter().zip(q2.args.iter()) {
+                            match self.check_nominal_eq_rec(x1, x2, depth + 1, visited) {
+                                CoerceResult::Solved => {}
+                                CoerceResult::Defer => deferred = true,
+                                CoerceResult::Fail(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if ok {
+                        let nb1 = subst_bound(b1, i1, &canon);
+                        let nb2 = subst_bound(b2, i2, &canon);
+                        match self.check_nominal_eq_rec(&nb1, &nb2, depth + 1, visited) {
+                            CoerceResult::Solved => {
+                                return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
+                            }
+                            CoerceResult::Defer => return CoerceResult::Defer,
+                            CoerceResult::Fail(_) => {}
+                        }
+                    }
+                }
+            } else if let (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) = (a, b) {
+                if p1.len() == p2.len() {
+                    let mut deferred = false;
+                    let mut ok = true;
+                    for (q1, q2) in p1.iter().zip(p2.iter()) {
+                        if q1.class != q2.class || q1.args.len() != q2.args.len() {
+                            ok = false;
+                            break;
+                        }
+                        for (x1, x2) in q1.args.iter().zip(q2.args.iter()) {
+                            match self.check_nominal_eq_rec(x1, x2, depth + 1, visited) {
+                                CoerceResult::Solved => {}
+                                CoerceResult::Defer => deferred = true,
+                                CoerceResult::Fail(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if ok {
+                        match self.check_nominal_eq_rec(b1, b2, depth + 1, visited) {
+                            CoerceResult::Solved => {
+                                return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
+                            }
+                            CoerceResult::Defer => return CoerceResult::Defer,
+                            CoerceResult::Fail(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        // Transitivity across given nominal equalities (`~` / `~~`).
+        for g in self.givens.iter().rev() {
+            if is_eq_class(&g.pred.class) && g.pred.args.len() == 2 {
+                let ga = strip_kind_sigs(&self.normalize(&g.pred.args[0]));
+                let gb = strip_kind_sigs(&self.normalize(&g.pred.args[1]));
+                for (lhs, rhs) in [(&ga, &gb), (&gb, &ga)] {
+                    if *lhs == *a && *rhs != *a {
+                        match self.check_nominal_eq_rec(rhs, b, depth + 1, visited) {
+                            res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                            CoerceResult::Fail(_) => {}
+                        }
+                    } else if *lhs == *b && *rhs != *b {
+                        match self.check_nominal_eq_rec(a, rhs, depth + 1, visited) {
+                            res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                            CoerceResult::Fail(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        if stuck_fam(ha) || stuck_fam(hb) {
+            return CoerceResult::Defer;
+        }
+        self.coerce_fail(a, b)
+    }
+
+    /// Checks representational equality (`Coercible a b`) honouring role annotations,
+    /// inferred datatype roles, newtype unwrapping, and given `Coercible`/equality constraints.
+    fn check_coercible(&self, a: &Ty, b: &Ty) -> CoerceResult {
+        self.check_coercible_rec(a, b, 0, 0, &mut Vec::new())
+    }
+
+    fn check_coercible_rec(
+        &self,
+        a: &Ty,
+        b: &Ty,
+        depth: usize,
+        tycon_depth: usize,
+        visited: &mut Vec<(Ty, Ty, usize)>,
+    ) -> CoerceResult {
+        let a = strip_kind_sigs(&self.normalize(a));
+        let b = strip_kind_sigs(&self.normalize(b));
+        if a == b {
+            return CoerceResult::Solved;
+        }
+        if depth > 24 {
+            return CoerceResult::Defer;
+        }
+        if let Some(&(_, _, prev_tc_depth)) = visited
+            .iter()
+            .find(|(va, vb, _)| (*va == a && *vb == b) || (*va == b && *vb == a))
+        {
+            return if tycon_depth > prev_tc_depth {
+                CoerceResult::Solved
+            } else {
+                self.coerce_fail(&a, &b)
+            };
+        }
+        // Direct symmetric match against given `Coercible` or nominal equality constraints.
+        for g in self.givens.iter().rev() {
+            if (g.pred.class == "GHC.Types.Coercible" || is_eq_class(&g.pred.class))
+                && g.pred.args.len() == 2
+            {
+                let ga = strip_kind_sigs(&self.normalize(&g.pred.args[0]));
+                let gb = strip_kind_sigs(&self.normalize(&g.pred.args[1]));
+                if (ga == a && gb == b) || (ga == b && gb == a) {
+                    return CoerceResult::Solved;
+                }
+            }
+        }
+        if matches!(a, Ty::Meta(_)) || matches!(b, Ty::Meta(_)) {
+            return CoerceResult::Defer;
+        }
+        visited.push((a.clone(), b.clone(), tycon_depth));
+        let res = self.check_coercible_step(&a, &b, depth, tycon_depth, visited);
+        visited.pop();
+        res
+    }
+
+    fn check_coercible_step(
+        &self,
+        a: &Ty,
+        b: &Ty,
+        depth: usize,
+        tycon_depth: usize,
+        visited: &mut Vec<(Ty, Ty, usize)>,
+    ) -> CoerceResult {
+        let (ha, args_a) = a.split_apps();
+        let (hb, args_b) = b.split_apps();
+        if matches!(ha, Ty::Meta(_)) || matches!(hb, Ty::Meta(_)) {
+            return CoerceResult::Defer;
+        }
+        // Try unwrapping newtypes on either side.
+        if let Some(ua) = self.newtype_unwrap_general(a) {
+            match self.check_coercible_rec(&ua, b, depth + 1, tycon_depth, visited) {
+                res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                CoerceResult::Fail(_) => {}
+            }
+        }
+        if let Some(ub) = self.newtype_unwrap_general(b) {
+            match self.check_coercible_rec(a, &ub, depth + 1, tycon_depth, visited) {
+                res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                CoerceResult::Fail(_) => {}
+            }
+        }
+        // Same-head decomposition according to parameter roles (skip stuck non-data families).
+        let stuck_fam = |h: &Ty| matches!(h, Ty::Con(c) if self.env.families.get(c).is_some_and(|f| !f.data));
+        if !stuck_fam(ha) && !stuck_fam(hb) {
+            if ha == hb && args_a.len() == args_b.len() && !args_a.is_empty() {
+                match ha {
+                    Ty::Con(name) => {
+                        let mut deferred = false;
+                        let mut ok = true;
+                        for (i, (xa, xb)) in args_a.iter().zip(args_b.iter()).enumerate() {
+                            let role = self.tycon_param_role(name, i, &mut HashSet::new());
+                            let sub = match role {
+                                Role::Phantom => CoerceResult::Solved,
+                                Role::Nominal => self.check_nominal_eq(xa, xb),
+                                Role::Representational | Role::Infer => {
+                                    self.check_coercible_rec(xa, xb, depth + 1, tycon_depth + 1, visited)
+                                }
+                            };
+                            match sub {
+                                CoerceResult::Solved => {}
+                                CoerceResult::Defer => deferred = true,
+                                CoerceResult::Fail(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
+                        }
+                    }
+                    Ty::Skol(..) | Ty::Bound(_) => {
+                        let mut deferred = false;
+                        let mut ok = true;
+                        for (xa, xb) in args_a.iter().zip(args_b.iter()) {
+                            match self.check_nominal_eq(xa, xb) {
+                                CoerceResult::Solved => {}
+                                CoerceResult::Defer => deferred = true,
+                                CoerceResult::Fail(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let (Ty::Forall(i1, p1, b1), Ty::Forall(i2, p2, b2)) = (a, b) {
+                if i1.len() == i2.len() && p1.len() == p2.len() {
+                    let canon: Vec<Ty> = (0..i1.len() as u32)
+                        .map(|k| Ty::Bound(1_000_000 + (depth as u32) * 64 + k))
+                        .collect();
+                    let mut deferred = false;
+                    let mut ok = true;
+                    for (q1, q2) in p1.iter().zip(p2.iter()) {
+                        let q1 = subst_bound_pred(q1, i1, &canon);
+                        let q2 = subst_bound_pred(q2, i2, &canon);
+                        if q1.class != q2.class || q1.args.len() != q2.args.len() {
+                            ok = false;
+                            break;
+                        }
+                        for (x1, x2) in q1.args.iter().zip(q2.args.iter()) {
+                            match self.check_nominal_eq(x1, x2) {
+                                CoerceResult::Solved => {}
+                                CoerceResult::Defer => deferred = true,
+                                CoerceResult::Fail(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if ok {
+                        let nb1 = subst_bound(b1, i1, &canon);
+                        let nb2 = subst_bound(b2, i2, &canon);
+                        match self.check_coercible_rec(&nb1, &nb2, depth + 1, tycon_depth + 1, visited) {
+                            CoerceResult::Solved => {
+                                return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
+                            }
+                            CoerceResult::Defer => return CoerceResult::Defer,
+                            CoerceResult::Fail(_) => {}
+                        }
+                    }
+                }
+            } else if let (Ty::Qual(p1, b1), Ty::Qual(p2, b2)) = (a, b) {
+                if p1.len() == p2.len() {
+                    let mut deferred = false;
+                    let mut ok = true;
+                    for (q1, q2) in p1.iter().zip(p2.iter()) {
+                        if q1.class != q2.class || q1.args.len() != q2.args.len() {
+                            ok = false;
+                            break;
+                        }
+                        for (x1, x2) in q1.args.iter().zip(q2.args.iter()) {
+                            match self.check_nominal_eq(x1, x2) {
+                                CoerceResult::Solved => {}
+                                CoerceResult::Defer => deferred = true,
+                                CoerceResult::Fail(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if ok {
+                        match self.check_coercible_rec(b1, b2, depth + 1, tycon_depth + 1, visited) {
+                            CoerceResult::Solved => {
+                                return if deferred { CoerceResult::Defer } else { CoerceResult::Solved };
+                            }
+                            CoerceResult::Defer => return CoerceResult::Defer,
+                            CoerceResult::Fail(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        // Transitivity across given `Coercible` and nominal equality (`~` / `~~`) constraints.
+        for g in self.givens.iter().rev() {
+            if (g.pred.class == "GHC.Types.Coercible" || is_eq_class(&g.pred.class))
+                && g.pred.args.len() == 2
+            {
+                let ga = strip_kind_sigs(&self.normalize(&g.pred.args[0]));
+                let gb = strip_kind_sigs(&self.normalize(&g.pred.args[1]));
+                for (lhs, rhs) in [(&ga, &gb), (&gb, &ga)] {
+                    if *lhs == *a && *rhs != *a {
+                        match self.check_coercible_rec(rhs, b, depth + 1, tycon_depth, visited) {
+                            res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                            CoerceResult::Fail(_) => {}
+                        }
+                    } else if *lhs == *b && *rhs != *b {
+                        match self.check_coercible_rec(a, rhs, depth + 1, tycon_depth, visited) {
+                            res @ (CoerceResult::Solved | CoerceResult::Defer) => return res,
+                            CoerceResult::Fail(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        if stuck_fam(ha) || stuck_fam(hb) {
+            return CoerceResult::Defer;
+        }
+        self.coerce_fail(a, b)
     }
 
     /// Whether two types are applications of the same type constructor (after pruning).
@@ -3364,6 +4019,71 @@ fn ty_replace(t: &Ty, from: &Ty, to: &Ty) -> Ty {
             Ty::Forall(ids.clone(), preds2, std::rc::Rc::new(body2))
         }
         _ => t.clone(),
+    }
+}
+
+enum CoerceResult {
+    Solved,
+    Defer,
+    Fail(String),
+}
+
+fn strip_kind_sigs(t: &Ty) -> Ty {
+    let t = t.strip_kind_sig();
+    if let Some((Some(m), a, b)) = t.as_fun_mult_opt() {
+        if m.is_mult_many() {
+            return Ty::fun(strip_kind_sigs(a), strip_kind_sigs(b));
+        }
+    }
+    match t {
+        Ty::App(f, x) => Ty::app(strip_kind_sigs(f), strip_kind_sigs(x)),
+        Ty::Qual(ps, b) => Ty::Qual(
+            ps.iter()
+                .map(|p| Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(strip_kind_sigs).collect(),
+                })
+                .collect(),
+            Rc::new(strip_kind_sigs(b)),
+        ),
+        Ty::Forall(ids, ps, b) => Ty::Forall(
+            ids.clone(),
+            ps.iter()
+                .map(|p| Pred {
+                    class: p.class.clone(),
+                    args: p.args.iter().map(strip_kind_sigs).collect(),
+                })
+                .collect(),
+            Rc::new(strip_kind_sigs(b)),
+        ),
+        _ => t.clone(),
+    }
+}
+
+fn ty_mentions_gen(t: &Ty, target: u32) -> bool {
+    match t.strip_kind_sig() {
+        Ty::Gen(g) => *g == target,
+        Ty::App(f, x) => ty_mentions_gen(f, target) || ty_mentions_gen(x, target),
+        Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+            ty_mentions_gen(b, target) || ps.iter().any(|p| p.args.iter().any(|a| ty_mentions_gen(a, target)))
+        }
+        _ => false,
+    }
+}
+
+fn role_lub(a: Role, b: Role) -> Role {
+    match (a, b) {
+        (Role::Nominal, _) | (_, Role::Nominal) => Role::Nominal,
+        (Role::Representational, _) | (_, Role::Representational) => Role::Representational,
+        _ => Role::Phantom,
+    }
+}
+
+fn role_compose(outer: Role, inner: Role) -> Role {
+    match outer {
+        Role::Phantom => Role::Phantom,
+        Role::Nominal => Role::Nominal,
+        Role::Representational | Role::Infer => inner,
     }
 }
 

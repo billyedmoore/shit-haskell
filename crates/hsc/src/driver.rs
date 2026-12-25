@@ -2434,6 +2434,9 @@ impl Driver {
             use crate::tc::types::Ty;
             match t {
                 Ty::Con(c) => {
+                    if c.starts_with('#') {
+                        return;
+                    }
                     let occ = crate::tc::types::unqualify(c);
                     let m = c[..c.len() - occ.len()].trim_end_matches('.');
                     out.push(((!m.is_empty()).then(|| m.to_string()), occ.to_string()));
@@ -2444,6 +2447,12 @@ impl Driver {
                 }
                 _ => {}
             }
+        }
+        fn is_data_rep_type(mut t: &Type) -> bool {
+            while let Type::App(f, _) = t {
+                t = f;
+            }
+            matches!(t, Type::Con(q, _) if q.name.starts_with("R:"))
         }
         let split = |key: &str| -> (String, String) {
             let occ = crate::tc::types::unqualify(key).to_string();
@@ -2457,22 +2466,49 @@ impl Driver {
             data.entry(dd.name.as_str()).or_default().push((module.as_str(), dd));
         }
         let mut local_syns: HashMap<&str, Vec<&Type>> = HashMap::new();
+        let mut local_fam_types: HashMap<&str, Vec<&Type>> = HashMap::new();
+        let mut local_type_insts: HashMap<&str, Vec<(Option<&str>, &crate::syntax::ast::TypeEquation)>> = HashMap::new();
         fn add_local<'a>(
             ds: &'a [Decl],
             cur: &'a str,
             data: &mut HashMap<&'a str, Vec<(&'a str, &'a crate::syntax::ast::DataDecl)>>,
             local_syns: &mut HashMap<&'a str, Vec<&'a Type>>,
+            local_fam_types: &mut HashMap<&'a str, Vec<&'a Type>>,
+            local_type_insts: &mut HashMap<&'a str, Vec<(Option<&'a str>, &'a crate::syntax::ast::TypeEquation)>>,
         ) {
             for d in ds {
                 match d {
                     Decl::Data(dd) => data.entry(dd.name.as_str()).or_default().push((cur, dd)),
                     Decl::TypeSyn { name, rhs, .. } => local_syns.entry(name.as_str()).or_default().push(rhs),
-                    Decl::Many(inner) => add_local(inner, cur, data, local_syns),
+                    Decl::TypeFamily { name, equations: Some(eqs), data: false, .. } => {
+                        let entry = local_fam_types.entry(name.as_str()).or_default();
+                        for eq in eqs {
+                            entry.extend(eq.args.iter());
+                            entry.push(&eq.rhs);
+                        }
+                    }
+                    Decl::TypeInstance { name, equation, .. } if !is_data_rep_type(&equation.rhs) => {
+                        let entry = local_fam_types.entry(name.name.as_str()).or_default();
+                        entry.extend(equation.args.iter());
+                        entry.push(&equation.rhs);
+                        local_type_insts
+                            .entry(name.name.as_str())
+                            .or_default()
+                            .push((name.qual.as_deref(), equation));
+                    }
+                    Decl::Instance(id) => {
+                        for idecl in &id.decls {
+                            if matches!(idecl, Decl::TypeInstance { .. } | Decl::Many(_)) {
+                                add_local(std::slice::from_ref(idecl), cur, data, local_syns, local_fam_types, local_type_insts);
+                            }
+                        }
+                    }
+                    Decl::Many(inner) => add_local(inner, cur, data, local_syns, local_fam_types, local_type_insts),
                     _ => {}
                 }
             }
         }
-        add_local(local_decls, &current_mod, &mut data, &mut local_syns);
+        add_local(local_decls, &current_mod, &mut data, &mut local_syns, &mut local_fam_types, &mut local_type_insts);
         let mut syns: HashMap<String, Vec<(String, &crate::tc::env::Synonym)>> = HashMap::new();
         for (key, syn) in self.checker.env.synonyms.iter() {
             let (m, occ) = split(key);
@@ -2498,6 +2534,14 @@ impl Driver {
                 match d {
                     Decl::Data(dd) => work.push((Some(cur.to_string()), dd.name.clone())),
                     Decl::TypeSyn { name, .. } => work.push((Some(cur.to_string()), name.clone())),
+                    Decl::TypeFamily { name, data: false, .. } => work.push((Some(cur.to_string()), name.clone())),
+                    Decl::Class(cd) => {
+                        for cdecl in &cd.decls {
+                            if let Decl::TypeFamily { name, data: false, .. } = cdecl {
+                                work.push((Some(cur.to_string()), name.clone()));
+                            }
+                        }
+                    }
                     Decl::Many(inner) => seed_local(inner, cur, work),
                     _ => {}
                 }
@@ -2511,17 +2555,22 @@ impl Driver {
         }
         self.seed_th_names_from_binds(bodies, imports, &cons, &mut work);
         work.extend(crate::th::quoted_types(bodies).into_iter().map(|q| (q.qual.map(|m| m.trim_start_matches("%G:").to_string()), q.name)));
-        // The data families of other modules by occurrence, with their modules.
+        // The data and type families of other modules by occurrence, with their modules.
         let mut data_families: HashMap<String, Vec<(String, &crate::tc::env::FamilyInfo)>> = HashMap::new();
+        let mut type_families: HashMap<String, Vec<(String, &crate::tc::env::FamilyInfo)>> = HashMap::new();
         for (key, info) in self.checker.env.families.iter() {
             let is_data = info.data || info.equations.iter().any(|q| matches!(q.rhs.split_apps().0, crate::tc::types::Ty::Con(c) if c.contains("R:")));
             let (m, occ) = split(key);
-            if is_data && m != current {
-                data_families.entry(occ).or_default().push((m, info));
+            if m != current {
+                if is_data {
+                    data_families.entry(occ).or_default().push((m, info));
+                } else {
+                    type_families.entry(occ).or_default().push((m, info));
+                }
             }
         }
         // String literals in splice bodies may be passed to `lookupTypeName` / `lookupValueName`
-        // and then to `reify`; seed any matching known types, synonyms, or data constructors.
+        // and then to `reify`; seed any matching known types, synonyms, families, or data constructors.
         for s in crate::th::splice_string_lits(bodies) {
             let (qual, occ) = match s.rfind('.') {
                 Some(i) if i > 0 && s[..i].chars().next().is_some_and(char::is_uppercase) && i + 1 < s.len() => {
@@ -2529,7 +2578,7 @@ impl Driver {
                 }
                 _ => (None, s.as_str()),
             };
-            if data.contains_key(occ) || syns.contains_key(occ) {
+            if data.contains_key(occ) || syns.contains_key(occ) || data_families.contains_key(occ) || type_families.contains_key(occ) {
                 work.push((qual.clone(), occ.to_string()));
             }
             if let Some(parents) = cons.get(occ) {
@@ -2553,6 +2602,7 @@ impl Driver {
             }
         }
         let mut seen: std::collections::HashSet<Want> = std::collections::HashSet::new();
+        let mut seen_type_fams: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         let mut out: Vec<(String, crate::syntax::ast::DataDecl)> = Vec::new();
         let mut extra = Vec::new();
         while let Some(want) = work.pop() {
@@ -2617,6 +2667,7 @@ impl Driver {
             let in_named = module.as_deref().is_some_and(|w| {
                 data.get(n.as_str()).into_iter().flatten().any(|(m, _)| *m == w)
                     || syns.get(n).into_iter().flatten().any(|(m, _)| m == w)
+                    || type_families.get(n).into_iter().flatten().any(|(m, _)| m == w)
             });
             let fits = |m: &str| !in_named || module.as_deref() == Some(m);
             let mut found = false;
@@ -2648,12 +2699,52 @@ impl Driver {
                     found = true;
                     names(rhs, &mut work);
                 }
+                for ty in local_fam_types.get(n.as_str()).into_iter().flatten() {
+                    found = true;
+                    names(ty, &mut work);
+                }
             }
-            // A synonym (`String`), or a primitive type (`Int#`): entries of their own.
+            // A synonym (`String`), type family, or primitive type (`Int#`): entries of their own.
             for (m, syn) in syns.get(n).into_iter().flatten().filter(|(m, _)| fits(m)) {
                 found = true;
                 extra.push(crate::th::synonym_entry(m, n, syn, loc));
                 ty_names(&syn.rhs, &mut work);
+            }
+            for (m, info) in type_families.get(n).into_iter().flatten().filter(|(m, _)| fits(m)) {
+                found = true;
+                if !seen_type_fams.insert((m.clone(), n.clone())) {
+                    continue;
+                }
+                for q in &info.equations {
+                    if !info.closed && q.default {
+                        continue;
+                    }
+                    q.args.iter().for_each(|a| ty_names(a, &mut work));
+                    ty_names(&q.rhs, &mut work);
+                }
+                let key = format!("{m}.{n}");
+                let kind = self.checker.kinds.tycons.get(&key).map(|k| self.checker.kinds.resolve(k));
+                let local_eqns: Vec<&crate::syntax::ast::TypeEquation> = if info.closed {
+                    Vec::new()
+                } else {
+                    local_type_insts
+                        .get(n.as_str())
+                        .into_iter()
+                        .flatten()
+                        .filter(|(qual, _)| {
+                            qual.as_deref().is_none_or(|q| {
+                                q == m.as_str()
+                                    || imports.iter().any(|imp| imp.module == *m && imp.alias.as_deref() == Some(q))
+                            })
+                        })
+                        .map(|(_, eq)| *eq)
+                        .collect()
+                };
+                for eq in &local_eqns {
+                    eq.args.iter().for_each(|a| names(a, &mut work));
+                    names(&eq.rhs, &mut work);
+                }
+                extra.push(crate::th::imported_type_family_entry(m, n, info, kind.as_ref(), &local_eqns, current, loc));
             }
             if !found && n.ends_with('#') {
                 extra.push(crate::th::prim_entry(n, loc));

@@ -7019,6 +7019,11 @@ fn float_con_fields(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize) {
 fn float_con_fields_from(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize, start: usize) {
     // The fields of a dictionary built by an INLINE instance are INLINE too.
     let mut markers = inline_markers(binds);
+    let mut existing_markers: HashSet<String> = binds
+        .iter()
+        .filter(|b| is_rule_binding(&b.name))
+        .map(|b| b.name.clone())
+        .collect();
     let initial_len = binds.len();
     let mut root_of: Vec<usize> = (0..initial_len).collect();
     let mut next_seq: Vec<usize> = vec![0; initial_len];
@@ -7079,7 +7084,10 @@ fn float_con_fields_from(binds: &mut Vec<TopBind>, run: u32, budget: &mut usize,
                 };
                 if let Some(suffix) = method_marker.or_else(owner_inline) {
                     markers.insert(name.clone(), suffix.clone());
-                    extra.push(inline_marker(&name, &suffix));
+                    let m = inline_marker(&name, &suffix);
+                    if existing_markers.insert(m.name.clone()) {
+                        extra.push(m);
+                    }
                 }
                 *budget -= 1;
                 extra.push(TopBind { name, body });
@@ -7492,6 +7500,7 @@ fn expand_closed_dict_apps_in(binds: &mut Vec<TopBind>, first_new: usize, min_st
     binds.extend(floated);
     let markers = inline_markers(binds);
     let mut new_markers = Vec::new();
+    let mut emitted_markers: HashSet<String> = HashSet::default();
 
     let all_globals: HashSet<String> = binds.iter().map(|b| b.name.clone()).collect();
     let mut known_dicts: HashSet<String> = HashSet::default();
@@ -7651,14 +7660,20 @@ fn expand_closed_dict_apps_in(binds: &mut Vec<TopBind>, first_new: usize, min_st
                     let method = crate::rename::inline_field_target(f_name, i);
                     if let Some(suffix) = markers.get(&method) {
                         let target = crate::rename::inline_field_target(&b.name, i);
-                        new_markers.push(inline_marker(&target, suffix));
+                        let m = inline_marker(&target, suffix);
+                        if !all_globals.contains(&m.name) && emitted_markers.insert(m.name.clone()) {
+                            new_markers.push(m);
+                        }
                     }
                 }
             }
             b.body = body;
             // Keep the builder's hint for generated fields without a method pragma.
             if let Some(suffix) = marker {
-                new_markers.push(inline_marker(&b.name, suffix));
+                let m = inline_marker(&b.name, suffix);
+                if !all_globals.contains(&m.name) && emitted_markers.insert(m.name.clone()) {
+                    new_markers.push(m);
+                }
             }
             expanded.insert(key, b.name.clone());
             known_dicts.insert(b.name.clone());
@@ -22837,6 +22852,37 @@ mod rule_tests {
         let pragmas = extract_inlines(&binds);
         assert_eq!(pragmas.get("T.dict%f0"), Some(&(true, Act::From(0), 1)));
         assert_eq!(pragmas.get("T.dict%f1"), Some(&(true, Act::Before(1), 0)));
+    }
+
+    #[test]
+    fn nested_inline_dict_expansion_does_not_emit_duplicate_markers() {
+        let method = || Core::Lam("x".into(), Box::new(v("x")));
+        let mut binds = vec![
+            TopBind { name: "T.evidence".into(), body: Core::Con("T.D:Evidence".into(), vec![]) },
+            TopBind {
+                name: "T.$fSuper".into(),
+                body: Core::Lam("d".into(), Box::new(Core::Con("T.D:Super".into(), vec![method()]))),
+            },
+            inline_marker("T.$fSuper", "I%A"),
+            TopBind {
+                name: "T.$fSub".into(),
+                body: Core::Lam(
+                    "d".into(),
+                    Box::new(Core::Con(
+                        "T.D:Sub".into(),
+                        vec![app(v("T.$fSuper"), vec![v("d")]), method()],
+                    )),
+                ),
+            },
+            inline_marker("T.$fSub", "I%A"),
+            TopBind { name: "T.dict".into(), body: app(v("T.$fSub"), vec![v("T.evidence")]) },
+        ];
+        let mut budget = usize::MAX;
+        for run in 0..3u32 {
+            expand_closed_dict_apps(&mut binds, 0);
+            float_con_fields(&mut binds, run, &mut budget);
+        }
+        assert_eq!(crate::core::lint::lint_program(&binds), Ok(()));
     }
 
     #[test]

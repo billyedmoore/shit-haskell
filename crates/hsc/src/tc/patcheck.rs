@@ -981,6 +981,7 @@ impl<'a> PatChecker<'a> {
             Pat::Con(q, args, _) => {
                 let raw_key = self.checker.resolve_key(&qkey(q));
                 let key = self.canonical_con_key(&raw_key);
+                let val_args: Vec<&Pat> = args.iter().filter(|p| !matches!(p, Pat::TyArg(..))).collect();
                 let info = if self.pat_needs_field_tys(pat) {
                     let resolved = self.resolve_ty(ty, refs);
                     let inner = strip_poly_wrappers(&resolved);
@@ -989,12 +990,12 @@ impl<'a> PatChecker<'a> {
                     None
                 };
                 let margs = match info {
-                    Some(ic) if ic.field_tys.len() == args.len() => args
+                    Some(ic) if ic.field_tys.len() == val_args.len() => val_args
                         .iter()
                         .zip(&ic.field_tys)
                         .map(|(p, ft)| self.convert_pat(p, ft, &ic.next_refs))
                         .collect(),
-                    _ => args
+                    _ => val_args
                         .iter()
                         .map(|p| self.convert_pat(p, &Ty::Con(String::new()), refs))
                         .collect(),
@@ -1041,6 +1042,7 @@ impl<'a> PatChecker<'a> {
                     MPat::Opaque
                 }
             }
+            Pat::TyArg(..) => MPat::Wild,
             Pat::OpChain(..) | Pat::Splice(..) => MPat::Opaque,
         }
     }
@@ -1705,7 +1707,7 @@ fn is_gadt_tycon(checker: &Checker, tc_name: &str) -> bool {
 
 fn is_irrefutable_pat(checker: &Checker, pat: &Pat) -> bool {
     match pat {
-        Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) => true,
+        Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
         Pat::As(_, sub, _)
         | Pat::Bang(sub, _)
         | Pat::Sig(sub, _, _)
@@ -2085,10 +2087,35 @@ impl Checker {
         {
             return;
         }
-        let rows: Vec<(&[Pat], &Rhs, Loc)> = clauses
+        let filtered: Vec<Vec<Pat>> = if clauses
             .iter()
-            .map(|c| (c.pats.as_slice(), &c.rhs, c.loc))
-            .collect();
+            .any(|c| c.pats.iter().any(|p| matches!(p, Pat::TyArg(..))))
+        {
+            clauses
+                .iter()
+                .map(|c| {
+                    c.pats
+                        .iter()
+                        .filter(|p| !matches!(p, Pat::TyArg(..)))
+                        .cloned()
+                        .collect()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let rows: Vec<(&[Pat], &Rhs, Loc)> = if filtered.is_empty() {
+            clauses
+                .iter()
+                .map(|c| (c.pats.as_slice(), &c.rhs, c.loc))
+                .collect()
+        } else {
+            clauses
+                .iter()
+                .zip(&filtered)
+                .map(|(c, pats)| (pats.as_slice(), &c.rhs, c.loc))
+                .collect()
+        };
         let ctx_desc = format!("an equation for ‘{display}’");
         let mut pc = PatChecker::new(self);
         pc.check_rows(

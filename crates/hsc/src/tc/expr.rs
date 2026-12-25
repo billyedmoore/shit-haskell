@@ -58,15 +58,21 @@ fn scrut_var_key(e: &Expr) -> Option<String> {
 impl Checker {
     /// Checks an expression against a known type.
     pub fn check(&mut self, e: &Expr, ty: &Ty) -> TR<Core> {
+        self.check_with_ty_binders(e, ty, &[])
+    }
+
+    pub(super) fn check_with_ty_binders(&mut self, e: &Expr, ty: &Ty, outer_ty_skols: &[Ty]) -> TR<Core> {
         let mut cur = self.metas.prune(ty);
         let mut all_preds = Vec::new();
         let mut peeled = false;
         let mut recorded_skols = Vec::new();
+        let mut peeled_skols: Vec<Ty> = outer_ty_skols.to_vec();
         loop {
             match cur {
                 Ty::Forall(ids, preds, body) => {
                     peeled = true;
                     let sk = self.metas.skolemise_bound(&ids);
+                    peeled_skols.extend(sk.iter().cloned());
                     for p in &preds {
                         let ps = super::types::subst_bound_pred(p, &ids, &sk);
                         for a in &ps.args {
@@ -89,7 +95,7 @@ impl Checker {
             }
         }
         if peeled {
-            let res = self.check_qual_arg(e, &all_preds, &cur);
+            let res = self.check_qual_arg(e, &all_preds, &cur, &peeled_skols);
             for id in &recorded_skols {
                 self.skol_kind_tys.remove(id);
                 if res.is_err() {
@@ -129,7 +135,7 @@ impl Checker {
             Expr::Let(decls, body, loc) if !decls.iter().any(|d| matches!(d, Decl::IPBind { .. })) => {
                 self.loc = *loc;
                 let known_mark = self.known_cons.len();
-                let res = self.check_let(decls, body, ty);
+                let res = self.check_let(decls, body, ty, &peeled_skols);
                 self.known_cons.truncate(known_mark);
                 res
             }
@@ -169,7 +175,7 @@ impl Checker {
                 let desugared = self.desugar_do(stmts, *loc)?;
                 self.check(&desugared, ty)
             }
-            Expr::Lam(pats, body, loc) => Ok(self.lambda(pats, body, *loc, Some(ty))?.0),
+            Expr::Lam(pats, body, loc) => Ok(self.lambda_with_ty_binders(pats, body, *loc, Some(ty), &peeled_skols)?.0),
             _ => {
                 let (c, t) = self.infer(e)?;
                 if self.deep_subsumption {
@@ -239,7 +245,7 @@ impl Checker {
         res
     }
 
-    fn check_let(&mut self, decls: &[Decl], body: &Expr, ty: &Ty) -> TR<Core> {
+    fn check_let(&mut self, decls: &[Decl], body: &Expr, ty: &Ty, outer_ty_skols: &[Ty]) -> TR<Core> {
         let has_mult = decls.iter().any(|d| matches!(d, Decl::MultBind { .. }));
         if self.usage_depth > 0 || has_mult {
             let (binds, local_usages) = self.with_pat_bind_scope(|tc| tc.infer_binds_usage(decls, false))?;
@@ -247,7 +253,9 @@ impl Checker {
                 g.mult.as_ref().is_some_and(|m| !self.is_mult_many_pruned(m))
                     || g.binder_mults.iter().any(|(_, m, _)| !self.is_mult_many_pruned(m))
             });
-            let (cb, mut body_u) = self.with_tracking_usage(track_mult, |tc| tc.check(body, ty))?;
+            let (cb, mut body_u) = self.with_tracking_usage(track_mult, |tc| {
+                tc.check_with_ty_binders(body, ty, outer_ty_skols)
+            })?;
             self.resolve_local_usages(local_usages, &mut body_u)?;
             if self.usage_depth > 0 {
                 self.cur_usage.add_assign(body_u);
@@ -255,7 +263,7 @@ impl Checker {
             return Ok(self.wrap_let_forcing(binds, cb));
         }
         let (mut binds, deferred) = self.infer_local_deferring(decls)?;
-        let cb = self.check(body, ty)?;
+        let cb = self.check_with_ty_binders(body, ty, outer_ty_skols)?;
         binds.extend(self.finish_deferred(deferred)?);
         Ok(self.wrap_let_forcing(binds, cb))
     }
@@ -539,8 +547,21 @@ impl Checker {
     /// A lambda. With an expected type its parameters and body are checked against the parts of
     /// that type, so that a GADT pattern refines the known types rather than fixing new ones.
     fn lambda(&mut self, pats: &[Pat], body: &Expr, loc: Loc, expected: Option<&Ty>) -> TR<(Core, Ty)> {
+        self.lambda_with_ty_binders(pats, body, loc, expected, &[])
+    }
+
+    pub(super) fn lambda_with_ty_binders(
+        &mut self,
+        pats: &[Pat],
+        body: &Expr,
+        loc: Loc,
+        expected: Option<&Ty>,
+        outer_ty_skols: &[Ty],
+    ) -> TR<(Core, Ty)> {
         let mut recorded_skols = Vec::new();
-        let res = self.with_application_scope(|tc| tc.lambda_body(pats, body, loc, expected, &mut recorded_skols));
+        let res = self.with_application_scope(|tc| {
+            tc.lambda_body(pats, body, loc, expected, &mut recorded_skols, outer_ty_skols)
+        });
         for id in &recorded_skols {
             self.skol_kind_tys.remove(id);
             if res.is_err() {
@@ -557,10 +578,14 @@ impl Checker {
         loc: Loc,
         expected: Option<&Ty>,
         recorded_skols: &mut Vec<u32>,
+        outer_ty_skols: &[Ty],
     ) -> TR<(Core, Ty)> {
         self.loc = loc;
-        let mut arg_tys: Vec<Ty> = Vec::with_capacity(pats.len());
-        let mut arg_mults: Vec<Ty> = Vec::with_capacity(pats.len());
+        let val_count = pats.iter().filter(|p| !matches!(p, Pat::TyArg(..))).count();
+        let mut arg_tys: Vec<Ty> = Vec::with_capacity(val_count);
+        let mut arg_mults: Vec<Ty> = Vec::with_capacity(val_count);
+        let mut slot_skols: Vec<Vec<Ty>> = vec![Vec::new(); val_count + 1];
+        slot_skols[0].extend_from_slice(outer_ty_skols);
         let mut rest: Option<Ty> = expected.cloned();
         // A polymorphic or constrained type between the parameters (`\a b -> ..` at
         // `a -> forall b. C b => b -> r`): its variables are rigid in the body and its dictionaries
@@ -568,18 +593,22 @@ impl Checker {
         let mut binders: Vec<Option<usize>> = Vec::new();
         let mut dict_names: Vec<String> = Vec::new();
         let mut given_dicts: Vec<(Pred, String)> = Vec::new();
-        for (k, _) in pats.iter().enumerate() {
-            if k > 0 {
-                if let Some(t) = rest.take() {
-                    let before = dict_names.len();
-                    let mut names = Vec::new();
-                    let t = self.peel_polymorphic(t, &mut names, &mut given_dicts, recorded_skols);
-                    dict_names.extend(names);
-                    for _ in before..dict_names.len() {
-                        binders.push(None);
-                    }
-                    rest = Some(t);
+        for k in 0..val_count {
+            if let Some(t) = rest.take() {
+                let before = dict_names.len();
+                let mut names = Vec::new();
+                let t = self.peel_polymorphic(
+                    t,
+                    &mut names,
+                    &mut given_dicts,
+                    recorded_skols,
+                    &mut slot_skols[k],
+                );
+                dict_names.extend(names);
+                for _ in before..dict_names.len() {
+                    binders.push(None);
                 }
+                rest = Some(t);
             }
             binders.push(Some(k));
             let split = rest.as_ref().and_then(|t| {
@@ -610,7 +639,13 @@ impl Checker {
             if let Some(t) = rest.take() {
                 let before = dict_names.len();
                 let mut names = Vec::new();
-                let t = self.peel_polymorphic(t, &mut names, &mut given_dicts, recorded_skols);
+                let t = self.peel_polymorphic(
+                    t,
+                    &mut names,
+                    &mut given_dicts,
+                    recorded_skols,
+                    &mut slot_skols[val_count],
+                );
                 dict_names.extend(names);
                 for _ in before..dict_names.len() {
                     binders.push(None);
@@ -620,40 +655,52 @@ impl Checker {
         }
         let mark = self.alt_begin();
         let track_args = arg_mults.iter().any(|m| !self.is_mult_many_pruned(m));
-        let ((mut cpats, pat_trees, cbody, tbody), mut body_usage) =
-            self.with_tracking_usage(track_args, |tc| {
-                let (cpats, pat_trees) = tc.check_pats_usage(pats, &arg_tys, track_args || tc.usage_depth > 0)?;
-                let givens_len = tc.givens.len();
-                for (p, d) in &given_dicts {
-                    tc.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
+        let lam_res = self.with_tracking_usage(track_args, |tc| {
+            let (cpats, pat_trees, trailing_ty) = tc.check_pats_with_ty_binders(
+                pats,
+                &arg_tys,
+                &slot_skols,
+                track_args || tc.usage_depth > 0,
+            )?;
+            let givens_len = tc.givens.len();
+            for (p, d) in &given_dicts {
+                tc.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
+            }
+            let outer = if given_dicts.is_empty() { None } else { Some(std::mem::take(&mut tc.wanted)) };
+            let trailing_skols = &slot_skols[val_count][trailing_ty..];
+            let body_res = match &rest {
+                Some(r) => tc.check_with_ty_binders(body, r, trailing_skols).map(|c| (c, r.clone())),
+                None => tc.infer(body),
+            };
+            let (cbody, tbody) = match body_res {
+                Ok(x) => x,
+                Err(e) => {
+                    if let Some(outer) = outer {
+                        tc.wanted = outer;
+                    }
+                    tc.givens.truncate(givens_len);
+                    return Err(e);
                 }
-                let outer = if given_dicts.is_empty() { None } else { Some(std::mem::take(&mut tc.wanted)) };
-                let body_res = match &rest {
-                    Some(r) => tc.check(body, r).map(|c| (c, r.clone())),
-                    None => tc.infer(body),
-                };
-                let (cbody, tbody) = match body_res {
-                    Ok(x) => x,
-                    Err(e) => {
-                        if let Some(outer) = outer {
-                            tc.wanted = outer;
-                        }
-                        tc.givens.truncate(givens_len);
-                        return Err(e);
-                    }
-                };
-                let cbody = match outer {
-                    Some(outer) => {
-                        let inner = std::mem::replace(&mut tc.wanted, outer);
-                        let (binds, residual) = tc.solve(inner)?;
-                        tc.wanted.extend(residual);
-                        wrap_let(binds, cbody)
-                    }
-                    None => cbody,
-                };
-                tc.givens.truncate(givens_len);
-                Ok((cpats, pat_trees, cbody, tbody))
-            })?;
+            };
+            let cbody = match outer {
+                Some(outer) => {
+                    let inner = std::mem::replace(&mut tc.wanted, outer);
+                    let (binds, residual) = tc.solve(inner)?;
+                    tc.wanted.extend(residual);
+                    wrap_let(binds, cbody)
+                }
+                None => cbody,
+            };
+            tc.givens.truncate(givens_len);
+            Ok((cpats, pat_trees, cbody, tbody))
+        });
+        let ((mut cpats, pat_trees, cbody, tbody), mut body_usage) = match lam_res {
+            Ok(x) => x,
+            Err(e) => {
+                self.alt_abort(mark);
+                return Err(e);
+            }
+        };
         if track_args || self.usage_depth > 0 {
             for (pt, m) in pat_trees.iter().zip(&arg_mults).rev() {
                 if !self.is_mult_many_pruned(m) {
@@ -676,15 +723,30 @@ impl Checker {
                 compile_body(&other, Core::Fail("guard".into()), &mut fresh)
             }
         };
-        self.check_uni_patterns(pats, &arg_tys, loc, super::patcheck::UniContext::Lambda);
-        let scruts: Vec<String> = pats.iter().map(|_| self.fresh_name("arg")).collect();
-        let rows = vec![Row {
-            pats: cpats,
-            body: CBody::Expr(cbody),
-        }];
-        let fail = Core::Fail("Non-exhaustive patterns in lambda".into());
-        let mut fresh = |b: &str| self.fresh_name(b);
-        let matched = compile_rows(&scruts, &rows, fail, &mut fresh);
+        let scruts: Vec<String> = (0..val_count).map(|_| self.fresh_name("arg")).collect();
+        let matched = if val_count == 0 {
+            cbody
+        } else {
+            let val_pats_owned: Vec<Pat>;
+            let val_pats_slice: &[Pat] = if val_count == pats.len() {
+                pats
+            } else {
+                val_pats_owned = pats
+                    .iter()
+                    .filter(|p| !matches!(p, Pat::TyArg(..)))
+                    .cloned()
+                    .collect();
+                &val_pats_owned
+            };
+            self.check_uni_patterns(val_pats_slice, &arg_tys, loc, super::patcheck::UniContext::Lambda);
+            let rows = vec![Row {
+                pats: cpats,
+                body: CBody::Expr(cbody),
+            }];
+            let fail = Core::Fail("Non-exhaustive patterns in lambda".into());
+            let mut fresh = |b: &str| self.fresh_name(b);
+            compile_rows(&scruts, &rows, fail, &mut fresh)
+        };
         let mut core = matched;
         let has_one_shot = self.module != "GHC.Magic" && self.vars.contains_key("GHC.Magic.oneShot");
         let mut dicts = dict_names.iter().rev();
@@ -1569,11 +1631,11 @@ impl Checker {
     /// types given by visible type application, the rest are fresh unification variables.
     /// Checks an argument of a constrained (rank-N) parameter type: its predicates are
     /// givens, and the argument becomes a function of their dictionaries.
-    fn check_qual_arg(&mut self, a: &Expr, preds: &[Pred], body: &Ty) -> TR<Core> {
-        self.with_application_scope(|tc| tc.check_qual_arg_body(a, preds, body))
+    fn check_qual_arg(&mut self, a: &Expr, preds: &[Pred], body: &Ty, outer_ty_skols: &[Ty]) -> TR<Core> {
+        self.with_application_scope(|tc| tc.check_qual_arg_body(a, preds, body, outer_ty_skols))
     }
 
-    fn check_qual_arg_body(&mut self, a: &Expr, preds: &[Pred], body: &Ty) -> TR<Core> {
+    fn check_qual_arg_body(&mut self, a: &Expr, preds: &[Pred], body: &Ty, outer_ty_skols: &[Ty]) -> TR<Core> {
         let dparams: Vec<String> = preds.iter().map(|_| self.fresh_name("dq")).collect();
         let givens_len = self.givens.len();
         let saved_skol_binds = self.metas.skol_binds.clone();
@@ -1599,13 +1661,13 @@ impl Checker {
             let body_is_meta = !local_eq_givens.is_empty() && matches!(self.metas.prune(body), Ty::Meta(_));
             let ca = if body_is_meta {
                 let inner_ty = self.meta();
-                let ca = self.check(a, &inner_ty)?;
+                let ca = self.check_with_ty_binders(a, &inner_ty, outer_ty_skols)?;
                 let norm = self.normalize(&inner_ty);
                 let flattened = self.flatten_meta_families(&norm, &local_eq_givens, a.loc());
                 self.unify_at(&flattened, body)?;
                 ca
             } else {
-                self.check(a, body)?
+                self.check_with_ty_binders(a, body, outer_ty_skols)?
             };
             let inner = std::mem::take(&mut self.wanted);
             // A dictionary whose type is not known yet (`tryChecked $ tryChecked $ act`, its exception
@@ -1964,6 +2026,104 @@ impl Checker {
         Ok((out, trees))
     }
 
+    /// Binds one invisible `@t` / `@(t :: k)` / `@_` type binder to the corresponding rigid
+    /// skolem `sk` in `self.scoped`.
+    pub(super) fn bind_invis_ty_arg(
+        &mut self,
+        ast_ty: &Type,
+        loc: Loc,
+        sk: &Ty,
+        seen_ty_binders: &mut Vec<String>,
+    ) -> TR<()> {
+        self.loc = loc;
+        let inner = match ast_ty {
+            Type::Sig(inner, kind) => {
+                // Bind any newly introduced kind variables in `@(a :: k)` into `self.scoped`,
+                // and check against a known rigid kind if one was recorded for `sk`.
+                let free = self.sig_scheme(kind, &[])?.names;
+                for name in free {
+                    if !self.scoped.iter().any(|(n, _)| *n == name) {
+                        let m = self.meta();
+                        self.scoped.push((name, m));
+                    }
+                }
+                let scheme = self.sig_scheme(kind, &[])?;
+                let (k_ty, _, _) = self.metas.instantiate(&scheme, self.level);
+                if let Ty::Skol(sk_id, _) = self.metas.prune(sk) {
+                    if let Some(actual_k) = self.skol_kind_tys.get(&sk_id).cloned() {
+                        self.unify_at(&k_ty, &actual_k)?;
+                    } else if let Some(actual_tag) = self.skol_kinds.get(&sk_id).cloned() {
+                        let exp_tag = self.ty_to_kind_tag(&k_ty);
+                        if actual_tag != "_" && exp_tag != "_" && actual_tag != exp_tag {
+                            return self.err(format!(
+                                "Couldn't match kind ‘{}’ with ‘{}’",
+                                super::types::unqualify(&actual_tag),
+                                super::types::unqualify(&exp_tag)
+                            ));
+                        }
+                    }
+                }
+                inner.as_ref()
+            }
+            _ => ast_ty,
+        };
+        match inner {
+            Type::Var(name, _) => {
+                if seen_ty_binders.iter().any(|n| n == name) {
+                    return self.err(format!("Conflicting definitions for ‘{name}’"));
+                }
+                seen_ty_binders.push(name.clone());
+                self.scoped.push((name.clone(), sk.clone()));
+                Ok(())
+            }
+            Type::Wild(_) => Ok(()),
+            _ => self.err("An invisible type binder must be a type variable or ‘_’"),
+        }
+    }
+
+    /// Checks a pattern list that may interleave invisible `@t` type binders (`Pat::TyArg`) with
+    /// value patterns. Returns the compiled value patterns, optional usage trees, and the number
+    /// of type binders consumed from the trailing slot (`slot_skols[tys.len()]`).
+    pub(super) fn check_pats_with_ty_binders(
+        &mut self,
+        pats: &[Pat],
+        tys: &[Ty],
+        slot_skols: &[Vec<Ty>],
+        track: bool,
+    ) -> TR<(Vec<CPat>, Vec<PatUsageTree>, usize)> {
+        let mut out = Vec::with_capacity(tys.len());
+        let mut trees = if track { Vec::with_capacity(tys.len()) } else { Vec::new() };
+        let mut val_idx = 0usize;
+        let mut ty_idx = 0usize;
+        let mut seen_ty_binders = Vec::new();
+        for p in pats {
+            match p {
+                Pat::TyArg(t, tloc) => {
+                    let Some(sk) = slot_skols.get(val_idx).and_then(|s| s.get(ty_idx)) else {
+                        self.loc = *tloc;
+                        return self.err(
+                            "Invisible type binder does not correspond to a specified ‘forall’ in the type signature",
+                        );
+                    };
+                    self.bind_invis_ty_arg(t, *tloc, sk, &mut seen_ty_binders)?;
+                    ty_idx += 1;
+                }
+                _ => {
+                    let t = &tys[val_idx];
+                    let (cp, tree) = self.check_pat_usage(p, t, track)?;
+                    out.push(cp);
+                    if let Some(tr) = tree {
+                        trees.push(tr);
+                    }
+                    val_idx += 1;
+                    ty_idx = 0;
+                }
+            }
+        }
+        let trailing_ty = if val_idx == tys.len() { ty_idx } else { 0 };
+        Ok((out, trees, trailing_ty))
+    }
+
     /// Builds the view function `\qp -> qp d1 .. dn` that instantiates a constrained value before
     /// an inner pattern matches on it, solving its dictionaries immediately so they are bound in
     /// the view rather than after the pattern's existential givens.
@@ -2106,22 +2266,38 @@ impl Checker {
             Pat::Con(q, args, loc) => {
                 self.loc = *loc;
                 let key = self.resolve_key(&qkey(q));
-                if let (Some((prim, boxed)), 1) = (boxing_types(&key), args.len()) {
+                let mut ty_args: Vec<(&Type, Loc)> = Vec::new();
+                let mut val_args: Vec<&Pat> = Vec::new();
+                for a in args {
+                    match a {
+                        Pat::TyArg(t, tloc) => ty_args.push((t, *tloc)),
+                        other => val_args.push(other),
+                    }
+                }
+                if let (Some((prim, boxed)), 1) = (boxing_types(&key), val_args.len()) {
+                    if !ty_args.is_empty() {
+                        self.loc = ty_args[0].1;
+                        return self.err(format!(
+                            "‘{}’ has no type variables available for type application in pattern",
+                            super::types::unqualify(&key)
+                        ));
+                    }
                     self.unify_at(ty, &Ty::con(boxed))?;
-                    let (inner, inner_tree) = self.check_pat_usage(&args[0], &Ty::con(prim), track)?;
+                    let (inner, inner_tree) = self.check_pat_usage(val_args[0], &Ty::con(prim), track)?;
                     let tree = inner_tree.map(|t| PatUsageTree::Con {
                         fields: vec![(Ty::con(MULT_ONE), t)],
                         loc: *loc,
                     });
                     return Ok((CPat::Bang(Box::new(inner)), tree));
                 }
-                let (arg_tys, dict_pats, field_mults) = self.con_pattern_types(&key, args.len(), ty)?;
+                let (arg_tys, dict_pats, field_mults) =
+                    self.con_pattern_types(&key, val_args.len(), ty, &ty_args)?;
                 let has_dicts = !dict_pats.is_empty();
                 let newtype = self.env.datacons.get(&key).is_some_and(|d| d.newtype);
                 let w_start = self.wanted.len();
-                let mut arg_pats = Vec::with_capacity(args.len());
-                let mut arg_trees = if track { Vec::with_capacity(args.len()) } else { Vec::new() };
-                for (a, t) in args.iter().zip(&arg_tys) {
+                let mut arg_pats = Vec::with_capacity(val_args.len());
+                let mut arg_trees = if track { Vec::with_capacity(val_args.len()) } else { Vec::new() };
+                for (a, t) in val_args.iter().zip(&arg_tys) {
                     let (ap, at) = self.check_pat_usage(a, t, track)?;
                     arg_pats.push(ap);
                     if let Some(tr) = at {
@@ -2348,6 +2524,10 @@ impl Checker {
                 });
                 Ok((CPat::View(ce, Box::new(inner)), tree))
             }
+            Pat::TyArg(_, loc) => {
+                self.loc = *loc;
+                self.err("Illegal invisible type pattern in this position")
+            }
             Pat::OpChain(..) => self.err("internal: unresolved pattern operator"),
             Pat::Splice(..) => self.err("internal: unexpanded pattern splice"),
         }
@@ -2356,7 +2536,13 @@ impl Checker {
     /// The field types and field multiplicities of a constructor pattern, after unifying its result
     /// type with the scrutinee type. Variables the scrutinee does not determine are existential:
     /// they become rigid. Context dictionaries are bound by pattern variables and become givens.
-    fn con_pattern_types(&mut self, key: &str, n: usize, ty: &Ty) -> TR<(Vec<Ty>, Vec<CPat>, Vec<Ty>)> {
+    fn con_pattern_types(
+        &mut self,
+        key: &str,
+        n: usize,
+        ty: &Ty,
+        ty_args: &[(&Type, Loc)],
+    ) -> TR<(Vec<Ty>, Vec<CPat>, Vec<Ty>)> {
         let con = self.env.datacons.get(key).cloned().ok_or_else(|| super::TcError {
             loc: self.loc,
             msg: format!("Data constructor not in scope: {}", super::types::unqualify(key)),
@@ -2483,6 +2669,106 @@ impl Checker {
         }
         if added_fam_given {
             self.refine_family_givens();
+        }
+        if !ty_args.is_empty() {
+            let saved_loc = self.loc;
+            if ty_args.len() > con.scheme.visible.len() {
+                let occ = super::types::unqualify(key);
+                let available = con.scheme.visible.len();
+                self.loc = ty_args[available].1;
+                let msg = if available == 0 {
+                    format!("‘{occ}’ has no type variables available for type application in pattern")
+                } else {
+                    let argument = if available == 1 { "argument" } else { "arguments" };
+                    format!("‘{occ}’ accepts only {available} visible type {argument} in pattern")
+                };
+                return self.err(msg);
+            }
+            for (&var_idx, &(ast_ty, tloc)) in con.scheme.visible.iter().zip(ty_args.iter()) {
+                self.loc = tloc;
+                let mut actual = self.metas.prune(&vars[var_idx as usize]);
+                // A phantom existential variable not referenced by fields/context/result becomes
+                // rigid when explicitly bound by an `@t` pattern.
+                if let Ty::Meta(m) = actual {
+                    if !scrut_metas.contains(&m) {
+                        if self.lazy_pat_depth > 0 {
+                            return self.err(format!(
+                                "An existential or GADT data constructor ‘{}’ cannot be used inside a lazy (~) pattern",
+                                super::types::unqualify(key)
+                            ));
+                        }
+                        let name = con
+                            .scheme
+                            .names
+                            .get(var_idx as usize)
+                            .filter(|n| !n.is_empty())
+                            .cloned()
+                            .or_else(|| self.metas.names.get(m as usize).and_then(|n| n.clone()))
+                            .unwrap_or_else(|| super::types::gen_name(var_idx));
+                        let sk = self.metas.fresh_skolem(&name);
+                        if let Ty::Skol(sk_id, _) = &sk {
+                            self.existential_skols.push((*sk_id, name, tloc));
+                        }
+                        self.metas.set_subst(m, Some(sk.clone()));
+                        actual = sk;
+                    }
+                }
+                match ast_ty {
+                    Type::Wild(_) => {}
+                    Type::Var(name, _) => {
+                        if let Some((_, existing)) = self.scoped.iter().rev().find(|(n, _)| n == name).cloned() {
+                            self.unify_at(&existing, &actual)?;
+                        } else {
+                            self.scoped.push((name.clone(), actual));
+                        }
+                    }
+                    Type::Sig(inner, kind) if matches!(inner.as_ref(), Type::Wild(_) | Type::Var(..)) => {
+                        let free = self.sig_scheme(kind, &[])?.names;
+                        for name in free {
+                            if !self.scoped.iter().any(|(n, _)| *n == name) {
+                                let m = self.meta();
+                                self.scoped.push((name, m));
+                            }
+                        }
+                        let scheme = self.sig_scheme(kind, &[])?;
+                        let (k_ty, _, _) = self.metas.instantiate(&scheme, self.level);
+                        if let Ty::Skol(sk_id, _) = self.metas.prune(&actual) {
+                            if let Some(actual_k) = self.skol_kind_tys.get(&sk_id).cloned() {
+                                self.unify_at(&k_ty, &actual_k)?;
+                            } else if let Some(actual_tag) = self.skol_kinds.get(&sk_id).cloned() {
+                                let exp_tag = self.ty_to_kind_tag(&k_ty);
+                                if actual_tag != "_" && exp_tag != "_" && actual_tag != exp_tag {
+                                    return self.err(format!(
+                                        "Couldn't match kind ‘{}’ with ‘{}’",
+                                        super::types::unqualify(&actual_tag),
+                                        super::types::unqualify(&exp_tag)
+                                    ));
+                                }
+                            }
+                        }
+                        if let Type::Var(name, _) = inner.as_ref() {
+                            if let Some((_, existing)) = self.scoped.iter().rev().find(|(n, _)| n == name).cloned() {
+                                self.unify_at(&existing, &actual)?;
+                            } else {
+                                self.scoped.push((name.clone(), actual));
+                            }
+                        }
+                    }
+                    other => {
+                        let free = self.sig_scheme(other, &[])?.names;
+                        for name in free {
+                            if !self.scoped.iter().any(|(n, _)| *n == name) {
+                                let m = self.meta();
+                                self.scoped.push((name, m));
+                            }
+                        }
+                        let scheme = self.sig_scheme(other, &[])?;
+                        let (pat_ty, _, _) = self.metas.instantiate(&scheme, self.level);
+                        self.unify_at(&pat_ty, &actual)?;
+                    }
+                }
+            }
+            self.loc = saved_loc;
         }
         let mut dict_pats = Vec::with_capacity(preds.len());
         for p in preds {
@@ -2700,14 +2986,15 @@ impl Checker {
                             }
                         }
                     }
-                    if !args.is_empty() && args.len() == field_tys.len() && res_args.len() == s_args.len() {
+                    let val_args: Vec<&Pat> = args.iter().filter(|a| !matches!(a, Pat::TyArg(..))).collect();
+                    if !val_args.is_empty() && val_args.len() == field_tys.len() && res_args.len() == s_args.len() {
                         let mut gen_map = HashMap::new();
                         for (ra, sa) in res_args.iter().zip(s_args) {
                             if let Ty::Gen(g) = ra.strip_kind_sig() {
                                 gen_map.insert(*g, sa.clone());
                             }
                         }
-                        for (sub_p, ft) in args.iter().zip(field_tys) {
+                        for (sub_p, ft) in val_args.into_iter().zip(field_tys) {
                             let inst_ft = subst_gens(ft, &gen_map);
                             self.collect_gadt_refined_metas(sub_p, &inst_ft, out);
                         }
@@ -2926,6 +3213,15 @@ impl Checker {
 
     /// Checks a right-hand side. `where` bindings scope over guards and bodies.
     pub fn rhs_body(&mut self, rhs: &Rhs, ty: &Ty) -> TR<CBody> {
+        self.rhs_body_with_ty_binders(rhs, ty, &[])
+    }
+
+    pub(super) fn rhs_body_with_ty_binders(
+        &mut self,
+        rhs: &Rhs,
+        ty: &Ty,
+        outer_ty_skols: &[Ty],
+    ) -> TR<CBody> {
         // ImplicitParams: `where ?x = e` gives the right-hand side a binding for `?x`.
         if rhs.wheres.iter().any(|d| matches!(d, Decl::IPBind { .. })) {
             let mark = self.alt_begin();
@@ -2943,7 +3239,8 @@ impl Checker {
                 }
             }
             let others: Vec<Decl> = rhs.wheres.iter().filter(|d| !matches!(d, Decl::IPBind { .. })).cloned().collect();
-            let inner = self.rhs_body(&Rhs { body: rhs.body.clone(), wheres: others }, ty)?;
+            let inner =
+                self.rhs_body_with_ty_binders(&Rhs { body: rhs.body.clone(), wheres: others }, ty, outer_ty_skols)?;
             let body = self.alt_end(mark, inner)?;
             return Ok(CBody::Where(binds, Box::new(body)));
         }
@@ -2955,7 +3252,7 @@ impl Checker {
                     || g.binder_mults.iter().any(|(_, m, _)| !self.is_mult_many_pruned(m))
             });
             let (body, mut body_u) = self.with_tracking_usage(track_mult, |tc| match &rhs.body {
-                Body::Plain(e) => Ok(CBody::Expr(tc.check(e, ty)?)),
+                Body::Plain(e) => Ok(CBody::Expr(tc.check_with_ty_binders(e, ty, outer_ty_skols)?)),
                 Body::Guarded(alts) => Ok(CBody::Guards(tc.guard_alts(alts, ty)?)),
             })?;
             self.resolve_local_usages(local_usages, &mut body_u)?;
@@ -2974,7 +3271,7 @@ impl Checker {
             self.infer_local_deferring(&rhs.wheres)?
         };
         let body = match &rhs.body {
-            Body::Plain(e) => CBody::Expr(self.check(e, ty)?),
+            Body::Plain(e) => CBody::Expr(self.check_with_ty_binders(e, ty, outer_ty_skols)?),
             Body::Guarded(alts) => CBody::Guards(self.guard_alts(alts, ty)?),
         };
         wheres.extend(self.finish_deferred(deferred)?);
@@ -3196,7 +3493,7 @@ impl Checker {
     /// Patterns that cannot fail, and so need no `fail` in a `do` block.
     fn irrefutable(&self, p: &Pat) -> bool {
         match p {
-            Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) => true,
+            Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
             Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::As(_, sub, _) => self.irrefutable(sub),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.irrefutable(p)),
             Pat::Rec { con, fields, .. } => {
@@ -3584,7 +3881,9 @@ impl Checker {
         let candidate = |d: &Decl| -> Option<Deferred> {
             match d {
                 Decl::Fun { name, clauses, loc } => {
-                    if sig_of.contains_key(name) {
+                    if sig_of.contains_key(name)
+                        || clauses.iter().any(|c| c.pats.iter().any(|p| matches!(p, Pat::TyArg(..))))
+                    {
                         return None;
                     }
                     if let [c] = clauses.as_slice() {

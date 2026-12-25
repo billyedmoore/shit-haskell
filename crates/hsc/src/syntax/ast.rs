@@ -285,6 +285,12 @@ pub enum Decl {
         ty: Type,
         loc: Loc,
     },
+    /// A `{-# COMPLETE con1, con2, ... [:: TyCon] #-}` pragma.
+    Complete {
+        cons: Vec<(QName, Loc)>,
+        tycon: Option<(QName, Loc)>,
+        loc: Loc,
+    },
 }
 
 impl Decl {
@@ -303,6 +309,7 @@ impl Decl {
             | Decl::TypeSyn { loc, .. }
             | Decl::Default { loc, .. }
             | Decl::Foreign { loc, .. }
+            | Decl::Complete { loc, .. }
             | Decl::KindSig { loc, .. }
             | Decl::RoleAnnotation { loc, .. }
             | Decl::TypeFamily { loc, .. }
@@ -332,6 +339,13 @@ pub struct Clause {
     pub loc: Loc,
     /// The last character of the clause (for source spans in pattern-match failures).
     pub end: Loc,
+}
+
+impl Clause {
+    /// Number of value-level argument patterns (excluding `@t` invisible type binders).
+    pub fn value_arity(&self) -> usize {
+        self.pats.iter().filter(|p| !matches!(p, Pat::TyArg(..))).count()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -506,6 +520,9 @@ pub enum Pat {
     OpChain(Vec<PatOpItem>, Loc),
     /// Template Haskell pattern splice `$(e)` or `$x` (and pattern quasi-quotations).
     Splice(Box<Expr>, Loc),
+    /// An invisible type binder `@a` / `@(a :: k)` / `@_` (TypeAbstractions) or
+    /// type argument `@T` in a constructor pattern (TypeApplications).
+    TyArg(Type, Loc),
 }
 
 #[derive(Clone, Debug, PartialEq)]
