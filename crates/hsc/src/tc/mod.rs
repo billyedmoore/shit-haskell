@@ -4841,6 +4841,186 @@ instance C (m :: LoT *) where
             "expected duplicate instance error, got:\n{rendered}"
         );
     }
+
+    #[test]
+    fn variant_mapnub_given_family_equality_does_not_oscillate() {
+        let body = r#"
+data Nat = Z | S Nat
+data Bool = False | True
+data V (xs :: [*]) = MkV
+
+infixr 9 .
+(.) :: (b -> c) -> (a -> b) -> a -> c
+(.) f g x = f (g x)
+
+type family IndexesOf' (n :: Nat) (a :: k) (l :: [k]) :: [Nat] where
+  IndexesOf' n a '[]       = '[]
+  IndexesOf' n a (a ': xs) = n ': IndexesOf' ('S n) a xs
+  IndexesOf' n a (x ': xs) = IndexesOf' ('S n) a xs
+
+type family IndexesOf (a :: k) (l :: [k]) :: [Nat] where
+  IndexesOf x xs = IndexesOf' 'Z x xs
+
+type family ReplaceN (n :: Nat) (x :: k) (l :: [k]) :: [k] where
+  ReplaceN n x '[]            = '[]
+  ReplaceN 'Z x (y ': xs)     = x ': xs
+  ReplaceN ('S n) x (y ': xs) = y ': ReplaceN n x xs
+
+type family ReplaceNS (ns :: [Nat]) (x :: k) (l :: [k]) :: [k] where
+  ReplaceNS '[] x l       = l
+  ReplaceNS (n ': ns) x l = ReplaceNS ns x (ReplaceN n x l)
+
+type family Reverse' (l :: [k]) (acc :: [k]) :: [k] where
+  Reverse' '[] acc       = acc
+  Reverse' (x ': xs) acc = Reverse' xs (x ': acc)
+
+type family Reverse (l :: [k]) :: [k] where
+  Reverse l = Reverse' l '[]
+
+type family Elem (a :: k) (l :: [k]) :: Bool where
+  Elem a '[]       = 'False
+  Elem a (a ': xs) = 'True
+  Elem a (x ': xs) = Elem a xs
+
+type family If (c :: Bool) (t :: k) (f :: k) :: k where
+  If 'True  t f = t
+  If 'False t f = f
+
+type family Nub' (l :: [k]) (acc :: [k]) :: [k] where
+  Nub' '[] acc       = acc
+  Nub' (x ': xs) acc = If (Elem x acc) (Nub' xs acc) (Nub' xs (x ': acc))
+
+type family Nub (l :: [k]) :: [k] where
+  Nub xs = Reverse (Nub' xs '[])
+
+class MapVariant a b (cs :: [*]) where
+  mapVariant :: (a -> b) -> V cs -> V (ReplaceNS (IndexesOf a cs) b cs)
+
+class LiftVariant' (xs :: [*]) (ys :: [*]) where
+  liftVariant' :: V xs -> V ys
+
+type LiftVariant xs ys = LiftVariant' xs ys
+
+nubVariant :: LiftVariant xs (Nub xs) => V xs -> V (Nub xs)
+nubVariant = liftVariant'
+
+mapNubVariant
+  :: ( MapVariant a b cs
+     , ds ~ ReplaceNS (IndexesOf a cs) b cs
+     , rs ~ Nub ds
+     , LiftVariant ds rs
+     )
+  => (a -> b) -> V cs -> V rs
+mapNubVariant f = nubVariant . mapVariant f
+"#;
+        if let Err(errs) = check_source(
+            "ConstraintKinds, DataKinds, FlexibleContexts, FlexibleInstances, KindSignatures, MultiParamTypeClasses, PolyKinds, ScopedTypeVariables, TypeFamilies, TypeOperators, UndecidableInstances",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected variant mapNubVariant to typecheck without given-family oscillation, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn unsatisfiable_given_entails_any_wanted_and_rejects_without_given() {
+        let ok_src = r#"{-# LANGUAGE NoImplicitPrelude, AllowAmbiguousTypes, DataKinds, FlexibleContexts, FlexibleInstances, KindSignatures, PolyKinds, ScopedTypeVariables, UndecidableInstances #-}
+module GHC.TypeError where
+
+data Msg = M1 | M2
+
+class Unsatisfiable (msg :: Msg) where
+  unsatisfiableLifted :: a
+
+unsatisfiable :: Unsatisfiable msg => a
+unsatisfiable = unsatisfiableLifted
+
+-- Exact kdl-hs-1.2.2 `NoBind` pattern: `unsatisfiable` has an unconstrained `msg0`.
+class NoBind a where
+  bindOp :: a
+
+instance Unsatisfiable 'M1 => NoBind a where
+  bindOp = unsatisfiable
+
+-- Explicit different message under an `Unsatisfiable` given.
+wantM2 :: Unsatisfiable 'M2 => a
+wantM2 = unsatisfiableLifted
+
+rethrow :: Unsatisfiable 'M1 => a
+rethrow = wantM2
+
+-- Arbitrary wanted class constraint and missing superclass under an `Unsatisfiable` given.
+class Other a where
+  otherVal :: a
+
+useOther :: Unsatisfiable 'M1 => a
+useOther = otherVal
+
+class Super a where
+  superVal :: a
+
+class Super a => Sub a where
+  subVal :: a
+
+data Ghost = Ghost
+
+instance Unsatisfiable 'M1 => Sub Ghost where
+  subVal = unsatisfiable
+
+-- Superclass `Unsatisfiable` given.
+class Unsatisfiable 'M1 => Impossible a
+
+fromSuper :: Impossible a => a
+fromSuper = otherVal
+
+fromSuperUnsat :: Impossible a => b
+fromSuperUnsat = unsatisfiable
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(ok_src, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
+        tc.flexible_instances = exts.is_on("FlexibleInstances");
+        if let Err(errs) = tc.check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected Unsatisfiable given to entail all wanteds, got:\n{rendered}");
+        }
+
+        // Without an `Unsatisfiable` given in scope, `unsatisfiable` must still fail.
+        let bad_src = r#"{-# LANGUAGE NoImplicitPrelude, AllowAmbiguousTypes, DataKinds, KindSignatures, PolyKinds #-}
+module GHC.TypeError where
+
+data Msg = M1
+
+class Unsatisfiable (msg :: Msg) where
+  unsatisfiableLifted :: a
+
+unsatisfiable :: Unsatisfiable msg => a
+unsatisfiable = unsatisfiableLifted
+
+bad :: a
+bad = unsatisfiable
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(bad_src, &[]).expect("parse failed");
+        let (renamed, _) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        assert!(
+            tc.check_module(&renamed).is_err(),
+            "expected `unsatisfiable` without an `Unsatisfiable` given to fail typechecking"
+        );
+    }
 }
 
 /// GHC.Prim's boxed unlifted types and their arities: each has kind `.. -> UnliftedType`.

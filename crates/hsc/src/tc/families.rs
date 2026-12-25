@@ -257,7 +257,7 @@ impl Checker {
 
     /// The type-level arithmetic and comparisons GHC computes itself (GHC.TypeNats, GHC.TypeLits),
     /// on literal arguments as well as GHC's built-in reflexive and algebraic identities.
-    fn builtin_family(&self, name: &str, args: &[Ty]) -> Option<Ty> {
+    fn builtin_family(&self, name: &str, args: &[Ty], use_givens: bool) -> Option<Ty> {
         let occ = name.rsplit_once('.').map(|(m, o)| (m, o))?;
         let (module, op) = occ;
         if !module.starts_with("GHC.Internal.TypeNats")
@@ -267,7 +267,7 @@ impl Checker {
         {
             return None;
         }
-        let args: Vec<Ty> = args.iter().map(|a| self.normalize(a)).collect();
+        let args: Vec<Ty> = args.iter().map(|a| self.normalize_with(a, use_givens)).collect();
         let lit = |t: &Ty| -> Option<String> {
             match t.strip_kind_sig() {
                 Ty::Con(c) => c.strip_prefix('#').map(str::to_string),
@@ -546,24 +546,28 @@ impl Checker {
 
     /// One reduction step at the head of `t`, if it is a family application that can reduce.
     pub(super) fn reduce_head(&self, t: &Ty) -> Option<Ty> {
-        let r = self.reduce_head_once(t);
+        self.reduce_head_with(t, true)
+    }
+
+    fn reduce_head_with(&self, t: &Ty, use_givens: bool) -> Option<Ty> {
+        let r = self.reduce_head_once(t, use_givens);
         // A rigid variable equal to an application (see `skol_apps`) may match as that.
         if r.is_none() && !self.skol_apps.is_empty() {
             if let Some((name, args)) = self.family_app(t) {
                 let expanded: Vec<Ty> = args.iter().map(|a| self.expand_skol_apps(&self.metas.zonk(a))).collect();
                 if expanded != args {
-                    return self.reduce_head_once(&Ty::apps(Ty::con(&name), expanded));
+                    return self.reduce_head_once(&Ty::apps(Ty::con(&name), expanded), use_givens);
                 }
             }
         }
         r
     }
 
-    fn reduce_head_once(&self, t: &Ty) -> Option<Ty> {
+    fn reduce_head_once(&self, t: &Ty, use_givens: bool) -> Option<Ty> {
         let Some((name, args)) = self.family_app(t) else {
             return self.partial_family_reduce(t);
         };
-        if let Some(r) = self.builtin_family(&name, &args) {
+        if let Some(r) = self.builtin_family(&name, &args, use_givens) {
             return Some(r);
         }
         let info: &FamilyInfo = self.env.families.get(&name)?;
@@ -678,8 +682,8 @@ impl Checker {
         // (`Nat`/`Natural`, `Symbol`, `Char`). User-defined `Compare` instances for custom kinds
         // have already been tried in the equation loop above.
         if (name == "GHC.Internal.Data.Type.Ord.Compare" || name == "Data.Type.Ord.Compare") && args.len() >= 2 {
-            let a0 = self.normalize(&args[0]);
-            let a1 = self.normalize(&args[1]);
+            let a0 = self.normalize_with(&args[0], use_givens);
+            let a1 = self.normalize_with(&args[1], use_givens);
             if eq_ignoring_kind_sigs(&a0, &a1)
                 && self.kind_name_of(&a0).is_none_or(|k| {
                     k == "_"
@@ -705,13 +709,21 @@ impl Checker {
 
     /// Reduces every reducible family application in a type, to a fixed point.
     pub fn normalize(&self, t: &Ty) -> Ty {
+        self.normalize_with(t, true)
+    }
+
+    fn normalize_with(&self, t: &Ty, use_givens: bool) -> Ty {
         let t = self.metas.zonk(t);
-        self.normalize_zonked(&t, 0)
+        self.normalize_zonked_with(&t, 0, use_givens)
     }
 
     fn normalize_zonked(&self, t: &Ty, depth: usize) -> Ty {
+        self.normalize_zonked_with(t, depth, true)
+    }
+
+    fn normalize_zonked_with(&self, t: &Ty, depth: usize, use_givens: bool) -> Ty {
         let rc = std::rc::Rc::new(t.clone());
-        (*self.normalize_rc(&rc, depth)).clone()
+        (*self.normalize_rc_with(&rc, depth, use_givens)).clone()
     }
 
     /// Whether the head of a type's application spine is a type family (or the type is one).
@@ -723,22 +735,25 @@ impl Checker {
         matches!(h, Ty::Con(c) if self.env.families.contains_key(c))
     }
 
-    /// `normalize_zonked` on a shared part: the same part when nothing in it reduces, so that a
+    /// `normalize_zonked_with` on a shared part: the same part when nothing in it reduces, so that a
     /// large type without families is neither copied nor compared.
-    fn normalize_rc(&self, t: &std::rc::Rc<Ty>, depth: usize) -> std::rc::Rc<Ty> {
+    fn normalize_rc_with(&self, t: &std::rc::Rc<Ty>, depth: usize, use_givens: bool) -> std::rc::Rc<Ty> {
         use std::rc::Rc;
         if depth > 200 {
             return t.clone();
         }
         let headed = self.family_headed(t);
         if headed {
-            if let Some(r) = self.reduce_head(t) {
-                return self.normalize_rc(&Rc::new(self.metas.zonk(&r)), depth + 1);
+            if let Some(r) = self.reduce_head_with(t, use_givens) {
+                return self.normalize_rc_with(&Rc::new(self.metas.zonk(&r)), depth + 1, use_givens);
             }
         }
         let n = match &**t {
             Ty::App(f, a) => {
-                let (f2, a2) = (self.normalize_rc(f, depth + 1), self.normalize_rc(a, depth + 1));
+                let (f2, a2) = (
+                    self.normalize_rc_with(f, depth + 1, use_givens),
+                    self.normalize_rc_with(a, depth + 1, use_givens),
+                );
                 if Rc::ptr_eq(&f2, f) && Rc::ptr_eq(&a2, a) {
                     t.clone()
                 } else {
@@ -746,8 +761,8 @@ impl Checker {
                     // (`IfM (Nothing ||? Nothing) c d`).
                     let n = Rc::new(Ty::App(f2, a2));
                     if headed {
-                        if let Some(r) = self.reduce_head(&n) {
-                            return self.normalize_rc(&Rc::new(self.metas.zonk(&r)), depth + 1);
+                        if let Some(r) = self.reduce_head_with(&n, use_givens) {
+                            return self.normalize_rc_with(&Rc::new(self.metas.zonk(&r)), depth + 1, use_givens);
                         }
                     }
                     n
@@ -758,10 +773,10 @@ impl Checker {
                     .iter()
                     .map(|p| super::types::Pred {
                         class: p.class.clone(),
-                        args: p.args.iter().map(|a| self.normalize_zonked(a, depth + 1)).collect(),
+                        args: p.args.iter().map(|a| self.normalize_zonked_with(a, depth + 1, use_givens)).collect(),
                     })
                     .collect();
-                let b2 = self.normalize_rc(b, depth + 1);
+                let b2 = self.normalize_rc_with(b, depth + 1, use_givens);
                 if ps2 == *ps && Rc::ptr_eq(&b2, b) {
                     t.clone()
                 } else {
@@ -769,7 +784,7 @@ impl Checker {
                 }
             }
             Ty::ForallVis(id, b) => {
-                let b2 = self.normalize_rc(b, depth + 1);
+                let b2 = self.normalize_rc_with(b, depth + 1, use_givens);
                 if Rc::ptr_eq(&b2, b) {
                     t.clone()
                 } else {
@@ -781,10 +796,10 @@ impl Checker {
                     .iter()
                     .map(|p| super::types::Pred {
                         class: p.class.clone(),
-                        args: p.args.iter().map(|a| self.normalize_zonked(a, depth + 1)).collect(),
+                        args: p.args.iter().map(|a| self.normalize_zonked_with(a, depth + 1, use_givens)).collect(),
                     })
                     .collect();
-                let b2 = self.normalize_rc(b, depth + 1);
+                let b2 = self.normalize_rc_with(b, depth + 1, use_givens);
                 if ps2 == *ps && Rc::ptr_eq(&b2, b) {
                     t.clone()
                 } else {
@@ -795,9 +810,9 @@ impl Checker {
         };
         // A stuck family application that a given equality names (`Weights_ (Rep a) ~ L c` in a
         // context) stands for the other side.
-        if headed && self.family_app(&n).is_some() {
+        if use_givens && headed && !self.givens.is_empty() && self.family_app(&n).is_some() {
             if let Some(r) = self.given_family_equality(&n) {
-                return self.normalize_rc(&Rc::new(r), depth + 1);
+                return self.normalize_rc_with(&Rc::new(r), depth + 1, use_givens);
             }
         }
         n
@@ -805,6 +820,9 @@ impl Checker {
 
     /// The other side of a given equality one of whose sides is the family application `t`.
     fn given_family_equality(&self, t: &Ty) -> Option<Ty> {
+        if self.givens.is_empty() {
+            return None;
+        }
         // Compared with the applications rigid variables equal contracted (see `skol_apps`).
         let contracted = !self.skol_apps.is_empty();
         let t = &if contracted { self.contract_skol_apps(t) } else { t.clone() };
@@ -817,21 +835,39 @@ impl Checker {
                 a = self.contract_skol_apps(&a);
                 b = self.contract_skol_apps(&b);
             }
+            if a == b {
+                continue;
+            }
             // Never towards a type containing the one rewritten (`NoGhcTcPass p` is not
             // `NoGhcTcPass (NoGhcTcPass p)`, IsPass's superclass read backwards).
+            // Reduce the replacement under type family equations first (without consulting
+            // givens) so an unreduced given side (`ds ~ ReplaceNS (IndexesOf a cs) b cs` or
+            // `rs ~ Nub ds` after `skol_binds` refines `ds`/`rs` to the normalized form) never
+            // un-reduces a normalized term and oscillates with `reduce_head`.
             // When both sides are stuck family applications (`Prod (Prod h) ~ Prod h`, or
             // `GT (GSize s) n ~ GT (GSize t) n`), rewrite strictly towards the smaller side
             // under `(ty_size, Ord)` so shrinking rewrites always fire and equal-size pairs
             // terminate at one canonical representative instead of oscillating.
-            if a == *t && b != *t && !contains_ty(&b, t)
-                && (self.family_app(&b).is_none() || (ty_size(&b), &b) < (ty_size(&a), &a))
-            {
-                return Some(b);
+            let other = if a == *t {
+                &b
+            } else if b == *t {
+                &a
+            } else {
+                continue;
+            };
+            let mut rhs = if self.has_family(other) {
+                self.normalize_zonked_with(other, 0, false)
+            } else {
+                other.clone()
+            };
+            if contracted {
+                rhs = self.contract_skol_apps(&rhs);
             }
-            if b == *t && a != *t && !contains_ty(&a, t)
-                && (self.family_app(&a).is_none() || (ty_size(&a), &a) < (ty_size(&b), &b))
+            if rhs != *t
+                && !contains_ty(&rhs, t)
+                && (self.family_app(&rhs).is_none() || (ty_size(&rhs), &rhs) < (ty_size(t), t))
             {
-                return Some(a);
+                return Some(rhs);
             }
         }
         None

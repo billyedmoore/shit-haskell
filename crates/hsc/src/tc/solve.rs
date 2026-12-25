@@ -86,6 +86,15 @@ pub const TYPEABLE_CLASS: &str = "GHC.Internal.Data.Typeable.Internal.Typeable";
 /// The class `HasField` (`GHC.Records`), whose instances the compiler builds for record fields.
 pub const HAS_FIELD_CLASS: &str = "GHC.Internal.Records.HasField";
 
+/// The class `Unsatisfiable` (`GHC.TypeError` / `GHC.Internal.TypeError`), whose given
+/// entails any wanted constraint (GHC Proposal #433).
+pub const UNSATISFIABLE_CLASS: &str = "GHC.Internal.TypeError.Unsatisfiable";
+const UNSATISFIABLE_CLASS_ALT: &str = "GHC.TypeError.Unsatisfiable";
+
+pub fn is_unsatisfiable_class(class: &str) -> bool {
+    class == UNSATISFIABLE_CLASS || class == UNSATISFIABLE_CLASS_ALT
+}
+
 impl Checker {
     /// Automatic evidence for `HasField "field" (T args) a` when `T` is a data/newtype with a
     /// record field labelled `field`. Returns `Ok(None)` if `r` is not yet known or does not have
@@ -1156,10 +1165,13 @@ impl Checker {
         }
     }
 
-    /// Whether the current givens are contradictory (`TypeError ...` or an equality between two
-    /// demonstrably distinct constructors such as `'[] ~ (x ': xs)`), making wanted equalities
-    /// in this scope vacuously satisfied.
+    /// Whether the current givens are contradictory (`TypeError ...`, `Unsatisfiable ...`,
+    /// or an equality between two demonstrably distinct constructors such as `'[] ~ (x ': xs)`),
+    /// making wanted equalities in this scope vacuously satisfied.
     pub(super) fn has_insoluble_given(&self) -> bool {
+        if self.find_unsatisfiable_given().is_some() {
+            return true;
+        }
         self.givens.iter().any(|g| {
             if g.pred.class == "TypeError" || g.pred.class.ends_with(".TypeError") {
                 return true;
@@ -1250,6 +1262,17 @@ impl Checker {
                 break;
             }
         }
+        // GHC Proposal #433: an in-scope `Unsatisfiable msg` given entails any remaining wanted
+        // constraint (even with ambiguous unification variables or missing instances).
+        if !pending.is_empty() && !self.givens.is_empty() {
+            if let Some((unsat_cls, unsat_ev)) = self.find_unsatisfiable_given() {
+                for w in std::mem::take(&mut pending) {
+                    let pred = self.metas_zonk_pred(&w.pred);
+                    let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                    binds.push((w.ev, ev));
+                }
+            }
+        }
         if !errs.is_empty() {
             let mut it = errs.into_iter();
             let first = it.next().unwrap();
@@ -1268,6 +1291,7 @@ impl Checker {
         let mut work = wanteds;
         let mut binds = Vec::new();
         let mut residual = Vec::new();
+        let mut unsat_given: Option<Option<(String, Core)>> = None;
         // The wanteds this round solves from an instance or a quantified given, by evidence: one
         // met again (a cycle, `Eq (Fix p a)` needing `Eq (p (Fix p a) a)` needing itself through
         // `Eq2 p`) is the same dictionary, recursively, as GHC builds it.
@@ -1282,6 +1306,14 @@ impl Checker {
             let depth = depths.get(&w.ev).copied().unwrap_or(0);
             steps += 1;
             if let Err(e) = self.improve(&w.pred) {
+                if let Some((unsat_cls, unsat_ev)) =
+                    unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                {
+                    let pred = self.metas_zonk_pred(&w.pred);
+                    let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                    binds.push((w.ev.clone(), ev));
+                    continue;
+                }
                 errs.push(e);
                 binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                 continue;
@@ -1410,6 +1442,13 @@ impl Checker {
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                            continue;
+                        }
                         errs.push(e);
                         binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                         continue;
@@ -1421,8 +1460,15 @@ impl Checker {
                 match self.with_dict_evidence(&pred) {
                     Ok(ev) => binds.push((w.ev.clone(), ev)),
                     Err(e) => {
-                        errs.push(e);
-                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                        } else {
+                            errs.push(e);
+                            binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        }
                     }
                 }
                 continue;
@@ -1473,6 +1519,10 @@ impl Checker {
                                 binds.push((w.ev.clone(), Core::Con("Builtin.()".into(), vec![])));
                                 continue;
                             }
+                            if unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).is_some() {
+                                binds.push((w.ev.clone(), Core::Con("Builtin.()".into(), vec![])));
+                                continue;
+                            }
                             errs.push(TcError { loc: w.loc, msg });
                             binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                             continue;
@@ -1491,6 +1541,13 @@ impl Checker {
                 match given {
                     Some(g) => {
                         if let Err(e) = self.unify_at(&g.pred.args[0], &pred.args[0]) {
+                            if let Some((unsat_cls, unsat_ev)) =
+                                unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                            {
+                                let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                                binds.push((w.ev.clone(), ev));
+                                continue;
+                            }
                             errs.push(e);
                             binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                             continue;
@@ -1508,6 +1565,13 @@ impl Checker {
                         && self.env.values.contains_key("GHC.Internal.Stack.Types.emptyCallStack") =>
                     {
                         if let Err(e) = self.unify_at(&Ty::con("GHC.Internal.Stack.Types.CallStack"), &pred.args[0]) {
+                            if let Some((unsat_cls, unsat_ev)) =
+                                unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                            {
+                                let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                                binds.push((w.ev.clone(), ev));
+                                continue;
+                            }
                             errs.push(e);
                             binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                             continue;
@@ -1525,6 +1589,13 @@ impl Checker {
                         && self.env.values.contains_key("GHC.Internal.Exception.Context.emptyExceptionContext") =>
                     {
                         if let Err(e) = self.unify_at(&Ty::con("GHC.Internal.Exception.Context.ExceptionContext"), &pred.args[0]) {
+                            if let Some((unsat_cls, unsat_ev)) =
+                                unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                            {
+                                let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                                binds.push((w.ev.clone(), ev));
+                                continue;
+                            }
                             errs.push(e);
                             binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                             continue;
@@ -1551,6 +1622,13 @@ impl Checker {
                 // functional dependency (`IP name a0 => IP name a`: `a0 := a`).
                 if self.quantified_waits(&pred) {
                     if let Err(e) = self.improve_quantified(&pred) {
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                            continue;
+                        }
                         errs.push(e);
                         binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                         continue;
@@ -1568,8 +1646,15 @@ impl Checker {
                 match self.solve_quantified(&pred, w.loc) {
                     Ok(ev) => binds.push((w.ev.clone(), ev)),
                     Err(e) => {
-                        errs.push(e);
-                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                        } else {
+                            errs.push(e);
+                            binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        }
                     }
                 }
                 continue;
@@ -1614,6 +1699,13 @@ impl Checker {
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                            continue;
+                        }
                         errs.push(e);
                         binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                         continue;
@@ -1704,6 +1796,11 @@ impl Checker {
                 InstLookup::Overlapping(heads) => {
                     if keep_unsolved || self.pred_has_metas(&pred) {
                         residual.push(Wanted { pred, ..w });
+                    } else if let Some((unsat_cls, unsat_ev)) =
+                        unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                    {
+                        let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                        binds.push((w.ev.clone(), ev));
                     } else {
                         let pred_str = self.show_pred(&pred);
                         let arising = w.origin.describe();
@@ -1718,6 +1815,11 @@ impl Checker {
                 InstLookup::NotFound => {
                     if keep_unsolved || self.pred_has_metas(&pred) {
                         residual.push(Wanted { pred, ..w });
+                    } else if let Some((unsat_cls, unsat_ev)) =
+                        unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                    {
+                        let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                        binds.push((w.ev.clone(), ev));
                     } else {
                         let pred_str = self.show_pred(&pred);
                         let arising = w.origin.describe();
@@ -2760,7 +2862,144 @@ impl Checker {
                 return Some(core);
             }
         }
+        // GHC Proposal #433: any in-scope `Unsatisfiable msg` given entails `Unsatisfiable msg'`
+        // for any `msg'` (including an unconstrained unification variable from `GHC.unsatisfiable`).
+        if is_unsatisfiable_class(&want.class) {
+            if let Some((_, ev)) = self.find_unsatisfiable_given() {
+                return Some(ev);
+            }
+        }
         None
+    }
+
+    /// Finds an in-scope `Unsatisfiable msg` given (directly or via constraint tuples,
+    /// constraint families, or superclasses), returning its class name and dictionary evidence.
+    pub(super) fn find_unsatisfiable_given(&self) -> Option<(String, Core)> {
+        if self.givens.is_empty() {
+            return None;
+        }
+        // Fast path: direct `Unsatisfiable` given.
+        for g in self.givens.iter().rev() {
+            if is_unsatisfiable_class(&g.pred.class) {
+                return Some((g.pred.class.clone(), g.ev.clone()));
+            }
+        }
+        // O(1) gate: if `Unsatisfiable` is not defined in the environment, no superclass or
+        // constraint family can reach it.
+        if !self.env.classes.contains_key(UNSATISFIABLE_CLASS)
+            && !self.env.classes.contains_key(UNSATISFIABLE_CLASS_ALT)
+        {
+            return None;
+        }
+        for g in self.givens.iter().rev() {
+            if let Some(found) = self.search_unsatisfiable_closure(&g.pred, &g.ev, 0) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn search_unsatisfiable_closure(&self, have: &Pred, ev: &Core, depth: usize) -> Option<(String, Core)> {
+        if is_unsatisfiable_class(&have.class) {
+            return Some((have.class.clone(), ev.clone()));
+        }
+        if depth > 16 {
+            return None;
+        }
+        let owned;
+        let cur: &Pred = if have.class == super::convert::CONSTRAINT_VAR
+            || self.env.families.contains_key(&have.class)
+        {
+            owned = self.metas_zonk_pred(have);
+            if is_unsatisfiable_class(&owned.class) {
+                return Some((owned.class.clone(), ev.clone()));
+            }
+            &owned
+        } else {
+            have
+        };
+        if let Some(parts) = constraint_tuple_parts(cur) {
+            let n = parts.len();
+            for (i, part) in parts.into_iter().enumerate() {
+                let mut counter = 0usize;
+                let mut fresh = || {
+                    counter += 1;
+                    format!("ust%{depth}_{i}_{counter}")
+                };
+                let sel = select_field(ev.clone(), &Ty::tuple_con(n), n, i, &mut fresh);
+                if let Some(found) = self.search_unsatisfiable_closure(&part, &sel, depth + 1) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        if self.env.families.contains_key(&cur.class) {
+            if let Some(parts) = self.constraint_family_parts(&cur.class, &cur.args) {
+                let n = parts.len();
+                for (i, part) in parts.into_iter().enumerate() {
+                    let sel = if n == 1 {
+                        ev.clone()
+                    } else {
+                        let mut counter = 0usize;
+                        let mut fresh = || {
+                            counter += 1;
+                            format!("usf%{depth}_{i}_{counter}")
+                        };
+                        select_field(ev.clone(), &Ty::tuple_con(n), n, i, &mut fresh)
+                    };
+                    if let Some(found) = self.search_unsatisfiable_closure(&part, &sel, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            return None;
+        }
+        let info = self.class(&cur.class)?;
+        if info.supers.is_empty() {
+            return None;
+        }
+        let nsupers = info.nsupers();
+        let nfields = nsupers + info.methods.len();
+        let dict_con = info.dict_con.clone();
+        let args: Vec<Ty> = cur.args.iter().map(|a| self.metas.zonk(a)).collect();
+        for (i, sup) in info.supers.iter().enumerate() {
+            let sup_pred = super::types::subst_gen_pred(sup, &args);
+            let mut counter = 0usize;
+            let mut fresh = || {
+                counter += 1;
+                format!("us%{depth}_{counter}")
+            };
+            let sel = select_field(ev.clone(), &dict_con, nfields, i, &mut fresh);
+            if let Some(found) = self.search_unsatisfiable_closure(&sup_pred, &sel, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Builds Core evidence for any wanted constraint from an in-scope `Unsatisfiable msg`
+    /// dictionary (GHC Proposal #433): reuses the dictionary for `Unsatisfiable`, unit for
+    /// equalities/coercions, and projects `unsatisfiableLifted` for any other constraint.
+    fn unsatisfiable_evidence(&mut self, unsat_cls: &str, unsat_ev: &Core, want: &Pred) -> Core {
+        if is_unsatisfiable_class(&want.class) {
+            return unsat_ev.clone();
+        }
+        if is_eq_class(&want.class) || want.class == "GHC.Types.Coercible" {
+            return Core::Con("Builtin.()".into(), vec![]);
+        }
+        if let Some((dict_con, nfields, method_idx)) = self.class(unsat_cls).and_then(|info| {
+            if info.methods.is_empty() {
+                None
+            } else {
+                let nsupers = info.nsupers();
+                Some((info.dict_con.clone(), nsupers + info.methods.len(), nsupers))
+            }
+        }) {
+            return select_field(unsat_ev.clone(), &dict_con, nfields, method_idx, &mut || {
+                self.fresh_name("us")
+            });
+        }
+        Core::Fail("unsatisfiable constraint".into())
     }
 
     fn search_closure(&self, have: &Pred, ev: &Core, want: &Pred, depth: usize) -> Option<Core> {
@@ -6105,5 +6344,114 @@ mod application_contraction_tests {
         });
         assert_eq!(lookup(&tc, tag_cls, Ty::con("M.'LoT0")).as_deref(), Some("M.$fTagLoT_type"));
         assert_eq!(lookup(&tc, tag_cls, cons_ty).as_deref(), Some("M.$fTagLoT_poly"));
+    }
+
+    #[test]
+    fn unsatisfiable_given_solves_ambiguous_and_arbitrary_wanteds() {
+        let mut tc = Checker::new();
+        tc.env.classes.insert(
+            UNSATISFIABLE_CLASS.into(),
+            super::super::env::ClassInfo {
+                name: UNSATISFIABLE_CLASS.into(),
+                nparams: 1,
+                supers: Vec::new(),
+                methods: vec![(
+                    "GHC.Internal.TypeError.unsatisfiableLifted".into(),
+                    super::super::types::Scheme {
+                        nvars: 2,
+                        names: vec!["msg".into(), "a".into()],
+                        visible: Vec::new(),
+                        preds: vec![Pred {
+                            class: UNSATISFIABLE_CLASS.into(),
+                            args: vec![Ty::Gen(0)],
+                        }],
+                        ty: Ty::Gen(1),
+                    },
+                )],
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "GHC.Internal.TypeError.D:Unsatisfiable".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+        tc.givens.push(Given {
+            pred: Pred {
+                class: UNSATISFIABLE_CLASS.into(),
+                args: vec![Ty::con("M.Msg1")],
+            },
+            ev: Core::Var("dUnsat".into()),
+        });
+
+        assert!(tc.has_insoluble_given());
+
+        let loc = crate::syntax::ast::Loc { line: 1, col: 1 };
+        let m_msg = tc.meta();
+        let a = tc.metas.fresh_skolem("a");
+        let m_ambig = tc.meta();
+        let wanteds = vec![
+            Wanted {
+                pred: Pred { class: UNSATISFIABLE_CLASS.into(), args: vec![m_msg.clone()] },
+                ev: "w_unsat".into(),
+                loc,
+                origin: super::super::WantedOrigin::Other,
+            },
+            Wanted {
+                pred: Pred { class: "M.Show".into(), args: vec![a] },
+                ev: "w_show_skol".into(),
+                loc,
+                origin: super::super::WantedOrigin::Other,
+            },
+            Wanted {
+                pred: Pred { class: "M.Show".into(), args: vec![m_ambig] },
+                ev: "w_show_meta".into(),
+                loc,
+                origin: super::super::WantedOrigin::Other,
+            },
+        ];
+        let (binds, residual) = tc.solve(wanteds).expect("expected Unsatisfiable given to solve all wanteds");
+        assert!(residual.is_empty(), "expected no residual wanteds, got {residual:?}");
+        // Must not force `m_msg` to unify with `M.Msg1`.
+        assert!(matches!(tc.metas.prune(&m_msg), Ty::Meta(_)));
+
+        let by_name: std::collections::HashMap<String, Core> = binds.into_iter().collect();
+        assert_eq!(by_name.get("w_unsat"), Some(&Core::Var("dUnsat".into())));
+        for key in ["w_show_skol", "w_show_meta"] {
+            assert!(
+                matches!(
+                    by_name.get(key),
+                    Some(Core::Case(scrut, _, alts))
+                        if matches!(scrut.as_ref(), Core::Var(v) if v == "dUnsat")
+                            && alts.len() == 1
+                            && matches!(&alts[0], crate::core::Alt::Con(c, vs, _) if c == "GHC.Internal.TypeError.D:Unsatisfiable" && vs.len() == 1)
+                ),
+                "expected {key} to project unsatisfiableLifted from dUnsat, got {:?}",
+                by_name.get(key)
+            );
+        }
+
+        // Without an `Unsatisfiable` given in scope, solving behaves normally (rejects missing instances
+        // and leaves ambiguous `Unsatisfiable ?m` residual).
+        tc.givens.clear();
+        assert!(!tc.has_insoluble_given());
+        assert!(tc.find_unsatisfiable_given().is_none());
+        let missing = vec![Wanted {
+            pred: Pred { class: "M.Show".into(), args: vec![Ty::con("M.Concrete")] },
+            ev: "w_missing".into(),
+            loc,
+            origin: super::super::WantedOrigin::Other,
+        }];
+        assert!(tc.solve(missing).is_err());
+
+        let m_msg2 = tc.meta();
+        let (_, residual2) = tc
+            .solve(vec![Wanted {
+                pred: Pred { class: UNSATISFIABLE_CLASS.into(), args: vec![m_msg2] },
+                ev: "w_unsat2".into(),
+                loc,
+                origin: super::super::WantedOrigin::Other,
+            }])
+            .expect("ambiguous Unsatisfiable without given should stay residual");
+        assert_eq!(residual2.len(), 1);
     }
 }
