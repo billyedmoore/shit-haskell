@@ -716,7 +716,7 @@ type TyVars = HashMap<String, Kind>;
 
 /// Local data constructors in the module currently being kind-checked, so promoted data
 /// constructors can be kind-checked before `env.datacons` is populated.
-type LocalCons<'a> = HashMap<String, (&'a DataDecl, &'a ConDecl)>;
+pub(super) type LocalCons<'a> = HashMap<String, (&'a DataDecl, &'a ConDecl)>;
 
 fn is_wired_in_kind(full: &str) -> bool {
     if let Some(prim) = full.strip_prefix("GHC.Prim.") {
@@ -2272,6 +2272,73 @@ impl Checker {
             let _ = self.kinds.unify(&krhs, &fk);
         }
         Ok(())
+    }
+
+    pub(super) fn build_local_cons<'a>(&self, decls: &'a [Decl]) -> LocalCons<'a> {
+        let mut local_cons: LocalCons<'a> = HashMap::new();
+        for d in decls {
+            if let Decl::Data(dd) = d {
+                for c in &dd.cons {
+                    local_cons.insert(format!("{}.{}", self.module, c.name), (dd, c));
+                }
+            }
+        }
+        local_cons
+    }
+
+    /// Infers the pattern variable kinds and the family's implicit kind parameter instantiations
+    /// for a type/data family equation from the family's declared kind and the equation's
+    /// arguments and right-hand side. Returns `(var_kinds_by_name, implicit_kinds)` as
+    /// structural kind tags.
+    pub(super) fn infer_family_equation_kinds(
+        &mut self,
+        family_name: &str,
+        args: &[Type],
+        rhs: &Type,
+        loc: Loc,
+        local_cons: &LocalCons<'_>,
+    ) -> (HashMap<String, String>, Vec<Option<String>>) {
+        let Some(base_kind) = self.kinds.tycons.get(family_name).cloned() else {
+            return (HashMap::new(), Vec::new());
+        };
+        let mut kv_args = Vec::new();
+        let mut fk = self.kinds.instantiate(&base_kind, &mut kv_args);
+        let mut evars: TyVars = HashMap::new();
+        let mut ekvars: TyVars = HashMap::new();
+        for arg in args {
+            fk = self.kinds.instantiate_forall(&fk);
+            let rest = self.kinds.fresh();
+            let ka = self
+                .kind_of(arg, &mut evars, &mut ekvars, local_cons, loc)
+                .unwrap_or_else(|_| self.kinds.fresh());
+            let _ = self.kinds.unify(&fk, &arr(ka, rest.clone()));
+            fk = rest;
+        }
+        if let Ok(krhs) = self.kind_of(rhs, &mut evars, &mut ekvars, local_cons, loc) {
+            let fk = self.kinds.instantiate_forall(&fk);
+            let krhs = self.kinds.instantiate_forall(&krhs);
+            let _ = self.kinds.unify(&krhs, &fk);
+        }
+        let mut var_kinds = HashMap::new();
+        for (v, k) in evars {
+            let z = self.kinds.zonk(&k);
+            if let Some(tag) = self.kind_to_tag(&z) {
+                var_kinds.insert(v, tag);
+            }
+        }
+        let implicit_kinds: Vec<Option<String>> = kv_args
+            .iter()
+            .map(|k| {
+                let z = self.kinds.zonk(k);
+                self.kind_to_tag(&z)
+            })
+            .collect();
+        let implicit_kinds = if implicit_kinds.iter().any(Option::is_some) {
+            implicit_kinds
+        } else {
+            Vec::new()
+        };
+        (var_kinds, implicit_kinds)
     }
 }
 

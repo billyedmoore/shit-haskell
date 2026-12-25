@@ -968,17 +968,20 @@ impl Checker {
     /// A type with its data instance representations, at the top or inside, as the family
     /// applications they stand for (for matching instance heads).
     pub(super) fn family_form(&self, t: &Ty) -> Ty {
-        if let Some(f) = self.rep_as_family(t) {
-            return f;
+        let t = self.metas.zonk(t);
+        if let Some(f) = self.rep_as_family(&t) {
+            let (head, args) = f.split_apps();
+            let args: Vec<Ty> = args.into_iter().map(|a| self.family_form(a)).collect();
+            return Ty::apps(head.clone(), args);
         }
         match t {
-            Ty::App(f, a) => Ty::app(self.family_form(f), self.family_form(a)),
-            other => other.clone(),
+            Ty::App(f, a) => Ty::app(self.family_form(&f), self.family_form(&a)),
+            other => other,
         }
     }
 
-    /// A data instance's representation type applied (`R:MV8_1 s a a`) as the family application
-    /// it stands for (`MV s (a, a)`).
+    /// A data instance's representation type applied (`R:MV8_1 s a a`, or partially applied
+    /// `R:Result169_4`) as the family application it stands for (`MV s (a, a)`, or `Result Checked`).
     fn rep_as_family(&self, t: &Ty) -> Option<Ty> {
         let (head, args) = t.split_apps();
         let Ty::Con(rep) = head else { return None };
@@ -987,8 +990,30 @@ impl Checker {
         }
         for (fam, info) in &self.env.families {
             for q in &info.equations {
-                let (rh, rargs) = q.rhs.split_apps();
-                if !matches!(rh, Ty::Con(c) if c == rep) || args.len() < rargs.len() {
+                let (rh, mut rargs) = q.rhs.split_apps();
+                if !matches!(rh, Ty::Con(c) if c == rep) {
+                    continue;
+                }
+                let mut q_args: Vec<&Ty> = q.args.iter().collect();
+                // Eta-reduce matching trailing variables when the representation is partially
+                // applied (`Result Checked a = R:Result169_4 a` -> `R:Result169_4` is `Result Checked`).
+                while args.len() < rargs.len() {
+                    let (Some(Ty::Gen(ri)), Some(Ty::Gen(qi))) = (rargs.last().copied(), q_args.last().copied()) else {
+                        break;
+                    };
+                    if ri != qi {
+                        break;
+                    }
+                    let i = *ri;
+                    if rargs[..rargs.len() - 1].iter().any(|t| families::mentions_gen(t, i))
+                        || q_args[..q_args.len() - 1].iter().any(|t| families::mentions_gen(t, i))
+                    {
+                        break;
+                    }
+                    rargs.pop();
+                    q_args.pop();
+                }
+                if args.len() < rargs.len() {
                     continue;
                 }
                 let mut sub: Vec<Ty> = (0..q.nvars).map(Ty::Gen).collect();
@@ -998,7 +1023,7 @@ impl Checker {
                         _ => return None,
                     }
                 }
-                let mut pats: Vec<Ty> = q.args.iter().map(|p| types::subst_gen(p, &sub)).collect();
+                let mut pats: Vec<Ty> = q_args.iter().map(|p| types::subst_gen(p, &sub)).collect();
                 pats.extend(args[rargs.len()..].iter().map(|a| (*a).clone()));
                 return Some(Ty::apps(Ty::Con(fam.clone()), pats));
             }
@@ -1061,7 +1086,13 @@ impl Checker {
     }
 
     fn data_family_injection(&mut self, fam: &Ty, rep: &Ty) -> Option<TR<()>> {
-        let (name, args) = self.family_app(fam)?;
+        let fam_pruned = self.metas.prune(fam);
+        let (fam_head, fam_args_ref) = fam_pruned.split_apps();
+        let Ty::Con(name) = fam_head.clone() else { return None };
+        if !self.is_data_family(&name) {
+            return None;
+        }
+        let args: Vec<Ty> = fam_args_ref.into_iter().cloned().collect();
         let rep_pruned = self.metas.prune(rep);
         let (rep_head, rep_args) = rep_pruned.split_apps();
         let Ty::Con(rep_head) = rep_head.clone() else { return None };
@@ -1070,25 +1101,44 @@ impl Checker {
         }
         let info = self.env.families.get(&name)?;
         let eqn = info.equations.iter().find(|q| matches!(q.rhs.split_apps().0, Ty::Con(c) if *c == rep_head))?.clone();
-        if args.len() < eqn.args.len() {
+        let (rh, rargs_ref) = eqn.rhs.split_apps();
+        let mut rargs: Vec<Ty> = rargs_ref.into_iter().cloned().collect();
+        let mut q_args: Vec<Ty> = eqn.args.clone();
+        while args.len() < q_args.len() && rep_args.len() < rargs.len() {
+            let (Some(Ty::Gen(ri)), Some(Ty::Gen(qi))) = (rargs.last(), q_args.last()) else {
+                break;
+            };
+            if ri != qi {
+                break;
+            }
+            let i = *ri;
+            if rargs[..rargs.len() - 1].iter().any(|t| families::mentions_gen(t, i))
+                || q_args[..q_args.len() - 1].iter().any(|t| families::mentions_gen(t, i))
+            {
+                break;
+            }
+            rargs.pop();
+            q_args.pop();
+        }
+        if args.len() < q_args.len() {
             return None;
         }
-        let extra = args.len() - eqn.args.len();
-        let rhs_arity = eqn.rhs.split_apps().1.len();
+        let extra = args.len() - q_args.len();
+        let rhs_arity = rargs.len();
         if rep_args.len() != rhs_arity + extra {
             return None;
         }
         let fresh: Vec<Ty> = (0..eqn.nvars).map(|_| self.meta()).collect();
-        let rhs = types::subst_gen(&eqn.rhs, &fresh);
-        let pats: Vec<Ty> = eqn.args.iter().map(|p| types::subst_gen(p, &fresh)).collect();
+        let rhs = types::subst_gen(&Ty::apps(rh.clone(), rargs), &fresh);
+        let pats: Vec<Ty> = q_args.iter().map(|p| types::subst_gen(p, &fresh)).collect();
         let rep_base = Ty::apps(Ty::Con(rep_head), rep_args[..rhs_arity].iter().map(|t| (*t).clone()).collect());
         let rep_extra: Vec<Ty> = rep_args[rhs_arity..].iter().map(|t| (*t).clone()).collect();
         Some((|| {
             self.unify_at_raw(&rhs, &rep_base)?;
-            for (p, a) in pats.iter().zip(&args[..eqn.args.len()]) {
+            for (p, a) in pats.iter().zip(&args[..q_args.len()]) {
                 self.unify_fam(a, p)?;
             }
-            for (r, a) in rep_extra.iter().zip(&args[eqn.args.len()..]) {
+            for (r, a) in rep_extra.iter().zip(&args[q_args.len()..]) {
                 self.unify_fam(a, r)?;
             }
             Ok(())
@@ -2805,6 +2855,140 @@ type instance G (a :: B) = C
         assert!(
             rendered9.contains("Conflicting family instance declarations"),
             "expected conflicting family instance error for user-defined type Type a = B, got:\n{rendered9}"
+        );
+    }
+
+    #[test]
+    fn open_poly_kinded_family_instances_disjoint_by_implicit_kind() {
+        let src = r#"
+data Maybe a = Nothing | Just a
+data Ordering = LT | EQ | GT
+data Proxy (a :: k) = Proxy
+
+type family (<>) (x :: a) (y :: a) :: a
+type instance (<>) 'Nothing b = b
+type instance (<>) a 'Nothing = a
+type instance (<>) ('Just a) ('Just b) = 'Just (a <> b)
+type instance (<>) 'EQ b = b
+type instance (<>) a 'EQ = a
+type instance (<>) 'LT _ = 'LT
+type instance (<>) 'GT _ = 'GT
+type instance (<>) '[] b = b
+type instance (<>) (a ': as) bs = a ': (as <> bs)
+type instance (<>) '() '() = '()
+type instance (<>) '(a1, a2) '(b1, b2) = '(a1 <> b1, a2 <> b2)
+
+type family Mempty :: a
+type instance Mempty = 'Nothing
+type instance Mempty = 'EQ
+type instance Mempty = '[]
+type instance Mempty = '()
+
+useMaybeL :: Proxy ('Nothing <> 'Just 'EQ) -> Proxy ('Just 'EQ)
+useMaybeL p = p
+
+useMaybeR :: Proxy ('Just 'LT <> 'Nothing) -> Proxy ('Just 'LT)
+useMaybeR p = p
+
+useOrd :: Proxy ('EQ <> 'GT) -> Proxy 'GT
+useOrd p = p
+
+useList :: Proxy (('LT ': '[]) <> ('GT ': '[])) -> Proxy ('LT ': 'GT ': '[])
+useList p = p
+
+usePair :: Proxy ('( 'Nothing, 'EQ) <> '( 'Just 'LT, 'GT)) -> Proxy '( 'Just 'LT, 'GT)
+usePair p = p
+"#;
+        let res = check_source(
+            "DataKinds, KindSignatures, PolyKinds, TypeFamilies, TypeOperators, UndecidableInstances",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected kind-disjoint poly-kinded open type family instances to be accepted, got: {res:?}"
+        );
+
+        let conflict_src = r#"
+data Ordering = LT | EQ | GT
+type family (<>) (x :: a) (y :: a) :: a
+type instance (<>) 'LT b = 'LT
+type instance (<>) a 'GT = 'GT
+"#;
+        let errs = check_source(
+            "DataKinds, KindSignatures, PolyKinds, TypeFamilies, TypeOperators",
+            conflict_src,
+        )
+        .expect_err("expected genuinely conflicting same-kind equations to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Conflicting family instance declarations"),
+            "expected conflicting family instance error for same-kind overlap, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn data_family_partial_rep_instance_after_gadt_refinement() {
+        let src = r#"
+data Unit = Unit
+data Bool = False | True
+data Either a b = Left a | Right b
+data Checked = MkChecked
+data Unchecked = MkUnchecked
+
+data Check check where
+  Unchecked :: Check Unchecked
+  Checked :: Check Checked
+
+class MyFunctor f where
+  myFmap :: (a -> b) -> f a -> f b
+
+class MyFunctor f => MyApplicative f where
+  myPure :: a -> f a
+
+class Checking check where
+  data Result check a
+  withCheck :: (Check check -> Result check a) -> Result check a
+  throwErr :: Unit -> Result check a
+
+instance Checking Checked where
+  newtype Result Checked a = CheckedResult (Either Unit a)
+  withCheck f = f Checked
+  throwErr e = CheckedResult (Left e)
+
+instance Checking Unchecked where
+  newtype Result Unchecked a = UncheckedResult a
+  withCheck f = f Unchecked
+  throwErr _ = UncheckedResult (throwUnchecked Unit)
+
+throwUnchecked :: Unit -> a
+throwUnchecked e = throwUnchecked e
+
+instance Checking check => MyFunctor (Result check) where
+  myFmap g r = withCheck (\check -> case check of
+    Unchecked -> case r of UncheckedResult a -> UncheckedResult (g a)
+    Checked -> case r of
+      CheckedResult (Left e) -> CheckedResult (Left e)
+      CheckedResult (Right a) -> CheckedResult (Right (g a)))
+
+instance Checking check => MyApplicative (Result check) where
+  myPure a = withCheck (\check -> case check of
+    Unchecked -> UncheckedResult a
+    Checked -> CheckedResult (Right a))
+
+assertCheck :: Checking check => Unit -> Bool -> Result check Unit
+assertCheck msg cond = withCheck (\check -> case check of
+  Unchecked -> UncheckedResult Unit
+  Checked -> case cond of
+    True -> myPure Unit
+    False -> throwErr msg)
+"#;
+        let res = check_source(
+            "FlexibleContexts, FlexibleInstances, GADTs, ScopedTypeVariables, TypeFamilies",
+            src,
+        );
+        assert!(
+            res.is_ok(),
+            "expected Applicative/Functor instance on Result check to match R:Result after GADT refinement, got: {res:?}"
         );
     }
 }

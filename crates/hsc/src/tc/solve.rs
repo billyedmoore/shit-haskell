@@ -1912,24 +1912,33 @@ impl Checker {
             if covered_by_given {
                 continue;
             }
-            let head0 = from.contains(&0).then(|| zonked.first()).flatten();
+            let collect_matches = |target_args: &[Ty], out: &mut Vec<(usize, Vec<Option<Ty>>)>| {
+                let head0 = from.contains(&0).then(|| target_args.first()).flatten();
+                for idx in self.env.instances.for_class_head_indices(&p.class, head0) {
+                    let inst = &self.env.instances[idx];
+                    if !self.is_instance_visible(inst) || inst.head.len() != p.args.len() {
+                        continue;
+                    }
+                    let kind_ok = inst.kinds.iter().zip(target_args).all(|(k, t)| match k {
+                        Some(want_k) => self.inst_kind_ok(want_k, t),
+                        None => true,
+                    });
+                    if !kind_ok {
+                        continue;
+                    }
+                    let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
+                    let ok = from.iter().all(|&i| self.match_ty(&inst.head[i], &target_args[i], &mut sub));
+                    if ok && self.inst_ctx_kind_ok(inst, &sub) && self.inst_var_kinds_ok(inst, &sub) {
+                        out.push((idx, sub));
+                    }
+                }
+            };
             let mut matches: Vec<(usize, Vec<Option<Ty>>)> = Vec::new();
-            for idx in self.env.instances.for_class_head_indices(&p.class, head0) {
-                let inst = &self.env.instances[idx];
-                if !self.is_instance_visible(inst) || inst.head.len() != p.args.len() {
-                    continue;
-                }
-                let kind_ok = inst.kinds.iter().zip(&zonked).all(|(k, t)| match k {
-                    Some(want_k) => self.inst_kind_ok(want_k, t),
-                    None => true,
-                });
-                if !kind_ok {
-                    continue;
-                }
-                let mut sub: Vec<Option<Ty>> = vec![None; inst.nvars as usize];
-                let ok = from.iter().all(|&i| self.match_ty(&inst.head[i], &zonked[i], &mut sub));
-                if ok && self.inst_ctx_kind_ok(inst, &sub) && self.inst_var_kinds_ok(inst, &sub) {
-                    matches.push((idx, sub));
+            collect_matches(&zonked, &mut matches);
+            if matches.is_empty() {
+                let fam_zonked: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
+                if fam_zonked != zonked {
+                    collect_matches(&fam_zonked, &mut matches);
                 }
             }
             let rigid_vars: std::cell::OnceCell<Vec<Ty>> = std::cell::OnceCell::new();
@@ -2575,6 +2584,11 @@ impl Checker {
     }
 
     fn find_quantified_given(&self, want: &Pred) -> Option<(Core, Vec<Pred>)> {
+        let fam_want: Option<Pred> = {
+            let zonked: Vec<Ty> = want.args.iter().map(|t| self.metas.zonk(t)).collect();
+            let fam_args: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
+            (fam_args != zonked).then(|| Pred { class: want.class.clone(), args: fam_args })
+        };
         for (gpred, gev) in self.quantified_givens() {
             let Ty::Forall(ids, ctx, head) = self.metas.zonk(&gpred.args[0]) else { continue };
             let gens: Vec<Ty> = (0..ids.len()).map(|k| Ty::Gen(k as u32)).collect();
@@ -2586,7 +2600,11 @@ impl Checker {
                 _ => Pred { class: super::convert::CONSTRAINT_VAR.into(), args: vec![head.clone()] },
             };
             let mut path: Vec<(String, usize, usize)> = Vec::new();
-            if let Some(sub) = self.quantified_match(&have, want, ids.len(), &mut path, 0) {
+            let matched = self.quantified_match(&have, want, ids.len(), &mut path, 0).or_else(|| {
+                path.clear();
+                fam_want.as_ref().and_then(|fw| self.quantified_match(&have, fw, ids.len(), &mut path, 0))
+            });
+            if let Some(sub) = matched {
                 let inst: Vec<Ty> = sub.into_iter().map(|s| s.unwrap_or(Ty::con("Builtin.()"))).collect();
                 let ctx: Vec<Pred> = ctx
                     .iter()
@@ -2830,14 +2848,35 @@ impl Checker {
             Ty::Con(c) if c.starts_with('#') => self.kind_name_of(&t),
             Ty::Con(c) if c == super::types::ARROW => (args.len() == 2).then(|| "Type".into()),
             Ty::Con(c) if c == super::types::FUN => (args.len() == 3).then(|| "Type".into()),
-            // A promoted constructor of a type without parameters (`'True :: Bool`).
+            // Built-in promoted constructors (`'[]`, `':`, `'()`, `'(,)`, ...).
+            Ty::Con(c) if super::families::promoted_builtin_kind_tag(c, args.len()).is_some() => {
+                super::families::promoted_builtin_kind_tag(c, args.len())
+            }
+            // A promoted constructor (`'True :: Bool`, `'Nothing :: Maybe _`, `'Just x :: Maybe _`).
             Ty::Con(c) if c.rsplit_once('.').is_some_and(|(_, occ)| occ.starts_with('\'')) => {
                 let (m, occ) = c.rsplit_once('.')?;
                 let dc = self.env.datacons.get(&format!("{m}.{}", &occ[1..]))?;
-                if self.env.tycons.get(&dc.tycon)?.arity != 0 || args.len() > dc.arity {
+                if args.len() > dc.arity {
                     return None;
                 }
-                Some(format!("{}{}", "->:".repeat(dc.arity - args.len()), dc.tycon))
+                let mut ty = &dc.scheme.ty;
+                while let Ty::Forall(_, _, b) | Ty::Qual(_, b) = ty {
+                    ty = b;
+                }
+                let mut consumed = 0usize;
+                while consumed < dc.arity {
+                    if let Some((_, res)) = ty.as_fun() {
+                        ty = res;
+                        consumed += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let k = self.ty_to_kind_tag(ty);
+                if k == "_" {
+                    return None;
+                }
+                Some(format!("{}{k}", "->:".repeat(consumed.saturating_sub(args.len()))))
             }
             Ty::Con(c) if c == super::types::LIST => match args.len() {
                 0 => Some("->:Type".into()),
@@ -2854,21 +2893,7 @@ impl Checker {
                         _ => return None,
                     };
                 }
-                fn name(tc: &Checker, k: &Kind) -> Option<String> {
-                    match k {
-                        Kind::Star => Some("Type".into()),
-                        Kind::Con(c) => tc.generative_kind_con(c),
-                        Kind::Arr(_, b) => Some(format!("->:{}", name(tc, b).unwrap_or_else(|| "_".into()))),
-                        other => super::kinds::runtime_rep_of_kind(other).map(|rep| {
-                            if rep == "BoxedRep Lifted" {
-                                "Type".into()
-                            } else {
-                                format!("@(GHC.Prim.TYPE {rep})")
-                            }
-                        }),
-                    }
-                }
-                name(self, &k)
+                self.kind_to_tag(&k)
             }
             _ => None,
         }
@@ -3207,7 +3232,7 @@ impl Checker {
         // has the instances of its family application (`instance Eq (Vector a)`).
         if matches.is_empty() {
             let args: Vec<Ty> = zonked.iter().map(|t| self.family_form(t)).collect();
-            if args != want.args {
+            if args != zonked {
                 return self.find_instance_checked(&Pred { class: want.class.clone(), args });
             }
             return InstLookup::NotFound;

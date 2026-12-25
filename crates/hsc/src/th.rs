@@ -3999,6 +3999,7 @@ mod tests {
                     kinds: Vec::new(),
                     default: false,
                     var_kinds: Vec::new(),
+                    implicit_kinds: Vec::new(),
                 },
                 FamEqn {
                     nvars: 1,
@@ -4007,6 +4008,7 @@ mod tests {
                     kinds: Vec::new(),
                     default: false,
                     var_kinds: Vec::new(),
+                    implicit_kinds: Vec::new(),
                 },
             ],
             injective: Vec::new(),
@@ -4040,6 +4042,7 @@ mod tests {
                     kinds: Vec::new(),
                     default: false,
                     var_kinds: Vec::new(),
+                    implicit_kinds: Vec::new(),
                 },
                 FamEqn {
                     nvars: 1,
@@ -4048,6 +4051,7 @@ mod tests {
                     kinds: Vec::new(),
                     default: true,
                     var_kinds: Vec::new(),
+                    implicit_kinds: Vec::new(),
                 },
             ],
             injective: vec![0],

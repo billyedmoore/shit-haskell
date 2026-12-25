@@ -662,6 +662,7 @@ impl Checker {
                 _ => {}
             }
         }
+        let local_cons = self.build_local_cons(decls);
         for (d, default, inst) in instance_eqs {
             if let Decl::TypeInstance { name, equation, .. } = d {
                 let key = global_tycon_name(name);
@@ -681,11 +682,22 @@ impl Checker {
                     self.record_error(e);
                     continue;
                 }
-                let var_kinds = match inst {
-                    Some(id) => self.assoc_var_kinds(id),
-                    None => HashMap::new(),
-                };
-                if let Err(e) = self.add_family_equation_kinded(&key, &equation.args, &equation.rhs, equation.loc, default, &var_kinds) {
+                let (mut var_kinds, implicit_kinds) =
+                    self.infer_family_equation_kinds(&key, &equation.args, &equation.rhs, equation.loc, &local_cons);
+                if let Some(id) = inst {
+                    for (v, k) in self.assoc_var_kinds(id) {
+                        var_kinds.entry(v).or_insert(k);
+                    }
+                }
+                if let Err(e) = self.add_family_equation_kinded(
+                    &key,
+                    &equation.args,
+                    &equation.rhs,
+                    equation.loc,
+                    default,
+                    &var_kinds,
+                    implicit_kinds,
+                ) {
                     self.record_error(e);
                 }
             }
@@ -3680,6 +3692,7 @@ impl Checker {
                 rhs: Ty::apps(Ty::Con(name.clone()), rhs),
                 default: false,
                 var_kinds: Vec::new(),
+                implicit_kinds: Vec::new(),
             };
             if let Some(info) = self.env.families.get_mut(&name) {
                 if !info.equations.iter().any(|q| q.args == eqn.args && q.rhs == eqn.rhs) {
