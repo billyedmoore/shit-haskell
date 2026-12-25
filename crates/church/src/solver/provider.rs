@@ -735,8 +735,12 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
         potential_packages: impl Iterator<Item = (T, U)>,
     ) -> Result<(T, Option<SolverVer>), Box<dyn Error>> {
         // Choose the package with fewest available versions (classic fail-first PubGrub heuristic),
-        // giving priority to Root / PkgVer / Flag / Branch with smallest domain.
-        let mut best: Option<(usize, T, Option<SolverVer>)> = None;
+        // giving priority to unit propagation (tier 0), then packages whose preferred candidate is
+        // an already-installed boot package (tier 1) so automatic flags with legacy defaults (such
+        // as `path`'s `os-string`, default False -> `filepath < 1.5`) do not preempt installed boot
+        // packages (`filepath-1.5`, `os-string-2.0`, `directory-1.3.9`) into unnecessary Hackage
+        // reinstalls, then remaining packages/flags/branches by smallest domain (tier 2).
+        let mut best: Option<((u8, usize), T, Option<SolverVer>)> = None;
 
         for (pkg_ref, range_ref) in potential_packages {
             let pkg = pkg_ref.borrow();
@@ -843,8 +847,18 @@ impl<'a> DependencyProvider<SolverPkg, SolverVer> for CabalProvider<'a> {
             if count == 0 {
                 return Ok((pkg_ref, None));
             }
-            if best.as_ref().is_none_or(|(bc, _, _)| count < *bc) {
-                best = Some((count, pkg_ref, chosen));
+            let tier: u8 = if count == 1 {
+                0
+            } else if matches!(pkg, SolverPkg::PkgVer(_) | SolverPkg::Comp(_, _))
+                && chosen.as_ref().is_some_and(SolverVer::is_installed)
+            {
+                1
+            } else {
+                2
+            };
+            let key = (tier, count);
+            if best.as_ref().is_none_or(|(bk, _, _)| key < *bk) {
+                best = Some((key, pkg_ref, chosen));
                 if count == 1 {
                     break;
                 }

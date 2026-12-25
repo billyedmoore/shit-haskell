@@ -35,6 +35,7 @@ import GHC.Types
 import GHC.Classes
 import GHC.Num.Integer
 import GHC.Num.Primitives (wordFromAbsInt#, raiseDivZero_Word#, unexpectedValue_Word#)
+import GHC.Num.WordArray (WordArray#)
 import GHC.Prim.Exception (raiseDivZero)
 
 data BigNat = BN# { unBigNat :: BigNat# }
@@ -134,9 +135,6 @@ bigNatGe# a b = if bigNatGe a b then 1# else 0#
 
 
 -- ----- GHC's API beyond the above (cborg, integer-gmp): each through the integer primitives -----
-
--- | A bignum's words (GHC.Num.WordArray's name).
-type WordArray# = ByteArray#
 
 toI :: BigNat# -> Integer
 toI = integerFromBigNat#

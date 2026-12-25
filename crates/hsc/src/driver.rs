@@ -801,6 +801,18 @@ impl Driver {
         None
     }
 
+    /// Canonical internal module key for a package module disambiguated by its package import dir,
+    /// shared across mixins, reexports, package-qualified imports, and own-package imports so every
+    /// route to the same `(dir, module)` loads it once under one nominal identity.
+    fn pkg_dir_key(module: &str, dir: &Path) -> String {
+        let dtag: String = dir
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        format!("{module}_pkg_{}", md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"))
+    }
+
     /// Whether a package import directory belongs to package `pkg` (a store directory is named
     /// `<pkg>-<version>-<hash>`, a vendored package's `libs/<pkg>`).
     fn dir_of_package(d: &Path, pkg: &str) -> bool {
@@ -853,8 +865,7 @@ impl Driver {
             let key = if target.as_ref().zip(plain.as_ref()).is_some_and(|(t, p)| t.path == p.path) {
                 real.clone()
             } else {
-                let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+                let key = Self::pkg_dir_key(&real, dir);
                 self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
@@ -898,8 +909,7 @@ impl Driver {
             {
                 real.clone()
             } else {
-                let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+                let key = Self::pkg_dir_key(real, dir);
                 self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
@@ -924,7 +934,7 @@ impl Driver {
                 if plain.as_ref() == Some(&found.path) && imp.module != m.name {
                     continue;
                 }
-                let key = format!("{}_pkg_{}", imp.module, pkg.replace('-', "_"));
+                let key = Self::pkg_dir_key(&imp.module, &dir);
                 self.register_renamed(key.clone(), imp.module.clone(), dir);
                 if imp.alias.is_none() {
                     imp.alias = Some(imp.module.clone());
@@ -944,8 +954,7 @@ impl Driver {
             {
                 real.clone()
             } else {
-                let dtag: String = dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                let key = format!("{}_pkg_{}", real, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+                let key = Self::pkg_dir_key(real, dir);
                 self.register_renamed(key.clone(), real.clone(), dir.clone());
                 key
             };
@@ -1017,8 +1026,7 @@ impl Driver {
                 self.hidden_owners.insert(imp.module.clone(), from_dir);
                 continue;
             }
-            let dtag: String = from_dir.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-            let key = format!("{}_pkg_{}", imp.module, md5_hex(dtag.as_bytes()).get(..8).unwrap_or("x"));
+            let key = Self::pkg_dir_key(&imp.module, &from_dir);
             self.register_renamed(key.clone(), imp.module.clone(), from_dir.clone());
             if imp.alias.is_none() {
                 imp.alias = Some(imp.module.clone());
@@ -1087,6 +1095,7 @@ impl Driver {
         check_boot_declarations(&mut parsed)
             .map_err(|(loc, msg)| crate::diagnostic::error(&path, Some(&src), loc, msg))?;
         self.apply_mixins(&mut parsed, &mut exts, &flags)?;
+        self.resolve_package_imports(&mut parsed);
         if !home {
             self.resolve_own_package_imports(&mut parsed, &path, pkg_dir.as_deref());
         }
@@ -4313,6 +4322,81 @@ mod cache_tests {
         let mut d = Driver::new(Vec::new(), vec![dep1.0.clone(), consumer.0.clone(), dep2.0.clone()], vec![pkgdep]);
         d.load("Shared").unwrap();
         d.load("Consumer").unwrap();
+    }
+
+    #[test]
+    fn package_qualified_import_shares_identity_with_own_package_import() {
+        // Reproduces tar-0.7.2.0/Codec/Archive/Tar/PackAscii.hs when both `filepath-1.4.301.0`
+        // (first in `pkg_dirs`) and `os-string-2.0.7` expose `System.OsString.Posix` and
+        // `System.OsString.Internal.Types`. `PackAscii` imports `PosixString` via
+        // `import "os-string" System.OsString.Posix` (which internally loads `os-string`'s
+        // `System.OsString.Internal.Types` via `resolve_own_package_imports`) and `getPosixString`
+        // via `import qualified "os-string" System.OsString.Internal.Types as PS` (via
+        // `resolve_package_imports`). Both routes must resolve to the same internal module key so
+        // `PosixString` has one nominal type.
+        let root = Sources::new();
+        let src = Sources::new();
+        let home = Sources::new();
+        let fp_dir = root.0.join("filepath-1.4.301.0");
+        let os_dir = root.0.join("os-string-2.0.7");
+        std::fs::create_dir_all(&fp_dir).unwrap();
+        std::fs::create_dir_all(&os_dir).unwrap();
+        let iface = |pkg_dir: &Path, module: &str, text: &str| {
+            let rel = format!("{}.hs", module.replace('.', "/"));
+            let path = src.0.join(&rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, text).unwrap();
+            let hi = pkg_dir.join(format!("{}.hi", module.replace('.', "/")));
+            if let Some(parent) = hi.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            write_interface(&hi, module, &path, &path, &["-XNoImplicitPrelude".into()]).unwrap();
+            std::fs::remove_file(&path).unwrap();
+        };
+        iface(
+            &fp_dir,
+            "System.OsString.Internal.Types",
+            "module System.OsString.Internal.Types (PosixString(..), getPosixString) where\n\
+             data Tag = FpTag\n\
+             newtype PosixString = PS { getPosixString :: Tag }\n",
+        );
+        iface(
+            &fp_dir,
+            "System.OsString.Posix",
+            "module System.OsString.Posix (PosixString) where\n\
+             import System.OsString.Internal.Types (PosixString)\n",
+        );
+        iface(
+            &os_dir,
+            "System.OsString.Internal.Types",
+            "module System.OsString.Internal.Types (PosixString(..), getPosixString) where\n\
+             data Tag = OsTag\n\
+             newtype PosixString = PS { getPosixString :: Tag }\n",
+        );
+        iface(
+            &os_dir,
+            "System.OsString.Posix",
+            "module System.OsString.Posix (PosixString) where\n\
+             import System.OsString.Internal.Types (PosixString)\n",
+        );
+        home.write(
+            "PackAscii.hs",
+            "{-# LANGUAGE PackageImports #-}\n\
+             module PackAscii (unpack) where\n\
+             import \"os-string\" System.OsString.Posix (PosixString)\n\
+             import qualified \"os-string\" System.OsString.Internal.Types as PS\n\
+             unpack :: PosixString -> PS.PosixString\n\
+             unpack p = PS.PS (PS.getPosixString p)\n",
+        );
+        let mut d = Driver::new(
+            vec![home.0.clone()],
+            vec![fp_dir, os_dir],
+            Vec::new(),
+        );
+        d.load("PackAscii").unwrap();
+        assert!(!d.loaded.contains("System.OsString.Internal.Types_pkg_os_string"));
     }
 
     #[test]
