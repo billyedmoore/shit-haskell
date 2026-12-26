@@ -71,6 +71,9 @@ pub struct Driver {
     pub recorded_splices: HashMap<String, Vec<(char, String)>>,
     /// Global names referenced inside Template Haskell splices before expansion (populated only when `-Wunused-*` is active).
     splice_refs: HashMap<String, Vec<(crate::syntax::ast::QName, bool)>>,
+    /// Source locations of expanded TH/QQ splices per module, used to suppress pattern-match
+    /// warnings on synthesized code (matching GHC's `Generated` origin).
+    splice_locs: HashMap<String, std::collections::BTreeSet<crate::syntax::ast::Loc>>,
     /// Incremental global rename tables (fixities, NoFieldSelectors, pattern synonyms) kept in
     /// sync with `ifaces` so renaming each module avoids O(M) cloning.
     rename_index: crate::rename::RenameIndex,
@@ -541,6 +544,7 @@ impl Driver {
             module_deps: HashMap::new(),
             recorded_splices: HashMap::new(),
             splice_refs: HashMap::new(),
+            splice_locs: HashMap::new(),
             rename_index: crate::rename::RenameIndex::default(),
             pkg_find_cache: std::cell::RefCell::new(crate::fx::FxHashMap::default()),
             wired_dir_cache,
@@ -1991,6 +1995,11 @@ impl Driver {
             let refs = crate::th::collect_splice_refs(m);
             if !refs.is_empty() {
                 self.splice_refs.entry(m.name.clone()).or_default().extend(refs);
+            }
+        }
+        for d in &m.decls {
+            if let Decl::Splice(_, loc) = d {
+                self.splice_locs.entry(m.name.clone()).or_default().insert(*loc);
             }
         }
         let mut recorded: Option<Vec<(char, String)>> = if replay.is_none() { Some(Vec::new()) } else { None };
@@ -3454,6 +3463,10 @@ impl Driver {
             return Ok(());
         }
         let locs: Vec<crate::syntax::ast::Loc> = splices.iter().map(|s| s.loc).collect();
+        self.splice_locs
+            .entry(m.name.clone())
+            .or_default()
+            .extend(locs.iter().copied());
         let first = locs.first().copied().unwrap_or(m.loc);
         if let Some(q) = replay {
             let mut lines = Vec::with_capacity(splices.len());
@@ -3641,6 +3654,11 @@ impl Driver {
         self.checker.linear_types = exts.is_on("LinearTypes");
         self.checker.warning_options = exts.warnings.clone();
         self.checker.suppress_pat_warnings = source.is_none();
+        self.checker.th_splice_locs = if source.is_some() {
+            self.splice_locs.remove(&m.name).unwrap_or_default()
+        } else {
+            std::collections::BTreeSet::new()
+        };
         self.checker.safe_mode = exts.safe_mode;
         self.checker.overlapping_instances =
             exts.is_on("OverlappingInstances") || exts.is_on("IncoherentInstances");
@@ -3657,7 +3675,11 @@ impl Driver {
             Vec::new()
         };
         let t = std::time::Instant::now();
-        let extra_refs = self.splice_refs.remove(&m.name).unwrap_or_default();
+        let extra_refs = if source.is_some() {
+            self.splice_refs.remove(&m.name).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let real_name = self.real_name(&m.name).to_string();
         let (renamed, mut iface, rename_warnings) = crate::rename::rename_module_with_host_scope(
             m,

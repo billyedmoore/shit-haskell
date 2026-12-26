@@ -227,6 +227,9 @@ pub struct Checker {
     pub(crate) warning_options: crate::diagnostic::WarningOptions,
     /// Suppresses pattern exhaustiveness/redundancy warnings (e.g. library modules, derived code).
     pub(crate) suppress_pat_warnings: bool,
+    /// Source locations of expanded TH/QQ splices; matches synthesized at these sites suppress
+    /// pattern-match warnings, matching GHC's `Generated` origin check.
+    pub(crate) th_splice_locs: std::collections::BTreeSet<crate::syntax::ast::Loc>,
     /// Variables known to have matched a specific data constructor in the current branch
     /// (e.g. `r@(RA{})` or `case r of RA{} -> ...`), used to suppress false
     /// `-Wincomplete-record-updates` warnings.
@@ -366,6 +369,7 @@ impl Checker {
             speculative: false,
             warning_options: crate::diagnostic::WarningOptions::default(),
             suppress_pat_warnings: false,
+            th_splice_locs: std::collections::BTreeSet::new(),
             known_cons: Vec::new(),
             safe_mode: crate::syntax::extensions::SafeMode::None,
             inferred_unsafe: false,
