@@ -774,11 +774,12 @@ mod parser_gate_regression_tests {
             .unwrap();
         assert!(matches!(f_pats.as_slice(), [Pat::As(n, _, _)] if n == "a"));
 
-        // Non-binder types in equation/lambda/constructor patterns under TypeAbstractions alone fail.
+        // Non-binder types in equation/lambda LHS under TypeAbstractions fail, and
+        // constructor-pattern @t without either TypeApplications or TypeAbstractions fails.
         for bad in [
             "{-# LANGUAGE TypeAbstractions #-}\nmodule M where\nf @Int x = x\n",
             "{-# LANGUAGE TypeAbstractions #-}\nmodule M where\ng = \\ @Int x -> x\n",
-            "{-# LANGUAGE NoTypeApplications, TypeAbstractions #-}\nmodule M where\ndata Box a = Box a\nh (Box @Int x) = x\n",
+            "{-# LANGUAGE NoTypeApplications, NoTypeAbstractions #-}\nmodule M where\ndata Box a = Box a\nh (Box @Int x) = x\n",
             "module M where\nf @t x = x\n",
             "module M where\ng = \\ @t x -> x\n",
             "{-# LANGUAGE TypeApplications #-}\nmodule M where\nf @t x = x\n",
@@ -786,13 +787,20 @@ mod parser_gate_regression_tests {
             parse_err(bad);
         }
 
-        // With TypeApplications, concrete type patterns in constructor patterns parse.
-        parse_ok(
+        // With TypeApplications OR TypeAbstractions, concrete type arguments in constructor
+        // patterns parse (matching GHC 9.10+ / Proposal #448).
+        for ok_src in [
             "{-# LANGUAGE TypeApplications #-}\n\
              module M where\n\
              data Box a = Box a\n\
              h (Box @Int x) = x\n",
-        );
+            "{-# LANGUAGE NoTypeApplications, TypeAbstractions #-}\n\
+             module M where\n\
+             data Box a = Box a\n\
+             h (Box @Int x) = x\n",
+        ] {
+            parse_ok(ok_src);
+        }
     }
 
     #[test]

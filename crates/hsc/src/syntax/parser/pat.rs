@@ -75,16 +75,14 @@ impl Parser {
                             match a {
                                 SpineArg::Val(x) => pats.push(self.expr_to_pat(x)?),
                                 SpineArg::Ty(t, tloc) => {
-                                    if !self.exts.is_on("TypeApplications") {
-                                        if self.exts.is_on("TypeAbstractions") {
-                                            self.validate_invis_ty_binder(&t)?;
-                                        } else {
-                                            return Err(ParseError {
-                                                line: tloc.line,
-                                                col: tloc.col,
-                                                msg: "A type argument in a pattern requires TypeApplications".into(),
-                                            });
-                                        }
+                                    if !self.exts.is_on("TypeApplications")
+                                        && !self.exts.is_on("TypeAbstractions")
+                                    {
+                                        return Err(ParseError {
+                                            line: tloc.line,
+                                            col: tloc.col,
+                                            msg: "A type argument in a pattern requires TypeApplications".into(),
+                                        });
                                     }
                                     pats.push(Pat::TyArg(t, tloc));
                                 }
