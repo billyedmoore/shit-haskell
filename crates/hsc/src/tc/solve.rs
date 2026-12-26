@@ -3548,6 +3548,31 @@ impl Checker {
         })
     }
 
+    /// Rejects instantiating a lifted `Type`-kinded type variable with an unlifted type
+    /// (`Int#`, `(# Int# | Double# #)`, `UnliftedType`, etc.) (`[GHC-18872]`).
+    pub(super) fn check_lifted_instantiations(&mut self) {
+        let checks = std::mem::take(&mut self.lifted_checks);
+        for (ty, loc) in checks {
+            let t = self.metas.zonk(&ty);
+            let stripped = t.strip_kind_sig();
+            let (head, _args) = stripped.split_apps();
+            let is_unlifted_sum = matches!(head, Ty::Con(c) if c.starts_with("Builtin.(#|"));
+            let is_unlifted_rep = matches!(
+                self.type_rep_of(&t),
+                TypeRep::Concrete(ref rep) if rep != "BoxedRep Lifted"
+            );
+            if is_unlifted_sum || is_unlifted_rep {
+                let shown = self.show(&t);
+                self.record_error(super::TcError {
+                    loc,
+                    msg: format!(
+                        "Couldn't match a lifted type with an unlifted type:\n  Expected a lifted type (kind ‘Type’), got unlifted ‘{shown}’"
+                    ),
+                });
+            }
+        }
+    }
+
     /// Classifies a type's `RuntimeRep` for matching `TYPE <rep>`-indexed instance heads:
     /// concrete rep (`"BoxedRep Lifted"`, `"BoxedRep Unlifted"`, `"IntRep"`, ...), known
     /// incompatible (levity-polymorphic `TYPE r` or non-`TYPE` kind), or open/unknown.
@@ -6401,6 +6426,7 @@ mod application_contraction_tests {
                     visible: Vec::new(),
                     preds: vec![Pred { class: "M.Dummy".into(), args: vec![Ty::Gen(0)] }],
                     ty: Ty::fun(Ty::Gen(0), Ty::app(Ty::con("M.AbsParser"), Ty::Gen(0))),
+                    lifted_vars: Vec::new(),
                 },
                 fields: Vec::new(),
                 newtype: true,
@@ -6451,6 +6477,7 @@ mod application_contraction_tests {
                     visible: Vec::new(),
                     preds: Vec::new(),
                     ty: Ty::app(Ty::con("M.LoT"), lifted_type),
+                    lifted_vars: Vec::new(),
                 },
                 fields: Vec::new(),
                 newtype: false,
@@ -6477,6 +6504,7 @@ mod application_contraction_tests {
                             Ty::app(Ty::con("M.LoT"), Ty::fun(Ty::Gen(0), Ty::Gen(1))),
                         ),
                     ),
+                    lifted_vars: Vec::new(),
                 },
                 fields: Vec::new(),
                 newtype: false,
@@ -6579,6 +6607,7 @@ mod application_contraction_tests {
                             args: vec![Ty::Gen(0)],
                         }],
                         ty: Ty::Gen(1),
+                        lifted_vars: Vec::new(),
                     },
                 )],
                 defaults: Default::default(),

@@ -464,7 +464,7 @@ bin_enum!(Ty {
     0 => Con(a), 1 => App(a, b), 2 => Meta(a), 3 => Skol(a, b), 4 => Gen(a), 5 => Qual(a, b), 6 => Bound(a), 7 => Forall(a, b, c),
     8 => ForallVis(a, b),
 });
-bin_struct!(Scheme { nvars, names, visible, preds, ty });
+bin_struct!(Scheme { nvars, names, visible, preds, ty, lifted_vars });
 bin_enum!(Kind { 0 => Star, 1 => Arr(a, b), 2 => Meta(a), 3 => Gen(a), 4 => Con(a), 5 => App(a, b), 6 => Forall(a, b), 7 => Bound(a) });
 bin_struct!(TyConInfo { arity, cons, is_boot_abstract });
 bin_struct!(DataCon { name, tycon, tag, arity, scheme, fields, newtype, strict, field_mults });
@@ -622,7 +622,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 28";
+const MAGIC: &str = "hsc-module-cache 29";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -1215,8 +1215,8 @@ mod tests {
         let lin_arrow = Ty::mult_fun(Ty::con(MULT_ONE), Ty::Gen(0), Ty::Gen(0));
         let poly_arrow = Ty::mult_fun(Ty::Gen(0), Ty::Gen(1), Ty::Gen(1));
         let mut env = EnvDelta::default();
-        env.values.push(("Lin.idL".into(), Scheme { nvars: 1, preds: Vec::new(), ty: lin_arrow.clone(), names: vec!["a".into()], visible: vec![0] }));
-        env.values.push(("Lin.idPoly".into(), Scheme { nvars: 2, preds: Vec::new(), ty: poly_arrow.clone(), names: vec!["m".into(), "a".into()], visible: vec![0, 1] }));
+        env.values.push(("Lin.idL".into(), Scheme { nvars: 1, preds: Vec::new(), ty: lin_arrow.clone(), names: vec!["a".into()], visible: vec![0], lifted_vars: Vec::new() }));
+        env.values.push(("Lin.idPoly".into(), Scheme { nvars: 2, preds: Vec::new(), ty: poly_arrow.clone(), names: vec!["m".into(), "a".into()], visible: vec![0, 1], lifted_vars: Vec::new() }));
         let dc = DataCon {
             name: "Lin.MkPair".into(),
             tycon: "Lin.Pair".into(),
@@ -1236,6 +1236,7 @@ mod tests {
                 ),
                 names: vec!["a".into(), "b".into()],
                 visible: vec![0, 1],
+                lifted_vars: Vec::new(),
             },
             fields: vec!["Lin.pLin".into(), "Lin.pMany".into()],
             newtype: false,

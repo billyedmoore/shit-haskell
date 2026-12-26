@@ -2798,6 +2798,11 @@ impl Checker {
         for (&index, ty) in scheme.visible.iter().zip(explicit) {
             args[index as usize] = ty.clone();
         }
+        for &index in &scheme.lifted_vars {
+            if let Some(arg) = args.get(index as usize) {
+                self.lifted_checks.push((arg.clone(), loc));
+            }
+        }
         let mut inner_explicit = explicit.get(scheme.visible.len()..).unwrap_or(&[]);
         let ty = subst_gen(&scheme.ty, &args);
         let ty = if self.env.datacons.contains_key(name) {

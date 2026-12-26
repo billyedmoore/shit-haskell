@@ -229,6 +229,8 @@ pub struct Scheme {
     pub visible: Vec<u32>,
     pub preds: Vec<Pred>,
     pub ty: Ty,
+    /// Quantified variable indices statically known to have lifted kind `Type`.
+    pub lifted_vars: Vec<u32>,
 }
 
 impl Scheme {
@@ -239,6 +241,7 @@ impl Scheme {
             visible: Vec::new(),
             preds: Vec::new(),
             ty,
+            lifted_vars: Vec::new(),
         }
     }
 
@@ -251,6 +254,7 @@ impl Scheme {
             visible: Vec::new(),
             preds: Vec::new(),
             ty: Ty::Gen(0),
+            lifted_vars: Vec::new(),
         }
     }
 }
@@ -1400,6 +1404,7 @@ mod substitution_sharing_tests {
         let scheme = Scheme {
             nvars: 1, names: vec!["a".into()], visible: vec![0], preds: Vec::new(),
             ty: Ty::App(fixed.clone(), Rc::new(Ty::Gen(0))),
+            lifted_vars: Vec::new(),
         };
         let mut metas = Metas::default();
         let (first, _, first_args) = metas.instantiate(&scheme, 0);
@@ -1459,6 +1464,7 @@ mod diagnostic_pretty_tests {
             visible: vec![0, 1],
             preds: vec![Pred { class: "M.D".into(), args: vec![Ty::Gen(0), Ty::Gen(1)] }],
             ty: Ty::tuple(vec![Ty::Gen(0), Ty::Gen(1)]),
+            lifted_vars: Vec::new(),
         };
         let (_, preds, args) = metas.instantiate(&item_scheme, 0);
         let ids: Vec<u32> = args.iter().map(|t| match t { Ty::Meta(i) => *i, _ => unreachable!() }).collect();
@@ -1521,6 +1527,7 @@ mod diagnostic_pretty_tests {
             visible: vec![0],
             preds: vec![Pred { class: "Main.Box".into(), args: vec![Ty::Gen(0)] }],
             ty: Ty::fun(Ty::Gen(0), Ty::con("GHC.Types.Int")),
+            lifted_vars: Vec::new(),
         };
         assert_eq!(show_scheme(&metas, &s), "Box item => item -> Int");
     }

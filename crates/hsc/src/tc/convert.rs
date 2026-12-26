@@ -431,14 +431,214 @@ impl Checker {
         self.check_signature_scope(t, fixed)?;
         let mut tvs: Vec<String> = fixed.to_vec();
         let (preds, ty) = self.sig_parts(t, &mut tvs)?;
+        let lifted_vars = if self.module == "GHC.Prim" {
+            Vec::new()
+        } else {
+            compute_lifted_sig_vars(t, &tvs, fixed.len(), &self.kinds.tycons)
+        };
         Ok(Scheme {
             nvars: tvs.len() as u32,
             visible: visible_signature_vars(t, &tvs, fixed.len()),
             names: tvs,
             preds,
             ty,
+            lifted_vars,
         })
     }
+}
+
+fn is_lifted_type_kind_ast(k: &Type) -> bool {
+    match k {
+        Type::Con(q, _) => matches!(q.name.as_str(), "*" | "Type"),
+        _ => false,
+    }
+}
+
+fn collect_ast_type_vars(t: &Type, out: &mut std::collections::HashSet<String>) {
+    match t {
+        Type::Var(v, _) => { out.insert(v.clone()); }
+        Type::App(f, a) | Type::Fun(f, a) => {
+            collect_ast_type_vars(f, out);
+            collect_ast_type_vars(a, out);
+        }
+        Type::MultFun(m, a, b) => {
+            collect_ast_type_vars(m, out);
+            collect_ast_type_vars(a, out);
+            collect_ast_type_vars(b, out);
+        }
+        Type::List(x, _) => collect_ast_type_vars(x, out),
+        Type::Tuple(xs, _) => {
+            for x in xs { collect_ast_type_vars(x, out); }
+        }
+        Type::Sig(a, k) => {
+            collect_ast_type_vars(a, out);
+            collect_ast_type_vars(k, out);
+        }
+        Type::Forall { binders, body, .. } => {
+            for b in binders {
+                if let Some(k) = &b.kind { collect_ast_type_vars(k, out); }
+            }
+            collect_ast_type_vars(body, out);
+        }
+        Type::Qual(ctx, body) => {
+            for c in ctx { collect_ast_type_vars(c, out); }
+            collect_ast_type_vars(body, out);
+        }
+        Type::OpChain(items, _) => {
+            for item in items {
+                if let crate::syntax::ast::TypeOpItem::Operand(x) = item {
+                    collect_ast_type_vars(x, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn tycon_params_all_star(name: &str, tycons: &super::env::EnvMap<super::kinds::Kind>) -> bool {
+    let Some(mut k) = tycons.get(name).cloned() else { return false };
+    while let super::kinds::Kind::Forall(_, body) = k {
+        k = (*body).clone();
+    }
+    while let super::kinds::Kind::Arr(arg, res) = k {
+        if !matches!(*arg, super::kinds::Kind::Star) {
+            return false;
+        }
+        k = (*res).clone();
+    }
+    true
+}
+
+fn compute_lifted_sig_vars(
+    t: &Type,
+    tvs: &[String],
+    fixed: usize,
+    tycons: &super::env::EnvMap<super::kinds::Kind>,
+) -> Vec<u32> {
+    let mut arrow_vars = std::collections::HashSet::new();
+    let mut unsafe_vars = std::collections::HashSet::new();
+    fn mark_ctx(
+        c: &Type,
+        unsafe_vars: &mut std::collections::HashSet<String>,
+        tycons: &super::env::EnvMap<super::kinds::Kind>,
+    ) {
+        let mut head = c;
+        let mut args = Vec::new();
+        while let Type::App(f, a) = head {
+            args.push(a.as_ref());
+            head = f;
+        }
+        match head {
+            Type::Con(q, _) => {
+                let key = global_tycon_name(q);
+                let safe = !matches!(
+                    q.name.as_str(),
+                    "~" | "~~" | "~#" | "Coercible" | "Typeable" | "KnownNat" | "KnownSymbol" | "KnownChar"
+                ) && tycon_params_all_star(&key, tycons);
+                if !safe {
+                    for a in args { collect_ast_type_vars(a, unsafe_vars); }
+                }
+            }
+            _ => collect_ast_type_vars(c, unsafe_vars),
+        }
+    }
+    fn walk(
+        t: &Type,
+        in_arrow: bool,
+        arrow_vars: &mut std::collections::HashSet<String>,
+        unsafe_vars: &mut std::collections::HashSet<String>,
+        tycons: &super::env::EnvMap<super::kinds::Kind>,
+    ) {
+        match t {
+            Type::Var(v, _) => {
+                if in_arrow { arrow_vars.insert(v.clone()); }
+            }
+            Type::Fun(a, b) => {
+                walk(a, true, arrow_vars, unsafe_vars, tycons);
+                walk(b, true, arrow_vars, unsafe_vars, tycons);
+            }
+            Type::MultFun(m, a, b) => {
+                collect_ast_type_vars(m, unsafe_vars);
+                walk(a, true, arrow_vars, unsafe_vars, tycons);
+                walk(b, true, arrow_vars, unsafe_vars, tycons);
+            }
+            Type::List(x, _) => walk(x, true, arrow_vars, unsafe_vars, tycons),
+            Type::Tuple(xs, _) => {
+                for x in xs { walk(x, true, arrow_vars, unsafe_vars, tycons); }
+            }
+            Type::Sig(a, k) => {
+                collect_ast_type_vars(a, unsafe_vars);
+                collect_ast_type_vars(k, unsafe_vars);
+            }
+            Type::Forall { binders, body, .. } => {
+                for b in binders {
+                    if let Some(k) = &b.kind {
+                        if !is_lifted_type_kind_ast(k) {
+                            unsafe_vars.insert(b.name.clone());
+                        }
+                        collect_ast_type_vars(k, unsafe_vars);
+                    }
+                }
+                walk(body, in_arrow, arrow_vars, unsafe_vars, tycons);
+            }
+            Type::Qual(ctx, body) => {
+                for c in ctx { mark_ctx(c, unsafe_vars, tycons); }
+                walk(body, in_arrow, arrow_vars, unsafe_vars, tycons);
+            }
+            Type::App(..) => {
+                let mut head = t;
+                let mut args = Vec::new();
+                while let Type::App(f, a) = head {
+                    args.push(a.as_ref());
+                    head = f;
+                }
+                args.reverse();
+                match head {
+                    Type::Con(q, _) if q.name == "->" => {
+                        for a in args { walk(a, true, arrow_vars, unsafe_vars, tycons); }
+                    }
+                    Type::Con(q, _) if q.name == "FUN" => {
+                        if let Some((m, rest)) = args.split_first() {
+                            collect_ast_type_vars(m, unsafe_vars);
+                            for a in rest { walk(a, true, arrow_vars, unsafe_vars, tycons); }
+                        }
+                    }
+                    Type::Con(q, _) => {
+                        let key = global_tycon_name(q);
+                        let rep_poly = q.name.starts_with("(#")
+                            || matches!(
+                                q.name.as_str(),
+                                "Proxy" | "Typeable" | "TypeRep" | "TYPE" | "CONSTRAINT"
+                                    | "~" | "~~" | "~#" | "Coercible" | "SRuntimeRep"
+                            )
+                            || !tycon_params_all_star(&key, tycons);
+                        if rep_poly {
+                            for a in args { collect_ast_type_vars(a, unsafe_vars); }
+                        } else {
+                            for a in args { walk(a, false, arrow_vars, unsafe_vars, tycons); }
+                        }
+                    }
+                    _ => {
+                        collect_ast_type_vars(head, unsafe_vars);
+                        for a in args { collect_ast_type_vars(a, unsafe_vars); }
+                    }
+                }
+            }
+            Type::OpChain(items, _) => {
+                for item in items {
+                    if let crate::syntax::ast::TypeOpItem::Operand(x) = item {
+                        collect_ast_type_vars(x, unsafe_vars);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(t, false, &mut arrow_vars, &mut unsafe_vars, tycons);
+    (fixed..tvs.len())
+        .filter(|&i| arrow_vars.contains(&tvs[i]) && !unsafe_vars.contains(&tvs[i]))
+        .map(|i| i as u32)
+        .collect()
 }
 
 /// Quantified variables introduced by a signature can be supplied unless braced.

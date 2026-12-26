@@ -960,6 +960,7 @@ impl Checker {
                     visible: visible_vars.clone(),
                     preds,
                     ty,
+                    lifted_vars: Vec::new(),
                 },
             );
             if is_poisoned {

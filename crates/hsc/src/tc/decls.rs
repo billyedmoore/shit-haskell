@@ -404,7 +404,15 @@ impl Checker {
     /// fundep `from -> to` must appear in the `from` arguments; with `UndecidableInstances`,
     /// variables determined transitively through equalities and fundeps in the instance context
     /// satisfy the liberal coverage condition.
-    fn check_fundep_coverage(&self, class: &str, head: &[Ty], ctx: &[Pred]) -> TR<()> {
+    fn check_fundep_coverage(
+        &self,
+        class: &str,
+        head: &[Ty],
+        ctx: &[Pred],
+        ast_args: &[&Type],
+        binders: &[crate::syntax::ast::TyVarBind],
+        tvs: &[String],
+    ) -> TR<()> {
         let Some(info) = self.env.classes.get(class) else {
             return Ok(());
         };
@@ -412,7 +420,7 @@ impl Checker {
             return Ok(());
         }
         fn collect_gens(t: &Ty, out: &mut std::collections::HashSet<u32>) {
-            match t.strip_kind_sig() {
+            match t {
                 Ty::Gen(v) => {
                     out.insert(*v);
                 }
@@ -432,19 +440,67 @@ impl Checker {
                 _ => {}
             }
         }
+        fn collect_ast_tvs(t: &Type, tvs: &[String], out: &mut std::collections::HashSet<u32>) {
+            use crate::syntax::ast::TypeOpItem;
+            match t {
+                Type::Var(v, _) => {
+                    if let Some(idx) = tvs.iter().position(|n| n == v) {
+                        out.insert(idx as u32);
+                    }
+                }
+                Type::App(a, b) | Type::Fun(a, b) | Type::Sig(a, b) => {
+                    collect_ast_tvs(a, tvs, out);
+                    collect_ast_tvs(b, tvs, out);
+                }
+                Type::MultFun(a, m, b) => {
+                    collect_ast_tvs(a, tvs, out);
+                    collect_ast_tvs(m, tvs, out);
+                    collect_ast_tvs(b, tvs, out);
+                }
+                Type::List(inner, _) => collect_ast_tvs(inner, tvs, out),
+                Type::Tuple(ts, _) => {
+                    for x in ts {
+                        collect_ast_tvs(x, tvs, out);
+                    }
+                }
+                Type::Forall { binders, body, .. } => {
+                    for b in binders {
+                        if let Some(k) = &b.kind {
+                            collect_ast_tvs(k, tvs, out);
+                        }
+                    }
+                    collect_ast_tvs(body, tvs, out);
+                }
+                Type::Qual(ps, body) => {
+                    for p in ps {
+                        collect_ast_tvs(p, tvs, out);
+                    }
+                    collect_ast_tvs(body, tvs, out);
+                }
+                Type::OpChain(items, _) => {
+                    for item in items {
+                        if let TypeOpItem::Operand(x) = item {
+                            collect_ast_tvs(x, tvs, out);
+                        }
+                    }
+                }
+                Type::Con(..) | Type::Lit(..) | Type::Wild(_) | Type::Splice(..) => {}
+            }
+        }
         fn is_eq_class(c: &str) -> bool {
-            matches!(
-                c,
-                "~" | "~~"
-                    | "GHC.Types.~"
-                    | "GHC.Types.~~"
-                    | "Data.Type.Equality.~"
-                    | "GHC.Internal.Data.Type.Equality.~"
-                    | "GHC.Prim.~#"
-                    | "GHC.Types.Coercible"
-                    | "Data.Coerce.Coercible"
-                    | "GHC.Internal.Data.Coerce.Coercible"
-            )
+            super::solve::is_eq_class(c)
+                || matches!(
+                    c,
+                    "~" | "~~"
+                        | "GHC.Types.~"
+                        | "GHC.Types.~~"
+                        | "Data.Type.Equality.~"
+                        | "GHC.Internal.Data.Type.Equality.~"
+                        | "GHC.Prim.~#"
+                        | "GHC.Types.Coercible"
+                        | "Data.Coerce.Coercible"
+                        | "GHC.Internal.Data.Coerce.Coercible"
+                )
         }
         for (from, to) in &info.fundeps {
             if from.iter().any(|&i| i >= head.len()) || to.iter().any(|&j| j >= head.len()) {
@@ -453,6 +509,26 @@ impl Checker {
             let mut lhs_vars = std::collections::HashSet::new();
             for &i in from {
                 collect_gens(&head[i], &mut lhs_vars);
+                if let Some(ast_arg) = ast_args.get(i) {
+                    collect_ast_tvs(ast_arg, tvs, &mut lhs_vars);
+                }
+            }
+            // Close lhs_vars under explicit kind annotations on instance `forall` binders
+            // (a type variable `a :: k` occurring in `from` also determines its kind variable `k`).
+            loop {
+                let before = lhs_vars.len();
+                for b in binders {
+                    if let Some(k) = &b.kind {
+                        if let Some(idx) = tvs.iter().position(|n| n == &b.name) {
+                            if lhs_vars.contains(&(idx as u32)) {
+                                collect_ast_tvs(k, tvs, &mut lhs_vars);
+                            }
+                        }
+                    }
+                }
+                if lhs_vars.len() == before {
+                    break;
+                }
             }
             let mut rhs_vars = std::collections::HashSet::new();
             for &j in to {
@@ -646,6 +722,7 @@ impl Checker {
     pub(crate) fn check_module_with_main(&mut self, m: &Module, main: Option<(&str, &str, Loc)>) -> Result<Vec<TopBind>, TcErrors> {
         self.module = m.name.clone();
         self.coercions.clear();
+        self.lifted_checks.clear();
         // Equalities a previous module left stuck are of no use to this one.
         self.deferred_eqs.clear();
         self.closed_locals.clear();
@@ -1220,6 +1297,8 @@ impl Checker {
             Err(e) => self.record_error(e),
         }
 
+        self.check_lifted_instantiations();
+
         if !self.errors.is_empty() {
             self.out.clear();
             return Err(TcErrors(self.take_errors()));
@@ -1445,6 +1524,7 @@ impl Checker {
                 visible,
                 preds,
                 ty: Ty::funs(field_tys.clone(), res),
+                lifted_vars: Vec::new(),
             };
             per_con.push((name, occs, field_tys, scheme, field_mults));
             let _ = tag;
@@ -1515,6 +1595,7 @@ impl Checker {
                         visible: (0..cscheme.nvars).collect(),
                         preds: Vec::new(),
                         ty: Ty::fun(res.clone(), field_ty),
+                        lifted_vars: Vec::new(),
                     }
                 } else {
                     Scheme {
@@ -1523,6 +1604,7 @@ impl Checker {
                         visible: (0..n).collect(),
                         preds: Vec::new(),
                         ty: Ty::fun(result_head.clone(), field_ty),
+                        lifted_vars: Vec::new(),
                     }
                 };
                 self.env.values.insert(sel.clone(), scheme);
@@ -1658,6 +1740,7 @@ impl Checker {
                             names: mtvs,
                             preds,
                             ty: mty,
+                            lifted_vars: Vec::new(),
                         },
                     ));
                 }
@@ -1779,6 +1862,7 @@ impl Checker {
                         names: mtvs,
                         preds,
                         ty: mty,
+                        lifted_vars: Vec::new(),
                     };
                     self.check_default_sig_matches(name, fixed_count as u32, method_scheme, &def_scheme, *loc)?;
                     default_schemes.insert(mkey, def_scheme);
@@ -2765,7 +2849,7 @@ impl Checker {
                 &var_kinds,
                 replacing_dict.as_deref(),
             )?;
-            self.check_fundep_coverage(&class, &head, &ctx)?;
+            self.check_fundep_coverage(&class, &head, &ctx, &args, &id.binders, &tvs)?;
             earlier
         };
         let dict = match earlier {
@@ -5276,6 +5360,7 @@ pub fn instantiate_method(mscheme: &Scheme, nparams: u32, head: &[Ty]) -> Scheme
         visible: mscheme.visible.iter().filter_map(|index| index.checked_sub(nparams)).collect(),
         preds,
         ty,
+        lifted_vars: mscheme.lifted_vars.iter().filter_map(|index| index.checked_sub(nparams)).collect(),
     }
 }
 

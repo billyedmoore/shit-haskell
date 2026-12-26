@@ -131,6 +131,7 @@ pub struct Checker {
     /// The `Coercible a b` constraints solved so far that still mention unification variables:
     /// a variable left ambiguous is the type opposite it (see `coercible_partner`).
     pub coercions: Vec<(Ty, Ty)>,
+    pub(super) lifted_checks: Vec<(Ty, Loc)>,
     pub env: Env,
     pub metas: Metas,
     pub level: u32,
@@ -334,6 +335,7 @@ impl Checker {
             closed_locals: std::collections::HashSet::new(),
             applicative_do: false,
             coercions: Vec::new(),
+            lifted_checks: Vec::new(),
             env: Env::default(),
             metas: Metas::default(),
             level: 0,
@@ -533,6 +535,7 @@ impl Checker {
         let mut saved_hints = std::mem::take(&mut self.typeable_kind_hints);
         let mut saved_deferred_eqs = std::mem::take(&mut self.deferred_eqs);
         let mut saved_coercions = std::mem::take(&mut self.coercions);
+        let mut saved_lifted_checks = std::mem::take(&mut self.lifted_checks);
         let saved_level = self.level;
         let saved_givens_len = self.givens.len();
         let saved_scoped_len = self.scoped.len();
@@ -571,6 +574,8 @@ impl Checker {
             self.deferred_eqs = saved_deferred_eqs;
             saved_coercions.extend(self.coercions.drain(..));
             self.coercions = saved_coercions;
+            saved_lifted_checks.extend(self.lifted_checks.drain(..));
+            self.lifted_checks = saved_lifted_checks;
             if self.usage_depth > 0 {
                 let inner_usage = std::mem::take(&mut self.cur_usage);
                 saved_cur_usage.add_assign(inner_usage);
@@ -583,6 +588,7 @@ impl Checker {
             self.typeable_kind_hints = saved_hints;
             self.deferred_eqs = saved_deferred_eqs;
             self.coercions = saved_coercions;
+            self.lifted_checks = saved_lifted_checks;
             self.level = saved_level;
             self.givens.truncate(saved_givens_len);
             self.scoped.truncate(saved_scoped_len);
@@ -1831,6 +1837,7 @@ Expected: {e}
                 visible: vec![0],
                 preds: vec![],
                 ty: list_a.clone(),
+                lifted_vars: vec![],
             },
             vec![],
             false,
@@ -1846,6 +1853,7 @@ Expected: {e}
                 visible: vec![0],
                 preds: vec![],
                 ty: Ty::funs(vec![a.clone(), list_a.clone()], list_a.clone()),
+                lifted_vars: vec![],
             },
             vec![],
             false,
@@ -1876,6 +1884,7 @@ Expected: {e}
                     visible: (0..n as u32).collect(),
                     preds: vec![],
                     ty,
+                    lifted_vars: vec![],
                 },
                 vec![],
                 false,
@@ -1900,6 +1909,7 @@ Expected: {e}
                         visible: (0..n as u32).collect(),
                         preds: vec![],
                         ty: Ty::fun(vars[i].clone(), res.clone()),
+                        lifted_vars: vec![],
                     },
                     vec![],
                     false,
@@ -4488,6 +4498,7 @@ cmpPatRev = myCompare
                     args: vec![Ty::Gen(0)],
                 }],
                 ty: Ty::fun(Ty::list(Ty::con("GHC.Types.Char")), Ty::Gen(0)),
+                lifted_vars: Vec::new(),
             };
             tc.env.classes.insert(
                 "GHC.Internal.Data.String.IsString".into(),
@@ -4544,7 +4555,7 @@ data EitherT a b = LeftT a | RightT b
 data family Vec a
 class Each i s t a b | s -> i a, t -> i b, s b -> t, t a -> s where
   eachId :: s -> s
-instance Each (EitherT Unit Unit) (EitherT a b) (EitherT c d) a c where
+instance Each (EitherT Unit Unit) (EitherT a a) (EitherT c c) a c where
   eachId x = x
 instance Each IntT (Vec a) (Vec b) a b where
   eachId x = x
