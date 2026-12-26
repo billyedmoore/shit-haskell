@@ -558,6 +558,7 @@ class RealworldSummaryTests(unittest.TestCase):
             ("--max-compile-regression", "1.0"),
             ("--max-compile-prog-regression", "0.5"),
             ("--min-compile-delta-s", "-0.5"),
+            ("--confirm-runs", "-1"),
         ):
             proc = subprocess.run(
                 [sys.executable, script, "--hsc", "/bin/true", "--work", "/tmp/rw-unused", flag, val],
@@ -566,6 +567,73 @@ class RealworldSummaryTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 2, (flag, val))
             self.assertIn("error:", proc.stderr)
+
+    def test_link_time_slow_runner_waiver_and_regression(self):
+        # Slow runner: both Before (72.0s) and After (71.6s) exceed 60s ceiling, After <= Before -> PASS (waived)
+        res_slow_ok = {
+            "has_before": True,
+            "programs": {
+                "shellcheck": {
+                    "build_seconds": {"before": 167.7, "hsc": 163.9},
+                    "build_timing": {
+                        "before": {"final_total_ms": 72000.0},
+                        "hsc": {"final_total_ms": 71600.0},
+                    },
+                }
+            },
+        }
+        chk_ok = realworld.check_link_time_regressions(res_slow_ok, {"shellcheck": 60.0}, max_link_ratio=1.25)
+        self.assertEqual(chk_ok["failures"], [])
+        self.assertTrue(chk_ok["entries"][0]["ok"])
+        self.assertTrue(chk_ok["entries"][0]["waived_slow_runner"])
+        md_ok = realworld.format_link_time_guardrails(chk_ok)
+        self.assertIn("slow runner: base 72.0s", md_ok)
+
+        # Slow runner + real regression: Before 72.0s, After 95.0s (1.319x > 1.25x) -> FAIL
+        res_slow_reg = {
+            "has_before": True,
+            "programs": {
+                "shellcheck": {
+                    "build_seconds": {"before": 167.7, "hsc": 210.0},
+                    "build_timing": {
+                        "before": {"final_total_ms": 72000.0},
+                        "hsc": {"final_total_ms": 95000.0},
+                    },
+                }
+            },
+        }
+        chk_reg = realworld.check_link_time_regressions(res_slow_reg, {"shellcheck": 60.0}, max_link_ratio=1.25)
+        self.assertEqual(len(chk_reg["failures"]), 1)
+        self.assertIn("Before: 72.0s", chk_reg["failures"][0])
+
+        # PR pushed over ceiling: Before 55.0s <= 60s, After 63.0s > 60s -> FAIL
+        res_pushed = {
+            "has_before": True,
+            "programs": {
+                "shellcheck": {
+                    "build_seconds": {"before": 140.0, "hsc": 150.0},
+                    "build_timing": {
+                        "before": {"final_total_ms": 55000.0},
+                        "hsc": {"final_total_ms": 63000.0},
+                    },
+                }
+            },
+        }
+        chk_pushed = realworld.check_link_time_regressions(res_pushed, {"shellcheck": 60.0}, max_link_ratio=1.25)
+        self.assertEqual(len(chk_pushed["failures"]), 1)
+
+        # Push to main (has_before=False): After 71.6s > 60s -> FAIL
+        res_main = {
+            "has_before": False,
+            "programs": {
+                "shellcheck": {
+                    "build_seconds": {"hsc": 163.9},
+                    "build_timing": {"hsc": {"final_total_ms": 71600.0}},
+                }
+            },
+        }
+        chk_main = realworld.check_link_time_regressions(res_main, {"shellcheck": 60.0}, max_link_ratio=1.25)
+        self.assertEqual(len(chk_main["failures"]), 1)
 
 
 if __name__ == "__main__":

@@ -132,7 +132,9 @@ impl Checker {
             }
             Type::Sig(t, kind) => {
                 let inner = self.convert_type(t, tvs)?;
-                if !matches!(t.as_ref(), Type::Var(..)) && is_applied_data_kind(kind) {
+                if !matches!(t.as_ref(), Type::Var(..))
+                    && (is_applied_data_kind(kind) || matches!(kind.as_ref(), Type::Fun(..)))
+                {
                     let k = self.convert_type(kind, tvs)?;
                     Ty::kind_sig(inner, k)
                 } else {
@@ -377,10 +379,19 @@ impl Checker {
         loop {
             match cur {
                 Type::Forall { binders, body, visible: false, .. } => {
+                    self.scoped.retain(|(n, _)| !binders.iter().any(|b| b.name == *n));
                     for b in binders {
                         tvar_index(tvs, &b.name);
                     }
-                    self.scoped.retain(|(n, _)| !binders.iter().any(|b| b.name == *n));
+                    for b in binders {
+                        if let Some(k) = &b.kind {
+                            if is_applied_data_kind(k) {
+                                let idx = tvar_index(tvs, &b.name);
+                                let kt = self.convert_type(k, tvs)?;
+                                self.scoped.push((b.name.clone(), Ty::kind_sig(Ty::Gen(idx), kt)));
+                            }
+                        }
+                    }
                     cur = body;
                 }
                 Type::Qual(ctx, body) => {

@@ -358,6 +358,60 @@ class RuntimeBenchEnv(unittest.TestCase):
         self.assertIn("| Program | hsc ms | GHC ms | hsc/GHC |", chart)
         self.assertNotIn("Before", chart)
 
+    def test_confirm_runs_clears_transient_spike_and_catches_real_regression(self):
+        # Transient spike: After executable sleeps 0.08s ONLY on its first invocation.
+        marker = self.root / "spike_once_marker"
+        flaky_mock = self.root / "flaky_rt_mockc"
+        flaky_mock.write_text(
+            MOCK.replace(
+                'echo same-output\\n',
+                f'if [ ! -f "{marker}" ]; then touch "{marker}"; sleep 0.08; fi\\necho same-output\\n',
+            )
+        )
+        flaky_mock.chmod(0o755)
+        env = dict(os.environ, MOCK_LOG=str(self.log))
+        cmd = [
+            sys.executable, str(TOOL),
+            "--before", str(self.mock), "--after", str(flaky_mock), "--ghc", str(self.mock),
+            "--levels", "1", "--runs", "1", "--warmups", "0", "--confirm-runs", "3",
+            "--max-runtime-regression", "1.50", "--max-runtime-prog-regression", "1.25",
+            "--min-runtime-delta-ms", "15",
+            "--bench", str(self.root / "progs"), "--work", str(self.work),
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        ev_ok = json.loads((self.work / "times.json").read_text())
+        self.assertIn("O1", ev_ok["programs"]["p"].get("confirmations", {}))
+        self.assertEqual(ev_ok["runtime_regression_check"]["failures"], [])
+
+        # Persistent regression: After executable ALWAYS sleeps 0.08s -> confirmation still fails.
+        slow_mock = self.root / "always_slow_rt_mockc"
+        slow_mock.write_text(
+            MOCK.replace(
+                'echo same-output\\n',
+                'sleep 0.08\\necho same-output\\n',
+            )
+        )
+        slow_mock.chmod(0o755)
+        cmd_bad = [
+            sys.executable, str(TOOL),
+            "--before", str(self.mock), "--after", str(slow_mock), "--ghc", str(self.mock),
+            "--levels", "1", "--runs", "1", "--warmups", "0", "--confirm-runs", "3",
+            "--max-runtime-regression", "1.10", "--max-runtime-prog-regression", "1.25",
+            "--min-runtime-delta-ms", "15",
+            "--bench", str(self.root / "progs"), "--work", str(self.work),
+        ]
+        proc_bad = subprocess.run(cmd_bad, env=env, capture_output=True, text=True)
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("runtime regression check failed", proc_bad.stderr)
+
+        # Invalid negative --confirm-runs rejected
+        proc_inv = subprocess.run(
+            [sys.executable, str(TOOL), "--after", str(self.mock), "--confirm-runs", "-1"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc_inv.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
