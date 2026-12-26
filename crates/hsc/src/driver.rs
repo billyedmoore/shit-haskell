@@ -3813,6 +3813,7 @@ impl Driver {
         self.checker.flexible_instances = exts.is_on("FlexibleInstances");
         self.checker.type_synonym_instances = exts.is_on("TypeSynonymInstances");
         self.checker.liberal_type_synonyms = exts.is_on("LiberalTypeSynonyms");
+        self.checker.undecidable_instances = exts.is_on("UndecidableInstances");
         self.checker.undecidable_superclasses = exts.is_on("UndecidableSuperClasses");
         self.checker.extended_default_rules = exts.is_on("ExtendedDefaultRules");
         self.checker.unlifted_ffi_types = exts.is_on("UnliftedFFITypes");

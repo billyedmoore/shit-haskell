@@ -399,6 +399,145 @@ impl Checker {
         Ok(())
     }
 
+    /// Checks GHC's functional dependency coverage condition (`[GHC-21572]`):
+    /// without `UndecidableInstances`, every type variable free in the `to` arguments of a
+    /// fundep `from -> to` must appear in the `from` arguments; with `UndecidableInstances`,
+    /// variables determined transitively through equalities and fundeps in the instance context
+    /// satisfy the liberal coverage condition.
+    fn check_fundep_coverage(&self, class: &str, head: &[Ty], ctx: &[Pred]) -> TR<()> {
+        let Some(info) = self.env.classes.get(class) else {
+            return Ok(());
+        };
+        if info.fundeps.is_empty() {
+            return Ok(());
+        }
+        fn collect_gens(t: &Ty, out: &mut std::collections::HashSet<u32>) {
+            match t.strip_kind_sig() {
+                Ty::Gen(v) => {
+                    out.insert(*v);
+                }
+                Ty::App(f, a) => {
+                    collect_gens(f, out);
+                    collect_gens(a, out);
+                }
+                Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                    for p in ps {
+                        for a in &p.args {
+                            collect_gens(a, out);
+                        }
+                    }
+                    collect_gens(b, out);
+                }
+                Ty::ForallVis(_, b) => collect_gens(b, out),
+                _ => {}
+            }
+        }
+        fn is_eq_class(c: &str) -> bool {
+            matches!(
+                c,
+                "~" | "~~"
+                    | "GHC.Types.~"
+                    | "GHC.Types.~~"
+                    | "Data.Type.Equality.~"
+                    | "GHC.Internal.Data.Type.Equality.~"
+                    | "GHC.Prim.~#"
+                    | "GHC.Types.Coercible"
+                    | "Data.Coerce.Coercible"
+                    | "GHC.Internal.Data.Coerce.Coercible"
+            )
+        }
+        for (from, to) in &info.fundeps {
+            if from.iter().any(|&i| i >= head.len()) || to.iter().any(|&j| j >= head.len()) {
+                continue;
+            }
+            let mut lhs_vars = std::collections::HashSet::new();
+            for &i in from {
+                collect_gens(&head[i], &mut lhs_vars);
+            }
+            let mut rhs_vars = std::collections::HashSet::new();
+            for &j in to {
+                collect_gens(&head[j], &mut rhs_vars);
+            }
+            if rhs_vars.is_subset(&lhs_vars) {
+                continue;
+            }
+            if !self.undecidable_instances {
+                let pred = Pred { class: class.into(), args: head.to_vec() };
+                return self.err(format!(
+                    "Illegal instance declaration for ‘{}’:\n  The coverage condition fails in class ‘{}’\n  (Use UndecidableInstances to permit liberal coverage)",
+                    self.show_pred(&pred),
+                    super::types::unqualify(class),
+                ));
+            }
+            // Liberal coverage: close `known` under superclasses, equalities, and context fundeps.
+            let mut all_ctx: Vec<Pred> = ctx.to_vec();
+            let mut cursor = 0;
+            while cursor < all_ctx.len() && all_ctx.len() < 128 {
+                let p = all_ctx[cursor].clone();
+                cursor += 1;
+                if let Some(ci) = self.env.classes.get(&p.class) {
+                    if p.args.len() >= ci.nparams as usize {
+                        for sup in &ci.supers {
+                            let inst_sup = Pred {
+                                class: sup.class.clone(),
+                                args: sup.args.iter().map(|a| super::types::subst_gen(a, &p.args)).collect(),
+                            };
+                            if !all_ctx.contains(&inst_sup) {
+                                all_ctx.push(inst_sup);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut known = lhs_vars;
+            loop {
+                let before = known.len();
+                for p in &all_ctx {
+                    if is_eq_class(&p.class) && p.args.len() >= 2 {
+                        let mut v1 = std::collections::HashSet::new();
+                        let mut v2 = std::collections::HashSet::new();
+                        collect_gens(&p.args[p.args.len() - 2], &mut v1);
+                        collect_gens(&p.args[p.args.len() - 1], &mut v2);
+                        if v1.is_subset(&known) {
+                            known.extend(v2.iter().copied());
+                        }
+                        if v2.is_subset(&known) {
+                            known.extend(v1.iter().copied());
+                        }
+                    }
+                    if let Some(ci) = self.env.classes.get(&p.class) {
+                        for (pf, pt) in &ci.fundeps {
+                            if pf.iter().any(|&i| i >= p.args.len()) || pt.iter().any(|&j| j >= p.args.len()) {
+                                continue;
+                            }
+                            let mut pf_vars = std::collections::HashSet::new();
+                            for &i in pf {
+                                collect_gens(&p.args[i], &mut pf_vars);
+                            }
+                            if pf_vars.is_subset(&known) {
+                                for &j in pt {
+                                    collect_gens(&p.args[j], &mut known);
+                                }
+                            }
+                        }
+                    }
+                }
+                if known.len() == before {
+                    break;
+                }
+            }
+            if !rhs_vars.is_subset(&known) {
+                let pred = Pred { class: class.into(), args: head.to_vec() };
+                return self.err(format!(
+                    "Illegal instance declaration for ‘{}’:\n  The liberal coverage condition fails in class ‘{}’",
+                    self.show_pred(&pred),
+                    super::types::unqualify(class),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn fresh_derived_dict(&mut self, strategy: &str, class: &str, tycon: &str) -> String {
         loop {
             let counter = self.dict_counter;
@@ -2626,6 +2765,7 @@ impl Checker {
                 &var_kinds,
                 replacing_dict.as_deref(),
             )?;
+            self.check_fundep_coverage(&class, &head, &ctx)?;
             earlier
         };
         let dict = match earlier {

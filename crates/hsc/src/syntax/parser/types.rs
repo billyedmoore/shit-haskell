@@ -469,6 +469,9 @@ impl Parser {
                 if self.in_type_data {
                     return self.err("Illegal strictness annotation in ‘type data’ declaration");
                 }
+                if self.gadt_strict_marks.is_none() {
+                    return self.err("Unexpected strictness annotation");
+                }
                 self.bump();
                 let t = self.atype()?;
                 if let Some(marks) = &mut self.gadt_strict_marks {
@@ -482,6 +485,9 @@ impl Parser {
                 }
                 if self.in_newtype {
                     return self.err("A newtype constructor must not have a strictness annotation");
+                }
+                if self.gadt_strict_marks.is_none() {
+                    return self.err("Unexpected laziness annotation");
                 }
                 if !self.exts.is_on("StrictData") {
                     return self.err("Lazy field annotations (~) require StrictData");
