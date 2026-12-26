@@ -3708,6 +3708,33 @@ impl Checker {
         }
     }
 
+    /// Whether `pat` (or any nested sub-pattern) matches a constructor that introduces local
+    /// GADT equalities or class constraints (either via GADT result refinement or constructor
+    /// context predicates such as `Refl :: (a ~ b) => a :~: b`).
+    fn pat_may_introduce_constraints(&self, pat: &Pat) -> bool {
+        match pat {
+            Pat::Con(q, args, _) => {
+                let key = self.resolve_key(&qkey(q));
+                let con_has_preds = self.env.datacons.get(&key).is_some_and(|c| !c.scheme.preds.is_empty());
+                con_has_preds
+                    || self.con_gadt_info(q).is_some_and(|info| !info.refined.is_empty())
+                    || args.iter().any(|a| self.pat_may_introduce_constraints(a))
+            }
+            Pat::Rec { con, fields, .. } => {
+                let key = self.resolve_key(&qkey(con));
+                let con_has_preds = self.env.datacons.get(&key).is_some_and(|c| !c.scheme.preds.is_empty());
+                con_has_preds
+                    || self.con_gadt_info(con).is_some_and(|info| !info.refined.is_empty())
+                    || fields.iter().any(|(_, p)| p.as_ref().is_some_and(|p| self.pat_may_introduce_constraints(p)))
+            }
+            Pat::Tuple(ps, _) | Pat::List(ps, _) => ps.iter().any(|p| self.pat_may_introduce_constraints(p)),
+            Pat::Bang(s, _) | Pat::Lazy(s, _) | Pat::As(_, s, _) | Pat::Sig(s, _, _) | Pat::View(_, s, _) => {
+                self.pat_may_introduce_constraints(s)
+            }
+            _ => false,
+        }
+    }
+
     /// Pre-shapes an unbound scrutinee meta-variable to the general type application `T ?a1 .. ?an`
     /// of a GADT-refining pattern so index equalities (such as `NilFL :: FL p wX wX`) are captured
     /// by temporary skolems as local equalities rather than equating `?wX` and `?wY` globally.
@@ -4262,10 +4289,33 @@ impl Checker {
                 matches!(s, Stmt::Let { decls, .. } if decls.iter().any(|d| matches!(d, Decl::MultBind { .. })))
             })
         });
+        // When the expected result type still contains unsolved metas, check alternatives without
+        // GADT/equality-introducing pattern guards first (e.g. `| otherwise = rawVals` before
+        // `| Just Refl <- testEquality ... = ...`), so the unrefined branch determines outer metas
+        // rather than letting a local equality bind them to a refined type.
+        let order: Vec<usize> = if alts.len() > 1 && self.has_metas(ty) {
+            let mut non_gadt = Vec::with_capacity(alts.len());
+            let mut gadt = Vec::new();
+            for (i, (conds, _)) in alts.iter().enumerate() {
+                let has_gadt = conds.iter().any(|s| {
+                    matches!(s, Stmt::Bind { pat, .. } if self.pat_may_introduce_constraints(pat))
+                });
+                if has_gadt {
+                    gadt.push(i);
+                } else {
+                    non_gadt.push(i);
+                }
+            }
+            non_gadt.extend(gadt);
+            non_gadt
+        } else {
+            (0..alts.len()).collect()
+        };
         let track = self.usage_depth > 0 || has_mult_let;
         if !track {
-            let mut out = Vec::with_capacity(alts.len());
-            for (conds, e) in alts {
+            let mut slots: Vec<Option<(Vec<CGuard>, Core)>> = vec![None; alts.len()];
+            for idx in order {
+                let (conds, e) = &alts[idx];
                 let mut gs = Vec::with_capacity(conds.len());
                 // A pattern guard whose pattern gives constraints (`| Dict <- d`) scopes them over
                 // the guards after it and the body: their evidence is bound right after it.
@@ -4321,9 +4371,9 @@ impl Checker {
                         gs.insert(pos, CGuard::Let(binds));
                     }
                 }
-                out.push((gs, c));
+                slots[idx] = Some((gs, c));
             }
-            return Ok(out);
+            return Ok(slots.into_iter().map(Option::unwrap).collect());
         }
 
         enum GuardUsage {
@@ -4332,9 +4382,10 @@ impl Checker {
             Let(Vec<super::usage::LocalGroupUsage>),
         }
 
-        let mut out = Vec::with_capacity(alts.len());
+        let mut slots: Vec<Option<(Vec<CGuard>, Core)>> = vec![None; alts.len()];
         let mut merged_usage: Option<UsageEnv> = None;
-        for (conds, e) in alts {
+        for idx in order {
+            let (conds, e) = &alts[idx];
             let ((gs, c), alt_u) = self.with_tracking_usage(has_mult_let, |tc| {
                 let mut gs = Vec::with_capacity(conds.len());
                 let mut scopes: Vec<(super::AltMark, usize)> = Vec::new();
@@ -4425,7 +4476,7 @@ impl Checker {
                 tc.cur_usage.add_assign(body_u);
                 Ok((gs, c))
             })?;
-            out.push((gs, c));
+            slots[idx] = Some((gs, c));
             merged_usage = Some(match merged_usage {
                 None => alt_u,
                 Some(prev) => UsageEnv::sup(prev, alt_u),
@@ -4436,7 +4487,7 @@ impl Checker {
                 self.cur_usage.add_assign(u);
             }
         }
-        Ok(out)
+        Ok(slots.into_iter().map(Option::unwrap).collect())
     }
 
     fn guard(&mut self, s: &Stmt) -> TR<CGuard> {
@@ -4940,9 +4991,16 @@ impl Checker {
                         }
                     }
                     // A function that mentions a scoped type variable (`pp_implicit ext = .. case
-                    // ghcPass @p of ..`): checked as a `\case`-like lambda over its clauses.
+                    // ghcPass @p of ..`): checked as a `\case`-like lambda over its clauses, only
+                    // when its clauses actually contain branching/constructor patterns that may
+                    // benefit from an outer expected type (plain helpers like `g i = f (idx l i)`
+                    // must be inferred eagerly so GADT `case` branches in the body see their type).
                     let arity = clauses.first()?.pats.len();
-                    if arity > 0 && clauses.iter().all(|c| c.pats.len() == arity) && self.clauses_not_closed(name, clauses) {
+                    if arity > 0
+                        && clauses.iter().all(|c| c.pats.len() == arity)
+                        && clauses_need_deferral(clauses)
+                        && self.clauses_not_closed(name, clauses)
+                    {
                         return Some(Deferred::Fun {
                             name: name.clone(),
                             expr: clauses_lambda(clauses, *loc),
@@ -4984,7 +5042,10 @@ impl Checker {
         let mut deferred_names: Vec<String> = Vec::new();
         for d in decls {
             match candidate(d) {
-                Some(x) if !defined(&x).iter().any(|n| used.contains(n)) => {
+                Some(x)
+                    if matches!(x, Deferred::Fun { .. })
+                        || !defined(&x).iter().any(|n| used.contains(n)) =>
+                {
                     deferred_names.extend(defined(&x));
                     deferred.push(x);
                 }
@@ -5322,6 +5383,60 @@ fn clauses_lambda(clauses: &[Clause], loc: Loc) -> Expr {
         })
         .collect();
     Expr::Lam(names.iter().map(|v| Pat::Var(v.clone(), loc)).collect(), Box::new(Expr::Case(Box::new(scrut), alts, loc)), loc)
+}
+
+fn pat_is_simple_defer(p: &Pat) -> bool {
+    match p {
+        Pat::Var(..) | Pat::Wild(..) => true,
+        Pat::Tuple(ps, _) => ps.iter().all(pat_is_simple_defer),
+        Pat::Lazy(q, ..) | Pat::Bang(q, ..) | Pat::As(_, q, ..) | Pat::Sig(q, ..) => pat_is_simple_defer(q),
+        Pat::Con(q, ps, _) if q.name == "()" && ps.is_empty() => true,
+        _ => false,
+    }
+}
+
+fn expr_has_branch(e: &Expr) -> bool {
+    match e {
+        Expr::Case(..) | Expr::LamCase(..) | Expr::If(..) | Expr::MultiIf(..) | Expr::Do(..) | Expr::QDo(..) => true,
+        Expr::App(f, x) => expr_has_branch(f) || expr_has_branch(x),
+        Expr::OpChain(items, _) => items
+            .iter()
+            .any(|i| matches!(i, crate::syntax::ast::OpItem::Operand(x) if expr_has_branch(x))),
+        Expr::Lam(pats, b, _) => !pats.iter().all(pat_is_simple_defer) || expr_has_branch(b),
+        Expr::Let(ds, b, _) => {
+            ds.iter().any(|d| match d {
+                Decl::Fun { clauses, .. } => clauses_need_deferral(clauses),
+                Decl::PatBind { rhs, .. } => match &rhs.body {
+                    Body::Plain(e) => expr_has_branch(e),
+                    Body::Guarded(_) => true,
+                },
+                _ => false,
+            }) || expr_has_branch(b)
+        }
+        Expr::TyApp(f, _, _) | Expr::Sig(f, _, _) => expr_has_branch(f),
+        Expr::Tuple(xs, _) => xs.iter().flatten().any(expr_has_branch),
+        Expr::List(xs, _) => xs.iter().any(expr_has_branch),
+        Expr::LeftSection(x, _, _) | Expr::RightSection(_, x, _) => expr_has_branch(x),
+        Expr::RecCon { fields, .. } => fields.iter().any(|(_, v)| v.as_ref().is_some_and(expr_has_branch)),
+        Expr::RecUpd(x, fields, _) => expr_has_branch(x) || fields.iter().any(|(_, v)| v.as_ref().is_some_and(expr_has_branch)),
+        _ => false,
+    }
+}
+
+/// Whether a local function's clauses contain branching or constructor/GADT patterns that may
+/// benefit from deferring until an outer expected type is known.
+fn clauses_need_deferral(clauses: &[Clause]) -> bool {
+    if clauses.len() > 1 {
+        return true;
+    }
+    clauses.iter().any(|c| {
+        !c.pats.iter().all(pat_is_simple_defer)
+            || !c.rhs.wheres.is_empty()
+            || match &c.rhs.body {
+                Body::Plain(e) => expr_has_branch(e),
+                Body::Guarded(_) => true,
+            }
+    })
 }
 
 /// Saved state for temporary skolemization of unbound GADT-refined scrutinee metas while

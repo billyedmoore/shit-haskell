@@ -4380,10 +4380,10 @@ fn cyclic_components(edges: &[Vec<usize>]) -> impl Iterator<Item = Vec<usize>> +
 }
 
 fn standard_instance_argument(ty: &Ty) -> bool {
-    let (head, args) = ty.split_apps();
+    let (head, args) = ty.strip_kind_sig().split_apps();
     let mut seen = std::collections::HashSet::new();
     matches!(head, Ty::Con(_))
-        && args.iter().all(|arg| matches!(arg, Ty::Gen(id) if seen.insert(*id)))
+        && args.iter().all(|arg| matches!(arg.strip_kind_sig(), Ty::Gen(id) if seen.insert(*id)))
 }
 
 fn contains_polytype(ty: &Ty) -> bool {

@@ -511,8 +511,13 @@ impl Lexer {
                 return self.lex_string();
             }
             '\'' => {
-                // `''T` is Template Haskell's quote of a type name: two ticks.
-                if self.peek(1) == Some('\'') && self.peek(2).is_some_and(|c| c.is_uppercase() || c == '(' || c == '[') {
+                // `''T` (and `'' T`, e.g. `makeLenses '' PostscriptFont`) is Template Haskell's
+                // quote of a type name: two ticks.
+                if self.peek(1) == Some('\'')
+                    && self
+                        .peek(2)
+                        .is_some_and(|c| c.is_uppercase() || c == '(' || c == '[' || c == ':' || c.is_whitespace())
+                {
                     self.bump();
                     return Ok(Tok::Special('\''));
                 }

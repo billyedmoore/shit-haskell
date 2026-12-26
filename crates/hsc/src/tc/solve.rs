@@ -46,6 +46,15 @@ pub fn is_eq_class(class: &str) -> bool {
     class == EQ_CLASS || class == "Builtin.~~"
 }
 
+fn pred_eq_ignoring_kind_sigs(a: &Pred, b: &Pred) -> bool {
+    a.class == b.class
+        && a.args.len() == b.args.len()
+        && a.args
+            .iter()
+            .zip(&b.args)
+            .all(|(x, y)| super::families::eq_ignoring_kind_sigs(x, y))
+}
+
 /// Pushes subgoals onto the LIFO solver work stack so equality constraints run first
 /// (in left-to-right order), followed by non-equality constraints in left-to-right order.
 fn push_subgoals(work: &mut Vec<Wanted>, subs: Vec<Wanted>) {
@@ -666,6 +675,13 @@ impl Checker {
                 Core::App(Box::new(Core::App(Box::new(mk), Box::new(Core::Lit(crate::core::Lit::Int(sort))))), Box::new(s))
             }
             Ty::Con(c) => {
+                // An unreduced type family application (`N t0`, `Elem c`, ...) is not a
+                // generative TyCon: wait until its arguments instantiate so it reduces.
+                // Data families are generative; `GHC.Types.Any` is a 0-ary closed family
+                // that has its own Typeable representation.
+                if c != "GHC.Types.Any" && self.env.families.get(c).is_some_and(|f| !f.data) {
+                    return Ok(None);
+                }
                 let arity = self.typeable_tycon(c).2;
                 let con_kind = self.typeable_con_kind(c, arity.max(args.len()));
                 let n_kinds = super::kinds::count_gens(&con_kind);
@@ -938,7 +954,7 @@ impl Checker {
             if sp.class == "GHC.Types.Coercible" && sp.args.len() == 2 {
                 let args: Vec<Ty> = sp.args.iter().map(|t| self.metas.zonk(t)).collect();
                 let pred = Pred { class: sp.class, args };
-                if !self.givens.iter().any(|eg| eg.pred == pred) {
+                if !self.givens.iter().any(|eg| pred_eq_ignoring_kind_sigs(&eg.pred, &pred)) {
                     let ev = Core::Con("Builtin.()".into(), vec![]);
                     self.givens.push(Given { pred, ev });
                 }
@@ -1333,7 +1349,7 @@ impl Checker {
                 });
                 break;
             }
-            if let Some((_, ev)) = solving.iter().find(|(p, _)| *p == pred) {
+            if let Some((_, ev)) = solving.iter().find(|(p, _)| pred_eq_ignoring_kind_sigs(p, &pred)) {
                 binds.push((w.ev.clone(), Core::Var(ev.clone())));
                 continue;
             }
@@ -1343,7 +1359,7 @@ impl Checker {
             let mut cycle_ev = None;
             while let Some(a) = anc {
                 if let Some(ap) = active_preds.get(a) {
-                    if self.metas_zonk_pred(ap) == pred {
+                    if pred_eq_ignoring_kind_sigs(&self.metas_zonk_pred(ap), &pred) {
                         cycle_ev = Some(a.clone());
                         break;
                     }
@@ -1643,8 +1659,9 @@ impl Checker {
                     residual.push(Wanted { pred, ..w });
                     continue;
                 }
-                match self.solve_quantified(&pred, w.loc) {
-                    Ok(ev) => binds.push((w.ev.clone(), ev)),
+                match self.solve_quantified(&pred, w.loc, keep_unsolved) {
+                    Ok(Some(ev)) => binds.push((w.ev.clone(), ev)),
+                    Ok(None) => residual.push(Wanted { pred, ..w }),
                     Err(e) => {
                         if let Some((unsat_cls, unsat_ev)) =
                             unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
@@ -1842,7 +1859,7 @@ impl Checker {
     fn unify_derived(&mut self, a: &Ty, b: &Ty) {
         let a = self.normalize(&self.metas.zonk(a));
         let b = self.normalize(&self.metas.zonk(b));
-        if a == b {
+        if super::families::eq_ignoring_kind_sigs(&a, &b) {
             return;
         }
         if !self.has_family(&a) && !self.has_family(&b) {
@@ -2625,14 +2642,15 @@ impl Checker {
         (binds, out)
     }
 
-    fn solve_quantified(&mut self, pred: &Pred, loc: crate::syntax::ast::Loc) -> TR<Core> {
-        self.with_application_scope(|tc| tc.solve_quantified_body(pred, loc))
+    fn solve_quantified(&mut self, pred: &Pred, loc: crate::syntax::ast::Loc, keep_unsolved: bool) -> TR<Option<Core>> {
+        self.with_application_scope(|tc| tc.solve_quantified_body(pred, loc, keep_unsolved))
     }
 
-    fn solve_quantified_body(&mut self, pred: &Pred, loc: crate::syntax::ast::Loc) -> TR<Core> {
+    fn solve_quantified_body(&mut self, pred: &Pred, loc: crate::syntax::ast::Loc, keep_unsolved: bool) -> TR<Option<Core>> {
         let Ty::Forall(ids, ctx, head) = self.metas.zonk(&pred.args[0]) else {
             return self.err("internal: malformed quantified constraint");
         };
+        let cp = self.metas.checkpoint();
         let sk = self.metas.skolemise_bound(&ids);
         let ctx: Vec<Pred> = ctx.iter().map(|p| super::types::subst_bound_pred(p, &ids, &sk)).collect();
         let head = super::types::subst_bound(&head, &ids, &sk);
@@ -2658,13 +2676,25 @@ impl Checker {
         self.skol_apps = saved_skol_apps;
         self.skol_kinds = saved_skol_kinds;
         self.skol_kind_tys = saved_skol_kind_tys;
-        let (binds, residual) = r?;
+        let (binds, residual) = match r {
+            Ok(res) => res,
+            Err(e) => {
+                self.metas.rollback(cp);
+                return Err(e);
+            }
+        };
         if !residual.is_empty() {
+            if keep_unsolved || self.pred_has_metas(pred) {
+                self.metas.rollback(cp);
+                return Ok(None);
+            }
+            self.metas.rollback(cp);
             let msg = format!("Could not deduce ‘{}’ for a quantified constraint", self.show_pred(&head_pred));
             return Err(super::TcError { loc, msg });
         }
+        self.metas.commit(cp);
         let body = Core::Let(binds, Box::new(Core::Var(ev)));
-        Ok(params.into_iter().rev().fold(body, |acc, d| Core::Lam(d, Box::new(acc))))
+        Ok(Some(params.into_iter().rev().fold(body, |acc, d| Core::Lam(d, Box::new(acc)))))
     }
 
     /// A quantified given that provides a predicate: the given's evidence with the superclass
@@ -3086,7 +3116,7 @@ impl Checker {
 
     fn search_closure(&self, have: &Pred, ev: &Core, want: &Pred, depth: usize) -> Option<Core> {
         let have_z = self.metas_zonk_pred(have);
-        if have_z == *want {
+        if pred_eq_ignoring_kind_sigs(&have_z, want) {
             return Some(ev.clone());
         }
         if depth > 16 {
@@ -3288,7 +3318,10 @@ impl Checker {
             },
             // Tuples are also constraint tuples.
             Ty::Con(c) if c.starts_with("Builtin.(") => None,
-            Ty::Con(c) if !self.env.families.contains_key(c) && !self.env.synonyms.contains_key(c) => {
+            Ty::Con(c) if !self.env.synonyms.contains_key(c) => {
+                if self.env.families.contains_key(c) {
+                    return self.infer_applied_tycon_kind_tag(c, &args);
+                }
                 let mut k = self.kinds.tycons.get(c)?.clone();
                 for _ in 0..args.len() {
                     k = match k {
