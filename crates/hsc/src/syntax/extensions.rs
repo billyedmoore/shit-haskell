@@ -365,7 +365,7 @@ fn implied_by(name: &str) -> &'static [&'static str] {
         "PolyKinds" => &["KindSignatures"],
         "ImpredicativeTypes" => &["RankNTypes", "ExplicitForAll"],
         "TypeInType" => &["DataKinds", "PolyKinds", "KindSignatures"],
-        "RecordWildCards" => &["DisambiguateRecordFields"],
+        "RecordWildCards" | "DuplicateRecordFields" => &["DisambiguateRecordFields"],
         "RankNTypes" | "ScopedTypeVariables" | "ExistentialQuantification"
         | "LiberalTypeSynonyms" | "QuantifiedConstraints" | "RequiredTypeArguments" => &["ExplicitForAll"],
         "TemplateHaskell" => &["TemplateHaskellQuotes"],
