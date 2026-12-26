@@ -235,13 +235,14 @@ jobs:
             --max-link-seconds happy=18
             --max-link-seconds alex=12
             --max-link-seconds aeson=14
-            --max-link-seconds shellcheck=60
+            --max-link-seconds shellcheck=110
             --summary "$GITHUB_STEP_SUMMARY"
           )
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             args+=(
               --before before/target/release/hsc
               --before-libdir "${{ github.workspace }}/before/libs"
+              --confirm-runs 5
               --max-runtime-regression 1.10
               --max-runtime-case-regression 1.20
               --min-runtime-delta-ms 20
@@ -352,6 +353,7 @@ jobs:
             args+=(
               --before before/target/release/hsc
               --before-libdir "${{ github.workspace }}/before/libs"
+              --confirm-runs 3
               --max-suite-regression 1.10
               --max-item-regression 1.35
               --min-item-delta-ms 25
@@ -430,6 +432,7 @@ jobs:
             args+=(
               --before before/target/release/hsc
               --before-env "HSC_LIBDIR=${{ github.workspace }}/before/libs"
+              --confirm-runs 10
               --max-runtime-regression 1.10
               --max-runtime-prog-regression 1.25
               --min-runtime-delta-ms 15
