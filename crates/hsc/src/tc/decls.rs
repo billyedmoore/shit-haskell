@@ -4397,19 +4397,29 @@ impl Checker {
             if !seen.insert(c.clone()) {
                 continue;
             }
+            if let Some(ck) = self.kinds.tycons.get(&c) {
+                let (params, _) = super::kinds::split_arrows(ck);
+                if let Some(last) = params.last() {
+                    let k_arity = super::kinds::split_arrows(last).0.len();
+                    if k_arity > 0 {
+                        return k_arity;
+                    }
+                }
+            }
+            if let Some(info) = self.env.classes.get(&c) {
+                let p = info.nparams.saturating_sub(1);
+                let n = info.methods.iter().map(|(_, m)| applied(&m.ty, p)).max().unwrap_or(0);
+                if n > 0 {
+                    return n;
+                }
+                for sup in &info.supers {
+                    if sup.args.last() == Some(&Ty::Gen(p)) {
+                        todo.push(sup.class.clone());
+                    }
+                }
+            }
             if is_constructor_class(&c) {
                 return 1;
-            }
-            let Some(info) = self.env.classes.get(&c) else { continue };
-            let p = info.nparams.saturating_sub(1);
-            let n = info.methods.iter().map(|(_, m)| applied(&m.ty, p)).max().unwrap_or(0);
-            if n > 0 {
-                return n;
-            }
-            for sup in &info.supers {
-                if sup.args.last() == Some(&Ty::Gen(p)) {
-                    todo.push(sup.class.clone());
-                }
             }
         }
         if let Some(ck) = self.kinds.tycons.get(cls) {
