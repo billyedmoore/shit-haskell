@@ -3776,6 +3776,12 @@ impl Driver {
         self.checker.safe_mode = exts.safe_mode;
         self.checker.overlapping_instances =
             exts.is_on("OverlappingInstances") || exts.is_on("IncoherentInstances");
+        self.checker.incoherent_instances = exts.is_on("IncoherentInstances");
+        self.checker.postfix_operators = exts.is_on("PostfixOperators");
+        self.checker.derive_lift = exts.is_on("DeriveLift");
+        self.checker.empty_data_deriving = exts.is_on("EmptyDataDeriving");
+        self.checker.unlifted_newtypes = exts.is_on("UnliftedNewtypes");
+        self.checker.ghc_foreign_import_prim = exts.is_on("GHCForeignImportPrim");
         // The renamer also adds the implicit Prelude import. Keep only the
         // broad imports that appear in the source for the import-list warning.
         let broad_imports: Vec<_> = if source.is_some()

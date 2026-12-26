@@ -349,7 +349,11 @@ macro_rules! bin_enum {
 
 bin_struct!(Loc { line, col });
 bin_struct!(QName { qual, name });
-bin_enum!(PrimLit { 0 => Int(a), 1 => Word(a), 2 => Float(a), 3 => Double(a), 4 => Char(a), 5 => Str(a) });
+bin_enum!(PrimLit {
+    0 => Int(a), 1 => Word(a), 2 => Float(a), 3 => Double(a), 4 => Char(a), 5 => Str(a),
+    6 => Int8(a), 7 => Word8(a), 8 => Int16(a), 9 => Word16(a),
+    10 => Int32(a), 11 => Word32(a), 12 => Int64(a), 13 => Word64(a)
+});
 bin_enum!(Lit { 0 => Prim(a), 1 => Int(a), 2 => Frac(a), 3 => Char(a), 4 => Str(a) });
 bin_struct!(TyVarBind { name, kind, inferred });
 bin_enum!(Type {

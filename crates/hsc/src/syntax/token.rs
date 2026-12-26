@@ -98,6 +98,22 @@ pub enum PrimLit {
     Int(String),
     /// `3##`: `Word#`.
     Word(String),
+    /// `3#Int8`: `Int8#`.
+    Int8(String),
+    /// `3#Word8`: `Word8#`.
+    Word8(String),
+    /// `3#Int16`: `Int16#`.
+    Int16(String),
+    /// `3#Word16`: `Word16#`.
+    Word16(String),
+    /// `3#Int32`: `Int32#`.
+    Int32(String),
+    /// `3#Word32`: `Word32#`.
+    Word32(String),
+    /// `3#Int64`: `Int64#`.
+    Int64(String),
+    /// `3#Word64`: `Word64#`.
+    Word64(String),
     /// `1.5#`: `Float#`.
     Float(String),
     /// `1.5##`: `Double#`.

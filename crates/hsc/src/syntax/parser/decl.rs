@@ -1296,6 +1296,7 @@ impl Parser {
         context: Vec<Type>,
         loc: Loc,
     ) -> PResult<ConDecl> {
+        self.require_ext("TraditionalRecordSyntax")?;
         self.expect_special('{')?;
         self.ctx.push(Ctx::Explicit);
         let mut fields = Vec::new();

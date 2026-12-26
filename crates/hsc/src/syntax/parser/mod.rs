@@ -1064,6 +1064,7 @@ impl Parser {
         }
         let mut package = None;
         if self.real() && matches!(self.tok(), Tok::Str(_)) {
+            self.require_ext("PackageImports")?;
             if let Tok::Str(s) = self.tok() {
                 package = Some(s.to_string());
             }
@@ -1074,6 +1075,7 @@ impl Parser {
             if qualified {
                 return self.unexpected();
             }
+            self.require_ext("ImportQualifiedPost")?;
             self.bump();
             qualified = true;
         }

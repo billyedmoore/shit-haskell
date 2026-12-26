@@ -197,7 +197,9 @@ pub struct Renamer<'a> {
     host_scope: Option<&'a HostQuoteScope>,
     own_patsyns: HashMap<GName, PatSynDef>,
     duplicate_record_fields: bool,
+    disambiguate_record_fields: bool,
     field_selectors: bool,
+    static_min_local_depth: Option<usize>,
     own_no_selectors: HashSet<GName>,
     warn_duplicate_exports: bool,
     /// Optional `-Wunused-*` tracker; `None` when no unused warnings are enabled (zero overhead).
@@ -433,7 +435,9 @@ pub(crate) fn rename_module_with_host_scope(
         counter: 0,
         pat_seen: None,
         duplicate_record_fields,
+        disambiguate_record_fields: extensions.is_on("DisambiguateRecordFields"),
         field_selectors,
+        static_min_local_depth: None,
         own_no_selectors: HashSet::default(),
         warn_duplicate_exports: extensions.warnings.level(crate::diagnostic::Warning::DuplicateExports).is_some(),
         unused,
@@ -1476,6 +1480,18 @@ impl<'a> Renamer<'a> {
         // constructor's field when that is in scope under the qualifier.
         if let Some(x) = con.fields.iter().find(|x| iface::field_label(x) == f.name) {
             let global = QName { qual: Some(con.global.module.clone()), name: x.clone() };
+            if f.qual.is_none()
+                && !self.disambiguate_record_fields
+                && self.vals.get(&f.name).is_some_and(|es| es.len() > 1)
+            {
+                return Err(RnError {
+                    loc,
+                    msg: format!(
+                        "Ambiguous occurrence ‘{}’\nEnable DisambiguateRecordFields to disambiguate record fields.",
+                        f.name
+                    ),
+                });
+            }
             let visible = match &f.qual {
                 None => true,
                 Some(m) => {
@@ -1611,6 +1627,14 @@ impl<'a> Renamer<'a> {
         self.locals.iter().rev().find_map(|s| s.get(occ).cloned())
     }
 
+    fn lookup_local_depth(&self, occ: &str) -> Option<(usize, String)> {
+        self.locals
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, s)| s.get(occ).map(|u| (i, u.clone())))
+    }
+
     fn fresh(&mut self, occ: &str) -> String {
         // Unique across modules: a pattern synonym's definition, renamed in its module, is
         // substituted into others, whose own local names must not capture its names.
@@ -1738,7 +1762,18 @@ impl<'a> Renamer<'a> {
                 return Ok(builtin(&q.name, loc));
             }
             if !con {
-                if let Some(u) = self.lookup_local(&q.name) {
+                if let Some((depth, u)) = self.lookup_local_depth(&q.name) {
+                    if let Some(min_depth) = self.static_min_local_depth {
+                        if depth < min_depth {
+                            return Err(RnError {
+                                loc,
+                                msg: format!(
+                                    "Static form cannot mention local variable ‘{}’",
+                                    q.name
+                                ),
+                            });
+                        }
+                    }
                     if let Some(tracker) = &mut self.unused {
                         tracker.record_local_use(&u);
                     }
@@ -3769,7 +3804,34 @@ impl<'a> Renamer<'a> {
             }
             Expr::Lit(l @ (Lit::Int(_) | Lit::Frac(_)), loc) if self.rebindable => self.rebound_literal(l, loc)?,
             Expr::Lit(l, loc) => Expr::Lit(l, loc),
-            Expr::App(f, a) => Expr::App(Box::new(self.expr(*f)?), Box::new(self.expr(*a)?)),
+            Expr::App(f, a) => {
+                let is_static_body = {
+                    let mut cur = f.as_ref();
+                    let mut nargs = 0usize;
+                    while let Expr::App(inner, _) = cur {
+                        nargs += 1;
+                        cur = inner.as_ref();
+                    }
+                    nargs == 5
+                        && matches!(
+                            cur,
+                            Expr::Var(q, _)
+                                if q.qual.as_deref() == Some("%G:GHC.Internal.StaticPtr")
+                                    && q.name == "mkStaticPtr#"
+                        )
+                };
+                let rf = self.expr(*f)?;
+                let ra = if is_static_body {
+                    let prev = self.static_min_local_depth;
+                    self.static_min_local_depth = Some(self.locals.len());
+                    let res = self.expr(*a);
+                    self.static_min_local_depth = prev;
+                    res?
+                } else {
+                    self.expr(*a)?
+                };
+                Expr::App(Box::new(rf), Box::new(ra))
+            }
             Expr::TyApp(e, t, loc) => {
                 if self.reject_expr_tyapp {
                     let is_synthetic_field_or_label = matches!(
@@ -6005,7 +6067,9 @@ fn scope_renamer<'a>(
         counter: 0,
         pat_seen: None,
         duplicate_record_fields: extensions.is_on("DuplicateRecordFields"),
+        disambiguate_record_fields: extensions.is_on("DisambiguateRecordFields"),
         field_selectors: extensions.is_on("FieldSelectors"),
+        static_min_local_depth: None,
         own_no_selectors: HashSet::default(),
         warn_duplicate_exports: false,
         boot: false,

@@ -1208,6 +1208,29 @@ impl Checker {
                     ),
                 });
             }
+            if dd.newtype && !self.unlifted_newtypes {
+                if let Some(ft) = field_tys.first() {
+                    let norm_ft = self.normalize(ft);
+                    let (fhead, _) = norm_ft.split_apps();
+                    let is_unlifted = matches!(
+                        fhead,
+                        Ty::Con(n) if Self::is_ffi_unlifted_scalar(n)
+                            || Self::is_ffi_unlifted_arg_only(n)
+                            || n.starts_with("Builtin.(#")
+                            || n.ends_with('#')
+                    );
+                    if is_unlifted {
+                        return Err(TcError {
+                            loc: dd.loc,
+                            msg: format!(
+                                "Newtype ‘{}’ wraps an unlifted type ‘{}’; enable UnliftedNewtypes",
+                                dd.name,
+                                self.show(&norm_ft)
+                            ),
+                        });
+                    }
+                }
+            }
             if !has_non_one_mult {
                 field_mults.clear();
             }
@@ -2310,6 +2333,41 @@ impl Checker {
             } else {
                 self.check_ffi_fun_type(&body, true)?;
             }
+        } else if !self.module.starts_with("GHC.") && self.module != "Builtin" && self.module != "Base" {
+            self.loc = ty.loc();
+            if !self.ghc_foreign_import_prim {
+                return self.err("The ‘prim’ calling convention requires GHCForeignImportPrim");
+            }
+            if !scheme.preds.is_empty() {
+                return self.err("Unacceptable type in foreign declaration: constraints are not allowed");
+            }
+            let is_unlifted_prim_ty = |t: &Ty| -> bool {
+                let u = self.ffi_unwrap_newtypes(t);
+                let (head, _) = u.split_apps();
+                matches!(
+                    head,
+                    Ty::Con(n) if Self::is_ffi_unlifted_scalar(n)
+                        || Self::is_ffi_unlifted_arg_only(n)
+                        || n.starts_with("Builtin.(#")
+                        || n.ends_with('#')
+                )
+            };
+            let mut cur = self.ffi_unwrap_newtypes(&body);
+            while let Some((a, r)) = cur.as_fun() {
+                if !is_unlifted_prim_ty(a) {
+                    return self.err(format!(
+                        "Unacceptable argument type in foreign import prim:\n  ‘{}’ is not an unlifted type",
+                        self.show(a)
+                    ));
+                }
+                cur = self.ffi_unwrap_newtypes(r);
+            }
+            if !is_unlifted_prim_ty(&cur) {
+                return self.err(format!(
+                    "Unacceptable result type in foreign import prim:\n  ‘{}’ is not an unlifted type",
+                    self.show(&cur)
+                ));
+            }
         }
         let total = arity + usize::from(io);
         let params: Vec<String> = (0..total).map(|_| self.fresh_name("fa")).collect();
@@ -2595,6 +2653,7 @@ impl Checker {
                 Some("OVERLAPPING") => OverlapMode::Overlapping,
                 Some("OVERLAPS") => OverlapMode::Overlaps,
                 Some("INCOHERENT") => OverlapMode::Incoherent,
+                _ if self.incoherent_instances => OverlapMode::Incoherent,
                 _ if self.overlapping_instances => OverlapMode::Overlaps,
                 _ => OverlapMode::None,
             }

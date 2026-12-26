@@ -1385,7 +1385,13 @@ impl Checker {
         } else {
             Expr::Var(op.clone(), loc)
         };
-        self.infer_app_spine(&head, vec![arg], expected)
+        let (core, ty) = self.infer_app_spine(&head, vec![arg], expected)?;
+        if !self.postfix_operators {
+            let a = self.meta();
+            let b = self.meta();
+            self.unify_at(&ty, &Ty::fun(a, b))?;
+        }
+        Ok((core, ty))
     }
 
     /// A right operator section `(\`op\` e)`: infers `op`, peels its first two arrow parameters
@@ -5490,9 +5496,32 @@ pub fn wrap_let(binds: Vec<(String, Core)>, body: Core) -> Core {
 pub fn prim_lit(p: &crate::syntax::token::PrimLit, negative: bool) -> (Core, &'static str) {
     use crate::syntax::token::PrimLit;
     let sign = if negative { "-" } else { "" };
+    let parse_signed = |s: &str| -> i128 {
+        let text = if negative {
+            if let Some(rest) = s.strip_prefix('-') {
+                rest.to_string()
+            } else {
+                format!("-{s}")
+            }
+        } else {
+            s.to_string()
+        };
+        text.parse::<i128>().unwrap_or(0)
+    };
+    let parse_unsigned = |s: &str| -> u64 {
+        parse_signed(s) as u64
+    };
     match p {
-        PrimLit::Int(s) => (Core::Lit(CLit::Int(format!("{sign}{s}").parse().unwrap_or(0))), "GHC.Prim.Int#"),
-        PrimLit::Word(s) => (Core::Lit(CLit::Int(s.parse::<i128>().unwrap_or(0) as u64 as i64)), "GHC.Prim.Word#"),
+        PrimLit::Int(s) => (Core::Lit(CLit::Int(parse_signed(s) as i64)), "GHC.Prim.Int#"),
+        PrimLit::Word(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as i64)), "GHC.Prim.Word#"),
+        PrimLit::Int8(s) => (Core::Lit(CLit::Int(parse_signed(s) as i8 as i64)), "GHC.Prim.Int8#"),
+        PrimLit::Word8(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as u8 as i64)), "GHC.Prim.Word8#"),
+        PrimLit::Int16(s) => (Core::Lit(CLit::Int(parse_signed(s) as i16 as i64)), "GHC.Prim.Int16#"),
+        PrimLit::Word16(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as u16 as i64)), "GHC.Prim.Word16#"),
+        PrimLit::Int32(s) => (Core::Lit(CLit::Int(parse_signed(s) as i32 as i64)), "GHC.Prim.Int32#"),
+        PrimLit::Word32(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as u32 as i64)), "GHC.Prim.Word32#"),
+        PrimLit::Int64(s) => (Core::Lit(CLit::Int(parse_signed(s) as i64)), "GHC.Prim.Int64#"),
+        PrimLit::Word64(s) => (Core::Lit(CLit::Int(parse_unsigned(s) as i64)), "GHC.Prim.Word64#"),
         PrimLit::Float(s) => (Core::Lit(CLit::Double(format!("{sign}{s}").parse().unwrap_or(0.0))), "GHC.Prim.Float#"),
         PrimLit::Double(s) => (Core::Lit(CLit::Double(format!("{sign}{s}").parse().unwrap_or(0.0))), "GHC.Prim.Double#"),
         PrimLit::Char(c) => (Core::Lit(CLit::Char(*c)), "GHC.Prim.Char#"),

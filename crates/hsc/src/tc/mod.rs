@@ -246,6 +246,18 @@ pub struct Checker {
     pub inferred_unsafe: bool,
     /// Whether `-XOverlappingInstances` or `-XIncoherentInstances` is enabled for this module.
     pub overlapping_instances: bool,
+    /// Whether `-XIncoherentInstances` is enabled for this module.
+    pub incoherent_instances: bool,
+    /// Whether `-XPostfixOperators` is enabled for this module.
+    pub postfix_operators: bool,
+    /// Whether `-XDeriveLift` is enabled for this module.
+    pub derive_lift: bool,
+    /// Whether `-XEmptyDataDeriving` is enabled for this module.
+    pub empty_data_deriving: bool,
+    /// Whether `-XUnliftedNewtypes` is enabled for this module.
+    pub unlifted_newtypes: bool,
+    /// Whether `-XGHCForeignImportPrim` is enabled for this module.
+    pub ghc_foreign_import_prim: bool,
     /// Whether `-XLinearTypes` is enabled for this module.
     pub linear_types: bool,
     /// Depth of enclosing scopes tracking linear variable usage (0 on non-linear fast path).
@@ -385,6 +397,12 @@ impl Checker {
             safe_mode: crate::syntax::extensions::SafeMode::None,
             inferred_unsafe: false,
             overlapping_instances: false,
+            incoherent_instances: false,
+            postfix_operators: true,
+            derive_lift: true,
+            empty_data_deriving: true,
+            unlifted_newtypes: true,
+            ghc_foreign_import_prim: false,
             linear_types: false,
             usage_depth: 0,
             cur_usage: usage::UsageEnv::empty(),

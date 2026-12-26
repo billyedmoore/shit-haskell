@@ -264,8 +264,16 @@ impl Q<'_, '_> {
             Lit::Char(c) => wrap("charL", Expr::Lit(Lit::Char(*c), self.loc)),
             Lit::Str(s) => wrap("stringL", self.str(s)),
             Lit::Prim(p) => match p {
-                PrimLit::Int(n) => wrap("intPrimL", Expr::Lit(Lit::Int(n.clone()), self.loc)),
-                PrimLit::Word(n) => wrap("wordPrimL", Expr::Lit(Lit::Int(n.clone()), self.loc)),
+                PrimLit::Int(n)
+                | PrimLit::Int8(n)
+                | PrimLit::Int16(n)
+                | PrimLit::Int32(n)
+                | PrimLit::Int64(n) => wrap("intPrimL", Expr::Lit(Lit::Int(n.clone()), self.loc)),
+                PrimLit::Word(n)
+                | PrimLit::Word8(n)
+                | PrimLit::Word16(n)
+                | PrimLit::Word32(n)
+                | PrimLit::Word64(n) => wrap("wordPrimL", Expr::Lit(Lit::Int(n.clone()), self.loc)),
                 PrimLit::Float(s) => wrap("floatPrimL", Expr::Lit(Lit::Frac(s.clone()), self.loc)),
                 PrimLit::Double(s) => wrap("doublePrimL", Expr::Lit(Lit::Frac(s.clone()), self.loc)),
                 PrimLit::Char(c) => wrap("charPrimL", Expr::Lit(Lit::Char(*c), self.loc)),

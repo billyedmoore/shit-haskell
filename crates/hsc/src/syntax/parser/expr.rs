@@ -539,6 +539,9 @@ impl Parser {
         let loc = e.loc();
         let is_con = matches!(e, Expr::Con(..));
         let overloaded_upd = !is_con && self.exts.is_on("OverloadedRecordUpdate");
+        if !overloaded_upd {
+            self.require_ext("TraditionalRecordSyntax")?;
+        }
         self.bump();
         // Record braces open an explicit layout context, as in GHC.
         self.ctx.push(super::Ctx::Explicit);
@@ -577,6 +580,7 @@ impl Parser {
                     // In a pattern, a field may be a view pattern (`C { f = view -> p }`).
                     Some(self.list_elem()?)
                 } else {
+                    self.require_ext("NamedFieldPuns")?;
                     None
                 };
                 fields.push((f, subs, val, floc));
@@ -665,6 +669,7 @@ impl Parser {
         match self.tok().clone() {
             Tok::VarSym(_) if self.at_neg_lit() || self.at_lexical_neg() => {
                 let lexical = self.at_lexical_neg();
+                let neg_lit = self.at_neg_lit();
                 self.bump();
                 let inner = if lexical {
                     if self.real() && self.starts_block_argument() {
@@ -677,6 +682,22 @@ impl Parser {
                 };
                 match inner {
                     Expr::Lit(Lit::Prim(p), _) => Ok(Expr::Lit(Lit::Prim(negate_prim(p)), loc)),
+                    Expr::Lit(Lit::Int(s), _) if neg_lit => {
+                        let neg = if let Some(rest) = s.strip_prefix('-') {
+                            rest.to_string()
+                        } else {
+                            format!("-{s}")
+                        };
+                        Ok(Expr::Lit(Lit::Int(neg), loc))
+                    }
+                    Expr::Lit(Lit::Frac(s), _) if neg_lit => {
+                        let neg = if let Some(rest) = s.strip_prefix('-') {
+                            rest.to_string()
+                        } else {
+                            format!("-{s}")
+                        };
+                        Ok(Expr::Lit(Lit::Frac(neg), loc))
+                    }
                     expr => Ok(Expr::OpChain(vec![OpItem::Neg(loc), OpItem::Operand(expr)], loc)),
                 }
             }
@@ -1228,6 +1249,9 @@ impl Parser {
         }
         self.bump();
         self.expect_special(')')?;
+        if elems.iter().any(Option::is_none) && elems.iter().any(Option::is_some) {
+            self.require_ext("TupleSections")?;
+        }
         Ok(Expr::Tuple(elems, loc))
     }
 
@@ -1242,6 +1266,9 @@ impl Parser {
             }
         }
         self.expect_special(')')?;
+        if elems.iter().any(Option::is_none) && elems.iter().any(Option::is_some) {
+            self.require_ext("TupleSections")?;
+        }
         Ok(Expr::Tuple(elems, loc))
     }
 
@@ -1286,6 +1313,9 @@ impl Parser {
         if self.at_res(ROp::Bar) {
             let mut branches = Vec::new();
             while self.at_res(ROp::Bar) {
+                if !branches.is_empty() {
+                    self.require_ext("ParallelListComp")?;
+                }
                 self.bump();
                 let mut quals = Vec::new();
                 loop {
@@ -2040,6 +2070,14 @@ fn negate_prim(p: crate::syntax::token::PrimLit) -> crate::syntax::token::PrimLi
     match p {
         PrimLit::Int(s) => PrimLit::Int(neg(s)),
         PrimLit::Word(s) => PrimLit::Word(neg(s)),
+        PrimLit::Int8(s) => PrimLit::Int8(neg(s)),
+        PrimLit::Word8(s) => PrimLit::Word8(neg(s)),
+        PrimLit::Int16(s) => PrimLit::Int16(neg(s)),
+        PrimLit::Word16(s) => PrimLit::Word16(neg(s)),
+        PrimLit::Int32(s) => PrimLit::Int32(neg(s)),
+        PrimLit::Word32(s) => PrimLit::Word32(neg(s)),
+        PrimLit::Int64(s) => PrimLit::Int64(neg(s)),
+        PrimLit::Word64(s) => PrimLit::Word64(neg(s)),
         PrimLit::Float(s) => PrimLit::Float(neg(s)),
         PrimLit::Double(s) => PrimLit::Double(neg(s)),
         other => other,
