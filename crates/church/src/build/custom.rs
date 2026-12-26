@@ -227,15 +227,36 @@ pub fn build_custom_unit(
                 .collect();
             cfg_cmd.arg(format!("--flags={}", fl.join(" ")));
         }
-        for dep_uid in &unit.depends {
+        // Cabal's `./Setup configure` configures all components of the package at once
+        // (e.g., building `exe:darcs` also configures and builds the internal library).
+        // Pass `--dependency=` pins for every external dependency across all sibling plan
+        // units of this package so Cabal never picks a conflicting version (such as boot
+        // `bytestring-0.12` vs store `bytestring-0.11`) from the shared store package DB.
+        let mut seen_deps: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut add_dep = |dep_uid: &str| {
             if let Some(du) = ctx.plan.units.get(dep_uid) {
-                match &du.comp {
-                    CompKey::Lib(Some(sub)) => {
-                        cfg_cmd.arg(format!("--dependency={}:{sub}={dep_uid}", du.pkg_name));
-                    }
-                    _ => {
-                        cfg_cmd.arg(format!("--dependency={}={dep_uid}", du.pkg_name));
-                    }
+                if du.pkg_name == unit.pkg_name && du.version == unit.version {
+                    return;
+                }
+                let dep_key = match &du.comp {
+                    CompKey::Lib(Some(sub)) => format!("{}:{sub}", du.pkg_name),
+                    _ => du.pkg_name.clone(),
+                };
+                if seen_deps.insert(dep_key.clone()) {
+                    cfg_cmd.arg(format!("--dependency={dep_key}={dep_uid}"));
+                }
+            }
+        };
+        for dep_uid in &unit.depends {
+            add_dep(dep_uid);
+        }
+        for sibling in ctx.plan.units.values() {
+            if sibling.pkg_name == unit.pkg_name
+                && sibling.version == unit.version
+                && sibling.unit_id != unit.unit_id
+            {
+                for dep_uid in &sibling.depends {
+                    add_dep(dep_uid);
                 }
             }
         }

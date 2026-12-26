@@ -2998,11 +2998,11 @@ impl Reify {
         let nothing = Expr::Con(QName { qual: Some("%G:GHC.Internal.Maybe".into()), name: "Nothing".into() }, loc);
         let empty = Expr::List(Vec::new(), loc);
         let dec = if dd.newtype && cons.len() == 1 {
-            let mut f = app(app(app(app(self.syn("NewtypeD"), empty.clone()), self.own(true, &dd.name)), Expr::List(tvs, loc)), nothing);
+            let mut f = app(app(app(app(self.syn("NewtypeD"), empty.clone()), self.own(true, &dd.name)), Expr::List(tvs, loc)), nothing.clone());
             f = app(f, cons[0].clone());
             app(f, empty.clone())
         } else {
-            let f = app(app(app(app(self.syn("DataD"), empty.clone()), self.own(true, &dd.name)), Expr::List(tvs, loc)), nothing);
+            let f = app(app(app(app(self.syn("DataD"), empty.clone()), self.own(true, &dd.name)), Expr::List(tvs, loc)), nothing.clone());
             app(app(f, Expr::List(cons, loc)), empty.clone())
         };
         out.push(entry(&dd.name, app(self.syn("TyConI"), dec)));
@@ -3010,9 +3010,43 @@ impl Reify {
         let result = dd.tyvars.iter().fold(app(self.syn("ConT"), self.own(true, &dd.name)), |acc, tv| {
             app(app(self.syn("AppT"), acc), app(self.syn("VarT"), self.mk_name(&tv.name)))
         });
+        let mut seen_fields: crate::fx::FxHashSet<&str> = Default::default();
         for c in &dd.cons {
             let info = self.con_data_con_info(c, &self.own(true, &dd.name), &result, &dd.tyvars);
             out.push(entry(&c.name, info));
+            if let ConFields::Record(groups) = &c.fields {
+                let rec_ty = match &c.gadt_result {
+                    Some(res) => self.ty(res),
+                    None => result.clone(),
+                };
+                for (names, field) in groups {
+                    for fname in names {
+                        if !seen_fields.insert(fname.as_str()) {
+                            continue;
+                        }
+                        let mut ty = app(
+                            app(self.syn("AppT"), app(app(self.syn("AppT"), self.syn("ArrowT")), rec_ty.clone())),
+                            self.ty(&field.ty),
+                        );
+                        if !dd.tyvars.is_empty() {
+                            let binders: Vec<Expr> = dd
+                                .tyvars
+                                .iter()
+                                .map(|tv| {
+                                    let k = match &tv.kind {
+                                        Some(k) => self.kind_ty(k),
+                                        None => self.arity_kind(Self::dd_var_arity(dd, &tv.name)),
+                                    };
+                                    app(app(app(self.syn("KindedTV"), self.mk_name(&tv.name)), self.syn("SpecifiedSpec")), k)
+                                })
+                                .collect();
+                            ty = app(app(app(self.syn("ForallT"), Expr::List(binders, loc)), empty.clone()), ty);
+                        }
+                        let info = app(app(app(self.syn("VarI"), self.own(false, fname)), ty), nothing.clone());
+                        out.push(entry(fname, info));
+                    }
+                }
+            }
         }
     }
 

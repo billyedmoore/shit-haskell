@@ -9,10 +9,10 @@
 use std::collections::{HashMap, HashSet};
 
 use super::expr::{boxing_types, is_boxing_con, qkey};
-use super::types::{subst_gen, unqualify, Metas, Ty, ARROW, LIST};
+use super::types::{subst_gen, unqualify, Metas, Pred, Ty, ARROW, LIST};
 use super::Checker;
 use crate::diagnostic::Warning;
-use crate::syntax::ast::{Alt as AstAlt, Body, Clause, Expr, Lit, Loc, Pat, Rhs, Stmt};
+use crate::syntax::ast::{Alt as AstAlt, Body, Clause, Decl, Expr, Lit, Loc, Pat, Rhs, Stmt};
 
 /// Maximum number of missing pattern witnesses shown before `...`.
 const MAX_SHOWN_WITNESSES: usize = 4;
@@ -691,10 +691,8 @@ impl<'a> PatChecker<'a> {
             return None;
         }
         for pred in &con.scheme.preds {
-            if is_eq_pred(&pred.class) && pred.args.len() == 2 {
-                if !u.unify(&pred.args[0], &pred.args[1]) {
-                    return None;
-                }
+            if !self.check_con_pred(&mut u, pred, 0) {
+                return None;
             }
         }
 
@@ -726,6 +724,57 @@ impl<'a> PatChecker<'a> {
             field_tys: resolved_fields,
             next_refs,
         })
+    }
+
+    /// Checks whether a constructor's existential constraint `pred` is satisfiable under the
+    /// current pattern unifier `u`. Returns `false` if it is directly contradictory (`TypeError`,
+    /// `Unsatisfiable`, or an unsatisfiable equality) or reduces to one through a constraint
+    /// family such as `GHC.Internal.TypeError.Assert` (used by `GHC.TypeNats.(<=)`).
+    fn check_con_pred(&self, u: &mut PatUnifier<'_>, pred: &Pred, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        if is_eq_pred(&pred.class) && pred.args.len() == 2 {
+            return u.unify(&pred.args[0], &pred.args[1]);
+        }
+        if is_insoluble_constraint_class(&pred.class) {
+            return false;
+        }
+        if pred.class == "Builtin.()" && pred.args.is_empty() {
+            return true;
+        }
+        if pred.class.starts_with("Builtin.(") && pred.class.ends_with(')') {
+            for arg in &pred.args {
+                let resolved = u.resolve_deep(arg, 0);
+                let norm = self.checker.normalize(&resolved);
+                let (h, args) = norm.strip_kind_sig().split_apps();
+                if let Ty::Con(c) = h {
+                    let sub = Pred {
+                        class: c.clone(),
+                        args: args.into_iter().cloned().collect(),
+                    };
+                    if !self.check_con_pred(u, &sub, depth + 1) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if self.checker.env.families.contains_key(&pred.class) {
+            let resolved_args: Vec<Ty> = pred.args.iter().map(|a| u.resolve_deep(a, 0)).collect();
+            let norm = self.checker.normalize(&Ty::apps(Ty::con(&pred.class), resolved_args));
+            let (h, args) = norm.strip_kind_sig().split_apps();
+            if let Ty::Con(c) = h {
+                if c != &pred.class {
+                    let sub = Pred {
+                        class: c.clone(),
+                        args: args.into_iter().cloned().collect(),
+                    };
+                    return self.check_con_pred(u, &sub, depth + 1);
+                }
+            }
+        }
+        true
     }
 
     fn is_uninhabited_type(&mut self, ty: &Ty, refs: &HashMap<u32, Ty>, inhabit_depth: usize) -> bool {
@@ -924,7 +973,9 @@ impl<'a> PatChecker<'a> {
                 self.convert_pat(sub, ty, refs)
             }
             Pat::Lazy(sub, loc) => {
-                self.check_lazy_inner(sub, ty, refs, *loc);
+                if !self.checker.pat_warnings_suppressed_at(*loc) {
+                    self.check_lazy_inner(sub, ty, refs, *loc);
+                }
                 MPat::Wild
             }
             Pat::Lit(lit, _) => self.convert_lit(lit, false, ty, refs),
@@ -1494,6 +1545,7 @@ impl<'a> PatChecker<'a> {
                 }
                 Body::Guarded(alts) => {
                     let mut guard_covered = false;
+                    let mut guard_refined: Vec<Vec<MPat>> = Vec::new();
                     for (stmts, expr) in alts {
                         if guard_covered {
                             if check_overlap {
@@ -1505,10 +1557,16 @@ impl<'a> PatChecker<'a> {
                         }
                         if is_unconditional_guard(self.checker, stmts) {
                             guard_covered = true;
+                        } else if let Some(refined) =
+                            self.guard_refined_row(pats, &mpats, tys, stmts, &refs)
+                        {
+                            guard_refined.push(refined);
                         }
                     }
                     if guard_covered {
                         covered.push(mpats);
+                    } else {
+                        covered.extend(guard_refined);
                     }
                 }
             }
@@ -1527,6 +1585,63 @@ impl<'a> PatChecker<'a> {
                 self.out_warnings.push((match_loc, msg, incomplete_flag));
             }
         }
+    }
+
+    /// When a guarded alternative consists solely of unconditional guards and pattern-guard
+    /// bindings `pat <- param` targeting distinct wildcard parameter columns of the row,
+    /// returns the refined pattern row covered by that guard alternative (e.g.
+    /// `literal s | Left a <- s = ... | Right b <- s = ...`).
+    fn guard_refined_row(
+        &mut self,
+        pats: &[Pat],
+        mpats: &[MPat],
+        tys: &[Ty],
+        stmts: &[Stmt],
+        refs: &HashMap<u32, Ty>,
+    ) -> Option<Vec<MPat>> {
+        let mut param_cols: HashMap<&str, usize> = HashMap::new();
+        for (col, (p, mp)) in pats.iter().zip(mpats).enumerate() {
+            if matches!(mp, MPat::Wild) {
+                if let Some(name) = param_var_name(p) {
+                    param_cols.insert(name, col);
+                }
+            }
+        }
+        if param_cols.is_empty() {
+            return None;
+        }
+        let mut refined = mpats.to_vec();
+        let mut refined_any = false;
+        let mut used_cols: HashSet<usize> = HashSet::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { decls, .. } => {
+                    for d in decls {
+                        remove_decl_bound_names(d, &mut param_cols);
+                    }
+                }
+                Stmt::Expr { expr, .. } => {
+                    if !is_always_true_expr(expr) {
+                        return None;
+                    }
+                }
+                Stmt::Bind { pat, expr, .. } => {
+                    if is_irrefutable_pat(self.checker, pat) {
+                        remove_pat_bound_names(pat, &mut param_cols);
+                    } else if let Some(col) = expr_param_col(expr, &param_cols) {
+                        if !used_cols.insert(col) {
+                            return None;
+                        }
+                        refined[col] = self.convert_pat(pat, &tys[col], refs);
+                        refined_any = true;
+                        remove_pat_bound_names(pat, &mut param_cols);
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+        refined_any.then_some(refined)
     }
 
     fn format_incomplete(&self, tys: &[Ty], witnesses: &[Vec<Witness>], context_desc: &str) -> String {
@@ -1682,6 +1797,13 @@ fn is_eq_pred(class: &str) -> bool {
     )
 }
 
+fn is_insoluble_constraint_class(class: &str) -> bool {
+    class == "TypeError"
+        || class.ends_with(".TypeError")
+        || class == "GHC.Internal.TypeError.Unsatisfiable"
+        || class == "GHC.TypeError.Unsatisfiable"
+}
+
 fn is_gadt_tycon(checker: &Checker, tc_name: &str) -> bool {
     let Some(info) = checker.env.tycons.get(tc_name) else {
         return false;
@@ -1752,6 +1874,69 @@ fn is_unconditional_guard(checker: &Checker, stmts: &[Stmt]) -> bool {
         Stmt::Expr { expr, .. } => is_always_true_expr(expr),
         Stmt::Bind { pat, .. } => is_irrefutable_pat(checker, pat),
     })
+}
+
+fn param_var_name(pat: &Pat) -> Option<&str> {
+    match pat {
+        Pat::Var(v, _) => Some(v.as_str()),
+        Pat::As(v, _, _) => Some(v.as_str()),
+        Pat::Bang(inner, _) | Pat::Lazy(inner, _) | Pat::Sig(inner, _, _) => param_var_name(inner),
+        _ => None,
+    }
+}
+
+fn expr_param_col(expr: &Expr, param_cols: &HashMap<&str, usize>) -> Option<usize> {
+    match expr {
+        Expr::Sig(inner, _, _) => expr_param_col(inner, param_cols),
+        Expr::Var(q, _) if q.qual.is_none() => param_cols.get(q.name.as_str()).copied(),
+        _ => None,
+    }
+}
+
+fn remove_pat_bound_names(pat: &Pat, param_cols: &mut HashMap<&str, usize>) {
+    match pat {
+        Pat::Var(v, _) => {
+            param_cols.remove(v.as_str());
+        }
+        Pat::As(v, inner, _) => {
+            param_cols.remove(v.as_str());
+            remove_pat_bound_names(inner, param_cols);
+        }
+        Pat::Bang(inner, _) | Pat::Lazy(inner, _) | Pat::Sig(inner, _, _) | Pat::View(_, inner, _) => {
+            remove_pat_bound_names(inner, param_cols);
+        }
+        Pat::Con(_, args, _) | Pat::Tuple(args, _) | Pat::List(args, _) => {
+            for a in args {
+                remove_pat_bound_names(a, param_cols);
+            }
+        }
+        Pat::Rec { fields, .. } => {
+            for (f, sub) in fields {
+                if let Some(p) = sub {
+                    remove_pat_bound_names(p, param_cols);
+                } else {
+                    param_cols.remove(f.name.as_str());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remove_decl_bound_names(decl: &Decl, param_cols: &mut HashMap<&str, usize>) {
+    match decl {
+        Decl::Fun { name, .. } => {
+            param_cols.remove(name.as_str());
+        }
+        Decl::PatBind { pat, .. } => remove_pat_bound_names(pat, param_cols),
+        Decl::MultBind { decl, .. } => remove_decl_bound_names(decl, param_cols),
+        Decl::Many(ds) => {
+            for d in ds {
+                remove_decl_bound_names(d, param_cols);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn is_always_true_expr(expr: &Expr) -> bool {
@@ -2050,10 +2235,15 @@ impl Checker {
         self.suppress_pat_warnings || self.speculative
     }
 
+    #[inline]
+    fn pat_warnings_suppressed_at(&self, loc: Loc) -> bool {
+        self.pat_warnings_suppressed() || loc.line == 0 || self.th_splice_locs.contains(&loc)
+    }
+
     /// Checks exhaustiveness and redundancy of function equations (`fun_clauses`).
     pub(crate) fn check_clauses_exhaustiveness(&mut self, clauses: &[Clause], arg_tys: &[Ty], name: &str) {
-        if self.pat_warnings_suppressed()
-            || clauses.is_empty()
+        if clauses.is_empty()
+            || self.pat_warnings_suppressed_at(clauses[0].loc)
             || is_patsyn_selector(clauses)
             || arg_tys.iter().any(|t| touches_poisoned_meta(&self.metas, t))
         {
@@ -2142,8 +2332,7 @@ impl Checker {
         loc: Loc,
         ctx: CaseContext,
     ) {
-        if self.pat_warnings_suppressed()
-            || loc.line == 0
+        if self.pat_warnings_suppressed_at(loc)
             || touches_poisoned_meta(&self.metas, scrut_ty)
         {
             return;
@@ -2198,8 +2387,7 @@ impl Checker {
         scrut_ty: &Ty,
         loc: Loc,
     ) {
-        if self.pat_warnings_suppressed()
-            || loc.line == 0
+        if self.pat_warnings_suppressed_at(loc)
             || touches_poisoned_meta(&self.metas, scrut_ty)
         {
             return;
@@ -2262,8 +2450,7 @@ impl Checker {
 
     /// Checks a lambda's parameter patterns (`-Wincomplete-uni-patterns`).
     pub(crate) fn check_uni_patterns(&mut self, pats: &[Pat], arg_tys: &[Ty], loc: Loc, ctx: UniContext) {
-        if self.pat_warnings_suppressed()
-            || loc.line == 0
+        if self.pat_warnings_suppressed_at(loc)
             || pats.is_empty()
             || arg_tys.iter().any(|t| touches_poisoned_meta(&self.metas, t))
         {
@@ -2295,8 +2482,7 @@ impl Checker {
 
     /// Checks a pattern binding (`let p = e` / top-level `p = e`).
     pub(crate) fn check_pat_bind(&mut self, pat: &Pat, rhs: &Rhs, ty: &Ty, loc: Loc) {
-        if self.pat_warnings_suppressed()
-            || loc.line == 0
+        if self.pat_warnings_suppressed_at(loc)
             || touches_poisoned_meta(&self.metas, ty)
         {
             return;
@@ -2329,7 +2515,7 @@ impl Checker {
 
     /// Checks a multi-way `if` expression for redundant and non-exhaustive guards.
     pub(crate) fn check_multi_if(&mut self, alts: &[(Vec<Stmt>, Expr)], loc: Loc) {
-        if self.pat_warnings_suppressed() || loc.line == 0 {
+        if self.pat_warnings_suppressed_at(loc) {
             return;
         }
         let check_overlap = self
@@ -2378,8 +2564,7 @@ impl Checker {
         scrut_var: Option<&str>,
         loc: Loc,
     ) {
-        if self.pat_warnings_suppressed()
-            || loc.line == 0
+        if self.pat_warnings_suppressed_at(loc)
             || touches_poisoned_meta(&self.metas, scrut_ty)
         {
             return;

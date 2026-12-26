@@ -986,6 +986,7 @@ impl Checker {
                 args: p.args.iter().map(|a| subst_gen(a, &skolems)).collect(),
             })
             .collect();
+        self.infer_skol_kinds_from_sig(&[&ty], &preds, &skolems);
         let dparams: Vec<String> = preds.iter().map(|_| self.fresh_name("dg")).collect();
         let givens_len = self.givens.len();
         for (p, d) in preds.iter().zip(&dparams) {

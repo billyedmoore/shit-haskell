@@ -636,13 +636,24 @@ impl Checker {
         }
 
         // Equations: closed families in order, then the instances of open families.
+        let local_cons = self.build_local_cons(decls);
         for (d, _) in &family_decls {
             if let Decl::TypeFamily { name, equations: Some(eqs), .. } = d {
                 let key = format!("{}.{name}", self.module);
                 for e in eqs {
                     // A closed family's equations are written with its own name.
                     let _ = name;
-                    if let Err(err) = self.add_family_equation(&key, &e.args, &e.rhs, e.loc) {
+                    let (var_kinds, implicit_kinds) =
+                        self.infer_family_equation_kinds(&key, &e.args, &e.rhs, e.loc, &local_cons);
+                    if let Err(err) = self.add_family_equation_kinded(
+                        &key,
+                        &e.args,
+                        &e.rhs,
+                        e.loc,
+                        false,
+                        &var_kinds,
+                        implicit_kinds,
+                    ) {
                         self.record_error(err);
                     }
                 }
@@ -662,7 +673,6 @@ impl Checker {
                 _ => {}
             }
         }
-        let local_cons = self.build_local_cons(decls);
         for (d, default, inst) in instance_eqs {
             if let Decl::TypeInstance { name, equation, .. } = d {
                 let key = global_tycon_name(name);
@@ -2986,12 +2996,35 @@ impl Checker {
                 args: p.args.iter().map(|t| subst_gen(t, &skolems)).collect(),
             })
             .collect();
+        let head_refs: Vec<&Ty> = head.iter().collect();
+        self.infer_skol_kinds_from_sig(&head_refs, &ctx, &skolems);
         let dparams: Vec<String> = ctx.iter().map(|_| self.fresh_name("di")).collect();
         let givens_len = self.givens.len();
+        // Kind variables mentioned in kind annotations on instance binders, context, or head
+        // (e.g. `instance (TraversableFC (t :: (l -> Type) -> (k -> Type))) => ...`) also scope
+        // over InstanceSigs and method bodies under ScopedTypeVariables.
+        let mut inst_kind_vars: Vec<String> = Vec::new();
+        for b in &id.binders {
+            if let Some(k) = &b.kind {
+                super::bind::kind_vars_of(k, true, &mut inst_kind_vars);
+            }
+        }
+        for c in &id.context {
+            super::bind::kind_vars_of(c, false, &mut inst_kind_vars);
+        }
+        super::bind::kind_vars_of(&id.head, false, &mut inst_kind_vars);
+        inst_kind_vars.retain(|v| !tvs.contains(v));
+        let inst_kind_skolems: Vec<(String, Ty)> = inst_kind_vars
+            .iter()
+            .map(|n| (n.clone(), self.metas.fresh_skolem(n)))
+            .collect();
         // The instance head's variables scope over its methods.
         let scope_len = self.scoped.len();
         if self.scoped_type_variables {
             for (n, sk) in tvs.iter().zip(&skolems) {
+                self.scoped.push((n.clone(), sk.clone()));
+            }
+            for (n, sk) in &inst_kind_skolems {
                 self.scoped.push((n.clone(), sk.clone()));
             }
         }
@@ -3065,6 +3098,9 @@ impl Checker {
                                 for (n, sk) in tvs.iter().zip(&skolems) {
                                     tc.scoped.push((n.clone(), sk.clone()));
                                 }
+                                for (n, sk) in &inst_kind_skolems {
+                                    tc.scoped.push((n.clone(), sk.clone()));
+                                }
                             }
                             let inst_sch = tc.sig_scheme(sig_ty, &[]);
                             tc.scoped.truncate(sig_scope);
@@ -3116,8 +3152,10 @@ impl Checker {
                                 let saved_skol_apps = tc.skol_apps.clone();
                                 let saved_skol_kinds = tc.skol_kinds.clone();
                                 let saved_skol_kind_tys = tc.skol_kind_tys.clone();
+                                let mut method_preds: Vec<Pred> = Vec::new();
                                 for (q, d) in mscheme.preds.iter().skip(1).zip(&own) {
                                     let pred = super::types::subst_gen_pred(q, &margs);
+                                    method_preds.push(pred.clone());
                                     tc.add_given(super::Given { pred, ev: Core::Var(d.clone()) });
                                 }
                                 // A class method signature may hide `Pred =>` / `forall` inside a
@@ -3134,8 +3172,12 @@ impl Checker {
                                     &mut peeled_skols,
                                 );
                                 for (pred, d) in extra_givens {
+                                    method_preds.push(pred.clone());
                                     tc.add_given(super::Given { pred, ev: Core::Var(d) });
                                 }
+                                let mut default_skols: Vec<Ty> = margs.iter().skip(info.nparams as usize).cloned().collect();
+                                default_skols.extend(peeled_skols.iter().cloned());
+                                tc.infer_skol_kinds_from_sig(&[&mty], &method_preds, &default_skols);
                                 let mut dargs: Vec<Ty> = head.clone();
                                 while dargs.len() < ds.nvars as usize {
                                     dargs.push(tc.metas.fresh(tc.level));
@@ -4340,7 +4382,7 @@ fn cyclic_components(edges: &[Vec<usize>]) -> impl Iterator<Item = Vec<usize>> +
 fn standard_instance_argument(ty: &Ty) -> bool {
     let (head, args) = ty.split_apps();
     let mut seen = std::collections::HashSet::new();
-    matches!(head, Ty::Con(name) if !name.starts_with('#'))
+    matches!(head, Ty::Con(_))
         && args.iter().all(|arg| matches!(arg, Ty::Gen(id) if seen.insert(*id)))
 }
 
@@ -4387,19 +4429,29 @@ impl Checker {
             if !seen.insert(c.clone()) {
                 continue;
             }
+            if let Some(ck) = self.kinds.tycons.get(&c) {
+                let (params, _) = super::kinds::split_arrows(ck);
+                if let Some(last) = params.last() {
+                    let k_arity = super::kinds::split_arrows(last).0.len();
+                    if k_arity > 0 {
+                        return k_arity;
+                    }
+                }
+            }
+            if let Some(info) = self.env.classes.get(&c) {
+                let p = info.nparams.saturating_sub(1);
+                let n = info.methods.iter().map(|(_, m)| applied(&m.ty, p)).max().unwrap_or(0);
+                if n > 0 {
+                    return n;
+                }
+                for sup in &info.supers {
+                    if sup.args.last() == Some(&Ty::Gen(p)) {
+                        todo.push(sup.class.clone());
+                    }
+                }
+            }
             if is_constructor_class(&c) {
                 return 1;
-            }
-            let Some(info) = self.env.classes.get(&c) else { continue };
-            let p = info.nparams.saturating_sub(1);
-            let n = info.methods.iter().map(|(_, m)| applied(&m.ty, p)).max().unwrap_or(0);
-            if n > 0 {
-                return n;
-            }
-            for sup in &info.supers {
-                if sup.args.last() == Some(&Ty::Gen(p)) {
-                    todo.push(sup.class.clone());
-                }
             }
         }
         if let Some(ck) = self.kinds.tycons.get(cls) {

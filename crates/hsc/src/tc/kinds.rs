@@ -2320,8 +2320,86 @@ impl Checker {
                 skol_kinds.insert(*id, k.clone());
                 k
             }
-            Ty::Qual(_, _) | Ty::Forall(_, _, _) | Ty::ForallVis(_, _) => Kind::Star,
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                self.infer_pred_kinds(ps, skol_kinds);
+                let _ = self.infer_ty_kind(b, skol_kinds);
+                Kind::Star
+            }
+            Ty::ForallVis(_, b) => {
+                let _ = self.infer_ty_kind(b, skol_kinds);
+                Kind::Star
+            }
             Ty::Meta(_) | Ty::Gen(_) | Ty::Bound(_) => self.kinds.fresh(),
+        }
+    }
+
+    pub(super) fn infer_pred_kinds(&mut self, preds: &[super::types::Pred], skol_kinds: &mut HashMap<u32, Kind>) {
+        for p in preds {
+            if let Some(ck) = self.lookup_tycon_kind(&p.class) {
+                let mut cur = self.kinds.instantiate(&ck, &mut Vec::new());
+                for a in &p.args {
+                    cur = self.kinds.instantiate_forall(&cur);
+                    let ka = self.infer_ty_kind(a, skol_kinds);
+                    let rest = self.kinds.fresh();
+                    let _ = self.kinds.unify(&cur, &arr(ka, rest.clone()));
+                    cur = rest;
+                }
+            } else {
+                for a in &p.args {
+                    let _ = self.infer_ty_kind(a, skol_kinds);
+                }
+            }
+        }
+    }
+
+    /// Infers structural kind tags for skolem variables from how they are used in `tys` and
+    /// `preds` (e.g. `f` applied to `x` or passed to `f :@@: (x ':&&: xs)` gets kind `->:_`),
+    /// recording any non-wildcard tags not already explicitly annotated in `self.skol_kinds`
+    /// (or refining an existing tag containing `_` when the inferred tag is strictly more specific).
+    pub(super) fn infer_skol_kinds_from_sig(&mut self, tys: &[&Ty], preds: &[super::types::Pred], skolems: &[Ty]) {
+        let mut targets: Vec<u32> = Vec::new();
+        let mut inferred: HashMap<u32, Kind> = HashMap::new();
+        for s in skolems {
+            if let Ty::Skol(id, _) = s {
+                match self.skol_kinds.get(id) {
+                    None => targets.push(*id),
+                    Some(existing) => {
+                        if existing.contains('_') {
+                            targets.push(*id);
+                        }
+                        if let Some(k_ty) = self.skol_kind_tys.get(id).cloned() {
+                            if let Some(k) = self.ty_to_kind(&k_ty) {
+                                inferred.insert(*id, k);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        for t in tys {
+            let _ = self.infer_ty_kind(t, &mut inferred);
+        }
+        self.infer_pred_kinds(preds, &mut inferred);
+        for id in targets {
+            if let Some(k) = inferred.get(&id) {
+                let z = self.kinds.zonk(k);
+                if let Some(tag) = self.kind_to_tag(&z) {
+                    if tag != "_" {
+                        match self.skol_kinds.get(&id) {
+                            None => {
+                                self.skol_kinds.insert(id, tag);
+                            }
+                            Some(old) if old != &tag && super::families::kind_at_least_as_general(old, &tag) => {
+                                self.skol_kinds.insert(id, tag);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
         }
     }
 
