@@ -2148,6 +2148,15 @@ fn fam_eqns_compatible(a: &FamEqn, b: &FamEqn) -> bool {
                 }
                 unify_pat(a1, a2, subst)
             }
+            // `->` is `FUN 'Many`, so it is NOT apart from `FUN m` (or `f m`).
+            (Ty::Con(a), Ty::App(..)) if a == super::types::ARROW => {
+                let expanded = Ty::app(Ty::con(super::types::FUN), Ty::con(super::types::MULT_MANY));
+                unify_pat(&expanded, &y, subst)
+            }
+            (Ty::App(..), Ty::Con(b)) if b == super::types::ARROW => {
+                let expanded = Ty::app(Ty::con(super::types::FUN), Ty::con(super::types::MULT_MANY));
+                unify_pat(&x, &expanded, subst)
+            }
             (Ty::Con(c1), Ty::Con(c2)) => Some(c1 == c2),
             (Ty::Con(_), Ty::App(..)) | (Ty::App(..), Ty::Con(_)) => Some(false),
             _ => None,
