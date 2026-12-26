@@ -1557,7 +1557,7 @@ pub fn alloc_pinned_bytes(m: &mut Machine, n: usize, align: usize, pinned: bool)
     let cap0 = unsafe { &mut *rt.cap0_machine() };
     heap::tag_ptr(
         cap0.heap
-            .alloc_pinned(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32), pinned),
+            .alloc_pinned_uninit(1 + words, align, heap::header(kind::BYTES, words as u32, n as u32), pinned),
         1,
     )
 }

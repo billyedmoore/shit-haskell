@@ -290,18 +290,16 @@ impl<'a, 'b> Lifter<'a, 'b> {
         }
         let is_rec = mentions(inner, name);
         // Never lift STG join points: join points stay in the caller's frame with zero call overhead.
-        if !is_rec && binds.len() == 1 && is_join_point(name, arity, body) {
+        if !is_rec
+            && !binds.iter().enumerate().any(|(j, (_, r))| j != idx && mentions(r, name))
+            && is_join_point(name, arity, body)
+        {
             return false;
         }
 
         // Collect free local variables of `rhs` (excluding `name`, its params, and top-level globals).
         let fvs = free_locals(rhs, name, self.globals);
         if fvs.len() > MAX_LIFT_FV || fvs.len() + arity > MAX_LIFT_ARITY {
-            return false;
-        }
-        // If non-recursive, only lift closed local functions (0 free vars): avoids introducing
-        // PAP allocations while turning closed helpers (e.g. `safe` in nqueens) into direct globals.
-        if !is_rec && !fvs.is_empty() {
             return false;
         }
 
@@ -332,9 +330,13 @@ impl<'a, 'b> Lifter<'a, 'b> {
             return false;
         }
         if !fvs.is_empty() {
-            // Every recursive call inside `rhs` must be saturated; externally either every call
-            // is saturated or there is only a single initial reference (e.g. `go 1` returning `IO ()`).
+            // Every recursive call inside `rhs` must be saturated; for non-recursive functions
+            // with free variables, require EVERY call to be saturated so lifting eliminates heap
+            // closure allocation without ever creating PAPs.
             if rec_min_arity < arity {
+                return false;
+            }
+            if !is_rec && ext_min_arity < arity {
                 return false;
             }
             if ext_min_arity < arity && ext_count > 1 {
@@ -352,10 +354,10 @@ impl<'a, 'b> Lifter<'a, 'b> {
         self.globals.insert(lifted_name.clone());
 
         // Record inferred numeric kinds for the lifted top-level binding.
-        // For saturated recursive loops with free variables, place the changing loop `params`
-        // before loop-invariant `fvs` so hot loop variables claim the register argument slots
-        // (`MAX_REG_RAW_ARGS` / pointer caches) instead of being spilled by invariant context.
-        let params_first = is_rec && !fvs.is_empty() && rec_min_arity >= arity && ext_min_arity >= arity;
+        // For saturated lifted functions with free variables, place the changing `params` before
+        // invariant `fvs` so hot arguments claim the register argument slots (`MAX_REG_RAW_ARGS` /
+        // pointer caches) instead of being spilled by invariant context.
+        let params_first = !fvs.is_empty() && rec_min_arity >= arity && ext_min_arity >= arity;
         let mut full_kinds: Vec<u8> = Vec::with_capacity(fvs.len() + arity);
         if params_first {
             full_kinds.extend_from_slice(&param_kinds);

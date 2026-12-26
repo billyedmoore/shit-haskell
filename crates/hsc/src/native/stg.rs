@@ -9327,7 +9327,22 @@ impl LoweringCtx<'_> {
                     }
                     _ => None,
                 };
+                let alias_free_scrut: Option<&str> = if scrut_raw_slot.is_none() && !raw {
+                    match (&scrut, scrut_core.as_ref()) {
+                        (SExpr::Atom(Atom::Free(_) | Atom::Slot(_)), Core::Var(sv))
+                            if sv != binder
+                                && !self.bodies.last().expect("body").whnf.contains(sv)
+                                && alts_free_mention(alts, sv) =>
+                        {
+                            Some(sv.as_str())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let needs_bslot = raw
+                    || alias_free_scrut.is_some()
                     || alts_free_mention(alts, binder)
                     || alts.iter().any(|a| {
                         matches!(a, Alt::Lit(l, _) if !matches!(l, Lit::Int(_) | Lit::Char(_) | Lit::Double(_)))
@@ -9363,6 +9378,20 @@ impl LoweringCtx<'_> {
                 } else {
                     UNUSED_SLOT
                 };
+                let saved_free_scrut: Option<(&str, Option<u32>, Option<JoinEntry>)> =
+                    if let Some(sv) = alias_free_scrut {
+                        if bslot != UNUSED_SLOT {
+                            let b = self.bodies.last_mut().expect("body");
+                            let prev = (sv, b.locals.get(sv).copied(), b.joins.get(sv).copied());
+                            b.joins.remove(sv);
+                            b.locals.insert(sv.to_string(), bslot);
+                            Some(prev)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                 let fused_bytes_read_kind = if !raw && bslot == UNUSED_SLOT {
                     match &scrut {
                         SExpr::Prim(p, args) => {
@@ -9505,6 +9534,24 @@ impl LoweringCtx<'_> {
                 }
                 let b = self.bodies.last_mut().expect("body");
                 pop_added_whnf(added_case_whnf, &mut b.whnf);
+                if let Some((sv, prev_local, prev_join)) = saved_free_scrut {
+                    match prev_local {
+                        Some(s) => {
+                            b.locals.insert(sv.to_string(), s);
+                        }
+                        None => {
+                            b.locals.remove(sv);
+                        }
+                    }
+                    match prev_join {
+                        Some(j) => {
+                            b.joins.insert(sv.to_string(), j);
+                        }
+                        None => {
+                            b.joins.remove(sv);
+                        }
+                    }
+                }
                 if let Some((prev_local, prev_join)) = saved_binder {
                     match prev_local {
                         Some(s) => {
@@ -11368,22 +11415,108 @@ fn join_point(scrut: &Core, binder: &str, alts: &[Alt]) -> Core {
 }
 
 /// Replaces each result of `e` (the tail expressions of its cases and lets) with an application of
-/// the join point `j` to it.
+/// the join point `j` to it, preserving any inner join points by redirecting their bodies instead
+/// of wrapping their tail calls (GHC's Case-of-Join rule).
 fn redirect(e: &Core, j: &str) -> Core {
+    let mut inner_joins: HashMap<&str, usize> = HashMap::default();
+    redirect_with(e, j, &mut inner_joins)
+}
+
+fn redirect_with<'a>(e: &'a Core, j: &str, inner_joins: &mut HashMap<&'a str, usize>) -> Core {
     match e {
-        Core::Let(binds, body) => Core::Let(binds.clone(), Box::new(redirect(body, j))),
-        Core::Case(scrut, b, alts) => Core::Case(
-            scrut.clone(),
-            b.clone(),
-            alts.iter()
+        Core::Let(binds, body) => {
+            if is_join(binds, body) {
+                let (jn, jrhs) = &binds[0];
+                let (arity, code) = lambdas(jrhs);
+                let mut params = Vec::with_capacity(arity);
+                let mut cur = jrhs;
+                while let Core::Lam(p, b) = cur {
+                    params.push(p.as_str());
+                    cur = b;
+                }
+                if jn != j && !params.iter().any(|&p| p == j) {
+                    let saved_p: Vec<(&'a str, Option<usize>)> = params
+                        .iter()
+                        .map(|&p| (p, inner_joins.remove(p)))
+                        .collect();
+                    let new_code = redirect_with(code, j, inner_joins);
+                    for (p, prev) in saved_p.into_iter().rev() {
+                        if let Some(a) = prev {
+                            inner_joins.insert(p, a);
+                        }
+                    }
+                    let mut new_rhs = new_code;
+                    for &p in params.iter().rev() {
+                        new_rhs = Core::Lam(p.to_string(), Box::new(new_rhs));
+                    }
+                    let prev_j = inner_joins.insert(jn.as_str(), arity);
+                    let new_body = redirect_with(body, j, inner_joins);
+                    match prev_j {
+                        Some(a) => {
+                            inner_joins.insert(jn.as_str(), a);
+                        }
+                        None => {
+                            inner_joins.remove(jn.as_str());
+                        }
+                    }
+                    return Core::Let(vec![(jn.clone(), new_rhs)], Box::new(new_body));
+                }
+            }
+            let saved: Vec<(&'a str, Option<usize>)> = binds
+                .iter()
+                .map(|(n, _)| (n.as_str(), inner_joins.remove(n.as_str())))
+                .collect();
+            let new_body = redirect_with(body, j, inner_joins);
+            for (n, prev) in saved.into_iter().rev() {
+                if let Some(a) = prev {
+                    inner_joins.insert(n, a);
+                }
+            }
+            Core::Let(binds.clone(), Box::new(new_body))
+        }
+        Core::Case(scrut, b, alts) => {
+            let saved_b = inner_joins.remove(b.as_str());
+            let new_alts = alts
+                .iter()
                 .map(|a| match a {
-                    Alt::Con(c, vs, body) => Alt::Con(c.clone(), vs.clone(), redirect(body, j)),
-                    Alt::Lit(l, body) => Alt::Lit(l.clone(), redirect(body, j)),
-                    Alt::Default(body) => Alt::Default(redirect(body, j)),
+                    Alt::Con(c, vs, body) => {
+                        let saved_vs: Vec<(&'a str, Option<usize>)> = vs
+                            .iter()
+                            .map(|v| (v.as_str(), inner_joins.remove(v.as_str())))
+                            .collect();
+                        let nb = redirect_with(body, j, inner_joins);
+                        for (v, prev) in saved_vs.into_iter().rev() {
+                            if let Some(a) = prev {
+                                inner_joins.insert(v, a);
+                            }
+                        }
+                        Alt::Con(c.clone(), vs.clone(), nb)
+                    }
+                    Alt::Lit(l, body) => Alt::Lit(l.clone(), redirect_with(body, j, inner_joins)),
+                    Alt::Default(body) => Alt::Default(redirect_with(body, j, inner_joins)),
                 })
-                .collect(),
-        ),
+                .collect();
+            if let Some(a) = saved_b {
+                inner_joins.insert(b.as_str(), a);
+            }
+            Core::Case(scrut.clone(), b.clone(), new_alts)
+        }
         Core::Fail(_) => e.clone(),
+        Core::Var(v) if inner_joins.get(v.as_str()) == Some(&0) => e.clone(),
+        Core::App(..)
+            if matches!(
+                spine(e),
+                (Core::Var(v), ref args) if inner_joins.get(v.as_str()) == Some(&args.len())
+            ) =>
+        {
+            e.clone()
+        }
+        Core::Prim(p, args) if p == "seq" && args.len() == 2 => {
+            Core::Prim(p.clone(), vec![args[0].clone(), redirect_with(&args[1], j, inner_joins)])
+        }
+        Core::Prim(p, args) if IDENTITY_PRIMS.contains(&p.as_str()) && args.len() == 1 => {
+            Core::Prim(p.clone(), vec![redirect_with(&args[0], j, inner_joins)])
+        }
         // The join point evaluates its argument at once, so a value that is not an atom is
         // evaluated here rather than passed as a thunk.
         other @ (Core::Var(_) | Core::Lit(_)) => Core::App(Box::new(Core::Var(j.to_string())), Box::new(other.clone())),
