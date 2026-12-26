@@ -182,13 +182,16 @@ impl Checker {
             return None;
         };
         let info = self.env.families.get(name)?;
-        if args.len() >= info.arity {
+        // Closed type families can never be partially reduced: skipping an earlier equation
+        // (because an argument is still an unnormalized type family application or the earlier
+        // equation's RHS does not end in the missing arguments) to match a later equation is unsound.
+        if info.closed || args.len() >= info.arity {
             return None;
         }
         if args.is_empty() && info.equations.len() > 1 {
             return None;
         }
-        let args: Vec<Ty> = args.into_iter().cloned().collect();
+        let args: Vec<Ty> = args.into_iter().map(|a| self.metas.zonk(a)).collect();
         let extra = info.arity - args.len();
         // (A class's default for an associated type is for its full applications.)
         for eqn in info.equations.iter().filter(|e| !e.default) {
@@ -200,10 +203,19 @@ impl Checker {
             if eqn.kinds.iter().skip(args.len()).any(|k| k.is_some()) {
                 continue;
             }
-            let leading_kinds_ok = eqn.kinds.iter().take(args.len()).zip(&args).all(|(k, a)| match k {
-                Some(want) => self.kind_name_of(a).is_some_and(|have| same_kind(&have, want)),
-                None => true,
-            });
+            let leading_kinds_ok = eqn
+                .kinds
+                .iter()
+                .take(args.len())
+                .zip(&args)
+                .enumerate()
+                .all(|(k, (want, a))| match want {
+                    Some(want) => self
+                        .kind_name_of(a)
+                        .or_else(|| self.family_param_kind_tag(name, k))
+                        .is_some_and(|have| same_kind(&have, want)),
+                    None => true,
+                });
             if !leading_kinds_ok {
                 continue;
             }
@@ -245,7 +257,7 @@ impl Checker {
 
     /// The type-level arithmetic and comparisons GHC computes itself (GHC.TypeNats, GHC.TypeLits),
     /// on literal arguments as well as GHC's built-in reflexive and algebraic identities.
-    fn builtin_family(&self, name: &str, args: &[Ty]) -> Option<Ty> {
+    fn builtin_family(&self, name: &str, args: &[Ty], use_givens: bool) -> Option<Ty> {
         let occ = name.rsplit_once('.').map(|(m, o)| (m, o))?;
         let (module, op) = occ;
         if !module.starts_with("GHC.Internal.TypeNats")
@@ -255,7 +267,7 @@ impl Checker {
         {
             return None;
         }
-        let args: Vec<Ty> = args.iter().map(|a| self.normalize(a)).collect();
+        let args: Vec<Ty> = args.iter().map(|a| self.normalize_with(a, use_givens)).collect();
         let lit = |t: &Ty| -> Option<String> {
             match t.strip_kind_sig() {
                 Ty::Con(c) => c.strip_prefix('#').map(str::to_string),
@@ -521,26 +533,41 @@ impl Checker {
         }
     }
 
+    /// Structural kind tag of the `k`-th parameter of a type family from its declared kind.
+    /// Used when an argument's own kind tag is unknown or only partially known (e.g. an
+    /// unannotated skolem in `ValidFloat eb sb`), while poly-kinded parameters (`Kind::Gen`)
+    /// return `None` so kind-indexed equations stay stuck.
+    fn family_param_kind_tag(&self, family: &str, k: usize) -> Option<String> {
+        let fk = self.kinds.tycons.get(family)?;
+        let (param_kinds, _) = super::kinds::split_arrows(fk);
+        let pk = param_kinds.get(k)?;
+        self.kind_to_tag(pk)
+    }
+
     /// One reduction step at the head of `t`, if it is a family application that can reduce.
     pub(super) fn reduce_head(&self, t: &Ty) -> Option<Ty> {
-        let r = self.reduce_head_once(t);
+        self.reduce_head_with(t, true)
+    }
+
+    fn reduce_head_with(&self, t: &Ty, use_givens: bool) -> Option<Ty> {
+        let r = self.reduce_head_once(t, use_givens);
         // A rigid variable equal to an application (see `skol_apps`) may match as that.
         if r.is_none() && !self.skol_apps.is_empty() {
             if let Some((name, args)) = self.family_app(t) {
                 let expanded: Vec<Ty> = args.iter().map(|a| self.expand_skol_apps(&self.metas.zonk(a))).collect();
                 if expanded != args {
-                    return self.reduce_head_once(&Ty::apps(Ty::con(&name), expanded));
+                    return self.reduce_head_once(&Ty::apps(Ty::con(&name), expanded), use_givens);
                 }
             }
         }
         r
     }
 
-    fn reduce_head_once(&self, t: &Ty) -> Option<Ty> {
+    fn reduce_head_once(&self, t: &Ty, use_givens: bool) -> Option<Ty> {
         let Some((name, args)) = self.family_app(t) else {
             return self.partial_family_reduce(t);
         };
-        if let Some(r) = self.builtin_family(&name, &args) {
+        if let Some(r) = self.builtin_family(&name, &args, use_givens) {
             return Some(r);
         }
         let info: &FamilyInfo = self.env.families.get(&name)?;
@@ -566,6 +593,7 @@ impl Checker {
             Ty::Con(c) => self.env.families.contains_key(c) && !self.is_data_family(c),
             _ => false,
         });
+        let mut stuck_earlier: Vec<&FamEqn> = Vec::new();
         for eqn in info.equations.iter().filter(|e| !e.default).chain(info.equations.iter().filter(|e| e.default)) {
             if eqn.default && undecided {
                 return None;
@@ -579,16 +607,30 @@ impl Checker {
             for (k, (p, a)) in pats.iter().zip(&args[..pats.len()]).enumerate() {
                 // A pattern annotated with a kind matches arguments of that kind only.
                 if let Some(Some(want)) = kinds.get(k) {
-                    match self.kind_name_of(a) {
+                    let fallback = || {
+                        if self
+                            .family_param_kind_tag(&name, k)
+                            .is_some_and(|pk| matches!(match_kind(&pk, want), Match::Yes))
+                        {
+                            Match::Yes
+                        } else {
+                            Match::Stuck
+                        }
+                    };
+                    let matched = match self.kind_name_of(a) {
                         Some(have) => match match_kind(&have, want) {
-                            Match::Yes => {}
-                            Match::No => {
-                                result = Match::No;
-                                break;
-                            }
-                            Match::Stuck => result = Match::Stuck,
+                            Match::Stuck => fallback(),
+                            other => other,
                         },
-                        None => result = Match::Stuck,
+                        None => fallback(),
+                    };
+                    match matched {
+                        Match::Yes => {}
+                        Match::No => {
+                            result = Match::No;
+                            break;
+                        }
+                        Match::Stuck => result = Match::Stuck,
                     }
                 }
                 let r = match_pat_with(p, a, &mut sub, &type_family_app);
@@ -618,6 +660,15 @@ impl Checker {
             }
             match result {
                 Match::Yes => {
+                    // GHC coincident overlap for closed type families: a stuck earlier equation
+                    // only blocks `eqn` if it is incompatible with `eqn` (their LHSs unify with an
+                    // MGU under which their RHSs differ). Compatible earlier equations (e.g.
+                    // `Concat '[] '[] = '[]` before `Concat '[] ys = ys`) never block `eqn`.
+                    if info.closed
+                        && !stuck_earlier.iter().all(|prev| fam_eqns_compatible(prev, eqn))
+                    {
+                        return None;
+                    }
                     if std::env::var_os("HSC_DEBUG_FAM").is_some() && sub.iter().any(|x| x.is_none()) {
                         eprintln!("family {name}: unbound pattern variable in {pats:?} for {args:?}");
                     }
@@ -626,9 +677,10 @@ impl Checker {
                     let extra: Vec<Ty> = args[pats.len()..].to_vec();
                     return Some(Ty::apps(body, extra));
                 }
-                // An equation that might still match blocks the later ones of a closed family; an
-                // open family's instances are compatible, so another that matches gives the answer.
-                Match::Stuck if info.closed => return None,
+                Match::Stuck if info.closed => {
+                    stuck_earlier.push(eqn);
+                    continue;
+                }
                 Match::Stuck => {
                     undecided = true;
                     continue;
@@ -641,8 +693,8 @@ impl Checker {
         // (`Nat`/`Natural`, `Symbol`, `Char`). User-defined `Compare` instances for custom kinds
         // have already been tried in the equation loop above.
         if (name == "GHC.Internal.Data.Type.Ord.Compare" || name == "Data.Type.Ord.Compare") && args.len() >= 2 {
-            let a0 = self.normalize(&args[0]);
-            let a1 = self.normalize(&args[1]);
+            let a0 = self.normalize_with(&args[0], use_givens);
+            let a1 = self.normalize_with(&args[1], use_givens);
             if eq_ignoring_kind_sigs(&a0, &a1)
                 && self.kind_name_of(&a0).is_none_or(|k| {
                     k == "_"
@@ -668,13 +720,21 @@ impl Checker {
 
     /// Reduces every reducible family application in a type, to a fixed point.
     pub fn normalize(&self, t: &Ty) -> Ty {
+        self.normalize_with(t, true)
+    }
+
+    fn normalize_with(&self, t: &Ty, use_givens: bool) -> Ty {
         let t = self.metas.zonk(t);
-        self.normalize_zonked(&t, 0)
+        self.normalize_zonked_with(&t, 0, use_givens)
     }
 
     fn normalize_zonked(&self, t: &Ty, depth: usize) -> Ty {
+        self.normalize_zonked_with(t, depth, true)
+    }
+
+    fn normalize_zonked_with(&self, t: &Ty, depth: usize, use_givens: bool) -> Ty {
         let rc = std::rc::Rc::new(t.clone());
-        (*self.normalize_rc(&rc, depth)).clone()
+        (*self.normalize_rc_with(&rc, depth, use_givens)).clone()
     }
 
     /// Whether the head of a type's application spine is a type family (or the type is one).
@@ -686,22 +746,25 @@ impl Checker {
         matches!(h, Ty::Con(c) if self.env.families.contains_key(c))
     }
 
-    /// `normalize_zonked` on a shared part: the same part when nothing in it reduces, so that a
+    /// `normalize_zonked_with` on a shared part: the same part when nothing in it reduces, so that a
     /// large type without families is neither copied nor compared.
-    fn normalize_rc(&self, t: &std::rc::Rc<Ty>, depth: usize) -> std::rc::Rc<Ty> {
+    fn normalize_rc_with(&self, t: &std::rc::Rc<Ty>, depth: usize, use_givens: bool) -> std::rc::Rc<Ty> {
         use std::rc::Rc;
         if depth > 200 {
             return t.clone();
         }
         let headed = self.family_headed(t);
         if headed {
-            if let Some(r) = self.reduce_head(t) {
-                return self.normalize_rc(&Rc::new(self.metas.zonk(&r)), depth + 1);
+            if let Some(r) = self.reduce_head_with(t, use_givens) {
+                return self.normalize_rc_with(&Rc::new(self.metas.zonk(&r)), depth + 1, use_givens);
             }
         }
         let n = match &**t {
             Ty::App(f, a) => {
-                let (f2, a2) = (self.normalize_rc(f, depth + 1), self.normalize_rc(a, depth + 1));
+                let (f2, a2) = (
+                    self.normalize_rc_with(f, depth + 1, use_givens),
+                    self.normalize_rc_with(a, depth + 1, use_givens),
+                );
                 if Rc::ptr_eq(&f2, f) && Rc::ptr_eq(&a2, a) {
                     t.clone()
                 } else {
@@ -709,8 +772,8 @@ impl Checker {
                     // (`IfM (Nothing ||? Nothing) c d`).
                     let n = Rc::new(Ty::App(f2, a2));
                     if headed {
-                        if let Some(r) = self.reduce_head(&n) {
-                            return self.normalize_rc(&Rc::new(self.metas.zonk(&r)), depth + 1);
+                        if let Some(r) = self.reduce_head_with(&n, use_givens) {
+                            return self.normalize_rc_with(&Rc::new(self.metas.zonk(&r)), depth + 1, use_givens);
                         }
                     }
                     n
@@ -721,10 +784,10 @@ impl Checker {
                     .iter()
                     .map(|p| super::types::Pred {
                         class: p.class.clone(),
-                        args: p.args.iter().map(|a| self.normalize_zonked(a, depth + 1)).collect(),
+                        args: p.args.iter().map(|a| self.normalize_zonked_with(a, depth + 1, use_givens)).collect(),
                     })
                     .collect();
-                let b2 = self.normalize_rc(b, depth + 1);
+                let b2 = self.normalize_rc_with(b, depth + 1, use_givens);
                 if ps2 == *ps && Rc::ptr_eq(&b2, b) {
                     t.clone()
                 } else {
@@ -732,7 +795,7 @@ impl Checker {
                 }
             }
             Ty::ForallVis(id, b) => {
-                let b2 = self.normalize_rc(b, depth + 1);
+                let b2 = self.normalize_rc_with(b, depth + 1, use_givens);
                 if Rc::ptr_eq(&b2, b) {
                     t.clone()
                 } else {
@@ -744,10 +807,10 @@ impl Checker {
                     .iter()
                     .map(|p| super::types::Pred {
                         class: p.class.clone(),
-                        args: p.args.iter().map(|a| self.normalize_zonked(a, depth + 1)).collect(),
+                        args: p.args.iter().map(|a| self.normalize_zonked_with(a, depth + 1, use_givens)).collect(),
                     })
                     .collect();
-                let b2 = self.normalize_rc(b, depth + 1);
+                let b2 = self.normalize_rc_with(b, depth + 1, use_givens);
                 if ps2 == *ps && Rc::ptr_eq(&b2, b) {
                     t.clone()
                 } else {
@@ -758,9 +821,9 @@ impl Checker {
         };
         // A stuck family application that a given equality names (`Weights_ (Rep a) ~ L c` in a
         // context) stands for the other side.
-        if headed && self.family_app(&n).is_some() {
+        if use_givens && headed && !self.givens.is_empty() && self.family_app(&n).is_some() {
             if let Some(r) = self.given_family_equality(&n) {
-                return self.normalize_rc(&Rc::new(r), depth + 1);
+                return self.normalize_rc_with(&Rc::new(r), depth + 1, use_givens);
             }
         }
         n
@@ -768,6 +831,9 @@ impl Checker {
 
     /// The other side of a given equality one of whose sides is the family application `t`.
     fn given_family_equality(&self, t: &Ty) -> Option<Ty> {
+        if self.givens.is_empty() {
+            return None;
+        }
         // Compared with the applications rigid variables equal contracted (see `skol_apps`).
         let contracted = !self.skol_apps.is_empty();
         let t = &if contracted { self.contract_skol_apps(t) } else { t.clone() };
@@ -780,21 +846,39 @@ impl Checker {
                 a = self.contract_skol_apps(&a);
                 b = self.contract_skol_apps(&b);
             }
+            if a == b {
+                continue;
+            }
             // Never towards a type containing the one rewritten (`NoGhcTcPass p` is not
             // `NoGhcTcPass (NoGhcTcPass p)`, IsPass's superclass read backwards).
+            // Reduce the replacement under type family equations first (without consulting
+            // givens) so an unreduced given side (`ds ~ ReplaceNS (IndexesOf a cs) b cs` or
+            // `rs ~ Nub ds` after `skol_binds` refines `ds`/`rs` to the normalized form) never
+            // un-reduces a normalized term and oscillates with `reduce_head`.
             // When both sides are stuck family applications (`Prod (Prod h) ~ Prod h`, or
             // `GT (GSize s) n ~ GT (GSize t) n`), rewrite strictly towards the smaller side
             // under `(ty_size, Ord)` so shrinking rewrites always fire and equal-size pairs
             // terminate at one canonical representative instead of oscillating.
-            if a == *t && b != *t && !contains_ty(&b, t)
-                && (self.family_app(&b).is_none() || (ty_size(&b), &b) < (ty_size(&a), &a))
-            {
-                return Some(b);
+            let other = if a == *t {
+                &b
+            } else if b == *t {
+                &a
+            } else {
+                continue;
+            };
+            let mut rhs = if self.has_family(other) {
+                self.normalize_zonked_with(other, 0, false)
+            } else {
+                other.clone()
+            };
+            if contracted {
+                rhs = self.contract_skol_apps(&rhs);
             }
-            if b == *t && a != *t && !contains_ty(&a, t)
-                && (self.family_app(&a).is_none() || (ty_size(&a), &a) < (ty_size(&b), &b))
+            if rhs != *t
+                && !contains_ty(&rhs, t)
+                && (self.family_app(&rhs).is_none() || (ty_size(&rhs), &rhs) < (ty_size(t), t))
             {
-                return Some(a);
+                return Some(rhs);
             }
         }
         None
@@ -1664,11 +1748,32 @@ fn flatten_kind_app(h: String, rendered: Vec<String>, allow_partial_arrow: bool)
             }
         });
     }
+    if (head == "GHC.Prim.TYPE" || head == "GHC.Types.TYPE")
+        && all_args.len() == 1
+        && is_lifted_rep_kind_tag(&all_args[0])
+    {
+        return Some("Type".into());
+    }
     if all_args.is_empty() {
         Some(head)
     } else {
         Some(format!("@({head} {})", all_args.join(" ")))
     }
+}
+
+fn is_lifted_rep_kind_tag(tag: &str) -> bool {
+    let bare = tag.rsplit('.').next().unwrap_or(tag).trim_start_matches('\'');
+    if bare == "LiftedRep" {
+        return true;
+    }
+    if let Some(parts) = split_kind_app(tag) {
+        if parts.len() == 2 {
+            let b = parts[0].rsplit('.').next().unwrap_or(parts[0]).trim_start_matches('\'');
+            let l = parts[1].rsplit('.').next().unwrap_or(parts[1]).trim_start_matches('\'');
+            return b == "BoxedRep" && l == "Lifted";
+        }
+    }
+    false
 }
 
 fn apply_pat_subst(t: &Ty, subst: &std::collections::HashMap<u32, Ty>) -> Ty {
@@ -1831,8 +1936,45 @@ pub(super) fn match_kind(have: &str, want: &str) -> Match {
     if same_kind(have, want) { Match::Yes } else { Match::No }
 }
 
+/// Whether structural kind tag `general` is at least as general as `spec`: wildcards (`"_"`) in
+/// `general` match anything in `spec`, whereas wildcards in `spec` only match wildcards in `general`.
+pub(super) fn kind_at_least_as_general(general: &str, spec: &str) -> bool {
+    if general == "_" || general == spec {
+        return true;
+    }
+    if spec == "_" {
+        return false;
+    }
+    if let (Some(tg), Some(ts)) = (general.strip_prefix("->:"), spec.strip_prefix("->:")) {
+        return kind_at_least_as_general(tg, ts);
+    }
+    if general == "->" && spec.starts_with("->:") {
+        return true;
+    }
+    if spec == "->" && general.starts_with("->:") {
+        return general == "->:_";
+    }
+    if general.starts_with("->:") || spec.starts_with("->:") {
+        return false;
+    }
+    match (split_kind_app(general), split_kind_app(spec)) {
+        (Some(pg), Some(ps)) => {
+            return pg.len() == ps.len() && pg.iter().zip(ps).all(|(g, s)| kind_at_least_as_general(g, s));
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        (None, None) => {}
+    }
+    same_kind(general, spec)
+}
+
+/// Whether two structural kind tags denote the same kind specificity (neither strictly more
+/// polymorphic than the other).
+pub(super) fn exact_same_kind(a: &str, b: &str) -> bool {
+    a == b || (kind_at_least_as_general(a, b) && kind_at_least_as_general(b, a))
+}
+
 pub(super) fn same_kind(a: &str, b: &str) -> bool {
-    if b == "_" || a == "_" {
+    if a == b || b == "_" || a == "_" {
         return true;
     }
     if let (Some(ta), Some(tb)) = (a.strip_prefix("->:"), b.strip_prefix("->:")) {
@@ -1887,9 +2029,11 @@ fn is_builtin_natural_kind_con(name: &str) -> bool {
         "Nat"
             | "Natural"
             | "GHC.Internal.TypeNats.Nat"
+            | "GHC.Internal.TypeLits.Nat"
             | "GHC.TypeNats.Nat"
             | "GHC.TypeLits.Nat"
             | "GHC.Num.Natural.Natural"
+            | "GHC.Internal.Bignum.Natural.Natural"
             | "GHC.Num.Integer.Natural"
             | "GHC.Natural.Natural"
     )
@@ -1910,7 +2054,7 @@ fn is_builtin_char_kind_con(name: &str) -> bool {
 }
 
 /// Structural equality of normalized types ignoring kind-signature wrappers (`(t :: k)`).
-fn eq_ignoring_kind_sigs(a: &Ty, b: &Ty) -> bool {
+pub(super) fn eq_ignoring_kind_sigs(a: &Ty, b: &Ty) -> bool {
     let a = a.strip_kind_sig();
     let b = b.strip_kind_sig();
     match (a, b) {
@@ -1938,3 +2082,97 @@ fn ty_size(t: &Ty) -> usize {
         _ => 1,
     }
 }
+
+/// GHC coincident-overlap compatibility between two closed type family equations:
+/// returns `true` iff either their LHS patterns do not unify (genuinely apart) or
+/// their LHS patterns unify with an MGU `σ` under which `σ(a.rhs) == σ(b.rhs)`.
+fn fam_eqns_compatible(a: &FamEqn, b: &FamEqn) -> bool {
+    if a.args.len() != b.args.len() {
+        return false;
+    }
+    let shift = a.nvars;
+    let total = (a.nvars as usize).saturating_add(b.nvars as usize);
+    let mut subst: Vec<Option<Ty>> = vec![None; total];
+
+    fn shift_gen(t: &Ty, offset: u32) -> Ty {
+        match t.strip_kind_sig() {
+            Ty::Gen(i) => Ty::Gen(i + offset),
+            Ty::App(f, x) => Ty::app(shift_gen(f, offset), shift_gen(x, offset)),
+            other => other.clone(),
+        }
+    }
+
+    fn apply_sub(t: &Ty, subst: &[Option<Ty>]) -> Ty {
+        match t.strip_kind_sig() {
+            Ty::Gen(i) => match subst.get(*i as usize).and_then(|o| o.as_ref()) {
+                Some(bound) => apply_sub(bound, subst),
+                None => Ty::Gen(*i),
+            },
+            Ty::App(f, x) => Ty::app(apply_sub(f, subst), apply_sub(x, subst)),
+            other => other.clone(),
+        }
+    }
+
+    fn occurs(var: u32, t: &Ty, subst: &[Option<Ty>]) -> bool {
+        match t.strip_kind_sig() {
+            Ty::Gen(i) if *i == var => true,
+            Ty::Gen(i) => subst.get(*i as usize).and_then(|o| o.as_ref()).is_some_and(|b| occurs(var, b, subst)),
+            Ty::App(f, x) => occurs(var, f, subst) || occurs(var, x, subst),
+            _ => false,
+        }
+    }
+
+    /// Returns `Some(true)` if unified, `Some(false)` if genuinely apart (clash/occurs),
+    /// `None` if an unsupported/complex node prevented a sound decision.
+    fn unify_pat(x: &Ty, y: &Ty, subst: &mut [Option<Ty>]) -> Option<bool> {
+        let x = apply_sub(x, subst);
+        let y = apply_sub(y, subst);
+        if eq_ignoring_kind_sigs(&x, &y) {
+            return Some(true);
+        }
+        match (&x, &y) {
+            (Ty::Gen(i), t) | (t, Ty::Gen(i)) => {
+                if occurs(*i, t, subst) {
+                    return Some(false);
+                }
+                let idx = *i as usize;
+                if idx >= subst.len() {
+                    return None;
+                }
+                subst[idx] = Some(t.clone());
+                Some(true)
+            }
+            (Ty::App(f1, a1), Ty::App(f2, a2)) => {
+                if !unify_pat(f1, f2, subst)? {
+                    return Some(false);
+                }
+                unify_pat(a1, a2, subst)
+            }
+            // `->` is `FUN 'Many`, so it is NOT apart from `FUN m` (or `f m`).
+            (Ty::Con(a), Ty::App(..)) if a == super::types::ARROW => {
+                let expanded = Ty::app(Ty::con(super::types::FUN), Ty::con(super::types::MULT_MANY));
+                unify_pat(&expanded, &y, subst)
+            }
+            (Ty::App(..), Ty::Con(b)) if b == super::types::ARROW => {
+                let expanded = Ty::app(Ty::con(super::types::FUN), Ty::con(super::types::MULT_MANY));
+                unify_pat(&x, &expanded, subst)
+            }
+            (Ty::Con(c1), Ty::Con(c2)) => Some(c1 == c2),
+            (Ty::Con(_), Ty::App(..)) | (Ty::App(..), Ty::Con(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    for (pa, pb) in a.args.iter().zip(&b.args) {
+        let pb_shifted = shift_gen(pb, shift);
+        match unify_pat(pa, &pb_shifted, &mut subst) {
+            Some(true) => {}
+            Some(false) => return true, // genuinely apart -> compatible
+            None => return false,       // conservative fallback
+        }
+    }
+    let rhs_a = apply_sub(&a.rhs, &subst);
+    let rhs_b = apply_sub(&shift_gen(&b.rhs, shift), &subst);
+    eq_ignoring_kind_sigs(&rhs_a, &rhs_b)
+}
+

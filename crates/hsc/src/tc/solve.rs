@@ -86,6 +86,15 @@ pub const TYPEABLE_CLASS: &str = "GHC.Internal.Data.Typeable.Internal.Typeable";
 /// The class `HasField` (`GHC.Records`), whose instances the compiler builds for record fields.
 pub const HAS_FIELD_CLASS: &str = "GHC.Internal.Records.HasField";
 
+/// The class `Unsatisfiable` (`GHC.TypeError` / `GHC.Internal.TypeError`), whose given
+/// entails any wanted constraint (GHC Proposal #433).
+pub const UNSATISFIABLE_CLASS: &str = "GHC.Internal.TypeError.Unsatisfiable";
+const UNSATISFIABLE_CLASS_ALT: &str = "GHC.TypeError.Unsatisfiable";
+
+pub fn is_unsatisfiable_class(class: &str) -> bool {
+    class == UNSATISFIABLE_CLASS || class == UNSATISFIABLE_CLASS_ALT
+}
+
 impl Checker {
     /// Automatic evidence for `HasField "field" (T args) a` when `T` is a data/newtype with a
     /// record field labelled `field`. Returns `Ok(None)` if `r` is not yet known or does not have
@@ -1156,10 +1165,13 @@ impl Checker {
         }
     }
 
-    /// Whether the current givens are contradictory (`TypeError ...` or an equality between two
-    /// demonstrably distinct constructors such as `'[] ~ (x ': xs)`), making wanted equalities
-    /// in this scope vacuously satisfied.
+    /// Whether the current givens are contradictory (`TypeError ...`, `Unsatisfiable ...`,
+    /// or an equality between two demonstrably distinct constructors such as `'[] ~ (x ': xs)`),
+    /// making wanted equalities in this scope vacuously satisfied.
     pub(super) fn has_insoluble_given(&self) -> bool {
+        if self.find_unsatisfiable_given().is_some() {
+            return true;
+        }
         self.givens.iter().any(|g| {
             if g.pred.class == "TypeError" || g.pred.class.ends_with(".TypeError") {
                 return true;
@@ -1242,11 +1254,23 @@ impl Checker {
             let before: Vec<Pred> = pending.iter().map(|w| self.metas_zonk_pred(&w.pred)).collect();
             let (b, residual) = self.solve_round(std::mem::take(&mut pending), keep_unsolved, &mut errs);
             binds.extend(b);
+            self.retry_deferred_collecting(&mut errs);
             let progressed = residual.len() != before.len()
                 || residual.iter().zip(&before).any(|(w, p)| self.metas_zonk_pred(&w.pred) != *p);
             pending = residual;
             if pending.is_empty() || !progressed {
                 break;
+            }
+        }
+        // GHC Proposal #433: an in-scope `Unsatisfiable msg` given entails any remaining wanted
+        // constraint (even with ambiguous unification variables or missing instances).
+        if !pending.is_empty() && !self.givens.is_empty() {
+            if let Some((unsat_cls, unsat_ev)) = self.find_unsatisfiable_given() {
+                for w in std::mem::take(&mut pending) {
+                    let pred = self.metas_zonk_pred(&w.pred);
+                    let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                    binds.push((w.ev, ev));
+                }
             }
         }
         if !errs.is_empty() {
@@ -1267,6 +1291,7 @@ impl Checker {
         let mut work = wanteds;
         let mut binds = Vec::new();
         let mut residual = Vec::new();
+        let mut unsat_given: Option<Option<(String, Core)>> = None;
         // The wanteds this round solves from an instance or a quantified given, by evidence: one
         // met again (a cycle, `Eq (Fix p a)` needing `Eq (p (Fix p a) a)` needing itself through
         // `Eq2 p`) is the same dictionary, recursively, as GHC builds it.
@@ -1281,6 +1306,14 @@ impl Checker {
             let depth = depths.get(&w.ev).copied().unwrap_or(0);
             steps += 1;
             if let Err(e) = self.improve(&w.pred) {
+                if let Some((unsat_cls, unsat_ev)) =
+                    unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                {
+                    let pred = self.metas_zonk_pred(&w.pred);
+                    let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                    binds.push((w.ev.clone(), ev));
+                    continue;
+                }
                 errs.push(e);
                 binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                 continue;
@@ -1409,6 +1442,13 @@ impl Checker {
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                            continue;
+                        }
                         errs.push(e);
                         binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                         continue;
@@ -1420,8 +1460,15 @@ impl Checker {
                 match self.with_dict_evidence(&pred) {
                     Ok(ev) => binds.push((w.ev.clone(), ev)),
                     Err(e) => {
-                        errs.push(e);
-                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                        } else {
+                            errs.push(e);
+                            binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        }
                     }
                 }
                 continue;
@@ -1472,6 +1519,10 @@ impl Checker {
                                 binds.push((w.ev.clone(), Core::Con("Builtin.()".into(), vec![])));
                                 continue;
                             }
+                            if unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).is_some() {
+                                binds.push((w.ev.clone(), Core::Con("Builtin.()".into(), vec![])));
+                                continue;
+                            }
                             errs.push(TcError { loc: w.loc, msg });
                             binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                             continue;
@@ -1490,6 +1541,13 @@ impl Checker {
                 match given {
                     Some(g) => {
                         if let Err(e) = self.unify_at(&g.pred.args[0], &pred.args[0]) {
+                            if let Some((unsat_cls, unsat_ev)) =
+                                unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                            {
+                                let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                                binds.push((w.ev.clone(), ev));
+                                continue;
+                            }
                             errs.push(e);
                             binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                             continue;
@@ -1507,6 +1565,13 @@ impl Checker {
                         && self.env.values.contains_key("GHC.Internal.Stack.Types.emptyCallStack") =>
                     {
                         if let Err(e) = self.unify_at(&Ty::con("GHC.Internal.Stack.Types.CallStack"), &pred.args[0]) {
+                            if let Some((unsat_cls, unsat_ev)) =
+                                unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                            {
+                                let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                                binds.push((w.ev.clone(), ev));
+                                continue;
+                            }
                             errs.push(e);
                             binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                             continue;
@@ -1524,6 +1589,13 @@ impl Checker {
                         && self.env.values.contains_key("GHC.Internal.Exception.Context.emptyExceptionContext") =>
                     {
                         if let Err(e) = self.unify_at(&Ty::con("GHC.Internal.Exception.Context.ExceptionContext"), &pred.args[0]) {
+                            if let Some((unsat_cls, unsat_ev)) =
+                                unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                            {
+                                let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                                binds.push((w.ev.clone(), ev));
+                                continue;
+                            }
                             errs.push(e);
                             binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                             continue;
@@ -1550,6 +1622,13 @@ impl Checker {
                 // functional dependency (`IP name a0 => IP name a`: `a0 := a`).
                 if self.quantified_waits(&pred) {
                     if let Err(e) = self.improve_quantified(&pred) {
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                            continue;
+                        }
                         errs.push(e);
                         binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                         continue;
@@ -1567,8 +1646,15 @@ impl Checker {
                 match self.solve_quantified(&pred, w.loc) {
                     Ok(ev) => binds.push((w.ev.clone(), ev)),
                     Err(e) => {
-                        errs.push(e);
-                        binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                        } else {
+                            errs.push(e);
+                            binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
+                        }
                     }
                 }
                 continue;
@@ -1613,6 +1699,13 @@ impl Checker {
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        if let Some((unsat_cls, unsat_ev)) =
+                            unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                        {
+                            let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                            binds.push((w.ev.clone(), ev));
+                            continue;
+                        }
                         errs.push(e);
                         binds.push((w.ev.clone(), Core::Fail("unsolved constraint".into())));
                         continue;
@@ -1641,16 +1734,18 @@ impl Checker {
                 binds.push((w.ev.clone(), core));
                 continue;
             }
-            // In an unsigned binding, a given that could match once the wanted's unknowns are
-            // known: no instance is chosen yet, as in GHC (random-fu's `res = resolutionOf2 x`,
-            // its `HasResolution r0` with `HasResolution r` given, must not take
-            // `KnownNat n => HasResolution n` before `x` fixes `r0`).
-            if self.given_wait == Some(self.givens.len()) && self.pred_has_metas(&pred) && self.given_could_match(&pred) {
-                residual.push(Wanted { pred, ..w });
-                continue;
-            }
             match self.find_instance_checked(&pred) {
                 InstLookup::Found { dict: inst_dict, ctx, unsafe_overlap_with } => {
+                    // GHC Note [Instance and Given overlap]: if an in-scope given (or one of its
+                    // superclasses) could match a wanted once its unification variables are known,
+                    // do not commit to a top-level instance yet — even an `INCOHERENT` one
+                    // (polysemy's `subsume_ = hoistSem $ hoist subsume_ . subsumeUnion` checks
+                    // `hoist subsume_` before `subsumeUnion` fixes `?r1 := r`, and random-fu's
+                    // `res = resolutionOf2 x` has `HasResolution r0` beside given `HasResolution r`).
+                    if !self.givens.is_empty() && self.pred_has_metas(&pred) && self.given_could_match(&pred) {
+                        residual.push(Wanted { pred, ..w });
+                        continue;
+                    }
                     if let Some(other_mod) = unsafe_overlap_with {
                         match self.safe_mode {
                             crate::syntax::extensions::SafeMode::Safe => {
@@ -1701,6 +1796,11 @@ impl Checker {
                 InstLookup::Overlapping(heads) => {
                     if keep_unsolved || self.pred_has_metas(&pred) {
                         residual.push(Wanted { pred, ..w });
+                    } else if let Some((unsat_cls, unsat_ev)) =
+                        unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                    {
+                        let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                        binds.push((w.ev.clone(), ev));
                     } else {
                         let pred_str = self.show_pred(&pred);
                         let arising = w.origin.describe();
@@ -1715,6 +1815,11 @@ impl Checker {
                 InstLookup::NotFound => {
                     if keep_unsolved || self.pred_has_metas(&pred) {
                         residual.push(Wanted { pred, ..w });
+                    } else if let Some((unsat_cls, unsat_ev)) =
+                        unsat_given.get_or_insert_with(|| self.find_unsatisfiable_given()).clone()
+                    {
+                        let ev = self.unsatisfiable_evidence(&unsat_cls, &unsat_ev, &pred);
+                        binds.push((w.ev.clone(), ev));
                     } else {
                         let pred_str = self.show_pred(&pred);
                         let arising = w.origin.describe();
@@ -1762,6 +1867,43 @@ impl Checker {
 
     /// Functional-dependency improvement: when the determining arguments of a predicate match an
     /// instance, the determined arguments are unified with the instance's.
+    /// Whether `improve` can make any progress for a predicate of class `cls`
+    /// (i.e., `cls` has functional dependencies, or a transitive superclass has
+    /// functional dependencies or is an equality constraint).
+    fn class_can_improve(&self, cls: &str) -> bool {
+        fn go<'a>(tc: &'a Checker, cls: &'a str, seen: &mut HashSet<&'a str>, depth: usize) -> bool {
+            if depth > 20 || !seen.insert(cls) {
+                return false;
+            }
+            if depth > 0 && is_eq_class(cls) {
+                return true;
+            }
+            let Some(info) = tc.class(cls) else { return false };
+            if !info.fundeps.is_empty() {
+                return true;
+            }
+            info.supers.iter().any(|sup| go(tc, &sup.class, seen, depth + 1))
+        }
+        let mut seen = HashSet::new();
+        go(self, cls, &mut seen, 0)
+    }
+
+    pub(super) fn improve_pending_wanteds(&mut self) -> TR<()> {
+        if self.wanted.is_empty() {
+            return Ok(());
+        }
+        let pending: Vec<Pred> = self
+            .wanted
+            .iter()
+            .filter(|w| self.class_can_improve(&w.pred.class))
+            .map(|w| w.pred.clone())
+            .collect();
+        for p in &pending {
+            self.improve(p)?;
+        }
+        Ok(())
+    }
+
     pub fn improve(&mut self, p: &Pred) -> TR<()> {
         self.improve_own(p)?;
         // The superclasses' dependencies improve it too (megaparsec's `MonadParsecDbg e s m`, whose
@@ -1831,6 +1973,60 @@ impl Checker {
         }
         let (h, hargs) = head.split_apps();
         let Ty::Con(class) = h else { return Ok(()) };
+        if class == "GHC.Types.Coercible" && hargs.len() == 2 {
+            let mut ms = Vec::new();
+            self.metas.free_metas(hargs[0], &mut ms);
+            self.metas.free_metas(hargs[1], &mut ms);
+            if !ms.is_empty() {
+                let mut given_pairs = self.collect_given_coercible_pairs(true).0;
+                let mut record_ctx_pred = |sp: &Pred| {
+                    let is_nom = is_eq_class(&sp.class);
+                    let is_coerc = sp.class == "GHC.Types.Coercible";
+                    if !(is_nom || is_coerc) || sp.args.len() != 2 {
+                        return;
+                    }
+                    let ga = strip_kind_sigs(&self.normalize(&sp.args[0]));
+                    let gb = strip_kind_sigs(&self.normalize(&sp.args[1]));
+                    if let Some(existing) = given_pairs
+                        .iter_mut()
+                        .find(|(ea, eb, _)| (*ea == ga && *eb == gb) || (*ea == gb && *eb == ga))
+                    {
+                        if is_nom {
+                            existing.2 = true;
+                        }
+                    } else {
+                        given_pairs.push((ga, gb, is_nom));
+                    }
+                };
+                for c in ctx.iter() {
+                    if (c.class == "GHC.Types.Coercible" || is_eq_class(&c.class)) && c.args.len() == 2 {
+                        record_ctx_pred(c);
+                        continue;
+                    }
+                    if c.class == super::convert::CONSTRAINT_VAR
+                        || self.class(&c.class).is_some_and(|ci| !ci.supers.is_empty())
+                    {
+                        let mut supers = Vec::new();
+                        self.expand_pred_superclasses(c, &mut supers, 0);
+                        for sp in &supers {
+                            record_ctx_pred(sp);
+                        }
+                    }
+                }
+                let pa = strip_kind_sigs(&self.normalize(hargs[0]));
+                let pb = strip_kind_sigs(&self.normalize(hargs[1]));
+                if !matches!(pa, Ty::Meta(_)) && !matches!(pb, Ty::Meta(_)) {
+                    for m in ms {
+                        if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
+                            if let Some(t) = self.coercible_partner_in_pair(&pa, &pb, m, true, &given_pairs) {
+                                self.metas.set_subst(m, Some(t));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         let fundeps = match self.class(class) {
             Some(info) if !info.fundeps.is_empty() => info.fundeps.clone(),
             _ => return Ok(()),
@@ -2586,6 +2782,7 @@ impl Checker {
 
     fn find_quantified_given(&self, want: &Pred) -> Option<(Core, Vec<Pred>)> {
         let fam_want: std::cell::OnceCell<Option<Pred>> = std::cell::OnceCell::new();
+        let mut best: Option<((bool, usize, usize, usize), Core, Vec<Pred>)> = None;
         for (gpred, gev) in self.quantified_givens() {
             let Ty::Forall(ids, ctx, head) = self.metas.zonk(&gpred.args[0]) else { continue };
             let gens: Vec<Ty> = (0..ids.len()).map(|k| Ty::Gen(k as u32)).collect();
@@ -2612,6 +2809,18 @@ impl Checker {
                     .iter()
                     .map(|p| super::types::subst_gen_pred(&super::types::subst_bound_pred(p, &ids, &gens), &inst))
                     .collect();
+                // Prefer a quantified given whose instantiated context is already entailed by the
+                // current givens, and prefer direct head matches (`path.is_empty()`) over
+                // superclass matches (e.g. `forall a. Eq a => Eq (l a)` over
+                // `forall a. Ord a => Ord (l a)` when solving `Eq (l a)` under `Eq a`).
+                let missing = ctx
+                    .iter()
+                    .filter(|p| self.find_given(&self.metas_zonk_pred(p)).is_none())
+                    .count();
+                let score = (missing > 0, path.len(), missing, ctx.len());
+                if best.as_ref().is_some_and(|(best_score, _, _)| score >= *best_score) {
+                    continue;
+                }
                 // The evidence: the given applied to the context (done by the caller), then the
                 // superclass selections of the path, outermost first.
                 let mut core = Core::Var(QUANTIFIED_BASE.into());
@@ -2623,10 +2832,13 @@ impl Checker {
                     };
                     core = select_field(core, &con, n, i, &mut fresh);
                 }
-                return Some((core_with_base(core, gev.clone()), ctx));
+                best = Some((score, core_with_base(core, gev.clone()), ctx));
+                if score == (false, 0, 0, 0) {
+                    break;
+                }
             }
         }
-        None
+        best.map(|(_, ev, ctx)| (ev, ctx))
     }
 
     /// Matches a pattern predicate (its quantified variables are `Gen`s) or one of its superclasses
@@ -2687,7 +2899,189 @@ impl Checker {
                 return Some(core);
             }
         }
+        // GHC Proposal #433: any in-scope `Unsatisfiable msg` given entails `Unsatisfiable msg'`
+        // for any `msg'` (including an unconstrained unification variable from `GHC.unsatisfiable`).
+        if is_unsatisfiable_class(&want.class) {
+            if let Some((_, ev)) = self.find_unsatisfiable_given() {
+                return Some(ev);
+            }
+        }
         None
+    }
+
+    /// Finds an in-scope `Unsatisfiable msg` given (directly or via constraint tuples,
+    /// constraint families, or superclasses), returning its class name and dictionary evidence.
+    pub(super) fn find_unsatisfiable_given(&self) -> Option<(String, Core)> {
+        if self.givens.is_empty() {
+            return None;
+        }
+        // Fast path: direct `Unsatisfiable` given.
+        for g in self.givens.iter().rev() {
+            if is_unsatisfiable_class(&g.pred.class) {
+                return Some((g.pred.class.clone(), g.ev.clone()));
+            }
+        }
+        // O(1) gate: if `Unsatisfiable` is not defined in the environment, no superclass or
+        // constraint family can reach it.
+        if !self.env.classes.contains_key(UNSATISFIABLE_CLASS)
+            && !self.env.classes.contains_key(UNSATISFIABLE_CLASS_ALT)
+        {
+            return None;
+        }
+        let mut seen = Vec::new();
+        for g in self.givens.iter().rev() {
+            if self.has_unsatisfiable_closure(&g.pred, 0, &mut seen) {
+                if let Some(found) = self.search_unsatisfiable_closure(&g.pred, &g.ev, 0) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn has_unsatisfiable_closure(&self, have: &Pred, depth: usize, seen: &mut Vec<Pred>) -> bool {
+        if is_unsatisfiable_class(&have.class) {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        let owned;
+        let cur: &Pred = if have.class == super::convert::CONSTRAINT_VAR
+            || self.env.families.contains_key(&have.class)
+        {
+            owned = self.metas_zonk_pred(have);
+            if is_unsatisfiable_class(&owned.class) {
+                return true;
+            }
+            &owned
+        } else {
+            have
+        };
+        if seen.contains(cur) {
+            return false;
+        }
+        seen.push(cur.clone());
+        if let Some(parts) = constraint_tuple_parts(cur) {
+            return parts.iter().any(|part| self.has_unsatisfiable_closure(part, depth + 1, seen));
+        }
+        if self.env.families.contains_key(&cur.class) {
+            return self
+                .constraint_family_parts(&cur.class, &cur.args)
+                .is_some_and(|parts| parts.iter().any(|part| self.has_unsatisfiable_closure(part, depth + 1, seen)));
+        }
+        let Some(info) = self.class(&cur.class) else { return false };
+        if info.supers.is_empty() {
+            return false;
+        }
+        let args: Vec<Ty> = cur.args.iter().map(|a| self.metas.zonk(a)).collect();
+        info.supers.iter().any(|sup| {
+            let sup_pred = super::types::subst_gen_pred(sup, &args);
+            self.has_unsatisfiable_closure(&sup_pred, depth + 1, seen)
+        })
+    }
+
+    fn search_unsatisfiable_closure(&self, have: &Pred, ev: &Core, depth: usize) -> Option<(String, Core)> {
+        if is_unsatisfiable_class(&have.class) {
+            return Some((have.class.clone(), ev.clone()));
+        }
+        if depth > 16 {
+            return None;
+        }
+        let owned;
+        let cur: &Pred = if have.class == super::convert::CONSTRAINT_VAR
+            || self.env.families.contains_key(&have.class)
+        {
+            owned = self.metas_zonk_pred(have);
+            if is_unsatisfiable_class(&owned.class) {
+                return Some((owned.class.clone(), ev.clone()));
+            }
+            &owned
+        } else {
+            have
+        };
+        if let Some(parts) = constraint_tuple_parts(cur) {
+            let n = parts.len();
+            for (i, part) in parts.into_iter().enumerate() {
+                let mut counter = 0usize;
+                let mut fresh = || {
+                    counter += 1;
+                    format!("ust%{depth}_{i}_{counter}")
+                };
+                let sel = select_field(ev.clone(), &Ty::tuple_con(n), n, i, &mut fresh);
+                if let Some(found) = self.search_unsatisfiable_closure(&part, &sel, depth + 1) {
+                    return Some(found);
+                }
+            }
+            return None;
+        }
+        if self.env.families.contains_key(&cur.class) {
+            if let Some(parts) = self.constraint_family_parts(&cur.class, &cur.args) {
+                let n = parts.len();
+                for (i, part) in parts.into_iter().enumerate() {
+                    let sel = if n == 1 {
+                        ev.clone()
+                    } else {
+                        let mut counter = 0usize;
+                        let mut fresh = || {
+                            counter += 1;
+                            format!("usf%{depth}_{i}_{counter}")
+                        };
+                        select_field(ev.clone(), &Ty::tuple_con(n), n, i, &mut fresh)
+                    };
+                    if let Some(found) = self.search_unsatisfiable_closure(&part, &sel, depth + 1) {
+                        return Some(found);
+                    }
+                }
+            }
+            return None;
+        }
+        let info = self.class(&cur.class)?;
+        if info.supers.is_empty() {
+            return None;
+        }
+        let nsupers = info.nsupers();
+        let nfields = nsupers + info.methods.len();
+        let dict_con = info.dict_con.clone();
+        let args: Vec<Ty> = cur.args.iter().map(|a| self.metas.zonk(a)).collect();
+        for (i, sup) in info.supers.iter().enumerate() {
+            let sup_pred = super::types::subst_gen_pred(sup, &args);
+            let mut counter = 0usize;
+            let mut fresh = || {
+                counter += 1;
+                format!("us%{depth}_{counter}")
+            };
+            let sel = select_field(ev.clone(), &dict_con, nfields, i, &mut fresh);
+            if let Some(found) = self.search_unsatisfiable_closure(&sup_pred, &sel, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Builds Core evidence for any wanted constraint from an in-scope `Unsatisfiable msg`
+    /// dictionary (GHC Proposal #433): reuses the dictionary for `Unsatisfiable`, unit for
+    /// equalities/coercions, and projects `unsatisfiableLifted` for any other constraint.
+    fn unsatisfiable_evidence(&mut self, unsat_cls: &str, unsat_ev: &Core, want: &Pred) -> Core {
+        if is_unsatisfiable_class(&want.class) {
+            return unsat_ev.clone();
+        }
+        if is_eq_class(&want.class) || want.class == "GHC.Types.Coercible" {
+            return Core::Con("Builtin.()".into(), vec![]);
+        }
+        if let Some((dict_con, nfields, method_idx)) = self.class(unsat_cls).and_then(|info| {
+            if info.methods.is_empty() {
+                None
+            } else {
+                let nsupers = info.nsupers();
+                Some((info.dict_con.clone(), nsupers + info.methods.len(), nsupers))
+            }
+        }) {
+            return select_field(unsat_ev.clone(), &dict_con, nfields, method_idx, &mut || {
+                self.fresh_name("us")
+            });
+        }
+        Core::Fail("unsatisfiable constraint".into())
     }
 
     fn search_closure(&self, have: &Pred, ev: &Core, want: &Pred, depth: usize) -> Option<Core> {
@@ -2844,6 +3238,13 @@ impl Checker {
     pub(super) fn var_kind_name(&self, t: &Ty) -> Option<String> {
         use super::kinds::Kind;
         let t = self.metas.zonk(t);
+        if let Some((inner, k)) = t.as_kind_sig() {
+            let tag = self.ty_to_kind_tag(k);
+            if tag != "_" {
+                return Some(normalize_lifted_kind_tag(&tag));
+            }
+            return self.var_kind_name(inner);
+        }
         let (head, args) = t.split_apps();
         match head {
             Ty::Skol(..) => self.kind_name_of(&t).map(|tag| normalize_lifted_kind_tag(&tag)),
@@ -2906,14 +3307,14 @@ impl Checker {
         let Some(Some(wa)) = a.kinds.get(i) else { return true };
         if let Some(Some(wb)) = b.kinds.get(i) {
             return match (wa.strip_prefix("kind:"), wb.strip_prefix("kind:")) {
-                (Some(ka), Some(kb)) => super::families::same_kind(kb, ka),
+                (Some(ka), Some(kb)) => super::families::kind_at_least_as_general(ka, kb),
                 (None, None) => wa == wb,
                 _ => false,
             };
         }
         let Some(bh) = b.head.get(i) else { return false };
         if let Some(ka) = wa.strip_prefix("kind:") {
-            if self.kind_name_of(bh).is_some_and(|kb| super::families::same_kind(&kb, ka)) {
+            if self.kind_name_of(bh).is_some_and(|kb| super::families::kind_at_least_as_general(ka, &kb)) {
                 return true;
             }
             let (bhead, bargs) = bh.split_apps();
@@ -2923,7 +3324,7 @@ impl Checker {
                         let Some(rest) = vk.strip_prefix("->:") else { return false };
                         vk = rest;
                     }
-                    return super::families::same_kind(vk, ka);
+                    return super::families::kind_at_least_as_general(ka, vk);
                 }
             }
             return false;
@@ -2961,13 +3362,13 @@ impl Checker {
                 Ty::Con(c) if c.starts_with("%rigid") => {
                     let j: Option<usize> = c["%rigid".len()..].parse().ok();
                     match j.and_then(|j| b.var_kinds.get(j)) {
-                        Some(Some(kb)) => super::families::same_kind(kb, k),
+                        Some(Some(kb)) => super::families::kind_at_least_as_general(k, kb),
                         // b's variable has no fixed kind: a is more specific, unless b has no kinds at all.
                         Some(None) => false,
                         None => true,
                     }
                 }
-                t => self.var_kind_name(t).is_none_or(|have| super::families::same_kind(&have, k)),
+                t => self.var_kind_name(t).is_none_or(|have| super::families::kind_at_least_as_general(k, &have)),
             },
             _ => true,
         })
@@ -3364,10 +3765,31 @@ impl Checker {
         InstLookup::NotFound
     }
 
-    /// Whether a given of the wanted's class could become equal to it once the unknowns of
-    /// both are known.
+    /// Whether a given (or any of its superclasses) could become equal to `want` once the
+    /// unknowns of both are known.
     fn given_could_match(&self, want: &Pred) -> bool {
-        self.givens.iter().any(|g| self.pred_could_unify(&g.pred, want))
+        fn go(tc: &Checker, have: &Pred, want: &Pred, depth: usize, seen: &mut Vec<Pred>) -> bool {
+            if tc.pred_could_unify(have, want) {
+                return true;
+            }
+            if depth >= 8 || seen.contains(have) {
+                return false;
+            }
+            seen.push(have.clone());
+            let Some(info) = tc.class(&have.class) else { return false };
+            for sup in &info.supers {
+                if sup.class == QUANTIFIED_CLASS {
+                    continue;
+                }
+                let sp = super::types::subst_gen_pred(sup, &have.args);
+                if go(tc, &sp, want, depth + 1, seen) {
+                    return true;
+                }
+            }
+            false
+        }
+        let mut seen = Vec::new();
+        self.givens.iter().any(|g| go(self, &g.pred, want, 0, &mut seen))
     }
 
     fn could_unify(&self, a: &Ty, b: &Ty) -> bool {
@@ -3521,7 +3943,7 @@ impl Checker {
     /// Every defaultable variable is fixed in one pass; the rest is re-solved until stable.
     /// The predicate defaulting sees for a wanted: an implication waiting for its head's type
     /// (see `quantified_waits`) is seen as its head.
-    fn defaulting_view(&self, p: &Pred) -> Pred {
+    pub(super) fn defaulting_view(&self, p: &Pred) -> Pred {
         let p = self.metas_zonk_pred(p);
         if p.class == QUANTIFIED_CLASS {
             if let Some(Ty::Forall(ids, _, head)) = p.args.first() {
@@ -3676,7 +4098,30 @@ impl Checker {
             .or_else(|| self.coercible_partner_inner(m, false))
     }
 
-    fn coercible_partner_inner(&mut self, m: u32, nominal_only: bool) -> Option<Ty> {
+    fn coercible_partner_in_pair(
+        &self,
+        pa: &Ty,
+        pb: &Ty,
+        m: u32,
+        nominal_only: bool,
+        given_pairs: &[(Ty, Ty, bool)],
+    ) -> Option<Ty> {
+        let mut best: Option<Ty> = None;
+        self.coercible_partner_walk_pair(pa, pb, m, nominal_only, 0, given_pairs, &mut best);
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn coercible_partner_walk_pair(
+        &self,
+        pa: &Ty,
+        pb: &Ty,
+        m: u32,
+        nominal_only: bool,
+        depth: usize,
+        given_pairs: &[(Ty, Ty, bool)],
+        best: &mut Option<Ty>,
+    ) -> bool {
         // Through a newtype, its representation (containers' `coerce intersections`, from
         // `NonEmpty (Set t) -> Set t` to `NonEmpty (Intersection a) -> Intersection a`: `t` is
         // `a` under `Set`, or pqueue's `coerce mapMaybeWithKey`, where `k0` is `Down k` under
@@ -3801,10 +4246,18 @@ impl Checker {
                             .and_then(|t| t.cons.first())
                             .and_then(|con| c.env.datacons.get(con))
                             .is_some_and(|d| d.newtype);
-                        // Under a representational context, a newtype is unwrapped to its
-                        // representation rather than decomposed argument-wise; under a nominal
-                        // context, a newtype constructor is injective and nominal (`Down k0 ~N Down k`).
-                        if ctx_role == Role::Nominal || !is_newtype {
+                        // Under a representational context, an unwrappable newtype is unwrapped
+                        // to its representation rather than decomposed argument-wise; if it
+                        // cannot be unwrapped (e.g. abstract/constrained newtype or depth cap),
+                        // decompose by its parameter roles instead of falling through to AppCo's
+                        // nominal argument rule. Under a nominal context, a newtype constructor
+                        // is injective and nominal (`Down k0 ~N Down k`).
+                        let can_unwrap = is_newtype
+                            && ctx_role != Role::Nominal
+                            && depth < 8
+                            && (c.newtype_unwrap_general(&a).is_some()
+                                || c.newtype_unwrap_general(&b).is_some());
+                        if ctx_role == Role::Nominal || !can_unwrap {
                             for (i, (xa, xb)) in args_a.iter().zip(args_b.iter()).enumerate() {
                                 let sub_role = if ctx_role == Role::Nominal {
                                     Role::Nominal
@@ -3883,6 +4336,10 @@ impl Checker {
             }
             false
         }
+        walk(self, pa, pb, m, Role::Representational, nominal_only, depth, given_pairs, best)
+    }
+
+    fn coercible_partner_inner(&mut self, m: u32, nominal_only: bool) -> Option<Ty> {
         let pairs = std::mem::take(&mut self.coercions);
         let kept: Vec<(Ty, Ty)> = pairs.into_iter().filter(|(a, b)| self.has_metas(a) || self.has_metas(b)).collect();
         let (given_pairs, _) = self.collect_given_coercible_pairs(true);
@@ -3893,7 +4350,7 @@ impl Checker {
             let pa = strip_kind_sigs(&self.normalize(a));
             let pb = strip_kind_sigs(&self.normalize(b));
             if !matches!(pa, Ty::Meta(_)) && !matches!(pb, Ty::Meta(_)) {
-                if walk(self, &pa, &pb, m, Role::Representational, nominal_only, 0, &given_pairs, &mut best) {
+                if self.coercible_partner_walk_pair(&pa, &pb, m, nominal_only, 0, &given_pairs, &mut best) {
                     break;
                 }
                 continue;
@@ -3902,11 +4359,11 @@ impl Checker {
                 for (ga, gb, _) in &given_pairs {
                     for (lhs, rhs) in [(ga, gb), (gb, ga)] {
                         if *lhs == pb && matches!(pa, Ty::Meta(x) if x == m) {
-                            if walk(self, &pa, rhs, m, Role::Representational, false, 1, &given_pairs, &mut best) {
+                            if self.coercible_partner_walk_pair(&pa, rhs, m, false, 1, &given_pairs, &mut best) {
                                 break;
                             }
                         } else if *lhs == pa && matches!(pb, Ty::Meta(x) if x == m) {
-                            if walk(self, rhs, &pb, m, Role::Representational, false, 1, &given_pairs, &mut best) {
+                            if self.coercible_partner_walk_pair(rhs, &pb, m, false, 1, &given_pairs, &mut best) {
                                 break;
                             }
                         }
@@ -5050,7 +5507,7 @@ impl Checker {
         self.coerce_fail(a, b)
     }
 
-    fn occurs_meta(&self, m: u32, t: &Ty) -> bool {
+    pub(super) fn occurs_meta(&self, m: u32, t: &Ty) -> bool {
         match self.metas.prune(t) {
             Ty::Meta(x) => x == m,
             Ty::App(f, x) => self.occurs_meta(m, &f) || self.occurs_meta(m, &x),
@@ -5479,6 +5936,9 @@ fn normalize_lifted_kind_tag(tag: &str) -> String {
         format!("->:{}", normalize_lifted_kind_tag(tail))
     } else if runtime_rep_of_kind_tag(tag).as_deref() == Some("BoxedRep Lifted") {
         "Type".into()
+    } else if let Some(parts) = split_tag_app(tag) {
+        let norm: Vec<String> = parts.into_iter().map(normalize_lifted_kind_tag).collect();
+        format!("@({})", norm.join(" "))
     } else {
         tag.to_string()
     }
@@ -5644,5 +6104,438 @@ mod application_contraction_tests {
             tc.find_instance_checked(&Pred { class: class.into(), args: vec![sk_poly] }),
             InstLookup::NotFound
         ));
+    }
+
+    #[test]
+    fn find_quantified_given_prefers_direct_entailed_over_superclass() {
+        let mut tc = Checker::new();
+        tc.env.classes.insert(
+            "M.Eq".into(),
+            super::super::env::ClassInfo {
+                name: "M.Eq".into(),
+                nparams: 1,
+                supers: Vec::new(),
+                methods: Vec::new(),
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "M.C:Eq".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+        tc.env.classes.insert(
+            "M.Ord".into(),
+            super::super::env::ClassInfo {
+                name: "M.Ord".into(),
+                nparams: 1,
+                supers: vec![Pred { class: "M.Eq".into(), args: vec![Ty::Gen(0)] }],
+                methods: Vec::new(),
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "M.C:Ord".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+
+        let l = tc.metas.fresh_skolem("l");
+        let a = tc.metas.fresh_skolem("a");
+        let q_eq = Ty::Forall(
+            vec![0],
+            vec![Pred { class: "M.Eq".into(), args: vec![Ty::Bound(0)] }],
+            Rc::new(Ty::app(Ty::con("M.Eq"), Ty::app(l.clone(), Ty::Bound(0)))),
+        );
+        let q_ord = Ty::Forall(
+            vec![0],
+            vec![Pred { class: "M.Ord".into(), args: vec![Ty::Bound(0)] }],
+            Rc::new(Ty::app(Ty::con("M.Ord"), Ty::app(l.clone(), Ty::Bound(0)))),
+        );
+
+        // Push `forall a. Eq a => Eq (l a)` before `forall a. Ord a => Ord (l a)`, matching
+        // `instance (forall a. Eq a => Eq (l a), forall a. Ord a => Ord (l a)) => Ord (Pattern l)`:
+        // `quantified_givens` walks `self.givens` in reverse, visiting `q_ord` before `q_eq`.
+        tc.givens.push(Given {
+            pred: Pred { class: QUANTIFIED_CLASS.into(), args: vec![q_eq] },
+            ev: Core::Var("dQEq".into()),
+        });
+        tc.givens.push(Given {
+            pred: Pred { class: QUANTIFIED_CLASS.into(), args: vec![q_ord.clone()] },
+            ev: Core::Var("dQOrd".into()),
+        });
+        tc.givens.push(Given {
+            pred: Pred { class: "M.Eq".into(), args: vec![a.clone()] },
+            ev: Core::Var("dEqA".into()),
+        });
+
+        let want = Pred { class: "M.Eq".into(), args: vec![Ty::app(l.clone(), a.clone())] };
+        let (ev, ctx) = tc.find_quantified_given(&want).expect("expected quantified given match");
+        assert_eq!(ctx, vec![Pred { class: "M.Eq".into(), args: vec![a.clone()] }]);
+        assert!(matches!(
+            ev,
+            Core::Let(ref bs, ref body)
+                if bs.len() == 1
+                    && bs[0].0 == QUANTIFIED_BASE
+                    && matches!(bs[0].1, Core::Var(ref name) if name == "dQEq")
+                    && matches!(body.as_ref(), Core::Var(ref name) if name == QUANTIFIED_BASE)
+        ));
+
+        // When only `forall a. Ord a => Ord (l a)` is in scope, superclass projection still works.
+        tc.givens.clear();
+        tc.givens.push(Given {
+            pred: Pred { class: QUANTIFIED_CLASS.into(), args: vec![q_ord] },
+            ev: Core::Var("dQOrd".into()),
+        });
+        tc.givens.push(Given {
+            pred: Pred { class: "M.Ord".into(), args: vec![a.clone()] },
+            ev: Core::Var("dOrdA".into()),
+        });
+        let (_ev2, ctx2) = tc.find_quantified_given(&want).expect("expected superclass quantified given match");
+        assert_eq!(ctx2, vec![Pred { class: "M.Ord".into(), args: vec![a] }]);
+    }
+
+    #[test]
+    fn given_could_match_walks_superclasses() {
+        let mut tc = Checker::new();
+        tc.env.classes.insert(
+            "M.Subsume".into(),
+            super::super::env::ClassInfo {
+                name: "M.Subsume".into(),
+                nparams: 2,
+                supers: Vec::new(),
+                methods: Vec::new(),
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "M.C:Subsume".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+        tc.env.classes.insert(
+            "M.SubWrap".into(),
+            super::super::env::ClassInfo {
+                name: "M.SubWrap".into(),
+                nparams: 2,
+                supers: vec![Pred {
+                    class: "M.Subsume".into(),
+                    args: vec![Ty::Gen(0), Ty::Gen(1)],
+                }],
+                methods: Vec::new(),
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "M.C:SubWrap".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+        let r = tc.metas.fresh_skolem("r");
+        let r2 = tc.metas.fresh_skolem("r'");
+        let m = tc.meta();
+        tc.givens.push(Given {
+            pred: Pred { class: "M.SubWrap".into(), args: vec![r, r2.clone()] },
+            ev: Core::Var("dSubWrap".into()),
+        });
+        assert!(tc.given_could_match(&Pred {
+            class: "M.Subsume".into(),
+            args: vec![m.clone(), r2],
+        }));
+        assert!(!tc.given_could_match(&Pred {
+            class: "M.Subsume".into(),
+            args: vec![m, Ty::con("M.Concrete")],
+        }));
+    }
+
+    #[test]
+    fn improve_quantified_resolves_nominal_coercible_partner_through_abstract_newtype() {
+        let mut tc = Checker::new();
+        tc.tycon_roles.insert("M.HashMap".into(), vec![Role::Nominal, Role::Representational]);
+        tc.tycon_roles.insert("M.AbsParser".into(), vec![Role::Representational]);
+        tc.env.tycons.insert(
+            "M.AbsParser".into(),
+            super::super::env::TyConInfo {
+                arity: 1,
+                cons: vec!["M.MkAbsParser".into()],
+                is_boot_abstract: false,
+            },
+        );
+        // A constrained newtype so `newtype_unwrap_general` returns `None`, forcing same-head
+        // parameter-role decomposition instead of AppCo's nominal argument rule.
+        tc.env.datacons.insert(
+            "M.MkAbsParser".into(),
+            super::super::env::DataCon {
+                name: "M.MkAbsParser".into(),
+                tycon: "M.AbsParser".into(),
+                tag: 0,
+                arity: 1,
+                scheme: super::super::types::Scheme {
+                    nvars: 1,
+                    names: vec!["a".into()],
+                    visible: Vec::new(),
+                    preds: vec![Pred { class: "M.Dummy".into(), args: vec![Ty::Gen(0)] }],
+                    ty: Ty::fun(Ty::Gen(0), Ty::app(Ty::con("M.AbsParser"), Ty::Gen(0))),
+                },
+                fields: Vec::new(),
+                newtype: true,
+                strict: vec![false],
+                field_mults: Vec::new(),
+            },
+        );
+
+        let a = tc.metas.fresh_skolem("a");
+        let k = tc.metas.fresh_skolem("k");
+        let v = tc.metas.fresh_skolem("v");
+        let mk = tc.meta();
+        let hm_kv = Ty::apps(Ty::con("M.HashMap"), vec![k.clone(), v.clone()]);
+        let hm_mv = Ty::apps(Ty::con("M.HashMap"), vec![mk.clone(), v]);
+        let lhs = Ty::app(Ty::con("M.AbsParser"), hm_mv);
+        let rhs = Ty::app(Ty::con("M.AbsParser"), a.clone());
+        let ctx = vec![Pred {
+            class: "GHC.Types.Coercible".into(),
+            args: vec![a, hm_kv],
+        }];
+        let head = Ty::apps(Ty::con("GHC.Types.Coercible"), vec![lhs, rhs]);
+        let pred = Pred {
+            class: QUANTIFIED_CLASS.into(),
+            args: vec![Ty::Forall(Vec::new(), ctx, Rc::new(head))],
+        };
+        tc.improve_quantified(&pred).expect("improve_quantified failed");
+        assert_eq!(tc.metas.prune(&mk), k);
+    }
+
+    #[test]
+    fn polykinded_applied_data_kind_instance_lookup_and_overlap() {
+        let mut tc = Checker::new();
+        // Mirror `Data.Kind.Type = TYPE ('BoxedRep 'Lifted)` expansion inside `LoT0 :: LoT Type`.
+        let lifted_type = Ty::app(
+            Ty::con("GHC.Types.TYPE"),
+            Ty::app(Ty::con("GHC.Types.'BoxedRep"), Ty::con("GHC.Types.'Lifted")),
+        );
+        tc.env.datacons.insert(
+            "M.LoT0".into(),
+            super::super::env::DataCon {
+                name: "M.LoT0".into(),
+                tycon: "M.LoT".into(),
+                tag: 0,
+                arity: 0,
+                scheme: super::super::types::Scheme {
+                    nvars: 0,
+                    names: Vec::new(),
+                    visible: Vec::new(),
+                    preds: Vec::new(),
+                    ty: Ty::app(Ty::con("M.LoT"), lifted_type),
+                },
+                fields: Vec::new(),
+                newtype: false,
+                strict: Vec::new(),
+                field_mults: Vec::new(),
+            },
+        );
+        tc.env.datacons.insert(
+            "M.:&&:".into(),
+            super::super::env::DataCon {
+                name: "M.:&&:".into(),
+                tycon: "M.LoT".into(),
+                tag: 1,
+                arity: 2,
+                scheme: super::super::types::Scheme {
+                    nvars: 2,
+                    names: vec!["k".into(), "ks".into()],
+                    visible: Vec::new(),
+                    preds: Vec::new(),
+                    ty: Ty::fun(
+                        Ty::Gen(0),
+                        Ty::fun(
+                            Ty::app(Ty::con("M.LoT"), Ty::Gen(1)),
+                            Ty::app(Ty::con("M.LoT"), Ty::fun(Ty::Gen(0), Ty::Gen(1))),
+                        ),
+                    ),
+                },
+                fields: Vec::new(),
+                newtype: false,
+                strict: vec![false, false],
+                field_mults: Vec::new(),
+            },
+        );
+
+        let class = "M.SForLoT";
+        tc.env.instances.push(InstInfo {
+            class: class.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![Ty::Gen(0)],
+            dict: "M.$fSForLoT_nil".into(),
+            kinds: vec![None],
+            var_kinds: vec![Some("@(M.LoT Type)".into())],
+            is_safe_compiled: false,
+            overlap: super::super::env::OverlapMode::None,
+            is_orphan: false,
+        });
+        tc.env.instances.push(InstInfo {
+            class: class.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![Ty::Gen(0)],
+            dict: "M.$fSForLoT_cons".into(),
+            kinds: vec![None],
+            var_kinds: vec![Some("@(M.LoT ->:_)".into())],
+            is_safe_compiled: false,
+            overlap: super::super::env::OverlapMode::None,
+            is_orphan: false,
+        });
+
+        let lookup = |tc: &Checker, cls: &str, ty: Ty| -> Option<String> {
+            match tc.find_instance_checked(&Pred { class: cls.into(), args: vec![ty] }) {
+                InstLookup::Found { dict, .. } => Some(dict),
+                _ => None,
+            }
+        };
+
+        assert_eq!(lookup(&tc, class, Ty::con("M.'LoT0")).as_deref(), Some("M.$fSForLoT_nil"));
+        let cons_ty = Ty::apps(Ty::con("M.':&&:"), vec![Ty::con("GHC.Types.Int"), Ty::con("M.'LoT0")]);
+        assert_eq!(lookup(&tc, class, cons_ty.clone()).as_deref(), Some("M.$fSForLoT_cons"));
+
+        // Skolem with nested `TYPE ('BoxedRep 'Lifted)` inside `@(M.LoT ...)` normalizes to `@(M.LoT Type)`.
+        let sk_nil = tc.metas.fresh_skolem("l0");
+        if let Ty::Skol(id, _) = &sk_nil {
+            tc.skol_kinds.insert(*id, "@(M.LoT @(GHC.Prim.TYPE @(GHC.Types.'BoxedRep GHC.Types.'Lifted)))".into());
+        }
+        assert_eq!(lookup(&tc, class, sk_nil).as_deref(), Some("M.$fSForLoT_nil"));
+
+        // Overlapping polykinded instances: `@(M.LoT Type)` is strictly more specific than `@(M.LoT _)`.
+        let tag_cls = "M.TagLoT";
+        tc.env.instances.push(InstInfo {
+            class: tag_cls.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![Ty::Gen(0)],
+            dict: "M.$fTagLoT_poly".into(),
+            kinds: vec![None],
+            var_kinds: vec![Some("@(M.LoT _)".into())],
+            is_safe_compiled: false,
+            overlap: super::super::env::OverlapMode::Overlappable,
+            is_orphan: false,
+        });
+        tc.env.instances.push(InstInfo {
+            class: tag_cls.into(),
+            nvars: 1,
+            ctx: Vec::new(),
+            head: vec![Ty::Gen(0)],
+            dict: "M.$fTagLoT_type".into(),
+            kinds: vec![None],
+            var_kinds: vec![Some("@(M.LoT Type)".into())],
+            is_safe_compiled: false,
+            overlap: super::super::env::OverlapMode::Overlapping,
+            is_orphan: false,
+        });
+        assert_eq!(lookup(&tc, tag_cls, Ty::con("M.'LoT0")).as_deref(), Some("M.$fTagLoT_type"));
+        assert_eq!(lookup(&tc, tag_cls, cons_ty).as_deref(), Some("M.$fTagLoT_poly"));
+    }
+
+    #[test]
+    fn unsatisfiable_given_solves_ambiguous_and_arbitrary_wanteds() {
+        let mut tc = Checker::new();
+        tc.env.classes.insert(
+            UNSATISFIABLE_CLASS.into(),
+            super::super::env::ClassInfo {
+                name: UNSATISFIABLE_CLASS.into(),
+                nparams: 1,
+                supers: Vec::new(),
+                methods: vec![(
+                    "GHC.Internal.TypeError.unsatisfiableLifted".into(),
+                    super::super::types::Scheme {
+                        nvars: 2,
+                        names: vec!["msg".into(), "a".into()],
+                        visible: Vec::new(),
+                        preds: vec![Pred {
+                            class: UNSATISFIABLE_CLASS.into(),
+                            args: vec![Ty::Gen(0)],
+                        }],
+                        ty: Ty::Gen(1),
+                    },
+                )],
+                defaults: Default::default(),
+                default_schemes: Default::default(),
+                dict_con: "GHC.Internal.TypeError.D:Unsatisfiable".into(),
+                fundeps: Vec::new(),
+                minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+            },
+        );
+        tc.givens.push(Given {
+            pred: Pred {
+                class: UNSATISFIABLE_CLASS.into(),
+                args: vec![Ty::con("M.Msg1")],
+            },
+            ev: Core::Var("dUnsat".into()),
+        });
+
+        assert!(tc.has_insoluble_given());
+
+        let loc = crate::syntax::ast::Loc { line: 1, col: 1 };
+        let m_msg = tc.meta();
+        let a = tc.metas.fresh_skolem("a");
+        let m_ambig = tc.meta();
+        let wanteds = vec![
+            Wanted {
+                pred: Pred { class: UNSATISFIABLE_CLASS.into(), args: vec![m_msg.clone()] },
+                ev: "w_unsat".into(),
+                loc,
+                origin: super::super::WantedOrigin::Other,
+            },
+            Wanted {
+                pred: Pred { class: "M.Show".into(), args: vec![a] },
+                ev: "w_show_skol".into(),
+                loc,
+                origin: super::super::WantedOrigin::Other,
+            },
+            Wanted {
+                pred: Pred { class: "M.Show".into(), args: vec![m_ambig] },
+                ev: "w_show_meta".into(),
+                loc,
+                origin: super::super::WantedOrigin::Other,
+            },
+        ];
+        let (binds, residual) = tc.solve(wanteds).expect("expected Unsatisfiable given to solve all wanteds");
+        assert!(residual.is_empty(), "expected no residual wanteds, got {residual:?}");
+        // Must not force `m_msg` to unify with `M.Msg1`.
+        assert!(matches!(tc.metas.prune(&m_msg), Ty::Meta(_)));
+
+        let by_name: std::collections::HashMap<String, Core> = binds.into_iter().collect();
+        assert_eq!(by_name.get("w_unsat"), Some(&Core::Var("dUnsat".into())));
+        for key in ["w_show_skol", "w_show_meta"] {
+            assert!(
+                matches!(
+                    by_name.get(key),
+                    Some(Core::Case(scrut, _, alts))
+                        if matches!(scrut.as_ref(), Core::Var(v) if v == "dUnsat")
+                            && alts.len() == 1
+                            && matches!(&alts[0], crate::core::Alt::Con(c, vs, _) if c == "GHC.Internal.TypeError.D:Unsatisfiable" && vs.len() == 1)
+                ),
+                "expected {key} to project unsatisfiableLifted from dUnsat, got {:?}",
+                by_name.get(key)
+            );
+        }
+
+        // Without an `Unsatisfiable` given in scope, solving behaves normally (rejects missing instances
+        // and leaves ambiguous `Unsatisfiable ?m` residual).
+        tc.givens.clear();
+        assert!(!tc.has_insoluble_given());
+        assert!(tc.find_unsatisfiable_given().is_none());
+        let missing = vec![Wanted {
+            pred: Pred { class: "M.Show".into(), args: vec![Ty::con("M.Concrete")] },
+            ev: "w_missing".into(),
+            loc,
+            origin: super::super::WantedOrigin::Other,
+        }];
+        assert!(tc.solve(missing).is_err());
+
+        let m_msg2 = tc.meta();
+        let (_, residual2) = tc
+            .solve(vec![Wanted {
+                pred: Pred { class: UNSATISFIABLE_CLASS.into(), args: vec![m_msg2] },
+                ev: "w_unsat2".into(),
+                loc,
+                origin: super::super::WantedOrigin::Other,
+            }])
+            .expect("ambiguous Unsatisfiable without given should stay residual");
+        assert_eq!(residual2.len(), 1);
     }
 }

@@ -461,6 +461,7 @@ pub fn tvar_index(tvs: &mut Vec<String>, name: &str) -> u32 {
 /// The predicates of a converted constraint type: a class application, a tuple of
 /// constraints, or nothing for `()`.
 pub fn ty_to_preds(t: &Ty) -> Vec<Pred> {
+    let t = t.strip_kind_sig();
     let (head, args) = t.split_apps();
     match head {
         Ty::Con(c) if c == "()" || c == "Builtin.()" => Vec::new(),

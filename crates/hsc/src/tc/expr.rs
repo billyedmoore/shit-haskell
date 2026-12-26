@@ -111,6 +111,27 @@ impl Checker {
             }
             return res;
         }
+        // Under DeepSubsumption (Haskell2010), checking a non-lambda expression against a
+        // function type whose result is polymorphic/constrained (`a -> forall b. C b => b -> r`,
+        // e.g. `GenericQ (GenericQ r)`) deeply skolemises through arrows so inner givens (`Data b`)
+        // are in scope while checking the expression (e.g. `genericQuery `extQ` ...`) and inner
+        // result types are monomorphic (`a -> b -> r`).
+        if self.deep_subsumption
+            && !matches!(
+                e,
+                Expr::Lam(..)
+                    | Expr::LamCase(..)
+                    | Expr::If(..)
+                    | Expr::MultiIf(..)
+                    | Expr::Case(..)
+                    | Expr::Wild(_)
+            )
+            && !matches!(e, Expr::Let(decls, ..) if !decls.iter().any(|d| matches!(d, Decl::IPBind { .. })))
+            && !matches!(e, Expr::Var(q, _) if q.qual.as_deref() == Some(crate::rename::EXPR_HOLE))
+            && self.has_deep_skol(&cur)
+        {
+            return self.check_deep_skol(e, &cur, &peeled_skols);
+        }
         let ty = &cur;
         // The expected type reaches the alternatives, so that a GADT match can refine it there.
         match e {
@@ -149,6 +170,8 @@ impl Checker {
                 res
             }
             Expr::App(..) => Ok(self.infer_spine(e, Some(ty))?.0),
+            Expr::LeftSection(arg, op, loc) => Ok(self.infer_left_section(arg, op, *loc, Some(ty))?.0),
+            Expr::RightSection(op, arg, loc) => Ok(self.infer_right_section(op, arg, *loc, Some(ty))?.0),
             // A record construction against its expected type: the result type is known before
             // the fields are checked, so that a field's family type can reduce.
             Expr::RecCon { con, fields, loc, .. } if self.env.datacons.contains_key(&qkey(con)) => {
@@ -884,6 +907,15 @@ impl Checker {
             head = f.as_ref();
         }
         spine.reverse();
+        self.infer_app_spine(head, spine, expected)
+    }
+
+    fn infer_app_spine<'a>(
+        &mut self,
+        mut head: &'a Expr,
+        mut spine: Vec<&'a Expr>,
+        expected: Option<&Ty>,
+    ) -> TR<(Core, Ty)> {
         // `f $ x` is `f x`, as GHC types and desugars it: no thunk for the argument of `$`, and
         // `f` may be polymorphic (`runST $ do ..`). Under `LinearTypes`, `($) :: (a -> b) -> a -> b`
         // requires the arrow taking `spine[1]` (at index `dollar_idx`) to have multiplicity `Many`,
@@ -1022,10 +1054,20 @@ impl Checker {
                 _ => break,
             }
         }
+        let call_loc = self.loc;
         let defer_subsume = self.deep_subsumption
             && expected.is_some_and(|ty| self.needs_deep_subsumption(&tf, ty));
+        // Unifying a result that mentions a type family (`PatchId ?p`) with an unbound meta
+        // before checking value arguments can prematurely bind that meta to the stuck family
+        // application, creating an occurs-under-family cycle when an argument later determines `?p`.
+        let defer_result_unify = !defer_subsume
+            && !val_spine.is_empty()
+            && expected.is_some_and(|ty| {
+                matches!(self.metas.prune(ty).strip_kind_sig(), Ty::Meta(_))
+                    && self.mentions_family(&tf)
+            });
         if let Some(ty) = expected {
-            if !defer_subsume {
+            if !defer_subsume && !defer_result_unify {
                 self.unify_at(&tf, ty)?;
             }
         }
@@ -1045,6 +1087,10 @@ impl Checker {
                         cur = tc.metas.prune(&b);
                     }
                     Ty::ForallVis(_, b) => cur = tc.metas.prune(&b),
+                    other if tc.deep_subsumption => match other.as_fun() {
+                        Some((_, res)) => cur = tc.metas.prune(res),
+                        None => return false,
+                    },
                     _ => return false,
                 }
             }
@@ -1056,14 +1102,14 @@ impl Checker {
             Vec::new()
         };
         for pass in 0..3 {
+            if pass > 0 && checked.iter().all(Option::is_some) {
+                break;
+            }
             if pass == 2 {
                 // Functional dependencies from earlier arguments (`Dict \\ f \\ g` where
                 // `HasDict c e | e -> c`) may determine a constraint variable before a constrained
                 // argument (`c => r`) is checked under it.
-                let pending: Vec<Pred> = self.wanted.iter().map(|w| w.pred.clone()).collect();
-                for p in &pending {
-                    self.improve(p)?;
-                }
+                self.improve_pending_wanteds()?;
             }
             for (i, ((orig_idx, a), p)) in val_spine.iter().zip(&params).enumerate() {
                 let rank = if constrained(self, p) {
@@ -1167,7 +1213,174 @@ impl Checker {
                 return Ok((core, ty.clone()));
             }
         }
+        if defer_result_unify {
+            if let Some(ty) = expected {
+                self.loc = call_loc;
+                self.unify_at(&tf, ty)?;
+            }
+        }
         Ok((core, tf))
+    }
+
+    /// A left operator section `(e \`op\`)`: typed identically to the partial application `op e`
+    /// so rank-N parameters of `op` and expected types propagate into `e`.
+    fn infer_left_section(
+        &mut self,
+        arg: &Expr,
+        op: &QName,
+        loc: Loc,
+        expected: Option<&Ty>,
+    ) -> TR<(Core, Ty)> {
+        self.loc = loc;
+        let head = if boxing_types(&self.resolve_key(&qkey(op))).is_some() {
+            Expr::Con(op.clone(), loc)
+        } else {
+            Expr::Var(op.clone(), loc)
+        };
+        self.infer_app_spine(&head, vec![arg], expected)
+    }
+
+    /// A right operator section `(\`op\` e)`: infers `op`, peels its first two arrow parameters
+    /// (instantiating any intermediate quantifiers/constraints), propagates `expected` if given,
+    /// and checks `e` against the second parameter type so rank-N second parameters work.
+    fn infer_right_section(
+        &mut self,
+        op: &QName,
+        e: &Expr,
+        loc: Loc,
+        expected: Option<&Ty>,
+    ) -> TR<(Core, Ty)> {
+        self.loc = loc;
+        let track_usage = self.usage_depth > 0;
+        let ((mut cf, mut tf), u_f) = if track_usage {
+            self.with_usage_scope(|tc| tc.infer_op(op, loc))?
+        } else {
+            (self.infer_op(op, loc)?, UsageEnv::empty())
+        };
+        let mut dicts1: Vec<Pred> = Vec::new();
+        loop {
+            match self.metas.prune(&tf) {
+                Ty::Forall(ids, ps, body) => {
+                    let args = self.metas.instantiate_bound(&ids, self.level);
+                    dicts1.extend(
+                        ps.iter()
+                            .map(|p| super::types::subst_bound_pred(p, &ids, &args)),
+                    );
+                    tf = super::types::subst_bound(&body, &ids, &args);
+                }
+                Ty::Qual(ps, body) => {
+                    dicts1.extend(ps);
+                    tf = (*body).clone();
+                }
+                _ => break,
+            }
+        }
+        cf = self.apply_dicts(cf, dicts1, loc);
+        let (m1, x, mut tf2) = match self.metas.prune(&tf).as_fun_mult_opt() {
+            Some((m, a, b)) => (
+                m.cloned().unwrap_or_else(|| Ty::con(MULT_MANY)),
+                a.clone(),
+                b.clone(),
+            ),
+            None => {
+                let x = self.meta();
+                let y = self.meta();
+                let m1 = if self.linear_types || track_usage {
+                    self.fresh_mult_meta()
+                } else {
+                    Ty::con(MULT_MANY)
+                };
+                self.unify_at(&tf, &Ty::mult_fun(m1.clone(), x.clone(), y.clone()))?;
+                (m1, x, y)
+            }
+        };
+        let mut dicts2: Vec<Pred> = Vec::new();
+        loop {
+            match self.metas.prune(&tf2) {
+                Ty::Forall(ids, ps, body) => {
+                    let args = self.metas.instantiate_bound(&ids, self.level);
+                    dicts2.extend(
+                        ps.iter()
+                            .map(|p| super::types::subst_bound_pred(p, &ids, &args)),
+                    );
+                    tf2 = super::types::subst_bound(&body, &ids, &args);
+                }
+                Ty::Qual(ps, body) => {
+                    dicts2.extend(ps);
+                    tf2 = (*body).clone();
+                }
+                _ => break,
+            }
+        }
+        let (m2, param2, res) = match self.metas.prune(&tf2).as_fun_mult_opt() {
+            Some((m, a, b)) => (
+                m.cloned().unwrap_or_else(|| Ty::con(MULT_MANY)),
+                a.clone(),
+                b.clone(),
+            ),
+            None => {
+                let a = self.meta();
+                let r = self.meta();
+                let m2 = if self.linear_types || track_usage {
+                    self.fresh_mult_meta()
+                } else {
+                    Ty::con(MULT_MANY)
+                };
+                self.unify_at(&tf2, &Ty::mult_fun(m2.clone(), a.clone(), r.clone()))?;
+                (m2, a, r)
+            }
+        };
+        let sec_ty = Ty::mult_fun(m1, x, res);
+        let defer_subsume = self.deep_subsumption
+            && expected.is_some_and(|ty| self.needs_deep_subsumption(&sec_ty, ty));
+        let defer_result_unify = !defer_subsume
+            && expected.is_some_and(|ty| {
+                matches!(self.metas.prune(ty).strip_kind_sig(), Ty::Meta(_))
+                    && self.mentions_family(&sec_ty)
+            });
+        if let Some(ty) = expected {
+            if !defer_subsume && !defer_result_unify {
+                self.unify_at(&sec_ty, ty)?;
+            }
+        }
+        let (ce, mut u_e) = if track_usage {
+            self.with_usage_scope(|tc| tc.check_arg(e, &param2))?
+        } else {
+            (self.check_arg(e, &param2)?, UsageEnv::empty())
+        };
+        if track_usage {
+            u_e.scale_by_ty(&self.metas, &m2);
+            self.cur_usage.add_assign(u_f);
+            self.cur_usage.add_assign(u_e);
+        }
+        let xv = self.fresh_name("sx");
+        let ev = self.fresh_name("se");
+        let app1 = Core::App(Box::new(cf), Box::new(Core::Var(xv.clone())));
+        let app1 = self.apply_dicts(app1, dicts2, loc);
+        let body = Core::App(Box::new(app1), Box::new(Core::Var(ev.clone())));
+        let core = if !matches!(ce, Core::Var(_) | Core::Lit(_)) && self.is_unlifted(&param2) {
+            Core::Case(
+                Box::new(ce),
+                ev,
+                vec![Alt::Default(Core::Lam(xv, Box::new(body)))],
+            )
+        } else {
+            Core::Let(vec![(ev, ce)], Box::new(Core::Lam(xv, Box::new(body))))
+        };
+        if defer_subsume {
+            if let Some(ty) = expected {
+                self.loc = loc;
+                let core = self.subsume(core, &sec_ty, ty)?;
+                return Ok((core, ty.clone()));
+            }
+        }
+        if defer_result_unify {
+            if let Some(ty) = expected {
+                self.loc = loc;
+                self.unify_at(&sec_ty, ty)?;
+            }
+        }
+        Ok((core, sec_ty))
     }
 
     /// Converts a term-syntax expression passed to a visible `forall a -> ...` parameter
@@ -1786,71 +1999,8 @@ impl Checker {
                 let desugared = self.desugar_comp(body, &branches[0], *loc);
                 self.infer(&desugared)
             }
-            Expr::LeftSection(e, op, loc) => {
-                self.loc = *loc;
-                let r = self.meta();
-                if self.usage_depth > 0 {
-                    let ((cf, tf), u_f) = self.with_usage_scope(|tc| tc.infer_op(op, *loc))?;
-                    let ((ca, ta), mut u_a) = self.with_usage_scope(|tc| tc.infer(e))?;
-                    let m = self.fresh_mult_meta();
-                    self.unify_at(&tf, &Ty::mult_fun(m.clone(), ta, r.clone()))?;
-                    u_a.scale_by_ty(&self.metas, &m);
-                    self.cur_usage.add_assign(u_f);
-                    self.cur_usage.add_assign(u_a);
-                    return Ok((Core::App(Box::new(cf), Box::new(ca)), r));
-                }
-                let (cf, tf) = self.infer_op(op, *loc)?;
-                let (ca, ta) = self.infer(e)?;
-                let m = if self.linear_types {
-                    self.fresh_mult_meta()
-                } else {
-                    Ty::con(MULT_MANY)
-                };
-                self.unify_at(&tf, &Ty::mult_fun(m, ta, r.clone()))?;
-                Ok((Core::App(Box::new(cf), Box::new(ca)), r))
-            }
-            Expr::RightSection(op, e, loc) => {
-                self.loc = *loc;
-                let x = self.meta();
-                let r = self.meta();
-                let (cf, ce, m1) = if self.usage_depth > 0 {
-                    let ((cf, tf), u_f) = self.with_usage_scope(|tc| tc.infer_op(op, *loc))?;
-                    let ((ce, te), mut u_e) = self.with_usage_scope(|tc| tc.infer(e))?;
-                    let m1 = self.fresh_mult_meta();
-                    let m2 = self.fresh_mult_meta();
-                    self.unify_at(
-                        &tf,
-                        &Ty::mult_fun(m1.clone(), x.clone(), Ty::mult_fun(m2.clone(), te, r.clone())),
-                    )?;
-                    u_e.scale_by_ty(&self.metas, &m2);
-                    self.cur_usage.add_assign(u_f);
-                    self.cur_usage.add_assign(u_e);
-                    (cf, ce, m1)
-                } else {
-                    let (cf, tf) = self.infer_op(op, *loc)?;
-                    let (ce, te) = self.infer(e)?;
-                    let (m1, m2) = if self.linear_types {
-                        (self.fresh_mult_meta(), self.fresh_mult_meta())
-                    } else {
-                        (Ty::con(MULT_MANY), Ty::con(MULT_MANY))
-                    };
-                    self.unify_at(
-                        &tf,
-                        &Ty::mult_fun(m1.clone(), x.clone(), Ty::mult_fun(m2, te, r.clone())),
-                    )?;
-                    (cf, ce, m1)
-                };
-                let xv = self.fresh_name("sx");
-                let ev = self.fresh_name("se");
-                let body = Core::App(
-                    Box::new(Core::App(Box::new(cf), Box::new(Core::Var(xv.clone())))),
-                    Box::new(Core::Var(ev.clone())),
-                );
-                Ok((
-                    Core::Let(vec![(ev, ce)], Box::new(Core::Lam(xv, Box::new(body)))),
-                    Ty::mult_fun(m1, x, r),
-                ))
-            }
+            Expr::LeftSection(e, op, loc) => self.infer_left_section(e, op, *loc, None),
+            Expr::RightSection(op, e, loc) => self.infer_right_section(op, e, *loc, None),
             Expr::RecCon {
                 con,
                 fields,
@@ -2042,6 +2192,209 @@ impl Checker {
         result
     }
 
+    /// True if `ty` has a `Forall` or `Qual` behind one or more function arrows (`a -> forall b. ...`).
+    fn has_deep_skol(&self, ty: &Ty) -> bool {
+        let mut cur = self.metas.prune(ty);
+        let mut saw_arrow = false;
+        loop {
+            match cur {
+                Ty::Forall(..) | Ty::Qual(..) => return saw_arrow,
+                _ => {
+                    let next = match cur.as_fun() {
+                        Some((_, res)) => self.metas.prune(res),
+                        None => return false,
+                    };
+                    saw_arrow = true;
+                    cur = next;
+                }
+            }
+        }
+    }
+
+    /// Deeply skolemises `ty` through function arrows under `DeepSubsumption`, bringing inner
+    /// dictionaries into scope as givens while checking `e` against the monomorphised function type
+    /// (`a -> b -> r`), then wraps the resulting Core term so value arguments and inner dictionary
+    /// abstractions appear in the order `ty` specifies (`\x -> \d -> (let binds in ca) x`).
+    fn check_deep_skol(&mut self, e: &Expr, ty: &Ty, outer_ty_skols: &[Ty]) -> TR<Core> {
+        enum DeepStep {
+            ValArg(String),
+            Dicts(Vec<String>),
+        }
+
+        let mut cur = self.metas.prune(ty);
+        let mut val_args: Vec<(Option<Ty>, Ty)> = Vec::new();
+        let mut steps: Vec<DeepStep> = Vec::new();
+        let mut all_preds: Vec<Pred> = Vec::new();
+        let mut all_dparams: Vec<String> = Vec::new();
+        let mut recorded_skols: Vec<u32> = Vec::new();
+        let mut peeled_skols: Vec<Ty> = outer_ty_skols.to_vec();
+        loop {
+            match cur {
+                Ty::Forall(ids, preds, body) => {
+                    let sk = self.metas.skolemise_bound(&ids);
+                    peeled_skols.extend(sk.iter().cloned());
+                    let mut ds = Vec::with_capacity(preds.len());
+                    for p in &preds {
+                        let ps = super::types::subst_bound_pred(p, &ids, &sk);
+                        for a in &ps.args {
+                            self.record_skol_kind_sigs(a, &mut recorded_skols);
+                        }
+                        let d = self.fresh_name("dq");
+                        all_preds.push(ps);
+                        all_dparams.push(d.clone());
+                        ds.push(d);
+                    }
+                    if !ds.is_empty() {
+                        steps.push(DeepStep::Dicts(ds));
+                    }
+                    cur = self.metas.prune(&super::types::subst_bound(&body, &ids, &sk));
+                    self.record_skol_kind_sigs(&cur, &mut recorded_skols);
+                }
+                Ty::Qual(preds, body) => {
+                    let mut ds = Vec::with_capacity(preds.len());
+                    for p in preds {
+                        let d = self.fresh_name("dq");
+                        all_preds.push(p);
+                        all_dparams.push(d.clone());
+                        ds.push(d);
+                    }
+                    if !ds.is_empty() {
+                        steps.push(DeepStep::Dicts(ds));
+                    }
+                    cur = self.metas.prune(&body);
+                }
+                other => {
+                    if self.has_deep_skol(&other) {
+                        if let Some((m, a, r)) = other
+                            .as_fun_mult_opt()
+                            .map(|(m, a, r)| (m.cloned(), a.clone(), r.clone()))
+                        {
+                            let x = self.fresh_name("ds");
+                            val_args.push((m, a));
+                            steps.push(DeepStep::ValArg(x));
+                            cur = self.metas.prune(&r);
+                            continue;
+                        }
+                    }
+                    cur = other;
+                    break;
+                }
+            }
+        }
+        let mono_ty = val_args.into_iter().rev().fold(cur, |acc, (m, a)| match m {
+            Some(mult) => Ty::mult_fun(mult, a, acc),
+            None => Ty::fun(a, acc),
+        });
+
+        let res = self.with_application_scope(|tc| {
+            let givens_len = tc.givens.len();
+            let saved_skol_binds = tc.metas.skol_binds.clone();
+            let saved_skol_kinds = tc.skol_kinds.clone();
+            let saved_skol_kind_tys = tc.skol_kind_tys.clone();
+            let outer_deferred = std::mem::take(&mut tc.deferred_eqs);
+            let outer_wanted = std::mem::take(&mut tc.wanted);
+
+            let result = (|| -> TR<Core> {
+                for (p, d) in all_preds.iter().zip(&all_dparams) {
+                    tc.add_given(super::Given { pred: p.clone(), ev: Core::Var(d.clone()) });
+                }
+                let local_eq_givens: Vec<Pred> = tc.givens[givens_len..]
+                    .iter()
+                    .filter(|g| super::solve::is_eq_class(&g.pred.class) && g.pred.args.len() == 2)
+                    .map(|g| g.pred.clone())
+                    .collect();
+                let ca = tc.check_with_ty_binders(e, &mono_ty, &peeled_skols)?;
+                let inner = std::mem::take(&mut tc.wanted);
+                let under: Vec<(Pred, Core)> = all_preds
+                    .iter()
+                    .cloned()
+                    .zip(all_dparams.iter().map(|d| Core::Var(d.clone())))
+                    .collect();
+                let (inner, deferred) = tc.defer_under(inner, &under, false);
+                let (mut binds, residual) = tc.solve(inner)?;
+                binds.extend(deferred);
+                for w in residual {
+                    let local_given = w.pred.class != super::solve::QUANTIFIED_CLASS
+                        && tc.pred_has_metas(&w.pred)
+                        && all_preds.iter().any(|g| {
+                            g.args.iter().any(|t| super::bind::mentions_skolem(&tc.metas.zonk(t)))
+                                && tc.pred_could_unify(g, &w.pred)
+                        });
+                    if !local_given {
+                        tc.wanted.push(w);
+                        continue;
+                    }
+                    let head = Ty::apps(Ty::con(&w.pred.class), w.pred.args.clone());
+                    let ev = tc.fresh_name("qd");
+                    let pred = Pred {
+                        class: super::solve::QUANTIFIED_CLASS.into(),
+                        args: vec![Ty::Forall(Vec::new(), all_preds.clone(), std::rc::Rc::new(head))],
+                    };
+                    tc.wanted.push(Wanted { pred, ev: ev.clone(), loc: w.loc, origin: w.origin });
+                    let applied = all_dparams
+                        .iter()
+                        .fold(Core::Var(ev), |f, d| Core::App(Box::new(f), Box::new(Core::Var(d.clone()))));
+                    binds.push((w.ev, applied));
+                }
+                if !local_eq_givens.is_empty() && !tc.deferred_eqs.is_empty() {
+                    for eq in &mut tc.deferred_eqs {
+                        if eq.givens.is_empty() {
+                            eq.givens = local_eq_givens.clone();
+                        } else {
+                            for p in &local_eq_givens {
+                                if !eq.givens.contains(p) {
+                                    eq.givens.push(p.clone());
+                                }
+                            }
+                        }
+                    }
+                    tc.retry_deferred()?;
+                }
+                let mut core = wrap_let(binds, ca);
+                if !all_dparams.is_empty() {
+                    for step in &steps {
+                        if let DeepStep::ValArg(x) = step {
+                            core = Core::App(Box::new(core), Box::new(Core::Var(x.clone())));
+                        }
+                    }
+                    for step in steps.into_iter().rev() {
+                        match step {
+                            DeepStep::ValArg(x) => {
+                                core = Core::Lam(x, Box::new(core));
+                            }
+                            DeepStep::Dicts(ds) => {
+                                for d in ds.into_iter().rev() {
+                                    core = Core::Lam(d, Box::new(core));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(core)
+            })();
+
+            tc.givens.truncate(givens_len);
+            tc.metas.skol_binds = saved_skol_binds;
+            tc.skol_kinds = saved_skol_kinds;
+            tc.skol_kind_tys = saved_skol_kind_tys;
+            let inner_wanted = std::mem::replace(&mut tc.wanted, outer_wanted);
+            let inner_deferred = std::mem::replace(&mut tc.deferred_eqs, outer_deferred);
+            if result.is_ok() {
+                tc.wanted.extend(inner_wanted);
+                tc.deferred_eqs.extend(inner_deferred);
+            }
+            result
+        });
+
+        for id in &recorded_skols {
+            self.skol_kind_tys.remove(id);
+            if res.is_err() {
+                self.skol_kinds.remove(id);
+            }
+        }
+        res
+    }
+
     /// Replaces stuck family applications that still contain unsolved metas (or are equated to
     /// another family application by `givens`) with fresh metas paired with scoped deferred
     /// equalities under `givens`, so outer applications can fix the metas and discharge the family
@@ -2172,6 +2525,9 @@ impl Checker {
             if !waits {
                 now.push(w);
                 continue;
+            }
+            if !quantified && w.pred.class == "GHC.Types.Coercible" && w.pred.args.len() == 2 {
+                self.coercions.push((w.pred.args[0].clone(), w.pred.args[1].clone()));
             }
             let (ctx, head) = match self.metas.zonk(&w.pred.args[0]) {
                 Ty::Forall(ids, c, h) if quantified && ids.is_empty() => {
@@ -3700,9 +4056,8 @@ impl Checker {
         // Functional dependencies from the scrutinee (`case evidence d of Dict -> r` where
         // `HasDict c e | e -> c`) may determine the scrutinee's type before matching opens a
         // local solver scope for an existential/GADT pattern.
-        let pending: Vec<Pred> = self.wanted.iter().map(|w| w.pred.clone()).collect();
-        for p in &pending {
-            self.improve(p)?;
+        if !self.wanted.is_empty() && self.has_metas(scrut_ty) {
+            self.improve_pending_wanteds()?;
         }
         // When a `case`/`\case` mixes GADT-refining and non-refining alternatives (e.g.
         // `GNil`, `GUnit`, `GMany` in GHC's `detRenameGraph`, or `(IsClientNot, SMethod_Exit)`
@@ -4164,7 +4519,10 @@ impl Checker {
     fn irrefutable(&self, p: &Pat) -> bool {
         match p {
             Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
-            Pat::Bang(sub, _) | Pat::Sig(sub, _, _) | Pat::As(_, sub, _) => self.irrefutable(sub),
+            Pat::Bang(sub, _)
+            | Pat::Sig(sub, _, _)
+            | Pat::As(_, sub, _)
+            | Pat::View(_, sub, _) => self.irrefutable(sub),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.irrefutable(p)),
             Pat::Rec { con, fields, .. } => {
                 let single = self

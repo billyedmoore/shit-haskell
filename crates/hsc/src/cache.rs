@@ -613,7 +613,7 @@ pub fn apply(env: &mut Env, kinds: &mut EnvMap<Kind>, d: EnvDelta) {
 
 // ----- entries ---------------------------------------------------------------------------
 
-const MAGIC: &str = "hsc-module-cache 26";
+const MAGIC: &str = "hsc-module-cache 27";
 const CORE_MAGIC: &str = "hsc-module-core 1";
 
 /// Cached module metadata (everything needed to typecheck downstream modules without decoding
@@ -630,11 +630,14 @@ pub struct EntryMeta {
     pub explicit_sigs: Vec<String>,
     /// Nonfatal diagnostics produced when checking this module.
     pub warnings: Vec<String>,
+    /// `capi:` primitive names declared/emitted by this module, so cached loads still associate
+    /// each primitive with this module's C compiler flags (`-optc` / `-I` / `-D`).
+    pub capi_prims: Vec<String>,
     /// MD5 content hash of the companion `<core_hash>.core` payload.
     pub core_hash: String,
 }
 
-bin_struct!(EntryMeta { boot_key, deps, iface, env, explicit_sigs, warnings, core_hash });
+bin_struct!(EntryMeta { boot_key, deps, iface, env, explicit_sigs, warnings, capi_prims, core_hash });
 
 /// Dictionary names are part of the interface consumed by SOURCE importers. Their
 /// numbering can differ between a boot interface and its implementation. Include
@@ -1149,6 +1152,7 @@ mod tests {
         let mut entry = EntryMeta {
             boot_key: None, deps: Vec::new(), iface, env: EnvDelta::default(),
             explicit_sigs: Vec::new(), warnings: vec!["Views.hs:4:1: warning: [-Wtabs]".into()],
+            capi_prims: vec!["capi:i>i:pcre2_compile_8:pcre2.h:0".into()],
             core_hash: String::new(),
         };
         let path = std::env::temp_dir().join(format!("hsc-view-cache-{}.bin", std::process::id()));
@@ -1156,6 +1160,7 @@ mod tests {
         let loaded = load_meta(&path).unwrap();
         assert_eq!(loaded.iface.patsyns[&name], pattern);
         assert_eq!(loaded.warnings, entry.warnings);
+        assert_eq!(loaded.capi_prims, entry.capi_prims);
         assert!(!loaded.core_hash.is_empty());
         let cp = core_path(path.parent().unwrap(), &loaded.core_hash);
         assert_eq!(load_core(&cp).unwrap().len(), 0);
@@ -1181,6 +1186,7 @@ mod tests {
                 env: EnvDelta::default(),
                 explicit_sigs: Vec::new(),
                 warnings: Vec::new(),
+                capi_prims: Vec::new(),
                 core_hash: String::new(),
             };
             let path = dir.join(format!("{trust:?}.bin"));
@@ -1235,6 +1241,7 @@ mod tests {
             env,
             explicit_sigs: Vec::new(),
             warnings: Vec::new(),
+            capi_prims: Vec::new(),
             core_hash: String::new(),
         };
         let path = dir.join("linear.bin");
@@ -1274,6 +1281,7 @@ mod tests {
             env,
             explicit_sigs: Vec::new(),
             warnings: Vec::new(),
+            capi_prims: Vec::new(),
             core_hash: String::new(),
         };
         let path = dir.join("type_data.bin");

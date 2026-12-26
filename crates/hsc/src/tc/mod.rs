@@ -206,17 +206,14 @@ pub struct Checker {
     pub flex_kinds: Vec<u32>,
     /// Equalities involving type families that cannot be decided yet.
     pub deferred_eqs: Vec<DeferredEq>,
-    /// While an unsigned binding group's wanteds are solved: the number of givens in scope then.
-    /// A wanted with unknowns that one of them might match waits for the enclosing scope rather
-    /// than take an instance (see `given_could_match`); nested scopes with givens of their own do
-    /// not wait.
-    pub given_wait: Option<usize>,
     /// Annotated kinds of skolem variables in scope (e.g. from kind-annotated instance heads).
     pub skol_kinds: HashMap<u32, String>,
     /// Concrete applied data-kind `Ty` for skolem variables in scope (e.g. `Method ServerToClient Notification`).
     pub skol_kind_tys: HashMap<u32, Ty>,
     /// PolyKinds is on in the module being checked: unsolved declaration kind metas are generalised.
     pub poly_kinds: bool,
+    /// CUSKs is on in the module being checked: data declarations with kinded tyvars have a CUSK.
+    pub cusks: bool,
     /// Accumulated typechecker errors for multi-error reporting.
     pub errors: Vec<TcError>,
     /// Qualified variable names whose bindings failed and were given the polymorphic error scheme.
@@ -276,6 +273,8 @@ pub struct Checker {
     /// newly added instances in the current module are also visible, making `is_instance_visible`
     /// a single boolean check).
     pub all_instances_visible: bool,
+    /// Recursion depth guard for flattening type-family applications during meta occurs-checks.
+    flatten_depth: usize,
 }
 
 /// The module name of built-in syntax.
@@ -357,10 +356,10 @@ impl Checker {
             quote_monads: Vec::new(),
             flex_kinds: Vec::new(),
             deferred_eqs: Vec::new(),
-            given_wait: None,
             skol_kinds: HashMap::new(),
             skol_kind_tys: HashMap::new(),
             poly_kinds: true,
+            cusks: true,
             errors: Vec::new(),
             poisoned_vars: std::collections::HashSet::new(),
             bad_sig_names: std::collections::HashSet::new(),
@@ -383,6 +382,7 @@ impl Checker {
             tycon_roles: HashMap::new(),
             visible_modules: None,
             all_instances_visible: false,
+            flatten_depth: 0,
         };
         c.install_builtins();
         c
@@ -511,7 +511,6 @@ impl Checker {
         let saved_warnings_len = self.warnings.len();
         let saved_known_cons_len = self.known_cons.len();
         let saved_suppress_pat_warnings = self.suppress_pat_warnings;
-        let saved_given_wait = self.given_wait;
         let saved_flex_kinds = self.flex_kinds.clone();
         let saved_skol_apps = self.skol_apps.clone();
         let saved_skol_binds = self.metas.skol_binds.clone();
@@ -562,7 +561,6 @@ impl Checker {
             self.warnings.truncate(saved_warnings_len);
             self.known_cons.truncate(saved_known_cons_len);
             self.suppress_pat_warnings = saved_suppress_pat_warnings;
-            self.given_wait = saved_given_wait;
             self.flex_kinds = saved_flex_kinds;
             self.skol_apps = saved_skol_apps;
             self.metas.skol_binds = saved_skol_binds;
@@ -772,6 +770,104 @@ impl Checker {
         }
     }
 
+    /// Whether `t` is a saturated non-data type-family application (`F a1 .. an`).
+    fn saturated_type_family(&self, t: &Ty) -> bool {
+        match self.family_app(t) {
+            Some((name, args)) => {
+                !self.is_data_family(&name)
+                    && self.env.families.get(&name).is_some_and(|f| f.arity == args.len())
+            }
+            None => false,
+        }
+    }
+
+    /// Whether meta `m` occurs in `t` outside any saturated non-data type-family application.
+    /// Occurrences under a type family (`TransInv (Unwrapped m)`, `ST (PrimState m)`) may reduce
+    /// away once `m`'s outer constructor is known; occurrences outside type families (`[m]`,
+    /// `(m, F Int)`, or a generative data family `D m`) are genuine infinite types.
+    fn occurs_meta_outside_tf(&self, m: u32, t: &Ty) -> bool {
+        let t = self.metas.prune(t);
+        if self.saturated_type_family(&t) {
+            return false;
+        }
+        match t {
+            Ty::Meta(i) => i == m,
+            Ty::App(f, a) => self.occurs_meta_outside_tf(m, &f) || self.occurs_meta_outside_tf(m, &a),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                self.occurs_meta_outside_tf(m, &b)
+                    || ps
+                        .iter()
+                        .flat_map(|p| &p.args)
+                        .any(|arg| self.occurs_meta_outside_tf(m, arg))
+            }
+            Ty::ForallVis(_, b) => self.occurs_meta_outside_tf(m, &b),
+            _ => false,
+        }
+    }
+
+    fn has_bound_var(t: &Ty) -> bool {
+        match t {
+            Ty::Bound(_) => true,
+            Ty::App(f, a) => Self::has_bound_var(f) || Self::has_bound_var(a),
+            Ty::Qual(ps, b) | Ty::Forall(_, ps, b) => {
+                Self::has_bound_var(b) || ps.iter().any(|p| p.args.iter().any(Self::has_bound_var))
+            }
+            Ty::ForallVis(_, b) => Self::has_bound_var(b),
+            _ => false,
+        }
+    }
+
+    /// Replaces maximal saturated non-data type-family applications inside `t` that mention
+    /// meta `m` (and no locally bound `forall` variables) with fresh metas at `level`, recording
+    /// each `(original_tf_app, fresh_meta)` pair in `out`.
+    fn flatten_meta_fams(&mut self, t: &Ty, m: u32, level: u32, out: &mut Vec<(Ty, Ty)>) -> Ty {
+        let t = self.metas.prune(t);
+        if self.saturated_type_family(&t) && self.occurs_meta(m, &t) && !Self::has_bound_var(&t) {
+            if let Some((_, existing)) = out.iter().find(|(orig, _)| orig == &t) {
+                return existing.clone();
+            }
+            let fm = self.metas.fresh(level);
+            out.push((t, fm.clone()));
+            return fm;
+        }
+        match t {
+            Ty::App(f, a) => {
+                let f2 = self.flatten_meta_fams(&f, m, level, out);
+                let a2 = self.flatten_meta_fams(&a, m, level, out);
+                Ty::app(f2, a2)
+            }
+            Ty::Qual(ps, b) => {
+                let mut ps2 = Vec::with_capacity(ps.len());
+                for p in ps {
+                    let mut args2 = Vec::with_capacity(p.args.len());
+                    for arg in &p.args {
+                        args2.push(self.flatten_meta_fams(arg, m, level, out));
+                    }
+                    ps2.push(Pred { class: p.class, args: args2 });
+                }
+                let b2 = self.flatten_meta_fams(&b, m, level, out);
+                Ty::Qual(ps2, std::rc::Rc::new(b2))
+            }
+            Ty::Forall(ids, ps, b) => {
+                let mut ps2 = Vec::with_capacity(ps.len());
+                for p in ps {
+                    let mut args2 = Vec::with_capacity(p.args.len());
+                    for arg in &p.args {
+                        args2.push(self.flatten_meta_fams(arg, m, level, out));
+                    }
+                    ps2.push(Pred { class: p.class, args: args2 });
+                }
+                let b2 = self.flatten_meta_fams(&b, m, level, out);
+                Ty::Forall(ids, ps2, std::rc::Rc::new(b2))
+            }
+            Ty::ForallVis(id, b) => {
+                let b2 = self.flatten_meta_fams(&b, m, level, out);
+                Ty::ForallVis(id, std::rc::Rc::new(b2))
+            }
+            other => other,
+        }
+    }
+
     /// Structural unification with families: applications are decomposed, so only the
     /// equalities whose head is a stuck family application are deferred.
     fn unify_fam(&mut self, actual: &Ty, expected: &Ty) -> TR<()> {
@@ -802,15 +898,51 @@ impl Checker {
         }
         let a_meta = matches!(self.metas.prune(&a), Ty::Meta(_));
         let e_meta = matches!(self.metas.prune(&e), Ty::Meta(_));
-        // `m ~ ST (PrimState m)`: the variable occurs only under a stuck family application, which
-        // may reduce once the variable is known (GHC does not report it as an occurs check), so
-        // the equality waits.
+        // `m ~ TransInv (Unwrapped m)` / `m ~ ST (PrimState m)`: when `m` occurs only under
+        // saturated non-data type-family applications (never outside them), flatten each
+        // maximal such family application to a fresh meta `fm`, bind `m := flat`, and unify
+        // each `fam_app ~ fm` so the family can reduce immediately (`Unwrapped (TransInv fm)`
+        // -> `fm`). A top-level family application (`m ~ F m`) reveals no outer constructor and
+        // waits as a deferred equality. Genuine infinite types (`m ~ [m]`, `m ~ (m, F Int)`,
+        // `m ~ D m` for a data family `D`) fall through to `unify_at_raw` for an occurs-check.
+        const MAX_FLATTEN_DEPTH: usize = 32;
         for (v, other, v_meta) in [(&a, &e, a_meta), (&e, &a, e_meta)] {
             if let (true, Ty::Meta(i)) = (v_meta, self.metas.prune(v)) {
                 if !matches!(self.metas.prune(other), Ty::Meta(_)) && self.has_family(other) {
                     let mut free = Vec::new();
                     self.metas.free_metas(other, &mut free);
                     if free.contains(&i) {
+                        if let Some(r) = self.typenat_inversion(&a, &e) {
+                            return r;
+                        }
+                        if self.occurs_meta_outside_tf(i, other) {
+                            break;
+                        }
+                        let mut other_inner = other;
+                        while let Some((x, _)) = other_inner.as_kind_sig() {
+                            other_inner = x;
+                        }
+                        if !self.saturated_type_family(other_inner) && self.flatten_depth < MAX_FLATTEN_DEPTH {
+                            let level = self.metas.levels[i as usize];
+                            let mut flat_eqs: Vec<(Ty, Ty)> = Vec::new();
+                            let cp = self.metas.checkpoint();
+                            let flat = self.flatten_meta_fams(other, i, level, &mut flat_eqs);
+                            if !flat_eqs.is_empty() && !self.occurs_meta(i, &flat) {
+                                self.metas.commit(cp);
+                                self.unify_at_raw(v, &flat)?;
+                                self.flatten_depth += 1;
+                                let mut res = Ok(());
+                                for (orig, fm) in flat_eqs {
+                                    if let Err(err) = self.unify_fam(&orig, &fm) {
+                                        res = Err(err);
+                                        break;
+                                    }
+                                }
+                                self.flatten_depth -= 1;
+                                return res;
+                            }
+                            self.metas.rollback(cp);
+                        }
                         self.deferred_eqs.push(DeferredEq::plain(a.clone(), e.clone(), self.loc));
                         return Ok(());
                     }
@@ -847,6 +979,10 @@ impl Checker {
             r?;
             self.deferred_eqs.push(DeferredEq::plain(a, e, self.loc));
             return Ok(());
+        }
+        // Built-in TypeNats arithmetic inversion and cancellation (e.g. `6 - p0 ~ 4` => `p0 ~ 2`).
+        if let Some(r) = self.typenat_inversion(&a, &e) {
+            return r;
         }
         // `F as ~ F bs` for a data family: the arguments are equal.
         if let (Some((f1, a1)), Some((f2, a2))) = (self.family_app(&a), self.family_app(&e)) {
@@ -1114,6 +1250,213 @@ impl Checker {
             }
             Ok(())
         })())
+    }
+
+    /// Parses a `GHC.TypeNats` / `GHC.TypeLits` type-level natural literal (`#42`).
+    fn nat_lit(t: &Ty) -> Option<u128> {
+        match t.strip_kind_sig() {
+            Ty::Con(c) => c.strip_prefix('#')?.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Recognises a saturated binary `GHC.TypeNats` / `GHC.TypeLits` arithmetic application
+    /// (`+`, `-`, `*`).
+    fn typenat_binop(&self, t: &Ty) -> Option<(&'static str, Ty, Ty)> {
+        let (name, args) = self.family_app(t.strip_kind_sig())?;
+        if args.len() != 2 {
+            return None;
+        }
+        let (module, op) = name.rsplit_once('.')?;
+        if !module.starts_with("GHC.Internal.TypeNats")
+            && !module.starts_with("GHC.Internal.TypeLits")
+            && !module.starts_with("GHC.TypeNats")
+            && !module.starts_with("GHC.TypeLits")
+        {
+            return None;
+        }
+        let op = match op {
+            "+" => "+",
+            "-" => "-",
+            "*" => "*",
+            _ => return None,
+        };
+        Some((op, args[0].clone(), args[1].clone()))
+    }
+
+    /// Bidirectional arithmetic inversion and cancellation for `GHC.TypeNats` / `GHC.TypeLits`
+    /// equalities when solving unification variables:
+    /// - `k1 - x ~ k2` (`k1 >= k2`) => `x ~ (k1 - k2)`
+    /// - `x - k1 ~ k2` => `x ~ (k1 + k2)`
+    /// - `k1 + x ~ k2` / `x + k1 ~ k2` (`k2 >= k1`) => `x ~ (k2 - k1)`
+    /// - `k1 * x ~ k2` / `x * k1 ~ k2` (`k1 > 0 && k2 % k1 == 0`) => `x ~ (k2 / k1)`
+    /// - `x + y ~ 0` => `x ~ 0, y ~ 0`; `x * y ~ 1` => `x ~ 1, y ~ 1`
+    /// - identity and common-operand cancellation (`x + y ~ x`, `a + b1 ~ a + b2`, `a - b1 ~ a - b2`, `k * b1 ~ k * b2`).
+    fn typenat_inversion(&mut self, lhs: &Ty, rhs: &Ty) -> Option<TR<()>> {
+        let nat_ty = |n: u128| Ty::Con(format!("#{n}"));
+        let lhs_p = self.metas.zonk(lhs);
+        let rhs_p = self.metas.zonk(rhs);
+
+        // 1. Binary TypeNat op against a concrete Nat literal (either orientation).
+        for (fam, other) in [(&lhs_p, &rhs_p), (&rhs_p, &lhs_p)] {
+            let Some((op, x, y)) = self.typenat_binop(fam) else {
+                continue;
+            };
+            if let Some(k2) = Self::nat_lit(other) {
+                let nx = Self::nat_lit(&x);
+                let ny = Self::nat_lit(&y);
+                match op {
+                    "-" => {
+                        if let Some(k1) = nx {
+                            if let Some(diff) = k1.checked_sub(k2) {
+                                if self.has_metas(&y) {
+                                    return Some(self.unify_fam(&y, &nat_ty(diff)));
+                                }
+                            }
+                        } else if let Some(k1) = ny {
+                            if let Some(sum) = k1.checked_add(k2) {
+                                if self.has_metas(&x) {
+                                    return Some(self.unify_fam(&x, &nat_ty(sum)));
+                                }
+                            }
+                        }
+                    }
+                    "+" => {
+                        if k2 == 0 && (self.has_metas(&x) || self.has_metas(&y)) {
+                            return Some((|| {
+                                self.unify_fam(&x, &nat_ty(0))?;
+                                self.unify_fam(&y, &nat_ty(0))
+                            })());
+                        }
+                        if let Some(k1) = nx {
+                            if let Some(diff) = k2.checked_sub(k1) {
+                                if self.has_metas(&y) {
+                                    return Some(self.unify_fam(&y, &nat_ty(diff)));
+                                }
+                            }
+                        } else if let Some(k1) = ny {
+                            if let Some(diff) = k2.checked_sub(k1) {
+                                if self.has_metas(&x) {
+                                    return Some(self.unify_fam(&x, &nat_ty(diff)));
+                                }
+                            }
+                        }
+                    }
+                    "*" => {
+                        if k2 == 1 && (self.has_metas(&x) || self.has_metas(&y)) {
+                            return Some((|| {
+                                self.unify_fam(&x, &nat_ty(1))?;
+                                self.unify_fam(&y, &nat_ty(1))
+                            })());
+                        }
+                        if let Some(k1) = nx {
+                            if k1 > 0 && k2 % k1 == 0 && self.has_metas(&y) {
+                                return Some(self.unify_fam(&y, &nat_ty(k2 / k1)));
+                            }
+                        } else if let Some(k1) = ny {
+                            if k1 > 0 && k2 % k1 == 0 && self.has_metas(&x) {
+                                return Some(self.unify_fam(&x, &nat_ty(k2 / k1)));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // 2. Identity cancellation: `x + y ~ x`, `x + y ~ y`, `x - y ~ x`.
+            match op {
+                "+" => {
+                    if families::eq_ignoring_kind_sigs(&x, other) && self.has_metas(&y) {
+                        return Some(self.unify_fam(&y, &nat_ty(0)));
+                    }
+                    if families::eq_ignoring_kind_sigs(&y, other) && self.has_metas(&x) {
+                        return Some(self.unify_fam(&x, &nat_ty(0)));
+                    }
+                }
+                "-" => {
+                    if families::eq_ignoring_kind_sigs(&x, other) && self.has_metas(&y) {
+                        return Some(self.unify_fam(&y, &nat_ty(0)));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Common-operand cancellation when both sides use the same TypeNat operator.
+        if let (Some((op1, a1, b1)), Some((op2, a2, b2))) =
+            (self.typenat_binop(&lhs_p), self.typenat_binop(&rhs_p))
+        {
+            if op1 == op2 {
+                match op1 {
+                    "+" => {
+                        if families::eq_ignoring_kind_sigs(&a1, &a2)
+                            && (self.has_metas(&b1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&b1, &b2));
+                        }
+                        if families::eq_ignoring_kind_sigs(&b1, &b2)
+                            && (self.has_metas(&a1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&a1, &a2));
+                        }
+                        if families::eq_ignoring_kind_sigs(&a1, &b2)
+                            && (self.has_metas(&b1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&b1, &a2));
+                        }
+                        if families::eq_ignoring_kind_sigs(&b1, &a2)
+                            && (self.has_metas(&a1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&a1, &b2));
+                        }
+                    }
+                    "-" => {
+                        if families::eq_ignoring_kind_sigs(&a1, &a2)
+                            && (self.has_metas(&b1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&b1, &b2));
+                        }
+                        if families::eq_ignoring_kind_sigs(&b1, &b2)
+                            && (self.has_metas(&a1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&a1, &a2));
+                        }
+                    }
+                    "*" => {
+                        let na1 = Self::nat_lit(&a1);
+                        let nb1 = Self::nat_lit(&b1);
+                        let na2 = Self::nat_lit(&a2);
+                        let nb2 = Self::nat_lit(&b2);
+                        if na1.is_some_and(|k| k > 0)
+                            && na1 == na2
+                            && (self.has_metas(&b1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&b1, &b2));
+                        }
+                        if nb1.is_some_and(|k| k > 0)
+                            && nb1 == nb2
+                            && (self.has_metas(&a1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&a1, &a2));
+                        }
+                        if na1.is_some_and(|k| k > 0)
+                            && na1 == nb2
+                            && (self.has_metas(&b1) || self.has_metas(&a2))
+                        {
+                            return Some(self.unify_fam(&b1, &a2));
+                        }
+                        if nb1.is_some_and(|k| k > 0)
+                            && nb1 == na2
+                            && (self.has_metas(&a1) || self.has_metas(&b2))
+                        {
+                            return Some(self.unify_fam(&a1, &b2));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        None
     }
 
     pub(super) fn has_metas(&self, t: &Ty) -> bool {
@@ -1951,27 +2294,43 @@ impl Checker {
         let mut result = if introduced {
             // Wanteds that wait for a given whose constraint is not known yet become implications.
             let under: Vec<(Pred, Core)> = self.givens[mark.givens..].iter().map(|g| (g.pred.clone(), g.ev.clone())).collect();
+            let deferred_wanted_start = self.wanted.len();
             let (inner, deferred) = self.defer_under(inner, &under, true);
             self.solve(inner).and_then(|(mut binds, mut residual)| {
                 binds.extend(deferred);
-                if !residual.is_empty() && !self.coercions.is_empty() {
+                if (!residual.is_empty() || self.wanted.len() > deferred_wanted_start) && !self.coercions.is_empty() {
                     let mut metas = Vec::new();
-                    for w in &residual {
-                        let p = self.metas_zonk_pred(&w.pred);
+                    for w in residual.iter().chain(&self.wanted[deferred_wanted_start..]) {
+                        let p = self.defaulting_view(&w.pred);
                         for a in &p.args {
                             self.metas.free_metas(a, &mut metas);
                         }
                     }
+                    metas.sort_unstable();
+                    metas.dedup();
+                    let local_ex_ids: Vec<u32> = self.existential_skols[mark.existentials..]
+                        .iter()
+                        .map(|(id, _, _)| *id)
+                        .collect();
                     let mut progress_nom = false;
                     for &m in &metas {
                         if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
                             if let Some(t) = self.coercible_partner_nominal(m) {
-                                self.metas.set_subst(m, Some(t));
-                                progress_nom = true;
+                                let escapes = !local_ex_ids.is_empty()
+                                    && (m as usize) < mark.meta_mark
+                                    && types::Metas::find_skol_in_raw(
+                                        &self.metas.zonk_local_skols(&t, &local_ex_ids),
+                                        &local_ex_ids,
+                                    )
+                                    .is_some();
+                                if !escapes {
+                                    self.metas.set_subst(m, Some(t));
+                                    progress_nom = true;
+                                }
                             }
                         }
                     }
-                    if progress_nom {
+                    if progress_nom && !residual.is_empty() {
                         let (more, rest) = self.solve(residual)?;
                         binds.extend(more);
                         residual = rest;
@@ -1980,12 +2339,21 @@ impl Checker {
                     for m in metas {
                         if matches!(self.metas.prune(&Ty::Meta(m)), Ty::Meta(x) if x == m) {
                             if let Some(t) = self.coercible_partner(m) {
-                                self.metas.set_subst(m, Some(t));
-                                progress = true;
+                                let escapes = !local_ex_ids.is_empty()
+                                    && (m as usize) < mark.meta_mark
+                                    && types::Metas::find_skol_in_raw(
+                                        &self.metas.zonk_local_skols(&t, &local_ex_ids),
+                                        &local_ex_ids,
+                                    )
+                                    .is_some();
+                                if !escapes {
+                                    self.metas.set_subst(m, Some(t));
+                                    progress = true;
+                                }
                             }
                         }
                     }
-                    if progress {
+                    if progress && !residual.is_empty() {
                         let (more, rest) = self.solve(residual)?;
                         binds.extend(more);
                         residual = rest;
@@ -3275,6 +3643,9 @@ mod tc_regression_tests {
         let mut tc = Checker::new();
         tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
         tc.mono_local_binds = exts.is_on("MonoLocalBinds");
+        tc.newtype_deriving = exts.is_on("GeneralizedNewtypeDeriving");
+        tc.overloaded_strings = exts.is_on("OverloadedStrings");
+        tc.flexible_instances = exts.is_on("FlexibleInstances");
         tc.check_module(&renamed).map_err(|es| es.0)
     }
 
@@ -3472,6 +3843,1186 @@ tagmatch r = makeMatcher r (MatchFun tm)
         assert!(!tc.is_instance_visible(&mk_inst("GHC.Internal.Num.$f2", true)));
         // Synthetic unqualified dicts remain visible.
         assert!(tc.is_instance_visible(&mk_inst("dict0", false)));
+    }
+
+    #[test]
+    fn tf_occurs_check_flattening_diagrams_unwrapping() {
+        let body = r#"
+newtype Identity a = Identity { runIdentity :: a }
+
+bot :: a
+bot = bot
+
+comp :: (b -> c) -> (a -> b) -> a -> c
+comp f g x = f (g x)
+
+class Wrapped s where
+  type Unwrapped s
+  _Wrapped' :: (Unwrapped s -> Identity (Unwrapped s)) -> s -> Identity s
+
+_Unwrapping' :: Wrapped s => (Unwrapped s -> s) -> ((s -> Identity s) -> Unwrapped s -> Identity (Unwrapped s))
+_Unwrapping' _ = bot
+
+over :: ((a -> Identity b) -> s -> Identity t) -> (a -> b) -> s -> t
+over l f = comp runIdentity (l (comp Identity f))
+
+newtype TransInv t = TransInv t
+instance Wrapped (TransInv t) where
+  type Unwrapped (TransInv t) = t
+  _Wrapped' = bot
+
+class Qualifiable q where
+  qfn :: q -> q
+
+instance Qualifiable a => Qualifiable (TransInv a) where
+  qfn = over (_Unwrapping' TransInv) qfn
+
+data IntT = MkInt
+data Box a = Box a
+type family F a
+type instance F (Box a) = IntT
+
+useBox :: (F m -> m) -> m -> m
+useBox _ x = x
+
+testBox :: Box IntT
+testBox = useBox Box (Box MkInt)
+"#;
+        if let Err(errs) = check_source("TypeFamilies, FlexibleInstances, RankNTypes", body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected TF occurs-check flattening to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn tf_occurs_check_still_rejects_genuine_infinite_types() {
+        let cases = [
+            (
+                "direct list occurs check (a ~ List a)",
+                r#"
+data List a = Nil | Cons a (List a)
+cons :: a -> List a -> List a
+cons = Cons
+bad x = cons x x
+"#,
+            ),
+            (
+                "mixed outside-TF and inside-TF occurrence (a ~ Pair a (F a))",
+                r#"
+data Pair a b = Pair a b
+type family F a
+same :: a -> a -> a
+same x _ = x
+mkPair :: a -> Pair a (F a)
+mkPair = mkPair
+bad x = same x (mkPair x)
+"#,
+            ),
+            (
+                "generative data family occurs check (a ~ D a)",
+                r#"
+data family D a
+same :: a -> a -> a
+same x _ = x
+mkD :: a -> D a
+mkD = mkD
+bad x = same x (mkD x)
+"#,
+            ),
+            (
+                "TF reduction yielding infinite type (Box (BadF m) ~ m with BadF (Box a) = Box a)",
+                r#"
+data Box a = Box a
+type family BadF a
+type instance BadF (Box a) = Box a
+useBox :: (BadF m -> m) -> m -> m
+useBox _ x = x
+bad x = useBox Box x
+"#,
+            ),
+        ];
+        for (label, body) in cases {
+            match check_source("TypeFamilies", body) {
+                Ok(_) => panic!("expected occurs-check error for {label}, but module typechecked"),
+                Err(errs) => {
+                    assert!(
+                        errs.iter().any(|e| e.msg.contains("Occurs check")),
+                        "expected 'Occurs check' error for {label}, got: {errs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typenats_arithmetic_inversion_and_cancellation() {
+        let mut tc = Checker::new();
+        tc.register_family("GHC.Internal.TypeNats.-", 2, false, false);
+        tc.register_family("GHC.Internal.TypeNats.+", 2, false, false);
+        tc.register_family("GHC.Internal.TypeNats.*", 2, false, false);
+
+        let nat = |n: u128| Ty::Con(format!("#{n}"));
+        let sub = |a: Ty, b: Ty| Ty::apps(Ty::con("GHC.Internal.TypeNats.-"), vec![a, b]);
+        let add = |a: Ty, b: Ty| Ty::apps(Ty::con("GHC.Internal.TypeNats.+"), vec![a, b]);
+        let mul = |a: Ty, b: Ty| Ty::apps(Ty::con("GHC.Internal.TypeNats.*"), vec![a, b]);
+
+        // Direct subtraction inversion in both orientations: `6 - p0 ~ 4` and `4 ~ 6 - p1`.
+        let p0 = tc.meta();
+        tc.unify_at(&sub(nat(6), p0.clone()), &nat(4)).expect("6 - p0 ~ 4");
+        assert_eq!(tc.metas.zonk(&p0), nat(2));
+
+        let p1 = tc.meta();
+        tc.unify_at(&nat(4), &sub(nat(6), p1.clone())).expect("4 ~ 6 - p1");
+        assert_eq!(tc.metas.zonk(&p1), nat(2));
+
+        // hmatrix splitRows pattern: `m0 - p2 ~ 4` is deferred until `m0 ~ 6` is solved.
+        let m0 = tc.meta();
+        let p2 = tc.meta();
+        tc.unify_at(&sub(m0.clone(), p2.clone()), &nat(4)).expect("defer m0 - p2 ~ 4");
+        assert!(matches!(tc.metas.prune(&p2), Ty::Meta(_)));
+        tc.unify_at(&m0, &nat(6)).expect("m0 ~ 6");
+        tc.retry_deferred().expect("retry deferred resolves p2");
+        assert_eq!(tc.metas.zonk(&p2), nat(2));
+
+        // `x - k1 ~ k2` => `x ~ k1 + k2`.
+        let p3 = tc.meta();
+        tc.unify_at(&sub(p3.clone(), nat(2)), &nat(4)).expect("p3 - 2 ~ 4");
+        assert_eq!(tc.metas.zonk(&p3), nat(6));
+
+        // Addition inversion in both operand positions.
+        let p4 = tc.meta();
+        tc.unify_at(&add(nat(2), p4.clone()), &nat(6)).expect("2 + p4 ~ 6");
+        assert_eq!(tc.metas.zonk(&p4), nat(4));
+
+        let p5 = tc.meta();
+        tc.unify_at(&add(p5.clone(), nat(2)), &nat(6)).expect("p5 + 2 ~ 6");
+        assert_eq!(tc.metas.zonk(&p5), nat(4));
+
+        // Multiplication inversion in both operand positions.
+        let p6 = tc.meta();
+        tc.unify_at(&mul(nat(2), p6.clone()), &nat(6)).expect("2 * p6 ~ 6");
+        assert_eq!(tc.metas.zonk(&p6), nat(3));
+
+        let p7 = tc.meta();
+        tc.unify_at(&mul(p7.clone(), nat(3)), &nat(6)).expect("p7 * 3 ~ 6");
+        assert_eq!(tc.metas.zonk(&p7), nat(2));
+
+        // `x + y ~ 0` and `x * y ~ 1`.
+        let z0 = tc.meta();
+        let z1 = tc.meta();
+        tc.unify_at(&add(z0.clone(), z1.clone()), &nat(0)).expect("z0 + z1 ~ 0");
+        assert_eq!(tc.metas.zonk(&z0), nat(0));
+        assert_eq!(tc.metas.zonk(&z1), nat(0));
+
+        let u0 = tc.meta();
+        let u1 = tc.meta();
+        tc.unify_at(&mul(u0.clone(), u1.clone()), &nat(1)).expect("u0 * u1 ~ 1");
+        assert_eq!(tc.metas.zonk(&u0), nat(1));
+        assert_eq!(tc.metas.zonk(&u1), nat(1));
+
+        // Nested arithmetic inversion: `6 - (p8 + 1) ~ 4` => `p8 ~ 1`.
+        let p8 = tc.meta();
+        tc.unify_at(&sub(nat(6), add(p8.clone(), nat(1))), &nat(4))
+            .expect("6 - (p8 + 1) ~ 4");
+        assert_eq!(tc.metas.zonk(&p8), nat(1));
+
+        // Soundness guards: underflow and non-divisible quotients must stay deferred, not mis-solve.
+        let bad_sub = tc.meta();
+        let bad_add = tc.meta();
+        let bad_mul = tc.meta();
+        tc.unify_at(&sub(nat(2), bad_sub.clone()), &nat(4)).expect("defer underflow sub");
+        tc.unify_at(&add(nat(6), bad_add.clone()), &nat(4)).expect("defer underflow add");
+        tc.unify_at(&mul(nat(4), bad_mul.clone()), &nat(6)).expect("defer non-divisible mul");
+        assert!(matches!(tc.metas.prune(&bad_sub), Ty::Meta(_)));
+        assert!(matches!(tc.metas.prune(&bad_add), Ty::Meta(_)));
+        assert!(matches!(tc.metas.prune(&bad_mul), Ty::Meta(_)));
+
+        // Identity cancellation (`s - c0 ~ s`, `m1 + c1 ~ m1`).
+        let skol = Ty::Skol(99, "s".into());
+        let c0 = tc.meta();
+        tc.unify_at(&sub(skol.clone(), c0.clone()), &skol).expect("s - c0 ~ s");
+        assert_eq!(tc.metas.zonk(&c0), nat(0));
+
+        let m1 = tc.meta();
+        let c1 = tc.meta();
+        tc.unify_at(&add(m1.clone(), c1.clone()), &m1).expect("m1 + c1 ~ m1");
+        assert_eq!(tc.metas.zonk(&c1), nat(0));
+
+        // Common-operand cancellation across `+`, `-`, and positive `*`.
+        let c2 = tc.meta();
+        tc.unify_at(&add(skol.clone(), c2.clone()), &add(skol.clone(), nat(3)))
+            .expect("s + c2 ~ s + 3");
+        assert_eq!(tc.metas.zonk(&c2), nat(3));
+
+        let c3 = tc.meta();
+        tc.unify_at(&add(c3.clone(), skol.clone()), &add(nat(9), skol.clone()))
+            .expect("c3 + s ~ 9 + s");
+        assert_eq!(tc.metas.zonk(&c3), nat(9));
+
+        let c4 = tc.meta();
+        tc.unify_at(&sub(skol.clone(), c4.clone()), &sub(skol.clone(), nat(5)))
+            .expect("s - c4 ~ s - 5");
+        assert_eq!(tc.metas.zonk(&c4), nat(5));
+
+        let c5 = tc.meta();
+        tc.unify_at(&mul(nat(3), c5.clone()), &mul(nat(3), nat(7)))
+            .expect("3 * c5 ~ 3 * 7");
+        assert_eq!(tc.metas.zonk(&c5), nat(7));
+    }
+
+    #[test]
+    fn vdq_in_data_and_standalone_kind_signatures() {
+        let body = r#"
+data Name = N1 | N2
+data BoolT = FalseT | TrueT
+data NatT = Z | S NatT
+data Proxy a = Proxy
+data EqT (a :: k) (b :: k) where
+  Refl :: EqT a a
+data AnyT
+data Exp (a :: *)
+
+type family Params (name :: Name) :: *
+type instance Params 'N1 = NatT
+type instance Params 'N2 = Name
+
+data ParamsProxy (name :: Name) (ks :: Params name) = ParamsProxy
+data Args (name :: Name) (ks :: Params name) = Args
+type family Res (name :: Name) (ks :: Params name) (x :: *) :: *
+type instance Res 'N1 ks x = BoolT
+
+data NDFamily_ :: forall (name :: Name) -> forall (ks :: Params name). ParamsProxy name ks -> EqT (Res name ks AnyT) r -> Args name ks -> Exp r
+
+type NDFamily :: forall (name :: Name) -> forall (ks :: Params name). ParamsProxy name ks -> Args name ks -> Exp (Res name ks AnyT)
+type NDFamily name proxy = NDFamily_ name proxy 'Refl
+
+type family Eval (e :: Exp a) :: a
+type instance Eval (NDFamily_ 'N1 p 'Refl a) = 'TrueT
+
+data DepBox :: forall (k :: *) -> k -> * where
+  MkDepBox :: Proxy a -> DepBox k a
+
+data MultiVis :: forall (a :: *) (b :: *) -> a -> b -> * where
+  MkMultiVis :: MultiVis a b x y
+
+data Interleaved :: * -> forall k -> forall (a :: k). Proxy a -> * where
+  MkInterleaved :: Interleaved t k p
+
+type VisAlias name proxy = NDFamily name proxy
+
+useEval :: Proxy (Eval (NDFamily 'N1 ('ParamsProxy :: ParamsProxy 'N1 'Z) ('Args :: Args 'N1 'Z))) -> Proxy 'TrueT
+useEval p = p
+
+useAlias :: Proxy (Eval (VisAlias 'N1 ('ParamsProxy :: ParamsProxy 'N1 'Z) ('Args :: Args 'N1 'Z))) -> Proxy 'TrueT
+useAlias p = p
+
+checkDepBox :: DepBox Name 'N1 -> Proxy 'N1
+checkDepBox (MkDepBox p) = p
+
+checkMultiVis :: MultiVis Name NatT 'N1 'Z -> MultiVis Name NatT 'N1 'Z
+checkMultiVis MkMultiVis = MkMultiVis
+
+checkInterleaved :: Interleaved Name Name ('Proxy :: Proxy 'N1) -> Interleaved Name Name ('Proxy :: Proxy 'N1)
+checkInterleaved MkInterleaved = MkInterleaved
+"#;
+        if let Err(errs) = check_source(
+            "DataKinds, EmptyDataDecls, ExplicitForAll, GADTs, KindSignatures, PolyKinds, RankNTypes, ScopedTypeVariables, StandaloneKindSignatures, StarIsType, TypeFamilies, TypeOperators",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected VDQ data/SAKS declarations to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn gnd_monad_before_functor_applicative_over_list_newtype() {
+        let body = r#"
+class MyFunctor f where
+  myFmap :: (a -> b) -> f a -> f b
+
+class MyFunctor f => MyApplicative f where
+  myPure :: a -> f a
+  myAp :: f (a -> b) -> f a -> f b
+
+class MyApplicative m => MyMonad m where
+  myBind :: m a -> (a -> m b) -> m b
+
+appendList :: [a] -> [a] -> [a]
+appendList [] ys = ys
+appendList (x : xs) ys = x : appendList xs ys
+
+instance MyFunctor [] where
+  myFmap _ [] = []
+  myFmap f (x : xs) = f x : myFmap f xs
+
+instance MyApplicative [] where
+  myPure x = [x]
+  myAp [] _ = []
+  myAp (f : fs) xs = appendList (myFmap f xs) (myAp fs xs)
+
+instance MyMonad [] where
+  myBind [] _ = []
+  myBind (x : xs) f = appendList (f x) (myBind xs f)
+
+newtype Identifier a = Identifier { unIdentifier :: [a] }
+  deriving (MyMonad, MyFunctor, MyApplicative)
+
+useIdentifier :: Identifier a -> (a -> Identifier b) -> Identifier b
+useIdentifier xs f =
+  myBind (myFmap (\x -> x) xs) (\x -> myBind (myAp (myPure f) (myPure x)) (\y -> y))
+"#;
+        if let Err(errs) = check_source("GeneralizedNewtypeDeriving", body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected GND Monad-before-Functor/Applicative over [a] to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn quantified_ord_instance_prefers_direct_eq_quantified_given() {
+        let body = r#"
+data Bool = False | True
+data Ordering = LT | EQ | GT
+
+class MyEq a where
+  myEq :: a -> a -> Bool
+
+class MyEq a => MyOrd a where
+  myCompare :: a -> a -> Ordering
+
+instance MyEq Bool where
+  myEq False False = True
+  myEq True True = True
+  myEq _ _ = False
+
+instance MyOrd Bool where
+  myCompare False False = EQ
+  myCompare False True = LT
+  myCompare True False = GT
+  myCompare True True = EQ
+
+instance MyEq a => MyEq [a] where
+  myEq [] [] = True
+  myEq (x : xs) (y : ys) =
+    case myEq x y of
+      True -> myEq xs ys
+      False -> False
+  myEq _ _ = False
+
+instance MyOrd a => MyOrd [a] where
+  myCompare [] [] = EQ
+  myCompare [] (_ : _) = LT
+  myCompare (_ : _) [] = GT
+  myCompare (x : xs) (y : ys) =
+    case myCompare x y of
+      EQ -> myCompare xs ys
+      other -> other
+
+data Pattern l = NonVarPat (l (Pattern l)) | VarPat Bool
+
+instance (forall a. MyEq a => MyEq (l a)) => MyEq (Pattern l) where
+  myEq (NonVarPat a) (NonVarPat b) = myEq a b
+  myEq (VarPat a) (VarPat b) = myEq a b
+  myEq _ _ = False
+
+instance (forall a. MyEq a => MyEq (l a), forall a. MyOrd a => MyOrd (l a)) => MyOrd (Pattern l) where
+  myCompare (NonVarPat a) (NonVarPat b) = myCompare a b
+  myCompare (NonVarPat _) (VarPat _) = LT
+  myCompare (VarPat _) (NonVarPat _) = GT
+  myCompare (VarPat a) (VarPat b) = myCompare a b
+
+data PatternRev l = NonVarPatRev (l (PatternRev l)) | VarPatRev Bool
+
+instance (forall a. MyEq a => MyEq (l a)) => MyEq (PatternRev l) where
+  myEq (NonVarPatRev a) (NonVarPatRev b) = myEq a b
+  myEq (VarPatRev a) (VarPatRev b) = myEq a b
+  myEq _ _ = False
+
+instance (forall a. MyOrd a => MyOrd (l a), forall a. MyEq a => MyEq (l a)) => MyOrd (PatternRev l) where
+  myCompare (NonVarPatRev a) (NonVarPatRev b) = myCompare a b
+  myCompare (NonVarPatRev _) (VarPatRev _) = LT
+  myCompare (VarPatRev _) (NonVarPatRev _) = GT
+  myCompare (VarPatRev a) (VarPatRev b) = myCompare a b
+
+cmpPat :: Pattern [] -> Pattern [] -> Ordering
+cmpPat = myCompare
+
+cmpPatRev :: PatternRev [] -> PatternRev [] -> Ordering
+cmpPatRev = myCompare
+"#;
+        if let Err(errs) = check_source(
+            "QuantifiedConstraints, FlexibleContexts, FlexibleInstances, UndecidableInstances",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected quantified Ord instance (hegg Pattern) to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn th_lifted_string_list_e_respects_overloaded_strings() {
+        let full = "{-# LANGUAGE NoImplicitPrelude, OverloadedStrings #-}\nmodule Test where\ndata Val = Val\nsplicedVal :: Val -> Val\nsplicedVal _ = Val\n";
+        let (parsed, exts) = crate::syntax::parse_module_source(full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (mut renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+
+        let results = crate::th::replay_exps(
+            "(ListE ((:) (LitE (CharL #82)) ((:) (LitE (CharL #83)) ((:) (LitE (CharL #65)) ([])))))",
+            vec![Loc::default()],
+        )
+        .expect("replay_exps failed");
+        let crate::th::SpliceResult::Exp(spliced) = results.into_iter().next().unwrap() else {
+            panic!("expected Exp");
+        };
+
+        let mut replaced = false;
+        for d in &mut renamed.decls {
+            if let crate::syntax::ast::Decl::Fun { name, clauses, .. } = d {
+                if name == "Test.splicedVal" || name == "splicedVal" {
+                    clauses[0].rhs.body = crate::syntax::ast::Body::Plain(spliced.clone());
+                    replaced = true;
+                }
+            }
+        }
+        assert!(replaced, "expected to splice TH expression into splicedVal");
+
+        let make_checker = |overloaded_strings: bool| {
+            let mut tc = Checker::new();
+            tc.overloaded_strings = overloaded_strings;
+            let from_string_scheme = Scheme {
+                nvars: 1,
+                names: vec!["a".into()],
+                visible: Vec::new(),
+                preds: vec![Pred {
+                    class: "GHC.Internal.Data.String.IsString".into(),
+                    args: vec![Ty::Gen(0)],
+                }],
+                ty: Ty::fun(Ty::list(Ty::con("GHC.Types.Char")), Ty::Gen(0)),
+            };
+            tc.env.classes.insert(
+                "GHC.Internal.Data.String.IsString".into(),
+                ClassInfo {
+                    name: "GHC.Internal.Data.String.IsString".into(),
+                    nparams: 1,
+                    supers: Vec::new(),
+                    methods: vec![("GHC.Internal.Data.String.fromString".into(), from_string_scheme.clone())],
+                    defaults: Default::default(),
+                    default_schemes: Default::default(),
+                    dict_con: "GHC.Internal.Data.String.C:IsString".into(),
+                    fundeps: Vec::new(),
+                    minimal: crate::syntax::ast::Minimal::All(Vec::new()),
+                },
+            );
+            tc.env.values.insert("GHC.Internal.Data.String.fromString".into(), from_string_scheme);
+            tc.env.instances.push(env::InstInfo {
+                class: "GHC.Internal.Data.String.IsString".into(),
+                nvars: 0,
+                ctx: Vec::new(),
+                head: vec![Ty::con("Test.Val")],
+                dict: "Test.$fIsStringVal".into(),
+                kinds: Vec::new(),
+                var_kinds: Vec::new(),
+                is_safe_compiled: false,
+                overlap: env::OverlapMode::None,
+                is_orphan: false,
+            });
+            tc
+        };
+
+        if let Err(errs) = make_checker(true).check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected TH-lifted string ListE to typecheck under OverloadedStrings, got:\n{rendered}");
+        }
+
+        assert!(
+            make_checker(false).check_module(&renamed).is_err(),
+            "expected TH-lifted string ListE to fail at Val without OverloadedStrings"
+        );
+    }
+
+    #[test]
+    fn data_family_head_does_not_conflict_with_other_tycon_fundep() {
+        let body = r#"
+data Unit = Unit
+data IntT = IntT
+data EitherT a b = LeftT a | RightT b
+data family Vec a
+class Each i s t a b | s -> i a, t -> i b, s b -> t, t a -> s where
+  eachId :: s -> s
+instance Each (EitherT Unit Unit) (EitherT a b) (EitherT c d) a c where
+  eachId x = x
+instance Each IntT (Vec a) (Vec b) a b where
+  eachId x = x
+"#;
+        if let Err(errs) = check_source("MultiParamTypeClasses, FunctionalDependencies, FlexibleInstances, TypeFamilies", body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected generative data family fundep instance not to conflict with EitherT, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn polysemy_subsume_rank2_defers_incoherent_instance_for_given() {
+        let body = r#"
+infixr 0 $
+($) :: (a -> b) -> a -> b
+f $ x = f x
+
+infixr 9 .
+(.) :: (b -> c) -> (a -> b) -> a -> c
+(f . g) x = f (g x)
+
+data Union (r :: [(* -> *) -> * -> *]) (m :: * -> *) a = Union a
+newtype Sem r a = Sem { runSem :: forall m. (forall x. Union r (Sem r) x -> m x) -> m a }
+
+hoist :: (forall x. m x -> n x) -> Union r m a -> Union r n a
+hoist _ (Union a) = Union a
+
+hoistSem :: (forall x. Union r (Sem r) x -> Union r' (Sem r') x) -> Sem r a -> Sem r' a
+hoistSem nat (Sem m) = Sem (\k -> m (k . nat))
+
+class Member e r
+class Raise r r'
+instance {-# OVERLAPPING #-} Raise r r
+instance (r' ~ (e ': r''), Raise r r'') => Raise r r'
+
+class Subsume r r' where
+  subsumeUnion :: Union r m a -> Union r' m a
+instance Subsume '[] r where
+  subsumeUnion (Union a) = Union a
+instance (Member e r', Subsume r r') => Subsume (e ': r) r' where
+  subsumeUnion (Union a) = Union a
+instance {-# INCOHERENT #-} Raise r r' => Subsume r r' where
+  subsumeUnion (Union a) = Union a
+
+subsume_ :: forall r r' a. Subsume r r' => Sem r a -> Sem r' a
+subsume_ = hoistSem $ hoist subsume_ . subsumeUnion
+
+class Subsume r r' => SubWrap r r'
+subsumeViaSuper :: forall r r' a. SubWrap r r' => Sem r a -> Sem r' a
+subsumeViaSuper = hoistSem $ hoist subsume_ . subsumeUnion
+"#;
+        if let Err(errs) = check_source(
+            "DataKinds, FlexibleContexts, FlexibleInstances, GADTs, KindSignatures, MultiParamTypeClasses, PolyKinds, RankNTypes, ScopedTypeVariables, StarIsType, TypeOperators, UndecidableInstances",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected polysemy subsume_ and superclass given variant to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn autodocodec_gadt_coercible_wildcard_partner_resolves_in_alt() {
+        let full = r#"{-# LANGUAGE NoImplicitPrelude, DataKinds, FlexibleContexts, FlexibleInstances, GADTs, KindSignatures, MonoLocalBinds, MultiParamTypeClasses, PartialTypeSignatures, RankNTypes, RoleAnnotations, ScopedTypeVariables, StarIsType #-}
+module GHC.Types where
+
+class Coercible a b
+coerce :: Coercible a b => a -> b
+coerce = coerce
+
+type role HashMap nominal representational
+data HashMap k v = HM k v
+
+newtype Parser a = Parser { runParser :: forall f r. (a -> f r) -> f r }
+data Res = Res
+
+emptyParser :: Parser a
+emptyParser = emptyParser
+
+class FromJSONKey k where
+  fromKey :: k -> k
+
+class ToJSONKey k where
+  toKey :: k -> k
+
+class FromJSON1 f where
+  liftParse :: (a -> Parser a) -> Parser (f a)
+
+class ToJSON1 f where
+  liftTo :: (a -> Res) -> f a -> Res
+
+instance FromJSONKey k => FromJSON1 (HashMap k) where
+  liftParse _ = emptyParser
+
+instance ToJSONKey k => ToJSON1 (HashMap k) where
+  liftTo f (HM _ v) = f v
+
+data ValueCodec a b where
+  HashMapCodec ::
+    (FromJSONKey k, ToJSONKey k, Coercible a (HashMap k v), Coercible b (HashMap k v)) =>
+    ValueCodec v v -> ValueCodec a b
+
+decodeCodec :: ValueCodec a b -> Parser b
+decodeCodec codec = case codec of
+  HashMapCodec c -> coerce (liftParse (\_ -> decodeCodec c) :: Parser (HashMap _ _))
+
+encodeCodec :: ValueCodec a b -> a -> Res
+encodeCodec codec val = case codec of
+  HashMapCodec c -> liftTo (encodeCodec c) (coerce val :: HashMap _ _)
+
+useMap :: HashMap k v -> Res
+useMap _ = Res
+
+encodeOnlyCoerce :: ValueCodec a b -> a -> Res
+encodeOnlyCoerce codec val = case codec of
+  HashMapCodec _ -> useMap (coerce val :: HashMap _ _)
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(full, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _iface) = crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
+        tc.mono_local_binds = exts.is_on("MonoLocalBinds");
+        tc.flexible_instances = exts.is_on("FlexibleInstances");
+        if let Err(errs) = tc.check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected autodocodec HashMapCodec wildcards to resolve via Coercible partner, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn closed_type_family_nat_recursion_does_not_partial_reduce() {
+        use crate::rename::iface::{EntKind, Entity, GName, Iface};
+        let full = r#"{-# LANGUAGE NoImplicitPrelude, DataKinds, EmptyDataDecls, KindSignatures, PolyKinds, TypeFamilies, TypeOperators, UndecidableInstances #-}
+module Test where
+import GHC.Internal.TypeNats (Nat, type (-))
+
+data Proxy a = Proxy
+type family Err (n :: Nat) :: k
+
+type family Index' (n :: Nat) (l :: [k]) (l2 :: [k]) :: k where
+  Index' 0 (x ': _)  _  = x
+  Index' n (_ ': xs) l2 = Index' (n - 1) xs l2
+  Index' n '[]       l2 = Err n
+
+type family Index (n :: Nat) (l :: [k]) :: k where
+  Index n l = Index' n l l
+
+check0 :: Proxy (Index 0 '[a, b]) -> Proxy a
+check0 p = p
+
+check1 :: Proxy (Index 1 '[b, a]) -> Proxy a
+check1 p = p
+
+check2 :: Proxy (Index 2 '[c, b, a]) -> Proxy a
+check2 p = p
+
+checkOob :: Proxy (Index 3 '[b, a]) -> Proxy (Err 1)
+checkOob p = p
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(full, &[]).expect("parse failed");
+        let mut ifaces = BTreeMap::new();
+        let mut fixities = BTreeMap::new();
+        fixities.insert(
+            GName::new("GHC.Internal.TypeNats", "-"),
+            (crate::syntax::ast::Assoc::Left, 6),
+        );
+        ifaces.insert(
+            "GHC.Internal.TypeNats".to_string(),
+            Iface {
+                module: "GHC.Internal.TypeNats".to_string(),
+                exports: vec![
+                    Entity {
+                        kind: EntKind::TyCon,
+                        global: GName::new("GHC.Internal.TypeNats", "Nat"),
+                        subs: vec![],
+                        fields: vec![],
+                    },
+                    Entity {
+                        kind: EntKind::TyCon,
+                        global: GName::new("GHC.Internal.TypeNats", "-"),
+                        subs: vec![],
+                        fields: vec![],
+                    },
+                ],
+                fixities,
+                patsyns: BTreeMap::new(),
+                no_selectors: Vec::new(),
+                trust: Default::default(),
+            },
+        );
+        let (renamed, _iface) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.register_family("GHC.Internal.TypeNats.-", 2, false, false);
+        if let Err(errs) = tc.check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected closed type family Nat recursion (variant Index') to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn view_pattern_in_do_bind_irrefutable_no_monadfail() {
+        let irref_base = r#"{-# LANGUAGE NoImplicitPrelude, ViewPatterns #-}
+module Base where
+
+newtype Identity a = Identity a
+data Box a = MkBox a
+
+(>>=) :: Identity a -> (a -> Identity b) -> Identity b
+Identity x >>= f = f x
+
+toList :: Box a -> [a]
+toList (MkBox x) = [x]
+
+idFn :: a -> a
+idFn x = x
+
+mkPair :: a -> (a, a)
+mkPair x = (x, x)
+
+irref :: Identity (Box a) -> Identity ([a], a, [a], [a])
+irref m = do
+  (toList -> xs) <- m
+  (idFn -> (idFn -> y)) <- Identity xs
+  (mkPair -> (p, q)) <- Identity y
+  MkBox (idFn -> z) <- m
+  Identity (xs, z, p, q)
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(irref_base, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        if let Err(errs) = tc.check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected irrefutable view pattern in do-bind to typecheck without MonadFail, got:\n{rendered}");
+        }
+
+        // A refutable view pattern in a do-bind must still require `fail`.
+        let refut_base = r#"{-# LANGUAGE NoImplicitPrelude, ViewPatterns #-}
+module Base where
+
+newtype Identity a = Identity a
+data Maybe a = Nothing | Just a
+
+(>>=) :: Identity a -> (a -> Identity b) -> Identity b
+Identity x >>= f = f x
+
+idFn :: a -> a
+idFn x = x
+
+refut :: Identity (Maybe a) -> Identity a
+refut m = do
+  (idFn -> Just x) <- m
+  Identity x
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(refut_base, &[]).expect("parse failed");
+        let (renamed, _) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        assert!(
+            tc.check_module(&renamed).is_err(),
+            "expected refutable view pattern in do-bind to require fail"
+        );
+
+        // Same under RebindableSyntax (desugared by Renamer::is_irrefutable_pat).
+        let irref_rebind = r#"
+newtype Identity a = Identity a
+data Box a = MkBox a
+
+(>>=) :: Identity a -> (a -> Identity b) -> Identity b
+Identity x >>= f = f x
+
+toList :: Box a -> [a]
+toList (MkBox x) = [x]
+
+irref :: Identity (Box a) -> Identity [a]
+irref m = do
+  (toList -> xs) <- m
+  Identity xs
+"#;
+        if let Err(errs) = check_source("RebindableSyntax, ViewPatterns", irref_rebind) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected irrefutable view pattern under RebindableSyntax to typecheck without fail, got:\n{rendered}");
+        }
+
+        let refut_rebind = r#"{-# LANGUAGE NoImplicitPrelude, RebindableSyntax, ViewPatterns #-}
+module Test where
+newtype Identity a = Identity a
+data Maybe a = Nothing | Just a
+(>>=) :: Identity a -> (a -> Identity b) -> Identity b
+Identity x >>= f = f x
+idFn :: a -> a
+idFn x = x
+refut :: Identity (Maybe a) -> Identity a
+refut m = do
+  (idFn -> Just x) <- m
+  Identity x
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(refut_rebind, &[]).expect("parse failed");
+        assert!(
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).is_err(),
+            "expected refutable view pattern under RebindableSyntax to require fail in scope"
+        );
+    }
+
+    #[test]
+    fn operator_sections_with_rankn_parameters() {
+        let body = r#"
+data Bool = False | True
+
+class MyFunctor f where
+  myFmap :: (a -> b) -> f a -> f b
+
+newtype Id a = Id { runId :: a }
+instance MyFunctor Id where
+  myFmap f (Id x) = Id (f x)
+
+type Lens' s a = forall f. MyFunctor f => (a -> f a) -> s -> f s
+
+data TCState = TCState { stFlag :: Bool }
+
+stFlagLens :: Lens' TCState Bool
+stFlagLens f s = myFmap (\b -> TCState b) (f (stFlag s))
+
+setLens :: Lens' s a -> a -> s -> s
+setLens l a s = runId (l (\_ -> Id a) s)
+
+setLensFlip :: a -> Lens' s a -> s -> s
+setLensFlip a l s = setLens l a s
+
+secLeft :: Bool -> TCState -> TCState
+secLeft = (stFlagLens `setLens`)
+
+secLeftInferred = (stFlagLens `setLens`)
+
+useLeft :: TCState -> TCState
+useLeft = (stFlagLens `setLens`) True
+
+secRight :: Bool -> TCState -> TCState
+secRight = (`setLensFlip` stFlagLens)
+
+secRightInferred = (`setLensFlip` stFlagLens)
+
+useRight :: TCState -> TCState
+useRight = (`setLensFlip` stFlagLens) True
+
+higherOrder :: (Bool -> TCState -> TCState) -> TCState -> TCState
+higherOrder f s = f True s
+
+testExpectedLeft :: TCState -> TCState
+testExpectedLeft = higherOrder (stFlagLens `setLens`)
+
+testExpectedRight :: TCState -> TCState
+testExpectedRight = higherOrder (`setLensFlip` stFlagLens)
+
+consLeft :: [Bool] -> [Bool]
+consLeft = (True :)
+
+consRight :: Bool -> [Bool]
+consRight = (: [])
+"#;
+        if let Err(errs) = check_source("RankNTypes, ScopedTypeVariables", body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected left/right sections with rank-N parameters to typecheck, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn polykinded_class_instances_distinguished_by_applied_data_kind() {
+        let pragmas = "DataKinds, FlexibleContexts, FlexibleInstances, GADTs, KindSignatures, PolyKinds, ScopedTypeVariables, StarIsType, TypeOperators, UndecidableInstances";
+        let body = r#"
+data Proxy a = Proxy
+data Int = I
+data Bool = False | True
+
+infixr 5 :&&:
+data LoT k where
+  LoT0   ::                LoT *
+  (:&&:) :: k -> LoT ks -> LoT (k -> ks)
+
+data SLoT :: forall k. LoT k -> * where
+  SLoT0 :: SLoT 'LoT0
+  SLoTA :: Proxy t -> SLoT ts -> SLoT (t ':&&: ts)
+
+class SForLoT (l :: LoT k) where
+  slot :: SLoT l
+instance (l ~ 'LoT0) => SForLoT (l :: LoT *) where
+  slot = SLoT0
+instance (l ~ (t ':&&: ts), SForLoT ts) => SForLoT (l :: LoT (k -> k')) where
+  slot = SLoTA Proxy slot
+
+slot0 :: SLoT 'LoT0
+slot0 = slot
+
+slot1 :: SLoT (Int ':&&: 'LoT0)
+slot1 = slot
+
+slot2 :: SLoT (Int ':&&: Bool ':&&: 'LoT0)
+slot2 = slot
+
+-- Overlapping polykinded instances: `LoT *` is strictly more specific than `LoT k`.
+class TagLoT (l :: LoT k) where
+  tagLoT :: Proxy l -> Bool
+instance {-# OVERLAPPABLE #-} TagLoT (l :: LoT k) where
+  tagLoT _ = False
+instance {-# OVERLAPPING #-} TagLoT (l :: LoT *) where
+  tagLoT _ = True
+
+tag0 :: Bool
+tag0 = tagLoT (Proxy :: Proxy 'LoT0)
+
+tag1 :: Bool
+tag1 = tagLoT (Proxy :: Proxy (Int ':&&: 'LoT0))
+"#;
+        if let Err(errs) = check_source(pragmas, body) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected polykinded instances (SForLoT & TagLoT) to typecheck, got:\n{rendered}");
+        }
+
+        // Genuine duplicate with identical applied data kind must still be rejected.
+        let dup_body = r#"
+data LoT k where
+  LoT0 :: LoT *
+class C (l :: LoT k) where
+  c :: ()
+instance C (l :: LoT *) where
+  c = ()
+instance C (m :: LoT *) where
+  c = ()
+"#;
+        let errs = check_source(pragmas, dup_body)
+            .expect_err("expected genuine duplicate polykinded instance to be rejected");
+        let rendered: String = errs.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            rendered.contains("Duplicate instance declaration"),
+            "expected duplicate instance error, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn variant_mapnub_given_family_equality_does_not_oscillate() {
+        let body = r#"
+data Nat = Z | S Nat
+data Bool = False | True
+data V (xs :: [*]) = MkV
+
+infixr 9 .
+(.) :: (b -> c) -> (a -> b) -> a -> c
+(.) f g x = f (g x)
+
+type family IndexesOf' (n :: Nat) (a :: k) (l :: [k]) :: [Nat] where
+  IndexesOf' n a '[]       = '[]
+  IndexesOf' n a (a ': xs) = n ': IndexesOf' ('S n) a xs
+  IndexesOf' n a (x ': xs) = IndexesOf' ('S n) a xs
+
+type family IndexesOf (a :: k) (l :: [k]) :: [Nat] where
+  IndexesOf x xs = IndexesOf' 'Z x xs
+
+type family ReplaceN (n :: Nat) (x :: k) (l :: [k]) :: [k] where
+  ReplaceN n x '[]            = '[]
+  ReplaceN 'Z x (y ': xs)     = x ': xs
+  ReplaceN ('S n) x (y ': xs) = y ': ReplaceN n x xs
+
+type family ReplaceNS (ns :: [Nat]) (x :: k) (l :: [k]) :: [k] where
+  ReplaceNS '[] x l       = l
+  ReplaceNS (n ': ns) x l = ReplaceNS ns x (ReplaceN n x l)
+
+type family Reverse' (l :: [k]) (acc :: [k]) :: [k] where
+  Reverse' '[] acc       = acc
+  Reverse' (x ': xs) acc = Reverse' xs (x ': acc)
+
+type family Reverse (l :: [k]) :: [k] where
+  Reverse l = Reverse' l '[]
+
+type family Elem (a :: k) (l :: [k]) :: Bool where
+  Elem a '[]       = 'False
+  Elem a (a ': xs) = 'True
+  Elem a (x ': xs) = Elem a xs
+
+type family If (c :: Bool) (t :: k) (f :: k) :: k where
+  If 'True  t f = t
+  If 'False t f = f
+
+type family Nub' (l :: [k]) (acc :: [k]) :: [k] where
+  Nub' '[] acc       = acc
+  Nub' (x ': xs) acc = If (Elem x acc) (Nub' xs acc) (Nub' xs (x ': acc))
+
+type family Nub (l :: [k]) :: [k] where
+  Nub xs = Reverse (Nub' xs '[])
+
+class MapVariant a b (cs :: [*]) where
+  mapVariant :: (a -> b) -> V cs -> V (ReplaceNS (IndexesOf a cs) b cs)
+
+class LiftVariant' (xs :: [*]) (ys :: [*]) where
+  liftVariant' :: V xs -> V ys
+
+type LiftVariant xs ys = LiftVariant' xs ys
+
+nubVariant :: LiftVariant xs (Nub xs) => V xs -> V (Nub xs)
+nubVariant = liftVariant'
+
+mapNubVariant
+  :: ( MapVariant a b cs
+     , ds ~ ReplaceNS (IndexesOf a cs) b cs
+     , rs ~ Nub ds
+     , LiftVariant ds rs
+     )
+  => (a -> b) -> V cs -> V rs
+mapNubVariant f = nubVariant . mapVariant f
+"#;
+        if let Err(errs) = check_source(
+            "ConstraintKinds, DataKinds, FlexibleContexts, FlexibleInstances, KindSignatures, MultiParamTypeClasses, PolyKinds, ScopedTypeVariables, TypeFamilies, TypeOperators, UndecidableInstances",
+            body,
+        ) {
+            let rendered: String = errs
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected variant mapNubVariant to typecheck without given-family oscillation, got:\n{rendered}");
+        }
+    }
+
+    #[test]
+    fn unsatisfiable_given_entails_any_wanted_and_rejects_without_given() {
+        let ok_src = r#"{-# LANGUAGE NoImplicitPrelude, AllowAmbiguousTypes, DataKinds, FlexibleContexts, FlexibleInstances, KindSignatures, PolyKinds, ScopedTypeVariables, UndecidableInstances #-}
+module GHC.TypeError where
+
+data Msg = M1 | M2
+
+class Unsatisfiable (msg :: Msg) where
+  unsatisfiableLifted :: a
+
+unsatisfiable :: Unsatisfiable msg => a
+unsatisfiable = unsatisfiableLifted
+
+-- Exact kdl-hs-1.2.2 `NoBind` pattern: `unsatisfiable` has an unconstrained `msg0`.
+class NoBind a where
+  bindOp :: a
+
+instance Unsatisfiable 'M1 => NoBind a where
+  bindOp = unsatisfiable
+
+-- Explicit different message under an `Unsatisfiable` given.
+wantM2 :: Unsatisfiable 'M2 => a
+wantM2 = unsatisfiableLifted
+
+rethrow :: Unsatisfiable 'M1 => a
+rethrow = wantM2
+
+-- Arbitrary wanted class constraint and missing superclass under an `Unsatisfiable` given.
+class Other a where
+  otherVal :: a
+
+useOther :: Unsatisfiable 'M1 => a
+useOther = otherVal
+
+class Super a where
+  superVal :: a
+
+class Super a => Sub a where
+  subVal :: a
+
+data Ghost = Ghost
+
+instance Unsatisfiable 'M1 => Sub Ghost where
+  subVal = unsatisfiable
+
+-- Superclass `Unsatisfiable` given.
+class Unsatisfiable 'M1 => Impossible a
+
+fromSuper :: Impossible a => a
+fromSuper = otherVal
+
+fromSuperUnsat :: Impossible a => b
+fromSuperUnsat = unsatisfiable
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(ok_src, &[]).expect("parse failed");
+        let ifaces = BTreeMap::new();
+        let (renamed, _) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        tc.scoped_type_variables = exts.is_on("ScopedTypeVariables");
+        tc.flexible_instances = exts.is_on("FlexibleInstances");
+        if let Err(errs) = tc.check_module(&renamed) {
+            let rendered: String = errs
+                .0
+                .iter()
+                .map(|e| format!("{}:{}: {}", e.loc.line, e.loc.col, e.msg))
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!("expected Unsatisfiable given to entail all wanteds, got:\n{rendered}");
+        }
+
+        // Without an `Unsatisfiable` given in scope, `unsatisfiable` must still fail.
+        let bad_src = r#"{-# LANGUAGE NoImplicitPrelude, AllowAmbiguousTypes, DataKinds, KindSignatures, PolyKinds #-}
+module GHC.TypeError where
+
+data Msg = M1
+
+class Unsatisfiable (msg :: Msg) where
+  unsatisfiableLifted :: a
+
+unsatisfiable :: Unsatisfiable msg => a
+unsatisfiable = unsatisfiableLifted
+
+bad :: a
+bad = unsatisfiable
+"#;
+        let (parsed, exts) = crate::syntax::parse_module_source(bad_src, &[]).expect("parse failed");
+        let (renamed, _) =
+            crate::rename::rename_module(parsed, &ifaces, &exts, false).expect("rename failed");
+        let mut tc = Checker::new();
+        assert!(
+            tc.check_module(&renamed).is_err(),
+            "expected `unsatisfiable` without an `Unsatisfiable` given to fail typechecking"
+        );
     }
 }
 

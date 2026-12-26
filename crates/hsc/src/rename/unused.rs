@@ -305,6 +305,33 @@ impl UnusedTracker {
         }
     }
 
+    /// Records an implicit import-only reference whose entity only needs to be in scope
+    /// (unqualified or qualified), such as data constructors required by `StandaloneDeriving`
+    /// or `DerivingVia`.
+    pub(super) fn record_in_scope_import_ref(&mut self, global: &GName, is_value: bool) {
+        if !self.warn_imports {
+            return;
+        }
+        let key = (global.clone(), is_value);
+        if self
+            .imports
+            .iter()
+            .any(|imp| !imp.qualified && imp.provided.contains(&key))
+        {
+            self.used_refs.insert((key, None));
+        } else if let Some(imp) = self
+            .imports
+            .iter()
+            .enumerate()
+            .filter(|(_, imp)| imp.qualified && imp.provided.contains(&key))
+            .min_by_key(|(idx, imp)| (!imp.implicit, imp.explicit_specs.is_some(), *idx))
+            .map(|(_, imp)| imp)
+        {
+            let q = imp.qualifier.clone();
+            self.used_refs.insert((key, Some(q)));
+        }
+    }
+
     /// Marks entities re-exported via `module M` in the module's export list.
     pub(super) fn record_module_reexport(&mut self, export_mod: &str, exported: &[(GName, bool)]) {
         if !self.warn_imports {
@@ -1744,6 +1771,157 @@ main = pure (upd (MkRA 0))
         assert!(
             warnings.is_empty(),
             "expected zero unused-imports warnings for %Ambig record update, got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn standalone_deriving_and_deriving_via_credit_constructor_imports() {
+        let mut ifaces = base_ifaces();
+        let cs_cons = vec![
+            ent(EntKind::Con, "ModStackInternal", "EmptyCallStack", vec![], vec![]),
+            ent(EntKind::Con, "ModStackInternal", "PushCallStack", vec![], vec![]),
+            ent(EntKind::Con, "ModStackInternal", "FreezeCallStack", vec![], vec![]),
+        ];
+        let srcloc = ent(
+            EntKind::TyCon,
+            "ModStackInternal",
+            "SrcLoc",
+            vec![ent(EntKind::Con, "ModStackInternal", "SrcLoc", vec![], vec![])],
+            vec![],
+        );
+        ifaces.insert(
+            "ModStack".into(),
+            mk_iface(
+                "ModStack",
+                vec![
+                    ent(EntKind::TyCon, "ModStackInternal", "CallStack", vec![], vec![]),
+                    srcloc.clone(),
+                    ent(EntKind::Var, "ModStack", "prettyCallStack", vec![], vec![]),
+                ],
+            ),
+        );
+        ifaces.insert(
+            "ModStackTypes".into(),
+            mk_iface(
+                "ModStackTypes",
+                vec![
+                    ent(EntKind::TyCon, "ModStackInternal", "CallStack", cs_cons, vec![]),
+                    srcloc,
+                ],
+            ),
+        );
+        ifaces.insert(
+            "ModData".into(),
+            mk_iface(
+                "ModData",
+                vec![ent(EntKind::Class, "ModData", "Data", vec![], vec![])],
+            ),
+        );
+        let index = RenameIndex::from_ifaces(&ifaces);
+        let run = |src: &str| -> Vec<(u32, Warning, String)> {
+            let (module, exts) = crate::syntax::parse_module_source(src, &["-Wunused-imports".into()])
+                .unwrap_or_else(|e| panic!("parse failed: {e:?}"));
+            let (_, _, warnings) = rename_module_with_index_full(
+                module, &ifaces, &index, &exts, false, &[], None, true, None,
+            )
+            .unwrap_or_else(|e| panic!("rename failed: {:?}", e.0));
+            warnings
+                .into_iter()
+                .filter(|(_, _, w)| *w == Warning::UnusedImports)
+                .map(|(loc, msg, w)| (loc.line, w, msg))
+                .collect()
+        };
+
+        // 1. SBV pattern: abstract type from ModStack + constructors from ModStackTypes.
+        let sbv_src = "\
+{-# LANGUAGE StandaloneDeriving #-}
+import ModStack
+import ModStackTypes
+import qualified ModData as G
+deriving instance G.Data CallStack
+deriving instance G.Data SrcLoc
+main = pure prettyCallStack
+";
+        assert!(
+            run(sbv_src).is_empty(),
+            "expected zero unused-imports warnings for StandaloneDeriving split import, got: {:?}",
+            run(sbv_src)
+        );
+
+        // 2. Qualified constructor import.
+        let qual_src = "\
+{-# LANGUAGE StandaloneDeriving #-}
+import ModStack
+import qualified ModStackTypes as ST
+import qualified ModData as G
+deriving instance G.Data CallStack
+main = pure prettyCallStack
+";
+        assert!(
+            run(qual_src).is_empty(),
+            "expected zero unused-imports warnings for qualified constructor import, got: {:?}",
+            run(qual_src)
+        );
+
+        // 3. Explicit constructor list import.
+        let explicit_src = "\
+{-# LANGUAGE StandaloneDeriving #-}
+import ModStack
+import ModStackTypes (CallStack(EmptyCallStack, PushCallStack, FreezeCallStack))
+import qualified ModData as G
+deriving instance G.Data CallStack
+main = pure prettyCallStack
+";
+        assert!(
+            run(explicit_src).is_empty(),
+            "expected zero unused-imports warnings for explicit constructor import, got: {:?}",
+            run(explicit_src)
+        );
+
+        // 4. `deriving anyclass instance` does not require constructors: ModStackTypes is redundant.
+        let anyclass_src = "\
+{-# LANGUAGE DeriveAnyClass, DerivingStrategies, StandaloneDeriving #-}
+import ModStack
+import ModStackTypes
+import qualified ModData as G
+deriving anyclass instance G.Data CallStack
+main = pure prettyCallStack
+";
+        assert_eq!(
+            run(anyclass_src).len(),
+            1,
+            "expected ModStackTypes to be warned redundant under deriving anyclass"
+        );
+
+        // 5. Type argument (not derived head TyCon) does not credit constructors.
+        let arg_only_src = "\
+{-# LANGUAGE StandaloneDeriving #-}
+import ModStack
+import ModStackTypes
+import qualified ModData as G
+data Box a = MkBox a
+deriving instance G.Data (Box CallStack)
+main = pure (MkBox, prettyCallStack)
+";
+        assert_eq!(
+            run(arg_only_src).len(),
+            1,
+            "expected ModStackTypes to be warned redundant when CallStack is only a type arg"
+        );
+
+        // 6. DerivingVia on a data/newtype declaration credits via-type constructors.
+        let via_src = "\
+{-# LANGUAGE DerivingVia #-}
+import ModStack
+import ModStackTypes (CallStack(EmptyCallStack, PushCallStack, FreezeCallStack))
+import qualified ModData as G
+newtype Wrapped = MkWrapped CallStack deriving G.Data via CallStack
+main = pure (MkWrapped, prettyCallStack)
+";
+        assert!(
+            run(via_src).is_empty(),
+            "expected zero unused-imports warnings for DerivingVia constructor import, got: {:?}",
+            run(via_src)
         );
     }
 }

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use super::{package_of_module, RnError, Renamer, RR};
+use super::{RnError, Renamer, RR};
 use crate::syntax::ast::*;
 
 const LIB: &str = "GHC.Internal.TH.Lib";
@@ -113,7 +113,7 @@ impl Q<'_, '_> {
             }
             Some(module) => {
                 let module = if module == "Builtin" { "GHC.Types".to_string() } else { module.clone() };
-                let pkg = package_of_module(&module, &self.rn.module);
+                let pkg = self.rn.package_of(&module);
                 let f = app(app(self.syn(kind), self.str(&pkg)), self.str(&module));
                 app(f, self.str(&q.name))
             }
@@ -145,6 +145,9 @@ impl Q<'_, '_> {
                 }
                 _ => app(self.lib("varE"), self.name(q, "mkNameG_v")),
             },
+            Expr::Con(q, _) if q.qual.as_deref() == Some(super::UNBOUND_IN_QUOTE) => {
+                app(self.lib("unboundVarE"), app(self.syn("mkName"), self.str(&q.name)))
+            }
             Expr::Con(q, _) => app(self.lib("conE"), self.name(q, "mkNameG_d")),
             Expr::Lit(l, _) => app(self.lib("litE"), self.lit(l)?),
             Expr::App(f, a) => app(app(self.lib("appE"), self.exp(f)?), self.exp(a)?),
@@ -241,7 +244,9 @@ impl Q<'_, '_> {
     }
 
     fn op(&self, q: &QName) -> Expr {
-        if q.name.starts_with(':') || q.name == "[]" {
+        if q.qual.as_deref() == Some(super::UNBOUND_IN_QUOTE) {
+            app(self.lib("unboundVarE"), app(self.syn("mkName"), self.str(&q.name)))
+        } else if super::is_con_name(&q.name) {
             app(self.lib("conE"), self.name(q, "mkNameG_d"))
         } else if q.qual.is_none() && !self.bound.contains(&q.name) {
             app(Expr::Var(QName { qual: Some("GHC.Internal.TH.Lift".into()), name: "lift".into() }, self.loc), Expr::Var(q.clone(), self.loc))

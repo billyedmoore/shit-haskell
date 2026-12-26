@@ -252,6 +252,7 @@ pub fn build_simple_unit(
                         &lib_out,
                         &work_dir,
                         &all_mods,
+                        &c_objs,
                         &bi,
                         &pkg_settings,
                         eff_opt,
@@ -468,6 +469,7 @@ pub fn build_simple_unit(
                     &build_out,
                     &bdir,
                     &all_mods,
+                    &c_objs,
                     &bi,
                     &pkg_settings,
                     eff_opt,
@@ -822,6 +824,7 @@ fn compile_library_modules(
     lib_out: &Path,
     work_dir: &Path,
     modules: &[String],
+    c_objs: &[PathBuf],
     bi: &BuildInfo,
     pkg_settings: &crate::syntax::project::PackageSettings,
     opt_level: u8,
@@ -863,6 +866,9 @@ fn compile_library_modules(
         &pkg_settings.extra_lib_dirs,
         extra_ghc_opts,
     ));
+    for obj in c_objs {
+        args.push(obj.display().to_string());
+    }
     for m in modules {
         args.push(m.clone());
     }

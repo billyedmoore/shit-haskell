@@ -33,8 +33,9 @@ pub fn write_response_file(path: &Path, args: &[String]) -> Result<(), String> {
     std::fs::write(path, body).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Translates `default-language`, `default-extensions`, `cpp-options`, `include-dirs`,
-/// `ghc-options`, `extra-lib-dirs`, `extra-libraries`, and `ld-options` into `hsc` CLI args.
+/// Translates `default-language`, `default-extensions`, `cpp-options`, `cc-options`,
+/// `include-dirs`, `ghc-options`, `extra-lib-dirs`, `extra-libraries`, and `ld-options` into
+/// `hsc` CLI args.
 pub fn build_info_to_hsc_args(
     bi: &BuildInfo,
     pkg_dir: &Path,
@@ -75,6 +76,11 @@ pub fn build_info_to_hsc_args(
             args.push(opt.clone());
         } else {
             args.push(format!("-optP{opt}"));
+        }
+    }
+    for opt in &bi.cc_options {
+        if !opt.is_empty() {
+            args.push(format!("-optc={opt}"));
         }
     }
     for dir in &bi.extra_lib_dirs {
@@ -182,5 +188,24 @@ mod tests {
     fn missing_default_language_is_haskell98_like_cabal() {
         assert_eq!(lang_args(None), vec!["-XHaskell98"]);
         assert_eq!(lang_args(Some("GHC2021")), vec!["-XGHC2021"]);
+    }
+
+    #[test]
+    fn cc_options_are_forwarded_as_optc() {
+        let bi = BuildInfo {
+            cc_options: vec!["-DPCRE2_CODE_UNIT_WIDTH=8".into(), "-Wno-pointer-sign".into()],
+            ghc_options: vec!["-optc=-DPCRE2_STATIC".into()],
+            ..Default::default()
+        };
+        let args = build_info_to_hsc_args(&bi, Path::new("/p"), Path::new("/p/autogen"), &[], &[], &[]);
+        let optc: Vec<String> = args.into_iter().filter(|a| a.starts_with("-optc")).collect();
+        assert_eq!(
+            optc,
+            vec![
+                "-optc=-DPCRE2_CODE_UNIT_WIDTH=8",
+                "-optc=-Wno-pointer-sign",
+                "-optc=-DPCRE2_STATIC",
+            ]
+        );
     }
 }

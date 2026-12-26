@@ -77,7 +77,7 @@ pub fn is_builtin_tycon(name: &str) -> bool {
 }
 
 /// Constructor-like names (constructors, `:`, built-in syntax).
-fn is_con_name(name: &str) -> bool {
+pub(crate) fn is_con_name(name: &str) -> bool {
     name.starts_with(':')
         || name.starts_with('(')
         || name.starts_with('[')
@@ -180,12 +180,21 @@ pub struct Renamer<'a> {
     pat_seen: Option<HashSet<String>>,
     /// The depth of quotations being renamed (see `value_ref`).
     in_quote: usize,
+    /// Stack of quotation kinds currently entered: `true` for typed `[|| .. ||]`, `false` for
+    /// untyped quotations (`[| .. |]`, `[e| .. |]`, `[d| .. |]`, `[p| .. |]`, `[t| .. |]`).
+    quote_is_typed: Vec<bool>,
+    /// True while resolving a Template Haskell name quote (`'x`, `''T`).
+    in_name_quote: bool,
     /// The Template Haskell level: a quotation raises it, a splice lowers it.
     stage: i32,
     /// Locals bound inside a quotation, with the level of their binding: a nested quotation
     /// (under a splice) at that same level refers to them by name, not by their value. A
     /// top-level splice is level -1, so a quotation in it is level 0.
     quote_locals: HashMap<String, i32>,
+    /// Top-level declarations of the host module's current declaration group when compiling an
+    /// expression splice module (`HscSplice*`), visible inside quotations (`stage > 0`) and name
+    /// quotes (`'x`, `''T`).
+    host_scope: Option<&'a HostQuoteScope>,
     own_patsyns: HashMap<GName, PatSynDef>,
     duplicate_record_fields: bool,
     field_selectors: bool,
@@ -203,12 +212,41 @@ pub struct Renamer<'a> {
     inferred_unsafe: bool,
     /// ScopedTypeVariables is enabled in the module being renamed.
     scoped_type_variables: bool,
-    /// RequiredTypeArguments is enabled in the module being renamed.
-    required_type_arguments: bool,
     /// Scoped type variables currently in scope (from signatures, patterns, class/instance heads).
     scoped_tyvars: Vec<String>,
     /// Top-level signature scoped type variables by binding occurrence name.
     top_sig_tyvars: HashMap<String, Vec<String>>,
+}
+
+/// Top-level entities and fixities of the host module's current declaration group, passed to
+/// the renamer when compiling an expression splice module (`HscSplice*`). Under GHC's Template
+/// Haskell staging rules, declarations in the same declaration group cannot be evaluated at
+/// splice time (stage -1), but ARE in scope inside quotations (`stage > 0`) and name quotes
+/// (`'x`, `''T`).
+#[derive(Clone, Default)]
+pub(crate) struct HostQuoteScope {
+    pub module: String,
+    pub vals: HashMap<String, Vec<Entity>>,
+    pub types: HashMap<String, Vec<Entity>>,
+    pub qvals: HashMap<(String, String), Vec<Entity>>,
+    pub qtypes: HashMap<(String, String), Vec<Entity>>,
+    pub fixities: HashMap<GName, (Assoc, u8)>,
+    pub no_selectors: HashSet<GName>,
+}
+
+impl HostQuoteScope {
+    fn add_entity(&mut self, e: Entity, unqualified: bool, qualifier: Option<&str>) {
+        let is_value = e.kind.is_value();
+        let occ = e.occ().to_string();
+        if unqualified {
+            let map = if is_value { &mut self.vals } else { &mut self.types };
+            merge_entity(map.entry(occ.clone()).or_default(), e.clone());
+        }
+        if let Some(q) = qualifier {
+            let map = if is_value { &mut self.qvals } else { &mut self.qtypes };
+            merge_entity(map.entry((q.to_string(), occ)).or_default(), e);
+        }
+    }
 }
 
 /// Renames a module against the interfaces of its imports.
@@ -333,6 +371,21 @@ pub(crate) fn rename_module_with_index(
 }
 
 pub(crate) fn rename_module_with_index_full(
+    m: Module,
+    ifaces: &BTreeMap<String, Iface>,
+    index: &RenameIndex,
+    extensions: &Extensions,
+    boot: bool,
+    extra_refs: &[(QName, bool)],
+    entry_name: Option<&str>,
+    emit_unused: bool,
+    real_module: Option<&str>,
+) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
+    rename_module_with_host_scope(m, ifaces, index, extensions, boot, extra_refs, entry_name, emit_unused, real_module, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rename_module_with_host_scope(
     mut m: Module,
     ifaces: &BTreeMap<String, Iface>,
     index: &RenameIndex,
@@ -342,6 +395,7 @@ pub(crate) fn rename_module_with_index_full(
     entry_name: Option<&str>,
     emit_unused: bool,
     real_module: Option<&str>,
+    host_scope: Option<&HostQuoteScope>,
 ) -> Result<(Module, Iface, Vec<(Loc, String, crate::diagnostic::Warning)>), RnErrors> {
     let duplicate_record_fields = extensions.is_on("DuplicateRecordFields");
     let field_selectors = extensions.is_on("FieldSelectors");
@@ -388,11 +442,13 @@ pub(crate) fn rename_module_with_index_full(
         template_haskell: extensions.is_on("TemplateHaskell"),
         inferred_unsafe: extensions.safe_mode == SafeMode::None && extensions.has_unsafe_extensions(),
         in_quote: 0,
+        quote_is_typed: Vec::new(),
+        in_name_quote: false,
         stage: 0,
         quote_locals: HashMap::default(),
+        host_scope,
         own_patsyns: HashMap::default(),
         scoped_type_variables: extensions.is_on("ScopedTypeVariables"),
-        required_type_arguments: extensions.is_on("RequiredTypeArguments"),
         scoped_tyvars: Vec::new(),
         top_sig_tyvars: HashMap::default(),
     };
@@ -963,7 +1019,7 @@ impl<'a> Renamer<'a> {
                     let name = item_name(item);
                     if is_builtin_tycon(&name) {
                         if matches!(name.as_str(), "~" | "~~") {
-                            if let Some(list) = select_item(&iface.exports, item) {
+                            if let Ok(list) = self.select_import_item(&iface.exports, item, false) {
                                 if let Some(t) = &mut tracked {
                                     t.push((item, item_loc, Some(list.clone())));
                                 }
@@ -976,21 +1032,21 @@ impl<'a> Renamer<'a> {
                         }
                         continue;
                     }
-                    let found = select_item(&iface.exports, item);
+                    let found = self.select_import_item(&iface.exports, item, false);
                     match found {
-                        Some(list) => {
+                        Ok(list) => {
                             if let Some(t) = &mut tracked {
                                 t.push((item, item_loc, Some(list.clone())));
                             }
                             out.extend(list);
                         }
-                        None => {
+                        Err(missing) => {
                             return Err(RnError {
                                 loc: imp.loc,
                                 msg: format!(
                                     "Module ‘{}’ does not export ‘{}’",
                                     imp.module,
-                                    item_name(item)
+                                    missing
                                 ),
                             })
                         }
@@ -1002,7 +1058,7 @@ impl<'a> Renamer<'a> {
             Some(items) => {
                 let mut hidden: Vec<Entity> = Vec::new();
                 for item in items {
-                    if let Some(list) = select_item(&iface.exports, item) {
+                    if let Ok(list) = self.select_import_item(&iface.exports, item, true) {
                         hidden.extend(list);
                     }
                     // A bare capitalized name in a hiding list (`hiding (Key)`) hides both any
@@ -1405,10 +1461,17 @@ impl<'a> Renamer<'a> {
             let global = QName { qual: Some(con.global.module.clone()), name: x.clone() };
             let visible = match &f.qual {
                 None => true,
-                Some(m) => self
-                    .qvals
-                    .get(&(m.clone(), f.name.clone()))
-                    .is_some_and(|es| es.iter().any(|e| e.global.module == con.global.module && e.global.name == *x)),
+                Some(m) => {
+                    self.qvals
+                        .get(&(m.clone(), f.name.clone()))
+                        .is_some_and(|es| es.iter().any(|e| e.global.module == con.global.module && e.global.name == *x))
+                        || (self.use_host_scope()
+                            && self.host_scope.is_some_and(|h| {
+                                h.qvals
+                                    .get(&(m.clone(), f.name.clone()))
+                                    .is_some_and(|es| es.iter().any(|e| e.global.module == con.global.module && e.global.name == *x))
+                            }))
+                }
             };
             if visible {
                 if self.unused.is_some() {
@@ -1433,6 +1496,21 @@ impl<'a> Renamer<'a> {
         self.field_ref(f, loc)
     }
 
+    fn use_host_scope(&self) -> bool {
+        self.host_scope.is_some() && (self.stage > 0 || self.in_name_quote)
+    }
+
+    fn in_untyped_quote(&self) -> bool {
+        self.stage > 0 && self.quote_is_typed.last() == Some(&false)
+    }
+
+    fn package_of(&self, module: &str) -> String {
+        if self.host_scope.is_some_and(|h| h.module == module) {
+            return "main".into();
+        }
+        package_of_module(module, &self.module)
+    }
+
     fn lookup_global(&self, q: &QName, ns: Ns) -> Result<Entity, Vec<Entity>> {
         let list = match (&q.qual, ns) {
             (None, Ns::Value) => self.vals.get(&q.name),
@@ -1440,10 +1518,35 @@ impl<'a> Renamer<'a> {
             (Some(m), Ns::Value) => self.qvals.get(&(m.clone(), q.name.clone())),
             (Some(m), Ns::Type) => self.qtypes.get(&(m.clone(), q.name.clone())),
         };
-        match list.map(|l| l.as_slice()) {
-            None | Some([]) => Err(Vec::new()),
-            Some([one]) => Ok(one.clone()),
-            Some(many) => Err(many.to_vec()),
+        if !self.use_host_scope() {
+            return match list.map(|l| l.as_slice()) {
+                None | Some([]) => Err(Vec::new()),
+                Some([one]) => Ok(one.clone()),
+                Some(many) => Err(many.to_vec()),
+            };
+        }
+        let mut combined: Vec<Entity> = list.map(|l| l.to_vec()).unwrap_or_default();
+        let shadowed_local = q.qual.is_none()
+            && combined.iter().any(|e| e.global.module == LOCAL_IN_QUOTE);
+        if !shadowed_local {
+            if let Some(host) = self.host_scope {
+                let extra = match (&q.qual, ns) {
+                    (None, Ns::Value) => host.vals.get(&q.name),
+                    (None, Ns::Type) => host.types.get(&q.name),
+                    (Some(m), Ns::Value) => host.qvals.get(&(m.clone(), q.name.clone())),
+                    (Some(m), Ns::Type) => host.qtypes.get(&(m.clone(), q.name.clone())),
+                };
+                if let Some(es) = extra {
+                    for e in es {
+                        merge_entity(&mut combined, e.clone());
+                    }
+                }
+            }
+        }
+        match combined.as_slice() {
+            [] => Err(Vec::new()),
+            [one] => Ok(one.clone()),
+            _ => Err(combined),
         }
     }
 
@@ -1453,20 +1556,37 @@ impl<'a> Renamer<'a> {
             None => self.vals.get(&q.name),
             Some(m) => self.qvals.get(&(m.clone(), q.name.clone())),
         };
-        let filtered: Vec<Entity> = list
+        let mut combined: Vec<Entity> = list.map(|l| l.to_vec()).unwrap_or_default();
+        if self.use_host_scope() {
+            let shadowed_local = q.qual.is_none()
+                && combined.iter().any(|e| e.global.module == LOCAL_IN_QUOTE);
+            if !shadowed_local {
+                if let Some(host) = self.host_scope {
+                    let extra = match &q.qual {
+                        None => host.vals.get(&q.name),
+                        Some(m) => host.qvals.get(&(m.clone(), q.name.clone())),
+                    };
+                    if let Some(es) = extra {
+                        for e in es {
+                            merge_entity(&mut combined, e.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let filtered: Vec<Entity> = combined
             .into_iter()
-            .flatten()
             .filter(|e| {
                 !(e.kind == EntKind::Field
                     && (self.own_no_selectors.contains(&e.global)
-                        || self.imported.no_selectors.contains(&e.global)))
+                        || self.imported.no_selectors.contains(&e.global)
+                        || self.host_scope.is_some_and(|h| h.no_selectors.contains(&e.global))))
             })
-            .cloned()
             .collect();
         match filtered.as_slice() {
             [] => Err(Vec::new()),
             [one] => Ok(one.clone()),
-            many => Err(many.to_vec()),
+            _ => Err(filtered),
         }
     }
 
@@ -1553,11 +1673,27 @@ impl<'a> Renamer<'a> {
 
     /// Resolves a variable or constructor in the value namespace.
     fn value_ref(&mut self, q: &QName, loc: Loc, con: bool) -> RR<QName> {
+        self.value_ref_with_unbound(q, loc, con, false)
+    }
+
+    /// Resolves a variable or constructor in the value namespace. In quotations, an unqualified
+    /// out-of-scope variable (or, when `allow_unbound_con` is set in an untyped quotation, an
+    /// unqualified out-of-scope constructor) is deferred to the splice site as `UnboundVarE`,
+    /// matching GHC's Template Haskell renamer.
+    fn value_ref_with_unbound(
+        &mut self,
+        q: &QName,
+        loc: Loc,
+        con: bool,
+        allow_unbound_con: bool,
+    ) -> RR<QName> {
         let r = self.value_ref_in_scope(q, loc, con);
-        // In a quotation, a variable not in scope is left for the splice site (`UnboundVarE`),
-        // as GHC does.
-        if r.is_err() && self.in_quote > 0 && !con && q.qual.is_none() {
-            return Ok(QName { qual: Some(UNBOUND_IN_QUOTE.into()), name: q.name.clone() });
+        if r.is_err() && self.stage > 0 && q.qual.is_none() {
+            let allow = (!con && self.in_quote > 0)
+                || (con && allow_unbound_con && self.in_untyped_quote());
+            if allow && self.lookup_global_val(q).is_err_and(|c| c.is_empty()) {
+                return Ok(QName { qual: Some(UNBOUND_IN_QUOTE.into()), name: q.name.clone() });
+            }
         }
         r
     }
@@ -1633,6 +1769,15 @@ impl<'a> Renamer<'a> {
             if m == self.module {
                 if let Some(e) = self.vals.get(&q.name).and_then(|list| list.iter().find(|e| e.global.module == m).cloned()) {
                     return Ok(e);
+                }
+            }
+            if self.use_host_scope() {
+                if let Some(host) = self.host_scope {
+                    if m == host.module {
+                        if let Some(e) = host.vals.get(&q.name).and_then(|list| list.iter().find(|e| e.global.module == m).cloned()) {
+                            return Ok(e);
+                        }
+                    }
                 }
             }
         }
@@ -1858,7 +2003,10 @@ impl<'a> Renamer<'a> {
     fn is_irrefutable_pat(&self, p: &Pat) -> bool {
         match p {
             Pat::Var(..) | Pat::Wild(_) | Pat::Lazy(..) | Pat::TyArg(..) => true,
-            Pat::As(_, inner, _) | Pat::Bang(inner, _) | Pat::Sig(inner, _, _) => self.is_irrefutable_pat(inner),
+            Pat::As(_, inner, _)
+            | Pat::Bang(inner, _)
+            | Pat::Sig(inner, _, _)
+            | Pat::View(_, inner, _) => self.is_irrefutable_pat(inner),
             Pat::Tuple(ps, _) => ps.iter().all(|p| self.is_irrefutable_pat(p)),
             Pat::Con(q, args, _) => self.is_single_con(q) && args.iter().all(|p| self.is_irrefutable_pat(p)),
             Pat::Rec { con, fields, .. } => {
@@ -1888,17 +2036,123 @@ impl<'a> Renamer<'a> {
         }
     }
 
-    fn fixity_of(&self, q: &QName) -> (Assoc, u8) {
-        match &q.qual {
-            Some(m) => {
-                let g = GName::new(m.clone(), q.name.clone());
-                self.own_fixities
-                    .get(&g)
-                    .or_else(|| self.imported.fixities.get(&g))
-                    .copied()
-                    .unwrap_or((Assoc::Left, 9))
+    /// Extracts the derived type (the last argument of the class head) from a renamed
+    /// standalone deriving head `forall ... . ctx => Class a1 ... aN`.
+    fn derived_head_target(mut ty: &Type) -> Option<&Type> {
+        loop {
+            match ty {
+                Type::Forall { body, .. } | Type::Qual(_, body) | Type::Sig(body, _) => ty = body,
+                _ => break,
             }
-            None => self.local_fixities.get(&q.name).copied().unwrap_or((Assoc::Left, 9)),
+        }
+        match ty {
+            Type::App(_, arg) => Some(arg),
+            _ => None,
+        }
+    }
+
+    /// Records in-scope data constructors of imported type constructors referenced by
+    /// `StandaloneDeriving` or `DerivingVia` as used for `-Wunused-imports`, matching GHC's
+    /// requirement that those constructors be in scope.
+    fn mark_derived_type_cons_used(&mut self, ty: &Type, recurse_args: bool) {
+        if !self.unused.as_ref().is_some_and(|u| u.warn_imports) {
+            return;
+        }
+        fn collect_tycons(ty: &Type, recurse_args: bool, own_mod: &str, out: &mut Vec<GName>) {
+            match ty {
+                Type::Con(q, _) => {
+                    if let Some(m) = q.qual.as_deref() {
+                        if m != BUILTIN && m != own_mod {
+                            let g = GName::new(m, &q.name);
+                            if !out.contains(&g) {
+                                out.push(g);
+                            }
+                        }
+                    }
+                }
+                Type::App(f, a) => {
+                    collect_tycons(f, recurse_args, own_mod, out);
+                    if recurse_args {
+                        collect_tycons(a, true, own_mod, out);
+                    }
+                }
+                Type::Sig(inner, _) => collect_tycons(inner, recurse_args, own_mod, out),
+                Type::Forall { body, .. } | Type::Qual(_, body) => {
+                    collect_tycons(body, recurse_args, own_mod, out);
+                }
+                Type::Fun(a, b) if recurse_args => {
+                    collect_tycons(a, true, own_mod, out);
+                    collect_tycons(b, true, own_mod, out);
+                }
+                Type::MultFun(_, a, b) if recurse_args => {
+                    collect_tycons(a, true, own_mod, out);
+                    collect_tycons(b, true, own_mod, out);
+                }
+                Type::List(t, _) if recurse_args => collect_tycons(t, true, own_mod, out),
+                Type::Tuple(ts, _) if recurse_args => {
+                    for t in ts {
+                        collect_tycons(t, true, own_mod, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut tycons = Vec::new();
+        collect_tycons(ty, recurse_args, &self.module, &mut tycons);
+        if tycons.is_empty() {
+            return;
+        }
+        let mut cons: Vec<GName> = Vec::new();
+        let mut push_cons = |entities: &[Entity], target: &GName| {
+            for e in entities {
+                if e.kind == EntKind::TyCon && &e.global == target {
+                    for sub in &e.subs {
+                        if sub.kind == EntKind::Con && !cons.contains(&sub.global) {
+                            cons.push(sub.global.clone());
+                        }
+                    }
+                }
+            }
+        };
+        for target in &tycons {
+            if let Some(es) = self.types.get(&target.name) {
+                push_cons(es, target);
+            }
+            for ((_, name), es) in &self.qtypes {
+                if name == &target.name {
+                    push_cons(es, target);
+                }
+            }
+            if let Some(iface) = self.ifaces.get(&target.module) {
+                push_cons(&iface.exports, target);
+            }
+        }
+        if let Some(u) = &mut self.unused {
+            for con in &cons {
+                u.record_in_scope_import_ref(con, true);
+            }
+        }
+    }
+
+    fn fixity_of(&self, q: &QName) -> (Assoc, u8) {
+        let lookup = |m: &str, name: &str| {
+            let g = GName::new(m.to_string(), name.to_string());
+            self.own_fixities
+                .get(&g)
+                .or_else(|| self.imported.fixities.get(&g))
+                .or_else(|| self.host_scope.and_then(|h| h.fixities.get(&g)))
+                .copied()
+        };
+        match &q.qual {
+            Some(m) => lookup(m, &q.name)
+                .or_else(|| q.name.strip_prefix('\'').and_then(|bare| lookup(m, bare)))
+                .unwrap_or((Assoc::Left, 9)),
+            None => self
+                .local_fixities
+                .get(&q.name)
+                .or_else(|| q.name.strip_prefix('\'').and_then(|bare| self.local_fixities.get(bare)))
+                .copied()
+                .unwrap_or((Assoc::Left, 9)),
         }
     }
 
@@ -2227,7 +2481,11 @@ impl<'a> Renamer<'a> {
                 for dv in &mut dd.deriving {
                     dv.classes = self.types(std::mem::take(&mut dv.classes))?;
                     dv.via = match dv.via.take() {
-                        Some(t) => Some(self.ty(t)?),
+                        Some(t) => {
+                            let t = self.ty(t)?;
+                            self.mark_derived_type_cons_used(&t, true);
+                            Some(t)
+                        }
                         None => None,
                     };
                 }
@@ -2356,6 +2614,9 @@ impl<'a> Renamer<'a> {
                             k.extend_variable_scope(&mut self.scoped_tyvars);
                         }
                     }
+                    for c in &id.context {
+                        c.extend_variable_scope(&mut self.scoped_tyvars);
+                    }
                     id.head.extend_variable_scope(&mut self.scoped_tyvars);
                     for d in &id.decls {
                         if let Decl::Sig { names, ty, .. } = d {
@@ -2475,6 +2736,16 @@ impl<'a> Renamer<'a> {
                     Some(t) => Some(self.ty(t)?),
                     None => None,
                 };
+                if sd.strategy != Some(Strategy::Anyclass)
+                    && self.unused.as_ref().is_some_and(|u| u.warn_imports)
+                {
+                    if let Some(target_ty) = Self::derived_head_target(&sd.head) {
+                        self.mark_derived_type_cons_used(target_ty, false);
+                    }
+                    if let Some(via_ty) = &sd.via {
+                        self.mark_derived_type_cons_used(via_ty, true);
+                    }
+                }
                 Decl::Deriving(sd)
             }
             Decl::Default { types, loc } => Decl::Default {
@@ -3206,65 +3477,71 @@ impl<'a> Renamer<'a> {
             Expr::NameQuote(is_type, q, loc) => {
                 // `'f`, `'C`, `''T`: the TH `Name` of the global the name refers to, built by
                 // `mkNameG_v`, `mkNameG_d` or `mkNameG_tc` from its package, module and name.
-                let global = q.qual.as_deref().and_then(|x| x.strip_prefix("%G:")).map(str::to_string);
-                let (fun, resolved) = if let (true, Some(m)) = (is_type, global) {
-                    // A global name the compiler wrote (the reify table of a splice).
-                    if m == self.module {
-                        if let Some(u) = &mut self.unused {
-                            u.record_top_ref((q.name.clone(), false));
-                        }
-                    }
-                    ("mkNameG_tc", Some((m, q.name.clone())))
-                } else if is_type && q.qual.is_none() && matches!(q.name.as_str(), "~" | "->" | "[]") {
-                    // The built-in type operators and the list type: GHC names them in GHC.Types.
-                    ("mkNameG_tc", Some(("GHC.Types".to_string(), q.name.clone())))
-                } else if q.qual.is_none() && (q.name == "()" || q.name.starts_with("(,")) {
-                    // Unit and the tuple types/constructors, in GHC.Tuple.
-                    (if is_type { "mkNameG_tc" } else { "mkNameG_d" }, Some(("GHC.Tuple".to_string(), q.name.clone())))
-                } else if is_type {
-                    match self.lookup_global(&q, Ns::Type) {
-                        Ok(e) => {
+                let prev_name_quote = self.in_name_quote;
+                self.in_name_quote = true;
+                let res = (|| -> RR<(&'static str, Option<(String, String)>)> {
+                    let global = q.qual.as_deref().and_then(|x| x.strip_prefix("%G:")).map(str::to_string);
+                    if let (true, Some(m)) = (is_type, global) {
+                        // A global name the compiler wrote (the reify table of a splice).
+                        if m == self.module {
                             if let Some(u) = &mut self.unused {
-                                u.record_global_ref(&e.global, false, q.qual.as_deref());
+                                u.record_top_ref((q.name.clone(), false));
                             }
-                            ("mkNameG_tc", Some((e.global.module.clone(), e.global.name.clone())))
                         }
-                        Err(c) if c.is_empty() && self.data_kinds => match self.lookup_global(&q, Ns::Value) {
-                            Ok(e) if e.kind == EntKind::Con => {
+                        Ok(("mkNameG_tc", Some((m, q.name.clone()))))
+                    } else if is_type && q.qual.is_none() && matches!(q.name.as_str(), "~" | "->" | "[]") {
+                        // The built-in type operators and the list type: GHC names them in GHC.Types.
+                        Ok(("mkNameG_tc", Some(("GHC.Types".to_string(), q.name.clone()))))
+                    } else if q.qual.is_none() && (q.name == "()" || q.name.starts_with("(,")) {
+                        // Unit and the tuple types/constructors, in GHC.Tuple.
+                        Ok((if is_type { "mkNameG_tc" } else { "mkNameG_d" }, Some(("GHC.Tuple".to_string(), q.name.clone()))))
+                    } else if is_type {
+                        match self.lookup_global(&q, Ns::Type) {
+                            Ok(e) => {
                                 if let Some(u) = &mut self.unused {
-                                    u.record_global_ref(&e.global, true, q.qual.as_deref());
+                                    u.record_global_ref(&e.global, false, q.qual.as_deref());
                                 }
-                                ("mkNameG_d", Some((e.global.module.clone(), e.global.name.clone())))
+                                Ok(("mkNameG_tc", Some((e.global.module.clone(), e.global.name.clone()))))
                             }
-                            _ => return Err(self.unbound(&q, loc, Ns::Type, false)),
-                        },
-                        Err(c) if c.is_empty() => return Err(self.unbound(&q, loc, Ns::Type, false)),
-                        Err(c) => return Err(self.ambiguous(&q, &c, loc)),
-                    }
-                } else {
-                    let con = q.name.starts_with(|c: char| c.is_uppercase() || c == ':') || q.name == "[]";
-                    if !con && q.qual.is_none() {
-                        if let Some(local_u) = self.lookup_local(&q.name) {
-                            if let Some(u) = &mut self.unused {
-                                u.record_local_use(&local_u);
-                            }
-                            ("mkName", None)
-                        } else {
-                            let r = self.value_ref(&q, loc, con)?;
-                            (if con { "mkNameG_d" } else { "mkNameG_v" }, Some((r.qual.clone().unwrap_or_else(|| self.module.clone()), r.name.clone())))
+                            Err(c) if c.is_empty() && self.data_kinds => match self.lookup_global(&q, Ns::Value) {
+                                Ok(e) if e.kind == EntKind::Con => {
+                                    if let Some(u) = &mut self.unused {
+                                        u.record_global_ref(&e.global, true, q.qual.as_deref());
+                                    }
+                                    Ok(("mkNameG_d", Some((e.global.module.clone(), e.global.name.clone()))))
+                                }
+                                _ => Err(self.unbound(&q, loc, Ns::Type, false)),
+                            },
+                            Err(c) if c.is_empty() => Err(self.unbound(&q, loc, Ns::Type, false)),
+                            Err(c) => Err(self.ambiguous(&q, &c, loc)),
                         }
                     } else {
-                        let r = self.value_ref(&q, loc, con)?;
-                        (if con { "mkNameG_d" } else { "mkNameG_v" }, Some((r.qual.clone().unwrap_or_else(|| self.module.clone()), r.name.clone())))
+                        let con = q.name.starts_with(|c: char| c.is_uppercase() || c == ':') || q.name == "[]";
+                        if !con && q.qual.is_none() {
+                            if let Some(local_u) = self.lookup_local(&q.name) {
+                                if let Some(u) = &mut self.unused {
+                                    u.record_local_use(&local_u);
+                                }
+                                Ok(("mkName", None))
+                            } else {
+                                let r = self.value_ref_in_scope(&q, loc, con)?;
+                                Ok((if con { "mkNameG_d" } else { "mkNameG_v" }, Some((r.qual.clone().unwrap_or_else(|| self.module.clone()), r.name.clone()))))
+                            }
+                        } else {
+                            let r = self.value_ref_in_scope(&q, loc, con)?;
+                            Ok((if con { "mkNameG_d" } else { "mkNameG_v" }, Some((r.qual.clone().unwrap_or_else(|| self.module.clone()), r.name.clone()))))
+                        }
                     }
-                };
+                })();
+                self.in_name_quote = prev_name_quote;
+                let (fun, resolved) = res?;
                 let th = |n: &str| Expr::Var(QName { qual: Some("GHC.Internal.TH.Syntax".into()), name: n.into() }, loc);
                 let lit = |s: String| Expr::Lit(Lit::Str(s), loc);
                 match resolved {
                     None => Expr::App(Box::new(th(fun)), Box::new(lit(q.name.clone()))),
                     Some((module, name)) => {
                         let module = if module == "Builtin" { "GHC.Types".to_string() } else { module };
-                        let pkg = package_of_module(&module, &self.module);
+                        let pkg = self.package_of(&module);
                         let f = Expr::App(Box::new(th(fun)), Box::new(lit(pkg)));
                         let f = Expr::App(Box::new(f), Box::new(lit(module)));
                         Expr::App(Box::new(f), Box::new(lit(name)))
@@ -3286,7 +3563,9 @@ impl<'a> Renamer<'a> {
             Expr::QuoteType(t, loc) => {
                 self.in_quote += 1;
                 self.stage += 1;
+                self.quote_is_typed.push(false);
                 let renamed = self.ty(t);
+                self.quote_is_typed.pop();
                 self.stage -= 1;
                 self.in_quote -= 1;
                 self.quote_type(&renamed?, loc)?
@@ -3296,7 +3575,9 @@ impl<'a> Renamer<'a> {
                 self.push();
                 self.in_quote += 1;
                 self.stage += 1;
+                self.quote_is_typed.push(false);
                 let renamed = self.pat(*p, BindMode::Fresh);
+                self.quote_is_typed.pop();
                 self.stage -= 1;
                 self.in_quote -= 1;
                 self.locals.truncate(depth);
@@ -3311,6 +3592,7 @@ impl<'a> Renamer<'a> {
                 let depth = self.locals.len();
                 let saved_in_quote = self.in_quote;
                 let saved_stage = self.stage;
+                let saved_quote_typed_len = self.quote_is_typed.len();
                 let res = (|| -> RR<Vec<Decl>> {
                     let qown = collect_own_for(&decls, LOCAL_IN_QUOTE, false)?;
                     self.push();
@@ -3358,6 +3640,7 @@ impl<'a> Renamer<'a> {
                     }
                     self.in_quote += 1;
                     self.stage += 1;
+                    self.quote_is_typed.push(false);
                     let mut out = Vec::with_capacity(decls.len());
                     for d in decls {
                         out.push(self.top_decl(d)?);
@@ -3372,6 +3655,7 @@ impl<'a> Renamer<'a> {
                 self.locals.truncate(depth);
                 self.in_quote = saved_in_quote;
                 self.stage = saved_stage;
+                self.quote_is_typed.truncate(saved_quote_typed_len);
                 let renamed = res?;
                 self.quote_decls(&renamed, loc)?
             }
@@ -3382,8 +3666,10 @@ impl<'a> Renamer<'a> {
                     ('e' | 'T', Some(b)) => {
                         self.in_quote += 1;
                         self.stage += 1;
+                        self.quote_is_typed.push(kind == 'T');
                         let renamed = self.expr(*b);
                         let level = self.stage;
+                        self.quote_is_typed.pop();
                         self.stage -= 1;
                         self.in_quote -= 1;
                         let renamed = renamed?;
@@ -3408,8 +3694,10 @@ impl<'a> Renamer<'a> {
             Expr::Var(q, loc) => match self.value_ref(&q, loc, false) {
                 Ok(v) => Expr::Var(v, loc),
                 Err(err) => {
-                    if self.required_type_arguments
-                        && q.qual.is_none()
+                    // GHC Proposal #281: calling an imported `forall a -> ...` function does not
+                    // require `RequiredTypeArguments` in the caller module; non-type-argument term
+                    // uses of `SCOPED_TYVAR` are still rejected by the typechecker.
+                    if q.qual.is_none()
                         && self.in_quote == 0
                         && self.scoped_tyvars.iter().any(|tv| tv == &q.name)
                         && self.lookup_global_val(&q).is_err_and(|c| c.is_empty())
@@ -3424,11 +3712,13 @@ impl<'a> Renamer<'a> {
                 }
             },
             Expr::Con(q, loc) => {
-                let cq = match self.value_ref(&q, loc, true) {
+                let cq = match self.value_ref_with_unbound(&q, loc, true, true) {
                     Ok(cq) => cq,
                     Err(val_err) => {
-                        if self.required_type_arguments
-                            && self.in_quote == 0
+                        // GHC Proposal #281: type constructors may be passed as visible type
+                        // arguments even when `RequiredTypeArguments` is only enabled at the
+                        // callee's declaration; non-type-argument uses are rejected in `tc/expr.rs`.
+                        if self.in_quote == 0
                             && self.lookup_global_val(&q).is_err_and(|c| c.is_empty())
                         {
                             if let Ok(tq) = self.rename_type_name(&q, loc, false) {
@@ -3752,7 +4042,7 @@ impl<'a> Renamer<'a> {
 
     fn op_name(&mut self, q: &QName, loc: Loc) -> RR<QName> {
         if is_con_name(&q.name) {
-            self.value_ref(q, loc, true)
+            self.value_ref_with_unbound(q, loc, true, true)
         } else {
             self.value_ref(q, loc, false)
         }
@@ -4158,24 +4448,114 @@ impl<'a> Renamer<'a> {
     /// module (or any other) exports them, beyond the ones an import brought into scope.
     fn all_children(&self, e: &Entity) -> Vec<Entity> {
         let mut out = e.subs.clone();
+        let push_unique = |out: &mut Vec<Entity>, c: &Entity| {
+            if !out.iter().any(|o| o.global == c.global && o.kind.is_value() == c.kind.is_value()) {
+                out.push(c.clone());
+            }
+        };
+        for x in self.own.iter().filter(|x| !x.kind.is_value() && x.global == e.global) {
+            for c in &x.subs {
+                push_unique(&mut out, c);
+            }
+        }
         if let Some(extra) = self.family_subs.get(&e.global) {
             for c in extra {
-                if !out.iter().any(|o| o.global == c.global) {
-                    out.push(c.clone());
-                }
+                push_unique(&mut out, c);
             }
         }
         let defining = self.ifaces.get(&e.global.module).into_iter();
         for iface in defining.chain(self.ifaces.values()) {
-            for x in iface.exports.iter().filter(|x| x.global == e.global) {
+            for x in iface.exports.iter().filter(|x| !x.kind.is_value() && x.global == e.global) {
                 for c in &x.subs {
-                    if !out.iter().any(|o| o.global == c.global) {
-                        out.push(c.clone());
-                    }
+                    push_unique(&mut out, c);
                 }
             }
         }
         out
+    }
+
+    /// All subordinates of `t` that `exports` makes available: both those already nested in
+    /// `t.subs` and any subordinate exported separately at top level in `exports`.
+    fn exported_subs(&self, t: &Entity, exports: &[Entity]) -> Vec<Entity> {
+        let mut available = t.subs.clone();
+        let known = self.all_children(t);
+        for v in exports {
+            if known.iter().any(|c| c.global == v.global && c.kind.is_value() == v.kind.is_value())
+                && !available.iter().any(|a| a.global == v.global && a.kind.is_value() == v.kind.is_value())
+            {
+                available.push(v.clone());
+            }
+        }
+        available
+    }
+
+    /// Chooses the entities an import item denotes from `exports`, matching separately-exported
+    /// subordinates of a type or class (e.g. `import M (C(m))` / `import M (C(..))` when `M`
+    /// exports `C` and `m` separately) and rejecting unknown or non-member sub-items.
+    fn select_import_item(&self, exports: &[Entity], item: &IEItem, hiding: bool) -> Result<Vec<Entity>, String> {
+        match item {
+            IEItem::Var(q) | IEItem::Pattern(q) => {
+                // A value may be exported on its own or as a method, field or constructor of a
+                // type or class exported with its sub-entities.
+                let found: Vec<Entity> = exports
+                    .iter()
+                    .flat_map(|e| std::iter::once(e).chain(e.subs.iter()))
+                    .filter(|e| e.kind.is_value() && e.occ() == q.name)
+                    .cloned()
+                    .collect();
+                if found.is_empty() {
+                    // Constructors and types are also reachable by a bare name in hiding lists.
+                    let types: Vec<Entity> = exports
+                        .iter()
+                        .filter(|e| !e.kind.is_value() && e.occ() == q.name)
+                        .cloned()
+                        .collect();
+                    if types.is_empty() {
+                        Err(item_name(item))
+                    } else {
+                        Ok(types)
+                    }
+                } else {
+                    Ok(found)
+                }
+            }
+            IEItem::Thing { name, subs } => {
+                // A type is exported on its own, or as the associated type of an exported class
+                // (`Item` of `IsList(..)`), and can be imported by its name either way.
+                let t = exports.iter().find(|e| !e.kind.is_value() && e.occ() == name.name).or_else(|| {
+                    exports.iter().flat_map(|e| e.subs.iter()).find(|e| !e.kind.is_value() && e.occ() == name.name)
+                });
+                let Some(t) = t else {
+                    // No type of this name: a bare constructor or pattern synonym (`import M (Just)`).
+                    if matches!(subs, Subs::None) {
+                        return self.select_import_item(exports, &IEItem::Var(name.clone()), hiding);
+                    }
+                    return Err(item_name(item));
+                };
+                // The type or class, with the sub-entities the item names (none for a bare `C`).
+                let mut kept = t.clone();
+                kept.subs = match subs {
+                    Subs::None => Vec::new(),
+                    Subs::All | Subs::AllPlus(_) => self.exported_subs(t, exports),
+                    Subs::Some(names) => {
+                        let available = self.exported_subs(t, exports);
+                        if !hiding {
+                            for n in names {
+                                if !available.iter().any(|s| s.occ() == n) {
+                                    return Err(format!("{}({n})", name.name));
+                                }
+                            }
+                        }
+                        available
+                            .into_iter()
+                            .filter(|s| names.iter().any(|n| n == s.occ()))
+                            .collect()
+                    }
+                };
+                Ok(vec![kept])
+            }
+            IEItem::Module(_) => Ok(Vec::new()),
+        }
     }
 
     /// Record wildcards (of constructors and record pattern synonyms) as named field puns.
@@ -4569,6 +4949,11 @@ impl<'a> Renamer<'a> {
             }
         }
         let alone: Vec<Entity> = out.clone();
+        for e in alone.iter().filter(|e| !e.kind.is_value()) {
+            if !parents.iter().any(|(p, _)| *p == e.global) {
+                parents.push((e.global.clone(), self.all_children(e)));
+            }
+        }
         for (parent, children) in &parents {
             for v in &alone {
                 if children.iter().any(|c| c.global == v.global && c.kind.is_value() == v.kind.is_value()) {
@@ -4848,58 +5233,6 @@ fn add_type(seen: &mut HashSet<String>, name: &str, loc: Loc) -> RR<()> {
         });
     }
     Ok(())
-}
-
-/// Chooses the entities an import or export item denotes.
-fn select_item(exports: &[Entity], item: &IEItem) -> Option<Vec<Entity>> {
-    match item {
-        IEItem::Var(q) | IEItem::Pattern(q) => {
-            // A value may be exported on its own or as a method, field or constructor of a
-            // type or class exported with its sub-entities.
-            let found: Vec<Entity> = exports
-                .iter()
-                .flat_map(|e| std::iter::once(e).chain(e.subs.iter()))
-                .filter(|e| e.kind.is_value() && e.occ() == q.name)
-                .cloned()
-                .collect();
-            if found.is_empty() {
-                // Constructors and types are also reachable by a bare name in hiding lists.
-                let types: Vec<Entity> = exports
-                    .iter()
-                    .filter(|e| !e.kind.is_value() && e.occ() == q.name)
-                    .cloned()
-                    .collect();
-                if types.is_empty() {
-                    None
-                } else {
-                    Some(types)
-                }
-            } else {
-                Some(found)
-            }
-        }
-        IEItem::Thing { name, subs } => {
-            // A type is exported on its own, or as the associated type of an exported class
-            // (`Item` of `IsList(..)`), and can be imported by its name either way.
-            let t = exports.iter().find(|e| !e.kind.is_value() && e.occ() == name.name).or_else(|| {
-                exports.iter().flat_map(|e| e.subs.iter()).find(|e| !e.kind.is_value() && e.occ() == name.name)
-            });
-            let Some(t) = t
-            else {
-                // No type of this name: a constructor (possibly inside an exported type).
-                return select_item(exports, &IEItem::Var(name.clone()));
-            };
-            // The type or class, with the sub-entities the item names (none for a bare `C`).
-            let mut kept = t.clone();
-            kept.subs = match subs {
-                Subs::None => Vec::new(),
-                Subs::All | Subs::AllPlus(_) => t.subs.clone(),
-                Subs::Some(names) => t.subs.iter().filter(|s| names.iter().any(|n| n == s.occ())).cloned().collect(),
-            };
-            Some(vec![kept])
-        }
-        IEItem::Module(_) => Some(Vec::new()),
-    }
 }
 
 fn item_name(item: &IEItem) -> String {
@@ -5525,6 +5858,74 @@ fn rebound_literal_pat(lit: Expr, loc: Loc) -> Pat {
     Pat::View(Box::new(test), Box::new(Pat::Con(true_con, Vec::new(), loc)), loc)
 }
 
+/// Collects the top-level entities and fixities of a host module's declaration group so that
+/// quotations and name quotes inside an expression splice module (`HscSplice*`) can resolve
+/// same-module declarations under GHC's Template Haskell staging rules.
+pub(crate) fn host_quote_scope(
+    module: &str,
+    real_module: &str,
+    decls: &[Decl],
+    extensions: &crate::syntax::extensions::Extensions,
+) -> HostQuoteScope {
+    let mut scope = HostQuoteScope {
+        module: module.to_string(),
+        ..HostQuoteScope::default()
+    };
+    let mut flat_decls = Vec::new();
+    fn flatten_decls(ds: &[Decl], out: &mut Vec<Decl>) {
+        for d in ds {
+            match d {
+                Decl::Many(inner) => flatten_decls(inner, out),
+                other => out.push(other.clone()),
+            }
+        }
+    }
+    flatten_decls(decls, &mut flat_decls);
+    let duplicate_record_fields = extensions.is_on("DuplicateRecordFields");
+    let field_selectors = extensions.is_on("FieldSelectors");
+    if duplicate_record_fields || !field_selectors {
+        name_record_fields(&mut flat_decls, duplicate_record_fields, !field_selectors);
+    }
+    let extra_qual = (real_module != module).then_some(real_module);
+    if let Ok(own) = collect_own_for(&flat_decls, module, false) {
+        for e in &own {
+            scope.add_entity(e.clone(), true, Some(module));
+            if let Some(real) = extra_qual {
+                scope.add_entity(e.clone(), false, Some(real));
+            }
+            for s in &e.subs {
+                if !field_selectors && s.kind == EntKind::Field {
+                    scope.no_selectors.insert(s.global.clone());
+                }
+                scope.add_entity(s.clone(), true, Some(module));
+                if let Some(real) = extra_qual {
+                    scope.add_entity(s.clone(), false, Some(real));
+                }
+            }
+        }
+    }
+    for d in &flat_decls {
+        match d {
+            Decl::Fixity { assoc, prec, ops, .. } => {
+                for op in ops {
+                    scope.fixities.insert(GName::new(module, op.clone()), (*assoc, *prec));
+                }
+            }
+            Decl::Class(cd) => {
+                for item in &cd.decls {
+                    if let Decl::Fixity { assoc, prec, ops, .. } = item {
+                        for op in ops {
+                            scope.fixities.insert(GName::new(module, op.clone()), (*assoc, *prec));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    scope
+}
+
 fn scope_renamer<'a>(
     m: &Module,
     decls: &[Decl],
@@ -5565,12 +5966,14 @@ fn scope_renamer<'a>(
         template_haskell: true,
         inferred_unsafe: false,
         in_quote: 0,
+        quote_is_typed: Vec::new(),
+        in_name_quote: false,
         stage: 0,
         quote_locals: HashMap::default(),
+        host_scope: None,
         own_patsyns: HashMap::default(),
         unused: None,
         scoped_type_variables: extensions.is_on("ScopedTypeVariables"),
-        required_type_arguments: extensions.is_on("RequiredTypeArguments"),
         scoped_tyvars: Vec::new(),
         top_sig_tyvars: HashMap::default(),
     };
@@ -6000,5 +6403,401 @@ class C a where
             "expected missing-binding error, got: {:?}",
             errs.0
         );
+    }
+
+    #[test]
+    fn reexport_separate_subitems_and_reject_non_members() {
+        let mut ifaces = BTreeMap::new();
+        let mut index = RenameIndex::default();
+
+        let def_src = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Def (MonadTrans(..), Box(..), otherFn) where
+class MonadTrans t where
+  lift :: a -> t a
+data Box a = MkBox { unBox :: a }
+otherFn :: a -> a
+otherFn x = x
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(def_src, &[]).unwrap();
+        let (_rm, def_iface, _) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("Def should rename");
+        index.add_iface(&def_iface, false);
+        ifaces.insert("Def".into(), def_iface);
+
+        // Re-export class/type and their subordinates separately via explicit export items.
+        let re_direct_src = r#"{-# LANGUAGE NoImplicitPrelude, PatternSynonyms #-}
+module ReDirect (MonadTrans, lift, Box, pattern MkBox, unBox, otherFn) where
+import Def (MonadTrans(..), Box(..), otherFn)
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(re_direct_src, &[]).unwrap();
+        let (_rm, re_direct_iface, _) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("ReDirect should rename");
+        index.add_iface(&re_direct_iface, false);
+        ifaces.insert("ReDirect".into(), re_direct_iface);
+
+        // Re-export via `module X` where `X` imported class/type and subordinates separately.
+        let re_mod_src = r#"{-# LANGUAGE NoImplicitPrelude, PatternSynonyms #-}
+module ReMod (module X) where
+import Def as X (MonadTrans, lift, Box, pattern MkBox, unBox, otherFn)
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(re_mod_src, &[]).unwrap();
+        let (_rm, re_mod_iface, _) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("ReMod should rename");
+        index.add_iface(&re_mod_iface, false);
+        ifaces.insert("ReMod".into(), re_mod_iface);
+
+        // Synthetic flat interface where `MonadTrans` and `Box` have empty `subs` and their
+        // method/constructor/field are top-level exports, directly exercising `select_import_item`.
+        let re_flat_iface = Iface {
+            module: "ReFlat".into(),
+            exports: vec![
+                entity(EntKind::Class, "Def", "MonadTrans", vec![], vec![]),
+                entity(EntKind::Method, "Def", "lift", vec![], vec![]),
+                entity(EntKind::TyCon, "Def", "Box", vec![], vec![]),
+                entity(EntKind::Con, "Def", "MkBox", vec![], vec!["unBox".into()]),
+                entity(EntKind::Field, "Def", "unBox", vec![], vec![]),
+                entity(EntKind::Var, "Def", "otherFn", vec![], vec![]),
+            ],
+            ..Iface::default()
+        };
+        index.add_iface(&re_flat_iface, false);
+        ifaces.insert("ReFlat".into(), re_flat_iface);
+
+        for mod_name in ["ReDirect", "ReMod", "ReFlat"] {
+            let explicit_use = format!(
+                "{{-# LANGUAGE NoImplicitPrelude #-}}\n\
+                 module UseExplicit where\n\
+                 import {mod_name} (MonadTrans(lift), Box(MkBox, unBox))\n\
+                 f :: MonadTrans t => a -> t a\n\
+                 f = lift\n\
+                 g :: a -> a\n\
+                 g x = unBox (MkBox x)\n"
+            );
+            let (m, exts) = crate::syntax::parse_module_source(&explicit_use, &[]).unwrap();
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None)
+                .unwrap_or_else(|e| panic!("explicit sub-item import from {mod_name} failed: {:?}", e.0));
+
+            let wildcard_use = format!(
+                "{{-# LANGUAGE NoImplicitPrelude #-}}\n\
+                 module UseWildcard where\n\
+                 import {mod_name} (MonadTrans(..), Box(..))\n\
+                 f :: MonadTrans t => a -> t a\n\
+                 f = lift\n\
+                 g :: a -> a\n\
+                 g x = unBox (MkBox x)\n"
+            );
+            let (m, exts) = crate::syntax::parse_module_source(&wildcard_use, &[]).unwrap();
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None)
+                .unwrap_or_else(|e| panic!("wildcard sub-item import from {mod_name} failed: {:?}", e.0));
+        }
+
+        // Non-member value exported by the module must still be rejected as a sub-item of `MonadTrans`.
+        let bad_non_member = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Bad1 where
+import ReFlat (MonadTrans(otherFn))
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(bad_non_member, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(
+            errs.0.iter().any(|e| e.msg.contains("MonadTrans(otherFn)")),
+            "expected MonadTrans(otherFn) export error, got: {:?}",
+            errs.0
+        );
+
+        // Missing member not exported at all must also error rather than silently dropping it.
+        let bad_missing = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Bad2 where
+import ReFlat (MonadTrans(noSuchMethod))
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(bad_missing, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(
+            errs.0.iter().any(|e| e.msg.contains("MonadTrans(noSuchMethod)")),
+            "expected MonadTrans(noSuchMethod) export error, got: {:?}",
+            errs.0
+        );
+
+        // Member of a different class/type must be rejected under `Box(...)`.
+        let bad_wrong_parent = r#"{-# LANGUAGE NoImplicitPrelude #-}
+module Bad3 where
+import ReFlat (Box(lift))
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(bad_wrong_parent, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(
+            errs.0.iter().any(|e| e.msg.contains("Box(lift)")),
+            "expected Box(lift) export error, got: {:?}",
+            errs.0
+        );
+    }
+
+    #[test]
+    fn required_type_argument_callsites_work_without_extension_in_caller() {
+        let mut ifaces = BTreeMap::new();
+        let mut index = RenameIndex::default();
+
+        let defs_src = r#"{-# LANGUAGE NoImplicitPrelude, RequiredTypeArguments, MultiParamTypeClasses #-}
+module Defs (T_a(T_A), T_ds(T_DS), rawReply, ShowParenthesis(..), CssShow(..)) where
+data T_a = T_A
+data T_ds = T_DS
+rawReply :: forall a -> a -> a
+rawReply _ x = x
+class ShowParenthesis p t where
+  left :: forall pp -> forall tt -> t -> t
+class CssShow a where
+  toCss :: a -> a
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(defs_src, &[]).unwrap();
+        let (_rm, defs_iface, _) =
+            rename_module_with_index(m, &ifaces, &index, &exts, false, None).expect("Defs should rename");
+        index.add_iface(&defs_iface, false);
+        ifaces.insert("Defs".into(), defs_iface);
+
+        // Caller does NOT enable RequiredTypeArguments (mirrors danecheck Dane.hs and css-parser MediaQuery.hs).
+        let caller_src = r#"{-# LANGUAGE NoImplicitPrelude, ScopedTypeVariables, LambdaCase, MultiParamTypeClasses, FlexibleContexts #-}
+module Caller where
+import Defs (T_a(T_A), T_ds, rawReply, ShowParenthesis(..), CssShow(..))
+data Not p a = Not a | AsIs a
+callCon :: T_a -> T_a
+callCon x = rawReply T_a x
+callConNoDatacon :: T_ds -> T_ds
+callConNoDatacon x = rawReply T_ds x
+instance (ShowParenthesis p a, CssShow a) => CssShow (Not p a) where
+  toCss = \case
+    Not x -> Not (left p a (toCss x))
+    AsIs x -> AsIs (left p a (toCss x))
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(caller_src, &[]).unwrap();
+        assert!(!exts.is_on("RequiredTypeArguments"));
+        rename_module_with_index(m, &ifaces, &index, &exts, false, None)
+            .unwrap_or_else(|e| panic!("Caller without RequiredTypeArguments failed to rename: {:?}", e.0));
+
+        // Unknown names not in type or value scope still report out-of-scope errors.
+        let bad_src = r#"{-# LANGUAGE NoImplicitPrelude, ScopedTypeVariables #-}
+module BadCaller where
+import Defs (rawReply)
+badCon x = rawReply NoSuchType x
+badVar x = rawReply noSuchVar x
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(bad_src, &[]).unwrap();
+        let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+        assert!(errs.0.iter().any(|e| e.msg.contains("NoSuchType")), "{:?}", errs.0);
+        assert!(errs.0.iter().any(|e| e.msg.contains("noSuchVar")), "{:?}", errs.0);
+    }
+
+    fn find_decl_expr<'a>(m: &'a Module, target: &str) -> &'a Expr {
+        for d in &m.decls {
+            match d {
+                Decl::Fun { name, clauses, .. } if name == target => {
+                    if let Body::Plain(e) = &clauses[0].rhs.body {
+                        return e;
+                    }
+                }
+                Decl::PatBind { pat: Pat::Var(name, _), rhs, .. } if name == target => {
+                    if let Body::Plain(e) = &rhs.body {
+                        return e;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("missing decl {target}");
+    }
+
+    fn expr_has_var(e: &Expr, qual: &str, name: &str) -> bool {
+        match e {
+            Expr::Var(q, _) => q.qual.as_deref() == Some(qual) && q.name == name,
+            Expr::App(f, a) => expr_has_var(f, qual, name) || expr_has_var(a, qual, name),
+            Expr::List(xs, _) => xs.iter().any(|x| expr_has_var(x, qual, name)),
+            _ => false,
+        }
+    }
+
+    fn expr_has_str(e: &Expr, s: &str) -> bool {
+        match e {
+            Expr::Lit(Lit::Str(lit), _) => lit == s,
+            Expr::App(f, a) => expr_has_str(f, s) || expr_has_str(a, s),
+            Expr::List(xs, _) => xs.iter().any(|x| expr_has_str(x, s)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn th_quote_unbound_constructors_match_ghc() {
+        let mut ifaces: BTreeMap<String, Iface> = BTreeMap::new();
+        let mut index = RenameIndex::default();
+        for m in ["A", "B"] {
+            let iface = Iface {
+                module: m.into(),
+                exports: vec![entity(EntKind::Con, m, "AmbigCon", vec![], vec![])],
+                ..Iface::default()
+            };
+            index.add_iface(&iface, false);
+            ifaces.insert(m.into(), iface);
+        }
+
+        // Unqualified out-of-scope constructors in untyped expression/declaration quotes become
+        // `unboundVarE (mkName ...)`, matching GHC (e.g. yesod-core's `WithParentArgs`).
+        let ok_src = r#"{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}
+module OkQuotes where
+qBare = [e| WithParentArgs |]
+qApp = [| WithParentArgs () |]
+qInfix = [e| 1 :+ 2 |]
+qLeftSec = [e| (1 :+) |]
+qRightSec = [e| (:+ 2) |]
+qBacktick = [e| 1 `WithParentArgs` 2 |]
+qDecl = [d| f = WithParentArgs |]
+qTypedVar = [|| localVar ||]
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(ok_src, &[]).unwrap();
+        let (renamed, _, _) = rename_module_with_index(m, &ifaces, &index, &exts, false, None)
+            .unwrap_or_else(|e| panic!("untyped TH quote unbound constructors should succeed: {:?}", e.0));
+        for decl_name in ["qBare", "qApp", "qInfix", "qLeftSec", "qRightSec", "qBacktick", "qDecl"] {
+            let e = find_decl_expr(&renamed, decl_name);
+            assert!(
+                expr_has_var(e, "GHC.Internal.TH.Lib", "unboundVarE"),
+                "{decl_name} should emit unboundVarE, got: {e:?}"
+            );
+        }
+        let bare = find_decl_expr(&renamed, "qBare");
+        assert!(!expr_has_var(bare, "GHC.Internal.TH.Lib", "conE"), "qBare should not emit conE: {bare:?}");
+        assert!(expr_has_str(bare, "WithParentArgs"), "qBare should keep constructor name: {bare:?}");
+
+        // Typed quote constructors, qualified constructors, record construction, patterns, and
+        // ambiguous constructors must still be rejected.
+        let rejected = [
+            (
+                "typed quote",
+                "{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}\nmodule BadTyped where\nx = [|| WithParentArgs ||]\n",
+                "Data constructor not in scope: WithParentArgs",
+            ),
+            (
+                "qualified constructor",
+                "{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}\nmodule BadQual where\nx = [e| M.WithParentArgs |]\n",
+                "Data constructor not in scope: M.WithParentArgs",
+            ),
+            (
+                "record construction",
+                "{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}\nmodule BadRec where\nx = [e| WithParentArgs { foo = () } |]\n",
+                "Data constructor not in scope: WithParentArgs",
+            ),
+            (
+                "pattern quote",
+                "{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}\nmodule BadPatQuote where\nx = [p| WithParentArgs y |]\n",
+                "Data constructor not in scope: WithParentArgs",
+            ),
+            (
+                "case pattern in expr quote",
+                "{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}\nmodule BadCasePat where\nx = [e| case () of WithParentArgs y -> y |]\n",
+                "Data constructor not in scope: WithParentArgs",
+            ),
+            (
+                "ambiguous constructor",
+                "{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}\nmodule BadAmbig where\nimport A\nimport B\nx = [e| AmbigCon |]\n",
+                "Ambiguous occurrence ‘AmbigCon’",
+            ),
+        ];
+        for (label, src, expected) in rejected {
+            let (m, exts) = crate::syntax::parse_module_source(src, &[]).unwrap();
+            let errs = rename_module_with_index(m, &ifaces, &index, &exts, false, None).unwrap_err();
+            assert!(
+                errs.0.iter().any(|e| e.msg.contains(expected)),
+                "{label}: expected {expected:?}, got: {:?}",
+                errs.0
+            );
+        }
+    }
+
+    #[test]
+    fn th_host_quote_scope_resolves_same_module_decls_in_quotes_only() {
+        let ifaces: BTreeMap<String, Iface> = BTreeMap::new();
+        let index = RenameIndex::default();
+
+        let host_src = r#"{-# LANGUAGE NoImplicitPrelude, DataKinds, GADTs, TemplateHaskell #-}
+module Hell where
+data Term a where
+  Term :: a -> Term a
+data List a = NilL | ConsL a (List a)
+data Rec = MkRec { recFld :: () }
+typed :: a -> a
+typed x = x
+"#;
+        let (host_m, host_exts) = crate::syntax::parse_module_source(host_src, &[]).unwrap();
+        let host_scope = host_quote_scope("Hell", "Hell", &host_m.decls, &host_exts);
+
+        // Inside an expression splice module (`HscSplice0`), quotations and name quotes see the
+        // host module's declaration group and resolve names to `main`/`Hell`.
+        let splice_ok = r#"{-# LANGUAGE NoImplicitPrelude, DataKinds, TemplateHaskell #-}
+module HscSplice0 where
+qExpr = [| \f -> Term (typed (f :: List ('ConsL () 'NilL))) |]
+qRec = [| MkRec { recFld = () } |]
+nCon = 'Term
+nVal = 'typed
+nTy = ''List
+qShadow = [d|
+  data Term = Term
+  f = Term
+  |]
+"#;
+        let (m, exts) = crate::syntax::parse_module_source(splice_ok, &[]).unwrap();
+        let (renamed, _, _) = rename_module_with_host_scope(
+            m,
+            &ifaces,
+            &index,
+            &exts,
+            false,
+            &[],
+            None,
+            false,
+            None,
+            Some(&host_scope),
+        )
+        .unwrap_or_else(|e| panic!("host quote scope should resolve same-module decls: {:?}", e.0));
+
+        let q_expr = find_decl_expr(&renamed, "qExpr");
+        assert!(expr_has_var(q_expr, "GHC.Internal.TH.Lib", "conE"), "Term should resolve as ConE: {q_expr:?}");
+        assert!(!expr_has_var(q_expr, "GHC.Internal.TH.Lib", "unboundVarE"), "host decls should not be unbound: {q_expr:?}");
+        assert!(expr_has_var(q_expr, "GHC.Internal.TH.Lib", "promotedT"), "promoted constructors should resolve: {q_expr:?}");
+        assert!(expr_has_str(q_expr, "main") && expr_has_str(q_expr, "Hell"), "host names should carry main/Hell: {q_expr:?}");
+
+        for n in ["nCon", "nVal", "nTy"] {
+            let e = find_decl_expr(&renamed, n);
+            assert!(expr_has_str(e, "main") && expr_has_str(e, "Hell"), "{n} should resolve to main/Hell: {e:?}");
+        }
+
+        let q_shadow = find_decl_expr(&renamed, "qShadow");
+        assert!(!expr_has_str(q_shadow, "Hell"), "local [d| .. |] decl must shadow host decl: {q_shadow:?}");
+
+        // Outside quotations (stage 0), host declaration-group values/constructors remain out of scope.
+        for (src, expected) in [
+            (
+                "{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}\nmodule HscSplice1 where\nbad = Term\n",
+                "Data constructor not in scope: Term",
+            ),
+            (
+                "{-# LANGUAGE NoImplicitPrelude, TemplateHaskell #-}\nmodule HscSplice2 where\nbad = typed\n",
+                "Variable not in scope: typed",
+            ),
+        ] {
+            let (m, exts) = crate::syntax::parse_module_source(src, &[]).unwrap();
+            let errs = rename_module_with_host_scope(
+                m,
+                &ifaces,
+                &index,
+                &exts,
+                false,
+                &[],
+                None,
+                false,
+                None,
+                Some(&host_scope),
+            )
+            .unwrap_err();
+            assert!(
+                errs.0.iter().any(|e| e.msg.contains(expected)),
+                "expected {expected:?} at stage 0, got: {:?}",
+                errs.0
+            );
+        }
     }
 }

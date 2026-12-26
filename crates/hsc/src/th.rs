@@ -1634,7 +1634,15 @@ impl Conv<'_> {
         let loc = self.loc;
         let (k, a) = self.con(c)?;
         Ok(match k.as_str() {
-            "VarE" | "UnboundVarE" => Expr::Var(self.name(&a[0])?, loc),
+            "VarE" => Expr::Var(self.name(&a[0])?, loc),
+            "UnboundVarE" => {
+                let q = self.name(&a[0])?;
+                if crate::rename::is_con_name(&q.name) {
+                    Expr::Con(q, loc)
+                } else {
+                    Expr::Var(q, loc)
+                }
+            }
             "ConE" => {
                 let q = self.name(&a[0])?;
                 Expr::Con(q, loc)
@@ -1727,7 +1735,34 @@ impl Conv<'_> {
                     _ => Expr::ArithSeq { from: e(0)?, then: Some(e(1)?), to: Some(e(2)?), loc },
                 }
             }
-            "ListE" => Expr::List(self.list(&a[0])?.iter().map(|x| self.exp(x)).collect::<CR<_>>()?, loc),
+            "ListE" => {
+                let raw = self.list(&a[0])?;
+                // Match GHC's `GHC.ThToHs`: a non-empty `ListE` of character literals (as produced
+                // by `Lift [Char]` when `TH:liftString` does not fire) becomes a string literal
+                // so `OverloadedStrings` applies in the splicing module.
+                if !raw.is_empty() {
+                    let mut chars = String::with_capacity(raw.len());
+                    let mut all_chars = true;
+                    for x in &raw {
+                        let (ek, ea) = self.con(x)?;
+                        if ek == "LitE" && !ea.is_empty() {
+                            let (lk, la) = self.con(&ea[0])?;
+                            if lk == "CharL" && !la.is_empty() {
+                                if let Value::Char(u) = self.force(&la[0])? {
+                                    chars.push(crate::syntax::lexer::char_of_code(u).unwrap_or('\u{fffd}'));
+                                    continue;
+                                }
+                            }
+                        }
+                        all_chars = false;
+                        break;
+                    }
+                    if all_chars {
+                        return Ok(Expr::Lit(Lit::Str(chars), loc));
+                    }
+                }
+                Expr::List(raw.iter().map(|x| self.exp(x)).collect::<CR<_>>()?, loc)
+            }
             "SigE" => Expr::Sig(Box::new(self.exp(&a[0])?), self.ty(&a[1])?, loc),
             "RecConE" => Expr::RecCon { con: self.name(&a[0])?, fields: self.field_exps(&a[1])?, dotdot: false, loc },
             "RecUpdE" => Expr::RecUpd(Box::new(self.exp(&a[0])?), self.field_exps(&a[1])?, loc),
@@ -2300,12 +2335,31 @@ impl Conv<'_> {
         };
         if let Some(kind) = &kind_sig {
             let mut rest = kind;
-            while let Type::Forall { body, .. } = rest {
-                rest = body;
-            }
-            while let Type::Fun(arg, result) | Type::MultFun(_, arg, result) = rest {
-                tyvars.push(TyVarBind { name: format!("k%{}", tyvars.len()), kind: Some((**arg).clone()), inferred: false });
-                rest = result;
+            loop {
+                match rest {
+                    Type::Forall { binders, body, visible: true, .. } => {
+                        for b in binders {
+                            tyvars.push(TyVarBind {
+                                name: format!("k%{}", tyvars.len()),
+                                kind: b.kind.clone(),
+                                inferred: false,
+                            });
+                        }
+                        rest = body;
+                    }
+                    Type::Forall { body, visible: false, .. } => {
+                        rest = body;
+                    }
+                    Type::Fun(arg, result) | Type::MultFun(_, arg, result) => {
+                        tyvars.push(TyVarBind {
+                            name: format!("k%{}", tyvars.len()),
+                            kind: Some((**arg).clone()),
+                            inferred: false,
+                        });
+                        rest = result;
+                    }
+                    _ => break,
+                }
             }
         }
         let rhs = vars.iter().fold(Type::Con(QName::unqual(name.clone()), loc), |acc, v| {
@@ -2807,8 +2861,25 @@ impl Reify {
         Expr::Lit(Lit::Str(s.into()), self.loc)
     }
 
-    fn mk_name(&self, s: &str) -> Expr {
+    fn mk_plain_name(&self, s: &str) -> Expr {
         app(th_var("GHC.Internal.TH.Syntax", "mkName", self.loc), self.str(s))
+    }
+
+    fn mk_name(&self, s: &str) -> Expr {
+        // GHC's `reify` produces `NameU` for reified type/kind variables so `nameUnique`
+        // succeeds (needed by `th-abstraction` / `hell`). Use a deterministic high unique
+        // keyed by `(module, s)` so binders and occurrences of the same tyvar compare equal
+        // without colliding with `qNewName` uniques starting at 0.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in self.module.bytes().chain(std::iter::once(b':')).chain(s.bytes()) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let uniq = (h & 0x001F_FFFF_FFFF_FFFF) | 0x0010_0000_0000_0000;
+        app(
+            app(th_var("GHC.Internal.TH.Syntax", "mkNameU", self.loc), self.str(s)),
+            lit_int(&uniq.to_string(), self.loc),
+        )
     }
 
     /// The quoted name of a declaration's own type, constructor or field.
@@ -3453,7 +3524,7 @@ pub fn prim_entry(occ: &str, loc: Loc) -> Expr {
         "MutableArray#" | "SmallMutableArray#" | "MutVar#" | "MVar#" | "TVar#" | "IOPort#" => 2,
         _ => 0,
     };
-    let info = app(app(app(r.syn("PrimTyConI"), r.mk_name(occ)), lit_int(&arity.to_string(), loc)), unlifted);
+    let info = app(app(app(r.syn("PrimTyConI"), r.mk_plain_name(occ)), lit_int(&arity.to_string(), loc)), unlifted);
     Expr::Tuple(vec![Some(r.str("GHC.Prim")), Some(r.str(occ)), Some(info)], loc)
 }
 
@@ -4153,6 +4224,42 @@ mod tests {
         assert_eq!(con_name(split_expr_apps(tfh_args[3]).0), Some("Just"));
         let Expr::List(oinsts, _) = ofam_args[1] else { panic!("expected insts") };
         assert_eq!(oinsts.len(), 2);
+    }
+
+    #[test]
+    fn list_e_of_char_lits_converts_to_string_literal() {
+        let loc = Loc::default();
+        let out = [
+            "(ListE ((:) (LitE (CharL #82)) ((:) (LitE (CharL #83)) ((:) (LitE (CharL #65)) ([])))))",
+            "(ListE ([]))",
+            "(ListE ((:) (ParensE (LitE (CharL #97))) ([])))",
+            "(ListE ((:) (LitE (CharL #97)) ((:) (LitE (IntegerL %1)) ([]))))",
+        ]
+        .join("\n");
+        let results = replay_exps(&out, vec![loc; 4]).expect("replay_exps failed");
+        assert_eq!(results.len(), 4);
+
+        // Non-empty ListE of direct CharL literals becomes a string literal (GHC ThToHs behaviour).
+        let SpliceResult::Exp(ref e0) = results[0] else { panic!("expected Exp") };
+        assert_eq!(str_lit(e0), Some("RSA"));
+
+        // Empty ListE stays an empty list (polymorphic `[a]`, not `""`).
+        let SpliceResult::Exp(Expr::List(ref e1, _)) = results[1] else {
+            panic!("expected empty Expr::List");
+        };
+        assert!(e1.is_empty());
+
+        // Parenthesized CharL element keeps the expression as a list.
+        let SpliceResult::Exp(Expr::List(ref e2, _)) = results[2] else {
+            panic!("expected Expr::List for parenthesized CharL");
+        };
+        assert_eq!(e2.len(), 1);
+
+        // Mixed literal list stays Expr::List.
+        let SpliceResult::Exp(Expr::List(ref e3, _)) = results[3] else {
+            panic!("expected Expr::List for mixed list");
+        };
+        assert_eq!(e3.len(), 2);
     }
 }
 

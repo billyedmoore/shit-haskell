@@ -37,7 +37,7 @@ impl Checker {
     /// registered without kinds (derived ones) agree with any.
     fn same_var_kinds(a: &[Option<String>], b: &[Option<String>], lr: &HashMap<u32, u32>) -> bool {
         a.is_empty() || b.is_empty() || lr.iter().all(|(i, j)| match (a.get(*i as usize).cloned().flatten(), b.get(*j as usize).cloned().flatten()) {
-            (Some(x), Some(y)) => super::families::same_kind(&x, &y),
+            (Some(x), Some(y)) => super::families::exact_same_kind(&x, &y),
             (None, None) => true,
             _ => false,
         })
@@ -91,12 +91,12 @@ impl Checker {
             }
         }
         fn name(tc: &Checker, k: &Kind) -> Option<String> {
-            match k {
-                Kind::Star => Some("Type".into()),
-                Kind::Con(c) => tc.generative_kind_con(c),
-                Kind::Arr(_, b) => Some(format!("->:{}", name(tc, b).unwrap_or_else(|| "_".into()))),
-                _ => None,
+            // Non-lifted `TYPE rep` kinds (`TYPE 'IntRep`, `UnliftedType`, ...) are tracked by
+            // `var_reps` / `InstInfo::kinds` using canonical `RuntimeRep` names.
+            if let Some(rep) = super::kinds::runtime_rep_of_kind(k) {
+                return (rep == "BoxedRep Lifted").then(|| "Type".into());
             }
+            tc.kind_to_tag(k)
         }
         // Explicit annotations: `(arr :: a -> b) :> sub`, `forall (s :: Symbol).`.
         fn annotated<'t>(t: &'t Type, tvs: &[String], out: &mut Vec<(usize, &'t Type)>) {
@@ -285,7 +285,7 @@ impl Checker {
             }
         }
         fn is_family_app(t: &Ty, env: &super::env::Env) -> bool {
-            matches!(t.strip_kind_sig().split_apps().0, Ty::Con(c) if env.families.contains_key(c))
+            matches!(t.strip_kind_sig().split_apps().0, Ty::Con(c) if env.families.get(c).is_some_and(|f| !f.data))
         }
         fn unify_fundep_ty(a: &Ty, b: &Ty, subst: &mut [Option<Ty>], env: &super::env::Env) -> bool {
             let a = resolve_gen(a, subst);
@@ -2973,6 +2973,11 @@ impl Checker {
                 }
             }
         }
+        for (vk, sk) in inst.var_kinds.iter().zip(&skolems) {
+            if let (Some(kname), Ty::Skol(sk_id, _)) = (vk, sk) {
+                self.skol_kinds.entry(*sk_id).or_insert_with(|| kname.clone());
+            }
+        }
         let ctx: Vec<Pred> = inst
             .ctx
             .iter()
@@ -3557,17 +3562,32 @@ impl Checker {
                 // is at those, with the derived type last.
                 let mut pre_args: Vec<Type> = Vec::new();
                 let mut cls_head = cls;
-                while let Type::App(f, x) = cls_head {
-                    pre_args.insert(0, (**x).clone());
-                    cls_head = f;
+                loop {
+                    match cls_head {
+                        Type::Sig(f, _) | Type::Forall { body: f, .. } => cls_head = f,
+                        Type::App(f, x) => {
+                            pre_args.insert(0, (**x).clone());
+                            cls_head = f;
+                        }
+                        _ => break,
+                    }
                 }
                 let cls_name = match cls_head {
-                    Type::Con(q, _) => global_tycon_name(q),
+                    Type::Con(q, _) => {
+                        let raw = global_tycon_name(q);
+                        if self.env.classes.contains_key(&raw) {
+                            raw
+                        } else {
+                            let resolved = self.resolve_type(&raw);
+                            if self.env.classes.contains_key(&resolved) {
+                                resolved
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
                     _ => continue,
                 };
-                if !self.env.classes.contains_key(&cls_name) {
-                    continue;
-                }
                 // Constructor classes (Functor, Monad, ...) are derived for the type without
                 // its last parameter, so the representation loses its last argument too.
                 let eta = self.constructor_class_arity(&cls_name);

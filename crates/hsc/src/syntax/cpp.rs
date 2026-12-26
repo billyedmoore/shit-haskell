@@ -715,8 +715,32 @@ fn paren_depth(line: &str) -> i64 {
     depth
 }
 
+/// If `chars[open]` (`'`) opens a single-quoted token on this line — not a Haskell prime
+/// attached to an identifier, digit, or preceding prime, and closed by an unescaped `'` on the
+/// same line — returns the index of the closing `'`.
+fn closing_single_quote(chars: &[char], open: usize) -> Option<usize> {
+    if open > 0 {
+        let prev = chars[open - 1];
+        if prev.is_alphanumeric() || prev == '_' || prev == '\'' {
+            return None;
+        }
+    }
+    let mut j = open + 1;
+    while j < chars.len() {
+        if chars[j] == '\\' && j + 1 < chars.len() {
+            j += 2;
+            continue;
+        }
+        if chars[j] == '\'' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
 /// Removes C-style `/* ... */` comments, which may span lines (`in_comment` carries over),
-/// leaving string literals alone.
+/// leaving string literals and closed single-quoted tokens alone.
 fn strip_c_comments(line: &str, in_comment: &mut bool) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
@@ -749,6 +773,16 @@ fn strip_c_comments(line: &str, in_comment: &mut bool) -> String {
             in_string = true;
             out.push('"');
             i += 1;
+        } else if chars[i] == '\'' {
+            if let Some(end) = closing_single_quote(&chars, i) {
+                for &ch in &chars[i..=end] {
+                    out.push(ch);
+                }
+                i = end + 1;
+            } else {
+                out.push('\'');
+                i += 1;
+            }
         } else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
             *in_comment = true;
             i += 2;
@@ -982,7 +1016,8 @@ fn has_open_block_comment(s: &str) -> bool {
     in_comment
 }
 
-/// Tracks whether a directive line leaves a `/* .. */` comment open, skipping string literals.
+/// Tracks whether a directive line leaves a `/* .. */` comment open, skipping string literals
+/// and closed single-quoted tokens (while leaving Haskell primes alone).
 fn strip_c_comments_quoted(line: &str, in_comment: &mut bool) {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0;
@@ -1008,6 +1043,12 @@ fn strip_c_comments_quoted(line: &str, in_comment: &mut bool) {
         } else if c == '"' {
             quote = Some(c);
             i += 1;
+        } else if c == '\'' {
+            if let Some(end) = closing_single_quote(&chars, i) {
+                i = end + 1;
+            } else {
+                i += 1;
+            }
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
             *in_comment = true;
             i += 2;
@@ -1018,7 +1059,8 @@ fn strip_c_comments_quoted(line: &str, in_comment: &mut bool) {
 }
 
 /// A directive's text without its `/* .. */` comments (each one is a space, as in C); string
-/// literals are kept whole (not character literals: a Haskell macro body may use primes) (`#define GLOB "src/*.hs"`).
+/// literals and closed single-quoted tokens are kept whole (Haskell primes like `x'` are not
+/// treated as quotes) (`#define GLOB "src/*.hs"`).
 fn strip_block_comments(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
@@ -1041,6 +1083,16 @@ fn strip_block_comments(s: &str) -> String {
             quote = Some(c);
             out.push(c);
             i += 1;
+        } else if c == '\'' {
+            if let Some(end) = closing_single_quote(&chars, i) {
+                for &ch in &chars[i..=end] {
+                    out.push(ch);
+                }
+                i = end + 1;
+            } else {
+                out.push(c);
+                i += 1;
+            }
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
             out.push(' ');
             let rest: String = chars[i + 2..].iter().collect();
@@ -1070,5 +1122,42 @@ mod tests {
         assert!(wants_cpp("{-# OPTIONS_GHC -cpp #-}\nmodule M where\n", &[]));
         assert!(wants_cpp("-- c\n{-# LANGUAGE GADTs, CPP #-}\n", &[]));
         assert!(wants_cpp("\u{feff}{-# LANGUAGE CPP #-}\n", &[]));
+    }
+
+    #[test]
+    fn strip_c_comments_ignores_single_quoted_slash_star_and_preserves_primes() {
+        // kdl-hs / hooky: `'/*'` and `'*/'` in a Haskell grammar comment must not open a C comment.
+        let src = "\
+-- multi-line-comment := '/*' commented-block
+kept = 42
+--     '*/' | (multi-line-comment | '*' | '/' | [^*/]+) commented-block
+";
+        let mut pp = Preprocessor::new(Vec::new());
+        let out = pp.run(src, Path::new(".")).unwrap();
+        assert_eq!(out, src);
+
+        // Haskell primes (`x'`, `x''`) and unclosed DataKinds ticks (`'Just`) do not suppress real C comments.
+        let mut in_comment = false;
+        assert_eq!(strip_c_comments("x' = /* drop */ y'", &mut in_comment), "x' =  y'");
+        assert!(!in_comment);
+        assert_eq!(strip_c_comments("x'' = /* drop */ 1", &mut in_comment), "x'' =  1");
+        assert!(!in_comment);
+        assert_eq!(strip_c_comments("f :: Proxy 'Just /* drop */", &mut in_comment), "f :: Proxy 'Just ");
+        assert!(!in_comment);
+        // Escaped single quotes before a real C comment close the literal properly.
+        assert_eq!(strip_c_comments("q = '\\'' /* drop */", &mut in_comment), "q = '\\'' ");
+        assert!(!in_comment);
+        // Multi-line real C comments still strip lines, ignoring `'/*'` inside the active comment.
+        assert_eq!(strip_c_comments("a /* open", &mut in_comment), "a ");
+        assert!(in_comment);
+        assert_eq!(strip_c_comments("  '/*' still comment", &mut in_comment), "");
+        assert!(in_comment);
+        assert_eq!(strip_c_comments("  close */ b", &mut in_comment), " b");
+        assert!(!in_comment);
+
+        // Directives: `'/*'` does not look like an open block comment; primes still allow stripping comments.
+        assert!(!has_open_block_comment("#define OPEN '/*'"));
+        assert_eq!(strip_block_comments("x' /* drop */"), "x'  ");
+        assert_eq!(strip_block_comments("OPEN '/*' /* drop */"), "OPEN '/*'  ");
     }
 }
